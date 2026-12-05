@@ -447,28 +447,30 @@ extern "C" u32 resources(address value,address context,cfn<u32,address,address> 
     requires nonzero(host.state)
     requires nonzero(visit) { return walk(value,0,context,visit,host);}
 
-extern "C" u32 live_paths(address value, u32 independent, address context, LivePathHost host) on cpu
+extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address context, LivePathHost host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.child)
     requires nonzero(host.moved)
     requires nonzero(host.push)
     requires nonzero(host.pop)
     requires nonzero(host.visit) {
-    if (host.moved(Item(value, 4)) != 0) { return 0; }
-    Info info = host.inspect(value);
-    u32 separate = independent != 0 && (info.flags & 1) == 0 ? 1 : 0;
-    u64 index = 0u64;
-    while (index < info.count) {
-        Item item = host.child(value, index);
-        if (item.kind == 4 || (item.kind == 3 && host.moved(item) == 0)) {
-            host.push(context, index);
-            u32 stop = item.kind == 4
-                ? live_paths(item.node, separate, context, host)
-                : host.visit(context, item.node, separate);
+    if(item.kind==3||item.kind==4){
+        if(live!=0&&host.moved(item)!=0){return 0;}
+    }
+    if(item.kind==3){return host.visit(context,item.node,independent);}
+    if(item.kind!=4){return 0;}
+    Info info=host.inspect(item.node);
+    u32 separate=independent!=0&&(info.flags&1)==0 ? 1 : 0;
+    u64 index=0u64;
+    while(index<info.count){
+        Item child=host.child(item.node,index);
+        if(child.kind==3||child.kind==4){
+            host.push(context,index);
+            u32 stop=resource_paths(child,live,separate,context,host);
             host.pop(context);
-            if (stop != 0) { return stop; }
+            if(stop!=0){return stop;}
         }
-        index += 1u64;
+        index+=1u64;
     }
     return 0;
 }
@@ -605,4 +607,18 @@ extern "C" void join_place_candidates(address context,u64 count,PlaceChoiceHost 
         }
         at+=1u64;
     }
+}
+
+extern "C" TaskCompletion next_task_completion(address inputs,usize count,usize first,u32 closed,
+    cfn<bool,address,usize> task) on cpu requires nonzero(task) {
+    if(closed!=0){
+        usize index=first;
+        while(index<count){
+            if(task(inputs,index)){
+                return TaskCompletion(index,count==1u64 ? TaskCompletionMode::Direct : TaskCompletionMode::Conditional);
+            }
+            index+=1u64;
+        }
+    }
+    return TaskCompletion(count,TaskCompletionMode::Complete);
 }

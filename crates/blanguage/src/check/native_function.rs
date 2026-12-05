@@ -446,7 +446,7 @@ mod task_callbacks {
 }
 mod failure_lowering;
 mod model;
-pub(super) use model::{rebind_model,translate_returned,translate_in_place};
+pub(super) use model::{rebind_model,rebind_moved_model,rebind_storage_value,translate_returned,translate_in_place};
 use view_contracts::ModelOutput;
 pub(crate) use view_contracts::ViewDependency;
 

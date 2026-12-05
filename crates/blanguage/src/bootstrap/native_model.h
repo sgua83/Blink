@@ -19,15 +19,18 @@ struct RebindHost {
     cfn<u64,address,u64> register;
     cfn<void,address,address> root;
     cfn<void,address> reset;
-    cfn<void,address,u64,u64> append;
+    cfn<void,address,u64> append;
+    cfn<u64,address,u64> input;
+    cfn<void,address,u64,u64> dataset;
 };
 
 // The original register vector is moved at the root. Descendants receive
 // their mapped registers directly in the model that will consume them.
-extern "C" void rebind_model(address value,address registers,RebindHost host) on cpu
+extern "C" void rebind_model(address value,address registers,u32 deep,RebindHost host) on cpu
     requires nonzero(host.view) requires nonzero(host.child) requires nonzero(host.component_count)
     requires nonzero(host.component) requires nonzero(host.register)
-    requires nonzero(host.root) requires nonzero(host.reset) requires nonzero(host.append);
+    requires nonzero(host.root) requires nonzero(host.reset) requires nonzero(host.append)
+    requires nonzero(host.input) requires nonzero(host.dataset);
 
 struct Translation { address bindings; u32 stored; u32 element_residency; };
 enum ValuePart:u32 { Scalar=0; DatasetRoot=1; DatasetLength=2; };

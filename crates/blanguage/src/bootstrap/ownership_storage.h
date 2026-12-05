@@ -3,7 +3,6 @@ enum Kind:u32 {Unit=0;Value=1;Owned=2;Data=3;};
 struct Cursor {u32 phase;u64 index;};
 struct Step<T> {Cursor cursor;T need;};
 struct Layout {u32 length_offset;u32 alignment;u32 size;};
-enum RebindNeed:u32 {Value=0;Owned=1;OwnedPlace=2;Root=3;Length=4;Complete=5;};
 enum UnpackNeed:u32 {Value=0;Clone=1;Inspect=2;ValueRegs=3;Owned=4;Root=5;Length=6;Count=7;Place=8;Complete=9;};
 struct UnpackFacts {u32 owns;Kind kind;u32 count;u32 place;};
 enum TemplateNeed:u32 {Retain=0;Element=1;Handle=2;Length=3;FixedLength=4;LengthProof=5;DataOwned=6;DataMoved=7;InspectField=8;Field=9;Recurse=10;AggregateEmpty=11;AggregateStore=12;AggregateOwned=13;AggregateMoved=14;VariantSlots=15;VariantField=16;VariantStore=17;VariantOwned=18;VariantMoved=19;Unit=20;Value=21;};
@@ -21,7 +20,6 @@ struct VariantHost {
 };
 extern "C" Cursor start() on cpu;
 extern "C" Layout dataset_layout(u32 root_size,u32 root_align,u32 length_size,u32 length_align) on cpu;
-extern "C" Step<RebindNeed> rebind_step(Cursor state,Kind kind) on cpu;
 extern "C" Step<UnpackNeed> unpack_step(Cursor state,UnpackFacts facts) on cpu;
 extern "C" Step<TemplateNeed> template_step(Cursor state,TemplateFacts facts) on cpu;
 extern "C" Step<ConstructNeed> construct_step(Cursor state,ConstructFacts facts) on cpu;

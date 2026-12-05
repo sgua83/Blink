@@ -1341,3 +1341,14 @@ extern "C" void resolve_position(address value,address context,ResolutionHost re
     }
     resolver.finish_indexed(context,shape.index,base.results,1);
 }
+
+extern "C" void owned_position_leaves(address value,address output,PositionView view,
+    cfn<void,address,address> add) on cpu requires nonzero(add) {
+    let node=inspect_position(value,view);
+    if(node.kind!=10){add(output,value);return;}
+    u64 at=0u64;
+    while(at<node.count){
+        owned_position_leaves(position_child(value,at,view),output,view,add);
+        at+=1u64;
+    }
+}

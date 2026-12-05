@@ -1,37 +1,37 @@
 module bootstrap.native_model;
 
-void project_registers(RegisterPart part,Kind kind,RebindHost host) on cpu
-    requires nonzero(host.component_count) requires nonzero(host.component)
-    requires nonzero(host.register) requires nonzero(host.append) {
-    let count=kind==Kind::Data ? 2u64 : host.component_count(part.child_type);
-    let parents=host.component_count(part.parent_type);
-    u64 index=0u64;
-    while(index<count){
-        let field=host.component(part.child_type,index);
-        let word=part.offset+field.word;
-        u64 selected=0u64;
-        while(selected<parents){
-            let parent=host.component(part.parent_type,selected);
-            if(parent.word<=word&&word<parent.word+parent.size){break;}
-            selected+=1u64;
-        }
-        host.append(part.child,index,host.register(part.parent_value,selected));
-        index+=1u64;
+u64 projected_register(RegisterPart part,u64 index,RebindHost host) on cpu
+    requires nonzero(host.component_count) requires nonzero(host.component) requires nonzero(host.register) {
+    let word=part.offset+host.component(part.child_type,index).word;
+    let count=host.component_count(part.parent_type);
+    u64 selected=0u64;
+    while(selected<count){
+        let parent=host.component(part.parent_type,selected);
+        if(parent.word<=word&&word<parent.word+parent.size){break;}
+        selected+=1u64;
     }
+    return host.register(part.parent_value,selected);
 }
 
 void rebind_children(address value,ModelView view,RebindHost host) on cpu
     requires nonzero(host.view) requires nonzero(host.child) requires nonzero(host.component_count)
     requires nonzero(host.component) requires nonzero(host.register)
-    requires nonzero(host.reset) requires nonzero(host.append) {
+    requires nonzero(host.reset) requires nonzero(host.append) requires nonzero(host.dataset) {
     u64 index=0u64;
     while(index<view.children){
         let part=host.child(value,index,view.variants);
         if(address_bits(part.child)!=0u64){
             let child=host.view(part.child);
-            if(child.kind!=Kind::Unit){
+            if(child.kind==Kind::Data){
+                host.dataset(part.child,projected_register(part,0u64,host),projected_register(part,1u64,host));
+            }else if(child.kind!=Kind::Unit){
                 host.reset(part.child);
-                project_registers(part,child.kind,host);
+                let count=host.component_count(part.child_type);
+                u64 field=0u64;
+                while(field<count){
+                    host.append(part.child,projected_register(part,field,host));
+                    field+=1u64;
+                }
                 if(child.kind==Kind::Owned){rebind_children(part.child,child,host);}
             }
         }
@@ -39,14 +39,18 @@ void rebind_children(address value,ModelView view,RebindHost host) on cpu
     }
 }
 
-extern "C" void rebind_model(address value,address registers,RebindHost host) on cpu
+extern "C" void rebind_model(address value,address registers,u32 deep,RebindHost host) on cpu
     requires nonzero(host.view) requires nonzero(host.child) requires nonzero(host.component_count)
     requires nonzero(host.component) requires nonzero(host.register)
-    requires nonzero(host.root) requires nonzero(host.reset) requires nonzero(host.append) {
+    requires nonzero(host.root) requires nonzero(host.reset) requires nonzero(host.append)
+    requires nonzero(host.input) requires nonzero(host.dataset) {
     let view=host.view(value);
-    if(view.kind==Kind::Unit){return;}
-    host.root(value,registers);
-    if(view.kind==Kind::Owned){rebind_children(value,view,host);}
+    if(view.kind==Kind::Data){
+        host.dataset(value,host.input(registers,0u64),host.input(registers,1u64));
+    }else if(view.kind!=Kind::Unit){
+        host.root(value,registers);
+        if(deep!=0&&view.kind==Kind::Owned){rebind_children(value,view,host);}
+    }
 }
 
 void translate_value(Values values,Translation context,TranslateHost host) on cpu

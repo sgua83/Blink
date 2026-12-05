@@ -1125,3 +1125,17 @@ pub(in crate::check) fn resolve_initialization(
     unsafe { source_resolve_position(pointer(value),(&mut state as *mut Resolution<'_,'_>).cast(),resolver) };
     state.results.pop().unwrap()
 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_position::owned_position_leaves"]
+    fn owned_position_leaves(position: Address, output: Address, view: PositionView,
+        add: unsafe extern "C" fn(Address, Address));
+}
+
+pub(in crate::check) fn owned_leaves(position: &Position, output: &mut BTreeSet<Position>) {
+    unsafe extern "C" fn add(output: Address, value: Address) {
+        unsafe { &mut *output.cast::<BTreeSet<Position>>() }
+            .insert(unsafe { &*value.cast::<Position>() }.clone());
+    }
+    unsafe { owned_position_leaves(pointer(position), std::ptr::from_mut(output).cast(), POSITION_VIEW, add); }
+}

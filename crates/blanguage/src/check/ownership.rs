@@ -1,7 +1,7 @@
 //! 独占位置保留原存储：元素函数静态投影，CPU 普通调用传递实际借用地址。
 use super::*;
 #[path="ownership/position.rs"]
-mod position;
+pub(super) mod position;
 #[path="ownership/place.rs"]
 mod place;
 use owned_presence::PresenceNode;

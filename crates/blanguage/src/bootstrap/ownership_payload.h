@@ -204,7 +204,7 @@ struct LivePathHost {
     cfn<u32,address,address,u32> visit;
 };
 
-extern "C" u32 live_paths(address value, u32 independent, address context, LivePathHost host) on cpu
+extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address context, LivePathHost host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.child)
     requires nonzero(host.moved)
@@ -300,3 +300,8 @@ struct PlaceChoiceHost {
 extern "C" void join_place_candidates(address context,u64 count,PlaceChoiceHost host) on cpu
     requires nonzero(host.condition)
     requires nonzero(host.merge);
+
+enum TaskCompletionMode:u32 { Complete=0; Direct=1; Conditional=2; };
+struct TaskCompletion { usize index; TaskCompletionMode mode; };
+extern "C" TaskCompletion next_task_completion(address inputs,usize count,usize first,u32 closed,
+    cfn<bool,address,usize> task) on cpu requires nonzero(task);

@@ -358,3 +358,6 @@ extern "C" void resolve_position(address value,address context,ResolutionHost re
     requires nonzero(resolver.finish_pair)
     requires nonzero(resolver.result)
     requires nonzero(resolver.finish_indexed);
+
+extern "C" void owned_position_leaves(address value,address output,PositionView view,
+    cfn<void,address,address> add) on cpu requires nonzero(add);

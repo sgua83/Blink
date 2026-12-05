@@ -39,7 +39,7 @@ use function_inputs::texture;
 mod owned_records;
 #[path = "check/user_owned/cleanup.rs"]
 mod user_owned;
-mod owned_borrows;
+use owned_values::places as owned_borrows;
 mod owned_presence;
 mod owned_values;
 mod dataset_drop;

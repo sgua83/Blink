@@ -5,7 +5,6 @@ mod model;
 pub(super) use model::{live_data_at, owned_data_at, owned_data_at_mut};
 pub(super) use model::{InitialWrite, LoopTarget, initial_root_incomplete, initial_write};
 pub(super) use model::{select_aggregate, select_dataset};
-pub(super) mod storage;
 mod release;
 use application::{Data, DataPayload, Ownership};
 use returns::Returned;
@@ -830,4 +829,730 @@ pub(super) unsafe extern "C" fn read_field_name(context:*const Ty,index:usize)->
 #[repr(C)]struct ReturnExprStep {cursor:super::flow::LocalCursor,need:ReturnExprNeed}
 unsafe extern "C" {
  #[link_name="bootstrap.function_body::return_expr_step"]fn return_expr_step(cursor:super::flow::LocalCursor,source:crate::syntax::wire::SignatureNode,facts:ReturnExprFacts)->ReturnExprStep;
+}
+
+pub(super) mod storage {
+    //! B owns model production; the original typed products stay in these callers.
+    use super::*;
+    use std::{ffi::c_void,ptr};
+    #[derive(Clone,Copy,Default)]
+    #[repr(u32)]enum Kind{#[default]Unit,Value,Owned,Data}
+    fn kind(value:&Returned)->Kind{match value{Returned::Unit=>Kind::Unit,Returned::Value(_)=>Kind::Value,Returned::OwnedValue(_)=>Kind::Owned,Returned::Dataset(_)=>Kind::Data}}
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct Cursor{phase:u32,index:u64}
+    #[repr(C)]struct Step<T>{cursor:Cursor,need:T}
+    #[repr(C)]struct Layout{length_offset:u32,alignment:u32,size:u32}
+    #[repr(u32)]enum UnpackNeed{Value,Clone,Inspect,ValueRegs,Owned,Root,Length,Count,Place,Complete}
+    #[derive(Clone,Copy,Default)]
+    #[repr(C)]struct UnpackFacts{owns:u32,kind:Kind,count:u32,place:u32}
+    #[derive(Clone,Copy)]
+    #[repr(u32)]enum TemplateNeed{Retain,Element,Handle,Length,FixedLength,LengthProof,DataOwned,DataMoved,InspectField,Field,Recurse,AggregateEmpty,AggregateStore,AggregateOwned,AggregateMoved,VariantSlots,VariantField,VariantStore,VariantOwned,VariantMoved,Unit,Value}
+    #[derive(Clone,Copy,Default)]
+    #[repr(C)]struct TemplateFacts{dataset:u32,owns:u32,variant:u32,cleanup:u32,task:u32,available:u32,void_type:u32,child_owns:u32,count:u32,fields:u64,variants:u64}
+    #[repr(u32)]enum ConstructNeed{Variant,Target,Count,Evaluate,AbandonInspect,AbandonRemove,Empty,Missing,InspectArray,ReturnItem,Copy,Check,InspectHold,Hold,Store,Finish,Take,Unhold,InspectItem,MoveValue,Storage,Payload,EmptyPayload,Pack}
+    #[derive(Clone,Copy,Default)]
+    #[repr(C)]struct ConstructFacts{variant:u32,cpu:u32,application:u32,array:u32,continues:u32,present:u32,kind:Kind,same_array:u32,borrows:u32,held:u32,field_owns:u32,arguments:u64,fields:u64,prepared:u64}
+    #[repr(C)]struct Component{scalar:u32,word:u32,size:u32}
+    #[repr(C)]struct VariantHost{
+     count:unsafe extern "C" fn(*const c_void)->u64,
+     component:unsafe extern "C" fn(*const c_void,u64)->Component,
+     select:unsafe extern "C" fn(*mut c_void,u64),
+     proof:unsafe extern "C" fn(*mut c_void),
+     selected:unsafe extern "C" fn(*const c_void,u64)->u64,
+     forget:unsafe extern "C" fn(*mut c_void,u64,u64),
+    }
+    unsafe extern "C"{
+     #[link_name="bootstrap.ownership_storage::start"]fn start()->Cursor;
+     #[link_name="bootstrap.ownership_storage::dataset_layout"]fn dataset_layout(root_size:u32,root_align:u32,length_size:u32,length_align:u32)->Layout;
+     #[link_name="bootstrap.ownership_storage::unpack_step"]fn unpack_step(cursor:Cursor,facts:UnpackFacts)->Step<UnpackNeed>;
+     #[link_name="bootstrap.ownership_storage::template_step"]fn template_step(cursor:Cursor,facts:TemplateFacts)->Step<TemplateNeed>;
+     #[link_name="bootstrap.ownership_storage::construct_step"]fn construct_step(cursor:Cursor,facts:ConstructFacts)->Step<ConstructNeed>;
+     #[link_name="bootstrap.ownership_storage::variant_projection"]fn project_variant(root:*const c_void,child:*const c_void,offset:u32,output:*mut c_void,host:VariantHost);
+    }
+    struct VariantProjection<'a>{value:&'a Value,components:Vec<usize>,proof:Option<bounds::Proof>}
+    unsafe extern "C" fn component_count(ty:*const c_void)->u64{unsafe{&*ty.cast::<Ty>()}.components.len()as u64}
+    unsafe extern "C" fn component(ty:*const c_void,index:u64)->Component{let(scalar,word)=unsafe{&*ty.cast::<Ty>()}.components[index as usize];Component{scalar:scalar as u32,word,size:scalar.size()}}
+    unsafe extern "C" fn select(output:*mut c_void,index:u64){unsafe{&mut *output.cast::<VariantProjection<'_>>()}.components.push(index as usize);}
+    unsafe extern "C" fn project_proof(output:*mut c_void){let p=unsafe{&mut *output.cast::<VariantProjection<'_>>()};p.proof=Some(p.value.projected_proof(&p.components));}
+    unsafe extern "C" fn selected(output:*const c_void,index:u64)->u64{unsafe{&*output.cast::<VariantProjection<'_>>()}.components[index as usize]as u64}
+    unsafe extern "C" fn forget(output:*mut c_void,index:u64,count:u64){unsafe{(&mut *output.cast::<VariantProjection<'_>>()).proof.as_mut().unwrap_unchecked().forget_value(&[index as usize],count as usize)};}
+    fn variant_value(value:&Value,ty:&Ty,offset:u32)->Value{
+     let mut output=VariantProjection{value,components:Vec::new(),proof:None};
+     unsafe{project_variant(ptr::from_ref(&value.ty).cast(),ptr::from_ref(ty).cast(),offset,ptr::from_mut(&mut output).cast(),VariantHost{count:component_count,component,select,proof:project_proof,selected,forget})};
+     Value{ty:ty.clone(),regs:crate::check::array::project_slots(&value.regs,&output.components),proof:unsafe{output.proof.take().unwrap_unchecked()},uniform:value.uniform,literal:false,constant:None}
+    }
+    pub(in crate::check) fn dataset_storage_type(data:&Data)->Ty{
+     let layout=unsafe{dataset_layout(data.root.ty.size,data.root.ty.align,data.length.ty.size,data.length.ty.align)};
+     let mut ty=Ty::owned_dataset(data.ty.syntax(),data.count);ty.components=vec![(data.root.ty.components[0].0,0),(Scalar::U32,layout.length_offset)];ty.align=layout.alignment;ty.size=layout.size;ty
+    }
+    impl Builder<'_>{
+     pub(in crate::check) fn dataset_storage_value(data:&Data)->Value {
+      let mut proof=bounds::Proof::default();
+      proof.append(&data.root);proof.append(&data.length);
+      Value{ty:dataset_storage_type(data),regs:vec![data.root.regs[0],data.length.regs[0]],proof,uniform:data.root.uniform&&data.length.uniform,literal:false,constant:None}
+     }
+     pub(in crate::check) fn returned_storage(&self,value:&Returned)->Value {
+      match value {
+       Returned::Value(value)=>(**value).clone(),
+       Returned::OwnedValue(value)=>value.value.clone(),
+       Returned::Unit=>Value{ty:Ty::unit(),regs:Vec::new(),proof:bounds::Proof::default(),uniform:true,literal:false,constant:Some(Vec::new())},
+       Returned::Dataset(data)=>Self::dataset_storage_value(data),
+      }
+     }
+     pub(in crate::check) fn rebind_returned(&mut self,value:&mut Returned,regs:Vec<Reg>){
+      native_function::rebind_storage_value(value,regs);
+     }
+     pub(in crate::check) async fn template_returned(&self,mut value:Value,available:bool)->Result<Returned>{
+      let mut cursor=unsafe{start()};let mut facts=TemplateFacts{dataset:u32::from(value.ty.dataset.is_some()),owns:u32::from(value.ty.owns_resources()),variant:u32::from(value.ty.has_variants()),cleanup:u32::from(value.ty.cleanup.is_some()),task:u32::from(value.ty.task_result().is_some()),available:u32::from(available),void_type:u32::from(value.ty.name=="void"),count:u32::from(!value.ty.values.is_empty()),fields:value.ty.aggregate_len()as u64,variants:value.ty.variants.len()as u64,..TemplateFacts::default()};
+      let mut payloads:Vec<Option<Box<Returned>>>=Vec::new();let mut element=None;let mut handle:Option<Value>=None;let mut length:Option<Value>=None;let mut field=None;let mut returned=None;
+      loop{let step=unsafe{template_step(cursor,facts)};cursor=step.cursor;let need=step.need;match need{
+       TemplateNeed::Retain=>value.proof.retain_view_borrows(&value.ty),
+       TemplateNeed::Element=>{element=Some(unsafe{self.world.call(self.expected_storage(value.ty.dataset.as_deref().unwrap_unchecked(),self.scope.span())).await}?);}
+       TemplateNeed::Handle=>{let mut v=self.value_component(&value,0);v.proof=bounds::Proof::capture(&v);handle=Some(v);}
+       TemplateNeed::Length=>{length=Some(self.value_component(&value,1));}
+       TemplateNeed::FixedLength=>{let n=unsafe{*value.ty.values.first().unwrap_unchecked()};let v=unsafe{length.as_mut().unwrap_unchecked()};v.proof=bounds::Proof::unsigned(n,n).with_domains(Domains::from([IndexDomain::ApplicationLength(unsafe{handle.as_ref().unwrap_unchecked()}.identity())]));v.constant=Some(vec![Bits::from(n)]);}
+       TemplateNeed::LengthProof=>{let v=unsafe{length.as_mut().unwrap_unchecked()};v.proof=bounds::Proof::capture(v).with_domains(Domains::from([IndexDomain::ApplicationLength(unsafe{handle.as_ref().unwrap_unchecked()}.identity())]));}
+       TemplateNeed::DataOwned|TemplateNeed::DataMoved=>{
+        let ownership=if matches!(need,TemplateNeed::DataOwned){Ownership::Owned}else{Ownership::Moved};
+        return Ok(Returned::Dataset(Box::new(DataPayload{prefixes:Default::default(),elements:application::ElementFacts::Unknown,root:unsafe{handle.take().unwrap_unchecked()},length:unsafe{length.take().unwrap_unchecked()},ty:unsafe{element.take().unwrap_unchecked()},count:value.ty.values.first().copied(),layout:application::DataLayout::Declared,residency:residency::Residency::default(),ownership,access:Access::InOut,place:None,initialization:None})));
+       }
+       TemplateNeed::InspectField=>{facts.child_owns=u32::from(value.ty.aggregate_part(cursor.index as usize).1.owns_resources());}
+       TemplateNeed::Field=>{field=Some(self.record_component(&value,cursor.index as usize));}
+       TemplateNeed::Recurse=>{returned=Some(unsafe{self.world.call(self.template_returned(field.take().unwrap_unchecked(),available)).await}?);}
+       TemplateNeed::AggregateEmpty=>payloads.push(None),
+       TemplateNeed::AggregateStore=>payloads.push(Some(Box::new(unsafe{returned.take().unwrap_unchecked()}))),
+       TemplateNeed::VariantSlots=>{payloads=vec![None;value.ty.variants.len()];}
+       TemplateNeed::VariantField=>{field=Some(variant_value(&value,&value.ty.variants[cursor.index as usize].ty,value.ty.variant_payload_offset()));}
+       TemplateNeed::VariantStore=>{payloads[cursor.index as usize]=Some(Box::new(unsafe{returned.take().unwrap_unchecked()}));}
+       TemplateNeed::AggregateOwned|TemplateNeed::AggregateMoved|TemplateNeed::VariantOwned|TemplateNeed::VariantMoved=>{
+        let ownership=if matches!(need,TemplateNeed::AggregateOwned|TemplateNeed::VariantOwned){Ownership::Owned}else{Ownership::Moved};
+        return Ok(Returned::OwnedValue(Box::new(OwnedValuePayload{value,payloads,ownership,place:None,declaration:0})));
+       }
+       TemplateNeed::Unit=>return Ok(Returned::Unit),
+       TemplateNeed::Value=>return Ok(Returned::value(value)),
+      }}
+     }
+    }
+
+    enum PreparedField{Value(Returned),Held(String)}
+    impl Builder<'_>{
+     pub(in crate::check) async fn make_owned_record(&mut self,ty:Ty,args:&Expressions,span:Span)->Result<Option<Returned>>{
+      let mut cursor=unsafe{start()};let mut facts=ConstructFacts{variant:u32::from(ty.has_variants()),cpu:u32::from(self.program.target==Target::Cpu),application:u32::from(self.application.is_some()),array:u32::from(ty.array.is_some()),arguments:args.len()as u64,fields:ty.aggregate_len()as u64,..ConstructFacts::default()};
+      let mut fields=Vec::new();let mut pending=Vec::new().into_iter();let mut item:Option<Returned>=None;let mut arg:Option<Expr>=None;let mut held:Option<String>=None;let mut payloads=Vec::new();let mut values=Vec::new();
+      loop{let step=unsafe{construct_step(cursor,facts)};cursor=step.cursor;match step.need{
+       ConstructNeed::Variant=>return self.fail(span,"B269","带载荷变体通过声明的分支构造"),
+       ConstructNeed::Target=>return self.fail(span,"B224","拥有资源的记录由普通CPU应用函数组织"),
+       ConstructNeed::Count=>return self.fail(span,"B157","记录构造需要按声明顺序提供每个字段"),
+       ConstructNeed::Evaluate=>{
+        arg=Some(args.at(cursor.index as usize));let field=ty.aggregate_part(cursor.index as usize).1;
+        item=unsafe{self.world.call(self.evaluate_returned(arg.as_ref().unwrap_unchecked(),Some(field))).await}?;
+        facts.continues=u32::from(self.flow.continues());facts.present=u32::from(item.is_some());facts.prepared=fields.len()as u64;
+       }
+       ConstructNeed::AbandonInspect=>{facts.held=u32::from(matches!(fields[cursor.index as usize],PreparedField::Held(_)));}
+       ConstructNeed::AbandonRemove=>{let PreparedField::Held(name)=&fields[cursor.index as usize]else{unsafe{std::hint::unreachable_unchecked()}};self.env.remove(name);}
+       ConstructNeed::Empty=>return Ok(None),
+       ConstructNeed::Missing=>return self.fail(unsafe{arg.as_ref().unwrap_unchecked()}.span(),"B228","记录字段需要值或拥有资源"),
+       ConstructNeed::InspectArray=>{facts.same_array=u32::from(matches!(item.as_ref(),Some(Returned::OwnedValue(value))if value.value.ty==ty));}
+       ConstructNeed::ReturnItem=>return Ok(item),
+       ConstructNeed::Copy=>return self.fail(span,"B157","拥有数组构造需要逐项交付全部元素，不能复制一个拥有值填充"),
+       ConstructNeed::Check=>{
+        let field=ty.aggregate_part(cursor.index as usize).1;let at=unsafe{arg.as_ref().unwrap_unchecked()}.span();
+        unsafe{self.world.call(self.check_returned_type(item.as_mut().unwrap_unchecked(),field,at)).await}?;arg.take();
+       }
+       ConstructNeed::InspectHold=>{
+        let value=unsafe{item.as_ref().unwrap_unchecked()};facts.kind=kind(value);
+        facts.borrows=u32::from(matches!(value,Returned::Value(value)if value.ty.contains_borrows()));
+       }
+       ConstructNeed::Hold=>{
+        let binding=match unsafe{item.take().unwrap_unchecked()}{Returned::Dataset(data)=>Binding::ApplicationData(data),Returned::OwnedValue(value)=>Binding::OwnedValue(value),Returned::Value(value)=>Binding::Value(*value),Returned::Unit=>unsafe{std::hint::unreachable_unchecked()}};
+        fields.push(PreparedField::Held(self.hold_binding(binding)));
+       }
+       ConstructNeed::Store=>fields.push(PreparedField::Value(unsafe{item.take().unwrap_unchecked()})),
+       ConstructNeed::Finish=>{pending=std::mem::take(&mut fields).into_iter();}
+       ConstructNeed::Take=>{match unsafe{pending.next().unwrap_unchecked()}{PreparedField::Value(value)=>{item=Some(value);facts.held=0;},PreparedField::Held(name)=>{held=Some(name);facts.held=1;}}}
+       ConstructNeed::Unhold=>{
+        let binding=unsafe{self.env.remove(&held.take().unwrap_unchecked()).unwrap_unchecked()};
+        item=Some(match binding{Binding::ApplicationData(data)=>Returned::Dataset(data),Binding::OwnedValue(value)=>Returned::OwnedValue(value),Binding::Value(value)=>Returned::value(value),_=>unsafe{std::hint::unreachable_unchecked()}});
+       }
+       ConstructNeed::InspectItem=>{facts.kind=kind(unsafe{item.as_ref().unwrap_unchecked()});facts.field_owns=u32::from(ty.aggregate_part(cursor.index as usize).1.owns_resources());}
+       ConstructNeed::MoveValue=>{let Returned::Value(value)=(unsafe{item.take().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};values.push(*value);}
+       ConstructNeed::Storage=>{values.push(self.returned_storage(unsafe{item.as_ref().unwrap_unchecked()}));}
+       ConstructNeed::Payload=>payloads.push(Some(Box::new(unsafe{item.take().unwrap_unchecked()}))),
+       ConstructNeed::EmptyPayload=>{item.take();payloads.push(None);}
+       ConstructNeed::Pack=>{
+        let mut value=self.pack_record(ty,values,span)?;value.proof.retain_view_borrows(&value.ty);
+        return Ok(Some(Returned::OwnedValue(Box::new(OwnedValuePayload{value,payloads,ownership:Ownership::Owned,place:None,declaration:0}))));
+       }
+      }}
+     }
+    }
+    pub(in crate::check) fn unpack<'a>(
+     builder: &Builder<'_>, value: Value, payload: impl FnOnce() -> &'a Returned,
+     mut project: Option<impl FnOnce() -> Place>,
+    ) -> Returned {
+     let mut cursor=unsafe{start()};let mut facts=UnpackFacts{owns:u32::from(value.ty.owns_resources()),place:u32::from(project.is_some()),..UnpackFacts::default()};let mut value=Some(value);let mut item:Option<Returned>=None;
+     let mut payload = Some(payload);
+     loop{let step=unsafe{unpack_step(cursor,facts)};cursor=step.cursor;match step.need{
+      UnpackNeed::Value=>return Returned::value(unsafe{value.take().unwrap_unchecked()}),
+      UnpackNeed::Clone=>{item=Some(unsafe{payload.take().unwrap_unchecked()}().clone());}
+      UnpackNeed::Inspect=>{let v=unsafe{item.as_ref().unwrap_unchecked()};facts.kind=kind(v);facts.count=u32::from(matches!(v,Returned::Dataset(data)if data.count.is_some()));}
+      UnpackNeed::ValueRegs=>{let Returned::Value(v)=(unsafe{item.as_mut().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};v.regs=std::mem::take(&mut unsafe{value.as_mut().unwrap_unchecked()}.regs);}
+      UnpackNeed::Owned=>{let Returned::OwnedValue(v)=(unsafe{item.as_mut().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};v.value=unsafe{value.take().unwrap_unchecked()};v.place=None;}
+      UnpackNeed::Root=>{let Returned::Dataset(data)=(unsafe{item.as_mut().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};data.root.regs=vec![unsafe{value.as_ref().unwrap_unchecked()}.regs[0]];data.root.proof=bounds::Proof::capture(&data.root);}
+      UnpackNeed::Length=>{let Returned::Dataset(data)=(unsafe{item.as_mut().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};data.length=builder.value_component(unsafe{value.as_ref().unwrap_unchecked()},1);}
+      UnpackNeed::Count=>{let Returned::Dataset(data)=(unsafe{item.as_mut().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};data.length.proof.assume_same_length(&bounds::Proof::unsigned(unsafe{data.count.unwrap_unchecked()},unsafe{data.count.unwrap_unchecked()}));}
+      UnpackNeed::Place=>{
+       let place=unsafe{project.take().unwrap_unchecked()}();
+       match unsafe{item.as_mut().unwrap_unchecked()}{Returned::Dataset(data)=>data.place=Some(place),Returned::OwnedValue(child)=>child.place=Some(place),_=>unsafe{std::hint::unreachable_unchecked()}}
+      }
+      UnpackNeed::Complete=>return unsafe{item.take().unwrap_unchecked()},
+     }}
+    }
+}
+
+pub(super) mod places {
+    //! 拥有位置直接引用原资源树；静态、动态赋值和函数输出共用同一位置交接。
+    use super::super::*;
+    use returns::Returned;
+    use owned_presence::Presence;
+    use super::application::Ownership;
+    use std::{borrow::Cow, ffi::c_void, ptr};
+    pub(in crate::check) use ownership::position::owned_leaves as positions;
+    pub(in crate::check) use super::model::each_data;
+
+    fn storage_ref(model: &Returned) -> Option<&Place> {
+        match model {
+            Returned::Dataset(data) => data.place.as_ref(),
+            Returned::OwnedValue(value) => value.place.as_ref(),
+            _ => None,
+        }
+    }
+    fn storage(model: &Returned) -> Option<Place> { storage_ref(model).cloned() }
+    fn at<'a>(model:&'a Returned,path:&[usize])->Option<&'a application::Data>{match model{Returned::Dataset(data)if path.is_empty()=>Some(data),Returned::OwnedValue(value)=>view::owned_data_at(value,path),_=>None}}
+    pub(in crate::check) fn set_storage(model:&mut Returned,place:Place){match model{Returned::Dataset(data)=>data.place=Some(place),Returned::OwnedValue(value)=>value.place=Some(place),_=>unreachable!()}}
+    struct PlaceSource<'a> {
+        position: Position,
+        value: &'a Returned,
+        selected: Option<(Presence, bounds::Condition)>,
+    }
+
+    struct PlaceJoin<'a, 'w> {
+        builder: &'a Builder<'w>,
+        root: &'a Position,
+        sources: Vec<PlaceSource<'a>>,
+        result: Option<Returned>,
+    }
+
+    #[repr(C)]
+    struct PlaceChoiceHost {
+        condition: unsafe extern "C" fn(*mut c_void, u64) -> u32,
+        merge: unsafe extern "C" fn(*mut c_void, u64, u32),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ownership_payload::join_place_candidates"]
+        fn source_join_place_candidates(context: *mut c_void, count: u64, host: PlaceChoiceHost);
+    }
+
+    unsafe extern "C" fn place_condition(context: *mut c_void, at: u64) -> u32 {
+        let context = unsafe { &mut *context.cast::<PlaceJoin<'_, '_>>() };
+        let source = &mut context.sources[at as usize];
+        let when = Presence::selected(context.root, &source.position);
+        let condition = when.condition();
+        let possible = context.builder.condition_truth(&condition, None) != Some(false);
+        source.selected = possible.then_some((when, condition));
+        u32::from(possible)
+    }
+
+    unsafe extern "C" fn merge_place_payload(context: *mut c_void, at: u64, have: u32) {
+        let context = unsafe { &mut *context.cast::<PlaceJoin<'_, '_>>() };
+        let source = context.sources[at as usize].value.clone();
+        if have == 0 {
+            context.result = Some(source);
+        } else {
+            context.result.as_mut().unwrap().join_place_payload(source);
+        }
+    }
+
+    impl Builder<'_>{
+        pub(in crate::check) fn owned_place_model(&self, place: &Place) -> Returned {
+            self.join_owned_place_candidates(place, &self.owned_place_candidates(place))
+        }
+
+        pub(in crate::check) fn join_owned_place_candidates(&self, place: &Place, candidates: &[(String, Vec<usize>, Returned)]) -> Returned {
+            fn initialization(position: &Position, path: &[usize], sources: &[PlaceSource<'_>]) -> Position {
+                match position {
+                    Position::Indexed(choices, index) => Position::Indexed(
+                        choices.iter().map(|choice| initialization(choice, path, sources)).collect(), *index,
+                    ),
+                    position => {
+                        let source = sources.iter().find(|source| source.position == *position).unwrap();
+                        at(source.value, path).and_then(|data| data.initialization.clone()).unwrap_or(Position::Initialized)
+                    }
+                }
+            }
+
+            let root = place.owned_positions().unwrap().into_iter().next().unwrap();
+            let mut join = PlaceJoin {
+                builder: self,
+                root: &root,
+                result: None,
+                sources: candidates.iter().map(|(_, _, value)| PlaceSource {
+                    position: storage_ref(value).unwrap().owned_positions().unwrap().into_iter().next().unwrap(),
+                    value,
+                    selected: None,
+                }).collect(),
+            };
+            let count = join.sources.len() as u64;
+            let host = PlaceChoiceHost { condition: place_condition, merge: merge_place_payload };
+            unsafe { source_join_place_candidates((&mut join as *mut PlaceJoin<'_, '_>).cast(), count, host) };
+            let mut model = join.result.take().unwrap();
+            model.select_place_presence(self, join.sources.iter().filter_map(|source| {
+                source.selected.as_ref().map(|(when, condition)| (when, condition, source.value))
+            }));
+            each_data(&mut model, &mut Vec::new(), &mut |data, path| {
+                data.initialization = Some(initialization(&root, path, &join.sources));
+            });
+            set_storage(&mut model, place.clone());
+            self.resolve_owned_model(&mut model, None);
+            model
+        }
+        pub(in crate::check) async fn mutable_argument(&mut self,expr:&Expr,access:Access)->Result<Option<cooperative::Argument>> {
+            let mut cursor=MutableCursor {phase:0};let mut facts=MutableInputFacts::default();
+            let mut data=None;let mut place=None;let mut result=None;
+            loop {let step=unsafe{mutable_input_step(cursor,facts)};cursor=step.cursor;match step.need {
+                MutableInputNeed::Reference=>{data=unsafe{self.world.call(self.application_reference(expr)).await}?;facts.present=u32::from(data.is_some());},
+                MutableInputNeed::Borrowed=>return Ok(Some(cooperative::Argument::BorrowedData(data.take().unwrap()))),
+                MutableInputNeed::IsPlace=>facts.place=u32::from(self.is_place(expr)),
+                MutableInputNeed::Place=>{place=unsafe{self.world.call(self.mutable_place(expr,access)).await}?;facts.present=u32::from(place.is_some());},
+                MutableInputNeed::Dataset=>facts.dataset=u32::from(place.as_ref().unwrap().ty().dataset.is_some()),
+                MutableInputNeed::Application=>{let data=unsafe{self.world.call(self.application_place_reference(place.take().unwrap(),expr.span())).await}?;return Ok(Some(cooperative::Argument::BorrowedData(data)));},
+                MutableInputNeed::Owns=>facts.owns=u32::from(place.as_ref().unwrap().ty().owns_resources()),
+                MutableInputNeed::Plain=>return Ok(Some(cooperative::Argument::Reference(self.borrow_owned(place.take().unwrap())))),
+                MutableInputNeed::Owned=>return unsafe{self.world.call(self.owned_reference_argument(place.take().unwrap(),None,access,expr.span())).await},
+                MutableInputNeed::Evaluate=>{result=unsafe{self.world.call(self.evaluate_returned(expr,None)).await}?;facts.continuing=u32::from(self.flow.continues());},
+                MutableInputNeed::Returned=>return unsafe{self.world.call(self.mutable_returned_argument(result,access,expr.span())).await},
+                MutableInputNeed::Empty=>return Ok(None),
+            }}
+        }
+        pub(in crate::check) async fn mutable_returned_argument(&mut self,mut result:Option<Returned>,access:Access,span:Span)->Result<Option<cooperative::Argument>> {
+            let mut cursor=MutableCursor {phase:0};let kind=result.as_ref().map_or(0,Returned::kind);
+            let mut owner=None;let mut value=None;let mut place=None;
+            loop {let step=unsafe{mutable_value_step(cursor,kind)};cursor=step.cursor;match step.need {
+                MutableValueNeed::HoldData=>{let Returned::Dataset(data)=result.as_ref().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};owner=Some(self.hold_binding(Binding::ApplicationData(data.clone())));},
+                MutableValueNeed::BorrowData=>{let Returned::Dataset(data)=result.as_mut().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};data.ownership=Ownership::Borrowed;},
+                MutableValueNeed::Scoped=>return Ok(Some(cooperative::Argument::Scoped{value:result.take().unwrap(),owner:owner.take().unwrap()})),
+                MutableValueNeed::BindOwner=>{let Returned::OwnedValue(item)=result.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};value=Some(self.owned_value_binding(item,true));},
+                MutableValueNeed::OwnerPlace=>place=value.as_ref().unwrap().place(),
+                MutableValueNeed::HoldOwner=>owner=Some(self.hold_binding(Binding::OwnedValue(value.take().unwrap()))),
+                MutableValueNeed::Reference=>return unsafe{self.world.call(self.owned_reference_argument(place.take().unwrap(),owner,access,span)).await},
+                MutableValueNeed::Invalid=>return self.fail(span,"B224","独占临时参数需要实际拥有值或dataset"),
+            }}
+        }
+        async fn owned_reference_argument(&mut self,place:Place,owner:Option<String>,access:Access,span:Span)->Result<Option<cooperative::Argument>> {
+            let mut cursor=MutableCursor {phase:0};let mut facts=OwnedInputFacts {application:u32::from(matches!(place.storage(),Place::ApplicationElement{..})),borrowed:0,available:0,access};
+            let mut value=None;
+            loop {let step=unsafe{owned_input_step(cursor,facts)};cursor=step.cursor;match step.need {
+                need @ (OwnedInputNeed::Application|OwnedInputNeed::Model)=>{
+                    let model=match need{OwnedInputNeed::Application=>unsafe{self.world.call(self.application_owned_argument(&place,step.reading!=0,span)).await}?,_=>self.owned_place_model(&place)};
+                    let Returned::OwnedValue(item)=model else{unsafe{std::hint::unreachable_unchecked()}};facts.borrowed=u32::from(item.ownership==Ownership::Borrowed);value=Some(item);
+                }
+                OwnedInputNeed::Borrowed=>return self.fail(span,"B227","read聚合不能提升为独占借用"),
+                OwnedInputNeed::Prepare=>self.prepare_owned_value(value.as_ref().unwrap()),
+                OwnedInputNeed::Available=>facts.available=u32::from(value.as_ref().unwrap().all_available()),
+                OwnedInputNeed::Unavailable=>return self.fail(span,"B227","inout聚合需要全部活动拥有资源"),
+                OwnedInputNeed::Load=>unsafe{self.world.call(self.load_owned_value(value.as_mut().unwrap(),span)).await}?,
+                OwnedInputNeed::Reference=>return Ok(Some(cooperative::Argument::OwnedReference{value:value.take().unwrap(),place,owner})),
+            }}
+        }
+        pub(in crate::check) async fn complete_task_owned_places(
+            &mut self,sources:&view::Borrow,
+            returned:impl Fn(&mut Self,&outputs::TaskGuard)->Option<Value>,success:Option<&Value>,
+            complete_inputs:impl std::ops::AsyncFn(&mut Self,&[view::TaskInputCompletion])->Result<()>,span:Span,
+        )->Result<()> {
+            let sources=sources.restricted(&self.path);
+            let active=sources.sources.entries().filter(|(_,when)|when.possible()).collect::<Vec<_>>();
+            let closed=!sources.inputs.entries().any(|(_,when)|when.possible())
+                && !sources.calls.entries().any(|(_,when)|when.possible())
+                && !sources.reads.entries().any(|(_,when)|when.possible());
+            let mut step=unsafe { next_task_completion(active.as_ptr().cast(), active.len(), 0, u32::from(closed), task_source) };
+            if matches!(step.mode, TaskCompletionMode::Complete) {
+                return Ok(());
+            }
+            let owners=self.env.values().filter_map(|binding|match binding {
+                Binding::OwnedValue(value)=>Some(value.clone()),
+                _=>None,
+            }).collect::<Vec<_>>();
+            while !matches!(step.mode, TaskCompletionMode::Complete) {
+                let current = step;
+                step = unsafe { next_task_completion(active.as_ptr().cast(), active.len(), current.index + 1,
+                    u32::from(closed), task_source) };
+                let (source_kind, when) = &active[current.index];
+                let view::Source::Task { guards, completions, .. } = source_kind else { continue };
+                let complete=async |builder:&mut Self| {
+                    builder.path=bounds::Clause::both(&builder.path,when);
+                    let complete_guards=async |builder:&mut Self| {
+                        for guard in guards {
+                            let target=address::Initialization{
+                                source:address::InitializationSource::Task(guard.target.clone()),
+                                when:bounds::Condition::constant(true),
+                            }.positions(&builder.path);
+                            if !guard.ty.owns_resources() {
+                                let returned=returned(builder,guard);
+                                let guards=unsafe { builder.world.call(guard.guards(builder,returned.as_ref(),span,Some)).await }?;
+                                builder.initialize_output_positions(target,&guards);
+                            } else if let Some(reference) = builder.task_dataset_output_reference(&guard.target, &guard.ty) {
+                                let returned = returned(builder, guard);
+                                let guards = unsafe { builder.world.call(guard.guards(builder, returned.as_ref(), span, Some)).await }?;
+                                let mut model = unsafe { builder.world.call(guard.written_value(builder, returned.as_ref())).await }?;
+                                outputs::apply_ownership(&mut model, &guard.ty, 0, &guards);
+                                unsafe { builder.world.call(builder.apply_application_dataset_model(&reference, application::ElementFacts::Known(Box::new(model)))).await }?;
+                                builder.initialize_output_positions(target, &guards);
+                            } else if let Some(place)=builder.task_owned_write_place(&owners,&target) {
+                                let returned=returned(builder,guard);
+                                let guards=unsafe { builder.world.call(guard.guards(builder,returned.as_ref(),span,Some)).await }?;
+                                let mut model=unsafe { builder.world.call(guard.written_value(builder,returned.as_ref())).await }?;
+                                outputs::apply_ownership(&mut model,place.ty(),0,&guards);
+                                let proof=bounds::Proof::capture(&builder.returned_storage(&model));
+                                unsafe { builder.world.call(builder.assign_owned_proof(&place,proof,false)).await }?;
+                                unsafe { builder.world.call(builder.assign_owned_place(&place,model)).await }?;
+                                builder.initialize_output(&place,&guards);
+                            }
+                        }
+                        Ok(())
+                    };
+                    if !guards.is_empty() {
+                        if let Some(success)=success {
+                            unsafe { builder.world.call(builder.conditional_blocks(success.clone(),complete_guards,async |_|Ok(()),span)).await }?;
+                        } else {
+                            complete_guards(builder).await?;
+                        }
+                    }
+                    complete_inputs(builder,completions).await
+                };
+                if matches!(current.mode, TaskCompletionMode::Direct) {
+                    return complete(self).await;
+                }
+                if let Some(presence) = self.task_source_presence(source_kind, &active) {
+                    let condition = Value {
+                        ty: Ty::scalar(Scalar::Bool),
+                        regs: vec![self.presence_register(&presence, None)],
+                        proof: bounds::Proof::condition(presence.condition()),
+                        literal: false,
+                        uniform: false,
+                        constant: None,
+                    };
+                    unsafe { self.world.call(self.conditional_blocks(condition,complete,async |_|Ok(()),span)).await }?;
+                }
+            }
+            Ok(())
+        }
+        fn task_source_controls<'a>(&'a self, active: &[(&view::Source, bounds::Clause)]) -> Vec<Cow<'a, Value>> {
+            let values = self.env.values().filter_map(|binding| match binding {
+                Binding::Value(value) if value.ty == Ty::scalar(Scalar::Bool) => Some(value),
+                _ => None,
+            });
+            task_control_values(active, values)
+        }
+
+        pub(in crate::check) fn task_source_presence(
+            &self, source: &view::Source, active: &[(&view::Source, bounds::Clause)],
+        ) -> Option<Presence> {
+            let mut search = TaskSourceSearch::new(self, source, active);
+            let mut result = Presence::None;
+            let selected = unsafe {
+                task_source_select(ptr::from_mut(&mut search).cast(), active.len(),
+                    ptr::from_mut(&mut result).cast(), TASK_SOURCE_HOST)
+            };
+            (selected != 0).then_some(result)
+        }
+
+        pub(in crate::check) async fn assign_owned_place(&mut self,place:&Place,value:Returned)->Result<()>{
+            if matches!(place.storage(),Place::ApplicationElement{..}) {
+                return unsafe { self.world.call(self.assign_application_owned_argument(place, Some(&value))).await };
+            }
+            for(name,path,old)in self.owned_place_candidates(place){
+                let mut value=value.clone();
+                if let(Returned::OwnedValue(value),Returned::OwnedValue(old))=(&mut value,&old){value.declaration=old.declaration;}
+                let actual=storage(&old).unwrap();let when=Presence::selected(&place.owned_positions().unwrap()[0],&actual.owned_positions().unwrap()[0]);value.join_presence(old,&when,None);set_storage(&mut value,actual);
+                self.store_owned_candidate(name,&path,value);
+            }
+            Ok(())
+        }
+        fn store_owned_candidate(&mut self,name:String,path:&[usize],value:Returned){
+            fn replace(owner:&mut owned_values::OwnedValue,path:&[usize],value:Returned){let target=owner.payloads[path[0]].as_deref_mut().unwrap();if path.len()==1{*target=value;}else{let Returned::OwnedValue(child)=target else{unreachable!()};replace(child,&path[1..],value);}}
+            if path.is_empty(){self.env.insert(name,match value{Returned::Dataset(data)=>Binding::ApplicationData(data),Returned::OwnedValue(value)=>Binding::OwnedValue(value),_=>unreachable!()});}else{let Some(Binding::OwnedValue(owner))=self.env.get_mut(&name)else{unreachable!()};replace(owner,path,value);}
+        }
+        pub(in crate::check) async fn move_owned_place(&mut self, place: &Place) -> Result<()> {
+            if matches!(place.storage(), Place::ApplicationElement { .. }) {
+                return unsafe { self.world.call(self.assign_application_owned_argument(place, None)).await };
+            }
+            for (name, path, mut old) in self.owned_place_candidates(place) {
+                let actual = storage(&old).unwrap();
+                let when = Presence::selected(&place.owned_positions().unwrap()[0], &actual.owned_positions().unwrap()[0]);
+                self.forget_owned_metadata(&old);
+                old.restrict_owned(&when.not());
+                self.store_owned_candidate(name, &path, old);
+            }
+            Ok(())
+        }
+        pub(in crate::check) async fn take_owned_place(&mut self,place:Place,span:Span)->Result<Returned>{
+            unsafe { self.world.call(self.require_place_access(&place,Access::Write,span)).await }?;
+            let element=matches!(place.storage(),Place::ApplicationElement{..});
+            let mut value=if element{
+                self.require_owned_writable(&place,span)?;unsafe { self.world.call(self.writable_storage(&place,span,None)).await }?;
+                unsafe { self.world.call(self.application_owned_argument(&place,true,span)).await }?
+            }else{self.owned_place_model(&place)};
+            let resources=match &value{Returned::Dataset(data)=>vec![data],Returned::OwnedValue(value)=>value.resources(),_=>Vec::new()};
+            for data in resources{if self.application_position_borrowed(data.root.identity()){return self.fail(span,"B227","dataset的元素仍被游标或位置借用，不能移动拥有值");}}
+            match &value{Returned::Dataset(data)=>{self.application_available(data,span)?;if data.ownership!=Ownership::Owned{return self.fail(span,"B227","借用资源不能从拥有位置移动");}},Returned::OwnedValue(value)=>{if !value.all_available(){return self.fail(span,"B227","拥有位置仍有未初始化或已经移动的资源");}},_=>unreachable!()}
+            self.prepare_owned_read(&value);unsafe { self.world.call(self.require_initialized(&place,span)).await }?;
+            let packed=if element{self.returned_storage(&value)}else{unsafe { self.world.call(self.read_storage_value(&place,span,None)).await }?};
+            unsafe { self.world.call(self.move_owned_place(&place)).await }?;
+            native_function::rebind_moved_model(&mut value,packed.regs);
+            Ok(value)
+        }
+        pub(in crate::check) async fn assign_owned_storage(&mut self,place:Place,op:&str,rhs:&Expr,span:Span)->Result<()> {
+            self.require_owned_writable(&place,span)?;
+            unsafe { self.world.call(self.writable_storage(&place,span,Some(bounds::Proof::default()))).await }?;
+            if op!="="{return self.fail(span,"B224","拥有内容只支持整份移动赋值");}
+            let held = matches!(place.storage(), Place::ApplicationElement { .. })
+                .then(|| self.hold_binding(Binding::AtomicBorrow(place.clone())));
+            let result=unsafe { self.world.call(self.evaluate_returned(rhs,Some(place.ty()))).await };
+            if let Some(held)=held{self.env.remove(&held);}
+            let result=result?;
+            if !self.flow.continues(){return Ok(());}
+            let value=result.ok_or_else(||Diagnostic{source:self.scope.source().clone(),span,code:"B228",message:"拥有赋值需要实际值或资源".into()})?;
+            self.view_uses.after(rhs.span());
+            let old=if matches!(place.storage(),Place::ApplicationElement{..}) {
+                unsafe { self.world.call(self.application_owned_argument(&place,false,span)).await }?
+            } else {
+                self.owned_place_model(&place)
+            };
+            unsafe { self.world.call(self.store_owned_returned(place,old,value,span)).await }
+        }
+        pub(in crate::check) async fn store_owned_returned(&mut self,place:Place,old:Returned,mut value:Returned,span:Span)->Result<()> {
+            unsafe { self.world.call(self.check_returned_type(&mut value,place.ty(),span)).await }?;
+            let packed=self.returned_storage(&value);
+            let held=self.hold_binding(match &value {
+                Returned::Dataset(data)=>Binding::ApplicationData(data.clone()),
+                Returned::OwnedValue(owner)=>Binding::OwnedValue(owner.clone()),
+                _=>unreachable!(),
+            });
+            unsafe { self.world.call(self.move_owned_place(&place)).await }?;
+            unsafe { self.world.call(self.drop_returned(old,&view::Borrow::default(),span)).await }?;
+            unsafe { self.world.call(self.write_storage_value(&place,&packed,span,None)).await }?;
+            unsafe { self.world.call(self.assign_owned_proof(&place,bounds::Proof::capture(&packed),packed.uniform)).await }?;
+            self.initialize(&place);
+            unsafe { self.world.call(self.assign_owned_place(&place,value)).await }?;
+            self.env.remove(&held);
+            Ok(())
+        }
+    }
+
+    #[repr(u32)]
+    enum TaskCompletionMode { Complete, Direct, Conditional }
+
+    #[repr(C)]
+    struct TaskCompletion {
+        index: usize,
+        mode: TaskCompletionMode,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ownership_payload::next_task_completion"]
+        fn next_task_completion(inputs: *const c_void, count: usize, start: usize, closed: u32,
+            task: unsafe extern "C" fn(*const c_void, usize) -> bool) -> TaskCompletion;
+    }
+
+    unsafe extern "C" fn task_source(inputs: *const c_void, index: usize) -> bool {
+        let (source, _) = unsafe { &*inputs.cast::<(&view::Source, bounds::Clause)>().add(index) };
+        matches!(source, view::Source::Task { .. })
+    }
+
+    #[repr(C)]#[derive(Clone,Copy)]struct MutableCursor {phase:u32}
+    #[repr(C)]#[derive(Clone,Copy,Default)]struct MutableInputFacts {present:u32,place:u32,dataset:u32,owns:u32,continuing:u32}
+    #[repr(u32)]enum MutableInputNeed {Reference,Borrowed,IsPlace,Place,Dataset,Application,Owns,Plain,Owned,Evaluate,Returned,Empty}
+    #[repr(C)]struct MutableInputStep {cursor:MutableCursor,need:MutableInputNeed}
+    #[repr(u32)]enum MutableValueNeed {HoldData,BorrowData,Scoped,BindOwner,OwnerPlace,HoldOwner,Reference,Invalid}
+    #[repr(C)]struct MutableValueStep {cursor:MutableCursor,need:MutableValueNeed}
+    #[repr(C)]#[derive(Clone,Copy)]struct OwnedInputFacts {application:u32,borrowed:u32,available:u32,access:Access}
+    #[repr(u32)]enum OwnedInputNeed {Application,Model,Borrowed,Prepare,Available,Unavailable,Load,Reference}
+    #[repr(C)]struct OwnedInputStep {cursor:MutableCursor,need:OwnedInputNeed,reading:u32}
+    unsafe extern "C" {
+     #[link_name="bootstrap.call_arguments::mutable_input_step"]fn mutable_input_step(cursor:MutableCursor,facts:MutableInputFacts)->MutableInputStep;
+     #[link_name="bootstrap.call_arguments::mutable_value_step"]fn mutable_value_step(cursor:MutableCursor,kind:u32)->MutableValueStep;
+     #[link_name="bootstrap.call_arguments::owned_input_step"]fn owned_input_step(cursor:MutableCursor,facts:OwnedInputFacts)->OwnedInputStep;
+    }
+
+    type Address = *mut c_void;
+    type SourceControls<'a> = std::vec::IntoIter<Cow<'a, Value>>;
+
+    #[repr(C)]
+    struct TaskControlValue {
+        register: Reg,
+        value: *const Value,
+    }
+
+    #[repr(C)]
+    struct TaskControlHost {
+        environment: unsafe extern "C" fn(Address) -> TaskControlValue,
+        required: unsafe extern "C" fn(Address, usize) -> *const c_void,
+        add_case: unsafe extern "C" fn(Address, usize, u32),
+        append: unsafe extern "C" fn(Address, TaskControlValue),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ownership_presence::task_source_controls"]
+        fn b_task_source_controls(sources: usize, context: Address, host: TaskControlHost);
+    }
+
+    fn task_control_values<'a, I>(active: &[(&view::Source, bounds::Clause)], values: I) -> Vec<Cow<'a, Value>>
+    where I: Iterator<Item = &'a Value> {
+        struct Controls<'a, 'b, I> {
+            active: &'b [(&'b view::Source, bounds::Clause)],
+            values: I,
+            required: bounds::TaskControlFacts,
+            paths: [bounds::Clause; 2],
+            results: Vec<Cow<'a, Value>>,
+        }
+
+        unsafe extern "C" fn environment<'a, I: Iterator<Item = &'a Value>>(context: Address) -> TaskControlValue {
+            let state = unsafe { &mut *context.cast::<Controls<'a, '_, I>>() };
+            match state.values.next() {
+                Some(value) => TaskControlValue { register: value.regs[0], value },
+                None => TaskControlValue { register: 0, value: ptr::null() },
+            }
+        }
+
+        unsafe extern "C" fn required<I>(context: Address, index: usize) -> *const c_void {
+            let state = unsafe { &mut *context.cast::<Controls<'_, '_, I>>() };
+            state.required.required(&state.active[index].1)
+        }
+
+        unsafe extern "C" fn add_case<I>(context: Address, index: usize, truth: u32) {
+            let state = unsafe { &mut *context.cast::<Controls<'_, '_, I>>() };
+            let path = &mut state.paths[truth as usize];
+            *path = bounds::Clause::either(path, &state.active[index].1);
+        }
+
+        unsafe extern "C" fn append<I>(context: Address, control: TaskControlValue) {
+            let state = unsafe { &mut *context.cast::<Controls<'_, '_, I>>() };
+            if let Some(value) = unsafe { control.value.as_ref() } {
+                state.results.push(Cow::Borrowed(value));
+            } else {
+                let [no, yes] = std::mem::replace(&mut state.paths, std::array::from_fn(|_| bounds::Clause::impossible()));
+                let proof = bounds::Proof::condition(bounds::Condition::paths(yes, no));
+                state.results.push(Cow::Owned(Value { ty: Ty::scalar(Scalar::Bool), regs: vec![control.register],
+                    proof, literal: false, uniform: false, constant: None }));
+            }
+        }
+
+        let mut state = Controls { active, values, required: bounds::TaskControlFacts::default(),
+            paths: std::array::from_fn(|_| bounds::Clause::impossible()), results: Vec::new() };
+        let host = TaskControlHost { environment: environment::<I>, required: required::<I>,
+            add_case: add_case::<I>, append: append::<I> };
+        unsafe { b_task_source_controls(active.len(), ptr::from_mut(&mut state).cast(), host) };
+        state.results
+    }
+
+    struct TaskSourceSearch<'a, 'world> {
+        builder: &'a Builder<'world>,
+        source: &'a view::Source,
+        active: &'a [(&'a view::Source, bounds::Clause)],
+        controls: Option<SourceControls<'a>>,
+        current: Option<Cow<'a, Value>>,
+    }
+
+    impl<'a, 'world> TaskSourceSearch<'a, 'world> {
+        fn new(builder: &'a Builder<'world>, source: &'a view::Source,
+            active: &'a [(&'a view::Source, bounds::Clause)]) -> Self {
+            Self { builder, source, active, controls: None, current: None }
+        }
+    }
+
+    #[repr(C)]
+    struct TaskSourceBranches {
+        yes: Address,
+        yes_count: usize,
+        yes_result: Address,
+        no: Address,
+        no_count: usize,
+        no_result: Address,
+    }
+
+    #[repr(C)]
+    struct TaskSourceHost {
+        matches: unsafe extern "C" fn(Address, usize) -> u32,
+        next_control: unsafe extern "C" fn(Address) -> *const c_void,
+        partition: unsafe extern "C" fn(Address, *const c_void, Address) -> u32,
+        truth: unsafe extern "C" fn(Address, u32),
+        merge: unsafe extern "C" fn(Address, *const c_void, Address, Address),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ownership_presence::task_source_select"]
+        fn task_source_select(input: Address, count: usize, output: Address, host: TaskSourceHost) -> u32;
+        #[link_name = "bootstrap.ownership_presence::task_source_split"]
+        fn task_source_split(count: usize, control: *const c_void, branches: TaskSourceBranches,
+            output: Address, host: TaskSourceHost) -> u32;
+    }
+
+    unsafe extern "C" fn source_matches(input: Address, index: usize) -> u32 {
+        let search = unsafe { &*input.cast::<TaskSourceSearch<'_, '_>>() };
+        u32::from(search.active[index].0 == search.source)
+    }
+
+    unsafe extern "C" fn next_control(input: Address) -> *const c_void {
+        let search = unsafe { &mut *input.cast::<TaskSourceSearch<'_, '_>>() };
+        let controls = search.controls.get_or_insert_with(||
+            search.builder.task_source_controls(search.active).into_iter());
+        search.current = controls.next();
+        search.current.as_deref().map_or(ptr::null(), |value| ptr::from_ref(value).cast())
+    }
+
+    // Both branch containers and the selected control live until this synchronous B call returns.
+    unsafe extern "C" fn partition_sources(input: Address, control: *const c_void, output: Address) -> u32 {
+        let search = unsafe { &*input.cast::<TaskSourceSearch<'_, '_>>() };
+        let value = unsafe { &*control.cast::<Value>() };
+        let condition = bounds::Condition::of(value);
+        let select = |truth| search.active.iter().filter_map(|(source, when)| {
+            let when = condition.assume(when, truth);
+            when.possible().then_some((*source, when))
+        }).collect::<Vec<_>>();
+        let yes = select(true);
+        let no = select(false);
+        let mut yes_search = TaskSourceSearch::new(search.builder, search.source, &yes);
+        let mut no_search = TaskSourceSearch::new(search.builder, search.source, &no);
+        let mut yes_result = Presence::None;
+        let mut no_result = Presence::None;
+        let branches = TaskSourceBranches {
+            yes: ptr::from_mut(&mut yes_search).cast(),
+            yes_count: yes.len(),
+            yes_result: ptr::from_mut(&mut yes_result).cast(),
+            no: ptr::from_mut(&mut no_search).cast(),
+            no_count: no.len(),
+            no_result: ptr::from_mut(&mut no_result).cast(),
+        };
+        unsafe { task_source_split(search.active.len(), control, branches, output, TASK_SOURCE_HOST) }
+    }
+
+    unsafe extern "C" fn task_source_truth(output: Address, value: u32) {
+        unsafe { *output.cast::<Presence>() = if value == 0 { Presence::None } else { Presence::All }; }
+    }
+
+    unsafe extern "C" fn merge_task_source(output: Address, control: *const c_void, yes: Address, no: Address) {
+        let condition = Presence::input(unsafe { &*control.cast::<Value>() });
+        let yes = std::mem::replace(unsafe { &mut *yes.cast::<Presence>() }, Presence::None);
+        let no = std::mem::replace(unsafe { &mut *no.cast::<Presence>() }, Presence::None);
+        unsafe { *output.cast::<Presence>() = condition.clone().and(yes).or(condition.not().and(no)); }
+    }
+
+    const TASK_SOURCE_HOST: TaskSourceHost = TaskSourceHost {
+        matches: source_matches,
+        next_control,
+        partition: partition_sources,
+        truth: task_source_truth,
+        merge: merge_task_source,
+    };
 }

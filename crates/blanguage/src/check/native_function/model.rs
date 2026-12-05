@@ -42,7 +42,9 @@ struct RebindHost {
     register: unsafe extern "C" fn(*const c_void, usize) -> Reg,
     root: unsafe extern "C" fn(*mut c_void, *mut c_void),
     reset: unsafe extern "C" fn(*mut c_void),
-    append: unsafe extern "C" fn(*mut c_void, usize, Reg),
+    append: unsafe extern "C" fn(*mut c_void, Reg),
+    input: unsafe extern "C" fn(*const c_void, usize) -> Reg,
+    dataset: unsafe extern "C" fn(*mut c_void, Reg, Reg),
 }
 
 type Bindings = BTreeMap<ValueIdentity, bounds::Proof>;
@@ -98,7 +100,7 @@ struct TranslateHost {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.native_model::rebind_model"]
-    fn rebind(value: *mut c_void, registers: *mut c_void, host: RebindHost);
+    fn rebind(value: *mut c_void, registers: *mut c_void, deep: u32, host: RebindHost);
 
     #[link_name = "bootstrap.native_model::translate_model"]
     fn translate(
@@ -219,15 +221,7 @@ unsafe extern "C" fn rebind_root(value: *mut c_void, registers: *mut c_void) {
             owner.value.regs = std::mem::take(registers);
             owner.place = None;
         }
-        Returned::Dataset(data) => {
-            data.root.regs.clear();
-            data.root.regs.push(registers[0]);
-            data.length.regs.clear();
-            data.length.regs.push(registers[1]);
-            data.place = None;
-            data.initialization = None;
-        }
-        Returned::Unit => {}
+        _ => {}
     }
 }
 
@@ -238,50 +232,84 @@ unsafe extern "C" fn reset_registers(value: *mut c_void) {
             owner.value.regs.clear();
             owner.place = None;
         }
-        Returned::Dataset(data) => {
-            data.root.regs.clear();
-            data.length.regs.clear();
-            data.place = None;
-            data.initialization = None;
-        }
-        Returned::Unit => {}
+        _ => {}
     }
 }
 
-unsafe extern "C" fn append_register(value: *mut c_void, index: usize, reg: Reg) {
+unsafe extern "C" fn append_register(value: *mut c_void, reg: Reg) {
     match unsafe { &mut *value.cast::<Returned>() } {
         Returned::Value(value) => value.regs.push(reg),
         Returned::OwnedValue(owner) => owner.value.regs.push(reg),
-        Returned::Dataset(data) => {
-            let registers = if index == 0 {
-                &mut data.root.regs
-            } else {
-                &mut data.length.regs
-            };
-            registers.push(reg);
-        }
-        Returned::Unit => {}
+        _ => {}
     }
 }
-// Interface numbers do not allocate real IR registers or emit conversions.
-pub(in crate::check) fn rebind_model(value: &mut Returned, mut registers: Vec<Reg>) {
-    let host = RebindHost {
-        view,
-        child: register_child,
-        component_count,
-        component,
-        register,
-        root: rebind_root,
-        reset: reset_registers,
-        append: append_register,
-    };
-    unsafe {
-        rebind(
-            ptr::from_mut(value).cast(),
-            ptr::from_mut(&mut registers).cast(),
-            host,
-        );
+
+unsafe extern "C" fn input_register(value: *const c_void, index: usize) -> Reg {
+    (unsafe { &*value.cast::<Vec<Reg>>() })[index]
+}
+
+fn bind_dataset_registers(data: &mut application::DataPayload, root: Reg, length: Reg) {
+    data.root.regs.clear();
+    data.root.regs.push(root);
+    data.length.regs.clear();
+    data.length.regs.push(length);
+}
+
+fn bind_dataset_length(data: &mut application::DataPayload, identity: ValueIdentity) {
+    data.length.proof = bounds::Proof::capture(&data.length)
+        .with_domains(Domains::from([IndexDomain::ApplicationLength(identity)]));
+}
+
+unsafe extern "C" fn projected_dataset(value: *mut c_void, root: Reg, length: Reg) {
+    let data = data_mut(unsafe { &mut *value.cast::<Returned>() });
+    bind_dataset_registers(data, root, length);
+    data.place = None;
+    data.initialization = None;
+}
+
+unsafe extern "C" fn shallow_dataset(value: *mut c_void, root: Reg, length: Reg) {
+    let data = data_mut(unsafe { &mut *value.cast::<Returned>() });
+    bind_dataset_registers(data, root, length);
+    data.root.proof = bounds::Proof::capture(&data.root);
+    let identity = data.root.identity();
+    bind_dataset_length(data, identity);
+}
+
+unsafe extern "C" fn moved_dataset(value: *mut c_void, root: Reg, length: Reg) {
+    let data = data_mut(unsafe { &mut *value.cast::<Returned>() });
+    let mut borrow = data.root.proof.view_borrow(0);
+    if borrow.empty() {
+        borrow.sources.insert(view::Source::Data(data.root.identity()));
     }
+    bind_dataset_registers(data, root, length);
+    data.place = None;
+    let identity = ValueIdentity::Register(root);
+    data.root.proof = bounds::Proof::default().with_identity(identity);
+    data.root.proof.set_view_borrow(0, borrow);
+    bind_dataset_length(data, identity);
+}
+
+fn rebind_with(value: &mut Returned, mut registers: Vec<Reg>, deep: u32,
+    dataset: unsafe extern "C" fn(*mut c_void, Reg, Reg)) {
+    let host = RebindHost {
+        view, child: register_child, component_count, component, register,
+        root: rebind_root, reset: reset_registers, append: append_register,
+        input: input_register, dataset,
+    };
+    unsafe { rebind(ptr::from_mut(value).cast(), ptr::from_mut(&mut registers).cast(), deep, host); }
+}
+
+// Interface numbers do not allocate real IR registers or emit conversions.
+pub(in crate::check) fn rebind_model(value: &mut Returned, registers: Vec<Reg>) {
+    rebind_with(value, registers, 1, projected_dataset);
+}
+
+pub(in crate::check) fn rebind_moved_model(value: &mut Returned, registers: Vec<Reg>) {
+    rebind_with(value, registers, 1, moved_dataset);
+}
+
+pub(in crate::check) fn rebind_storage_value(value: &mut Returned, registers: Vec<Reg>) {
+    rebind_with(value, registers, 0, shallow_dataset);
 }
 
 unsafe extern "C" fn values(value: *mut c_void, model: *const c_void, part: ValuePart) -> Values {

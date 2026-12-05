@@ -277,40 +277,53 @@ unsafe extern "C" {
     #[link_name="bootstrap.ownership_payload::visit_values"] fn source_values(value:Item,context:Address,visit:unsafe extern "C" fn(Address,Address),host:Host);
     #[link_name = "bootstrap.ownership_payload::data_at"]
     fn source_data_at(value: Address, path: Indices, live: u32, host: DataPathHost) -> *mut Data;
-    #[link_name = "bootstrap.ownership_payload::live_paths"]
-    fn source_live_paths(value: Address, independent: u32, context: Address, host: LivePathHost) -> u32;
+    #[link_name = "bootstrap.ownership_payload::resource_paths"]
+    fn source_resource_paths(value: Item, live: u32, independent: u32, context: Address, host: LivePathHost) -> u32;
 }
+struct PathVisit<'a, F> {
+    path: &'a mut Vec<usize>,
+    visit: F,
+}
+
+unsafe extern "C" fn path_push<F>(context: Address, index: u64) {
+    unsafe { &mut *context.cast::<PathVisit<'_, F>>() }.path.push(index as usize);
+}
+
+unsafe extern "C" fn path_pop<F>(context: Address) {
+    unsafe { &mut *context.cast::<PathVisit<'_, F>>() }.path.pop();
+}
+
 pub(super) fn visit_live_paths<F>(value: &OwnedValuePayload, visit: F) -> ControlFlow<()>
 where F: FnMut(&[usize], &Data, bool) -> ControlFlow<()> {
-    struct Visit<F> {
-        path: Vec<usize>,
-        visit: F,
-    }
-
-    unsafe extern "C" fn push<F>(context: Address, index: u64) {
-        unsafe { &mut *context.cast::<Visit<F>>() }.path.push(index as usize);
-    }
-
-    unsafe extern "C" fn pop<F>(context: Address) {
-        unsafe { &mut *context.cast::<Visit<F>>() }.path.pop();
-    }
-
     unsafe extern "C" fn emit<F>(context: Address, data: Address, independent: u32) -> u32
     where F: FnMut(&[usize], &Data, bool) -> ControlFlow<()> {
-        let context = unsafe { &mut *context.cast::<Visit<F>>() };
+        let context = unsafe { &mut *context.cast::<PathVisit<'_, F>>() };
         let data = unsafe { &*data.cast::<Data>() };
-        u32::from((context.visit)(
-            &context.path, data, independent != 0 && data.ownership == Ownership::Owned,
-        ).is_break())
+        u32::from((context.visit)(context.path, data, independent != 0 && data.ownership == Ownership::Owned).is_break())
     }
 
-    let mut context = Visit { path: Vec::new(), visit };
-    let stopped = unsafe {
-        source_live_paths(pointer(value), 1, pointer_mut(&mut context), LivePathHost {
-            inspect, child, moved: path_moved, push: push::<F>, pop: pop::<F>, visit: emit::<F>,
-        })
-    };
-    if stopped == 0 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    let mut context = PathVisit { path: &mut Vec::new(), visit };
+    if unsafe { source_resource_paths(Item { node: pointer(value), kind: 4 }, 1, 1,
+        pointer_mut(&mut context), LivePathHost {
+            inspect, child, moved: path_moved, push: path_push::<F>, pop: path_pop::<F>, visit: emit::<F>,
+        }) } == 0 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+}
+
+pub(in crate::check) fn each_data<F>(model: &mut Returned, path: &mut Vec<usize>, visit: &mut F)
+where F: FnMut(&mut Data, &[usize]) {
+    unsafe extern "C" fn emit<F>(context: Address, data: Address, _: u32) -> u32
+    where F: FnMut(&mut Data, &[usize]) {
+        let path = unsafe { &mut *context.cast::<PathVisit<'_, &mut F>>() };
+        (path.visit)(unsafe { &mut *data.cast::<Data>() }, path.path);
+        0
+    }
+
+    let mut context = PathVisit { path, visit };
+    unsafe { source_resource_paths(mutable_item(Some(model)), 0, 0, pointer_mut(&mut context),
+        LivePathHost { inspect, child: child_mut, moved: path_moved,
+            push: path_push::<&mut F>, pop: path_pop::<&mut F>, visit: emit::<F>,
+        });
+    }
 }
 
 fn data_at<'a>(value: &'a OwnedValuePayload, path: &[usize], live: bool) -> Option<&'a Data> {

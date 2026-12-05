@@ -5,18 +5,6 @@ extern "C" Layout dataset_layout(u32 root_size,u32 root_align,u32 length_size,u3
     u32 alignment=root_align>length_align ? root_align : length_align;
     return Layout(root_size,alignment,(root_size+length_size+alignment-1)&(0-alignment));
 }
-extern "C" Step<RebindNeed> rebind_step(Cursor state,Kind kind) on cpu {
-    Cursor cursor=state;
-    if(cursor.phase==0){
-        if(kind==Kind::Unit){return Step<RebindNeed>(cursor,RebindNeed::Complete);}
-        if(kind==Kind::Data){cursor.phase=2;return Step<RebindNeed>(cursor,RebindNeed::Root);}
-        if(kind==Kind::Owned){cursor.phase=1;return Step<RebindNeed>(cursor,RebindNeed::Owned);}
-        cursor.phase=9;return Step<RebindNeed>(cursor,RebindNeed::Value);
-    }
-    if(cursor.phase==1){cursor.phase=9;return Step<RebindNeed>(cursor,RebindNeed::OwnedPlace);}
-    if(cursor.phase==2){cursor.phase=9;return Step<RebindNeed>(cursor,RebindNeed::Length);}
-    return Step<RebindNeed>(cursor,RebindNeed::Complete);
-}
 extern "C" Step<UnpackNeed> unpack_step(Cursor state,UnpackFacts facts) on cpu {
     Cursor cursor=state;
     if(cursor.phase==0){
