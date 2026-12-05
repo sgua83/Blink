@@ -72,10 +72,6 @@ unsafe extern "C" {
     fn coff_with_output(source: CoffSource, work: CoffWork) -> CoffError;
     #[link_name = "bootstrap.coff_write::write"]
     fn coff_write(plan: &CoffOutput<'_>, output: *mut u8, stack: MetadataObjectHost);
-    #[link_name = "bootstrap.coff_format::relocation_symbol"]
-    fn relocation_symbol(binding: &CoffBindingSource, section: usize, relocation: usize) -> usize;
-    #[link_name = "bootstrap.coff_write::write_generated_name"]
-    fn write_generated_name(binding: &CoffBindingSource, kind: u64, source: u64, output: *mut u8);
 }
 
 // Synchronous borrowed fields; Object and caller-owned storage outlive both B phases.
@@ -171,18 +167,6 @@ impl Default for ReadSymbols {
         Self { strings: ReadBytes::default(), offset: 0, count: 0, error: ReadError::None }
     }
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ReadSymbol {
-    name: ReadBytes, section: i64, value: u64, storage: u64, function: u64,
-    auxiliary: u64, selection: u64, owner: u64, next: usize, error: ReadError,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ReadRelocations { offset: usize, count: usize, error: ReadError }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ReadRelocation { offset: usize, symbol: usize, kind: u64, error: ReadError }
 unsafe extern "C" {
     #[link_name = "blink.windows.coff::headers"]
     fn read_headers(input: ReadBytes) -> ReadRange;
@@ -190,12 +174,6 @@ unsafe extern "C" {
     fn read_build_inputs(input: ReadBytes, headers: ReadBytes) -> ReadBuild;
     #[link_name = "blink.windows.coff::symbols"]
     fn read_symbols(input: ReadBytes) -> ReadSymbols;
-    #[link_name = "blink.windows.coff::symbol"]
-    fn read_symbol(input: ReadBytes, table: ReadSymbols, index: usize) -> ReadSymbol;
-    #[link_name = "blink.windows.coff::relocations"]
-    fn read_relocations(input: ReadBytes, offset: usize, count: usize, flags: u64) -> ReadRelocations;
-    #[link_name = "blink.windows.coff::relocation"]
-    fn read_relocation(input: ReadBytes, offset: usize, index: usize) -> ReadRelocation;
 }
 #[repr(C)]
 #[derive(Default)]
