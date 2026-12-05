@@ -10,7 +10,6 @@ struct LowerNode {
  Word error; address error_slot;
  u32 continuation; address payload;
 };
-struct LowerBranch { u32 kind; usize error; usize slot; u32 existing; usize previous; usize joined; };
 struct LowerHost {
  EffectRead effects;
  cfn<LowerNode,address> next;
@@ -20,7 +19,9 @@ struct LowerHost {
  cfn<void,address,address> original;
  cfn<void,address,address,address> cleanup_body;
  cfn<void,address,address,address> cleanup_scope;
- cfn<void,address,usize> fold;
+ DependencyText runtime;
+ cfn<usize,address> ensures memory(read) registers;
+ cfn<void,address,usize,u32> replace;
  cfn<void,address,address,usize,u64> constant;
  cfn<void,address,address,usize,usize> load;
  cfn<void,address,address,usize,usize> store;
@@ -29,15 +30,6 @@ struct LowerHost {
  cfn<void,address,address,usize,usize,usize> join;
  cfn<void,address,address,usize,address,address> finish_if;
 };
-struct FoldHost {
- address reads; DependencyText runtime; Host ir;
- cfn<void,address,usize> insert;
- cfn<u32,address,usize> ensures memory(read) contains;
- cfn<void,address,usize,u32> replace;
-};
-struct LowerCursor {LowerNode node;u32 flags;u32 phase;};
-struct LowerNeed {u32 kind;u32 flags;address child;Word test;LowerBranch branch;};
-struct FailureBranchNeed {u32 kind;Word test;LowerBranch branch;};
 struct CleanupError { u32 present; usize slot; usize reg; };
 struct CleanupFactsHost {
  Host ir;
@@ -48,18 +40,28 @@ struct CleanupFactsHost {
 extern "C" void cleanup_success_facts(Span code,usize slot,address facts,CleanupFactsHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.error) requires nonzero(host.zero);
 
-extern "C" LowerNeed lower_failure_start(address state,address block,address output,LowerHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains);
-extern "C" LowerNeed lower_failure_child(address state,address block,address output,u32 nested,LowerHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains);
-extern "C" LowerNeed lower_failure_branch(address state,address block,address output,LowerHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains);
-extern "C" FailureBranchNeed failure_branch_prepare(address block,address yes,LowerBranch branch,LowerHost host) on cpu
- requires nonzero(host.reg) requires nonzero(host.raise) requires nonzero(host.load) requires nonzero(host.constant) requires nonzero(host.compare) requires nonzero(host.join) requires nonzero(host.store);
-extern "C" void failure_branch_finish(address block,address output,address yes,address no,Word test,LowerBranch branch,LowerHost host) on cpu
- requires nonzero(host.reg) requires nonzero(host.constant) requires nonzero(host.compare) requires nonzero(host.store) requires nonzero(host.finish_if);
-extern "C" void fold_empty_status(Span code,usize slot,FoldHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.insert) requires nonzero(host.contains) requires nonzero(host.replace);
+struct FailureBlock {
+    address owner; address output; address yes; address no; address joined; address unjoined;
+};
+struct FailureWalkHost {
+    LowerHost lower;
+    address state;
+    u64 bytes;
+    u64 alignment;
+    cfn<FailureBlock,address,address,address> open;
+    cfn<void,address,u32> close;
+};
+struct FailureAction { address block; address output; u32 flags; u32 existing; usize error; usize slot; };
+
+extern "C" address start_failure_walk(address input,FailureWalkHost host) on cpu
+    requires nonzero(host.open);
+extern "C" FailureAction run_failure_walk(inout address cursor,FailureWalkHost host) on cpu
+    requires nonzero(host.open) requires nonzero(host.close) requires nonzero(host.lower.next)
+    requires nonzero(host.lower.reg) requires nonzero(host.lower.capture) requires nonzero(host.lower.set_error)
+    requires nonzero(host.lower.original) requires nonzero(host.lower.cleanup_body) requires nonzero(host.lower.cleanup_scope)
+    requires nonzero(host.lower.registers) requires nonzero(host.lower.replace) requires nonzero(host.lower.constant)
+    requires nonzero(host.lower.load) requires nonzero(host.lower.store) requires nonzero(host.lower.compare)
+    requires nonzero(host.lower.raise) requires nonzero(host.lower.join) requires nonzero(host.lower.finish_if)
+    requires nonzero(host.lower.effects.ir.inspect) requires nonzero(host.lower.effects.contains);
+extern "C" void release_failure_walk(address current,FailureWalkHost host) on cpu
+    requires nonzero(host.close);
