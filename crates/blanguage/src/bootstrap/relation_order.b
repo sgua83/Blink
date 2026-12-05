@@ -1323,7 +1323,7 @@ extern "C" void label_lexical_frames(WalkSlice runs, address frames, usize count
     }
 }
 
-void bind_relation_items(address context, usize parent, usize count, cfn<void,address,usize,usize> apply) on cpu
+void normalize_relation_items(address context, usize parent, usize count, cfn<void,address,usize,usize> apply) on cpu
     requires nonzero(apply)
 {
     usize index = 0u64;
@@ -1333,21 +1333,21 @@ void bind_relation_items(address context, usize parent, usize count, cfn<void,ad
     }
 }
 
-extern "C" void bind_relation_values(address context, usize nodes, usize frames, RelationValueOps ops) on cpu
+extern "C" void normalize_relation_values(address context, usize nodes, usize frames, RelationValueOps ops) on cpu
     requires nonzero(ops.node) requires nonzero(ops.edge)
     requires nonzero(ops.frame) requires nonzero(ops.write)
 {
     usize index = 0u64;
     while (index < nodes) {
         usize count = ops.node(context,index);
-        bind_relation_items(context,index,count,ops.edge);
+        normalize_relation_items(context,index,count,ops.edge);
         index += 1u64;
     }
 
     index = 0u64;
     while (index < frames) {
         usize count = ops.frame(context,index);
-        bind_relation_items(context,index,count,ops.write);
+        normalize_relation_items(context,index,count,ops.write);
         index += 1u64;
     }
 }

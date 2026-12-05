@@ -369,7 +369,7 @@ struct RelationValueOps {
     cfn<void,address,usize,usize> write;
 };
 
-extern "C" void bind_relation_values(address context, usize nodes, usize frames, RelationValueOps ops) on cpu
+extern "C" void normalize_relation_values(address context, usize nodes, usize frames, RelationValueOps ops) on cpu
     requires nonzero(ops.node) requires nonzero(ops.edge)
     requires nonzero(ops.frame) requires nonzero(ops.write);
 

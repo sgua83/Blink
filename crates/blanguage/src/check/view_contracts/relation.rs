@@ -325,10 +325,12 @@ impl<'g> RelationView<'g> {
                 selection, ptr::from_ref(&values).cast(), RelationSource::GRAPH, SelectedRelation::OUTPUT,
             );
         }
-        selected.result.inputs.extend(self.base.inputs.iter().filter_map(|(&input, &id)| {
-            let id = unsafe { compact_relation_index(selection, id) };
-            (id != usize::MAX).then_some((input, id))
-        }));
+        if !matches!(values, RelationValues::Public(_)) {
+            selected.result.inputs.extend(self.base.inputs.iter().filter_map(|(&input, &id)| {
+                let id = unsafe { compact_relation_index(selection, id) };
+                (id != usize::MAX).then_some((input, id))
+            }));
+        }
         selected.result
     }
 }
@@ -638,57 +640,8 @@ struct RelationValueOps {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::bind_relation_values"]
-    fn bind_relation_values(context: Slot, nodes: usize, frames: usize, ops: RelationValueOps);
-}
-
-struct BindRelation<'a> {
-    source: &'a Graph,
-    values: RelationValues<'a>,
-    result: Graph,
-}
-
-impl BindRelation<'_> {
-    const OPS: RelationValueOps = RelationValueOps {
-        node: Self::node, edge: Self::edge, frame: Self::frame, write: Self::write,
-    };
-
-    unsafe extern "C" fn node(context: Slot, index: usize) -> usize {
-        let binding = unsafe { &mut *context.cast::<Self>() };
-        let original = &binding.source.nodes[index];
-        let count = original.edges.len();
-        binding.result.nodes.push(Node {
-            seeds: binding.values.seed(&original.seeds),
-            edges: Vec::with_capacity(count),
-        });
-        count
-    }
-
-    unsafe extern "C" fn edge(context: Slot, node: usize, index: usize) {
-        let binding = unsafe { &mut *context.cast::<Self>() };
-        let edge = &binding.source.nodes[node].edges[index];
-        let when = binding.values.guard(&edge.when);
-        let op = binding.values.operation(&edge.op);
-        binding.result.nodes[node].edges.push(Edge { from: edge.from, op, when });
-    }
-
-    unsafe extern "C" fn frame(context: Slot, index: usize) -> usize {
-        let binding = unsafe { &mut *context.cast::<Self>() };
-        let original = &binding.source.frames[index];
-        let count = original.writes.len();
-        binding.result.frames.push(Frame { parent: original.parent, writes: Vec::with_capacity(count) });
-        count
-    }
-
-    unsafe extern "C" fn write(context: Slot, frame: usize, index: usize) {
-        let binding = unsafe { &mut *context.cast::<Self>() };
-        let write = &binding.source.frames[frame].writes[index];
-        binding.result.frames[frame].writes.push(Write {
-            target: write.target,
-            fields: write.fields.clone(),
-            when: binding.values.condition(&write.when),
-        });
-    }
+    #[link_name = "bootstrap.relation_order::normalize_relation_values"]
+    fn normalize_relation_values(context: Slot, nodes: usize, frames: usize, ops: RelationValueOps);
 }
 
 struct NormalizeRelation<'a> {
@@ -2164,10 +2117,9 @@ impl Graph {
             return Borrow::source(Origin::Relation(Arc::clone(self), id));
         }
 
-        let mut graph = self.as_ref().clone();
-        let id = graph.nodes.len();
-        graph.nodes.push(selected);
-        Borrow::source(Origin::Relation(Arc::new(graph), id))
+        let graph = RelationView { base: self, tail: std::slice::from_ref(&selected), residual: None }
+            .selected(self.nodes.len(), RelationValues::Unchanged);
+        Borrow::source(Origin::Relation(Arc::new(graph), 0))
     }
     pub(in crate::check) fn resources(self: &Arc<Self>, root: usize) -> Borrow {
         self.project(root, Op::Resources)
@@ -2185,34 +2137,12 @@ impl Graph {
         RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Arguments(values))
     }
 
-    pub(in crate::check) fn substitute_values(&self, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> Self {
-        self.bind_values(RelationValues::Substitution(values))
+    pub(in crate::check) fn substitute_values(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> Self {
+        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Substitution(values))
     }
 
-    pub(in crate::check) fn output_bound(&self, values: &bounds::OutputBindings) -> Self {
-        self.bind_values(RelationValues::Outputs(values))
-    }
-
-    fn bind_values(&self, values: RelationValues<'_>) -> Self {
-        let mut binding = BindRelation {
-            source: self,
-            values,
-            result: Self {
-                nodes: Vec::with_capacity(self.nodes.len()),
-                variables: self.variables.clone(),
-                frames: Vec::with_capacity(self.frames.len()),
-                inputs: match values {
-                    RelationValues::Public(_) => BTreeMap::new(),
-                    _ => self.inputs.clone(),
-                },
-            },
-        };
-        unsafe {
-            bind_relation_values(
-                ptr::from_mut(&mut binding).cast(), self.nodes.len(), self.frames.len(), BindRelation::OPS,
-            );
-        }
-        binding.result
+    pub(in crate::check) fn output_bound(&self, root: usize, values: &bounds::OutputBindings) -> Self {
+        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Outputs(values))
     }
 
     pub(in crate::check) fn normalize(&mut self, normal: &mut bounds::Normalizer) {
@@ -2220,12 +2150,12 @@ impl Graph {
         let frames = self.frames.len();
         let mut scope = NormalizeRelation { graph: self, normal };
         unsafe {
-            bind_relation_values(ptr::from_mut(&mut scope).cast(), nodes, frames, NormalizeRelation::OPS);
+            normalize_relation_values(ptr::from_mut(&mut scope).cast(), nodes, frames, NormalizeRelation::OPS);
         }
     }
 
     pub(super) fn canonical(
-        &self, function: &Function, exposed: &BTreeMap<Origin, Borrow>,
+        &self, root: usize, function: &Function, exposed: &BTreeMap<Origin, Borrow>,
         guards: &bounds::PublicGuards<'_>,
     ) -> Self {
         let input_parameters = || residency::input_parameters(&function.parameters, function.input_width);
@@ -2239,7 +2169,7 @@ impl Graph {
             }
         };
         let public = PublicRelationValues { function, exposed, guards, relation, parameters };
-        self.bind_values(RelationValues::Public(&public))
+        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Public(&public))
     }
     pub(in crate::check) fn extension(&self, other: &Graph) -> bool {
         unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Prefix, Self::equal_item) == 0 }

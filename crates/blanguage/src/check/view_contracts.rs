@@ -1769,7 +1769,7 @@ fn canonical_with_guards(
         Origin::TaskOutput{task,projection}=>canonical_with_guards(*task,function,None,exposed,guards,BorrowProjection::Input).task_projection(projection.map_result(|id|function.parameters.get(&id).copied())),
         Origin::Position(origin)=>Borrow::source(Origin::Position(Arc::new(canonical_address(&origin,function,exposed,guards)))),
         Origin::Contents{origin,word}=>Borrow::source(Origin::Contents{origin:Arc::new(canonical_address(&origin,function,exposed,guards)),word}),
-        Origin::Relation(graph,root)=>Borrow::source(Origin::Relation(Arc::new(graph.canonical(function,exposed,guards)),root)),
+        Origin::Relation(graph,root)=>Borrow::source(Origin::Relation(Arc::new(graph.canonical(root,function,exposed,guards)),0)),
         Origin::Unresolved|Origin::Inactive|Origin::External=>Borrow::source(source),
     }};
     if matches!(projection, BorrowProjection::Initialization) {

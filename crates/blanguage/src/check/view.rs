@@ -1756,7 +1756,7 @@ impl Borrow{
         for(source,when)in self.sources.entries(){
             let next=match source {
                 Source::Position(origin)=>origin.substitute_values(values).normalize(),
-                Source::Relation(graph,root)=>Self::source(Source::Relation(Arc::new(graph.substitute_values(values)),*root)),
+                Source::Relation(graph,root)=>Self::source(Source::Relation(Arc::new(graph.substitute_values(*root,values)),0)),
                 Source::Contents{origin,word}=>Self::source(Source::Contents{origin:Arc::new(origin.substitute_values(values)),word:*word}),
                 Source::Element{parent,fields,index}=>Self::selected_element(parent.substitute_values(values),fields.clone(),Source::index_substitute(*index,values)),
                 Source::Projection{parent,fields}=>Self::projection(parent.substitute_values(values),fields.clone()),
@@ -2699,8 +2699,10 @@ impl<'a> OutputSource<'a> {
             (CallSourceKind::Position, Source::Position(origin)) |
             (CallSourceKind::Contents, Source::Contents { origin, .. }) =>
                 *origin = Arc::new(origin.bind_outputs(bindings)),
-            (CallSourceKind::Relation, Source::Relation(graph, _)) =>
-                *graph = Arc::new(graph.output_bound(bindings)),
+            (CallSourceKind::Relation, Source::Relation(graph, root)) => {
+                *graph = Arc::new(graph.output_bound(*root, bindings));
+                *root = 0;
+            },
             (CallSourceKind::Element, Source::Element { parent, .. }) |
             (CallSourceKind::Projection, Source::Projection { parent, .. }) =>
                 **parent = parent.output_bound(bindings),
