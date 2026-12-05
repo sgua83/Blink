@@ -3,31 +3,11 @@ use crate::{
     ExecutableProgram,
     application::factory::{ResourceFactory, range_name},
     ast::Target,
-    ir::{Ty, dll_identifier as identifier, layout::{DllLayoutHost, Text, invalid_dll_identifier}},
+    ir::{dll_identifier as identifier, layout::{DllLayoutHost, LayoutInterface, Text, invalid_dll_identifier},
+        properties::{Host as TypeHost, DATASET_PATH_TYPES}},
 };
 use std::{ffi::c_void, path::Path, ptr};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-#[repr(C)]
-struct DllArgument {
-    ty: *const c_void,
-    name: Text,
-    size: u32,
-    count: u32,
-    fixed_count: u32,
-    writes: u32,
-    plain_value: u32,
-}
-
-impl DllArgument {
-    fn new(ty: &Ty, name: &str, count: Option<u32>, writes: bool) -> Self {
-        Self {
-            ty: ptr::from_ref(ty).cast(), name: name.into(), size: u32::from(ty.size != 0),
-            count: count.unwrap_or_default(), fixed_count: u32::from(count.is_some()),
-            writes: u32::from(writes), plain_value: u32::from(!ty.owns_resources() && !ty.contains_views()),
-        }
-    }
-}
 
 #[repr(C)]
 struct InterfaceInput {
@@ -42,7 +22,9 @@ struct InterfaceInput {
 #[repr(C)]
 struct InterfaceHost {
     layout: DllLayoutHost,
-    arguments: *const DllArgument,
+    program: *const c_void,
+    values: LayoutInterface,
+    types: TypeHost,
     dataset_flags: *mut u8,
 }
 
@@ -67,16 +49,15 @@ fn interface(p: &ExecutableProgram, prefix: &str) -> Result<(String, String, Vec
         uniforms: p.uniforms().len(),
         extra_resources: u32::from(!p.accelerations().is_empty() || !p.textures().is_empty()),
     };
-    let arguments: Vec<_> = p.buffers().iter()
-        .map(|row| DllArgument::new(&row.ty, &row.name, row.count, row.access.writes()))
-        .chain(p.uniforms().iter().map(|row| DllArgument::new(&row.ty, &row.name, None, false)))
-        .collect();
     let mut header = String::new();
     let mut binding = String::new();
     let mut dataset_addresses = vec![0; input.datasets];
+    let program: &crate::ir::Program = p;
     let result = unsafe { write_interface(input, InterfaceHost {
         layout: DllLayoutHost::new(&mut header, &mut binding),
-        arguments: arguments.as_ptr(),
+        program: ptr::from_ref(&program).cast(),
+        values: LayoutInterface::for_program::<crate::ir::Program>(),
+        types: DATASET_PATH_TYPES,
         dataset_flags: dataset_addresses.as_mut_ptr(),
     }) };
     match result.status {

@@ -62,26 +62,17 @@ impl From<Option<&[u8]>> for DllBytes {
 }
 
 #[repr(C)]
-struct DllImageAbi {
-    size: usize,
-    data: usize,
-    bytes: usize,
-    code: usize,
-    codes: usize,
-}
-
-#[repr(C)]
 struct DllEntryInput {
     prefix: crate::ir::layout::Text,
     cpu: DllBytes,
     gpu: DllBytes,
     range_table: DllBytes,
-    functions: *const crate::ir::layout::Text,
+    functions: *const std::ffi::c_void,
+    function_name: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> crate::ir::layout::Text,
     function_count: usize,
     dataset_flags: *const u8,
     datasets: usize,
     uniforms: u32,
-    image: DllImageAbi,
 }
 
 #[repr(C)]
@@ -124,15 +115,14 @@ struct DllEntryResult {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.dll_output::encode_entries"]
-    fn native_dll_entry(input: &DllEntryInput, sink: DllEntrySink) -> DllEntryResult;
+    fn native_dll_entry(input: DllEntryInput, sink: DllEntrySink) -> DllEntryResult;
 }
 
 pub(crate) fn encode_dll_entry(
     prefix: &str, cpu: Option<&[u8]>, gpu: Option<&[u8]>, ranges: Option<&str>,
     functions: &[(String, crate::native::NativeCode)], dataset_flags: &[u8], uniforms: u32,
 ) -> Result<(super::ObjectBytes, Vec<String>)> {
-    use crate::{ir::layout::Text, resource::ModuleImage};
-    use std::mem::{offset_of, size_of};
+    use crate::ir::layout::Text;
     use std::{ffi::c_void, ptr};
 
     unsafe extern "C" fn export_names(context: *mut c_void, create: Text, run: Text, destroy: Text) {
@@ -140,27 +130,24 @@ pub(crate) fn encode_dll_entry(
         exports.extend([create, run, destroy].into_iter().map(|name| unsafe { name.as_str() }.to_owned()));
     }
 
-    let names: Vec<Text> = functions.iter().map(|(name, _)| name.as_str().into()).collect();
+    unsafe extern "C" fn function_name(functions: *const c_void, index: usize) -> Text {
+        unsafe { &*functions.cast::<(String, crate::native::NativeCode)>().add(index) }.0.as_str().into()
+    }
+
     let input = DllEntryInput {
         prefix: prefix.into(),
         cpu: cpu.into(),
         gpu: gpu.into(),
         range_table: ranges.map(str::as_bytes).into(),
-        functions: names.as_ptr(),
-        function_count: names.len(),
+        functions: functions.as_ptr().cast(),
+        function_name,
+        function_count: functions.len(),
         dataset_flags: dataset_flags.as_ptr(),
         datasets: dataset_flags.len(),
         uniforms,
-        image: DllImageAbi {
-            size: size_of::<ModuleImage>(),
-            data: offset_of!(ModuleImage, data),
-            bytes: offset_of!(ModuleImage, bytes),
-            code: offset_of!(ModuleImage, code),
-            codes: offset_of!(ModuleImage, codes),
-        },
     };
     let mut exports = Vec::new();
-    let result = unsafe { native_dll_entry(&input, DllEntrySink {
+    let result = unsafe { native_dll_entry(input, DllEntrySink {
         context: ptr::from_mut(&mut exports).cast(), exports: export_names,
     }) };
     match result.status {

@@ -119,6 +119,13 @@ struct ApplicationEntry {
 // The caller owns seventeen output bytes. Offsets are relative to the entry.
 extern "C" ApplicationEntry application_entry(address output) on cpu;
 
+// Windows x64 C ABI of resource::ModuleImage.
+struct NativeImageDescriptor { address data; usize bytes; address code; usize codes; };
+const usize IMAGE_DATA=0u64;
+const usize IMAGE_BYTES=8u64;
+const usize IMAGE_CODE=16u64;
+const usize IMAGE_CODES=24u64;
+
 struct ModuleFactoryCode {
     u64 length;
     u64 image_field;

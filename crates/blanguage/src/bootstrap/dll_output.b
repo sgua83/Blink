@@ -1,5 +1,6 @@
 module bootstrap.dll_output;
 import codec.layout;
+import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.object_emit;
 import bootstrap.unwind;
@@ -21,8 +22,25 @@ address advance_text(address bytes,usize index) on cpu {
     return unsafe_address(address_bits(bytes)+index);
 }
 
-DllArgument argument_at(address arguments,usize index) on cpu {
-    return unsafe_position<DllArgument>(advance_text(arguments,index*size_of<DllArgument>()));
+struct DllArgument { address ty; LayoutText name; u32 size; u32 count; bool fixed_count; bool writes; };
+
+DllArgument dataset_at(InterfaceHost host,usize index) on cpu
+    requires nonzero(host.values.buffer) requires nonzero(host.layout.shape) {
+    let buffer=host.values.buffer(host.source,index);
+    let size=host.layout.shape(buffer.element).layout.size;
+    return DllArgument(buffer.element,buffer.name,size,buffer.count,buffer.count_present!=0,buffer.access>=2);
+}
+
+DllArgument uniform_at(InterfaceHost host,usize index) on cpu
+    requires nonzero(host.values.uniform) requires nonzero(host.layout.shape) {
+    let uniform=host.values.uniform(host.source,index);
+    let size=host.layout.shape(uniform.value).layout.size;
+    return DllArgument(uniform.value,uniform.name,size,0,false,false);
+}
+
+bool plain_value(address ty,TypeHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) {
+    return contains(ty,Property::Resources,host)==0 && contains(ty,Property::Views,host)==0;
 }
 
 u8 byte_at(LayoutText value,usize index) on cpu {
@@ -123,7 +141,7 @@ void write_param(DllText out,LayoutText name,bool uniform) on cpu requires nonze
 
 void write_pointer(DllText out,LayoutText prefix,DllArgument row,bool uniform,ParameterForm form) on cpu
     requires nonzero(out.append) {
-    let mutable=!uniform && row.writes!=0;
+    let mutable=row.writes;
     if(form==ParameterForm::C){
         if(!mutable){text(out,"const ");}
         write_type(out,prefix,row.name,uniform);
@@ -163,10 +181,11 @@ void write_count(DllText out,DllArgument row,ParameterForm form) on cpu requires
 }
 
 void parameters(DllText out,InterfaceInput input,InterfaceHost host,ParameterForm form) on cpu
-    requires nonzero(out.append) {
+    requires nonzero(out.append) requires nonzero(host.layout.shape)
+    requires nonzero(host.values.buffer) requires nonzero(host.values.uniform) {
     usize index=0u64;
     while(index<input.datasets){
-        let argument=argument_at(host.arguments,index);
+        let argument=dataset_at(host,index);
         if(index!=0u64){text(out,", ");}
         if(argument.size!=0){
             write_pointer(out,input.prefix,argument,false,form);
@@ -182,7 +201,7 @@ void parameters(DllText out,InterfaceInput input,InterfaceHost host,ParameterFor
     bool comma=input.datasets!=0u64;
     index=0u64;
     while(index<input.uniforms){
-        let argument=argument_at(host.arguments,input.datasets+index);
+        let argument=uniform_at(host,index);
         if(argument.size!=0){
             if(comma){text(out,", ");}
             write_pointer(out,input.prefix,argument,true,form);
@@ -199,7 +218,8 @@ bool key_is<const N:u32>(LayoutText key, array<u8,N> pattern) on cpu {
 }
 
 void render(DllText out,LayoutText template,InterfaceInput input,InterfaceHost host,usize uniforms) on cpu
-    requires nonzero(out.append) {
+    requires nonzero(out.append) requires nonzero(host.layout.shape)
+    requires nonzero(host.values.buffer) requires nonzero(host.values.uniform) {
     usize start=0u64;
     usize at=0u64;
     while(at<template.length){
@@ -228,17 +248,19 @@ void render(DllText out,LayoutText template,InterfaceInput input,InterfaceHost h
 extern "C" InterfaceResult write_interface(InterfaceInput input,InterfaceHost host) on cpu
     requires nonzero(host.layout.c.append) requires nonzero(host.layout.rust.append)
     requires nonzero(host.layout.shape) requires nonzero(host.layout.field) requires nonzero(host.layout.array_element)
-    requires nonzero(host.layout.value) requires nonzero(host.layout.component) {
+    requires nonzero(host.layout.value) requires nonzero(host.layout.component)
+    requires nonzero(host.values.buffer) requires nonzero(host.values.uniform)
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child) {
     let empty=absent_text();
     if(input.extra_resources!=0){return InterfaceResult(0u64,empty,InterfaceStatus::Resource);}
     usize index=0u64;
     while(index<input.datasets){
-        if(argument_at(host.arguments,index).plain_value==0){return InterfaceResult(0u64,empty,InterfaceStatus::Resource);}
+        if(!plain_value(host.values.buffer(host.source,index).element,host.types)){return InterfaceResult(0u64,empty,InterfaceStatus::Resource);}
         index+=1u64;
     }
     index=0u64;
     while(index<input.uniforms){
-        if(argument_at(host.arguments,input.datasets+index).plain_value==0){return InterfaceResult(0u64,empty,InterfaceStatus::Resource);}
+        if(!plain_value(host.values.uniform(host.source,index).value,host.types)){return InterfaceResult(0u64,empty,InterfaceStatus::Resource);}
         index+=1u64;
     }
     text(host.layout.c,"/* Generated by bc. Windows x64 C ABI. Do not edit. */\n#ifndef ");
@@ -249,9 +271,9 @@ extern "C" InterfaceResult write_interface(InterfaceInput input,InterfaceHost ho
     text(host.layout.rust,"// Generated by bc. Do not edit.\n");
     index=0u64;
     while(index<input.datasets){
-        let row=argument_at(host.arguments,index);
+        let row=dataset_at(host,index);
         if(!dll_identifier(row.name)){return InterfaceResult(0u64,row.name,InterfaceStatus::Identifier);}
-        if(row.fixed_count!=0){append_const(host.layout,input.prefix,row);}
+        if(row.fixed_count){append_const(host.layout,input.prefix,row);}
         unsafe_position<u8>(advance_text(host.dataset_flags,index))=row.size==0 ? u8(0) : u8(1);
         if(row.size!=0){
             let invalid=append_layout(host.layout,input.prefix,row,false);
@@ -262,7 +284,7 @@ extern "C" InterfaceResult write_interface(InterfaceInput input,InterfaceHost ho
     usize uniforms=0u64;
     index=0u64;
     while(index<input.uniforms){
-        let row=argument_at(host.arguments,input.datasets+index);
+        let row=uniform_at(host,index);
         if(row.size!=0){
             if(!dll_identifier(row.name)){return InterfaceResult(0u64,row.name,InterfaceStatus::Identifier);}
             let invalid=append_layout(host.layout,input.prefix,row,true);
@@ -274,14 +296,6 @@ extern "C" InterfaceResult write_interface(InterfaceInput input,InterfaceHost ho
     render(host.layout.c,input.c_template,input,host,uniforms);
     render(host.layout.rust,input.rust_template,input,host,uniforms);
     return InterfaceResult(uniforms,empty,InterfaceStatus::Complete);
-}
-
-void write_word(address output,usize offset,usize value,usize width) on cpu {
-    usize index=0u64;
-    while(index<width){
-        unsafe_position<u8>(advance_text(output,offset+index))=u8(value>>(index*8u64));
-        index+=1u64;
-    }
 }
 
 struct DllObject {
@@ -357,32 +371,32 @@ void entry_definition(address owner,LayoutText suffix,u64 section) on cpu {
     unsafe_position<DllObject>(owner).defined=index+1u64;
 }
 
-u64 entry_image(address owner,address source,LayoutText image,bool cpu) on cpu {
-    let input=unsafe_position<DllEntryInput>(source);
+u64 entry_image(address owner,DllEntryInput input,LayoutText image,bool cpu) on cpu
+    requires nonzero(input.function_name) {
     let empty=absent_text();
     let rdata=unsafe_position<DllObject>(owner).rdata;
-    let abi=input.image;
     u64 table=0u64;
-    if(cpu && input.range_table.bytes==address() && input.function_count!=0u64){
+    let function_at=input.function_name;
+    if(cpu && input.range_table.bytes==address() && input.function_count!=0u64) {
         let rows=entry_relocations(owner,input.function_count);
         u64 index=0u64;
         while(index<input.function_count){
-            let name=unsafe_position<LayoutText>(advance_text(input.functions,index*size_of<LayoutText>()));
-            entry_relocation(rows,index,index*8u64,u16(1),0u64,name);
+            let name=function_at(input.functions,index);
+            entry_relocation(rows,index,index*size_of<address>(),u16(1),0u64,name);
             index+=1u64;
         }
-        table=entry_section(owner,rdata,LayoutText(address(),input.function_count*8u64),0x40401040,rows,input.function_count);
+        table=entry_section(owner,rdata,LayoutText(address(),input.function_count*size_of<address>()),0x40401040,rows,input.function_count);
     }
     let bytes=entry_section(owner,rdata,image,0x40401040,address(),0u64);
-    let descriptor=entry_data(owner,abi.size);
-    write_word(descriptor,abi.bytes,image.length,8u64);
+    let descriptor=entry_data(owner,size_of<NativeImageDescriptor>());
+    unsafe_position<NativeImageDescriptor>(descriptor)=NativeImageDescriptor(address(),image.length,address(),
+        cpu ? input.function_count : 0u64);
     let rows=entry_relocations(owner,cpu ? 2u64 : 1u64);
-    entry_relocation(rows,0u64,abi.data,u16(1),bytes,empty);
+    entry_relocation(rows,0u64,IMAGE_DATA,u16(1),bytes,empty);
     if(cpu){
-        write_word(descriptor,abi.codes,input.function_count,8u64);
-        entry_relocation(rows,1u64,abi.code,u16(1),table,input.range_table);
+        entry_relocation(rows,1u64,IMAGE_CODE,u16(1),table,input.range_table);
     }
-    return entry_section(owner,rdata,LayoutText(descriptor,abi.size),0x40401040,rows,cpu ? 2u64 : 1u64);
+    return entry_section(owner,rdata,LayoutText(descriptor,size_of<NativeImageDescriptor>()),0x40401040,rows,cpu ? 2u64 : 1u64);
 }
 
 void entry_call(address owner,LayoutText name,address body,LibraryEntryCode code,address relocations,u64 count) on cpu {
@@ -411,16 +425,16 @@ void entry_call(address owner,LayoutText name,address body,LibraryEntryCode code
     entry_definition(owner,name,text);
 }
 
-void entry_code(address owner,address source,LibraryRunLayout layout,DllSymbols symbols) on cpu {
-    let input=unsafe_position<DllEntryInput>(source);
+void entry_code(address owner,DllEntryInput input,LibraryRunLayout layout,DllSymbols symbols) on cpu
+    requires nonzero(input.function_name) {
     let empty=absent_text();
     let has_cpu=input.cpu.bytes!=address();
     let has_gpu=input.gpu.bytes!=address();
     let factories=input.range_table.bytes!=address();
     u64 cpu=0u64;
     u64 gpu=0u64;
-    if(has_cpu){cpu=entry_image(owner,source,input.cpu,true);}
-    if(has_gpu){gpu=entry_image(owner,source,input.gpu,false);}
+    if(has_cpu){cpu=entry_image(owner,input,input.cpu,true);}
+    if(has_gpu){gpu=entry_image(owner,input,input.gpu,false);}
     let create_data=entry_data(owner,128u64);
     let create=library_create_code(u32(has_cpu),u32(has_gpu),u32(factories),create_data);
     let create_count=1u64+u64(has_cpu)+u64(has_gpu)+2u64*u64(factories);
@@ -481,9 +495,8 @@ LayoutText dll_export(address owner,u64 index) on cpu {
     return LayoutText(name.bytes,name.length);
 }
 
-extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cpu
-    requires nonzero(sink.exports) {
-    let input=unsafe_position<DllEntryInput>(source);
+extern "C" DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
+    requires nonzero(input.function_name) requires nonzero(sink.exports) {
     let empty=EntryArchive(address(),0u64,0);
     if(input.datasets>4294967295u64){return DllEntryResult(empty,EntryStatus::NumberRange,0);}
     u64 index=0u64;
@@ -500,7 +513,7 @@ extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cp
     let relocations=(input.function_count+16u64)*size_of<BindingRelocation>();
     let associated=32u64;
     // The four section names and five runtime symbols use 125 bytes in this same allocation.
-    let bytes=2u64*input.image.size+256u64+layout.capacity+48u64+3u64*input.prefix.length+19u64+125u64;
+    let bytes=2u64*size_of<NativeImageDescriptor>()+256u64+layout.capacity+48u64+3u64*input.prefix.length+19u64+125u64;
     let owner=calloc(1u64,size_of<DllObject>()+section_bytes+definitions+relocations+associated+bytes);
     if(owner==address()){abort();}
     let sections=advance_text(owner,size_of<DllObject>());
@@ -515,7 +528,7 @@ extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cp
     unsafe_position<DllObject>(owner).text=entry_name(owner,".text");
     unsafe_position<DllObject>(owner).pdata=entry_name(owner,".pdata");
     unsafe_position<DllObject>(owner).xdata=entry_name(owner,".xdata");
-    entry_code(owner,source,layout,DllSymbols(entry_name(owner,"blink_library_create"),
+    entry_code(owner,input,layout,DllSymbols(entry_name(owner,"blink_library_create"),
         entry_name(owner,"blink_library_run"),entry_name(owner,"blink_library_destroy"),
         entry_name(owner,"__blink_module_factories"),entry_name(owner,"__blink_module_count")));
     let object=unsafe_position<DllObject>(owner);

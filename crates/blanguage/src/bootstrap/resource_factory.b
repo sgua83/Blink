@@ -65,7 +65,7 @@ extern "C" ModuleFactoryPlan plan_module_factory(usize section, u64 bytes, u64 e
     array<FactoryRelocation,2> relocations=array<FactoryRelocation,2>(
         FactoryRelocation(image.image_field,section,u16(1)),
         FactoryRelocation(image.ranges_field,ranges,u16(1)));
-    return ModuleFactoryPlan(section,ranges,text,entries*size_of<u64>(),image.length,
+    return ModuleFactoryPlan(section,ranges,text,entries*size_of<address>(),image.length,
         relocations,plan.text_flags,0x40401040);
 }
 

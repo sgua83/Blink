@@ -140,7 +140,7 @@ struct LayoutUniform {
 }
 
 #[repr(C)]
-struct LayoutInterface {
+pub(crate) struct LayoutInterface {
     owner: unsafe extern "C" fn(*const c_void) -> LayoutProgram,
     buffer: unsafe extern "C" fn(*const c_void, usize) -> LayoutBuffer,
     uniform: unsafe extern "C" fn(*const c_void, usize) -> LayoutUniform,
@@ -254,10 +254,14 @@ pub fn interface_layout_json<P: ProgramInterface + ?Sized>(program: &P) -> Strin
 pub fn interface_layout_into<P: ProgramInterface + ?Sized>(program: &P, sink: ArtifactSink) {
     let mut parts = Vec::new();
     let mut output = Emission { sink, parts: &mut parts };
-    let interface = LayoutInterface {
-        owner: interface_header::<P>, buffer: interface_buffer::<P>, uniform: interface_uniform::<P>,
-    };
-    unsafe { write_interface(ptr::from_mut(&mut output).cast(), ptr::from_ref(&program).cast(), SINK, SOURCE, interface) };
+    unsafe { write_interface(ptr::from_mut(&mut output).cast(), ptr::from_ref(&program).cast(), SINK, SOURCE,
+        LayoutInterface::for_program::<P>()) };
+}
+
+impl LayoutInterface {
+    pub(crate) fn for_program<P: ProgramInterface + ?Sized>() -> Self {
+        Self { owner: interface_header::<P>, buffer: interface_buffer::<P>, uniform: interface_uniform::<P> }
+    }
 }
 
 unsafe extern "C" fn sink_text(out: *mut c_void, value: Text) {

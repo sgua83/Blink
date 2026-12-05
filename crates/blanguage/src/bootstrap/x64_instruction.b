@@ -1163,10 +1163,10 @@ extern "C" ApplicationEntry application_entry(address output) on cpu {
 
 extern "C" ModuleFactoryCode module_factory_code(u64 bytes, u64 codes, address output) on cpu {
     u64 start = address_bits(output);
-    MoveLocation data = MoveLocation(0u64, MOVE_MEMORY, u8(1), NO_INDEX, u8(0));
-    MoveLocation size = MoveLocation(8u64, MOVE_MEMORY, u8(1), NO_INDEX, u8(0));
-    MoveLocation code = MoveLocation(16u64, MOVE_MEMORY, u8(1), NO_INDEX, u8(0));
-    MoveLocation count = MoveLocation(24u64, MOVE_MEMORY, u8(1), NO_INDEX, u8(0));
+    MoveLocation data = MoveLocation(IMAGE_DATA, MOVE_MEMORY, u8(1), NO_INDEX, u8(0));
+    MoveLocation size = MoveLocation(IMAGE_BYTES, MOVE_MEMORY, u8(1), NO_INDEX, u8(0));
+    MoveLocation code = MoveLocation(IMAGE_CODE, MOVE_MEMORY, u8(1), NO_INDEX, u8(0));
+    MoveLocation count = MoveLocation(IMAGE_CODES, MOVE_MEMORY, u8(1), NO_INDEX, u8(0));
 
     SymbolEncoding image = symbol_target(false, output);
     u64 cursor = store_bits(start + image.length, data, u8(0), 8);
