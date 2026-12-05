@@ -4,11 +4,11 @@ struct Cursor {u32 phase;u64 index;};
 struct Step<T> {Cursor cursor;T need;};
 struct Layout {u32 length_offset;u32 alignment;u32 size;};
 enum RebindNeed:u32 {Value=0;Owned=1;OwnedPlace=2;Root=3;Length=4;Complete=5;};
-enum UnpackNeed:u32 {Value=0;Clone=1;Inspect=2;ValueRegs=3;Owned=4;Root=5;Length=6;Count=7;Place=8;Complete=9;Next=10;};
+enum UnpackNeed:u32 {Value=0;Clone=1;Inspect=2;ValueRegs=3;Owned=4;Root=5;Length=6;Count=7;Place=8;Complete=9;};
 struct UnpackFacts {u32 owns;Kind kind;u32 count;u32 place;};
-enum TemplateNeed:u32 {Retain=0;Element=1;Handle=2;Length=3;FixedLength=4;LengthProof=5;DataOwned=6;DataMoved=7;InspectField=8;Field=9;Recurse=10;AggregateEmpty=11;AggregateStore=12;AggregateOwned=13;AggregateMoved=14;VariantSlots=15;VariantField=16;VariantStore=17;VariantOwned=18;VariantMoved=19;Unit=20;Value=21;Next=22;};
+enum TemplateNeed:u32 {Retain=0;Element=1;Handle=2;Length=3;FixedLength=4;LengthProof=5;DataOwned=6;DataMoved=7;InspectField=8;Field=9;Recurse=10;AggregateEmpty=11;AggregateStore=12;AggregateOwned=13;AggregateMoved=14;VariantSlots=15;VariantField=16;VariantStore=17;VariantOwned=18;VariantMoved=19;Unit=20;Value=21;};
 struct TemplateFacts {u32 dataset;u32 owns;u32 variant;u32 cleanup;u32 task;u32 available;u32 void_type;u32 child_owns;u32 count;u64 fields;u64 variants;};
-enum ConstructNeed:u32 {Variant=0;Target=1;Count=2;Evaluate=3;AbandonInspect=4;AbandonRemove=5;Empty=6;Missing=7;InspectArray=8;ReturnItem=9;Copy=10;Check=11;InspectHold=12;Hold=13;Store=14;Finish=15;Take=16;Unhold=17;InspectItem=18;MoveValue=19;Storage=20;Payload=21;EmptyPayload=22;Pack=23;Next=24;};
+enum ConstructNeed:u32 {Variant=0;Target=1;Count=2;Evaluate=3;AbandonInspect=4;AbandonRemove=5;Empty=6;Missing=7;InspectArray=8;ReturnItem=9;Copy=10;Check=11;InspectHold=12;Hold=13;Store=14;Finish=15;Take=16;Unhold=17;InspectItem=18;MoveValue=19;Storage=20;Payload=21;EmptyPayload=22;Pack=23;};
 struct ConstructFacts {u32 variant;u32 cpu;u32 application;u32 array;u32 continues;u32 present;Kind kind;u32 same_array;u32 borrows;u32 held;u32 field_owns;u64 arguments;u64 fields;u64 prepared;};
 struct Component {u32 scalar;u32 word;u32 size;};
 struct VariantHost {

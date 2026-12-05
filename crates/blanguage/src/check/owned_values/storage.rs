@@ -9,14 +9,14 @@ fn kind(value:&Returned)->Kind{match value{Returned::Unit=>Kind::Unit,Returned::
 #[repr(C)]struct Step<T>{cursor:Cursor,need:T}
 #[repr(C)]struct Layout{length_offset:u32,alignment:u32,size:u32}
 #[repr(u32)]enum RebindNeed{Value,Owned,OwnedPlace,Root,Length,Complete}
-#[repr(u32)]enum UnpackNeed{Value,Clone,Inspect,ValueRegs,Owned,Root,Length,Count,Place,Complete,Next}
+#[repr(u32)]enum UnpackNeed{Value,Clone,Inspect,ValueRegs,Owned,Root,Length,Count,Place,Complete}
 #[derive(Clone,Copy,Default)]
 #[repr(C)]struct UnpackFacts{owns:u32,kind:Kind,count:u32,place:u32}
 #[derive(Clone,Copy)]
-#[repr(u32)]enum TemplateNeed{Retain,Element,Handle,Length,FixedLength,LengthProof,DataOwned,DataMoved,InspectField,Field,Recurse,AggregateEmpty,AggregateStore,AggregateOwned,AggregateMoved,VariantSlots,VariantField,VariantStore,VariantOwned,VariantMoved,Unit,Value,Next}
+#[repr(u32)]enum TemplateNeed{Retain,Element,Handle,Length,FixedLength,LengthProof,DataOwned,DataMoved,InspectField,Field,Recurse,AggregateEmpty,AggregateStore,AggregateOwned,AggregateMoved,VariantSlots,VariantField,VariantStore,VariantOwned,VariantMoved,Unit,Value}
 #[derive(Clone,Copy,Default)]
 #[repr(C)]struct TemplateFacts{dataset:u32,owns:u32,variant:u32,cleanup:u32,task:u32,available:u32,void_type:u32,child_owns:u32,count:u32,fields:u64,variants:u64}
-#[repr(u32)]enum ConstructNeed{Variant,Target,Count,Evaluate,AbandonInspect,AbandonRemove,Empty,Missing,InspectArray,ReturnItem,Copy,Check,InspectHold,Hold,Store,Finish,Take,Unhold,InspectItem,MoveValue,Storage,Payload,EmptyPayload,Pack,Next}
+#[repr(u32)]enum ConstructNeed{Variant,Target,Count,Evaluate,AbandonInspect,AbandonRemove,Empty,Missing,InspectArray,ReturnItem,Copy,Check,InspectHold,Hold,Store,Finish,Take,Unhold,InspectItem,MoveValue,Storage,Payload,EmptyPayload,Pack}
 #[derive(Clone,Copy,Default)]
 #[repr(C)]struct ConstructFacts{variant:u32,cpu:u32,application:u32,array:u32,continues:u32,present:u32,kind:Kind,same_array:u32,borrows:u32,held:u32,field_owns:u32,arguments:u64,fields:u64,prepared:u64}
 #[repr(C)]struct Component{scalar:u32,word:u32,size:u32}
@@ -106,7 +106,6 @@ impl Builder<'_>{
    }
    TemplateNeed::Unit=>return Ok(Returned::Unit),
    TemplateNeed::Value=>return Ok(Returned::value(value)),
-   TemplateNeed::Next=>{},
   }}
  }
 }
@@ -160,7 +159,6 @@ impl Builder<'_>{
     let mut value=self.pack_record(ty,values,span)?;value.proof.retain_view_borrows(&value.ty);
     return Ok(Some(Returned::OwnedValue(Box::new(OwnedValuePayload{value,payloads,ownership:Ownership::Owned,place:None,declaration:0}))));
    }
-   ConstructNeed::Next=>{},
   }}
  }
 }
@@ -184,6 +182,5 @@ pub(in crate::check) fn unpack<'a>(
    match unsafe{item.as_mut().unwrap_unchecked()}{Returned::Dataset(data)=>data.place=Some(place),Returned::OwnedValue(child)=>child.place=Some(place),_=>unsafe{std::hint::unreachable_unchecked()}}
   }
   UnpackNeed::Complete=>return unsafe{item.take().unwrap_unchecked()},
-  UnpackNeed::Next=>{},
  }}
 }

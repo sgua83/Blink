@@ -10,11 +10,11 @@ use super::*;
 #[derive(Clone,Copy,Default)]
 #[repr(C)] struct Facts{kind:Kind,ownership:State,presence:u32,placed:u32,task:u32,cleanup:u32,variants:u32,field_owns:u32,fields:u64}
 #[repr(u32)]enum Entry{Present,ErrorPosition}
-#[repr(u32)]enum Need{Conditional,Frame,Data,Inspect,Load,Task,User,InspectField,Unpack,Forget,Borrow,Recurse,ClearPlace,Variant,Complete,Next}
+#[repr(u32)]enum Need{Conditional,Frame,Data,Inspect,Load,Task,User,InspectField,Unpack,Forget,Borrow,Recurse,ClearPlace,Variant,Complete}
 #[derive(Clone,Copy)]
 #[repr(C)]struct VariantFacts{count:u64,known:u32}
-#[repr(u32)]enum VariantNeed{Condition,Outer,Unpack,Drop,Yes,Rest,Emit,Complete,Next}
-#[repr(u32)]enum UserNeed{Payload,MovableData,MovableTree,Argument,Instance,Invoke,Complete,Next}
+#[repr(u32)]enum VariantNeed{Condition,Outer,Unpack,Drop,Yes,Rest,Emit,Complete}
+#[repr(u32)]enum UserNeed{Payload,MovableData,MovableTree,Argument,Instance,Invoke,Complete}
 unsafe extern "C"{
  #[link_name="bootstrap.ownership_release::start"]fn start()->Cursor;
  #[link_name="bootstrap.ownership_release::entry"]fn entry(may_own:u32,pending:u32,stored_words:u32)->Entry;
@@ -93,7 +93,6 @@ impl Builder<'_>{
    Need::ClearPlace=>{owner_mut(&mut value).place=None;}
    Need::Variant=>return unsafe{self.world.call(self.drop_variant(owner(&value),0,retained,span,drop_dataset)).await},
    Need::Complete=>return Ok(()),
-   Need::Next=>{},
   }}
  }
  async fn drop_variant(
@@ -119,7 +118,6 @@ impl Builder<'_>{
     self.code.push(Inst::generated(InstKind::If{condition:unsafe{condition.as_ref().unwrap_unchecked()}.regs[0],yes:std::mem::take(&mut yes),no},unsafe{branch.take().unwrap_unchecked()}));
    }
    VariantNeed::Complete=>return Ok(()),
-   VariantNeed::Next=>{},
   }}
  }
  pub(in crate::check) async fn drop_user_owned(&mut self,value:OwnedValue,retained:&view::Borrow,span:Span)->Result<()>{
@@ -140,7 +138,6 @@ impl Builder<'_>{
     unsafe{self.world.call(self.invoke_returned(instance.take().unwrap_unchecked(),vec![argument.take().unwrap_unchecked()],span,Some(origin),None)).await}?;
    }
    UserNeed::Complete=>return Ok(()),
-   UserNeed::Next=>{},
   }}
  }
 }

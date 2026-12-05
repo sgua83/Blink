@@ -17,21 +17,21 @@ extern "C" Step<Need> step(Cursor state,Facts facts) on cpu {
     if(cursor.phase==2){
         cursor.phase=3;
         if(facts.presence!=0&&facts.placed!=0){return Step<Need>(cursor,Need::Load);}
-        return Step<Need>(cursor,Need::Next);
     }
     if(cursor.phase==3){
         if(facts.task!=0){return Step<Need>(cursor,Need::Task);}
         if(facts.cleanup!=0){return Step<Need>(cursor,Need::User);}
         if(facts.variants!=0){cursor.phase=20;return Step<Need>(cursor,Need::ClearPlace);}
-        cursor.index=facts.fields;cursor.phase=10;return Step<Need>(cursor,Need::Next);
+        cursor.index=facts.fields;
+        cursor.phase=10;
+    }
+    if(cursor.phase==11){
+        if(facts.field_owns!=0){cursor.phase=12;return Step<Need>(cursor,Need::Unpack);}
+        cursor.phase=10;
     }
     if(cursor.phase==10){
         if(cursor.index==0u64){return Step<Need>(cursor,Need::Complete);}
         cursor.index-=1u64;cursor.phase=11;return Step<Need>(cursor,Need::InspectField);
-    }
-    if(cursor.phase==11){
-        if(facts.field_owns==0){cursor.phase=10;return Step<Need>(cursor,Need::Next);}
-        cursor.phase=12;return Step<Need>(cursor,Need::Unpack);
     }
     if(cursor.phase==12){cursor.phase=13;return Step<Need>(cursor,Need::Forget);}
     if(cursor.phase==13){cursor.phase=14;return Step<Need>(cursor,Need::Borrow);}
@@ -64,7 +64,6 @@ extern "C" Step<UserNeed> user_step(Cursor state,Kind payload) on cpu {
         cursor.phase=2;
         if(payload==Kind::Data){return Step<UserNeed>(cursor,UserNeed::MovableData);}
         if(payload==Kind::Owned){return Step<UserNeed>(cursor,UserNeed::MovableTree);}
-        return Step<UserNeed>(cursor,UserNeed::Next);
     }
     if(cursor.phase==2){cursor.phase=3;return Step<UserNeed>(cursor,UserNeed::Argument);}
     if(cursor.phase==3){cursor.phase=4;return Step<UserNeed>(cursor,UserNeed::Instance);}
