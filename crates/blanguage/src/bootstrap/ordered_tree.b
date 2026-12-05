@@ -2,7 +2,6 @@ module bootstrap.ordered_tree;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
@@ -130,11 +129,19 @@ u64 ordered_tree_next(OrderedTree tree,u64 stride,u64 current) on cpu {
     return ordered_tree_neighbor(tree.records,stride,current,false);
 }
 
+address allocate_tree_rows(u64 bytes) on cpu {
+    let records = HeapAlloc(GetProcessHeap(),0,bytes);
+    if (records == address()) { abort(); }
+    return records;
+}
+
 void ordered_tree_resize(address owner,OrderedTree tree,u64 stride,u64 capacity) on cpu {
-    address records = tree.capacity == 0u64
-        ? HeapAlloc(GetProcessHeap(),0,capacity * stride)
-        : HeapReAlloc(GetProcessHeap(),0,tree.records,capacity * stride);
-    if (records == address()) { abort(); return; }
+    let records = allocate_tree_rows(capacity * stride);
+    if (tree.records != address()) {
+        // Copy only live rows, outside the process heap lock.
+        RtlMoveMemory(records,tree.records,tree.count * stride);
+        HeapFree(GetProcessHeap(),0,tree.records);
+    }
     unsafe_position<OrderedTree>(owner).records = records;
     unsafe_position<OrderedTree>(owner).capacity = capacity;
 }
@@ -158,8 +165,7 @@ void ordered_tree_reset(address owner) on cpu {
 }
 
 OrderedTree clone_storage(OrderedTree tree,u64 stride) on cpu {
-    let records = HeapAlloc(GetProcessHeap(),0,tree.count * stride);
-    if (records == address()) { abort(); }
+    let records = allocate_tree_rows(tree.count * stride);
     return OrderedTree(records,tree.root,tree.count,tree.count);
 }
 
