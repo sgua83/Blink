@@ -359,7 +359,10 @@ extern "C" usize bound_register(address registers,usize value) on cpu {
 }
 extern "C" usize binding_local(address context,usize value) on cpu { return value; }
 extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Span right,Span projected,
- address registers,RewriteHost host) on cpu requires nonzero(host.inspect) {
+ usize register_count,RewriteHost host) on cpu requires nonzero(host.inspect) {
+ ReadStorage bindings=ReadStorage(address(),0u64);
+ reserve_reads(bindings,register_count,size_of<usize>(),READ_HEAP_ZERO);
+ let registers=bindings.data;
  usize count=right.count<projected.count ? right.count : projected.count;
  usize index=0u64;
  while(index<count){
@@ -370,6 +373,7 @@ extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Spa
  }
  rewrite_block(code,host,RewriteMap(registers,c_function(bound_register),c_function(binding_local)));
  rewrite_words(result,registers,c_function(bound_register));
+ release_reads(bindings);
 }
 
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu

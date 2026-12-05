@@ -33,7 +33,7 @@ extern "C" usize compact_slots(CompactInput input,CompactHost host) on cpu
 struct RewriteOffsets { usize registers; usize locals; };
 struct RewriteInputMap { address context; cfn<usize,address,usize> reg; };
 extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Span right,Span projected,
- address registers,RewriteHost host) on cpu requires nonzero(host.inspect);
+ usize register_count,RewriteHost host) on cpu requires nonzero(host.inspect);
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg);
 

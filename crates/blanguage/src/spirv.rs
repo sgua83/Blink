@@ -612,7 +612,7 @@ pub(crate) mod program {
             KernelPreparation::Identity => (false, true),
             KernelPreparation::Combine => (false, false),
         };
-        let kernel = crate::optimize::reduction_parts(reduction, project, identity, None);
+        let kernel = crate::optimize::prepare_shader_reduction(reduction, project, identity);
         let facts = ShaderStageFacts::from_instructions(
             &stage.operation, ShaderInstructions::prepared(&kernel), &kernel.stage.registers,
             pass.numeric != 0, pass.kind == EntryPass::Main,

@@ -1613,9 +1613,10 @@ void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfInput
     vf_release_registers(merged);
 }
 
-extern "C" void prepare_reduction(ReductionInput input,ReductionHost kernel,
-    cfn<VfReductionRows,address> ensures memory(read) flow_rows,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
-    requires nonzero(kernel.ir.inspect) requires nonzero(kernel.header) requires nonzero(kernel.clone)
+extern "C" ReductionEnds prepare_reduction(ReductionInput input,ReductionHost kernel,ReductionConsumer consumer,
+    cfn<VfReductionRows,address> ensures memory(read) flow_rows,cfn<void,address,address> move_part,
+    VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
+    requires nonzero(move_part) requires nonzero(kernel.ir.inspect) requires nonzero(kernel.header) requires nonzero(kernel.clone)
     requires nonzero(kernel.rewrite.inspect) requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
@@ -1628,5 +1629,25 @@ extern "C" void prepare_reduction(ReductionInput input,ReductionHost kernel,
     requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
     reduction_kernel(input,kernel);
     VfReductionRows rows=flow_rows(kernel.context);
-    value_reduction(VfReduction(address_of(rows.parts),rows.registers,address_of(rows.roots)),host,writer,origins);
+    array<address,4> parts=array<address,4>(kernel.entry,kernel.parts[0],kernel.parts[1],kernel.parts[2]);
+    value_reduction(VfReduction(address_of(parts),rows.registers,address_of(rows.roots)),host,writer,origins);
+    let invariant=host.instruction_span(kernel.entry).count;
+    if(consumer==ReductionConsumer::Shader){
+        return ReductionEnds(invariant,invariant,invariant);
+    }
+    move_part(kernel.entry,kernel.parts[0]);
+    let initialized=host.instruction_span(kernel.entry).count;
+    if(consumer==ReductionConsumer::CpuRange){
+        let combine=host.instruction_span(kernel.parts[2]);
+        let right=rows.roots[4];
+        let projected=rows.roots[1];
+        bind_reduction_arguments(RewriteSpan(combine.data,combine.count,combine.stride),rows.roots[5],
+            Span(right.data,right.count,right.stride),Span(projected.data,projected.count,projected.stride),
+            rows.registers.count,kernel.rewrite);
+        return ReductionEnds(invariant,initialized,initialized);
+    }
+    move_part(kernel.entry,kernel.parts[1]);
+    let project_end=host.instruction_span(kernel.entry).count;
+    move_part(kernel.entry,kernel.parts[2]);
+    return ReductionEnds(invariant,initialized,project_end);
 }

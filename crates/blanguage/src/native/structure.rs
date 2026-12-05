@@ -522,11 +522,6 @@ unsafe extern "C" fn range_put(
     unsafe { &mut *block }.push(Inst::new(kind));
 }
 
-unsafe extern "C" fn range_move_block(body: *mut Vec<Inst>, source: *mut Vec<Inst>) {
-    let code = std::mem::take(unsafe { &mut *source });
-    unsafe { &mut *body }.extend(code);
-}
-
 unsafe extern "C" fn range_branch(
     body: *mut Vec<Inst>, condition: Reg, yes: *mut Vec<Inst>, no: *mut Vec<Inst>,
 ) {
@@ -554,7 +549,7 @@ unsafe extern "C" fn place_collective_reads(context: *mut c_void, phases: *mut R
 const RANGE_HOST: RangeHost = RangeHost {
     ir: dataflow::HOST,
     reg: range_reg, local: range_local, put: range_put,
-    move_block: range_move_block, branch: range_branch, size: range_size, keep_slot: keep_range_slot,
+    move_block: crate::optimize::move_code, branch: range_branch, size: range_size, keep_slot: keep_range_slot,
 };
 
 #[repr(C)]
@@ -586,14 +581,9 @@ pub(super) fn emit_custom(
     let has_head = u32::from(head_word.is_some());
     let plan = unsafe { cpu_range_plan(pass, r.ty.size, has_head, u32::from(counted), private) };
     let stage = &program.stages[index];
-    let mut kernel = crate::optimize::reduction_parts(r, plan.project != 0, plan.identity != 0, None);
+    let kernel = crate::optimize::prepare_cpu_reduction(r, plan.project != 0, plan.identity != 0);
     let mut lowered = kernel.stage;
-    let [identity, mut project, mut combine] = kernel.parts;
-    lowered.code.extend(identity);
-
-    crate::ir::rewrite::bind_reduction_arguments(
-        &mut combine, &mut kernel.result, &kernel.right, &kernel.projected, lowered.registers.len(),
-    );
+    let [_, mut project, mut combine] = kernel.parts;
 
     let mut yes = Vec::new();
     let mut no = Vec::new();

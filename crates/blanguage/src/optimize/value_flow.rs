@@ -143,11 +143,18 @@ struct BlockInput {
     inputs: Span,
     outputs: rewrite::Span,
 }
+#[repr(u32)]
+enum ReductionConsumer { Packed, CpuRange, Shader }
+
+#[repr(C)]
+struct ReductionEnds { invariant_end: usize, initialize_end: usize, project_end: usize }
+
 unsafe extern "C" {
     #[link_name = "bootstrap.stage_fusion::prepare_reduction"]
-    fn prepare_reduction(input: PrepareInput, kernel: PrepareHost,
+    fn prepare_reduction(input: PrepareInput, kernel: PrepareHost, consumer: ReductionConsumer,
         flow_rows: unsafe extern "C" fn(*mut ReductionParts) -> ReductionRows,
-        host: Host, writer: OriginWriter, origins: InputOrigins);
+        move_part: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
+        host: Host, writer: OriginWriter, origins: InputOrigins) -> ReductionEnds;
     #[link_name = "bootstrap.stage_fusion::value_block"]
     fn value_block(input: BlockInput, host: Host, writer: OriginWriter, origins: InputOrigins);
 }
@@ -249,6 +256,7 @@ struct PrepareHeader { registers: usize, locals: usize }
 struct PrepareHost {
     ir: dataflow::Host,
     context: *mut ReductionParts,
+    entry: *mut Vec<Inst>,
     parts: [*mut Vec<Inst>; 3],
     roots: [*mut Vec<Reg>; 6],
     header: unsafe extern "C" fn(*mut ReductionParts) -> PrepareHeader,
@@ -261,16 +269,13 @@ struct PrepareHost {
 }
 #[repr(C)]
 struct ReductionRows {
-    parts: [*mut Vec<Inst>; 4],
     registers: Span,
     roots: [rewrite::Span; 6],
 }
 
 unsafe extern "C" fn reduction_rows(context: *mut ReductionParts) -> ReductionRows {
     let kernel = unsafe { &mut *context };
-    let [identity, project, combine] = &mut kernel.parts;
     ReductionRows {
-        parts: [&raw mut kernel.stage.code, identity, project, combine],
         registers: Span::slice(&kernel.stage.registers),
         roots: [
             rewrite::Span::slice(&mut kernel.source), rewrite::Span::slice(&mut kernel.projected),
@@ -282,14 +287,32 @@ unsafe extern "C" fn reduction_rows(context: *mut ReductionParts) -> ReductionRo
 
 pub(crate) fn prepare(
     reduction: &CustomReduction, project: bool, identity: bool,
+    inputs: &mut Vec<ReductionInputReadForward>,
+) -> PreparedReductionKernel {
+    let (parts, ends) = assemble(reduction, project, identity, ReductionConsumer::Packed, Some(inputs));
+    let ReductionParts { stage, source, projected, initial, left, right, result, .. } = parts;
+    PreparedReductionKernel { stage, invariant_end: ends.invariant_end, initialize_end: ends.initialize_end,
+        project_end: ends.project_end, source, projected, initial, left, right, result }
+}
+
+pub(crate) fn prepare_cpu(reduction: &CustomReduction, project: bool, identity: bool) -> ReductionParts {
+    assemble(reduction, project, identity, ReductionConsumer::CpuRange, None).0
+}
+
+pub(crate) fn prepare_shader(reduction: &CustomReduction, project: bool, identity: bool) -> ReductionParts {
+    assemble(reduction, project, identity, ReductionConsumer::Shader, None).0
+}
+
+fn assemble(
+    reduction: &CustomReduction, project: bool, identity: bool, consumer: ReductionConsumer,
     inputs: Option<&mut Vec<ReductionInputReadForward>>,
-) -> ReductionParts {
+) -> (ReductionParts, ReductionEnds) {
     let mut kernel = ReductionParts::default();
     let input = PrepareInput { source: PrepareNode { data: ptr::from_ref(reduction).cast(), kind: 23 },
         project: u32::from(project), identity: u32::from(identity) };
     let context = &raw mut kernel;
     let native = PrepareHost {
-        ir: dataflow::HOST, context,
+        ir: dataflow::HOST, context, entry: unsafe { &raw mut (*context).stage.code },
         parts: unsafe { [&raw mut (*context).parts[0], &raw mut (*context).parts[1], &raw mut (*context).parts[2]] },
         roots: unsafe { [&raw mut (*context).source, &raw mut (*context).projected, &raw mut (*context).initial,
             &raw mut (*context).left, &raw mut (*context).right, &raw mut (*context).result] },
@@ -302,8 +325,8 @@ pub(crate) fn prepare(
         reads: ptr::from_mut(&mut reads), inputs: inputs.map_or(ptr::null_mut(), |output| ptr::from_mut(output).cast()),
         accept: accept_input, finish_input: finish_reduction_input,
     };
-    unsafe { prepare_reduction(input, native, reduction_rows, HOST, writer, input_origins); }
-    kernel
+    let ends = unsafe { prepare_reduction(input, native, consumer, reduction_rows, move_code, HOST, writer, input_origins) };
+    (kernel, ends)
 }
 
 unsafe extern "C" fn header(context: *mut ReductionParts) -> PrepareHeader {

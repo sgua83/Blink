@@ -9,7 +9,7 @@ import bootstrap.ir_rewrite;
 struct ReductionInput { Node source; u32 project; u32 identity; };
 struct ReductionHeader { usize registers; usize locals; };
 struct ReductionHost {
- Host ir; address context;
+ Host ir; address context; address entry;
  array<address,3> parts;
  array<address,6> roots;
  cfn<ReductionHeader,address> ensures memory(read) header;

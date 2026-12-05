@@ -3,7 +3,8 @@ use crate::ir::*;
 use crate::ir::rewrite;
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, mem::size_of, ptr};
 mod value_flow;
-pub(crate) use value_flow::prepare as reduction_parts;
+pub(crate) use value_flow::{prepare as prepare_reduction, prepare_cpu as prepare_cpu_reduction,
+    prepare_shader as prepare_shader_reduction};
 
 #[repr(C)]
 struct BlockSpan { data: *mut c_void, count: usize, stride: usize }
@@ -11,6 +12,11 @@ struct BlockSpan { data: *mut c_void, count: usize, stride: usize }
 unsafe extern "C" fn instruction_span(code: *mut Vec<Inst>) -> BlockSpan {
     let code = unsafe { &mut *code };
     BlockSpan { data: code.as_mut_ptr().cast(), count: code.len(), stride: std::mem::size_of::<Inst>() }
+}
+
+pub(crate) unsafe extern "C" fn move_code(body: *mut Vec<Inst>, source: *mut Vec<Inst>) {
+    let code = std::mem::take(unsafe { &mut *source });
+    unsafe { &mut *body }.extend(code);
 }
 
 #[repr(C)]

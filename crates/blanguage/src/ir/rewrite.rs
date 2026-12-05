@@ -61,32 +61,6 @@ impl View {
 #[repr(C)]
 pub(crate) struct Host { inspect: unsafe extern "C" fn(Node) -> View }
 pub(crate) const HOST: Host = Host { inspect };
-unsafe extern "C" {
-    #[link_name = "bootstrap.ir_rewrite::bind_reduction_arguments"]
-    fn bind_arguments(
-        code: Span,
-        result: Span,
-        right: super::dataflow::Span,
-        projected: super::dataflow::Span,
-        registers: *mut Reg,
-        host: Host,
-    );
-}
-
-pub(crate) fn bind_reduction_arguments(
-    code: &mut [Inst], result: &mut [Reg], right: &[Reg], projected: &[Reg], register_count: usize,
-) {
-    let mut registers = vec![0; register_count];
-    // B borrows the original roots, writes code and result, and releases all
-    // views before returning. The index has one entry per kernel register.
-    unsafe {
-        bind_arguments(
-            Span::slice(code), Span::slice(result), super::dataflow::Span::slice(right),
-            super::dataflow::Span::slice(projected), registers.as_mut_ptr(), HOST,
-        );
-    }
-}
-
 fn optional(value: &mut Option<usize>) -> *mut usize {
     value.as_mut().map_or(ptr::null_mut(), ptr::from_mut)
 }

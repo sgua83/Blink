@@ -71,7 +71,7 @@ extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu
  }
  bool project=input.project!=0&&source.first.count!=0u64;
  if(project){
-  Node value=node_at(source.first,0u64,22);ReductionHeader base=host.header(host.context);
+  Node value=node_at(source.first,0u64,N_VALUE_CODE);ReductionHeader base=host.header(host.context);
   RewriteSpan part=host.clone(host.context,host.parts[1],value,base.locals);
   rewrite_offsets(part,host.rewrite,RewriteOffsets(base.registers,base.locals));
   View code=host.ir.inspect(value);
