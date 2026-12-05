@@ -1,17 +1,29 @@
 //! 模块产物的接口编码。该字节合同随实际定义／引用交给对象与链接器。
-use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "compiler")]
+use std::sync::Arc;
+#[cfg(feature = "compiler")]
 use crate::check::ContractRelationGraph;
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
-pub(crate) struct Writer(pub Vec<u8>, BTreeMap<Arc<ContractRelationGraph>, usize>);
+pub(crate) struct Writer(
+    pub Vec<u8>,
+    #[cfg(feature = "compiler")]
+    BTreeMap<Arc<ContractRelationGraph>, usize>,
+);
 
 impl Writer {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes, BTreeMap::new())
+        Self(
+            bytes,
+            #[cfg(feature = "compiler")]
+            BTreeMap::new(),
+        )
     }
 
     pub(crate) fn clear(&mut self) {
         self.0.clear();
+        #[cfg(feature = "compiler")]
         self.1.clear();
     }
 }
@@ -19,11 +31,17 @@ impl Writer {
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
+    #[cfg(feature = "compiler")]
     relations: Vec<Arc<ContractRelationGraph>>,
 }
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0, relations: Vec::new() }
+        Self {
+            bytes,
+            position: 0,
+            #[cfg(feature = "compiler")]
+            relations: Vec::new(),
+        }
     }
     fn take(&mut self, size: usize) -> Result<&'a [u8]> {
         let end = self.position.checked_add(size).ok_or("模块接口长度溢出")?;

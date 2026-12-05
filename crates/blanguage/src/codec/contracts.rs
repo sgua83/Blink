@@ -4,6 +4,7 @@
 pub(crate) use super::types::Bytes;
 use super::types::reading;
 use super::{ReadStatus, Reader, Result, Writer};
+#[cfg(feature = "compiler")]
 use crate::check::ContractRelationGraph;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,11 +35,13 @@ pub(crate) fn encode<T: Native>(value: &T, writer: &mut Writer) {
     unsafe { value.write(slot(writer)) }
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) unsafe fn relation_reference(output: Slot, graph: &ContractRelationGraph) -> usize {
     let output = unsafe { &*output.cast::<Writer>() };
     output.1.get(graph).copied().unwrap_or(usize::MAX)
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) unsafe fn publish_relation(output: Slot, graph: Arc<ContractRelationGraph>) {
     let output = unsafe { &mut *output.cast::<Writer>() };
     // The reader numbers each definition after its nested definitions have been read.
@@ -46,6 +49,7 @@ pub(crate) unsafe fn publish_relation(output: Slot, graph: Arc<ContractRelationG
     output.1.insert(graph, id);
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) use reading::decoded_relations;
 pub(crate) fn decode<T: Native>(reader: &mut Reader<'_>) -> Result<T> {
     reading::with_context(reader, |context| {

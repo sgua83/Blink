@@ -45,7 +45,7 @@ struct RunnerCommandHost {
     cfn<void,address,address,u64> diagnostic;
     cfn<void,address,address,u64> help;
     cfn<void,address> version;
-    cfn<RunnerProgramStatus,address,u64,u64,u64,address> compile;
+    cfn<RunnerProgramStatus,address,u64,u64,u64,u32,address> prepare;
     cfn<void,address,RunnerDiagnostic,u64> named_error;
     cfn<u64,address,u64> texture_elements;
     cfn<u64,address,u64> uniform_elements;
@@ -61,7 +61,7 @@ struct RunnerCommandHost {
 
 extern "C" void run_runner_command(address arguments, u64 count, RunnerCommandHost host) on cpu
     requires nonzero(host.diagnostic) requires nonzero(host.help) requires nonzero(host.version)
-    requires nonzero(host.compile) requires nonzero(host.named_error)
+    requires nonzero(host.prepare) requires nonzero(host.named_error)
     requires nonzero(host.texture_elements) requires nonzero(host.uniform_elements)
     requires nonzero(host.bind) requires nonzero(host.keep_output) requires nonzero(host.begin)
     requires nonzero(host.run_cpu) requires nonzero(host.run_gpu)
@@ -133,7 +133,7 @@ struct CompileCommandLine {
 struct ExportSpan { address data; u64 length; };
 enum ExportTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
 enum ExportContent:u32 {
-    Native=0; NativeJson=1; Layout=2; LayoutJson=3;
+    Native=0; NativeJson=1; Layout=2; LayoutJson=3; GpuLibrary=4;
 };
 
 struct ExportGpuStage {
@@ -188,7 +188,7 @@ struct ExportHost {
     cfn<void,address,u32,u32> io_error;
 };
 
-extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
+extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
     requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
@@ -245,12 +245,12 @@ struct ProgramCommandHost {
     cfn<u32,address,u64,u32> describe;
     cfn<OutputDirectory,address,u64> output_directory;
     cfn<void,address,u32,u32> output_error;
-    cfn<u32,address,OutputDirectory,u64> export_program;
+    cfn<u32,address,OutputDirectory,u64> export_program_artifacts;
     cfn<void,address> report_library;
 };
 extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu
     requires nonzero(host.compile) requires nonzero(host.report_generics) requires nonzero(host.describe)
-    requires nonzero(host.output_directory) requires nonzero(host.output_error) requires nonzero(host.export_program) requires nonzero(host.report_library);
+    requires nonzero(host.output_directory) requires nonzero(host.output_error) requires nonzero(host.export_program_artifacts) requires nonzero(host.report_library);
 
 struct ObjectCommandHost {
     cfn<u32,address,u64> import_interface;

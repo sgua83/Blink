@@ -392,6 +392,27 @@ pub(crate) fn compiler_output<T: Encode>(value: &T) -> Vec<u8> {
     value.encode(&mut writer);
     writer.0
 }
+/// Loads a selected entry from a trusted, GPU-only Blink execution library.
+///
+/// # Safety
+/// The bytes must come from the Blink compiler and preserve its code, resource layout,
+/// and binding contracts. Treat executable libraries as native code.
+pub unsafe fn gpu_library_entry(
+    bytes: &[u8], name: &str,
+) -> std::io::Result<spirv::ProgramImage<crate::ExecutableProgram>> {
+    use std::io::{Error, ErrorKind};
+    let image: spirv::ProgramImage<TemplateProgram> = decode_compiler_output(bytes)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error.to_string()))?;
+    let plan = image.program();
+    if plan.interface.name() != name {
+        return Err(Error::new(ErrorKind::NotFound, format!("GPU 库没有入口 {name}")));
+    }
+    if plan.requires_bindings() {
+        return Err(Error::new(ErrorKind::InvalidInput, "GPU 库入口需要带前置条件的原生绑定"));
+    }
+    // The standalone entry has no preconditions to carry into the runtime.
+    Ok(unsafe { image.with_entry_type() })
+}
 fn resource_payload(bytes: &[u8]) -> codec::Result<&[u8]> {
     bytes.strip_prefix(ABI).ok_or_else(|| "不支持的模块资源 ABI".into())
 }

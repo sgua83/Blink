@@ -101,6 +101,7 @@ enum FileContent {
     NativeJson,
     Layout,
     LayoutJson,
+    GpuLibrary,
 }
 
 #[repr(C)]
@@ -144,8 +145,8 @@ struct ExportHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.cli::export_program"]
-    fn export_program(
+    #[link_name = "bootstrap.cli::export_program_artifacts"]
+    fn export_program_artifacts(
         target: Target,
         name: Span,
         ordinal: usize,
@@ -182,7 +183,7 @@ pub fn program(
     // B only borrows these objects synchronously. The image outlives every
     // shader and machine code borrow and is released before the next target.
     unsafe {
-        export_program(
+        export_program_artifacts(
             program.target(),
             Span::new(name),
             ordinal,
@@ -394,6 +395,11 @@ unsafe extern "C" fn render(context: *mut c_void, content: FileContent, data: Sp
         },
         FileContent::Layout => Span::new(export.layout.as_bytes()),
         FileContent::LayoutJson => export.generated(interface_layout_json(export.program)),
+        FileContent::GpuLibrary => {
+            let image = unsafe { &*data.data.cast::<GpuImage>() };
+            export.material = image.compiler_output_bytes();
+            Span::new(&export.material)
+        }
     };
     ExportPayload { bytes, ready: 1 }
 }

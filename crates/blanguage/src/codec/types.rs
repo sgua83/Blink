@@ -889,6 +889,7 @@ pub(crate) mod reading {
         input: Bytes,
         position: *mut usize,
         result: Result<()>,
+        #[cfg(feature = "compiler")]
         relations: *mut Vec<std::sync::Arc<crate::check::ContractRelationGraph>>,
     }
     type Read = unsafe extern "C" fn(Bytes, *mut usize, Slot, ReadHost) -> ReadStatus;
@@ -912,6 +913,7 @@ pub(crate) mod reading {
             },
             position: ptr::from_mut(&mut reader.position),
             result: Ok(()),
+            #[cfg(feature = "compiler")]
             relations: ptr::from_mut(&mut reader.relations),
         };
         let (status, value) = read(slot(&mut context));
@@ -924,6 +926,7 @@ pub(crate) mod reading {
         let c = unsafe { &*context.cast::<Context>() };
         (c.input, c.position)
     }
+    #[cfg(feature = "compiler")]
     pub(crate) unsafe fn decoded_relations<'a>(context: Slot) -> &'a mut Vec<std::sync::Arc<crate::check::ContractRelationGraph>> {
         let relations = unsafe { (*context.cast::<Context>()).relations };
         unsafe { &mut *relations }

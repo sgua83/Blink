@@ -1,5 +1,5 @@
 use blanguage::{ToolArgument, ToolArguments};
-use std::{borrow::Cow, ffi::c_void, io::Write, path::Path, process::ExitCode, ptr, slice, str};
+use std::{borrow::Cow, ffi::c_void, io::Write, path::Path, ptr, slice, str};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -28,12 +28,13 @@ struct LinkInvocation<'a> {
     result: Result,
 }
 
-fn main() -> ExitCode {
+#[unsafe(no_mangle)]
+pub extern "C" fn blink_linker_run() -> u32 {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
-            ExitCode::FAILURE
+            1
         }
     }
 }
@@ -79,7 +80,7 @@ unsafe extern "C" fn help(context: *mut c_void, text: *const u8, length: usize) 
 
 unsafe extern "C" fn version(context: *mut c_void) {
     let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
-    invocation.result = writeln!(std::io::stdout().lock(), "Blink linker {}", include_str!("../../../../VERSION").trim())
+    invocation.result = writeln!(std::io::stdout().lock(), "Blink linker {}", include_str!("../../../VERSION").trim())
         .map_err(Into::into);
 }
 

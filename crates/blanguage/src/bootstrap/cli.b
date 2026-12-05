@@ -350,9 +350,16 @@ bool export_target(ExportHost host,ExportSpan stem,ExportTarget target) on cpu
     requires nonzero(host.relocations) requires nonzero(host.relocation) {
     let image=host.open_image(host.context,target);
     if(image.data==address()){return false;}
-    bool written=target==ExportTarget::Gpu
-        ? export_gpu_image(host,stem,image.data,image.length)
-        : export_cpu_image(host,stem,image.data,image.length);
+    bool written = false;
+    if (target == ExportTarget::Gpu) {
+        if (export_gpu_image(host,stem,image.data,image.length)) {
+            ExportSpan library = stem;
+            export_ascii(library, ".bll");
+            written = write_export_file(host,library,ExportContent::GpuLibrary,image);
+        }
+    } else {
+        written = export_cpu_image(host,stem,image.data,image.length);
+    }
     host.close_image(host.context);
     return written;
 }
@@ -375,7 +382,7 @@ void export_selected(ExportTarget target,ExportSpan stem,ExportHost host) on cpu
     }
 }
 
-extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
+extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
     requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
@@ -637,7 +644,7 @@ void execute_runner(u64 datasets, u64 path, bool gpu, u32 timestamps, RunnerComm
 
 extern "C" void run_runner_command(address arguments, u64 count, RunnerCommandHost host) on cpu
     requires nonzero(host.diagnostic) requires nonzero(host.help) requires nonzero(host.version)
-    requires nonzero(host.compile) requires nonzero(host.named_error)
+    requires nonzero(host.prepare) requires nonzero(host.named_error)
     requires nonzero(host.texture_elements) requires nonzero(host.uniform_elements)
     requires nonzero(host.bind) requires nonzero(host.keep_output) requires nonzero(host.begin)
     requires nonzero(host.run_cpu) requires nonzero(host.run_gpu)
@@ -658,13 +665,15 @@ extern "C" void run_runner_command(address arguments, u64 count, RunnerCommandHo
     if (first == count) {
         command_message(host.context, host.help, "Blink runner
 brun --version
-brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-directory> <binding.bldata|:count>... [texture.bltex...] [-- value...]");
+brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-directory> <binding.bldata|:count>... [texture.bltex...] [-- value...]
+brun [--gpu-timestamps] gpu-image <file.bll|plugin.blplugin> <entry> <output-directory> <binding.bldata|:count>... [texture.bltex...] [-- value...]");
         return;
     }
     CliArgument backend = argument_at(arguments, first);
-    bool gpu = is_token(backend, "gpu");
+    bool image = is_token(backend, "gpu-image");
+    bool gpu = image || is_token(backend, "gpu");
     if (!gpu && !is_token(backend, "cpu")) {
-        command_message(host.context, host.diagnostic, "执行设备只能为 cpu 或 gpu");
+        command_message(host.context, host.diagnostic, "执行入口需选 cpu、gpu 或 gpu-image");
         return;
     }
     if (!gpu && timestamps != 0) {
@@ -674,9 +683,9 @@ brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-dir
     u64 module_index = first + 1u64;
     u64 name = first + 2u64;
     u64 root = first + 3u64;
-    u64 output = first + 4u64;
+    u64 output = root + u64(!image);
     if (count <= module_index) {
-        command_message(host.context, host.diagnostic, "缺少 .b 模块");
+        command_message(host.context, host.diagnostic, "缺少模块或 GPU 库路径");
         return;
     }
     if (count <= name) {
@@ -687,7 +696,7 @@ brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-dir
         command_message(host.context, host.diagnostic, "program 名称不是UTF-8文本");
         return;
     }
-    if (count <= root) {
+    if (!image && count <= root) {
         command_message(host.context, host.diagnostic, "缺少模块根目录");
         return;
     }
@@ -696,7 +705,7 @@ brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-dir
         return;
     }
     RunnerProgram shape = RunnerProgram(0u64, 0u64, 0u64, 0u64);
-    RunnerProgramStatus status = host.compile(host.context, module_index, root, name, address_of(shape));
+    RunnerProgramStatus status = host.prepare(host.context, module_index, root, name, u32(image), address_of(shape));
     if (status == RunnerProgramStatus::Failed) { return; }
     if (status == RunnerProgramStatus::Missing) {
         host.named_error(host.context, RunnerDiagnostic::MissingProgram, name);
@@ -710,7 +719,7 @@ brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-dir
         command_message(host.context, host.diagnostic, "brun 文件入口接收普通值数据；加速结构和 GPU 引用通过原生 Bindings API 绑定");
         return;
     }
-    // The output record is initialized by compile and only exposed on Ready.
+    // The selected input supplies the output record only on Ready.
     shape = unsafe_position<RunnerProgram>(address_of(shape));
     u64 files = output + 1u64;
     u64 values = files + shape.datasets + shape.texture_elements;
@@ -1182,7 +1191,7 @@ extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,Bootstra
 
 extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu
     requires nonzero(host.compile) requires nonzero(host.report_generics) requires nonzero(host.describe)
-    requires nonzero(host.output_directory) requires nonzero(host.output_error) requires nonzero(host.export_program) requires nonzero(host.report_library) {
+    requires nonzero(host.output_directory) requires nonzero(host.output_error) requires nonzero(host.export_program_artifacts) requires nonzero(host.report_library) {
     bool build = command == CompileCommand::Build;
     ProgramRequest request = entry < arguments ? ProgramRequest::Entry : (build ? ProgramRequest::All : ProgramRequest::Check);
     ProgramResults programs = host.compile(host.context, request, entry);
@@ -1203,7 +1212,7 @@ extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 e
         }
         index = 0u64;
         while (index < programs.count) {
-            if (host.export_program(host.context,directory,index) == 0) { return; }
+            if (host.export_program_artifacts(host.context,directory,index) == 0) { return; }
             index += 1u64;
         }
     } else if (programs.count == 0u64) {

@@ -1,0 +1,16 @@
+[package]
+name = "blink-linker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "blinklinker"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "blink"
+path = "src/main.rs"
+
+[dependencies]
+blanguage = { path = "../blanguage" }

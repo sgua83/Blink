@@ -9,10 +9,6 @@ build = "build.rs"
 [lib]
 path = "src/lib.rs"
 
-[[bin]]
-name = "blink"
-required-features = ["compiler"]
-path = "src/bin/blink.rs"
 
 [dependencies]
 iced-x86 = { version = "1.21", optional = true, default-features = false, features = ["std", "decoder", "instr_info"] }

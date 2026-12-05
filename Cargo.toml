@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/blanguage", "crates/blcompute"]
+members = ["crates/blanguage", "crates/blcompute", "crates/blink-linker"]
 exclude = ["Closed"]
 resolver = "3"
 

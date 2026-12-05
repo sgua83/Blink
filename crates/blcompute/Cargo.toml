@@ -18,6 +18,7 @@ required-features = ["compiler"]
 path = "../blanguage/src/main.rs"
 
 [dependencies]
+serde_json = { version = "1", optional = true }
 blanguage = { path = "../blanguage", default-features = false }
 
 [build-dependencies]
@@ -25,5 +26,6 @@ blanguage = { path = "../blanguage", optional = true }
 
 [features]
 default = ["compiler"]
-compiler = ["dep:blanguage", "blanguage/compiler"]
+compiler = ["dep:blanguage", "blanguage/compiler", "gpu-library"]
+gpu-library = ["dep:serde_json"]
 installed = ["blanguage/installed"]

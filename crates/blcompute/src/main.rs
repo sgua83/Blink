@@ -1,7 +1,7 @@
 use blanguage::{
     ExecutableProgram, ToolArgument, ToolArguments,
     ast::{Access, TextureDimension},
-    ir::Scalar,
+    ir::{ProgramInterface, Scalar},
 };
 use blcompute::{
     Dataset, Result, Value,
@@ -9,6 +9,7 @@ use blcompute::{
     vulkan::{Completed, Device},
 };
 use std::{ffi::c_void, time::Instant};
+
 
 #[repr(u32)]
 enum RunnerProgramStatus {
@@ -51,11 +52,12 @@ struct RunnerCommandHost {
     diagnostic: unsafe extern "C-unwind" fn(*mut c_void, *const u8, usize),
     help: unsafe extern "C-unwind" fn(*mut c_void, *const u8, usize),
     version: unsafe extern "C-unwind" fn(*mut c_void),
-    compile: unsafe extern "C-unwind" fn(
+    prepare: unsafe extern "C-unwind" fn(
         *mut c_void,
         usize,
         usize,
         usize,
+        u32,
         *mut RunnerProgram,
     ) -> RunnerProgramStatus,
     named_error: unsafe extern "C-unwind" fn(*mut c_void, RunnerDiagnostic, usize),
@@ -81,9 +83,21 @@ enum RunnerResult {
     Gpu(Device, Completed),
 }
 
+enum ProgramInput {
+    Source(ExecutableProgram),
+    Image(blanguage::spirv::ProgramImage<ExecutableProgram>),
+}
+impl ProgramInput {
+    fn interface(&self) -> &dyn ProgramInterface {
+        match self {
+            Self::Source(program) => program,
+            Self::Image(image) => image.program(),
+        }
+    }
+}
 struct RunnerInvocation<'a> {
     arguments: &'a ToolArguments,
-    program: Option<ExecutableProgram>,
+    program: Option<ProgramInput>,
     datasets: Vec<Dataset>,
     textures: Vec<TextureInput>,
     values: Vec<Value>,
@@ -98,8 +112,8 @@ fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync>
 }
 
 impl RunnerInvocation<'_> {
-    fn program(&self) -> &ExecutableProgram {
-        self.program.as_ref().unwrap()
+    fn program(&self) -> &dyn ProgramInterface {
+        self.program.as_ref().unwrap().interface()
     }
 
     fn remember(&mut self, result: Result<()>) -> u32 {
@@ -156,7 +170,10 @@ impl RunnerInvocation<'_> {
     }
 
     fn run_cpu(&mut self) -> Result<()> {
-        let program = CpuProgram::new(self.program.take().unwrap())?;
+        let ProgramInput::Source(program) = self.program.take().unwrap() else {
+            return Err(error("GPU 库只能由 Vulkan 执行"));
+        };
+        let program = CpuProgram::new(program)?;
         let bindings = blcompute::cpu::Bindings {
             datasets: std::mem::take(&mut self.datasets),
             textures: std::mem::take(&mut self.textures),
@@ -169,8 +186,10 @@ impl RunnerInvocation<'_> {
     }
 
     fn run_gpu(&mut self, timestamps: bool) -> Result<()> {
-        let image =
-            blanguage::spirv::compile_program(self.program.take().unwrap()).map_err(error)?;
+        let image = match self.program.take().unwrap() {
+            ProgramInput::Source(program) => blanguage::spirv::compile_program(program).map_err(error)?,
+            ProgramInput::Image(image) => image,
+        };
         let device = Device::for_program(image.program())?;
         println!("GPU {}", device.name());
         let compiled = device.load(image)?.with_timestamps(timestamps)?;
@@ -230,44 +249,59 @@ unsafe extern "C-unwind" fn version(_: *mut c_void) {
     println!("Blink runner {}", include_str!("../../../VERSION").trim());
 }
 
-unsafe extern "C-unwind" fn compile(
+unsafe extern "C-unwind" fn prepare(
     ctx: *mut c_void,
     module: usize,
     root: usize,
     name: usize,
+    image: u32,
     out: *mut RunnerProgram,
 ) -> RunnerProgramStatus {
     let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
-    let compiled = blanguage::compile_entry(
-        &run.arguments.path(module),
-        &run.arguments.path(root),
-        run.arguments.native()[name].as_text().unwrap(),
-    );
-    let compiled = match compiled {
-        Ok(compiled) => compiled,
-        Err(failure) => {
-            run.failure = Some(failure.into());
-            return RunnerProgramStatus::Failed;
+    let program = if image != 0 {
+        let name = run.arguments.native()[name].as_text().unwrap();
+        // The explicitly selected library is a trusted executable input.
+        match unsafe { blcompute::gpu_plugin::load(&run.arguments.path(module), name) } {
+            Ok(image) => ProgramInput::Image(image),
+            Err(failure) => {
+                run.failure = Some(failure.into());
+                return RunnerProgramStatus::Failed;
+            }
         }
-    };
-    let Some(program) = compiled.programs.into_iter().next() else {
-        return if compiled.templates.is_empty() {
-            RunnerProgramStatus::Missing
-        } else {
-            RunnerProgramStatus::Conditional
+    } else {
+        let compiled = blanguage::compile_entry(
+            &run.arguments.path(module),
+            &run.arguments.path(root),
+            run.arguments.native()[name].as_text().unwrap(),
+        );
+        let compiled = match compiled {
+            Ok(compiled) => compiled,
+            Err(failure) => {
+                run.failure = Some(failure.into());
+                return RunnerProgramStatus::Failed;
+            }
         };
+        let Some(program) = compiled.programs.into_iter().next() else {
+            return if compiled.templates.is_empty() {
+                RunnerProgramStatus::Missing
+            } else {
+                RunnerProgramStatus::Conditional
+            };
+        };
+        ProgramInput::Source(program)
     };
-    if !program.accelerations().is_empty()
-        || program.buffers().iter().any(|b| b.ty.contains_views())
+    let interface = program.interface();
+    if !interface.accelerations().is_empty()
+        || interface.buffers().iter().any(|b| b.ty.contains_views())
     {
         return RunnerProgramStatus::NativeBindings;
     }
     unsafe {
         out.write(RunnerProgram {
-            datasets: program.buffers().len(),
-            textures: program.textures().len(),
-            texture_elements: program.texture_count(),
-            uniforms: program.uniforms().len(),
+            datasets: interface.buffers().len(),
+            textures: interface.textures().len(),
+            texture_elements: interface.textures().iter().map(|texture| texture.elements() as usize).sum(),
+            uniforms: interface.uniforms().len(),
         });
     }
     run.program = Some(program);
@@ -337,7 +371,10 @@ unsafe extern "C-unwind" fn keep_output(ctx: *mut c_void, index: usize) -> u32 {
 
 unsafe extern "C-unwind" fn begin(ctx: *mut c_void) {
     let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
-    println!("{}", run.program().describe());
+    match run.program.as_ref().unwrap() {
+        ProgramInput::Source(program) => println!("{}", program.describe()),
+        ProgramInput::Image(image) => println!("GPU library program {}", image.program().name()),
+    }
     run.start = Some(Instant::now());
 }
 
@@ -392,7 +429,7 @@ fn main() -> Result<()> {
         diagnostic,
         help,
         version,
-        compile,
+        prepare,
         named_error,
         texture_elements,
         uniform_elements,

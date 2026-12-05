@@ -5,6 +5,8 @@ mod bindings;
 mod library;
 pub mod cpu;
 pub mod ffi;
+#[cfg(feature = "gpu-library")]
+pub mod gpu_plugin;
 mod texture;
 mod views;
 pub use texture::{Texture2D, Texture3D, TextureAddress, TextureFormat, TextureMip, TextureMip3D, TextureTexels};
