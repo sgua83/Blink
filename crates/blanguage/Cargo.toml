@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 
 [dependencies]
+blink-plugin = { path = "../blink-plugin", optional = true }
 iced-x86 = { version = "1.21", optional = true, default-features = false, features = ["std", "decoder", "instr_info"] }
 
 
@@ -19,5 +20,5 @@ jobserver = "0.1.35"
 
 [features]
 default = ["compiler"]
-compiler = ["dep:iced-x86"]
+compiler = ["dep:blink-plugin", "dep:iced-x86"]
 installed = []

@@ -472,6 +472,9 @@ mod windows_output {
 
     unsafe extern "C" fn open_sdk(context: *mut c_void) -> PathUnits {
         let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
+        if let Some(sdk) = &link.sdk {
+            return PathUnits::of(sdk.root());
+        }
         match InstalledSdk::open() {
             Ok(sdk) => PathUnits::of(link.sdk.insert(sdk).root()),
             Err(error) => {
@@ -489,8 +492,53 @@ mod windows_output {
         }
     }
 
+    fn runtime_libraries(sdk: &InstalledSdk) -> Result<Vec<String>> {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, slice, str};
+        #[repr(C)]
+        struct ReportPart { data: *const u8, length: usize }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.runtime_report::visit_runtime_libraries"]
+            fn visit_runtime_libraries(report: ReportPart, context: *mut c_void,
+                library: unsafe extern "C" fn(*mut c_void, ReportPart));
+        }
+        unsafe extern "C" fn library(context: *mut c_void, word: ReportPart) {
+            let names = unsafe { &mut *context.cast::<Vec<String>>() };
+            // B splits within the valid UTF-8 report only at ASCII whitespace.
+            let word = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(word.data, word.length)) };
+            names.push(word.to_owned());
+        }
+
+        let root = PathBuf::from(OsString::from_wide(sdk.root()));
+        let descriptor = root.join("Plugins/runtime/BlinkRuntime/plugin.blplugin");
+        let package = blink_plugin::Package::open(&descriptor)?;
+        let archives = package.named_artifacts("native-runtime", "windows-x64", "lib")?;
+        let reports = package.named_artifacts("system-link-inputs", "windows-x64", "txt")?;
+        let ([archive], [report]) = (archives.as_slice(), reports.as_slice()) else {
+            return Err(format!("{} must declare one Windows runtime archive and its system link inputs", descriptor.display()).into());
+        };
+        archive.bind()?;
+        report.bind()?;
+        let path = archive.path().to_str().ok_or("The BlinkRuntime archive path cannot be encoded as UTF-8")?;
+        let report = std::fs::read_to_string(report.path())?;
+        let mut names = vec![path.to_owned()];
+        let bytes = ReportPart { data: report.as_ptr(), length: report.len() };
+        // The B tokenizer lends each word synchronously while the report remains owned here.
+        unsafe { visit_runtime_libraries(bytes, ptr::from_mut(&mut names).cast(), library) };
+        Ok(names)
+    }
+
     pub(super) fn link_objects<'a>(inputs: Inputs<'a, LinkSectionBytes<'a>>, path: &Path) -> Result<()> {
-        let Selection { objects, plan } = entry(inputs, false, |bytes| LinkSectionBytes::Borrowed(bytes))?;
+        let Selection { mut objects, plan } = entry(inputs, false, |bytes| LinkSectionBytes::Borrowed(bytes))?;
+        let mut sdk = None;
+        let mut runtime = None;
+        for archive in objects.iter_mut().filter_map(|object| object.archive.as_mut()) {
+            if let Some(index) = archive.libraries.iter().position(|name| name == crate::object::RUNTIME_PACKAGE) {
+                if runtime.is_none() {
+                    runtime = Some(runtime_libraries(sdk.insert(InstalledSdk::open()?))?);
+                }
+                archive.libraries.splice(index..=index, runtime.as_ref().unwrap().iter().cloned());
+            }
+        }
         let output = source_path::absolute(path)?;
         let path = host_path(&output)?;
         let parent = host_path(output.parent().unwrap())?;
@@ -504,7 +552,7 @@ mod windows_output {
             },
         };
         let mut link = Link {
-            objects: &objects, sdk: None, imports: NativeImports::default(),
+            objects: &objects, sdk, imports: NativeImports::default(),
             bytes: Vec::new(), error: Ok(()),
         };
         let result = unsafe { deliver_link_output(request, LinkCallbacks {

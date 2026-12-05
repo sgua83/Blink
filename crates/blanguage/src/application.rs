@@ -37,19 +37,19 @@ impl Application {
         &self.name
     }
     pub fn compile(&self) -> Result<Object, Box<dyn std::error::Error>> {
-        self.compiler.execute(|worker| self.compile_in(worker, None).map(|(object, _)| object).map_err(|error| error.to_string()))
+        self.compiler.execute(|worker| self.compile_in(worker).map_err(|error| error.to_string()))
             .map_err(|error| std::io::Error::other(error.to_string()).into())
     }
     pub(crate) fn compile_in(
-        &self, worker: &crate::compiler::Worker, libraries: Option<object::RuntimeLibraries>,
-    ) -> object::Result<(Object, Option<[u8; 32]>)> {
+        &self, worker: &crate::compiler::Worker,
+    ) -> object::Result<Object> {
         Unit {
             name: &self.name,
             kind: UnitKind::Application(&self.body),
             functions: &self.functions,
             imports: Cow::Borrowed(&self.imports),
             resources: self.resources.as_ref(),
-        }.compile(worker, libraries)
+        }.compile(worker)
     }
     pub fn write_object(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         self.compile()?.write(path)
@@ -75,8 +75,8 @@ pub(crate) struct Unit<'a> {
 
 impl Unit<'_> {
     pub(crate) fn compile(
-        self, worker: &crate::compiler::Worker, libraries: Option<object::RuntimeLibraries>,
-    ) -> object::Result<(Object, Option<[u8; 32]>)> {
+        self, worker: &crate::compiler::Worker,
+    ) -> object::Result<Object> {
         let mut body = match &self.kind {
             UnitKind::Application(body) => Some(Cow::Borrowed(*body)),
             UnitKind::Module { .. } => None,
@@ -94,7 +94,7 @@ impl Unit<'_> {
             },
         )?;
         let compiled_resources = resources.map(|(resources, image)| {
-            compile_resource_factory(&prefix, resources, image, &task_types, main.is_some(), worker, libraries)
+            compile_resource_factory(&prefix, resources, image, &task_types, main.is_some())
         }).transpose()?;
         let factory_entry_count = resource_code.len();
         functions.extend(resource_code);
@@ -120,9 +120,9 @@ impl Unit<'_> {
             ),
         };
         symbols.extend(emitted.factory_symbols());
-        let (archive, factory, native) = match compiled_resources {
-            Some((archive, factory, native)) => (Some(archive), Some(factory), native),
-            None => (None, None, None),
+        let (archive, factory) = match compiled_resources {
+            Some((archive, factory)) => (Some(archive), Some(factory)),
+            None => (None, None),
         };
         let mut object = Object {
             name: self.name.into(), kind, sections: emitted.sections, stack: emitted.stack,
@@ -131,7 +131,7 @@ impl Unit<'_> {
         if let Some(factory) = factory {
             factory.emit(&mut object, emitted.factory_entries);
         }
-        Ok((object, native))
+        Ok(object)
     }
 }
 
@@ -154,15 +154,13 @@ fn compile_resource_factory(
     image: Vec<u8>,
     task_types: &[Ty],
     root: bool,
-    worker: &crate::compiler::Worker,
-    libraries: Option<object::RuntimeLibraries>,
-) -> object::Result<(object::Archive, factory::ResourceFactory, Option<[u8; 32]>)> {
+) -> object::Result<(object::Archive, factory::ResourceFactory)> {
     let types = u32::try_from(resources.types.len() + task_types.len())?;
     let (entry, mut exports) = factory::wrappers(prefix, resources, types, root, resources.task_starts)?;
     let factory = factory::ResourceFactory::new(
         prefix.to_owned(), types, u32::try_from(resources.programs.len())?, image, None,
     );
     exports.push(factory.symbol().to_owned());
-    let (archive, native) = object::compile_archive(entry, exports, root, worker, libraries)?;
-    Ok((archive, factory, native))
+    let archive = object::compile_archive(entry, exports, root);
+    Ok((archive, factory))
 }

@@ -159,24 +159,17 @@ pub(super) fn declare_importing(
 }
 
 fn reuse_object(
-    worker: &crate::compiler::Worker,
     artifact: &Path,
     source: &identity::SourceInputs,
     declarations: &crate::Declarations,
     imported: Option<&Imports>,
-    libraries: &mut Option<crate::object::RuntimeLibraries>,
 ) -> Result<Option<ObjectCompilation>> {
     let Some(bytes) = crate::object::ObjectBytes::read_optional(artifact)? else { return Ok(None); };
     let reader = crate::object::ObjectReader::new(&bytes).map_err(error)?;
     let Some(bytes) = reader.build_inputs().map_err(error)? else { return Ok(None); };
     let Some(stored) = identity::match_source(bytes, source)? else { return Ok(None); };
     let inputs = reader.reuse_inputs().map_err(error)?;
-    if !stored.matches_object(declarations, imported, inputs.imports(), || {
-        let actual = crate::object::runtime_libraries(worker).map_err(error)?;
-        let digest = actual.identity;
-        *libraries = Some(actual);
-        Ok(digest)
-    })? {
+    if !stored.matches_object(declarations, imported, inputs.imports()) {
         return Ok(None);
     }
     Ok(inputs.restore().map_err(error)?.map(|object| ObjectCompilation {
@@ -213,8 +206,8 @@ pub(super) fn prepare_module(
     let input = &source.input;
     let imported = (!input.imports.modules.is_empty()).then_some(&input.imports);
     let (reused, _) = produce::<_, _, Vec<u8>>(
-        &input.artifact, input.replace_existing, None,
-        |libraries| Ok(reuse_object(worker, &input.artifact, &source.identity, &input.declarations, imported, libraries)?
+        &input.artifact, input.replace_existing, (),
+        |_| Ok(reuse_object(&input.artifact, &source.identity, &input.declarations, imported)?
             .map(|object| ArtifactProduct { value: Some(object), publication: None })),
         |_| Ok(ArtifactProduct { value: None, publication: None }),
     )?;
@@ -412,27 +405,27 @@ fn build_declared(
     let source = identity::sources(&path, &root, selection,
         worker.compiler().max_parameter_bytes(), &world, &module, false)?;
     let (object, _) = produce(
-        &artifact, replace_existing, None,
-        |libraries| Ok(reuse_object(worker, &artifact, &source, definitions, imported, libraries)?
+        &artifact, replace_existing, (),
+        |_| Ok(reuse_object(&artifact, &source, definitions, imported)?
             .map(|value| ArtifactProduct { value, publication: None })),
-        |libraries| {
-            let (object, native) = match kind {
+        |_| {
+            let object = match kind {
                 ObjectKind::Application(entry) => {
                     crate::compile_world(&world, module, false, Some((crate::EntryKind::Application, entry)), None)?
-                        .applications.remove(0).compile_in(worker, libraries.take()).map_err(error)?
+                        .applications.remove(0).compile_in(worker).map_err(error)?
                 }
                 ObjectKind::Library { entry, prefix } => {
                     let compilation = crate::compile_world(&world, module, true, Some((crate::EntryKind::Domain, entry)), None)?;
                     let program = compilation.programs.first()
                         .ok_or_else(|| Error::other("DLL 编译需要无前置条件的具体 program"))?;
-                    crate::dll::compile_in(worker, program, prefix, libraries.take()).map_err(error)?
+                    crate::dll::compile_in(worker, program, prefix).map_err(error)?
                 }
                 ObjectKind::Module(_) => unreachable!(),
             };
             let direct = world.build_declarations.as_ref().unwrap().borrow();
             let declarations = super::used_declarations(&world, &direct);
             let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter());
-            let stored = identity::encode(&source, &imports, native.as_ref(), &declarations);
+            let stored = identity::encode(&source, &imports, None, &declarations);
             let bytes = object.build_bytes(&stored).map_err(error)?;
             Ok(ArtifactProduct {
                 value: ObjectCompilation { object, artifact: artifact.clone(), reused: false },

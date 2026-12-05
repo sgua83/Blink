@@ -1,0 +1,21 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BlinkRuntime",
+  "author": "Blink",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "native-runtime",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BlinkRuntime.lib",
+      "requires": []
+    },
+    {
+      "kind": "system-link-inputs",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/native-static-libs.txt",
+      "requires": []
+    }
+  ]
+}

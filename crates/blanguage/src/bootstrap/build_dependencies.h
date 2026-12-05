@@ -63,19 +63,6 @@ extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u3
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible);
 
-struct ObjectReuse {
-    address imports;
-    address runtime;
-    address context;
-    cfn<u32,address,address> load_runtime;
-};
-extern "C" u32 matches_object_reuse(DigestField declarations, u64 count, u32 imported, ReferenceHost host, ObjectReuse reuse) on cpu
-    requires nonzero(host.next_symbol)
-    requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
-    requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
-    requires nonzero(host.type_set_names.visible) requires nonzero(reuse.load_runtime);
-
 struct SourceContent { address source; DigestField text; };
 struct ModuleSources { SourceContent interface; SourceContent implementation; };
 struct SourceFile { address source; DigestField name; };

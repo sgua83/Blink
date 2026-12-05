@@ -311,7 +311,7 @@ impl ModuleContract {
             imports: Cow::Owned(self.definitions.imports.iter()
                 .map(|(name, contract)| (name.to_owned(), contract.get().unwrap().clone())).collect()),
             resources: code.resources.as_ref(),
-        }.compile(worker, None).map(|(object, _)| object)
+        }.compile(worker)
     }
 }
 

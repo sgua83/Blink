@@ -4,6 +4,9 @@ Blink language sources and the single-machine runtime are open source in crates 
 
 | Package | Purpose | Source availability | Current status |
 |---|---|---|---|
+| [BlinkLinker](BlinkLinker/plugin.blplugin) | Links compiled objects and builds native archives | Open source | Windows x64 |
+| [BlinkConditionEval](compiler/BlinkConditionEval/plugin.blplugin) | Evaluates conditions during compilation on authorized GPU devices | Open source | Vulkan |
+| [BlinkRuntime](runtime/BlinkRuntime/plugin.blplugin) | Provides the execution runtime and Windows system library inputs for native linking | Open source | Windows x64 |
 | [DomainBuild](DomainBuild/README.md) | Distributed compilation | Closed source | Planned |
 | [DomainCompute](DomainCompute/README.md) | Distributed native execution | Closed source | Planned |
 | [DomainFoundation](DomainFoundation/README.md) | Integration of the shared BLCluster, BLNode, Supervisor and Admin | Closed source | Planned |

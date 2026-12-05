@@ -6,7 +6,7 @@ use std::{
     io,
     num::NonZeroUsize,
     ptr::{self, NonNull},
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
 };
 use parallel::Error;
@@ -444,8 +444,6 @@ struct Resources {
     local: LocalPermits,
     #[cfg(feature = "compiler")]
     bootstrap_jobserver: Option<JobserverHandle>,
-    #[cfg(all(feature = "installed", feature = "compiler"))]
-    sdk_input: Mutex<Option<Arc<crate::object::InstalledSdk>>>,
 }
 
 
@@ -633,8 +631,6 @@ impl Compiler {
             workers, local,
             #[cfg(feature = "compiler")]
             bootstrap_jobserver: None,
-            #[cfg(all(feature = "installed", feature = "compiler"))]
-            sdk_input: Mutex::new(None),
         }),
             #[cfg(feature = "compiler")]
             borrow_solve_observer: None,
@@ -668,15 +664,6 @@ impl Compiler {
         self
     }
     pub fn max_parameter_bytes(&self) -> u32 { self.max_parameter_bytes }
-    #[cfg(all(feature = "installed", feature = "compiler"))]
-    pub(crate) fn installed_sdk(&self) -> io::Result<Arc<crate::object::InstalledSdk>> {
-        let mut input = self.resources.sdk_input.lock().unwrap();
-        let sdk = match &mut *input {
-            Some(sdk) => sdk,
-            empty => empty.insert(Arc::new(crate::object::InstalledSdk::open()?)),
-        };
-        Ok(Arc::clone(sdk))
-    }
     fn with_lease(&self, semaphore: *mut c_void, slot: usize) -> Worker {
         Worker { permit: Arc::new(Permit {
             compiler: self.clone(),
@@ -730,29 +717,6 @@ pub(crate) fn diagnostic(path: &std::path::Path, error: io::Error) -> crate::ast
 }
 impl Worker {
     pub(crate) fn compiler(&self) -> &Compiler { &self.permit.compiler }
-    #[cfg(all(feature = "compiler", not(feature = "installed")))]
-    pub(crate) fn runtime_cargo(
-        &self, request: crate::object::RuntimeCargoRequest<'_>,
-    ) -> crate::file_bytes::ProcessOutput {
-        unsafe extern "C" {
-            #[link_name = "bootstrap.runtime_report::launch_runtime_cargo"]
-            fn launch(
-                request: crate::object::RuntimeCargoRequest<'_>, jobs: usize, mask: usize, group: u16,
-            ) -> crate::file_bytes::ProcessOutput;
-        }
-
-        let processor = self.processor();
-        let compiler = self.compiler();
-        let mut helpers = Vec::new();
-        if processor.is_none() && compiler.resources.bootstrap_jobserver.is_none() {
-            helpers.extend(std::iter::from_fn(|| compiler.try_worker()));
-        }
-        let (mask, group) = processor.map_or((0, 0), |p| (p.mask, p.group));
-        let output = unsafe { launch(request, 1 + helpers.len(), mask, group) };
-        drop(helpers);
-        output
-    }
-
     fn processor(&self) -> Option<AssignedProcessor> {
         let processor = unsafe { compiler_lease_processor(self.permit.lease.get()) };
         (processor.mask != 0).then_some(processor)

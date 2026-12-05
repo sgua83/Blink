@@ -220,20 +220,6 @@ extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u3
     return digest_matches(bytes, expected);
 }
 
-extern "C" u32 matches_object_reuse(DigestField declarations, u64 count, u32 imported, ReferenceHost host, ObjectReuse reuse) on cpu
-    requires nonzero(host.next_symbol)
-    requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
-    requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
-    requires nonzero(host.type_set_names.visible) requires nonzero(reuse.load_runtime) {
-    if (!matches_dependency_reuse(declarations, count, imported, host, reuse.imports)) { return 0; }
-    if (address_bits(reuse.runtime) == 0u64) { return 1; }
-    array<u8,32> digest = array<u8,32>(u8(0));
-    address bytes = address_of(digest[0]);
-    if (reuse.load_runtime(reuse.context, bytes) == 0) { return 0; }
-    return digest_matches(bytes, reuse.runtime) ? 1 : 0;
-}
-
 SourceScope interface_scope(NameBytes name, DigestField root) on cpu {
     return compare_name(name, NameBytes(root.bytes, root.length)) == 0 ? SourceScope::Full : SourceScope::Preamble;
 }

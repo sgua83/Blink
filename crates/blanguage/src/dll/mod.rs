@@ -92,7 +92,7 @@ pub fn compile_object(program: &ExecutableProgram, prefix: &str) -> Result<crate
 }
 impl crate::Compiler {
     pub fn compile_dll(&self, program: &ExecutableProgram, prefix: &str) -> Result<crate::object::Object> {
-        self.execute(|worker| compile_in(worker, program, prefix, None).map(|(object, _)| object).map_err(|error| error.to_string()))
+        self.execute(|worker| compile_in(worker, program, prefix).map_err(|error| error.to_string()))
             .map_err(|error| std::io::Error::other(error.to_string()).into())
     }
 }
@@ -100,8 +100,7 @@ pub(crate) fn compile_in(
     worker: &crate::compiler::Worker,
     program: &ExecutableProgram,
     prefix: &str,
-    libraries: Option<crate::object::RuntimeLibraries>,
-) -> Result<(crate::object::Object, Option<[u8; 32]>)> {
+) -> Result<crate::object::Object> {
     let prefix = identifier(prefix)?;
     let (header, binding, dataset_addresses, uniforms) = interface(program, prefix)?;
     let mut functions = Vec::new();
@@ -146,7 +145,7 @@ pub(crate) fn compile_in(
     if let Some(resource) = &resources {
         exports.push(resource.symbol().to_owned());
     }
-    let (archive, native) = crate::object::compile_archive(entry, exports, true, worker, libraries)?;
+    let archive = crate::object::compile_archive(entry, exports, true);
     let mut object = crate::object::Object {
         name: program.name().into(),
         kind: crate::object::Kind::Library {
@@ -167,7 +166,7 @@ pub(crate) fn compile_in(
         definition: crate::object::Definition { name, section, value, function: true },
         contract: Vec::new(),
     }));
-    Ok((object, native))
+    Ok(object)
 }
 /// SDK 现有构建 API 组合正式编译与链接；C/C++ 和 Rust 的 DLL ABI 保持。
 pub fn build(program: &ExecutableProgram, output: &Path) -> Result<()> {

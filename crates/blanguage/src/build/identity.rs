@@ -1,5 +1,5 @@
 //! 构建输入只交接已消费的声明与实际实现；COFF和入口映像共用同一编码。
-use super::{ByteField, UsedDeclarations, UsedDeclarationIter, hash, Result};
+use super::{ByteField, UsedDeclarations, UsedDeclarationIter, Result};
 use crate::{frontend::declarations::{ResolutionCatalog, import_name}, names::Bytes};
 use std::{ffi::c_void, io::Error, ptr};
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -267,41 +267,19 @@ where
     digest
 }
 
-#[repr(C)]
-struct ObjectReuse {
-    imports: *const [u8; 32],
-    runtime: *const [u8; 32],
-    context: *mut c_void,
-    load_runtime: unsafe extern "C" fn(*mut c_void, &mut [u8; 32]) -> u32,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.build_dependencies::matches_dependency_reuse"]
     fn matches_dependency_reuse(declarations: ByteField, count: usize, imported: u32, host: ReferenceHost<'_>, expected: &[u8; 32]) -> bool;
-    #[link_name = "bootstrap.build_dependencies::matches_object_reuse"]
-    fn matches_object_reuse(declarations: ByteField, count: usize, imported: u32, host: ReferenceHost<'_>, reuse: ObjectReuse) -> u32;
-}
-
-struct RuntimeDigest<'a> {
-    load: &'a mut dyn FnMut() -> Result<[u8; 32]>,
-    error: Option<Box<dyn std::error::Error + Send + Sync>>,
-}
-
-unsafe extern "C" fn load_runtime_digest(context: *mut c_void, digest: &mut [u8; 32]) -> u32 {
-    let runtime = unsafe { &mut *context.cast::<RuntimeDigest<'_>>() };
-    match (runtime.load)() {
-        Ok(value) => {
-            *digest = value;
-            1
-        }
-        Err(error) => {
-            runtime.error = Some(error);
-            0
-        }
-    }
 }
 
 impl ReuseInputs<'_> {
+    pub(super) fn matches_object<'symbol>(
+        &self, declarations: &crate::Declarations, imported: Option<&crate::module::Imports>,
+        symbols: impl Iterator<Item = &'symbol str>,
+    ) -> bool {
+        self.native.is_none() && self.matches_entry(declarations, imported, symbols)
+    }
+
     pub(super) fn matches_entry<'symbol>(
         &self, declarations: &crate::Declarations, imported: Option<&crate::module::Imports>,
         symbols: impl Iterator<Item = &'symbol str>,
@@ -310,24 +288,6 @@ impl ReuseInputs<'_> {
         let mut symbols = symbols;
         let host = reference_host(&sources, &mut symbols);
         unsafe { matches_dependency_reuse(self.declarations.into(), self.declaration_count, u32::from(imported.is_some()), host, self.imports) }
-    }
-
-    pub(super) fn matches_object<'symbol>(
-        &self, declarations: &crate::Declarations, imported: Option<&crate::module::Imports>,
-        symbols: impl IntoIterator<Item = &'symbol str>, mut load_runtime: impl FnMut() -> Result<[u8; 32]>,
-    ) -> Result<bool> {
-        let sources = ReferenceSources { declarations, imported };
-        let mut symbols = symbols.into_iter();
-        let host = reference_host(&sources, &mut symbols);
-        let mut runtime = RuntimeDigest { load: &mut load_runtime, error: None };
-        let reuse = ObjectReuse {
-            imports: self.imports,
-            runtime: self.native.map_or(ptr::null(), ptr::from_ref),
-            context: ptr::from_mut(&mut runtime).cast(),
-            load_runtime: load_runtime_digest,
-        };
-        let matches = unsafe { matches_object_reuse(self.declarations.into(), self.declaration_count, u32::from(imported.is_some()), host, reuse) };
-        runtime.error.map_or(Ok(matches != 0), Err)
     }
 }
 

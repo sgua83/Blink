@@ -1,4 +1,4 @@
-//! 编译完成的 Windows x64 COFF 目标文件；机器码、重定位和运行库均在编译阶段确定。
+//! 编译完成的 Windows x64 COFF 目标文件；机器码、重定位及运行库依赖在编译阶段确定。
 mod archive;
 mod static_library;
 pub use static_library::{Input, archive};
@@ -10,9 +10,8 @@ pub(crate) mod stack;
 pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::ReadBuild as CoffBuildInputs;
 pub(crate) use coff::facts::Layout as CodeLayout;
-pub(crate) use archive::{compile as compile_archive, encode_dll_entry, runtime_libraries, EntryArchive, RuntimeLibraries};
-#[cfg(not(feature = "installed"))]
-pub(crate) use archive::RuntimeCargoRequest;
+pub(crate) use archive::{compile as compile_archive, encode_dll_entry, EntryArchive};
+pub(crate) const RUNTIME_PACKAGE: &str = "BlinkRuntime";
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) use archive::InstalledSdk;
 use crate::native::{NativeCode, NativeSymbol};

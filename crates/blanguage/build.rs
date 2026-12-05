@@ -158,7 +158,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     jobs.push(collective);
     let compiler_start = jobs.len();
     if compiler {
-        println!("cargo:rustc-env=BLINK_BUILT_VALUE_ARCHIVE={}", value_archive.display());
         println!("cargo:rerun-if-changed=src/bootstrap");
         println!("cargo:rerun-if-changed=../../library/blink");
         let unicode = jobs.len();
@@ -275,9 +274,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 }
                 "artifact_publish" => {
                     &["path_core", "ast_storage", "host_file", "metadata", "names"]
-                }
-                "runtime_report" => {
-                    &["artifact_buffer", "artifact_encoding", "ast_storage", "build_digest", "host_file", "host_sdk", "path_core", "text_core", "unicode_scalar"]
                 }
                 "metadata_read" => &["coff_read"],
                 "bindings" => &["names"],
@@ -591,14 +587,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compiler = env::var_os("CARGO_FEATURE_COMPILER").is_some();
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=blink_value_format");
-    if !compiler {
-        println!("cargo:rerun-if-env-changed=BLINK_DEVELOPMENT_VALUE_ARCHIVE");
-        if let Some(archive) = env::var_os("BLINK_DEVELOPMENT_VALUE_ARCHIVE") {
-            let archive = Path::new(&archive);
-            println!("cargo:rerun-if-changed={}", archive.display());
-            fs::copy(archive, out.join("blink_value_format.lib"))?;
-            return Ok(());
-        }
-    }
     native_modules(&out, compiler)
 }
