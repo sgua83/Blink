@@ -14,17 +14,13 @@ pub(super) struct ColorLayout {
 #[repr(C)]
 pub(super) struct Allocation {
     pub(super) positions: ColorPositions,
-    layout: ColorLayout,
+    pub(super) layout: ColorLayout,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ColorPositions {
     rows: Span,
     registers: usize,
-}
-pub(super) struct PacketAllocation {
-    pub(super) positions: ColorPositions,
-    layout: ColorLayout,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -36,7 +32,7 @@ pub(super) struct SavedLayout {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct FrameSaveLayout {
     saved: SavedLayout,
     count: usize,
@@ -169,6 +165,10 @@ impl Graph {
             unsafe { graph_phase_interference(self.state, Span::slice(&phase.live_in)); }
         }
     }
+
+    pub(super) fn into_state(self) -> *mut c_void {
+        std::mem::ManuallyDrop::new(self).state
+    }
 }
 
 impl Drop for Graph {
@@ -218,17 +218,6 @@ impl Drop for Allocation {
         unsafe { color_places_drop(self.positions.rows) };
     }
 }
-impl PacketAllocation {
-    // The result transfers the B color table and all its initialized rows.
-    pub(super) unsafe fn from_b(registers: usize, locations: Span, layout: ColorLayout) -> Self {
-        Self { positions: ColorPositions { rows: locations, registers }, layout }
-    }
-}
-impl Drop for PacketAllocation {
-    fn drop(&mut self) {
-        unsafe { color_places_drop(self.positions.rows) };
-    }
-}
 impl Frame {
     pub fn layout_tile(
         &mut self, allocation: &Allocation, registers: &[Scalar], locals: &BTreeMap<usize, Ty>,
@@ -254,13 +243,18 @@ impl Frame {
         self.tile_private
     }
 
-    pub fn new(scalar: &Allocation, packet: Option<&PacketAllocation>) -> Self {
-        let packet_layout = packet.map_or(ColorLayout::default(), |allocation| allocation.layout);
+    pub(super) fn empty() -> Self {
         Self {
-            storage: unsafe { frame_save_layout(scalar.layout, packet_layout) },
+            storage: FrameSaveLayout::default(),
             tile_shared: Vec::new(),
             tile_private: Span::EMPTY,
         }
+    }
+
+    pub fn new(scalar: &Allocation) -> Self {
+        let mut frame = Self::empty();
+        frame.storage = unsafe { frame_save_layout(scalar.layout, ColorLayout::default()) };
+        frame
     }
 }
 impl Drop for Frame {

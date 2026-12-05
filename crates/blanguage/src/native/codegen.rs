@@ -3,11 +3,9 @@ use crate::ir::*;
 use super::{BufferAddress,NativeCode,NativeSymbol,Relocation,ContinuationCode,ProgramImage,RangeResult,SortCode,StageCode};
 #[path="allocation.rs"]
 mod allocation;
-use allocation::{Allocation, Frame, PacketAllocation};
+use allocation::{Allocation, Frame};
 #[path="operands.rs"]
 mod operands;
-#[path="packet.rs"]
-mod packet;
 #[path="program.rs"]
 pub(crate) mod program;
 pub use program::{compile_program, emit};
@@ -548,8 +546,8 @@ unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::finish_tail"]
     fn finish_tail(end: usize, stack_bytes: u32, probe: usize, literals: &LiteralUses, operations: Span, prolog: u8,
         context: *mut NativeLeaf, host: TailHost) -> CodeTail;
-    #[link_name = "bootstrap.x64_instruction::emit_map_range"]
-    fn emit_map_range(input: MapRangeInput, host: MapRangeHost) -> RangeBodyProduct;
+    #[link_name = "bootstrap.native_entries::emit_map_entry"]
+    fn emit_map_entry(input: MapRangeInput, host: MapRangeHost, source: MapEntrySource) -> RangeBodyProduct;
 }
 
 #[repr(C)]
@@ -656,7 +654,7 @@ struct Emitter<'a> {
 impl<'a> Emitter<'a> {
     fn entry(registers: &'a [Scalar], allocation: Allocation, function_abi: Option<super::FunctionAbi>,
         textures: &'a [TextureBinding], buffer_count: usize) -> Self {
-        let frame = Frame::new(&allocation, None);
+        let frame = Frame::new(&allocation);
         Self {
             code: Vec::new(), relocations: Vec::new(), calls: Vec::new(),
             unwind: Vec::new(), prolog: 0, probe: 0, literals: LiteralUses::default(),
@@ -717,7 +715,6 @@ impl<'a> Emitter<'a> {
 struct MapRangeInput {
     code: Span,
     inputs: Span,
-    packet: *const packet::PlanView,
     phase_count: usize,
     binding: usize,
     word: u32,
@@ -725,6 +722,14 @@ struct MapRangeInput {
     tile_scope: u32,
     storage: allocation::FrameSaveLayout,
     data_end: u64,
+}
+
+#[repr(C)]
+struct MapEntrySource {
+    graph: MapRangeSlot,
+    scalar: allocation::ColorLayout,
+    strides: Span,
+    written: Span,
 }
 
 #[repr(C)]
@@ -817,16 +822,12 @@ fn emit_map(
     let phases = if tile_scope { TilePhase::from_code(&code) } else { Vec::new() };
     graph.tile_interference(&phases);
     let allocation = Allocation::new(&stage.locals, &mut graph, tile_scope);
-    let packet = packet::Plan::new(program, stage, &code, &registers, tile_scope, &graph);
-    drop(graph);
-    let mut frame_layout = Frame::new(
-        &allocation,
-        packet.as_ref().map(|(_, allocation)| allocation),
-    );
-    let data_end = if tile_scope {
-        frame_layout.layout_tile(&allocation, &registers, &stage.locals, workgroup, &phases, layout)
+    let (frame, data_end) = if tile_scope {
+        let mut frame = Frame::new(&allocation);
+        let end = frame.layout_tile(&allocation, &registers, &stage.locals, workgroup, &phases, layout);
+        (frame, end)
     } else {
-        frame_layout.storage.end
+        (Frame::empty(), 0)
     };
     let mut e = Emitter {
         tile_reads: Span::slice(reads),
@@ -849,28 +850,31 @@ fn emit_map(
         buffer_count: program.buffers.len(),
         textures: &program.textures,
         allocation,
-        frame: frame_layout,
+        frame,
     };
     let (binding, word, selected) = stage.selection.map_or((0, 0, 0), |selection| {
         (selection.binding, selection.word, 1)
     });
-    let packet_input = packet.as_ref().map(|(plan, allocation)| plan.view(allocation));
     let input = MapRangeInput {
         code: Span::slice(&code),
         inputs: Span::slice(inputs),
         phase_count: phases.len(),
-        packet: packet_input.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         binding, word, selected, tile_scope: u32::from(tile_scope),
         storage: e.frame.storage, data_end,
     };
     let emitter = std::ptr::from_mut(&mut e).cast();
     let emitted = unsafe {
-        emit_map_range(input, MapRangeHost {
+        emit_map_entry(input, MapRangeHost {
             emitter,
             plan: std::ptr::from_ref(&phases).cast(),
             frame: RANGE_FRAME_HOST,
             scalar: ScalarHost::new(emitter),
             phase: map_range_phase,
+        }, MapEntrySource {
+            graph: graph.into_state(),
+            scalar: e.allocation.layout,
+            strides: Span::field(&program.buffers, |buffer| &buffer.stride),
+            written: Span::slice(&stage.writes),
         })
     };
     emitted.finish(e, "原生 tile 栈帧超过 x64 范围函数 ABI")

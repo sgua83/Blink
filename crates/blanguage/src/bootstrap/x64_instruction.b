@@ -6073,29 +6073,38 @@ extern "C" u32 packet_plan_mark_operand(address bytes,u64 reg) on cpu {
     packet_plan_set_byte(bytes,reg,packet_plan_byte(bytes,reg)|u8(2));return 1;
 }
 
-address packet_plan_instruction(Span code, u64 index) on cpu {
+address packet_span_at(Span code, u64 index) on cpu {
     return unsafe_address(address_bits(code.data) + index * u64(code.stride));
 }
 
-PacketPlanFlow packet_plan_uniform_block(address context, Span code, PacketPlanHeader header,
+bool packet_writes_binding(Span written, usize binding) on cpu {
+    usize index = 0u64;
+    while (index < written.count) {
+        if (unsafe_position<usize>(packet_span_at(written, index)) == binding) { return true; }
+        index += 1u64;
+    }
+    return false;
+}
+
+PacketPlanFlow packet_plan_uniform_block(Span code, PacketPlanHeader header,
     PacketPlanState state, address definitions, bool record, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.written) {
+    requires nonzero(host.ir.inspect) {
     PacketPlanFlow flow = packet_plan_no_flow();
     flow.next = state;
     u64 index = 0u64;
     while (index < code.count && address_bits(flow.next.bytes) != 0u64) {
         PacketPlanState current = flow.next;
-        View value = host.ir.inspect(Node(packet_plan_instruction(code, index), N_INSTRUCTION));
+        View value = host.ir.inspect(Node(packet_span_at(code, index), N_INSTRUCTION));
         index += 1u64;
         PacketPlanFlow step;
         if (value.tag == OP_BRANCH) {
-            PacketPlanFlow yes = packet_plan_uniform_block(context, value.first, header, packet_plan_clone(current), definitions, record, host);
-            PacketPlanFlow no = packet_plan_uniform_block(context, value.second, header, current, definitions, record, host);
+            PacketPlanFlow yes = packet_plan_uniform_block(value.first, header, packet_plan_clone(current), definitions, record, host);
+            PacketPlanFlow no = packet_plan_uniform_block(value.second, header, current, definitions, record, host);
             step = packet_plan_join(yes, no);
         } else if (value.tag == OP_LOOP_VALUE) {
-            step = packet_plan_loop(context, value.first, value.second, header, current, definitions, record, host);
+            step = packet_plan_loop(value.first, value.second, header, current, definitions, record, host);
         } else if (value.tag == OP_SCOPE) {
-            step = packet_plan_uniform_block(context, value.first, header, current, definitions, record, host);
+            step = packet_plan_uniform_block(value.first, header, current, definitions, record, host);
             step.next = packet_plan_merge(step.next, step.exits);
             step.exits = packet_plan_empty();
         } else if (value.tag == OP_BREAK_VALUE) {
@@ -6113,7 +6122,7 @@ PacketPlanFlow packet_plan_uniform_block(address context, Span code, PacketPlanH
         } else {
             u32 uniform = 0;
             if (value.tag == OP_LOAD) {
-                uniform = host.written(context, value.b) == 0 && packet_plan_byte(current.bytes, value.c) != u8(0) ? 1 : 0;
+                uniform = !packet_writes_binding(host.written, value.b) && packet_plan_byte(current.bytes, value.c) != u8(0) ? 1 : 0;
             } else if (value.tag == OP_LOAD_LOCAL) {
                 uniform = u32(packet_plan_byte(current.bytes, header.registers + value.b));
             } else if (value.tag != OP_INDEX_VALUE) {
@@ -6141,15 +6150,15 @@ PacketPlanFlow packet_plan_uniform_block(address context, Span code, PacketPlanH
     }
     return flow;
 }
-PacketPlanFlow packet_plan_loop(address context,Span condition,Span body,PacketPlanHeader header,
+PacketPlanFlow packet_plan_loop(Span condition,Span body,PacketPlanHeader header,
     PacketPlanState entry,address definitions,bool record,PacketPlanHost host) on cpu 
-    requires nonzero(host.ir.inspect) requires nonzero(host.written) {
+    requires nonzero(host.ir.inspect) {
     PacketPlanState fixed=packet_plan_clone(entry);
     while(true){
-        PacketPlanFlow condition_flow=packet_plan_uniform_block(context,condition,header,packet_plan_clone(fixed),definitions,false,host);
+        PacketPlanFlow condition_flow=packet_plan_uniform_block(condition,header,packet_plan_clone(fixed),definitions,false,host);
         PacketPlanFlow body_flow=packet_plan_no_flow();
         if(address_bits(condition_flow.next.bytes)!=0u64){
-            body_flow=packet_plan_uniform_block(context,body,header,packet_plan_clone(condition_flow.next),definitions,false,host);
+            body_flow=packet_plan_uniform_block(body,header,packet_plan_clone(condition_flow.next),definitions,false,host);
         }
         PacketPlanState back=packet_plan_merge(body_flow.next,body_flow.continues);
         body_flow.next=packet_plan_empty();body_flow.continues=packet_plan_empty();
@@ -6168,10 +6177,10 @@ PacketPlanFlow packet_plan_loop(address context,Span condition,Span body,PacketP
         packet_plan_release_flow(body_flow);
     }
     packet_plan_release(entry);
-    PacketPlanFlow condition_flow=packet_plan_uniform_block(context,condition,header,fixed,definitions,record,host);
+    PacketPlanFlow condition_flow=packet_plan_uniform_block(condition,header,fixed,definitions,record,host);
     PacketPlanFlow body_flow=packet_plan_no_flow();
     if(address_bits(condition_flow.next.bytes)!=0u64){
-        body_flow=packet_plan_uniform_block(context,body,header,packet_plan_clone(condition_flow.next),definitions,record,host);
+        body_flow=packet_plan_uniform_block(body,header,packet_plan_clone(condition_flow.next),definitions,record,host);
     }
     condition_flow.next=packet_plan_merge(condition_flow.next,body_flow.breaks);body_flow.breaks=packet_plan_empty();
     condition_flow.exits=packet_plan_merge(condition_flow.exits,body_flow.exits);body_flow.exits=packet_plan_empty();
@@ -6180,7 +6189,7 @@ PacketPlanFlow packet_plan_loop(address context,Span condition,Span body,PacketP
 void packet_plan_uses(Span code, address uses, Host ir) on cpu requires nonzero(ir.inspect) {
     u64 index = 0u64;
     while (index < code.count) {
-        View value = ir.inspect(Node(packet_plan_instruction(code, index), N_INSTRUCTION));
+        View value = ir.inspect(Node(packet_span_at(code, index), N_INSTRUCTION));
         if (value.tag == OP_INDEX_VALUE) {
             packet_plan_set_byte(uses, value.a, packet_plan_byte(uses, value.a) | u8(1));
         } else if (value.tag == OP_STORE) {
@@ -6215,12 +6224,12 @@ usize packet_plan_slot(inout PacketPlanRecords records) on cpu {
     return index;
 }
 
-bool packet_plan_build(address context, Span code, PacketPlanHeader header, address uniform, address uses,
+bool packet_plan_build(Span code, PacketPlanHeader header, address uniform, address uses,
     inout PacketPlanRecords records, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) {
+    requires nonzero(host.ir.inspect) {
     u64 index = 0u64;
     while(index<code.count){
-        address instruction = packet_plan_instruction(code, index);
+        address instruction = packet_span_at(code, index);
         View value = host.ir.inspect(Node(instruction, N_INSTRUCTION));
         PacketPlanDecision decision=PacketPlanDecision(PacketPlanOperation::Constant,0,PacketAddress::Unsupported,PacketViewAddress::Unsupported,PacketMathOperation::Sqrt);
         bool children = value.tag == OP_BRANCH || value.tag == OP_LOOP_VALUE || value.tag == OP_SCOPE;
@@ -6232,7 +6241,10 @@ bool packet_plan_build(address context, Span code, PacketPlanHeader header, addr
         }else if(value.tag==OP_STORE_LOCAL){decision.operation=PacketPlanOperation::LocalStore;
         }else if(value.tag==OP_LOAD){
             decision.operation=PacketPlanOperation::Load;
-            decision.dataset=packet_dataset_address(host.stride(context,value.b),u32(value.d),header.selected!=0,host.written(context,value.b)!=0,(packet_plan_byte(uses,value.c)&u8(1))!=u8(0),packet_plan_byte(uniform,value.c)!=u8(0));
+            u32 stride = unsafe_position<u32>(packet_span_at(host.strides, value.b));
+            decision.dataset = packet_dataset_address(stride, u32(value.d), header.selected != 0,
+                packet_writes_binding(host.written, value.b), (packet_plan_byte(uses, value.c) & u8(1)) != u8(0),
+                packet_plan_byte(uniform, value.c) != u8(0));
             if(decision.dataset==PacketAddress::Unsupported){return false;}
         }else if(value.tag==OP_VIEW_LOAD){
             decision.operation=PacketPlanOperation::ViewLoad;
@@ -6241,7 +6253,9 @@ bool packet_plan_build(address context, Span code, PacketPlanHeader header, addr
             if(decision.view==PacketViewAddress::Unsupported){return false;}
         }else if(value.tag==OP_STORE){
             decision.operation=PacketPlanOperation::Store;
-            decision.dataset=packet_dataset_address(host.stride(context,value.a),u32(value.c),header.selected!=0,true,(packet_plan_byte(uses,value.b)&u8(1))!=u8(0),false);
+            u32 stride = unsafe_position<u32>(packet_span_at(host.strides, value.a));
+            decision.dataset = packet_dataset_address(stride, u32(value.c), header.selected != 0, true,
+                (packet_plan_byte(uses, value.b) & u8(1)) != u8(0), false);
             if(decision.dataset==PacketAddress::Unsupported){return false;}
         }else if(value.tag==OP_UNARY){decision.operation=PacketPlanOperation::Unary;
         }else if(value.tag==OP_BINARY){decision.operation=PacketPlanOperation::Binary;decision.uniform_count=packet_plan_byte(uniform,value.c)!=u8(0)?1:0;
@@ -6267,11 +6281,11 @@ bool packet_plan_build(address context, Span code, PacketPlanHeader header, addr
         usize second_count = 0u64;
         if (children) {
             usize first_start = records.count;
-            if (!packet_plan_build(context, value.first, header, uniform, uses, records, host)) { return false; }
+            if (!packet_plan_build(value.first, header, uniform, uses, records, host)) { return false; }
             first_count = records.count - first_start;
             if (value.tag != OP_SCOPE) {
                 usize second_start = records.count;
-                if (!packet_plan_build(context, value.second, header, uniform, uses, records, host)) { return false; }
+                if (!packet_plan_build(value.second, header, uniform, uses, records, host)) { return false; }
                 second_count = records.count - second_start;
             }
         }
@@ -6285,11 +6299,11 @@ extern "C" void packet_plan_drop(Span plan) on cpu {
     if (address_bits(plan.data) != 0u64) { HeapFree(GetProcessHeap(), 0, plan.data); }
 }
 
-bool packet_plan(address context, Span code, PacketPlanHeader header, address output, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) {
+bool packet_plan(Span code, PacketPlanHeader header, address output, PacketPlanHost host) on cpu
+    requires nonzero(host.ir.inspect) {
     PacketPlanState definitions = packet_plan_state(header.registers, HEAP_ZERO_MEMORY);
     PacketPlanState state = packet_plan_state(header.slots, HEAP_ZERO_MEMORY);
-    PacketPlanFlow flow = packet_plan_uniform_block(context, code, header, state, definitions.bytes, true, host);
+    PacketPlanFlow flow = packet_plan_uniform_block(code, header, state, definitions.bytes, true, host);
     packet_plan_release_flow(flow);
     u64 index = 0u64;
     while (index < header.registers) {
@@ -6299,7 +6313,7 @@ bool packet_plan(address context, Span code, PacketPlanHeader header, address ou
     PacketPlanState uses = packet_plan_state(header.registers, HEAP_ZERO_MEMORY);
     packet_plan_uses(code, uses.bytes, host.ir);
     PacketPlanRecords records = PacketPlanRecords(unsafe_address(0u64), 0u64, 0u64);
-    bool valid = packet_plan_build(context, code, header, definitions.bytes, uses.bytes, records, host);
+    bool valid = packet_plan_build(code, header, definitions.bytes, uses.bytes, records, host);
     packet_plan_release(definitions);
     Span plan = Span(records.data, records.count, size_of<PacketBodyStep>());
     if (!valid) {
@@ -6664,7 +6678,8 @@ u64 close_map_loop(MapRangeHost host, u64 begin, u64 exit_field, u64 skip_field,
     return range.end;
 }
 
-void emit_map_packet(MapRangeInput input, MapRangeHost host, ControlTargets targets, u32 data, u32 stride) on cpu
+void emit_map_packet(MapRangeInput input, MapRangeHost host, ControlTargets targets, u32 data, u32 stride,
+    PacketPlanView plan) on cpu
     requires nonzero(host.scalar.addresses.values.ir.inspect)
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
@@ -6691,7 +6706,6 @@ void emit_map_packet(MapRangeInput input, MapRangeHost host, ControlTargets targ
         map_range_part(host, ParallelRangeKind::PacketBounds, begin, end);
         tail = end - 4u64;
     }
-    PacketPlanView plan = unsafe_position<PacketPlanView>(input.packet);
     PacketLayout layout = PacketLayout(input.selected, host.scalar.tile.stack_end,
         host.scalar.addresses.buffer_bytes, host.scalar.addresses.stride_field);
     emit_native_body<1>(host.emitter, plan.code, targets, host.scalar, PacketOperands(plan.positions, layout));
@@ -6811,7 +6825,7 @@ u64 finish_range_frame(u32 frame, FrameSaveLayout storage, u64 exits, address co
     return end;
 }
 
-extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host) on cpu
+RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host, address packet) on cpu
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
 
     requires nonzero(host.phase)
@@ -6823,8 +6837,8 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.references.print) requires nonzero(host.scalar.references.direct_call)
     requires nonzero(host.scalar.references.indirect_call)
     requires nonzero(host.scalar.tile.observe) {
-    bool packet = input.packet != address();
-    u64 bytes = range_frame_bytes(input.data_end, packet && input.selected != 0);
+    bool has_packet = packet != address();
+    u64 bytes = range_frame_bytes(input.data_end, has_packet && input.selected != 0);
     if (bytes > 2147483647u64) { return RangeBodyProduct(0, 0, 1); }
     u32 frame = u32(bytes);
     u64 exits = 0u64;
@@ -6833,7 +6847,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     map_range_detail(host, 0u64, entry.end, usize(0), frame, ParallelRangeKind::Enter);
     u32 data = u32(input.binding) * host.scalar.addresses.buffer_bytes;
     u32 stride = data + host.scalar.addresses.stride_field;
-    if (packet) { emit_map_packet(input, host, targets, data, stride); }
+    if (has_packet) { emit_map_packet(input, host, targets, data, stride, unsafe_position<PacketPlanView>(packet)); }
 
     NativeCodeBuffer buffer = host.scalar.reserve(host.emitter, 64u64);
     ScalarRangePrefix prefix = scalar_range_prefix(buffer.image, buffer.end, input.selected, data, stride, input.word);

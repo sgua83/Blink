@@ -564,14 +564,14 @@ struct PacketPlanState {address bytes;u64 count;};
 struct PacketPlanFlow {PacketPlanState next;PacketPlanState breaks;PacketPlanState continues;PacketPlanState exits;};
 struct PacketPlanHost {
     Host ir;
-    cfn<u32,address,usize> stride;
-    cfn<u32,address,usize> written;
+    Span strides;
+    Span written;
     address registers;
 };
 struct PacketPlanProduct { Span code; Span uses; };
 // Coloring consumes the uses. The code borrows the original instructions through emission.
-bool packet_plan(address context, Span code, PacketPlanHeader header, address output, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written);
+bool packet_plan(Span code, PacketPlanHeader header, address output, PacketPlanHost host) on cpu
+    requires nonzero(host.ir.inspect);
 extern "C" void packet_plan_drop(Span plan) on cpu;
 extern "C" u32 packet_plan_uniform_operand(address bytes,u64 reg) on cpu;
 extern "C" u32 packet_plan_mark_operand(address bytes,u64 reg) on cpu;
@@ -653,7 +653,6 @@ struct ScalarValueEncoding {
 struct MapRangeInput {
     Span code;
     Span inputs;
-    address packet; // Optional PacketPlanView loan for this range.
     u64 phase_count;
     usize binding;
     u32 word;
@@ -740,7 +739,7 @@ struct MapRangeHost {
 };
 
 // The frame, range body and phase steps write to the same emitter.
-extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host) on cpu
+RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host, address packet) on cpu
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
     requires nonzero(host.phase)
     requires nonzero(host.scalar.addresses.values.ir.inspect)

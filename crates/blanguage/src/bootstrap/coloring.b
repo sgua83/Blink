@@ -427,23 +427,22 @@ extern "C" ScalarAllocation finish_scalar(address graph,u32 mode,address locals,
     return ScalarAllocation(positions,layout);
 }
 
-struct PreparedPacket { Span code; Span places; ColorLayout layout; };
-
-extern "C" bool prepare_packet(address graph, address context, Span code, PacketStage stage, address output, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) {
-    if (stage.tile != 0 || stage.writes == 0 || (unsafe_position<GraphData>(graph).scalar_widths | 32) != 32) {
+bool prepare_packet(address graph, Span code, u32 tile, u32 selected, address output, PacketPlanHost host) on cpu
+    requires nonzero(host.ir.inspect) {
+    if (tile != 0 || host.written.count == 0u64 || (unsafe_position<GraphData>(graph).scalar_widths | 32) != 32) {
         return false;
     }
     u64 count = unsafe_position<GraphData>(graph).count;
-    PacketPlanHeader header = PacketPlanHeader(unsafe_position<GraphData>(graph).registers, count, stage.selected);
+    PacketPlanHeader header = PacketPlanHeader(unsafe_position<GraphData>(graph).registers, count, selected);
     Span empty = Span(address(), 0u64, 0u64);
     PacketPlanProduct plan = PacketPlanProduct(empty, empty);
-    if (!packet_plan(context, code, header, address_of(plan), host)) { return false; }
+    if (!packet_plan(code, header, address_of(plan), host)) { return false; }
 
     address places = HeapAlloc(GetProcessHeap(), HEAP_GENERATE_EXCEPTIONS, count * size_of<ColorPlace>());
     ColorLayout layout = color_locations(graph, places, 2, plan.uses);
     release_graph_memory(plan.uses.data);
-    unsafe_position<PreparedPacket>(output) = PreparedPacket(plan.code, Span(places, count, size_of<ColorPlace>()), layout);
+    ColorPositions positions = ColorPositions(Span(places, count, size_of<ColorPlace>()), header.registers);
+    unsafe_position<PreparedPacket>(output) = PreparedPacket(PacketPlanView(plan.code, positions), layout);
     return true;
 }
 

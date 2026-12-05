@@ -282,7 +282,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "ir_sdk_resources" => &["ir_dataflow", "shared_ir_dataflow", "shared_type_layout", "builtin_type"],
                 "ir_return_alias" => &["ir_dataflow", "shared_ir_dataflow"],
                 "shader_requirements" => &["shared_type_layout", "shared_ir_dataflow", "names"],
-                "native_entries" => &["coloring", "cpu_range", "private_liveness", "private_slots"],
+                "native_entries" => &["coloring", "cpu_range", "frame_layout", "private_liveness", "private_slots", "x64_instruction"],
                 "cpu_range" => &["shared_ir_dataflow"],
                 "x64_instruction" => &["shared_ir_dataflow", "scalar_values", "private_slots"],
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
