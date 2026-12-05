@@ -123,18 +123,11 @@ struct QuerySearch {
 QuerySearch query_create() on cpu {
  TraversalStack stack=TraversalStack(address(),0u64,0u64);
  OrderedTree tree=OrderedTree(address(),0u64,0u64,0u64);
- return QuerySearch(stack,stack,stack,stack,tree,PreparedConflicts(tree,tree),false);
-}
-
-void query_release_conflicts(inout QuerySearch search) on cpu {
- if(search.prepared){
-  release_prepared_conflicts(address_of(search.conflicts));
-  search.prepared=false;
- }
+ return QuerySearch(stack,stack,stack,stack,tree,PreparedConflicts(tree,tree,tree),false);
 }
 
 void query_drop_search(inout QuerySearch search) on cpu {
- query_release_conflicts(search);
+ release_prepared_conflicts(address_of(search.conflicts));
  fact_tree_clear(address_of(search.facts));
  traversal_stack_drop(search.pending);
  traversal_stack_drop(search.trail);
@@ -153,14 +146,14 @@ void query_add(inout QuerySearch search,address key) on cpu {
  if(!aliases&&search.prepared&&prepared_insert_conflict_fact(address_of(search.conflicts),key)==0){return;}
  if(fact_tree_insert(address_of(search.facts),key)==0){return;}
  RtlMoveMemory(stack_append<FactKey>(search.additions),key,size_of<FactKey>());
- if(aliases){query_release_conflicts(search);}
+ if(aliases){search.prepared=false;}
 }
 
 void query_undo(inout QuerySearch search) on cpu {
  search.additions.length-=1u64;
  let key=stack_slot(search.additions.records,search.additions.length,size_of<FactKey>());
  fact_tree_remove(address_of(search.facts),key);
- if(query_changes_aliases(key)){query_release_conflicts(search);}
+ if(query_changes_aliases(key)){search.prepared=false;}
  else if(search.prepared){prepared_remove_conflict_fact(address_of(search.conflicts),key);}
 }
 
@@ -209,8 +202,8 @@ void query_clear_search(inout QuerySearch search,address values) on cpu {
  search.pending.length=0u64;
  search.alternatives.length=0u64;
  search.additions.length=0u64;
- query_release_conflicts(search);
- fact_tree_clear(address_of(search.facts));
+ search.prepared=false;
+ ordered_tree_reset(address_of(search.facts));
 }
 
 bool propagate(inout QuerySearch search,Graph graph) on cpu {

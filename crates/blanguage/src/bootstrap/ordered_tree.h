@@ -28,6 +28,7 @@ extern "C" FactCursor ordered_tree_cursor(address owner,u64 stride) on cpu;
 extern "C" address ordered_tree_step(address owner,u64 stride,address cursor,u32 reverse) on cpu;
 
 extern "C" void fact_tree_clear(address owner) on cpu;
+void ordered_tree_reset(address owner) on cpu;
 
 extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,
     cfn<i32,address,address> compare) on cpu requires nonzero(compare);

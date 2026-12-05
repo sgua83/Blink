@@ -19,7 +19,8 @@ FactCursor fact_tree_range_view(address owner,FactBound start,FactBound end) on 
 FactCursor fact_tree_kind_range(address owner,u32 first_kind,u32 last_kind) on cpu;
 extern "C" address fact_tree_next(address owner, address cursor, u32 reverse) on cpu;
 
-extern "C" void alias_facts_build(address owner,address facts,address roots,cfn<address,address,address> lookup) on cpu
+extern "C" void alias_facts_build(address owner,address changed,address facts,address roots,
+    cfn<address,address,address> lookup) on cpu
     requires nonzero(lookup);
 extern "C" u32 alias_facts_insert(address owner,address fact,address roots,cfn<address,address,address> lookup) on cpu
     requires nonzero(lookup);

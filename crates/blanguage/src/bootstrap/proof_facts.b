@@ -245,11 +245,10 @@ u32 store_alias_fact(address owner,address key,bool seed) on cpu {
     return 1;
 }
 
-void merge_alias_run(inout OrderedTree ordered,inout OrderedTree changed) on cpu {
+void merge_alias_run(inout OrderedTree ordered,address source) on cpu {
     let stride = size_of<AliasFactCell>();
-    let total = ordered.count + changed.count;
+    let total = ordered.count + unsafe_position<OrderedTree>(source).count;
     // Read the input run from its end so it can grow in the same allocation.
-    let source = address_of(changed);
     FactCursor cursor = row_cursor<2>(source);
     address moved = next_key<2>(source,address_of(cursor),1);
     u64 remaining = ordered.count;
@@ -282,15 +281,16 @@ void merge_alias_run(inout OrderedTree ordered,inout OrderedTree changed) on cpu
         RtlMoveMemory(node<2>(ordered.records,first),node<2>(ordered.records,write),written * stride);
     }
     ordered.count = remaining + written;
-    fact_tree_clear(source);
 }
 
-extern "C" void alias_facts_build(address owner,address facts,address roots,cfn<address,address,address> lookup) on cpu
+extern "C" void alias_facts_build(address owner,address changed,address facts,address roots,
+    cfn<address,address,address> lookup) on cpu
     requires nonzero(lookup) {
+    ordered_tree_reset(owner);
+    ordered_tree_reset(changed);
     FactCursor cursor = fact_tree_cursor(facts);
     let extent = unsafe_position<OrderedTree>(facts).count;
     let stride = size_of<AliasFactCell>();
-    OrderedTree changed = OrderedTree(address(),0u64,0u64,0u64);
     FactKey key;
     let output = unsafe_address(address_bits(address_of(key)));
     while (true) {
@@ -299,12 +299,12 @@ extern "C" void alias_facts_build(address owner,address facts,address roots,cfn<
         if (unsafe_position<FactKind>(fact) == FactKind::Equal) { continue; }
         rename_fact_key(fact,output,roots,lookup);
         if (order_fact<0>(fact,output) != 0) {
-            store_alias_fact(address_of(changed),output,true);
+            store_alias_fact(changed,output,true);
             continue;
         }
         // Both ordered runs together contain at most one row per source fact.
         let storage = unsafe_position<OrderedTree>(owner);
-        if (storage.records == address()) {
+        if (storage.count == 0u64 && storage.capacity < extent) {
             ordered_tree_resize(owner,storage,stride,extent);
         }
         let cell = ordered_tree_row(unsafe_position<OrderedTree>(owner).records,stride,storage.count+1u64);
@@ -313,10 +313,12 @@ extern "C" void alias_facts_build(address owner,address facts,address roots,cfn<
         unsafe_position<OrderedTree>(owner).count += 1u64;
     }
     if (unsafe_position<OrderedTree>(owner).count == 0u64) {
-        unsafe_position<OrderedTree>(owner) = changed;
+        let empty = unsafe_position<OrderedTree>(owner);
+        unsafe_position<OrderedTree>(owner) = unsafe_position<OrderedTree>(changed);
+        unsafe_position<OrderedTree>(changed) = empty;
         return;
     }
-    if (changed.count != 0u64) {
+    if (unsafe_position<OrderedTree>(changed).count != 0u64) {
         merge_alias_run(unsafe_position<OrderedTree>(owner),changed);
     }
     let tree = unsafe_position<OrderedTree>(owner);

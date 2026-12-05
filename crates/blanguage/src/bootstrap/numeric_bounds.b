@@ -210,31 +210,41 @@ void prepare_conflict_roots(address roots,address facts) on cpu {
     close_computed_facts(roots,facts,address());
 }
 
-extern "C" u32 contradictory_with_roots(address facts,address roots) on cpu {
+u32 conflict_with_roots_in(address owner,address facts,address roots) on cpu {
     if(unsafe_position<OrderedTree>(roots).count==0){return internal_conflict(facts,0);}
-    OrderedTree aliases=OrderedTree(address(),0u64,0u64,0u64);
-    alias_facts_build(address_of(aliases),facts,roots,c_function(find_output_binding));
-    let result=internal_conflict(address_of(aliases),1);
-    fact_tree_clear(address_of(aliases));
+    let aliases=address_of(unsafe_position<PreparedConflicts>(owner).aliases);
+    let changed=address_of(unsafe_position<PreparedConflicts>(owner).changed);
+    alias_facts_build(aliases,changed,facts,roots,c_function(find_output_binding));
+    return internal_conflict(aliases,1);
+}
+
+extern "C" u32 contradictory_with_roots(address facts,address roots) on cpu {
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    PreparedConflicts workspace=PreparedConflicts(empty,empty,empty);
+    let owner=address_of(workspace);
+    let result=conflict_with_roots_in(owner,facts,roots);
+    release_prepared_conflicts(owner);
     return result;
 }
 
 extern "C" u32 contradictory_facts(address facts) on cpu {
-    OrderedTree roots=OrderedTree(address(),0u64,0u64,0u64);
-    prepare_conflict_roots(address_of(roots),facts);
-    let result=contradictory_with_roots(facts,address_of(roots));
-    fact_tree_clear(address_of(roots));
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    PreparedConflicts workspace=PreparedConflicts(empty,empty,empty);
+    let owner=address_of(workspace);
+    prepare_conflicts(owner,facts);
+    let result=prepared_conflict(owner,facts);
+    release_prepared_conflicts(owner);
     return result;
 }
 
 // A prepared query uses the equality roots of the initial environment for every edit.
 extern "C" void prepare_conflicts(address owner,address facts) on cpu {
-    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
-    unsafe_position<PreparedConflicts>(owner)=PreparedConflicts(empty,empty);
     address roots=address_of(unsafe_position<PreparedConflicts>(owner).roots);
+    ordered_tree_reset(roots);
     prepare_conflict_roots(roots,facts);
     if(unsafe_position<OrderedTree>(roots).count!=0){
         alias_facts_build(address_of(unsafe_position<PreparedConflicts>(owner).aliases),
+            address_of(unsafe_position<PreparedConflicts>(owner).changed),
             facts,roots,c_function(find_output_binding));
     }
 }
@@ -260,6 +270,7 @@ extern "C" void prepared_remove_conflict_fact(address owner,address fact) on cpu
 }
 
 extern "C" void release_prepared_conflicts(address owner) on cpu {
+    fact_tree_clear(address_of(unsafe_position<PreparedConflicts>(owner).changed));
     fact_tree_clear(address_of(unsafe_position<PreparedConflicts>(owner).aliases));
     fact_tree_clear(address_of(unsafe_position<PreparedConflicts>(owner).roots));
 }

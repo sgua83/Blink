@@ -152,6 +152,11 @@ extern "C" void fact_tree_clear(address owner) on cpu {
     unsafe_position<OrderedTree>(owner) = OrderedTree(address(),0u64,0u64,0u64);
 }
 
+void ordered_tree_reset(address owner) on cpu {
+    unsafe_position<OrderedTree>(owner).root = 0u64;
+    unsafe_position<OrderedTree>(owner).count = 0u64;
+}
+
 OrderedTree clone_storage(OrderedTree tree,u64 stride) on cpu {
     let records = HeapAlloc(GetProcessHeap(),0,tree.count * stride);
     if (records == address()) { abort(); }
