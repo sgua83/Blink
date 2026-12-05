@@ -26,7 +26,7 @@ struct PlanState {
 
 #[repr(C)]
 struct PlanInput {
-    rows: *const PlanNode,
+    rows: *mut PlanNode,
     dependencies: *const usize,
     count: usize,
 }
@@ -45,13 +45,13 @@ struct EvaluationGraph {
     users: Vec<usize>,
     ready: Vec<usize>,
     ordinary: usize,
-    inputs: usize,
+    reachable: usize,
 }
 
 impl EvaluationGraph {
     fn storage(&mut self) -> (PlanInput, PlanWorkspace) {
         (
-            PlanInput { rows: self.rows.as_ptr(), dependencies: self.dependencies.as_ptr(), count: self.rows.len() },
+            PlanInput { rows: self.rows.as_mut_ptr(), dependencies: self.dependencies.as_ptr(), count: self.rows.len() },
             PlanWorkspace { states: self.states.as_mut_ptr(), users: self.users.as_mut_ptr(), ready: self.ready.as_mut_ptr() },
         )
     }
@@ -2064,7 +2064,7 @@ impl Graph {
             states: vec![PlanState::default(); rows.len()],
             users: Vec::with_capacity(dependencies.len()),
             ready: Vec::with_capacity(ordinary_nodes),
-            rows, dependencies, ordinary: ordinary_nodes, inputs: reachable_nodes - ordinary_nodes,
+            rows, dependencies, ordinary: ordinary_nodes, reachable: reachable_nodes,
         }
     }
     pub(in crate::check) fn selected(&self, root: usize) -> Self {
@@ -2355,7 +2355,7 @@ struct RelationSolve<'graph, 'scope> {
 
 impl RelationSolve<'_, '_> {
     fn run(&mut self, graph: &mut EvaluationGraph, flags: &mut [u8]) {
-        let mut inputs = Vec::<usize>::with_capacity(graph.inputs);
+        let mut inputs = Vec::<usize>::with_capacity(graph.reachable);
         let (graph, work) = graph.storage();
         let schedule = RoundSchedule {
             graph, work, schedule_flags: flags.as_mut_ptr(), inputs: inputs.as_mut_ptr(),

@@ -362,6 +362,117 @@ usize connect(Input input, Workspace work) on cpu {
     return ready;
 }
 
+
+struct FeedbackMark {
+    usize order;
+    usize low;
+};
+
+struct FeedbackVisit {
+    usize id;
+    usize next;
+};
+
+struct FeedbackWalk {
+    address marks;
+    address visits;
+    address members;
+    usize order;
+    usize depth;
+    usize length;
+};
+
+address feedback_mark(FeedbackWalk walk,usize id) on cpu {
+    return cell(walk.marks,id,size_of<FeedbackMark>());
+}
+
+void enter_feedback_node(Input input,inout FeedbackWalk walk,usize id) on cpu {
+    walk.order += 1u64;
+    unsafe_position<FeedbackMark>(feedback_mark(walk,id)) = FeedbackMark(walk.order,walk.order);
+    unsafe_position<FeedbackVisit>(cell(walk.visits,walk.depth,size_of<FeedbackVisit>())) = FeedbackVisit(id,input_row(input,id).first);
+    unsafe_position<usize>(cell(walk.members,walk.length,size_of<usize>())) = id;
+    walk.depth += 1u64;
+    walk.length += 1u64;
+}
+
+bool depends_on_self(Input input,usize id,Dependencies row) on cpu {
+    usize edge = row.first;
+    while (edge < row.end) {
+        if (dependency(input,edge) == id) { return true; }
+        edge += 1u64;
+    }
+    return false;
+}
+
+void close_feedback_component(Input input,inout FeedbackWalk walk,usize root) on cpu {
+    let last = unsafe_position<usize>(cell(walk.members,walk.length - 1u64,size_of<usize>()));
+    let cyclic = last != root || depends_on_self(input,root,input_row(input,root));
+    usize id = WALK_END;
+    while (id != root) {
+        walk.length -= 1u64;
+        id = unsafe_position<usize>(cell(walk.members,walk.length,size_of<usize>()));
+        unsafe_position<FeedbackMark>(feedback_mark(walk,id)).low = WALK_END;
+        if (cyclic) {
+            let slot = cell(input.rows,id,size_of<Dependencies>());
+            if ((unsafe_position<Dependencies>(slot).flags & READS) != 0u64) {
+                unsafe_position<Dependencies>(slot).flags |= VARIABLE;
+            }
+        }
+    }
+}
+
+void mark_read_feedback(Input input) on cpu {
+    usize source = 0u64;
+    while (source < input.count && (input_row(input,source).flags & (VARIABLE | READS)) != READS) {
+        source += 1u64;
+    }
+    if (source == input.count) { return; }
+
+    // Within the existing relation, only reads on an ordinary cycle use a previous result.
+    FeedbackWalk walk = FeedbackWalk(plan_cells(input.count,size_of<FeedbackMark>()),
+        plan_cells(input.count,size_of<FeedbackVisit>()),plan_cells(input.count,size_of<usize>()),0u64,0u64,0u64);
+    source = 0u64;
+    while (source < input.count) {
+        let root = source;
+        source += 1u64;
+        if (!ordinary(input_row(input,root)) || unsafe_position<FeedbackMark>(feedback_mark(walk,root)).order != 0u64) {
+            continue;
+        }
+        enter_feedback_node(input,walk,root);
+        while (walk.depth != 0u64) {
+            let slot = cell(walk.visits,walk.depth - 1u64,size_of<FeedbackVisit>());
+            let visit = unsafe_position<FeedbackVisit>(slot);
+            let mark = feedback_mark(walk,visit.id);
+            if (visit.next < input_row(input,visit.id).end) {
+                unsafe_position<FeedbackVisit>(slot).next = visit.next + 1u64;
+                let next = dependency(input,visit.next);
+                if (!ordinary(input_row(input,next))) { continue; }
+                let successor = unsafe_position<FeedbackMark>(feedback_mark(walk,next));
+                if (successor.order == 0u64) {
+                    enter_feedback_node(input,walk,next);
+                } else if (successor.low != WALK_END && successor.order < unsafe_position<FeedbackMark>(mark).low) {
+                    unsafe_position<FeedbackMark>(mark).low = successor.order;
+                }
+                continue;
+            }
+
+            let current = unsafe_position<FeedbackMark>(mark);
+            walk.depth -= 1u64;
+            if (walk.depth != 0u64) {
+                let parent = unsafe_position<FeedbackVisit>(cell(walk.visits,walk.depth - 1u64,size_of<FeedbackVisit>())).id;
+                let previous = feedback_mark(walk,parent);
+                if (current.low < unsafe_position<FeedbackMark>(previous).low) {
+                    unsafe_position<FeedbackMark>(previous).low = current.low;
+                }
+            }
+            if (current.low == current.order) { close_feedback_component(input,walk,visit.id); }
+        }
+    }
+    free(walk.members);
+    free(walk.visits);
+    free(walk.marks);
+}
+
 const u8 FIXED_INPUT = u8(1);
 const u8 DIRECT_READ = u8(2);
 const u8 RESOLVED_NODE = u8(4);
@@ -559,6 +670,7 @@ extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHos
     Input input = schedule.graph;
     Workspace work = schedule.work;
     address flags = schedule.schedule_flags;
+    mark_read_feedback(input);
     initialize(input,work);
     usize ready = connect(input,work);
     let inputs = WalkSlice(schedule.inputs,collect_inputs(input,flags,schedule.inputs));
