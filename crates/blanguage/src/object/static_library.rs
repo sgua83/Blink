@@ -1,5 +1,5 @@
 //! 标准 COFF 静态库保存原对象；目录归库所有，实际符号绑定仍归链接器。
-use super::{Kind, Object, ReadSection, Result, coff};
+use super::{Kind, Object, ReadMode, ReadSection, Result, coff};
 use crate::{file_bytes::FileBytes, module::CompiledInterface};
 use std::{ffi::c_void, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
 fn has_signature(bytes: &[u8]) -> bool {
@@ -12,7 +12,7 @@ pub enum Input {
 }
 impl Input {
     pub fn read(path: &Path) -> Result<Self> {
-        ObjectBytes::read(path)?.decode_input(true, Self::Object, Self::Library)
+        ObjectBytes::read(path)?.decode_input(ReadMode::Full, Self::Object, Self::Library)
     }
     pub(crate) fn imports(&self, imports: &mut crate::module::Imports) -> Result<()> {
         match self {
@@ -34,7 +34,7 @@ impl Input {
                     let member=library.member(index);
                     (member.available!=0).then(|| {
                         let (name,bytes)=library.member_bytes(member.member);
-                        member_object(name,&bytes,library.native,true)
+                        member_object(name, &bytes, library.native, ReadMode::Full)
                     })
                 }).collect(),
         }
@@ -101,14 +101,14 @@ impl ObjectBytes {
 
     pub(crate) fn decode_input<Bytes: ReadSection, Output>(
         self,
-        stack_output: bool,
+        mode: ReadMode,
         object: impl FnOnce(Object<Bytes>) -> Output,
         library: impl FnOnce(Library) -> Output,
     ) -> Result<Output> {
         if has_signature(&self) {
             Ok(library(Library::decode(self, false)?))
         } else {
-            Ok(object(coff::decode(&self, stack_output)?))
+            Ok(object(coff::decode(&self, mode)?))
         }
     }
 
@@ -223,8 +223,8 @@ impl<'a> Member<'a> {
             .map_err(|error|format!("静态库成员 {}：{error}",self.name).into())
     }
 }
-fn member_object<Bytes: ReadSection>(name: &str, bytes: &ObjectBytes, native: bool, stack_output: bool) -> Result<Object<Bytes>> {
-    (if native {coff::Reader::new(bytes)?.native(name)} else {coff::decode(bytes, stack_output)})
+fn member_object<Bytes: ReadSection>(name: &str, bytes: &ObjectBytes, native: bool, mode: ReadMode) -> Result<Object<Bytes>> {
+    (if native {coff::Reader::new(bytes)?.native(name)} else {coff::decode(bytes, mode)})
         .map_err(|error|format!("静态库成员 {name}：{error}").into())
 }
 pub struct Library {
@@ -366,7 +366,7 @@ impl Library {
             _=>return Err("静态库目录未指向对象成员".into()),
         }
         let (name,bytes)=self.member_bytes(selected.member);
-        let object=member_object(name,&bytes,self.native,stack_output)?;
+        let object=member_object(name, &bytes, self.native, ReadMode::Link { stack: stack_output })?;
         if !matches!(object.kind,Kind::Module{..}) {
             return Err(format!("静态库成员 {name} 不是独立模块").into());
         }

@@ -9,10 +9,20 @@ use crate::{
 };
 use std::{borrow::Cow, cell::UnsafeCell, collections::{BTreeMap, BTreeSet}, path::Path, sync::{Arc, OnceLock}};
 
+/// Execution participation carried by a compiled module's public interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub(crate) enum Requirement {
+    #[default]
+    Invocation,
+    Domain,
+    Host,
+}
+
 #[derive(Clone)]
 pub(crate) struct ModuleInterface {
     pub header: Arc<str>,
-    pub requirements: Arc<BTreeMap<String, crate::frontend::Requirement>>,
+    pub requirements: Arc<BTreeMap<String, Requirement>>,
 }
 
 #[derive(Clone)]
@@ -161,7 +171,7 @@ pub struct Module {
 pub(crate) struct ModuleContract {
     pub(crate) name: String,
     pub(crate) header: Arc<str>,
-    pub(crate) requirements: Arc<BTreeMap<String, crate::frontend::Requirement>>,
+    pub(crate) requirements: Arc<BTreeMap<String, Requirement>>,
     pub(crate) definitions: Arc<ContractDefinitions>,
 }
 pub(crate) struct ContractBuild {

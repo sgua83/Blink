@@ -1,5 +1,6 @@
 //! COFF 节、符号与 AMD64 重定位；Blink 元数据不替代标准重定位表。
 use super::*;
+use crate::module::Requirement;
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, ffi::c_void, sync::Arc};
 const META: &str = ".blmeta";
 const ARCHIVE: &str = ".blrt";
@@ -471,7 +472,7 @@ impl MetadataReadCursor {
 }
 
 #[repr(u32)]
-enum MetadataNameGroup { Requirement = 1, Library = 2, Export = 4 }
+enum MetadataNameGroup { Requirement = 1, Library = 2, Export = 4, RequirementText = 8 }
 
 #[repr(C)]
 struct MetadataNameSink {
@@ -482,7 +483,7 @@ struct MetadataNameSink {
 
 #[derive(Default)]
 struct MetadataNames {
-    requirements: BTreeMap<String, crate::frontend::Requirement>,
+    requirements: BTreeMap<String, Requirement>,
     libraries: Vec<String>,
     exports: Vec<String>,
     archive: bool,
@@ -518,9 +519,9 @@ unsafe extern "C" fn consume_metadata_name(
     match group {
         MetadataNameGroup::Requirement => {
             let requirement = match requirement {
-                ReadRequirementKind::Invocation => crate::frontend::Requirement::Invocation,
-                ReadRequirementKind::Domain => crate::frontend::Requirement::Domain,
-                ReadRequirementKind::Host => crate::frontend::Requirement::Host,
+                ReadRequirementKind::Invocation => Requirement::Invocation,
+                ReadRequirementKind::Domain => Requirement::Domain,
+                ReadRequirementKind::Host => Requirement::Host,
             };
             names.requirements.insert(name.to_owned(), requirement);
         }
@@ -652,7 +653,7 @@ unsafe extern "C" fn metadata_call(source: *const c_void, frame: usize, index: u
 struct MetadataRows<'a> {
     object: &'a Object,
     build: Option<&'a [u8]>,
-    requirements: Option<std::collections::btree_map::Iter<'a, String, crate::frontend::Requirement>>,
+    requirements: Option<std::collections::btree_map::Iter<'a, String, Requirement>>,
     imports: std::collections::btree_map::Iter<'a, String, Vec<u8>>,
     result: Option<Result<Vec<u8>>>,
 }
@@ -663,11 +664,7 @@ impl MetadataRows<'_> {
         let (name, requirement) = rows.requirements.as_mut().unwrap().next().unwrap();
         MetadataRequirement {
             name: MetadataBytes::new(name.as_bytes()),
-            kind: match requirement {
-                crate::frontend::Requirement::Invocation => 0,
-                crate::frontend::Requirement::Domain => 1,
-                crate::frontend::Requirement::Host => 2,
-            },
+            kind: *requirement as u64,
         }
     }
 
@@ -946,9 +943,9 @@ fn owned_output(plan: CoffOutput<'_>) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-pub(super) fn decode<Bytes: super::ReadSection>(b: &super::ObjectBytes, stack_output: bool) -> Result<Object<Bytes>> {
+pub(super) fn decode<Bytes: super::ReadSection>(b: &super::ObjectBytes, mode: ReadMode) -> Result<Object<Bytes>> {
     let reader = Reader::new(b)?;
-    reader.restore(None, None, reader.symbol_table(ReadSymbols::default())?, stack_output)
+    reader.restore(None, None, reader.symbol_table(ReadSymbols::default())?, mode)
 }
 struct Metadata<'a> {
     input: &'a [u8],
@@ -998,7 +995,7 @@ impl<'a> ReuseInputs<'a> {
                 return Ok(None);
             }
         }
-        self.reader.restore(None, Some((self.metadata, names.libraries)), self.table, true).map(Some)
+        self.reader.restore(None, Some((self.metadata, names.libraries)), self.table, ReadMode::Full).map(Some)
     }
 }
 
@@ -1157,7 +1154,7 @@ impl<'a> Reader<'a, super::ObjectBytes> {
     }
     /// 非根资源侧库来自原编译产物；其C符号沿真实ABI恢复，不消费B公开合同。
     pub(crate) fn native<Bytes: super::ReadSection>(&self, name: &str) -> Result<Object<Bytes>> {
-        self.restore(Some(name), None, self.symbol_table(ReadSymbols::default())?, false)
+        self.restore(Some(name), None, self.symbol_table(ReadSymbols::default())?, ReadMode::Link { stack: false })
     }
 }
 #[repr(C)]
@@ -1190,8 +1187,8 @@ impl MetadataOutput {
         }
     }
 
-    fn name_sink(context: *mut c_void) -> MetadataNameSink {
-        MetadataNameSink { context, emit: Self::name, groups: 0 }
+    fn name_sink(context: *mut c_void, group: MetadataNameGroup) -> MetadataNameSink {
+        MetadataNameSink { context, emit: Self::name, groups: group as u32 }
     }
 
     unsafe extern "C" fn name(
@@ -1439,8 +1436,12 @@ impl<'input, Bytes: super::ReadSection> ObjectOwner<'_, 'input, Bytes> {
 
 impl Reader<'_, super::ObjectBytes> {
     fn restore<Bytes: super::ReadSection>(&self, native: Option<&str>,
-        reuse: Option<(Metadata<'_>, Vec<String>)>, table: ReadSymbols, stack_output: bool,
+        reuse: Option<(Metadata<'_>, Vec<String>)>, table: ReadSymbols, mode: ReadMode,
     ) -> Result<Object<Bytes>> {
+        let (name_group, stack_output) = match mode {
+            ReadMode::Full => (MetadataNameGroup::Requirement, true),
+            ReadMode::Link { stack } => (MetadataNameGroup::RequirementText, stack),
+        };
         let (reused, libraries) = match reuse {
             Some((reused, libraries)) => (Some(reused), libraries),
             None => (None, Vec::new()),
@@ -1463,7 +1464,7 @@ impl Reader<'_, super::ObjectBytes> {
         let mut invalid = None;
         let status = unsafe {
             restore_object(source, owner.sink(&mut invalid),
-                MetadataOutput::name_sink(metadata), MetadataOutput::receiver(metadata))
+                MetadataOutput::name_sink(metadata, name_group), MetadataOutput::receiver(metadata))
         };
         status.format.check()?;
         status.object.check()?;

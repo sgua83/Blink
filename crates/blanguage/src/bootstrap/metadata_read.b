@@ -106,12 +106,14 @@ bool receives(MetaNameSink sink,MetaNameGroup group) on cpu {
 }
 
 u32 read_requirements(inout MetaCursor cursor,u64 count,MetaNameSink sink) on cpu requires nonzero(sink.emit) {
-    bool publish = receives(sink,MetaNameGroup::Requirement);
+    MetaNameGroup group = receives(sink,MetaNameGroup::Requirement)
+        ? MetaNameGroup::Requirement : MetaNameGroup::RequirementText;
+    bool publish = receives(sink,group);
     u64 left = count;
     while (left != 0u64) {
         MetaRequirement item = requirement(cursor);
         if (item.error != 0) { return item.error; }
-        if (publish) { sink.emit(sink.context,MetaNameGroup::Requirement,item.name,item.kind); }
+        if (publish) { sink.emit(sink.context,group,item.name,item.kind); }
         left -= 1u64;
     }
     return 0;
@@ -161,7 +163,8 @@ extern "C" MetaPrefix prefix(inout MetaCursor cursor,u64 format,MetaNameSink sin
 }
 
 extern "C" u32 project_names(MetaPrefix prefix,MetaNameSink sink) on cpu requires nonzero(sink.emit) {
-    if (receives(sink,MetaNameGroup::Requirement) && prefix.header.requirements != 0u64) {
+    if ((receives(sink,MetaNameGroup::Requirement) || receives(sink,MetaNameGroup::RequirementText))
+        && prefix.header.requirements != 0u64) {
         MetaCursor cursor = MetaCursor(prefix.requirements,0u64);
         u32 error = read_requirements(cursor,prefix.header.requirements,sink);
         if (error != 0) { return error; }

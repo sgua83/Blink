@@ -14,7 +14,7 @@ struct MetaPrefix {
     MetaHeader header;ReadBytes requirements;ReadBytes libraries;ReadBytes exports;
     ReadBytes resource;u64 binding_count;
 };
-enum MetaNameGroup:u32 { Requirement=1; Library=2; Export=4; };
+enum MetaNameGroup:u32 { Requirement=1; Library=2; Export=4; RequirementText=8; };
 struct MetaNameSink { address context; cfn<void,address,MetaNameGroup,ReadBytes,u64> emit; u32 groups; };
 extern "C" MetaPrefix prefix(inout MetaCursor cursor,u64 format,MetaNameSink sink) on cpu requires nonzero(sink.emit);
 extern "C" u32 project_names(MetaPrefix prefix,MetaNameSink sink) on cpu requires nonzero(sink.emit);

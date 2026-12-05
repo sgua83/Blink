@@ -1411,7 +1411,7 @@ MetaRecovery restore_blink_metadata(RestoreSource source, ObjectParts parts, Met
     requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
     requires nonzero(metadata.resource) requires nonzero(metadata.code) {
     u32 archive = address_bits(parts.runtime.bytes) == 0u64 ? 0 : 1;
-    u32 groups = u32(MetaNameGroup::Requirement) | u32(MetaNameGroup::Export);
+    u32 groups = names.groups | u32(MetaNameGroup::Export);
     if (address_bits(source.reused_prefix) != 0u64) {
         MetaCursor cursor = source.reused_cursor;
         let fields = unsafe_position<MetaPrefix>(source.reused_prefix);

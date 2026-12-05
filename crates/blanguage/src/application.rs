@@ -60,7 +60,7 @@ pub(crate) enum UnitKind<'a> {
     Application(&'a ValueCode),
     Module {
         interface: &'a Arc<str>,
-        requirements: &'a Arc<BTreeMap<String, crate::frontend::Requirement>>,
+        requirements: &'a Arc<BTreeMap<String, crate::module::Requirement>>,
         exports: &'a crate::module::ContractTable,
     },
 }

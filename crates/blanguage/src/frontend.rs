@@ -35,15 +35,7 @@ pub(crate) struct EvaluatedConstant {
     pub(crate) inputs: build::InputDeclarations,
 }
 
-/// Participation inferred from definitions, not a source function kind or runtime permit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u32)]
-pub(crate) enum Requirement {
-    #[default]
-    Invocation,
-    Domain,
-    Host,
-}
+pub(crate) use crate::module::Requirement;
 
 #[derive(Clone)]
 pub(crate) struct Definition {

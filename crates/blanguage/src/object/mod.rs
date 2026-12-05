@@ -20,6 +20,12 @@ use stack::{Call, Frame};
 use std::{collections::BTreeMap, ffi::c_void, mem, path::Path, ptr, sync::Arc};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReadMode {
+    Full,
+    Link { stack: bool },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Import {
     pub dll: String,
@@ -163,7 +169,7 @@ pub(crate) struct Archive {
 pub(crate) enum Kind {
     Module {
         interface: Arc<str>,
-        requirements: Arc<std::collections::BTreeMap<String, crate::frontend::Requirement>>,
+        requirements: Arc<std::collections::BTreeMap<String, crate::module::Requirement>>,
         stack_bytes: u32,
     },
     Application {
@@ -207,7 +213,7 @@ impl Object {
         coff::encode(self)
     }
     pub fn read(path: &Path) -> Result<Self> {
-        coff::decode(&ObjectBytes::read(path)?, true)
+        coff::decode(&ObjectBytes::read(path)?, ReadMode::Full)
     }
     pub(crate) fn build_bytes(&self, inputs: &[u8]) -> Result<Vec<u8>> {
         coff::encode_build(self, Some(inputs))

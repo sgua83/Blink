@@ -8,7 +8,7 @@ pub(crate) mod native;
 use crate::{
     names::ModuleName,
     native::{CoffRelocationStatus, ModuleCode, ModuleRelocation, ModuleSection, ModuleTarget},
-    object::{Archive, Kind, Relocation, Symbol, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadSection, Section, SectionData, stack},
+    object::{Archive, Kind, Relocation, Symbol, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadMode, ReadSection, Section, SectionData, stack},
 };
 use std::{collections::BTreeMap, ffi::c_void, path::Path};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -38,7 +38,7 @@ struct Inputs<'a, Bytes> {
 impl<Payload: ReadSection> Inputs<'_, Payload> {
     fn read(&mut self, source: ObjectBytes, stack_output: bool) -> Result<()> {
         source.decode_input(
-            stack_output,
+            ReadMode::Link { stack: stack_output },
             |object| self.sources.push(Source::Owned(object)),
             |library| self.libraries.push(library),
         )
