@@ -40,7 +40,12 @@ extern "C" u64 merge_bindings(address output, u64 left_count, BindingSpan right)
         unsafe_position<u64>(unsafe_address(address_bits(output) + write_at * 8u64)) =
             binding_at(output, left_at);
     }
-    return write_at - left_at;
+    u64 start = write_at - left_at;
+    if (start != 0u64) {
+        address first = unsafe_address(address_bits(output) + start * size_of<u64>());
+        RtlMoveMemory(output, first, (left_count + right.count - start) * size_of<u64>());
+    }
+    return start;
 }
 
 struct TilePlacement { i64 begin; i64 end; u64 first; u64 count; u64 width; u32 bytes; };

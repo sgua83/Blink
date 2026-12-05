@@ -82,7 +82,6 @@ enum PipelineRootAction:u32 { Keep=0; Drop=1; Trim=2; };
 struct PipelineRootEdit { PipelineRootAction action; usize count; };
 struct PipelineMap {
  Span code; Span tiles; PipelineField prefix; PipelineField selection;
- address flags; usize flag_words;
  address output; cfn<void,address,usize,bool> append;
  address cross; usize cross_count;
 };

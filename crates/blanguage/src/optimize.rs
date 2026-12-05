@@ -80,11 +80,9 @@ fn union_bindings(left: &mut Vec<usize>, right: Vec<usize>) {
     let total = left_count + right.len();
     left.reserve(right.len());
     let output = left.as_mut_ptr();
-    // B initializes the suffix of this allocation; move only the produced union.
     unsafe {
         let start = merge_bindings(output, left_count, right.as_slice().into());
         let count = total - start;
-        output.add(start).copy_to(output, count);
         left.set_len(count);
     }
 }

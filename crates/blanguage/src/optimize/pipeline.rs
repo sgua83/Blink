@@ -141,7 +141,6 @@ struct RootEdit { action: RootAction, count: usize }
 #[repr(C)]
 struct MapInput {
     code: Span, tiles: Span, prefix: Field, selection: Field,
-    flags: *mut u64, flag_words: usize,
     output: *mut c_void, append: unsafe extern "C" fn(*mut c_void, usize, bool),
     cross: *mut usize, cross_count: usize,
 }
@@ -251,10 +250,9 @@ unsafe extern "C" fn joined(context: *mut c_void, index: usize) {
 }
 unsafe extern "C" fn batch(context: *mut c_void, joined_only: u32) -> u32 {
     let state = unsafe { &mut *context.cast::<ProgramState<'_>>() };
-    let bindings = state.program.buffers.len();
     let mut stages = state.program.stages.iter_mut();
     let optimize = |_: &mut (), stage: &mut Stage| {
-        run_stage(stage, bindings);
+        run_stage(stage);
         Ok::<_, std::convert::Infallible>(())
     };
     let result = if joined_only == 0 {
@@ -293,10 +291,10 @@ unsafe extern "C" fn origin(context: *mut c_void) {
         trigger: Some(GenerationAnchor::EmptyMapRemoval { retained, stages: std::mem::take(&mut state.removed) }),
     }));
 }
-struct StageState<'a> { stage: &'a mut Stage, bindings: usize, words: Vec<crate::ir::dataflow::TileUse> }
-fn run_stage(stage: &mut Stage, bindings: usize) {
+struct StageState<'a> { stage: &'a mut Stage, words: Vec<crate::ir::dataflow::TileUse> }
+fn run_stage(stage: &mut Stage) {
     let has_tiles = u32::from(!stage.tiles.is_empty());
-    let mut state = StageState { stage, bindings, words: Vec::new() };
+    let mut state = StageState { stage, words: Vec::new() };
     unsafe { b_stage(StageHost {
         ir: crate::ir::dataflow::HOST, context: ptr::from_mut(&mut state).cast(), values: VALUE_HOST,
         stage: stage_owner, custom, flow: stage_flow, eliminate: stage_eliminate, words: stage_words,
@@ -542,8 +540,6 @@ unsafe extern "C" fn append_binding(context: *mut c_void, binding: usize, write:
 unsafe extern "C" fn bindings_map(context: *mut c_void) {
     let state = unsafe { &mut *context.cast::<StageState<'_>>() };
     let stage = &mut state.stage;
-    // The B access walk keeps two bits for each binding in each machine word.
-    let mut flags = vec![0u64; state.bindings.div_ceil(u64::BITS as usize / 2)];
     stage.reads.clear();
     stage.writes.clear();
     let mut output = BindingOutput { reads: &mut stage.reads, writes: &mut stage.writes };
@@ -551,7 +547,6 @@ unsafe extern "C" fn bindings_map(context: *mut c_void) {
         code: Span::of(&stage.code), tiles: Span::of(&stage.tiles),
         prefix: stage.prefix.map(|v| (v.binding, v.word)).into(),
         selection: stage.selection.map(|v| (v.binding, v.word)).into(),
-        flags: flags.as_mut_ptr(), flag_words: flags.len(),
         output: ptr::from_mut(&mut output).cast(), append: append_binding,
         cross: stage.cross_access.as_mut_ptr(), cross_count: stage.cross_access.len(),
     };

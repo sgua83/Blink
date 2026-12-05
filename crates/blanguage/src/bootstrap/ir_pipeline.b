@@ -1,6 +1,5 @@
 module bootstrap.ir_pipeline;
 import codec.ir_dataflow;
-import codec.type_layout;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_rewrite;
 import bootstrap.ir_tiles;
@@ -395,14 +394,13 @@ extern "C" PipelineRootEdit optimize_root(address instruction,u32 preserve_scope
  return PipelineRootEdit(PipelineRootAction::Keep,count);
 }
 const u64 PIPELINE_BINDINGS_PER_WORD=32u64;
-address pipeline_flag_word(address flags,usize word) on cpu {
- return unsafe_address(address_bits(flags)+u64(word)*size_of<u64>());
-}
 u64 pipeline_flag_shift(usize binding) on cpu {
  return (binding%PIPELINE_BINDINGS_PER_WORD)*2u64;
 }
-void pipeline_mark(address flags,usize binding,u8 mode) on cpu {
- address at=pipeline_flag_word(flags,binding/PIPELINE_BINDINGS_PER_WORD);
+void pipeline_mark(address owner,usize binding,u8 mode) on cpu {
+ usize word=binding/PIPELINE_BINDINGS_PER_WORD;
+ reserve_reads(unsafe_position<ReadStorage>(owner),word+1u64,size_of<u64>(),READ_HEAP_ZERO);
+ address at=read_row(unsafe_position<ReadStorage>(owner),word,size_of<u64>());
  unsafe_position<u64>(at)=unsafe_position<u64>(at)|(u64(mode)<<pipeline_flag_shift(binding));
 }
 u8 pipeline_access(usize access) on cpu {
@@ -475,12 +473,15 @@ void pipeline_tile_access(Span tiles,address flags,Host ir,Span words) on cpu
 }
 extern "C" usize optimize_bindings(PipelineMap input,Host ir,Span words) on cpu
  requires nonzero(ir.inspect) requires nonzero(input.append) {
- pipeline_code_access(input.code,input.flags,ir);pipeline_tile_access(input.tiles,input.flags,ir,words);
- if(input.prefix.present!=0){pipeline_mark(input.flags,input.prefix.binding,u8(1));}
- if(input.selection.present!=0){pipeline_mark(input.flags,input.selection.binding,u8(1));}
+ ReadStorage access=ReadStorage(address(),0u64);
+ address owner=address_of(access);
+ pipeline_code_access(input.code,owner,ir);
+ pipeline_tile_access(input.tiles,owner,ir,words);
+ if(input.prefix.present!=0){pipeline_mark(owner,input.prefix.binding,u8(1));}
+ if(input.selection.present!=0){pipeline_mark(owner,input.selection.binding,u8(1));}
  usize word=0u64;
- while(word<input.flag_words){
-  u64 flags=unsafe_position<u64>(pipeline_flag_word(input.flags,word));
+ while(word<access.capacity){
+  u64 flags=unsafe_position<u64>(read_row(access,word,size_of<u64>()));
   usize binding=word*PIPELINE_BINDINGS_PER_WORD;
   while(flags!=0u64){
    if((flags&1u64)!=0u64){input.append(input.output,binding,false);}
@@ -493,12 +494,16 @@ extern "C" usize optimize_bindings(PipelineMap input,Host ir,Span words) on cpu
  usize cross=0u64;usize at=0u64;
  while(at<input.cross_count){
   usize binding=unsafe_position<usize>(unsafe_address(address_bits(input.cross)+u64(at)*size_of<usize>()));
-  u64 flags=unsafe_position<u64>(pipeline_flag_word(input.flags,binding/PIPELINE_BINDINGS_PER_WORD));
-  if(((flags>>pipeline_flag_shift(binding))&3u64)!=0u64){
-   unsafe_position<usize>(unsafe_address(address_bits(input.cross)+u64(cross)*size_of<usize>()))=binding;
-   cross+=1u64;
+  usize cross_word=binding/PIPELINE_BINDINGS_PER_WORD;
+  if(cross_word<access.capacity){
+   u64 flags=unsafe_position<u64>(read_row(access,cross_word,size_of<u64>()));
+   if(((flags>>pipeline_flag_shift(binding))&3u64)!=0u64){
+    unsafe_position<usize>(unsafe_address(address_bits(input.cross)+u64(cross)*size_of<usize>()))=binding;
+    cross+=1u64;
+   }
   }
   at+=1u64;
  }
+ release_reads(access);
  return cross;
 }
