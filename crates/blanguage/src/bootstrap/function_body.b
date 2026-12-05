@@ -1397,8 +1397,7 @@ extern "C" LexicalStep lexical_block_step(Cursor cursor,u64 count,u32 continuing
   if(sequence.need==SequenceNeed::StartNext||sequence.need==SequenceNeed::StartStop){return LexicalStep(c,LexicalNeed::Enter);}
   if(sequence.need==SequenceNeed::Statement){return LexicalStep(c,LexicalNeed::Statement);}
   if(sequence.need==SequenceNeed::After){return LexicalStep(c,LexicalNeed::After);}
-  if(sequence.need==SequenceNeed::Complete){c.phase=10;return LexicalStep(c,LexicalNeed::Finish);}
-  return LexicalStep(c,LexicalNeed::Next);
+  c.phase=10;return LexicalStep(c,LexicalNeed::Finish);
  }
  if(c.phase==10){if(continuing!=0){c.phase=11;return LexicalStep(c,LexicalNeed::Release);}c.phase=12;return LexicalStep(c,LexicalNeed::Retain);}
  if(c.phase==11){c.phase=12;return LexicalStep(c,LexicalNeed::Retain);}

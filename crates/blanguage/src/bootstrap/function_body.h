@@ -294,7 +294,7 @@ struct ViewPositionStep {LocalCursor cursor;ViewPositionNeed need;};
 extern "C" ViewPositionStep view_position_step(LocalCursor cursor,ViewPositionFacts facts) on cpu;
 
 
-enum LexicalNeed:u32 {Enter=0;Statement=1;After=2;Finish=3;Release=4;Retain=5;Complete=6;Next=7;};
+enum LexicalNeed:u32 {Enter=0;Statement=1;After=2;Finish=3;Release=4;Retain=5;Complete=6;};
 struct LexicalStep {Cursor cursor;LexicalNeed need;};
 extern "C" LexicalStep lexical_block_step(Cursor cursor,u64 count,u32 continuing) on cpu;
 struct SourceStatementFacts {u32 present;u32 entry;};

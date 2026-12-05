@@ -2446,7 +2446,6 @@ impl<'a> Builder<'a> {
             LexicalNeed::Release=>{unsafe {self.world.call(self.release_application_data(original.as_ref(),view::Borrow::default())).await}?;},
             LexicalNeed::Retain=>self.env.retain(|name,_|original.as_ref().unwrap().contains(name)),
             LexicalNeed::Complete=>return Ok(()),
-            LexicalNeed::Next=>{},
         }}
     }
     async fn statement(&mut self, s: &Stmt) -> Result<()> {
@@ -3548,7 +3547,7 @@ unsafe extern "C" {
 
 
 #[repr(C)]struct LexicalCursor {phase:u32,flags:u32,index:u64,part:u64}
-#[repr(u32)]enum LexicalNeed {Enter,Statement,After,Finish,Release,Retain,Complete,Next}
+#[repr(u32)]enum LexicalNeed {Enter,Statement,After,Finish,Release,Retain,Complete}
 #[repr(C)]struct LexicalStep {cursor:LexicalCursor,need:LexicalNeed}
 #[repr(C)]struct SourceStatementFacts {present:u32,entry:u32}
 #[repr(u32)]enum SourceStatementNeed {Bind,Declare,Let,Assign,Expression,Condition,RequireBool,Conditional,InitialLoop,While,For,LoopControl,Match,Return,Parallel,Entry,BadPhase,Seek,Complete}

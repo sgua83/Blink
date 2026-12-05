@@ -48,7 +48,7 @@ struct ExpressionStep {
 #[repr(u32)]
 enum StatementAction {
     Finish, Expression, Block, Declare, Let, Element, MemoryQuery, Memory, Position,
-    WhileBounds, Drain, RangeBounds, BindRange, BindElement, BindParallel, BindArm, Unbind, Advance,
+    WhileBounds, Drain, RangeBounds, BindRange, BindElement, BindParallel, BindArm, Unbind,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -88,7 +88,7 @@ enum CallResolution { Missing, Unique, Ambiguous }
 enum CallAction {
     Finish, BoundType, Local, Target, Function, BadSignature, Declared, Instance, MemoryContract,
     ReadOnly, Parameter, Contents, Position, External, Visit, Worker, LengthNumber, LengthName,
-    Factory, FactoryEffects, Generator, Advance, BuiltinType, RecordType, ReadPlace,
+    Factory, FactoryEffects, Generator, BuiltinType, RecordType, ReadPlace,
 }
 
 #[derive(Clone, Copy)]
@@ -304,7 +304,6 @@ impl Scope<'_, '_> {
             let step = unsafe { statement_step(storage, source, cursor, current, Truth::of(condition.as_ref()), present) };
             cursor = step.cursor;
             match step.action {
-                StatementAction::Advance => {},
                 StatementAction::Finish => {
                     self.bindings.truncate(outer);
                     return Ok(());
@@ -423,7 +422,6 @@ impl Scope<'_, '_> {
             let step = unsafe { call_step(source, call, cursor, facts) };
             cursor = step.cursor;
             match step.action {
-                CallAction::Advance => {},
                 CallAction::Finish => return Ok(()),
                 CallAction::BoundType => facts.bound_type = u32::from(lexical.bindings().type_call(name).is_some()),
                 CallAction::BuiltinType => facts.builtin_type = u32::from(Ty::builtin(name).is_some()),

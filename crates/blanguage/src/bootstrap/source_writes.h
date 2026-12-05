@@ -22,7 +22,7 @@ struct ExpressionStep {
 extern "C" ExpressionStep expression_step(SignatureNode source, u32 phase, u64 argument,
     Access access, u32 current, u32 loop_scope, Truth truth, u32 fact) on cpu;
 
-enum StatementAction:u32 { Finish=0; Expression=1; Block=2; Declare=3; Let=4; Element=5; MemoryQuery=6; Memory=7; Position=8; WhileBounds=9; Drain=10; RangeBounds=11; BindRange=12; BindElement=13; BindParallel=14; BindArm=15; Unbind=16; Advance=17; };
+enum StatementAction:u32 { Finish=0; Expression=1; Block=2; Declare=3; Let=4; Element=5; MemoryQuery=6; Memory=7; Position=8; WhileBounds=9; Drain=10; RangeBounds=11; BindRange=12; BindElement=13; BindParallel=14; BindArm=15; Unbind=16; };
 struct StatementCursor { u64 index; u64 arm; u32 phase; };
 struct StatementStep {
     StatementCursor cursor;
@@ -47,8 +47,8 @@ enum CallResolution:u32 { Missing=0; Unique=1; Ambiguous=2; };
 enum CallAction:u32 {
     Finish=0; BoundType=1; Local=2; Target=3; Function=4; BadSignature=5; Declared=6; Instance=7;
     MemoryContract=8; ReadOnly=9; Parameter=10; Contents=11; Position=12; External=13; Visit=14;
-    Worker=15; LengthNumber=16; LengthName=17; Factory=18; FactoryEffects=19; Generator=20; Advance=21;
-    BuiltinType=22; RecordType=23; ReadPlace=24;
+    Worker=15; LengthNumber=16; LengthName=17; Factory=18; FactoryEffects=19; Generator=20;
+    BuiltinType=21; RecordType=22; ReadPlace=23;
 };
 struct CallCursor { u64 index; u64 parameter; u32 phase; u32 signature; Access default_access; };
 struct CallFacts {
