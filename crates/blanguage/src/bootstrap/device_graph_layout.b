@@ -260,7 +260,7 @@ u64 projected_extent(u64 facts,DeviceFactEnvelope envelope) on cpu {
 
 // Topology is private to the prepared device query. Recognize results that
 // already follow from its leaf classifications before laying out live ranges.
-void device_prune(address nodes,usize count,u32 environment) on cpu {
+extern "C" void device_prune(address nodes,usize count,u32 environment) on cpu {
  usize at=0u64;
  while(at<count){
   address slot=unsafe_address(address_bits(nodes)+u64(at)*size_of<PackedRequiredNode>());
@@ -368,35 +368,18 @@ void frontier_last_use(DeviceFrontierBuffers buffers,u32 id,u32 level) on cpu {
  }
 }
 
-u32 frontier_output(address outputs,usize index) on cpu {
- return unsafe_position<u32>(frontier_address<u32>(outputs,index));
-}
-
-// The live postorder determines logical regions before any physical locations are assigned.
-extern "C" u32 device_pruned_reachability(address nodes,usize count,u32 environment,
-                                         address live,address outputs,usize output_count) on cpu {
- if(output_count==0u64){return 0;}
- device_prune(nodes,count,environment);
- usize highest=0u64;
- usize index=0u64;
- while(index<output_count){
-  usize root=u64(frontier_output(outputs,index));
-  if(root>=count){return 0;}
-  unsafe_position<u8>(frontier_address<u8>(live,root))=u8(1);
-  highest=max(highest,root);
-  index+=1u64;
- }
- usize at=highest+1u64;
+void mark_frontier_nodes(DeviceFrontierBuffers buffers,usize root) on cpu {
+ unsafe_position<u8>(frontier_address<u8>(buffers.live,root))=u8(1);
+ usize at=root+1u64;
  while(at!=0u64){
   at-=1u64;
-  if(unsafe_position<u8>(frontier_address<u8>(live,at))==u8(0)){continue;}
-  PackedRequiredNode node=unsafe_position<PackedRequiredNode>(frontier_address<PackedRequiredNode>(nodes,at));
+  if(unsafe_position<u8>(frontier_address<u8>(buffers.live,at))==u8(0)){continue;}
+  let node=frontier_node(buffers,at);
   if(packed_join(node.kind)){
-   unsafe_position<u8>(frontier_address<u8>(live,u64(node.left)))=u8(1);
-   unsafe_position<u8>(frontier_address<u8>(live,u64(node.right)))=u8(1);
+   unsafe_position<u8>(frontier_address<u8>(buffers.live,u64(node.left)))=u8(1);
+   unsafe_position<u8>(frontier_address<u8>(buffers.live,u64(node.right)))=u8(1);
   }
  }
- return 1;
 }
 
 bool frontier_nodes(DeviceFrontierBuffers buffers,u32 layers,DeviceFactEnvelope envelope) on cpu {
@@ -551,24 +534,14 @@ u64 frontier_class_words(DeviceFrontierBuffers buffers,PackedRequiredNode node) 
  return left+right;
 }
 
-extern "C" DeviceFrontierLayout device_region_frontier_layout(DeviceFrontierBuffers buffers,DeviceFactEnvelope envelope,
-                                                               address outputs,usize output_count) on cpu {
+extern "C" DeviceFrontierLayout device_region_frontier_layout(
+ DeviceFrontierBuffers buffers,DeviceFactEnvelope envelope,usize root) on cpu {
  DeviceFrontierLayout rejected=DeviceFrontierLayout(0,0,0,0,0,0,0,0);
- if(output_count==0u64){return rejected;}
+ mark_frontier_nodes(buffers,root);
  if(!device_extents(buffers,envelope)){return rejected;}
- u64 depth=0u64;
- u64 facts=0u64;
- usize index=0u64;
- while(index<output_count){
-  usize root=u64(frontier_output(outputs,index));
-  if(root>=buffers.count){return rejected;}
-  DeviceExtent extent=device_extent(buffers.extents,root);
-  depth=max(depth,extent.height);
-  facts=max(facts,extent.facts);
-  index+=1u64;
- }
- if(depth+2u64>u64(FRONTIER_END)){return rejected;}
- u32 layers=u32(depth)+1;
+ let extent=device_extent(buffers.extents,root);
+ if(extent.height+2u64>u64(FRONTIER_END)){return rejected;}
+ u32 layers=u32(extent.height)+1;
  if(!frontier_nodes(buffers,layers,envelope)){return rejected;}
  u32 jobs=frontier_jobs(buffers,layers);
  DeviceFrontierLayout layout=DeviceFrontierLayout(1,0,0,0,layers,jobs,0,0);
@@ -603,7 +576,7 @@ extern "C" DeviceFrontierLayout device_region_frontier_layout(DeviceFrontierBuff
   layout.class_words=max(layout.class_words,u32(classes));
  }
  if(u64(layout.facts)+u64(layout.projection)>u64(FRONTIER_END)){return rejected;}
- layout.root_facts=u32(facts);
+ layout.root_facts=u32(extent.facts);
  return layout;
 }
 

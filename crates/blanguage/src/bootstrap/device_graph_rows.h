@@ -1,5 +1,5 @@
 module bootstrap.device_graph_rows;
-import bootstrap.condition_required;
+import bootstrap.condition_required_evaluate;
 
 struct DeviceSourceBuffers {
  address graph;
@@ -14,4 +14,4 @@ struct DeviceSourceBuffers {
 };
 
 struct EncodedDeviceRows { u32 environment; u64 alternatives; u64 codes; };
-extern "C" EncodedDeviceRows encode_device_rows(RequiredDeviceRound round,address source,DeviceSourceBuffers memory) on cpu;
+extern "C" EncodedDeviceRows encode_device_rows(address topology,address environment,address roots,address source,DeviceSourceBuffers memory) on cpu;

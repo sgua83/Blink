@@ -1,7 +1,7 @@
 module bootstrap.device_graph_source;
 import bootstrap.device_batch;
 import bootstrap.device_graph_layout;
-import bootstrap.condition_required;
+import bootstrap.condition_required_evaluate;
 import bootstrap.device_graph_rows;
 import bootstrap.device_graph_members;
 
@@ -27,14 +27,15 @@ void graph_release(address block) on cpu {
 struct GraphPhysicalPlan { address scratch; DeviceFrontierBuffers memory; };
 struct GraphExtent { u64 facts; u64 height; };
 struct GraphMove { u32 after; u32 free_next; u32 free_begin; u32 free_count; };
-GraphPhysicalPlan prepare_graph_buffers(address nodes,address plans,address jobs,address live,
+GraphPhysicalPlan prepare_graph_buffers(address nodes,address plans,address jobs,
  u64 count,u32 names,u32 environment) on cpu {
  u64 extents_size=count*size_of<GraphExtent>();
  u64 levels_size=(count+2u64)*size_of<DeviceFrontierLevel>();
  u64 moves_size=count*size_of<GraphMove>();
- address scratch=graph_storage(extents_size+levels_size+moves_size);
+ address scratch=graph_storage(extents_size+levels_size+moves_size+count);
  address levels=unsafe_address(address_bits(scratch)+extents_size);
  address moves=unsafe_address(address_bits(levels)+levels_size);
+ address live=unsafe_address(address_bits(moves)+moves_size);
  return GraphPhysicalPlan(scratch,DeviceFrontierBuffers(nodes,scratch,plans,levels,jobs,moves,
   live,count,names,environment));
 }
@@ -43,8 +44,7 @@ bool pack_source_graph(RequiredDeviceRound round,OpenSource request,address cont
  let source=request.owner;
  let atoms=request.atoms;
  SourceGraph owner=unsafe_position<SourceGraph>(source);
- let live=owner.reach;
- let count=owner.nodes;
+ let count=round.nodes.count;
  let memory=allocate(context,count,atoms,owner.names_count);
  let graph=memory.graph;
  let topology=memory.nodes;
@@ -56,17 +56,15 @@ bool pack_source_graph(RequiredDeviceRound round,OpenSource request,address cont
  let job_words=memory.jobs;
  let query=memory.query;
  unsafe_position<u32>(query)=u32(round.root);
- let encoded=encode_device_rows(round,source,memory);
+ let encoded=encode_device_rows(address_of(round.nodes),round.environment,round.roots,source,memory);
  u32 environment=encoded.environment;
- if(device_pruned_reachability(topology,count,environment,live,query,1u64)==0||
-   graph_row<array<u32,6>>(topology,round.root)[2]<2){
-  return false;
- }
  u32 names=u32(owner.names_count);
+ device_prune(topology,count,environment);
+ if(graph_row<array<u32,6>>(topology,round.root)[2]<2){return false;}
  let envelope=device_fact_envelope(DeviceEnvelopeInput(atom_words,code_words,root_words,encoded.alternatives,
   u32(atoms),names));
- let physical=prepare_graph_buffers(topology,plan_words,job_words,live,count,names,environment);
- let placed=device_region_frontier_layout(physical.memory,envelope,query,1u64);
+ let physical=prepare_graph_buffers(topology,plan_words,job_words,count,names,environment);
+ let placed=device_region_frontier_layout(physical.memory,envelope,round.root);
  if(placed.valid==0){
   graph_release(physical.scratch);
   return false;
@@ -100,7 +98,7 @@ bool pack_source_graph(RequiredDeviceRound round,OpenSource request,address cont
 
 extern "C" bool prepare_device_source(RequiredDeviceRound round,address context,
  cfn<DeviceSourceBuffers,address,u64,u64,u64> allocate,address output) on cpu requires nonzero(allocate) {
- let request=open_source_graph(round);
+ let request=open_source_graph(address_of(round.nodes),round.root,round.environment,round.roots);
  if(request.owner==address()){return false;}
  if(pack_source_graph(round,request,context,allocate,output)){return true;}
  release_device_source(request.owner);

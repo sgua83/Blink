@@ -59,8 +59,6 @@ struct DeviceFrontierLayout {
  u32 widest;
  u32 root_facts;
 };
-extern "C" u32 device_pruned_reachability(address nodes,usize count,u32 environment,
-                                         address live,address outputs,usize output_count) on cpu;
-extern "C" DeviceFrontierLayout device_region_frontier_layout(DeviceFrontierBuffers buffers,DeviceFactEnvelope envelope,
-                                                               address outputs,usize output_count) on cpu;
-
+extern "C" void device_prune(address nodes,usize count,u32 environment) on cpu;
+extern "C" DeviceFrontierLayout device_region_frontier_layout(
+ DeviceFrontierBuffers buffers,DeviceFactEnvelope envelope,usize root) on cpu;
