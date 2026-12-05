@@ -1,6 +1,50 @@
 //! Source-free encoding belongs to the original CPU facts, shared by BLCR and COFF.
-use crate::{codec::{Encode, Writer, record, variants}, native::{CodeSources, Region, RegionKind, TailReference}};
+use crate::{codec::{Encode, Writer, record, variants}, native::{ArtifactSink, CodeSources, Region, RegionKind, TailReference}};
 type Result<T> = crate::codec::Result<T>;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(crate) struct ObservationRange {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) selected: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EncodedSource { data: *const u8, length: usize }
+
+impl EncodedSource {
+    fn bytes(value: &[u8]) -> Self {
+        Self { data: value.as_ptr(), length: value.len() }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct SavedSourceView {
+    abi: EncodedSource,
+    operations: EncodedSource,
+}
+
+impl SavedSourceView {
+    pub(crate) fn empty() -> Self {
+        let empty = EncodedSource::bytes(&[]);
+        Self { abi: empty, operations: empty }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.abi_observation_read::write_saved_source"]
+    fn write_saved_source(bytes: EncodedSource, start: usize, end: usize, enabled: u32, kind: u32, output: ArtifactSink);
+}
+
+fn writer_sink(writer: *mut Writer) -> ArtifactSink {
+    unsafe extern "C" fn append(context: *mut std::ffi::c_void, bytes: *const u8, length: usize) {
+        let writer = unsafe { &mut *context.cast::<Writer>() };
+        writer.0.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, length) });
+    }
+    ArtifactSink::borrowed(writer.cast(), append)
+}
 
 /// Decoded source facts contain identity and coordinates, never an invented Source or IR.
 #[derive(Clone, Debug)]
@@ -24,12 +68,19 @@ impl Encode for CodeSources {
     }
 }
 impl SavedSources {
-    pub(crate) fn function_abi_json(&self, selected: Option<&std::ops::Range<usize>>) -> String {
-        self.function_abi.as_ref().map_or_else(|| "null".into(), |abi| abi.json(selected))
+    pub(crate) fn view(&self) -> SavedSourceView {
+        SavedSourceView {
+            abi: EncodedSource::bytes(self.function_abi.as_ref().map_or(&[], abi::FunctionAbi::bytes)),
+            operations: EncodedSource::bytes(self.operation_ranges.as_ref().map_or(&[], operations::OperationRanges::bytes)),
+        }
     }
-    pub(crate) fn operation_ranges_json(&self, selected: Option<&std::ops::Range<usize>>) -> String {
-        self.operation_ranges.as_ref().map_or_else(|| "null".into(), |ranges| ranges.json(selected))
+
+    fn report(&self, selection: ObservationRange, kind: u32, output: ArtifactSink) {
+        let view = self.view();
+        unsafe { write_saved_source(if kind == 0 { view.abi } else { view.operations },
+            selection.start, selection.end, selection.selected, kind, output); }
     }
+
     pub(crate) fn validate(&self, main_end: usize) -> Result<()> {
         if let Some(abi) = &self.function_abi { abi.validate(main_end)?; }
         if let Some(operations) = &self.operation_ranges {
@@ -38,6 +89,17 @@ impl SavedSources {
         Ok(())
     }
 }
+impl CodeSources {
+    pub(crate) fn write_origin(&self, selection: ObservationRange, kind: u32, output: ArtifactSink) {
+        match (self, kind) {
+            (Self::Emitted { function_abi: Some(abi), .. }, 0) => abi::write_report(abi, selection, output),
+            (Self::Emitted { operation_ranges: Some(ranges), .. }, 1) => operations::write_report(ranges, selection, output),
+            (Self::Restored(sources), _) => sources.report(selection, kind, output),
+            _ => output.append("null"),
+        }
+    }
+}
+
 #[repr(C)]
 struct ReferenceSlice { data: *const u8, length: usize }
 
@@ -553,7 +615,9 @@ pub(super) mod abi {
         ir,
         native::{AbiRangeKind, FunctionAbi as EmittedAbi, ParallelRangePart, TileCollectivePart},
     };
-    use std::{ffi::c_void, ops::Range, ptr, slice};
+    use super::{ObservationRange as Selection, writer_sink};
+    use crate::native::ArtifactSink as Sink;
+    use std::{ffi::c_void, ptr, slice};
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -567,16 +631,6 @@ pub(super) mod abi {
     }
     impl Default for Bytes {
         fn default() -> Self { Self::from_slice(&[]) }
-    }
-
-    #[repr(C)]
-    struct Selection { start: usize, end: usize, enabled: u32 }
-
-    impl From<Option<&Range<usize>>> for Selection {
-        fn from(range: Option<&Range<usize>>) -> Self {
-            range.map_or(Self { start: 0, end: 0, enabled: 0 }, |range|
-                Self { start: range.start, end: range.end, enabled: 1 })
-        }
     }
 
     #[repr(C)]
@@ -628,22 +682,6 @@ pub(super) mod abi {
         leaf: unsafe extern "C" fn(*const c_void, Leaf, u32, Sink),
     }
 
-    #[repr(C)]
-    struct Sink {
-        context: *mut Writer,
-        append: unsafe extern "C" fn(*mut Writer, *const u8, usize),
-    }
-    impl Sink {
-        fn new(writer: &mut Writer) -> Self {
-            Self { context: ptr::from_mut(writer), append: append_bytes }
-        }
-    }
-
-    unsafe extern "C" fn append_bytes(context: *mut Writer, bytes: *const u8, count: usize) {
-        let writer = unsafe { &mut *context };
-        writer.0.extend_from_slice(unsafe { slice::from_raw_parts(bytes, count) });
-    }
-
     #[repr(u32)]
     #[allow(dead_code)]
     enum ReadStatus {
@@ -681,38 +719,33 @@ pub(super) mod abi {
     }
 
     unsafe extern "C" fn leaf(value: *const c_void, leaf: Leaf, report: u32, sink: Sink) {
-        let writer = unsafe { &mut *sink.context };
         match leaf {
             Leaf::Definition => {
                 let value = unsafe { &*value.cast::<ir::SourceOrigin>() };
-                if report == 0 { value.encode(writer); }
-                else { writer.0.extend_from_slice(value.ir_json().as_bytes()); }
+                if report == 0 { value.encode(unsafe { &mut *sink.context().cast::<Writer>() }); }
+                else { value.write_ir_json(sink); }
             }
             Leaf::Site => {
                 let value = unsafe { &*value.cast::<ir::SourceSite>() };
-                if report == 0 { value.encode(writer); }
-                else { writer.0.extend_from_slice(value.ir_json().as_bytes()); }
+                if report == 0 { value.encode(unsafe { &mut *sink.context().cast::<Writer>() }); }
+                else { value.write_ir_json(sink); }
             }
             Leaf::Operation => {
                 let value = unsafe { &*value.cast::<ir::OperationOrigin>() };
-                if report == 0 { value.encode(writer); }
-                else { writer.0.extend_from_slice(value.ir_json().as_bytes()); }
+                if report == 0 { value.encode(unsafe { &mut *sink.context().cast::<Writer>() }); }
+                else { value.write_ir_json(sink); }
             }
         }
     }
 
     impl Encode for EmittedAbi {
         fn encode(&self, writer: &mut Writer) {
-            unsafe { capture_function_abi(input(self), Sink::new(writer)); }
+            unsafe { capture_function_abi(input(self), writer_sink(writer)); }
         }
     }
 
-    pub(in crate::native) fn emitted_json(abi: &EmittedAbi, selected: Option<&Range<usize>>) -> String {
-        let mut output = Writer::default();
-        unsafe {
-            report_function_abi(input(abi), selected.into(), Sink::new(&mut output));
-            String::from_utf8_unchecked(output.0)
-        }
+    pub(super) fn write_report(abi: &EmittedAbi, selected: Selection, sink: Sink) {
+        unsafe { report_function_abi(input(abi), selected, sink); }
     }
 
     unsafe extern "C" fn event(abi: *const EmittedAbi, index: usize) -> Event {
@@ -932,9 +965,9 @@ pub(super) mod abi {
     impl Decode for FunctionAbi {
         fn decode(reader: &mut Reader<'_>) -> Result<Self> {
             reader.with_native_input(|input, position| {
-                let sink = Sink { context: ptr::null_mut(), append: append_bytes };
+                let sink = writer_sink(ptr::null_mut());
                 let result = unsafe { read_function_abi(Bytes::from_slice(input), *position,
-                    None.into(), sink, 0) };
+                    Selection::default(), sink, 0) };
                 match result.status {
                     ReadStatus::Ready => {}
                     ReadStatus::Truncated => return Err("模块接口被截断".into()),
@@ -967,14 +1000,7 @@ pub(super) mod abi {
             Ok(())
         }
 
-        pub(super) fn json(&self, selected: Option<&Range<usize>>) -> String {
-            let mut output = Writer::default();
-            unsafe {
-                read_function_abi(Bytes::from_slice(&self.bytes), 0, selected.into(),
-                    Sink::new(&mut output), 1);
-                String::from_utf8_unchecked(output.0)
-            }
-        }
+        pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
     }
 }
 
@@ -982,7 +1008,9 @@ pub(super) mod abi {
 pub(super) mod operations {
     use super::source;
     use crate::{codec::{Decode, Encode, Reader, Result, Writer}, ir, native::OperationRange};
-    use std::{ffi::c_void, ops::Range, ptr, slice};
+    use super::{ObservationRange as Selection, writer_sink};
+    use crate::native::ArtifactSink as Sink;
+    use std::{ffi::c_void, ptr, slice};
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1024,31 +1052,6 @@ pub(super) mod operations {
         }
         fn text(text: &str) -> Self { Self::items(text.as_bytes()) }
         fn number(number: u64) -> Self { Self { number, present: 1, ..Self::default() } }
-    }
-
-    #[repr(C)]
-    struct Sink {
-        context: *mut Writer,
-        append: unsafe extern "C" fn(*mut Writer, *const u8, usize),
-    }
-
-    unsafe extern "C" fn append(context: *mut Writer, data: *const u8, length: usize) {
-        let writer = unsafe { &mut *context };
-        writer.0.extend_from_slice(unsafe { slice::from_raw_parts(data, length) });
-    }
-
-    impl Sink {
-        fn new(writer: &mut Writer) -> Self { Self { context: ptr::from_mut(writer), append } }
-    }
-
-    #[repr(C)]
-    struct Selection { start: usize, end: usize, enabled: u32 }
-
-    impl From<Option<&Range<usize>>> for Selection {
-        fn from(range: Option<&Range<usize>>) -> Self {
-            range.map_or(Self { start: 0, end: 0, enabled: 0 }, |range|
-                Self { start: range.start, end: range.end, enabled: 1 })
-        }
     }
 
     #[repr(u32)]
@@ -1644,7 +1647,7 @@ pub(super) mod operations {
     }
 
     unsafe extern "C" fn source(data: *const c_void, kind: Source, sink: Sink) {
-        let writer = unsafe { &mut *sink.context };
+        let writer = unsafe { &mut *sink.context().cast::<Writer>() };
         match kind {
             Source::Definition => unsafe { &*data.cast::<ir::SourceOrigin>() }.encode(writer),
             Source::Declaration => unsafe { &*data.cast::<ir::SourceDeclaration>() }.encode(writer),
@@ -1658,9 +1661,8 @@ pub(super) mod operations {
     }
 
     unsafe extern "C" fn json(data: *const c_void, sink: Sink) {
-        let writer = unsafe { &mut *sink.context };
         let origin = unsafe { &*data.cast::<ir::OperationOrigin>() };
-        writer.0.extend_from_slice(origin.ir_json().as_bytes());
+        origin.write_ir_json(sink);
     }
     unsafe extern "C" fn range(data: *const c_void, index: usize) -> OriginalRange {
         let row = unsafe { &*data.cast::<OperationRange>().add(index) };
@@ -1670,23 +1672,19 @@ pub(super) mod operations {
 
     impl Encode for ir::OperationOrigin {
         fn encode(&self, writer: &mut Writer) {
-            unsafe { write_operation_material(ptr::from_ref(self).cast(), EncodedRoot::Origin, host(), Sink::new(writer)); }
+            unsafe { write_operation_material(ptr::from_ref(self).cast(), EncodedRoot::Origin, host(), writer_sink(writer)); }
         }
     }
 
     impl Encode for OperationRange {
         fn encode(&self, writer: &mut Writer) {
-            unsafe { write_operation_material(ptr::from_ref(self).cast(), EncodedRoot::Range, host(), Sink::new(writer)); }
+            unsafe { write_operation_material(ptr::from_ref(self).cast(), EncodedRoot::Range, host(), writer_sink(writer)); }
         }
     }
 
-    pub(in crate::native) fn original_json(ranges: &[OperationRange], selected: Option<&Range<usize>>) -> String {
-        let mut writer = Writer::default();
+    pub(super) fn write_report(ranges: &[OperationRange], selected: Selection, sink: Sink) {
         let input = OriginalRanges { context: ranges.as_ptr().cast(), count: ranges.len(), range };
-        unsafe {
-            report_original_operations(input, selected.into(), host(), Sink::new(&mut writer));
-            String::from_utf8_unchecked(writer.0)
-        }
+        unsafe { report_original_operations(input, selected, host(), sink); }
     }
 
     #[derive(Clone, Debug)]
@@ -1699,8 +1697,8 @@ pub(super) mod operations {
     impl Decode for OperationRanges {
         fn decode(reader: &mut Reader<'_>) -> Result<Self> {
             reader.with_native_input(|input, position| {
-                let sink = Sink { context: ptr::null_mut(), append };
-                let actual = unsafe { read_operation_ranges(Bytes::new(input), *position, None.into(), sink, 0) };
+                let sink = writer_sink(ptr::null_mut());
+                let actual = unsafe { read_operation_ranges(Bytes::new(input), *position, Selection::default(), sink, 0) };
                 unsafe { actual.status.check(actual.bad_text.data, actual.bad_text.length, actual.source_status) }?;
                 let bytes = input[*position..actual.end].to_vec();
                 *position = actual.end;
@@ -1717,12 +1715,6 @@ pub(super) mod operations {
             Ok(())
         }
 
-        pub(super) fn json(&self, selected: Option<&Range<usize>>) -> String {
-            let mut writer = Writer::default();
-            unsafe {
-                read_operation_ranges(Bytes::new(&self.bytes), 0, selected.into(), Sink::new(&mut writer), 1);
-                String::from_utf8_unchecked(writer.0)
-            }
-        }
+        pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
     }
 }

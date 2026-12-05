@@ -524,7 +524,7 @@ void query_references(ArtifactSink sink,CoffQueryInput input,CoffQueryLayout lay
 }
 CoffReportResult query_section(CoffQueryInput input,ArtifactSink sink,CoffQueryRange range,u64 index,CoffObservationSection row,bool selected)
     on cpu requires nonzero(sink.append) requires nonzero(input.name) requires nonzero(input.section) requires nonzero(input.layout)
-    requires nonzero(input.decode) requires nonzero(input.physical.symbol) requires nonzero(input.origin) requires nonzero(input.reference) {
+    requires nonzero(input.decode) requires nonzero(input.physical.symbol) requires nonzero(input.reference) {
     if(!input.name(input.context,row.name)){return CoffReportResult(CoffReportStatus::Typed,CoffMaterialStatus::Ready);}
     query_ascii(sink,"{\"section_number\":");decimal(sink,index+1u64);
     query_ascii(sink,",\"name\":");json_string(sink,row.name);
@@ -560,8 +560,8 @@ CoffReportResult query_section(CoffQueryInput input,ArtifactSink sink,CoffQueryR
         query_ascii(sink,"]");
     }
     query_ascii(sink,",\"generation\":");query_generation(sink,layout);
-    query_ascii(sink,",\"function_abi\":");input.origin(input.context,index,range,0,sink);
-    query_ascii(sink,",\"operation_ranges\":");input.origin(input.context,index,range,1,sink);
+    query_ascii(sink,",\"function_abi\":");write_saved_source(layout.sources.abi,range.start,range.end,range.source,0,sink);
+    query_ascii(sink,",\"operation_ranges\":");write_saved_source(layout.sources.operations,range.start,range.end,range.source,1,sink);
     if(range.source==0){query_ascii(sink,",\"tail_references\":");query_references(sink,input,layout);}
     query_ascii(sink,"}");
     return CoffReportResult(CoffReportStatus::Ready,CoffMaterialStatus::Ready);
@@ -570,7 +570,7 @@ extern "C" CoffReportResult write_coff_report(CoffQueryInput input,CoffQueryRang
     CoffQuerySelection selected,ArtifactSink sink) on cpu
     requires nonzero(sink.append) requires nonzero(input.physical.section) requires nonzero(input.physical.symbol)
     requires nonzero(input.symbol) requires nonzero(input.section) requires nonzero(input.layout) requires nonzero(input.reference)
-    requires nonzero(input.name) requires nonzero(input.decode) requires nonzero(input.origin) {
+    requires nonzero(input.name) requires nonzero(input.decode) {
     if(range.source==0){query_ascii(sink,"{\"kind\":\"coff_code\",\"artifact_sha256\":");}
     else{query_ascii(sink,"{\"kind\":\"coff_source_ranges\",\"artifact_sha256\":");}
     array<u8,32> digest;

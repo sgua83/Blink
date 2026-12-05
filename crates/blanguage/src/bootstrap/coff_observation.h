@@ -1,5 +1,6 @@
 module bootstrap.coff_observation;
 import bootstrap.artifact_encoding;
+import bootstrap.abi_observation_read;
 
 enum CoffMaterialStatus:u32 {
     Ready=0; Unsupported=1; Truncated=2; Extra=3; Count=4; Identity=5;
@@ -75,7 +76,7 @@ struct CoffQuerySymbol {
     EncodedBytes name; i64 section; u64 value; u64 storage; u64 function; u64 auxiliary; u64 next;
 };
 struct CoffQuerySection { u64 relocation_offset; u64 zero_fill; };
-struct CoffQueryLayout { CoffObservationLayout view; EncodedBytes scalar; EncodedBytes references; u32 has_references; };
+struct CoffQueryLayout { CoffObservationLayout view; EncodedBytes scalar; EncodedBytes references; SavedSourceView sources; u32 has_references; };
 struct CoffQueryRange { u64 start; u64 end; u32 source; };
 struct CoffQueryInput {
     CoffObservationInput physical;
@@ -93,7 +94,6 @@ struct CoffQueryInput {
     cfn<NativeTailReference,address,u64> reference;
     cfn<bool,address,EncodedBytes> name;
     cfn<bool,address,u64,u64,EncodedBytes,ArtifactSink> decode;
-    cfn<void,address,u64,CoffQueryRange,u32,ArtifactSink> origin;
 };
 struct CoffReportResult { CoffReportStatus status; CoffMaterialStatus layout; };
 
@@ -106,4 +106,4 @@ extern "C" CoffReportResult write_coff_report(CoffQueryInput input,CoffQueryRang
     CoffQuerySelection selected,ArtifactSink sink) on cpu
     requires nonzero(sink.append) requires nonzero(input.physical.section) requires nonzero(input.physical.symbol)
     requires nonzero(input.symbol) requires nonzero(input.section) requires nonzero(input.layout) requires nonzero(input.reference)
-    requires nonzero(input.name) requires nonzero(input.decode) requires nonzero(input.origin);
+    requires nonzero(input.name) requires nonzero(input.decode);

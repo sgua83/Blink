@@ -197,7 +197,7 @@ struct QuerySymbol {
 struct QuerySection { relocation_offset: usize, zero_fill: usize }
 
 #[repr(C)]
-struct QueryLayout { view: LayoutView, scalar: ReadBytes, references: ReadBytes, has_references: u32 }
+struct QueryLayout { view: LayoutView, scalar: ReadBytes, references: ReadBytes, sources: crate::native::material::SavedSourceView, has_references: u32 }
 
 #[repr(C)]
 struct QueryReference { target: usize, fields: ReadBytes }
@@ -223,7 +223,6 @@ struct QueryInput {
     reference: unsafe extern "C" fn(*const TailReference, usize) -> QueryReference,
     name: unsafe extern "C" fn(*mut c_void, ReadBytes) -> bool,
     decode: unsafe extern "C" fn(*mut c_void, usize, usize, ReadBytes, MaterialSink) -> bool,
-    origin: unsafe extern "C" fn(*const c_void, usize, QueryRange, u32, MaterialSink),
 }
 
 #[repr(C)]
@@ -261,9 +260,6 @@ impl MaterialSink {
         Self { context: ptr::from_mut(output).cast(), append: append_report }
     }
 
-    fn bytes(&self, value: &[u8]) {
-        unsafe { (self.append)(self.context, value.as_ptr(), value.len()); }
-    }
 }
 
 struct Report<'a> {
@@ -296,15 +292,15 @@ impl Report<'_> {
         match report.layout_at(index) {
             Some(layout) => {
                 let scalar = match layout { Layout::Print(scalar) => ReadBytes::new(scalar.name().as_bytes()), _ => empty };
-                let references = match layout {
-                    Layout::Function { references, .. } => references.as_deref(),
-                    _ => None,
+                let (references, sources) = match layout {
+                    Layout::Function { references, sources, .. } => (references.as_deref(), sources.view()),
+                    _ => (None, crate::native::material::SavedSourceView::empty()),
                 };
-                QueryLayout { view: layout.view(), scalar, references: references.map_or(empty, rows),
+                QueryLayout { view: layout.view(), scalar, references: references.map_or(empty, rows), sources,
                     has_references: u32::from(references.is_some()) }
             }
             None => QueryLayout { view: LayoutView { tails: empty, kind: LayoutKind::Missing },
-                scalar: empty, references: empty, has_references: 0 },
+                scalar: empty, references: empty, sources: crate::native::material::SavedSourceView::empty(), has_references: 0 },
         }
     }
 
@@ -325,7 +321,7 @@ impl Report<'_> {
     unsafe extern "C" fn decode(context: *mut c_void, section: usize, start: usize, raw: ReadBytes,
         sink: MaterialSink) -> bool {
         let report = unsafe { &mut *context.cast::<Self>() };
-        let output = crate::native::InstructionSink::borrowed(sink.context, sink.append);
+        let output = crate::native::ArtifactSink::borrowed(sink.context, sink.append);
         match crate::native::append_instructions(unsafe { raw.borrowed() }, start as u64, output) {
             Ok(()) => true,
             Err(error) => {
@@ -337,18 +333,7 @@ impl Report<'_> {
         }
     }
 
-    unsafe extern "C" fn origin(context: *const c_void, index: usize, range: QueryRange,
-        kind: u32, sink: MaterialSink) {
-        let report = unsafe { &*context.cast::<Self>() };
-        if let Some(Layout::Function { sources, .. }) = report.layout_at(index) {
-            let range = (range.source != 0).then_some(range.start..range.end);
-            let value = if kind == 0 { sources.function_abi_json(range.as_ref()) }
-                else { sources.operation_ranges_json(range.as_ref()) };
-            sink.bytes(value.as_bytes());
-        } else {
-            sink.bytes(b"null");
-        }
-    }
+
 }
 
 /// Inspects original physical COFF records without source, compilation, loading, or execution.
@@ -392,7 +377,7 @@ fn query(bytes: &[u8], selection: CodeSelection<'_>, material: Option<&[u8]>, ra
         strings: facts.table.strings, records: ReadBytes::new(&records), symbols_offset: facts.table.offset,
         symbol_count: facts.table.count, material: u32::from(report.material.is_some()), context: ptr::from_mut(&mut report).cast(),
         symbol: Report::symbol, section: Report::section, layout: Report::layout, reference: Report::reference,
-        name: Report::name, decode: Report::decode, origin: Report::origin,
+        name: Report::name, decode: Report::decode,
     };
     let range = range.map_or(QueryRange { start: 0, end: 0, source: 0 },
         |range| QueryRange { start: range.start, end: range.end, source: 1 });

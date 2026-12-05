@@ -1,5 +1,6 @@
 //! Borrowed Rust SDK IR for the shared Blink report writer.
 use super::*;
+use crate::json::ArtifactSink;
 use std::{ffi::c_void, ptr, slice, str};
 
 #[repr(u32)]
@@ -951,7 +952,7 @@ impl Text {
 
 #[derive(Clone, Copy)]
 struct ListConsumer {
-    out: *mut String,
+    out: *const ArtifactSink,
     name: Text,
     named: u32,
 }
@@ -972,39 +973,39 @@ impl ListConsumer {
 #[repr(C)]
 struct Host {
     project: unsafe extern "C" fn(Value) -> Row,
-    visit: unsafe extern "C" fn(Value, *mut String, Text, u32) -> u32,
-    raw: unsafe extern "C" fn(Value, *mut String),
-    text: unsafe extern "C" fn(*mut String, Text),
-    string: unsafe extern "C" fn(*mut String, Text),
-    number: unsafe extern "C" fn(*mut String, u64),
+    visit: unsafe extern "C" fn(Value, *const ArtifactSink, Text, u32) -> u32,
+    raw: unsafe extern "C" fn(Value, *const ArtifactSink),
+    text: unsafe extern "C" fn(*const ArtifactSink, Text),
+    string: unsafe extern "C" fn(*const ArtifactSink, Text),
+    number: unsafe extern "C" fn(*const ArtifactSink, u64),
 }
 
 unsafe extern "C" {
     #[link_name = "codec.ir_inspection::write_report"]
-    fn write_report(value: Value, out: *mut String, host: Host);
+    fn write_report(value: Value, out: *const ArtifactSink, host: Host);
     #[link_name = "codec.ir_inspection::write_report_item"]
-    fn write_report_item(value: Value, ordinal: usize, out: *mut String, host: Host);
+    fn write_report_item(value: Value, ordinal: usize, out: *const ArtifactSink, host: Host);
     #[link_name = "codec.ir_inspection::write_named_item"]
-    fn write_named_item(value: Value, name: Text, out: *mut String, host: Host) -> u32;
+    fn write_named_item(value: Value, name: Text, out: *const ArtifactSink, host: Host) -> u32;
     #[link_name = "codec.ir_inspection::write_named_report"]
-    fn write_named_report(functions: Value, name: Text, out: *mut String, host: Host) -> u32;
+    fn write_named_report(functions: Value, name: Text, out: *const ArtifactSink, host: Host) -> u32;
 }
 
-unsafe extern "C" fn emit_text(out: *mut String, text: Text) {
+unsafe extern "C" fn emit_text(out: *const ArtifactSink, text: Text) {
     unsafe {
-        (&mut *out).push_str(text.get());
+        (&*out).append(text.get());
     }
 }
 
-unsafe extern "C" fn emit_string(out: *mut String, text: Text) {
+unsafe extern "C" fn emit_string(out: *const ArtifactSink, text: Text) {
     unsafe {
-        crate::json::string(&mut *out, text.get());
+        (&*out).quoted(text.get());
     }
 }
 
-unsafe extern "C" fn emit_number(out: *mut String, number: u64) {
+unsafe extern "C" fn emit_number(out: *const ArtifactSink, number: u64) {
     unsafe {
-        (&mut *out).push_str(&number.to_string());
+        (&*out).append(&number.to_string());
     }
 }
 
@@ -1237,7 +1238,7 @@ unsafe extern "C" fn project(value: Value) -> Row {
     }
 }
 
-unsafe extern "C" fn visit(value: Value, out: *mut String, name: Text, named: u32) -> u32 {
+unsafe extern "C" fn visit(value: Value, out: *const ArtifactSink, name: Text, named: u32) -> u32 {
     let consumer = ListConsumer { out, name, named };
     let list = unsafe { std::mem::transmute::<u32, List>(value.role) };
     match list {
@@ -1493,7 +1494,7 @@ unsafe extern "C" fn visit(value: Value, out: *mut String, name: Text, named: u3
     }
 }
 
-unsafe extern "C" fn emit_raw(value: Value, out: *mut String) {
+unsafe extern "C" fn emit_raw(value: Value, out: *const ArtifactSink) {
     let kind = unsafe { std::mem::transmute::<u32, Raw>(value.role) };
     let json = match kind {
         #[cfg(feature = "compiler")]
@@ -1501,7 +1502,7 @@ unsafe extern "C" fn emit_raw(value: Value, out: *mut String) {
             let source = unsafe { value.get::<crate::ast::Source>() };
             let digest = crate::build::hash::digest(source.text.as_bytes());
             unsafe {
-                crate::json::bytes(&mut *out, &digest);
+                (&*out).hex(&digest);
             }
             return;
         }
@@ -1516,7 +1517,7 @@ unsafe extern "C" fn emit_raw(value: Value, out: *mut String) {
         }
     };
     unsafe {
-        (&mut *out).push_str(&json);
+        (&*out).append(&json);
     }
 }
 
@@ -3377,17 +3378,20 @@ fn host() -> Host {
 
 fn report(value: Value) -> String {
     let mut text = String::new();
-    unsafe {
-        write_report(value, &mut text, host());
-    }
+    unsafe { write_report(value, &ArtifactSink::string(&mut text), host()); }
     text
+}
+
+#[cfg(feature = "compiler")]
+pub(super) fn write_record(value: &impl ReportRecord, sink: ArtifactSink) {
+    unsafe { write_report(Value::node(value), &sink, host()); }
 }
 
 #[cfg(feature = "compiler")]
 fn named_report(functions: &[FunctionBody], name: &str) -> Option<String> {
     let mut text = String::new();
     let found =
-        unsafe { write_named_report(Value::list(functions), name.into(), &mut text, host()) };
+        unsafe { write_named_report(Value::list(functions), name.into(), &ArtifactSink::string(&mut text), host()) };
     (found != 0).then_some(text)
 }
 

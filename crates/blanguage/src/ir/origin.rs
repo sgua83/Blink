@@ -16,6 +16,9 @@ impl SourceOrigin {
     /// Queries this definition snapshot; the owning IR retains its concrete instance name.
     /// This is not an instruction, inlining, optimization or machine-address mapping.
     pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    pub(crate) fn write_ir_json(&self, sink: crate::json::ArtifactSink) {
+        super::query::write_record(self, sink);
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeclarationRepresentation { Source, CompiledInterface }
@@ -102,6 +105,9 @@ impl SourceSite {
     /// Actual source expansion and compiled domain boundaries, outermost first.
     pub fn domain_path(&self) -> &[DomainSite] { &self.context.domain_path }
     pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    pub(crate) fn write_ir_json(&self, sink: crate::json::ArtifactSink) {
+        super::query::write_record(self, sink);
+    }
 }
 
 impl super::Stage {
@@ -287,6 +293,9 @@ impl OperationOrigin {
     pub fn source_site(&self) -> Option<&SourceSite> { self.source_site.as_deref() }
     pub fn generated_origin(&self) -> Option<&GeneratedOrigin> { self.generated_origin.as_deref() }
     pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    pub(crate) fn write_ir_json(&self, sink: crate::json::ArtifactSink) {
+        super::query::write_record(self, sink);
+    }
 }
 #[derive(Clone, Debug)]
 pub struct StageForBound {

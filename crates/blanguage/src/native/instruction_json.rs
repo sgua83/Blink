@@ -5,31 +5,7 @@ use iced_x86::{
 };
 use std::{ffi::c_void, fmt, fmt::Write, ptr, slice, str};
 
-#[repr(C)]
-pub(crate) struct Sink {
-    context: *mut c_void,
-    append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-}
-
-impl Sink {
-    pub(crate) fn borrowed(context: *mut c_void, append: unsafe extern "C" fn(*mut c_void, *const u8, usize)) -> Self {
-        Self { context, append }
-    }
-
-    pub(in crate::native) fn string(output: &mut String) -> Self {
-        Self { context: ptr::from_mut(output).cast(), append: append_string }
-    }
-
-    pub(in crate::native) fn append(&self, text: &str) {
-        unsafe { (self.append)(self.context, text.as_ptr(), text.len()); }
-    }
-}
-
-unsafe extern "C" fn append_string(output: *mut c_void, bytes: *const u8, length: usize) {
-    // The B encoder emits ASCII or entire UTF-8 spans borrowed from the decoder.
-    let fragment = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(bytes, length)) };
-    unsafe { &mut *output.cast::<String>() }.push_str(fragment);
-}
+pub(crate) use crate::json::ArtifactSink as Sink;
 
 #[repr(C)]
 struct Bytes {

@@ -120,9 +120,6 @@ unsafe extern "C" fn decode(context: *mut c_void, sink: Sink, start: usize, end:
 
 unsafe extern "C" fn origin(context: *const c_void, sink: Sink, kind: Origin) {
     let query = unsafe { &*context.cast::<Query<'_>>() };
-    let text = match kind {
-        Origin::Operations => query.code.sources.operation_ranges_json(None),
-        Origin::FunctionAbi => query.code.sources.function_abi_json(None),
-    };
-    sink.append(&text);
+    query.code.sources.write_origin(super::material::ObservationRange::default(),
+        u32::from(matches!(kind, Origin::Operations)), sink);
 }

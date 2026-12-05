@@ -15,7 +15,7 @@ mod disassemble;
 #[cfg(feature = "compiler")]
 pub use disassemble::{DecodeError, instructions_json};
 #[cfg(feature = "compiler")]
-pub(crate) use disassemble::{Sink as InstructionSink, emit as append_instructions};
+pub(crate) use disassemble::{Sink as ArtifactSink, emit as append_instructions};
 
 #[cfg(feature = "compiler")]
 #[path = "native/relocation_view.rs"]
@@ -50,15 +50,12 @@ mod report {
         Ok(output)
     }
 
-    #[derive(Clone, Copy, Default)]
-    #[repr(C)]
-    struct ImageRange { start: usize, end: usize, selected: u32 }
+    use material::ObservationRange as ImageRange;
     impl ImageRange {
         fn checked(range: Range<usize>) -> Result<Self> {
             if range.start > range.end { return Err("CPU source query range is reversed".into()); }
             Ok(Self { start: range.start, end: range.end, selected: 1 })
         }
-        fn optional(self) -> Option<Range<usize>> { (self.selected != 0).then_some(self.start..self.end) }
     }
     #[repr(C)]
     struct Regions { total: usize, main: usize, tails: Bytes, retained: u32 }
@@ -98,24 +95,6 @@ mod report {
         fn write_module(sections: usize, sink: Sink, host: ModuleHost) -> u32;
     }
 
-    impl CodeSources {
-        pub(crate) fn function_abi_json(&self, selected: Option<&std::ops::Range<usize>>) -> String {
-            match self {
-                Self::Emitted { function_abi: abi, .. } => abi.as_ref().map_or_else(|| "null".into(), |abi| material::abi::emitted_json(abi, selected)),
-                Self::Restored(saved) => saved.function_abi_json(selected),
-                Self::Unavailable => "null".into(),
-            }
-        }
-        pub(crate) fn operation_ranges_json(&self, selected: Option<&std::ops::Range<usize>>) -> String {
-            match self {
-                Self::Emitted { operation_ranges, .. } => operation_ranges.as_ref().map_or_else(|| "null".into(),
-                    |ranges| material::operations::original_json(ranges, selected)),
-                Self::Restored(saved) => saved.operation_ranges_json(selected),
-                Self::Unavailable => "null".into(),
-            }
-        }
-    }
-
     impl NativeCode {
         /// Borrows original source records for a range relative to byte zero of this code image.
         pub fn source_json(&self, range: Range<usize>) -> Result<String> {
@@ -132,10 +111,7 @@ mod report {
             if range.selected == 0 { return image_json::write(self, ip, sink); }
             unsafe extern "C" fn origin(source: Addr, sink: Sink, range: ImageRange, kind: u32) {
                 let source = unsafe { &*source.cast::<CodeSources>() };
-                match kind {
-                    0 => sink.append(&source.function_abi_json(range.optional().as_ref())),
-                    _ => sink.append(&source.operation_ranges_json(range.optional().as_ref())),
-                }
+                source.write_origin(range, kind, sink);
             }
             let view = Regions { total: self.bytes.len(), main: self.function_end,
                 tails: Bytes::new(self.tail_regions.as_deref().unwrap_or(&[])),

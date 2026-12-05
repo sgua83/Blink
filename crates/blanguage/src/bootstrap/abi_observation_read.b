@@ -1,5 +1,6 @@
 module bootstrap.abi_observation_read;
 import bootstrap.source_observation;
+import bootstrap.operation_observation;
 
 address at(address data,u64 offset) on cpu {
     return unsafe_address(address_bits(data)+offset);
@@ -189,4 +190,11 @@ extern "C" AbiRead read_function_abi(EncodedBytes input,u64 start,AbiSelection s
     }
     if(report){ascii(sink,"]}");}
     return unsafe_position<Cursor>(state).result;
+}
+
+extern "C" void write_saved_source(EncodedBytes bytes,u64 start,u64 end,u32 enabled,u32 kind,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
+    if(bytes.length==0u64){ascii(sink,"null");return;}
+    if(kind==0){read_function_abi(bytes,0u64,AbiSelection(start,end,enabled),sink,1);}
+    else{read_operation_ranges(bytes,0u64,OperationSelection(start,end,enabled),sink,1);}
 }

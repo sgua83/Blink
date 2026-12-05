@@ -318,7 +318,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "spirv_reports" => &["artifact_buffer", "spirv_observation"],
                 "artifact_encoding" => &["artifact_buffer", "bindings", "text_core"],
                 "cpu_observation" => &["artifact_encoding", "build_digest"],
-                "coff_observation" => &["artifact_encoding", "build_digest"],
+                "coff_observation" => &["artifact_encoding", "build_digest", "abi_observation_read"],
                 "source_observation" => &["artifact_encoding", "build_digest", "text_core"],
                 "source_observation_read" => &["source_observation", "artifact_encoding"],
                 "abi_observation" => &["artifact_encoding"],
