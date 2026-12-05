@@ -4,6 +4,7 @@
 pub(crate) use super::types::Bytes;
 use super::types::reading;
 use super::{ReadStatus, Reader, Result, Writer};
+use crate::check::ContractRelationGraph;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
@@ -28,9 +29,24 @@ pub(crate) trait Native: Sized {
 pub(crate) fn empty<T: Native>() -> T {
     T::empty()
 }
+
 pub(crate) fn encode<T: Native>(value: &T, writer: &mut Writer) {
     unsafe { value.write(slot(writer)) }
 }
+
+pub(crate) unsafe fn relation_reference(output: Slot, graph: &ContractRelationGraph) -> usize {
+    let output = unsafe { &*output.cast::<Writer>() };
+    output.1.get(graph).copied().unwrap_or(usize::MAX)
+}
+
+pub(crate) unsafe fn publish_relation(output: Slot, graph: Arc<ContractRelationGraph>) {
+    let output = unsafe { &mut *output.cast::<Writer>() };
+    // The reader numbers each definition after its nested definitions have been read.
+    let id = output.1.len();
+    output.1.insert(graph, id);
+}
+
+pub(crate) use reading::decoded_relations;
 pub(crate) fn decode<T: Native>(reader: &mut Reader<'_>) -> Result<T> {
     reading::with_context(reader, |context| {
         let mut value = T::empty();

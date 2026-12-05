@@ -1022,7 +1022,7 @@ unsafe extern "C" fn query_input_prefix(wanted: Borrowed, input: Borrowed) -> u3
 unsafe extern "C" fn append_query_origin_key(context: Context, projection: KeyOriginProjection, value: Borrowed) {
     use crate::module::codec::{Encode, Writer};
     let context = unsafe { &mut *context.cast::<QueryOriginKey<'_>>() };
-    let mut writer = Writer(Vec::new());
+    let mut writer = Writer::default();
     match projection {
         KeyOriginProjection::Concrete => unsafe { &*value.cast::<Origin>() }.encode(&mut writer),
         KeyOriginProjection::Output => {
@@ -1066,7 +1066,7 @@ fn query_bindings(bindings: &BTreeMap<ValueIdentity, bounds::Proof>, w: &mut cra
 
 fn query_key(call:&Call,wanted:Option<&Input>,outputs:&Outputs)->Vec<u8>{
     use crate::module::codec::Encode;
-    let mut w=crate::module::codec::Writer(Vec::new());call.function.encode(&mut w);
+    let mut w=crate::module::codec::Writer::default();call.function.encode(&mut w);
     query_bindings(&call.bindings, &mut w);
     call.arguments.len().encode(&mut w);
     for(input,value)in call.arguments.iter(){input.encode(&mut w);query_value(value,wanted,outputs,&mut w);}
@@ -2429,7 +2429,7 @@ fn output_source(output: &Output, outputs: &Outputs) -> Option<Residency> {
 fn output_source_key(output: &Output) -> Vec<u8> {
     use crate::module::codec::{Encode, Writer};
 
-    let mut w = Writer(vec![3]);
+    let mut w = Writer::new(vec![3]);
     output.function.encode(&mut w);
     output.kind.encode(&mut w);
     output.fields.encode(&mut w);

@@ -1,14 +1,29 @@
 //! 模块产物的接口编码。该字节合同随实际定义／引用交给对象与链接器。
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
+use crate::check::ContractRelationGraph;
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub(crate) struct Writer(pub Vec<u8>);
+#[derive(Default)]
+pub(crate) struct Writer(pub Vec<u8>, BTreeMap<Arc<ContractRelationGraph>, usize>);
+
+impl Writer {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes, BTreeMap::new())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+        self.1.clear();
+    }
+}
+
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
+    relations: Vec<Arc<ContractRelationGraph>>,
 }
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
+        Self { bytes, position: 0, relations: Vec::new() }
     }
     fn take(&mut self, size: usize) -> Result<&'a [u8]> {
         let end = self.position.checked_add(size).ok_or("模块接口长度溢出")?;
@@ -40,7 +55,7 @@ impl<'a> Reader<'a> {
 pub(crate) trait Encode {
     fn encode(&self, writer: &mut Writer);
     fn bytes(&self) -> Vec<u8> {
-        let mut writer = Writer(Vec::new());
+        let mut writer = Writer::default();
         self.encode(&mut writer);
         writer.0
     }

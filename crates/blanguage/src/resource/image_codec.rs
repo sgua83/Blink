@@ -227,7 +227,7 @@ contracts::codec!(Module<usize>);
 
 #[cfg(feature = "compiler")]
 pub(super) fn linked_module_bytes(types: [&[Ty]; 2], images: &[Image<TemplateProgram, usize>]) -> Vec<u8> {
-    let mut output = Writer(ABI.to_vec());
+    let mut output = Writer::new(ABI.to_vec());
     unsafe { write_module(types, images, contracts::slot(&mut output)) };
     output.0
 }

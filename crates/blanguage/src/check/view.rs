@@ -3650,6 +3650,7 @@ const _: () = {
         relation: ReadCallback,
         task: ReadCallback,
         task_output: ReadCallback,
+        relation_reference: unsafe extern "C" fn(Slot, Slot, usize) -> ReadStatus,
     }
     unsafe extern "C" fn build_data(context: Slot, destination: Slot) -> ReadStatus {
         let mut id = <ValueIdentity as Native>::empty();
@@ -3898,35 +3899,22 @@ const _: () = {
     }
     unsafe extern "C" fn build_relation(context: Slot, destination: Slot) -> ReadStatus {
         let mut graph = <view_contracts::relation::Graph as Native>::empty();
-        #[repr(C)]
-        struct Fields {
-            graph: Slot,
-        }
-        #[repr(C)]
-        struct Host {
-            graph: ReadCallback,
-        }
-        unsafe extern "C" {
-            #[link_name = "bootstrap.contract_codec::contract_read_borrow_source_relation"]
-            fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
-        }
-        let status = unsafe {
-            payload(
-                context,
-                Fields {
-                    graph: contracts::slot(&mut graph),
-                },
-                Host {
-                    graph: contracts::read_value::<view_contracts::relation::Graph>,
-                },
-            )
-        };
+        let status = unsafe { <view_contracts::relation::Graph as Native>::read(context, &mut graph) };
         if status != ReadStatus::Success {
             return status;
         }
+        let graph = Arc::new(graph);
         unsafe {
-            *destination.cast::<Source>() = Source::Relation(Arc::new(graph), 0);
+            contracts::decoded_relations(context).push(Arc::clone(&graph));
+            *destination.cast::<Source>() = Source::Relation(graph, 0);
         }
+        ReadStatus::Success
+    }
+    unsafe extern "C" fn build_relation_reference(context: Slot, destination: Slot, reference: usize) -> ReadStatus {
+        let Some(graph) = (unsafe { contracts::decoded_relations(context) }).get(reference) else {
+            return ReadStatus::ContractBorrowSource;
+        };
+        unsafe { *destination.cast::<Source>() = Source::Relation(Arc::clone(graph), 0); }
         ReadStatus::Success
     }
     unsafe extern "C" fn build_task(context: Slot, destination: Slot) -> ReadStatus {
@@ -4283,36 +4271,29 @@ const _: () = {
                     }
                 }
                 Self::Relation(graph, root) => {
-                    let selected = graph.selected(*root);
-                    let graph = &selected;
-                    #[repr(C)]
-                    struct Fields {
-                        graph: Slot,
-                    }
-                    #[repr(C)]
-                    struct Host {
-                        graph: WriteCallback,
-                    }
+                    let selected = graph.published(*root);
                     unsafe extern "C" {
                         #[link_name = "bootstrap.contract_codec::contract_write_borrow_source_relation"]
                         fn write(
                             output: Slot,
-                            fields: Fields,
-                            host: Host,
+                            graph: contracts::Address,
+                            reference: usize,
+                            write: WriteCallback,
                             append: unsafe extern "C" fn(Slot, *const u8, usize),
                         );
                     }
                     unsafe {
+                        let reference = contracts::relation_reference(destination, &selected);
                         write(
                             destination,
-                            Fields {
-                                graph: contracts::address(graph).cast_mut(),
-                            },
-                            Host {
-                                graph: contracts::write_value::<view_contracts::relation::Graph>,
-                            },
+                            contracts::address(selected.as_ref()),
+                            reference,
+                            contracts::write_value::<view_contracts::relation::Graph>,
                             contracts::append,
-                        )
+                        );
+                        if reference == usize::MAX {
+                            contracts::publish_relation(destination, selected);
+                        }
                     }
                 }
                 Self::Task {
@@ -4426,6 +4407,7 @@ const _: () = {
                         relation: build_relation,
                         task: build_task,
                         task_output: build_task_output,
+                        relation_reference: build_relation_reference,
                     },
                 )
             }

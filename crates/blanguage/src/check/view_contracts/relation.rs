@@ -152,7 +152,7 @@ struct Write { target:usize, fields:Option<Vec<(u32,usize)>>, when:bounds::Condi
 struct Frame { parent:Option<usize>, writes:Vec<Write> }
 
 #[derive(Clone, Default)]
-pub(in crate::check) struct Graph {
+pub(crate) struct Graph {
     nodes: Vec<Node>,
     variables: BTreeSet<usize>,
     frames: Vec<Frame>,
@@ -347,7 +347,10 @@ impl<'g> RelationView<'g> {
     }
 
     fn selected(self, root: usize, values: RelationValues<'_>) -> Graph {
-        let reachable = self.reachable(root, true);
+        self.compact(&self.reachable(root, true), values)
+    }
+
+    fn compact(self, reachable: &Reachable, values: RelationValues<'_>) -> Graph {
         let selection = reachable.0;
         let mut selected = SelectedRelation {
             source: self,
@@ -2074,8 +2077,14 @@ impl Graph {
                 size_of::<Borrow>(), RelationSource::GRAPH, plan_variable)
         })
     }
-    pub(in crate::check) fn selected(&self, root: usize) -> Self {
-        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Unchanged)
+    pub(in crate::check) fn published(self: &Arc<Self>, root: usize) -> Arc<Self> {
+        let view = RelationView { base: self, tail: &[], residual: None };
+        let reached = view.reachable(root, true);
+        // Compact order puts root first and keeps the original order of other nodes and frames.
+        if root == 0 && reached.0.nodes.count == self.nodes.len() && reached.0.frames.count == self.frames.len() {
+            return Arc::clone(self);
+        }
+        Arc::new(view.compact(&reached, RelationValues::Unchanged))
     }
     pub(in crate::check) fn has_local(&self, root: usize) -> bool {
         self.any_reachable(root, |node| node.seeds.has_local())

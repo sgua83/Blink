@@ -407,11 +407,6 @@ struct ContractBorrowSourceContentsWriter {cfn<void,address,address> origin;cfn<
 
 struct ContractBorrowSourceContentsReader {cfn<ReadStatus,address,address> origin;cfn<ReadStatus,address,address> word;};
 
-struct ContractBorrowSourceRelationFields {address graph;};
-
-struct ContractBorrowSourceRelationWriter {cfn<void,address,address> graph;};
-
-struct ContractBorrowSourceRelationReader {cfn<ReadStatus,address,address> graph;};
 
 struct ContractBorrowSourceTaskFields {address captures;address outputs;address initialized;address guards;address completions;};
 
@@ -479,7 +474,7 @@ struct ContractOwnershipVariants{cfn<ReadStatus,address,address> owned;cfn<ReadS
 
 struct ContractAddressIdentityVariants{cfn<ReadStatus,address,address> constant;cfn<ReadStatus,address,address> value;cfn<ReadStatus,address,address> storage;};
 
-struct ContractBorrowSourceVariants{cfn<ReadStatus,address,address> data;cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> unresolved;cfn<ReadStatus,address,address> inactive;cfn<ReadStatus,address,address> external;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> element;cfn<ReadStatus,address,address> projection;cfn<ReadStatus,address,address> contents;cfn<ReadStatus,address,address> relation;cfn<ReadStatus,address,address> task;cfn<ReadStatus,address,address> task_output;};
+struct ContractBorrowSourceVariants{cfn<ReadStatus,address,address> data;cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> unresolved;cfn<ReadStatus,address,address> inactive;cfn<ReadStatus,address,address> external;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> element;cfn<ReadStatus,address,address> projection;cfn<ReadStatus,address,address> contents;cfn<ReadStatus,address,address> relation;cfn<ReadStatus,address,address> task;cfn<ReadStatus,address,address> task_output;cfn<ReadStatus,address,address,u64> relation_reference;};
 
 extern "C" void numeric_write_identity_key(address source,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 extern "C" ReadStatus numeric_read_identity_key(Bytes input,inout u64 position,address output) on cpu;
@@ -833,9 +828,8 @@ extern "C" void contract_write_borrow_source_contents(address output,ContractBor
 
 extern "C" ReadStatus contract_read_borrow_source_contents(address context,ContractBorrowSourceContentsFields fields,ContractBorrowSourceContentsReader host) on cpu requires nonzero(host.origin) requires nonzero(host.word);
 
-extern "C" void contract_write_borrow_source_relation(address output,ContractBorrowSourceRelationFields fields,ContractBorrowSourceRelationWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.graph) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_borrow_source_relation(address context,ContractBorrowSourceRelationFields fields,ContractBorrowSourceRelationReader host) on cpu requires nonzero(host.graph);
+extern "C" void contract_write_borrow_source_relation(address output,address graph,u64 reference,
+    cfn<void,address,address> write,cfn<void,address,address,u64> append) on cpu requires nonzero(write) requires nonzero(append);
 
 extern "C" void contract_write_borrow_source_task(address output,ContractBorrowSourceTaskFields fields,ContractBorrowSourceTaskWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.captures) requires nonzero(host.outputs) requires nonzero(host.initialized) requires nonzero(host.guards) requires nonzero(host.completions) requires nonzero(append);
 
@@ -891,7 +885,7 @@ extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,add
 
 extern "C" ReadStatus contract_read_address_identity(Bytes input,inout u64 position,address context,address output,ContractAddressIdentityVariants host) on cpu requires nonzero(host.constant) requires nonzero(host.value) requires nonzero(host.storage);
 
-extern "C" ReadStatus contract_read_borrow_source(Bytes input,inout u64 position,address context,address output,ContractBorrowSourceVariants host) on cpu requires nonzero(host.data) requires nonzero(host.parameter) requires nonzero(host.unresolved) requires nonzero(host.inactive) requires nonzero(host.external) requires nonzero(host.position) requires nonzero(host.element) requires nonzero(host.projection) requires nonzero(host.contents) requires nonzero(host.relation) requires nonzero(host.task) requires nonzero(host.task_output);
+extern "C" ReadStatus contract_read_borrow_source(Bytes input,inout u64 position,address context,address output,ContractBorrowSourceVariants host) on cpu requires nonzero(host.data) requires nonzero(host.parameter) requires nonzero(host.unresolved) requires nonzero(host.inactive) requires nonzero(host.external) requires nonzero(host.position) requires nonzero(host.element) requires nonzero(host.projection) requires nonzero(host.contents) requires nonzero(host.relation) requires nonzero(host.task) requires nonzero(host.task_output) requires nonzero(host.relation_reference);
 
 // Temporary input descriptions used by the ordinary public contract encoder.
 extern "C" void describe_contract_scalar(address owner,u64 register,address scalar) on cpu;

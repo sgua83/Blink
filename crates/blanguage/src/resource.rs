@@ -388,7 +388,7 @@ pub(crate) fn compile_unit<'a, 'r: 'a>(
 }
 
 pub(crate) fn compiler_output<T: Encode>(value: &T) -> Vec<u8> {
-    let mut writer = Writer(ABI.to_vec());
+    let mut writer = Writer::new(ABI.to_vec());
     value.encode(&mut writer);
     writer.0
 }

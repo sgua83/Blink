@@ -176,7 +176,7 @@ pub(crate) mod cpu_ranges {
                 (None, _) => Kind::End,
                 (Some(_), None) => Kind::Missing,
                 (Some(code), Some(_)) => {
-                    state.encoded.0.clear();
+                    state.encoded.clear();
                     code.encode(&mut state.encoded);
                     Kind::Code
                 }
@@ -206,7 +206,7 @@ pub(crate) mod cpu_ranges {
     }
 
     pub(crate) fn capture<'a, I: Iterator<Item = &'a NativeCode>>(codes: I) -> Outcome<Vec<u8>> {
-        let mut state = Capture { codes, current: None, encoded: Writer(Vec::new()), writer: Writer(Vec::new()) };
+        let mut state = Capture { codes, current: None, encoded: Writer::default(), writer: Writer::default() };
         let status = unsafe { capture_cpu_ranges(CaptureHost {
             sink: Sink { context: ptr::from_mut(&mut state).cast(), append: Capture::<I>::append },
             next: Capture::<I>::next, write_source: Capture::<I>::write_source, patch: Capture::<I>::patch,
@@ -261,7 +261,7 @@ pub(crate) mod cpu_ranges {
         unsafe extern "C" fn code(context: *mut c_void, index: usize) -> Code {
             let state = unsafe { &mut *context.cast::<Self>() };
             let code = &state.codes[index];
-            state.encoded.0.clear();
+            state.encoded.clear();
             code.encode(&mut state.encoded);
             Code { encoded: Bytes::of(&state.encoded.0), tails: Bytes::of(&[] as &[Region]),
                 length: code.bytes.len(), function_end: code.function_end, kind: Kind::Code }
@@ -292,7 +292,7 @@ pub(crate) mod cpu_ranges {
     }
 
     pub(crate) fn restore<'a>(codes: impl Iterator<Item = &'a mut NativeCode>, material: &[u8]) -> Outcome<()> {
-        let mut state = Restore { codes: codes.collect(), rows: Vec::new(), encoded: Writer(Vec::new()), error: None };
+        let mut state = Restore { codes: codes.collect(), rows: Vec::new(), encoded: Writer::default(), error: None };
         let status = unsafe { restore_cpu_ranges(Bytes::of(material), state.codes.len(), RestoreHost {
             context: ptr::from_mut(&mut state).cast(), start_row: Restore::start_row,
             append_tail: Restore::append_tail, read_source: Restore::read_source, code: Restore::code,
@@ -708,7 +708,7 @@ pub(super) mod abi {
     }
 
     pub(in crate::native) fn emitted_json(abi: &EmittedAbi, selected: Option<&Range<usize>>) -> String {
-        let mut output = Writer(Vec::new());
+        let mut output = Writer::default();
         unsafe {
             report_function_abi(input(abi), selected.into(), Sink::new(&mut output));
             String::from_utf8_unchecked(output.0)
@@ -968,7 +968,7 @@ pub(super) mod abi {
         }
 
         pub(super) fn json(&self, selected: Option<&Range<usize>>) -> String {
-            let mut output = Writer(Vec::new());
+            let mut output = Writer::default();
             unsafe {
                 read_function_abi(Bytes::from_slice(&self.bytes), 0, selected.into(),
                     Sink::new(&mut output), 1);
@@ -1681,7 +1681,7 @@ pub(super) mod operations {
     }
 
     pub(in crate::native) fn original_json(ranges: &[OperationRange], selected: Option<&Range<usize>>) -> String {
-        let mut writer = Writer(Vec::new());
+        let mut writer = Writer::default();
         let input = OriginalRanges { context: ranges.as_ptr().cast(), count: ranges.len(), range };
         unsafe {
             report_original_operations(input, selected.into(), host(), Sink::new(&mut writer));
@@ -1718,7 +1718,7 @@ pub(super) mod operations {
         }
 
         pub(super) fn json(&self, selected: Option<&Range<usize>>) -> String {
-            let mut writer = Writer(Vec::new());
+            let mut writer = Writer::default();
             unsafe {
                 read_operation_ranges(Bytes::new(&self.bytes), 0, selected.into(), Sink::new(&mut writer), 1);
                 String::from_utf8_unchecked(writer.0)

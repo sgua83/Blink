@@ -690,7 +690,7 @@ pub(crate) fn capture(object: &Object) -> Result<Vec<u8>> {
     if layouts.clone().any(|section| section.layout.is_none()) {
         return Err("COFF producer code ranges were not retained".into());
     }
-    let state = CapturedMaterial { object, writer: crate::codec::Writer(Vec::new()) };
+    let state = CapturedMaterial { object, writer: crate::codec::Writer::default() };
     if layouts.count() == 0 {
         return state.write(PhysicalSections { sections: &[], spans: &[], symbol: |_| unreachable!() }.input());
     }
