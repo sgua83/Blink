@@ -10,6 +10,7 @@ extern "C" i32 compare_condition(SignatureNode left, SignatureNode right) on cpu
 extern "C" i32 compare_predicate(SignatureNode left, SignatureNode right) on cpu;
 extern "C" bool same_signature(SignatureNode left, SignatureNode right) on cpu;
 extern "C" u32 function_has_requires(SignatureNode declaration) on cpu;
+extern "C" u32 function_writes_memory(SignatureNode declaration) on cpu;
 extern "C" Optional<ParamRef> concrete_call_parameter(SignatureNode declaration,u64 index) on cpu;
 extern "C" bool declares_initialized_parameter(SignatureNode declaration,u64 index) on cpu;
 enum CallbackSyntaxKind:u32 { Name=0; Explicit=1; Count=2; Invalid=3; };

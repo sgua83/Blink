@@ -283,3 +283,110 @@ extern "C" TargetNeed advance_target(inout SourceCallCursor cursor, CallSyntax s
     }
     return TargetNeed::Execute;
 }
+
+u64 effect_text_length(Text text) on cpu {
+    return text.range.end-text.range.start;
+}
+u64 effect_word(StorageView storage, Text text, u64 length) on cpu {
+    address start=at(text.kind==0 ? storage.source : storage.text,text.range.start);
+    u64 word=0u64;
+    u64 i=0u64;
+    while (i<length) {
+        word=word|(u64(unsafe_position<u8>(at(start,i)))<<(8u64*i));
+        i+=1u64;
+    }
+    return word;
+}
+EffectOperator effect_operator(StorageView storage, Text text) on cpu {
+    u64 size=effect_text_length(text);
+    if (size==1u64) {
+        u64 word=effect_word(storage,text,1u64);
+        if (word==60u64) { return EffectOperator::Below; }
+        if (word==62u64) { return EffectOperator::Above; }
+    }
+    if (size==2u64) {
+        u64 word=effect_word(storage,text,2u64);
+        if (word==9766u64) { return EffectOperator::And; }
+        if (word==31868u64) { return EffectOperator::Or; }
+        if (word==15676u64) { return EffectOperator::AtMost; }
+        if (word==15678u64) { return EffectOperator::AtLeast; }
+        if (word==15677u64) { return EffectOperator::Equal; }
+        if (word==15649u64) { return EffectOperator::Distinct; }
+    }
+    return EffectOperator::Other;
+}
+EffectCallKind effect_call(SignatureNode source,Text name,u32 typed,Slice arguments) on cpu {
+    CallName kind=classify_name(source,name);
+    u64 size=effect_text_length(name);
+    if (typed!=0) {
+        if (kind==CallName::Dataset) { return EffectCallKind::Dataset; }
+        if (kind==CallName::View) { return EffectCallKind::View; }
+        if (kind==CallName::UnsafePosition) { return EffectCallKind::Position; }
+        if (kind==CallName::UnsafeFunction) { return EffectCallKind::Function; }
+        if (kind==CallName::SizeOf||kind==CallName::AlignOf) { return EffectCallKind::Layout; }
+    } else {
+        if (size==10u64&&effect_word(source.storage,name,8u64)==6877967935472952417u64
+            &&effect_word(source.storage,Text(name.kind,Span(name.range.start+8u64,name.range.end)),2u64)==26223u64) {
+            return EffectCallKind::Address;
+        }
+        if (size==10u64&&effect_word(source.storage,name,8u64)==7598807797348065123u64
+            &&effect_word(source.storage,Text(name.kind,Span(name.range.start+8u64,name.range.end)),2u64)==28271u64) {
+            return EffectCallKind::Callback;
+        }
+        if (kind==CallName::Own&&arguments.count==2u64) { return EffectCallKind::Own; }
+        if ((kind==CallName::Resize&&arguments.count==3u64)||(kind==CallName::TakeLast&&arguments.count==2u64)) {
+            return EffectCallKind::Resize;
+        }
+    }
+    if (kind==CallName::Try&&arguments.count==1u64) { return EffectCallKind::Try; }
+    if (kind==CallName::Array||(size==3u64&&effect_word(source.storage,name,3u64)==7235171u64)) {
+        return EffectCallKind::Construct;
+    }
+    return EffectCallKind::Ordinary;
+}
+extern "C" EffectExpr effect_expression(SignatureNode source) on cpu {
+    ExprNode expression=unsafe_position<ExprNode>(at(source.storage.nodes,source.offset));
+    let none=ExprRef(0u64);
+    EffectExpr result=EffectExpr(EffectExprKind::Missing,EffectOperator::Other,EffectCallKind::Ordinary,
+        0,none,none,none,Text(0,Span(0u64,0u64)),Optional<Slice>(0,Slice(0u64,0u64)),Slice(0u64,0u64));
+    match(expression.kind) {
+        ExprKind::Number(value) {result.kind=EffectExprKind::Number;result.text=value;}
+        ExprKind::StaticU32(value) {result.kind=EffectExprKind::U32;result.value=value;}
+        ExprKind::Bool(value) {result.kind=EffectExprKind::Bool;result.value=value;}
+        ExprKind::Name(value) {result.kind=EffectExprKind::Name;result.text=value;}
+        ExprKind::Member(value) {
+            result.kind=EffectExprKind::Member;result.left=value.base;result.text=value.field;
+            u64 size=effect_text_length(value.field);
+            if (size==6u64&&effect_word(source.storage,value.field,6u64)==114849160783212u64) { result.value=1; }
+            if (size==4u64&&effect_word(source.storage,value.field,4u64)==1701732716u64) { result.value=2; }
+        }
+        ExprKind::Index(value) {result.kind=EffectExprKind::Element;result.left=value.base;result.right=value.index;}
+        ExprKind::Call(value) {result.kind=EffectExprKind::Call;result.text=value.name;result.arguments=value.arguments;result.value=0;}
+        ExprKind::Specialize(value) {
+            result.kind=EffectExprKind::Call;result.text=value.name;result.arguments=value.arguments;
+            result.types=Optional<Slice>(1,value.types);result.value=1;
+        }
+        ExprKind::Cooperate(value) {
+            result.kind=EffectExprKind::Call;result.text=value.name;result.arguments=value.arguments;
+            result.types=value.types;result.value=2;
+        }
+        ExprKind::Invoke(value) {result.kind=EffectExprKind::Invoke;result.left=value.callee;}
+        ExprKind::Construct(value) {result.kind=EffectExprKind::Construct;result.selected=ExprRef(value.ty.offset);}
+        ExprKind::Target(value) {result.kind=EffectExprKind::Selected;result.selected=value.value;}
+        ExprKind::Unary(value) {result.kind=EffectExprKind::Selected;result.selected=value.value;}
+        ExprKind::Select(value) {result.kind=EffectExprKind::Selected;result.selected=value.yes;}
+        ExprKind::Binary(value) {
+            result.kind=EffectExprKind::Binary;result.left=value.left;result.right=value.right;
+            result.operation=effect_operator(source.storage,value.operation);
+            if (result.operation==EffectOperator::Other) {
+                let lhs=u32(unsafe_position<u32>(at(source.storage.nodes,value.left.offset)));
+                result.selected=lhs==0 ? value.right : value.left;
+            }
+        }
+        ExprKind::FunctionRef(unused) {}
+    }
+    if (result.kind==EffectExprKind::Call) {
+        result.call=effect_call(source,result.text,result.types.present,result.arguments);
+    }
+    return result;
+}

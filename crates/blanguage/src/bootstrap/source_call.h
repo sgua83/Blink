@@ -35,3 +35,23 @@ enum TargetNeed:u32 {Unknown=0;InvalidDomain=1;Arguments=2;Empty=3;Explicit=4;Sp
 extern "C" TargetStart target_start(SignatureNode source,u32 entry,u32 target) on cpu;
 extern "C" TargetNeed advance_target(inout SourceCallCursor cursor, CallSyntax syntax, u32 present,
     address context,cfn<TargetDeclaration,address> resolve) on cpu requires nonzero(resolve);
+
+enum EffectExprKind:u32 {
+    Missing=0; Name=1; Number=2; U32=3; Bool=4; Member=5; Element=6; Call=7;
+    Invoke=8; Construct=9; Selected=10; Binary=11;
+};
+enum EffectOperator:u32 { Other=0; And=1; Or=2; Below=3; AtMost=4; Above=5; AtLeast=6; Equal=7; Distinct=8; };
+enum EffectCallKind:u32 { Ordinary=0; Dataset=1; View=2; Address=3; Callback=4; Position=5; Layout=6; Try=7; Construct=8; Own=9; Resize=10; Function=11; };
+struct EffectExpr {
+    EffectExprKind kind;
+    EffectOperator operation;
+    EffectCallKind call;
+    u32 value;
+    ExprRef left;
+    ExprRef right;
+    ExprRef selected;
+    Text text;
+    Optional<Slice> types;
+    Slice arguments;
+};
+extern "C" EffectExpr effect_expression(SignatureNode source) on cpu;

@@ -64,7 +64,7 @@ impl<'b, 'w> Scope<'b, 'w> {
             Ok(ty.components.first().map(|(scalar, _)| Ty::scalar(*scalar)))
         }
     }
-    async fn name(&self, name: &str, span: Span, limit: usize) -> Result<Option<ExpressionType>> {
+    async fn name(&self, name: &str, span: Span, limit: usize, constants: bool) -> Result<Option<ExpressionType>> {
         if self.lexical.bindings().value(name).is_some() {
             return Ok(Some(ExpressionType::Value(Ty::scalar(Scalar::U32))));
         }
@@ -78,7 +78,7 @@ impl<'b, 'w> Scope<'b, 'w> {
                 Local::Initialized(None, expr, _) => return unsafe { self.world.call(self.ty(expr, index)).await },
                 Local::Range => Some(Ty::scalar(Scalar::U32)),
                 Local::Element(expr) => match unsafe { self.world.call(self.ty(expr,index)).await }?{Some(ty)=>unsafe { self.world.call(self.element(ty,span)).await }?,None=>None},
-                Local::NamedElement(name) => match unsafe { self.world.call(self.name(name,span,index)).await }?{Some(ty)=>unsafe { self.world.call(self.element(ty,span)).await }?,None=>None},
+                Local::NamedElement(name) => match unsafe { self.world.call(self.name(name,span,index,true)).await }?{Some(ty)=>unsafe { self.world.call(self.element(ty,span)).await }?,None=>None},
                 Local::Payload(expr, variant) => unsafe { self.world.call(self.value_type(expr, index)).await }?.and_then(|ty| {
                     let name = variant.rsplit("::").next().unwrap();
                     ty.variants.iter().find(|item| item.name == name).map(|item| *item.ty.clone())
@@ -117,7 +117,7 @@ impl<'b, 'w> Scope<'b, 'w> {
             return unsafe { self.world.call(self.declared_type(&ty, context, param.span())).await }
                 .map(|ty| Some(ExpressionType::Value(ty)));
         }
-        if let Some(key) = self.world.resolve(name, self.lexical.module(), self.lexical.imports(), true).unique() {
+        if constants && let Some(key) = self.world.resolve(name, self.lexical.module(), self.lexical.imports(), true).unique() {
             let definition = &self.world.functions[&key];
             if definition.function.kind() == FunctionKind::Constant {
                 let context = (&definition.source, definition.module.as_str(), &definition.imports);
@@ -130,12 +130,6 @@ impl<'b, 'w> Scope<'b, 'w> {
         }
         Ok(None)
     }
-    fn bound(&self, name: &str, limit: usize) -> bool {
-        self.lexical.bindings().value(name).is_some()
-            || self.bindings[..limit].iter().any(|(bound, _)| *bound == name)
-            || self.builder.is_some_and(|builder| builder.env.contains_key(name))
-            || self.lexical.parameters().any(|param| param.name() == name)
-    }
     pub async fn local_value_write(&self,place:&Expr)->Result<Option<bool>> {
         let Some(name)=root_name(place)else{return Ok(None);};
         let Some((_,local))=self.bindings.iter().rev().find(|(bound,_)|*bound==name)else{return Ok(None);};
@@ -144,18 +138,15 @@ impl<'b, 'w> Scope<'b, 'w> {
             &&!ty.owns_resources()&&unsafe { self.world.call(self.builder.unwrap().component_projection(place,&name,&ty,None,None,&|_|Ok(None))).await }?.is_some()))
     }
     pub async fn named(&self, name: &str, span: Span) -> Result<Option<Ty>> {
-        let limit = self.bindings.len();
-        if !self.bound(name, limit) {
-            return Ok(None);
-        }
-        unsafe { self.world.call(self.name(name, span, limit)).await }.map(|ty| ty.and_then(ExpressionType::value))
+        unsafe { self.world.call(self.name(name, span, self.bindings.len(), false)).await }
+            .map(|ty| ty.and_then(ExpressionType::value))
     }
     async fn returned(&self, ty: Ty, span: Span) -> Result<Option<Ty>> {
         let Some(function) = ty.function else { return Ok(None); };
         if matches!(function.result.name.as_str(), "void" | "never") { return Ok(None); }
         unsafe { self.world.call(self.declared_type(&function.result,(self.lexical.source(),self.lexical.module(),self.lexical.imports()),span)).await }.map(Some)
     }
-    async fn call(&self, name: &str, explicit: Option<&crate::syntax::List<crate::syntax::wire::ArgumentNode>>, args: &Expressions, span: Span, limit: usize) -> Result<Option<Ty>> {
+    async fn call(&self, class: EffectCallKind, name: &str, explicit: Option<&crate::syntax::List<crate::syntax::wire::ArgumentNode>>, args: &Expressions, span: Span, limit: usize) -> Result<Option<Ty>> {
         if explicit.is_none()&&let Some(target)=self.lexical.bindings().type_call(name){
             return match target{
                 crate::generics::TypeCall::Builtin(name)=>unsafe { self.world.call(self.declared_type(&TypeName::named(name),(self.lexical.source(),self.lexical.module(),self.lexical.imports()),span)).await }.map(Some),
@@ -168,38 +159,38 @@ impl<'b, 'w> Scope<'b, 'w> {
             None=>None,
         };
         let explicit=bound_explicit.as_deref();
-        if name=="dataset" && let Some(explicit)=explicit {
+        if class == EffectCallKind::Dataset && let Some(explicit)=explicit {
             return unsafe { self.world.call(Builder::dataset_constructor_type(self.world,self.lexical,explicit,args.len(),span)).await }.map(|(ty,count)|Some(Ty::owned_dataset((ty).syntax(),count)));
         }
-        if name == "view" && let Some([GenericArgument::Type(element)]) = explicit {
+        if class == EffectCallKind::View && let Some([GenericArgument::Type(element)]) = explicit {
             let mut syntax = element.clone();
             syntax.view = true;
             return unsafe { self.world.call(self.declared_type(&syntax,(self.lexical.source(),self.lexical.module(),self.lexical.imports()),span)).await }.map(Some);
         }
-        if explicit.is_none() && self.bound(name, limit) && let Some(ty) = unsafe { self.world.call(self.name(name, span, limit)).await }? {
+        if explicit.is_none() && let Some(ty) = unsafe { self.world.call(self.name(name, span, limit, false)).await }? {
             return match ty {
                 ExpressionType::Value(ty) => unsafe { self.world.call(self.returned(ty, span)).await },
                 ExpressionType::Tile(_) | ExpressionType::Texture(_) => Ok(None),
             };
         }
-        if name == "address_of" && explicit.is_none() { return Ok(Ty::builtin("address")); }
-        if name == "c_function" && explicit.is_none() {
+        if class == EffectCallKind::Address { return Ok(Ty::builtin("address")); }
+        if class == EffectCallKind::Callback {
             return unsafe { self.world.call(callback::signature(self.world, self.lexical, args, span)).await }.map(|(_, ty)| Some(ty));
         }
-        if matches!(name, "unsafe_function" | "unsafe_position")
+        if matches!(class, EffectCallKind::Function | EffectCallKind::Position)
             && let Some([GenericArgument::Type(ty)]) = explicit {
             return unsafe { self.world.call(self.declared_type(ty,(self.lexical.source(),self.lexical.module(),self.lexical.imports()),span)).await }.map(Some);
         }
-        if explicit.is_some() && matches!(name, "size_of" | "align_of")
+        if class == EffectCallKind::Layout
             && self.world.resolve(name, self.lexical.module(), self.lexical.imports(), false).is_missing()
             && self.world.resolve(name, self.lexical.module(), self.lexical.imports(), true).is_missing() {
             return Ok(Some(Ty::scalar(Scalar::U64)));
         }
-        if name == "try" && args.len()==1 {
+        if class == EffectCallKind::Try {
             let value=&args.at(0);
             return Ok(unsafe { self.world.call(self.value_type(value, limit)).await }?.and_then(|ty| ty.variants.first().map(|variant| *variant.ty.clone())));
         }
-        if Ty::builtin(name).is_some() || matches!(name, "array" | "cfn")
+        if Ty::builtin(name).is_some() || class == EffectCallKind::Construct
             || !self.world.resolve(name, self.lexical.module(), self.lexical.imports(), false).is_missing() {
             let mut syntax = TypeName::named(name);
             syntax.arguments = explicit.unwrap_or_default().to_vec();
@@ -218,7 +209,7 @@ impl<'b, 'w> Scope<'b, 'w> {
             crate::frontend::NameResolution::Ambiguous => return Ok(None),
             crate::frontend::NameResolution::Missing => {}
         }
-        if explicit.is_none() && name=="own" && args.len()==2 {
+        if class == EffectCallKind::Own {
             let value=&args.at(0);
             let function=&args.at(1);
             let function=Builder::user_owned_function(self.lexical.source(),function)?;
@@ -227,38 +218,61 @@ impl<'b, 'w> Scope<'b, 'w> {
                 None=>Ok(None),
             };
         }
-        if explicit.is_none() && ((name=="resize"&&args.len()==3)||(name=="take_last"&&args.len()==2)) {
+        if class == EffectCallKind::Resize {
             let data=&args.at(0);
             return Ok(unsafe { self.world.call(self.value_type(data,limit)).await }?.and_then(|ty|ty.dataset.map(|element|Ty::owned_dataset(*element,None))));
         }
         Ok(None)
     }
     async fn ty(&self, expr: &Expr, limit: usize) -> Result<Option<ExpressionType>> {
-        let value = match expr.kind() {
-            ExprKind::Name(name) => return unsafe { self.world.call(self.name(name, expr.span(), limit)).await },
-            ExprKind::Number(text) => Some(number(self.lexical.source(), expr.span(), text)?.0),
-            ExprKind::StaticU32(_) => Some(Ty::scalar(Scalar::U32)),
-            ExprKind::Bool(_) => Some(Ty::scalar(Scalar::Bool)),
-            ExprKind::Member(base, name) => match unsafe { self.world.call(self.ty(&base, limit)).await }? {
-                Some(ExpressionType::Tile(_)) if matches!(name, "length" | "lane") => Some(Ty::scalar(Scalar::U32)),
-                Some(ExpressionType::Texture(Some(_))) if name == "length" => Some(Ty::scalar(Scalar::U32)),
-                Some(ExpressionType::Value(ty)) => ty.field(name).map(|(_, ty)| ty.clone()),
-                _ => None,
-            },
-            ExprKind::Index(base, _) => match unsafe { self.world.call(self.ty(&base,limit)).await }?{Some(ty)=>unsafe { self.world.call(self.element(ty,expr.span())).await }?,None=>None},
-            ExprKind::Call(name, args) => unsafe { self.world.call(self.call(name, None, &args, expr.span(), limit)).await }?,
-            ExprKind::Specialize(name, explicit, args) => unsafe { self.world.call(self.call(name, Some(&explicit), &args, expr.span(), limit)).await }?,
-            ExprKind::Cooperate(name, explicit, args) => unsafe { self.world.call(self.call(name, explicit.as_ref(), &args, expr.span(), limit)).await }?,
-            ExprKind::Invoke(callee, _) => match unsafe { self.world.call(self.value_type(&callee, limit)).await }? {
-                Some(ty) => unsafe { self.world.call(self.returned(ty, expr.span())).await }?, None => None,
-            },
-            ExprKind::Construct(ty, _) => Some(unsafe { self.world.call(self.declared_type(&unsafe { self.world.call(self.lexical.bindings().type_name(self.world,&ty,(self.lexical.source(),self.lexical.module(),self.lexical.imports()),expr.span())).await }?,(self.lexical.source(),self.lexical.module(),self.lexical.imports()),expr.span())).await }?),
-            ExprKind::Target(_, base) | ExprKind::Unary(_, base) => unsafe { self.world.call(self.value_type(&base, limit)).await }?,
-            ExprKind::Binary(op, a, b) => if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
-                Some(Ty::scalar(Scalar::Bool))
-            } else { unsafe { self.world.call(self.value_type(if matches!(a.kind(), ExprKind::Number(_)) { &b } else { &a }, limit)).await }? },
-            ExprKind::Select(_, yes, _) => unsafe { self.world.call(self.value_type(&yes, limit)).await }?,
-            ExprKind::FunctionRef(..) => None,
+        let span = expr.span();
+        let view = expr.source_view();
+        let item = unsafe { effect_expression(expr.signature_node()) };
+        let value = match item.kind {
+            EffectExprKind::Name => return unsafe { self.world.call(self.name(view.text(item.text), span, limit, true)).await },
+            EffectExprKind::Number => Some(number(self.lexical.source(), span, view.text(item.text))?.0),
+            EffectExprKind::U32 => Some(Ty::scalar(Scalar::U32)),
+            EffectExprKind::Bool => Some(Ty::scalar(Scalar::Bool)),
+            EffectExprKind::Member => {
+                let base = view.node(item.left.offset);
+                match unsafe { self.world.call(self.ty(&base, limit)).await }? {
+                    Some(ExpressionType::Tile(_)) if item.value != 0 => Some(Ty::scalar(Scalar::U32)),
+                    Some(ExpressionType::Texture(Some(_))) if item.value == 1 => Some(Ty::scalar(Scalar::U32)),
+                    Some(ExpressionType::Value(ty)) => ty.field(view.text(item.text)).map(|(_, ty)| ty.clone()),
+                    _ => None,
+                }
+            }
+            EffectExprKind::Element => {
+                let base = view.node(item.left.offset);
+                match unsafe { self.world.call(self.ty(&base, limit)).await }? {
+                    Some(ty) => unsafe { self.world.call(self.element(ty, span)).await }?,
+                    None => None,
+                }
+            }
+            EffectExprKind::Call => {
+                let args = view.list(item.arguments);
+                let types = (item.types.present != 0).then(|| view.list(item.types.value));
+                unsafe { self.world.call(self.call(item.call, view.text(item.text), types.as_ref(), &args, span, limit)).await }?
+            }
+            EffectExprKind::Invoke => {
+                let callee = view.node(item.left.offset);
+                match unsafe { self.world.call(self.value_type(&callee, limit)).await }? {
+                    Some(ty) => unsafe { self.world.call(self.returned(ty, span)).await }?,
+                    None => None,
+                }
+            }
+            EffectExprKind::Construct => {
+                let syntax = view.node(item.selected.offset);
+                let context = (self.lexical.source(), self.lexical.module(), self.lexical.imports());
+                let ty = unsafe { self.world.call(self.lexical.bindings().type_name(self.world, &syntax, context, span)).await }?;
+                Some(unsafe { self.world.call(self.declared_type(&ty, context, span)).await }?)
+            }
+            EffectExprKind::Binary if item.operation != EffectOperator::Other => Some(Ty::scalar(Scalar::Bool)),
+            EffectExprKind::Binary | EffectExprKind::Selected => {
+                let operand = view.node(item.selected.offset);
+                unsafe { self.world.call(self.value_type(&operand, limit)).await }?
+            }
+            EffectExprKind::Missing => None,
         };
         Ok(value.map(ExpressionType::Value))
     }

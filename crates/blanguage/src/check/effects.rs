@@ -8,6 +8,35 @@ mod collection;
 mod loop_projection;
 mod sources;
 use sources::{Local, Scope};
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectExprKind { Missing, Name, Number, U32, Bool, Member, Element, Call, Invoke, Construct, Selected, Binary }
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectOperator { Other, And, Or, Below, AtMost, Above, AtLeast, Equal, Distinct }
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectCallKind { Ordinary, Dataset, View, Address, Callback, Position, Layout, Try, Construct, Own, Resize, Function }
+
+#[repr(C)]
+struct EffectExpr {
+    kind: EffectExprKind,
+    operation: EffectOperator,
+    call: EffectCallKind,
+    value: u32,
+    left: crate::syntax::wire::ExprRef,
+    right: crate::syntax::wire::ExprRef,
+    selected: crate::syntax::wire::ExprRef,
+    text: crate::syntax::wire::Text,
+    types: crate::syntax::wire::Optional<crate::syntax::wire::Slice>,
+    arguments: crate::syntax::wire::Slice,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_call::effect_expression"]
+    fn effect_expression(source: crate::syntax::wire::SignatureNode) -> EffectExpr;
+}
+
 
 type ComponentProjection = (Ty, Vec<Vec<usize>>);
 
@@ -720,32 +749,41 @@ impl Builder<'_> {
 impl<'b, 'w> Scope<'b, 'w> {
 
     async fn input_snapshot(&self,expr:&Expr,limit:usize,access:Access,element:Option<(&DataProjection<'_>,&bounds::Clause)>,ordinal:Option<&str>)->Result<Option<(Ty,bounds::Proof,view::Borrow)>> {
-        if let ExprKind::Name(name) = expr.kind()
-            && let Some(value) = self.lexical.bindings().value(name)
-        {
-            return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::unsigned(value, value), view::Borrow::default())));
+        let view = expr.source_view();
+        let item = unsafe { effect_expression(expr.signature_node()) };
+        if item.kind == EffectExprKind::Name {
+            let name = view.text(item.text);
+            if let Some(value) = self.lexical.bindings().value(name) {
+                return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::unsigned(value, value), view::Borrow::default())));
+            }
+            if ordinal == Some(name) {
+                return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)), view::Borrow::default())));
+            }
+            if let Some(index) = self.bindings[..limit].iter().rposition(|(bound, _)| *bound == name)
+                && let Local::Initialized(None, value, _) = &self.bindings[index].1
+                && !self.builder.unwrap().binding_uses.mutable(name)
+            {
+                return unsafe { self.world.call(self.input_snapshot(value, index, access, element, ordinal)).await };
+            }
         }
-        let builder=self.builder.unwrap();
-        if let ExprKind::Name(name)=expr.kind() && ordinal==Some(name) {
-            return Ok(Some((Ty::scalar(Scalar::U32),bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)),view::Borrow::default())));
-        }
-        if let ExprKind::Name(name)=expr.kind()
-            &&let Some(i)=self.bindings[..limit].iter().rposition(|(bound,_)|*bound==name)
-            &&let Local::Initialized(None,value,_)=&self.bindings[i].1
-            &&!builder.binding_uses.mutable(name) {return unsafe { self.world.call(self.input_snapshot(&value,i,access,element,ordinal)).await };}
-        match expr.kind() {
-            ExprKind::Member(base,field)if field=="length"=>{
+        let builder = self.builder.unwrap();
+        match item.kind {
+            EffectExprKind::Member if item.value == 1 => {
+                let base = view.node(item.left.offset);
                 if let Some((ty,proof,_))=unsafe { self.world.call(self.input_snapshot(&base,limit,Access::Value,element,ordinal)).await }? && ty.dataset.is_some() {
                     return Ok(Some((Ty::scalar(Scalar::U32),proof.project(&[1],ty.components.len()),view::Borrow::default())));
                 }
             },
-            ExprKind::Call(name,args)if name=="address_of"=>{
+            EffectExprKind::Call if item.value == 0 && item.call == EffectCallKind::Address => {
+                let args: Expressions = view.list(item.arguments);
                 let (1,Some(place))=(args.len(),args.first())else{return Ok(None);};
                 let Some((_,_,borrow))=unsafe { self.world.call(self.input_snapshot(&place,limit,Access::Read,element,ordinal)).await }?else{return Ok(None);};
                 if !borrow.active(){return Ok(None);}
                 return Ok(Some((Ty::builtin("address").unwrap(),{let mut component_proof=bounds::Proof::default();component_proof.set_view_borrow(0,borrow);component_proof},view::Borrow::default())));
             },
-            ExprKind::Specialize(name,explicit,args)if name=="unsafe_position"=>{
+            EffectExprKind::Call if item.value == 1 && item.call == EffectCallKind::Position => {
+                let args: Expressions = view.list(item.arguments);
+                let explicit = view.list(item.types.value);
                 let (1,Some(address))=(args.len(),args.first())else{return Ok(None);};
                 let explicit=unsafe { self.world.call(self.lexical.bindings().arguments(self.world,&explicit,
                     (self.lexical.source(),self.lexical.module(),self.lexical.imports()),expr.span())).await }?;
@@ -757,13 +795,17 @@ impl<'b, 'w> Scope<'b, 'w> {
                 let origin=address::Origin{root:address::Root::Derived(proof.view_borrow(0)),base:layout.clone(),layout,words:ty.components.iter().map(|(_,word)|*word).collect(),positions:Default::default(),writable:true,initialized:vec![false;ty.components.len()].into()};
                 return Ok(Some((ty.clone(),bounds::Proof::default().with_external_borrows(&ty),origin.normalize())));
             },
-            ExprKind::Member(base,field)if place_root(&base).is_address()=>{
+            EffectExprKind::Member if place_root(&view.node(item.left.offset)).is_address() => {
+                let base = view.node(item.left.offset);
+                let field = view.text(item.text);
                 let Some((ty,proof,borrow))=unsafe { self.world.call(self.input_snapshot(&base,limit,access,element,ordinal)).await }?else{return Ok(None);};
                 let(selected,parts)=member_type(&ty,field,builder.scope.source(),expr.span())?;
                 let origin=address::Origin{root:address::Root::Derived(borrow),base:address::Layout::of(&ty),layout:address::Layout::of(&selected),words:parts.iter().map(|part|ty.components[*part].1).collect(),positions:Default::default(),writable:true,initialized:vec![false;selected.components.len()].into()};
                 return Ok(Some((selected,proof.project(&parts,ty.components.len()),origin.normalize())));
             },
-            ExprKind::Index(base,index)if place_root(&base).is_address()=>{
+            EffectExprKind::Element if place_root(&view.node(item.left.offset)).is_address() => {
+                let base = view.node(item.left.offset);
+                let index = view.node(item.right.offset);
                 let Some((ty,_,borrow))=unsafe { self.world.call(self.input_snapshot(&base,limit,access,element,ordinal)).await }?else{return Ok(None);};
                 let Some(selected)=ty.array.as_deref()else{return Ok(None);};
                 let known=unsafe { self.world.call(self.input_snapshot(&index,limit,Access::Value,element,ordinal)).await }?.and_then(|(ty,proof,_)|(ty==Ty::scalar(Scalar::U32)).then(||proof.known_value(&ty)).flatten()).map(|bits|bits[0]);
@@ -774,30 +816,34 @@ impl<'b, 'w> Scope<'b, 'w> {
                 }
                 return Ok(Some((selected.clone(),bounds::Proof::default().with_external_borrows(selected),locations)));
             },
-            ExprKind::StaticU32(value)=>return Ok(Some((Ty::scalar(Scalar::U32),bounds::Proof::unsigned(value,value),view::Borrow::default()))),
-            ExprKind::Number(number)=>{
-                let(ty,value)=super::number(self.lexical.source(),expr.span(),number)?;
+            EffectExprKind::U32 => return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::unsigned(item.value, item.value), view::Borrow::default()))),
+            EffectExprKind::Number => {
+                let(ty,value)=super::number(self.lexical.source(),expr.span(),view.text(item.text))?;
                 return Ok((ty==Ty::scalar(Scalar::U32)).then(||(ty,bounds::Proof::unsigned(value as u32,value as u32),view::Borrow::default())));
             },
-            ExprKind::Binary(op,a,b)if matches!(op,"&&"|"||")=>{
+            EffectExprKind::Binary if matches!(item.operation, EffectOperator::And | EffectOperator::Or) => {
+                let a = view.node(item.left.offset);
+                let b = view.node(item.right.offset);
                 let condition=|value:Option<(Ty,bounds::Proof,view::Borrow)>|value.and_then(|(ty,proof,_)|(ty==Ty::scalar(Scalar::Bool)).then(||proof.component_condition(0).cloned()).flatten()).unwrap_or_default();
                 let left=condition(unsafe { self.world.call(self.input_snapshot(&a,limit,Access::Value,element,ordinal)).await }?);
                 let right=condition(unsafe { self.world.call(self.input_snapshot(&b,limit,Access::Value,element,ordinal)).await }?);
-                let condition=left.logical(right,op=="||");
+                let condition=left.logical(right, item.operation == EffectOperator::Or);
                 return Ok((!condition.unconstrained()).then(||(Ty::scalar(Scalar::Bool),bounds::Proof::condition(condition),view::Borrow::default())));
             },
-            ExprKind::Binary(op,a,b)if matches!(op,"=="|"!="|"<"|"<="|">"|">=")=>{
+            EffectExprKind::Binary if item.operation != EffectOperator::Other => {
+                let a = view.node(item.left.offset);
+                let b = view.node(item.right.offset);
                 let(Some((left,a,_)),Some((right,b,_)))=(unsafe { self.world.call(self.input_snapshot(&a,limit,Access::Value,element,ordinal)).await }?,unsafe { self.world.call(self.input_snapshot(&b,limit,Access::Value,element,ordinal)).await }?)else{return Ok(None);};
                 if left!=Ty::scalar(Scalar::U32)||right!=left{return Ok(None);}
                 let operand=|proof:&bounds::Proof|proof.known_value(&left).map(|bits|bounds::Operand::Constant(Scalar::U32,bits[0])).or_else(||proof.known_identity(0).map(bounds::Operand::Value));
                 let(left,right)=(operand(&a),operand(&b));
-                let condition=match(op,left,right){
-                    ("<",left,right)=>bounds::Condition::index_below((left,&a),(right,&b),true),
-                    ("<=",left,right)=>bounds::Condition::index_below((left,&a),(right,&b),false),
-                    (">",left,right)=>bounds::Condition::index_below((right,&b),(left,&a),true),
-                    (">=",left,right)=>bounds::Condition::index_below((right,&b),(left,&a),false),
-                    ("!=",Some(left),Some(right))=>bounds::Condition::index_equal(left,right).negate(),
-                    ("==",Some(left),Some(right))=>bounds::Condition::index_equal(left,right),
+                let condition=match(item.operation,left,right){
+                    (EffectOperator::Below,left,right)=>bounds::Condition::index_below((left,&a),(right,&b),true),
+                    (EffectOperator::AtMost,left,right)=>bounds::Condition::index_below((left,&a),(right,&b),false),
+                    (EffectOperator::Above,left,right)=>bounds::Condition::index_below((right,&b),(left,&a),true),
+                    (EffectOperator::AtLeast,left,right)=>bounds::Condition::index_below((right,&b),(left,&a),false),
+                    (EffectOperator::Distinct,Some(left),Some(right))=>bounds::Condition::index_equal(left,right).negate(),
+                    (EffectOperator::Equal,Some(left),Some(right))=>bounds::Condition::index_equal(left,right),
                     _=>bounds::Condition::default(),
                 };
                 return Ok(Some((Ty::scalar(Scalar::Bool),bounds::Proof::condition(condition),view::Borrow::default())));
@@ -805,7 +851,9 @@ impl<'b, 'w> Scope<'b, 'w> {
             _=>{},
         }
         let Some(name)=root_name(expr)else{
-            if let ExprKind::Bool(value)=expr.kind(){return Ok(Some((Ty::scalar(Scalar::Bool),bounds::Proof::condition(bounds::Condition::constant(value)),view::Borrow::default())));}
+            if item.kind == EffectExprKind::Bool {
+                return Ok(Some((Ty::scalar(Scalar::Bool), bounds::Proof::condition(bounds::Condition::constant(item.value != 0)), view::Borrow::default())));
+            }
             return Ok(None);
         };
         if let Some(index)=self.bindings[..limit].iter().rposition(|(bound,_)|*bound==name) {
@@ -912,14 +960,19 @@ impl<'b, 'w> Scope<'b, 'w> {
     }
 
     async fn call_instance(&self,call:&Expr)->Result<Option<crate::generics::Instance>> {
-        let(name,explicit,args)=match call.kind() {
-            ExprKind::Call(name,args)=>{
-                if self.lexical.bindings().type_call(name).is_some()||unsafe { self.world.call(self.named(name,call.span())).await }?.is_some(){return Ok(None);}
-                (name,None,args)
-            },
-            ExprKind::Specialize(name,types,args)=>(name,Some(types),args),
-            _=>return Ok(None),
-        };
+        let view = call.source_view();
+        let syntax = unsafe { effect_expression(call.signature_node()) };
+        if syntax.kind != EffectExprKind::Call || syntax.value == 2 {
+            return Ok(None);
+        }
+        let name = view.text(syntax.text);
+        let explicit = (syntax.types.present != 0).then(|| view.list(syntax.types.value));
+        if explicit.is_none() && (self.lexical.bindings().type_call(name).is_some()
+            || unsafe { self.world.call(self.named(name,call.span())).await }?.is_some())
+        {
+            return Ok(None);
+        }
+        let args = view.list(syntax.arguments);
         let Some(key)=self.world.resolve(name,self.lexical.module(),self.lexical.imports(),true).unique()else{return Ok(None);};
         let function=&self.world.functions[&key].function;
         if function.c_abi()||function.kind()!=FunctionKind::Value||function.target()==Target::Gpu{return Ok(None);}

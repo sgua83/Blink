@@ -137,6 +137,8 @@ unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::statement_step"]
     fn statement_step(storage: StorageView, body: Slice, cursor: StatementCursor,
         current: u32, truth: Truth, present: u32) -> StatementStep;
+    #[link_name = "bootstrap.signatures::function_writes_memory"]
+    fn function_writes_memory(declaration: SignatureNode) -> u32;
     #[link_name = "bootstrap.source_writes::call_syntax"]
     fn call_syntax(source: SignatureNode) -> CallSyntax;
     #[link_name = "bootstrap.source_writes::call_step"]
@@ -459,13 +461,7 @@ impl Scope<'_, '_> {
                     facts.instantiated = u32::from(instance.is_some());
                 }
                 CallAction::MemoryContract => {
-                    let function = &definition.unwrap().function;
-                    facts.known_memory_write = u32::from(outputs::external_memory(function.contracts().iter()
-                        .filter_map(|contract| {
-                            if contract.kind() == ContractKind::Ensures
-                                && let crate::syntax::PredicateKind::Memory(access) = contract.predicate().kind()
-                            { Some(ContractPredicate::Memory(access)) } else { None }
-                        })).is_some_and(|access| access.writes()));
+                    facts.known_memory_write = unsafe { function_writes_memory(facts.declaration) };
                 }
                 CallAction::ReadOnly => facts.read_only = u32::from(self.builder.unwrap().functions
                     .effect_read_only(world, &instance.as_ref().unwrap().name)?),
@@ -474,7 +470,7 @@ impl Scope<'_, '_> {
                 CallAction::Contents => {
                     let place = view.node(step.value.offset);
                     facts.contents = u32::from(unsafe { world.call(self.expression(&place)).await }?
-                        .is_some_and(|ty| ty.dataset.is_some()));
+                        .and_then(|ty| ty.dataset).is_some());
                 }
                 CallAction::Position => {
                     let place = view.node(step.value.offset);
@@ -547,8 +543,8 @@ impl Scope<'_, '_> {
 impl Scope<'_, '_> {
     async fn while_write_bounds(&self, expr: &Expr, body: &Block, root: &Block, future: &mut [Write]) -> Result<()> {
         let builder = self.builder.unwrap();
-        let scope=Scope{bindings:self.bindings.clone(),writes:self.writes,..Scope::current(builder)};
-        let mut retained=Vec::new();
+        let scope = self;
+        let mut retained = Vec::new();
         let mut iterations = NumericIterations::default();
         for(binding_at,(name,local))in scope.bindings.iter().enumerate(){
             let Local::Initialized(_,initial,after)=local else{continue;};
