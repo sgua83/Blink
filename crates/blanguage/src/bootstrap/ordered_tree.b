@@ -93,30 +93,29 @@ void rebalance(TreeRows tree,u64 start) on cpu {
     }
 }
 
-u64 ordered_tree_extremum(address records, u64 stride, u64 start, bool reverse) on cpu {
-    u64 current = start;
-    if (current != 0u64) {
-        while (true) {
-            OrderedNode value = unsafe_position<OrderedNode>(ordered_tree_row(records,stride,current));
-            u64 child = reverse ? value.right : value.left;
-            if (child == 0u64) { break; }
-            current = child;
-        }
+u64 ordered_tree_extremum(address records,u64 stride,u64 start,bool reverse) on cpu {
+    u64 current=start;
+    while(current!=0u64){
+        let row=ordered_tree_row(records,stride,current);
+        let next=reverse ? unsafe_position<OrderedNode>(row).right : unsafe_position<OrderedNode>(row).left;
+        if(next==0u64){break;}
+        current=next;
     }
     return current;
 }
 
-u64 ordered_tree_neighbor(address records, u64 stride, u64 start, bool reverse) on cpu {
-    u64 current = start;
-    OrderedNode value = unsafe_position<OrderedNode>(ordered_tree_row(records,stride,current));
-    u64 child = reverse ? value.left : value.right;
-    if (child != 0u64) { return ordered_tree_extremum(records,stride,child,reverse); }
-    u64 parent = value.parent;
-    while (parent != 0u64) {
-        OrderedNode higher = unsafe_position<OrderedNode>(ordered_tree_row(records,stride,parent));
-        if ((reverse ? higher.right : higher.left) == current) { break; }
-        current = parent;
-        parent = higher.parent;
+u64 ordered_tree_neighbor(address records,u64 stride,u64 start,bool reverse) on cpu {
+    let first=ordered_tree_row(records,stride,start);
+    let next=reverse ? unsafe_position<OrderedNode>(first).left : unsafe_position<OrderedNode>(first).right;
+    if(next!=0u64){return ordered_tree_extremum(records,stride,next,reverse);}
+    u64 child=start;
+    u64 parent=unsafe_position<OrderedNode>(first).parent;
+    while(parent!=0u64){
+        let row=ordered_tree_row(records,stride,parent);
+        let branch=reverse ? unsafe_position<OrderedNode>(row).right : unsafe_position<OrderedNode>(row).left;
+        if(branch==child){break;}
+        child=parent;
+        parent=unsafe_position<OrderedNode>(row).parent;
     }
     return parent;
 }
@@ -247,8 +246,7 @@ OrderedPlace find_ordered_place(address records,u64 stride,address key,
             return place;
         }
         place.parent = current;
-        let node = unsafe_position<OrderedNode>(cell);
-        current = place.order < 0 ? node.left : node.right;
+        current = place.order < 0 ? unsafe_position<OrderedNode>(cell).left : unsafe_position<OrderedNode>(cell).right;
     }
     return place;
 }
@@ -277,19 +275,18 @@ OrderedPlace ordered_tree_seek_next(address owner,u64 stride,address key,
         u64 above = unsafe_position<OrderedNode>(ordered_tree_row(tree.records,stride,child)).parent;
         while (above != 0u64) {
             address cell = ordered_tree_row(tree.records,stride,above);
-            OrderedNode node = unsafe_position<OrderedNode>(cell);
-            if (node.left == child) {
+            if (unsafe_position<OrderedNode>(cell).left == child) {
                 address entry = offset(cell,size_of<OrderedNode>());
                 i32 order = compare(key,entry);
                 if (order < 0) { break; }
                 if (order == 0) {
                     position = above;
-                    return OrderedPlace(entry,node.parent,i32(0));
+                    return OrderedPlace(entry,unsafe_position<OrderedNode>(cell).parent,i32(0));
                 }
                 lower = above;
             }
             child = above;
-            above = node.parent;
+            above = unsafe_position<OrderedNode>(cell).parent;
         }
         start = unsafe_position<OrderedNode>(ordered_tree_row(tree.records,stride,lower)).right;
         side = i32(1);
@@ -347,6 +344,7 @@ extern "C" void ordered_tree_clone_owned(address original,address output,u64 str
 
 extern "C" FactCursor ordered_tree_cursor(address owner,u64 stride) on cpu {
     OrderedTree tree = unsafe_position<OrderedTree>(owner);
+    if(tree.count<2u64){return FactCursor(tree.root,tree.root);}
     return FactCursor(ordered_tree_extremum(tree.records,stride,tree.root,false),ordered_tree_extremum(tree.records,stride,tree.root,true));
 }
 
@@ -380,18 +378,25 @@ LinkedTree ordered_tree_link_sorted(address records,u64 stride,u64 first,u64 cou
 
 extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,
     cfn<i32,address,address> compare) on cpu requires nonzero(compare) {
-    if (left == right) { return i32(0); }
-    OrderedTree a = unsafe_position<OrderedTree>(left);
-    OrderedTree b = unsafe_position<OrderedTree>(right);
-    u64 x = ordered_tree_first(a,stride);
-    u64 y = ordered_tree_first(b,stride);
-    while (x != 0u64 && y != 0u64) {
-        address first = offset(ordered_tree_row(a.records,stride,x),size_of<OrderedNode>());
-        address second = offset(ordered_tree_row(b.records,stride,y),size_of<OrderedNode>());
-        i32 order = compare(first,second);
-        if (order != 0) { return order; }
-        x = ordered_tree_next(a,stride,x);
-        y = ordered_tree_next(b,stride,y);
+    if(left==right){return i32(0);}
+    let left_count=unsafe_position<OrderedTree>(left).count;
+    let right_count=unsafe_position<OrderedTree>(right).count;
+    u64 remaining=min(left_count,right_count);
+    if(remaining!=0u64){
+        let first_rows=unsafe_position<OrderedTree>(left).records;
+        let second_rows=unsafe_position<OrderedTree>(right).records;
+        u64 first=ordered_tree_extremum(first_rows,stride,unsafe_position<OrderedTree>(left).root,false);
+        u64 second=ordered_tree_extremum(second_rows,stride,unsafe_position<OrderedTree>(right).root,false);
+        while(true){
+            let a=offset(ordered_tree_row(first_rows,stride,first),size_of<OrderedNode>());
+            let b=offset(ordered_tree_row(second_rows,stride,second),size_of<OrderedNode>());
+            let order=compare(a,b);
+            if(order!=i32(0)){return order;}
+            remaining-=1u64;
+            if(remaining==0u64){break;}
+            first=ordered_tree_neighbor(first_rows,stride,first,false);
+            second=ordered_tree_neighbor(second_rows,stride,second,false);
+        }
     }
-    return x != 0u64 ? i32(1) : y != 0u64 ? -i32(1) : i32(0);
+    return left_count<right_count ? -i32(1) : i32(left_count>right_count);
 }
