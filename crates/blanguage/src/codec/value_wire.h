@@ -24,3 +24,17 @@ ReadValue read_boolean(Bytes input,inout u64 position) on cpu;
 ReadBytes counted_bytes(Bytes input,inout u64 position) on cpu;
 
 ReadScalar read_scalar(Bytes input,inout u64 position) on cpu;
+
+// These are the named one-byte flags shared with the execution SDK.
+// One byte per flag in the public C record.
+struct SubgroupCapabilities { u8 basic; u8 vote; u8 arithmetic; u8 ballot; u8 shuffle; u8 shuffle_relative; u8 extended_types; };
+struct DeviceRequirements { u8 ray_query; u8 float64; u8 integer8; u8 integer16; u8 atomic64; u8 shared_atomic64; u8 float32_preserve; u8 float64_preserve; u8 sorting; u8 maximal_reconvergence; u8 texture_indexing; u8 position_fetch; SubgroupCapabilities subgroup; };
+
+extern "C" void contract_write_subgroup_capabilities(read SubgroupCapabilities value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+
+extern "C" ReadStatus contract_read_subgroup_capabilities(Bytes input,inout u64 position,inout SubgroupCapabilities output) on cpu;
+
+extern "C" void union_device_requirements(inout DeviceRequirements existing, read DeviceRequirements required) on cpu;
+extern "C" void contract_write_device_requirements(read DeviceRequirements value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+
+extern "C" ReadStatus contract_read_device_requirements(Bytes input,inout u64 position,inout DeviceRequirements output) on cpu;

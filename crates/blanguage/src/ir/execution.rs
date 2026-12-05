@@ -40,18 +40,58 @@ pub enum ElementFact {
     Index { binding: usize, offset: u32, target: usize },
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceRequirements {
-    pub ray_query: bool, pub float64: bool,
-    pub float32_preserve: bool, pub float64_preserve: bool,
-    pub integer8: bool, pub integer16: bool,
-    pub atomic64: bool, pub shared_atomic64: bool,
+    pub ray_query: bool,
+    pub float64: bool,
+    pub integer8: bool,
+    pub integer16: bool,
+    pub atomic64: bool,
+    pub shared_atomic64: bool,
+    pub float32_preserve: bool,
+    pub float64_preserve: bool,
     pub sorting: bool,
     pub maximal_reconvergence: bool,
     pub texture_indexing: bool,
     pub position_fetch: bool,
     pub subgroup: SubgroupCapabilities,
 }
+
+impl DeviceRequirements {
+    /// Include the features required by another program on the same logical device.
+    pub fn include(&mut self, required: Self) {
+        unsafe extern "C" {
+            #[link_name = "codec.value_wire::union_device_requirements"]
+            fn include(existing: &mut DeviceRequirements, required: &DeviceRequirements);
+        }
+        unsafe { include(self, &required) };
+    }
+}
+
+const _: () = {
+    use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
+
+    unsafe extern "C" {
+        #[link_name = "codec.value_wire::contract_write_device_requirements"]
+        fn write(value: &DeviceRequirements, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+        #[link_name = "codec.value_wire::contract_read_device_requirements"]
+        fn read(input: contracts::Bytes, position: *mut usize, output: &mut DeviceRequirements) -> ReadStatus;
+    }
+
+    impl Native for DeviceRequirements {
+        fn empty() -> Self { Self::default() }
+        unsafe fn write(&self, output: Slot) {
+            unsafe { write(self, output, contracts::append) }
+        }
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let (bytes, position) = unsafe { contracts::input(context) };
+            unsafe { read(bytes, position, output) }
+        }
+    }
+    contracts::codec!(DeviceRequirements);
+};
+
 pub trait ProgramInterface {
     fn name(&self) -> &str;
     fn target(&self) -> crate::ast::Target;
@@ -164,6 +204,24 @@ pub struct ProgramLayout {
     pub length_requirements: Vec<(usize, usize)>,
     pub requirements: DeviceRequirements,
 }
+crate::codec::contracts::projected_record!(ProgramLayout,
+    "codec.resource_plan::resource_write_program_layout", "codec.resource_plan::resource_read_program_layout", {
+        write_regions: BTreeMap<usize, BTreeSet<(u32, u32)>>,
+        name: String,
+        target: crate::ast::Target,
+        buffers: Vec<Buffer>,
+        accelerations: Vec<String>,
+        textures: Vec<TextureBinding>,
+        uniforms: Vec<Uniform>,
+        uniform_bytes: u32,
+        prefix_requirements: Vec<PrefixRelation>,
+        prefix_guarantees: Vec<PrefixRelation>,
+        element_requirements: Vec<ElementFact>,
+        element_guarantees: Vec<ElementFact>,
+        length_requirements: Vec<(usize, usize)>,
+        requirements: DeviceRequirements,
+    });
+
 impl ProgramInterface for ProgramLayout {
     interface_fields!(,);
     fn requirements(&self) -> DeviceRequirements {

@@ -261,10 +261,6 @@ struct ContractContractKindVariants{cfn<ReadStatus,address,address> requires;cfn
 
 struct ContractScalarVariants{cfn<ReadStatus,address,address> f32;cfn<ReadStatus,address,address> u32;cfn<ReadStatus,address,address> i32;cfn<ReadStatus,address,address> bool;cfn<ReadStatus,address,address> u64;cfn<ReadStatus,address,address> i64;cfn<ReadStatus,address,address> f64;cfn<ReadStatus,address,address> u8;cfn<ReadStatus,address,address> i8;cfn<ReadStatus,address,address> u16;cfn<ReadStatus,address,address> i16;};
 
-struct SubgroupFields { u32 basic; u32 vote; u32 arithmetic; u32 ballot; u32 shuffle; u32 shuffle_relative; u32 extended_types; };
-
-struct DeviceFields { u32 ray_query; u32 float64; u32 integer8; u32 integer16; u32 atomic64; u32 shared_atomic64; u32 float32_preserve; u32 float64_preserve; u32 sorting; u32 maximal_reconvergence; u32 texture_indexing; u32 position_fetch; SubgroupFields subgroup; };
-
 struct ContractTripleFields {address first;address second;address third;};
 
 struct ContractTripleWriter {cfn<void,address,address> first;cfn<void,address,address> second;cfn<void,address,address> third;};
@@ -461,15 +457,6 @@ extern "C" void contract_write_ast_predicate(address source,address output,Host 
 extern "C" void contract_write_ast_condition(address source,address output,Host host) on cpu requires nonzero(host.append) requires nonzero(host.ty) requires nonzero(host.component) requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.function) requires nonzero(host.parameter) requires nonzero(host.type_name) requires nonzero(host.argument) requires nonzero(host.shape) requires nonzero(host.expression) requires nonzero(host.predicate) requires nonzero(host.interval) requires nonzero(host.condition) requires nonzero(host.constant);
 
 extern "C" ReadStatus contract_read_ast_condition(Bytes input,inout u64 position,address output,ReadHost host) on cpu requires nonzero(host.type_fields) requires nonzero(host.name_fields) requires nonzero(host.function_fields) requires nonzero(host.constant_fields) requires nonzero(host.text) requires nonzero(host.string_option) requires nonzero(host.push_u32) requires nonzero(host.push_u64) requires nonzero(host.push_component) requires nonzero(host.row) requires nonzero(host.argument) requires nonzero(host.optional_value) requires nonzero(host.shape_expression) requires nonzero(host.shape_literal) requires nonzero(host.shape_name) requires nonzero(host.expression) requires nonzero(host.condition) requires nonzero(host.predicate) requires nonzero(host.access) requires nonzero(host.target) requires nonzero(host.optional_access) requires nonzero(host.expression_span);
-
-extern "C" void contract_write_subgroup_capabilities(SubgroupFields value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" ReadStatus contract_read_subgroup_capabilities(Bytes input,inout u64 position,inout SubgroupFields output) on cpu;
-
-extern "C" DeviceFields union_device_requirements(DeviceFields existing, DeviceFields required) on cpu;
-extern "C" void contract_write_device_requirements(DeviceFields value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" ReadStatus contract_read_device_requirements(Bytes input,inout u64 position,inout DeviceFields output) on cpu;
 
 extern "C" void contract_write_triple(address output,ContractTripleFields fields,ContractTripleWriter host) on cpu requires nonzero(host.first) requires nonzero(host.second) requires nonzero(host.third);
 

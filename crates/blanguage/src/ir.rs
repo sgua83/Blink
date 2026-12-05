@@ -1330,6 +1330,7 @@ impl From<SubgroupFlags> for SubgroupCapabilities {
             shuffle_relative: value.shuffle_relative != 0, extended_types: value.extended_types != 0 }
     }
 }
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SubgroupCapabilities {
     pub basic: bool,
@@ -1340,6 +1341,30 @@ pub struct SubgroupCapabilities {
     pub shuffle_relative: bool,
     pub extended_types: bool,
 }
+
+const _: () = {
+    use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
+
+    unsafe extern "C" {
+        #[link_name = "codec.value_wire::contract_write_subgroup_capabilities"]
+        fn write(value: &SubgroupCapabilities, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+        #[link_name = "codec.value_wire::contract_read_subgroup_capabilities"]
+        fn read(input: contracts::Bytes, position: *mut usize, output: &mut SubgroupCapabilities) -> ReadStatus;
+    }
+
+    impl Native for SubgroupCapabilities {
+        fn empty() -> Self { Self::default() }
+        unsafe fn write(&self, output: Slot) {
+            unsafe { write(self, output, contracts::append) }
+        }
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let (bytes, position) = unsafe { contracts::input(context) };
+            unsafe { read(bytes, position, output) }
+        }
+    }
+    contracts::codec!(SubgroupCapabilities);
+};
+
 mod ray {
     use super::*;
     use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};

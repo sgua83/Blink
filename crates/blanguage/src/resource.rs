@@ -77,8 +77,6 @@ mod build_artifact {
     }
 }
 
-mod device_requirements;
-mod program_layout;
 mod execution_plan;
 mod image_codec;
 mod module_image;

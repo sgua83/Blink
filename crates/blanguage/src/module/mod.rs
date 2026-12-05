@@ -1,6 +1,62 @@
 //! 已编译模块公开接口、原生定义和实际产物；导入不读取实现源码。
 pub(crate) use crate::codec;
-pub(crate) mod domain;
+pub(crate) mod domain {
+    use crate::{ast::Target, ir::*};
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Output {
+        pub binding: usize,
+        pub domain: Option<usize>,
+        pub words: Vec<u32>,
+    }
+    #[derive(Clone)]
+    pub(crate) struct Interface {
+        pub instance: String,
+        pub target: Target,
+        pub buffers: Vec<Buffer>,
+        pub textures: Vec<TextureBinding>,
+        pub write_regions: std::collections::BTreeMap<usize, std::collections::BTreeSet<(u32, u32)>>,
+        pub uniforms: Vec<Uniform>,
+        pub length_requirements: Vec<(usize, usize)>,
+        pub element_requirements: Vec<ElementFact>,
+        pub prefix_guarantees: Vec<PrefixRelation>,
+        pub outputs: Vec<Output>,
+        pub elements: crate::check::ElementProofs,
+    }
+
+    pub(crate) fn symbol(name: &str, target: Target) -> String {
+        use crate::{json::ArtifactSink, names::Bytes};
+        unsafe extern "C" {
+            #[link_name = "bootstrap.names::write_domain_symbol"]
+            fn write(name: Bytes, cpu: u32, output: ArtifactSink);
+        }
+        let mut symbol = String::with_capacity(name.len() + "#domaingpu".len());
+        unsafe { write(Bytes::new(name), u32::from(target == Target::Cpu), ArtifactSink::string(&mut symbol)); }
+        symbol
+    }
+
+    crate::codec::contracts::projected_record!(Output,
+        "bootstrap.contract_codec::contract_write_domain_output", "bootstrap.contract_codec::contract_read_domain_output", {
+            binding: usize,
+            domain: Option<usize>,
+            words: Vec<u32>,
+        });
+
+    crate::codec::contracts::projected_record!(Interface,
+        "bootstrap.contract_codec::contract_write_domain_interface", "bootstrap.contract_codec::contract_read_domain_interface", {
+            instance: String,
+            target: Target,
+            buffers: Vec<Buffer>,
+            textures: Vec<TextureBinding>,
+            write_regions: std::collections::BTreeMap<usize, std::collections::BTreeSet<(u32, u32)>>,
+            uniforms: Vec<Uniform>,
+            length_requirements: Vec<(usize, usize)>,
+            element_requirements: Vec<ElementFact>,
+            prefix_guarantees: Vec<PrefixRelation>,
+            outputs: Vec<Output>,
+            elements: crate::check::ElementProofs,
+        });
+}
 use crate::{
     application::{Resources, Unit, UnitKind},
     frontend::declarations::{Directory, OrderedDirectory},

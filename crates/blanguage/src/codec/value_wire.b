@@ -62,3 +62,122 @@ ReadScalar read_scalar(Bytes input,inout u64 position) on cpu {
  if(value.value==10u64){return ReadScalar(BuiltinScalar::I16,ReadStatus::Success);}
  return ReadScalar(BuiltinScalar::F32,ReadStatus::Scalar);
 }
+
+ReadStatus read_contract_flag(Bytes input,inout u64 position,inout u8 output) on cpu {
+    let value = read_boolean(input,position);
+    output = u8(value.value);
+    return value.status;
+}
+
+SubgroupCapabilities empty_subgroup_capabilities() on cpu {
+    u8 zero = u8(0);
+    return SubgroupCapabilities(zero,zero,zero,zero,zero,zero,zero);
+}
+
+DeviceRequirements empty_device_requirements() on cpu {
+    u8 zero = u8(0);
+    return DeviceRequirements(zero,zero,zero,zero,zero,zero,zero,zero,zero,zero,zero,zero,
+        empty_subgroup_capabilities());
+}
+
+extern "C" void contract_write_subgroup_capabilities(read SubgroupCapabilities value,address output,
+    cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
+    byte(value.basic,output,append);
+    byte(value.vote,output,append);
+    byte(value.arithmetic,output,append);
+    byte(value.ballot,output,append);
+    byte(value.shuffle,output,append);
+    byte(value.shuffle_relative,output,append);
+    byte(value.extended_types,output,append);
+}
+
+extern "C" ReadStatus contract_read_subgroup_capabilities(Bytes input,inout u64 position,inout SubgroupCapabilities output) on cpu {
+    SubgroupCapabilities value = empty_subgroup_capabilities();
+    ReadStatus status = read_contract_flag(input,position,value.basic);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.vote);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.arithmetic);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.ballot);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.shuffle);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.shuffle_relative);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.extended_types);
+    if (status != ReadStatus::Success) { return status; }
+    output = value;
+    return ReadStatus::Success;
+}
+
+extern "C" void union_device_requirements(inout DeviceRequirements existing, read DeviceRequirements required) on cpu {
+    existing.ray_query |= required.ray_query;
+    existing.float64 |= required.float64;
+    existing.integer8 |= required.integer8;
+    existing.integer16 |= required.integer16;
+    existing.atomic64 |= required.atomic64;
+    existing.shared_atomic64 |= required.shared_atomic64;
+    existing.float32_preserve |= required.float32_preserve;
+    existing.float64_preserve |= required.float64_preserve;
+    existing.sorting |= required.sorting;
+    existing.maximal_reconvergence |= required.maximal_reconvergence;
+    existing.texture_indexing |= required.texture_indexing;
+    existing.position_fetch |= required.position_fetch;
+    existing.subgroup.basic |= required.subgroup.basic;
+    existing.subgroup.vote |= required.subgroup.vote;
+    existing.subgroup.arithmetic |= required.subgroup.arithmetic;
+    existing.subgroup.ballot |= required.subgroup.ballot;
+    existing.subgroup.shuffle |= required.subgroup.shuffle;
+    existing.subgroup.shuffle_relative |= required.subgroup.shuffle_relative;
+    existing.subgroup.extended_types |= required.subgroup.extended_types;
+}
+
+extern "C" void contract_write_device_requirements(read DeviceRequirements value,address output,
+    cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
+    byte(value.ray_query,output,append);
+    byte(value.float64,output,append);
+    byte(value.integer8,output,append);
+    byte(value.integer16,output,append);
+    byte(value.atomic64,output,append);
+    byte(value.shared_atomic64,output,append);
+    byte(value.float32_preserve,output,append);
+    byte(value.float64_preserve,output,append);
+    byte(value.sorting,output,append);
+    byte(value.maximal_reconvergence,output,append);
+    byte(value.texture_indexing,output,append);
+    byte(value.position_fetch,output,append);
+    contract_write_subgroup_capabilities(value.subgroup,output,append);
+}
+
+extern "C" ReadStatus contract_read_device_requirements(Bytes input,inout u64 position,inout DeviceRequirements output) on cpu {
+    DeviceRequirements value = empty_device_requirements();
+    ReadStatus status = read_contract_flag(input,position,value.ray_query);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.float64);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.integer8);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.integer16);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.atomic64);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.shared_atomic64);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.float32_preserve);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.float64_preserve);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.sorting);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.maximal_reconvergence);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.texture_indexing);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_contract_flag(input,position,value.position_fetch);
+    if (status != ReadStatus::Success) { return status; }
+    status = contract_read_subgroup_capabilities(input,position,value.subgroup);
+    if (status != ReadStatus::Success) { return status; }
+    output = value;
+    return ReadStatus::Success;
+}
