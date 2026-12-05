@@ -107,9 +107,6 @@ struct OriginHost {
 }
 
 impl Reuses {
-    pub(super) fn order(&mut self) {
-        unsafe { value_order_origins(self, size_of::<OriginRow>()); }
-    }
 
     pub(super) fn retain(&mut self, code: &mut [Inst], sink: *mut c_void, collect: CollectOrigin, attach: AttachOrigin) {
         let writer = OriginWriter { sink, collect, attach };
@@ -156,8 +153,6 @@ struct Host {
 unsafe extern "C" {
     #[link_name = "bootstrap.stage_fusion::value_reduction"]
     fn value_reduction(input: Reduction, host: Host, writer: OriginWriter, origins: ReductionOrigins);
-    #[link_name = "bootstrap.stage_fusion::value_order_origins"]
-    fn value_order_origins(state: *mut Reuses, stride: usize);
     #[link_name = "bootstrap.stage_fusion::value_retain_origins"]
     fn value_retain_origins(code: rewrite::Span, state: *mut Reuses, read: crate::ir::dataflow::Host,
         write: rewrite::Host, stride: usize, writer: OriginWriter);

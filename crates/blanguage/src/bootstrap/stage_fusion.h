@@ -135,7 +135,6 @@ extern "C" void value_release_memory(address state,VfMemoryHost memory) on cpu
  requires nonzero(memory.drop_origin);
 extern "C" void value_release_expressions(address state) on cpu
 ;
-extern "C" void value_order_origins(address state,u64 stride) on cpu;
 extern "C" void value_retain_origins(RewriteSpan code,address state,Host read,RewriteHost write,
     u64 stride,VfOriginWriter writer) on cpu requires nonzero(read.inspect) requires nonzero(write.inspect)
     requires nonzero(writer.collect) requires nonzero(writer.attach);

@@ -118,7 +118,6 @@ fn run_code(code: &mut Vec<Inst>, registers: &[Scalar], outputs: &mut [Reg]) -> 
     let mut values = host::Values::default();
     let mut reuses = host::Reuses::default();
     host::run(code, &mut values, &mut host::Expressions::default(), registers, &mut reuses, true);
-    reuses.order();
     retain_reuses(code, &mut reuses);
     host::rebind_roots(&values, outputs);
     reuses

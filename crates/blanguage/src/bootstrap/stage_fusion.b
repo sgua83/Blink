@@ -1088,7 +1088,7 @@ extern "C" bool vf_origin_before(address left,address right,address context) on 
     return x<y || (x==y && a<b);
 }
 
-extern "C" void value_order_origins(address state,u64 stride) on cpu {
+void vf_order_origins(address state,u64 stride) on cpu {
     VfOriginBook book=unsafe_position<VfOriginBook>(state);
     VfOriginOrder input=VfOriginOrder(book.facts,stride);
     sort_rows<u64>(unsafe_address(book.order.data),book.order.count,address_of(input),c_function(vf_origin_before));
@@ -1161,6 +1161,7 @@ extern "C" void value_retain_origins(RewriteSpan code,address state,Host read,Re
     u64 stride,VfOriginWriter writer) on cpu requires nonzero(read.inspect) requires nonzero(write.inspect)
     requires nonzero(writer.collect) requires nonzero(writer.attach) {
     if(unsafe_position<VfOriginBook>(state).facts.count!=0u64){
+        vf_order_origins(state,stride);
         vf_retain_origin_block(code,state,read,write,stride,writer);
     }
 }
@@ -1593,12 +1594,15 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     }
     vf_release_values(state,host);
     value_release_expressions(table);
-    value_order_origins(book,host.origin.stride);
-    part=0u64;
-    while(part<4u64){
-        Span code=host.instruction_span(vf_reduction_part(input.parts,part));
-        value_retain_origins(RewriteSpan(code.data,code.count,code.stride),book,host.values,host.rewrite,host.origin.stride,writer);
-        part+=1u64;
+    if(pending.facts.count!=0u64){
+        vf_order_origins(book,host.origin.stride);
+        part=0u64;
+        while(part<4u64 && pending.facts.count!=0u64){
+            Span code=host.instruction_span(vf_reduction_part(input.parts,part));
+            vf_retain_origin_block(RewriteSpan(code.data,code.count,code.stride),book,host.values,host.rewrite,
+                host.origin.stride,writer);
+            part+=1u64;
+        }
     }
     if(origins.inputs!=address()){
         // The original input registers still identify the reads waiting for a real input.
