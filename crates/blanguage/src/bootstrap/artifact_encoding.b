@@ -192,7 +192,7 @@ void json_references(NativeCodeView code,NativeCodeSource source,ArtifactSink si
     u64 index = 0u64;
     while (index < code.references) {
         if (index != 0u64) { ascii(sink,","); }
-        NativeTailReference row = source.reference_at(source.context,index);
+        NativeTailReference row = source.reference_at(code.owner,index);
         ascii(sink,"{\"target_offset_bytes\":");
         decimal(sink,row.target);
         ascii(sink,",\"rel32_field_offsets_bytes\":[");
@@ -215,8 +215,9 @@ void region_kind(ArtifactSink sink,u32 kind) on cpu requires nonzero(sink.append
     else { ascii(sink,"\"literal\""); }
 }
 
-NativeEncoding json_region(NativeCodeSource source,ArtifactSink sink,EncodedBytes code,u64 start,u64 end,u64 ip,u32 kind) on cpu
+NativeEncoding json_region(NativeCodeSource source,ArtifactSink sink,NativeCodeView view,u64 start,u64 end,u64 ip,u32 kind) on cpu
     requires nonzero(source.decode) requires nonzero(sink.append) {
+    let code = view.bytes;
     if (start > end || end > code.length) { return NativeEncoding::InvalidRegion; }
     ascii(sink,"{\"kind\":");
     region_kind(sink,kind);
@@ -228,7 +229,7 @@ NativeEncoding json_region(NativeCodeSource source,ArtifactSink sink,EncodedByte
     json_hex(sink,EncodedBytes(unsafe_address(address_bits(code.data) + start),end - start));
     ascii(sink,",\"instructions\":");
     if (kind <= 1) {
-        if (source.decode(source.context,sink,start,end,ip) == 0) { return NativeEncoding::DecodeFailed; }
+        if (source.decode(source.context,view.owner,sink,start,end,ip) == 0) { return NativeEncoding::DecodeFailed; }
     } else { ascii(sink,"null"); }
     ascii(sink,"}");
     return NativeEncoding::Ready;
@@ -237,6 +238,7 @@ NativeEncoding json_region(NativeCodeSource source,ArtifactSink sink,EncodedByte
 extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource source,u64 ip,ArtifactSink sink) on cpu
     requires nonzero(sink.append) requires nonzero(source.call_site) requires nonzero(source.relocation)
     requires nonzero(source.reference_at) requires nonzero(source.decode) requires nonzero(source.origin) {
+    if (code.retained == 0) { return NativeEncoding::MissingRegions; }
     ascii(sink,"{\"kind\":\"native_code\",\"bitness\":64,\"origin_ip\":");
     json_address(sink,ip);
     ascii(sink,",\"byte_length\":");
@@ -249,7 +251,7 @@ extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource
     u64 index = 0u64;
     while (index < code.calls) {
         if (index != 0u64) { ascii(sink,","); }
-        NativeOffset offset = source.call_site(source.context,index);
+        NativeOffset offset = source.call_site(code.owner,index);
         if (offset.present != 0) { decimal(sink,offset.value); }
         else { ascii(sink,"null"); }
         index += 1u64;
@@ -264,7 +266,7 @@ extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource
         index += 1u64;
     }
     ascii(sink,"],\"regions\":[");
-    NativeEncoding status = json_region(source,sink,code.bytes,0u64,code.function_end,ip,0);
+    NativeEncoding status = json_region(source,sink,code,0u64,code.function_end,ip,0);
     if (status != NativeEncoding::Ready) { return status; }
     index = 0u64;
     u64 start = code.function_end;
@@ -272,15 +274,15 @@ extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource
         NativeTailRegion row = unsafe_position<NativeTailRegion>(
             unsafe_address(address_bits(code.tails.data) + index * size_of<NativeTailRegion>()));
         ascii(sink,",");
-        status = json_region(source,sink,code.bytes,start,row.end,ip,u32(row.kind) + 1);
+        status = json_region(source,sink,code,start,row.end,ip,u32(row.kind) + 1);
         if (status != NativeEncoding::Ready) { return status; }
         start = row.end;
         index += 1u64;
     }
     ascii(sink,"],\"operation_ranges\":");
-    source.origin(source.context,sink,NativeOrigin::Operations);
+    source.origin(code.owner,sink,NativeOrigin::Operations);
     ascii(sink,",\"function_abi\":");
-    source.origin(source.context,sink,NativeOrigin::FunctionAbi);
+    source.origin(code.owner,sink,NativeOrigin::FunctionAbi);
     ascii(sink,",\"tail_references\":");
     json_references(code,source,sink);
     ascii(sink,"}");

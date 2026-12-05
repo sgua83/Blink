@@ -35,6 +35,7 @@ struct StageView {
     Words finish_words;
     Text finish_name;
     Words dispatch;
+    u64 shared_bytes;
 };
 struct ImageSource {
     address context;
@@ -42,6 +43,9 @@ struct ImageSource {
     cfn<ShaderWords,address,u64> ensures memory(read) words;
     cfn<ShaderView,address,u64> shader;
 };
+
+AdditionalEntries select_entries(StageShaders inputs,address additional,ImageSource source) on cpu
+    requires nonzero(source.words);
 
 extern "C" ReadOutcome write_shader(ShaderView shader,ImageOutput output) on cpu
     requires nonzero(output.host.append) requires nonzero(output.view) requires nonzero(output.clear);

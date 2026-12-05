@@ -1,8 +1,15 @@
-mod image_export;
-
 use std::{borrow::Cow, ffi::{OsStr, OsString, c_void}, io::{Read, Write}, num::NonZeroUsize, os::windows::ffi::OsStringExt, path::{Path, PathBuf}, process::ExitCode};
 
 use blanguage::{ToolArgument as Argument, ToolArguments};
+use blanguage::{
+    ast::Target,
+    ir::{Operation, Program, interface_layout_into},
+    native::{self, ArtifactSink, ImageStage, NativeCode, NativeCodeSource, NativeCodeView, NativeEncoding},
+    spirv::{self, ImageSource},
+};
+use std::{io, ptr, slice};
+
+
 
 #[repr(C)]
 struct OperandSink {
@@ -829,9 +836,9 @@ struct ProgramCommandHost {
     compile: unsafe extern "C" fn(*mut c_void, ProgramRequest, usize) -> ProgramResults,
     report_generics: unsafe extern "C" fn(*mut c_void) -> u32,
     describe: unsafe extern "C" fn(*mut c_void, usize, u32) -> u32,
-    output_directory: unsafe extern "C" fn(*mut c_void, usize) -> image_export::OutputDirectory,
+    output_directory: unsafe extern "C" fn(*mut c_void, usize) -> OutputDirectory,
     output_error: unsafe extern "C" fn(*mut c_void, u32, u32),
-    export_program: unsafe extern "C" fn(*mut c_void, image_export::OutputDirectory, usize) -> u32,
+    export_program: unsafe extern "C" fn(*mut c_void, OutputDirectory, usize) -> u32,
     report_library: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -920,27 +927,27 @@ unsafe extern "C" fn describe_program(context: *mut c_void, index: usize, retain
     result
 }
 
-unsafe extern "C" fn output_directory(context: *mut c_void, output: usize) -> image_export::OutputDirectory {
+unsafe extern "C" fn output_directory(context: *mut c_void, output: usize) -> OutputDirectory {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
     if output >= command.args.native().len() {
         command.error = Some("缺少输出目录".into());
-        return image_export::OutputDirectory::MISSING;
+        return OutputDirectory::MISSING;
     }
     command.output_units.clear();
     command.output_units.extend_from_slice(unsafe { command.args.wide(output) });
     command.output_units.push(0);
-    image_export::OutputDirectory::new(&command.output_units)
+    OutputDirectory::new(&command.output_units)
 }
 
 unsafe extern "C" fn program_output_error(context: *mut c_void, kind: u32, status: u32) {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
-    command.error = Some(image_export::output_error(kind, status).into());
+    command.error = Some(output_error(kind, status).into());
 }
 
-unsafe extern "C" fn export_requested_program(context: *mut c_void, directory: image_export::OutputDirectory, index: usize) -> u32 {
+unsafe extern "C" fn export_requested_program(context: *mut c_void, directory: OutputDirectory, index: usize) -> u32 {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
     let description = std::mem::take(&mut command.descriptions[index]);
-    let result = image_export::program(command.compiler, command.program(index), directory, index, description);
+    let result = export_artifacts(command.compiler, command.program(index), directory, index, description);
     command.record(result)
 }
 
@@ -1096,4 +1103,201 @@ unsafe extern "C" fn announce_object(context: *mut c_void) {
     let output = unsafe { &mut *context.cast::<ObjectCompletion<'_>>() };
     output.result = writeln!(std::io::stdout().lock(), "object {} -> {}{}", output.compiled.object.name(),
         output.output.display(), if output.compiled.reused { " (reused)" } else { "" }).map_err(Into::into);
+}
+
+type GpuImage<'a> = spirv::ProgramImage<&'a Program>;
+type CpuImage<'a> = native::ProgramImage<&'a Program>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Span {
+    data: *const c_void,
+    length: usize,
+}
+
+impl Span {
+    fn new<T>(items: &[T]) -> Self {
+        Self {
+            data: items.as_ptr().cast(),
+            length: items.len(),
+        }
+    }
+
+    fn absent() -> Self {
+        Self {
+            data: ptr::null(),
+            length: 0,
+        }
+    }
+
+    // The item type and lifetime are those of the original borrowed slice.
+    unsafe fn as_slice<'a, T>(self) -> &'a [T] {
+        unsafe { slice::from_raw_parts(self.data.cast(), self.length) }
+    }
+}
+
+#[repr(C)]
+struct CpuStage {
+    image: ImageStage,
+    custom_scan: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OutputDirectory {
+    data: *const u16,
+    length: usize,
+}
+
+impl OutputDirectory {
+    pub(crate) const MISSING: Self = Self { data: ptr::null(), length: 0 };
+
+    pub(crate) fn new(units: &[u16]) -> Self {
+        Self { data: units.as_ptr(), length: units.len() - 1 }
+    }
+}
+
+#[repr(C)]
+struct ExportHost {
+    context: *mut c_void,
+    directory: OutputDirectory,
+    open_image: unsafe extern "C" fn(*mut c_void, Target) -> Span,
+    close_image: unsafe extern "C" fn(*mut c_void),
+    gpu: ImageSource,
+    cpu_stage: unsafe extern "C" fn(*const c_void, usize) -> CpuStage,
+    spirv_error: unsafe extern "C" fn(*mut c_void, u64, Span),
+    layout: Span,
+    native_view: unsafe extern "C" fn(*const c_void) -> NativeCodeView,
+    native: NativeCodeSource,
+    native_error: unsafe extern "C" fn(*mut c_void, NativeEncoding),
+    layout_json: unsafe extern "C" fn(*mut c_void, ArtifactSink),
+    io_error: unsafe extern "C" fn(*mut c_void, u32, u32),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.cli::export_program_artifacts"]
+    fn export_program_artifacts(
+        target: Target,
+        name: Span,
+        ordinal: usize,
+        host: ExportHost,
+    );
+}
+
+struct Export<'a> {
+    compiler: &'a blanguage::Compiler,
+    program: &'a Program,
+    image: *mut Option<ExportedImage<'a>>,
+    error: Option<Box<dyn std::error::Error>>,
+}
+
+fn export_artifacts(
+    compiler: &blanguage::Compiler,
+    program: &Program,
+    directory: OutputDirectory,
+    ordinal: usize,
+    layout: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let name = program.name().as_bytes();
+    let mut image = None;
+    let mut decode_error = None;
+    let mut export = Export {
+        compiler,
+        program,
+        image: ptr::from_mut(&mut image),
+        error: None,
+    };
+    // B only borrows these objects synchronously. The image outlives every
+    // shader and machine code borrow and is released before the next target.
+    unsafe {
+        export_program_artifacts(
+            program.target(),
+            Span::new(name),
+            ordinal,
+            host(ptr::from_mut(&mut export).cast(), directory, Span::new(layout.as_bytes()), NativeCodeSource::new(ptr::from_mut(&mut decode_error))),
+        );
+    }
+    export.error.or(decode_error).map_or(Ok(()), Err)
+}
+
+fn host(context: *mut c_void, directory: OutputDirectory, layout: Span, native: NativeCodeSource) -> ExportHost {
+    ExportHost {
+        context,
+        directory,
+        open_image,
+        close_image,
+        gpu: ImageSource::for_program::<&Program>(),
+        cpu_stage,
+        spirv_error,
+        layout,
+        native_view: NativeCode::artifact_view,
+        native,
+        native_error,
+        layout_json,
+        io_error,
+    }
+}
+
+enum ExportedImage<'a> { Gpu(GpuImage<'a>), Cpu(CpuImage<'a>) }
+
+unsafe extern "C" fn open_image(context: *mut c_void, target: Target) -> Span {
+    let export = unsafe { &mut *context.cast::<Export>() };
+    let image = match target {
+        Target::Gpu => export.compiler.spirv(export.program).map(ExportedImage::Gpu),
+        Target::Cpu => export.compiler.native(export.program).map(ExportedImage::Cpu),
+        Target::Compute => unreachable!("the export owner requests one concrete target"),
+    };
+    match image {
+        Ok(image) => match unsafe { &mut *export.image }.insert(image) {
+            ExportedImage::Gpu(image) => Span { data: ptr::from_ref(image).cast(), length: image.stages().len() },
+            ExportedImage::Cpu(image) => Span { data: ptr::from_ref(image).cast(), length: image.stages().len() },
+        },
+        Err(error) => {
+            export.error = Some(io::Error::other(error).into());
+            Span::absent()
+        }
+    }
+}
+
+unsafe extern "C" fn close_image(context: *mut c_void) {
+    let export = unsafe { &*context.cast::<Export>() };
+    unsafe { *export.image = None; }
+}
+
+unsafe extern "C" fn cpu_stage(image: *const c_void, index: usize) -> CpuStage {
+    let image = unsafe { &*image.cast::<CpuImage>() };
+    CpuStage {
+        image: image.stages()[index].image_stage(),
+        custom_scan: matches!(image.program().stages()[index].operation, Operation::CustomScan(_)),
+    }
+}
+
+unsafe extern "C" fn spirv_error(context: *mut c_void, word_offset: u64, reason: Span) {
+    let export = unsafe { &mut *context.cast::<Export>() };
+    let reason = unsafe { std::str::from_utf8_unchecked(reason.as_slice()) };
+    export.error = Some(spirv::DecodeError {
+        offset_words: (word_offset != u64::MAX).then_some(word_offset as usize),
+        reason: reason.to_owned(),
+    }.into());
+}
+
+pub(crate) fn output_error(kind: u32, status: u32) -> io::Error {
+    if kind == 3 {
+        io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")
+    } else {
+        io::Error::from_raw_os_error(status as i32)
+    }
+}
+
+unsafe extern "C" fn io_error(context: *mut c_void, kind: u32, status: u32) {
+    let export = unsafe { &mut *context.cast::<Export>() };
+    export.error = Some(output_error(kind, status).into());
+}
+
+unsafe extern "C" fn native_error(context: *mut c_void, status: NativeEncoding) {
+    unsafe { &mut *context.cast::<Export>() }.error = status.result(None).err();
+}
+
+unsafe extern "C" fn layout_json(context: *mut c_void, sink: ArtifactSink) {
+    interface_layout_into(unsafe { &*context.cast::<Export>() }.program, sink);
 }

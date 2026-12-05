@@ -11,7 +11,6 @@ pub(crate) use codegen::program;
 #[cfg(feature = "compiler")]
 mod report {
     use super::{ProgramImage, ShaderCode, StageCode, image::{ShaderWords, StageShaders}};
-    use crate::ir::ExecutionPlan;
     use std::{ffi::c_void, ptr};
     use crate::{file_bytes, syntax::wire::StorageError};
     use std::{error::Error, fmt, io, path::Path, slice, str};
@@ -180,32 +179,38 @@ mod report {
         finish_words: WordSpan,
         finish_name: Text,
         dispatch: WordSpan,
+        shared_bytes: u64,
     }
 
     #[repr(C)]
-    struct ImageSource {
+    pub struct ImageSource {
         context: *const c_void,
         stage: unsafe extern "C" fn(*const c_void, u64) -> StageView,
         words: unsafe extern "C" fn(*const ShaderCode, u64) -> ShaderWords,
         shader: unsafe extern "C" fn(*const ShaderCode, u64) -> ShaderView,
     }
 
-    struct Original<'a> {
-        plan: &'a ExecutionPlan,
-        stages: &'a [StageCode],
+    impl ImageSource {
+        #[doc(hidden)]
+        pub fn for_program<P>() -> Self {
+            Self { context: ptr::null(), stage: stage::<P>, words, shader }
+        }
     }
 
-    unsafe extern "C" fn stage(context: *const c_void, index: u64) -> StageView {
-        let original = unsafe { &*context.cast::<Original<'_>>() };
+    unsafe extern "C" fn stage<P>(context: *const c_void, index: u64) -> StageView {
+        let image = unsafe { &*context.cast::<ProgramImage<P>>() };
         let index = index as usize;
-        let stage = &original.stages[index];
-        let (shaders, additional) = stage.additional_input(original.plan, &original.plan.stages()[index]);
+        let stage = &image.stages()[index];
+        let plan = image.program();
+        let execution = &plan.stages()[index];
+        let (shaders, additional) = stage.additional_input(plan, execution);
         let optional = |words: &Option<Vec<u32>>| words.as_deref().map_or(WordSpan::ABSENT, WordSpan::new);
         let (finish_words, finish_name) = stage.finish.as_ref().map_or(
             (WordSpan::ABSENT, Text::ABSENT), |(name, words)| (WordSpan::new(words), Text::new(name)));
         StageView {
             shaders, additional: additional.as_ptr(), scan_add: optional(&stage.scan_add),
             finish_words, finish_name, dispatch: optional(&stage.dispatch),
+            shared_bytes: execution.shared_bytes(),
         }
     }
 
@@ -227,11 +232,10 @@ mod report {
     impl<P> ProgramImage<P> {
         /// Reads every original stage/module; offsets and IDs are local to each module.
         pub fn code_json(&self) -> Result<String, DecodeError> {
-            let original = Original { plan: self.program(), stages: self.stages() };
-            let source = ImageSource { context: ptr::from_ref(&original).cast(), stage, words, shader };
+            let source = ImageSource { context: ptr::from_ref(self).cast(), ..ImageSource::for_program::<P>() };
             unsafe {
-                encode_spirv_image(Text::new(original.plan.name()), original.stages.len() as u64,
-                    original.plan.stages().len() as u64, source)
+                encode_spirv_image(Text::new(self.program().name()), self.stages().len() as u64,
+                    self.program().stages().len() as u64, source)
             }.into_result()
         }
     }
@@ -240,4 +244,4 @@ mod report {
 pub use report::{DecodeError, module_json};
 #[cfg(feature = "compiler")]
 #[doc(hidden)]
-pub use report::{SpirvByteEncoding, module_json_file};
+pub use report::{ImageSource, SpirvByteEncoding, module_json_file};

@@ -3,6 +3,7 @@ import bootstrap.export_output;
 import bootstrap.artifact_encoding;
 import bootstrap.metadata_read;
 import bootstrap.spirv_reports;
+import bootstrap.spirv_observation;
 
 enum RunnerProgramStatus:u32 { Failed=0; Ready=1; Missing=2; Conditional=3; NativeBindings=4; };
 enum RunnerInput:u32 { DataFile=0; DataCount=1; Texture=2; Value=3; };
@@ -106,24 +107,6 @@ struct CompileCommandLine {
 // Slices borrow the original images during synchronous export.
 struct ExportSpan { address data; u64 length; };
 enum ExportTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
-struct ExportGpuStage {
-    ExportSpan main;
-    ExportSpan tail;
-    ExportSpan scan_add;
-    ExportSpan dispatch;
-    ExportSpan selector;
-    ExportSpan finish_name;
-    ExportSpan finish;
-    u64 shared_bytes;
-};
-
-struct ExportGpuAdditional {
-    ExportSpan sort;
-    ExportSpan segmented_single_group;
-    ExportSpan terminal_root;
-    ExportSpan terminal_tail;
-};
-
 struct ExportCpuStage {
     ImageStage image;
     bool custom_scan;
@@ -134,28 +117,25 @@ struct ExportHost {
     OutputDirectory directory;
     cfn<ExportSpan,address,ExportTarget> open_image;
     cfn<void,address> close_image;
-    cfn<ExportGpuStage,address,u64> gpu_stage;
-    cfn<ExportGpuAdditional,address,u64> gpu_additional;
-    cfn<ExportSpan,ExportSpan,u64> gpu_sort_shader;
+    ImageSource gpu;
     cfn<ExportCpuStage,address,u64> cpu_stage;
-    cfn<ExportSpan,address> relocations;
-    cfn<RelocationRow,address,u64> relocation;
     cfn<void,address,u64,ExportSpan> spirv_error;
     ExportSpan layout;
-    cfn<ExportSpan,address> native_bytes;
-    cfn<u32,address,address,ArtifactSink> native_json;
+    cfn<NativeCodeView,address> native_view;
+    NativeCodeSource native;
+    cfn<void,address,NativeEncoding> native_error;
     cfn<void,address,ArtifactSink> layout_json;
     cfn<void,address,u32,u32> io_error;
 };
 
 extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
-    requires nonzero(host.gpu_stage)
-    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error)
     requires nonzero(host.cpu_stage)
-    requires nonzero(host.native_bytes) requires nonzero(host.native_json) requires nonzero(host.layout_json)
-    requires nonzero(host.relocations) requires nonzero(host.relocation);
+    requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.layout_json);
 
 struct CompileDispatchHost {
     address context;

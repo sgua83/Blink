@@ -3,6 +3,8 @@ import codec.number_text;
 import bootstrap.command_arguments;
 import bootstrap.artifact_buffer;
 import bootstrap.spirv_reports;
+import bootstrap.spirv_observation;
+import spirv.scan_roles;
 import bootstrap.artifact_encoding;
 import bootstrap.ast_storage;
 import bootstrap.build_digest;
@@ -166,76 +168,89 @@ bool export_optional_shader<const N:u32 in {4,5,9,10,13,14}>(ExportHost host, Ex
     return address_bits(words.data) == 0u64 || export_named_shader(host, stem, suffix, words);
 }
 
-bool export_gpu_sort(ExportHost host, ExportSpan name, ExportSpan sort) on cpu
-    requires nonzero(host.gpu_sort_shader) requires nonzero(host.spirv_error) requires nonzero(host.io_error) {
-    if (sort.length == 0u64) { return true; }
-    if (!export_named_shader(host, name, ".scan", host.gpu_sort_shader(sort, 16u64))) { return false; }
-    if (!export_named_shader(host, name, ".tail", host.gpu_sort_shader(sort, 17u64))) { return false; }
-    if (!export_named_shader(host, name, ".add", host.gpu_sort_shader(sort, 18u64))) { return false; }
-    if (!export_named_shader(host, name, ".gather", host.gpu_sort_shader(sort, 19u64))) { return false; }
+ExportSpan export_shader_words(ShaderWords value) on cpu { return ExportSpan(value.data,value.count); }
+ExportSpan export_words(Words value) on cpu { return ExportSpan(value.data,value.count); }
+
+bool export_gpu_sort(ExportHost host, ExportSpan name, address shaders, u64 count) on cpu
+    requires nonzero(host.gpu.words) requires nonzero(host.spirv_error) requires nonzero(host.io_error) {
+    if (count == 0u64) { return true; }
+    if (!export_named_shader(host, name, ".scan", export_shader_words(host.gpu.words(shaders, 16u64)))) { return false; }
+    if (!export_named_shader(host, name, ".tail", export_shader_words(host.gpu.words(shaders, 17u64)))) { return false; }
+    if (!export_named_shader(host, name, ".add", export_shader_words(host.gpu.words(shaders, 18u64)))) { return false; }
+    if (!export_named_shader(host, name, ".gather", export_shader_words(host.gpu.words(shaders, 19u64)))) { return false; }
     u64 index = 20u64;
-    while (index < sort.length) {
-        if (!export_shader(host, export_key_name(name, index - 20u64), host.gpu_sort_shader(sort, index))) { return false; }
+    while (index < count) {
+        if (!export_shader(host, export_key_name(name, index - 20u64), export_shader_words(host.gpu.words(shaders, index)))) { return false; }
         index += 1u64;
     }
     u64 pass = 0u64;
     while (pass < 8u64) {
         ExportSpan shift = export_stage_name(name, pass * 4u64);
-        if (!export_named_shader(host, shift, ".histogram", host.gpu_sort_shader(sort, pass))) { return false; }
-        if (!export_named_shader(host, shift, ".scatter", host.gpu_sort_shader(sort, 8u64 + pass))) { return false; }
+        if (!export_named_shader(host, shift, ".histogram", export_shader_words(host.gpu.words(shaders, pass)))) { return false; }
+        if (!export_named_shader(host, shift, ".scatter", export_shader_words(host.gpu.words(shaders, 8u64 + pass)))) { return false; }
         pass += 1u64;
     }
     return true;
 }
 
 bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count, inout ArtifactBuffer layout) on cpu
-    requires nonzero(host.gpu_stage)
-    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error) {
     u64 index = 0u64;
     while (index < count) {
-        ExportGpuStage stage = host.gpu_stage(image, index);
+        StageView stage = host.gpu.stage(image, index);
         describe_gpu_stage(ReportSink(address_of(layout),c_function(append_encoded)),index,stage.shared_bytes);
         ExportSpan name = export_stage_name(stem, index);
-        if (!export_shader(host, name, stage.main)) { return false; }
-        if (!export_optional_shader(host, name, ".tail", stage.tail)) { return false; }
-        if (!export_optional_shader(host, name, ".add", stage.scan_add)) { return false; }
-        if (!export_optional_shader(host, name, ".dispatch", stage.dispatch)) { return false; }
-        if (!export_optional_shader(host, name, ".selection", stage.selector)) { return false; }
-        if (address_bits(stage.finish.data) != 0u64) {
+        if (!export_shader(host, name, export_shader_words(stage.shaders.main))) { return false; }
+        if (!export_optional_shader(host, name, ".tail", export_shader_words(stage.shaders.tail))) { return false; }
+        if (!export_optional_shader(host, name, ".add", export_words(stage.scan_add))) { return false; }
+        if (!export_optional_shader(host, name, ".dispatch", export_words(stage.dispatch))) { return false; }
+        if (!export_optional_shader(host, name, ".selection", export_shader_words(stage.shaders.selector))) { return false; }
+        if (address_bits(stage.finish_words.data) != 0u64) {
             ExportSpan finish = name;
             export_byte(finish, u8(46));
-            export_text(finish, stage.finish_name);
-            if (!export_shader(host, finish, stage.finish)) { return false; }
+            export_text(finish, ExportSpan(stage.finish_name.bytes,stage.finish_name.count));
+            if (!export_shader(host, finish, export_words(stage.finish_words))) { return false; }
         }
 
-        ExportGpuAdditional extra = host.gpu_additional(image, index);
-        if (!export_gpu_sort(host, name, extra.sort)) { return false; }
-        if (!export_optional_shader(host, name, ".single-group", extra.segmented_single_group)) { return false; }
-        if (!export_optional_shader(host, name, ".terminal-root", extra.terminal_root)) { return false; }
-        if (!export_optional_shader(host, name, ".terminal-tail", extra.terminal_tail)) { return false; }
+        AdditionalEntries extra = select_entries(stage.shaders,stage.additional,host.gpu);
+        if (!export_gpu_sort(host, name, stage.additional, extra.sort)) { return false; }
+        if (extra.single_group < stage.shaders.additional_count &&
+            !export_named_shader(host, name, ".single-group",
+                export_shader_words(host.gpu.words(stage.additional,extra.single_group)))) { return false; }
+        if (extra.root.kind == TerminalKind::Alternate &&
+            !export_named_shader(host, name, ".terminal-root",
+                export_shader_words(host.gpu.words(stage.additional,extra.root.index)))) { return false; }
+        if (extra.tail.kind == TerminalKind::Alternate &&
+            !export_named_shader(host, name, ".terminal-tail",
+                export_shader_words(host.gpu.words(stage.additional,extra.tail.index)))) { return false; }
         index += 1u64;
     }
     return true;
 }
 
 bool export_native(ExportHost host, ExportSpan stem, address code, bool relocations) on cpu
-    requires nonzero(host.native_bytes) requires nonzero(host.native_json)
-    requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    requires nonzero(host.io_error) {
     ExportSpan name = stem;
     export_ascii(name, ".x64");
-    if (!write_export_bytes(host,name,host.native_bytes(code))) { return false; }
+    NativeCodeView view = host.native_view(code);
+    if (!write_export_bytes(host,name,ExportSpan(view.bytes.data,view.bytes.length))) { return false; }
     export_ascii(name, ".json");
     ArtifactBuffer json = ArtifactBuffer(address(),0u64,0u64,false);
-    bool written = host.native_json(host.context,code,ArtifactSink(address_of(json),c_function(append_encoded))) != 0
-        && write_export_buffer(host,name,json);
+    let status = write_native_code(view,host.native,0u64,ArtifactSink(address_of(json),c_function(append_encoded)));
+    if (status != NativeEncoding::Ready && status != NativeEncoding::DecodeFailed) {
+        host.native_error(host.context,status);
+    }
+    bool written = status == NativeEncoding::Ready && write_export_buffer(host,name,json);
     release_artifact_bytes(json.data);
     if (!written) { return false; }
     if (!relocations) { return true; }
     name.length = stem.length;
     export_ascii(name, ".reloc");
-    ExportSpan rows = host.relocations(code);
-    RelocationText encoded = encode_relocations(rows.data,rows.length,host.relocation);
+    RelocationText encoded = encode_relocations(view.relocations.data,view.relocations.length,host.native.relocation);
     if (encoded.failed != 0) {
         host.io_error(host.context,2,8);
         return false;
@@ -246,15 +261,19 @@ bool export_native(ExportHost host, ExportSpan stem, address code, bool relocati
 }
 
 bool export_named_native<const N:u32 in {4,5,7,8,10}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix,
-    address code, bool relocations) on cpu requires nonzero(host.native_bytes) requires nonzero(host.native_json) requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    address code, bool relocations) on cpu requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin) requires nonzero(host.io_error) {
     ExportSpan name = stem;
     export_ascii(name, suffix);
     return export_native(host, name, code, relocations);
 }
 
 bool export_cpu_sort(ExportHost host, ExportSpan name, ImageStage stage) on cpu
-    requires nonzero(host.native_bytes) requires nonzero(host.native_json)
-    requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    requires nonzero(host.io_error) {
     if (!export_native(host, name, stage.initialize.data, true)) { return false; }
     u64 remaining = stage.initialize.length - 1u64;
     u64 key = 0u64;
@@ -270,8 +289,10 @@ bool export_cpu_sort(ExportHost host, ExportSpan name, ImageStage stage) on cpu
 }
 
 bool export_cpu_element(ExportHost host, ExportSpan name, ImageStage stage, bool custom_scan) on cpu
-    requires nonzero(host.native_bytes) requires nonzero(host.native_json)
-    requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    requires nonzero(host.io_error) {
     if (!export_native(host, name, stage.first, true)) { return false; }
     if (stage.continuation == ImageContinuation::ReductionTail) {
         return export_named_native(host, name, ".tail", stage.second, true);
@@ -294,8 +315,10 @@ bool export_cpu_element(ExportHost host, ExportSpan name, ImageStage stage, bool
 }
 
 bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_bytes) requires nonzero(host.native_json)
-    requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    requires nonzero(host.io_error) {
     u64 index = 0u64;
     while (index < count) {
         ExportCpuStage stage = host.cpu_stage(image, index);
@@ -312,11 +335,12 @@ bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count
 
 bool export_target(ExportHost host,ExportSpan stem,ExportTarget target,inout ArtifactBuffer layout) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
-    requires nonzero(host.gpu_stage)
-    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_bytes) requires nonzero(host.native_json)
-    requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    {
     let image=host.open_image(host.context,target);
     if(image.data==address()){return false;}
     bool written = false;
@@ -331,11 +355,12 @@ bool export_target(ExportHost host,ExportSpan stem,ExportTarget target,inout Art
 
 void export_selected(ExportTarget target,ExportSpan stem,ExportHost host,inout ArtifactBuffer layout) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
-    requires nonzero(host.gpu_stage)
-    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_bytes) requires nonzero(host.native_json)
-    requires nonzero(host.relocations) requires nonzero(host.relocation) requires nonzero(host.layout_json) {
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    requires nonzero(host.layout_json) {
     if (target != ExportTarget::Cpu && !export_target(host,stem,ExportTarget::Gpu,layout)) { return; }
     if (target != ExportTarget::Gpu && !export_target(host,stem,ExportTarget::Cpu,layout)) { return; }
     ExportSpan file = stem;
@@ -350,11 +375,12 @@ void export_selected(ExportTarget target,ExportSpan stem,ExportHost host,inout A
 
 extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
-    requires nonzero(host.gpu_stage)
-    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.gpu.stage) requires nonzero(host.gpu.words)
     requires nonzero(host.spirv_error) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.native_bytes) requires nonzero(host.native_json)
-    requires nonzero(host.relocations) requires nonzero(host.relocation) requires nonzero(host.layout_json) {
+    requires nonzero(host.cpu_stage) requires nonzero(host.native_view) requires nonzero(host.native_error)
+    requires nonzero(host.native.call_site) requires nonzero(host.native.relocation)
+    requires nonzero(host.native.reference_at) requires nonzero(host.native.decode) requires nonzero(host.native.origin)
+    requires nonzero(host.layout_json) {
     // The largest suffix contains three decimal u64s and fixed punctuation.
     address names=malloc(name.length+85u64);
     if(names==address()){host.io_error(host.context,1,8);return;}

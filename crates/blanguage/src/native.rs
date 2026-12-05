@@ -22,11 +22,8 @@ pub use crate::json::ArtifactSink;
 pub(crate) use instruction_json::emit as append_instructions;
 #[cfg(feature = "compiler")]
 #[doc(hidden)]
-pub use report::ImageStage;
+pub use report::{ImageStage, NativeCodeSource, NativeCodeView, NativeEncoding};
 
-#[cfg(feature = "compiler")]
-#[path = "native/image_json.rs"]
-mod image_json;
 #[cfg(feature = "compiler")]
 #[path = "native/facts/material.rs"]
 pub(crate) mod material;
@@ -99,6 +96,110 @@ mod report {
         fn write_module(sections: usize, sink: Sink, host: ModuleHost) -> u32;
     }
 
+    #[repr(C)]
+    pub struct NativeCodeView {
+        bytes: Bytes,
+        unwind: Bytes,
+        tails: Bytes,
+        relocations: Bytes,
+        function_end: usize,
+        stack_bytes: u64,
+        calls: usize,
+        references: usize,
+        has_references: u32,
+        retained: u32,
+        owner: Addr,
+    }
+
+    #[repr(C)]
+    struct Offset { value: usize, present: u32 }
+
+    #[repr(C)]
+    struct Reference { target: usize, fields: Bytes }
+
+    #[repr(C)]
+    pub struct NativeCodeSource {
+        context: Context,
+        call_site: unsafe extern "C" fn(Addr, usize) -> Offset,
+        relocation: unsafe extern "C" fn(Addr, usize) -> RelocationRow,
+        reference_at: unsafe extern "C" fn(Addr, usize) -> Reference,
+        decode: unsafe extern "C" fn(Context, Addr, Sink, usize, usize, u64) -> u32,
+        origin: unsafe extern "C" fn(Addr, Sink, u32),
+    }
+
+    impl NativeCodeSource {
+        #[doc(hidden)]
+        pub fn new(context: *mut Option<Error>) -> Self {
+            Self { context: context.cast(), call_site, relocation, reference_at, decode, origin }
+        }
+    }
+
+    #[repr(u32)]
+    pub enum NativeEncoding { Ready, DecodeFailed, InvalidRegion, MissingRegions }
+
+    impl NativeEncoding {
+        #[doc(hidden)]
+        pub fn result(self, error: Option<Error>) -> Result<()> {
+            match self {
+                Self::Ready => Ok(()),
+                Self::DecodeFailed => Err(error.unwrap_or_else(|| "native image instruction decode did not complete".into())),
+                Self::InvalidRegion => Err("native image observation range exceeds emitted bytes".into()),
+                Self::MissingRegions => Err("native image observation ranges were not retained".into()),
+            }
+        }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.artifact_encoding::write_native_code"]
+        fn write_code(code: NativeCodeView, source: NativeCodeSource, ip: u64, sink: Sink) -> NativeEncoding;
+    }
+
+    unsafe extern "C" fn relocation(rows: Addr, index: usize) -> RelocationRow {
+        unsafe { super::Relocation::encoded(rows.cast(), index) }
+    }
+
+    unsafe extern "C" fn call_site(code: Addr, index: usize) -> Offset {
+        let value = unsafe { &*code.cast::<NativeCode>() }.calls[index];
+        Offset { value: value.unwrap_or_default(), present: u32::from(value.is_some()) }
+    }
+
+    unsafe extern "C" fn reference_at(code: Addr, index: usize) -> Reference {
+        let reference = &unsafe { &*code.cast::<NativeCode>() }.tail_references.as_deref().unwrap()[index];
+        Reference { target: reference.target, fields: Bytes::new(&reference.rel32_fields) }
+    }
+
+    unsafe extern "C" fn decode(error: Context, code: Addr, sink: Sink, start: usize, end: usize, ip: u64) -> u32 {
+        match emit(&unsafe { &*code.cast::<NativeCode>() }.bytes[start..end], ip.wrapping_add(start as u64), sink) {
+            Ok(()) => 1,
+            Err(decoded) => {
+                unsafe { *error.cast::<Option<Error>>() = Some(DecodeError { offset: start + decoded.offset, ip: decoded.ip, reason: decoded.reason }.into()); }
+                0
+            }
+        }
+    }
+
+    unsafe extern "C" fn origin(code: Addr, sink: Sink, kind: u32) {
+        unsafe { &*code.cast::<NativeCode>() }.sources.write_origin(ImageRange::default(), u32::from(kind == 0), sink);
+    }
+
+    impl NativeCode {
+        /// # Safety
+        /// The original emitted code stays borrowed until the artifact writer returns.
+        #[doc(hidden)]
+        pub unsafe extern "C" fn artifact_view(owner: Addr) -> NativeCodeView {
+            let code = unsafe { &*owner.cast::<Self>() };
+            NativeCodeView {
+                bytes: Bytes::new(&code.bytes), unwind: Bytes::new(&code.unwind),
+                tails: Bytes::new(code.tail_regions.as_deref().unwrap_or(&[])),
+                relocations: Bytes::new(&code.relocations), function_end: code.function_end,
+                stack_bytes: u64::from(code.stack_bytes), calls: code.calls.len(),
+                references: code.tail_references.as_ref().map_or(0, Vec::len),
+                has_references: code.tail_references.is_some().into(),
+                retained: code.tail_regions.is_some().into(), owner,
+            }
+        }
+    }
+
     impl NativeCode {
         /// Borrows original source records for a range relative to byte zero of this code image.
         pub fn source_json(&self, range: Range<usize>) -> Result<String> {
@@ -113,7 +214,9 @@ mod report {
 
         #[doc(hidden)]
         pub fn code_json_into(&self, ip: u64, sink: Sink) -> Result<()> {
-            image_json::write(self, ip, sink)
+            let mut error = None;
+            let source = NativeCodeSource::new(ptr::from_mut(&mut error));
+            unsafe { write_code(Self::artifact_view(addr(self)), source, ip, sink) }.result(error)
         }
 
         fn report_into(&self, range: ImageRange, ip: u64, sink: Sink) -> Result<()> {

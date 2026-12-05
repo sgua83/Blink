@@ -45,6 +45,8 @@ struct NativeCodeView {
     u64 calls;
     u64 references;
     u32 has_references;
+    u32 retained;
+    address owner;
 };
 
 enum NativeOrigin:u32 { Operations=0; FunctionAbi=1; };
@@ -53,11 +55,11 @@ struct NativeCodeSource {
     cfn<NativeOffset,address,u64> call_site;
     cfn<RelocationRow,address,u64> relocation;
     cfn<NativeTailReference,address,u64> reference_at;
-    cfn<u32,address,ArtifactSink,u64,u64,u64> decode;
+    cfn<u32,address,address,ArtifactSink,u64,u64,u64> decode;
     cfn<void,address,ArtifactSink,NativeOrigin> origin;
 };
 
-enum NativeEncoding:u32 { Ready=0; DecodeFailed=1; InvalidRegion=2; };
+enum NativeEncoding:u32 { Ready=0; DecodeFailed=1; InvalidRegion=2; MissingRegions=3; };
 
 // All code and facts are borrowed through the call. Decode and origin append
 // facts from their original owners; this writer owns composition and order.
