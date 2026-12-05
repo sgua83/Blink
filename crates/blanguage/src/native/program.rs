@@ -194,7 +194,7 @@ struct RangeSink {
     publish: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>, CodeTail),
     initialize: unsafe extern "C" fn(*mut c_void, CodeTail),
     map: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>) -> u32,
-    custom: unsafe extern "C" fn(*mut c_void, CustomSource, custom_reduce::Pass, *mut Option<NativeCode>) -> u32,
+    custom: unsafe extern "C" fn(*mut c_void, CustomSource, structure::Pass, *mut Option<NativeCode>) -> u32,
     stage: RangeStageSink,
 }
 
@@ -202,7 +202,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::emit_ranges"]
     fn emit_ranges(source: RangeSource, complete: u32, sink: RangeSink);
     #[link_name = "bootstrap.x64_instruction::resolve_custom_range"]
-    fn resolve_custom_range(source: RangeSource, pass: custom_reduce::Pass) -> CustomSource;
+    fn resolve_custom_range(source: RangeSource, pass: structure::Pass) -> CustomSource;
     #[link_name = "bootstrap.x64_instruction::emit_builtin_range"]
     fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, storage: LeafStorage) -> CodeTail;
 }
@@ -338,16 +338,16 @@ unsafe extern "C" fn emit_range_map(context: *mut c_void, destination: *mut Opti
 
 impl CustomSource {
     // B selects the actual stage-owned values and optional head field for this synchronous emission.
-    unsafe fn emit(self, program: &Program, index: usize, pass: custom_reduce::Pass) -> Result<NativeCode, &'static str> {
+    unsafe fn emit(self, program: &Program, index: usize, pass: structure::Pass) -> Result<NativeCode, &'static str> {
         let values = unsafe { &*self.values };
         let head = unsafe { self.head.as_ref().copied() };
         let count = (self.counted != 0).then_some(PrefixCount { binding: self.count_binding, word: self.count_word });
-        custom_reduce::emit(program, index, values, pass, head, count)
+        structure::emit_custom(program, index, values, pass, head, count)
     }
 }
 
 unsafe extern "C" fn emit_range_custom(
-    context: *mut c_void, source: CustomSource, pass: custom_reduce::Pass, destination: *mut Option<NativeCode>,
+    context: *mut c_void, source: CustomSource, pass: structure::Pass, destination: *mut Option<NativeCode>,
 ) -> u32 {
     let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
     let code = unsafe { source.emit(emission.program, emission.index, pass) };
@@ -355,7 +355,7 @@ unsafe extern "C" fn emit_range_custom(
 }
 
 pub(super) fn emit_custom_entry(
-    program: &Program, index: usize, pass: custom_reduce::Pass, wrong_operation: &'static str,
+    program: &Program, index: usize, pass: structure::Pass, wrong_operation: &'static str,
 ) -> Result<NativeCode, &'static str> {
     let stage = &program.stages()[index];
     let source = RangeSource::new(program, Node::operation(&stage.operation));

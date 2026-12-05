@@ -4,10 +4,6 @@ use super::{BufferAddress,NativeCode,NativeSymbol,Relocation,ContinuationCode,Pr
 #[path="allocation.rs"]
 mod allocation;
 use allocation::{Allocation, Frame, PacketAllocation};
-#[path="application.rs"]
-mod application;
-#[path="custom_reduce.rs"]
-mod custom_reduce;
 #[path="operands.rs"]
 mod operands;
 #[path="packet.rs"]
@@ -19,10 +15,8 @@ pub use program::{compile_program, emit};
 mod structure;
 use structure::{ScalarBodyStatus, ScalarHost};
 use crate::ir::dataflow::{self, Node, Span};
-pub(crate) use application::{
-    emit as emit_application, emit_function,
-};
-pub use custom_reduce::{
+pub(crate) use structure::{emit_application, emit_function};
+pub use structure::{
     emit_custom_reduce_tail, emit_custom_scan_add, emit_custom_scan_prefix,
     emit_custom_segmented_finish, emit_custom_segmented_prefix,
 };
@@ -659,7 +653,19 @@ struct Emitter<'a> {
     allocation: Allocation,
     frame: Frame,
 }
-impl Emitter<'_> {
+impl<'a> Emitter<'a> {
+    fn entry(registers: &'a [Scalar], allocation: Allocation, function_abi: Option<super::FunctionAbi>,
+        textures: &'a [TextureBinding], buffer_count: usize) -> Self {
+        let frame = Frame::new(&allocation, None);
+        Self {
+            code: Vec::new(), relocations: Vec::new(), calls: Vec::new(),
+            unwind: Vec::new(), prolog: 0, probe: 0, literals: LiteralUses::default(),
+            operation_ranges: Vec::new(), function_abi, registers, allocation, frame,
+            tiles: &[], tile_reads: Span::EMPTY, range_origin: OperationOrigin::default(),
+            workgroup: Stage::DEFAULT_WORKGROUP_WIDTH, buffer_count, textures,
+        }
+    }
+
     // Literal bytes belong to this code image, after all returning instructions
     // and any local helpers. Their references move with the same image.
     fn finish(mut self, stack_bytes: u32) -> NativeCode {

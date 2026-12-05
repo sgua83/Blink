@@ -117,8 +117,8 @@ unsafe extern "C" {
     fn graph_create(request: &GraphRequest, host: GraphHost) -> GraphBuilt;
     #[link_name = "bootstrap.coloring::graph_phase_interference"]
     fn graph_phase_interference(graph: *mut c_void, live: Span);
-    #[link_name = "bootstrap.coloring::graph_inputs"]
-    fn graph_inputs(graph: *mut c_void, inputs: *const Reg, count: usize);
+    #[link_name = "bootstrap.native_entries::prepare_function_graph"]
+    fn prepare_function_graph(request: &GraphRequest, inputs: Span, outputs: Span, host: GraphHost) -> GraphBuilt;
 }
 
 unsafe extern "C" fn next_graph_local(context: *mut c_void) -> Span {
@@ -127,15 +127,24 @@ unsafe extern "C" fn next_graph_local(context: *mut c_void) -> Span {
 }
 
 impl Graph {
-    pub(super) fn function_inputs(&mut self, inputs: &[Reg]) {
-        unsafe { graph_inputs(self.state, inputs.as_ptr(), inputs.len()) }
+    pub(super) fn for_function(
+        code: &[Inst], scalars: &[Scalar], locals: &BTreeMap<usize, Ty>, inputs: &[Reg], outputs: &[Reg],
+    ) -> Self {
+        Self::build(code, scalars, locals, PrivateSlots::default(), Some((inputs, outputs)))
     }
 
     pub(super) fn with_live(
         code: &[Inst],
         scalars: &[Scalar],
         locals: &BTreeMap<usize, Ty>,
-        mut live: PrivateSlots,
+        live: PrivateSlots,
+    ) -> Self {
+        Self::build(code, scalars, locals, live, None)
+    }
+
+    fn build(
+        code: &[Inst], scalars: &[Scalar], locals: &BTreeMap<usize, Ty>, mut live: PrivateSlots,
+        function: Option<(&[Reg], &[Reg])>,
     ) -> Self {
         let mut types = locals.values();
         let empty = PrivateSlots::default();
@@ -144,8 +153,12 @@ impl Graph {
             local_slots: locals.last_key_value().map_or(0, |(&end, _)| end),
             locals: ptr::from_mut(&mut types).cast(), live: &mut live, empty: &empty,
         };
+        let host = GraphHost { ir: crate::ir::dataflow::HOST, next_local: next_graph_local };
         let built = unsafe {
-            graph_create(&request, GraphHost { ir: crate::ir::dataflow::HOST, next_local: next_graph_local })
+            match function {
+                Some((inputs, outputs)) => prepare_function_graph(&request, Span::slice(inputs), Span::slice(outputs), host),
+                None => graph_create(&request, host),
+            }
         };
         Self { state: built.state, needs_r15: built.uses_r15 != 0 }
     }

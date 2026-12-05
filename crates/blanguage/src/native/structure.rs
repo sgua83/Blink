@@ -1,5 +1,6 @@
 //! Synchronous access to the original x64 emitter and its machine observations.
 use super::*;
+use crate::native::{AbiRangeKind, FunctionAbi};
 use std::ffi::c_void;
 
 type Slot = *mut c_void;
@@ -202,4 +203,441 @@ impl ScalarHost {
             buffer_count: e.buffer_count,
         }
     }
+}
+
+pub(crate) fn emit_application(body: &ValueCode) -> Result<NativeCode, &'static str> {
+    emit_value(body, &[], Some(&Ty::scalar(Scalar::U32)), false, None, None)
+}
+pub(crate) fn emit_function(function: &FunctionBody) -> Result<NativeCode, &'static str> {
+    emit_value(
+        &function.body,
+        &function.parameters,
+        function.result.as_ref(),
+        function.fallible,
+        function.source_origin.as_ref(),
+        Some(&function.name),
+    )
+}
+
+#[repr(u32)]
+#[allow(dead_code)]
+enum FunctionRangeKind {
+    HiddenHome, Home, Input, ResultAddress, ScratchSave, FrameAllocate, NonvolatileSave,
+    IntegerResult, FloatResult, IndirectResult, SuccessStatus, NonvolatileRestore,
+    FrameRelease, ScratchRestore, FunctionReturn,
+}
+
+#[repr(C)]
+struct FunctionRange {
+    start: usize,
+    end: usize,
+    index: usize,
+    position: usize,
+    kind: FunctionRangeKind,
+}
+
+#[repr(C)]
+struct FunctionHost {
+    ir: dataflow::Host,
+    parameter: unsafe extern "C" fn(*const c_void, usize) -> Node,
+    publish: unsafe extern "C" fn(*mut c_void, FunctionRange),
+}
+
+const FUNCTION_HOST: FunctionHost = FunctionHost {
+    ir: dataflow::HOST,
+    parameter: function_parameter,
+    publish: publish_function,
+};
+
+#[repr(C)]
+struct FunctionCodeInput {
+    storage: allocation::FrameSaveLayout,
+    code: dataflow::Span,
+    emitter: *mut c_void,
+    result: Node,
+    flags: u32,
+    parameters: usize,
+    inputs: dataflow::Span,
+    outputs: dataflow::Span,
+}
+
+#[repr(C)]
+struct FunctionCode { stack: u64, oversized: u32, status: ScalarBodyStatus }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.x64_instruction::emit_function_code"]
+    fn emit_function_code(
+        context: *mut c_void, input: FunctionCodeInput, abi: FunctionHost,
+        storage: RangeFrameHost, scalar: ScalarHost,
+    ) -> FunctionCode;
+}
+
+struct FunctionEmission<'a, 'ir> {
+    emitter: *mut Emitter<'ir>,
+    parameters: &'a [CallParameter],
+}
+
+unsafe extern "C" fn function_parameter(context: *const c_void, index: usize) -> Node {
+    let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
+    match &state.parameters[index].kind {
+        CallParameterKind::Value(ty) => Node::ty(ty),
+        CallParameterKind::Reference { .. } => Node::EMPTY,
+    }
+}
+
+unsafe extern "C" fn publish_function(context: *mut c_void, range: FunctionRange) {
+    let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
+    let e = unsafe { &mut *state.emitter };
+    let slot = range.position;
+    let parameter_index = range.index;
+    let kind = match range.kind {
+        FunctionRangeKind::HiddenHome => AbiRangeKind::HiddenResultHome { slot },
+        FunctionRangeKind::Home => AbiRangeKind::ParameterHome {
+            slot, parameter_index, origin: state.parameters[parameter_index].origin.clone(),
+        },
+        FunctionRangeKind::Input => AbiRangeKind::ParameterInput {
+            slot, parameter_index, origin: state.parameters[parameter_index].origin.clone(),
+        },
+        FunctionRangeKind::ResultAddress => AbiRangeKind::ResultAddressSave { stack_offset: slot as u32 },
+        FunctionRangeKind::ScratchSave => AbiRangeKind::ScratchSave,
+        FunctionRangeKind::FrameAllocate => AbiRangeKind::FrameAllocate { bytes: slot as u32 },
+        FunctionRangeKind::NonvolatileSave => AbiRangeKind::NonvolatileSave,
+        FunctionRangeKind::IntegerResult => AbiRangeKind::IntegerResult,
+        FunctionRangeKind::FloatResult => AbiRangeKind::FloatResult,
+        FunctionRangeKind::IndirectResult => AbiRangeKind::IndirectResult { stack_offset: slot as u32 },
+        FunctionRangeKind::SuccessStatus => AbiRangeKind::FallibleSuccessStatus,
+        FunctionRangeKind::NonvolatileRestore => AbiRangeKind::NonvolatileRestore,
+        FunctionRangeKind::FrameRelease => AbiRangeKind::FrameRelease { bytes: slot as u32 },
+        FunctionRangeKind::ScratchRestore => AbiRangeKind::ScratchRestore,
+        FunctionRangeKind::FunctionReturn => AbiRangeKind::FunctionReturn,
+    };
+    e.record_abi_range(range.start..range.end, kind);
+}
+
+fn emit_value(
+    body: &ValueCode,
+    parameters: &[CallParameter],
+    result: Option<&Ty>,
+    fallible: bool,
+    definition: Option<&SourceOrigin>,
+    instance: Option<&str>,
+) -> Result<NativeCode, &'static str> {
+    let (code, registers) = reads::place(&body.code, &body.registers, &[]);
+    let mut graph = allocation::Graph::for_function(&code, &registers, &body.locals, &body.inputs, &body.outputs);
+    let allocation = Allocation::new(&body.locals, &mut graph, false);
+    let needs_r15 = u32::from(graph.needs_r15);
+    drop(graph);
+    let flags = u32::from(fallible) | (needs_r15 << 1);
+    let abi = FunctionAbi { definition: definition.cloned(), instance: instance.map(str::to_owned), ranges: Vec::new() };
+    let mut e = Emitter::entry(&registers, allocation, Some(abi), &[], 0);
+
+    let emitter = std::ptr::from_mut(&mut e);
+    let input = FunctionCodeInput {
+        storage: e.frame.storage,
+        code: dataflow::Span::slice(&code),
+        emitter: emitter.cast(),
+        result: result.map_or(Node::EMPTY, Node::ty),
+        flags,
+        parameters: parameters.len(),
+        inputs: dataflow::Span::slice(&body.inputs),
+        outputs: dataflow::Span::slice(&body.outputs),
+    };
+    let mut emission = FunctionEmission { emitter, parameters };
+    let compiled = unsafe {
+        emit_function_code(
+            std::ptr::from_mut(&mut emission).cast(), input, FUNCTION_HOST, RANGE_FRAME_HOST,
+            ScalarHost::new(emitter.cast()),
+        )
+    };
+    if compiled.oversized != 0 {
+        return Err("应用栈帧超出x64地址编码");
+    }
+    compiled.status.result()?;
+    Ok(e.finish(compiled.stack as u32))
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pass {
+    Reduce,
+    ReduceTail,
+    Scan,
+    ScanPrefix,
+    ScanAdd,
+    SegmentReduce,
+    SegmentPrefix,
+    SegmentFinish,
+}
+pub fn emit_custom_reduce_tail(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::ReduceTail, "摘要合并需要自定义归约阶段")
+}
+pub fn emit_custom_scan_prefix(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::ScanPrefix, "自定义扫描代码生成需要扫描阶段")
+}
+pub fn emit_custom_scan_add(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::ScanAdd, "自定义扫描代码生成需要扫描阶段")
+}
+pub fn emit_custom_segmented_prefix(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::SegmentPrefix, "分段摘要与段尾代码需要自定义分段归约阶段")
+}
+pub fn emit_custom_segmented_finish(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::SegmentFinish, "分段摘要与段尾代码需要自定义分段归约阶段")
+}
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RangePlan {
+    project: u32,
+    identity: u32,
+    apply: u32,
+    finish: u32,
+    packed: u32,
+    prefix: u32,
+    publish: u32,
+    payload_bytes: u32,
+    summary_words: usize,
+    summary_extra: usize,
+    buffer_count: usize,
+}
+
+#[repr(C)]
+struct RangeBlocks {
+    body: *mut Vec<Inst>,
+    yes: *mut Vec<Inst>,
+    no: *mut Vec<Inst>,
+    project: *mut Vec<Inst>,
+    combine: *mut Vec<Inst>,
+}
+
+#[repr(C)]
+struct RangeInput {
+    pass: Pass,
+    has_head: u32,
+    head_word: u32,
+    counted: u32,
+    source: usize,
+    target: usize,
+    temporary: usize,
+    count_binding: usize,
+    count_word: u32,
+    source_word: u32,
+    target_word: u32,
+    local_end: usize,
+    values: Span,
+    source_values: Span,
+    initial: Span,
+    left: Span,
+    source_registers: Span,
+    projected: Span,
+    result: Span,
+    blocks: RangeBlocks,
+}
+
+#[repr(C)]
+struct RangeBody {
+    ends: [usize; 2],
+    carry: usize,
+    break_on_head: u32,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum RangeType { U32, Bool, Value }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum RangeOp { Index, Constant, Load, Store, LocalLoad, LocalStore,
+    Add, Subtract, Equal, Or, Uniform, Break }
+
+#[repr(C)]
+struct RangeHost {
+    ir: dataflow::Host,
+    reg: unsafe extern "C" fn(*mut c_void, RangeType, usize) -> Reg,
+    local: unsafe extern "C" fn(*mut c_void, RangeType, usize),
+    put: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>, RangeOp, usize, usize, usize, u32),
+    move_block: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
+    branch: unsafe extern "C" fn(*mut Vec<Inst>, Reg, *mut Vec<Inst>, *mut Vec<Inst>),
+    size: unsafe extern "C" fn(*const Vec<Inst>) -> usize,
+    keep_slot: unsafe extern "C" fn(*mut c_void, usize, bool),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.cpu_range::cpu_range_plan"]
+    fn cpu_range_plan(pass: Pass, value_bytes: u32, has_head: u32, counted: u32, buffers: usize) -> RangePlan;
+    #[link_name = "bootstrap.native_entries::prepare_collective_body"]
+    fn prepare_collective_body(input: RangeInput, plan: RangePlan, context: *mut c_void,
+        writer: RangeHost, placement: RangePlacement) -> RangeBody;
+}
+
+#[repr(C)]
+struct RangePlacement {
+    live: *mut PrivateSlots,
+    place: unsafe extern "C" fn(*mut c_void, *mut RangeBody) -> Span,
+}
+
+struct RangeWriter<'a> {
+    code: *mut Vec<Inst>,
+    writes: &'a [usize],
+    registers: &'a mut Vec<Scalar>,
+    locals: &'a mut std::collections::BTreeMap<usize, Ty>,
+    reduction: &'a CustomReduction,
+    live: *mut PrivateSlots,
+}
+
+unsafe extern "C" fn range_reg(context: *mut c_void, ty: RangeType, component: usize) -> Reg {
+    let writer = unsafe { &mut *context.cast::<RangeWriter<'_>>() };
+    let scalar = match ty {
+        RangeType::U32 => Scalar::U32,
+        RangeType::Bool => Scalar::Bool,
+        RangeType::Value => writer.reduction.ty.components[component].0,
+    };
+    let reg = writer.registers.len();
+    writer.registers.push(scalar);
+    reg
+}
+
+unsafe extern "C" fn range_local(context: *mut c_void, ty: RangeType, end: usize) {
+    let writer = unsafe { &mut *context.cast::<RangeWriter<'_>>() };
+    let layout = match ty {
+        RangeType::U32 => Ty::scalar(Scalar::U32),
+        RangeType::Bool => Ty::scalar(Scalar::Bool),
+        RangeType::Value => writer.reduction.ty.clone(),
+    };
+    writer.locals.insert(end, layout);
+}
+
+unsafe extern "C" fn range_put(
+    context: *mut c_void, block: *mut Vec<Inst>, op: RangeOp, a: usize, b: usize, c: usize, word: u32,
+) {
+    let writer = unsafe { &mut *context.cast::<RangeWriter<'_>>() };
+    let kind = match op {
+        RangeOp::Index => InstKind::Index(a),
+        RangeOp::Constant => InstKind::Constant(a, writer.registers[a], b as Bits),
+        RangeOp::Load => InstKind::Load { dst: a, binding: b, index: c, word },
+        RangeOp::Store => InstKind::Store { value: a, binding: b, index: c, word },
+        RangeOp::LocalLoad => InstKind::LoadLocal(a, b),
+        RangeOp::LocalStore => InstKind::StoreLocal(a, b),
+        RangeOp::Add => InstKind::Binary { dst: a, op: BinaryOp::IAdd, a: b, b: c },
+        RangeOp::Subtract => InstKind::Binary { dst: a, op: BinaryOp::ISub, a: b, b: c },
+        RangeOp::Equal => InstKind::Binary { dst: a, op: BinaryOp::Compare(Comparison::Equal), a: b, b: c },
+        RangeOp::Or => InstKind::Binary { dst: a, op: BinaryOp::Or, a: b, b: c },
+        RangeOp::Uniform => InstKind::Uniform(a, word),
+        RangeOp::Break => InstKind::Break,
+    };
+    unsafe { &mut *block }.push(Inst::new(kind));
+}
+
+unsafe extern "C" fn range_move_block(body: *mut Vec<Inst>, source: *mut Vec<Inst>) {
+    let code = std::mem::take(unsafe { &mut *source });
+    unsafe { &mut *body }.extend(code);
+}
+
+unsafe extern "C" fn range_branch(
+    body: *mut Vec<Inst>, condition: Reg, yes: *mut Vec<Inst>, no: *mut Vec<Inst>,
+) {
+    let yes = std::mem::take(unsafe { &mut *yes });
+    let no = std::mem::take(unsafe { &mut *no });
+    unsafe { &mut *body }.push(Inst::new(InstKind::If { condition, yes, no }));
+}
+
+unsafe extern "C" fn range_size(block: *const Vec<Inst>) -> usize {
+    unsafe { &*block }.len()
+}
+
+unsafe extern "C" fn keep_range_slot(context: *mut c_void, slot: usize, local: bool) {
+    let writer = unsafe { &mut *context.cast::<RangeWriter<'_>>() };
+    unsafe { &mut *writer.live }.insert(if local { PrivateSlot::Local(slot) } else { PrivateSlot::Register(slot) });
+}
+
+unsafe extern "C" fn place_collective_reads(context: *mut c_void, phases: *mut RangeBody) -> Span {
+    let writer = unsafe { &mut *context.cast::<RangeWriter<'_>>() };
+    let code = unsafe { &mut *writer.code };
+    reads::place_phases(code, writer.registers, writer.writes, unsafe { &mut (*phases).ends });
+    Span::slice(code)
+}
+
+const RANGE_HOST: RangeHost = RangeHost {
+    ir: dataflow::HOST,
+    reg: range_reg, local: range_local, put: range_put,
+    move_block: range_move_block, branch: range_branch, size: range_size, keep_slot: keep_range_slot,
+};
+
+#[repr(C)]
+struct CustomRangeInput {
+    code: Span,
+    summary: Span,
+    body: RangeBody,
+    plan: RangePlan,
+    storage: allocation::FrameSaveLayout,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.x64_instruction::emit_custom_range"]
+    fn emit_custom_range(
+        emitter: *mut c_void, input: CustomRangeInput, scalar: ScalarHost, frame: RangeFrameHost,
+    ) -> RangeBodyProduct;
+}
+
+pub(super) fn emit_custom(
+    program: &Program,
+    index: usize,
+    r: &CustomReduction,
+    pass: Pass,
+    head_word: Option<u32>,
+    count: Option<PrefixCount>,
+) -> Result<NativeCode, &'static str> {
+    let private = program.buffers.len();
+    let counted = count.is_some();
+    let has_head = u32::from(head_word.is_some());
+    let plan = unsafe { cpu_range_plan(pass, r.ty.size, has_head, u32::from(counted), private) };
+    let stage = &program.stages[index];
+    let mut kernel = crate::optimize::reduction_parts(r, plan.project != 0, plan.identity != 0, None);
+    let mut lowered = kernel.stage;
+    let [identity, mut project, mut combine] = kernel.parts;
+    lowered.code.extend(identity);
+
+    crate::ir::rewrite::bind_reduction_arguments(
+        &mut combine, &mut kernel.result, &kernel.right, &kernel.projected, lowered.registers.len(),
+    );
+
+    let mut yes = Vec::new();
+    let mut no = Vec::new();
+    let mut live = PrivateSlots::default();
+    let code = &raw mut lowered.code;
+    let input = RangeInput {
+        pass, has_head, head_word: head_word.unwrap_or_default(), counted: u32::from(counted),
+        source: r.fields.source, target: r.fields.target, temporary: private,
+        count_binding: count.as_ref().map_or(0, |count| count.binding),
+        count_word: count.as_ref().map_or(0, |count| count.word),
+        source_word: r.fields.source_word, target_word: r.fields.target_word,
+        local_end: lowered.locals.last_key_value().map_or(0, |(&end, _)| end),
+        values: Span::slice(&r.ty.components), source_values: Span::slice(&r.source_ty.components),
+        initial: Span::slice(&kernel.initial), left: Span::slice(&kernel.left),
+        source_registers: Span::slice(&kernel.source), projected: Span::slice(&kernel.projected),
+        result: Span::slice(&kernel.result),
+        blocks: RangeBlocks {
+            body: code, yes: &mut yes, no: &mut no,
+            project: &mut project, combine: &mut combine,
+        },
+    };
+    let placement = RangePlacement { live: &mut live, place: place_collective_reads };
+    let mut writer = RangeWriter {
+        code, writes: &stage.writes, registers: &mut lowered.registers,
+        locals: &mut lowered.locals, reduction: r, live: placement.live,
+    };
+    let body = unsafe {
+        prepare_collective_body(input, plan, std::ptr::from_mut(&mut writer).cast(), RANGE_HOST, placement)
+    };
+    let mut graph = allocation::Graph::with_live(&lowered.code, &lowered.registers, &lowered.locals, live);
+    let allocation = Allocation::new(&lowered.locals, &mut graph, false);
+    drop(graph);
+    let mut e = Emitter::entry(&lowered.registers, allocation, None, &program.textures, plan.buffer_count);
+    let emitter = std::ptr::from_mut(&mut e);
+    let input = CustomRangeInput {
+        code: Span::slice(&lowered.code), summary: Span::slice(&r.ty.components),
+        body, plan, storage: e.frame.storage,
+    };
+    let emitted = unsafe {
+        emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()), RANGE_FRAME_HOST)
+    };
+    emitted.finish(e, "原生集合栈帧超过 x64 范围函数 ABI")
 }
