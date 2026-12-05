@@ -210,12 +210,8 @@ fn stack_report(inputs: Inputs<'_, usize>, budget: Option<u64>) -> Result<String
         _ => None,
     };
     if let [object] = objects.as_slice() {
-        let code = stack::Code {
-            target: &|section, slot| (&object.sections[section].relocations[slot].target).into(),
-            frames: &object.stack,
-            definitions: stack::Definitions::Linked(&object.definitions),
-        };
-        Ok(stack::report(&object.name, code, budget, reserve, runtime))
+        Ok(stack::report(&object.name, &object.stack, crate::ir::dataflow::Span::slice(&object.definitions),
+            &object.sections, budget, reserve, runtime, ""))
     } else {
         combine_stack_report(&objects, budget, reserve, runtime)
     }

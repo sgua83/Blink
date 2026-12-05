@@ -6,7 +6,22 @@ pub(crate) use static_library::{member_sources as library_member_sources, encode
 pub(crate) use static_library::{Library, ObjectBytes};
 mod coff;
 pub(crate) use coff::{CoffError, HostMembers, NativeImports, encode_native, encode_native_with_imports};
-pub(crate) mod stack;
+pub(crate) mod stack {
+    pub(crate) use super::coff::facts::{report, report_combined};
+
+    pub(crate) struct Frame {
+        pub name: String,
+        pub coff: Option<(usize, u32)>,
+        pub local: u32,
+        pub calls: Vec<Call>,
+    }
+
+    pub(crate) enum Call {
+        Reference { relocation: usize, tail: bool },
+        Indirect,
+        Unreported(String),
+    }
+}
 pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::ReadBuild as CoffBuildInputs;
 pub(crate) use coff::facts::Layout as CodeLayout;
@@ -191,15 +206,10 @@ pub struct Object<Bytes = Vec<u8>> {
 }
 impl Object {
     pub fn stack_report(&self, budget: Option<u64>) -> String {
-        let code = stack::Code {
-            target: &|section, slot| (&self.sections[section].relocations[slot].target).into(),
-            frames: &self.stack,
-            definitions: stack::Definitions::Compiled(&self.symbols),
-        };
-        let runtime = stack::uses_runtime(
-            self.archive.as_ref(), matches!(self.kind, Kind::Library { .. }), &self.sections,
-        );
-        stack::report(&self.name, code, budget, None, runtime)
+        let runtime = self.archive.as_ref().and_then(|archive| archive.resources.as_ref()).is_some()
+            || matches!(self.kind, Kind::Library { .. });
+        stack::report(&self.name, &self.stack, crate::ir::dataflow::Span::field(&self.symbols, |symbol| &symbol.definition),
+            &self.sections, budget, None, runtime, crate::resource::RUNTIME_LIBRARY)
     }
     pub fn write(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {

@@ -3,6 +3,11 @@ import bootstrap.combine;
 import bootstrap.bindings;
 import bootstrap.names;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+
 enum StackBudget:u32 { NotSupplied=0; LocalExceeds=1; UpperFits=2; UpperExceeds=3; Unknown=4; };
 struct StackAmount { u64 low; u64 high; };
 struct StackMetric { StackAmount amount; u32 closed; u32 upper; StackBudget capacity; };
@@ -16,7 +21,7 @@ struct StackRow {
 };
 struct StackParent { u64 parent; u64 next; u32 tail; };
 struct StackBuffer { address data; u64 capacity; };
-struct StackText { address next; u64 bytes; };
+struct StackText { address next; };
 struct StackGraph {
     address rows;
     address ready;
@@ -39,19 +44,19 @@ address word_at(address words, u64 index) on cpu {
     return at_byte(words, index * size_of<u64>());
 }
 
-address allocate(cfn<address,address,u64,u64> resize, u64 bytes) on cpu requires nonzero(resize) {
-    return bytes == 0u64 ? address() : resize(address(), 0u64, bytes);
+address allocate(u64 bytes) on cpu {
+    return bytes == 0u64 ? address() : HeapAlloc(GetProcessHeap(),4,bytes);
 }
 
-void release(cfn<address,address,u64,u64> resize, address data, u64 bytes) on cpu requires nonzero(resize) {
-    if (bytes != 0u64) { resize(data, bytes, 0u64); }
+void release(address data) on cpu {
+    if (data != address()) { HeapFree(GetProcessHeap(),0,data); }
 }
 
-StackBuffer grow(cfn<address,address,u64,u64> resize, StackBuffer buffer, u64 stride) on cpu
-    requires nonzero(resize) {
+StackBuffer grow(StackBuffer buffer,u64 stride) on cpu {
     u64 capacity = buffer.capacity == 0u64 ? 16u64 : 2u64 * buffer.capacity;
-    address data = resize(buffer.data, buffer.capacity * stride, capacity * stride);
-    return StackBuffer(data, capacity);
+    u64 bytes = capacity * stride;
+    address data = buffer.data == address() ? allocate(bytes) : HeapReAlloc(GetProcessHeap(),4,buffer.data,bytes);
+    return StackBuffer(data,capacity);
 }
 
 BindingKey name_key(StackName name) on cpu {
@@ -63,10 +68,10 @@ BindingKey position_key(address position) on cpu {
         BindingBytes(at_byte(position, size_of<u64>()), size_of<u32>()));
 }
 
-u64 set_key(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    u64 root, BindingKey key, u64 value, bool replace) on cpu requires nonzero(resize) {
+u64 set_key(inout StackGraph graph,
+    u64 root, BindingKey key, u64 value, bool replace) on cpu {
     if (graph.forest.count == graph.node_capacity) {
-        StackBuffer storage = grow(resize, StackBuffer(graph.forest.nodes, graph.node_capacity), size_of<BindingNode>());
+        StackBuffer storage = grow(StackBuffer(graph.forest.nodes, graph.node_capacity), size_of<BindingNode>());
         graph.forest.nodes = storage.data;
         graph.node_capacity = storage.capacity;
     }
@@ -74,34 +79,34 @@ u64 set_key(inout StackGraph graph, cfn<address,address,u64,u64> resize,
     return result.root;
 }
 
-void add_reason(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    address row, StackName name) on cpu requires nonzero(resize) {
+void add_reason(inout StackGraph graph,
+    address row, StackName name) on cpu {
     u64 root = unsafe_position<StackRow>(row).reasons;
-    unsafe_position<StackRow>(row).reasons = set_key(graph, resize, root, name_key(name), 0u64, false);
+    unsafe_position<StackRow>(row).reasons = set_key(graph, root, name_key(name), 0u64, false);
 }
 
-void add_callee(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    address row, StackName name) on cpu requires nonzero(resize) {
+void add_callee(inout StackGraph graph,
+    address row, StackName name) on cpu {
     u64 root = unsafe_position<StackRow>(row).callees;
-    unsafe_position<StackRow>(row).callees = set_key(graph, resize, root, name_key(name), 0u64, false);
+    unsafe_position<StackRow>(row).callees = set_key(graph, root, name_key(name), 0u64, false);
 }
 
-void merge_reasons(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    address row, u64 source) on cpu requires nonzero(resize) {
+void merge_reasons(inout StackGraph graph,
+    address row, u64 source) on cpu {
     u64 root = unsafe_position<StackRow>(row).reasons;
     u64 current = first(graph.forest, source);
     while (current != 0u64) {
         BindingNode node = node_at(graph.forest, current);
-        root = set_key(graph, resize, root, node.key, 0u64, false);
+        root = set_key(graph, root, node.key, 0u64, false);
         current = next(graph.forest, current);
     }
     unsafe_position<StackRow>(row).reasons = root;
 }
 
-void add_edge(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    u64 parent, u64 child, u32 tail) on cpu requires nonzero(resize) {
+void add_edge(inout StackGraph graph,
+    u64 parent, u64 child, u32 tail) on cpu {
     if (graph.edge_count == graph.edges.capacity) {
-        graph.edges = grow(resize, graph.edges, size_of<StackParent>());
+        graph.edges = grow(graph.edges, size_of<StackParent>());
     }
     address target = row_at(graph.rows, child);
     address edge = at_byte(graph.edges.data, graph.edge_count * size_of<StackParent>());
@@ -110,7 +115,7 @@ void add_edge(inout StackGraph graph, cfn<address,address,u64,u64> resize,
     unsafe_position<StackRow>(target).parents = graph.edge_count;
     address source = row_at(graph.rows, parent);
     unsafe_position<StackRow>(source).pending += 1u64;
-    add_callee(graph, resize, source, unsafe_position<StackRow>(target).frame.name);
+    add_callee(graph, source, unsafe_position<StackRow>(target).frame.name);
 }
 
 StackAmount add_amount(StackAmount value, u64 add) on cpu {
@@ -128,11 +133,11 @@ void raise_amount(address row, StackAmount value) on cpu {
     }
 }
 
-address allocate_text(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    u64 capacity) on cpu requires nonzero(resize) {
+address allocate_text(inout StackGraph graph,
+    u64 capacity) on cpu {
     u64 bytes = size_of<StackText>() + capacity;
-    address block = allocate(resize, bytes);
-    unsafe_position<StackText>(block) = StackText(graph.texts, bytes);
+    address block = allocate(bytes);
+    unsafe_position<StackText>(block) = StackText(graph.texts);
     graph.texts = block;
     return at_byte(block, size_of<StackText>());
 }
@@ -149,18 +154,18 @@ extern "C" void append_label(address state, address data, u64 length) on cpu {
     unsafe_position<TextCursor>(state).length += length;
 }
 
-StackName unresolved_name(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    StackName name) on cpu requires nonzero(resize) {
-    address bytes = allocate_text(graph, resize, 18u64 + name.length);
+StackName unresolved_name(inout StackGraph graph,
+    StackName name) on cpu {
+    address bytes = allocate_text(graph, 18u64 + name.length);
     TextCursor cursor = TextCursor(bytes, 0u64);
     report_text(address_of(cursor), c_function(append_label), "unresolved module ");
     append_label(address_of(cursor), name.data, name.length);
     return StackName(bytes, cursor.length);
 }
 
-StackName external_name(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    StackName dll, StackName name) on cpu requires nonzero(resize) {
-    address bytes = allocate_text(graph, resize, 10u64 + dll.length + name.length);
+StackName external_name(inout StackGraph graph,
+    StackName dll, StackName name) on cpu {
+    address bytes = allocate_text(graph, 10u64 + dll.length + name.length);
     TextCursor cursor = TextCursor(bytes, 0u64);
     report_text(address_of(cursor), c_function(append_label), "external ");
     append_label(address_of(cursor), dll.data, dll.length);
@@ -169,8 +174,8 @@ StackName external_name(inout StackGraph graph, cfn<address,address,u64,u64> res
     return StackName(bytes, cursor.length);
 }
 
-StackName missing_body(inout StackGraph graph, cfn<address,address,u64,u64> resize,
-    StackPosition position) on cpu requires nonzero(resize) {
+StackName missing_body(inout StackGraph graph,
+    StackPosition position) on cpu {
     // The decimal u64 section and u32 offset occupy at most 20 and 10 bytes.
     array<u8,64> bytes;
     TextCursor cursor = TextCursor(address_of(bytes[0]), 0u64);
@@ -178,7 +183,7 @@ StackName missing_body(inout StackGraph graph, cfn<address,address,u64,u64> resi
     report_amount(address_of(cursor), c_function(append_label), StackAmount(position.section, 0u64));
     report_text(address_of(cursor), c_function(append_label), "+");
     report_amount(address_of(cursor), c_function(append_label), StackAmount(u64(position.start), 0u64));
-    address text = allocate_text(graph, resize, cursor.length);
+    address text = allocate_text(graph, cursor.length);
     TextCursor copy = TextCursor(text, 0u64);
     append_label(address_of(copy), cursor.data, cursor.length);
     return StackName(text, copy.length);
@@ -189,29 +194,46 @@ CombineFrame mapped_frame(StackMap map,u64 index) on cpu {
     return unsafe_position<CombineFrame>(slot);
 }
 
-StackFrame report_frame(address context,u64 index,StackMap map,StackHost host) on cpu
+address span_item(StackSpan span,u64 index) on cpu {
+    return at_byte(span.data,index*span.stride);
+}
+
+StackFrame report_frame(StackSource source,u64 index,StackMap map,StackHost host) on cpu
     requires nonzero(host.frame) {
-    if(map.frames==address()){return host.frame(context,index);}
+    if(map.frames==address()){return host.frame(span_item(source.frames,index));}
     let combined=mapped_frame(map,index);
-    StackFrame frame=host.frame(combined.original,index);
+    StackFrame frame=host.frame(combined.original);
     frame.position=StackPosition(combined.section,u32(combined.start),u32(combined.present));
     return frame;
 }
 
-StackCall report_call(address context,u64 index,u64 ordinal,StackMap map,StackHost host) on cpu
-    requires nonzero(host.call) {
-    if(map.frames==address()){return host.call(context,index,ordinal);}
-    let frame=mapped_frame(map,index);
-    StackCall call=host.call(frame.original,index,ordinal);
-    if(call.kind==StackCallKind::Reference || call.kind==StackCallKind::Tail){
-        let slot=unsafe_address(address_bits(map.relocations)+
-            (frame.relocation_start+call.relocation)*size_of<CombineRelocation>());
+StackCall report_call(StackSource source,StackFrame frame,u64 index,u64 ordinal,StackMap map,StackHost host) on cpu
+    requires nonzero(host.call) requires nonzero(host.section) requires nonzero(host.relocation) {
+    let original=map.frames==address() ? span_item(source.frames,index) : mapped_frame(map,index).original;
+    StackCall call=host.call(original,ordinal);
+    if(call.kind!=StackCallKind::Reference && call.kind!=StackCallKind::Tail){return call;}
+    if(map.frames==address()){
+        let rows=host.section(span_item(source.sections,frame.position.section));
+        let target=host.relocation(rows.data,call.relocation);
+        if(target.target==0){
+            call.section=target.section;
+            call.start=target.value;
+        }else if(target.target==1){
+            call.target=StackTarget::Symbol;
+            call.name=StackName(target.name.bytes,target.name.length);
+        }else{
+            call.target=StackTarget::Import;
+            call.name=StackName(target.name.bytes,target.name.length);
+            call.dll=StackName(target.dll.bytes,target.dll.length);
+        }
+    }else{
+        let mapped=mapped_frame(map,index);
+        let slot=at_byte(map.relocations,(mapped.relocation_start+call.relocation)*size_of<CombineRelocation>());
         let target=unsafe_position<CombineRelocation>(slot);
         if(target.target_kind==0u64){
-            call.target=StackTarget::Section;
             call.section=target.section;
             call.start=u32(target.value);
-        } else {
+        }else{
             call.target=StackTarget::Import;
             call.name=StackName(target.name,target.name_length);
             call.dll=StackName(target.library,target.library_length);
@@ -220,28 +242,45 @@ StackCall report_call(address context,u64 index,u64 ordinal,StackMap map,StackHo
     return call;
 }
 
-void build_edges(inout StackGraph graph,address context,u64 frames,u64 symbols,StackMap map,StackHost host) on cpu
+bool uses_runtime(StackSource source,BindingBytes library,StackHost host) on cpu
+    requires nonzero(host.section) requires nonzero(host.relocation) {
+    if(library.length==0u64){return false;}
+    u64 index=0u64;
+    while(index<source.sections.count){
+        let rows=host.section(span_item(source.sections,index));
+        u64 at=0u64;
+        while(at<rows.count){
+            let row=host.relocation(rows.data,at);
+            if(row.target==2 && bytes_compare(row.dll,library)==0){return true;}
+            at+=1u64;
+        }
+        index+=1u64;
+    }
+    return false;
+}
+
+void build_edges(inout StackGraph graph,StackSource source,u64 frames,u64 symbols,StackMap map,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call)
-    requires nonzero(host.symbol) requires nonzero(host.resize) {
+    requires nonzero(host.symbol) requires nonzero(host.section) requires nonzero(host.relocation) {
     u64 positions = 0u64;
     u64 index = 0u64;
     while (index < frames) {
-        StackFrame frame=report_frame(context,index,map,host);
+        StackFrame frame=report_frame(source,index,map,host);
         address row = row_at(graph.rows, index);
         StackMetric metric = StackMetric(StackAmount(u64(frame.local) + 8u64, 0u64), 0, 0, StackBudget::NotSupplied);
         unsafe_position<StackRow>(row) = StackRow(frame, metric, 0u64, 0u64, 0u64, 0u64);
         if (frame.position.present != 0) {
             // The position key borrows the stable StackFrame prefix in this row.
             address position = at_byte(row, size_of<StackName>());
-            positions = set_key(graph, host.resize, positions, position_key(position), index, true);
+            positions = set_key(graph, positions, position_key(position), index, true);
         }
         index += 1u64;
     }
     u64 definitions = 0u64;
     index = 0u64;
     while (index < symbols) {
-        StackSymbol symbol = host.symbol(context, index);
-        definitions = set_key(graph, host.resize, definitions, name_key(symbol.name), index, true);
+        BindingDefinition symbol = host.symbol(span_item(source.symbols,index));
+        definitions = set_key(graph, definitions, BindingKey(symbol.name,BindingBytes(address(),0u64)), index, true);
         index += 1u64;
     }
     StackName indirect = StackName(address(), 0u64);
@@ -251,16 +290,16 @@ void build_edges(inout StackGraph graph,address context,u64 frames,u64 symbols,S
         StackFrame frame = unsafe_position<StackRow>(row).frame;
         u64 at = 0u64;
         while (at < frame.calls) {
-            StackCall call=report_call(context,index,at,map,host);
+            StackCall call=report_call(source,frame,index,at,map,host);
             at += 1u64;
             if (call.kind == StackCallKind::Unreported || call.kind == StackCallKind::Indirect) {
                 if (call.kind == StackCallKind::Indirect && indirect.length == 0u64) {
-                    TextCursor cursor = TextCursor(allocate_text(graph, host.resize, 15u64), 0u64);
+                    TextCursor cursor = TextCursor(allocate_text(graph, 15u64), 0u64);
                     report_text(address_of(cursor), c_function(append_label), "indirect target");
                     indirect = StackName(cursor.data, cursor.length);
                 }
                 StackName reason = call.kind == StackCallKind::Unreported ? call.name : indirect;
-                add_reason(graph, host.resize, row, reason);
+                add_reason(graph, row, reason);
                 raise_amount(row, StackAmount(u64(frame.local) + 16u64, 0u64));
                 continue;
             }
@@ -270,28 +309,28 @@ void build_edges(inout StackGraph graph,address context,u64 frames,u64 symbols,S
                 u64 entry = find(graph.forest, definitions, name_key(call.name));
                 if (entry == 0u64) {
                     position.present = 0;
-                    StackName reason = unresolved_name(graph, host.resize, call.name);
-                    add_reason(graph, host.resize, row, reason);
-                    add_callee(graph, host.resize, row, call.name);
+                    StackName reason = unresolved_name(graph, call.name);
+                    add_reason(graph, row, reason);
+                    add_callee(graph, row, call.name);
                 } else {
-                    StackSymbol definition = host.symbol(context, node_at(graph.forest, entry).value);
-                    position = definition.position;
+                    BindingDefinition definition = host.symbol(span_item(source.symbols,node_at(graph.forest, entry).value));
+                    position = StackPosition(definition.section,u32(definition.value),1);
                 }
             } else if (call.target == StackTarget::Import) {
                 position.present = 0;
-                StackName reason = external_name(graph, host.resize, call.dll, call.name);
-                add_reason(graph, host.resize, row, reason);
-                add_callee(graph, host.resize, row, StackName(at_byte(reason.data, 9u64), reason.length - 9u64));
+                StackName reason = external_name(graph, call.dll, call.name);
+                add_reason(graph, row, reason);
+                add_callee(graph, row, StackName(at_byte(reason.data, 9u64), reason.length - 9u64));
             }
             if (position.present != 0) {
                 u64 entry = find(graph.forest, positions, position_key(address_of(position)));
                 if (entry != 0u64) {
-                    add_edge(graph, host.resize, index, node_at(graph.forest, entry).value,
+                    add_edge(graph, index, node_at(graph.forest, entry).value,
                         call.kind == StackCallKind::Tail ? 1 : 0);
                     continue;
                 }
-                StackName reason = missing_body(graph, host.resize, position);
-                add_reason(graph, host.resize, row, reason);
+                StackName reason = missing_body(graph, position);
+                add_reason(graph, row, reason);
             }
             u64 outgoing = call.kind == StackCallKind::Tail ? 8u64 : 16u64;
             raise_amount(row, StackAmount(u64(frame.local) + outgoing, 0u64));
@@ -300,8 +339,8 @@ void build_edges(inout StackGraph graph,address context,u64 frames,u64 symbols,S
     }
 }
 
-void propagate(inout StackGraph graph, cfn<address,address,u64,u64> resize, u64 frames,
-    StackReport input) on cpu requires nonzero(resize) {
+void propagate(inout StackGraph graph, u64 frames,
+    StackReport input) on cpu {
     u64 head = 0u64;
     u64 tail = 0u64;
     u64 index = 0u64;
@@ -324,7 +363,7 @@ void propagate(inout StackGraph graph, cfn<address,address,u64,u64> resize, u64 
             address target = row_at(graph.rows, parent.parent);
             u64 local = u64(unsafe_position<StackRow>(target).frame.local) + (parent.tail != 0 ? 0u64 : 8u64);
             raise_amount(target, add_amount(current.metric.amount, local));
-            merge_reasons(graph, resize, target, current.reasons);
+            merge_reasons(graph, target, current.reasons);
             unsafe_position<StackRow>(target).pending -= 1u64;
             if (unsafe_position<StackRow>(target).pending == 0u64) {
                 unsafe_position<u64>(word_at(graph.ready, tail)) = parent.parent;
@@ -403,51 +442,50 @@ extern "C" bool report_name_before(address left, address right, address rows) on
     return result < 0 || (result == 0 && a < b);
 }
 
-void release_graph(StackGraph graph, u64 frames, cfn<address,address,u64,u64> resize) on cpu
-    requires nonzero(resize) {
-    release(resize, graph.forest.nodes, graph.node_capacity * size_of<BindingNode>());
-    release(resize, graph.edges.data, graph.edges.capacity * size_of<StackParent>());
-    release(resize, graph.ready, frames * size_of<u64>());
-    release(resize, graph.rows, frames * size_of<StackRow>());
+void release_graph(StackGraph graph) on cpu {
+    release(graph.forest.nodes);
+    release(graph.edges.data);
+    release(graph.ready);
+    release(graph.rows);
     address text = graph.texts;
     while (text != address()) {
-        StackText block = unsafe_position<StackText>(text);
-        release(resize, text, block.bytes);
-        text = block.next;
+        let next = unsafe_position<StackText>(text).next;
+        release(text);
+        text = next;
     }
 }
 
-extern "C" void report(address context,u64 frames,u64 symbols,StackReport input,
-    address output,StackHost host) on cpu
+void render_report(StackSource source,u64 frames,u64 symbols,StackMap map,StackReport input,
+    StackSink sink,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
-    requires nonzero(host.resize) requires nonzero(host.append) {
-    StackGraph graph = StackGraph(allocate(host.resize, frames * size_of<StackRow>()),
-        allocate(host.resize, frames * size_of<u64>()), BindingForest(address(), 0u64, 0u64, 0u64),
+    requires nonzero(host.section) requires nonzero(host.relocation) requires nonzero(sink.append) {
+    StackGraph graph = StackGraph(allocate(frames * size_of<StackRow>()),
+        allocate(frames * size_of<u64>()), BindingForest(address(), 0u64, 0u64, 0u64),
         0u64, StackBuffer(address(), 0u64), 0u64, address());
-    build_edges(graph,context,frames,symbols,input.map,host);
-    propagate(graph, host.resize, frames, input);
-    report_text(output, host.append, "Blink CPU stack report: ");
-    host.append(output, input.name.data, input.name.length);
-    report_text(output, host.append, "\nTarget: Windows x64; unit: bytes\n");
-    report_text(output, host.append, "Each row starts immediately before calling the named function. Local includes saved registers and outgoing argument space, excluding its 8-byte return address. Known path includes return addresses and stops at unreported calls; it is not a bound on the rest of execution.\n");
-    report_text(output, host.append, "Upper is available only for a closed, acyclic reported call graph. A reachable cycle has no established finite bound; it does not assert infinite recursion for an actual input.\n");
+    build_edges(graph, source, frames, symbols, map, host);
+    propagate(graph, frames, input);
+    report_text(sink.context, sink.append, "Blink CPU stack report: ");
+    sink.append(sink.context, input.name.data, input.name.length);
+    report_text(sink.context, sink.append, "\nTarget: Windows x64; unit: bytes\n");
+    report_text(sink.context, sink.append, "Each row starts immediately before calling the named function. Local includes saved registers and outgoing argument space, excluding its 8-byte return address. Known path includes return addresses and stops at unreported calls; it is not a bound on the rest of execution.\n");
+    report_text(sink.context, sink.append, "Upper is available only for a closed, acyclic reported call graph. A reachable cycle has no established finite bound; it does not assert infinite recursion for an actual input.\n");
     if (input.has_reserve != 0) {
-        report_text(output, host.append, "PE stack reserve: ");
-        report_amount(output, host.append, StackAmount(input.reserve, 0u64));
-        report_text(output, host.append, "; nominal image capacity, not the remaining capacity on an arbitrary caller/thread.\n");
+        report_text(sink.context, sink.append, "PE stack reserve: ");
+        report_amount(sink.context, sink.append, StackAmount(input.reserve, 0u64));
+        report_text(sink.context, sink.append, "; nominal image capacity, not the remaining capacity on an arbitrary caller/thread.\n");
     }
     if (input.has_budget != 0) {
-        report_text(output, host.append, "Supplied budget: ");
-        report_amount(output, host.append, StackAmount(input.budget, 0u64));
-        report_text(output, host.append, "; before an independent call to each named function. The caller owns this remaining-capacity declaration.\n");
+        report_text(sink.context, sink.append, "Supplied budget: ");
+        report_amount(sink.context, sink.append, StackAmount(input.budget, 0u64));
+        report_text(sink.context, sink.append, "; before an independent call to each named function. The caller owns this remaining-capacity declaration.\n");
     }
     if (frames == 0u64) {
-        report_text(output, host.append, "No ordinary CPU function frames in this object. Compute/runtime/native library stack is not established.\n");
+        report_text(sink.context, sink.append, "No ordinary CPU function frames in this object. Compute/runtime/native library stack is not established.\n");
     }
     if (input.runtime != 0) {
-        report_text(output, host.append, "Compute and resource execution belongs to its runtime/thread owner; its native/Rust stack is not established by this report.\n");
+        report_text(sink.context, sink.append, "Compute and resource execution belongs to its runtime/thread owner; its native/Rust stack is not established by this report.\n");
     }
-    report_text(output, host.append, "\nFunction\tLocal\tKnown path\tUpper\tCapacity comparison\tUnknown / callees\n");
+    report_text(sink.context, sink.append, "\nFunction\tLocal\tKnown path\tUpper\tCapacity comparison\tUnknown / callees\n");
 
     u64 at = 0u64;
     while (at < frames) {
@@ -461,52 +499,60 @@ extern "C" void report(address context,u64 frames,u64 symbols,StackReport input,
         StackRow row = unsafe_position<StackRow>(row_at(graph.rows, index));
         StackFrame frame = row.frame;
         StackMetric metric = row.metric;
-        host.append(output, frame.name.data, frame.name.length);
-        report_text(output, host.append, "\t");
-        report_metric(output, host.append, StackAmount(u64(frame.local), 0u64), 1);
-        report_metric(output, host.append, metric.amount, metric.closed);
-        report_metric(output, host.append, metric.amount, metric.upper);
+        sink.append(sink.context, frame.name.data, frame.name.length);
+        report_text(sink.context, sink.append, "\t");
+        report_metric(sink.context, sink.append, StackAmount(u64(frame.local), 0u64), 1);
+        report_metric(sink.context, sink.append, metric.amount, metric.closed);
+        report_metric(sink.context, sink.append, metric.amount, metric.upper);
         if (metric.capacity == StackBudget::NotSupplied) {
-            report_text(output, host.append, "not supplied\t");
+            report_text(sink.context, sink.append, "not supplied\t");
         } else if (metric.capacity == StackBudget::LocalExceeds) {
-            report_text(output, host.append, "local alone exceeds if entered\t");
+            report_text(sink.context, sink.append, "local alone exceeds if entered\t");
         } else if (metric.capacity == StackBudget::UpperFits) {
-            report_text(output, host.append, "closed upper fits supplied budget\t");
+            report_text(sink.context, sink.append, "closed upper fits supplied budget\t");
         } else if (metric.capacity == StackBudget::UpperExceeds) {
-            report_text(output, host.append, "upper exceeds; actual path not established\t");
+            report_text(sink.context, sink.append, "upper exceeds; actual path not established\t");
         } else {
-            report_text(output, host.append, "unknown\t");
+            report_text(sink.context, sink.append, "unknown\t");
         }
 
-        write_labels(graph.forest, row.reasons, output, host.append, "; ");
+        write_labels(graph.forest, row.reasons, sink.context, sink.append, "; ");
         if (metric.closed == 0) {
-            if (row.reasons != 0u64) { report_text(output, host.append, "; "); }
-            report_text(output, host.append, "recursion reachable; finite bound not established");
+            if (row.reasons != 0u64) { report_text(sink.context, sink.append, "; "); }
+            report_text(sink.context, sink.append, "recursion reachable; finite bound not established");
         }
         if (row.callees != 0u64) {
-            if (row.reasons != 0u64 || metric.closed == 0) { report_text(output, host.append, "; "); }
-            report_text(output, host.append, "calls: ");
-            write_labels(graph.forest, row.callees, output, host.append, ", ");
+            if (row.reasons != 0u64 || metric.closed == 0) { report_text(sink.context, sink.append, "; "); }
+            report_text(sink.context, sink.append, "calls: ");
+            write_labels(graph.forest, row.callees, sink.context, sink.append, ", ");
         }
-        report_text(output, host.append, "\n");
+        report_text(sink.context, sink.append, "\n");
         at += 1u64;
     }
-    release_graph(graph, frames, host.resize);
+    release_graph(graph);
 }
 
 
-extern "C" CombineIssue combined_report(CombineSource source,StackReport input,address output,StackHost host) on cpu
+extern "C" void report(StackSource source,StackReport input,StackSink sink,StackHost host) on cpu
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
+    requires nonzero(host.section) requires nonzero(host.relocation) requires nonzero(sink.append) {
+    StackReport logical=input;
+    logical.runtime=u32(input.runtime!=0 || uses_runtime(source,input.runtime_library,host));
+    render_report(source,source.frames.count,source.symbols.count,StackMap(address(),address()),logical,sink,host);
+}
+
+extern "C" CombineIssue combined_report(CombineSource source,StackReport input,StackSink sink,StackHost host) on cpu
     requires nonzero(source.object) requires nonzero(source.relocation_count)
     requires nonzero(source.section) requires nonzero(source.symbol)
     requires nonzero(source.relocation) requires nonzero(source.frame)
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
-    requires nonzero(host.resize) requires nonzero(host.append) {
+    requires nonzero(host.section) requires nonzero(host.relocation) requires nonzero(sink.append) {
     let workspace=bootstrap.combine::prepare(source,address(),0u64,0);
     let issue=bootstrap.combine::combine_issue(workspace);
     if(issue.error==0u64){
-        StackReport mapped=input;
-        mapped.map=StackMap(workspace.frames,workspace.relocations);
-        report(address(),workspace.frame_count,0u64,mapped,output,host);
+        StackSpan empty=StackSpan(address(),0u64,0u64);
+        StackSource original=StackSource(empty,empty,empty);
+        render_report(original,workspace.frame_count,0u64,StackMap(workspace.frames,workspace.relocations),input,sink,host);
     }
     bootstrap.combine::release(workspace.storage);
     return issue;
