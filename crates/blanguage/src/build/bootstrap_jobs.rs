@@ -4,6 +4,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
 };
 
 #[path = "../worker_protocol.rs"]
@@ -43,10 +44,10 @@ fn indices(bytes: &mut Vec<u8>, values: impl ExactSizeIterator<Item = usize>) {
 }
 
 // bc bootstrap reads this little-endian request from its standard input.
-fn request(modules: &[Job], archives: &[Archive<'_>]) -> Vec<u8> {
+fn request(modules: &[Job]) -> Vec<u8> {
     let mut bytes = Vec::new();
     number(&mut bytes, modules.len());
-    number(&mut bytes, archives.len());
+    number(&mut bytes, 0);
     for module in modules {
         path(&mut bytes, &module.source);
         path(&mut bytes, &module.root);
@@ -58,15 +59,12 @@ fn request(modules: &[Job], archives: &[Archive<'_>]) -> Vec<u8> {
             bytes.extend_from_slice(name.as_bytes());
         }
     }
-    for archive in archives {
-        path(&mut bytes, archive.output);
-        indices(&mut bytes, archive.members.clone());
-    }
+
     bytes
 }
 
 pub fn run(seed: &Path, modules: &[Job], archives: &[Archive<'_>], library: &Path, cargo: jobserver::Client) -> io::Result<()> {
-    let bytes = request(modules, archives);
+    let bytes = request(modules);
     let compiler = seed.join("bin/bc.exe");
     let mut command = Command::new(&compiler);
     cargo.configure(&mut command);
@@ -81,5 +79,43 @@ pub fn run(seed: &Path, modules: &[Job], archives: &[Archive<'_>], library: &Pat
     if !status.success() {
         return Err(io::Error::other(format!("B引导构建 {} 返回 {status}", compiler.display())));
     }
-    sent
+    sent?;
+
+    let linker = std::path::absolute(seed.join("bin/blink.exe"))?;
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for archive in archives {
+            if let Some(permit) = cargo.try_acquire()? {
+                let linker = &linker;
+                workers.push(scope.spawn(move || {
+                    let _permit = permit;
+                    write_archive(linker, modules, archive)
+                }));
+            } else {
+                write_archive(&linker, modules, archive)?;
+            }
+        }
+        for worker in workers {
+            worker.join().expect("archive worker panicked")?;
+        }
+        Ok(())
+    })
+}
+
+fn write_archive(linker: &Path, modules: &[Job], archive: &Archive<'_>) -> io::Result<()> {
+    let directory = archive.output.parent().expect("archive output directory");
+    let output = archive.output.file_name().expect("archive file name");
+    // A shared working directory keeps large module sets inside the Windows argument limit.
+    let mut command = Command::new(linker);
+    command.current_dir(directory).arg("--host-archive");
+    for index in archive.members.clone() {
+        let object = modules[index].output.strip_prefix(directory).map_err(io::Error::other)?;
+        command.arg(object);
+    }
+    let status = command.arg("-o").arg(output).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("Blink linker archive {} returned {status}", archive.output.display())))
+    }
 }

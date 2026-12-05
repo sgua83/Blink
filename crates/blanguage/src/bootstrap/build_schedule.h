@@ -7,7 +7,6 @@ enum BuildWork : u64 {
     EntryCode=3u64;
     EntryLink=4u64;
     Object=5u64;
-    Archive=6u64;
     SourceCheck=7u64;
     ModuleBinding=8u64;
     ModuleInstance=9u64;

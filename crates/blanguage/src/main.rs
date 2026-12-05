@@ -717,7 +717,6 @@ struct BootstrapPlanHost {
     context: *mut c_void,
     module: unsafe extern "C" fn(*mut c_void, BootstrapBytes, BootstrapBytes, BootstrapBytes, BootstrapBytes),
     instance: unsafe extern "C" fn(*mut c_void, BootstrapBytes) -> u32,
-    archive: unsafe extern "C" fn(*mut c_void, BootstrapBytes, BootstrapBytes),
 }
 
 #[expect(dead_code, reason = "B returns the request decoding result")]
@@ -740,7 +739,6 @@ struct BootstrapModule {
 #[derive(Default)]
 struct BootstrapPlan {
     modules: Vec<BootstrapModule>,
-    archives: Vec<(PathBuf, Vec<usize>)>,
 }
 
 unsafe extern "C" fn bootstrap_module(
@@ -763,10 +761,6 @@ unsafe extern "C" fn bootstrap_instance(context: *mut c_void, name: BootstrapByt
     1
 }
 
-unsafe extern "C" fn bootstrap_archive(context: *mut c_void, output: BootstrapBytes, members: BootstrapBytes) {
-    let plan = unsafe { &mut *context.cast::<BootstrapPlan>() };
-    plan.archives.push((unsafe { output.path() }, unsafe { members.indices() }.collect()));
-}
 
 fn build_bootstrap(compiler: &blanguage::Compiler) -> CommandResult {
     use blanguage::build::{ObjectKind, Unit, UnitKind};
@@ -774,7 +768,7 @@ fn build_bootstrap(compiler: &blanguage::Compiler) -> CommandResult {
     std::io::stdin().lock().read_to_end(&mut input)?;
     let mut plan = BootstrapPlan::default();
     let host = BootstrapPlanHost { context: std::ptr::from_mut(&mut plan).cast(),
-        module: bootstrap_module, instance: bootstrap_instance, archive: bootstrap_archive };
+        module: bootstrap_module, instance: bootstrap_instance };
     match unsafe { read_bootstrap_plan(BootstrapBytes { data: input.as_ptr(), count: input.len() }, host) } {
         BootstrapPlanResult::Complete => {}
         BootstrapPlanResult::Invalid => return Err("B 引导构建请求的长度或记录不完整".into()),
@@ -785,10 +779,9 @@ fn build_bootstrap(compiler: &blanguage::Compiler) -> CommandResult {
         path: &module.path, root: &module.root, output: &module.output,
         kind: UnitKind::Object(ObjectKind::Module(&module.instances)), dependencies: &module.dependencies,
     }).collect();
-    let archives: Vec<_> = plan.archives.iter().map(|(path, members)| (path.as_path(), members.as_slice())).collect();
     let library = std::env::var_os(worker_protocol::BOOTSTRAP_LIBRARY)
         .map(PathBuf::from).ok_or("B 引导构建缺少库源码根")?;
-    compiler.build_bootstrap(&units, &archives, &library).map_err(|error| error as Box<dyn std::error::Error>)
+    compiler.build_bootstrap(&units, &library).map_err(|error| error as Box<dyn std::error::Error>)
 }
 
 fn run_program(compiler: &blanguage::Compiler, args: &ToolArguments, line: &CompileCommandLine) -> CommandResult {

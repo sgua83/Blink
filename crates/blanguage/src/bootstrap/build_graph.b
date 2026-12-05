@@ -349,8 +349,7 @@ GraphShape read_dependencies(GraphSource source,GraphInput input,GraphStorage ou
             set_build_node(output.queue,contract,BuildNode(unit,BuildWork::EntryCode,0u64,0u64));
         } else if (row.kind==GraphUnitKind::Entry) {
             output_kind=BuildWork::EntryCode;
-        } else if (row.kind==GraphUnitKind::Archive) {
-            output_kind=BuildWork::Archive;
+
         }
         set_build_node(output.queue,unit,BuildNode(unit,output_kind,0u64,0u64));
         put_word(output.contracts,unit,contract);
@@ -359,9 +358,7 @@ GraphShape read_dependencies(GraphSource source,GraphInput input,GraphStorage ou
             GraphUnit(GraphRange(at,row.count),row.kind);
         u64 index=0u64;
         while (index<row.count) {
-            GraphEdge edge=row.kind==GraphUnitKind::Archive
-                ? GraphEdge(word(row.dependencies,index),0u64)
-                : source.edge(row.dependencies,index);
+            GraphEdge edge=source.edge(row.dependencies,index);
             put_edge(input,at,edge);
             if (edge.external!=0u64) {
                 put_word(external_order,external_count,at);
@@ -398,7 +395,7 @@ PlanStatus dependency_order(GraphInput input,Scratch work) on cpu {
                     if (edge.external==0u64) {
                         if (edge.index>=input.count) { return PlanStatus(OUT_OF_RANGE,edge.index); }
                         GraphUnitKind kind=unit_at(input,edge.index).kind;
-                        if (entry_kind(kind) || kind==GraphUnitKind::Archive) {
+                        if (entry_kind(kind)) {
                             return PlanStatus(ENTRY_PROVIDER,edge.index);
                         }
                         u64 state=word(work.states,edge.index);
@@ -470,11 +467,7 @@ bool expand_providers(GraphInput input,GraphStorage output,Scratch work,handle h
         u64 index=word(work.order,ordered);
         u64 stamp=index+1u64;
         GraphUnit row=unit_at(input,index);
-        if (row.kind==GraphUnitKind::Archive) {
-            put_range(output.providers,index,GraphRange(providers.count,0u64));
-            ordered+=1u64;
-            continue;
-        }
+
         GraphRange direct=row.dependencies;
         u64 start=providers.count;
         u64 at=0u64;
@@ -547,7 +540,7 @@ void schedule_links(GraphInput input,GraphStorage output,Providers providers) on
             u64 at=0u64;
             while (at<row.dependencies.count) {
                 let producer=edge_at(input,row.dependencies.start+at).index;
-                let slot=row.kind==GraphUnitKind::Archive ? producer : word(output.contracts,producer);
+                let slot=word(output.contracts,producer);
                 link_build_nodes(queue,slot,contract);
                 if (interface!=contract) { link_build_nodes(queue,word(output.interfaces,producer),interface); }
                 at+=1u64;
@@ -675,9 +668,9 @@ extern "C" GraphPlan prepare_graph(GraphSource source,GraphPreparation host) on 
     PreparationStatus problem=prepare_units(source.count,host);
     if (problem.kind==0u64) {
         u64 index=0u64;
-        while (index<source.sources && host.header(host.capture.context,index)) { index+=1u64; }
-        if (index==source.sources) {
-            i32 status=capture_sources(address_of(graph),source.sources,host.capture);
+        while (index<source.count && host.header(host.capture.context,index)) { index+=1u64; }
+        if (index==source.count) {
+            i32 status=capture_sources(address_of(graph),source.count,host.capture);
             if (status==i32(0)) { return graph; }
             problem=PreparationStatus(SYSTEM_ERROR,0u64,u64(u32(status)));
         } else {

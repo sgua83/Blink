@@ -205,11 +205,10 @@ struct BootstrapPlanHost {
     address context;
     cfn<void,address,BootstrapBytes,BootstrapBytes,BootstrapBytes,BootstrapBytes> module;
     cfn<u32,address,BootstrapBytes> instance;
-    cfn<void,address,BootstrapBytes,BootstrapBytes> archive;
 };
 enum BootstrapPlanResult:u32 { Complete=0; Invalid=1; Instance=2; };
 extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost host) on cpu
-    requires nonzero(host.module) requires nonzero(host.instance) requires nonzero(host.archive);
+    requires nonzero(host.module) requires nonzero(host.instance);
 
 enum ProgramRequest:u32 { Check=0; All=1; Entry=2; };
 struct ProgramResults { u64 count; u32 generics; u32 success; };

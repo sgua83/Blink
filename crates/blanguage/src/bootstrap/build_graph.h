@@ -3,7 +3,7 @@ import bootstrap.names;
 import bootstrap.build_schedule;
 
 struct GraphRange { u64 start; u64 count; };
-enum GraphUnitKind : u64 { Entry=0u64; Object=1u64; Module=2u64; Archive=3u64; LinkedEntry=4u64; };
+enum GraphUnitKind : u64 { Entry=0u64; Object=1u64; Module=2u64; LinkedEntry=4u64; };
 struct GraphRow { address dependencies; u64 count; GraphUnitKind kind; };
 // An external edge's input index is the identity of its borrowed Object.
 struct GraphEdge { u64 index; u64 external; };
@@ -11,7 +11,6 @@ struct GraphEdge { u64 index; u64 external; };
 struct GraphSource {
     address units;
     u64 count;
-    u64 sources;
     cfn<GraphRow,address,u64> row;
     cfn<GraphEdge,address,u64> edge;
 };

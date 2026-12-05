@@ -963,10 +963,11 @@ BootstrapBytes bootstrap_field<const WIDTH:u32>(inout BootstrapReader reader) on
 // Counts and member indices are little-endian u64. Paths contain Windows
 // UTF-16 code units and instance fields contain UTF-8 bytes.
 extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost host) on cpu
-    requires nonzero(host.module) requires nonzero(host.instance) requires nonzero(host.archive) {
+    requires nonzero(host.module) requires nonzero(host.instance) {
     BootstrapReader reader = BootstrapReader(bytes.data,bytes.count,true);
     u64 units = bootstrap_number(reader);
-    u64 archives = bootstrap_number(reader);
+    // Keep the released seed request layout: slot two is zero for compiler-only work.
+    if (bootstrap_number(reader) != 0u64) { return BootstrapPlanResult::Invalid; }
     u64 unit = 0u64;
     while (unit < units) {
         BootstrapBytes source = bootstrap_field<2>(reader);
@@ -985,14 +986,7 @@ extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,Bootstra
         }
         unit += 1u64;
     }
-    u64 archive = 0u64;
-    while (archive < archives) {
-        BootstrapBytes output = bootstrap_field<2>(reader);
-        BootstrapBytes members = bootstrap_field<8>(reader);
-        if (!reader.valid) { return BootstrapPlanResult::Invalid; }
-        host.archive(host.context,output,members);
-        archive += 1u64;
-    }
+
     return reader.valid && reader.remaining == 0u64 ? BootstrapPlanResult::Complete : BootstrapPlanResult::Invalid;
 }
 
