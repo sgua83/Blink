@@ -10,6 +10,11 @@ fn main() {
 fn compiler_image() -> blanguage::build::Result<()> {
     use std::{env, fs, io, path::PathBuf};
 
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bc.manifest");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rustc-link-arg-bin=bc=/MANIFEST:EMBED");
+    println!("cargo:rustc-link-arg-bin=bc=/MANIFESTINPUT:{}", manifest.display());
+
     let source = PathBuf::from("src/compiler_devices");
     let output = PathBuf::from(env::var_os("OUT_DIR").ok_or("缺少 OUT_DIR")?);
     for name in ["raw_required.b", "raw_required.h"] {
