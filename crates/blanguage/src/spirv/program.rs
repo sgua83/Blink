@@ -1,7 +1,7 @@
 //! 编译完整阶段及实际消费的集合／间接启动入口；GPU 资源装载不再调用 Shader 发射器。
 use super::*;
 use crate::spirv::image::{ScanShape, stage_output::{ShaderStageProduct, StageWords}};
-use std::{ffi::c_void, mem::MaybeUninit, ops::Deref};
+use std::{ffi::c_void, mem::MaybeUninit, ops::Deref, ptr};
 
 pub fn compile_program<P: Deref<Target = Program>>(program: P) -> Result<ProgramImage<P>, String> {
     crate::Compiler::available().map_err(|error| error.to_string())?.spirv(program)
@@ -39,9 +39,12 @@ impl crate::Compiler {
     }
 }
 
-#[allow(dead_code)] // Passed by bootstrap.spirv_envelope.
-#[repr(u32)]
-enum EntryKernel { None, PrepareMain, PrepareTail, PrepareAdd, Temporary, Main, Tail, Add }
+#[repr(C)]
+struct StageTextureBindings {
+    bindings: *const c_void,
+    count: usize,
+    declaration: unsafe extern "C" fn(*const c_void, usize) -> TextureDeclaration,
+}
 
 #[repr(C)]
 struct StageEntryInput {
@@ -52,12 +55,12 @@ struct StageEntryInput {
     prefix_binding: usize,
     prefix_word: u32,
     workgroup_width: u32,
+    textures: StageTextureBindings,
 }
 
 #[repr(C)]
 struct StageEntryRequest {
     pass: ShaderPass,
-    kernel: EntryKernel,
     flags: u32,
 }
 
@@ -70,59 +73,74 @@ struct StageShaderResult {
 }
 
 #[repr(C)]
+struct StageFinishName { data: *const u8, length: usize }
+
+#[repr(C)]
 struct StageEntrySink {
     context: *mut c_void,
-    emit: unsafe extern "C" fn(*mut c_void, StageEntryRequest) -> StageShaderResult,
-    complete: unsafe extern "C" fn(*mut c_void, *const ShaderStageProduct, u32),
+    prepare: unsafe extern "C" fn(*mut c_void, ShaderPass, u32),
+    emit: unsafe extern "C" fn(*mut c_void, StageEntryRequest, u32, TextureSampling) -> StageShaderResult,
+    texture: unsafe extern "C" fn(*mut c_void, usize),
+    complete: unsafe extern "C" fn(*mut c_void, *const ShaderStageProduct, u32, StageFinishName),
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.spirv_envelope::emit_stage_product"]
+    #[link_name = "bootstrap.spirv_stage::emit_stage_product"]
     fn emit_stage_product(input: StageEntryInput, sink: StageEntrySink);
 }
 
-struct StageAssembly<F> {
-    emit: F,
-    product: MaybeUninit<(StageCode, u64)>,
+struct StageEmission<'a> {
+    program: &'a Program,
+    stage: &'a Stage,
+    inputs: crate::ir::dataflow::InputFragments,
+    tiles: PlacedTiles,
+    features: ProgramShaderFeatures,
+    layout: ExecutionStage,
+    kernels: [Option<PreparedReduction<'a>>; 4],
+    original_facts: Option<ShaderStageFacts>,
+    product: MaybeUninit<StageCode>,
     error: Option<&'static str>,
 }
 
-fn compile_entries<F>(input: StageEntryInput, emit: F) -> Result<(StageCode, u64), &'static str>
-where
-    F: FnMut(StageEntryRequest) -> Result<(Vec<u32>, u64), &'static str>,
-{
-    unsafe extern "C" fn emit_entry<F>(context: *mut c_void, request: StageEntryRequest) -> StageShaderResult
-    where
-        F: FnMut(StageEntryRequest) -> Result<(Vec<u32>, u64), &'static str>,
-    {
-        let assembly = unsafe { &mut *context.cast::<StageAssembly<F>>() };
-        match (assembly.emit)(request) {
-            Ok((words, shared_bytes)) => StageShaderResult { words: StageWords::from(words), shared_bytes, emitted: 1 },
-            Err(error) => {
-                assembly.error = Some(error);
-                StageShaderResult::default()
-            }
+unsafe extern "C" fn prepare(context: *mut c_void, pass: ShaderPass, slot: u32) {
+    let emission = unsafe { &mut *context.cast::<StageEmission>() };
+    emission.kernels[slot as usize] = prepare_reduction(emission.stage, pass);
+}
+
+unsafe extern "C" fn emit_entry(context: *mut c_void, request: StageEntryRequest,
+    kernel: u32, textures: TextureSampling) -> StageShaderResult {
+    let emission = unsafe { &mut *context.cast::<StageEmission>() };
+    let stage = emission.stage;
+    let facts = (request.flags & 4 != 0).then(|| &*emission.original_facts.get_or_insert_with(|| {
+        ShaderStageFacts::new(&stage.operation, &stage.code, &stage.registers, true, true)
+    }));
+    let reduction = if kernel == 4 { None } else { emission.kernels[kernel as usize].as_ref() };
+    match emit_shader(emission.program, stage, request.pass, &emission.inputs, &emission.tiles,
+        emission.features, reduction, facts, request.flags & 1 != 0, textures) {
+        Ok((words, shared_bytes)) => StageShaderResult { words: StageWords::from(words), shared_bytes, emitted: 1 },
+        Err(error) => {
+            emission.error = Some(error);
+            StageShaderResult::default()
         }
     }
+}
 
-    unsafe extern "C" fn complete<F>(context: *mut c_void, product: *const ShaderStageProduct, ready: u32) {
-        let assembly = unsafe { &mut *context.cast::<StageAssembly<F>>() };
-        // Blink keeps the descriptor array live through this call and transfers each word buffer once.
-        let product = unsafe { product.read() };
-        if ready != 0 {
-            assembly.product.write(unsafe { product.into_stage() });
-        } else {
-            unsafe { product.discard() };
-        }
-    }
+unsafe extern "C" fn texture(context: *mut c_void, slot: usize) {
+    unsafe { &mut *context.cast::<StageEmission>() }.layout.texture_slots.push(slot);
+}
 
-    let mut assembly = StageAssembly { emit, product: MaybeUninit::uninit(), error: None };
-    let context = std::ptr::from_mut(&mut assembly).cast();
-    unsafe { emit_stage_product(input, StageEntrySink { context, emit: emit_entry::<F>, complete: complete::<F> }); }
-    match assembly.error {
-        Some(error) => Err(error),
-        // The native producer completes the product after the last successful entry.
-        None => Ok(unsafe { assembly.product.assume_init() }),
+unsafe extern "C" fn complete(context: *mut c_void, product: *const ShaderStageProduct, ready: u32,
+    name: StageFinishName) {
+    let emission = unsafe { &mut *context.cast::<StageEmission>() };
+    // Blink transfers every completed word buffer once.
+    let product = unsafe { product.read() };
+    if ready != 0 {
+        let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.data, name.length)) };
+        let (code, shared_bytes) = unsafe { product.into_stage(name) };
+        emission.layout.shared_bytes = shared_bytes;
+        emission.product.write(code);
+    } else {
+        unsafe { product.discard() };
     }
 }
 
@@ -132,7 +150,7 @@ pub(crate) fn compile_stage(
     let stage = &program.stages()[i];
     let (tile_layout, inputs) = shader_stage_inputs(stage);
     // Stage metadata describes the logical input words; the shader loads each placed wide cell once.
-    let mut layout = ExecutionStage::from_stage(stage, crate::ir::dataflow::input_snapshot_words(&inputs));
+    let layout = ExecutionStage::from_stage(stage, crate::ir::dataflow::input_snapshot_words(&inputs));
     let features = ProgramShaderFeatures::new(requirements, buffers);
     let (root_add, keys) = match &stage.operation {
         Operation::ScanExclusive(scan) => (scan.needs_root_add(program), 0),
@@ -147,60 +165,23 @@ pub(crate) fn compile_stage(
     let input = StageEntryInput {
         shape, prefix: u32::from(stage.prefix.is_some()), root_add: u32::from(root_add),
         keys, prefix_binding, prefix_word, workgroup_width: layout.workgroup_width(),
+        textures: StageTextureBindings {
+            bindings: program.textures.as_ptr().cast(),
+            count: program.textures.len(),
+            declaration: texture_declaration,
+        },
     };
-    let mut texture_offsets = Vec::new();
-    let mut used_textures = Vec::new();
-    if program.textures.iter().any(|binding| binding.kind == TextureBindingKind::Storage2D) {
-        let mut slots = 0;
-        for texture in &program.textures {
-            texture_offsets.push(slots);
-            slots += texture.elements() as usize;
-        }
-        used_textures.resize(slots, 0);
+    let mut emission = StageEmission {
+        program, stage, inputs, tiles: tile_layout, features, layout,
+        kernels: [None, None, None, None], original_facts: None, product: MaybeUninit::uninit(), error: None,
+    };
+    let host = StageEntrySink {
+        context: ptr::from_mut(&mut emission).cast(), prepare, emit: emit_entry, texture, complete,
+    };
+    unsafe { emit_stage_product(input, host) };
+    match emission.error {
+        Some(error) => Err(error),
+        // The producer publishes the stage after its last successful shader.
+        None => Ok((emission.layout, unsafe { emission.product.assume_init() })),
     }
-    let mut original_facts = None;
-    let mut main_kernel = None;
-    let mut tail_kernel = None;
-    let mut add_kernel = None;
-    let (code, shared_bytes) = compile_entries(input, |request| {
-        const SUMMARY: u32 = 1;
-        const SHARED_FACTS: u32 = 4;
-        let pass = request.pass;
-        let temporary;
-        let kernel = match request.kernel {
-            EntryKernel::None => None,
-            EntryKernel::PrepareMain => {
-                main_kernel = prepare_reduction(stage, pass);
-                main_kernel.as_ref()
-            }
-            EntryKernel::PrepareTail => {
-                tail_kernel = prepare_reduction(stage, pass);
-                tail_kernel.as_ref()
-            }
-            EntryKernel::PrepareAdd => {
-                add_kernel = prepare_reduction(stage, pass);
-                add_kernel.as_ref()
-            }
-            EntryKernel::Temporary => {
-                temporary = prepare_reduction(stage, pass);
-                temporary.as_ref()
-            }
-            EntryKernel::Main => main_kernel.as_ref(),
-            EntryKernel::Tail => tail_kernel.as_ref(),
-            EntryKernel::Add => add_kernel.as_ref(),
-        };
-        let facts = (request.flags & SHARED_FACTS != 0)
-            .then(|| &*original_facts.get_or_insert_with(|| {
-                ShaderStageFacts::new(&stage.operation, &stage.code, &stage.registers, true, true)
-            }));
-        emit_shader(
-            program, stage, pass, &inputs, &tile_layout, features, kernel, facts,
-            request.flags & SUMMARY != 0, &texture_offsets, &mut used_textures,
-        )
-    })?;
-    layout.shared_bytes = shared_bytes;
-    layout.texture_slots.extend(used_textures.into_iter().enumerate().filter_map(|(slot, used)| {
-        (used != 0).then_some(slot)
-    }));
-    Ok((layout, code))
 }

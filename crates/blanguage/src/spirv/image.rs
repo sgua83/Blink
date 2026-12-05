@@ -67,21 +67,6 @@ pub(super) mod stage_output {
         }
     }
 
-    #[repr(u32)]
-    #[allow(dead_code)] // Produced by the B stage planner.
-    enum FinishRole { Absent, Scatter, Segmented, RootAdd }
-
-    impl FinishRole {
-        fn name(self) -> Option<&'static str> {
-            match self {
-                Self::Absent => None,
-                Self::Scatter => Some("scatter"),
-                Self::Segmented => Some("finish"),
-                Self::RootAdd => Some("root-add"),
-            }
-        }
-    }
-
     #[repr(C)]
     struct AdditionalStageShader { words: StageWords, ranks: u32 }
 
@@ -96,11 +81,11 @@ pub(super) mod stage_output {
         additional: *const AdditionalStageShader,
         additional_count: usize,
         shared_bytes: u64,
-        finish_role: FinishRole,
+        _finish_role: u32,
     }
 
     impl ShaderStageProduct {
-        pub(in crate::spirv) unsafe fn into_stage(self) -> (StageCode, u64) {
+        pub(in crate::spirv) unsafe fn into_stage(self, finish: &str) -> (StageCode, u64) {
             let additional = (self.additional_count != 0).then(|| {
                 (0..self.additional_count).map(|index| {
                     let shader = unsafe { self.additional.add(index).read() };
@@ -111,7 +96,7 @@ pub(super) mod stage_output {
                 main: unsafe { self.main.into_vec() },
                 tail: self.tail.optional(),
                 scan_add: self.scan_add.optional(),
-                finish: self.finish_role.name().map(|name| (name.into(), unsafe { self.finish.into_vec() })),
+                finish: (!finish.is_empty()).then(|| (finish.into(), unsafe { self.finish.into_vec() })),
                 dispatch: self.dispatch.optional(),
                 selector: self.selector.optional(),
                 additional,
