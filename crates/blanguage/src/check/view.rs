@@ -4437,44 +4437,75 @@ crate::codec::contracts::codec!(Borrow);
 
 const _: () = {
     use crate::codec::ReadStatus;
-    use crate::codec::contracts::{self, Address, Native, Slot};
-    unsafe extern "C" fn entry(source: Address, output: Slot) {
-        let (source, when) = unsafe { &*source.cast::<(&Source, &bounds::Clause)>() };
-        let condition = if matches!(source, Source::Inactive) {
-            bounds::Condition::constant(true)
-        } else {
-            bounds::Condition::guard((*when).clone())
-        };
-        unsafe {
-            contracts::write_pair_with(
-                contracts::address(*source),
-                contracts::address(&condition),
-                output,
-                contracts::write_value::<Source>,
-                contracts::write_value::<bounds::Condition>,
-            )
-        }
+    use crate::codec::contracts::{self, Address, Bytes, Native, Slot};
+
+    #[repr(C)]
+    struct Writer {
+        source: unsafe extern "C" fn(Address, Slot) -> u32,
+        condition: contracts::Write,
+        append: unsafe extern "C" fn(Slot, *const u8, usize),
     }
+
+    #[repr(C)]
+    struct Reader {
+        source: contracts::Read,
+        condition: contracts::Read,
+        publish: unsafe extern "C" fn(Slot, Slot, Address),
+    }
+
+    #[repr(C)]
+    struct Fields { source: Slot, condition: Slot, output: Slot }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.condition_codec::encode_borrow_sources"]
+        fn encode(tree: Address, stride: usize, path: usize, output: Slot, host: Writer);
+        #[link_name = "bootstrap.condition_codec::decode_borrow_sources"]
+        fn decode(input: Bytes, position: *mut usize, context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+    }
+
+    unsafe extern "C" fn write_source(source: Address, output: Slot) -> u32 {
+        unsafe { contracts::write_value::<Source>(source, output) };
+        u32::from(matches!(unsafe { &*source.cast::<Source>() }, Source::Inactive))
+    }
+
+    unsafe extern "C" fn publish_source(output: Slot, source: Slot, path: Address) {
+        let output = unsafe { &mut *output.cast::<Edges<Source>>() };
+        let source = std::mem::replace(unsafe { &mut *source.cast::<Source>() }, Source::Unresolved);
+        let path = unsafe { &*path.cast::<bounds::Clause>() };
+        output.0.insert_with(source, |_| path.clone());
+    }
+
     impl Native for Borrow {
-        fn empty() -> Self {
-            Self::default()
-        }
+        fn empty() -> Self { Self::default() }
+
         unsafe fn write(&self, output: Slot) {
-            unsafe { contracts::write_entries(self.sources.0.len(), self.sources.borrowed_entries(), output, entry) }
+            let group = self.sources.0.group();
+            let (tree, stride) = group.traversal();
+            let writer = Writer {
+                source: write_source,
+                condition: contracts::write_value::<bounds::Condition>,
+                append: contracts::append,
+            };
+            unsafe { encode(tree, stride, group.condition_offset(), output, writer) };
         }
+
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let mut values = BTreeMap::<Source, bounds::Condition>::new();
-            let status = unsafe { Native::read(context, &mut values) };
-            if status == ReadStatus::Success {
-                output.sources = Edges(
-                    values
-                        .into_iter()
-                        .map(|(source, when)| {
-                            (source, when.assume(&bounds::Clause::default(), true))
-                        })
-                        .collect(),
-                );
-            }
+            let mut sources = Edges::<Source>::default();
+            let mut source = <Source as Native>::empty();
+            let mut condition = <bounds::Condition as Native>::empty();
+            let fields = Fields {
+                source: contracts::slot(&mut source),
+                condition: contracts::slot(&mut condition),
+                output: contracts::slot(&mut sources),
+            };
+            let host = Reader {
+                source: contracts::read_value::<Source>,
+                condition: contracts::read_value::<bounds::Condition>,
+                publish: publish_source,
+            };
+            let (input, position) = unsafe { contracts::input(context) };
+            let status = unsafe { decode(input, position, context, fields, host) };
+            if status == ReadStatus::Success { output.sources = sources; }
             status
         }
     }

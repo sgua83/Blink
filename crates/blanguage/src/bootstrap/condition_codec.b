@@ -205,3 +205,49 @@ extern "C" ConditionRead decode_conditions(Bytes input, inout u64 position, addr
     condition_slots_clear(owner);
     return result;
 }
+
+extern "C" void encode_borrow_sources(address tree,u64 stride,u64 path,address output,BorrowSourceWriter host) on cpu
+    requires nonzero(stride) requires nonzero(host.source) requires nonzero(host.condition) requires nonzero(host.append) {
+    let count=unsafe_position<OrderedTree>(tree).count;
+    wide(count,output,host.append);
+    if(count==0u64){return;}
+    let absent=clause_impossible();
+    address unconditional=address();
+    FactCursor cursor=ordered_tree_cursor(tree,stride);
+    u64 index=0u64;
+    while(index<count){
+        let source=ordered_tree_step(tree,stride,address_of(cursor),0);
+        let inactive=host.source(source,output);
+        address positive=unsafe_position<address>(unsafe_address(address_bits(source)+path));
+        if(inactive!=0){
+            if(unconditional==address()){
+                OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+                unconditional=clause_facts(address_of(empty));
+            }
+            positive=unconditional;
+        }
+        // An imported borrow observes its source's positive path. The other
+        // slot keeps the ordinary condition field readable by existing tools.
+        let roots=array<address,2>(absent,positive);
+        host.condition(address_of(roots),output);
+        index+=1u64;
+    }
+    if(unconditional!=address()){clause_release(unconditional);}
+    clause_release(absent);
+}
+
+extern "C" ReadStatus decode_borrow_sources(Bytes input,inout u64 position,address context,BorrowSourceFields fields,BorrowSourceReader host) on cpu
+    requires nonzero(host.source) requires nonzero(host.condition) requires nonzero(host.publish) {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    u64 index=0u64;
+    while(index<count.value){
+        let source=host.source(context,fields.source);
+        if(source!=ReadStatus::Success){return source;}
+        let path=host.condition(context,fields.condition);
+        if(path!=ReadStatus::Success){return path;}
+        host.publish(fields.output,fields.source,clause_cell(fields.condition,1u64));
+        index+=1u64;
+    }
+    return ReadStatus::Success;
+}
