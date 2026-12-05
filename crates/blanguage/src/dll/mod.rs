@@ -105,7 +105,6 @@ pub(crate) fn compile_in(
     let (header, binding, dataset_addresses, uniforms) = interface(program, prefix)?;
     let mut functions = Vec::new();
     let mut resources = None;
-    let mut range_table = None;
     let cpu = if program.target() == Target::Gpu {
         None
     } else {
@@ -121,12 +120,10 @@ pub(crate) fn compile_in(
             let image = crate::resource::compile_linked(directory, &[], worker, |code| entry(None, code))
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
             let resource_prefix = crate::application::resource_prefix(program.name());
-            let ranges = format!("{resource_prefix}_ranges");
             resources = Some(ResourceFactory::new(
                 resource_prefix, directory.types.len().try_into()?, directory.programs.len().try_into()?,
-                image, Some(ranges.clone()),
+                image, true,
             ));
-            range_table = Some(ranges);
         }
         Some(crate::resource::compiler_output(&root))
     };
@@ -136,8 +133,9 @@ pub(crate) fn compile_in(
         let root = crate::spirv::program::compile_in(worker, program).map_err(std::io::Error::other)?;
         Some(root.compiler_output_bytes())
     };
+    let range_table = resources.as_ref().and_then(ResourceFactory::range_table);
     let (entry, mut exports) = crate::object::encode_dll_entry(
-        prefix, cpu.as_deref(), gpu.as_deref(), range_table.as_deref(), &functions, &dataset_addresses, uniforms,
+        prefix, cpu.as_deref(), gpu.as_deref(), range_table, &functions, &dataset_addresses, uniforms,
     )?;
     let imports = program.imports.clone();
     let factory_entry_count = resources.as_ref().map_or(0, |_| functions.len());

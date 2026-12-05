@@ -75,9 +75,39 @@ usize sdk_binary(SdkResourceEmission out, SdkResourceHost host, SdkResourceOp op
     return sdk_emit(out, host, op, scalar, left, right, 0u64);
 }
 
-SdkArgument sdk_packet(SdkResourceEmission out, SdkArgumentKind kind, usize count, usize words) on cpu {
+SdkPacketName sdk_packet_name<const N:u32 in {4,5,6,19,21,22}>(read array<u8,N> text) on cpu {
+    array<u8,22> name = array<u8,22>(u8(0));
+    for (i in 0..N) { name[i] = text[i]; }
+    return SdkPacketName(N,name);
+}
+
+extern "C" SdkPacketLayout sdk_packet_layout(SdkArgumentKind kind) on cpu {
+    u32 word = u32(BuiltinScalar::U32);
+    u32 wide = u32(BuiltinScalar::U64);
+    if (kind == SdkArgumentKind::Datasets) {
+        return SdkPacketLayout(sdk_packet_name("@blink.DatasetBinding"),0,8,4,2,
+            array<SdkPacketField,2>(SdkPacketField(sdk_packet_name("handle"),word,0),
+                SdkPacketField(sdk_packet_name("offset"),word,4)));
+    }
+    if (kind == SdkArgumentKind::Uniforms) {
+        return SdkPacketLayout(sdk_packet_name("@blink.UniformValue"),0,16,8,2,
+            array<SdkPacketField,2>(SdkPacketField(sdk_packet_name("kind"),word,0),
+                SdkPacketField(sdk_packet_name("bits"),wide,8)));
+    }
+    if (kind == SdkArgumentKind::Intervals) {
+        return SdkPacketLayout(sdk_packet_name("@blink.ElementInterval"),0,16,8,2,
+            array<SdkPacketField,2>(SdkPacketField(sdk_packet_name("lower"),wide,0),
+                SdkPacketField(sdk_packet_name("upper"),wide,8)));
+    }
+    SdkPacketName empty = SdkPacketName(0,array<u8,22>(u8(0)));
+    return SdkPacketLayout(empty,kind == SdkArgumentKind::Textures ? wide : word,0,0,0,
+        array<SdkPacketField,2>(SdkPacketField(empty,0,0)));
+}
+
+SdkArgument sdk_packet(SdkResourceEmission out, SdkArgumentKind kind, usize count) on cpu {
     usize base = unsafe_position<SdkResourceState>(out.state).slots.local;
-    unsafe_position<SdkResourceState>(out.state).slots.local = base + count * words;
+    usize fields = usize(sdk_packet_layout(kind).fields);
+    unsafe_position<SdkResourceState>(out.state).slots.local = base + count * max(1u64,fields);
     return SdkArgument(kind, base, count);
 }
 
@@ -114,7 +144,7 @@ void sdk_run(SdkResourceEmission out, SdkResourceHost host, SdkResourceLayout la
     Span source, usize index) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.emit) requires nonzero(host.call) {
     usize at = 1u64;
-    SdkArgument data = sdk_packet(out, SdkArgumentKind::Datasets, layout.datasets, 2u64);
+    SdkArgument data = sdk_packet(out, SdkArgumentKind::Datasets, layout.datasets);
     usize dataset_slot = 0u64;
     while (dataset_slot < layout.datasets * 2u64) {
         sdk_store(out, host, data.value + dataset_slot, sdk_operand(source, at, host.ir));
@@ -141,8 +171,8 @@ void sdk_run(SdkResourceEmission out, SdkResourceHost host, SdkResourceLayout la
         }
         uniform += 1u64;
     }
-    SdkArgument values = sdk_packet(out, SdkArgumentKind::Uniforms, words / 2u64, 2u64);
-    SdkArgument textures = sdk_packet(out, SdkArgumentKind::Textures, layout.textures, 1u64);
+    SdkArgument values = sdk_packet(out, SdkArgumentKind::Uniforms, words / 2u64);
+    SdkArgument textures = sdk_packet(out, SdkArgumentKind::Textures, layout.textures);
     usize texture_slot = 0u64;
     while (texture_slot < layout.textures) {
         sdk_store(out, host, textures.value + texture_slot, sdk_operand(source, at, host.ir));
@@ -179,7 +209,7 @@ SdkLimit sdk_limit(SdkResourceEmission out, SdkResourceHost host, usize source,
 void sdk_complete_field(SdkResourceEmission out, SdkResourceHost host, SdkCompletion field,
     Span source) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.emit) requires nonzero(host.call) {
-    SdkArgument ranges = sdk_packet(out, SdkArgumentKind::Intervals, field.lower.count, 2u64);
+    SdkArgument ranges = sdk_packet(out, SdkArgumentKind::Intervals, field.lower.count);
     usize range_row = 0u64;
     while (range_row < field.lower.count) {
         usize lower = sdk_constant(out, host, u32(BuiltinScalar::U64), word_at(field.lower, range_row));
@@ -188,7 +218,7 @@ void sdk_complete_field(SdkResourceEmission out, SdkResourceHost host, SdkComple
         sdk_store(out, host, ranges.value + range_row * 2u64 + 1u64, upper);
         range_row += 1u64;
     }
-    SdkArgument bounds = sdk_packet(out, SdkArgumentKind::Limits, field.parameters.count, 1u64);
+    SdkArgument bounds = sdk_packet(out, SdkArgumentKind::Limits, field.parameters.count);
     usize count = sdk_constant(out, host, u32(BuiltinScalar::U32), 0u64);
     usize one = sdk_constant(out, host, u32(BuiltinScalar::U32), 1u64);
     usize stride = sdk_constant(out, host, u32(BuiltinScalar::U32), size_of<u32>());

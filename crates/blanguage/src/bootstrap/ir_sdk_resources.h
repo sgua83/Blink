@@ -25,6 +25,14 @@ enum SdkArgumentKind:u32 {
     Original=0; U32=1; U64=2; Datasets=3; Uniforms=4; Textures=5; Intervals=6; Limits=7;
 };
 struct SdkArgument { SdkArgumentKind kind; usize value; usize count; };
+struct SdkPacketName { u32 length; array<u8,22> text; };
+struct SdkPacketField { SdkPacketName name; u32 scalar; u32 offset; };
+struct SdkPacketLayout {
+    SdkPacketName name;
+    u32 scalar; u32 size; u32 alignment; u32 fields;
+    array<SdkPacketField,2> members;
+};
+extern "C" SdkPacketLayout sdk_packet_layout(SdkArgumentKind kind) on cpu;
 enum SdkResourceCall:u32 { Allocate=0; Run=1; Complete=2; };
 enum ApplicationResourceKind:u32 { Allocate=0; Run=1; Complete=2; TaskStart=3; Other=4; };
 struct ApplicationResourceSlot {ApplicationResourceKind kind;usize index;};

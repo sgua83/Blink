@@ -28,10 +28,16 @@ pub(crate) struct Resources {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ElementCompletion {
     pub offset: u32,
-    pub intervals: Vec<(u64, u64)>,
+    pub intervals: Vec<CompletionInterval>,
     pub known_bits: (u64, u64),
-    pub limits: Vec<(usize, u32)>,
+    pub limits: Vec<CompletionLimit>,
 }
+#[repr(C)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompletionInterval { pub lower: u64, pub upper: u64 }
+#[repr(C)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompletionLimit { pub parameter: usize, pub distance: u32 }
 impl Application {
     pub fn name(&self) -> &str {
         &self.name
@@ -156,11 +162,10 @@ fn compile_resource_factory(
     root: bool,
 ) -> object::Result<(object::Archive, factory::ResourceFactory)> {
     let types = u32::try_from(resources.types.len() + task_types.len())?;
-    let (entry, mut exports) = factory::wrappers(prefix, resources, types, root, resources.task_starts)?;
     let factory = factory::ResourceFactory::new(
-        prefix.to_owned(), types, u32::try_from(resources.programs.len())?, image, None,
+        prefix.to_owned(), types, u32::try_from(resources.programs.len())?, image, false,
     );
-    exports.push(factory.symbol().to_owned());
+    let (entry, exports) = factory::wrappers(&factory, resources, root, resources.task_starts)?;
     let archive = object::compile_archive(entry, exports, root);
     Ok((archive, factory))
 }

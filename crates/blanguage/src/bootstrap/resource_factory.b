@@ -17,10 +17,17 @@ address advance(address base,u64 offset) on cpu {
     return unsafe_address(address_bits(base)+offset);
 }
 
-extern "C" usize write_factory_suffix(address output) on cpu {
-    array<u8,10> suffix="_resources";
-    memcpy(output,address_of(suffix[0]),10u64);
-    return 10u64;
+extern "C" usize write_factory_name(BindingBytes prefix,FactorySuffix kind,address output) on cpu {
+    memcpy(output,prefix.bytes,prefix.length);
+    address suffix=advance(output,prefix.length);
+    if(kind==FactorySuffix::Ranges){
+        array<u8,7> ranges="_ranges";
+        memcpy(suffix,address_of(ranges[0]),7u64);
+        return prefix.length+7u64;
+    }
+    array<u8,10> factory="_resources";
+    memcpy(suffix,address_of(factory[0]),10u64);
+    return prefix.length+10u64;
 }
 
 u64 write_index(address output,u64 index) on cpu {
@@ -55,8 +62,11 @@ extern "C" ModuleFactoryPlan plan_module_factory(usize section, u64 bytes, u64 e
     let text=ranges+1u64;
     let image=module_factory_code(bytes,entries,code);
     let plan=function_sections(text,0,0,address());
+    array<FactoryRelocation,2> relocations=array<FactoryRelocation,2>(
+        FactoryRelocation(image.image_field,section,u16(1)),
+        FactoryRelocation(image.ranges_field,ranges,u16(1)));
     return ModuleFactoryPlan(section,ranges,text,entries*size_of<u64>(),image.length,
-        image.image_field,image.ranges_field,plan.text_flags,u16(1));
+        relocations,plan.text_flags,0x40401040);
 }
 
 struct FactoryName {BindingBytes bytes;bool prefixed;bool indexed;u64 index;};
@@ -295,12 +305,20 @@ void export_wrappers(WrapperInput input,address owner,WrapperHost host) on cpu
         export_literal(host,"blink_application_error");
     }
     if(input.tasks!=0){host.export_name(host.exports,definition_at(owner,task).name);}
+    host.export_name(host.exports,input.factory);
+}
+
+extern "C" CompletionLimit completion_limit(address rows,usize index) on cpu {
+    return unsafe_position<CompletionLimit>(advance(rows,index*size_of<CompletionLimit>()));
+}
+extern "C" CompletionInterval completion_interval(address rows,usize index) on cpu {
+    return unsafe_position<CompletionInterval>(advance(rows,index*size_of<CompletionInterval>()));
 }
 
 WrapperStatus generate_wrappers(WrapperInput input,address resources,address owner,WrapperHost host) on cpu
     requires nonzero(host.ir.inspect)
     requires nonzero(host.program_at) requires nonzero(host.fields)
-    requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval) {
+    requires nonzero(host.field) {
     if(input.root!=0){create_frame(owner);}
     allocation_wrappers(owner,input.types);
     if(input.tasks!=0){task_wrapper(owner);}
@@ -320,7 +338,7 @@ WrapperStatus generate_wrappers(WrapperInput input,address resources,address own
     }
 
     array<u8,10> complete_name="_complete_";
-    let completion=CompletionHost(owner,host.field,host.limit,host.interval,
+    let completion=CompletionHost(owner,host.field,c_function(completion_limit),c_function(completion_interval),
         c_function(reserve_completion),c_function(relocate_completion));
     index=0u64;
     while(index<input.completions){
@@ -338,7 +356,7 @@ WrapperStatus generate_wrappers(WrapperInput input,address resources,address own
 
 extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,WrapperHost host) on cpu
     requires nonzero(host.ir.inspect)
-    requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval)
+    requires nonzero(host.field)
     requires nonzero(host.program_at) requires nonzero(host.fields) requires nonzero(host.export_name) {
     let leaves=u64(input.root)+u64(input.types)+u64(input.tasks);
     let count=leaves+input.programs+input.completions;

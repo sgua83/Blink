@@ -4148,8 +4148,11 @@ impl Builder<'_> {
             let intervals = range.map(|range| range.intervals);
             if intervals.is_some() || !limits.is_empty() {
                 fields.push(crate::application::ElementCompletion {
-                    offset, intervals: intervals.unwrap_or_else(|| vec![(0, scalar.bit_mask())]), known_bits,
-                    limits: limits.into_iter().collect(),
+                    offset, known_bits,
+                    intervals: intervals.unwrap_or_else(|| vec![(0, scalar.bit_mask())]).into_iter()
+                        .map(|(lower, upper)| crate::application::CompletionInterval { lower, upper }).collect(),
+                    limits: limits.into_iter()
+                        .map(|(parameter, distance)| crate::application::CompletionLimit { parameter, distance }).collect(),
                 });
             }
         }

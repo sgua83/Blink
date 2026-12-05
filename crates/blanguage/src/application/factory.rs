@@ -2,7 +2,7 @@
 use super::{ElementCompletion, Resources};
 use crate::ir::{dataflow::{self, Span}, layout::Text};
 use crate::object::{self, CodeLayout, Definition, Object, Relocation, ResourceBinding, Section, Symbol, Target, stack::Frame};
-use std::{ffi::c_void, ptr, str};
+use std::{ffi::c_void, ptr};
 
 pub(crate) struct ResourceFactory {
     prefix: String,
@@ -13,6 +13,12 @@ pub(crate) struct ResourceFactory {
     ranges_symbol: Option<String>,
 }
 
+#[repr(u32)]
+enum FactoryName { Resource, Ranges }
+
+#[repr(C)]
+struct FactoryRelocation { offset: usize, section: usize, kind: u16 }
+
 #[repr(C)]
 struct ModuleFactoryPlan {
     image: usize,
@@ -20,17 +26,16 @@ struct ModuleFactoryPlan {
     text: usize,
     range_bytes: u64,
     code_bytes: u64,
-    image_field: u64,
-    ranges_field: u64,
+    relocations: [FactoryRelocation; 2],
     text_flags: u32,
-    relocation: u16,
+    data_flags: u32,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.resource_factory::plan_module_factory"]
     fn plan_module_factory(section: usize, bytes: u64, entries: u64, code: *mut u8) -> ModuleFactoryPlan;
-    #[link_name = "bootstrap.resource_factory::write_factory_suffix"]
-    fn write_factory_suffix(output: *mut u8) -> usize;
+    #[link_name = "bootstrap.resource_factory::write_factory_name"]
+    fn write_factory_name(prefix: Text, kind: FactoryName, output: *mut u8) -> usize;
     #[link_name = "bootstrap.resource_factory::write_range_name"]
     fn write_range_name(prefix: Text, index: usize, output: *mut u8) -> usize;
     #[link_name = "bootstrap.resource_factory::encode_wrappers"]
@@ -47,20 +52,29 @@ pub(crate) fn range_name(prefix: &str, index: usize) -> String {
     }
 }
 
+fn factory_name(prefix: &str, kind: FactoryName) -> String {
+    let mut output = Vec::with_capacity(prefix.len() + 10);
+    unsafe {
+        let length = write_factory_name(prefix.into(), kind, output.as_mut_ptr());
+        output.set_len(length);
+        String::from_utf8_unchecked(output)
+    }
+}
+
 impl ResourceFactory {
     pub(crate) fn new(
-        prefix: String, types: u32, programs: u32, image: Vec<u8>, ranges_symbol: Option<String>,
+        prefix: String, types: u32, programs: u32, image: Vec<u8>, expose_ranges: bool,
     ) -> Self {
-        let mut factory = prefix.clone();
-        let mut suffix = [0; 10];
-        let len = unsafe { write_factory_suffix(suffix.as_mut_ptr()) };
-        factory.push_str(unsafe { str::from_utf8_unchecked(&suffix[..len]) });
+        let factory = factory_name(&prefix, FactoryName::Resource);
+        let ranges_symbol = expose_ranges.then(|| factory_name(&prefix, FactoryName::Ranges));
         Self { prefix, factory, types, programs, image, ranges_symbol }
     }
 
     pub(crate) fn symbol(&self) -> &str {
         &self.factory
     }
+
+    pub(crate) fn range_table(&self) -> Option<&str> { self.ranges_symbol.as_deref() }
 
     pub(crate) fn emit(self, object: &mut Object, entries: Vec<Relocation>) {
         let Self { prefix, factory, types, programs, image, ranges_symbol } = self;
@@ -71,14 +85,13 @@ impl ResourceFactory {
             code.set_len(layout.code_bytes as usize);
             layout
         };
-        object.sections.push(read_only(image, Vec::new()).initialized());
+        object.sections.push(read_only(image, Vec::new(), layout.data_flags).initialized());
         if layout.range_bytes != 0 {
-            object.sections.push(read_only(vec![0; layout.range_bytes as usize], entries).initialized());
+            object.sections.push(read_only(vec![0; layout.range_bytes as usize], entries, layout.data_flags).initialized());
         }
-        let relocations = [(layout.image_field, layout.image), (layout.ranges_field, layout.ranges)]
-            .into_iter().map(|(offset, section)| Relocation {
-                offset: offset as usize, kind: layout.relocation, target: Target::Section(section, 0),
-            }).collect();
+        let relocations = layout.relocations.into_iter().map(|row| Relocation {
+            offset: row.offset, kind: row.kind, target: Target::Section(row.section, 0),
+        }).collect();
         object.sections.push(Section {
             name: ".text".into(), bytes: code, flags: layout.text_flags, relocations,
             associated: Vec::new(), layout: Some(CodeLayout::ResourceFactory),
@@ -100,9 +113,9 @@ impl ResourceFactory {
     }
 }
 
-pub(crate) fn read_only(bytes: Vec<u8>, relocations: Vec<Relocation>) -> Section {
+fn read_only(bytes: Vec<u8>, relocations: Vec<Relocation>, flags: u32) -> Section {
     Section {
-        name: ".rdata".into(), bytes, flags: 0x40401040, relocations,
+        name: ".rdata".into(), bytes, flags, relocations,
         associated: Vec::new(), layout: None,
     }
 }
@@ -110,6 +123,7 @@ pub(crate) fn read_only(bytes: Vec<u8>, relocations: Vec<Relocation>) -> Section
 #[repr(C)]
 struct WrapperInput {
     prefix: Text,
+    factory: Text,
     types: u32,
     root: u32,
     tasks: u32,
@@ -137,18 +151,6 @@ struct ProgramCallInput {
 }
 
 #[repr(C)]
-struct CompletionLimit {
-    parameter: usize,
-    distance: u32,
-}
-
-#[repr(C)]
-struct CompletionInterval {
-    lower: u64,
-    upper: u64,
-}
-
-#[repr(C)]
 struct CompletionField {
     offset: u32,
     known_mask: u64,
@@ -163,8 +165,6 @@ struct WrapperHost {
     program: unsafe extern "C" fn(*const c_void, usize) -> ProgramCallInput,
     fields: unsafe extern "C" fn(*const c_void, usize) -> Span,
     field: unsafe extern "C" fn(*const c_void, u32) -> CompletionField,
-    limit: unsafe extern "C" fn(*const c_void, usize) -> CompletionLimit,
-    interval: unsafe extern "C" fn(*const c_void, usize) -> CompletionInterval,
     exports: *mut c_void,
     export_name: unsafe extern "C" fn(*mut c_void, Text),
 }
@@ -196,27 +196,17 @@ unsafe extern "C" fn completion_field(fields: *const c_void, index: u32) -> Comp
     }
 }
 
-unsafe extern "C" fn completion_limit(limits: *const c_void, index: usize) -> CompletionLimit {
-    let (parameter, distance) = unsafe { *limits.cast::<(usize, u32)>().add(index) };
-    CompletionLimit { parameter, distance }
-}
-
-unsafe extern "C" fn completion_interval(intervals: *const c_void, index: usize) -> CompletionInterval {
-    let (lower, upper) = unsafe { *intervals.cast::<(u64, u64)>().add(index) };
-    CompletionInterval { lower, upper }
-}
-
 unsafe extern "C" fn export_name(context: *mut c_void, name: Text) {
     let exports = unsafe { &mut *context.cast::<Vec<String>>() };
     exports.push(unsafe { name.as_str() }.to_owned());
 }
 
 pub(super) fn wrappers(
-    prefix: &str, resources: &Resources, types: u32, root: bool, tasks: bool,
+    factory: &ResourceFactory, resources: &Resources, root: bool, tasks: bool,
 ) -> object::Result<(object::ObjectBytes, Vec<String>)> {
     let input = WrapperInput {
-        prefix: prefix.into(),
-        types,
+        prefix: factory.prefix.as_str().into(), factory: factory.symbol().into(),
+        types: factory.types,
         root: u32::from(root),
         tasks: u32::from(tasks),
         programs: resources.programs.len(),
@@ -228,8 +218,6 @@ pub(super) fn wrappers(
         program: program_input,
         fields: completion_input,
         field: completion_field,
-        limit: completion_limit,
-        interval: completion_interval,
         exports: ptr::from_mut(&mut exports).cast(),
         export_name,
     }) };

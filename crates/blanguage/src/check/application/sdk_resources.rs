@@ -113,6 +113,8 @@ struct State {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.ir_sdk_resources::sdk_packet_layout"]
+    fn packet_layout(kind: ArgumentKind) -> PacketLayout;
     #[link_name = "bootstrap.ir_sdk_resources::lower_sdk_resources"]
     fn lower(input: *const Input, host: ResourceHost);
     #[link_name = "bootstrap.ir_sdk_resources::sdk_resource_block"]
@@ -204,10 +206,10 @@ unsafe extern "C" fn completion(field: *const c_void) -> Completion {
     let field = unsafe { &*field.cast::<ElementCompletion>() };
     Completion {
         offset: field.offset, mask: field.known_bits.0, bits: field.known_bits.1,
-        lower: IrSpan::field(&field.intervals, |pair| &pair.0),
-        upper: IrSpan::field(&field.intervals, |pair| &pair.1),
-        parameters: IrSpan::field(&field.limits, |pair| &pair.0),
-        distances: IrSpan::field(&field.limits, |pair| &pair.1),
+        lower: IrSpan::field(&field.intervals, |row| &row.lower),
+        upper: IrSpan::field(&field.intervals, |row| &row.upper),
+        parameters: IrSpan::field(&field.limits, |row| &row.parameter),
+        distances: IrSpan::field(&field.limits, |row| &row.distance),
     }
 }
 
@@ -294,42 +296,41 @@ unsafe extern "C" fn emit(
     unsafe { (*block).code.push(instruction((*block).current.as_ref().unwrap(), kind)); }
 }
 
-fn record(name: &str, size: u32, align: u32, fields: &[(&str, Scalar, u32)]) -> Ty {
-    let mut ty = Ty::unit();
-    ty.name = name.into();
-    ty.size = size;
-    ty.align = align;
-    ty.fields = fields.iter().map(|&(name, scalar, offset)| {
-        (name.into(), offset, Box::new(Ty::scalar(scalar)))
-    }).collect();
-    ty.fill_components();
-    ty
+#[repr(C)]
+struct PacketName { length: u32, text: [u8; 22] }
+
+impl PacketName {
+    fn owned(&self) -> String {
+        let bytes = &self.text[..self.length as usize];
+        unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
+    }
+}
+
+#[repr(C)]
+struct PacketField { name: PacketName, scalar: u32, offset: u32 }
+
+#[repr(C)]
+struct PacketLayout {
+    name: PacketName,
+    scalar: u32,
+    size: u32,
+    alignment: u32,
+    fields: u32,
+    members: [PacketField; 2],
 }
 
 fn packet_element(kind: ArgumentKind) -> Ty {
-    use crate::resource::{DatasetBinding, ElementInterval};
-    match kind {
-        ArgumentKind::Datasets => record(
-            "@blink.DatasetBinding", size_of::<DatasetBinding>() as u32,
-            align_of::<DatasetBinding>() as u32, &[
-                ("handle", Scalar::U32, mem::offset_of!(DatasetBinding, handle) as u32),
-                ("offset", Scalar::U32, mem::offset_of!(DatasetBinding, offset) as u32),
-            ],
-        ),
-        ArgumentKind::Uniforms => record(
-            "@blink.UniformValue", 16, 8, &[("kind", Scalar::U32, 0), ("bits", Scalar::U64, 8)],
-        ),
-        ArgumentKind::Textures => Ty::scalar(Scalar::U64),
-        ArgumentKind::Intervals => record(
-            "@blink.ElementInterval", size_of::<ElementInterval>() as u32,
-            align_of::<ElementInterval>() as u32, &[
-                ("lower", Scalar::U64, mem::offset_of!(ElementInterval, lower) as u32),
-                ("upper", Scalar::U64, mem::offset_of!(ElementInterval, upper) as u32),
-            ],
-        ),
-        ArgumentKind::Limits => Ty::scalar(Scalar::U32),
-        _ => unreachable!("only resource packets own an array layout"),
-    }
+    let layout = unsafe { packet_layout(kind) };
+    if layout.fields == 0 { return Ty::scalar(scalar(layout.scalar)); }
+    let mut ty = Ty::unit();
+    ty.name = layout.name.owned();
+    ty.size = layout.size;
+    ty.align = layout.alignment;
+    ty.fields = layout.members.iter().map(|field| {
+        (field.name.owned(), field.offset, Box::new(Ty::scalar(scalar(field.scalar))))
+    }).collect();
+    ty.fill_components();
+    ty
 }
 
 fn packet(locals: &mut BTreeMap<usize, Ty>, argument: &Argument) -> CallArgument {
