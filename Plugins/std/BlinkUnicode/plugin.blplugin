@@ -13,7 +13,15 @@
                                            {
                                                "name":  "BlinkSequence"
                                            }
-                                       ]
+                                       ],
+                          "inputs": [
+                            {
+                              "source": "blink/unicode_scalar.b"
+                            },
+                            {
+                              "source": "blink/unicode.b"
+                            }
+                          ]
                       },
                       {
                           "kind":  "b-header",

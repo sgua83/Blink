@@ -16,7 +16,15 @@
                                            {
                                                "name":  "BlinkUnicode"
                                            }
-                                       ]
+                                       ],
+                          "inputs": [
+                            {
+                              "source": "blink/windows/path_core.b"
+                            },
+                            {
+                              "source": "blink/windows/file.b"
+                            }
+                          ]
                       },
                       {
                           "kind":  "b-header",

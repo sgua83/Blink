@@ -9,13 +9,22 @@
       "kind": "module-library",
       "target": "windows-x64",
       "path": "Binaries/windows-x64/BlinkVector.lib",
-      "requires": []
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/vector.b"
+        }
+      ]
     },
     {
       "kind": "gpu-image",
       "target": "vulkan",
       "path": "Binaries/vulkan/VectorDot.bll",
-      "requires": []
+      "requires": [],
+      "input": {
+        "source": "blink/vector.b",
+        "program": "dot3_many"
+      }
     },
     {
       "kind": "b-header",

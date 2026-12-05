@@ -1,6 +1,6 @@
 # Native plugins
 
-Blink language sources and the single-machine runtime are open source in crates and library. Plugins can be delivered independently, with their own native interfaces and platform artifacts.
+Blink plugins are organized around independently usable functions with their own public interfaces and release artifacts. A package can carry a CPU DLL and a Vulkan BLL for the same function. The compiler writes relocatable objects or GPU intermediate objects. The linker uses compiled inputs to produce archives, DLLs, BLLs and executables.
 
 | Package | Purpose | Source availability | Current status |
 |---|---|---|---|
@@ -13,7 +13,7 @@ Blink language sources and the single-machine runtime are open source in crates 
 
 ## Standard library
 
-Installations assemble the standard packages in `Plugins/std/`. Each package includes its public B header in `SDK/`. Pass a package manifest to `bc --import` for compilation and to `blink` for linking. Both tools read the required Windows x64 module archives through the declared package dependencies.
+The Blink standard library consists of the standard packages in `Plugins/std/`. Each package includes its public B header in `SDK/`. Pass a package manifest to `bc --import` for compilation and to `blink` for linking. Both tools read the required Windows x64 module archives through the declared package dependencies.
 
 ```powershell
 bc -c app.b --import "$blink/Plugins/std/BlinkFileIO/plugin.blplugin" -o app.obj
@@ -29,7 +29,7 @@ blink app.obj "$blink/Plugins/std/BlinkFileIO/plugin.blplugin" -o app.exe
 | [BlinkUnicode](std/BlinkUnicode/plugin.blplugin) | Unicode encoding, decoding and conversion | BlinkSequence |
 | [BlinkFileIO](std/BlinkFileIO/plugin.blplugin) | Windows file I/O | BlinkSequence, BlinkUnicode |
 
-The map ships u32 instances and its generic source. Its entry storage uses a linear key search, with deletion filling the slot from the tail. Additional sequence instances compile from `BlinkSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. A package may deliver a Windows CPU library at `Binaries/windows-x64/` and a Vulkan GPU library at `Binaries/vulkan/`.
+The map ships u32 instances and its generic source. Its entry storage uses a linear key search, with deletion filling the slot from the tail. Additional sequence instances compile from `BlinkSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. Standard packages own their source inputs and generic instances in the artifact entries of their manifests. Windows CPU libraries use `Binaries/windows-x64/` and Vulkan GPU libraries use `Binaries/vulkan/`.
 
 ## Domain plugins
 

@@ -9,7 +9,18 @@
       "kind": "module-library",
       "target": "windows-x64",
       "path": "Binaries/windows-x64/BlinkMap.lib",
-      "requires": []
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/map.b",
+          "instances": [
+            "create<u32>",
+            "lookup<u32>",
+            "put<u32>",
+            "erase<u32>"
+          ]
+        }
+      ]
     },
     {
       "kind": "b-header",

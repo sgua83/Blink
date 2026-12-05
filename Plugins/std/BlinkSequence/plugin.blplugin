@@ -11,7 +11,17 @@
                           "path":  "Binaries/windows-x64/BlinkSequence.lib",
                           "requires":  [
 
-                                       ]
+                                       ],
+                          "inputs": [
+                            {
+                              "source": "blink/sequence.b",
+                              "instances": [
+                                "push<u8>",
+                                "push<u16>",
+                                "extend<u8>"
+                              ]
+                            }
+                          ]
                       },
                       {
                           "kind":  "b-header",
