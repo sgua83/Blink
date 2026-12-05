@@ -7,7 +7,7 @@ import bootstrap.private_liveness;
 import bootstrap.private_slots;
 import bootstrap.x64_instruction;
 
-extern "C" GraphBuilt prepare_function_graph(address request, Span inputs, Span outputs, GraphHost host) on cpu
+GraphBuilt prepare_function_graph(address request, Span inputs, Span outputs, GraphHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.next_local) {
     let layout = unsafe_position<GraphRequest>(request);
     usize index = 0u64;
@@ -19,6 +19,55 @@ extern "C" GraphBuilt prepare_function_graph(address request, Span inputs, Span 
     let graph = graph_create(request, host);
     graph_inputs(graph.state, inputs.data, inputs.count);
     return graph;
+}
+
+EntryFrame entry_frame(EntryFrameSource source, GraphBuilt graph, ScalarAllocation allocation,
+    FrameSaveLayout storage, TileFrameLayout tile) on cpu {
+    let request = unsafe_position<GraphRequest>(source.request);
+    let values = ScalarValueHost(source.graph.ir, allocation.positions, request.registers.data);
+    let tiles = TileSlots(source.tiles, source.shared);
+    let addresses = IndexedAddressHost(values, tiles, source.buffer_bytes, source.stride_field, source.workgroup);
+    return EntryFrame(graph.state, allocation.layout, storage, tile.end, tile.private_slots, addresses, graph.uses_r15);
+}
+
+extern "C" EntryFrame prepare_scalar_frame(EntryFrameSource source, Span inputs, Span outputs) on cpu
+    requires nonzero(source.graph.ir.inspect) requires nonzero(source.graph.next_local) requires nonzero(source.local_layout)
+{
+    let graph = prepare_function_graph(source.request, inputs, outputs, source.graph);
+    let allocation = finish_scalar(graph.state, 0, source.locals, source.local_layout);
+    graph_release(graph.state);
+    let storage = frame_save_layout(allocation.layout, ColorLayout(0u64, 0, 0));
+    return entry_frame(source, GraphBuilt(address(), graph.uses_r15), allocation, storage,
+        TileFrameLayout(0u64, Span(address(), 0u64, 0u64)));
+}
+
+extern "C" EntryFrame prepare_map_frame(EntryFrameSource source, u32 tile_scope, TileEntryPhases phases) on cpu
+    requires nonzero(source.graph.ir.inspect) requires nonzero(source.graph.next_local) requires nonzero(source.local_layout)
+    requires nonzero(phases.live) requires nonzero(phases.scalar)
+{
+    let graph = graph_create(source.request, source.graph);
+    usize phase = 0u64;
+    while (phase < phases.count) {
+        graph_phase_interference(graph.state, phases.live(phases.context, phase));
+        phase += 1u64;
+    }
+    let allocation = finish_scalar(graph.state, tile_scope, source.locals, source.local_layout);
+    let empty = Span(address(), 0u64, 0u64);
+    FrameSaveLayout storage = FrameSaveLayout(SavedLayout(0u64, 0u64, 0, 0), 0u64, 0u64);
+    TileFrameLayout tile = TileFrameLayout(0u64, empty);
+    if (tile_scope != 0) {
+        storage = frame_save_layout(allocation.layout, ColorLayout(0u64, 0, 0));
+        let layout = TileFrameSource(phases.count, allocation.positions.registers, allocation.positions.rows.count,
+            phases.context, phases.live, phases.scalar);
+        tile = tile_frame(storage.end, u64(source.workgroup), source.shared, layout);
+    }
+    return entry_frame(source, graph, allocation, storage, tile);
+}
+
+extern "C" void release_entry_frame(EntryFrame frame) on cpu {
+    if (frame.graph != address()) { graph_release(frame.graph); }
+    color_places_drop(frame.addresses.values.positions.rows);
+    drop_tile_private(frame.private_slots);
 }
 
 extern "C" CpuRangeBody prepare_collective_body(CpuRangeInput input, CpuRangePlan plan, address context,

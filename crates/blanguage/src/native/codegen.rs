@@ -1,11 +1,6 @@
 //! Windows x64 原生机器码后端。每个阶段编译为独立原生范围函数。
 use crate::ir::*;
 use super::{BufferAddress,NativeCode,NativeSymbol,Relocation,ContinuationCode,ProgramImage,RangeResult,SortCode,StageCode};
-#[path="allocation.rs"]
-mod allocation;
-use allocation::{Allocation, Frame};
-#[path="operands.rs"]
-mod operands;
 #[path="program.rs"]
 pub(crate) mod program;
 pub use program::{compile_program, emit};
@@ -84,6 +79,8 @@ mod reads {
     }
 
     unsafe extern "C" {
+        #[link_name = "bootstrap.x64_instruction::scalar_math_outgoing"]
+        fn scalar_math_outgoing(operation: u32) -> u64;
         #[link_name = "bootstrap.x64_instruction::texture_sample_ir"]
         fn texture_sample_ir(coordinate: Span, lod: Reg, result: Span, first_register: usize, host: SampleHost) -> usize;
         #[link_name = "bootstrap.ir_reads::place_read_children"]
@@ -379,7 +376,7 @@ mod reads {
         ir: dataflow::HOST,
         slot_offset: SLOT_OFFSET,
         slot_stride: SLOT_OFFSET + size_of::<ReadSlot>(),
-        math_outgoing: operands::scalar_math_outgoing,
+        math_outgoing: scalar_math_outgoing,
         next, sample, children, save, queued, emit, append, materialize_prefix,
     };
 
@@ -631,6 +628,182 @@ unsafe extern "C" fn reserve_leaf(leaf: *mut NativeLeaf, bytes: usize, regions: 
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ColorLayout { end: u64, gpr: u32, xmm: u32 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ColorPositions { rows: Span, registers: usize }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SavedLayout { gpr_base: u64, xmm_base: u64, gpr: u32, xmm: u32 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FrameSaveLayout { saved: SavedLayout, count: usize, end: u64 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScalarValueHost {
+    ir: dataflow::Host,
+    positions: ColorPositions,
+    registers: *const Scalar,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TileSlots { tiles: Span, placed: Span }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IndexedAddressHost {
+    values: ScalarValueHost,
+    tiles: TileSlots,
+    buffer_bytes: u32,
+    stride_field: u32,
+    workgroup: u32,
+}
+
+#[repr(C)]
+struct GraphRequest {
+    code: Span,
+    registers: Span,
+    local_slots: usize,
+    locals: *mut std::ffi::c_void,
+    live: *mut PrivateSlots,
+    empty: *const PrivateSlots,
+}
+
+#[repr(C)]
+struct GraphHost {
+    ir: dataflow::Host,
+    next_local: unsafe extern "C" fn(*mut std::ffi::c_void) -> Span,
+}
+
+#[repr(C)]
+struct LocalLayout { offsets: Span, size: u32, alignment: u32 }
+
+#[repr(C)]
+struct EntryFrameSource {
+    request: *const GraphRequest,
+    graph: GraphHost,
+    locals: *const std::ffi::c_void,
+    local_layout: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LocalLayout,
+    tiles: Span,
+    shared: Span,
+    workgroup: u32,
+    buffer_bytes: u32,
+    stride_field: u32,
+}
+
+#[repr(C)]
+struct TileEntryPhases {
+    count: usize,
+    context: *const std::ffi::c_void,
+    live: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> Span,
+    scalar: unsafe extern "C" fn(*const std::ffi::c_void, PrivateSlot) -> Scalar,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EntryFrame {
+    graph: *mut std::ffi::c_void,
+    scalar: ColorLayout,
+    storage: FrameSaveLayout,
+    data_end: u64,
+    private_slots: Span,
+    addresses: IndexedAddressHost,
+    uses_r15: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_entries::prepare_scalar_frame"]
+    fn prepare_scalar_frame(source: EntryFrameSource, inputs: Span, outputs: Span) -> EntryFrame;
+    #[link_name = "bootstrap.native_entries::prepare_map_frame"]
+    fn prepare_map_frame(source: EntryFrameSource, tile_scope: u32, phases: TileEntryPhases) -> EntryFrame;
+    #[link_name = "bootstrap.native_entries::release_entry_frame"]
+    fn release_entry_frame(frame: EntryFrame);
+}
+
+unsafe extern "C" fn next_graph_local(context: *mut std::ffi::c_void) -> Span {
+    let types = unsafe { &mut *context.cast::<std::collections::btree_map::Values<'_, usize, Ty>>() };
+    types.next().map_or(Span::EMPTY, |ty| Span::field(&ty.components, |component| &component.0))
+}
+
+unsafe extern "C" fn local_layout(locals: *const std::ffi::c_void, end: usize) -> LocalLayout {
+    let declarations = unsafe { &*locals.cast::<std::collections::BTreeMap<usize, Ty>>() };
+    let ty = &declarations[&end];
+    LocalLayout { offsets: Span::field(&ty.components, |component| &component.1),
+        size: ty.size, alignment: ty.align }
+}
+
+struct TileFacts<'a, 'code> {
+    registers: &'a [Scalar],
+    locals: &'a std::collections::BTreeMap<usize, Ty>,
+    phases: &'a [TilePhase<'code>],
+}
+
+unsafe extern "C" fn tile_frame_live(context: *const std::ffi::c_void, phase: usize) -> Span {
+    let facts = unsafe { &*context.cast::<TileFacts<'_, '_>>() };
+    Span::slice(&facts.phases[phase].live_in)
+}
+
+unsafe extern "C" fn tile_frame_scalar(context: *const std::ffi::c_void, key: PrivateSlot) -> Scalar {
+    let facts = unsafe { &*context.cast::<TileFacts<'_, '_>>() };
+    *key.scalar(facts.registers, facts.locals)
+}
+
+struct NativeFrame<'a> {
+    result: EntryFrame,
+    _tile_shared: dataflow::TileLayout,
+    borrowed: std::marker::PhantomData<(&'a [Scalar], &'a [Tile])>,
+}
+
+impl<'a> NativeFrame<'a> {
+    fn prepare(
+        code: &[Inst], registers: &'a [Scalar], locals: &std::collections::BTreeMap<usize, Ty>,
+        live: &mut PrivateSlots, tiles: &'a [Tile], workgroup: u32, mut shared: dataflow::TileLayout,
+        produce: impl FnOnce(EntryFrameSource) -> EntryFrame,
+    ) -> Self {
+        let mut types = locals.values();
+        let empty = PrivateSlots::default();
+        let request = GraphRequest {
+            code: Span::slice(code), registers: Span::slice(registers),
+            local_slots: locals.last_key_value().map_or(0, |(&end, _)| end),
+            locals: std::ptr::from_mut(&mut types).cast(), live, empty: &empty,
+        };
+        let source = EntryFrameSource {
+            request: &request,
+            graph: GraphHost { ir: dataflow::HOST, next_local: next_graph_local },
+            locals: std::ptr::from_ref(locals).cast(), local_layout,
+            tiles: Span::slice(tiles), shared: Span::mutable(&mut shared), workgroup,
+            buffer_bytes: BUFFER_BYTES, stride_field: BUFFER_STRIDE,
+        };
+        let result = produce(source);
+        Self { result, _tile_shared: shared, borrowed: std::marker::PhantomData }
+    }
+
+    fn scalar(
+        code: &[Inst], registers: &'a [Scalar], locals: &std::collections::BTreeMap<usize, Ty>,
+        mut live: PrivateSlots, inputs: &[Reg], outputs: &[Reg],
+    ) -> Self {
+        Self::prepare(code, registers, locals, &mut live, &[], Stage::DEFAULT_WORKGROUP_WIDTH, Vec::new(),
+            |source| unsafe { prepare_scalar_frame(source, Span::slice(inputs), Span::slice(outputs)) })
+    }
+
+    fn take_graph(&mut self) -> *mut std::ffi::c_void {
+        std::mem::replace(&mut self.result.graph, std::ptr::null_mut())
+    }
+}
+
+impl Drop for NativeFrame<'_> {
+    fn drop(&mut self) {
+        unsafe { release_entry_frame(self.result) };
+    }
+}
+
 struct Emitter<'a> {
     tile_reads: Span,
     code: Vec<u8>,
@@ -642,25 +815,19 @@ struct Emitter<'a> {
     operation_ranges: Vec<super::OperationRange>,
     function_abi: Option<super::FunctionAbi>,
     literals: LiteralUses,
-    registers: &'a [Scalar],
-    tiles: &'a [Tile],
     range_origin: OperationOrigin,
-    workgroup: u32,
     buffer_count: usize,
     textures: &'a [TextureBinding],
-    allocation: Allocation,
-    frame: Frame,
+    frame: NativeFrame<'a>,
 }
 impl<'a> Emitter<'a> {
-    fn entry(registers: &'a [Scalar], allocation: Allocation, function_abi: Option<super::FunctionAbi>,
+    fn entry(frame: NativeFrame<'a>, function_abi: Option<super::FunctionAbi>,
         textures: &'a [TextureBinding], buffer_count: usize) -> Self {
-        let frame = Frame::new(&allocation);
         Self {
             code: Vec::new(), relocations: Vec::new(), calls: Vec::new(),
             unwind: Vec::new(), prolog: 0, probe: 0, literals: LiteralUses::default(),
-            operation_ranges: Vec::new(), function_abi, registers, allocation, frame,
-            tiles: &[], tile_reads: Span::EMPTY, range_origin: OperationOrigin::default(),
-            workgroup: Stage::DEFAULT_WORKGROUP_WIDTH, buffer_count, textures,
+            operation_ranges: Vec::new(), function_abi, frame,
+            tile_reads: Span::EMPTY, range_origin: OperationOrigin::default(), buffer_count, textures,
         }
     }
 
@@ -720,14 +887,14 @@ struct MapRangeInput {
     word: u32,
     selected: u32,
     tile_scope: u32,
-    storage: allocation::FrameSaveLayout,
+    storage: FrameSaveLayout,
     data_end: u64,
 }
 
 #[repr(C)]
 struct MapEntrySource {
     graph: MapRangeSlot,
-    scalar: allocation::ColorLayout,
+    scalar: ColorLayout,
     strides: Span,
     written: Span,
 }
@@ -816,19 +983,16 @@ fn emit_map(
     let tile_width = stage.tile_workgroup_width_for(&code);
     let tile_scope = tile_width.is_some();
     let workgroup = tile_width.unwrap_or(Stage::DEFAULT_WORKGROUP_WIDTH);
-    let mut graph = allocation::Graph::with_live(
-        &code, &registers, &stage.locals, Default::default(),
-    );
     let phases = if tile_scope { TilePhase::from_code(&code) } else { Vec::new() };
-    graph.tile_interference(&phases);
-    let allocation = Allocation::new(&stage.locals, &mut graph, tile_scope);
-    let (frame, data_end) = if tile_scope {
-        let mut frame = Frame::new(&allocation);
-        let end = frame.layout_tile(&allocation, &registers, &stage.locals, workgroup, &phases, layout);
-        (frame, end)
-    } else {
-        (Frame::empty(), 0)
-    };
+    let mut live = PrivateSlots::default();
+    let facts = TileFacts { registers: &registers, locals: &stage.locals, phases: &phases };
+    let frame = NativeFrame::prepare(&code, &registers, &stage.locals, &mut live, &stage.tiles, workgroup, layout,
+        |source| unsafe {
+            prepare_map_frame(source, u32::from(tile_scope), TileEntryPhases {
+                count: phases.len(), context: std::ptr::from_ref(&facts).cast(),
+                live: tile_frame_live, scalar: tile_frame_scalar,
+            })
+        });
     let mut e = Emitter {
         tile_reads: Span::slice(reads),
         unwind: Vec::new(),
@@ -840,16 +1004,12 @@ fn emit_map(
         operation_ranges: Vec::new(),
         function_abi: Some(super::FunctionAbi { definition: None, instance: None, ranges: Vec::new() }),
         literals: LiteralUses::default(),
-        registers: &registers,
-        tiles: &stage.tiles,
         range_origin: OperationOrigin {
             source_site: stage.operation_source.clone(),
             generated_origin: stage.generated_origin.clone(),
         },
-        workgroup,
         buffer_count: program.buffers.len(),
         textures: &program.textures,
-        allocation,
         frame,
     };
     let (binding, word, selected) = stage.selection.map_or((0, 0, 0), |selection| {
@@ -860,8 +1020,9 @@ fn emit_map(
         inputs: Span::slice(inputs),
         phase_count: phases.len(),
         binding, word, selected, tile_scope: u32::from(tile_scope),
-        storage: e.frame.storage, data_end,
+        storage: e.frame.result.storage, data_end: e.frame.result.data_end,
     };
+    let graph = e.frame.take_graph();
     let emitter = std::ptr::from_mut(&mut e).cast();
     let emitted = unsafe {
         emit_map_entry(input, MapRangeHost {
@@ -871,8 +1032,8 @@ fn emit_map(
             scalar: ScalarHost::new(emitter),
             phase: map_range_phase,
         }, MapEntrySource {
-            graph: graph.into_state(),
-            scalar: e.allocation.layout,
+            graph,
+            scalar: e.frame.result.scalar,
             strides: Span::field(&program.buffers, |buffer| &buffer.stride),
             written: Span::slice(&stage.writes),
         })

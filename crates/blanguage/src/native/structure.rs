@@ -115,7 +115,7 @@ unsafe extern "C" fn observe_parallel(slot: Slot, start: usize, end: usize, row:
 pub(super) struct ScalarHost {
     position: unsafe extern "C" fn(Slot) -> usize,
     publish: unsafe extern "C" fn(Slot, *const Inst, NativeOperationRange),
-    addresses: operands::IndexedAddressHost,
+    addresses: IndexedAddressHost,
     reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
     commit: unsafe extern "C" fn(Slot, usize),
     literals: *mut LiteralUses,
@@ -180,11 +180,10 @@ impl ScalarHost {
     pub(super) unsafe fn new(slot: Slot) -> Self {
         let emitter = slot.cast::<Emitter<'_>>();
         let e = unsafe { &*emitter };
-        let tiles = operands::TileSlots::new(e.tiles, &e.frame);
         Self {
             position: scalar_position,
             publish: publish_scalar,
-            addresses: operands::scalar_body_addresses(e.allocation.positions, e.registers, e.workgroup, tiles),
+            addresses: e.frame.result.addresses,
             reserve: reserve_scalar,
             commit: commit_scalar,
             literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },
@@ -195,8 +194,8 @@ impl ScalarHost {
                 direct_call: publish_direct_call,
                 indirect_call: publish_indirect_call,
             },
-            tile: TileBodyHost { reads: e.tile_reads, private_slots: e.frame.private_slots(),
-                stack_end: e.frame.storage.end as u32, observe: observe_parallel },
+            tile: TileBodyHost { reads: e.tile_reads, private_slots: e.frame.result.private_slots,
+                stack_end: e.frame.result.storage.end as u32, observe: observe_parallel },
             abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,
             abi_field_offset: std::mem::offset_of!((Scalar, u32), 1) as u32,
             textures: Span::slice(e.textures),
@@ -251,7 +250,7 @@ const FUNCTION_HOST: FunctionHost = FunctionHost {
 
 #[repr(C)]
 struct FunctionCodeInput {
-    storage: allocation::FrameSaveLayout,
+    storage: FrameSaveLayout,
     code: dataflow::Span,
     emitter: *mut c_void,
     result: Node,
@@ -323,17 +322,14 @@ fn emit_value(
     instance: Option<&str>,
 ) -> Result<NativeCode, &'static str> {
     let (code, registers) = reads::place(&body.code, &body.registers, &[]);
-    let mut graph = allocation::Graph::for_function(&code, &registers, &body.locals, &body.inputs, &body.outputs);
-    let allocation = Allocation::new(&body.locals, &mut graph, false);
-    let needs_r15 = u32::from(graph.needs_r15);
-    drop(graph);
-    let flags = u32::from(fallible) | (needs_r15 << 1);
+    let frame = NativeFrame::scalar(&code, &registers, &body.locals, PrivateSlots::default(), &body.inputs, &body.outputs);
+    let flags = u32::from(fallible) | (frame.result.uses_r15 << 1);
     let abi = FunctionAbi { definition: definition.cloned(), instance: instance.map(str::to_owned), ranges: Vec::new() };
-    let mut e = Emitter::entry(&registers, allocation, Some(abi), &[], 0);
+    let mut e = Emitter::entry(frame, Some(abi), &[], 0);
 
     let emitter = std::ptr::from_mut(&mut e);
     let input = FunctionCodeInput {
-        storage: e.frame.storage,
+        storage: e.frame.result.storage,
         code: dataflow::Span::slice(&code),
         emitter: emitter.cast(),
         result: result.map_or(Node::EMPTY, Node::ty),
@@ -567,7 +563,7 @@ struct CustomRangeInput {
     summary: Span,
     body: RangeBody,
     plan: RangePlan,
-    storage: allocation::FrameSaveLayout,
+    storage: FrameSaveLayout,
 }
 
 unsafe extern "C" {
@@ -627,14 +623,12 @@ pub(super) fn emit_custom(
     let body = unsafe {
         prepare_collective_body(input, plan, std::ptr::from_mut(&mut writer).cast(), RANGE_HOST, placement)
     };
-    let mut graph = allocation::Graph::with_live(&lowered.code, &lowered.registers, &lowered.locals, live);
-    let allocation = Allocation::new(&lowered.locals, &mut graph, false);
-    drop(graph);
-    let mut e = Emitter::entry(&lowered.registers, allocation, None, &program.textures, plan.buffer_count);
+    let frame = NativeFrame::scalar(&lowered.code, &lowered.registers, &lowered.locals, live, &[], &[]);
+    let mut e = Emitter::entry(frame, None, &program.textures, plan.buffer_count);
     let emitter = std::ptr::from_mut(&mut e);
     let input = CustomRangeInput {
         code: Span::slice(&lowered.code), summary: Span::slice(&r.ty.components),
-        body, plan, storage: e.frame.storage,
+        body, plan, storage: e.frame.result.storage,
     };
     let emitted = unsafe {
         emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()), RANGE_FRAME_HOST)

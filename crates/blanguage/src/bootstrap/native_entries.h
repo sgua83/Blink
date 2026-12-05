@@ -3,11 +3,43 @@ import codec.ir_dataflow;
 import bootstrap.coloring;
 import bootstrap.cpu_range;
 import bootstrap.frame_layout;
+import bootstrap.private_slots;
 import bootstrap.x64_instruction;
 
-// The caller lends already placed code and the original typed local directory.
-extern "C" GraphBuilt prepare_function_graph(address request, Span inputs, Span outputs, GraphHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.next_local);
+struct EntryFrameSource {
+    address request;
+    GraphHost graph;
+    address locals;
+    cfn<LocalLayout,address,usize> ensures memory(read) local_layout;
+    Span tiles;
+    Span shared;
+    u32 workgroup;
+    u32 buffer_bytes;
+    u32 stride_field;
+};
+struct TileEntryPhases {
+    usize count;
+    address context;
+    cfn<Span,address,usize> ensures memory(read) live;
+    cfn<u8,address,TilePrivateKey> ensures memory(read) scalar;
+};
+struct EntryFrame {
+    address graph;
+    ColorLayout scalar;
+    FrameSaveLayout storage;
+    u64 data_end;
+    Span private_slots;
+    IndexedAddressHost addresses;
+    u32 uses_r15;
+};
+
+// The host borrows the source storage while the frame owns the colored positions.
+extern "C" EntryFrame prepare_scalar_frame(EntryFrameSource source, Span inputs, Span outputs) on cpu
+    requires nonzero(source.graph.ir.inspect) requires nonzero(source.graph.next_local) requires nonzero(source.local_layout);
+extern "C" EntryFrame prepare_map_frame(EntryFrameSource source, u32 tile_scope, TileEntryPhases phases) on cpu
+    requires nonzero(source.graph.ir.inspect) requires nonzero(source.graph.next_local) requires nonzero(source.local_layout)
+    requires nonzero(phases.live) requires nonzero(phases.scalar);
+extern "C" void release_entry_frame(EntryFrame frame) on cpu;
 
 struct RangePlacement {
     address live;
