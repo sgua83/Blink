@@ -57,14 +57,18 @@ struct EvaluationPlan {
     address schedule_flags;
     address inputs;
     usize ordinary;
+    address values;
+    usize stride;
+    usize value_count;
 };
 
-extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,usize root,
+extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,usize root,usize stride,
     RelationSource source,cfn<u32,address,usize> variable) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
     requires nonzero(source.write) requires nonzero(source.field) requires nonzero(variable);
 
-extern "C" void release_relation_plan(EvaluationPlan plan) on cpu;
+extern "C" void release_relation_plan(EvaluationPlan plan,cfn<void,address> release) on cpu
+    requires nonzero(release);
 
 extern "C" usize count_acyclic(Input input, Workspace work) on cpu;
 
@@ -89,21 +93,23 @@ struct PathComparison {
 extern "C" PathEquivalence compare_relation_paths(address context,PathComparison comparison) on cpu
     requires nonzero(comparison.next) requires nonzero(comparison.same_source) requires nonzero(comparison.prove);
 
+
 struct RoundHost {
-    cfn<void,address,WalkSlice> bind_inputs;
-    cfn<void,address,usize,u32> evaluate;
-    cfn<void,address> observe;
-    cfn<RoundEdges,address,usize> edges;
+    cfn<void,address> initialize;
+    cfn<void,address,usize,u32,address> evaluate;
+    cfn<void,address,usize,usize,usize> observe;
+    cfn<RoundEdges,address,address> edges;
     cfn<u32,address,address> same_source;
     cfn<u32,address,address> equivalent_path;
-    cfn<void,address,usize> forget;
+    cfn<void,address> release;
+    cfn<void,address,address> replace;
     cfn<void,address> advance;
 };
 
-extern "C" void solve_relation(address context, EvaluationPlan schedule, RoundHost host) on cpu
-    requires nonzero(host.bind_inputs) requires nonzero(host.evaluate) requires nonzero(host.observe)
+extern "C" void solve_relation(address context, EvaluationPlan plan, RoundHost host) on cpu
+    requires nonzero(host.initialize) requires nonzero(host.evaluate) requires nonzero(host.observe)
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
-    requires nonzero(host.forget) requires nonzero(host.advance);
+    requires nonzero(host.release) requires nonzero(host.replace) requires nonzero(host.advance);
 
 struct RelationSelection {
     WalkSlice nodes;

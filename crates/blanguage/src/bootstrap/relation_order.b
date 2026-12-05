@@ -42,6 +42,7 @@ extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll"
 extern "C" void free(address data) on cpu from "ucrtbase.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
 
+const u8 VALUE_LIVE = u8(16);
 const u64 REACHABLE = 1u64;
 const u64 VARIABLE = 2u64;
 const u64 READS = 4u64;
@@ -50,6 +51,7 @@ struct Dependencies {
     usize first;
     usize end;
     u64 flags;
+    usize slot;
 };
 
 struct State {
@@ -295,7 +297,7 @@ extern "C" void publish_plan_dependency(address context,WalkVisit visit) on cpu 
     unsafe_position<PlanDependencies>(context).length = plan.length + 1u64;
 }
 
-extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,usize root,
+extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,usize root,usize stride,
     RelationSource source,cfn<u32,address,usize> variable) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
     requires nonzero(source.write) requires nonzero(source.field) requires nonzero(variable)
@@ -327,7 +329,7 @@ extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,
             if (evaluate && reads != 0) { flags |= READS; }
         }
         unsafe_position<Dependencies>(cell(rows,id,size_of<Dependencies>())) =
-            Dependencies(first,dependencies.length,flags);
+            Dependencies(first,dependencies.length,flags,index);
         index += 1u64;
     }
     free(dependencies.frames);
@@ -338,10 +340,25 @@ extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,
         plan_cells(dependencies.length,size_of<usize>()),ready);
     let flags = evaluate ? plan_cells(limits.nodes,1u64) : address();
     let inputs = evaluate ? plan_cells(dependencies.count,size_of<usize>()) : address();
-    return EvaluationPlan(input,work,flags,inputs,ordinary_count);
+    let values = evaluate ? plan_cells(dependencies.count,stride) : address();
+    return EvaluationPlan(input,work,flags,inputs,ordinary_count,values,stride,dependencies.count);
 }
 
-extern "C" void release_relation_plan(EvaluationPlan plan) on cpu {
+
+extern "C" void release_relation_plan(EvaluationPlan plan,cfn<void,address> release) on cpu
+    requires nonzero(release)
+{
+    if (plan.values != address()) {
+        usize id = 0u64;
+        while (id < plan.graph.count) {
+            if ((unsafe_position<u8>(cell(plan.schedule_flags,id,1u64)) & VALUE_LIVE) != u8(0)) {
+                let row = unsafe_position<Dependencies>(cell(plan.graph.rows,id,size_of<Dependencies>()));
+                release(cell(plan.values,row.slot,plan.stride));
+            }
+            id += 1u64;
+        }
+    }
+    free(plan.values);
     free(plan.inputs);
     free(plan.schedule_flags);
     free(plan.work.ready);
@@ -352,7 +369,7 @@ extern "C" void release_relation_plan(EvaluationPlan plan) on cpu {
 }
 
 Dependencies input_row(Input input, usize index) on cpu {
-    return unsafe_position<Dependencies>(cell(input.rows, index, 24u64));
+    return unsafe_position<Dependencies>(cell(input.rows, index, size_of<Dependencies>()));
 }
 
 bool ordinary(Dependencies row) on cpu {
@@ -718,17 +735,23 @@ extern "C" PathEquivalence compare_relation_paths(address context,PathComparison
     return result;
 }
 
-bool round_unchanged(address context, usize count, inout RoundPaths paths, RoundHost host) on cpu
+
+address job_value(EvaluationPlan plan,usize id) on cpu {
+    return cell(plan.values,input_row(plan.graph,id).slot,plan.stride);
+}
+
+bool round_unchanged(EvaluationPlan plan,WalkSlice inputs,address output,inout RoundPaths paths,RoundHost host) on cpu
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
 {
     paths.count = 0u64;
     usize index = 0u64;
-    while (index < count) {
-        if (!collect_round_paths(host.edges(context,index),paths,host.same_source)) { return false; }
+    while (index < inputs.count) {
+        let id = unsafe_position<usize>(cell(inputs.data,index,size_of<usize>()));
+        let edges = host.edges(job_value(plan,id),cell(output,index,plan.stride));
+        if (!collect_round_paths(edges,paths,host.same_source)) { return false; }
         index += 1u64;
     }
 
-    // Each pair borrows the same immutable feedback snapshot until the round returns.
     index = 0u64;
     while (index < paths.count) {
         let pair = unsafe_position<RoundPathPair>(cell(paths.pairs,index,size_of<RoundPathPair>()));
@@ -738,62 +761,88 @@ bool round_unchanged(address context, usize count, inout RoundPaths paths, Round
     return true;
 }
 
-extern "C" void solve_relation(address context, EvaluationPlan schedule, RoundHost host) on cpu
-    requires nonzero(host.bind_inputs) requires nonzero(host.evaluate) requires nonzero(host.observe)
+extern "C" void solve_relation(address context, EvaluationPlan plan, RoundHost host) on cpu
+    requires nonzero(host.initialize) requires nonzero(host.evaluate) requires nonzero(host.observe)
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
-    requires nonzero(host.forget) requires nonzero(host.advance)
+    requires nonzero(host.release) requires nonzero(host.replace) requires nonzero(host.advance)
 {
-    Input input = schedule.graph;
-    Workspace work = schedule.work;
-    address flags = schedule.schedule_flags;
+    let input = plan.graph;
+    let work = plan.work;
+    let flags = plan.schedule_flags;
     mark_read_feedback(input);
     initialize(input,work);
     usize ready = connect(input,work);
-    let inputs = WalkSlice(schedule.inputs,collect_inputs(input,flags,schedule.inputs));
-    host.bind_inputs(context,inputs);
+    let inputs = WalkSlice(plan.inputs,collect_inputs(input,flags,plan.inputs));
+    let next_ids = plan_cells(inputs.count,size_of<usize>());
+    let next_values = plan_cells(inputs.count,plan.stride);
+    usize index = 0u64;
+    while (index < inputs.count) {
+        let id = unsafe_position<usize>(cell(inputs.data,index,size_of<usize>()));
+        host.initialize(job_value(plan,id));
+        unsafe_position<u8>(cell(flags,id,1u64)) |= VALUE_LIVE;
+        index += 1u64;
+    }
+
     RoundPaths paths = RoundPaths(address(),0u64,0u64);
+    usize resolved = 0u64;
     bool initial = true;
     while (true) {
         while (ready != 0u64) {
             ready -= 1u64;
-            usize id = unsafe_position<usize>(cell(work.ready,ready,8u64));
-            host.evaluate(context,id,0);
-            unsafe_position<u8>(cell(flags,id,1u64)) |= RESOLVED_NODE;
+            let id = unsafe_position<usize>(cell(work.ready,ready,8u64));
+            host.evaluate(context,id,0,job_value(plan,id));
+            unsafe_position<u8>(cell(flags,id,1u64)) |= RESOLVED_NODE | VALUE_LIVE;
+            resolved += 1u64;
             publish(work,id,ready,flags,initial);
         }
         if (initial) { fixed_inputs(input,work,flags,inputs); }
 
         usize active = 0u64;
-        usize index = 0u64;
+        index = 0u64;
         while (index < inputs.count) {
-            usize variable = unsafe_position<usize>(cell(inputs.data,index,8u64));
+            let variable = unsafe_position<usize>(cell(inputs.data,index,size_of<usize>()));
             index += 1u64;
             if (initial || (unsafe_position<u8>(cell(flags,variable,1u64)) & FIXED_INPUT) == u8(0)) {
-                host.evaluate(context,variable,1);
+                host.evaluate(context,variable,1,cell(next_values,active,plan.stride));
+                unsafe_position<usize>(cell(next_ids,active,size_of<usize>())) = variable;
                 active += 1u64;
             }
         }
 
-        host.observe(context);
-        if (round_unchanged(context,active,paths,host)) {
+        host.observe(context,resolved,inputs.count,active);
+        if (round_unchanged(plan,WalkSlice(next_ids,active),next_values,paths,host)) {
+            index = 0u64;
+            while (index < active) {
+                host.release(cell(next_values,index,plan.stride));
+                index += 1u64;
+            }
+            free(next_values);
+            free(next_ids);
             free(paths.pairs);
             return;
         }
         index = 0u64;
         while (index < input.count) {
-            usize id = index;
+            let id = index;
             index += 1u64;
             State row = state(work,id);
-            if (row.changes == 0u64 || (unsafe_position<u8>(cell(flags,id,1u64)) & RESOLVED_NODE) == u8(0)) {
-                continue;
-            }
-            host.forget(context,id);
+            let flag = cell(flags,id,1u64);
+            if (row.changes == 0u64 || (unsafe_position<u8>(flag) & VALUE_LIVE) == u8(0)) { continue; }
+            host.release(job_value(plan,id));
+            unsafe_position<u8>(flag) &= ~VALUE_LIVE;
+            resolved -= 1u64;
             row.pending = row.feedback_pending;
             store_state(work,id,row);
             if (row.pending == 0u64) {
                 unsafe_position<usize>(cell(work.ready,ready,8u64)) = id;
                 ready += 1u64;
             }
+        }
+        index = 0u64;
+        while (index < active) {
+            let id = unsafe_position<usize>(cell(next_ids,index,size_of<usize>()));
+            host.replace(job_value(plan,id),cell(next_values,index,plan.stride));
+            index += 1u64;
         }
         host.advance(context);
         initial = false;

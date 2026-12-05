@@ -1274,14 +1274,14 @@ type StoredLocations = BTreeSet<(Arc<address::Origin>, u32)>;
 struct LoopBindings<'a> {
     outer: Option<&'a LoopBindings<'a>>,
     inputs: &'a BTreeMap<LoopInput, usize>,
-    values: &'a BTreeMap<usize, Borrow>,
+    values: relation::PlanValues<'a>,
 }
 
 impl LoopBindings<'_> {
     fn get(&self, input: &LoopInput) -> Option<&Borrow> {
         let mut bindings = Some(self);
         while let Some(scope) = bindings {
-            if let Some(value) = scope.inputs.get(input).and_then(|id| scope.values.get(id)) {
+            if let Some(value) = scope.inputs.get(input).and_then(|id| scope.values.bound(*id)) {
                 return Some(value);
             }
             bindings = scope.outer;

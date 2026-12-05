@@ -1,16 +1,26 @@
 use super::*;
 use bounds::RelationPath;
 use view::{BorrowEdgeGroup, BorrowExpansion, BorrowVisibility, EdgeCombine, Edges};
-use std::{borrow::Cow, ffi::c_void, ptr};
+use std::{borrow::Cow, ffi::c_void, mem::MaybeUninit, ptr};
 
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
 
+const BOUND_NODE: u8 = 8;
+const VALUE_LIVE: u8 = 16;
+
+#[repr(C)]
+struct PlanNode {
+    first: usize,
+    end: usize,
+    flags: u64,
+    slot: usize,
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct PlanInput {
-    rows: Slot,
+    rows: *mut PlanNode,
     dependencies: Borrowed,
     count: usize,
 }
@@ -31,6 +41,9 @@ struct EvaluationPlan {
     schedule_flags: *const u8,
     inputs: Slot,
     ordinary: usize,
+    values: *mut Borrow,
+    stride: usize,
+    value_count: usize,
 }
 
 struct EvaluationGraph(EvaluationPlan);
@@ -45,22 +58,59 @@ impl EvaluationGraph {
         // The evaluated plan owns these flags until the associated query finishes.
         unsafe { std::slice::from_raw_parts(self.0.schedule_flags, self.0.graph.count) }
     }
+
+    fn values(&self) -> PlanValues<'_> {
+        let plan = self.0;
+        // These slices borrow the B plan only inside one read step.
+        unsafe {
+            PlanValues {
+                nodes: std::slice::from_raw_parts(plan.graph.rows, plan.graph.count),
+                flags: self.flags(),
+                values: std::slice::from_raw_parts(plan.values.cast(), plan.value_count),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PlanValues<'a> {
+    nodes: &'a [PlanNode],
+    flags: &'a [u8],
+    values: &'a [MaybeUninit<Borrow>],
+}
+
+impl PlanValues<'_> {
+    fn value(&self, id: usize) -> &Borrow {
+        // A dependency has a Rust value only while its B slot is live.
+        if self.flags[id] & VALUE_LIVE == 0 {
+            panic!("relation dependency {id} has no live value");
+        }
+        unsafe { self.values[self.nodes[id].slot].assume_init_ref() }
+    }
+
+    pub(super) fn bound(&self, id: usize) -> Option<&Borrow> {
+        (self.flags[id] & BOUND_NODE != 0).then(|| self.value(id))
+    }
+}
+
+unsafe extern "C" fn release_value(value: Slot) {
+    unsafe { ptr::drop_in_place(value.cast::<Borrow>()) };
 }
 
 impl Drop for EvaluationGraph {
     fn drop(&mut self) {
-        unsafe { release_relation_plan(self.0) };
+        unsafe { release_relation_plan(self.0, release_value) };
     }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::prepare_relation_plan"]
     fn prepare_relation_plan(
-        graph: Borrowed, limits: WalkLimits, root: usize, source: RelationSource,
+        graph: Borrowed, limits: WalkLimits, root: usize, stride: usize, source: RelationSource,
         variable: unsafe extern "C" fn(Borrowed, usize) -> u32,
     ) -> EvaluationPlan;
     #[link_name = "bootstrap.relation_order::release_relation_plan"]
-    fn release_relation_plan(plan: EvaluationPlan);
+    fn release_relation_plan(plan: EvaluationPlan, release: unsafe extern "C" fn(Slot));
     #[link_name = "bootstrap.relation_order::count_acyclic"]
     fn count_acyclic(input: PlanInput, work: PlanWorkspace) -> usize;
 }
@@ -1971,7 +2021,7 @@ impl Graph {
         let graph = RelationView { base: self, tail: &[], residual: None };
         EvaluationGraph(unsafe {
             prepare_relation_plan(ptr::from_ref(&graph).cast(), graph.limits(), root.unwrap_or(usize::MAX),
-                RelationSource::GRAPH, plan_variable)
+                size_of::<Borrow>(), RelationSource::GRAPH, plan_variable)
         })
     }
     pub(in crate::check) fn selected(&self, root: usize) -> Self {
@@ -2117,18 +2167,15 @@ impl Graph {
         let loop_scopes = self.inputs.iter().filter_map(|(input, &node)| {
             evaluation.function.history.get(&input.level).map(|history| (node, (input.level, history)))
         }).collect::<BTreeMap<_, _>>();
-        let mut graph = self.evaluation_graph(Some(root));
+        let plan = self.evaluation_graph(Some(root));
         let mut solve = RelationSolve {
-            root, graph: self, evaluation, loop_scopes, variables: BTreeMap::new(),
-            values: BTreeMap::new(), next: Vec::new(), memo: BTreeMap::new(), stored: None,
+            root, graph: self, evaluation, loop_scopes, plan: &plan, memo: BTreeMap::new(), stored: None,
         };
-        solve.run(&mut graph);
-        let query = Query {
-            graph: self, variables: &solve.variables, values: &solve.values,
-        };
+        solve.run();
+        let query = Query { graph: self, values: plan.values() };
         let value = query.node(root);
         let residual = std::cell::OnceCell::new();
-        self.rebind(value, &|| residual.get_or_init(|| self.residual(&query, graph.flags())))
+        self.rebind(value, &|| residual.get_or_init(|| self.residual(&query, plan.flags())))
     }
 }
 #[repr(C)]
@@ -2222,13 +2269,14 @@ pub(super) fn equivalent_output_paths(
 
 #[repr(C)]
 struct RoundHost {
-    bind_inputs: unsafe extern "C" fn(Slot, WalkSlice),
-    evaluate: unsafe extern "C" fn(Slot, usize, u32),
-    observe: unsafe extern "C" fn(Slot),
-    edges: unsafe extern "C" fn(Slot, usize) -> RoundEdges,
+    initialize: unsafe extern "C" fn(Slot),
+    evaluate: unsafe extern "C" fn(Slot, usize, u32, Slot),
+    observe: unsafe extern "C" fn(Slot, usize, usize, usize),
+    edges: unsafe extern "C" fn(Borrowed, Borrowed) -> RoundEdges,
     same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
     equivalent_path: unsafe extern "C" fn(&bounds::Clause, &bounds::Clause) -> u32,
-    forget: unsafe extern "C" fn(Slot, usize),
+    release: unsafe extern "C" fn(Slot),
+    replace: unsafe extern "C" fn(Slot, Slot),
     advance: unsafe extern "C" fn(Slot),
 }
 
@@ -2244,35 +2292,37 @@ struct RelationSolve<'graph, 'scope> {
     graph: &'graph Arc<Graph>,
     evaluation: &'scope BorrowEvaluation<'scope>,
     loop_scopes: BTreeMap<usize, (usize, &'scope LoopHistory)>,
-    variables: BTreeMap<usize, Borrow>,
-    values: BTreeMap<usize, Borrow>,
-    next: Vec<(usize, Borrow)>,
+    plan: &'scope EvaluationGraph,
     memo: BTreeMap<(LoopSources, super::EvaluationInput), Borrow>,
     stored: Option<Arc<super::StoredLocations>>,
 }
 
 impl RelationSolve<'_, '_> {
-    fn run(&mut self, graph: &mut EvaluationGraph) {
+    fn run(&mut self) {
         let host = RoundHost {
-            bind_inputs: Self::bind_inputs, evaluate: Self::evaluate, observe: Self::observe,
+            initialize: Self::initialize, evaluate: Self::evaluate, observe: Self::observe,
             edges: Self::edges, same_source: RoundEdges::same_source, equivalent_path: Self::equivalent_path,
-            forget: Self::forget, advance: Self::advance,
+            release: release_value, replace: Self::replace, advance: Self::advance,
         };
-        unsafe { solve_relation(ptr::from_mut(self).cast(), graph.0, host) };
+        let plan = self.plan.0;
+        unsafe { solve_relation(ptr::from_mut(self).cast(), plan, host) };
     }
 
-    unsafe extern "C" fn bind_inputs(context: Slot, inputs: WalkSlice) {
-        let solve = unsafe { &mut *context.cast::<Self>() };
-        // B has filled the input slots and borrows them through this invocation.
-        let ids = unsafe { std::slice::from_raw_parts(inputs.data.cast::<usize>(), inputs.count) };
-        solve.variables.extend(ids.iter().map(|&id| (id, Borrow::default())));
+    unsafe extern "C" fn initialize(destination: Slot) {
+        unsafe { destination.cast::<Borrow>().write(Borrow::default()) };
     }
 
-    unsafe extern "C" fn evaluate(context: Slot, id: usize, input: u32) {
+    unsafe extern "C" fn evaluate(context: Slot, id: usize, input: u32, destination: Slot) {
         let solve = unsafe { &mut *context.cast::<Self>() };
-        let evaluation = solve.evaluation;
+        let value = solve.definition(id, input);
+        unsafe { destination.cast::<Borrow>().write(value) };
+    }
+
+    fn definition(&mut self, id: usize, input: u32) -> Borrow {
+        let evaluation = self.evaluation;
+        let values = self.plan.values();
         let bindings = LoopBindings {
-            outer: evaluation.loop_bindings, inputs: &solve.graph.inputs, values: &solve.variables,
+            outer: evaluation.loop_bindings, inputs: &self.graph.inputs, values,
         };
         let mut scope = BorrowEvaluation {
             function: evaluation.function,
@@ -2281,22 +2331,16 @@ impl RelationSolve<'_, '_> {
             expand_loops: evaluation.expand_loops,
             deferred_reads: evaluation.deferred_reads,
             loop_bindings: Some(&bindings),
-            values: std::mem::take(&mut solve.memo),
-            stored: solve.stored.take(),
+            values: std::mem::take(&mut self.memo),
+            stored: self.stored.take(),
             exit_writes: None,
             stored_paths: super::StoredPaths::Borrowed(evaluation.stored_paths.paths()),
         };
-        let query = Query {
-            graph: solve.graph, variables: &solve.variables, values: &solve.values,
-        };
+        let query = Query { graph: self.graph, values };
         let mut value = query.definition(id, &mut scope);
-        solve.memo = scope.values;
-        solve.stored = scope.stored;
-        if input == 0 {
-            solve.values.insert(id, value);
-            return;
-        }
-        if let Some((level, history)) = solve.loop_scopes.get(&id) {
+        self.memo = scope.values;
+        self.stored = scope.stored;
+        if input != 0 && let Some((level, history)) = self.loop_scopes.get(&id) {
             // A carried source can come from any earlier iteration.
             let bindings = bounds::Clause::scalar_identities(value.sources.paths()).into_iter()
                 .filter(|identity| !match identity {
@@ -2312,10 +2356,10 @@ impl RelationSolve<'_, '_> {
                 .collect();
             value = value.guards_at_call(&bindings);
         }
-        solve.next.push((id, value));
+        value
     }
 
-    unsafe extern "C" fn observe(context: Slot) {
+    unsafe extern "C" fn observe(context: Slot, resolved: usize, previous: usize, active: usize) {
         let solve = unsafe { &*context.cast::<Self>() };
         if let Some(observe) = &solve.evaluation.known.observe {
             use crate::compiler::{AnalysisStorage, BorrowSolveStorage};
@@ -2323,31 +2367,29 @@ impl RelationSolve<'_, '_> {
                 root: solve.root,
                 nodes: AnalysisStorage::vector(&solve.graph.nodes),
                 frames: AnalysisStorage::vector(&solve.graph.frames),
-                resolved: AnalysisStorage::entries::<usize, Borrow>(solve.values.len(), None),
-                previous_inputs: AnalysisStorage::entries::<usize, Borrow>(solve.variables.len(), None),
-                next_inputs: AnalysisStorage::vector(&solve.next),
+                resolved: AnalysisStorage::entries::<(), Borrow>(resolved, Some(solve.plan.0.value_count)),
+                previous_inputs: AnalysisStorage::entries::<(), Borrow>(previous, None),
+                next_inputs: AnalysisStorage::entries::<usize, Borrow>(active, Some(previous)),
             });
         }
     }
 
-    unsafe extern "C" fn edges(context: Slot, index: usize) -> RoundEdges {
-        let solve = unsafe { &*context.cast::<Self>() };
-        let (id, value) = &solve.next[index];
-        RoundEdges::borrow(&solve.variables[id].sources, &value.sources)
+    unsafe extern "C" fn edges(before: Borrowed, after: Borrowed) -> RoundEdges {
+        let before = unsafe { &*before.cast::<Borrow>() };
+        let after = unsafe { &*after.cast::<Borrow>() };
+        RoundEdges::borrow(&before.sources, &after.sources)
     }
 
     unsafe extern "C" fn equivalent_path(left: &bounds::Clause, right: &bounds::Clause) -> u32 {
         u32::from(right.equivalent(left))
     }
 
-    unsafe extern "C" fn forget(context: Slot, id: usize) {
-        let solve = unsafe { &mut *context.cast::<Self>() };
-        solve.values.remove(&id);
+    unsafe extern "C" fn replace(previous: Slot, next: Slot) {
+        drop(unsafe { previous.cast::<Borrow>().replace(next.cast::<Borrow>().read()) });
     }
 
     unsafe extern "C" fn advance(context: Slot) {
         let solve = unsafe { &mut *context.cast::<Self>() };
-        solve.variables.extend(std::mem::take(&mut solve.next));
         solve.memo.clear();
         solve.stored = None;
     }
@@ -2910,12 +2952,11 @@ impl ReadHistoryWrite<'_, '_, '_> {
 
 struct Query<'g> {
     graph: &'g Arc<Graph>,
-    variables: &'g BTreeMap<usize, Borrow>,
-    values: &'g BTreeMap<usize, Borrow>,
+    values: PlanValues<'g>,
 }
 impl<'g> Query<'g> {
     fn node(&self, id: usize) -> &Borrow {
-        self.variables.get(&id).unwrap_or_else(|| &self.values[&id])
+        self.values.value(id)
     }
 
     fn definition(&self, id: usize, evaluation: &mut BorrowEvaluation<'_>) -> Borrow {
