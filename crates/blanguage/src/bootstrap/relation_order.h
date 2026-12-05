@@ -116,6 +116,8 @@ struct RelationSelection {
     WalkSlice nodes;
     WalkSlice frames;
     usize root;
+    WalkSlice node_indices;
+    address frame_indices;
 };
 
 struct RelationOutput {

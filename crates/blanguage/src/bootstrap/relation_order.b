@@ -194,13 +194,18 @@ void free_reach_work(ReachWork work) on cpu {
     free(work.nodes.data);
 }
 
-WalkSlice reachable_ids(ReachMarks marks) on cpu {
+WalkSlice reachable_ids(ReachMarks marks, usize root, address indices) on cpu {
     address data = plan_cells(marks.count,size_of<usize>());
     usize id = 0u64;
     usize count = 0u64;
     while (id < marks.width) {
         if (unsafe_position<u8>(cell(marks.data,id,1u64)) != u8(0)) {
             unsafe_position<usize>(cell(data,count,size_of<usize>())) = id;
+            if (indices != address()) {
+                // Zero marks an absent ID. A selected root precedes the original order.
+                let index = id == root ? 0u64 : count + usize(id < root && root != WALK_END);
+                unsafe_position<usize>(cell(indices,id,size_of<usize>())) = index + 1u64;
+            }
             count += 1u64;
         }
         id += 1u64;
@@ -227,13 +232,17 @@ extern "C" RelationSelection reachable_relation(address graph,WalkLimits limits,
 {
     ReachWork work = reach_work(limits);
     traverse_reachable(graph,address(),work,root,0,source,c_function(ignore_reachable));
-    WalkSlice nodes = reachable_ids(work.nodes);
-    WalkSlice frames = with_frames != 0 ? reachable_ids(work.frames) : WalkSlice(address(),0u64);
+    let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();
+    let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
+    let nodes = reachable_ids(work.nodes,root,node_indices);
+    let frames = with_frames != 0 ? reachable_ids(work.frames,WALK_END,frame_indices) : WalkSlice(address(),0u64);
     free_reach_work(work);
-    return RelationSelection(nodes,frames,root);
+    return RelationSelection(nodes,frames,root,WalkSlice(node_indices,limits.nodes),frame_indices);
 }
 
 extern "C" void release_reachable(RelationSelection selection) on cpu {
+    free(selection.frame_indices);
+    free(selection.node_indices.data);
     free(selection.frames.data);
     free(selection.nodes.data);
 }
@@ -607,41 +616,29 @@ usize old_id(WalkSlice ids, usize index) on cpu {
     return unsafe_position<usize>(cell(ids.data,index,8u64));
 }
 
-usize rank_of(WalkSlice ids, usize id) on cpu {
-    usize first = 0u64;
-    usize end = ids.count;
-    while (first < end) {
-        usize middle = first + (end - first) / 2u64;
-        if (old_id(ids,middle) < id) {
-            first = middle + 1u64;
-        } else {
-            end = middle;
-        }
-    }
-    return first < ids.count && old_id(ids,first) == id ? first : WALK_END;
+usize selected_index(address indices, usize id) on cpu {
+    return unsafe_position<usize>(cell(indices,id,size_of<usize>()));
 }
 
 extern "C" usize compact_index(RelationSelection selection, usize id) on cpu {
-    if (id == selection.root) { return 0u64; }
-    usize rank = rank_of(selection.nodes,id);
-    if (rank == WALK_END) { return rank; }
-    return id < selection.root ? rank + 1u64 : rank;
+    if (id >= selection.node_indices.count) { return WALK_END; }
+    let index = selected_index(selection.node_indices.data,id);
+    return index == 0u64 ? WALK_END : index - 1u64;
 }
 
-
 struct RelationIndices {
-    RelationSelection selection;
+    address nodes;
+    address frames;
     RelationOffsets offsets;
-    bool compacted;
 };
 
 usize relation_node_index(RelationIndices map, usize id) on cpu {
-    return map.compacted ? compact_index(map.selection,id) : map.offsets.nodes + id;
+    return map.offsets.nodes + (map.nodes == address() ? id : selected_index(map.nodes,id) - 1u64);
 }
 
 usize relation_frame_index(RelationIndices map, usize id) on cpu {
     if (id == WALK_END) { return map.offsets.prefix; }
-    return map.compacted ? rank_of(map.selection.frames,id) : map.offsets.frames + id;
+    return map.offsets.frames + (map.frames == address() ? id : selected_index(map.frames,id) - 1u64);
 }
 
 void transfer_node(address graph, address destination, RelationIndices map, usize id,
@@ -686,7 +683,8 @@ extern "C" void compact(address graph, address destination, RelationSelection se
     requires nonzero(output.node) requires nonzero(output.edge)
     requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
 {
-    RelationIndices map = RelationIndices(selection,RelationOffsets(0u64,0u64,WALK_END),true);
+    RelationIndices map = RelationIndices(selection.node_indices.data,selection.frame_indices,
+        RelationOffsets(0u64,0u64,WALK_END));
     transfer_node(graph,destination,map,selection.root,bindings,source,output);
     usize index = 0u64;
     while (index < selection.nodes.count) {
@@ -710,8 +708,7 @@ extern "C" usize import_relation(address graph, address destination, usize root,
     requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
     requires nonzero(bind_inputs)
 {
-    WalkSlice empty = WalkSlice(unsafe_address(0u64),0u64);
-    RelationIndices map = RelationIndices(RelationSelection(empty,empty,0u64),offsets,false);
+    RelationIndices map = RelationIndices(address(),address(),offsets);
     usize index = 0u64;
     while (index < frames) {
         transfer_frame(graph,destination,map,index,address(),source,output);

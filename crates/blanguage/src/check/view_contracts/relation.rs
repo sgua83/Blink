@@ -373,6 +373,8 @@ struct RelationSelection {
     nodes: WalkSlice,
     frames: WalkSlice,
     root: usize,
+    node_indices: WalkSlice,
+    frame_indices: Borrowed,
 }
 
 #[repr(C)]
