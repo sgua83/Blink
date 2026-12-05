@@ -18,7 +18,7 @@ required-features = ["compiler"]
 path = "../blanguage/src/main.rs"
 
 [dependencies]
-serde_json = { version = "1", optional = true }
+blink-plugin = { path = "../blink-plugin", optional = true }
 blanguage = { path = "../blanguage", default-features = false }
 
 [build-dependencies]
@@ -27,5 +27,5 @@ blanguage = { path = "../blanguage", optional = true }
 [features]
 default = ["compiler"]
 compiler = ["dep:blanguage", "blanguage/compiler", "gpu-library"]
-gpu-library = ["dep:serde_json"]
+gpu-library = ["dep:blink-plugin"]
 installed = ["blanguage/installed"]

@@ -15,7 +15,7 @@ name = "blcompute"
 version = "0.1.0"
 dependencies = [
  "blanguage",
- "serde_json",
+ "blink-plugin",
 ]
 
 [[package]]
@@ -23,6 +23,14 @@ name = "blink-linker"
 version = "0.1.0"
 dependencies = [
  "blanguage",
+ "blink-plugin",
+]
+
+[[package]]
+name = "blink-plugin"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

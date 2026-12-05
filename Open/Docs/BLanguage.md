@@ -1417,7 +1417,7 @@ u32 main() on cpu {
 装入信任边界与原生 DLL 相同。实际设备能力、接口要求和资源寿命由映像与运行库处理。兼容机器可分发同一份 `.bll`。Rust 运行库可使用 `blcompute/gpu-library` 的 `gpu_plugin::load` 选定映像，在 `Device` 上沿原有绑定执行。
 ### 编译与链接的独立边界
 
-Windows 工具包中的 blink.exe 在同目录装入 blinklinker.dll，构成独立链接工具入口。打包工具按同一安装目录交付这两项。
+Windows 工具包中的 bin/blink.exe 读取安装根的 Plugins/BlinkLinker/plugin.blplugin，按其声明装入插件中的 BlinkLinker.dll。该包与 GPU 库使用同一 Blink 插件描述标准。
 
 `bc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>]` 只输出 Windows x64 COFF 目标文件；普通应用默认选择 main，`--program` 选择具体算法入口。目标文件保存已经生成的机器码、SPIR-V、符号、标准地址重定位及必要的静态运行库代码，不保存待编译的实现源码或值IR；独立模块携带其公开.h接口。
 

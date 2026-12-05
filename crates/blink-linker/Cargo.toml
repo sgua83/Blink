@@ -13,4 +13,5 @@ name = "blink"
 path = "src/main.rs"
 
 [dependencies]
+blink-plugin = { path = "../blink-plugin" }
 blanguage = { path = "../blanguage" }
