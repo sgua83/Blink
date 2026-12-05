@@ -1,5 +1,25 @@
 module spirv.scan_roles;
 
+ScanOperation scan_operation(View operation) on cpu {
+    u32 kind = operation.tag;
+    if (kind == 1) { return ScanOperation(EntryOperation::Reduce, 0u64); }
+    if (kind == 2) { return ScanOperation(EntryOperation::CustomReduce, 0u64); }
+    if (kind == 3) { return ScanOperation(EntryOperation::CustomScan, 0u64); }
+    if (kind == 4) { return ScanOperation(EntryOperation::CustomSegmented, 0u64); }
+    if (kind == 5) { return ScanOperation(EntryOperation::Segmented, 0u64); }
+    if (kind == 6) { return ScanOperation(EntryOperation::Scan, 0u64); }
+    if (kind == 7) { return ScanOperation(EntryOperation::Compact, 0u64); }
+    if (kind == 8) { return ScanOperation(EntryOperation::Sort, operation.second.count); }
+    return ScanOperation(EntryOperation::Map, 0u64);
+}
+
+extern "C" StageScan stage_scan(Node operation, u32 selected, u32 count, u32 fixed, Host host) on cpu
+    requires nonzero(host.inspect) {
+    ScanOperation scan = scan_operation(host.inspect(operation));
+    return StageScan(ScanShape(scan.kind, selected, count, fixed, SHADER_SCAN_WIDTH), scan.sort_keys);
+}
+
+
 extern "C" u32 histogram_count(u32 count, u32 width) on cpu requires nonzero(width) {
     u32 groups = count / width + u32(count % width != 0);
     return max(groups, 1) * 16;

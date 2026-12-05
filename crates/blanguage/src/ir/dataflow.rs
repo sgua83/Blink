@@ -25,7 +25,7 @@ impl Node {
     fn of<T>(value: &T, kind: Kind) -> Self { Self { data: ptr::from_ref(value).cast(), kind } }
     pub(crate) fn call(value: &Call) -> Self { Self::of(value, Kind::Call) }
     pub(crate) fn ty(value: &Ty) -> Self { Self::of(value, Kind::Type) }
-    pub(super) fn runtime_operation(value: &Operation<ReductionLayout>) -> Self {
+    pub(crate) fn runtime_operation(value: &Operation<ReductionLayout>) -> Self {
         Self::of(value, Kind::RuntimeOperation)
     }
     pub(crate) fn operation(value: &Operation) -> Self { Self::of(value, Kind::Operation) }
@@ -969,14 +969,6 @@ mod compiler {
 
     fn atomic64_flags(flags: u32) -> (bool, bool) { (flags & 1 != 0, flags & 2 != 0) }
 
-    unsafe extern "C" {
-        #[link_name = "bootstrap.shader_requirements::shader_pages_fit"]
-        fn b_shader_pages_fit(buffers: Span, bytes: u32, host: Host) -> u32;
-    }
-
-    pub(crate) fn shader_pages_fit(program: &Program, bytes: u32) -> bool {
-        unsafe { b_shader_pages_fit(Span::slice(&program.buffers), bytes, HOST) != 0 }
-    }
 }
 
 #[cfg(feature = "compiler")]

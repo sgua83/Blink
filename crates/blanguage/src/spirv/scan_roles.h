@@ -1,4 +1,5 @@
 module spirv.scan_roles;
+import codec.ir_dataflow;
 
 enum EntryOperation : u32 {
     Map = 0; Reduce = 1; Scan = 2; Segmented = 3; Compact = 4;
@@ -6,6 +7,14 @@ enum EntryOperation : u32 {
 };
 
 struct ScanShape { EntryOperation operation; u32 selected; u32 count; u32 fixed; u32 width; };
+const u32 SHADER_SCAN_WIDTH = 64;
+struct ScanOperation { EntryOperation kind; usize sort_keys; };
+ScanOperation scan_operation(View operation) on cpu;
+
+struct StageScan { ScanShape shape; usize sort_keys; };
+extern "C" StageScan stage_scan(Node operation, u32 selected, u32 count, u32 fixed, Host host) on cpu
+    requires nonzero(host.inspect);
+
 enum ScanShader : u32 { Summary = 0; Terminal = 1; Both = 2; };
 struct ScanRoles { ScanShader root; ScanShader tail; };
 

@@ -1529,11 +1529,6 @@ pub(crate) struct ExecutionBuffers {
     pub(crate) indirect: usize,
     pub(crate) auxiliary: usize,
 }
-#[cfg(feature = "compiler")]
-impl ExecutionBuffers {
-    pub(crate) fn selection(self) -> usize { self.indirect + 1 }
-    pub(crate) fn scan_source(self) -> usize { self.indirect + 2 }
-}
 impl Program {
     pub(crate) fn write_regions(&self) -> BTreeMap<usize, BTreeSet<(u32, u32)>> {
         Self::stage_write_regions(&self.stages)

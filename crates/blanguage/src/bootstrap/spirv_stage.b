@@ -1,5 +1,7 @@
 module bootstrap.spirv_stage;
 
+const u32 N_EXECUTION_BUFFER = 20;
+
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize size) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
@@ -115,13 +117,14 @@ bool record_stage_shader(inout ShaderStageProduct product, StageEntrySink sink,
 bool emit_stage_entry(inout ShaderStageProduct product, StageEntrySink sink, EntryPass pass,
     EntryOutput output, EntryKernel kernel, TextureSampling textures,
     u32 flags, usize parameter, u32 word) on cpu
-    requires nonzero(sink.emit) requires nonzero(sink.prepare) {
-    ShaderPass pass_shape = shader_pass(pass, parameter, word);
+    requires nonzero(sink.pass) requires nonzero(sink.emit) requires nonzero(sink.prepare) {
+    ShaderPass pass_shape = sink.pass(pass, parameter, word);
     if (kernel.prepare) { sink.prepare(sink.context, pass_shape, kernel.slot); }
     return record_stage_shader(product, sink, StageEntryRequest(pass_shape, flags), output, kernel.slot, textures);
 }
 
-StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared) on cpu {
+StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared, cfn<ShaderPass,EntryPass,usize,u32> shader_pass) on cpu
+    requires nonzero(shader_pass) {
     EntryPass pass = EntryPass::SortGather;
     u32 flags = shared | ENTRY_SUMMARY;
     usize parameter = 0u64;
@@ -149,7 +152,7 @@ StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared) on 
 
 bool emit_planned_stage(inout ShaderStageProduct product, StageEntryInput input, StageEntries entries,
     ScanRoles roles, bool single_group, StageEntrySink sink, TextureSampling textures) on cpu
-    requires nonzero(sink.emit) requires nonzero(sink.prepare) {
+    requires nonzero(sink.pass) requires nonzero(sink.emit) requires nonzero(sink.prepare) {
     bool custom = entries.original_main == 0;
     u32 shared = custom ? 0 : ENTRY_SHARED_FACTS;
     u32 summary = shared | ENTRY_SUMMARY;
@@ -157,7 +160,7 @@ bool emit_planned_stage(inout ShaderStageProduct product, StageEntryInput input,
     bool selected = entries.dispatch == 2;
     usize index = 0u64;
     while (index < entries.sort_passes) {
-        StageEntryRequest request = sort_stage_entry(index, roles, shared);
+        StageEntryRequest request = sort_stage_entry(index, roles, shared, sink.pass);
         if (!record_stage_shader(product, sink, request, EntryOutput::Additional, StageKernelSlot::Original, textures)) { return false; }
         index += 1u64;
     }
@@ -219,10 +222,13 @@ bool emit_planned_stage(inout ShaderStageProduct product, StageEntryInput input,
     return true;
 }
 
-extern "C" void emit_stage_product(StageEntryInput input, StageEntrySink sink) on cpu
-    requires nonzero(sink.prepare) requires nonzero(sink.emit)
+extern "C" void emit_stage_product(StageDescriptor stage, StageEntrySink sink) on cpu
+    requires nonzero(sink.pass) requires nonzero(sink.prepare) requires nonzero(sink.emit)
     requires nonzero(sink.texture) requires nonzero(sink.complete)
-    requires nonzero(input.shape.width) requires nonzero(input.textures.declaration) {
+    requires nonzero(stage.textures.declaration) {
+    ScanShape shape = ScanShape(stage.route.operation, stage.selection.present, stage.capacity.word, stage.capacity.present, SHADER_SCAN_WIDTH);
+    StageEntryInput input = StageEntryInput(shape, stage.prefix.present, stage.route.root_add, stage.route.sort_keys,
+        stage.prefix.binding, stage.prefix.word, stage.workgroup_width, stage.textures);
     StageEntries entries = stage_entries(input.shape.operation, input.shape.selected,
         input.prefix, input.root_add, input.keys);
     ScanRoles roles = scan_roles(input.shape);
@@ -263,4 +269,71 @@ extern "C" void emit_stage_product(StageEntryInput input, StageEntrySink sink) o
         name = StageFinishName(address_of(root_add[0]), 8u64);
     }
     sink.complete(sink.context, address_of(product), u32(complete), name);
+}
+
+
+View buffer_length(Span buffers, usize index, Host host) on cpu requires nonzero(host.inspect) {
+    SpanIndex source = SpanIndex(buffers, index);
+    return host.inspect(Node(address_of(source), N_LENGTH_BUFFER));
+}
+
+extern "C" StageRoute stage_route(Node operation, Span buffers, Host host) on cpu
+    requires nonzero(host.inspect) {
+    View value = host.inspect(operation);
+    ScanOperation scan = scan_operation(value);
+    EntryOperation kind = scan.kind;
+    u32 words = 1;
+    u32 root = 0;
+    if (kind == EntryOperation::Reduce || kind == EntryOperation::Scan || kind == EntryOperation::Segmented) {
+        words = u32((host.inspect(value.left).a + 3u64) / 4u64);
+        if (kind == EntryOperation::Scan) {
+            View target = host.inspect(node_at(buffers, value.b, N_EXECUTION_BUFFER));
+            bool segmented = value.second.count != 0u64;
+            root = u32(segmented || value.d != 0u64 || target.a != u64(words) * 4u64);
+            words += u32(segmented);
+        } else if (kind == EntryOperation::Segmented) { words += 2; }
+    } else if (kind == EntryOperation::CustomReduce || kind == EntryOperation::CustomScan
+        || kind == EntryOperation::CustomSegmented) {
+        words = u32((host.inspect(value.left).b + 3u64) / 4u64);
+        if (kind == EntryOperation::CustomScan) {
+            View length = buffer_length(buffers, value.a, host);
+            root = u32(length.tag == 0 || length.a > u64(SHADER_SCAN_WIDTH));
+            words += u32(value.second.count != 0u64);
+        } else if (kind == EntryOperation::CustomSegmented) { words += 2; }
+    }
+    return StageRoute(kind, words, root, scan.sort_keys);
+}
+
+extern "C" GpuStageStatus gpu_stage_status(Span buffers, usize stages, u32 page_bytes, u32 cpu, Host host) on cpu
+    requires nonzero(host.inspect) {
+    if (cpu != 0) { return GpuStageStatus::CpuProgram; }
+    if (stages != 0u64 && shader_pages_fit(buffers, page_bytes, host) == 0) { return GpuStageStatus::PageWidth; }
+    return GpuStageStatus::Ready;
+}
+
+extern "C" ShaderAssemblyResult assemble_entry_shader(ShaderStageInput input, read ShaderCodeRequirements facts,
+    ShaderAssemblySource source, ShaderOutput output,
+    cfn<ShaderAssemblyResult,ShaderAssemblyInput,address,ShaderAssemblySource,ShaderOutput> assemble) on cpu
+    requires nonzero(assemble) requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
+    requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
+    requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
+    requires nonzero(source.component) requires nonzero(output.reserve) {
+    StageFeatures features = input.features;
+    ShaderModuleRequest request = ShaderModuleRequest(u32(input.route.operation), input.pass.kind, input.selection.present,
+        input.route.summary_words, SHADER_SCAN_WIDTH, input.pass.numeric, features.float64, features.integer8, features.integer16,
+        features.acceleration, input.position_fetch, features.descriptor_indexing);
+    ShaderCount capacity = input.capacity;
+    if (input.pass.arguments == 0) { capacity = ShaderCount(0u64, 0, 0); }
+    ShaderDomainSource domain = ShaderDomainSource(input.domain, input.prefix, input.selection,
+        capacity.word, capacity.present, features.buffers.indirect, features.buffers.auxiliary,
+        features.buffers.indirect + 1u64, features.buffers.indirect + 2u64, input.segment_count.binding, input.segment_count.word);
+    ShaderTileLayout tile = input.tile;
+    if (tile.present != 0 && input.pass.kind == EntryPass::Main) {
+        tile.scratch_words = tile_scratch_bytes(tile.width, input.storage.code.parts[0],
+            input.storage.register_types, source.locals.ir) / 4u64;
+    }
+    ShaderAssemblyInput shader = ShaderAssemblyInput(request, input.pass, domain, tile, input.paging,
+        input.storage, input.operation, input.custom_kernel, input.buffers, input.textures, input.accelerations,
+        input.uniform_bytes, input.publishes_summary);
+    return assemble(shader, address_of(facts), source, output);
 }
