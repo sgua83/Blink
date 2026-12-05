@@ -202,7 +202,7 @@ void schedule_read_block(address input,address output,address scratch,Span write
   View inst=host.ir.inspect(node);
   u32 tag=inst.tag;
   if(tag==OP_TEXTURE_SAMPLE){
-   usize registers=host.sample(input);
+   usize registers=host.sample(input,inst);
    reserve_reads(unsafe_position<ReadScratch>(scratch).producers,registers,size_of<usize>(),READ_HEAP_ZERO);
    continue;
   }
@@ -235,7 +235,8 @@ void schedule_read_block(address input,address output,address scratch,Span write
     // A child borrows the emptied scheduler after the parent finishes every producer.
     read_finish(output,scratch,host);
     if(tag==OP_BRANCH||tag==OP_LOOP_VALUE||tag==OP_SCOPE){
-     node=host.children(input,scratch);
+     u32 count=tag==OP_SCOPE ? 1 : 2;
+     node=host.children(input,scratch,ReadChildren(tag,count,inst.a,inst.first,inst.second));
     }
    }
    bool owned=record_read_output(output,node,host.materialize_prefix);
@@ -283,4 +284,12 @@ extern "C" bool place_reads(address input,address pending,Span original,Span wri
  release_reads(scratch.locals.storage);
  release_reads(scratch.pending.storage);
  return output.owned;
+}
+
+extern "C" bool place_read_children(address context, address scratch, ReadChildren children,
+    cfn<bool,address,address,u32,Span> place) on cpu requires nonzero(place) {
+    bool first = place(context, scratch, 0, children.first);
+    if (children.count == 1) { return first; }
+    bool second = place(context, scratch, 1, children.second);
+    return first || second;
 }

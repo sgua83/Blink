@@ -4531,88 +4531,93 @@ u64 texture_texel_at(u64 at, Span coordinates, ScalarValueHost values, u32 texel
 struct SampleCursor { u64 next; SampleBlock block; };
 struct SampleBuilder { SampleHost storage; address cursor; };
 
-u64 sample_next(SampleBuilder host) on cpu {
+address sample_target(SampleBuilder host, SampleBlock block) on cpu {
+    return node_at(host.storage.blocks, u64(u32(block)), N_INSTRUCTION).data;
+}
+
+u64 sample_register(SampleBuilder host, BuiltinScalar scalar) on cpu requires nonzero(host.storage.register) {
     u64 dst = unsafe_position<SampleCursor>(host.cursor).next;
     unsafe_position<SampleCursor>(host.cursor).next = dst + 1u64;
+    host.storage.register(host.storage.context, u8(u32(scalar)));
     return dst;
 }
 
-u64 color_emit(SampleBuilder host, SampleOp op, BuiltinScalar scalar, u64 a, u64 b, u64 c) on cpu
-    requires nonzero(host.storage.instruction) {
-    u64 dst = sample_next(host);
-    SampleBlock block = unsafe_position<SampleCursor>(host.cursor).block;
-    host.storage.instruction(host.storage.context, SampleInstruction(block, op, dst, a, b, c, u8(u32(scalar)), 1));
+u64 color_emit(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 a, u64 b, u64 c) on cpu
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    u64 dst = sample_register(host, scalar);
+    address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
+    host.storage.instruction(host.storage.context, output, SampleInstruction(opcode, dst, a, b, c, u8(u32(scalar))));
     return dst;
 }
 
-u64 color_op(SampleBuilder host, SampleOp op, BuiltinScalar scalar, u64 a, u64 b) on cpu
+u64 color_op(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 a, u64 b) on cpu
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    return color_emit(host, opcode, scalar, a, b, 0u64);
+}
+
+void color_write(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 dst, u64 source) on cpu
     requires nonzero(host.storage.instruction) {
-    return color_emit(host, op, scalar, a, b, 0u64);
+    address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
+    host.storage.instruction(host.storage.context, output, SampleInstruction(opcode, dst, source, 0u64, 0u64, u8(u32(scalar))));
 }
 
-void color_write(SampleBuilder host, SampleOp op, BuiltinScalar scalar, u64 dst, u64 source) on cpu
-    requires nonzero(host.storage.instruction) {
-    SampleBlock block = unsafe_position<SampleCursor>(host.cursor).block;
-    host.storage.instruction(host.storage.context, SampleInstruction(block, op, dst, source, 0u64, 0u64, u8(u32(scalar)), 0));
+u64 color_word(SampleBuilder host, u32 bits) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    return color_op(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::U32, u64(bits), 0u64);
 }
 
-u64 color_word(SampleBuilder host, u32 bits) on cpu requires nonzero(host.storage.instruction) {
-    return color_op(host, SampleOp::Constant, BuiltinScalar::U32, u64(bits), 0u64);
-}
-
-u64 color_float(SampleBuilder host, f32 value) on cpu requires nonzero(host.storage.instruction) {
-    return color_op(host, SampleOp::Constant, BuiltinScalar::F32, u64(bitcast_u32(value)), 0u64);
+u64 color_float(SampleBuilder host, f32 value) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    return color_op(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::F32, u64(bitcast_u32(value)), 0u64);
 }
 
 u64 color_select(SampleBuilder host, u64 condition, u64 yes, u64 no, BuiltinScalar scalar) on cpu
-    requires nonzero(host.storage.instruction) {
-    return color_emit(host, SampleOp::Select, scalar, condition, yes, no);
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    return color_emit(host, SampleOpcode(OP_SELECT_VALUE, 0), scalar, condition, yes, no);
 }
 
-u64 color_srgb(SampleBuilder host, u64 value) on cpu requires nonzero(host.storage.instruction) {
+u64 color_srgb(SampleBuilder host, u64 value) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
     u64 threshold = color_float(host, 0.04045);
-    u64 low = color_op(host, SampleOp::LessEqual, BuiltinScalar::Bool, value, threshold);
+    u64 low = color_op(host, SampleOpcode(OP_BINARY, 11), BuiltinScalar::Bool, value, threshold);
     u64 divisor = color_float(host, 12.92);
-    u64 linear = color_op(host, SampleOp::Divide, BuiltinScalar::F32, value, divisor);
+    u64 linear = color_op(host, SampleOpcode(OP_BINARY, 3), BuiltinScalar::F32, value, divisor);
     u64 offset = color_float(host, 0.055);
     u64 scale = color_float(host, 1.055);
     u64 exponent = color_float(host, 2.4);
-    u64 shifted = color_op(host, SampleOp::FloatAdd, BuiltinScalar::F32, value, offset);
-    u64 unit = color_op(host, SampleOp::Divide, BuiltinScalar::F32, shifted, scale);
-    u64 curve = color_op(host, SampleOp::Power, BuiltinScalar::F32, unit, exponent);
+    u64 shifted = color_op(host, SampleOpcode(OP_BINARY, 0), BuiltinScalar::F32, value, offset);
+    u64 unit = color_op(host, SampleOpcode(OP_BINARY, 3), BuiltinScalar::F32, shifted, scale);
+    u64 curve = color_op(host, SampleOpcode(OP_MATH, 4), BuiltinScalar::F32, unit, exponent);
     return color_select(host, low, linear, curve, BuiltinScalar::F32);
 }
 
 u64 color_unsigned_float(SampleBuilder host, u64 value, u32 mantissa_bits, u32 mask) on cpu
-    requires nonzero(host.storage.instruction) {
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
     u64 shift = color_word(host, mantissa_bits);
-    u64 exponent = color_op(host, SampleOp::ShiftRight, BuiltinScalar::U32, value, shift);
-    u64 fraction = color_op(host, SampleOp::And, BuiltinScalar::U32, value, color_word(host, mask));
+    u64 exponent = color_op(host, SampleOpcode(OP_BINARY, 17), BuiltinScalar::U32, value, shift);
+    u64 fraction = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, value, color_word(host, mask));
     shift = color_word(host, 23 - mantissa_bits);
-    u64 payload = color_op(host, SampleOp::ShiftLeft, BuiltinScalar::U32, fraction, shift);
-    u64 biased = color_op(host, SampleOp::IntegerAdd, BuiltinScalar::U32, exponent, color_word(host, 112));
+    u64 payload = color_op(host, SampleOpcode(OP_BINARY, 16), BuiltinScalar::U32, fraction, shift);
+    u64 biased = color_op(host, SampleOpcode(OP_BINARY, 4), BuiltinScalar::U32, exponent, color_word(host, 112));
     shift = color_word(host, 23);
-    biased = color_op(host, SampleOp::ShiftLeft, BuiltinScalar::U32, biased, shift);
-    u64 normal = color_op(host, SampleOp::Or, BuiltinScalar::U32, biased, payload);
-    u64 special = color_op(host, SampleOp::Equal, BuiltinScalar::Bool, exponent, color_word(host, 31));
-    u64 exceptional = color_op(host, SampleOp::Or, BuiltinScalar::U32, color_word(host, 0x7f800000), payload);
+    biased = color_op(host, SampleOpcode(OP_BINARY, 16), BuiltinScalar::U32, biased, shift);
+    u64 normal = color_op(host, SampleOpcode(OP_BINARY, 14), BuiltinScalar::U32, biased, payload);
+    u64 special = color_op(host, SampleOpcode(OP_BINARY, 7), BuiltinScalar::Bool, exponent, color_word(host, 31));
+    u64 exceptional = color_op(host, SampleOpcode(OP_BINARY, 14), BuiltinScalar::U32, color_word(host, 0x7f800000), payload);
     u64 bits = color_select(host, special, exceptional, normal, BuiltinScalar::U32);
-    u64 converted = color_op(host, SampleOp::Bitcast, BuiltinScalar::F32, bits, 0u64);
-    u64 integer = color_op(host, SampleOp::Cast, BuiltinScalar::F32, fraction, 0u64);
+    u64 converted = color_op(host, SampleOpcode(OP_UNARY, 5), BuiltinScalar::F32, bits, 0u64);
+    u64 integer = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, fraction, 0u64);
     f32 scale = bitcast_f32((127 - 14 - mantissa_bits) << 23);
-    u64 subnormal = color_op(host, SampleOp::Multiply, BuiltinScalar::F32, integer, color_float(host, scale));
-    u64 tiny = color_op(host, SampleOp::Equal, BuiltinScalar::Bool, exponent, color_word(host, 0));
+    u64 subnormal = color_op(host, SampleOpcode(OP_BINARY, 2), BuiltinScalar::F32, integer, color_float(host, scale));
+    u64 tiny = color_op(host, SampleOpcode(OP_BINARY, 7), BuiltinScalar::Bool, exponent, color_word(host, 0));
     return color_select(host, tiny, subnormal, converted, BuiltinScalar::F32);
 }
 
-u64 color_binary16(SampleBuilder host, u64 raw) on cpu requires nonzero(host.storage.instruction) {
-    u64 fraction = color_op(host, SampleOp::And, BuiltinScalar::U32, raw, color_word(host, 0x7fff));
+u64 color_binary16(SampleBuilder host, u64 raw) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    u64 fraction = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, raw, color_word(host, 0x7fff));
     u64 magnitude = color_unsigned_float(host, fraction, 10, 0x3ff);
-    u64 bits = color_op(host, SampleOp::Bitcast, BuiltinScalar::U32, magnitude, 0u64);
-    u64 sign = color_op(host, SampleOp::And, BuiltinScalar::U32, raw, color_word(host, 0x8000));
-    sign = color_op(host, SampleOp::ShiftLeft, BuiltinScalar::U32, sign, color_word(host, 16));
-    bits = color_op(host, SampleOp::Or, BuiltinScalar::U32, bits, sign);
-    return color_op(host, SampleOp::Bitcast, BuiltinScalar::F32, bits, 0u64);
+    u64 bits = color_op(host, SampleOpcode(OP_UNARY, 5), BuiltinScalar::U32, magnitude, 0u64);
+    u64 sign = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, raw, color_word(host, 0x8000));
+    sign = color_op(host, SampleOpcode(OP_BINARY, 16), BuiltinScalar::U32, sign, color_word(host, 16));
+    bits = color_op(host, SampleOpcode(OP_BINARY, 14), BuiltinScalar::U32, bits, sign);
+    return color_op(host, SampleOpcode(OP_UNARY, 5), BuiltinScalar::F32, bits, 0u64);
 }
 
 u64 color_result(address result, u32 channel) on cpu {
@@ -4620,12 +4625,12 @@ u64 color_result(address result, u32 channel) on cpu {
 }
 
 void texture_color(TextureColor format, u64 raw, address result, SampleBuilder host) on cpu
-    requires nonzero(host.storage.instruction) {
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
     if (format == TextureColor::Srgb) {
         for (channel in 0..3) {
             u64 dst = color_result(result, channel);
             u64 value = color_srgb(host, dst);
-            color_write(host, SampleOp::Cast, BuiltinScalar::F32, dst, value);
+            color_write(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, dst, value);
         }
         return;
     }
@@ -4634,13 +4639,13 @@ void texture_color(TextureColor format, u64 raw, address result, SampleBuilder h
         if (format == TextureColor::R16) {
             red = color_binary16(host, raw);
         } else {
-            u64 value = color_op(host, SampleOp::Cast, BuiltinScalar::F32, raw, 0u64);
-            red = color_op(host, SampleOp::Divide, BuiltinScalar::F32, value, color_float(host, 255.0));
+            u64 value = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, raw, 0u64);
+            red = color_op(host, SampleOpcode(OP_BINARY, 3), BuiltinScalar::F32, value, color_float(host, 255.0));
         }
-        color_write(host, SampleOp::Cast, BuiltinScalar::F32, color_result(result, 0), red);
+        color_write(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, color_result(result, 0), red);
         for (channel in 1..4) {
             u64 bits = channel == 3 ? 0x3f800000u64 : 0u64;
-            color_write(host, SampleOp::Constant, BuiltinScalar::F32, color_result(result, channel), bits);
+            color_write(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::F32, color_result(result, channel), bits);
         }
         return;
     }
@@ -4656,21 +4661,21 @@ void texture_color(TextureColor format, u64 raw, address result, SampleBuilder h
             if (format == TextureColor::Rg11B10) { width = channel == 2 ? 10 : 11; }
             u64 shift = color_word(host, offset);
             offset += width;
-            u64 shifted = color_op(host, SampleOp::ShiftRight, BuiltinScalar::U32, raw, shift);
+            u64 shifted = color_op(host, SampleOpcode(OP_BINARY, 17), BuiltinScalar::U32, raw, shift);
             u32 mask = (1 << width) - 1;
-            u64 component = color_op(host, SampleOp::And, BuiltinScalar::U32, shifted, color_word(host, mask));
+            u64 component = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, shifted, color_word(host, mask));
             u64 value;
             if (format == TextureColor::Rg11B10) {
                 u32 mantissa = width - 5;
                 value = color_unsigned_float(host, component, mantissa, (1 << mantissa) - 1);
             } else {
-                value = color_op(host, SampleOp::Cast, BuiltinScalar::F32, component, 0u64);
-                value = color_op(host, SampleOp::Divide, BuiltinScalar::F32, value, color_float(host, f32(mask)));
+                value = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, component, 0u64);
+                value = color_op(host, SampleOpcode(OP_BINARY, 3), BuiltinScalar::F32, value, color_float(host, f32(mask)));
             }
-            color_write(host, SampleOp::Cast, BuiltinScalar::F32, dst, value);
+            color_write(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, dst, value);
         } else {
             u64 bits = channel == 3 ? 0x3f800000u64 : 0u64;
-            color_write(host, SampleOp::Constant, BuiltinScalar::F32, dst, bits);
+            color_write(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::F32, dst, bits);
         }
     }
 }
@@ -4683,47 +4688,48 @@ void sample_block(SampleBuilder host, SampleBlock block) on cpu {
     unsafe_position<SampleCursor>(host.cursor).block = block;
 }
 
-void sample_append(SampleBuilder host, SampleBlock source) on cpu requires nonzero(host.storage.block) {
-    SampleBlock block = unsafe_position<SampleCursor>(host.cursor).block;
-    host.storage.block(host.storage.context, SampleBlockAction::Append, block, source, SampleBlock::Empty, 0u64);
+void sample_append(SampleBuilder host, SampleBlock source) on cpu requires nonzero(host.storage.append) {
+    address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
+    host.storage.append(output, sample_target(host, source));
 }
 
-void sample_branch(SampleBuilder host, u64 test, SampleBlock yes, SampleBlock no) on cpu requires nonzero(host.storage.block) {
-    SampleBlock block = unsafe_position<SampleCursor>(host.cursor).block;
-    host.storage.block(host.storage.context, SampleBlockAction::Branch, block, yes, no, test);
+void sample_branch(SampleBuilder host, u64 test, SampleBlock yes, SampleBlock no) on cpu requires nonzero(host.storage.branch) {
+    address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
+    host.storage.branch(host.storage.context, output, sample_target(host, yes), sample_target(host, no), test);
 }
 
-u64 sample_read_at(SampleBuilder host, SampleReadKind kind, u32 dimensions, u64 level,
-    SampleRegisters coordinate, SampleRegisters result) on cpu requires nonzero(host.storage.read_texture) {
-    u64 dst = (kind == SampleReadKind::Size || kind == SampleReadKind::Float) ? 0u64 : sample_next(host);
-    SampleBlock block = unsafe_position<SampleCursor>(host.cursor).block;
-    host.storage.read_texture(host.storage.context, SampleRead(kind, block, dimensions, level, dst, coordinate, result));
+u64 sample_read_at(SampleBuilder host, SampleOpcode opcode, u32 dimensions, u64 level,
+    SampleRegisters coordinate, SampleRegisters result) on cpu
+    requires nonzero(host.storage.read_texture) requires nonzero(host.storage.register) {
+    u64 dst = opcode.tag == OP_TEXTURE_READ ? sample_register(host, BuiltinScalar::U32) : 0u64;
+    address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
+    host.storage.read_texture(host.storage.context, output, SampleRead(opcode, dimensions, level, dst, coordinate, result));
     return dst;
 }
 
-u64 sample_equal(SampleBuilder host, u64 value, u32 tag) on cpu requires nonzero(host.storage.instruction) {
-    return color_op(host, SampleOp::Equal, BuiltinScalar::Bool, value, color_word(host, tag));
+u64 sample_equal(SampleBuilder host, u64 value, u32 tag) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    return color_op(host, SampleOpcode(OP_BINARY, 7), BuiltinScalar::Bool, value, color_word(host, tag));
 }
 
 SampleRegisters sample_texel(SampleBuilder host, SampleRegisters coordinate, u32 dimensions, u64 level, u64 format) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.read_texture) requires nonzero(host.storage.block) {
-    u64 r = color_op(host, SampleOp::Register, BuiltinScalar::F32, 0u64, 0u64);
-    u64 g = color_op(host, SampleOp::Register, BuiltinScalar::F32, 0u64, 0u64);
-    u64 b = color_op(host, SampleOp::Register, BuiltinScalar::F32, 0u64, 0u64);
-    u64 a = color_op(host, SampleOp::Register, BuiltinScalar::F32, 0u64, 0u64);
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) requires nonzero(host.storage.read_texture) requires nonzero(host.storage.append) requires nonzero(host.storage.branch) {
+    u64 r = sample_register(host, BuiltinScalar::F32);
+    u64 g = sample_register(host, BuiltinScalar::F32);
+    u64 b = sample_register(host, BuiltinScalar::F32);
+    u64 a = sample_register(host, BuiltinScalar::F32);
     SampleRegisters result = sample_values(r, g, b, a);
     u64 floating = sample_equal(host, format, 0);
     sample_block(host, SampleBlock::FloatArm);
-    sample_read_at(host, SampleReadKind::Float, dimensions, level, coordinate, result);
+    sample_read_at(host, SampleOpcode(OP_TEXTURE_FETCH, 0), dimensions, level, coordinate, result);
 
     sample_block(host, SampleBlock::FormatTest);
     u64 single = sample_equal(host, format, 3);
     sample_block(host, SampleBlock::ByteArm);
-    u64 raw = sample_read_at(host, SampleReadKind::Byte, dimensions, level, coordinate, result);
+    u64 raw = sample_read_at(host, SampleOpcode(OP_TEXTURE_READ, 1), dimensions, level, coordinate, result);
     texture_color(TextureColor::R8, raw, address_of(result), host);
 
     sample_block(host, SampleBlock::PackedArm);
-    raw = sample_read_at(host, SampleReadKind::Word, dimensions, level, coordinate, result);
+    raw = sample_read_at(host, SampleOpcode(OP_TEXTURE_READ, 4), dimensions, level, coordinate, result);
     sample_block(host, SampleBlock::PreviousArm);
     texture_color(TextureColor::Rgba8, raw, address_of(result), host);
     array<TextureColor,3> packed = array<TextureColor,3>(TextureColor::Rg16, TextureColor::Rgb10A2, TextureColor::Rg11B10);
@@ -4747,7 +4753,7 @@ SampleRegisters sample_texel(SampleBuilder host, SampleRegisters coordinate, u32
     sample_branch(host, encoded, SampleBlock::SrgbArm, SampleBlock::Empty);
 
     sample_block(host, SampleBlock::FormatArm);
-    raw = sample_read_at(host, SampleReadKind::Half, dimensions, level, coordinate, result);
+    raw = sample_read_at(host, SampleOpcode(OP_TEXTURE_READ, 2), dimensions, level, coordinate, result);
     texture_color(TextureColor::R16, raw, address_of(result), host);
     sample_block(host, SampleBlock::FormatChoice);
     u64 half = sample_equal(host, format, u32(TextureColor::R16));
@@ -4762,60 +4768,60 @@ SampleRegisters sample_texel(SampleBuilder host, SampleRegisters coordinate, u32
 struct SampleAxis { u64 first; u64 next; u64 weight; };
 struct SampleConstants { u64 one; u64 zero_i; u64 zero_u; u64 zero; u64 half; };
 
-u64 sample_min_index(SampleBuilder host, BuiltinScalar scalar, u64 a, u64 b) on cpu requires nonzero(host.storage.instruction) {
-    u64 test = color_op(host, SampleOp::Less, BuiltinScalar::Bool, a, b);
+u64 sample_min_index(SampleBuilder host, BuiltinScalar scalar, u64 a, u64 b) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    u64 test = color_op(host, SampleOpcode(OP_BINARY, 9), BuiltinScalar::Bool, a, b);
     return color_select(host, test, a, b, scalar);
 }
 
 SampleAxis sample_axis(SampleBuilder host, SampleConstants k, u64 coordinate, u64 dimension, u64 address_mode, u32 bit) on cpu
-    requires nonzero(host.storage.instruction) {
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
     // Integer texel addressing stays in 64 bits even when the normalized
     // coordinate or the converted dimension rounds at an edge.
-    u64 size = color_op(host, SampleOp::Cast, BuiltinScalar::I64, dimension, 0u64);
-    u64 last = color_op(host, SampleOp::IntegerSubtract, BuiltinScalar::I64, size, k.one);
-    u64 size_float = color_op(host, SampleOp::Cast, BuiltinScalar::F32, dimension, 0u64);
-    u64 scaled = color_op(host, SampleOp::Multiply, BuiltinScalar::F32, coordinate, size_float);
-    u64 centered = color_op(host, SampleOp::FloatSubtract, BuiltinScalar::F32, scaled, k.half);
-    u64 positive = color_op(host, SampleOp::Maximum, BuiltinScalar::F32, centered, k.zero);
-    u64 at = color_op(host, SampleOp::Minimum, BuiltinScalar::F32, positive, size_float);
-    u64 raw = color_op(host, SampleOp::Cast, BuiltinScalar::I64, at, 0u64);
+    u64 size = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::I64, dimension, 0u64);
+    u64 last = color_op(host, SampleOpcode(OP_BINARY, 5), BuiltinScalar::I64, size, k.one);
+    u64 size_float = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, dimension, 0u64);
+    u64 scaled = color_op(host, SampleOpcode(OP_BINARY, 2), BuiltinScalar::F32, coordinate, size_float);
+    u64 centered = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, scaled, k.half);
+    u64 positive = color_op(host, SampleOpcode(OP_MATH, 11), BuiltinScalar::F32, centered, k.zero);
+    u64 at = color_op(host, SampleOpcode(OP_MATH, 10), BuiltinScalar::F32, positive, size_float);
+    u64 raw = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::I64, at, 0u64);
     u64 clamped = sample_min_index(host, BuiltinScalar::I64, raw, last);
-    u64 base = color_op(host, SampleOp::Cast, BuiltinScalar::F32, raw, 0u64);
-    u64 weight_clamped = color_op(host, SampleOp::FloatSubtract, BuiltinScalar::F32, at, base);
-    u64 adjacent = color_op(host, SampleOp::IntegerAdd, BuiltinScalar::I64, raw, k.one);
+    u64 base = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, raw, 0u64);
+    u64 weight_clamped = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, at, base);
+    u64 adjacent = color_op(host, SampleOpcode(OP_BINARY, 4), BuiltinScalar::I64, raw, k.one);
     u64 clamped_next = sample_min_index(host, BuiltinScalar::I64, adjacent, last);
 
-    u64 floor = color_op(host, SampleOp::Floor, BuiltinScalar::F32, coordinate, coordinate);
-    u64 unit = color_op(host, SampleOp::FloatSubtract, BuiltinScalar::F32, coordinate, floor);
-    scaled = color_op(host, SampleOp::Multiply, BuiltinScalar::F32, unit, size_float);
-    centered = color_op(host, SampleOp::FloatSubtract, BuiltinScalar::F32, scaled, k.half);
-    base = color_op(host, SampleOp::Floor, BuiltinScalar::F32, centered, centered);
-    u64 index = color_op(host, SampleOp::Cast, BuiltinScalar::I64, base, 0u64);
-    u64 negative = color_op(host, SampleOp::Less, BuiltinScalar::Bool, index, k.zero_i);
-    u64 at_limit = color_op(host, SampleOp::GreaterEqual, BuiltinScalar::Bool, index, size);
-    u64 reduced = color_op(host, SampleOp::IntegerSubtract, BuiltinScalar::I64, index, size);
+    u64 floor = color_op(host, SampleOpcode(OP_MATH, 1), BuiltinScalar::F32, coordinate, coordinate);
+    u64 unit = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, coordinate, floor);
+    scaled = color_op(host, SampleOpcode(OP_BINARY, 2), BuiltinScalar::F32, unit, size_float);
+    centered = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, scaled, k.half);
+    base = color_op(host, SampleOpcode(OP_MATH, 1), BuiltinScalar::F32, centered, centered);
+    u64 index = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::I64, base, 0u64);
+    u64 negative = color_op(host, SampleOpcode(OP_BINARY, 9), BuiltinScalar::Bool, index, k.zero_i);
+    u64 at_limit = color_op(host, SampleOpcode(OP_BINARY, 12), BuiltinScalar::Bool, index, size);
+    u64 reduced = color_op(host, SampleOpcode(OP_BINARY, 5), BuiltinScalar::I64, index, size);
     u64 wrapped = color_select(host, at_limit, reduced, index, BuiltinScalar::I64);
     wrapped = color_select(host, negative, last, wrapped, BuiltinScalar::I64);
-    u64 next_index = color_op(host, SampleOp::IntegerAdd, BuiltinScalar::I64, wrapped, k.one);
-    u64 at_end = color_op(host, SampleOp::Equal, BuiltinScalar::Bool, wrapped, last);
+    u64 next_index = color_op(host, SampleOpcode(OP_BINARY, 4), BuiltinScalar::I64, wrapped, k.one);
+    u64 at_end = color_op(host, SampleOpcode(OP_BINARY, 7), BuiltinScalar::Bool, wrapped, last);
     u64 wrapped_next = color_select(host, at_end, k.zero_i, next_index, BuiltinScalar::I64);
-    u64 weight = color_op(host, SampleOp::FloatSubtract, BuiltinScalar::F32, centered, base);
-    u64 flag = color_op(host, SampleOp::And, BuiltinScalar::U32, address_mode, color_word(host, bit));
-    u64 repeat = color_op(host, SampleOp::NotEqual, BuiltinScalar::Bool, flag, k.zero_u);
+    u64 weight = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, centered, base);
+    u64 flag = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, address_mode, color_word(host, bit));
+    u64 repeat = color_op(host, SampleOpcode(OP_BINARY, 8), BuiltinScalar::Bool, flag, k.zero_u);
     u64 first = color_select(host, repeat, wrapped, clamped, BuiltinScalar::I64);
     u64 next = color_select(host, repeat, wrapped_next, clamped_next, BuiltinScalar::I64);
     u64 amount = color_select(host, repeat, weight, weight_clamped, BuiltinScalar::F32);
     return SampleAxis(first, next, amount);
 }
 
-u64 sample_lerp(SampleBuilder host, u64 a, u64 b, u64 weight) on cpu requires nonzero(host.storage.instruction) {
-    u64 difference = color_op(host, SampleOp::FloatSubtract, BuiltinScalar::F32, b, a);
-    u64 scaled = color_op(host, SampleOp::Multiply, BuiltinScalar::F32, difference, weight);
-    return color_op(host, SampleOp::FloatAdd, BuiltinScalar::F32, a, scaled);
+u64 sample_lerp(SampleBuilder host, u64 a, u64 b, u64 weight) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    u64 difference = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, b, a);
+    u64 scaled = color_op(host, SampleOpcode(OP_BINARY, 2), BuiltinScalar::F32, difference, weight);
+    return color_op(host, SampleOpcode(OP_BINARY, 0), BuiltinScalar::F32, a, scaled);
 }
 
 SampleRegisters sample_blend(SampleBuilder host, read SampleRegisters a, read SampleRegisters b, u64 weight) on cpu
-    requires nonzero(host.storage.instruction) {
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
     SampleRegisters result = sample_values(0u64, 0u64, 0u64, 0u64);
     for (channel in 0..4) {
         result.values[channel] = sample_lerp(host, a.values[channel], b.values[channel], weight);
@@ -4824,15 +4830,15 @@ SampleRegisters sample_blend(SampleBuilder host, read SampleRegisters a, read Sa
 }
 
 SampleRegisters sample_level(SampleBuilder host, read SampleRegisters coordinate, u32 dimensions, u64 level, u64 address_mode, u64 format) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.read_texture) requires nonzero(host.storage.block) {
+    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) requires nonzero(host.storage.read_texture) requires nonzero(host.storage.append) requires nonzero(host.storage.branch) {
     bool volume = dimensions == 3;
-    u64 width = color_op(host, SampleOp::Register, BuiltinScalar::U32, 0u64, 0u64);
-    u64 height = color_op(host, SampleOp::Register, BuiltinScalar::U32, 0u64, 0u64);
-    u64 depth = volume ? color_op(host, SampleOp::Register, BuiltinScalar::U32, 0u64, 0u64) : 0u64;
+    u64 width = sample_register(host, BuiltinScalar::U32);
+    u64 height = sample_register(host, BuiltinScalar::U32);
+    u64 depth = volume ? sample_register(host, BuiltinScalar::U32) : 0u64;
     SampleRegisters sizes = sample_values(width, height, depth, 0u64);
-    sample_read_at(host, SampleReadKind::Size, dimensions, level, coordinate, sizes);
-    u64 one = color_op(host, SampleOp::Constant, BuiltinScalar::I64, 1u64, 0u64);
-    u64 zero_i = color_op(host, SampleOp::Constant, BuiltinScalar::I64, 0u64, 0u64);
+    sample_read_at(host, SampleOpcode(OP_TEXTURE_SIZE, 0), dimensions, level, coordinate, sizes);
+    u64 one = color_op(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::I64, 1u64, 0u64);
+    u64 zero_i = color_op(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::I64, 0u64, 0u64);
     u64 zero_u = color_word(host, 0);
     u64 zero = color_float(host, 0.0);
     u64 half = color_float(host, 0.5);
@@ -4866,39 +4872,42 @@ SampleRegisters sample_level(SampleBuilder host, read SampleRegisters coordinate
     return sample_blend(host, ab, cd, y.weight);
 }
 
-extern "C" void texture_sample_ir(address coordinate, u32 dimensions, u64 lod, address result, u64 first_register, SampleHost storage) on cpu
-    requires nonzero(storage.instruction) requires nonzero(storage.read_texture) requires nonzero(storage.block) {
+extern "C" u64 texture_sample_ir(Span coordinate, u64 lod, Span result, u64 first_register, SampleHost storage) on cpu
+    requires nonzero(storage.register) requires nonzero(storage.instruction) requires nonzero(storage.read_texture)
+    requires nonzero(storage.append) requires nonzero(storage.branch) {
+    u32 dimensions = u32(coordinate.count);
     SampleCursor cursor = SampleCursor(first_register, SampleBlock::Output);
     SampleBuilder host = SampleBuilder(storage, address_of(cursor));
-    u64 x = color_result(coordinate, 0);
-    u64 y = color_result(coordinate, 1);
-    u64 z = dimensions == 3 ? color_result(coordinate, 2) : 0u64;
+    u64 x = word_at(coordinate, 0u64);
+    u64 y = word_at(coordinate, 1u64);
+    u64 z = dimensions == 3 ? word_at(coordinate, 2u64) : 0u64;
     SampleRegisters point = sample_values(x, y, z, 0u64);
 
     u64 zero = color_float(host, 0.0);
     u64 one = color_word(host, 1);
-    u64 levels = color_op(host, SampleOp::Register, BuiltinScalar::U32, 0u64, 0u64);
-    u64 address_mode = color_op(host, SampleOp::Register, BuiltinScalar::U32, 0u64, 0u64);
-    u64 format = color_op(host, SampleOp::Register, BuiltinScalar::U32, 0u64, 0u64);
-    color_write(host, SampleOp::Format, BuiltinScalar::U32, format, 0u64);
-    color_write(host, SampleOp::AddressMode, BuiltinScalar::U32, address_mode, 0u64);
-    color_write(host, SampleOp::Levels, BuiltinScalar::U32, levels, 0u64);
+    u64 levels = sample_register(host, BuiltinScalar::U32);
+    u64 address_mode = sample_register(host, BuiltinScalar::U32);
+    u64 format = sample_register(host, BuiltinScalar::U32);
+    color_write(host, SampleOpcode(OP_TEXTURE_FORMAT, 0), BuiltinScalar::U32, format, 0u64);
+    color_write(host, SampleOpcode(OP_TEXTURE_ADDRESS, 0), BuiltinScalar::U32, address_mode, 0u64);
+    color_write(host, SampleOpcode(OP_TEXTURE_LEVELS, 0), BuiltinScalar::U32, levels, 0u64);
 
-    u64 last = color_op(host, SampleOp::IntegerSubtract, BuiltinScalar::U32, levels, one);
-    u64 last_float = color_op(host, SampleOp::Cast, BuiltinScalar::F32, last, 0u64);
-    u64 positive = color_op(host, SampleOp::Maximum, BuiltinScalar::F32, lod, zero);
-    u64 clamped = color_op(host, SampleOp::Minimum, BuiltinScalar::F32, positive, last_float);
-    u64 first = color_op(host, SampleOp::Cast, BuiltinScalar::U32, clamped, 0u64);
-    u64 first_float = color_op(host, SampleOp::Cast, BuiltinScalar::F32, first, 0u64);
-    u64 fraction = color_op(host, SampleOp::FloatSubtract, BuiltinScalar::F32, clamped, first_float);
-    u64 adjacent = color_op(host, SampleOp::IntegerAdd, BuiltinScalar::U32, first, one);
+    u64 last = color_op(host, SampleOpcode(OP_BINARY, 5), BuiltinScalar::U32, levels, one);
+    u64 last_float = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, last, 0u64);
+    u64 positive = color_op(host, SampleOpcode(OP_MATH, 11), BuiltinScalar::F32, lod, zero);
+    u64 clamped = color_op(host, SampleOpcode(OP_MATH, 10), BuiltinScalar::F32, positive, last_float);
+    u64 first = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::U32, clamped, 0u64);
+    u64 first_float = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, first, 0u64);
+    u64 fraction = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, clamped, first_float);
+    u64 adjacent = color_op(host, SampleOpcode(OP_BINARY, 4), BuiltinScalar::U32, first, one);
     u64 next = sample_min_index(host, BuiltinScalar::U32, adjacent, last);
     SampleRegisters a = sample_level(host, point, dimensions, first, address_mode, format);
     SampleRegisters b = sample_level(host, point, dimensions, next, address_mode, format);
     for (channel in 0..4) {
         u64 value = sample_lerp(host, a.values[channel], b.values[channel], fraction);
-        color_write(host, SampleOp::Cast, BuiltinScalar::F32, color_result(result, channel), value);
+        color_write(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::F32, word_at(result, u64(channel)), value);
     }
+    return cursor.next;
 }
 
 // Borrows the assigned locations and 248 writable bytes from the scalar body.

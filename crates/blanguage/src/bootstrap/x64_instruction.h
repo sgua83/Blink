@@ -407,24 +407,14 @@ struct ReductionRange {
 
 
 enum TextureColor:u32 { Rgba8=1; Srgb=2; R8=3; Rg16=4; Rgb10A2=5; Rg11B10=6; R16=7; };
-enum SampleOp:u32 {
-    Register=0; Constant=1; Cast=2; Bitcast=3; Select=4;
-    IntegerAdd=5; IntegerSubtract=6; FloatAdd=7; FloatSubtract=8; Divide=9;
-    Multiply=10; LessEqual=11; Equal=12; Less=13; GreaterEqual=14;
-    NotEqual=15; ShiftRight=16; ShiftLeft=17; And=18; Or=19;
-    Power=20; Minimum=21; Maximum=22; Floor=23; Format=24;
-    AddressMode=25; Levels=26;
-};
 enum SampleBlock:u32 {
     Output=0; FloatArm=1; FormatTest=2; ByteArm=3; PackedArm=4;
     FormatArm=5; PreviousArm=6; FormatChoice=7; SrgbArm=8; Empty=9;
 };
-enum SampleBlockAction:u32 { Append=0; Branch=1; };
-enum SampleReadKind:u32 { Size=0; Float=1; Byte=2; Word=3; Half=4; };
+struct SampleOpcode { u32 tag; u32 operation; };
 struct SampleRegisters { array<u64,4> values; };
 struct SampleRead {
-    SampleReadKind kind;
-    SampleBlock block;
+    SampleOpcode opcode;
     u32 dimensions;
     u64 level;
     u64 dst;
@@ -432,25 +422,25 @@ struct SampleRead {
     SampleRegisters result;
 };
 struct SampleInstruction {
-    SampleBlock block;
-    SampleOp op;
+    SampleOpcode opcode;
     u64 dst;
     u64 a;
     u64 b;
     u64 c;
     u8 scalar;
-    u32 fresh;
 };
 struct SampleHost {
     address context;
-    cfn<void,address,SampleInstruction> instruction;
-    cfn<void,address,SampleRead> read_texture;
-    cfn<void,address,SampleBlockAction,SampleBlock,SampleBlock,SampleBlock,u64> block;
+    Span blocks;
+    cfn<void,address,u8> register;
+    cfn<void,address,address,SampleInstruction> instruction;
+    cfn<void,address,address,SampleRead> read_texture;
+    cfn<void,address,address> append;
+    cfn<void,address,address,address,address,u64> branch;
 };
-// The host only materializes the original IR nodes. The coordinate span has
-// two or three entries, as determined by the typed texture instruction.
-extern "C" void texture_sample_ir(address coordinate, u32 dimensions, u64 lod, address result, u64 first_register, SampleHost storage) on cpu
-    requires nonzero(storage.instruction) requires nonzero(storage.read_texture) requires nonzero(storage.block);
+extern "C" u64 texture_sample_ir(Span coordinate, u64 lod, Span result, u64 first_register, SampleHost storage) on cpu
+    requires nonzero(storage.register) requires nonzero(storage.instruction) requires nonzero(storage.read_texture)
+    requires nonzero(storage.append) requires nonzero(storage.branch);
 
 struct NativeCodeBuffer { address image; u64 end; };
 

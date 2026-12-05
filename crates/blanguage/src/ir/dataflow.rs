@@ -68,7 +68,7 @@ impl Span {
 #[repr(C)]
 pub(crate) struct View {
     tag: u32, pub(crate) a: usize, pub(crate) b: usize, c: usize, d: usize,
-    pub(crate) first: Span, second: Span, left: Node, right: Node,
+    pub(crate) first: Span, pub(crate) second: Span, left: Node, right: Node,
 }
 impl View {
     // The selected instruction role fixes T and the lifetime of the original loan.

@@ -14,15 +14,11 @@ mod operands;
 mod packet;
 #[path="program.rs"]
 pub(crate) mod program;
-#[path="reads.rs"]
-mod reads;
 pub use program::{compile_program, emit};
 #[path="structure.rs"]
 mod structure;
 use structure::{ScalarBodyStatus, ScalarHost};
 use crate::ir::dataflow::{self, Node, Span};
-#[path="texture.rs"]
-mod texture;
 pub(crate) use application::{
     emit as emit_application, emit_function,
 };
@@ -34,6 +30,415 @@ pub use program::{
     emit_compact_scatter, emit_scan_add, emit_segmented_reduce_finish, emit_sort_gather,
     emit_sort_histogram, emit_sort_key, emit_sort_scatter,
 };
+
+
+// Typed instruction storage lent to the B native read scheduler.
+mod reads {
+    use super::*;
+    use crate::ir::dataflow::{self, Node, Span};
+    use std::{borrow::Cow, ffi::c_void, ptr, slice, vec::IntoIter};
+
+    enum Remaining<'code> {
+        Borrowed(slice::Iter<'code, Inst>),
+        Owned(IntoIter<Inst>),
+    }
+
+    impl<'code> Remaining<'code> {
+        fn len(&self) -> usize {
+            match self {
+                Self::Borrowed(code) => code.len(),
+                Self::Owned(code) => code.len(),
+            }
+        }
+
+        fn next(&mut self) -> Option<Cow<'code, Inst>> {
+            match self {
+                Self::Borrowed(code) => code.next().map(Cow::Borrowed),
+                Self::Owned(code) => code.next().map(Cow::Owned),
+            }
+        }
+    }
+
+    struct Input<'code, 'schedule> {
+        remaining: Remaining<'code>,
+        current: Option<Cow<'code, Inst>>,
+        expanded: IntoIter<Inst>,
+        registers: &'schedule mut Cow<'code, [Scalar]>,
+        writes: &'schedule [usize],
+    }
+
+    #[repr(C)]
+    struct ReadPhases {
+        ends: Span,
+        instructions: usize,
+        registers: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Host {
+        ir: dataflow::Host,
+        slot_offset: usize,
+        slot_stride: usize,
+        math_outgoing: unsafe extern "C" fn(u32) -> u64,
+        next: unsafe extern "C" fn(*mut Input<'_, '_>, usize) -> Node,
+        sample: unsafe extern "C" fn(*mut Input<'_, '_>, dataflow::View) -> usize,
+        children: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void, ReadChildren) -> Node,
+        save: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void),
+        queued: unsafe extern "C" fn(*const c_void) -> Node,
+        emit: unsafe extern "C" fn(*mut Vec<Inst>, *mut c_void, bool),
+        append: unsafe extern "C" fn(*mut Input<'_, '_>, *mut Vec<Inst>, bool),
+        materialize_prefix: unsafe extern "C" fn(*mut Vec<Inst>, Span, usize),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.x64_instruction::texture_sample_ir"]
+        fn texture_sample_ir(coordinate: Span, lod: Reg, result: Span, first_register: usize, host: SampleHost) -> usize;
+        #[link_name = "bootstrap.ir_reads::place_read_children"]
+        fn place_read_children(context: *mut c_void, scratch: *mut c_void, children: ReadChildren,
+            place: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, Span) -> bool) -> bool;
+        #[link_name = "bootstrap.ir_reads::place_reads"]
+        fn place_reads(input: *mut c_void, pending: *mut Vec<Inst>, original: Span,
+            writes: Span, phases: ReadPhases, host: Host) -> bool;
+        #[link_name = "bootstrap.ir_reads::place_read_block"]
+        fn place_read_block(input: *mut c_void, pending: *mut Vec<Inst>, original: Span,
+            scratch: *mut c_void, writes: Span, host: Host) -> bool;
+    }
+
+    unsafe extern "C" fn next(input: *mut Input<'_, '_>, tail: usize) -> Node {
+        let input = unsafe { &mut *input };
+        input.current = input.expanded.next().map(Cow::Owned).or_else(|| {
+            if input.remaining.len() == tail { None } else { input.remaining.next() }
+        });
+        input.current.as_deref().map_or(Node::EMPTY, Node::instruction)
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InstructionCode { tag: u32, operation: u32 }
+
+    #[repr(C)]
+    struct SampleInstruction {
+        opcode: InstructionCode,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+        scalar: Scalar,
+    }
+
+    #[repr(C)]
+    struct SampleRead {
+        opcode: InstructionCode,
+        dimensions: u32,
+        level: Reg,
+        dst: Reg,
+        coordinate: [Reg; 4],
+        result: [Reg; 4],
+    }
+
+    #[repr(C)]
+    struct SampleHost {
+        context: *mut c_void,
+        blocks: Span,
+        register: unsafe extern "C" fn(*mut c_void, Scalar),
+        instruction: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>, SampleInstruction),
+        read_texture: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>, SampleRead),
+        append: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
+        branch: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>, *mut Vec<Inst>, *mut Vec<Inst>, Reg),
+    }
+
+    struct SampleWriter<'a> {
+        registers: &'a mut Vec<Scalar>,
+        origin: std::sync::Arc<GeneratedOrigin>,
+        texture: TextureSource,
+    }
+
+    impl SampleWriter<'_> {
+        fn push(&self, output: *mut Vec<Inst>, kind: InstKind) {
+            unsafe { &mut *output }.push(Inst::generated(kind, self.origin.clone()));
+        }
+    }
+
+    unsafe extern "C" fn sample_register(context: *mut c_void, scalar: Scalar) {
+        unsafe { &mut *context.cast::<SampleWriter<'_>>() }.registers.push(scalar);
+    }
+
+    unsafe extern "C" fn sample_instruction(
+        context: *mut c_void, output: *mut Vec<Inst>, row: SampleInstruction,
+    ) {
+        use BinaryOp as Binary;
+        use Comparison as Compare;
+        const BINARY: [BinaryOp; 19] = [
+            Binary::FAdd, Binary::FSub, Binary::FMul, Binary::FDiv, Binary::IAdd, Binary::ISub,
+            Binary::IMul, Binary::Compare(Compare::Equal), Binary::Compare(Compare::NotEqual),
+            Binary::Compare(Compare::Less), Binary::Compare(Compare::Greater),
+            Binary::Compare(Compare::LessEqual), Binary::Compare(Compare::GreaterEqual), Binary::And,
+            Binary::Or, Binary::Xor, Binary::ShiftLeft, Binary::ShiftRightLogical, Binary::ShiftRightArithmetic,
+        ];
+        const UNARY: [UnaryOp; 6] = [
+            UnaryOp::FloatNegate, UnaryOp::SignedNegate, UnaryOp::UnsignedNegate,
+            UnaryOp::LogicalNot, UnaryOp::BitNot, UnaryOp::Bitcast,
+        ];
+        const MATH: [MathOp; 13] = [
+            MathOp::Abs, MathOp::Floor, MathOp::Sin, MathOp::Cos, MathOp::Pow, MathOp::Exp,
+            MathOp::Log, MathOp::Exp2, MathOp::Log2, MathOp::Sqrt, MathOp::Min, MathOp::Max, MathOp::Ceil,
+        ];
+        let writer = unsafe { &mut *context.cast::<SampleWriter<'_>>() };
+        let SampleInstruction { opcode, dst, a, b, c, scalar } = row;
+        let operand = opcode.operation as usize;
+        let texture = writer.texture;
+        let kind = match opcode.tag {
+            3 => InstKind::TextureLevels { dst, texture },
+            4 => InstKind::TextureAddress { dst, texture },
+            5 => InstKind::TextureFormat { dst, texture },
+            23 => InstKind::Constant(dst, scalar, a as u64),
+            35 => InstKind::Unary { dst, op: UNARY[operand], a },
+            36 => InstKind::Binary { dst, op: BINARY[operand], a, b },
+            38 => InstKind::Cast { dst, src: a },
+            39 => InstKind::Math { dst, op: MATH[operand], args: vec![a, b] },
+            40 => InstKind::Select { dst, condition: a, a: b, b: c },
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        };
+        writer.push(output, kind);
+    }
+
+    unsafe extern "C" fn sample_read(
+        context: *mut c_void, output: *mut Vec<Inst>, row: SampleRead,
+    ) {
+        use crate::ir::TextureReadWidth as Width;
+        let writer = unsafe { &mut *context.cast::<SampleWriter<'_>>() };
+        let SampleRead { opcode, dimensions, level, dst, coordinate, result } = row;
+        let count = dimensions as usize;
+        let texture = writer.texture;
+        let kind = match opcode.tag {
+            2 => InstKind::TextureSize { result: result[..count].to_vec(), texture, level },
+            7 => InstKind::TextureFetch { result, texture, coordinate: coordinate[..count].to_vec(), level },
+            6 => {
+                let width = match opcode.operation {
+                    1 => Width::Byte,
+                    2 => Width::Half,
+                    4 => Width::Word,
+                    _ => unsafe { std::hint::unreachable_unchecked() },
+                };
+                InstKind::TextureRead { dst, texture, coordinate: coordinate[..count].to_vec(), level, width }
+            }
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        };
+        writer.push(output, kind);
+    }
+
+    unsafe extern "C" fn append_block(output: *mut Vec<Inst>, source: *mut Vec<Inst>) {
+        unsafe { &mut *output }.append(unsafe { &mut *source });
+    }
+
+    unsafe extern "C" fn sample_branch(
+        context: *mut c_void, output: *mut Vec<Inst>, yes: *mut Vec<Inst>, no: *mut Vec<Inst>, condition: Reg,
+    ) {
+        let yes = std::mem::take(unsafe { &mut *yes });
+        let no = std::mem::take(unsafe { &mut *no });
+        unsafe { &mut *context.cast::<SampleWriter<'_>>() }.push(output, InstKind::If { condition, yes, no });
+    }
+
+    unsafe extern "C" fn sample(input: *mut Input<'_, '_>, view: dataflow::View) -> usize {
+        let input = unsafe { &mut *input };
+        let source = unsafe { input.current.as_deref().unwrap_unchecked() };
+        let sample = OperationOrigin::from_instruction(source);
+        let texture = unsafe { *view.left_as::<TextureSource>() };
+        let origin = std::sync::Arc::new(GeneratedOrigin {
+            reason: GenerationReason::CpuTextureSample,
+            trigger: Some(GenerationAnchor::CpuTextureSample { sample }),
+        });
+        let mut blocks: [Vec<Inst>; 10] = std::array::from_fn(|_| Vec::new());
+        let registers = input.registers.to_mut();
+        let first = registers.len();
+        let mut writer = SampleWriter { registers, origin, texture };
+        let host = SampleHost {
+            context: ptr::from_mut(&mut writer).cast(),
+            blocks: Span::mutable(&mut blocks),
+            register: sample_register,
+            instruction: sample_instruction,
+            read_texture: sample_read,
+            append: append_block,
+            branch: sample_branch,
+        };
+        let count = unsafe { texture_sample_ir(view.second, view.a, view.first, first, host) };
+        input.current = None;
+        let [output, ..] = blocks;
+        input.expanded = output.into_iter();
+        count
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ReadChildren {
+        tag: u32,
+        count: u32,
+        test: Reg,
+        first: Span,
+        second: Span,
+    }
+
+    struct ReadChildState<'a, 'code> {
+        registers: &'a mut Cow<'code, [Scalar]>,
+        writes: &'a [usize],
+        original: Cow<'code, Inst>,
+        placed: [Option<Vec<Inst>>; 2],
+    }
+
+    unsafe extern "C" fn place_child(
+        context: *mut c_void, scratch: *mut c_void, index: u32, original: Span,
+    ) -> bool {
+        let state = unsafe { &mut *context.cast::<ReadChildState<'_, '_>>() };
+        let code = match &mut state.original {
+            Cow::Borrowed(_) => Cow::Borrowed(unsafe { original.as_slice::<Inst>() }),
+            Cow::Owned(inst) => {
+                let body = match &mut inst.kind {
+                    InstKind::If { yes, no, .. } => if index == 0 { yes } else { no },
+                    InstKind::Loop { condition, body, .. } => if index == 0 { condition } else { body },
+                    InstKind::Scope(body) => body,
+                    _ => unsafe { std::hint::unreachable_unchecked() },
+                };
+                Cow::Owned(std::mem::take(body))
+            }
+        };
+        let placed = place_block(code, state.registers, state.writes, |input, pending, original, writes| unsafe {
+            place_read_block(input.cast(), pending, original, scratch, writes, HOST)
+        });
+        if let Cow::Owned(code) = placed {
+            state.placed[index as usize] = Some(code);
+            true
+        } else {
+            false
+        }
+    }
+
+    unsafe extern "C" fn children(input: *mut Input<'_, '_>, scratch: *mut c_void, view: ReadChildren) -> Node {
+        let input = unsafe { &mut *input };
+        let mut state = ReadChildState {
+            original: unsafe { input.current.take().unwrap_unchecked() },
+            registers: input.registers,
+            writes: input.writes,
+            placed: [None, None],
+        };
+        let changed = unsafe { place_read_children(ptr::from_mut(&mut state).cast(), scratch, view, place_child) };
+        let mut inst = state.original;
+        if changed {
+            let [first, second] = state.placed;
+            let materialize = |code: Option<Vec<Inst>>, original: Span| {
+                code.unwrap_or_else(|| unsafe { original.as_slice::<Inst>() }.to_vec())
+            };
+            let first = materialize(first, view.first);
+            let kind = match view.tag {
+                41 => InstKind::If { condition: view.test, yes: first, no: materialize(second, view.second) },
+                42 => InstKind::Loop { test: view.test, condition: first, body: materialize(second, view.second) },
+                45 => InstKind::Scope(first),
+                _ => unsafe { std::hint::unreachable_unchecked() },
+            };
+            inst = Cow::Owned(match inst {
+                Cow::Borrowed(original) => Inst {
+                    kind,
+                    float_preserve: original.float_preserve,
+                    source_site: original.source_site.clone(),
+                    generated_origin: original.generated_origin.clone(),
+                },
+                Cow::Owned(mut original) => {
+                    original.kind = kind;
+                    original
+                }
+            });
+        }
+        Node::instruction(input.current.insert(inst))
+    }
+
+    // The B scheduler owns the storage and initializes a row before making it live.
+    // It may relocate a row between calls. Views borrow the payload only until emission.
+    unsafe extern "C" fn save<'code>(input: *mut Input<'code, '_>, row: *mut c_void) {
+        let instruction = unsafe { (&mut *input).current.take().unwrap_unchecked() };
+        unsafe { row.cast::<Cow<'code, Inst>>().write(instruction) };
+    }
+
+    unsafe extern "C" fn queued(row: *const c_void) -> Node {
+        let instruction = unsafe { &*row.cast::<Cow<'_, Inst>>() };
+        Node::instruction(instruction)
+    }
+
+    unsafe extern "C" fn emit(output: *mut Vec<Inst>, row: *mut c_void, owned: bool) {
+        let instruction = unsafe { row.cast::<Cow<'_, Inst>>().read() };
+        if owned { unsafe { &mut *output }.push(instruction.into_owned()); }
+    }
+
+    unsafe extern "C" fn append(input: *mut Input<'_, '_>, output: *mut Vec<Inst>, owned: bool) {
+        let instruction = unsafe { (&mut *input).current.take().unwrap_unchecked() };
+        if owned { unsafe { &mut *output }.push(instruction.into_owned()); }
+    }
+
+    unsafe extern "C" fn materialize_prefix(output: *mut Vec<Inst>, original: Span, count: usize) {
+        let prefix = &unsafe { original.as_slice::<Inst>() }[..count];
+        unsafe { &mut *output }.extend_from_slice(prefix);
+    }
+
+    type ReadSlot = Cow<'static, Inst>;
+    // Win64 HeapAlloc and HeapReAlloc return 16-byte aligned storage.
+    const _: () = assert!(align_of::<ReadSlot>() <= 16);
+    const SLOT_OFFSET: usize = align_of::<ReadSlot>();
+
+    const HOST: Host = Host {
+        ir: dataflow::HOST,
+        slot_offset: SLOT_OFFSET,
+        slot_stride: SLOT_OFFSET + size_of::<ReadSlot>(),
+        math_outgoing: operands::scalar_math_outgoing,
+        next, sample, children, save, queued, emit, append, materialize_prefix,
+    };
+
+    pub(super) fn place<'code>(
+        code: &'code [Inst], registers: &'code [Scalar], writes: &[usize],
+    ) -> (Cow<'code, [Inst]>, Cow<'code, [Scalar]>) {
+        let mut registers = Cow::Borrowed(registers);
+        let code = place_outer(Cow::Borrowed(code), &mut registers, writes, &mut []);
+        (code, registers)
+    }
+
+    pub(super) fn place_phases(
+        code: &mut Vec<Inst>, registers: &mut Vec<Scalar>, writes: &[usize], phase_ends: &mut [usize],
+    ) {
+        let mut scalars = Cow::Owned(std::mem::take(registers));
+        *code = place_outer(Cow::Owned(std::mem::take(code)), &mut scalars, writes, phase_ends).into_owned();
+        *registers = scalars.into_owned();
+    }
+
+    fn place_outer<'code>(
+        code: Cow<'code, [Inst]>, registers: &mut Cow<'code, [Scalar]>, writes: &[usize], phase_ends: &mut [usize],
+    ) -> Cow<'code, [Inst]> {
+        let phases = ReadPhases {
+            ends: Span::mutable(phase_ends), instructions: code.len(), registers: registers.len(),
+        };
+        place_block(code, registers, writes, |input, pending, original, writes| unsafe {
+            place_reads(input.cast(), pending, original, writes, phases, HOST)
+        })
+    }
+
+    fn place_block<'code>(
+        code: Cow<'code, [Inst]>, registers: &mut Cow<'code, [Scalar]>, writes: &[usize],
+        schedule: impl FnOnce(*mut Input<'code, '_>, *mut Vec<Inst>, Span, Span) -> bool,
+    ) -> Cow<'code, [Inst]> {
+        let (remaining, original) = match code {
+            Cow::Borrowed(code) => (Remaining::Borrowed(code.iter()), Some(code)),
+            Cow::Owned(code) => (Remaining::Owned(code.into_iter()), None),
+        };
+        let mut input = Input {
+            remaining, current: None, expanded: Vec::new().into_iter(), registers, writes,
+        };
+        let mut output = Vec::new();
+        let source = original.map_or(Span::EMPTY, Span::slice);
+        if schedule(ptr::from_mut(&mut input), &mut output, source, Span::slice(writes)) {
+            Cow::Owned(output)
+        } else {
+            // An unchanged block has the same complete borrowed instruction sequence.
+            Cow::Borrowed(unsafe { original.unwrap_unchecked() })
+        }
+    }
+}
 
 const BUFFER_BYTES: u32 = std::mem::size_of::<BufferAddress>() as u32;
 const BUFFER_STRIDE: u32 = std::mem::offset_of!(BufferAddress, stride) as u32;
