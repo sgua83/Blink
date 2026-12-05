@@ -141,9 +141,10 @@ CommonRangeFields inspect_common_range(address domain) on cpu {
     return CommonRangeFields(address(), address(), address());
 }
 
-void write_scope_known_bits(address domain, u8 scalar, u64 mask, u64 value) on cpu {
-    unsafe_position<DomainKind>(domain) = DomainKind::KnownBits;
-    write_known_bits_cast(domain, scalar, mask, value);
+void write_scope_known_bits(address domain,u8 scalar,u64 mask,u64 value) on cpu {
+    let kind=u64(u32(DomainKind::KnownBits)) | (u64(scalar)<<32);
+    unsafe_position<IndexDomainKey>(domain)=IndexDomainKey(array<u64,13>(
+        kind,mask,value,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64));
 }
 
 // The original native key owns the scalar bytes and both fixed-bit words.

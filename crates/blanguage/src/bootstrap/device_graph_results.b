@@ -18,14 +18,13 @@ extern "C" u32 restore_device_source(address owner,address rows,u64 count,addres
   if(u64(row[0])>=graph.names_count){return 1;}
   if(row[1]!=ABSENT&&u64(row[1])>=graph.names_count){return 2;}
   FactView fact=FactView(1,FactKind::Equal,address(),address(),address(),address(),0u64,0u64,0,0);
-  IndexDomainKey domain=IndexDomainKey(array<u64,13>(0u64,0u64,0u64,0u64,0u64,0u64,0u64,
-   0u64,0u64,0u64,0u64,0u64,0u64));
+  IndexDomainKey domain;
   if(row[2]>=INLINE_CODE){
    u32 scalar=row[2]-INLINE_CODE;
    if(!valid_graph_scalar(scalar)){return 3;}
    u64 mask=u64(row[3])|(u64(row[4])<<32);
    u64 value=u64(row[5])|(u64(row[6])<<32);
-   write_known_bits_cast(address_of(domain),u8(scalar),mask,value);
+   write_scope_known_bits(address_of(domain),u8(scalar),mask,value);
    fact.kind=FactKind::Index;
    fact.payload=address_of(domain);
   }else if(row[2]!=0){
