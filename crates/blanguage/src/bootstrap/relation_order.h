@@ -1,5 +1,17 @@
 module bootstrap.relation_order;
 
+struct GraphOrderOperand {
+    address graph;
+    usize nodes;
+    usize frames;
+};
+
+enum GraphOrderPart : u32 { Node = 0; Variables = 1; Frame = 2; Inputs = 3; };
+enum GraphOrderMode : u32 { Full = 0; Prefix = 1; };
+
+extern "C" i32 compare_graph(GraphOrderOperand left, GraphOrderOperand right, GraphOrderMode mode,
+    cfn<i32,address,address,GraphOrderPart,usize> item) on cpu requires nonzero(item);
+
 struct Input {
     address rows;
     address dependencies;

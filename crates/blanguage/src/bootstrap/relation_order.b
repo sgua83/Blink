@@ -2,6 +2,41 @@ module bootstrap.relation_order;
 import bootstrap.clause_storage;
 import bootstrap.ordered_tree;
 
+i32 compare_graph_rows(address left, address right, usize left_count, usize right_count,
+    GraphOrderPart part, cfn<i32,address,address,GraphOrderPart,usize> item) on cpu
+    requires nonzero(item)
+{
+    let count = left_count < right_count ? left_count : right_count;
+    usize index = 0u64;
+    while (index < count) {
+        let order = item(left,right,part,index);
+        if (order != i32(0)) { return order; }
+        index += 1u64;
+    }
+    return left_count < right_count ? i32(-1) : i32(left_count > right_count);
+}
+
+extern "C" i32 compare_graph(GraphOrderOperand left, GraphOrderOperand right, GraphOrderMode mode,
+    cfn<i32,address,address,GraphOrderPart,usize> item) on cpu
+    requires nonzero(item)
+{
+    if (left.graph == right.graph) { return i32(0); }
+    let prefix = mode == GraphOrderMode::Prefix;
+    if (prefix && left.nodes > right.nodes) { return i32(1); }
+
+    let right_nodes = prefix ? left.nodes : right.nodes;
+    i32 order = compare_graph_rows(left.graph,right.graph,left.nodes,right_nodes,GraphOrderPart::Node,item);
+    if (order != i32(0)) { return order; }
+
+    order = item(left.graph,right.graph,GraphOrderPart::Variables,0u64);
+    if (order != i32(0)) { return order; }
+
+    order = compare_graph_rows(left.graph,right.graph,left.frames,right.frames,GraphOrderPart::Frame,item);
+    if (order != i32(0)) { return order; }
+
+    return item(left.graph,right.graph,GraphOrderPart::Inputs,0u64);
+}
+
 extern "C" address calloc(usize count, usize bytes) on cpu from "ucrtbase.dll";
 extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address data) on cpu from "ucrtbase.dll";

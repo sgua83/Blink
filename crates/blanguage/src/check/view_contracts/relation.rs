@@ -103,8 +103,82 @@ struct Write { target:usize, fields:Option<Vec<(u32,usize)>>, when:bounds::Condi
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
 struct Frame { parent:Option<usize>, writes:Vec<Write> }
 
-#[derive(Clone,Default,PartialEq,Eq,PartialOrd,Ord)]
-pub(in crate::check) struct Graph { nodes:Vec<Node>, variables:BTreeSet<usize>, frames:Vec<Frame>, inputs:BTreeMap<LoopInput,usize> }
+#[derive(Clone, Default)]
+pub(in crate::check) struct Graph {
+    nodes: Vec<Node>,
+    variables: BTreeSet<usize>,
+    frames: Vec<Frame>,
+    inputs: BTreeMap<LoopInput, usize>,
+}
+
+#[repr(C)]
+struct GraphOrderOperand {
+    graph: Borrowed,
+    nodes: usize,
+    frames: usize,
+}
+
+#[repr(u32)]
+enum GraphOrderPart { Node, Variables, Frame, Inputs }
+
+#[repr(u32)]
+enum GraphOrderMode { Full, Prefix }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.relation_order::compare_graph"]
+    fn compare_graph(
+        left: GraphOrderOperand,
+        right: GraphOrderOperand,
+        mode: GraphOrderMode,
+        item: unsafe extern "C" fn(Borrowed, Borrowed, GraphOrderPart, usize) -> i32,
+    ) -> i32;
+}
+
+impl Graph {
+    fn order_operand(&self) -> GraphOrderOperand {
+        GraphOrderOperand { graph: ptr::from_ref(self).cast(), nodes: self.nodes.len(), frames: self.frames.len() }
+    }
+
+    unsafe extern "C" fn equal_item(left: Borrowed, right: Borrowed, part: GraphOrderPart, index: usize) -> i32 {
+        let (left, right) = unsafe { (&*left.cast::<Self>(), &*right.cast::<Self>()) };
+        let equal = match part {
+            GraphOrderPart::Node => left.nodes[index] == right.nodes[index],
+            GraphOrderPart::Variables => left.variables == right.variables,
+            GraphOrderPart::Frame => left.frames[index] == right.frames[index],
+            GraphOrderPart::Inputs => left.inputs == right.inputs,
+        };
+        i32::from(!equal)
+    }
+
+    unsafe extern "C" fn order_item(left: Borrowed, right: Borrowed, part: GraphOrderPart, index: usize) -> i32 {
+        let (left, right) = unsafe { (&*left.cast::<Self>(), &*right.cast::<Self>()) };
+        let order = match part {
+            GraphOrderPart::Node => left.nodes[index].cmp(&right.nodes[index]),
+            GraphOrderPart::Variables => left.variables.cmp(&right.variables),
+            GraphOrderPart::Frame => left.frames[index].cmp(&right.frames[index]),
+            GraphOrderPart::Inputs => left.inputs.cmp(&right.inputs),
+        };
+        order as i32
+    }
+}
+
+impl PartialEq for Graph {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Full, Self::equal_item) == 0 }
+    }
+}
+
+impl Eq for Graph {}
+
+impl PartialOrd for Graph {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for Graph {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Full, Self::order_item) }.cmp(&0)
+    }
+}
 
 
 #[derive(Clone, Copy)]
@@ -2134,7 +2208,9 @@ impl Graph {
         let public = PublicRelationValues { function, exposed, guards, relation, parameters };
         self.bind_values(RelationValues::Public(&public))
     }
-    pub(in crate::check) fn extension(&self,other:&Graph)->bool{other.nodes.get(..self.nodes.len())==Some(self.nodes.as_slice())&&other.frames==self.frames&&other.variables==self.variables&&other.inputs==self.inputs}
+    pub(in crate::check) fn extension(&self, other: &Graph) -> bool {
+        unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Prefix, Self::equal_item) == 0 }
+    }
     fn private(&self, source: &Origin) -> bool {
         Borrow::source_visibility(source, self) == BorrowVisibility::Local
     }
