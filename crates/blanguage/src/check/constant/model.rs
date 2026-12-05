@@ -45,14 +45,14 @@ impl std::fmt::Display for DependencyKey<'_> {
     }
 }
 
-unsafe extern "C" fn equal_dependency_type(left: *const c_void, right: *const c_void) -> bool {
-    unsafe { *left.cast::<TypeName>() == *right.cast::<TypeName>() }
+unsafe extern "C" fn equal_dependency_type(left: *const c_void, right: *const c_void) -> u32 {
+    u32::from(unsafe { *left.cast::<TypeName>() == *right.cast::<TypeName>() })
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.constant_evaluation::enter_dependency"]
     fn enter_dependency(path: *mut DependencyPath, key: DependencyKey<'_>,
-        equal_type: unsafe extern "C" fn(*const c_void, *const c_void) -> bool) -> DependencyEntry;
+        equal_type: unsafe extern "C" fn(*const c_void, *const c_void) -> u32) -> DependencyEntry;
     #[link_name = "bootstrap.constant_evaluation::leave_dependency"]
     fn leave_dependency(path: *mut DependencyPath);
     #[link_name = "bootstrap.constant_evaluation::release_dependencies"]
@@ -269,7 +269,7 @@ Program {
             prefix_guarantees: Vec::new(), element_requirements: Vec::new(), element_guarantees: Vec::new(), length_requirements: Vec::new(), imports: BTreeMap::new(),
         }
 }
-pub(super) use self::shape as borrowed_shape;
+pub(crate) use self::shape as borrowed_shape;
 
 impl World {
     pub(crate) async fn source_shape(
@@ -299,29 +299,16 @@ async fn integer_value(world:&World,key:DependencyKey<'_>,source:&Source,module:
     span:Span,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str),
     read:impl std::ops::AsyncFnOnce(&mut Builder<'_>)->Result<Option<Value>>)->Result<u32> {
     unsafe { world.call(world.evaluating_constants.evaluate(key, async || {
-        let context=constant_context(key.name());
-        let mut builder=Builder::expression(world,&context,source,module,imports,bindings.clone(),span);
-        builder.in_function=true;
-        let mut cursor=IntegerCursor::start();
-        let mut read=Some(read);
-        let mut value:Option<Value>=None;
-        let mut facts=0;
-        loop{
-            match cursor.step(facts,&builder.code){
-                IntegerNeed::Read=>{
-                    let result=unsafe{read.take().unwrap_unchecked()}(&mut builder).await?;
-                    value=Some(builder.value_result(result,span)?);
-                }
-                IntegerNeed::Validate=>{
-                    let value=unsafe{value.as_ref().unwrap_unchecked()};
-                    builder.require_same(representation,&value.ty,span)?;
-                    facts=u32::from(value.constant.is_some())<<1;
-                }
-                IntegerNeed::Reject=>return source.fail(span,diagnostic.0,diagnostic.1),
-                IntegerNeed::Finish=>return Ok(unsafe{value.take().unwrap_unchecked()}.constant.unwrap()[0]as u32),
-            }
-        }
-    })) .await }.unwrap_or_else(|| source.fail(span,"B160",format!("编译期表达式与类型递归依赖 {key}")))
+        let context = constant_context(key.name());
+        let mut builder = Builder::expression(world, &context, source, module, imports, bindings.clone(), span);
+        builder.in_function = true;
+        let returned = read(&mut builder).await?;
+        let value = builder.value_result(returned, span)?;
+        builder.require_same(representation, &value.ty, span)?;
+        let words = value.constant.as_deref().map_or(crate::ir::dataflow::Span::EMPTY, crate::ir::dataflow::Span::slice);
+        let result = unsafe { integer_result(words, crate::ir::dataflow::Span::slice(&builder.code), crate::ir::dataflow::HOST) };
+        if result.present != 0 { Ok(result.value) } else { source.fail(span, diagnostic.0, diagnostic.1) }
+    })).await }.unwrap_or_else(|| source.fail(span, "B160", format!("编译期表达式与类型递归依赖 {key}")))
 }
 
 // The runtime/SDK schema is kept as data. This reader borrows its actual nodes;
@@ -351,17 +338,11 @@ struct OriginHost {
     append:unsafe extern "C" fn(*mut c_void,*const Inst),
 }
 unsafe extern "C" {
-    #[link_name="bootstrap.constant_evaluation::declaration_type"]
-    fn b_declaration_type(name:Name,wrappers:u32)->u32;
     #[link_name="bootstrap.constant_evaluation::constant_result"]
     fn b_constant_result(facts:u32,code:crate::ir::dataflow::Span,ir:crate::ir::dataflow::Host)->u32;
     #[link_name="bootstrap.constant_evaluation::source_operations"]
     fn b_source_operations(code:crate::ir::dataflow::Span,first:usize,used:crate::ir::dataflow::Span,
         output:*mut c_void,origin:OriginHost,ir:crate::ir::dataflow::Host);
-}
-pub(super) fn declaration_type(value:&TypeName)->bool {
-    let wrappers=u32::from(value.dataset)|(u32::from(value.view)<<1)|(u32::from(value.tile)<<2);
-    unsafe{b_declaration_type(Name{data:value.name.as_ptr(),count:value.name.len()},wrappers)!=0}
 }
 pub(super) fn constant_result(views:bool,constant:bool,code:&[Inst])->bool {
     unsafe{b_constant_result(u32::from(views)|(u32::from(constant)<<1),
@@ -385,61 +366,36 @@ pub(super) fn source_operations(code:&[Inst],first:usize,used:&[Reg])->Vec<Opera
 }
 
 #[repr(u32)]
-enum ModuleEntry {Cached,Evaluate}
-#[repr(u32)]
-enum ModuleNeed {Instance,ReturnType,Expression,InvalidType}
-#[repr(C)]
-struct ModuleCursor {phase:u32}
-#[repr(C)]
-struct ModuleRequest {need:ModuleNeed,expression:u64}
+enum ModuleEntry { Cached, Evaluate }
+
 unsafe extern "C" {
-    #[link_name="bootstrap.constant_evaluation::module_entry"]
-    fn b_module_entry(cached:u32)->ModuleEntry;
-    #[link_name="bootstrap.constant_evaluation::module_start"]
-    fn b_module_start()->ModuleCursor;
-    #[link_name="bootstrap.constant_evaluation::module_step"]
-    fn b_module_step(cursor:*mut ModuleCursor,type_allowed:u32,source:crate::syntax::wire::SignatureNode)->ModuleRequest;
+    #[link_name = "bootstrap.constant_evaluation::module_entry"]
+    fn b_module_entry(cached: u32) -> ModuleEntry;
+    #[link_name = "bootstrap.constant_evaluation::module_initializer"]
+    fn module_initializer(source: crate::syntax::wire::SignatureNode, name: Name, wrappers: u32)
+        -> crate::syntax::wire::Optional<u64>;
 }
 
-type ConstantValue=(Ty,Vec<Bits>,Option<Arc<GeneratedOrigin>>);
+type ConstantValue = (Ty, Vec<Bits>, Option<Arc<GeneratedOrigin>>);
 
-// The B request owns control, while this future holds the one original typed
-// instance across binding and expression needs. Every child leaves native before it
-// is awaited on this same World.
 async fn module_value(
-    world:&World,key:&str,calls:&[String],definition:&Arc<crate::frontend::Definition>,
-)->Result<ConstantValue> {
-    let mut cursor=unsafe{b_module_start()};
-    let mut instance:Option<crate::generics::Instance>=None;
-    let mut result_name=None;
-    let mut type_allowed=0;
-    loop {
-        let request=unsafe{b_module_step(&mut cursor,type_allowed,definition.function.signature_node())};
-        match request.need {
-            ModuleNeed::Instance=>{
-                instance=Some(unsafe{world.call(crate::generics::instantiate(
-                    world,key,definition,Vec::new(),&[])).await}?);
-            }
-            ModuleNeed::ReturnType=>{
-                // This request follows the actual completed Instance request;
-                // no second instance, placeholder type or initialized registry.
-                let instance=unsafe{instance.as_ref().unwrap_unchecked()};
-                let ty=unsafe{world.call(instance.bindings.type_name(
-                    world,&definition.function.result(),
-                    (&definition.source,&definition.module,&definition.imports),
-                    definition.function.span())).await}?;
-                type_allowed=u32::from(declaration_type(&ty));
-                result_name=Some(ty);
-            }
-            ModuleNeed::InvalidType=>return definition.source.fail(
-                definition.function.span(),"B234","const 需要普通值类型，不能持有资源或 void"),
-            ModuleNeed::Expression=>{
-                let instance=unsafe{instance.take().unwrap_unchecked()};
-                let expression=definition.function.source_view().node(request.expression);
-                return module_expression(world,key,calls,definition,instance,unsafe{result_name.as_ref().unwrap_unchecked()},&expression).await;
-            }
-        }
+    world: &World, key: &str, calls: &[String], definition: &Arc<crate::frontend::Definition>,
+) -> Result<ConstantValue> {
+    let instance = unsafe {
+        world.call(crate::generics::instantiate(world, key, definition, Vec::new(), &[])).await
+    }?;
+    let result = unsafe { world.call(instance.bindings.type_name(
+        world, &definition.function.result(), (&definition.source, &definition.module, &definition.imports),
+        definition.function.span())).await }?;
+    let wrappers = u32::from(result.dataset) | (u32::from(result.view) << 1) | (u32::from(result.tile) << 2);
+    let initializer = unsafe {
+        module_initializer(definition.function.signature_node(), Name::of(&result.name), wrappers)
+    };
+    if initializer.present == 0 {
+        return definition.source.fail(definition.function.span(), "B234", "const 需要普通值类型，不能持有资源或 void");
     }
+    let expression = definition.function.source_view().node(initializer.value);
+    module_expression(world, key, calls, definition, instance, &result, &expression).await
 }
 
 async fn module_expression(
@@ -812,99 +768,75 @@ impl Builder<'_> {
 }
 
 #[repr(u32)]
-enum ShapeNeed {Absent,Literal,Binding,Bound,Resolve,Unknown,Evaluate,Constant,InvalidType,Expression}
+enum ShapeNeed { Value, Name, Expression }
+
 #[repr(C)]
-struct ShapeCursor {phase:u32,kind:u32,source:u32}
-#[repr(u32)]
-pub(super) enum IntegerNeed {Read,Validate,Reject,Finish}
-#[repr(C)]
-pub(super) struct IntegerCursor {phase:u32}
-unsafe extern "C"{
- #[link_name="bootstrap.constant_evaluation::shape_start"]
- fn b_shape_start(kind:u32,source:u32)->ShapeCursor;
- #[link_name="bootstrap.constant_evaluation::shape_step"]
- fn b_shape_step(cursor:*mut ShapeCursor,present:u32)->ShapeNeed;
- #[link_name="bootstrap.constant_evaluation::integer_start"]
- fn b_integer_start()->IntegerCursor;
- #[link_name="bootstrap.constant_evaluation::integer_step"]
- fn b_integer_step(cursor:*mut IntegerCursor,facts:u32,code:crate::ir::dataflow::Span,ir:crate::ir::dataflow::Host)->IntegerNeed;
+struct ShapeRequest {
+    need: ShapeNeed,
+    value: u32,
+    name: Bytes,
+    expression: u64,
 }
-impl IntegerCursor{
- pub(super) fn start()->Self{unsafe{b_integer_start()}}
- pub(super) fn step(&mut self,facts:u32,code:&[Inst])->IntegerNeed{
-  unsafe{b_integer_step(self,facts,crate::ir::dataflow::Span::slice(code),crate::ir::dataflow::HOST)}
- }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.constant_evaluation::source_shape"]
+    fn b_source_shape(source: crate::syntax::wire::SignatureNode, bindings: BindingView<'_>) -> ShapeRequest;
+    #[link_name = "bootstrap.constant_evaluation::integer_result"]
+    fn integer_result(words: crate::ir::dataflow::Span, code: crate::ir::dataflow::Span, ir: crate::ir::dataflow::Host)
+        -> crate::syntax::wire::Optional<u32>;
 }
-enum ShapeExpression<'a>{Source(Expr),Reference(&'a crate::ast::Expr)}
-struct ShapeParts<'a>{kind:u32,literal:u32,name:Option<&'a str>,expression:Option<ShapeExpression<'a>>}
-pub(super) async fn source_shape(world:&World,shape:&crate::syntax::Shape,bindings:&Arc<crate::generics::Bindings>,
- source:&Source,span:Span,module:&str,imports:&crate::names::Imports)->Result<u32>{
- // These are borrowed fields from the original sealed node. The Expr handle
- // keeps that same storage alive; it is not a second syntax representation.
- let parts=match shape.kind(){
-  crate::syntax::ShapeKind::Literal(value)=>ShapeParts{kind:1,literal:value,name:None,expression:None},
-  crate::syntax::ShapeKind::Constant(name)=>ShapeParts{kind:2,literal:0,name:Some(name),expression:None},
-  crate::syntax::ShapeKind::Expression(expression)=>ShapeParts{kind:3,literal:0,name:None,expression:Some(ShapeExpression::Source(expression))},
- };
- Ok(unsafe{shape_value(world,parts,Some(bindings),source,span,module,imports).await?.unwrap_unchecked()})
-}
-pub(in crate::check) async fn shape(world:&World,shape:Option<crate::ast::BorrowedShape<'_>>,source:&Source,span:Span,module:&str,imports:&crate::names::Imports)->Result<Option<u32>>{
- use crate::ast::BorrowedShape;
- let parts=match shape{
-  None=>ShapeParts{kind:0,literal:0,name:None,expression:None},
-  Some(BorrowedShape::Literal(value))=>ShapeParts{kind:1,literal:value,name:None,expression:None},
-  Some(BorrowedShape::Constant(name))=>ShapeParts{kind:2,literal:0,name:Some(name),expression:None},
-  Some(BorrowedShape::Expression(expression))=>ShapeParts{kind:3,literal:0,name:None,expression:Some(ShapeExpression::Reference(expression))},
- };
- shape_value(world,parts,None,source,span,module,imports).await
-}
-async fn shape_value(world:&World,parts:ShapeParts<'_>,bindings:Option<&Arc<crate::generics::Bindings>>,
- source:&Source,span:Span,module:&str,imports:&crate::names::Imports)->Result<Option<u32>>{
- let mut cursor=unsafe{b_shape_start(parts.kind,u32::from(bindings.is_some()))};
- let mut present=0;let mut bound:Option<u32>=None;let mut key:Option<String>=None;
- let mut constant:Option<&crate::frontend::EvaluatedConstant>=None;
- loop{
-  match unsafe{b_shape_step(&mut cursor,present)}{
-   ShapeNeed::Absent=>return Ok(None),
-   ShapeNeed::Literal=>return Ok(Some(parts.literal)),
-   ShapeNeed::Binding=>{
-    bound=unsafe{bindings.unwrap_unchecked()}.value(unsafe{parts.name.unwrap_unchecked()});
-    present=u32::from(bound.is_some());
-   }
-   ShapeNeed::Bound=>return Ok(bound),
-   ShapeNeed::Resolve=>{
-    key=world.resolve(unsafe{parts.name.unwrap_unchecked()},module,imports,true).unique();
-    present=key.as_ref().map_or(0,|key|1|(u32::from(world.functions[key].function.kind()==FunctionKind::Constant)<<1));
-   }
-   ShapeNeed::Unknown=>return Err(Diagnostic{
-    source:source.clone(),span,code:"B015",message:format!("未知或不明确的编译期 const {}",unsafe{parts.name.unwrap_unchecked()}),
-   }),
-   ShapeNeed::Evaluate=>{
-    let value=unsafe{world.call(evaluate(world,key.as_ref().unwrap_unchecked(),&[])).await}?;
-    present=u32::from(value.value.0==Ty::scalar(Scalar::U32));
-    constant=Some(value);
-   }
-   ShapeNeed::Constant=>return Ok(Some(unsafe{constant.unwrap_unchecked()}.value.1[0]as u32)),
-   ShapeNeed::InvalidType=>return source.fail(span,"B015","形状或 const 实参必须为 u32 标量"),
-   ShapeNeed::Expression=>{
-    return match unsafe{parts.expression.as_ref().unwrap_unchecked()}{
-     ShapeExpression::Source(expression)=>{
-      let bindings=unsafe{bindings.unwrap_unchecked()};
-      let shape=ShapeDependency::new(source,expression,bindings);
-      unsafe{world.call(integer_expression(world,DependencyKey::shape(module,&shape),source,module,imports,&Ty::scalar(Scalar::U32),
-       expression,bindings,("B234","形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用"))).await}.map(Some)
-     }
-     ShapeExpression::Reference(expression)=>{
-      let key=format!("<shape>:{}:{module}:{}",source.path.display(),crate::ast::expression_name(expression));
-      let bindings=Arc::new(crate::generics::Bindings::default());
-      unsafe{world.call(integer_value(world,DependencyKey::named(&key),source,module,imports,&Ty::scalar(Scalar::U32),expression.span,&bindings,
-       ("B234","形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用"),
-       async |builder|unsafe{world.call(builder.reference_expr(expression,None)).await})).await}.map(Some)
-     }
+
+const SHAPE_EXPRESSION_ERROR: (&str, &str) = (
+    "B234", "形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用",
+);
+
+async fn shape_constant(world: &World, name: &str, source: &Source, span: Span, module: &str,
+    imports: &crate::names::Imports) -> Result<u32> {
+    let key = world.resolve(name, module, imports, true).unique();
+    let Some(key) = key.filter(|key| world.functions[key].function.kind() == FunctionKind::Constant) else {
+        return source.fail(span, "B015", format!("未知或不明确的编译期 const {name}"));
     };
-   }
-  }
- }
+    let constant = unsafe { world.call(evaluate(world, &key, &[])).await }?;
+    if constant.value.0 != Ty::scalar(Scalar::U32) {
+        return source.fail(span, "B015", "形状或 const 实参必须为 u32 标量");
+    }
+    Ok(constant.value.1[0] as u32)
+}
+
+pub(super) async fn source_shape(
+    world: &World, shape: &crate::syntax::Shape, bindings: &Arc<crate::generics::Bindings>,
+    source: &Source, span: Span, module: &str, imports: &crate::names::Imports,
+) -> Result<u32> {
+    let request = unsafe { b_source_shape(shape.signature_node(), bindings.view()) };
+    match request.need {
+        ShapeNeed::Value => Ok(request.value),
+        ShapeNeed::Name => unsafe { world.call(shape_constant(world, request.name.text(), source, span, module, imports)).await },
+        ShapeNeed::Expression => {
+            let expression = shape.child(request.expression);
+            let dependency = ShapeDependency::new(source, &expression, bindings);
+            unsafe { world.call(integer_expression(world, DependencyKey::shape(module, &dependency), source,
+                module, imports, &Ty::scalar(Scalar::U32), &expression, bindings, SHAPE_EXPRESSION_ERROR)).await }
+        }
+    }
+}
+
+pub(crate) async fn shape(world: &World, shape: Option<crate::ast::BorrowedShape<'_>>, source: &Source,
+    span: Span, module: &str, imports: &crate::names::Imports) -> Result<Option<u32>> {
+    use crate::ast::BorrowedShape;
+    match shape {
+        None => Ok(None),
+        Some(BorrowedShape::Literal(value)) => Ok(Some(value)),
+        Some(BorrowedShape::Constant(name)) => {
+            unsafe { world.call(shape_constant(world, name, source, span, module, imports)).await }.map(Some)
+        }
+        Some(BorrowedShape::Expression(expression)) => {
+            let key = format!("<shape>:{}:{module}:{}", source.path.display(), crate::ast::expression_name(expression));
+            let bindings = Arc::new(crate::generics::Bindings::default());
+            unsafe { world.call(integer_value(world, DependencyKey::named(&key), source, module, imports,
+                &Ty::scalar(Scalar::U32), expression.span, &bindings, SHAPE_EXPRESSION_ERROR,
+                async |builder| unsafe { builder.world.call(builder.reference_expr(expression, None)).await })).await }.map(Some)
+        }
+    }
 }
 
 #[repr(C)]

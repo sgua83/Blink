@@ -10,7 +10,7 @@ extern "C" bool bind_value(address table, NameBytes name, u32 value) on cpu;
 extern "C" address bound_type(BindingView table, NameBytes name) on cpu;
 extern "C" Optional<u32> bound_value(BindingView table, NameBytes name) on cpu;
 bool same_bindings(BindingView left, BindingView right,
-    cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type);
+    cfn<u32,address,address> equal_type) on cpu requires nonzero(equal_type);
 extern "C" void release(BindingView table, cfn<void,address> release_type) on cpu requires nonzero(release_type);
 
 NameBytes binding_text(StorageView storage, Text text) on cpu;

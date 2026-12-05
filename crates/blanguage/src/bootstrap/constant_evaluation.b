@@ -15,7 +15,7 @@ address dependency_at(address rows, u64 index) on cpu {
 }
 
 bool same_dependency(DependencyKey left, DependencyKey right,
-        cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type) {
+        cfn<u32,address,address> equal_type) on cpu requires nonzero(equal_type) {
     if (compare_name(left.name, right.name) != 0) { return false; }
     if (address_bits(left.shape) == address_bits(right.shape)) { return true; }
     if (address_bits(left.shape) == 0u64 || address_bits(right.shape) == 0u64) { return false; }
@@ -26,7 +26,7 @@ bool same_dependency(DependencyKey left, DependencyKey right,
 }
 
 extern "C" DependencyEntry enter_dependency(address path, DependencyKey key,
-        cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type) {
+        cfn<u32,address,address> equal_type) on cpu requires nonzero(equal_type) {
     DependencyPath active=unsafe_position<DependencyPath>(path);
     u64 at=active.count;
     while (at!=0u64) {
@@ -148,23 +148,20 @@ extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec
 extern "C" ModuleEntry module_entry(u32 cached) on cpu {
  return cached!=0 ? ModuleEntry::Cached : ModuleEntry::Evaluate;
 }
-extern "C" ModuleCursor module_start() on cpu {return ModuleCursor(0);}
-extern "C" ModuleRequest module_step(inout ModuleCursor cursor,u32 type_allowed,SignatureNode source) on cpu {
- if(cursor.phase==0){cursor.phase=1;return ModuleRequest(ModuleNeed::Instance,0u64);}
- if(cursor.phase==1){cursor.phase=2;return ModuleRequest(ModuleNeed::ReturnType,0u64);}
- if(type_allowed==0){return ModuleRequest(ModuleNeed::InvalidType,0u64);}
+extern "C" Optional<u64> module_initializer(SignatureNode source, Name result, u32 wrappers) on cpu {
+ if(declaration_type(result,wrappers)==0){return Optional<u64>(0,0u64);}
  let nodes=address_bits(source.storage.nodes);
  let function=unsafe_position<FunctionNode>(unsafe_address(nodes+source.offset));
  let offset=unsafe_position<u64>(unsafe_address(nodes+function.body.value.offset));
  let statement=unsafe_position<StmtNode>(unsafe_address(nodes+offset));
- // The parser represents a constant initializer as its one generated return expression.
+ // The initializer is the expression in the parser's generated return.
  match(statement.kind){
-  StmtKind::Return(value){return ModuleRequest(ModuleNeed::Expression,value.value.offset);}
+  StmtKind::Return(value){return Optional<u64>(1,value.value.offset);}
   StmtKind::Declare(unused){} StmtKind::Let(unused){} StmtKind::Assign(unused){} StmtKind::Expr(unused){}
   StmtKind::If(unused){} StmtKind::Match(unused){} StmtKind::While(unused){} StmtKind::For(unused){}
   StmtKind::Parallel(unused){} StmtKind::Break(){} StmtKind::Continue(){} StmtKind::Phase(){} StmtKind::Seek(unused){}
  }
- return ModuleRequest(ModuleNeed::InvalidType,0u64);
+ return Optional<u64>(0,0u64);
 }
 
 extern "C" SyntaxCursor syntax_start() on cpu {return SyntaxCursor(0);}
@@ -304,31 +301,25 @@ extern "C" ArgumentsNeed arguments_step(inout ArgumentsCursor cursor,u32 present
  cursor.phase=1;return ArgumentsNeed::Read;
 }
 
-extern "C" ShapeCursor shape_start(u32 kind,u32 source) on cpu {return ShapeCursor(0,kind,source);}
-extern "C" ShapeNeed shape_step(inout ShapeCursor cursor,u32 present) on cpu {
- if(cursor.phase==0){
-  if(cursor.kind==0){return ShapeNeed::Absent;}
-  if(cursor.kind==1){return ShapeNeed::Literal;}
-  if(cursor.kind==3){return ShapeNeed::Expression;}
-  if(cursor.source!=0){cursor.phase=1;return ShapeNeed::Binding;}
-  cursor.phase=2;return ShapeNeed::Resolve;
- }
- if(cursor.phase==1){
-  if(present!=0){return ShapeNeed::Bound;}
-  cursor.phase=2;return ShapeNeed::Resolve;
- }
- if(cursor.phase==2){
-  if((present&3)!=3){return ShapeNeed::Unknown;}
-  cursor.phase=3;return ShapeNeed::Evaluate;
- }
- return present!=0 ? ShapeNeed::Constant : ShapeNeed::InvalidType;
+extern "C" ShapeRequest source_shape(SignatureNode source, BindingView bindings) on cpu {
+    let shape = unsafe_position<ShapeNode>(unsafe_address(address_bits(source.storage.nodes) + source.offset));
+    let empty = NameBytes(address(),0u64);
+    match (shape) {
+        ShapeNode::Literal(value) { return ShapeRequest(ShapeNeed::Value,value,empty,0u64); }
+        ShapeNode::Constant(text) {
+            let name = binding_text(source.storage,text);
+            let value = bound_value(bindings,name);
+            if (value.present != 0) { return ShapeRequest(ShapeNeed::Value,value.value,empty,0u64); }
+            return ShapeRequest(ShapeNeed::Name,0,name,0u64);
+        }
+        ShapeNode::Expression(expression) { return ShapeRequest(ShapeNeed::Expression,0,empty,expression.offset); }
+    }
 }
-extern "C" IntegerCursor integer_start() on cpu {return IntegerCursor(0);}
-extern "C" IntegerNeed integer_step(inout IntegerCursor cursor,u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
- requires nonzero(ir.inspect) {
- if(cursor.phase==0){cursor.phase=1;return IntegerNeed::Read;}
- if(cursor.phase==1){cursor.phase=2;return IntegerNeed::Validate;}
- return constant_result(facts,code,ir)!=0 ? IntegerNeed::Finish : IntegerNeed::Reject;
+
+extern "C" Optional<u32> integer_result(codec.ir_dataflow::Span words, codec.ir_dataflow::Span code, Host ir) on cpu
+    requires nonzero(ir.inspect) {
+    if (constant_result(u32(words.data != address()) << 1,code,ir) == 0) { return Optional<u32>(0,0); }
+    return Optional<u32>(1,u32(unsafe_position<u64>(words.data)));
 }
 
 bool called_Ok(Name name) on cpu {return name_pair(name,27471u64,0u64,2u64);}

@@ -776,9 +776,9 @@ async fn specialize_actuals<'a, 'b>(
             SpecializationNeed::ExplicitValue => {
                 let input = query.data.explicit.unwrap()
                     [(query.cursor.first_value + query.cursor.index) as usize]
-                    .shape()
+                    .borrowed_shape()
                     .unwrap();
-                query.cursor.scalar = unsafe { c.world.call(c.world.shape(&Some(input), c.source, c.span, c.module, c.imports)).await }?.unwrap();
+                query.cursor.scalar = unsafe { c.world.call(crate::check::borrowed_shape(c.world, Some(input), c.source, c.span, c.module, c.imports)).await }?.unwrap();
             }
             SpecializationNeed::FamilyActual => {
                 let m = query.data.matches.last_mut().unwrap();

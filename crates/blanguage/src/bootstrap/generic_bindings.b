@@ -121,14 +121,14 @@ extern "C" Optional<u32> bound_value(BindingView table, NameBytes name) on cpu {
 }
 
 bool same_bindings(BindingView left, BindingView right,
-        cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type) {
+        cfn<u32,address,address> equal_type) on cpu requires nonzero(equal_type) {
     if (left.count != right.count) { return false; }
     u64 index = 0u64;
     while (index < left.count) {
         BindingRow a = unsafe_position<BindingRow>(row_at(left, index));
         BindingRow b = unsafe_position<BindingRow>(row_at(right, index));
         if (a.kind != b.kind || compare_name(a.name, b.name) != 0) { return false; }
-        if (a.value != b.value && (a.kind != 1 || !equal_type(unsafe_address(a.value), unsafe_address(b.value)))) {
+        if (a.value != b.value && (a.kind != 1 || equal_type(unsafe_address(a.value), unsafe_address(b.value)) == 0)) {
             return false;
         }
         index += 1u64;

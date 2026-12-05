@@ -607,8 +607,8 @@ unsafe extern "C" fn result(raw: *mut c_void) -> u32 {
     u32::from(f.current.is_some())
 }
 async fn shape_argument(f:&mut Frame<'_>,index:u64)->Result<u32> {
-    let c=f.context;let shape=f.input.arguments[index as usize].shape().unwrap();
-    Ok(unsafe { c.world.call(c.world.shape(&Some(shape),c.source,c.span,c.module,c.imports)).await }?.unwrap())
+    let c=f.context;let shape=f.input.arguments[index as usize].borrowed_shape().unwrap();
+    Ok(unsafe { c.world.call(crate::check::borrowed_shape(c.world,Some(shape),c.source,c.span,c.module,c.imports)).await }?.unwrap())
 }
 
 unsafe extern "C" fn array_size(raw: *mut c_void, count: u32) -> u64 {
@@ -1256,10 +1256,10 @@ pub(super) mod reference {
                     f.arguments.push(GenericArgument::Type(bound.name));
                 }
                 Need::Value=>{
-                    let Some(value)=input.arguments[cursor.index as usize].shape()else{
+                    let Some(value)=input.arguments[cursor.index as usize].borrowed_shape()else{
                         return source.fail(span,"B235","const实参需要u32编译期表达式");
                     };
-                    let value=unsafe{world.call(world.shape(&Some(value),source,span,module,imports)).await}?;
+                    let value=unsafe{world.call(crate::check::borrowed_shape(world,Some(value),source,span,module,imports)).await}?;
                     f.arguments.push(GenericArgument::Value(Shape::Literal(value.unwrap())));
                 }
                 Need::Count=>f.count=unsafe{world.call(world.shape(&input.count,source,span,module,imports)).await}?,

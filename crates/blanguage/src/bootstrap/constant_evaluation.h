@@ -12,7 +12,7 @@ struct DependencyPath { address rows; u64 count; u64 capacity; };
 enum DependencyStatus:u32 { Entered=0; Recursive=1; Allocation=2; Overflow=3; };
 struct DependencyEntry { DependencyStatus status; u64 bytes; };
 extern "C" DependencyEntry enter_dependency(address path, DependencyKey key,
-    cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type);
+    cfn<u32,address,address> equal_type) on cpu requires nonzero(equal_type);
 extern "C" void leave_dependency(address path) on cpu;
 extern "C" void release_dependencies(address path) on cpu;
 
@@ -34,12 +34,8 @@ extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec
  requires nonzero(origin.inspect) requires nonzero(origin.append) requires nonzero(ir.inspect);
 
 enum ModuleEntry:u32 {Cached=0;Evaluate=1;};
-enum ModuleNeed:u32 {Instance=0;ReturnType=1;Expression=2;InvalidType=3;};
-struct ModuleCursor {u32 phase;};
-struct ModuleRequest {ModuleNeed need;u64 expression;};
 extern "C" ModuleEntry module_entry(u32 cached) on cpu;
-extern "C" ModuleCursor module_start() on cpu;
-extern "C" ModuleRequest module_step(inout ModuleCursor cursor,u32 type_allowed,SignatureNode source) on cpu;
+extern "C" Optional<u64> module_initializer(SignatureNode source, Name result, u32 wrappers) on cpu;
 
 enum ExpressionKind:u32 {Number=0;StaticU32=1;Bool=2;Name=3;Member=4;Index=5;Call=6;Invoke=7;Construct=8;Specialize=9;FunctionRef=10;Cooperate=11;Target=12;Unary=13;Binary=14;Select=15;};
 struct ExpressionView {
@@ -77,15 +73,11 @@ struct ArgumentsCursor {usize index;usize count;u32 phase;};
 extern "C" ArgumentsCursor arguments_start(usize count) on cpu;
 extern "C" ArgumentsNeed arguments_step(inout ArgumentsCursor cursor,u32 present) on cpu;
 
-enum ShapeNeed:u32 {Absent=0;Literal=1;Binding=2;Bound=3;Resolve=4;Unknown=5;Evaluate=6;Constant=7;InvalidType=8;Expression=9;};
-struct ShapeCursor {u32 phase;u32 kind;u32 source;};
-extern "C" ShapeCursor shape_start(u32 kind,u32 source) on cpu;
-extern "C" ShapeNeed shape_step(inout ShapeCursor cursor,u32 present) on cpu;
-enum IntegerNeed:u32 {Read=0;Validate=1;Reject=2;Finish=3;};
-struct IntegerCursor {u32 phase;};
-extern "C" IntegerCursor integer_start() on cpu;
-extern "C" IntegerNeed integer_step(inout IntegerCursor cursor,u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
- requires nonzero(ir.inspect);
+enum ShapeNeed:u32 { Value=0; Name=1; Expression=2; };
+struct ShapeRequest { ShapeNeed need; u32 value; NameBytes name; u64 expression; };
+extern "C" ShapeRequest source_shape(SignatureNode source, BindingView bindings) on cpu;
+extern "C" Optional<u32> integer_result(codec.ir_dataflow::Span words, codec.ir_dataflow::Span code, Host ir) on cpu
+    requires nonzero(ir.inspect);
 
 struct CallInput {Name name;u32 explicit;address types;usize type_count;usize arg_count;u32 expected_result;};
 struct CallFacts {u32 present;u32 owns;u32 resolution;usize parameters;};

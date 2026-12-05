@@ -398,11 +398,7 @@ pub enum GenericArgument {
     Value(Shape),
 }
 impl GenericArgument {
-    fn borrowed_shape(&self) -> Option<BorrowedShape<'_>> { crate::codec::types::argument_shape(self) }
-
-    pub(crate) fn shape(&self) -> Option<Shape> {
-        self.borrowed_shape().map(BorrowedShape::into_owned)
-    }
+    pub(crate) fn borrowed_shape(&self) -> Option<BorrowedShape<'_>> { crate::codec::types::argument_shape(self) }
 }
 #[derive(Clone, Debug)]
 pub struct Function {

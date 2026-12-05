@@ -18,7 +18,7 @@ mod source_call;
 mod call_arguments;
 mod call_execution;
 pub(crate) use constant::evaluate as evaluate_constant;
-pub(crate) use constant::{ActiveDependencies, variant_discriminant};
+pub(crate) use constant::{ActiveDependencies, borrowed_shape, variant_discriminant};
 mod application;
 mod contracts;
 use call_arguments as cooperative;

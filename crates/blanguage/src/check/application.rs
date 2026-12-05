@@ -3861,11 +3861,12 @@ impl Builder<'_> {
         }
         let ty = unsafe { world.call(world.ty(element,scope.source(),span,scope.module(),scope.imports())).await }?;
         let count = if let Some(argument) = explicit.get(1) {
-            let Some(shape) = argument.shape() else {
+            let Some(shape) = argument.borrowed_shape() else {
                 return scope.source().fail(span, "B266", "dataset<T,N> 的 N 需要静态 u32 形状");
             };
-            unsafe { world.call(world.shape(
-                &Some(shape),
+            unsafe { world.call(crate::check::borrowed_shape(
+                world,
+                Some(shape),
                 scope.source(),
                 span,
                 scope.module(),
