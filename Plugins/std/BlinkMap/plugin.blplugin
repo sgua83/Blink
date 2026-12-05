@@ -1,0 +1,27 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BlinkMap",
+  "author": "BLEngine contributors",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BlinkMap.lib",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/map.h",
+      "requires": []
+    },
+    {
+      "kind": "b-source",
+      "target": "portable",
+      "path": "SDK/blink/map.b",
+      "requires": []
+    }
+  ]
+}

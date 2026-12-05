@@ -2,6 +2,18 @@
 
 `library`是正式B模块的源码根。应用以`-I library`装入，用普通泛型、模块和资源规则编译；库代码不反向依赖BLEngine。
 
+## blink.map
+
+`U64Map<V>` 保存 `u64` 键和普通可复制的 `V`。`create<V>()` 创建空映射。`lookup` 交付 `Missing` 或带值的 `Present`。`put` 插入新键或替换已有值，容量耗尽由 `Err` 将拥有的原映射交还调用者。`erase` 删除指定键，采用尾元素填补移除的位置。查找按现有条目扫描，存储由原 dataset 拥有。
+
+安装包在 `Plugins/std/BlinkMap` 交付 `u32` 值的原生实例及 B 泛型源码。其它普通值类型可从包内 `SDK/blink/map.b` 用 `--instance` 编译自己的实例。公开声明在 `SDK/blink/map.h`。
+
+## blink.vector
+
+`dot3` 和 `cross3` 计算两个 `float3` 值的点积和叉积。`dot3_many` 对两个等长的 `dataset<float3>` 按相同下标逐项计算点积，将 `f32` 结果写入同长度的输出。B 头保有长度合同。
+
+安装包在 `Plugins/std/BlinkVector` 交付 CPU B 模块库和 Vulkan `VectorDot.bll`。B 应用把包描述交给 `bc --import` 和 `blink`。Vulkan 运行从同一描述选择 `blink.vector::dot3_many`，实际程序和数据布局由 BLL 提供。
+
 ## blink.sequence
 
 导入`blink.sequence`后，序列直接使用`dataset<T>`，空序列直接构造`dataset<T>(0)`，清空直接调用`truncate(data,0)`。空拥有序列同样不需要生成器；正长度或未知长度的拥有元素仍由真实静态函数逐项产生。本节完整操作集的采用范围为可复制且不含拥有资源或view的普通存储值，包括标量、向量、矩阵、记录、固定数组和带载荷变体。核心resize已支持可证明的单项拥有末尾增长，普通函数交接拥有元素时保留子资源的实际CPU／GPU位置；pop直接用take_last交出唯一拥有尾值，保留原剩余前缀，支持普通值与拥有元素；空输入仍交回原数据及Empty。库push的拥有元素实例、独立对象／归档组合及静态F前提交接已完成。set已按共同元素cleanup合同交接入界旧值及越界未采用值的静态F前提，支持源码及独立对象／归档泛型实例；这不等同于精确所选元素或一般多元素覆盖分析全部完成。get／insert／remove／extend／truncate的完整拥有元素操作分别建设。原dataset长度表示逻辑项数，底层Vec容量仍由Frame／blcompute拥有；截断允许后续复用容量，最终释放沿原资源生命周期。

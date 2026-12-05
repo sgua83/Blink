@@ -19,12 +19,14 @@ blink app.obj "$blink/Plugins/std/BlinkFileIO/plugin.blplugin" -o app.exe
 
 | Package | Purpose | Direct package dependencies |
 |---|---|---|
+| [BlinkMap](std/BlinkMap/plugin.blplugin) | An associative map of u64 keys and ordinary copyable values | |
+| [BlinkVector](std/BlinkVector/plugin.blplugin) | Three-dimensional f32 dot and cross products on CPU and batched dot products on Vulkan | |
 | [BlinkSequence](std/BlinkSequence/plugin.blplugin) | Generic dataset sequence operations and the instances used by other standard packages | |
 | [BlinkText](std/BlinkText/plugin.blplugin) | Integer and hexadecimal formatting | |
 | [BlinkUnicode](std/BlinkUnicode/plugin.blplugin) | Unicode encoding, decoding and conversion | BlinkSequence |
 | [BlinkFileIO](std/BlinkFileIO/plugin.blplugin) | Windows file I/O | BlinkSequence, BlinkUnicode |
 
-Additional sequence instances compile from `BlinkSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. A package may deliver a Windows CPU library at `Binaries/windows-x64/` and a Vulkan GPU library at `Binaries/vulkan/`.
+The map ships u32 instances and its generic source. Its entry storage uses a linear key search, with deletion filling the slot from the tail. Additional sequence instances compile from `BlinkSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. A package may deliver a Windows CPU library at `Binaries/windows-x64/` and a Vulkan GPU library at `Binaries/vulkan/`.
 
 ## Domain plugins
 
