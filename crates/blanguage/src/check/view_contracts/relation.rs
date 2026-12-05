@@ -307,11 +307,12 @@ impl<'g> RelationView<'g> {
         }
     }
 
-    fn selected(self, root: usize) -> Graph {
+    fn selected(self, root: usize, values: RelationValues<'_>) -> Graph {
         let reachable = self.reachable(root, true);
         let selection = reachable.0;
         let mut selected = SelectedRelation {
             source: self,
+            values,
             result: Graph {
                 nodes: Vec::with_capacity(selection.nodes.count),
                 frames: Vec::with_capacity(selection.frames.count),
@@ -321,7 +322,7 @@ impl<'g> RelationView<'g> {
         unsafe {
             compact_relation(
                 ptr::from_ref(&self).cast(), ptr::from_mut(&mut selected).cast(),
-                selection, RelationSource::GRAPH, SelectedRelation::OUTPUT,
+                selection, ptr::from_ref(&values).cast(), RelationSource::GRAPH, SelectedRelation::OUTPUT,
             );
         }
         selected.result.inputs.extend(self.base.inputs.iter().filter_map(|(&input, &id)| {
@@ -377,29 +378,30 @@ struct RelationOutput {
     node: unsafe extern "C" fn(Slot, usize, usize, usize) -> Slot,
     edge: unsafe extern "C" fn(Slot, Borrowed, usize, usize, usize, Borrowed),
     frame: unsafe extern "C" fn(Slot, usize, usize) -> Slot,
-    write: unsafe extern "C" fn(Slot, Borrowed, usize, usize) -> Slot,
+    write: unsafe extern "C" fn(Slot, Borrowed, usize, usize, Borrowed) -> Slot,
     field: unsafe extern "C" fn(Slot, Borrowed, usize, usize),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::compact"]
     fn compact_relation(
-        source: Borrowed, destination: Slot, selection: RelationSelection,
+        source: Borrowed, destination: Slot, selection: RelationSelection, bindings: Borrowed,
         graph: RelationSource, output: RelationOutput,
     );
     #[link_name = "bootstrap.relation_order::compact_index"]
     fn compact_relation_index(selection: RelationSelection, original: usize) -> usize;
 }
 
-struct SelectedRelation<'g> {
+struct SelectedRelation<'g, 'b> {
     source: RelationView<'g>,
+    values: RelationValues<'b>,
     result: Graph,
 }
 
-impl SelectedRelation<'_> {
+impl SelectedRelation<'_, '_> {
     const OUTPUT: RelationOutput = RelationOutput {
-        node: Self::node, edge: emit_relation_edge, frame: Self::frame,
-        write: emit_relation_write, field: emit_relation_field,
+        node: Self::node, edge: Self::edge, frame: Self::frame,
+        write: Self::write, field: emit_relation_field,
     };
 
     unsafe extern "C" fn node(destination: Slot, id: usize, index: usize, count: usize) -> Slot {
@@ -409,15 +411,31 @@ impl SelectedRelation<'_> {
             graph.variables.insert(index);
         }
         graph.nodes.push(Node {
-            seeds: selected.source.node(id).seeds.clone(),
+            seeds: selected.values.seed(selected.source.node(id).seeds),
             edges: Vec::with_capacity(count),
         });
         ptr::from_mut(&mut graph.nodes[index]).cast()
     }
 
+    unsafe extern "C" fn edge(
+        destination: Slot, edges: Borrowed, index: usize, from: usize, frame: usize, bindings: Borrowed,
+    ) {
+        let node = unsafe { &mut *destination.cast::<Node>() };
+        let old = unsafe { &*edges.cast::<Edge>().add(index) };
+        let values = unsafe { *bindings.cast::<RelationValues<'_>>() };
+        append_relation_edge(node, old, from, frame, None, values);
+    }
+
     unsafe extern "C" fn frame(destination: Slot, parent: usize, count: usize) -> Slot {
         let selected = unsafe { &mut *destination.cast::<Self>() };
         append_relation_frame(&mut selected.result.frames, parent, count)
+    }
+
+    unsafe extern "C" fn write(destination: Slot, writes: Borrowed, index: usize, target: usize, bindings: Borrowed) -> Slot {
+        let frame = unsafe { &mut *destination.cast::<Frame>() };
+        let old = unsafe { &*writes.cast::<Write>().add(index) };
+        let values = unsafe { *bindings.cast::<RelationValues<'_>>() };
+        append_relation_write(frame, old, target, values.condition(&old.when))
     }
 }
 
@@ -435,29 +453,40 @@ unsafe extern "C" fn emit_relation_edge(
 ) {
     let node = unsafe { &mut *destination.cast::<Node>() };
     let old = unsafe { &*edges.cast::<Edge>().add(index) };
-    let mut op = old.op.clone();
+    let local = unsafe { entry.cast::<Epoch>().as_ref() };
+    append_relation_edge(node, old, from, frame, local, RelationValues::Unchanged);
+}
+
+fn append_relation_edge(
+    node: &mut Node, old: &Edge, from: usize, frame: usize, local: Option<&Epoch>, values: RelationValues<'_>,
+) {
+    let mut op = values.operation(&old.op);
     let parent = (frame != usize::MAX).then_some(frame);
     match &mut op {
         Op::Read { frame, epoch, .. } => {
             *frame = parent;
-            if let Some(local) = unsafe { entry.cast::<Epoch>().as_ref() } {
+            if let Some(local) = local {
                 *epoch = local.clone();
             }
         }
         Op::Initial { frame, .. } => *frame = parent,
         _ => {}
     }
-    node.edges.push(Edge { from, op, when: old.when.clone() });
+    node.edges.push(Edge { from, op, when: values.guard(&old.when) });
 }
 
-unsafe extern "C" fn emit_relation_write(destination: Slot, writes: Borrowed, index: usize, target: usize) -> Slot {
+unsafe extern "C" fn emit_relation_write(destination: Slot, writes: Borrowed, index: usize, target: usize, _: Borrowed) -> Slot {
     let frame = unsafe { &mut *destination.cast::<Frame>() };
     let old = unsafe { &*writes.cast::<Write>().add(index) };
+    append_relation_write(frame, old, target, old.when.clone())
+}
+
+fn append_relation_write(frame: &mut Frame, old: &Write, target: usize, when: bounds::Condition) -> Slot {
     let index = frame.writes.len();
     frame.writes.push(Write {
         target,
         fields: old.fields.as_ref().map(|fields| Vec::with_capacity(fields.len())),
-        when: old.when.clone(),
+        when,
     });
     frame.writes[index].fields.as_mut()
         .map_or(ptr::null_mut(), |fields| ptr::from_mut(fields).cast())
@@ -531,6 +560,7 @@ struct PublicRelationValues<'a> {
 
 #[derive(Clone, Copy)]
 enum RelationValues<'a> {
+    Unchanged,
     Arguments(&'a BTreeMap<ValueIdentity, bounds::Proof>),
     Substitution(&'a BTreeMap<ValueIdentity, bounds::Proof>),
     Outputs(&'a bounds::OutputBindings),
@@ -540,6 +570,7 @@ enum RelationValues<'a> {
 impl RelationValues<'_> {
     fn seed(self, seed: &Borrow) -> Borrow {
         match self {
+            Self::Unchanged => seed.clone(),
             Self::Arguments(values) => seed.at_call(values),
             Self::Substitution(values) => seed.substitute_values(values),
             Self::Outputs(values) => seed.output_bound(values),
@@ -551,6 +582,7 @@ impl RelationValues<'_> {
 
     fn guard(self, guard: &RelationPath) -> RelationPath {
         match self {
+            Self::Unchanged => guard.clone(),
             Self::Arguments(values) => RelationPath::Guard(guard.project(values)),
             Self::Substitution(values) => RelationPath::Cases(guard.condition().substitute_values(values)),
             Self::Outputs(values) => RelationPath::Guard(guard.path().output_bound(values)),
@@ -563,6 +595,7 @@ impl RelationValues<'_> {
 
     fn condition(self, condition: &bounds::Condition) -> bounds::Condition {
         match self {
+            Self::Unchanged => condition.clone(),
             Self::Arguments(values) => condition.at_call(values),
             Self::Substitution(values) => condition.substitute_values(values),
             Self::Outputs(values) => condition.output_bound(values),
@@ -2080,7 +2113,7 @@ impl Graph {
         }
     }
     pub(in crate::check) fn selected(&self, root: usize) -> Self {
-        RelationView { base: self, tail: &[], residual: None }.selected(root)
+        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Unchanged)
     }
     pub(in crate::check) fn has_local(&self, root: usize) -> bool {
         self.any_reachable(root, |node| node.seeds.has_local())
@@ -2148,8 +2181,8 @@ impl Graph {
     pub(in crate::check) fn seed_borrows(&self, root: usize) -> Vec<&Borrow> {
         self.reachable(root).nodes().iter().map(|&id| &self.nodes[id].seeds).collect()
     }
-    pub(in crate::check) fn at_call(&self, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> Self {
-        self.bind_values(RelationValues::Arguments(values))
+    pub(in crate::check) fn at_call(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> Self {
+        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Arguments(values))
     }
 
     pub(in crate::check) fn substitute_values(&self, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> Self {
@@ -2230,7 +2263,8 @@ impl Graph {
         value.map_sources(|source|match source{
             Origin::Relation(graph, root) if self.extension(&graph) => {
                 let tail = &graph.nodes[self.nodes.len()..];
-                let selected = RelationView { base: self, tail, residual: Some(residual()) }.selected(root);
+                let selected = RelationView { base: self, tail, residual: Some(residual()) }
+                    .selected(root, RelationValues::Unchanged);
                 Borrow::source(Origin::Relation(Arc::new(selected), 0))
             },
             Origin::Element{parent,fields,index}=>Borrow::selected_element(self.rebind(&parent,residual),fields,index),

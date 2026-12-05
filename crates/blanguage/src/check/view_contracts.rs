@@ -1019,7 +1019,7 @@ fn used_loop_inputs(function: &Function, needs_arguments: impl Fn(&str) -> bool)
 
 fn call_content_sources(borrow:&Borrow,call:&Call,arguments:&BTreeMap<ValueIdentity,bounds::Proof>)->Borrow {
     borrow.map_sources(|source|match source {
-        Origin::Relation(graph,root)=>Borrow{reads:view::Edges::from([ContentRead::Relation{memory:call.memory,graph:Arc::new(graph.at_call(arguments)),root,snapshots:call.snapshots.clone()}]),..Borrow::default()},
+        Origin::Relation(graph,root)=>Borrow{reads:view::Edges::from([ContentRead::Relation{memory:call.memory,graph:Arc::new(graph.at_call(root,arguments)),root:0,snapshots:call.snapshots.clone()}]),..Borrow::default()},
         Origin::Contents{origin,word}=>{
             let origin=origin.map_borrows(|parent|call_content_sources(parent,call,arguments)).bound_at_call(arguments);
             Borrow{reads:view::Edges::from([ContentRead::Call{memory:call.memory,origin:Arc::new(origin),word,snapshots:call.snapshots.clone()}]),..Borrow::default()}

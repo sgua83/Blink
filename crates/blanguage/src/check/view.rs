@@ -2592,7 +2592,7 @@ impl<'a> CallSource<'a> {
             (CallSourceKind::Parameter, Source::Parameter(_, indices)) => input.result.select_elements(&indices),
             (CallSourceKind::Position, Source::Position(origin)) => origin.at_call(bindings),
             (CallSourceKind::Relation, Source::Relation(graph, root)) =>
-                Borrow::source(Source::Relation(Arc::new(graph.at_call(bindings)), root)),
+                Borrow::source(Source::Relation(Arc::new(graph.at_call(root, bindings)), 0)),
             (CallSourceKind::Contents, Source::Contents { origin, word }) =>
                 Borrow::source(Source::Contents { origin: Arc::new(origin.bound_at_call(bindings)), word }),
             (CallSourceKind::Element, Source::Element { parent, fields, index }) =>

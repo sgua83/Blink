@@ -659,7 +659,8 @@ void transfer_node(address graph, address destination, RelationIndices map, usiz
     }
 }
 
-void transfer_frame(address graph, address destination, RelationIndices map, usize id, RelationSource source, RelationOutput output) on cpu
+void transfer_frame(address graph, address destination, RelationIndices map, usize id, address bindings,
+    RelationSource source, RelationOutput output) on cpu
     requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
     requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
 {
@@ -668,7 +669,7 @@ void transfer_frame(address graph, address destination, RelationIndices map, usi
     usize item = 0u64;
     while (item < frame.writes.count) {
         WalkWrite write = source.write(frame.writes.data,item);
-        address fields = output.write(next_frame,frame.writes.data,item,relation_node_index(map,write.target));
+        address fields = output.write(next_frame,frame.writes.data,item,relation_node_index(map,write.target),bindings);
         usize field = 0u64;
         while (field < write.fields.count) {
             usize target = source.field(write.fields.data,field);
@@ -679,25 +680,24 @@ void transfer_frame(address graph, address destination, RelationIndices map, usi
     }
 }
 
-extern "C" void compact(address graph, address destination, RelationSelection selection, RelationSource source, RelationOutput output) on cpu
+extern "C" void compact(address graph, address destination, RelationSelection selection, address bindings, RelationSource source, RelationOutput output) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge)
     requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
     requires nonzero(output.node) requires nonzero(output.edge)
     requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
 {
     RelationIndices map = RelationIndices(selection,RelationOffsets(0u64,0u64,WALK_END),true);
-    address entry = unsafe_address(0u64);
-    transfer_node(graph,destination,map,selection.root,entry,source,output);
+    transfer_node(graph,destination,map,selection.root,bindings,source,output);
     usize index = 0u64;
     while (index < selection.nodes.count) {
         usize id = old_id(selection.nodes,index);
-        if (id != selection.root) { transfer_node(graph,destination,map,id,entry,source,output); }
+        if (id != selection.root) { transfer_node(graph,destination,map,id,bindings,source,output); }
         index += 1u64;
     }
 
     index = 0u64;
     while (index < selection.frames.count) {
-        transfer_frame(graph,destination,map,old_id(selection.frames,index),source,output);
+        transfer_frame(graph,destination,map,old_id(selection.frames,index),bindings,source,output);
         index += 1u64;
     }
 }
@@ -714,7 +714,7 @@ extern "C" usize import_relation(address graph, address destination, usize root,
     RelationIndices map = RelationIndices(RelationSelection(empty,empty,0u64),offsets,false);
     usize index = 0u64;
     while (index < frames) {
-        transfer_frame(graph,destination,map,index,source,output);
+        transfer_frame(graph,destination,map,index,address(),source,output);
         index += 1u64;
     }
     if (address_bits(entry) == 0u64) { bind_inputs(destination,offsets.nodes); }

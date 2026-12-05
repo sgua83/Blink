@@ -122,7 +122,7 @@ struct RelationOutput {
     cfn<address,address,usize,usize,usize> node;
     cfn<void,address,address,usize,usize,usize,address> edge;
     cfn<address,address,usize,usize> frame;
-    cfn<address,address,address,usize,usize> write;
+    cfn<address,address,address,usize,usize,address> write;
     cfn<void,address,address,usize,usize> field;
 };
 
@@ -133,7 +133,7 @@ extern "C" void release_reachable(RelationSelection selection) on cpu;
 
 extern "C" usize compact_index(RelationSelection selection, usize id) on cpu;
 
-extern "C" void compact(address graph, address destination, RelationSelection selection, RelationSource source, RelationOutput output) on cpu
+extern "C" void compact(address graph, address destination, RelationSelection selection, address bindings, RelationSource source, RelationOutput output) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge)
     requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
     requires nonzero(output.node) requires nonzero(output.edge)
