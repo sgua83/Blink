@@ -3,7 +3,6 @@ import bootstrap.known_bits;
 import codec.scalar_ranges;
 import bootstrap.scalar_values;
 
-struct IntegerWideRange {IntegerWide lower;IntegerWide upper;};
 IntegerWide range_unsigned(u64 value) on cpu {return IntegerWide(value,0u64);}
 IntegerWide range_signed(i64 value) on cpu {return IntegerWide(u64(value),value<i64(0) ? 18446744073709551615u64 : 0u64);}
 IntegerWide range_add(IntegerWide a,IntegerWide b) on compute {
@@ -217,6 +216,112 @@ IntegerWideDivision integer_wide_unsigned_divide(IntegerWide numerator,IntegerWi
  }return IntegerWideDivision(quotient,remainder);
 }
 
+
+IntegerRelationLimit unavailable_integer_limit(IntegerRelationKind kind) on compute {
+    let zero=IntegerWide(0u64,0u64);
+    return IntegerRelationLimit(kind,zero,zero);
+}
+
+IntegerRelationLimit signed_quotient_numerator(IntegerWideRange quotient,IntegerWideRange divisor,IntegerWideRange scalar) on compute {
+    let zero=IntegerWide(0u64,0u64);
+    let one=IntegerWide(1u64,0u64);
+    let low=range_max(divisor.lower,one);
+    let high=divisor.upper;
+    if(range_less(high,low)){return unavailable_integer_limit(IntegerRelationKind::Impossible);}
+
+    let a=quotient.lower;
+    let b=quotient.upper;
+    IntegerWide first=integer_wide_checked_multiply(a,low).value;
+    IntegerWide last=integer_wide_checked_multiply(a,high).value;
+    if(!range_less(zero,a)){
+        first=range_subtract(first,range_subtract(low,one));
+        last=range_subtract(last,range_subtract(high,one));
+    }
+    let lower=range_max(range_min(first,last),scalar.lower);
+
+    first=integer_wide_checked_multiply(b,low).value;
+    last=integer_wide_checked_multiply(b,high).value;
+    if(!range_less(b,zero)){
+        first=range_add(first,range_subtract(low,one));
+        last=range_add(last,range_subtract(high,one));
+    }
+    let upper=range_min(range_max(first,last),scalar.upper);
+    return IntegerRelationLimit(range_less(upper,lower) ? IntegerRelationKind::Impossible : IntegerRelationKind::Tighten,lower,upper);
+}
+
+IntegerWideRange negate_relation_range(IntegerWideRange value) on compute {
+    return IntegerWideRange(range_negate(value.upper),range_negate(value.lower));
+}
+
+IntegerRelationLimit join_relation_limits(IntegerRelationLimit first,IntegerRelationLimit second) on compute {
+    if (first.kind==IntegerRelationKind::Impossible) { return second; }
+    if (second.kind==IntegerRelationKind::Impossible) { return first; }
+    return IntegerRelationLimit(IntegerRelationKind::Tighten,range_min(first.lower,second.lower),range_max(first.upper,second.upper));
+}
+
+IntegerRelationLimit integer_quotient_limit(IntegerWideRange quotient,IntegerWideRange divisor,IntegerWideRange scalar,bool signed) on compute {
+    let one=IntegerWide(1u64,0u64);
+    if (!signed) {
+        let first=range_max(divisor.lower,one);
+        if (integer_wide_unsigned_less(divisor.upper,first)) {
+            return unavailable_integer_limit(IntegerRelationKind::Impossible);
+        }
+        let lower=range_product(quotient.lower.low,first.low);
+        let upper=range_subtract(range_add(range_product(quotient.upper.low,divisor.upper.low),divisor.upper),one);
+        if (integer_wide_unsigned_less(scalar.upper,lower)) {
+            return unavailable_integer_limit(IntegerRelationKind::Impossible);
+        }
+        return IntegerRelationLimit(IntegerRelationKind::Tighten,lower,
+            integer_wide_unsigned_less(scalar.upper,upper) ? scalar.upper : upper);
+    }
+
+    let positive=signed_quotient_numerator(quotient,divisor,scalar);
+    let negative=signed_quotient_numerator(negate_relation_range(quotient),negate_relation_range(divisor),scalar);
+    IntegerRelationLimit result=join_relation_limits(positive,negative);
+    let minus_one=range_negate(one);
+    if (!range_less(scalar.lower,quotient.lower)&&!range_less(quotient.upper,scalar.lower)
+        &&!range_less(minus_one,divisor.lower)&&!range_less(divisor.upper,minus_one)) {
+        if (result.kind!=IntegerRelationKind::Impossible) { result.lower=scalar.lower; }
+        else { result=IntegerRelationLimit(IntegerRelationKind::Tighten,scalar.lower,scalar.lower); }
+    }
+    return result;
+}
+
+IntegerRelationLimit integer_affine_limit(IntegerWide scale,IntegerWide offset,IntegerWideRange scalar) on compute {
+    let zero=IntegerWide(0u64,0u64);
+    let one=IntegerWide(1u64,0u64);
+    let negative_offset=range_less(offset,zero);
+    let positive_offset=range_less(zero,offset);
+    let positive_scale=range_less(zero,scale);
+    let magnitude=negative_offset ? range_negate(offset) : offset;
+    let divisor=positive_scale ? scale : range_negate(scale);
+    let divided=integer_wide_unsigned_divide(magnitude,divisor);
+    let remainder=divided.remainder;
+    let rounded=remainder.low!=0u64||remainder.high!=0u64 ? range_add(divided.quotient,one) : divided.quotient;
+    let negative_limit=range_negate(scalar.lower);
+    if (positive_scale) {
+        if (positive_offset) {
+            if (integer_wide_unsigned_less(negative_limit,rounded)) {
+                return unavailable_integer_limit(IntegerRelationKind::Impossible);
+            }
+            return IntegerRelationLimit(IntegerRelationKind::Tighten,scalar.lower,range_negate(rounded));
+        }
+        if (!integer_wide_unsigned_less(divided.quotient,scalar.upper)) {
+            return unavailable_integer_limit(IntegerRelationKind::Unchanged);
+        }
+        return IntegerRelationLimit(IntegerRelationKind::Tighten,scalar.lower,divided.quotient);
+    }
+    if (!negative_offset) {
+        if (integer_wide_unsigned_less(scalar.upper,rounded)) {
+            return unavailable_integer_limit(IntegerRelationKind::Impossible);
+        }
+        return IntegerRelationLimit(IntegerRelationKind::Tighten,rounded,scalar.upper);
+    }
+    if (!integer_wide_unsigned_less(divided.quotient,negative_limit)) {
+        return unavailable_integer_limit(IntegerRelationKind::Unchanged);
+    }
+    return IntegerRelationLimit(IntegerRelationKind::Tighten,range_negate(divided.quotient),scalar.upper);
+}
 
 IntegerRangePieces binary_range_pair(IntegerBinaryProof proof, BitRange left, BitRange right) on cpu {
     IntegerRangeOperation op = proof.operation;

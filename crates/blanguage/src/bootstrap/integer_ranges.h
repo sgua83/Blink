@@ -45,6 +45,13 @@ IntegerWideChecked integer_wide_checked_add(IntegerWide a,IntegerWide b) on comp
 IntegerWideChecked integer_wide_checked_multiply(IntegerWide a,IntegerWide b) on compute;
 IntegerWideDivision integer_wide_unsigned_divide(IntegerWide numerator,IntegerWide denominator) on compute;
 
+
+struct IntegerWideRange { IntegerWide lower; IntegerWide upper; };
+enum IntegerRelationKind:u32 { Impossible=0; Unchanged=1; Tighten=2; };
+struct IntegerRelationLimit { IntegerRelationKind kind; IntegerWide lower; IntegerWide upper; };
+IntegerRelationLimit integer_affine_limit(IntegerWide scale,IntegerWide offset,IntegerWideRange scalar) on compute;
+IntegerRelationLimit integer_quotient_limit(IntegerWideRange quotient,IntegerWideRange divisor,IntegerWideRange scalar,bool signed) on compute;
+
 IntegerRangePieces range_single(u64 lower,u64 upper) on cpu;
 
 struct IntegerBinaryProof {
