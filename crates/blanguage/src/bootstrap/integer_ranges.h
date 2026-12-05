@@ -33,17 +33,17 @@ extern "C" CallIndexBinding bind_call_index(address context,address identity,Cal
     cfn<CallIndexInput,address,address> lookup) on cpu requires nonzero(lookup);
 
 struct IntegerWideDivision {IntegerWide quotient;IntegerWide remainder;};
-extern "C" IntegerWide range_add(IntegerWide a,IntegerWide b) on cpu;
-extern "C" IntegerWide range_subtract(IntegerWide a,IntegerWide b) on cpu;
-extern "C" IntegerWide range_negate(IntegerWide value) on cpu;
-extern "C" bool range_less(IntegerWide a,IntegerWide b) on cpu;
-extern "C" IntegerWide range_min(IntegerWide a,IntegerWide b) on cpu;
-extern "C" IntegerWide range_max(IntegerWide a,IntegerWide b) on cpu;
-extern "C" IntegerWide range_product(u64 a,u64 b) on cpu;
-extern "C" bool integer_wide_unsigned_less(IntegerWide a,IntegerWide b) on cpu;
-extern "C" IntegerWideChecked integer_wide_checked_add(IntegerWide a,IntegerWide b) on cpu;
-extern "C" IntegerWideChecked integer_wide_checked_multiply(IntegerWide a,IntegerWide b) on cpu;
-extern "C" IntegerWideDivision integer_wide_unsigned_divide(IntegerWide numerator,IntegerWide denominator) on cpu;
+IntegerWide range_add(IntegerWide a,IntegerWide b) on compute;
+IntegerWide range_subtract(IntegerWide a,IntegerWide b) on compute;
+IntegerWide range_negate(IntegerWide value) on compute;
+bool range_less(IntegerWide a,IntegerWide b) on compute;
+IntegerWide range_min(IntegerWide a,IntegerWide b) on compute;
+IntegerWide range_max(IntegerWide a,IntegerWide b) on compute;
+IntegerWide range_product(u64 a,u64 b) on compute;
+bool integer_wide_unsigned_less(IntegerWide a,IntegerWide b) on compute;
+IntegerWideChecked integer_wide_checked_add(IntegerWide a,IntegerWide b) on compute;
+IntegerWideChecked integer_wide_checked_multiply(IntegerWide a,IntegerWide b) on compute;
+IntegerWideDivision integer_wide_unsigned_divide(IntegerWide numerator,IntegerWide denominator) on compute;
 
 IntegerRangePieces range_single(u64 lower,u64 upper) on cpu;
 
