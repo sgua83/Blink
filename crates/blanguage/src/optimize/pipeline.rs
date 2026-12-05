@@ -335,7 +335,6 @@ struct EliminateHost {
     ir: crate::ir::dataflow::Host,
     storage: unsafe extern "C" fn(*mut Inst) -> InstructionStorage,
     read_block: unsafe extern "C" fn(*mut Vec<Inst>) -> BlockSpan,
-    swap_instructions: unsafe extern "C" fn(*mut Inst, *mut Inst),
     discard_prefix: unsafe extern "C" fn(*mut Vec<Inst>, usize),
     record: unsafe extern "C" fn(*mut EliminateContext<'_>, *const Inst, Removal),
     prune_division: unsafe extern "C" fn(*mut Inst, *mut IntegerDivisionResult, DivisionChoice, Reg, Reg),
@@ -401,7 +400,7 @@ unsafe extern "C" fn resize_collective(collective: *mut TileCollective, count: u
 
 const ELIMINATE_HOST: EliminateHost = EliminateHost {
     ir: crate::ir::dataflow::HOST, storage: instruction_storage, read_block: instruction_span,
-    swap_instructions, discard_prefix, record, prune_division, collective_rows, resize_collective,
+    discard_prefix, record, prune_division, collective_rows, resize_collective,
 };
 
 unsafe extern "C" fn discard_prefix(code: *mut Vec<Inst>, count: usize) {

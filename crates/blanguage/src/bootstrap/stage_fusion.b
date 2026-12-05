@@ -1269,14 +1269,13 @@ bool value_frame_ready(address frame) on cpu {
         unsafe_position<ValueFrame>(frame).index<unsafe_position<ValueFrame>(frame).code.count;
 }
 
-void value_frame_keep(address frame,VfAction action,VfHost host) on cpu
-    requires nonzero(host.swap_instructions) {
+void value_frame_keep(address frame,VfAction action) on cpu {
     if(action!=VfAction::Discard){
         usize kept=unsafe_position<ValueFrame>(frame).kept;
         usize index=unsafe_position<ValueFrame>(frame).index;
         if(kept!=index){
             Span code=unsafe_position<ValueFrame>(frame).code;
-            host.swap_instructions(span_item_at(code,index),span_item_at(code,kept));
+            swap_ir_rows(code,index,kept);
         }
         unsafe_position<ValueFrame>(frame).kept=kept+1u64;
         unsafe_position<ValueFrame>(frame).continuing=action!=VfAction::Stop;
@@ -1423,8 +1422,7 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
 
     requires nonzero(host.rewrite.inspect) requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture) requires nonzero(host.memory.capture_origin)
-    requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
-    requires nonzero(host.swap_instructions) {
+    requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin) {
     address values=value_frame_values(frame);
     address register_state=vf_registers(values);
     Span code=unsafe_position<ValueFrame>(frame).code;
@@ -1462,15 +1460,14 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
     VfAction action=value_instruction(node,instruction,retained,values,expressions,
         unsafe_position<ValueFrame>(frame).divisions,unsafe_position<ValueFrame>(frame).flow,
         context,registers,host,keep_exits);
-    value_frame_keep(frame,action,host);
+    value_frame_keep(frame,action);
     return value_no_child();
 }
 
 ValueChild value_frame_join(address frame,address descendant,VfFlow child,address expressions,VfHost host,
     bool keep_exits) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
-    requires nonzero(host.memory.drop_origin)
- requires nonzero(host.swap_instructions) {
+    requires nonzero(host.memory.drop_origin) {
     address values=value_frame_values(frame);
     address registers=vf_registers(values);
     address child_values=value_frame_values(descendant);
@@ -1522,7 +1519,7 @@ ValueChild value_frame_join(address frame,address descendant,VfFlow child,addres
     }
     bool continuing=vf_resume(values,unsafe_position<ValueFrame>(frame).flow,result,host,keep_exits);
     vf_release_values(child_values,host);
-    value_frame_keep(frame,continuing ? VfAction::Keep : VfAction::Stop,host);
+    value_frame_keep(frame,continuing ? VfAction::Keep : VfAction::Stop);
     return value_no_child();
 }
 
@@ -1534,7 +1531,7 @@ void vf_walk_values(address block,address values,address expressions,address con
     requires nonzero(host.origin.capture)
 
     requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate) {
+    requires nonzero(host.instruction_span) requires nonzero(host.truncate) {
     ValueChild root=ValueChild(block,vf_take_values(values),keep_expressions);
     VfRows frames=value_frame_push(vf_empty_rows(),0u64,root,expressions,host);
     u64 depth=1u64;
@@ -1569,7 +1566,7 @@ extern "C" void value_block(address block,address output,address context,
     requires nonzero(host.origin.capture)
 
     requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate) {
+    requires nonzero(host.instruction_span) requires nonzero(host.truncate) {
     VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
     address table=address_of(expressions);
     VfValues values=vf_empty_values();
@@ -1596,7 +1593,7 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
 
     requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate)
+    requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
     VfValues entry=vf_empty_values();

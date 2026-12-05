@@ -176,10 +176,10 @@ enum DceWork:u32 {
     LoopCondition(DceLoop)=4; LoopFinish(DceLoop)=5;
 };
 
-void retain_dce_slot(inout DceCursor cursor,DceHost host) on cpu requires nonzero(host.swap_instructions) {
+void retain_dce_slot(inout DceCursor cursor) on cpu {
     cursor.write-=1u64;
     if(cursor.write!=cursor.read){
-        host.swap_instructions(span_item_at(cursor.code,cursor.read),span_item_at(cursor.code,cursor.write));
+        swap_ir_rows(cursor.code,cursor.read,cursor.write);
     }
 }
 
@@ -206,7 +206,7 @@ void schedule_elimination(inout DceStack pending,DceCursor cursor,address instru
 
 void scan_elimination(inout DceStack pending,DceCursor start,address empty,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.swap_instructions) requires nonzero(host.discard_prefix) requires nonzero(host.record)
+    requires nonzero(host.discard_prefix) requires nonzero(host.record)
     requires nonzero(host.prune_division) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
     DceCursor cursor=start;
     DceLive live=cursor.block.live;
@@ -221,29 +221,27 @@ void scan_elimination(inout DceStack pending,DceCursor start,address empty,addre
             return;
         }
         private_instruction(value,live.needed,live.breaks,live.continues,live.exits,empty,host.ir);
-        retain_dce_slot(cursor,host);
+        retain_dce_slot(cursor);
     }
     if(cursor.write!=0u64){host.discard_prefix(cursor.block.source,cursor.write);}
 }
 
-void resume_elimination(inout DceStack pending,DceCursor start,bool retained,DceHost host) on cpu
-    requires nonzero(host.swap_instructions) {
+void resume_elimination(inout DceStack pending,DceCursor start,bool retained) on cpu {
     DceCursor cursor=start;
-    if(retained){retain_dce_slot(cursor,host);}
+    if(retained){retain_dce_slot(cursor);}
     push_dce(pending,DceWork::Resume(cursor));
 }
 
 void finish_scope(inout DceStack pending,DceScope scope,DceHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.swap_instructions) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block) {
     bool observable=scope_observable(host.read_block(scope.body),scope.after,host);
     if(!observable){live_assign(scope.parent.block.live.needed,scope.after);}
     live_drop(scope.after);
-    resume_elimination(pending,scope.parent,observable,host);
+    resume_elimination(pending,scope.parent,observable);
 }
 
 void finish_branch(inout DceStack pending,DceBranch branch,DceHost host) on cpu
-    requires nonzero(host.read_block) requires nonzero(host.swap_instructions) {
+    requires nonzero(host.read_block) {
     u64 yes_count=host.read_block(branch.storage.first_code).count;
     u64 no_count=host.read_block(branch.storage.second_code).count;
     bool retained=yes_count!=0u64||no_count!=0u64;
@@ -251,7 +249,7 @@ void finish_branch(inout DceStack pending,DceBranch branch,DceHost host) on cpu
     if(retained){live_merge(needed,branch.yes);}
     live_drop(branch.yes);
     if(retained){live_register(needed,branch.test);}
-    resume_elimination(pending,branch.parent,retained,host);
+    resume_elimination(pending,branch.parent,retained);
 }
 
 void schedule_loop_condition(inout DceStack pending,DceLoop loop) on cpu {
@@ -262,16 +260,16 @@ void schedule_loop_condition(inout DceStack pending,DceLoop loop) on cpu {
     push_dce(pending,DceWork::Begin(DceBlock(loop.storage.first_code,DceLive(loop.body,live.breaks,live.continues,live.exits))));
 }
 
-void finish_loop(inout DceStack pending,DceLoop loop,DceHost host) on cpu requires nonzero(host.swap_instructions) {
+void finish_loop(inout DceStack pending,DceLoop loop) on cpu {
     live_swap(loop.parent.block.live.needed,loop.body);
     live_drop(loop.body);
     live_drop(loop.header);
-    resume_elimination(pending,loop.parent,true,host);
+    resume_elimination(pending,loop.parent,true);
 }
 
 void advance_elimination(inout DceStack pending,DceWork work,address empty,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.swap_instructions) requires nonzero(host.discard_prefix) requires nonzero(host.record)
+    requires nonzero(host.discard_prefix) requires nonzero(host.record)
     requires nonzero(host.prune_division) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
     match(work){
         DceWork::Begin(block){
@@ -282,13 +280,13 @@ void advance_elimination(inout DceStack pending,DceWork work,address empty,addre
         DceWork::Scope(scope){finish_scope(pending,scope,host);}
         DceWork::Branch(branch){finish_branch(pending,branch,host);}
         DceWork::LoopCondition(loop){schedule_loop_condition(pending,loop);}
-        DceWork::LoopFinish(loop){finish_loop(pending,loop,host);}
+        DceWork::LoopFinish(loop){finish_loop(pending,loop);}
     }
 }
 
 void eliminate_code(address source,DceLive live,address empty,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.swap_instructions) requires nonzero(host.discard_prefix) requires nonzero(host.record)
+    requires nonzero(host.discard_prefix) requires nonzero(host.record)
     requires nonzero(host.prune_division) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
     handle heap=GetProcessHeap();
     address owner=HeapAlloc(heap,4,size_of<DceStack>());
@@ -304,8 +302,7 @@ void eliminate_code(address source,DceLive live,address empty,address context,Dc
 
 extern "C" void eliminate_values(address block,Span roots,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-   
-    requires nonzero(host.swap_instructions) requires nonzero(host.discard_prefix)
+    requires nonzero(host.discard_prefix)
     requires nonzero(host.record)
     requires nonzero(host.prune_division) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
     OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);

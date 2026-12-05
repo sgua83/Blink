@@ -27,7 +27,7 @@ ReductionExtract reduction_extract(Node source,address uniform,Host ir) on cpu r
 }
 void reduction_extract_part(usize partition,address uniform,ReductionHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.open_part) requires nonzero(host.hoist)
- requires nonzero(host.move_instruction) requires nonzero(host.close_part) {
+ requires nonzero(host.close_part) {
  Span code=host.open_part(host.context,partition);
  usize read=0u64;
  usize kept=0u64;
@@ -37,7 +37,7 @@ void reduction_extract_part(usize partition,address uniform,ReductionHost host) 
   if(decision.eligible!=0){
    host.hoist(host.context,partition,inst.data,decision.operation,decision.inputs);
   }else{
-   if(kept!=read){host.move_instruction(node_at(code,kept,N_INSTRUCTION).data,inst.data);}
+   if(kept!=read){move_ir_row(code,kept,read);}
    kept+=1u64;
   }
   read+=1u64;
@@ -62,7 +62,7 @@ extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitio
  }
 }
 
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.move_instruction) requires nonzero(host.close_part) requires nonzero(host.value_flow) {
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part) requires nonzero(host.value_flow) {
  View source=host.ir.inspect(input.source);
  if(input.identity!=0){
   host.clone(host.context,1u64,source.left,0u64);

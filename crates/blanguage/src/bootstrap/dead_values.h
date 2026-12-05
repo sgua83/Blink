@@ -11,7 +11,6 @@ struct DceHost {
     Host ir;
     cfn<InstructionStorage,address> storage;
     cfn<Span,address> read_block;
-    cfn<void,address,address> swap_instructions;
     cfn<void,address,u64> discard_prefix;
     cfn<void,address,address,DceRemoval> record;
     cfn<void,address,address,DceDivisionChoice,u64,u64> prune_division;
@@ -24,6 +23,6 @@ struct DceHost {
 extern "C" void eliminate_values(address block,Span roots,address context,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
    
-    requires nonzero(host.swap_instructions) requires nonzero(host.discard_prefix)
+    requires nonzero(host.discard_prefix)
     requires nonzero(host.record)
     requires nonzero(host.prune_division) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective);

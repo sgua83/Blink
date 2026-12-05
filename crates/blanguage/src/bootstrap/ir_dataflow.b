@@ -272,6 +272,30 @@ extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) o
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 
 const u32 READ_HEAP_EXCEPTIONS=4;
+extern "C" void RtlMoveMemory(address target,address source,u64 bytes) on cpu from "KERNEL32.dll";
+
+void move_ir_row(Span code,usize target,usize source) on cpu {
+ RtlMoveMemory(node_at(code,target,N_INSTRUCTION).data,node_at(code,source,N_INSTRUCTION).data,code.stride);
+}
+
+void swap_ir_rows(Span code,usize left,usize right) on cpu {
+ array<u8,128> scratch;
+ address temporary=address_of(scratch[0]);
+ address first=node_at(code,left,N_INSTRUCTION).data;
+ address second=node_at(code,right,N_INSTRUCTION).data;
+ u64 offset=0u64;
+ while(offset<code.stride){
+  u64 bytes=code.stride-offset;
+  if(bytes>size_of<array<u8,128>>()){bytes=size_of<array<u8,128>>();}
+  address a=unsafe_address(address_bits(first)+offset);
+  address b=unsafe_address(address_bits(second)+offset);
+  RtlMoveMemory(temporary,a,bytes);
+  RtlMoveMemory(a,b,bytes);
+  RtlMoveMemory(b,temporary,bytes);
+  offset+=bytes;
+ }
+}
+
 void reserve_reads(inout ReadStorage storage,usize needed,usize stride,u32 flags) on cpu {
  if(needed<=storage.capacity){return;}
  usize grown=storage.capacity==0u64 ? 4u64 : storage.capacity*2u64;

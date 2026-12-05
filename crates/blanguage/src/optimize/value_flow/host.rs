@@ -1,6 +1,6 @@
 //! The original owning IR, primitive containers and source construction.
 use super::*;
-use super::super::{BlockSpan, InstructionStorage, instruction_span, instruction_storage, swap_instructions};
+use super::super::{BlockSpan, InstructionStorage, instruction_span, instruction_storage};
 use crate::ir::{dataflow::{self, Span}, rewrite};
 use std::mem::{offset_of, size_of, MaybeUninit};
 
@@ -111,7 +111,6 @@ struct Host {
     storage: unsafe extern "C" fn(*mut Inst) -> InstructionStorage,
     rewrite: rewrite::Host,
     instruction_span: unsafe extern "C" fn(*mut Vec<Inst>) -> BlockSpan,
-    swap_instructions: unsafe extern "C" fn(*mut Inst, *mut Inst),
     truncate: unsafe extern "C" fn(*mut Vec<Inst>, usize),
     rewrite_division: unsafe extern "C" fn(*mut IntegerDivisionResult, DivisionChoice, Reg, Reg),
     pair: unsafe extern "C" fn(*mut Inst, *const Inst, *const Inst, *const IntegerDivisor, Reg, Reg, Reg),
@@ -235,6 +234,6 @@ const MEMORY_HOST: MemoryHost = MemoryHost {
     drop_origin: drop_memory_origin,
 };
 const HOST: Host = Host {
-    values: dataflow::HOST, storage: instruction_storage, rewrite: rewrite::HOST, instruction_span, swap_instructions, truncate,
+    values: dataflow::HOST, storage: instruction_storage, rewrite: rewrite::HOST, instruction_span, truncate,
     rewrite_division, pair, origin: ORIGIN_HOST, memory: MEMORY_HOST,
 };

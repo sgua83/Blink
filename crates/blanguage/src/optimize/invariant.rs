@@ -19,7 +19,6 @@ struct Host {
     push_root: unsafe extern "C" fn(*mut c_void, usize, Reg),
     open_part: unsafe extern "C" fn(*mut c_void, usize) -> BlockSpan,
     hoist: unsafe extern "C" fn(*mut c_void, usize, *mut Inst, u32, usize),
-    move_instruction: unsafe extern "C" fn(*mut Inst, *mut Inst),
     close_part: unsafe extern "C" fn(*mut c_void, usize, usize),
     value_flow: unsafe extern "C" fn(*mut c_void),
 }
@@ -34,7 +33,7 @@ impl State<'_> {
     fn host(&mut self) -> Host {
         Host { ir: crate::ir::dataflow::HOST, context: ptr::from_mut(self).cast(),
             header, clone, rewrite: crate::ir::rewrite::HOST, push_root,
-            open_part, hoist, move_instruction, close_part, value_flow }
+            open_part, hoist, close_part, value_flow }
     }
 }
 pub(crate) fn prepare(
@@ -94,10 +93,6 @@ unsafe extern "C" fn hoist(context: *mut c_void, part: usize, instruction: *mut 
     }));
     // The final entry owns the hoisted instruction. The source part is disjoint.
     unsafe { (*context.cast::<State<'_>>()).kernel.stage.code.push(inst); }
-}
-
-unsafe extern "C" fn move_instruction(target: *mut Inst, source: *mut Inst) {
-    unsafe { target.write(source.read()); }
 }
 
 unsafe extern "C" fn close_part(context: *mut c_void, part: usize, kept: usize) {

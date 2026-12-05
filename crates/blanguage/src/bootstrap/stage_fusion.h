@@ -118,7 +118,6 @@ struct VfHost {
     cfn<InstructionStorage,address> storage;
     RewriteHost rewrite;
     cfn<Span,address> instruction_span;
-    cfn<void,address,address> swap_instructions;
     cfn<void,address,u64> truncate;
     cfn<void,address,VfDivisionChoice,u64,u64> rewrite_division;
     cfn<void,address,address,address,address,u64,u64,u64> pair;
@@ -143,7 +142,7 @@ extern "C" void value_block(address block,address output,address context,
     requires nonzero(host.origin.capture)
 
     requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate);
+    requires nonzero(host.instruction_span) requires nonzero(host.truncate);
 
 extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfReductionOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
@@ -152,6 +151,6 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
 
     requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
-    requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate)
+    requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input);

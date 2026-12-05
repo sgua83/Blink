@@ -15,10 +15,6 @@ unsafe extern "C" fn instruction_span(code: *mut Vec<Inst>) -> BlockSpan {
     BlockSpan { data: code.as_mut_ptr().cast(), count: code.len(), stride: std::mem::size_of::<Inst>() }
 }
 
-unsafe extern "C" fn swap_instructions(first: *mut Inst, second: *mut Inst) {
-    unsafe { ptr::swap(first, second) };
-}
-
 #[repr(C)]
 struct InstructionStorage {
     first_code: *mut Vec<Inst>,

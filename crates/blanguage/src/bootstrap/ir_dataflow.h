@@ -53,6 +53,8 @@ Word found(usize value) on cpu;
 bool block_transfers(Span code,TransferSearch search,Host host) on cpu
  requires nonzero(host.inspect);
 RangePart alias_range(Node source,usize index,Host host) on cpu requires nonzero(host.inspect);
+void move_ir_row(Span code,usize target,usize source) on cpu;
+void swap_ir_rows(Span code,usize left,usize right) on cpu;
 void reserve_reads(inout ReadStorage storage,usize needed,usize stride,u32 flags) on cpu;
 address read_row(ReadStorage storage,usize index,usize stride) on cpu;
 address append_read(inout ReadList rows,usize stride) on cpu;
