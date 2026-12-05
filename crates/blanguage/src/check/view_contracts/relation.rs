@@ -548,12 +548,18 @@ struct RelationOffsets {
     prefix: usize,
 }
 
+#[repr(C)]
+struct RelationImportOutput {
+    relation: RelationOutput,
+    reserve: unsafe extern "C" fn(Slot, usize),
+    bind_inputs: unsafe extern "C" fn(Slot, RelationSelection, usize),
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::import_relation"]
     fn import_relation_graph(
-        graph: Borrowed, destination: Slot, root: usize, nodes: usize, frames: usize,
-        offsets: RelationOffsets, entry: Borrowed, source: RelationSource, output: RelationOutput,
-        bind_inputs: unsafe extern "C" fn(Slot, usize),
+        graph: Borrowed, destination: Slot, root: usize, limits: WalkLimits,
+        offsets: RelationOffsets, entry: Borrowed, source: RelationSource, output: RelationImportOutput,
     ) -> usize;
 }
 
@@ -563,10 +569,20 @@ struct RelationImport<'work, 'source> {
 }
 
 impl RelationImport<'_, '_> {
-    const OUTPUT: RelationOutput = RelationOutput {
-        node: Self::node, edge: emit_relation_edge, frame: Self::frame,
-        write: emit_relation_write, field: emit_relation_field,
+    const OUTPUT: RelationImportOutput = RelationImportOutput {
+        relation: RelationOutput {
+            node: Self::node, edge: emit_relation_edge, frame: Self::frame,
+            write: emit_relation_write, field: emit_relation_field,
+        },
+        reserve: Self::reserve,
+        bind_inputs: Self::bind_inputs,
     };
+
+    unsafe extern "C" fn reserve(context: Slot, count: usize) {
+        let import = unsafe { &mut *context.cast::<Self>() };
+        let nodes = &mut import.builder.graph.nodes;
+        nodes.resize_with(nodes.len() + count, Node::default);
+    }
 
     unsafe extern "C" fn node(context: Slot, id: usize, node: usize, count: usize) -> Slot {
         let import = unsafe { &mut *context.cast::<Self>() };
@@ -584,10 +600,13 @@ impl RelationImport<'_, '_> {
         append_relation_frame(&mut import.builder.graph.frames, parent, count)
     }
 
-    unsafe extern "C" fn bind_inputs(context: Slot, offset: usize) {
+    unsafe extern "C" fn bind_inputs(context: Slot, selection: RelationSelection, offset: usize) {
         let import = unsafe { &mut *context.cast::<Self>() };
-        for (input, id) in &import.graph.inputs {
-            import.builder.graph.inputs.entry(*input).or_insert(offset + id);
+        for (&input, &id) in &import.graph.inputs {
+            let index = unsafe { compact_relation_index(selection, id) };
+            if index != usize::MAX {
+                import.builder.graph.inputs.entry(input).or_insert(offset + index);
+            }
         }
     }
 }
@@ -1620,7 +1639,6 @@ impl Builder<'_> {
             frames: self.graph.frames.len(),
             prefix: prefix.unwrap_or(usize::MAX),
         };
-        self.graph.nodes.resize_with(offsets.nodes + graph.nodes.len(), Node::default);
         let source = RelationView { base: graph, tail: &[], residual: None };
         let entry: Borrowed = match entry {
             Epoch::Input => ptr::null(),
@@ -1629,8 +1647,7 @@ impl Builder<'_> {
         let mut import = RelationImport { builder: self, graph };
         unsafe {
             import_relation_graph(ptr::from_ref(&source).cast(), ptr::from_mut(&mut import).cast(),
-                root, graph.nodes.len(), graph.frames.len(), offsets, entry, RelationSource::GRAPH,
-                RelationImport::OUTPUT, RelationImport::bind_inputs)
+                root, source.limits(), offsets, entry, RelationSource::GRAPH, RelationImport::OUTPUT)
         }
     }
 }

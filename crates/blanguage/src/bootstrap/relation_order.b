@@ -228,7 +228,8 @@ extern "C" u32 match_relation(address graph,address context,WalkLimits limits,us
     return found;
 }
 
-extern "C" RelationSelection reachable_relation(address graph,WalkLimits limits,usize root,RelationSource source,u32 with_frames) on cpu
+RelationSelection select_reachable(address graph,WalkLimits limits,usize root,RelationSource source,u32 with_frames,
+    usize first_id) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
     requires nonzero(source.write) requires nonzero(source.field)
 {
@@ -236,10 +237,17 @@ extern "C" RelationSelection reachable_relation(address graph,WalkLimits limits,
     traverse_reachable(graph,address(),work,root,0,source,c_function(ignore_reachable));
     let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();
     let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
-    let nodes = reachable_ids(work.nodes,root,node_indices);
+    let nodes = reachable_ids(work.nodes,first_id,node_indices);
     let frames = with_frames != 0 ? reachable_ids(work.frames,WALK_END,frame_indices) : WalkSlice(address(),0u64);
     free_reach_work(work);
     return RelationSelection(nodes,frames,root,WalkSlice(node_indices,limits.nodes),frame_indices);
+}
+
+extern "C" RelationSelection reachable_relation(address graph,WalkLimits limits,usize root,RelationSource source,u32 with_frames) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge)
+    requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
+{
+    return select_reachable(graph,limits,root,source,with_frames,root);
 }
 
 extern "C" void release_reachable(RelationSelection selection) on cpu {
@@ -870,12 +878,12 @@ struct RelationIndices {
 };
 
 usize relation_node_index(RelationIndices map, usize id) on cpu {
-    return map.offsets.nodes + (map.nodes == address() ? id : selected_index(map.nodes,id) - 1u64);
+    return map.offsets.nodes + selected_index(map.nodes,id) - 1u64;
 }
 
 usize relation_frame_index(RelationIndices map, usize id) on cpu {
     if (id == WALK_END) { return map.offsets.prefix; }
-    return map.offsets.frames + (map.frames == address() ? id : selected_index(map.frames,id) - 1u64);
+    return map.offsets.frames + selected_index(map.frames,id) - 1u64;
 }
 
 void transfer_node(address graph, address destination, RelationIndices map, usize id,
@@ -937,27 +945,31 @@ extern "C" void compact(address graph, address destination, RelationSelection se
     }
 }
 
-extern "C" usize import_relation(address graph, address destination, usize root, usize nodes, usize frames,
-    RelationOffsets offsets, address entry, RelationSource source, RelationOutput output, cfn<void,address,usize> bind_inputs) on cpu
+extern "C" usize import_relation(address graph, address destination, usize root, WalkLimits limits,
+    RelationOffsets offsets, address entry, RelationSource source, RelationImportOutput output) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge)
     requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.node) requires nonzero(output.edge)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
-    requires nonzero(bind_inputs)
+    requires nonzero(output.relation.node) requires nonzero(output.relation.edge)
+    requires nonzero(output.relation.frame) requires nonzero(output.relation.write) requires nonzero(output.relation.field)
+    requires nonzero(output.reserve) requires nonzero(output.bind_inputs)
 {
-    RelationIndices map = RelationIndices(address(),address(),offsets);
+    let selection = select_reachable(graph,limits,root,source,1,WALK_END);
+    let map = RelationIndices(selection.node_indices.data,selection.frame_indices,offsets);
+    output.reserve(destination,selection.nodes.count);
     usize index = 0u64;
-    while (index < frames) {
-        transfer_frame(graph,destination,map,index,address(),source,output);
+    while (index < selection.frames.count) {
+        transfer_frame(graph,destination,map,old_id(selection.frames,index),address(),source,output.relation);
         index += 1u64;
     }
-    if (address_bits(entry) == 0u64) { bind_inputs(destination,offsets.nodes); }
+    if (entry == address()) { output.bind_inputs(destination,selection,offsets.nodes); }
     index = 0u64;
-    while (index < nodes) {
-        transfer_node(graph,destination,map,index,entry,source,output);
+    while (index < selection.nodes.count) {
+        transfer_node(graph,destination,map,old_id(selection.nodes,index),entry,source,output.relation);
         index += 1u64;
     }
-    return relation_node_index(map,root);
+    let imported = relation_node_index(map,root);
+    release_reachable(selection);
+    return imported;
 }
 
 void mark_project_frames(address graph, usize id, address marks, RelationSource source) on cpu

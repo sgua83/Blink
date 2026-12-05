@@ -355,13 +355,19 @@ struct RelationOffsets {
     usize prefix;
 };
 
-extern "C" usize import_relation(address graph, address destination, usize root, usize nodes, usize frames,
-    RelationOffsets offsets, address entry, RelationSource source, RelationOutput output, cfn<void,address,usize> bind_inputs) on cpu
+struct RelationImportOutput {
+    RelationOutput relation;
+    cfn<void,address,usize> reserve;
+    cfn<void,address,RelationSelection,usize> bind_inputs;
+};
+
+extern "C" usize import_relation(address graph, address destination, usize root, WalkLimits limits,
+    RelationOffsets offsets, address entry, RelationSource source, RelationImportOutput output) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge)
     requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.node) requires nonzero(output.edge)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
-    requires nonzero(bind_inputs);
+    requires nonzero(output.relation.node) requires nonzero(output.relation.edge)
+    requires nonzero(output.relation.frame) requires nonzero(output.relation.write) requires nonzero(output.relation.field)
+    requires nonzero(output.reserve) requires nonzero(output.bind_inputs);
 
 struct RelationValueOps {
     cfn<usize,address,usize> node;
