@@ -106,7 +106,6 @@ struct VfReductionOrigins {
 };
 struct VfRows { usize data; u64 count; u64 capacity; };
 struct VfRegisters { VfRows aliases; VfRows locals; };
-struct VfExpressions { VfRows entries; VfRows arguments; VfRows buckets; };
 struct VfMemoryHost {
     usize stride;
     usize origin_offset;
@@ -133,8 +132,6 @@ extern "C" void value_release_registers(address values) on cpu
 ;
 extern "C" void value_release_memory(address state,VfMemoryHost memory) on cpu
  requires nonzero(memory.drop_origin);
-extern "C" void value_release_expressions(address state) on cpu
-;
 extern "C" void value_retain_origins(RewriteSpan code,address state,Host read,RewriteHost write,
     u64 stride,VfOriginWriter writer) on cpu requires nonzero(read.inspect) requires nonzero(write.inspect)
     requires nonzero(writer.collect) requires nonzero(writer.attach);
@@ -142,8 +139,8 @@ extern "C" bool value_take_input_origins(address state,u64 result,address sink,V
     cfn<void,address,address> accept) on cpu requires nonzero(host.discard) requires nonzero(accept);
 extern "C" void value_release_origins(address state,VfOriginHost host) on cpu
  requires nonzero(host.discard);
-extern "C" void value_block(address block,address values,address expressions,address context,
-    Span registers,VfHost host,bool keep_expressions) on cpu
+extern "C" void value_block(address block,address values,address context,
+    Span registers,VfHost host) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)

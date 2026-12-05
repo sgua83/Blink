@@ -880,6 +880,8 @@ void vf_release_values(address values,VfHost host) on cpu
     value_release_memory(vf_memory_rows(values),host.memory);
 }
 
+struct VfExpressions { VfRows entries; VfRows arguments; VfRows buckets; };
+
 struct VfExpressionEntry {
     VfExpression key;
     u64 arguments;
@@ -996,7 +998,7 @@ void vf_rewind_expressions(address state,VfExpressionMark mark) on cpu {
     unsafe_position<VfExpressions>(state)=table;
 }
 
-extern "C" void value_release_expressions(address state) on cpu {
+void vf_release_expressions(address state) on cpu {
     VfExpressions table=unsafe_position<VfExpressions>(state);
     vf_release(table.entries);
     vf_release(table.arguments);
@@ -1513,7 +1515,7 @@ ValueChild value_frame_join(address frame,address descendant,VfFlow child,addres
     return value_no_child();
 }
 
-extern "C" void value_block(address block,address values,address expressions,address context,
+void vf_walk_values(address block,address values,address expressions,address context,
     Span registers,VfHost host,bool keep_expressions) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
@@ -1548,6 +1550,21 @@ extern "C" void value_block(address block,address values,address expressions,add
     vf_release(frames);
 }
 
+extern "C" void value_block(address block,address values,address context,
+    Span registers,VfHost host) on cpu
+    requires nonzero(host.values.inspect) requires nonzero(host.storage)
+    requires nonzero(host.rewrite.inspect)
+    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.origin.capture)
+
+    requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
+    requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate) {
+    VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
+    address table=address_of(expressions);
+    vf_walk_values(block,values,table,context,registers,host,true);
+    vf_release_expressions(table);
+}
+
 address vf_reduction_part(address blocks,u64 part) on cpu {
     return unsafe_position<address>(unsafe_address(address_bits(blocks)+part*size_of<address>()));
 }
@@ -1573,7 +1590,7 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     address table=address_of(expressions);
     address book=address_of(pending);
     address entry_block=vf_reduction_part(input.parts,0u64);
-    value_block(entry_block,state,table,book,input.registers,host,true);
+    vf_walk_values(entry_block,state,table,book,input.registers,host,true);
     VfRows seed=unsafe_position<VfRegisters>(vf_registers(state)).aliases;
     VfRegisters aliases=VfRegisters(vf_copy_rows(seed),vf_empty_rows());
     address merged=address_of(aliases);
@@ -1586,14 +1603,14 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
             bool final_part=part==last;
             VfValues working=final_part ? vf_take_values(state) : vf_fork_values(state,host);
             address active=address_of(working);
-            value_block(block,active,table,book,input.registers,host,final_part);
+            vf_walk_values(block,active,table,book,input.registers,host,final_part);
             vf_merge_aliases(merged,vf_registers(active));
             vf_release_values(active,host);
         }
         part+=1u64;
     }
     vf_release_values(state,host);
-    value_release_expressions(table);
+    vf_release_expressions(table);
     if(pending.facts.count!=0u64){
         vf_order_origins(book,host.origin.stride);
         part=0u64;

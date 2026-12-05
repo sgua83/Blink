@@ -51,20 +51,6 @@ pub(super) struct Values {
 }
 
 #[repr(C)]
-#[derive(Default)]
-pub(super) struct Expressions {
-    entries: Rows,
-    arguments: Rows,
-    buckets: Rows,
-}
-
-impl Drop for Expressions {
-    fn drop(&mut self) {
-        unsafe { value_release_expressions(self); }
-    }
-}
-
-#[repr(C)]
 struct Reuse { origin: *const OperationOrigin, kind: ReuseKind, role: ResultRole, paired: u32 }
 
 #[repr(C)]
@@ -161,10 +147,8 @@ unsafe extern "C" {
     #[link_name = "bootstrap.stage_fusion::value_release_origins"]
     fn value_release_origins(state: *mut Reuses, host: OriginHost);
     #[link_name = "bootstrap.stage_fusion::value_block"]
-    fn value_block(code: *mut Vec<Inst>, values: *mut Values, expressions: *mut Expressions,
-        reuses: *mut Reuses, registers: Span, host: Host, keep_expressions: bool);
-    #[link_name = "bootstrap.stage_fusion::value_release_expressions"]
-    fn value_release_expressions(expressions: *mut Expressions);
+    fn value_block(code: *mut Vec<Inst>, values: *mut Values,
+        reuses: *mut Reuses, registers: Span, host: Host);
     #[link_name = "bootstrap.stage_fusion::value_rebind_roots"]
     fn value_rebind_roots(registers: *const c_void, roots: rewrite::Span);
     #[link_name = "bootstrap.stage_fusion::value_release_registers"]
@@ -200,11 +184,11 @@ pub(super) fn run_reduction(
     unsafe { value_reduction(input, HOST, writer, input_origins); }
 }
 
-pub(super) fn run(code: &mut Vec<Inst>, values: &mut Values, expressions: &mut Expressions,
-    registers: &[Scalar], reuses: &mut Reuses, keep_expressions: bool,
+pub(super) fn run(code: &mut Vec<Inst>, values: &mut Values,
+    registers: &[Scalar], reuses: &mut Reuses,
 ) {
     unsafe {
-        value_block(code, values, expressions, reuses, Span::slice(registers), HOST, keep_expressions);
+        value_block(code, values, reuses, Span::slice(registers), HOST);
     }
 }
 unsafe extern "C" fn truncate(code: *mut Vec<Inst>, kept: usize) {

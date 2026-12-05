@@ -117,7 +117,7 @@ fn input_reads(reg: Reg, reuses: &mut host::Reuses) -> Vec<OperationOrigin> {
 fn run_code(code: &mut Vec<Inst>, registers: &[Scalar], outputs: &mut [Reg]) -> host::Reuses {
     let mut values = host::Values::default();
     let mut reuses = host::Reuses::default();
-    host::run(code, &mut values, &mut host::Expressions::default(), registers, &mut reuses, true);
+    host::run(code, &mut values, registers, &mut reuses);
     retain_reuses(code, &mut reuses);
     host::rebind_roots(&values, outputs);
     reuses
