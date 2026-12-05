@@ -191,10 +191,15 @@ mod task_snapshots {
 
             unsafe extern "C" fn word(value: *const Value, index: usize, literal: u32) -> SnapshotOperand {
                 let value = unsafe { &*value };
-                Some(if literal != 0 {
-                    bounds::Operand::Constant(value.ty.components[index].0, value.constant.as_ref().unwrap()[index])
+                let scalar = value.ty.components[index].0;
+                let bits = if literal != 0 {
+                    Some(value.constant.as_ref().unwrap()[index])
                 } else {
-                    bounds::Operand::Value(ValueIdentity::Register(value.regs[index]))
+                    value.proof.known_component_bits(scalar, index)
+                };
+                Some(match bits {
+                    Some(bits) => bounds::Operand::Constant(scalar, bits),
+                    None => bounds::Operand::Value(ValueIdentity::Register(value.regs[index])),
                 }).into()
             }
 
@@ -232,6 +237,7 @@ mod task_snapshots {
             struct Output<'values, 'a, 'b, F> {
                 builder: &'a mut Builder<'b>,
                 registers: Vec<Reg>,
+                proof: bounds::Proof,
                 values: Vec<(&'values str, Value)>,
                 map: F,
             }
@@ -244,7 +250,10 @@ mod task_snapshots {
 
             unsafe extern "C" fn constant<F>(context: Address, scalar: Scalar, bits: u64) -> Reg {
                 let state = unsafe { &mut *context.cast::<Output<'_, '_, '_, F>>() };
-                state.builder.constant(scalar, bits).regs[0]
+                let value = state.builder.constant(scalar, bits);
+                let component = state.registers.len();
+                state.proof.assign(&[component], component + 1, bounds::Proof::capture(&value));
+                value.regs[0]
             }
 
             unsafe extern "C" fn append<F>(context: Address, register: Reg) {
@@ -253,13 +262,16 @@ mod task_snapshots {
 
             unsafe extern "C" fn finish<F>(context: Address, name: Bytes, ty: *const Ty) {
                 let state = unsafe { &mut *context.cast::<Output<'_, '_, '_, F>>() };
+                let proof = std::mem::take(&mut state.proof);
+                let ty = unsafe { &*ty }.clone();
+                let constant = proof.known_value(&ty);
                 state.values.push((unsafe { name.text() }, Value {
-                    ty: unsafe { &*ty }.clone(), regs: std::mem::take(&mut state.registers),
-                    proof: bounds::Proof::default(), uniform: false, literal: false, constant: None,
+                    ty, regs: std::mem::take(&mut state.registers),
+                    proof, uniform: false, literal: false, constant,
                 }));
             }
 
-            let mut state = Output { builder, registers: Vec::new(), values: Vec::with_capacity(self.count), map };
+            let mut state = Output { builder, registers: Vec::new(), proof: bounds::Proof::default(), values: Vec::with_capacity(self.count), map };
             let host = MaterializeHost { word: word::<F>, constant: constant::<F>, append: append::<F>, finish: finish::<F> };
             let complete = unsafe { materialize_snapshots(self, ptr::from_mut(&mut state).cast(), host) };
             (complete != 0).then_some(state.values)

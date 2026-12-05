@@ -975,9 +975,13 @@ impl Proof {
         range_sets::known_value(scalar, self.interval_source(component), self.component_condition(component))
     }
 
+    pub(super) fn known_component_bits(&self, scalar: Scalar, component: usize) -> Option<Bits> {
+        self.known_component(scalar, component).bits()
+    }
+
     pub(super) fn known_value(&self, ty: &Ty) -> Option<Vec<Bits>> {
         ty.components.iter().enumerate()
-            .map(|(component, (scalar, _))| self.known_component(*scalar, component).bits())
+            .map(|(component, (scalar, _))| self.known_component_bits(*scalar, component))
             .collect()
     }
     pub(super) fn known_boolean_component(&self, component: usize) -> Option<(Bits, [bool; 2])> {
