@@ -1,5 +1,6 @@
 module bootstrap.type_value;
 import bootstrap.active_types;
+import bootstrap.ordered_tree;
 
 bool word<const N:u32 in {3,4,9}>(Text text, read array<u8,N> expected) on cpu {
     if (text.length != u64(N)) { return false; }
@@ -15,11 +16,19 @@ bool is_shape(Type value) on cpu {
     return address_bits(value.value) == 0u64 || (value.arguments == 0u64 && (value.flags & 7) == 0);
 }
 
-extern "C" Cursor type_start(Type value,BuiltinKind kind) on cpu {
-    return Cursor(value,kind,Stage::Start,0,0u64,value,Record(0,0u64,0u64,0u64,0u64,0,0),0,Count(0,0));
+extern "C" TypeState type_start(Type value,BuiltinKind kind) on cpu {
+    Cursor cursor=Cursor(value,kind,Stage::Start,0,0u64,value,Record(0,0u64,0u64,0u64,0u64,0,0),0,Count(0,0));
+    return TypeState(cursor,OrderedTree(address(),0u64,0u64,0u64));
+}
+
+address member_storage(address state) on cpu {
+    return address_of(unsafe_position<TypeState>(state).members);
+}
+extern "C" void type_release(address state) on cpu {
+    fact_tree_clear(member_storage(state));
 }
 Request request(address state,Cursor cursor,Query kind,Site site,Binding binding,u64 index) on cpu {
-    unsafe_position<Cursor>(state)=cursor;
+    unsafe_position<TypeState>(state).cursor=cursor;
     return Request(kind,site,binding,index);
 }
 Request complete(Cursor cursor,Host host,address context,bool success) on cpu
@@ -29,13 +38,13 @@ Request complete(Cursor cursor,Host host,address context,bool success) on cpu
 }
 Request step_record_fields(address state, Cursor initial, Host host, address context, address active) on cpu
     requires nonzero(host.dataset_field) requires nonzero(host.failure) requires nonzero(host.field) requires nonzero(host.member_name)
-    requires nonzero(host.members) requires nonzero(host.record_done) requires nonzero(host.record_identity) requires nonzero(host.reference_dataset)
+    requires nonzero(host.record_done) requires nonzero(host.record_identity) requires nonzero(host.reference_dataset)
     requires nonzero(host.set_stride) requires nonzero(host.stride_accepts) requires nonzero(host.use_record) requires nonzero(host.view) {
     Cursor cursor = initial;
     while(true){
         if(cursor.stage==Stage::FieldItem){
             if(cursor.index<cursor.record.fields){
-                if(!enter_member(host.members(context),MemberKey(MemberKind::Name,host.member_name(context,0,cursor.index),0))){host.failure(context,Site::Field,cursor.index,Problem::DuplicateField,0u64);return complete(cursor,host,context,false);}
+                if(!enter_member(member_storage(state),MemberKey(MemberKind::Name,host.member_name(context,0,cursor.index),0))){host.failure(context,Site::Field,cursor.index,Problem::DuplicateField,0u64);return complete(cursor,host,context,false);}
                 cursor.stage=Stage::FieldBound;return request(state,cursor,Query::Bind,Site::Field,Binding::Field,cursor.index);
             }
             if(!host.record_done(context)){host.failure(context,Site::Root,0u64,Problem::AlignedOverflow,0u64);return complete(cursor,host,context,false);}
@@ -64,7 +73,7 @@ Request step_record_fields(address state, Cursor initial, Host host, address con
 
 Request step_record_variants(address state, Cursor initial, Host host, address context, address active) on cpu
     requires nonzero(host.begin_variants) requires nonzero(host.facts) requires nonzero(host.failure) requires nonzero(host.member_name)
-    requires nonzero(host.members) requires nonzero(host.record_identity) requires nonzero(host.simple_enum) requires nonzero(host.unit)
+    requires nonzero(host.record_identity) requires nonzero(host.simple_enum) requires nonzero(host.unit)
     requires nonzero(host.use_record) requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.view)
     requires nonzero(host.views) {
     Cursor cursor = initial;
@@ -82,11 +91,11 @@ Request step_record_variants(address state, Cursor initial, Host host, address c
                 if(!host.variants_done(context)){host.failure(context,Site::Record,0u64,Problem::VariantOverflow,0u64);return complete(cursor,host,context,false);}
                 leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
             }
-            if(!enter_member(host.members(context),MemberKey(MemberKind::Name,host.member_name(context,1,cursor.index),0))){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateVariantName,0u64);return complete(cursor,host,context,false);}
+            if(!enter_member(member_storage(state),MemberKey(MemberKind::Name,host.member_name(context,1,cursor.index),0))){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateVariantName,0u64);return complete(cursor,host,context,false);}
             cursor.stage=Stage::VariantTagged;return request(state,cursor,Query::VariantTag,Site::Variant,Binding::Representation,cursor.index);
         }
         if(cursor.stage==Stage::VariantTagged){
-            if(!enter_member(host.members(context),MemberKey(MemberKind::Tag,NameBytes(address(),0u64),cursor.scalar))){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateTag,0u64);return complete(cursor,host,context,false);}
+            if(!enter_member(member_storage(state),MemberKey(MemberKind::Tag,NameBytes(address(),0u64),cursor.scalar))){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateTag,0u64);return complete(cursor,host,context,false);}
             cursor.stage=Stage::VariantPayload;return request(state,cursor,Query::Bind,Site::Variant,Binding::Variant,cursor.index);
         }
         if(cursor.stage==Stage::VariantPayload){
@@ -109,7 +118,7 @@ Request step_record_variants(address state, Cursor initial, Host host, address c
 Request step_record(address state, Cursor initial, Host host, address context, address active, bool starting) on cpu
     requires nonzero(host.argument) requires nonzero(host.arguments_done) requires nonzero(host.begin_record) requires nonzero(host.begin_variants)
     requires nonzero(host.const_argument) requires nonzero(host.const_domain) requires nonzero(host.dataset_field) requires nonzero(host.facts)
-    requires nonzero(host.failure) requires nonzero(host.field) requires nonzero(host.member_name) requires nonzero(host.members)
+    requires nonzero(host.failure) requires nonzero(host.field) requires nonzero(host.member_name)
     requires nonzero(host.record) requires nonzero(host.record_done) requires nonzero(host.record_identity) requires nonzero(host.reference_dataset)
     requires nonzero(host.set_stride) requires nonzero(host.simple_enum) requires nonzero(host.stride_accepts) requires nonzero(host.type_argument)
     requires nonzero(host.unit) requires nonzero(host.use_record) requires nonzero(host.variant) requires nonzero(host.variants_done)
@@ -170,7 +179,7 @@ Request step_record(address state, Cursor initial, Host host, address context, a
     }
 }
 
-extern "C" Request type_step(address state,Host host,address context,address active) on cpu
+Request type_step(address state,Host host,address context,address active) on cpu
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
     requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
@@ -178,13 +187,13 @@ extern "C" Request type_step(address state,Host host,address context,address act
     requires nonzero(host.record) requires nonzero(host.type_argument) requires nonzero(host.const_domain)
     requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
     requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
-    requires nonzero(host.members) requires nonzero(host.member_name)
+    requires nonzero(host.member_name)
     requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
     requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
     requires nonzero(host.record_done) requires nonzero(host.stride_accepts)
     requires nonzero(host.set_stride) requires nonzero(host.use_record) requires nonzero(host.facts)
     requires nonzero(host.task) requires nonzero(host.views) {
-    Cursor cursor=unsafe_position<Cursor>(state);
+    Cursor cursor=unsafe_position<TypeState>(state).cursor;
     bool starting=cursor.stage==Stage::Start;
     if(starting){
         Type value=cursor.value;
@@ -342,4 +351,33 @@ extern "C" Request type_step(address state,Host host,address context,address act
     }
 
     return step_record(state, cursor, host, context, active, starting);
+}
+
+extern "C" bool type_advance(TypeFrames frames,Host host,address pending) on cpu
+    requires nonzero(frames.top) requires nonzero(frames.child) requires nonzero(frames.finish)
+    requires nonzero(host.failure) requires nonzero(host.builtin)
+    requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
+    requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
+    requires nonzero(host.use_owner) requires nonzero(host.save_payload) requires nonzero(host.result) requires nonzero(host.array_size) requires nonzero(host.array)
+    requires nonzero(host.record) requires nonzero(host.type_argument) requires nonzero(host.const_domain)
+    requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
+    requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
+    requires nonzero(host.member_name)
+    requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
+    requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
+    requires nonzero(host.record_done) requires nonzero(host.stride_accepts)
+    requires nonzero(host.set_stride) requires nonzero(host.use_record) requires nonzero(host.facts)
+    requires nonzero(host.task) requires nonzero(host.views) {
+    while(true){
+        TypeFrame frame=frames.top(frames.context);
+        Request request=type_step(frame.state,host,frame.context,frame.active);
+        if(request.kind==Query::Child){
+            frames.child(frames.context,frame,request.site,request.index);
+        }else if(request.kind==Query::Complete){
+            if(!frames.finish(frames.context)){return false;}
+        }else{
+            unsafe_position<Request>(pending)=request;
+            return true;
+        }
+    }
 }

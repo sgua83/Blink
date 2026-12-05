@@ -45,3 +45,12 @@ struct PathHost {
 extern "C" PathStart contract_path_start(BuiltinKind kind,u32 wrappers,u64 remaining) on cpu;
 extern "C" PathAction contract_path_next(address path,PathInput input,PathHost host) on cpu
     requires nonzero(host.member) requires nonzero(host.ordinary_record);
+
+enum BindingResult:u32 { Complete=0; Type=1; Value=2; };
+struct BindingHost {
+    address context;
+    cfn<bool,address,usize> add_type;
+    cfn<bool,address,usize> add_value;
+};
+extern "C" BindingResult contract_path_bindings(usize types,usize values,BindingHost host) on cpu
+    requires nonzero(host.add_type) requires nonzero(host.add_value);

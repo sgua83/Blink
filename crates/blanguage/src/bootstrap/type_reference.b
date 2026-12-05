@@ -114,3 +114,18 @@ extern "C" PathAction contract_path_next(address path,PathInput input,PathHost h
     unsafe_position<ContractPath>(path).index=cursor.index+1u64;
     return PathAction::Specialize;
 }
+
+extern "C" BindingResult contract_path_bindings(usize types,usize values,BindingHost host) on cpu
+    requires nonzero(host.add_type) requires nonzero(host.add_value) {
+    usize index=0u64;
+    while(index<types){
+        if(!host.add_type(host.context,index)){return BindingResult::Type;}
+        index+=1u64;
+    }
+    index=0u64;
+    while(index<values){
+        if(!host.add_value(host.context,index)){return BindingResult::Value;}
+        index+=1u64;
+    }
+    return BindingResult::Complete;
+}

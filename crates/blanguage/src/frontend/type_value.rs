@@ -1,7 +1,7 @@
 //! B controls ordinary type expansion. This file lends the original World,
 //! declared source and single semantic containers to that query. B returns real
 //! semantic child requests; those World queries run after native stepping returns.
-use super::{ActiveTypes, active_types::MemberKeys};
+use super::{ActiveTypes, OrderedStorage};
 use crate::names::Bytes;
 use crate::{
     Diagnostic, Result, Source, World,
@@ -192,7 +192,6 @@ struct RecordState<'a> {
     ty: Option<Ty>,
     representation: Option<Ty>,
     variants: Vec<ir::Variant>,
-    members: MemberKeys,
 }
 struct ReleaseState {
     name: String,
@@ -243,13 +242,13 @@ impl Frame<'_> {
 }
 // Only this active native call borrows data mutably. Moving the active-frame Vec
 // cannot move the source tree or a shared bound input referenced by a cursor.
-struct ActiveFrame<'a> {cursor:Cursor,data:Frame<'a>}
+struct ActiveFrame<'a> {state:TypeState,data:Frame<'a>}
 impl<'a> ActiveFrame<'a> {
     fn new(context:Context<'a>,input:TypeInput<'a>,stack:*mut ActiveTypes,referenced:bool)->Self {
         let descriptor=TypeInfo::of(&input);
         let builtin=Builtin::recognize(&input.name);
-        let cursor=unsafe{type_start(descriptor,builtin.kind)};
-        Self{cursor,data:Frame{context,input,builtin,referenced,stack,current:None,record:None,release:None,
+        let state=unsafe{type_start(descriptor,builtin.kind)};
+        Self{state,data:Frame{context,input,builtin,referenced,stack,current:None,record:None,release:None,
             payloads:Vec::new(),bound:None,field_count:None,reference:None,error:None}}
     }
 }
@@ -647,8 +646,19 @@ struct Cursor {
     value:TypeInfo,kind:Kind,stage:u32,wrap:u32,index:u64,
     temporary:TypeInfo,record:RecordInfo,scalar:u32,count:Count,
 }
+#[repr(C)]
+struct TypeState {
+    cursor: Cursor,
+    members: OrderedStorage,
+}
+impl Drop for TypeState {
+    fn drop(&mut self) {
+        unsafe { type_release(self); }
+    }
+}
+
 #[repr(u32)]
-enum Query {Complete,Function,Child,Dataset,SpecializeCleanup,Bind,ShapeArgument,Family,VariantTag,Reference,FieldCount,RecordStride}
+enum Query {Function=1,Dataset=3,SpecializeCleanup,Bind,ShapeArgument,Family,VariantTag,Reference,FieldCount,RecordStride}
 #[repr(C)]
 struct Request {kind:Query,site:Site,binding:Binding,index:u64}
 
@@ -676,7 +686,6 @@ struct Host {
     record_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
     simple_enum: unsafe extern "C" fn(*mut c_void) -> (),
     begin_variants: unsafe extern "C" fn(*mut c_void) -> (),
-    members: unsafe extern "C" fn(*mut c_void) -> *mut MemberKeys,
     member_name: unsafe extern "C" fn(*mut c_void, u32, u64) -> Bytes,
     variant: unsafe extern "C" fn(*mut c_void, u64, u32) -> (),
     variants_done: unsafe extern "C" fn(*mut c_void) -> u32,
@@ -694,9 +703,11 @@ struct Host {
 }
 unsafe extern "C" {
     #[link_name="bootstrap.type_value::type_start"]
-    fn type_start(value:TypeInfo,kind:Kind)->Cursor;
-    #[link_name="bootstrap.type_value::type_step"]
-    fn type_step(state:*mut Cursor,host:Host,context:*mut c_void,active:*mut ActiveTypes)->Request;
+    fn type_start(value:TypeInfo,kind:Kind)->TypeState;
+    #[link_name="bootstrap.type_value::type_release"]
+    fn type_release(state:*mut TypeState);
+    #[link_name="bootstrap.type_value::type_advance"]
+    fn type_advance(frames:FramesHost,host:Host,pending:*mut Request)->bool;
 }
 fn host() -> Host {
     Host {
@@ -722,7 +733,6 @@ fn host() -> Host {
         record_identity,
         simple_enum,
         begin_variants,
-        members,
         member_name,
         variant,
         variants_done,
@@ -797,7 +807,6 @@ unsafe extern "C" fn record(raw: *mut c_void) -> RecordInfo {
         ty: None,
         representation: None,
         variants: Vec::new(),
-        members: MemberKeys::default(),
     });
     info
 }
@@ -858,10 +867,6 @@ unsafe extern "C" fn begin_variants(raw: *mut c_void) {
     let f = unsafe { frame(raw) };
     f.record.as_mut().unwrap().representation = f.current.take();
 }
-unsafe extern "C" fn members(raw: *mut c_void) -> *mut MemberKeys {
-    &mut unsafe { frame(raw) }.record.as_mut().unwrap().members
-}
-
 unsafe extern "C" fn member_name(raw: *mut c_void, variant: u32, index: u64) -> Bytes {
     let source = unsafe { frame(raw) }.record.as_ref().unwrap().source;
     if variant != 0 {
@@ -1027,41 +1032,404 @@ unsafe extern "C" fn task(raw: *mut c_void, error: u32) -> u32 {
     u32::from(f.current.is_some())
 }
 
+#[repr(C)]
+struct FrameView {
+    state: *mut TypeState,
+    context: *mut c_void,
+    active: *mut ActiveTypes,
+}
+#[repr(C)]
+struct FramesHost {
+    context: *mut c_void,
+    top: unsafe extern "C" fn(*mut c_void) -> FrameView,
+    child: unsafe extern "C" fn(*mut c_void, FrameView, Site, u64),
+    finish: unsafe extern "C" fn(*mut c_void) -> bool,
+}
+struct TypeFrames<'a> {
+    frames: Vec<ActiveFrame<'a>>,
+    result: mem::MaybeUninit<Result<Ty>>,
+}
+unsafe extern "C" fn top_frame(context: *mut c_void) -> FrameView {
+    let walk = unsafe { &mut *context.cast::<TypeFrames<'_>>() };
+    let active = walk.frames.last_mut().unwrap();
+    let stack = active.data.stack;
+    FrameView { state: &mut active.state, context: ptr::from_mut(&mut active.data).cast(), active: stack }
+}
+unsafe extern "C" fn push_child(context: *mut c_void, frame: FrameView, site: Site, index: u64) {
+    let walk = unsafe { &mut *context.cast::<TypeFrames<'_>>() };
+    let parent = unsafe { &*frame.context.cast::<Frame<'_>>() };
+    let scope = scope(parent.context, &parent.record, &parent.release, site, index);
+    let input = match site {
+        Site::Root => parent.input.child(unsafe { (*frame.state).cursor.temporary }),
+        _ => TypeInput::shared(parent.bound.as_ref().unwrap()),
+    };
+    let child = ActiveFrame::new(scope, input, frame.active, parent.referenced_layout());
+    walk.frames.push(child);
+}
+unsafe extern "C" fn finish_frame(context: *mut c_void) -> bool {
+    let walk = unsafe { &mut *context.cast::<TypeFrames<'_>>() };
+    let finished = walk.frames.pop().unwrap();
+    let result = match finished.data.error {
+        Some(error) => Err(error),
+        None => Ok(finished.data.current.unwrap()),
+    };
+    match (result, walk.frames.last_mut()) {
+        (Ok(ty), Some(parent)) => { parent.data.current=Some(ty); true }
+        (result, _) => { walk.result.write(result); false }
+    }
+}
+
 pub(super) async fn resolve(
     world:&World,value:&TypeName,source:&Source,span:Span,module:&str,imports:&crate::names::Imports,
     stack:&mut ActiveTypes,
 )->Result<Ty> {
     let context=Context{world,source,span,module,imports};
-    let mut frames=vec![ActiveFrame::new(context,TypeInput::borrowed(value),stack,false)];
-    loop {
-        let active=frames.last_mut().unwrap();
-        let request=unsafe{type_step(&mut active.cursor,host(),(&mut active.data as *mut Frame<'_>).cast(),active.data.stack)};
-        if let Some(error)=active.data.error.take(){return Err(error);}
+    let root=ActiveFrame::new(context,TypeInput::borrowed(value),stack,false);
+    let mut walk=TypeFrames{frames:vec![root],result:mem::MaybeUninit::uninit()};
+    let mut pending=mem::MaybeUninit::uninit();
+    while unsafe { type_advance(FramesHost {
+        context:ptr::from_mut(&mut walk).cast(),top:top_frame,child:push_child,finish:finish_frame,
+    },host(),pending.as_mut_ptr()) } {
+        let request=unsafe { pending.assume_init_read() };
+        let active=walk.frames.last_mut().unwrap();
         match request.kind {
-            Query::Complete=>{
-                let finished=frames.pop().unwrap();
-                let ty=finished.data.current.unwrap();
-                if let Some(parent)=frames.last_mut(){parent.data.current=Some(ty);}else{return Ok(ty);}
-            }
-            Query::Child=>{
-                let context=scope(active.data.context,&active.data.record,&active.data.release,request.site,request.index);
-                let input=match request.site {
-                    Site::Root=>active.data.input.child(active.cursor.temporary),
-                    _=>TypeInput::shared(active.data.bound.as_ref().unwrap()),
-                };
-                let child=ActiveFrame::new(context,input,active.data.stack,active.data.referenced_layout());
-                frames.push(child);
-            }
             Query::Function=>unsafe { world.call(function(&mut active.data)).await }?,
-            Query::Dataset=>unsafe { world.call(dataset(&mut active.data,active.cursor.temporary,request.site,request.index)).await }?,
+            Query::Dataset=>unsafe { world.call(dataset(&mut active.data,active.state.cursor.temporary,request.site,request.index)).await }?,
             Query::SpecializeCleanup=>unsafe { world.call(specialize_cleanup(&mut active.data)).await }?,
-            Query::Bind=>active.cursor.temporary=unsafe { world.call(bind(&mut active.data,request.binding,request.index)).await }?,
-            Query::ShapeArgument=>active.cursor.scalar=unsafe { world.call(shape_argument(&mut active.data,request.index)).await }?,
-            Query::Family=>active.cursor.scalar=u32::from(unsafe { world.call(family(&mut active.data,request.index)).await }?),
-            Query::VariantTag=>active.cursor.scalar=unsafe { world.call(variant_tag(&mut active.data,request.index)).await }?,
-            Query::Reference=>unsafe { world.call(reference(&mut active.data,active.cursor.temporary,request.site,request.index)).await }?,
-            Query::FieldCount=>active.cursor.count=unsafe { world.call(field_count(&mut active.data,request.index)).await }?,
-            Query::RecordStride=>active.cursor.scalar=unsafe { world.call(record_stride(&mut active.data)).await }?,
+            Query::Bind=>active.state.cursor.temporary=unsafe { world.call(bind(&mut active.data,request.binding,request.index)).await }?,
+            Query::ShapeArgument=>active.state.cursor.scalar=unsafe { world.call(shape_argument(&mut active.data,request.index)).await }?,
+            Query::Family=>active.state.cursor.scalar=u32::from(unsafe { world.call(family(&mut active.data,request.index)).await }?),
+            Query::VariantTag=>active.state.cursor.scalar=unsafe { world.call(variant_tag(&mut active.data,request.index)).await }?,
+            Query::Reference=>unsafe { world.call(reference(&mut active.data,active.state.cursor.temporary,request.site,request.index)).await }?,
+            Query::FieldCount=>active.state.cursor.count=unsafe { world.call(field_count(&mut active.data,request.index)).await }?,
+            Query::RecordStride=>active.state.cursor.scalar=unsafe { world.call(record_stride(&mut active.data)).await }?,
+        }
+
+    }
+    unsafe { walk.result.assume_init() }
+}
+
+pub(super) mod reference {
+    use crate::*;
+    use super::super::RecordDeclaration;
+    use crate::{ir::layout::{Builtin,Kind},syntax::wire::Optional};
+    use std::{borrow::Cow,ffi::c_void,mem::{self,MaybeUninit},ptr,slice,str,sync::Arc};
+
+    #[repr(C)]
+    #[derive(Clone,Copy)]
+    struct Name { bytes:*const u8,length:u64 }
+    impl Name {
+        fn new(value:&str)->Self {Self{bytes:value.as_ptr(),length:value.len() as u64}}
+        unsafe fn text<'a>(self)->&'a str {unsafe{str::from_utf8_unchecked(slice::from_raw_parts(self.bytes,self.length as usize))}}
+    }
+    #[repr(C)]
+    #[derive(Clone,Copy)]
+    struct Reference {kind:Kind,wrappers:u32,resource:u32,pending_count:u32,arguments:u64,name:Name}
+    #[repr(C)]
+    struct Argument {reference:*const c_void,wrappers:u32,arguments:u64,literal:Optional<u32>}
+    #[repr(C)]
+    struct Parameters {present:u32,types:u64,count:u64}
+    #[repr(u32)]
+    #[derive(Clone,Copy)]
+    enum Code {Owned=224,Void=228,Ordinary=232,Array=238,Result=269}
+    impl Code {
+        fn text(self)->&'static str {match self {Self::Owned=>"B224",Self::Void=>"B228",Self::Ordinary=>"B232",Self::Array=>"B238",Self::Result=>"B269"}}
+    }
+    #[repr(u32)]
+    enum Problem {Arity,Type,ReleaseType,ReleaseForm}
+    #[repr(u32)]
+    enum Need {Done,Function,Type,Value,Count}
+    #[repr(C)]
+    struct Cursor {source:Reference,types:u64,count:u64,index:u64,code:Code,canonical:u32,stage:u32,reference:*const c_void}
+    #[repr(C)]
+    struct Host {
+        resource:unsafe extern "C" fn(*mut c_void),
+        record:unsafe extern "C" fn(*mut c_void)->Parameters,
+        reserve:unsafe extern "C" fn(*mut c_void,u64),
+        argument:unsafe extern "C" fn(*mut c_void,u64)->Argument,
+        append_value:unsafe extern "C" fn(*mut c_void,u32),
+        append_release:unsafe extern "C" fn(*mut c_void,*const c_void)->u32,
+        fail:unsafe extern "C" fn(*mut c_void,Code,Problem,u64),
+        finish:unsafe extern "C" fn(*mut c_void,u32,Name),
+    }
+    unsafe extern "C" {
+        #[link_name="bootstrap.type_reference::start"]
+        fn start(source:Reference)->Cursor;
+        #[link_name="bootstrap.type_reference::step"]
+        fn step(state:*mut Cursor,context:*mut c_void,host:Host)->Need;
+    }
+    struct Frame<'world, 'a> {
+        world:&'world World,input:&'a TypeName,source:&'a Source,span:Span,module:&'a str,imports:&'a crate::names::Imports,
+        name:&'a str,resolved:Option<String>,record:Option<&'world RecordDeclaration>,
+        arguments:Vec<GenericArgument>,count:Option<u32>,
+        result:MaybeUninit<TypeName>,error:Option<Diagnostic>,
+    }
+    unsafe fn frame<'world, 'a>(raw:*mut c_void)->&'a mut Frame<'world, 'a> {unsafe{&mut *raw.cast()}}
+    fn wrappers(value:&TypeName)->u32 {u32::from(value.dataset)|(u32::from(value.view)<<1)|(u32::from(value.tile)<<2)}
+    unsafe extern "C" fn resource(raw:*mut c_void) {
+        let f=unsafe{frame(raw)};let mut value=f.input.clone();value.canonical=false;f.result.write(value);
+    }
+    unsafe extern "C" fn record(raw:*mut c_void)->Parameters {
+        let f=unsafe{frame(raw)};
+        let key=if f.input.canonical {f.world.records.get_key_value(&f.input.name).map(|(key,_)|key.to_owned())}
+            else {f.world.resolve(&f.input.name,f.module,f.imports,false).unique()};
+        let Some(key)=key else {
+            f.error=Some(Diagnostic{source:f.source.clone(),span:f.span,code:"B031",message:format!("未知或不明确的类型 {}",f.input.name)});
+            return Parameters{present:0,types:0,count:0};
+        };
+        let declaration=f.world.record(&key);
+        let record=&declaration.0;
+        let types=record.types().len() as u64;let count=types+record.values().len() as u64;
+        f.record=Some(declaration);f.resolved=Some(key);
+        Parameters{present:1,types,count}
+    }
+    unsafe extern "C" fn reserve(raw:*mut c_void,count:u64) {unsafe{frame(raw)}.arguments.reserve(count as usize);}
+    unsafe extern "C" fn argument(raw:*mut c_void,index:u64)->Argument {
+        let f=unsafe{frame(raw)};
+        match &f.input.arguments[index as usize] {
+            GenericArgument::Type(value) => Argument { reference: (value as *const TypeName).cast(),
+                wrappers: wrappers(value), arguments: value.arguments.len() as u64, literal: Optional::none() },
+            GenericArgument::Value(value) => {
+                let literal=match value {
+                    Shape::Literal(value) => Optional::some(*value),
+                    _ => Optional::none(),
+                };
+                Argument { reference: ptr::null(), wrappers: 0, arguments: 0, literal }
+            }
+        }
+    }
+    unsafe extern "C" fn append_value(raw:*mut c_void, value:u32) {
+        unsafe { frame(raw) }.arguments.push(GenericArgument::Value(Shape::Literal(value)));
+    }
+    unsafe extern "C" fn append_release(raw:*mut c_void,value:*const c_void)->u32 {
+        let f=unsafe{frame(raw)};let value=unsafe{&*value.cast::<TypeName>()};
+        let key=if value.canonical && f.world.functions.contains_key(&value.name) {Some(value.name.clone())}
+            else {f.world.resolve(&value.name,f.module,f.imports,true).unique()};
+        match key {
+            Some(key)=>{let mut value=TypeName::named(key);value.canonical=true;f.arguments.push(GenericArgument::Type(value));1},
+            None=>{f.error=Some(Diagnostic{source:f.source.clone(),span:f.span,code:"B158",message:format!("未知或未导出的释放函数 {}",value.name)});0},
+        }
+    }
+    unsafe extern "C" fn fail(raw:*mut c_void,code:Code,problem:Problem,expected:u64) {
+        let f=unsafe{frame(raw)};
+        let message=match problem {
+            Problem::Arity=>format!("类型 {} 需要 {expected} 个类型及const实参，实际为 {}",f.resolved.as_deref().unwrap_or(f.name),f.input.arguments.len()),
+            Problem::Type=>"此位置需要类型实参".into(),
+            Problem::ReleaseType=>"owned<T,F>需要载荷类型与静态释放函数".into(),
+            Problem::ReleaseForm=>"释放函数由载荷推导泛型，声明处使用函数名称".into(),
+        };
+        f.error=Some(Diagnostic{source:f.source.clone(),span:f.span,code:code.text(),message});
+    }
+    unsafe extern "C" fn finish(raw:*mut c_void,canonical:u32,name:Name) {
+        let f=unsafe{frame(raw)};
+        f.result.write(TypeName{name:f.resolved.take().unwrap_or_else(||unsafe{name.text()}.into()),canonical:canonical!=0,
+            arguments:mem::take(&mut f.arguments),dataset:f.input.dataset,view:f.input.view,tile:f.input.tile,
+            count:f.count.map(Shape::Literal),contracts:f.input.contracts.clone()});
+    }
+    pub(in crate::frontend) struct BoundReference<'a> {
+        pub(in crate::frontend) name: TypeName,
+        record: Option<&'a RecordDeclaration>,
+    }
+
+    pub(in crate::frontend) async fn bind<'world>(world:&'world World,input:&TypeName,source:&Source,span:Span,
+        module:&str,imports:&crate::names::Imports,builtin:Builtin)->Result<BoundReference<'world>> {
+        let name=builtin.canonical(&input.name).unwrap_or(&input.name);
+        let (count,pending_count)=match input.count.as_ref() {
+            None => (None,0),
+            Some(Shape::Literal(value)) => (Some(*value),0),
+            Some(_) => (None,1),
+        };
+        let descriptor=Reference{kind:builtin.kind,wrappers:wrappers(input),resource:u32::from(input.is_texture()||input.is_acceleration()),
+            pending_count,arguments:input.arguments.len() as u64,name:Name::new(name)};
+        let mut f=Frame{world,input,source,span,module,imports,name,resolved:None,record:None,arguments:Vec::new(),count,result:MaybeUninit::uninit(),error:None};
+        let mut cursor=unsafe{start(descriptor)};
+        loop {
+            let need=unsafe{step(&mut cursor,(&mut f as *mut Frame<'_, '_>).cast(),Host{resource,record,reserve,argument,append_value,append_release,fail,finish})};
+            if let Some(error)=f.error.take(){return Err(error);}
+            match need {
+                Need::Done=>return Ok(BoundReference{name:unsafe{f.result.assume_init()},record:f.record}),
+                Need::Function=>return unsafe{world.call(crate::c_function::reference(world,input,source,span,module,imports)).await}.map(|value|BoundReference{name:value.into_syntax(),record:None}),
+                Need::Type=>{
+                    let value=unsafe{&*cursor.reference.cast::<TypeName>()};
+                    let builtin=Builtin::recognize(&value.name);
+                    let bound=unsafe{world.call(bind(world,value,source,span,module,imports,builtin)).await}?;
+                    f.arguments.push(GenericArgument::Type(bound.name));
+                }
+                Need::Value=>{
+                    let Some(value)=input.arguments[cursor.index as usize].shape()else{
+                        return source.fail(span,"B235","const实参需要u32编译期表达式");
+                    };
+                    let value=unsafe{world.call(world.shape(&Some(value),source,span,module,imports)).await}?;
+                    f.arguments.push(GenericArgument::Value(Shape::Literal(value.unwrap())));
+                }
+                Need::Count=>f.count=unsafe{world.call(world.shape(&input.count,source,span,module,imports)).await}?,
+            }
+        }
+    }
+
+    #[repr(u32)]
+    enum PathStart { Bind, FunctionNumeric, FunctionField }
+
+    #[repr(C)]
+    struct ContractPath {
+        index: u64,
+        count: u64,
+    }
+
+    #[repr(u32)]
+    enum PathMember { Field, Variant, MissingType, MissingField }
+
+    #[repr(u32)]
+    enum PathAction {
+        Layout, Specialize, Builtin, Length, Variant, LengthTail, VariantTail,
+        MissingType, MissingField, RecordNumeric,
+    }
+
+    #[repr(C)]
+    struct PathInput { kind: Kind, wrappers: u32, builtin: u32, field: Name }
+
+    #[repr(C)]
+    struct PathHost {
+        context: *mut c_void,
+        member: unsafe extern "C" fn(*mut c_void, Name) -> PathMember,
+        ordinary_record: unsafe extern "C" fn(*mut c_void) -> u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.type_reference::contract_path_start"]
+        fn contract_path_start(kind: Kind, wrappers: u32, remaining: u64) -> PathStart;
+        #[link_name = "bootstrap.type_reference::contract_path_next"]
+        fn contract_path_next(path: &mut ContractPath, input: PathInput, host: PathHost) -> PathAction;
+        #[link_name = "bootstrap.type_reference::contract_path_bindings"]
+        fn contract_path_bindings(types: usize, values: usize, host: BindingHost) -> BindingResult;
+    }
+
+    struct PathLookup<'world, 'a> {
+        world: &'world World,
+        name: &'a TypeName,
+        module: &'a str,
+        imports: &'a crate::names::Imports,
+        record: Option<&'world RecordDeclaration>,
+        selected: Option<(&'world RecordDeclaration, crate::syntax::Type)>,
+    }
+
+    impl<'world> PathLookup<'world, '_> {
+        fn declaration(&self) -> Option<&'world RecordDeclaration> {
+            self.record.or_else(|| {
+                self.world.resolve(&self.name.name, self.module, self.imports, false)
+                    .unique().map(|key| self.world.record(&key))
+            })
+        }
+    }
+
+    unsafe extern "C" fn path_member(raw: *mut c_void, field: Name) -> PathMember {
+        let lookup = unsafe { &mut *raw.cast::<PathLookup<'_, '_>>() };
+        let Some(declaration) = lookup.declaration() else { return PathMember::MissingType; };
+        match declaration.0.contract_member(unsafe { field.text() }) {
+            crate::syntax::ContractMember::Field(ty) => {
+                lookup.selected = Some((declaration, ty));
+                PathMember::Field
+            }
+            crate::syntax::ContractMember::Variant => PathMember::Variant,
+            crate::syntax::ContractMember::Missing => PathMember::MissingField,
+        }
+    }
+
+    unsafe extern "C" fn path_ordinary_record(raw: *mut c_void) -> u32 {
+        let lookup = unsafe { &*raw.cast::<PathLookup<'_, '_>>() };
+        u32::from(lookup.declaration().is_some_and(|(record, ..)| record.enumeration().is_none()))
+    }
+
+    #[repr(u32)]
+    enum BindingResult { Complete, Type, Value }
+
+    #[repr(C)]
+    struct BindingHost {
+        context: *mut c_void,
+        add_type: unsafe extern "C" fn(*mut c_void, usize) -> bool,
+        add_value: unsafe extern "C" fn(*mut c_void, usize) -> bool,
+    }
+    struct PathBindings<'a> {
+        record: &'a crate::syntax::Record,
+        arguments: std::vec::IntoIter<GenericArgument>,
+        value: crate::generics::Bindings,
+    }
+    unsafe extern "C" fn bind_path_type(raw: *mut c_void, index: usize) -> bool {
+        let output = unsafe { &mut *raw.cast::<PathBindings<'_>>() };
+        let Some(GenericArgument::Type(ty)) = output.arguments.next() else { return false; };
+        output.value.add_type(output.record.types().at(index).name(), ty);
+        true
+    }
+    unsafe extern "C" fn bind_path_value(raw: *mut c_void, index: usize) -> bool {
+        let output = unsafe { &mut *raw.cast::<PathBindings<'_>>() };
+        let Some(GenericArgument::Value(Shape::Literal(value))) = output.arguments.next() else { return false; };
+        output.value.add_value(output.record.values().at(index).name(), value);
+        true
+    }
+
+    impl World {
+        /// Resolve each selected member in the scope of its declaration before laying out the leaf.
+        pub(crate) async fn output_path_type(&self, input: &TypeName, fields: &[&str], source: &Source,
+            span: Span, module: &str, imports: &crate::names::Imports,
+        ) -> Result<ir::Ty> {
+            let mut path = ContractPath { index: 0, count: fields.len() as u64 };
+            let mut input = Cow::Borrowed(input);
+            let mut scope = (source, module, imports);
+            loop {
+                let (source, module, imports) = scope;
+                let builtin = Builtin::recognize(&input.name);
+                let wrappers = wrappers(&input);
+                match unsafe { contract_path_start(builtin.kind, wrappers, path.count - path.index) } {
+                    PathStart::Bind => {}
+                    use_kind => return source.fail(span,
+                        match use_kind { PathStart::FunctionNumeric => "B148", _ => "B225" },
+                        "函数签名没有数值运算或字段；原生地址通过function_address显式取得"),
+                }
+
+                let BoundReference { name, record } =
+                    unsafe { self.call(bind(self, &input, source, span, module, imports, builtin)).await }?;
+                let field_index = path.index as usize;
+                let field = fields.get(field_index).copied().unwrap_or_default();
+                let mut lookup = PathLookup { world: self, name: &name, module, imports, record, selected: None };
+                let descriptor = PathInput { kind: builtin.kind, wrappers, builtin: u32::from(builtin.is_present()),
+                    field: Name::new(field) };
+                let host = PathHost { context: (&mut lookup as *mut PathLookup<'_, '_>).cast(),
+                    member: path_member, ordinary_record: path_ordinary_record };
+                let action = unsafe { contract_path_next(&mut path, descriptor, host) };
+                let (declaration, field_type) = match action {
+                    PathAction::Specialize => lookup.selected.unwrap(),
+                    PathAction::Layout => return unsafe { self.call(self.ty(&name, source, span, module, imports)).await },
+                    PathAction::Builtin => {
+                        let ty = ir::Ty::from_builtin(builtin).unwrap();
+                        let selected = fields[field_index..].iter().try_fold(Cow::Borrowed(&ty), |ty, field| {
+                            crate::check::member_type_only(ty, field, source, span)
+                        })?;
+                        return Ok(selected.into_owned());
+                    }
+                    PathAction::Length => return Ok(ir::Ty::scalar(ir::Scalar::U32)),
+                    PathAction::Variant => return Ok(ir::Ty::scalar(ir::Scalar::Bool)),
+                    PathAction::LengthTail => return source.fail(span, "B225", "长度值没有后续字段"),
+                    PathAction::VariantTail => return source.fail(span, "B225", "变体条件没有后续字段"),
+                    PathAction::MissingType => return source.fail(span, "B031", format!("未知类型 {}", name.name)),
+                    PathAction::MissingField => return source.fail(span, "B225", format!("类型 {} 没有字段 {field}", name.name)),
+                    PathAction::RecordNumeric => return source.fail(span, "B147", "结构体和资源视图不能作为数值进行运算"),
+                };
+                let (record, record_source, record_module, record_imports) = declaration;
+                let mut output = PathBindings {
+                    record, arguments: name.arguments.into_iter(), value: crate::generics::Bindings::default(),
+                };
+                let result=unsafe { contract_path_bindings(record.types().len(), record.values().len(), BindingHost {
+                    context: ptr::from_mut(&mut output).cast(), add_type: bind_path_type, add_value: bind_path_value,
+                }) };
+                match result {
+                    BindingResult::Complete => {}
+                    BindingResult::Type => return source.fail(span, "B232", "此记录参数需要类型实参"),
+                    BindingResult::Value => return source.fail(span, "B235", "const实参需要u32编译期表达式"),
+                }
+                let bindings = Arc::new(output.value);
+                scope = (record_source, record_module, record_imports);
+                input = Cow::Owned(unsafe { self.call(bindings.type_name(self, &field_type, scope, span)).await }?);
+            }
         }
     }
 }

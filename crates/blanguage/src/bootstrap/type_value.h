@@ -1,6 +1,7 @@
 module bootstrap.type_value;
 import codec.builtin_type;
 import bootstrap.names;
+import bootstrap.ordered_tree;
 
 // Descriptors borrow the actual semantic input. Host owns bound temporaries
 // and the final Ty containers.
@@ -45,6 +46,14 @@ struct Cursor {
     Type value; BuiltinKind kind; Stage stage; u32 wrap; u64 index;
     Type temporary; Record record; u32 scalar; Count count;
 };
+struct TypeState { Cursor cursor; OrderedTree members; };
+struct TypeFrame { address state; address context; address active; };
+struct TypeFrames {
+    address context;
+    cfn<TypeFrame,address> top;
+    cfn<void,address,TypeFrame,Site,u64> child;
+    cfn<bool,address> finish;
+};
 struct Request { Query kind; Site site; Binding binding; u64 index; };
 
 struct Host {
@@ -70,7 +79,6 @@ struct Host {
     cfn<NameBytes,address> record_identity;
     cfn<void,address> simple_enum;
     cfn<void,address> begin_variants;
-    cfn<address,address> members;
     cfn<NameBytes,address,u32,u64> member_name;
     cfn<void,address,u64,u32> variant;
     cfn<bool,address> variants_done;
@@ -88,8 +96,10 @@ struct Host {
 };
 
 
-extern "C" Cursor type_start(Type value,BuiltinKind kind) on cpu;
-extern "C" Request type_step(address state,Host host,address context,address active) on cpu
+extern "C" TypeState type_start(Type value,BuiltinKind kind) on cpu;
+extern "C" void type_release(address state) on cpu;
+extern "C" bool type_advance(TypeFrames frames,Host host,address pending) on cpu
+    requires nonzero(frames.top) requires nonzero(frames.child) requires nonzero(frames.finish)
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
     requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
@@ -97,7 +107,7 @@ extern "C" Request type_step(address state,Host host,address context,address act
     requires nonzero(host.record) requires nonzero(host.type_argument) requires nonzero(host.const_domain)
     requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
     requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
-    requires nonzero(host.members) requires nonzero(host.member_name)
+    requires nonzero(host.member_name)
     requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
     requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
     requires nonzero(host.record_done) requires nonzero(host.stride_accepts)

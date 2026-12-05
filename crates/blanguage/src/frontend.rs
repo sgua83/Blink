@@ -1,9 +1,6 @@
 mod evaluation;
 pub(crate) use evaluation::Call;
-mod type_reference;
 mod type_value;
-mod active_types;
-pub(crate) use active_types::ActiveTypes;
 pub(crate) mod declarations;
 mod entry_checks;
 pub(crate) use entry_checks::EntryChecks;
@@ -1542,10 +1539,35 @@ impl Declarations {
         else { self.records.resolve(name, module, imports) }
     }
 }
+#[repr(C)]
+#[derive(Default)]
+struct OrderedStorage {
+    records: *mut std::ffi::c_void,
+    root: u64,
+    count: u64,
+    capacity: u64,
+}
+
+/// Storage for the B-owned set of active type evaluation identities.
+#[repr(transparent)]
+#[derive(Default)]
+pub(crate) struct ActiveTypes(OrderedStorage);
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.active_types::release_types"]
+    fn release_types(active: &mut ActiveTypes);
+}
+
+impl Drop for ActiveTypes {
+    fn drop(&mut self) {
+        unsafe { release_types(self) };
+    }
+}
+
 impl World {
     pub(crate) async fn type_reference(&self, name: &TypeName, source: &Source, span: Span, module: &str, imports: &crate::names::Imports) -> crate::Result<TypeName> {
         let builtin=crate::ir::layout::Builtin::recognize(&name.name);
-        unsafe{self.call(type_reference::bind(self,name,source,span,module,imports,builtin)).await}.map(|bound|bound.name)
+        unsafe{self.call(type_value::reference::bind(self,name,source,span,module,imports,builtin)).await}.map(|bound|bound.name)
     }
     async fn type_layout_text(&self, value: &ir::Ty, source: &Source, span: Span,
         module: &str, imports: &crate::names::Imports) -> Result<String> {
