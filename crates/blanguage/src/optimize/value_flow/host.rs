@@ -133,10 +133,6 @@ impl Drop for Reuses {
 }
 #[repr(u32)]
 enum DivisionChoice { Quotient = 1, Remainder, Both }
-#[repr(C)]
-struct Path { rows: Rows, reached: u32 }
-#[repr(C)]
-struct Flow { next: Path, exits: Path }
 type ResizeRows = unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void;
 
 #[repr(C)]
@@ -180,11 +176,9 @@ unsafe extern "C" {
     fn value_release_origins(state: *mut Reuses, resize: ResizeRows, host: OriginHost);
     #[link_name = "bootstrap.stage_fusion::value_block"]
     fn value_block(code: *mut Vec<Inst>, values: *mut Values, expressions: *mut Expressions,
-        reuses: *mut Reuses, registers: Span, host: Host, keep_expressions: bool) -> Flow;
+        reuses: *mut Reuses, registers: Span, host: Host, keep_expressions: bool);
     #[link_name = "bootstrap.stage_fusion::value_release_expressions"]
     fn value_release_expressions(expressions: *mut Expressions, resize: ResizeRows);
-    #[link_name = "bootstrap.stage_fusion::value_discard_flow"]
-    fn value_discard_flow(flow: Flow, resize: ResizeRows);
     #[link_name = "bootstrap.stage_fusion::value_rebind_roots"]
     fn value_rebind_roots(registers: *const c_void, roots: rewrite::Span);
     #[link_name = "bootstrap.stage_fusion::value_release_registers"]
@@ -224,8 +218,7 @@ pub(super) fn run(code: &mut Vec<Inst>, values: &mut Values, expressions: &mut E
     registers: &[Scalar], reuses: &mut Reuses, keep_expressions: bool,
 ) {
     unsafe {
-        let flow = value_block(code, values, expressions, reuses, Span::slice(registers), HOST, keep_expressions);
-        value_discard_flow(flow, resize_rows::<LocalValue>);
+        value_block(code, values, expressions, reuses, Span::slice(registers), HOST, keep_expressions);
     }
 }
 unsafe extern "C" fn resize_rows<T>(rows: *mut c_void, old: usize, new: usize) -> *mut c_void {

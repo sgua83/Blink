@@ -108,8 +108,6 @@ struct VfReductionOrigins {
 struct VfRows { usize data; u64 count; u64 capacity; };
 struct VfRegisters { VfRows aliases; VfRows locals; };
 struct VfExpressions { VfRows entries; VfRows arguments; VfRows buckets; };
-struct VfPath { VfRows rows; u32 reached; };
-struct VfFlow { VfPath next; VfPath exits; };
 struct VfMemoryHost {
     usize stride;
     usize origin_offset;
@@ -150,7 +148,7 @@ extern "C" bool value_take_input_origins(address state,u64 result,address sink,V
     cfn<void,address,address> accept) on cpu requires nonzero(host.discard) requires nonzero(accept);
 extern "C" void value_release_origins(address state,cfn<address,address,u64,u64> resize,VfOriginHost host) on cpu
     requires nonzero(resize) requires nonzero(host.resize) requires nonzero(host.discard);
-extern "C" VfFlow value_block(address block,address values,address expressions,address context,
+extern "C" void value_block(address block,address values,address expressions,address context,
     Span registers,VfHost host,bool keep_expressions) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect) requires nonzero(host.resize_rows) requires nonzero(host.scratch)
@@ -159,8 +157,6 @@ extern "C" VfFlow value_block(address block,address values,address expressions,a
     requires nonzero(host.memory.resize) requires nonzero(host.memory.move_rows)
     requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate);
-extern "C" void value_discard_flow(VfFlow flow,cfn<address,address,u64,u64> resize) on cpu
-    requires nonzero(resize);
 
 extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfReductionOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
