@@ -25,9 +25,9 @@ type Address=*const c_void;
 #[derive(Clone,Copy)]#[repr(C)]struct Cursor{phase:u32,index:u64}
 #[repr(C)]struct Step<T>{cursor:Cursor,need:T}
 #[repr(u32)]enum OwnerNeed{Views,Children,Restrict,Union,Complete}
-#[repr(u32)]enum ChildNeed{Inspect,Data,Owned,Complete,Next}
+#[repr(u32)]enum ChildNeed{Inspect,Data,Owned,Complete}
 #[derive(Clone,Copy)]#[repr(C)]struct ChildFacts{count:u64,kind:Kind,active:u32}
-#[repr(u32)]enum DataNeed{Inspect,Owned,Data,Stored,Unresolved,Restrict,Union,Complete,Next}
+#[repr(u32)]enum DataNeed{Inspect,Owned,Data,Stored,Unresolved,Restrict,Union,Complete}
 #[derive(Clone,Copy,Default)]#[repr(C)]struct DataFacts{active:u32,nonempty:u32,kind:Kind,conditional:u32,stored:u32}
 type ViewEntry=unsafe extern "C" fn(Address,u32,Address,*mut c_void,Info,Host);
 unsafe extern "C"{
@@ -96,7 +96,6 @@ async fn data_contents(builder:&Builder<'_>,data:&application::Data,into:&mut vi
   DataNeed::Restrict=>{let Ownership::Conditional(when)=&data.ownership else{unsafe{std::hint::unreachable_unchecked()}};borrowed=borrowed.restricted_by(&when.condition().assume(&bounds::Clause::default(),true));}
   DataNeed::Union=>{into.union(&borrowed);}
   DataNeed::Complete=>return Ok(()),
-  DataNeed::Next=>{},
  }}
 }
 async fn children(builder:&Builder<'_>,value:&OwnedValuePayload,into:&mut view::Borrow)->Result<()>{
@@ -106,7 +105,6 @@ async fn children(builder:&Builder<'_>,value:&OwnedValuePayload,into:&mut view::
   ChildNeed::Data=>{let Some(Returned::Dataset(child))=value.payloads[cursor.index as usize].as_deref()else{unsafe{std::hint::unreachable_unchecked()}};unsafe{builder.world.call(data_contents(builder,child,into)).await}?;}
   ChildNeed::Owned=>{let Some(Returned::OwnedValue(child))=value.payloads[cursor.index as usize].as_deref()else{unsafe{std::hint::unreachable_unchecked()}};unsafe{builder.world.call(children(builder,child,into)).await}?;}
   ChildNeed::Complete=>return Ok(()),
-  ChildNeed::Next=>{},
  }}
 }
 impl OwnedValuePayload{

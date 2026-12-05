@@ -18,16 +18,16 @@ extern "C" void select_residency_input(ResidencyInputPath path, address output,
     cfn<void,address,address,usize> emit) on cpu requires nonzero(path.kind) requires nonzero(emit);
 
 struct Cursor {u32 phase;u64 index;};
-enum ResidencyNeed:u32 {Inspect=0;Query=1;Yes=2;No=3;Left=4;Right=5;Conditional=6;Copy=7;Complete=8;Next=9;};
+enum ResidencyNeed:u32 {Inspect=0;Query=1;Yes=2;No=3;Left=4;Right=5;Conditional=6;Copy=7;Complete=8;};
 struct ResidencyFacts {u32 selected;u32 truth;};
 struct ResidencyStep {Cursor cursor;ResidencyNeed need;};
-enum ModelNeed:u32 {Inspect=0;Ownership=1;Residency=2;Initialization=3;Child=4;Recurse=5;Complete=6;Next=7;};
+enum ModelNeed:u32 {Inspect=0;Ownership=1;Residency=2;Initialization=3;Child=4;Recurse=5;Complete=6;};
 struct ModelFacts {u32 kind;u32 initialization;u32 present;u64 count;};
 struct ModelStep {Cursor cursor;ModelNeed need;};
-enum MetadataNeed:u32 {Inspect=0;Availability=1;ResolvedAvailability=2;Initialize=3;Forget=4;Child=5;Project=6;Recurse=7;Complete=8;Next=9;};
+enum MetadataNeed:u32 {Inspect=0;Availability=1;ResolvedAvailability=2;Initialize=3;Forget=4;Child=5;Project=6;Recurse=7;Complete=8;};
 struct MetadataFacts {u32 kind;u32 forget;u32 presence;u32 available;u32 place;u32 owns;u32 resolved;u64 count;};
 struct MetadataStep {Cursor cursor;MetadataNeed need;};
-enum IntersectNeed:u32 {Contains=0;Child=1;Yes=2;No=3;Next=4;};
+enum IntersectNeed:u32 {Contains=0;Child=1;Yes=2;No=3;};
 struct IntersectFacts {u32 hit;u32 indexed;u32 child;u64 count;};
 struct IntersectStep {Cursor cursor;IntersectNeed need;};
 extern "C" Cursor start() on cpu;

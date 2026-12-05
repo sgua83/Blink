@@ -2,19 +2,19 @@
 use super::*;
 #[derive(Clone,Copy)]
 #[repr(C)]struct Cursor{phase:u32,index:u64}
-#[repr(u32)]enum ResidencyNeed{Inspect,Query,Yes,No,Left,Right,Conditional,Copy,Complete,Next}
+#[repr(u32)]enum ResidencyNeed{Inspect,Query,Yes,No,Left,Right,Conditional,Copy,Complete}
 #[derive(Clone,Copy,Default)]
 #[repr(C)]struct ResidencyFacts{selected:u32,truth:u32}
 #[repr(C)]struct ResidencyStep{cursor:Cursor,need:ResidencyNeed}
-#[repr(u32)]enum ModelNeed{Inspect,Ownership,Residency,Initialization,Child,Recurse,Complete,Next}
+#[repr(u32)]enum ModelNeed{Inspect,Ownership,Residency,Initialization,Child,Recurse,Complete}
 #[derive(Clone,Copy,Default)]
 #[repr(C)]struct ModelFacts{kind:u32,initialization:u32,present:u32,count:u64}
 #[repr(C)]struct ModelStep{cursor:Cursor,need:ModelNeed}
-#[repr(u32)]enum MetadataNeed{Inspect,Availability,ResolvedAvailability,Initialize,Forget,Child,Project,Recurse,Complete,Next}
+#[repr(u32)]enum MetadataNeed{Inspect,Availability,ResolvedAvailability,Initialize,Forget,Child,Project,Recurse,Complete}
 #[derive(Clone,Copy,Default)]
 #[repr(C)]struct MetadataFacts{kind:u32,forget:u32,presence:u32,available:u32,place:u32,owns:u32,resolved:u32,count:u64}
 #[repr(C)]struct MetadataStep{cursor:Cursor,need:MetadataNeed}
-#[repr(u32)]enum IntersectNeed{Contains,Child,Yes,No,Next}
+#[repr(u32)]enum IntersectNeed{Contains,Child,Yes,No}
 #[derive(Clone,Copy,Default)]
 #[repr(C)]struct IntersectFacts{hit:u32,indexed:u32,child:u32,count:u64}
 #[repr(C)]struct IntersectStep{cursor:Cursor,need:IntersectNeed}
@@ -63,7 +63,6 @@ fn residency(value:&residency::Residency,query:&impl Fn(&bounds::Condition)->Opt
    ResidencyNeed::Conditional=>{let residency::Residency::Selected(when,..)=value else{unsafe{std::hint::unreachable_unchecked()}};result=Some(residency::Residency::conditional(when.as_ref().clone(),left.take().unwrap(),right.take().unwrap()));}
    ResidencyNeed::Copy=>{result=Some(value.clone());}
    ResidencyNeed::Complete=>return result.take().unwrap(),
-   ResidencyNeed::Next=>{}
   }
  }
 }
@@ -90,7 +89,6 @@ fn model(builder:&Builder<'_>,value:&mut Returned,assuming:&Assumption<'_>){
    ModelNeed::Child=>{let Returned::OwnedValue(value)=value else{unsafe{std::hint::unreachable_unchecked()}};facts.present=u32::from(value.payloads[cursor.index as usize].is_some());}
    ModelNeed::Recurse=>{let Returned::OwnedValue(value)=value else{unsafe{std::hint::unreachable_unchecked()}};model(builder,value.payloads[cursor.index as usize].as_deref_mut().unwrap(),assuming);}
    ModelNeed::Complete=>return,
-   ModelNeed::Next=>{}
   }
  }
 }
@@ -140,7 +138,6 @@ fn metadata(builder:&mut Builder<'_>,value:ReadModel<'_>,declared:Option<&Ty>,in
     metadata(builder,ReadModel::of(child),Some(child_ty),child_place.as_ref(),true,forget,resolved);child_place=None;
    }
    MetadataNeed::Complete=>return,
-   MetadataNeed::Next=>{}
   }
  }
 }
@@ -153,7 +150,6 @@ fn intersects(value:&Position,changed:&BTreeSet<Position>)->bool{
    IntersectNeed::Child=>{let Position::Indexed(choices,_)=value else{unsafe{std::hint::unreachable_unchecked()}};facts.child=u32::from(intersects(&choices[cursor.index as usize],changed));}
    IntersectNeed::Yes=>return true,
    IntersectNeed::No=>return false,
-   IntersectNeed::Next=>{}
   }
  }
 }

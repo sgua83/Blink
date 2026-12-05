@@ -82,8 +82,7 @@ extern "C" ResidencyStep residency_step(Cursor state,ResidencyFacts f) on cpu {
  }
  if(c.phase==3){c.phase=4;return ResidencyStep(c,ResidencyNeed::Right);}
  if(c.phase==4){c.phase=8;return ResidencyStep(c,ResidencyNeed::Conditional);}
- if(c.phase==8){return ResidencyStep(c,ResidencyNeed::Complete);}
- return ResidencyStep(c,ResidencyNeed::Next);
+ return ResidencyStep(c,ResidencyNeed::Complete);
 }
 extern "C" ModelStep model_step(Cursor state,ModelFacts f) on cpu {
  Cursor c=state;
@@ -95,20 +94,13 @@ extern "C" ModelStep model_step(Cursor state,ModelFacts f) on cpu {
  }
  if(c.phase==2){c.phase=3;return ModelStep(c,ModelNeed::Residency);}
  if(c.phase==3){
-  c.phase=8;return ModelStep(c,f.initialization!=0 ? ModelNeed::Initialization : ModelNeed::Next);
+  c.phase=8;return ModelStep(c,f.initialization!=0 ? ModelNeed::Initialization : ModelNeed::Complete);
  }
- if(c.phase==10){c.phase=11;c.index=0u64;return ModelStep(c,ModelNeed::Next);}
- if(c.phase==11){
-  if(c.index>=f.count){return ModelStep(c,ModelNeed::Complete);}
-  c.phase=12;return ModelStep(c,ModelNeed::Child);
- }
- if(c.phase==12){
-  if(f.present!=0){c.phase=13;return ModelStep(c,ModelNeed::Recurse);}
-  c.index+=1u64;c.phase=11;return ModelStep(c,ModelNeed::Next);
- }
- if(c.phase==13){c.index+=1u64;c.phase=11;return ModelStep(c,ModelNeed::Next);}
- if(c.phase==8){return ModelStep(c,ModelNeed::Complete);}
- return ModelStep(c,ModelNeed::Next);
+ if(c.phase==10){c.phase=11;c.index=0u64;}
+ if(c.phase==12&&f.present!=0){c.phase=13;return ModelStep(c,ModelNeed::Recurse);}
+ if(c.phase==12||c.phase==13){c.index+=1u64;c.phase=11;}
+ if(c.phase==11&&c.index<f.count){c.phase=12;return ModelStep(c,ModelNeed::Child);}
+ return ModelStep(c,ModelNeed::Complete);
 }
 extern "C" MetadataStep metadata_step(Cursor state,MetadataFacts f) on cpu {
  Cursor c=state;
@@ -116,34 +108,27 @@ extern "C" MetadataStep metadata_step(Cursor state,MetadataFacts f) on cpu {
  if(c.phase==1){
   if(f.kind==2||(f.kind==3&&f.presence!=0)){
    if(f.forget==0){c.phase=2;return MetadataStep(c,f.resolved!=0 ? MetadataNeed::ResolvedAvailability : MetadataNeed::Availability);}
-   c.phase=3;return MetadataStep(c,MetadataNeed::Next);
-  }
-  if(f.kind==3){c.phase=10;c.index=0u64;return MetadataStep(c,MetadataNeed::Next);}
-  return MetadataStep(c,MetadataNeed::Complete);
+   c.phase=3;
+  }else if(f.kind==3){
+   c.phase=10;c.index=0u64;
+  }else{return MetadataStep(c,MetadataNeed::Complete);}
  }
  if(c.phase==2){
   if(f.available==0){return MetadataStep(c,MetadataNeed::Complete);}
-  c.phase=3;return MetadataStep(c,MetadataNeed::Next);
+  c.phase=3;
  }
  if(c.phase==3){
   if(f.place!=0){c.phase=8;return MetadataStep(c,f.forget!=0 ? MetadataNeed::Forget : MetadataNeed::Initialize);}
   return MetadataStep(c,MetadataNeed::Complete);
  }
- if(c.phase==10){
-  if(c.index>=f.count){return MetadataStep(c,MetadataNeed::Complete);}
-  c.phase=11;return MetadataStep(c,MetadataNeed::Child);
- }
- if(c.phase==11){
-  if(f.owns!=0){
-   if(f.place!=0){c.phase=12;return MetadataStep(c,MetadataNeed::Project);}
-   c.phase=13;return MetadataStep(c,MetadataNeed::Recurse);
-  }
-  c.index+=1u64;c.phase=10;return MetadataStep(c,MetadataNeed::Next);
+ if(c.phase==11&&f.owns!=0){
+  if(f.place!=0){c.phase=12;return MetadataStep(c,MetadataNeed::Project);}
+  c.phase=13;return MetadataStep(c,MetadataNeed::Recurse);
  }
  if(c.phase==12){c.phase=13;return MetadataStep(c,MetadataNeed::Recurse);}
- if(c.phase==13){c.index+=1u64;c.phase=10;return MetadataStep(c,MetadataNeed::Next);}
- if(c.phase==8){return MetadataStep(c,MetadataNeed::Complete);}
- return MetadataStep(c,MetadataNeed::Next);
+ if(c.phase==11||c.phase==13){c.index+=1u64;c.phase=10;}
+ if(c.phase==10&&c.index<f.count){c.phase=11;return MetadataStep(c,MetadataNeed::Child);}
+ return MetadataStep(c,MetadataNeed::Complete);
 }
 extern "C" IntersectStep intersect_step(Cursor state,IntersectFacts f) on cpu {
  Cursor c=state;
@@ -151,17 +136,14 @@ extern "C" IntersectStep intersect_step(Cursor state,IntersectFacts f) on cpu {
  if(c.phase==1){
   if(f.hit!=0){return IntersectStep(c,IntersectNeed::Yes);}
   if(f.indexed==0){return IntersectStep(c,IntersectNeed::No);}
-  c.phase=2;c.index=0u64;return IntersectStep(c,IntersectNeed::Next);
- }
- if(c.phase==2){
-  if(c.index>=f.count){return IntersectStep(c,IntersectNeed::No);}
-  c.phase=3;return IntersectStep(c,IntersectNeed::Child);
+  c.index=0u64;
  }
  if(c.phase==3){
   if(f.child!=0){return IntersectStep(c,IntersectNeed::Yes);}
-  c.index+=1u64;c.phase=2;return IntersectStep(c,IntersectNeed::Next);
+  c.index+=1u64;
  }
- return IntersectStep(c,IntersectNeed::Next);
+ if(c.index>=f.count){return IntersectStep(c,IntersectNeed::No);}
+ c.phase=3;return IntersectStep(c,IntersectNeed::Child);
 }
 
 extern "C" u32 compare_residency(address context,ResidencyPair pair,ResidencyCompareHost host) on cpu

@@ -13,14 +13,14 @@ extern "C" Step<OwnerNeed> owner_step(Cursor state,Info info) on cpu {
 }
 extern "C" Step<ChildNeed> child_step(Cursor state,ChildFacts facts) on cpu {
  Cursor cursor=state;
- if(cursor.phase==0){if(cursor.index>=facts.count){return Step<ChildNeed>(cursor,ChildNeed::Complete);}cursor.phase=1;return Step<ChildNeed>(cursor,ChildNeed::Inspect);}
  if(cursor.phase==1){
   cursor.phase=2;
   if(facts.kind==Kind::Data){return Step<ChildNeed>(cursor,ChildNeed::Data);}
   if(facts.kind==Kind::Owned&&facts.active!=0){return Step<ChildNeed>(cursor,ChildNeed::Owned);}
-  return Step<ChildNeed>(cursor,ChildNeed::Next);
  }
- cursor.index+=1u64;cursor.phase=0;return Step<ChildNeed>(cursor,ChildNeed::Next);
+ if(cursor.phase==2){cursor.index+=1u64;}
+ if(cursor.index>=facts.count){return Step<ChildNeed>(cursor,ChildNeed::Complete);}
+ cursor.phase=1;return Step<ChildNeed>(cursor,ChildNeed::Inspect);
 }
 extern "C" Step<DataNeed> data_step(Cursor state,DataFacts facts) on cpu {
  Cursor cursor=state;
@@ -33,10 +33,15 @@ extern "C" Step<DataNeed> data_step(Cursor state,DataFacts facts) on cpu {
   if(facts.kind==Kind::Owned){return Step<DataNeed>(cursor,DataNeed::Owned);}
   if(facts.kind==Kind::Data){return Step<DataNeed>(cursor,DataNeed::Data);}
   if(facts.kind==Kind::Unknown){cursor.phase=2;return Step<DataNeed>(cursor,DataNeed::Stored);}
-  return Step<DataNeed>(cursor,DataNeed::Next);
  }
- if(cursor.phase==2){cursor.phase=3;if(facts.stored!=0){return Step<DataNeed>(cursor,DataNeed::Unresolved);}return Step<DataNeed>(cursor,DataNeed::Next);}
- if(cursor.phase==3){cursor.phase=4;if(facts.conditional!=0){return Step<DataNeed>(cursor,DataNeed::Restrict);}return Step<DataNeed>(cursor,DataNeed::Next);}
+ if(cursor.phase==2){
+  cursor.phase=3;
+  if(facts.stored!=0){return Step<DataNeed>(cursor,DataNeed::Unresolved);}
+ }
+ if(cursor.phase==3){
+  cursor.phase=4;
+  if(facts.conditional!=0){return Step<DataNeed>(cursor,DataNeed::Restrict);}
+ }
  if(cursor.phase==4){cursor.phase=5;return Step<DataNeed>(cursor,DataNeed::Union);}
  return Step<DataNeed>(cursor,DataNeed::Complete);
 }

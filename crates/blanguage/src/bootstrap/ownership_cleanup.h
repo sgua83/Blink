@@ -15,9 +15,9 @@ struct Host {
 struct Cursor {u32 phase;u64 index;};
 struct Step<T> {Cursor cursor;T need;};
 enum OwnerNeed:u32 {Views=0;Children=1;Restrict=2;Union=3;Complete=4;};
-enum ChildNeed:u32 {Inspect=0;Data=1;Owned=2;Complete=3;Next=4;};
+enum ChildNeed:u32 {Inspect=0;Data=1;Owned=2;Complete=3;};
 struct ChildFacts {u64 count;Kind kind;u32 active;};
-enum DataNeed:u32 {Inspect=0;Owned=1;Data=2;Stored=3;Unresolved=4;Restrict=5;Union=6;Complete=7;Next=8;};
+enum DataNeed:u32 {Inspect=0;Owned=1;Data=2;Stored=3;Unresolved=4;Restrict=5;Union=6;Complete=7;};
 struct DataFacts {u32 active;u32 nonempty;Kind kind;u32 conditional;u32 stored;};
 extern "C" Cursor start() on cpu;
 extern "C" Kind binding(Kind kind) on cpu;

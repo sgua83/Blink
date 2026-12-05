@@ -6,11 +6,11 @@ use owned_values::StorageLayout;
 #[repr(C)] struct Cursor{phase:u32,flags:u32,index:u64,part:u64}
 #[derive(Clone,Copy,Default)]
 #[repr(C)] struct BeginFacts{void_name:u32,dataset:u32,tile:u32,view:u32,never:u32,owns:u32,value_function:u32,cpu:u32,cooperative:u32,early:u32,layout_ready:u32,scalars:u64}
-#[repr(u32)] enum BeginNeed{Void,Never,Type,InvalidOwned,Shape,Dataset,Value,Early,InvalidCooperative,Slot,Initial,Inputs,Context,Complete,Next}
+#[repr(u32)] enum BeginNeed{Void,Never,Type,InvalidOwned,Shape,Dataset,Value,Early,InvalidCooperative,Slot,Initial,Inputs,Context,Complete}
 #[repr(C)] struct BeginStep{cursor:Cursor,need:BeginNeed}
-#[repr(u32)] enum SequenceNeed{StartNext,StartStop,Statement,After,Complete,Next}
+#[repr(u32)] enum SequenceNeed{StartNext,StartStop,Statement,After,Complete}
 #[repr(C)] struct SequenceStep{cursor:Cursor,need:SequenceNeed}
-#[repr(u32)] enum FinishNeed{InvalidNever,MissingEmpty,MissingReturn,ImplicitReturn,Context,Code,OtherExits,PopExit,Scope,Append,Initial,First,NoExit,FirstModel,Slot,Registers,EmptyRegisters,Written,BindFirst,NextExit,BindOther,MergePath,JoinResult,MergeBorrowed,RebindWritten,Snapshot,OutputStorage,NextModel,Dataset,Parameter,Place,Guards,DirectGuards,Ownership,Guard,Initialization,Value,Owned,InvalidModel,Insert,RebindResult,Publish,Complete,Next}
+#[repr(u32)] enum FinishNeed{InvalidNever,MissingEmpty,MissingReturn,ImplicitReturn,Context,Code,OtherExits,PopExit,Scope,Append,Initial,First,NoExit,FirstModel,Slot,Registers,EmptyRegisters,Written,BindFirst,NextExit,BindOther,MergePath,JoinResult,MergeBorrowed,RebindWritten,Snapshot,OutputStorage,NextModel,Dataset,Parameter,Place,Guards,DirectGuards,Ownership,Guard,Initialization,Value,Owned,InvalidModel,Insert,RebindResult,Publish,Complete}
 #[repr(C)] struct FinishStep{cursor:Cursor,need:FinishNeed}
 #[derive(Clone,Copy,Default)]
 #[repr(C)] struct FinishFacts{expected:u32,continuing:u32,empty:u32,scoped:u32,last_exit:u32,other_exits:u32,present:u32,result:u32,other_result:u32,return_consumer:u32,model:u32,declared:u32,owns:u32,top:u32,cpu:u32,active:u32,slots:u64,scalars:u64,guards:u64}
@@ -102,7 +102,6 @@ impl Builder<'_>{
     }
     SequenceNeed::After=>{let value=unsafe{statement.take().unwrap_unchecked()};self.view_uses.after(value.span());sequence=sequence.then(self.flow);}
     SequenceNeed::Complete=>{self.flow=sequence;return unsafe{world.call(self.finish_function_body(body,state)).await};}
-    SequenceNeed::Next=>{},
    }
   }
  }
@@ -148,7 +147,6 @@ impl Builder<'_>{
      state=Some(Box::new(BodyState{entry,scoped:facts.early!=0,initial:unsafe{initial.take().unwrap_unchecked()},caller,flow,uniform,code_start}));
     }
     BeginNeed::Complete=>return Ok(unsafe{state.take().unwrap_unchecked()}),
-    BeginNeed::Next=>{},
    }
   }
  }
@@ -251,7 +249,6 @@ impl Builder<'_>{
     FinishNeed::RebindResult=>{self.rebind_returned(unsafe{result.as_mut().unwrap_unchecked()},std::mem::take(&mut registers));}
     FinishNeed::Publish=>{self.view_model.initialization=std::mem::take(&mut initialized);self.view_model.normal_returns=Some(bounds::Condition::execution(&self.path));}
     FinishNeed::Complete=>return Ok((result,output_models)),
-    FinishNeed::Next=>{},
    }
   }
  }
