@@ -544,7 +544,7 @@ VfRows vf_copy_rows(VfRows original) on cpu {
     return copy;
 }
 
-extern "C" void value_release_registers(address values) on cpu {
+void vf_release_registers(address values) on cpu {
     VfRegisters registers=unsafe_position<VfRegisters>(values);
     vf_release(registers.aliases);
     vf_release(registers.locals);
@@ -633,7 +633,7 @@ extern "C" u64 value_root(address values,u64 reg) on cpu {
     return result;
 }
 
-extern "C" void value_rebind_roots(address registers,RewriteSpan roots) on cpu {
+void vf_rebind_roots(address registers,RewriteSpan roots) on cpu {
     if(unsafe_position<VfRegisters>(registers).aliases.count==0u64){return;}
     u64 index=0u64;
     while(index<roots.count){
@@ -641,6 +641,12 @@ extern "C" void value_rebind_roots(address registers,RewriteSpan roots) on cpu {
         unsafe_position<usize>(field)=value_root(registers,unsafe_position<usize>(field));
         index+=1u64;
     }
+}
+
+extern "C" void value_rebind_roots(address aliases,RewriteSpan roots) on cpu {
+    VfRegisters registers=VfRegisters(unsafe_position<VfRows>(aliases),vf_empty_rows());
+    vf_rebind_roots(address_of(registers),roots);
+    vf_release(registers.aliases);
 }
 
 struct VfPath { VfRows rows; u32 reached; };
@@ -705,7 +711,7 @@ void vf_clear_memory(address state,VfMemoryHost memory) on cpu
     unsafe_position<VfRows>(state).count=0u64;
 }
 
-extern "C" void value_release_memory(address state,VfMemoryHost memory) on cpu
+void vf_release_memory(address state,VfMemoryHost memory) on cpu
  requires nonzero(memory.drop_origin) {
     vf_clear_memory(state,memory);
     vf_release(unsafe_position<VfRows>(state));
@@ -876,8 +882,8 @@ VfValues vf_take_values(address values) on cpu {
 
 void vf_release_values(address values,VfHost host) on cpu
  requires nonzero(host.memory.drop_origin) {
-    value_release_registers(vf_registers(values));
-    value_release_memory(vf_memory_rows(values),host.memory);
+    vf_release_registers(vf_registers(values));
+    vf_release_memory(vf_memory_rows(values),host.memory);
 }
 
 struct VfExpressions { VfRows entries; VfRows arguments; VfRows buckets; };
@@ -1550,7 +1556,7 @@ void vf_walk_values(address block,address values,address expressions,address con
     vf_release(frames);
 }
 
-extern "C" void value_block(address block,address values,address context,
+extern "C" void value_block(address block,address output,address context,
     Span registers,VfHost host) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
@@ -1561,8 +1567,13 @@ extern "C" void value_block(address block,address values,address context,
     requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate) {
     VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
     address table=address_of(expressions);
-    vf_walk_values(block,values,table,context,registers,host,true);
+    VfValues values=vf_empty_values();
+    address state=address_of(values);
+    vf_walk_values(block,state,table,context,registers,host,true);
     vf_release_expressions(table);
+    unsafe_position<VfRows>(output)=values.registers.aliases;
+    values.registers.aliases=vf_empty_rows();
+    vf_release_values(state,host);
 }
 
 address vf_reduction_part(address blocks,u64 part) on cpu {
@@ -1640,8 +1651,8 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     value_release_origins(book,host.origin);
     u64 root=0u64;
     while(root<6u64){
-        value_rebind_roots(merged,vf_reduction_root(input.roots,root));
+        vf_rebind_roots(merged,vf_reduction_root(input.roots,root));
         root+=1u64;
     }
-    value_release_registers(merged);
+    vf_release_registers(merged);
 }

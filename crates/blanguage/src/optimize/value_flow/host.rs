@@ -10,13 +10,7 @@ struct Rows { data: usize, count: usize, capacity: usize }
 
 #[repr(C)]
 #[derive(Default)]
-struct Registers { aliases: Rows, locals: Rows }
-
-impl Drop for Registers {
-    fn drop(&mut self) {
-        unsafe { value_release_registers(self); }
-    }
-}
+struct Registers { aliases: Rows }
 
 #[repr(C)]
 struct MemoryEntry {
@@ -33,21 +27,10 @@ struct MemoryRow {
     origin: MaybeUninit<OperationOrigin>,
 }
 
-#[repr(transparent)]
-#[derive(Default)]
-struct MemoryRows(Rows);
-
-impl Drop for MemoryRows {
-    fn drop(&mut self) {
-        unsafe { value_release_memory(&mut self.0, MEMORY_HOST); }
-    }
-}
-
 #[repr(C)]
 #[derive(Default)]
 pub(super) struct Values {
     registers: Registers,
-    memory: MemoryRows,
 }
 
 #[repr(C)]
@@ -151,10 +134,6 @@ unsafe extern "C" {
         reuses: *mut Reuses, registers: Span, host: Host);
     #[link_name = "bootstrap.stage_fusion::value_rebind_roots"]
     fn value_rebind_roots(registers: *const c_void, roots: rewrite::Span);
-    #[link_name = "bootstrap.stage_fusion::value_release_registers"]
-    fn value_release_registers(values: *mut Registers);
-    #[link_name = "bootstrap.stage_fusion::value_release_memory"]
-    fn value_release_memory(values: *mut Rows, memory: MemoryHost);
 }
 pub(super) fn rebind_roots(values: &Values, outputs: &mut [Reg]) {
     let registers = ptr::from_ref(&values.registers).cast();

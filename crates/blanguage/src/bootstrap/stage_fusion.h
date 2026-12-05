@@ -127,11 +127,7 @@ struct VfHost {
 };
 // All pointers borrow this invocation's actual nodes or native owning containers.
 extern "C" u64 value_root(address values,u64 reg) on cpu;
-extern "C" void value_rebind_roots(address registers,RewriteSpan roots) on cpu;
-extern "C" void value_release_registers(address values) on cpu
-;
-extern "C" void value_release_memory(address state,VfMemoryHost memory) on cpu
- requires nonzero(memory.drop_origin);
+extern "C" void value_rebind_roots(address aliases,RewriteSpan roots) on cpu;
 extern "C" void value_retain_origins(RewriteSpan code,address state,Host read,RewriteHost write,
     u64 stride,VfOriginWriter writer) on cpu requires nonzero(read.inspect) requires nonzero(write.inspect)
     requires nonzero(writer.collect) requires nonzero(writer.attach);
@@ -139,7 +135,7 @@ extern "C" bool value_take_input_origins(address state,u64 result,address sink,V
     cfn<void,address,address> accept) on cpu requires nonzero(host.discard) requires nonzero(accept);
 extern "C" void value_release_origins(address state,VfOriginHost host) on cpu
  requires nonzero(host.discard);
-extern "C" void value_block(address block,address values,address context,
+extern "C" void value_block(address block,address output,address context,
     Span registers,VfHost host) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
