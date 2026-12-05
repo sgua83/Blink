@@ -3,7 +3,207 @@ use super::cooperative::Argument;
 use super::*;
 use crate::ir::dataflow;
 use std::{ffi::c_void, ptr};
-mod drops;
+struct DatasetLoopCode<'a, 'w> {
+    builder: &'a mut Builder<'w>,
+    length: Reg,
+    trigger: Option<GenerationAnchor>,
+    condition_origin: Arc<GeneratedOrigin>,
+    outer: Vec<Inst>,
+    condition: Vec<Inst>,
+}
+
+fn dataset_drop_origin(reason: GenerationReason, trigger: &Option<GenerationAnchor>) -> Arc<GeneratedOrigin> {
+    Arc::new(GeneratedOrigin { reason, trigger: trigger.clone() })
+}
+
+impl DatasetLoopCode<'_, '_> {
+    const HOST: super::dataset_drop::LoopHost = super::dataset_drop::LoopHost {
+        start: Self::start, load: Self::load, constant: Self::constant, binary: Self::binary,
+        body: Self::body, advance: Self::advance, finish: Self::finish,
+    };
+
+    fn origin(&self, site: super::dataset_drop::LoopSite) -> Arc<GeneratedOrigin> {
+        match site {
+            super::dataset_drop::LoopSite::Condition => self.condition_origin.clone(),
+            super::dataset_drop::LoopSite::Index => dataset_drop_origin(GenerationReason::DatasetDropIndex, &self.trigger),
+        }
+    }
+
+    unsafe extern "C" fn start(context: *mut c_void) -> usize {
+        let code = unsafe { &mut *context.cast::<Self>() };
+        let slot = code.builder.local_slots(&Ty::scalar(Scalar::U32)).0[0];
+        let origin = dataset_drop_origin(GenerationReason::DatasetDropCursor, &code.trigger);
+        code.builder.code.push(Inst::generated(InstKind::StoreLocal(slot, code.length), origin));
+        code.outer = std::mem::take(&mut code.builder.code);
+        slot
+    }
+
+    unsafe extern "C" fn load(context: *mut c_void, slot: usize) -> Reg {
+        let code = unsafe { &mut *context.cast::<Self>() };
+        let reg = code.builder.reg(Scalar::U32);
+        code.builder.code.push(Inst::generated(InstKind::LoadLocal(reg, slot), code.condition_origin.clone()));
+        reg
+    }
+
+    unsafe extern "C" fn constant(context: *mut c_void, bits: u32, site: super::dataset_drop::LoopSite) -> Reg {
+        let code = unsafe { &mut *context.cast::<Self>() };
+        let origin = code.origin(site);
+        code.builder.constant_with_origin(Scalar::U32, bits.into(), Some(origin)).regs[0]
+    }
+
+    unsafe extern "C" fn binary(context: *mut c_void, operator: super::dataset_drop::LoopBinary, a: Reg, b: Reg) -> Reg {
+        use super::dataset_drop::{LoopBinary, LoopSite};
+        let code = unsafe { &mut *context.cast::<Self>() };
+        let (op, scalar, site) = match operator {
+            LoopBinary::Positive => (ir::BinaryOp::Compare(ir::Comparison::Greater), Scalar::Bool, LoopSite::Condition),
+            LoopBinary::Previous => (ir::BinaryOp::ISub, Scalar::U32, LoopSite::Index),
+        };
+        let dst = code.builder.reg(scalar);
+        let origin = code.origin(site);
+        code.builder.code.push(Inst::generated(InstKind::Binary { dst, op, a, b }, origin));
+        dst
+    }
+
+    unsafe extern "C" fn body(context: *mut c_void) {
+        let code = unsafe { &mut *context.cast::<Self>() };
+        code.condition = std::mem::take(&mut code.builder.code);
+    }
+
+    unsafe extern "C" fn advance(context: *mut c_void, slot: usize, index: Reg) {
+        let code = unsafe { &mut *context.cast::<Self>() };
+        let origin = dataset_drop_origin(GenerationReason::DatasetDropAdvance, &code.trigger);
+        code.builder.code.push(Inst::generated(InstKind::StoreLocal(slot, index), origin));
+    }
+
+    unsafe extern "C" fn finish(context: *mut c_void, test: Reg) {
+        let code = unsafe { &mut *context.cast::<Self>() };
+        let body = std::mem::replace(&mut code.builder.code, std::mem::take(&mut code.outer));
+        let condition = std::mem::take(&mut code.condition);
+        let origin = dataset_drop_origin(GenerationReason::DatasetDropLoop, &code.trigger);
+        code.builder.code.push(Inst::generated(InstKind::Loop { condition, test, body }, origin));
+    }
+}
+
+impl Builder<'_> {
+    pub(in crate::check) async fn application_drop(&mut self, data: &Data, retained: &view::Borrow, span: Span) -> Result<()> {
+        unsafe { self.world.call(self.application_drop_with(data, retained, span, Self::drop_application_elements)).await }
+    }
+
+    pub(in crate::check) async fn drop_task_owned_dataset(&mut self, data: &Data, retained: &view::Borrow, span: Span) -> Result<()> {
+        unsafe { self.world.call(self.application_drop_with(data, retained, span, async |builder, data, _, span| {
+            unsafe { builder.world.call(builder.drop_application_elements_with(data, span, async |builder, _, place| {
+                unsafe { builder.world.call(builder.drop_task_completion_element(&place, span)).await }
+            })).await }
+        })).await }
+    }
+
+    async fn application_drop_with(&mut self, data: &Data, retained: &view::Borrow, span: Span,
+        release_elements: impl std::ops::AsyncFnOnce(&mut Self, &DataReference, &view::Borrow, Span) -> Result<()>,
+    ) -> Result<()> {
+        use super::dataset_drop::{self as drop_plan, ParentRelease};
+        self.check_view_requirement(view::Requirement::Unborrowed {
+            resource: view::resource_borrow(data), borrow: retained.clone(), kind: view::Exclusion::Resource, span,
+        })?;
+        if self.application_position_borrowed(data.root.identity()) {
+            return self.fail(span, "B227", "dataset 的元素仍被当前游标或位置借用，不能结束父存储");
+        }
+        let plan = unsafe { drop_plan::parent_release(
+            u32::from(data.ty.owns_resources()), u32::from(data.length.maximum() != 0), u32::from(data.place.is_some()),
+        ) };
+        let handle = match plan {
+            ParentRelease::Elements | ParentRelease::RefreshElements => {
+                let data = if matches!(plan, ParentRelease::RefreshElements) {
+                    let place = unsafe { data.place.as_ref().unwrap_unchecked() };
+                    unsafe { self.world.call(self.read_cleanup_storage(place, async |builder| {
+                        unsafe { builder.world.call(builder.refresh_application_data(data.clone(), span)).await }
+                    })).await }?
+                } else {
+                    data.clone()
+                };
+                let data = DataReference::direct(data);
+                release_elements(self, &data, retained, span).await?;
+                data.data.root.regs[0]
+            }
+            ParentRelease::StoredHandle => {
+                let place = unsafe { data.place.as_ref().unwrap_unchecked() }.clone().project(Ty::scalar(Scalar::U32), &[0]);
+                let value = unsafe { self.world.call(self.read_cleanup_storage(&place, async |builder| {
+                    unsafe { builder.world.call(builder.read_place(&place, span, None)).await }
+                })).await }?;
+                value.regs[0]
+            }
+            ParentRelease::Handle => data.root.regs[0],
+        };
+        let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
+        let kind = self.application_release(handle).kind;
+        self.code.push(Inst::generated(kind, dataset_drop_origin(GenerationReason::DatasetRelease, &trigger)));
+        Ok(())
+    }
+
+    async fn drop_application_elements(&mut self, data: &DataReference, retained: &view::Borrow, span: Span) -> Result<()> {
+        unsafe { self.world.call(self.drop_application_elements_with(data, span, async |builder, data, place| {
+            unsafe { builder.world.call(builder.drop_dataset_element(data, place, retained, span)).await }
+        })).await }
+    }
+
+    async fn drop_dataset_element(&mut self, data: &DataReference, place: Place, retained: &view::Borrow, span: Span) -> Result<()> {
+        use super::dataset_drop::{self as drop_plan, ElementRelease, Model};
+        let model = match &data.elements {
+            ElementFacts::Known(_) => Model::Known,
+            ElementFacts::Common(..) => Model::Common,
+            ElementFacts::Selected(..) => Model::Selected,
+            ElementFacts::Unknown => Model::Unknown,
+            ElementFacts::Input(_) => Model::Input,
+            ElementFacts::Cleanup(_) => Model::Cleanup,
+        };
+        match unsafe { drop_plan::element_release(model) } {
+            ElementRelease::Native => {
+                let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
+                let origin = dataset_drop_origin(GenerationReason::DatasetDropElementRead, &trigger);
+                let value = unsafe { self.world.call(self.read_cleanup_storage(&place, async |builder| {
+                    unsafe { builder.world.call(builder.read_storage_value(&place, span, Some(origin))).await }
+                })).await }?;
+                let element = unsafe { self.world.call(self.materialize_element(data, Some(value), &place)).await }?;
+                let origin = dataset_drop_origin(GenerationReason::DatasetElementDrop, &trigger);
+                unsafe { self.world.call(self.native_element_drop(element, retained, span, origin)).await }
+            }
+            ElementRelease::Owned => {
+                let mut element = unsafe { self.world.call(self.materialize_element(data, None, &place)).await }?;
+                owned_borrows::set_storage(&mut element, place);
+                unsafe { self.world.call(self.drop_owned_tree(element, retained, span)).await }
+            }
+        }
+    }
+
+    async fn drop_application_elements_with(&mut self, data: &DataReference, span: Span,
+        release_element: impl std::ops::AsyncFnOnce(&mut Self, &DataReference, Place) -> Result<()>,
+    ) -> Result<()> {
+        use super::dataset_drop as drop_plan;
+        self.application_cpu(&data.data, span)?;
+        let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
+        let condition_origin = dataset_drop_origin(GenerationReason::DatasetDropCondition, &trigger);
+        let mut code = DatasetLoopCode {
+            builder: self, length: data.length.regs[0], trigger, condition_origin,
+            outer: Vec::new(), condition: Vec::new(),
+        };
+        let plan = unsafe { drop_plan::begin_drop_loop(ptr::from_mut(&mut code).cast(), DatasetLoopCode::HOST) };
+        let maximum = unsafe { drop_plan::index_maximum(data.length.maximum()) };
+        let index = Value {
+            ty: Ty::scalar(Scalar::U32), regs: vec![plan.index],
+            proof: bounds::Proof::unsigned(0, maximum).with_domains(Domains::from([IndexDomain::Upper(data.length.identity(), 1)])),
+            uniform: false, literal: false, constant: None,
+        };
+        let place = data.element(&index, (index.minimum(), index.maximum()));
+        let index_scope = bounds::Clause::values([(Scalar::U32, index.identity(), &index.proof)]);
+        let path = bounds::Clause::both(&code.builder.path, &index_scope);
+        let previous = std::mem::replace(&mut code.builder.path, path);
+        let release = release_element(code.builder, data, place).await;
+        code.builder.path = previous;
+        release?;
+        unsafe { drop_plan::finish_drop_loop(ptr::from_mut(&mut code).cast(), plan, DatasetLoopCode::HOST) };
+        Ok(())
+    }
+}
+
 #[repr(C)]
 struct CapturedUniformRangeInput {
     mask: u64,

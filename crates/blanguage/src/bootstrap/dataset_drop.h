@@ -1,23 +1,31 @@
 module bootstrap.dataset_drop;
-enum Kind:u32 {Unit=0;Value=1;Owned=2;Data=3;};
-enum Model:u32 {Known=0;Common=1;Selected=2;Unknown=3;Input=4;Cleanup=5;};
-struct Cursor {u32 phase;u64 index;};
-struct Step<T> {Cursor cursor;T need;};
-struct ParentFacts {u32 borrowed;u32 children;u32 nonempty;u32 placed;};
-enum ParentNeed:u32 {Borrow=0;Position=1;Borrowed=2;Inspect=3;Refresh=4;Reference=5;Elements=6;ReferenceHandle=7;StoredHandle=8;Handle=9;Release=10;Complete=11;};
-enum ElementNeed:u32 {Read=0;NativeModel=1;NativeDrop=2;KnownModel=3;Storage=4;KnownDrop=5;};
-enum LoopNeed:u32 {Cpu=0;Initialize=1;Outer=2;Load=3;Zero=4;Positive=5;Condition=6;One=7;Previous=8;Place=9;Drop=10;Advance=11;Loop=12;Complete=13;};
-enum NativeNeed:u32 {UnitType=0;ValueType=1;OwnedType=2;DataType=3;MovableData=4;MovableTree=5;Declare=6;Invoke=7;Next=8;};
-struct DeclFacts {u32 made;};
-enum DeclNeed:u32 {Name=0;Header=1;Declare=2;Body=3;Complete=4;Next=5;};
-struct BodyFacts {u32 dataset;u32 owned;};
-enum BodyNeed:u32 {Builder=1;Frame=2;Calls=3;Origin=4;DataParameter=5;DataAbi=6;DataBind=7;Registers=8;ValueAbi=9;Value=10;Inspect=11;Incoming=12;Residency=13;OwnedBind=14;ValueBind=15;TakeElementsEnv=16;ElementPaths=17;PutElementsEnv=18;BindElements=19;ResourceFacts=20;TakeContractEnv=21;Resolve=22;Assume=23;PutContractEnv=24;Arrays=25;Release=26;Initialization=27;Returns=28;Finish=29;Publish=30;Complete=31;Next=32;};
-extern "C" Cursor start() on cpu;
+
+enum ParentRelease:u32 {Handle=0; StoredHandle=1; Elements=2; RefreshElements=3;};
+enum Model:u32 {Known=0; Common=1; Selected=2; Unknown=3; Input=4; Cleanup=5;};
+enum ElementRelease:u32 {Owned=0; Native=1;};
+enum LoopSite:u32 {Condition=0; Index=1;};
+enum LoopBinary:u32 {Positive=0; Previous=1;};
+struct DropLoop {usize slot; usize index; usize test;};
+struct LoopHost {
+    cfn<usize,address> start;
+    cfn<usize,address,usize> load;
+    cfn<usize,address,u32,LoopSite> constant;
+    cfn<usize,address,LoopBinary,usize,usize> binary;
+    cfn<void,address> body;
+    cfn<void,address,usize,usize> advance;
+    cfn<void,address,usize> finish;
+};
+extern "C" ParentRelease parent_release(u32 children,u32 nonempty,u32 stored) on cpu;
+extern "C" ElementRelease element_release(Model model) on cpu;
 extern "C" u32 index_maximum(u32 maximum) on cpu;
-extern "C" Step<ParentNeed> parent_step(Cursor state,ParentFacts facts) on cpu;
-extern "C" Step<ElementNeed> element_step(Cursor state,Model model) on cpu;
-extern "C" Step<LoopNeed> loop_step(Cursor state) on cpu;
-extern "C" Step<NativeNeed> native_step(Cursor state,Kind kind) on cpu;
-extern "C" Step<u32> resource_step(Cursor state,u64 count) on cpu;
-extern "C" Step<DeclNeed> declaration_step(Cursor state,DeclFacts facts) on cpu;
-extern "C" Step<BodyNeed> body_step(Cursor state,BodyFacts facts) on cpu;
+extern "C" DropLoop begin_drop_loop(address context,LoopHost host) on cpu
+    requires nonzero(host.start) requires nonzero(host.load) requires nonzero(host.constant)
+    requires nonzero(host.binary) requires nonzero(host.body);
+extern "C" void finish_drop_loop(address context,DropLoop loop,LoopHost host) on cpu
+    requires nonzero(host.advance) requires nonzero(host.finish);
+
+enum CleanupInput:u32 {Dataset=0; Owned=1; Value=2;};
+extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,usize count,
+    cfn<void,address,usize> emit_register) on cpu requires nonzero(emit_register);
+extern "C" void check_cleanup_resources(address context,usize count,cfn<u32,address,usize> movable) on cpu
+    requires nonzero(movable);

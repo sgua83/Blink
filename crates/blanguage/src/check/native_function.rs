@@ -4,7 +4,171 @@ use cooperative::Argument;
 use returns::Returned;
 use std::{collections::{btree_map, btree_set}, ffi::c_void, ptr};
 use crate::{ir::dataflow::{self, Host as IrHost, Span as IrSpan}, names::Bytes};
-mod owned_cleanup;
+struct CleanupSignature {
+    parameters: Arc<[Param]>,
+    lexical: LexicalScope,
+    contracts: [FunctionContract; 1],
+}
+
+impl CleanupSignature {
+    fn new(builder: &Builder<'_>, name: &str, ty: &Ty, span: Span) -> Self {
+        let parameters: Arc<[Param]> = Arc::from([Param { name: "value".into(), ty: ty.syntax(), access: Access::Value, span }]);
+        let contracts = [FunctionContract {
+            kind: ContractKind::Requires,
+            predicate: ContractPredicate::Cleanup { value: "value".into(), condition: OutputCondition::Bool(true) },
+            span,
+        }];
+        let lexical = LexicalScope::Values {
+            source: builder.scope.source().clone(), module: builder.scope.module().to_owned(),
+            imports: builder.scope.imports().clone(), bindings: builder.scope.bindings().clone(),
+            span, parameters: Arc::clone(&parameters), source_definition: None,
+            source_context: Arc::new(SourceContext { instance: Some(Arc::from(name)), inlined_at: Box::default(), domain_path: Arc::from([]) }),
+        };
+        Self { parameters, lexical, contracts }
+    }
+
+    fn contract<'a>(&'a self, name: &'a str, span: Span) -> outputs::Contract<'a> {
+        outputs::Contract::native(&self.lexical, &self.parameters, &self.contracts, name, span)
+    }
+}
+
+impl Builder<'_> {
+    pub(in crate::check) async fn native_element_drop(
+        &mut self, value: Returned, retained: &view::Borrow, span: Span, origin: Arc<GeneratedOrigin>,
+    ) -> Result<()> {
+        use std::borrow::Cow;
+        let ty = match &value {
+            Returned::Unit => Cow::Owned(Ty::unit()),
+            Returned::Value(value) => Cow::Borrowed(&value.ty),
+            Returned::OwnedValue(value) => {
+                struct Moves<'a, 'w> {
+                    builder: &'a mut Builder<'w>,
+                    resources: Vec<&'a application::Data>,
+                    retained: &'a view::Borrow,
+                    span: Span,
+                    result: Result<()>,
+                }
+                unsafe extern "C" fn movable(context: *mut c_void, at: usize) -> u32 {
+                    let moves = unsafe { &mut *context.cast::<Moves<'_, '_>>() };
+                    moves.result = moves.builder.application_movable(moves.resources[at], moves.retained, moves.span);
+                    u32::from(moves.result.is_ok())
+                }
+                let mut moves = Moves { builder: self, resources: value.resources(), retained, span, result: Ok(()) };
+                unsafe { super::dataset_drop::check_cleanup_resources(ptr::from_mut(&mut moves).cast(), moves.resources.len(), movable) };
+                moves.result?;
+                Cow::Borrowed(&value.value.ty)
+            }
+            Returned::Dataset(data) => {
+                self.application_movable(data, retained, span)?;
+                Cow::Owned(owned_values::storage::dataset_storage_type(data))
+            }
+        };
+        let name = crate::generics::key(&format!("{}::@dataset_element_drop", self.scope.module()), std::iter::once(ty.name.as_str()), &[]);
+        let signature = CleanupSignature::new(self, &name, &ty, span);
+        let contract = signature.contract(&name, span);
+        if self.functions.declare(&name) {
+            self.functions = unsafe { self.world.call(element_drop_declaration(
+                self.world, &name, &ty, &signature, std::mem::take(&mut self.functions), span,
+            )).await }?;
+        }
+        drop(ty);
+        let result = TypeName::named("void");
+        let abi = CallSignature {
+            parameters: &signature.parameters, result: &result, contract, lexical: &signature.lexical,
+            kind: FunctionKind::Value, execution: crate::frontend::Requirement::Invocation, c_abi: false,
+        };
+        unsafe { self.world.call(self.native_call(
+            &name, abi, vec![Argument::resource(value)], span, Some(origin), None, None,
+        )).await }?;
+        Ok(())
+    }
+}
+
+async fn element_drop_declaration(
+    world: &World, name: &str, ty: &Ty, signature: &CleanupSignature, functions: Module, span: Span,
+) -> Result<Module> {
+    use super::dataset_drop::{self, CleanupInput};
+    let lexical = &signature.lexical;
+    let contract = signature.contract(name, span);
+    let program = Arc::new(unsafe { world.call(function_program(
+        world, name, signature.parameters.iter().map(|parameter| std::future::ready(Ok(parameter))),
+        (lexical.source(), lexical.module(), lexical.imports(), FunctionKind::Value), Target::Cpu, None, |_| {},
+    )).await }?);
+    let (source_definition, source_context) = lexical.syntax_context(Some(name));
+    let mut builder = Box::new(Builder::from_checked(
+        world, lexical, &program, 0, source_definition, source_context, BindingUses::default(),
+    ));
+    builder.in_function = true;
+    builder.application = Some(application::Context::default());
+    builder.functions = functions;
+    let frame = builder.application_frame(span)?;
+    let mut inputs = frame.regs;
+    let mut abi = vec![CallParameter::value(frame.ty).with_origin(Some(Arc::new(ParameterOrigin::Frame)))];
+    builder.calls.push(name.to_owned());
+    let origin = Some(Arc::new(ParameterOrigin::Parameter {
+        index: 0, name: "value".into(), instance: Arc::from(name), generated: true, site: None,
+    }));
+    struct Registers<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        ty: &'a Ty,
+        values: Vec<Reg>,
+    }
+    unsafe extern "C" fn append_register(context: *mut c_void, at: usize) {
+        let registers = unsafe { &mut *context.cast::<Registers<'_, '_>>() };
+        registers.values.push(registers.builder.reg(registers.ty.components[at].0));
+    }
+    let mut registers = Registers { builder: &mut builder, ty, values: Vec::with_capacity(ty.components.len()) };
+    let input = unsafe { dataset_drop::prepare_cleanup_input(
+        ptr::from_mut(&mut registers).cast(), u32::from(signature.parameters[0].ty.dataset),
+        u32::from(ty.owns_resources()), ty.components.len(), append_register,
+    ) };
+    match input {
+        CleanupInput::Dataset => {
+            let data = unsafe { world.call(builder.application_parameter(0, 0, Access::Value, Scalar::U32)).await }?;
+            function_inputs::publish_owned_dataset_parameter(&mut builder, &data, origin, &mut abi, &mut inputs);
+            let data = builder.application_bind(data, false);
+            builder.env.insert("value".into(), Binding::ApplicationData(data));
+        }
+        CleanupInput::Owned | CleanupInput::Value => {
+            let regs = registers.values;
+            inputs.extend(&regs);
+            abi.push(CallParameter::value(ty.clone()).with_origin(origin));
+            let proof = bounds::Proof::default().view_parameters(ty, &[], |index| ValueIdentity::Register(regs[index]));
+            let value = Value { ty: ty.clone(), regs, proof, literal: false, uniform: false, constant: None };
+            if matches!(input, CleanupInput::Owned) {
+                let mut owner = unsafe { world.call(builder.incoming_owned_value(value)).await }?;
+                residency::parameter(&mut owner, 0);
+                builder.bind_owned_value("value", owner, span)?;
+            } else {
+                builder.env.insert("value".into(), Binding::Value(value));
+            }
+        }
+    }
+    let mut environment = std::mem::take(&mut builder.env);
+    let paths = unsafe { world.call(contracts::element_input_paths(&mut builder, contract, &mut environment, None)).await }?;
+    builder.env = environment;
+    application::bind_parameter_elements(&mut builder, contract, &paths);
+    let mut resources = BTreeMap::new();
+    if let Some(Binding::ApplicationData(data)) = builder.env.get("value") {
+        let mut proof = bounds::Proof::default();
+        proof.set_view_borrow(0, view::resource_borrow(data));
+        resources.insert(ValueIdentity::ResourceParameter(0, 0), proof);
+    }
+    let mut environment = std::mem::take(&mut builder.env);
+    let requirements = unsafe { world.call(contracts::resolve(&mut builder, contract, lexical, &environment, &resources)).await }?;
+    unsafe { world.call(contracts::assume(&mut builder, contract, &mut environment, &requirements)).await }?;
+    builder.env = environment;
+    builder.materialize_input_bindings();
+    unsafe { world.call(builder.release_application_data(None, view::Borrow::default())).await }?;
+    builder.view_model.initialization = address::initialization_effects(&builder.initialized, &builder.path);
+    builder.view_model.normal_returns = Some(bounds::Condition::execution(&builder.path));
+    let contracts = contract.contracts().map(|contract| (contract.kind, contract.predicate)).collect();
+    let checked = unsafe { world.call(finish_checked_function(
+        builder, program.clone(), name, span, None, None, abi, inputs, contracts, None, vec![None],
+    )).await }?;
+    finish_declaration(world, lexical, false, checked)
+}
+
 mod task_completion;
 mod task_callbacks {
     //! B generates callback inputs and selection writes through the native Builder.
