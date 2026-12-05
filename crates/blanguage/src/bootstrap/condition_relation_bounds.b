@@ -162,14 +162,19 @@ u32 infer_relation_facts(RelationOperandInput input,address output) on cpu {
     return 1;
 }
 
-extern "C" u32 relation_facts(address roots,address facts,address output) on cpu {
+RelationFactsResult relation_facts(address roots,address facts) on cpu {
+ OrderedTree output=OrderedTree(address(),0u64,0u64,0u64);
  OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
  OrderedTree memo=OrderedTree(address(),0u64,0u64,0u64);
  let bounds=address_of(limits);
  let memo_owner=address_of(memo);
  numeric_bounds(facts,roots,bounds);
- let result=infer_relation_facts(RelationOperandInput(facts,RelationBoundStore(bounds,roots),memo_owner),output);
+ let possible=infer_relation_facts(RelationOperandInput(facts,RelationBoundStore(bounds,roots),memo_owner),address_of(output));
  fact_tree_clear(memo_owner);
  fact_tree_clear(bounds);
- return result;
+ if(possible==0){
+  fact_tree_clear(address_of(output));
+  return RelationFactsResult::Impossible();
+ }
+ return RelationFactsResult::Facts(output);
 }

@@ -1,19 +1,19 @@
 module bootstrap.condition_closure;
 import bootstrap.condition_required_facts;
+import bootstrap.condition_relation_bounds;
 import bootstrap.fact_key;
 import bootstrap.numeric_bounds;
 import bootstrap.output_bindings;
 import bootstrap.proof_facts;
 import bootstrap.ordered_tree;
 
-address extend_required_environment(address environment,address output,address additions) on cpu {
-    if (unsafe_position<OrderedTree>(additions).count == 0u64) { return environment; }
-    if (environment != output) { fact_tree_copy(environment, output); }
-    FactCursor cursor = fact_tree_cursor(additions);
-    while (true) {
-        let key = fact_tree_next(additions, address_of(cursor), 0);
-        if (key == address()) { return output; }
-        fact_tree_insert(output, key);
+void append_required_facts(address environment,address source) on cpu {
+    FactCursor cursor=fact_tree_cursor(source);
+    let scan=address_of(cursor);
+    address key=fact_tree_next(source,scan,0);
+    while (key!=address()) {
+        fact_tree_insert(environment,key);
+        key=fact_tree_next(source,scan,0);
     }
 }
 
@@ -29,85 +29,77 @@ bool required_has_computed(address facts) on cpu {
     }
 }
 
-address project_required_facts(address environment,address output,address roots,EqualityMembers members,
-    address first,address second) on cpu {
-    if (members.count == 0u64) { return environment; }
+void project_required_facts(address environment,address roots,EqualityMembers members,address source,address numeric) on cpu {
+    if (members.count == 0u64) { return; }
     OrderedTree projected = OrderedTree(address(), 0u64, 0u64, 0u64);
-    let projection = address_of(projected);
-    if (first != address()) { project_alias_facts(environment, first, roots, members, address(), projection); }
-    if (second != address()) { project_alias_facts(environment, second, roots, members, address(), projection); }
-    let result = extend_required_environment(environment, output, projection);
+    let projection=address_of(projected);
+    project_alias_facts(environment,source,roots,members,address(),projection);
+    if (source!=numeric) { project_alias_facts(environment,numeric,roots,members,address(),projection); }
+    append_required_facts(environment,projection);
     fact_tree_clear(projection);
-    return result;
 }
 
-extern "C" RequiredClosure start_required_closure(address input,address output,address roots) on cpu {
+RequiredInput start_required_closure(address input,address output,address roots) on cpu {
+    fact_tree_copy(input,output);
     let members=build_equality_members(roots);
-    let environment=project_required_facts(input,output,roots,members,input,address());
-    return RequiredClosure(RequiredInput(environment,roots,members),output);
+    project_required_facts(output,roots,members,output,output);
+    return RequiredInput(output,roots,members);
 }
 
-extern "C" RequiredClosureResult finish_required_round(address closure,RequiredEvaluation evaluation,
-    cfn<u32,address,address,address> numeric) on cpu requires nonzero(numeric) {
-    RequiredValue value=evaluation.value;
-    if(value.facts==address()){return RequiredClosureResult::Impossible;}
+RequiredRound finish_required_round(RequiredInput input,RequiredEvaluation evaluation) on cpu {
+    let value=evaluation.value;
+    if (value.facts==address()) { return RequiredRound(input.members,RequiredClosureResult::Impossible); }
 
-    let state=unsafe_position<RequiredClosure>(closure);
-    let output=state.output;
-    let roots=state.input.roots;
-    address environment=state.input.environment;
-    EqualityMembers members=state.input.members;
+    let environment=input.environment;
+    let roots=input.roots;
+    EqualityMembers members=input.members;
     let additions=value.facts;
     let added=unsafe_position<OrderedTree>(additions).count!=0u64;
     u32 changed=0;
-    address condition_delta=address();
+    let transferred=added&&value.record!=address()&&unsafe_position<OrderedTree>(environment).count==0u64;
     if(added){
         changed=extend_equality_roots(roots,additions);
         let close_roots=changed!=0||required_has_computed(additions);
-        condition_delta=additions;
-        if(value.record!=address()&&unsafe_position<OrderedTree>(environment).count==0u64){
+        if(transferred){
             let adopted=unsafe_position<OrderedTree>(additions);
             unsafe_position<OrderedTree>(additions)=OrderedTree(address(),0u64,0u64,0u64);
-            release_required(evaluation.records,value);
-            value=RequiredValue(address(),address());
-            fact_tree_clear(output);
-            unsafe_position<OrderedTree>(output)=adopted;
-            environment=output;
-            condition_delta=output;
+            fact_tree_clear(environment);
+            unsafe_position<OrderedTree>(environment)=adopted;
         }else{
             // The round's facts can be released as soon as this continuation returns.
-            environment=extend_required_environment(environment,output,additions);
+            append_required_facts(environment,additions);
         }
         if(close_roots){changed|=close_computed_facts(roots,environment,address());}
     }
 
-    OrderedTree numeric_facts=OrderedTree(address(),0u64,0u64,0u64);
-    let numeric_slot=address_of(numeric_facts);
+    let conflicts=address_of(unsafe_position<RequiredRecords>(evaluation.records).conflicts);
     RequiredClosureResult result=RequiredClosureResult::Impossible;
-    if(numeric(roots,environment,numeric_slot)!=0){
-        let numeric_added=numeric_facts.count!=0u64;
-        environment=extend_required_environment(environment,output,numeric_slot);
-        if(!added&&!numeric_added){
-            if(environment!=output){fact_tree_copy(environment,output);}
-            result=RequiredClosureResult::Fixed;
-        }else if(contradictory_with_roots(environment,roots)==0){
-            if(changed!=0){
-                release_equality_members(members.records);
-                members=build_equality_members(roots);
-                environment=project_required_facts(environment,output,roots,members,environment,address());
-            }else{
-                let numeric_delta=numeric_added&&condition_delta!=environment ? numeric_slot : address();
-                environment=project_required_facts(environment,output,roots,members,condition_delta,numeric_delta);
+    match (relation_facts(roots,environment)) {
+        RelationFactsResult::Impossible() {}
+        RelationFactsResult::Facts(delta) {
+            OrderedTree numeric=delta;
+            let numeric_slot=address_of(numeric);
+            let numeric_added=numeric.count!=0u64;
+            if (numeric_added) {
+                append_required_facts(environment,numeric_slot);
             }
-            result=RequiredClosureResult::Continue;
+            if(!added&&!numeric_added){
+                result=RequiredClosureResult::Fixed;
+            }else if(conflict_with_roots_in(conflicts,environment,roots)==0){
+                if(changed!=0){
+                    release_equality_members(members.records);
+                    members=build_equality_members(roots);
+                }
+                if(changed!=0||transferred){
+                    project_required_facts(environment,roots,members,environment,environment);
+                }else{
+                    project_required_facts(environment,roots,members,additions,numeric_slot);
+                }
+                result=RequiredClosureResult::Continue;
+            }
+            fact_tree_clear(numeric_slot);
         }
     }
-    fact_tree_clear(numeric_slot);
     release_required(evaluation.records,value);
-    unsafe_position<RequiredClosure>(closure).input=RequiredInput(environment,roots,members);
-    return result;
-}
-
-extern "C" void drop_required_closure(address closure) on cpu {
-    release_equality_members(unsafe_position<RequiredClosure>(closure).input.members.records);
+    return RequiredRound(members,result);
 }

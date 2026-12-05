@@ -1,6 +1,8 @@
 module bootstrap.condition_required;
 import bootstrap.condition_required_facts;
 import bootstrap.condition_index;
+import bootstrap.numeric_bounds;
+import bootstrap.ordered_tree;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
@@ -36,13 +38,15 @@ extern "C" address required_create(ConditionNodes nodes) on cpu {
     address first=unsafe_address(address_bits(slots)+slots_size);
     address pending=unsafe_address(address_bits(first)+records_size);
     address records=address_of(unsafe_position<RequiredQuery>(query).records);
-    unsafe_position<RequiredRecords>(records)=RequiredRecords(first,first,address(),RequiredValue(address(),address()));
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    unsafe_position<RequiredRecords>(records)=RequiredRecords(first,first,address(),RequiredValue(address(),address()),
+        PreparedConflicts(empty,empty,empty));
     unsafe_position<RequiredQuery>(query).work=RequiredWork(nodes,slots,pending,0u64,0u64,records);
     return query;
 }
 
 extern "C" void required_drop(address query) on cpu {
-    clear_required_records(unsafe_position<RequiredQuery>(query).records);
+    clear_required_records(address_of(unsafe_position<RequiredQuery>(query).records));
     HeapFree(GetProcessHeap(),0,query);
 }
 

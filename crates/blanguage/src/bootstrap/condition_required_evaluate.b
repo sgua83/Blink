@@ -6,7 +6,6 @@ import bootstrap.ordered_tree;
 import bootstrap.numeric_bounds;
 import bootstrap.output_bindings;
 import bootstrap.condition_closure;
-import bootstrap.condition_relation_bounds;
 import bootstrap.condition_required;
 import bootstrap.condition_required_facts;
 import bootstrap.condition_index;
@@ -36,14 +35,14 @@ void store_required(address slot,RequiredValue value) on cpu {
     unsafe_position<RequiredSlot>(slot).state=required_state(u32(value.facts!=address()));
 }
 
-RequiredState required_additions(address slot,RequiredInput input) on cpu {
+RequiredState required_additions(address records,address slot,RequiredInput input) on cpu {
     let facts=unsafe_position<RequiredSlot>(slot).value.facts;
     if (unsafe_position<RequiredSlot>(slot).users == 1u64) {
-        return required_state(u32(required_facts_consistent(input.environment,facts)));
+        return required_state(u32(required_facts_consistent(records,input.environment,facts)));
     }
     RequiredState additions = unsafe_position<RequiredSlot>(slot).additions;
     if (additions == RequiredState::Pending) {
-        additions = required_state(u32(required_facts_consistent(input.environment,facts)));
+        additions = required_state(u32(required_facts_consistent(records,input.environment,facts)));
         unsafe_position<RequiredSlot>(slot).additions = additions;
     }
     return additions;
@@ -74,7 +73,7 @@ void required_abandon(RequiredWork work,usize tail,usize id) on cpu {
 
 bool child_is_impossible(RequiredWork work,usize node,address slot,RequiredInput input) on cpu {
     return required_node(work.nodes,node).kind==NodeKind::Either&&
-        required_additions(slot,input)==RequiredState::Impossible;
+        required_additions(work.records,slot,input)==RequiredState::Impossible;
 }
 
 void required_combine(RequiredWork work,NodeFields node,address destination,RequiredInput input) on cpu {
@@ -147,7 +146,7 @@ extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNE
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
 
-struct DeviceClause { CanonicalGraph graph; address query; RequiredClosure closure; };
+struct DeviceClause { CanonicalGraph graph; address query; RequiredInput input; };
 
 bool prepare_required_environment(address environment,address roots) on cpu {
     extend_equality_roots(roots,environment);
@@ -168,7 +167,7 @@ extern "C" address open_required_device_clause(address source,address environmen
     if (owner==address()) { abort(); }
     let graph=address_of(unsafe_position<DeviceClause>(owner).graph);
     unsafe_position<DeviceClause>(owner).query=open_required_clause(graph,source);
-    unsafe_position<DeviceClause>(owner).closure=start_required_closure(environment,output,roots);
+    unsafe_position<DeviceClause>(owner).input=start_required_closure(environment,output,roots);
     return owner;
 }
 
@@ -177,17 +176,14 @@ extern "C" bool required_device_clause_round(address owner,address output) on cp
     let work=required_work(state.query);
     let node=required_node(work.nodes,work.root);
     if (node.kind!=NodeKind::Both && node.kind!=NodeKind::Either) { return false; }
-    let input=state.closure.input;
+    let input=state.input;
     unsafe_position<RequiredDeviceRound>(output)=RequiredDeviceRound(work.nodes,work.root,input.environment,input.roots,work.records);
     return true;
 }
 
-extern "C" RequiredClosureResult advance_required_device_clause(address owner,RequiredDeviceOutcome outcome,address facts) on cpu {
-    let query=unsafe_position<DeviceClause>(owner).query;
-    let closure=address_of(unsafe_position<DeviceClause>(owner).closure);
+RequiredRound finish_required_query_round(address query,RequiredInput input,RequiredDeviceOutcome outcome,address facts) on cpu {
     if (outcome==RequiredDeviceOutcome::Host) {
-        let input=unsafe_position<RequiredClosure>(closure).input;
-        return finish_required_round(closure,required_evaluate(query,input),c_function(relation_facts));
+        return finish_required_round(input,required_evaluate(query,input));
     }
     let records=required_work(query).records;
     RequiredValue value=RequiredValue(address(),address());
@@ -197,25 +193,32 @@ extern "C" RequiredClosureResult advance_required_device_clause(address owner,Re
         unsafe_position<OrderedTree>(value.facts)=unsafe_position<OrderedTree>(facts);
         unsafe_position<OrderedTree>(facts)=OrderedTree(address(),0u64,0u64,0u64);
     }
-    return finish_required_round(closure,RequiredEvaluation(value,records),c_function(relation_facts));
+    return finish_required_round(input,RequiredEvaluation(value,records));
+}
+
+extern "C" RequiredClosureResult advance_required_device_clause(address owner,RequiredDeviceOutcome outcome,address facts) on cpu {
+    let state=unsafe_position<DeviceClause>(owner);
+    let round=finish_required_query_round(state.query,state.input,outcome,facts);
+    unsafe_position<DeviceClause>(owner).input.members=round.members;
+    return round.result;
 }
 
 extern "C" void close_required_device_clause(address owner) on cpu {
-    drop_required_closure(address_of(unsafe_position<DeviceClause>(owner).closure));
+    release_equality_members(unsafe_position<DeviceClause>(owner).input.members.records);
     required_drop(unsafe_position<DeviceClause>(owner).query);
     condition_graph_drop(address_of(unsafe_position<DeviceClause>(owner).graph));
     HeapFree(GetProcessHeap(),0,owner);
 }
 
 RequiredAnswer required_fact_closure(address query,address input,address output,address roots) on cpu {
-    RequiredClosure closure=start_required_closure(input,output,roots);
-    let state=address_of(closure);
+    EqualityMembers members=start_required_closure(input,output,roots).members;
     RequiredClosureResult result=RequiredClosureResult::Continue;
     while (result==RequiredClosureResult::Continue) {
-        let evaluation=required_evaluate(query,closure.input);
-        result=finish_required_round(state,evaluation,c_function(relation_facts));
+        let round=finish_required_query_round(query,RequiredInput(output,roots,members),RequiredDeviceOutcome::Host,address());
+        members=round.members;
+        result=round.result;
     }
-    drop_required_closure(state);
+    release_equality_members(members.records);
     return result==RequiredClosureResult::Fixed ? RequiredAnswer::Possible : RequiredAnswer::Impossible;
 }
 

@@ -4,7 +4,9 @@ import bootstrap.fact_key;
 import bootstrap.numeric_bounds;
 import codec.builtin_type;
 
-extern "C" void clear_required_records(RequiredRecords records) on cpu {
+extern "C" void clear_required_records(address owner) on cpu {
+ release_prepared_conflicts(address_of(unsafe_position<RequiredRecords>(owner).conflicts));
+ let records=unsafe_position<RequiredRecords>(owner);
  address record=records.first;
  while(record!=records.next){
   fact_tree_clear(address_of(unsafe_position<RequiredRecord>(record).facts));
@@ -211,6 +213,8 @@ u32 cross_conflict(address left,address right,u32 may_share) on cpu {
  }
 }
 
-extern "C" bool required_facts_consistent(address environment,address facts) on cpu {
-    return contradictory_facts(facts)==0&&cross_conflict(environment,facts,0)==0;
+extern "C" bool required_facts_consistent(address records,address environment,address facts) on cpu {
+    let conflicts=address_of(unsafe_position<RequiredRecords>(records).conflicts);
+    prepare_conflicts(conflicts,facts);
+    return prepared_conflict(conflicts,facts)==0&&cross_conflict(environment,facts,0)==0;
 }
