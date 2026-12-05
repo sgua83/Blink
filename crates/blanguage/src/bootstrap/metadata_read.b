@@ -751,7 +751,7 @@ extern "C" CachedManifestKey next_cached_manifest_key(inout MetaCursor cursor) o
     return CachedManifestKey(encoding, name, module_name, imports, count, tag);
 }
 
-extern "C" ManifestReadResult read_manifest(ReadBytes input, u64 magic, ManifestReceiver receiver, address expected) on cpu
+extern "C" ManifestReadResult read_manifest(ReadBytes input, ManifestReceiver receiver, address expected) on cpu
     requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
     requires nonzero(receiver.selection) requires nonzero(receiver.source)
     requires nonzero(receiver.requirement) requires nonzero(receiver.declaration)
@@ -759,12 +759,14 @@ extern "C" ManifestReadResult read_manifest(ReadBytes input, u64 magic, Manifest
     requires nonzero(receiver.current_requirement) requires nonzero(receiver.json.append) {
     MetaCursor cursor = MetaCursor(input,0u64);
     MetaWord signature = number(cursor,8u64,8);
-    if (signature.error != 0 || signature.value != magic) {
+    bool known = signature.value == BUILD_MANIFEST_MAGIC ||
+        (expected == address() && signature.value == PREVIOUS_MANIFEST_MAGIC);
+    if (signature.error != 0 || !known) {
         ManifestIdentity identity = ManifestIdentity(empty(),empty(),empty(),empty(),empty(),0);
         address absent = unsafe_address(0u64);
         return ManifestReadResult(identity,absent,absent,ManifestReferences(empty(),0u64),0,MANIFEST_ABSENT);
     }
     ReadBytes payload = ReadBytes(at(input.bytes,cursor.position),input.length-cursor.position);
-    ManifestScan scan = ManifestScan(MetaCursor(payload,0u64),0,expected,true,u32(magic>>32u64));
+    ManifestScan scan = ManifestScan(MetaCursor(payload,0u64),0,expected,true,u32(signature.value>>32u64));
     return manifest_records(scan,receiver);
 }

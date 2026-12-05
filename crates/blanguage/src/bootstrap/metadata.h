@@ -57,6 +57,8 @@ extern "C" u64 rust_link_binding(MetadataBytes binding,MetadataBytes prefix,
     MetadataBytes library,address output) on cpu;
 
 // BLBI version 1, encoded as a little-endian word.
+const u64 BUILD_MANIFEST_MAGIC = 0x0000000d4f424c42u64;
+const u64 PREVIOUS_MANIFEST_MAGIC = 0x0000000c4f424c42u64;
 const u64 BUILD_IMAGE_MAGIC = 0x0000000149424c42u64;
 
 struct ManifestSelection {
@@ -86,10 +88,12 @@ struct ManifestHost {
     cfn<ManifestDeclaration,address> declaration;
 };
 
-// The caller owns the final BLBO buffer sized by build_manifest_length.
-extern "C" u64 build_manifest_length(BuildManifest input, ManifestHost host) on cpu
+struct BuildManifestWriter {
+    address output;
+    cfn<void,address,MetadataBytes> append;
+};
+
+// The destination consumes each field synchronously from the original values.
+extern "C" void encode_build_manifest(BuildManifest input, ManifestHost host, BuildManifestWriter writer) on cpu
     requires nonzero(host.name) requires nonzero(host.source)
-    requires nonzero(host.requirement) requires nonzero(host.declaration);
-extern "C" u64 encode_build_manifest(u64 magic, BuildManifest input, ManifestHost host, address output) on cpu
-    requires nonzero(host.name) requires nonzero(host.source)
-    requires nonzero(host.requirement) requires nonzero(host.declaration);
+    requires nonzero(host.requirement) requires nonzero(host.declaration) requires nonzero(writer.append);

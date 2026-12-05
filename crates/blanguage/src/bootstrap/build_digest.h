@@ -2,6 +2,8 @@ module bootstrap.build_digest;
 
 // The caller borrows the input and owns the 32 output bytes.
 extern "C" void sha256(address input,u64 length,address output) on cpu;
+// Writes exactly 64 ASCII characters into the caller's buffer.
+extern "C" void sha256_hex(address input,u64 length,address output) on cpu;
 
 struct DigestField { address bytes; u64 length; };
 

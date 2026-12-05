@@ -1,5 +1,4 @@
 //! 正式入口构建：复用实际源码与公开合同编译，原链接器消费当前模块代码。
-pub(crate) mod hash;
 mod object;
 mod identity;
 mod inputs;
@@ -625,6 +624,30 @@ unsafe extern "C" {
     fn write_image_file(input: ByteField, target: ImageDestination) -> ImageExportResult;
 }
 
+unsafe extern "C" {
+    #[link_name = "bootstrap.build_digest::sha256"]
+    fn digest(input: *const u8, length: usize, output: *mut u8);
+    #[link_name = "bootstrap.build_digest::sha256_hex"]
+    fn digest_text(input: *const u8, length: usize, output: *mut u8);
+}
+
+pub(crate) fn artifact_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut output = MaybeUninit::<[u8; 32]>::uninit();
+    unsafe {
+        digest(bytes.as_ptr(), bytes.len(), output.as_mut_ptr().cast());
+        output.assume_init()
+    }
+}
+
+fn sha256_text(bytes: &[u8]) -> String {
+    let mut output = Vec::with_capacity(64);
+    unsafe {
+        digest_text(bytes.as_ptr(), bytes.len(), output.as_mut_ptr());
+        output.set_len(64);
+        String::from_utf8_unchecked(output)
+    }
+}
+
 /// Reads the request and consumed source identities stored in an actual artifact.
 /// No source files, compiler workers, native code or device are opened.
 pub fn input_facts(path: &Path) -> Result<InputFacts> {
@@ -635,14 +658,14 @@ pub fn input_facts(path: &Path) -> Result<InputFacts> {
 pub fn input_facts_with_sha256(path: &Path) -> Result<(InputFacts, String)> {
     let bytes = FileBytes::read_path(path)?;
     let facts = decode_input_facts(&bytes)?;
-    Ok((facts, hash::hex(&hash::digest(&bytes))))
+    Ok((facts, sha256_text(&bytes)))
 }
 
 /// Writes the original input report from the same byte snapshot used for its digest.
 #[doc(hidden)]
 pub fn input_facts_json(path: &Path) -> Result<String> {
     let bytes = FileBytes::read_path(path)?;
-    input_report(input_manifest(&bytes)?, &hash::digest(&bytes))
+    input_report(input_manifest(&bytes)?, &artifact_digest(&bytes))
 }
 
 fn input_report(manifest: &[u8], digest: &[u8; 32]) -> Result<String> {
@@ -699,7 +722,7 @@ pub unsafe fn load(path: &Path) -> Result<Compilation> {
 pub unsafe fn load_with_sha256(path: &Path) -> Result<(Compilation, String)> {
     let bytes = FileBytes::read_path(path)?;
     let compilation = unsafe { load_bytes(path, &bytes) }?;
-    Ok((compilation, hash::hex(&hash::digest(&bytes))))
+    Ok((compilation, sha256_text(&bytes)))
 }
 
 unsafe fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Compilation> {
@@ -1762,7 +1785,7 @@ impl Compiler {
 }
 
 mod code_observation {
-    use super::{Compilation, Result, hash};
+    use super::{Compilation, Result, sha256_text};
     use crate::{native::{NativeCode, material::cpu_ranges::{capture, restore}}, resource};
     use std::{ffi::c_void, ops::Range, path::Path, ptr};
 
@@ -1932,7 +1955,7 @@ mod code_observation {
         let mut module = unsafe { resource::from_compiler_output(execution) }
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         if let Some(material) = material { module.restore_code_observations(material)?; }
-        let digest = hash::hex(&hash::digest(execution));
+        let digest = sha256_text(execution);
         Query { images: Images::Execution(&module), selected, current: String::new(), error: None }.write(&digest)
     }
 

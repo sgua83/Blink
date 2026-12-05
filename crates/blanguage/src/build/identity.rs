@@ -30,8 +30,6 @@ impl Declaration {
     }
 }
 
-const MAGIC: &[u8; 8] = b"BLBO\x0d\0\0\0";
-const PREVIOUS_MAGIC: &[u8; 8] = b"BLBO\x0c\0\0\0";
 /// The original build request, not a target inferred from a file extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
@@ -540,7 +538,7 @@ struct ManifestReceiver {
 unsafe extern "C" {
     #[link_name = "bootstrap.metadata_read::read_manifest"]
     fn read_manifest(
-        input: ByteField, magic: u64, receiver: ManifestReceiver, expected: *const ManifestExpected,
+        input: ByteField, receiver: ManifestReceiver, expected: *const ManifestExpected,
     ) -> ManifestReadResult;
 }
 
@@ -576,7 +574,7 @@ unsafe extern "C" fn validate_manifest_text(context: *mut c_void, field: ByteFie
     }
 }
 
-unsafe extern "C" fn append_manifest_json(output: *mut c_void, field: ByteField) {
+unsafe extern "C" fn append_manifest(output: *mut c_void, field: ByteField) {
     let output = unsafe { &mut *output.cast::<Vec<u8>>() };
     output.extend_from_slice(unsafe { std::slice::from_raw_parts(field.bytes, field.length) });
 }
@@ -658,13 +656,12 @@ fn read_manifest_fields(
         current_name: name_field,
         current_source: manifest_source,
         current_requirement: manifest_requirement,
-        json: ManifestWriter { output: json, append: append_manifest_json },
+        json: ManifestWriter { output: json, append: append_manifest },
         artifact_digest: digest.into(),
     };
     // All incoming fields borrow the original bytes and live through this B call.
-    let magic = if expected.is_none() && bytes.starts_with(PREVIOUS_MAGIC) { PREVIOUS_MAGIC } else { MAGIC };
     let expected = expected.map_or(ptr::null(), ptr::from_ref);
-    let manifest = unsafe { read_manifest(bytes.into(), u64::from_le_bytes(*magic), receiver, expected) };
+    let manifest = unsafe { read_manifest(bytes.into(), receiver, expected) };
     match manifest.status {
         0 => {}
         1 => return Ok(None),
@@ -832,10 +829,8 @@ const MANIFEST_HOST: ManifestHost = ManifestHost {
 };
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.metadata::build_manifest_length"]
-    fn build_manifest_length(input: &BuildManifest, host: ManifestHost) -> usize;
     #[link_name = "bootstrap.metadata::encode_build_manifest"]
-    fn encode_build_manifest(magic: u64, input: &BuildManifest, host: ManifestHost, output: *mut u8) -> usize;
+    fn encode_build_manifest(input: &BuildManifest, host: ManifestHost, output: ManifestWriter);
 }
 
 impl ManifestIdentity {
@@ -868,8 +863,8 @@ pub(super) fn encode(
     source: &SourceInputs, imports: &[u8; 32], native: Option<&[u8; 32]>, declarations: &UsedDeclarations<'_>,
 ) -> Vec<u8> {
     let identity = ManifestIdentity::borrow(source);
-    let mut measure_rows = declarations.iter();
-    let mut input = BuildManifest {
+    let mut rows = declarations.iter();
+    let input = BuildManifest {
         path: identity.path, root: identity.root, working_directory: identity.working_directory,
         module_name: identity.module_name, compiler: identity.compiler,
         max_parameter_bytes: identity.max_parameter_bytes,
@@ -878,18 +873,11 @@ pub(super) fn encode(
         source_count: source.sources.len(), requirement_count: source.requirements.len(),
         imports_digest: imports.as_ptr(),
         native_digest: native.map_or(ptr::null(), |digest| digest.as_ptr()),
-        declarations: ptr::from_mut(&mut measure_rows).cast(),
+        declarations: ptr::from_mut(&mut rows).cast(),
         declaration_count: declarations.len(),
     };
-    let magic = u64::from_le_bytes(*MAGIC);
-    // The same borrowed fields stay live through measurement and the final write.
-    unsafe {
-        let length = build_manifest_length(&input, MANIFEST_HOST);
-        let mut output = Vec::with_capacity(length);
-        let mut write_rows = declarations.iter();
-        input.declarations = ptr::from_mut(&mut write_rows).cast();
-        let written = encode_build_manifest(magic, &input, MANIFEST_HOST, output.as_mut_ptr());
-        output.set_len(written);
-        output
-    }
+    let mut output = Vec::new();
+    let writer = ManifestWriter { output: ptr::from_mut(&mut output).cast(), append: append_manifest };
+    unsafe { encode_build_manifest(&input, MANIFEST_HOST, writer); }
+    output
 }

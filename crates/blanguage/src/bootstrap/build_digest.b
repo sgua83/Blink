@@ -161,6 +161,13 @@ extern "C" void sha256(address input,u64 length,address output) on cpu {
     sha256_finish(state,output);
 }
 
+extern "C" void sha256_hex(address input,u64 length,address output) on cpu {
+    array<u8,32> digest = array<u8,32>(u8(0));
+    address bytes = address_of(digest[0]);
+    sha256(input,length,bytes);
+    write_hexadecimal(bytes,32u64,output);
+}
+
 extern "C" void digest_field(inout DigestState state, DigestField field) on cpu {
     // The compiler host is little endian.
     u64 prefix=field.length;

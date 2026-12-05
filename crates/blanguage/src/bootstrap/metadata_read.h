@@ -112,7 +112,7 @@ struct ManifestReceiver {
     ManifestWriter json;
     ReadBytes artifact_digest;
 };
-extern "C" ManifestReadResult read_manifest(ReadBytes input, u64 magic, ManifestReceiver receiver, address expected) on cpu
+extern "C" ManifestReadResult read_manifest(ReadBytes input, ManifestReceiver receiver, address expected) on cpu
     requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
     requires nonzero(receiver.selection) requires nonzero(receiver.source)
     requires nonzero(receiver.requirement) requires nonzero(receiver.declaration)

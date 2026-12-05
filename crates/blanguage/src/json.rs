@@ -66,9 +66,4 @@ pub(crate) fn string(out: &mut String, value: &str) {
     ArtifactSink::string(out).quoted(value);
 }
 
-pub(crate) fn bytes(out: &mut String, value: &[u8]) {
-    out.push('"');
-    crate::text::hexadecimal(out, value);
-    out.push('"');
-}
 

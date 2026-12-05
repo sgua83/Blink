@@ -1423,7 +1423,7 @@ unsafe extern "C" fn emit_raw(value: Value, out: *const ArtifactSink) {
         #[cfg(feature = "compiler")]
         Raw::SourceDigest => {
             let source = unsafe { value.get::<crate::ast::Source>() };
-            let digest = crate::build::hash::digest(source.text.as_bytes());
+            let digest = crate::build::artifact_digest(source.text.as_bytes());
             unsafe {
                 (&*out).hex(&digest);
             }

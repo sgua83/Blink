@@ -21,7 +21,6 @@ mod c_function;
 mod generics;
 pub mod ir;
 mod json;
-mod text;
 #[cfg(feature = "compiler")]
 mod names;
 #[cfg(feature = "compiler")]

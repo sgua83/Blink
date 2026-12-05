@@ -353,120 +353,100 @@ extern "C" u64 rust_link_binding(MetadataBytes binding,MetadataBytes prefix,
     return written+remaining;
 }
 
-struct ManifestWriter { address output; u64 cursor; };
-
-void manifest_word<const Emit: u32>(inout ManifestWriter writer, u32 value) on cpu {
-    if (Emit != 0) { word(writer.output, writer.cursor, u64(value)); }
-    writer.cursor += 4u64;
+void manifest_payload(BuildManifestWriter writer, MetadataBytes value) on cpu requires nonzero(writer.append) {
+    if (value.length != 0u64) { writer.append(writer.output,value); }
 }
 
-void manifest_count<const Emit: u32>(inout ManifestWriter writer, u64 value) on cpu {
-    if (Emit != 0) { wide_word(writer.output, writer.cursor, value); }
-    writer.cursor += 8u64;
+void manifest_word(BuildManifestWriter writer, u32 value) on cpu requires nonzero(writer.append) {
+    writer.append(writer.output,MetadataBytes(address_of(value),4u64));
 }
 
-void manifest_payload<const Emit: u32>(inout ManifestWriter writer, MetadataBytes value) on cpu {
-    if (Emit != 0) { copy(writer.output, writer.cursor, value); }
-    writer.cursor += value.length;
+void manifest_count(BuildManifestWriter writer, u64 value) on cpu requires nonzero(writer.append) {
+    writer.append(writer.output,MetadataBytes(address_of(value),8u64));
 }
 
-void manifest_field<const Emit: u32>(inout ManifestWriter writer, MetadataBytes value) on cpu {
-    manifest_count<Emit>(writer, value.length);
-    manifest_payload<Emit>(writer, value);
+void manifest_field(BuildManifestWriter writer, MetadataBytes value) on cpu requires nonzero(writer.append) {
+    manifest_count(writer,value.length);
+    manifest_payload(writer,value);
 }
 
-void manifest_fields<const Emit: u32>(inout ManifestWriter writer, address values, u64 count,
-    cfn<MetadataBytes,address,u64> ensures memory(read) name) on cpu requires nonzero(name) {
-    manifest_count<Emit>(writer, count);
+void manifest_fields(BuildManifestWriter writer, address values, u64 count,
+    cfn<MetadataBytes,address,u64> ensures memory(read) name) on cpu requires nonzero(name) requires nonzero(writer.append) {
+    manifest_count(writer, count);
     u64 index = 0u64;
     while (index < count) {
-        manifest_field<Emit>(writer, name(values, index));
+        manifest_field(writer, name(values, index));
         index += 1u64;
     }
 }
 
-void manifest_request<const Emit: u32>(inout ManifestWriter writer, ManifestSelection selection,
-    cfn<MetadataBytes,address,u64> ensures memory(read) name) on cpu requires nonzero(name) {
-    manifest_word<Emit>(writer, selection.tag);
+void manifest_request(BuildManifestWriter writer, ManifestSelection selection,
+    cfn<MetadataBytes,address,u64> ensures memory(read) name) on cpu requires nonzero(name) requires nonzero(writer.append) {
+    manifest_word(writer, selection.tag);
     if (selection.tag == 1) {
-        manifest_fields<Emit>(writer, selection.instances, selection.instance_count, name);
+        manifest_fields(writer, selection.instances, selection.instance_count, name);
     } else {
-        manifest_field<Emit>(writer, selection.first);
-        if (selection.tag != 0) { manifest_field<Emit>(writer, selection.second); }
+        manifest_field(writer, selection.first);
+        if (selection.tag != 0) { manifest_field(writer, selection.second); }
     }
 }
 
-void manifest_sources<const Emit: u32>(inout ManifestWriter writer, BuildManifest input, ManifestHost host) on cpu
-    requires nonzero(host.source) requires nonzero(host.requirement) {
-    manifest_count<Emit>(writer, input.source_count);
+void manifest_sources(BuildManifestWriter writer, BuildManifest input, ManifestHost host) on cpu
+    requires nonzero(host.source) requires nonzero(host.requirement) requires nonzero(writer.append) {
+    manifest_count(writer, input.source_count);
     u64 index = 0u64;
     while (index < input.source_count) {
         ManifestSource source = host.source(input.context, index);
-        manifest_field<Emit>(writer, source.module_name);
-        manifest_field<Emit>(writer, source.path);
-        manifest_field<Emit>(writer, source.scope);
-        manifest_payload<Emit>(writer, MetadataBytes(source.fingerprint, 32u64));
+        manifest_field(writer, source.module_name);
+        manifest_field(writer, source.path);
+        manifest_field(writer, source.scope);
+        manifest_payload(writer, MetadataBytes(source.fingerprint, 32u64));
         index += 1u64;
     }
 
-    manifest_count<Emit>(writer, input.requirement_count);
+    manifest_count(writer, input.requirement_count);
     index = 0u64;
     while (index < input.requirement_count) {
         ManifestRequirement requirement = host.requirement(input.context, index);
-        manifest_field<Emit>(writer, requirement.name);
-        manifest_field<Emit>(writer, requirement.kind);
+        manifest_field(writer, requirement.name);
+        manifest_field(writer, requirement.kind);
         index += 1u64;
     }
 }
 
-void manifest_declarations<const Emit: u32>(inout ManifestWriter writer, BuildManifest input, ManifestHost host) on cpu
-    requires nonzero(host.name) requires nonzero(host.declaration) {
-    manifest_count<Emit>(writer, input.declaration_count);
+void manifest_declarations(BuildManifestWriter writer, BuildManifest input, ManifestHost host) on cpu
+    requires nonzero(host.name) requires nonzero(host.declaration) requires nonzero(writer.append) {
+    manifest_count(writer, input.declaration_count);
     u64 index = 0u64;
     while (index < input.declaration_count) {
         ManifestDeclaration declaration = host.declaration(input.declarations);
-        manifest_word<Emit>(writer, declaration.tag);
-        manifest_field<Emit>(writer, declaration.name);
+        manifest_word(writer, declaration.tag);
+        manifest_field(writer, declaration.name);
         if (declaration.tag >= 4 && declaration.tag <= 6) {
-            manifest_field<Emit>(writer, declaration.module_name);
-            manifest_fields<Emit>(writer, declaration.imports, declaration.import_count, host.name);
+            manifest_field(writer, declaration.module_name);
+            manifest_fields(writer, declaration.imports, declaration.import_count, host.name);
         } else if (declaration.tag == 8) {
-            manifest_field<Emit>(writer, declaration.module_name);
+            manifest_field(writer, declaration.module_name);
         }
         index += 1u64;
     }
 }
 
-u64 write_build_manifest<const Emit: u32>(u64 magic, BuildManifest input, ManifestHost host, address output) on cpu
+extern "C" void encode_build_manifest(BuildManifest input, ManifestHost host, BuildManifestWriter writer) on cpu
     requires nonzero(host.name) requires nonzero(host.source)
-    requires nonzero(host.requirement) requires nonzero(host.declaration) {
-    ManifestWriter writer = ManifestWriter(output, 0u64);
-    manifest_count<Emit>(writer, magic);
-    manifest_field<Emit>(writer, input.path);
-    manifest_field<Emit>(writer, input.root);
-    manifest_field<Emit>(writer, input.working_directory);
-    manifest_field<Emit>(writer, input.module_name);
-    manifest_field<Emit>(writer, input.compiler);
-    manifest_word<Emit>(writer, input.max_parameter_bytes);
-    manifest_request<Emit>(writer, input.selection, host.name);
-    manifest_sources<Emit>(writer, input, host);
-    manifest_payload<Emit>(writer, MetadataBytes(input.imports_digest, 32u64));
-    bool has_native = address_bits(input.native_digest) != 0u64;
-    if (Emit != 0) { unsafe_position<u8>(unsafe_address(address_bits(output) + writer.cursor)) = u8(has_native); }
-    writer.cursor += 1u64;
-    if (has_native) { manifest_payload<Emit>(writer, MetadataBytes(input.native_digest, 32u64)); }
-    manifest_declarations<Emit>(writer, input, host);
-    return writer.cursor;
-}
-
-extern "C" u64 build_manifest_length(BuildManifest input, ManifestHost host) on cpu
-    requires nonzero(host.name) requires nonzero(host.source)
-    requires nonzero(host.requirement) requires nonzero(host.declaration) {
-    return write_build_manifest<0>(0u64, input, host, unsafe_address(0u64));
-}
-
-extern "C" u64 encode_build_manifest(u64 magic, BuildManifest input, ManifestHost host, address output) on cpu
-    requires nonzero(host.name) requires nonzero(host.source)
-    requires nonzero(host.requirement) requires nonzero(host.declaration) {
-    return write_build_manifest<1>(magic, input, host, output);
+    requires nonzero(host.requirement) requires nonzero(host.declaration) requires nonzero(writer.append) {
+    manifest_count(writer, BUILD_MANIFEST_MAGIC);
+    manifest_field(writer, input.path);
+    manifest_field(writer, input.root);
+    manifest_field(writer, input.working_directory);
+    manifest_field(writer, input.module_name);
+    manifest_field(writer, input.compiler);
+    manifest_word(writer, input.max_parameter_bytes);
+    manifest_request(writer, input.selection, host.name);
+    manifest_sources(writer, input, host);
+    manifest_payload(writer, MetadataBytes(input.imports_digest, 32u64));
+    u8 has_native = u8(input.native_digest != address());
+    writer.append(writer.output, MetadataBytes(address_of(has_native), 1u64));
+    if (has_native != 0) { manifest_payload(writer, MetadataBytes(input.native_digest, 32u64)); }
+    manifest_declarations(writer, input, host);
 }
