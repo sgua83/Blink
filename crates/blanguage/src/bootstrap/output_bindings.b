@@ -266,10 +266,7 @@ EqualityChanges add_equality_root(address roots,address key,EqualityChanges prio
     let left = root_of(roots, equality.first, prior.merged);
     let right = root_of(roots, equality.second, prior.merged);
     let order = order_identity(left.root, right.root);
-    if (order == i32(0)) {
-        if (!left.present) { write_output_binding(roots, equality.first, left.root); }
-        return prior;
-    }
+    if (order == i32(0)) { return prior; }
     let child = order < i32(0) ? right : left;
     // A write may move the root tree; keep the selected representative in a local slot.
     IdentityKey parent_key = make_key_identity(capture_key_identity(order < i32(0) ? left.root : right.root));
