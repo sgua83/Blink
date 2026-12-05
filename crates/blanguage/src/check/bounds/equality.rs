@@ -11,7 +11,6 @@ impl Roots {
     pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
     pub(super) fn get(&self, id: &ValueIdentity) -> Option<&ValueIdentity> { self.0.get(id) }
     pub(super) fn extend_proof_origins(&self, rows: &mut OriginRows) { unsafe { extend_proof_origins(self, rows) } }
-    pub(super) fn bindings(&self) -> &OutputBindings { &self.0 }
     pub(super) fn iter(&self) -> OutputBindingEntries<'_> { self.0.iter() }
 }
 

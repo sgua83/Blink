@@ -1,4 +1,5 @@
 module bootstrap.clause_storage;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.output_bindings;
 
@@ -38,6 +39,7 @@ extern "C" u32 clause_possible(address value,cfn<u32,address> query) on cpu
 extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,address> query) on cpu
     requires nonzero(query);
 
+struct RequiredResult { OrderedTree facts; OrderedTree roots; };
 enum RequiredCacheHit : u32 { Miss=0; Impossible=1; Possible=2; };
 extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,address environment,address output) on cpu;
 extern "C" void required_cache_store(address cache,address source,address environment,address value,u32 keep) on cpu;
@@ -54,6 +56,9 @@ extern "C" void clause_postorder_start(inout TraversalStack stack,address contex
     requires nonzero(next);
 extern "C" address clause_postorder_next(inout TraversalStack stack,address context,
     cfn<u32,address,address> completed) on cpu requires nonzero(completed);
+address stack_slot(address records,u64 index,u64 stride) on cpu;
+address traversal_append(inout TraversalStack stack,u64 stride) on cpu requires nonzero(stride);
+address traversal_pop(inout TraversalStack stack,u64 stride) on cpu;
 extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu;
 
 extern "C" void clause_walk_drop(address owner) on cpu;

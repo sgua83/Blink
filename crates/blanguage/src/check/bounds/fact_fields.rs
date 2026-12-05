@@ -102,11 +102,6 @@ pub(super) fn any_domain_identity<F: Fn(&ValueIdentity) -> bool>(domain: &IndexD
 pub(super) use super::fact_key::order_identity as compare;
 
 #[repr(C)]
-pub(super) struct Host {
-    pub(super) unsigned32: Borrowed,
-    pub(super) compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
-}
-#[repr(C)]
 pub(super) struct ScalarView {
     kind: u32,
     width: u32,
@@ -435,15 +430,13 @@ struct BranchInputs {
     bindings: Slot,
     path: *mut Clause,
     environment: *const Facts,
-    solution: Slot,
+    cache: Slot,
 }
 
 #[repr(C)]
 struct BranchBindingHost {
     next: unsafe extern "C" fn(Slot) -> BranchBinding,
     scalar: unsafe extern "C" fn(*const Ty, usize) -> u32,
-    solve: unsafe extern "C" fn(Slot, &Clause, &Facts) -> BranchSolution,
-    publish: unsafe extern "C" fn(&mut Clause, &mut Facts),
     apply: unsafe extern "C" fn(Slot, BranchSolution),
 }
 
@@ -501,19 +494,6 @@ unsafe extern "C" fn branch_scalar(ty: *const Ty, component: usize) -> u32 {
     unsafe { &*ty }.components[component].0 as u32
 }
 
-unsafe extern "C" fn solve_branch(context: Slot, path: &Clause, environment: &Facts) -> BranchSolution {
-    let slot = unsafe { &mut *context.cast::<Option<RequiredFacts>>() };
-    *slot = path.required_in(environment);
-    match slot.as_ref() {
-        Some(solution) => BranchSolution { facts: &solution.facts, roots: &solution.roots },
-        None => BranchSolution { facts: ptr::null(), roots: ptr::null() },
-    }
-}
-
-unsafe extern "C" fn publish_branch(path: &mut Clause, facts: &mut Facts) {
-    *path = Clause::both(path, &Clause::facts(std::mem::take(facts)));
-}
-
 fn refine_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], mode: BranchProofMode,
     solution: BranchSolution) {
     let width = match mode {
@@ -567,10 +547,9 @@ unsafe extern "C" fn apply_branch_binding(context: Slot, solution: BranchSolutio
 
 pub(super) fn refine_bindings(path: &mut Clause, bindings: &mut BTreeMap<String, Binding>, environment: &Facts) {
     let mut bindings = BranchBindings { iter: bindings.values_mut(), current: None };
-    let mut solution: Option<RequiredFacts> = None;
-    let input = BranchInputs { bindings: ptr::from_mut(&mut bindings).cast(), path, environment,
-        solution: ptr::from_mut(&mut solution).cast() };
-    let host = BranchBindingHost { next: next_branch_binding, scalar: branch_scalar,
-        solve: solve_branch, publish: publish_branch, apply: apply_branch_binding };
-    unsafe { b_refine_branch_bindings(input, host); }
+    super::condition_graph::with_required_cache(|cache| {
+        let input = BranchInputs { bindings: ptr::from_mut(&mut bindings).cast(), path, environment, cache };
+        let host = BranchBindingHost { next: next_branch_binding, scalar: branch_scalar, apply: apply_branch_binding };
+        unsafe { b_refine_branch_bindings(input, host); }
+    });
 }

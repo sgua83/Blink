@@ -2140,9 +2140,8 @@ fn initializations(function:&Function,state:&State,known:&States,exit_paths:Opti
     let Some(exit_paths) = exit_paths else { return facts; };
     facts.into_iter().filter_map(|mut fact|{
         // A normal exit supplies the guarantee when its path excludes failure.
-        let projected_failure = function.initialization_when(&fact)
+        let failure = function.initialization_when(&fact)
             .projected_case(false, &exit_paths.parameters);
-        let failure = bounds::Clause::both(&bounds::Clause::default(), &projected_failure).canonical();
         // Original normal exits form a finite induction domain; recursive scalar substitutions
         // cannot manufacture an unbounded chain of successively expanded path formulas.
         let mut when = bounds::Condition::constant(false);

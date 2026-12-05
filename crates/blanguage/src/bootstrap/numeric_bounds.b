@@ -228,8 +228,6 @@ extern "C" u32 contradictory_facts(address facts) on cpu {
 }
 
 // A prepared query uses the equality roots of the initial environment for every edit.
-struct PreparedConflicts { OrderedTree roots; OrderedTree aliases; };
-
 extern "C" void prepare_conflicts(address owner,address facts) on cpu {
     OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
     unsafe_position<PreparedConflicts>(owner)=PreparedConflicts(empty,empty);

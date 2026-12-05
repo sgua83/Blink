@@ -15,5 +15,8 @@ struct RequiredDeviceHost {
     cfn<RequiredDeviceOutcome,address,RequiredDeviceRound,address> run;
 };
 RequiredEvaluation required_evaluate(address query,RequiredInput input) on cpu;
-extern "C" u32 required_fact_closure(address query,address input,address output,address roots,
-    cfn<u32,address,address,address> numeric,RequiredDeviceHost device) on cpu requires nonzero(numeric);
+
+enum RequiredAnswer:u32 { Impossible=0; Possible=1; Failed=2; };
+extern "C" RequiredAnswer clause_required_result(address cache,address source_slot,address environment,
+    address output,RequiredDeviceHost device) on cpu;
+extern "C" u32 numbered_clause_possible(address cache,address source_slot,address query,usize root) on cpu;

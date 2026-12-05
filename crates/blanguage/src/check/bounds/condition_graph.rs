@@ -1,12 +1,12 @@
 //! B owns shared-Clause overlap and equivalence, including its numbered graph
 //! and search graph. Facts remain borrowed from the original Clause until the query returns.
-use super::facts;
 use super::{
-    CallBindings, Clause, Condition, ConditionSlots, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
-    internal_conflicts,
+    CallBindings, Clause, Condition, ConditionSlots, Fact, Facts, OutputBindings, Proof, Value, ValueIdentity,
 };
 use std::{
+    cell::RefCell,
     ffi::c_void,
+    mem::MaybeUninit,
     ptr,
 };
 
@@ -118,68 +118,6 @@ pub(super) fn any_scalar_identity<'a>(
     roots: impl IntoIterator<Item = &'a Clause>, test: &impl Fn(&ValueIdentity) -> bool,
 ) -> bool {
     input_identities(roots, true, test)
-}
-
-#[repr(C)]
-struct Assignment {
-    present: u32,
-    node: usize,
-    truth: u32,
-}
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Checkpoint {
-    nodes: usize,
-    facts: usize,
-    negative: usize,
-    choice: usize,
-}
-#[repr(C)]
-struct AlternativeView {
-    kind: u32,
-    node: usize,
-    truth: u32,
-    checkpoint: Checkpoint,
-}
-
-enum Alternative<'a> {
-    Clause(usize, bool),
-    Fact(&'a Fact, facts::Iter<'a>),
-}
-#[derive(Default)]
-struct Context<'a> {
-    pending: Vec<(usize, bool)>,
-    trail: Vec<usize>,
-    alternatives: Vec<(Alternative<'a>, Checkpoint)>,
-    facts: Facts,
-    additions: Vec<Fact>,
-    conflict_input: Option<internal_conflicts::Prepared>,
-    required: Option<facts::Iter<'a>>,
-    next_fact: Option<(Fact, Option<facts::Iter<'a>>)>,
-}
-impl<'a> Context<'a> {
-    fn add(&mut self, fact: Fact) {
-        let affects_aliases = Self::affects_aliases(fact);
-        if !affects_aliases
-            && self.conflict_input.as_mut().is_some_and(|input| !input.insert(fact))
-        {
-            // The older support and its alias roots survive every checkpoint that could keep this addition.
-            return;
-        }
-        if self.facts.insert(fact) {
-            self.additions.push(fact);
-            if affects_aliases {
-                self.conflict_input = None;
-            }
-        }
-    }
-
-    fn affects_aliases(fact: Fact) -> bool {
-        matches!(fact, Fact::Equal(..) | Fact::Index(_, IndexDomain::Computed(_)))
-    }
-}
-unsafe fn context<'a, 'b>(slot: Slot) -> &'a mut Context<'b> {
-    unsafe { &mut *slot.cast::<Context<'b>>() }
 }
 
 #[repr(u32)]
@@ -426,7 +364,7 @@ where
 
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::missing_call_bounds"]
+    #[link_name = "bootstrap.condition_topology::missing_call_bounds"]
     fn b_missing_call_bounds(root: &Clause, candidates: &Facts, missing: &mut Facts);
 }
 
@@ -436,257 +374,56 @@ pub(super) fn missing_call_bounds(root: &Clause, candidates: &Facts) -> Facts {
     missing
 }
 
-unsafe extern "C" fn pending_push(slot: Slot, id: usize, truth: u32) {
-    unsafe { context(slot) }.pending.push((id, truth != 0));
-}
-unsafe extern "C" fn pending_pop(slot: Slot) -> Assignment {
-    match unsafe { context(slot) }.pending.pop() {
-        Some((node, truth)) => Assignment {
-            present: 1,
-            node,
-            truth: u32::from(truth),
-        },
-        None => Assignment {
-            present: 0,
-            node: 0,
-            truth: 0,
-        },
-    }
-}
-unsafe extern "C" fn pending_clear(slot: Slot) {
-    unsafe { context(slot) }.pending.clear();
-}
-unsafe extern "C" fn reset_search(slot: Slot) {
-    let context = unsafe { context(slot) };
-    context.pending.clear();
-    context.trail.clear();
-    context.alternatives.clear();
-    context.facts.clear();
-    context.additions.clear();
-    context.conflict_input = None;
-    context.required = None;
-    context.next_fact = None;
-}
-unsafe extern "C" fn trail_push(slot: Slot, id: usize) {
-    unsafe { context(slot) }.trail.push(id);
-}
-unsafe extern "C" fn trail_pop(slot: Slot) -> usize {
-    unsafe { context(slot) }.trail.pop().unwrap()
-}
-unsafe extern "C" fn trail(slot: Slot) -> Span {
-    let trail = &unsafe { context(slot) }.trail;
-    Span {
-        data: trail.as_ptr(),
-        count: trail.len(),
-    }
-}
-unsafe extern "C" fn additions(slot: Slot) -> usize {
-    unsafe { context(slot) }.additions.len()
-}
-unsafe extern "C" fn undo_addition(slot: Slot) {
-    let context = unsafe { context(slot) };
-    let fact = context.additions.pop().unwrap();
-    context.facts.remove(&fact);
-    if Context::affects_aliases(fact) {
-        context.conflict_input = None;
-    } else if let Some(input) = &mut context.conflict_input {
-        input.remove(fact);
-    }
-}
-unsafe extern "C" fn add_leaf(slot: Slot, facts: Borrowed) {
-    let context = unsafe { context(slot) };
-    let facts = unsafe { &*facts.cast::<Facts>() };
-    facts.iter().copied().for_each(|fact| context.add(fact));
-}
-
-unsafe extern "C" fn conflict(slot: Slot) -> u32 {
-    let context = unsafe { context(slot) };
-    let input = context.conflict_input
-        .get_or_insert_with(|| internal_conflicts::Prepared::new(&context.facts));
-    u32::from(input.conflict(&context.facts))
-}
-unsafe extern "C" fn add_next(slot: Slot) -> u32 {
-    let context = unsafe { context(slot) };
-    context.required = context.next_fact.take().and_then(|(fact, remaining)| {
-        context.add(fact);
-        remaining
-    });
-    u32::from(context.required.is_some())
-}
-unsafe extern "C" fn begin_facts(slot: Slot, facts: Borrowed) {
-    unsafe { context(slot) }.required = Some(unsafe { &*facts.cast::<Facts>() }.iter());
-}
-
-unsafe extern "C" fn next_fact(slot: Slot) -> Borrowed {
-    unsafe { context(slot) }
-        .required
-        .as_mut()
-        .unwrap()
-        .next()
-        .map_or(std::ptr::null(), |fact| std::ptr::from_ref(fact).cast())
-}
-unsafe extern "C" fn set_next_fact(slot: Slot, fields: super::fact_fields::Fields) {
-    let fact = unsafe { super::fact_fields::key(fields) };
-    unsafe { context(slot) }.next_fact = Some((fact, None));
-}
-unsafe extern "C" fn remaining(slot: Slot) -> usize {
-    usize::from(!unsafe { context(slot) }.required.as_ref().unwrap().is_empty())
-}
-unsafe extern "C" fn push_clause(slot: Slot, id: usize, truth: u32, checkpoint: Checkpoint) {
-    unsafe { context(slot) }
-        .alternatives
-        .push((Alternative::Clause(id, truth != 0), checkpoint));
-}
-unsafe extern "C" fn push_fact(slot: Slot, fact: Borrowed, checkpoint: Checkpoint) {
-    let context = unsafe { context(slot) };
-    let required = context.required.take().unwrap();
-    context.alternatives.push((
-        Alternative::Fact(unsafe { &*fact.cast::<Fact>() }, required),
-        checkpoint,
-    ));
-}
-unsafe extern "C" fn pop_alternative(slot: Slot) -> AlternativeView {
-    let context = unsafe { context(slot) };
-    match context.alternatives.pop() {
-        Some((Alternative::Clause(node, truth), checkpoint)) => {
-            context.next_fact = None;
-            AlternativeView {
-                kind: 1,
-                node,
-                truth: u32::from(truth),
-                checkpoint,
-            }
-        }
-        Some((Alternative::Fact(fact, required), checkpoint)) => {
-            context.next_fact = Some((*fact, Some(required)));
-            AlternativeView {
-                kind: 2,
-                node: 0,
-                truth: 0,
-                checkpoint,
-            }
-        }
-        None => AlternativeView {
-            kind: 0,
-            node: 0,
-            truth: 0,
-            checkpoint: Checkpoint {
-                nodes: 0,
-                facts: 0,
-                negative: 0,
-                choice: 0,
-            },
-        },
-    }
-}
-
-#[repr(C)]
-struct Host {
-    pending_push: unsafe extern "C" fn(Slot, usize, u32),
-    pending_pop: unsafe extern "C" fn(Slot) -> Assignment,
-    pending_clear: unsafe extern "C" fn(Slot),
-    trail_push: unsafe extern "C" fn(Slot, usize),
-    trail_pop: unsafe extern "C" fn(Slot) -> usize,
-    trail: unsafe extern "C" fn(Slot) -> Span,
-    additions: unsafe extern "C" fn(Slot) -> usize,
-    undo_addition: unsafe extern "C" fn(Slot),
-    add_leaf: unsafe extern "C" fn(Slot, Borrowed),
-    contradictory: unsafe extern "C" fn(Slot) -> u32,
-    add_next: unsafe extern "C" fn(Slot) -> u32,
-    begin_facts: unsafe extern "C" fn(Slot, Borrowed),
-    next_fact: unsafe extern "C" fn(Slot) -> Borrowed,
-    set_next_fact: unsafe extern "C" fn(Slot, super::fact_fields::Fields),
-    facts: super::fact_fields::Host,
-    remaining: unsafe extern "C" fn(Slot) -> usize,
-    push_clause: unsafe extern "C" fn(Slot, usize, u32, Checkpoint),
-    push_fact: unsafe extern "C" fn(Slot, Borrowed, Checkpoint),
-    pop_alternative: unsafe extern "C" fn(Slot) -> AlternativeView,
-}
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::overlap"]
-    fn query(first: usize, second: usize, truth: u32, context: Slot, nodes: super::codec::ConditionNodes, host: Host) -> u32;
-    #[link_name = "bootstrap.condition_graph::equivalent"]
-    fn query_equivalent(
-        first: usize,
-        second: usize,
-        nodes: Slot,
-        search: Slot,
-        host: Host,
-        reset: unsafe extern "C" fn(Slot),
-    ) -> u32;
-}
-
-fn query_sources<'a>(
-    left: &'a Clause,
-    right: &'a Clause,
-) -> (usize, usize, super::codec::CanonicalGraph<'a>) {
-    let graph = super::codec::node_ids([left, right], false);
-    (graph.index(left.key()), graph.index(right.key()), graph)
+    #[link_name = "bootstrap.condition_topology::overlap"]
+    fn native_overlap(left: &Clause, right: &Clause, truth: u32) -> u32;
+    #[link_name = "bootstrap.condition_topology::equivalent"]
+    pub(in crate::check) fn native_equivalent(left: &Clause, right: &Clause) -> u32;
 }
 
 pub(super) fn overlap(left: &Clause, right: &Clause, truth: bool) -> bool {
-    let unsigned32 = super::Scalar::U32;
-    let (first, second, mut sources) = query_sources(left, right);
-    let mut context = Context::default();
-    unsafe {
-        query(first, second, u32::from(truth), ptr::from_mut(&mut context).cast(),
-            sources.seal(), host(&unsigned32)) != 0
-    }
+    unsafe { native_overlap(left, right, u32::from(truth)) != 0 }
 }
 
 pub(super) fn equivalent(left: &Clause, right: &Clause) -> bool {
-    if left.key() == right.key() {
-        return true;
-    }
-    let (first, second, mut nodes) = query_sources(left, right);
-    if first == second {
-        return true;
-    }
-    let mut search = Context::default();
-    let unsigned32 = super::Scalar::U32;
-    unsafe {
-        query_equivalent(
-            first,
-            second,
-            ptr::from_mut(&mut nodes).cast(),
-            ptr::from_mut(&mut search).cast(),
-            host(&unsigned32),
-            reset_search,
-        ) != 0
+    unsafe { native_equivalent(left, right) != 0 }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RequiredCache {
+    records: Slot,
+    root: usize,
+    count: usize,
+    capacity: usize,
+}
+
+impl Drop for RequiredCache {
+    fn drop(&mut self) {
+        unsafe { clear_required_cache(self) }
     }
 }
 
-fn host(unsigned32: &super::Scalar) -> Host {
-    Host {
-        pending_push,
-        pending_pop,
-        pending_clear,
-        trail_push,
-        trail_pop,
-        trail,
-        additions,
-        undo_addition,
-        add_leaf,
-        contradictory: conflict,
-        add_next,
-        begin_facts,
-        next_fact,
-        set_next_fact,
-        facts: super::fact_fields::Host {
-            unsigned32: std::ptr::from_ref(unsigned32).cast(),
-            compare: super::fact_fields::compare,
-        },
-        remaining,
-        push_clause,
-        push_fact,
-        pop_alternative,
-    }
+thread_local! {
+    static REQUIRED_CACHE: RefCell<Option<RequiredCache>> = const { RefCell::new(None) };
 }
 
-pub(super) struct RequiredQuery<'a> {
-    _index: super::codec::CanonicalGraph<'a>,
-    query: Slot,
+pub(super) fn required_scope() -> impl Drop {
+    struct Scope(Option<RequiredCache>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            REQUIRED_CACHE.replace(self.0.take());
+        }
+    }
+    Scope(REQUIRED_CACHE.replace(Some(RequiredCache::default())))
 }
+
+pub(super) fn with_required_cache<T>(consume: impl FnOnce(Slot) -> T) -> T {
+    REQUIRED_CACHE.with_borrow_mut(|active| {
+        consume(active.as_mut().map_or(ptr::null_mut(), |cache| ptr::from_mut(cache).cast()))
+    })
+}
+
 #[repr(C)]
 struct RequiredDeviceRound<'a> {
     nodes: super::codec::ConditionNodes,
@@ -712,34 +449,44 @@ struct DeviceHost {
     run: Option<DeviceRun>,
 }
 
+const CPU_REQUIRED: DeviceHost = DeviceHost { context: ptr::null_mut(), run: None };
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_required_evaluate::required_fact_closure"]
-    fn close_required(query: Slot, input: &Facts, output: &mut Facts, roots: &mut super::EqualityRoots,
-        numeric: unsafe extern "C" fn(&super::EqualityRoots, &Facts, *mut Facts) -> u32, device: DeviceHost) -> u32;
+    #[link_name = "bootstrap.clause_storage::required_cache_clear"]
+    fn clear_required_cache(cache: &mut RequiredCache);
+    #[link_name = "bootstrap.condition_required_evaluate::clause_required_result"]
+    fn clause_required_result(cache: Slot, source: &Clause, environment: &Facts,
+        output: *mut super::RequiredFacts, device: DeviceHost) -> u32;
+    #[link_name = "bootstrap.condition_required_evaluate::numbered_clause_possible"]
+    fn numbered_clause_possible(cache: Slot, source: &Clause, query: Slot, root: usize) -> u32;
+    #[link_name = "bootstrap.condition_required::required_create"]
+    fn create_required(nodes: super::codec::ConditionNodes) -> Slot;
+    #[link_name = "bootstrap.condition_required::required_drop"]
+    fn drop_required(query: Slot);
 }
 
-pub(super) fn required_closure(
-    query: &mut RequiredQuery<'_>, environment: &Facts, roots: super::EqualityRoots,
+pub(super) fn required(source: &Clause, environment: &Facts) -> Option<super::RequiredFacts> {
+    required_with_device(source, environment, CPU_REQUIRED)
+}
+
+fn required_with_device(
+    source: &Clause, environment: &Facts, device: DeviceHost,
 ) -> Option<super::RequiredFacts> {
-    close(query, environment, roots, DeviceHost { context: ptr::null_mut(), run: None })
+    let mut output = MaybeUninit::uninit();
+    let found = with_required_cache(|cache| unsafe {
+        clause_required_result(cache, source, environment, output.as_mut_ptr(), device) == 1
+    });
+    found.then(|| unsafe { output.assume_init() })
 }
 
-fn close(
-    query: &mut RequiredQuery<'_>, environment: &Facts, mut roots: super::EqualityRoots, device: DeviceHost,
-) -> Option<super::RequiredFacts> {
-    let mut facts = Facts::new();
-    let found = unsafe { close_required(query.query, environment, &mut facts, &mut roots, required_numeric, device) };
-    (found != 0).then_some(super::RequiredFacts { facts, roots })
-}
-
-pub(super) fn required_closure_with_worker(
-    query: &mut RequiredQuery<'_>, environment: &Facts, roots: super::EqualityRoots, worker: &crate::compiler::Worker,
+pub(super) fn required_with_worker(
+    source: &Clause, environment: &Facts, worker: &crate::compiler::Worker,
 ) -> std::io::Result<Option<super::RequiredFacts>> {
     use super::device_graph::{PreparedRequired, prepare_required};
     use crate::compiler::{GraphAnswer, GraphBatch};
 
     let Some(batch) = worker.graph_batch() else {
-        return Ok(required_closure(query, environment, roots));
+        return Ok(required(source, environment));
     };
 
     struct Execution<'a> {
@@ -775,55 +522,39 @@ pub(super) fn required_closure_with_worker(
     }
 
     let mut execution = Execution { worker, batch, failure: None };
-    let result = close(query, environment, roots, DeviceHost {
+    let result = required_with_device(source, environment, DeviceHost {
         context: ptr::from_mut(&mut execution).cast(),
         run: Some(execute),
     });
     execution.failure.map_or(Ok(result), Err)
 }
 
-unsafe extern "C" fn required_numeric(roots: &super::EqualityRoots, environment: &Facts, output: *mut Facts) -> u32 {
-    let Some(facts) = super::integer_relation_facts(environment, roots) else { return 0 };
-    unsafe { output.write(facts); }
-    1
+pub(super) fn possible(source: &Clause, environment: &Facts, shared: bool) -> bool {
+    let evaluate = |cache| unsafe {
+        clause_required_result(cache, source, environment, ptr::null_mut(), CPU_REQUIRED) == 1
+    };
+    if shared { with_required_cache(evaluate) } else { evaluate(ptr::null_mut()) }
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.condition_required::required_create"]
-    fn create_required(nodes: super::codec::ConditionNodes) -> Slot;
-    #[link_name = "bootstrap.condition_required::required_drop"]
-    fn drop_required(query: Slot);
-    #[link_name = "bootstrap.condition_required::required_prepare"]
-    fn prepare_required(query: Slot, root: usize);
+pub(super) struct RequiredQuery<'a> {
+    _index: super::codec::CanonicalGraph<'a>,
+    query: Slot,
 }
 
 impl<'a> RequiredQuery<'a> {
-    pub(super) fn new(root: &'a Clause) -> Self {
-        let (mut query, root) = Self::indexed([root], |index| index.index(root.key()));
-        query.select(root);
-        query
-    }
-
     pub(super) fn for_roots(
         roots: impl Iterator<Item = &'a Clause> + Clone,
     ) -> (Self, Vec<usize>) {
-        Self::indexed(roots.clone(), |index| {
-            roots.map(|root| index.index(root.key())).collect()
-        })
-    }
-
-    fn indexed<R>(
-        roots: impl IntoIterator<Item = &'a Clause>,
-        root_indices: impl FnOnce(&super::codec::CanonicalGraph<'a>) -> R,
-    ) -> (Self, R) {
-        let mut index = super::codec::node_ids(roots, true);
-        let roots = root_indices(&index);
+        let mut index = super::codec::node_ids(roots.clone(), true);
+        let roots = roots.map(|root| index.index(root.key())).collect();
         let query = unsafe { create_required(index.seal()) };
         (Self { _index: index, query }, roots)
     }
 
-    pub(super) fn select(&mut self, root: usize) {
-        unsafe { prepare_required(self.query, root); }
+    pub(super) fn possible(&mut self, source: &'a Clause, root: usize) -> bool {
+        with_required_cache(|cache| unsafe {
+            numbered_clause_possible(cache, source, self.query, root) != 0
+        })
     }
 }
 

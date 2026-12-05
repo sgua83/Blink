@@ -4,7 +4,6 @@ import codec.builtin_type;
 import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.call_arguments;
-import bootstrap.condition_graph;
 import bootstrap.branch_refinement;
 import bootstrap.common_facts;
 import bootstrap.proof_origins;

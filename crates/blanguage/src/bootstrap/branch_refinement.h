@@ -4,17 +4,14 @@ import bootstrap.fact_key;
 enum BranchBindingKind:u32 { End=0; Skip=1; Typed=2; Eligible=3; };
 struct BranchBinding { BranchBindingKind kind; address ty; usize count; };
 struct BranchSolution { address facts; address roots; };
-struct BranchInputs { address bindings; address path; address environment; address solution; };
+struct BranchInputs { address bindings; address path; address environment; address cache; };
 struct BranchBindingHost {
     cfn<BranchBinding,address> next;
     cfn<u32,address,usize> scalar;
-    cfn<BranchSolution,address,address,address> solve;
-    cfn<void,address,address> publish;
     cfn<void,address,BranchSolution> apply;
 };
 extern "C" void refine_branch_bindings(BranchInputs input, BranchBindingHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.scalar) requires nonzero(host.solve)
-    requires nonzero(host.publish) requires nonzero(host.apply);
+    requires nonzero(host.next) requires nonzero(host.scalar) requires nonzero(host.apply);
 
 struct ProofColumnSpan { address records; usize width; };
 struct ProofScalarRows { address records; usize stride; };

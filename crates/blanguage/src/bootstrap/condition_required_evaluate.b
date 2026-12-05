@@ -1,5 +1,12 @@
 module bootstrap.condition_required_evaluate;
+import bootstrap.condition_topology;
+import bootstrap.clause_storage;
+import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
+import bootstrap.numeric_bounds;
+import bootstrap.output_bindings;
 import bootstrap.condition_closure;
+import bootstrap.condition_relation_bounds;
 import bootstrap.condition_required;
 import bootstrap.condition_required_facts;
 import bootstrap.condition_index;
@@ -135,37 +142,106 @@ RequiredEvaluation required_evaluate(address query,RequiredInput input) on cpu {
     return RequiredEvaluation(result,work.records);
 }
 
-RequiredEvaluation required_round(address query,RequiredInput input,RequiredDeviceHost device) on cpu {
-    if(device.run==cfn<RequiredDeviceOutcome,address,RequiredDeviceRound,address>()) {
-        return required_evaluate(query,input);
+struct RequiredRound { RequiredEvaluation value; bool failed; };
+
+RequiredRound required_round(address query,RequiredInput input,RequiredDeviceHost device) on cpu {
+    if (device.run == cfn<RequiredDeviceOutcome,address,RequiredDeviceRound,address>()) {
+        return RequiredRound(required_evaluate(query,input),false);
     }
-    let work=required_work(query);
-    let node=required_node(work.nodes,work.root);
-    if(node.kind!=NodeKind::Both&&node.kind!=NodeKind::Either) {
-        return required_evaluate(query,input);
+    let work = required_work(query);
+    let node = required_node(work.nodes,work.root);
+    if (node.kind != NodeKind::Both && node.kind != NodeKind::Either) {
+        return RequiredRound(required_evaluate(query,input),false);
     }
-    let value=create_required_value(work.records);
-    let request=RequiredDeviceRound(work.nodes,work.root,input.environment,input.roots,work.records);
-    let outcome=device.run(device.context,request,value.facts);
-    if(outcome==RequiredDeviceOutcome::Facts) {
-        return RequiredEvaluation(value,work.records);
+    let value = create_required_value(work.records);
+    let request = RequiredDeviceRound(work.nodes,work.root,input.environment,input.roots,work.records);
+    let outcome = device.run(device.context,request,value.facts);
+    if (outcome == RequiredDeviceOutcome::Facts) {
+        return RequiredRound(RequiredEvaluation(value,work.records),false);
     }
     release_required(work.records,value);
-    if(outcome==RequiredDeviceOutcome::Host) {
-        return required_evaluate(query,input);
+    if (outcome == RequiredDeviceOutcome::Host) {
+        return RequiredRound(required_evaluate(query,input),false);
     }
-    return RequiredEvaluation(RequiredValue(address(),address()),work.records);
+    return RequiredRound(RequiredEvaluation(RequiredValue(address(),address()),work.records),
+        outcome == RequiredDeviceOutcome::Failed);
 }
 
-extern "C" u32 required_fact_closure(address query,address input,address output,address roots,
-    cfn<u32,address,address,address> numeric,RequiredDeviceHost device) on cpu requires nonzero(numeric) {
-    RequiredClosure closure=start_required_closure(input,output,roots);
-    let state=address_of(closure);
-    RequiredClosureResult result=RequiredClosureResult::Continue;
-    while(result==RequiredClosureResult::Continue){
-        let evaluation=required_round(query,closure.input,device);
-        result=finish_required_round(state,evaluation,numeric);
+RequiredAnswer required_fact_closure(address query,address input,address output,address roots,
+    RequiredDeviceHost device) on cpu {
+    RequiredClosure closure = start_required_closure(input,output,roots);
+    let state = address_of(closure);
+    RequiredClosureResult result = RequiredClosureResult::Continue;
+    while (result == RequiredClosureResult::Continue) {
+        let round = required_round(query,closure.input,device);
+        if (round.failed) {
+            drop_required_closure(state);
+            return RequiredAnswer::Failed;
+        }
+        result = finish_required_round(state,round.value,c_function(relation_facts));
     }
     drop_required_closure(state);
-    return u32(result==RequiredClosureResult::Fixed);
+    return result == RequiredClosureResult::Fixed ? RequiredAnswer::Possible : RequiredAnswer::Impossible;
+}
+
+RequiredAnswer evaluate_required_clause(address source_slot,address environment,address facts,address roots,
+    RequiredDeviceHost device) on cpu {
+    extend_equality_roots(roots,environment);
+    close_computed_facts(roots,environment,address());
+    if (contradictory_with_roots(environment,roots) != 0) { return RequiredAnswer::Impossible; }
+    OrderedTree empty = OrderedTree(address(),0u64,0u64,0u64);
+    CanonicalGraph graph = CanonicalGraph(empty,IdentityTable(address(),0u64,0u64));
+    let owner = address_of(graph);
+    let root = number_condition_root(owner,source_slot,1);
+    let query = required_create(condition_seal(owner));
+    required_prepare(query,root);
+    let answer = required_fact_closure(query,environment,facts,roots,device);
+    required_drop(query);
+    condition_graph_drop(owner);
+    return answer;
+}
+
+RequiredAnswer required_result(address cache,address source_slot,address environment,address query,usize root,
+    address output,RequiredDeviceHost device) on cpu {
+    let payload = unsafe_position<address>(source_slot);
+    if (cache != address()) {
+        let hit = required_cache_lookup(cache,payload,environment,output);
+        if (hit != RequiredCacheHit::Miss) {
+            return hit == RequiredCacheHit::Possible ? RequiredAnswer::Possible : RequiredAnswer::Impossible;
+        }
+    }
+    let empty = OrderedTree(address(),0u64,0u64,0u64);
+    RequiredResult value = RequiredResult(empty,empty);
+    let facts = address_of(value.facts);
+    let roots = address_of(value.roots);
+    RequiredAnswer answer = RequiredAnswer::Impossible;
+    if (query == address()) {
+        answer = evaluate_required_clause(source_slot,environment,facts,roots,device);
+    } else {
+        required_prepare(query,root);
+        answer = required_fact_closure(query,environment,facts,roots,device);
+    }
+    if (cache != address() && answer != RequiredAnswer::Failed) {
+        let stored = answer == RequiredAnswer::Possible ? address_of(value) : address();
+        required_cache_store(cache,payload,environment,stored,u32(output != address()));
+    }
+    if (answer == RequiredAnswer::Possible && output != address()) {
+        unsafe_position<RequiredResult>(output) = value;
+    } else {
+        fact_tree_clear(facts);
+        fact_tree_clear(roots);
+    }
+    return answer;
+}
+
+extern "C" RequiredAnswer clause_required_result(address cache,address source_slot,address environment,
+    address output,RequiredDeviceHost device) on cpu {
+    return required_result(cache,source_slot,environment,address(),0u64,output,device);
+}
+
+extern "C" u32 numbered_clause_possible(address cache,address source_slot,address query,usize root) on cpu {
+    OrderedTree environment = OrderedTree(address(),0u64,0u64,0u64);
+    let device = RequiredDeviceHost(address(),cfn<RequiredDeviceOutcome,address,RequiredDeviceRound,address>());
+    return u32(required_result(cache,source_slot,address_of(environment),query,root,address(),device)
+        == RequiredAnswer::Possible);
 }

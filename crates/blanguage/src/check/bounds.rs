@@ -1,6 +1,7 @@
 //! 范围属于实际参与比较的值；布尔值保存命题，分支只精化仍持有该值的绑定。
 mod condition_graph;
 mod device_graph;
+pub(super) use condition_graph::native_equivalent;
 mod selection_proof;
 mod fact_fields;
 use fact_fields::map_domain;
@@ -8,13 +9,11 @@ pub(super) mod origin_store;
 use origin_store::{OriginList, OriginRows};
 mod condition_slots;
 use condition_slots::ConditionSlots;
-mod internal_conflicts;
 mod combination;
 mod equality;
 use equality::Roots as EqualityRoots;
 mod integer_relations;
 mod index_domains;
-mod numeric_bounds;
 mod proof_facts;
 mod proof_capture;
 mod output_bindings;
@@ -30,8 +29,6 @@ use proof_ranges::ProofRanges;
 mod proof_columns;
 use proof_columns::{OwnedRows, ProofDomains, ProofNonzero, ProofViews};
 pub(super) use proof_columns::ProofAddresses;
-#[path = "bounds/required_roots.rs"]
-mod required_roots;
 use super::*;
 use crate::ir::scalar_ranges::BitRange;
 mod floating;
@@ -44,7 +41,7 @@ pub(super) use contract::Normalizer;
 use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::ManuallyDrop};
 
 pub(super) fn required_scope() -> impl Drop {
-    required_roots::scope()
+    condition_graph::required_scope()
 }
 
 pub(super) fn for_cursor(begin: &Value, limit: &Value, seeks: bool) -> Proof {
@@ -124,20 +121,6 @@ impl Selector {
         }
     }
 
-    fn affine(self, query: &mut IntegerQuery<'_>) -> Option<IntegerAffine> {
-        match self {
-            Self::Direct(operand) | Self::Prefix(operand) => Some(query.operand(operand, Scalar::U32)),
-            Self::Affine { base, scale, offset } => {
-                let value = query.operand(Operand::Value(base), Scalar::U32);
-                Some(IntegerAffine {
-                    source: value.source,
-                    scale: value.scale.checked_mul(scale)?,
-                    offset: value.offset.checked_mul(scale)?.checked_add(offset)?,
-                })
-            }
-        }
-    }
-
     pub(super) fn equality(self, other: Self, path: &Clause) -> Option<bool> {
         if let (Some(a), Some(b)) = (self.operand(), other.operand()) {
             return Condition::index_equal(a, b).truth_in(path);
@@ -146,29 +129,8 @@ impl Selector {
     }
 
     fn affine_equality(self, other: Self, required: &RequiredFacts) -> Option<bool> {
-        let storage = IntegerQueryStorage::new(&required.facts, &required.roots);
-        let mut query = IntegerQuery::new(&required.facts, &required.roots, &storage);
-        let a = self.affine(&mut query)?;
-        let b = other.affine(&mut query)?;
-        let same_base = a.source == b.source && a.scale == b.scale;
-        let a_prefix = matches!(self, Self::Prefix(_));
-        let b_prefix = matches!(other, Self::Prefix(_));
-        if same_base {
-            return match (a_prefix, b_prefix) {
-                (false, false) => Some(a.offset == b.offset),
-                (true, false) => (b.offset >= a.offset).then_some(false),
-                (false, true) => (a.offset >= b.offset).then_some(false),
-                (true, true) => None,
-            };
-        }
-        let (a_low, a_high) = query.interval(a, Scalar::U32)?;
-        let (b_low, b_high) = query.interval(b, Scalar::U32)?;
-        match (a_prefix, b_prefix) {
-            (false, false) => a_high < b_low || b_high < a_low,
-            (true, false) => b_low >= a_high,
-            (false, true) => a_low >= b_high,
-            (true, true) => false,
-        }.then_some(false)
+        let mut query = IntegerQuery::new(&required.facts, &required.roots);
+        integer_relations::selector_equality(&mut query, &self, &other)
     }
 
     pub(super) fn overlaps(self, other: Self, path: &Clause) -> bool {
@@ -2244,13 +2206,7 @@ impl Clause {
             ) -> *mut c_void;
         }
         unsafe extern "C" fn required(clause: &Clause, shared: u32) -> u32 {
-            let empty = Facts::new();
-            let evaluate = || clause.calculate_required(&empty);
-            u32::from(if shared == 0 {
-                evaluate().is_some()
-            } else {
-                required_roots::possible(clause, &empty, evaluate)
-            })
+            u32::from(condition_graph::possible(clause, &Facts::new(), shared != 0))
         }
         let selected = unsafe { select(left.raw(), right.raw(), u32::from(left_proven), required) };
         NonNull::new(selected).map(|path| unsafe { Self::from_raw(path) })
@@ -2316,28 +2272,17 @@ impl Clause {
         self.required_in(&Facts::new()).map(|required| required.facts)
     }
     fn required_in(&self, environment: &Facts) -> Option<RequiredFacts> {
-        required_roots::required(self, environment, || self.calculate_required(environment))
+        condition_graph::required(self, environment)
     }
+
     fn possible_in(&self, environment: &Facts) -> bool {
-        required_roots::possible(self, environment, || self.calculate_required(environment))
-    }
-    fn calculate_required<'a>(&'a self, environment: &'a Facts) -> Option<RequiredFacts> {
-        let environment_roots = equality_roots(environment);
-        if contradictory_with_roots(environment, &environment_roots) {
-            return None;
-        }
-        let mut query = condition_graph::RequiredQuery::new(self);
-        condition_graph::required_closure(&mut query, environment, environment_roots)
+        condition_graph::possible(self, environment, true)
     }
 
     fn possible_numbered<'a>(
         &'a self, query: &mut condition_graph::RequiredQuery<'a>, root: usize,
     ) -> bool {
-        let environment = Facts::new();
-        required_roots::possible(self, &environment, || {
-            query.select(root);
-            condition_graph::required_closure(query, &environment, EqualityRoots::new())
-        })
+        query.possible(self, root)
     }
 
     pub(super) fn possible(&self) -> bool {
@@ -2360,8 +2305,13 @@ pub(super) unsafe extern "C" fn condition_query(value: &Clause) -> u32 {
     u32::from(value.possible_in(&Facts::new()))
 }
 
+unsafe extern "C" {
+    #[link_name = "bootstrap.numeric_bounds::contradictory_with_roots"]
+    fn numeric_contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> u32;
+}
+
 fn contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> bool {
-    internal_conflicts::conflict(facts, roots)
+    unsafe { numeric_contradictory_with_roots(facts, roots) != 0 }
 }
 
 
@@ -2460,27 +2410,17 @@ impl Condition {
     pub(super) fn return_selector(&self, id: ValueIdentity, source: &Clause) -> Option<Selector> {
         let path = Clause::both(&self.cases[1], source);
         let required = path.required_in(&Facts::new())?;
-        let storage = IntegerQueryStorage::new(&required.facts, &required.roots);
-        let mut query = IntegerQuery::new(&required.facts, &required.roots, &storage);
-        let value = query.operand(Operand::Value(id), Scalar::U32);
-        match value.source {
-            Some(base) if base != id => Some(Selector::Affine { base, scale: value.scale, offset: value.offset }),
-            None => Some(Selector::Direct(Operand::Constant(Scalar::U32, u32::try_from(value.offset).ok()?.into()))),
-            Some(_) => None,
-        }
+        let mut query = IntegerQuery::new(&required.facts, &required.roots);
+        integer_relations::selector(&mut query, Operand::Value(id), &id, false)
     }
 
     // Closing a projected prefix keeps its public upper bound. Repeated
     // forwarding through a smaller prefix does not grow nested expressions.
     pub(super) fn return_prefix(&self, index: Selector, source: &Clause) -> Option<Selector> {
-        let offset = if matches!(index, Selector::Prefix(_)) { 0 } else { -1 };
         let path = Clause::both(&self.cases[1], source);
         let required = path.required_in(&Facts::new())?;
-        let storage = IntegerQueryStorage::new(&required.facts, &required.roots);
-        let mut query = IntegerQuery::new(&required.facts, &required.roots, &storage);
-        let value = index.affine(&mut query)?;
-        let base = value.source?;
-        (value.scale == 1 && value.offset <= offset).then_some(Selector::Prefix(Operand::Value(base)))
+        let mut query = IntegerQuery::new(&required.facts, &required.roots);
+        integer_relations::selector_prefix(&mut query, &index)
     }
 
     pub(super) fn with_index_computations(self, computations: impl IntoIterator<Item=(ValueIdentity,IntegerExpression)>) -> Self {
@@ -2639,43 +2579,24 @@ impl Condition {
             left.source(), right.source()) }
     }
 }
-// These coefficients belong to one numeric query. The original snapshot
-// equations and scalar bounds remain the facts' only source.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct IntegerAffine {
-    source: Option<ValueIdentity>,
-    scale: i128,
-    offset: i128,
-}
-struct IntegerQueryStorage {
-    bounds: numeric_bounds::Bounds,
-    memo: integer_relations::RelationMemo,
-}
-impl IntegerQueryStorage {
-    fn new(facts: &Facts, roots: &EqualityRoots) -> Self {
-        Self { bounds: numeric_bounds::Bounds::collect(facts, roots), memo: Default::default() }
-    }
-}
 struct IntegerQuery<'a> {
     facts: &'a Facts,
     roots: &'a EqualityRoots,
-    storage: &'a IntegerQueryStorage,
+    limits: Facts,
+    memo: integer_relations::RelationMemo,
 }
 impl<'a> IntegerQuery<'a> {
-    fn new(facts: &'a Facts, roots: &'a EqualityRoots, storage: &'a IntegerQueryStorage) -> Self {
-        Self { facts, roots, storage }
+    fn new(facts: &'a Facts, roots: &'a EqualityRoots) -> Self {
+        let mut limits = Facts::new();
+        unsafe { integer_relations::fold_bounds(facts, roots, &mut limits) };
+        Self { facts, roots, limits, memo: Default::default() }
     }
     fn root(&self, id: ValueIdentity) -> ValueIdentity { self.roots.get(&id).copied().unwrap_or(id) }
     fn bounds(&self, id: ValueIdentity, scalar: Scalar) -> (i128, i128) {
         integer_relations::bounds(self, id, scalar)
     }
-    fn interval(&self,value:IntegerAffine,scalar:Scalar)->Option<(i128,i128)> {integer_relations::interval(self,value,scalar)}
-    fn operand(&mut self,operand:Operand,scalar:Scalar)->IntegerAffine {integer_relations::operand(self,operand,scalar)}
-    fn expression(&mut self,expression:IntegerExpression,scalar:Scalar)->Option<IntegerAffine> {integer_relations::expression(self,expression,scalar)}
-
 }
 
-fn integer_relation_facts(facts:&Facts,roots:&EqualityRoots)->Option<Facts> {integer_relations::facts(facts,roots)}
 /// 数值区间逐分量计算；资源索引域只沿已证明的无符号关系传递。
 pub(super) fn math(op: MathOp, args: &[Value]) -> Proof {
     let width = args.iter().map(|value| value.regs.len()).max().unwrap();
@@ -2852,8 +2773,7 @@ impl Builder<'_> {
     fn integer_below(&self, left: ValueIdentity, right: ValueIdentity, scalar: Scalar) -> bool {
         let environment = environment_facts(&self.env);
         let Some(RequiredFacts { facts, roots }) = self.path.required_in(&environment) else { return false; };
-        let storage = IntegerQueryStorage::new(&facts, &roots);
-        let query = IntegerQuery::new(&facts, &roots, &storage);
+        let query = IntegerQuery::new(&facts, &roots);
         let plan = integer_relations::source_plan(&query, left, right, scalar);
         if plan.proves_below() { return true; }
         let Some(source) = plan.source() else { return false; };
@@ -3022,16 +2942,9 @@ impl Builder<'_> {
         let input = Clause::facts(Proof::capture(value).facts(&value.ty));
         let path = Clause::both(&self.path, &input);
         let required = path.required_in(&Facts::new())?;
-        let storage = IntegerQueryStorage::new(&required.facts, &required.roots);
-        let mut query = IntegerQuery::new(&required.facts, &required.roots, &storage);
+        let mut query = IntegerQuery::new(&required.facts, &required.roots);
         let id = value.identity();
-        let affine = query.operand(Operand::of(value, 0), Scalar::U32);
-        let index = match affine.source {
-            Some(base) if base != id || affine.scale != 1 || affine.offset != 0 =>
-                Selector::Affine { base, scale: affine.scale, offset: affine.offset },
-            None => Selector::Direct(Operand::Constant(Scalar::U32, u32::try_from(affine.offset).ok()?.into())),
-            _ => return None,
-        };
+        let index = integer_relations::selector(&mut query, Operand::of(value, 0), &id, true)?;
         Some(IntegerExpression::selection(index))
     }
 
@@ -3245,8 +3158,7 @@ impl Builder<'_> {
         let Some(RequiredFacts { facts, roots }) = condition.cases[1].required_in(&Facts::new()) else {
             return Some(0);
         };
-        let storage = IntegerQueryStorage::new(&facts, &roots);
-        let query = IntegerQuery::new(&facts, &roots, &storage);
+        let query = IntegerQuery::new(&facts, &roots);
         integer::tile_nonzero_count(&facts, query, ValueIdentity::Register(self.global_index), width, maximum)
     }
     pub(super) fn common_tile_proof(&self, tile: usize, words: &[u32]) -> Option<Proof> {
@@ -3488,10 +3400,7 @@ pub(super) fn proof_scope_with_worker(
     path: &Clause, worker: &crate::compiler::Worker,
 ) -> std::io::Result<impl Fn(&Ty, Proof) -> Proof + use<>> {
     let environment = Facts::new();
-    let scope = required_roots::try_required(path, &environment, || {
-        let mut query = condition_graph::RequiredQuery::new(path);
-        condition_graph::required_closure_with_worker(&mut query, &environment, EqualityRoots::new(), worker)
-    })?;
+    let scope = condition_graph::required_with_worker(path, &environment, worker)?;
     Ok(apply_proof_scope(scope))
 }
 

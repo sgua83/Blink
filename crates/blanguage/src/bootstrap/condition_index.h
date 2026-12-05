@@ -37,3 +37,5 @@ extern "C" i32 order_contract_variable(address left,address right) on cpu;
 extern "C" usize intern_contract_decision(address tree,ContractDecision value) on cpu;
 extern "C" ContractDecision contract_decision_at(address tree,usize node) on cpu;
 extern "C" void drop_contract_decisions(address tree) on cpu;
+
+NodeFields condition_fields(ConditionNodes nodes,usize index) on compute;

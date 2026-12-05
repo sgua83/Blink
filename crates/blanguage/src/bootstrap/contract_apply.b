@@ -103,9 +103,17 @@ void push_apply_work(inout ApplyBuffer output,ApplyWork work) on cpu {
 }
 
 usize apply_answer(ContractOperationMemo memo,ApplyWork work) on cpu {
+    if(work.left==work.right){return work.left+1u64;}
+    if(work.either!=0){
+        if(work.left==1u64||work.right==1u64){return 2u64;}
+        if(work.left==0u64){return work.right+1u64;}
+    }else{
+        if(work.left==0u64){return 1u64;}
+        if(work.left==1u64){return work.right+1u64;}
+    }
     if(memo.capacity==0u64){return 0u64;}
-    let address_slot=apply_memo_slot(memo,work.either,work.left,work.right);
-    return unsafe_position<ApplyMemoEntry>(address_slot).answer_plus_one;
+    let slot=apply_memo_slot(memo,work.either,work.left,work.right);
+    return unsafe_position<ApplyMemoEntry>(slot).answer_plus_one;
 }
 
 void remember_apply_answer(inout ContractOperationMemo memo,ApplyWork work,usize result) on cpu {
@@ -165,21 +173,6 @@ usize evaluate_apply(
         ApplyWork work=unsafe_position<ApplyWork>(apply_record(pending.data,pending.count,size_of<ApplyWork>()));
         if(apply_answer(memo,work)!=0u64){continue;}
 
-        usize value=0u64;
-        bool simple=true;
-        if(work.left==work.right){value=work.left;}
-        else if(work.either!=0){
-            if(work.left==1u64||work.right==1u64){value=1u64;}
-            else if(work.left==0u64){value=work.right;}
-            else{simple=false;}
-        }else if(work.left==0u64){value=0u64;}
-        else if(work.left==1u64){value=work.right;}
-        else{simple=false;}
-
-        if(simple){
-            remember_apply_answer(memo,work,value);
-            continue;
-        }
         let variable=split_apply_operands(decisions,work,pairs);
         if(work.ready==0){
             work.ready=1;
@@ -200,7 +193,7 @@ usize evaluate_apply(
                 unsafe_position<ContractDecisionCell>(slot)=ContractDecisionCell(pair.low,pair.high,child);
                 index+=1u64;
             }
-            value=normalize_contract_decision(decisions,ContractDecision(variable,cells.data,cells.count));
+            let value=normalize_contract_decision(decisions,ContractDecision(variable,cells.data,cells.count));
             remember_apply_answer(memo,work,value);
         }
     }

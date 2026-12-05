@@ -1,6 +1,7 @@
 module bootstrap.branch_refinement;
-import bootstrap.condition_slots;
 import bootstrap.clause_storage;
+import bootstrap.condition_required_evaluate;
+import bootstrap.condition_slots;
 import bootstrap.fact_key;
 import bootstrap.output_bindings;
 import bootstrap.ordered_tree;
@@ -44,23 +45,41 @@ void collect_branch_facts(address facts, address environment, address output) on
 }
 
 extern "C" void refine_branch_bindings(BranchInputs input, BranchBindingHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.scalar) requires nonzero(host.solve)
-    requires nonzero(host.publish) requires nonzero(host.apply) {
-    BranchSolution solution = BranchSolution(address(), address());
-    while (true) {
-        let binding = host.next(input.bindings);
-        if (binding.kind == BranchBindingKind::End) { return; }
-        if (!eligible_binding(binding, host.scalar)) { continue; }
-        if (solution.facts == address()) {
-            solution = host.solve(input.solution, input.path, input.environment);
-            if (solution.facts == address()) { return; }
-            OrderedTree delta = OrderedTree(address(), 0u64, 0u64, 0u64);
-            let output = unsafe_address(address_bits(address_of(delta)));
-            collect_branch_facts(solution.facts, input.environment, output);
-            host.publish(input.path, output);
-        }
-        host.apply(input.bindings, solution);
+    requires nonzero(host.next) requires nonzero(host.scalar) requires nonzero(host.apply) {
+    BranchBinding binding = host.next(input.bindings);
+    while (binding.kind != BranchBindingKind::End && !eligible_binding(binding, host.scalar)) {
+        binding = host.next(input.bindings);
     }
+    if (binding.kind == BranchBindingKind::End) { return; }
+
+    let empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    RequiredResult required = RequiredResult(empty, empty);
+    let original = unsafe_position<address>(input.path);
+    let device = RequiredDeviceHost(address(), cfn<RequiredDeviceOutcome,address,RequiredDeviceRound,address>());
+    if (clause_required_result(input.cache, input.path, input.environment, address_of(required), device)
+        != RequiredAnswer::Possible) {
+        return;
+    }
+    let solution = BranchSolution(address_of(required.facts), address_of(required.roots));
+
+    OrderedTree delta = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let output = address_of(delta);
+    collect_branch_facts(solution.facts, input.environment, output);
+    let facts = checked_clause_facts(output);
+    unsafe_position<address>(input.path) = combine_clause_both(original, facts);
+    clause_release(original);
+    clause_release(facts);
+
+    host.apply(input.bindings, solution);
+    while (true) {
+        let next = host.next(input.bindings);
+        if (next.kind == BranchBindingKind::End) { break; }
+        if (eligible_binding(next, host.scalar)) {
+            host.apply(input.bindings, solution);
+        }
+    }
+    fact_tree_clear(address_of(required.facts));
+    fact_tree_clear(address_of(required.roots));
 }
 
 bool has_branch_identity(FactView fact) on cpu {

@@ -351,7 +351,6 @@ extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,addre
 }
 
 struct RequiredCacheRoot { address source; OrderedTree environments; };
-struct RequiredResult { OrderedTree facts; OrderedTree roots; };
 struct RequiredCacheEntry {
     OrderedTree environment;
     u64 possible;
@@ -640,6 +639,18 @@ extern "C" address clause_postorder_next(inout TraversalStack stack,address cont
         clause_postorder_push(stack,source.left);
     }
     return address();
+}
+
+address traversal_append(inout TraversalStack stack,u64 stride) on cpu requires nonzero(stride) {
+    if(stack.length==stack.capacity){grow_traversal_stack(stack,stride);}
+    let slot=stack_slot(stack.records,stack.length,stride);
+    stack.length+=1u64;
+    return slot;
+}
+
+address traversal_pop(inout TraversalStack stack,u64 stride) on cpu {
+    stack.length-=1u64;
+    return stack_slot(stack.records,stack.length,stride);
 }
 
 extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu {

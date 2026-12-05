@@ -302,3 +302,7 @@ extern "C" void condition_node_ids(address storage,address graph,u32 keep_pairs)
     }
     fact_tree_clear(address_of(order));
 }
+
+NodeFields condition_fields(ConditionNodes nodes,usize index) on compute {
+ return unsafe_position<NodeFields>(unsafe_address(address_bits(nodes.fields)+u64(index)*size_of<NodeFields>()));
+}
