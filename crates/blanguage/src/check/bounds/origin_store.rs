@@ -1,5 +1,5 @@
 use super::ValueIdentity;
-use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
+use crate::codec::{ReadStatus, contracts::{self, Bytes, Native, Slot}};
 use std::{cmp::Ordering, mem::{self, ManuallyDrop}, ops::{Deref, DerefMut}, ptr, slice};
 
 /// The native list preserves source order, including the primary origin and repetitions.
@@ -25,6 +25,8 @@ unsafe impl Sync for OriginList {}
 unsafe impl Send for OriginRows {}
 unsafe impl Sync for OriginRows {}
 
+type Append = unsafe extern "C" fn(Slot, *const u8, usize);
+
 unsafe extern "C" {
     #[link_name = "bootstrap.proof_origins::origin_list_insert"]
     fn insert(list: &mut OriginList, index: usize, identity: &ValueIdentity);
@@ -43,6 +45,15 @@ unsafe extern "C" {
     fn copy_rows(source: &OriginRows, output: &mut OriginRows);
     #[link_name = "bootstrap.proof_origins::origin_rows_clear"]
     fn clear_rows(rows: &mut OriginRows);
+
+    #[link_name = "bootstrap.proof_origins::write_origin_list"]
+    fn write_list(list: &OriginList, output: Slot, append: Append);
+    #[link_name = "bootstrap.proof_origins::read_origin_list"]
+    fn read_list(input: Bytes, position: *mut usize, list: &mut OriginList) -> ReadStatus;
+    #[link_name = "bootstrap.proof_origins::write_origin_rows"]
+    fn write_rows(rows: &OriginRows, output: Slot, append: Append);
+    #[link_name = "bootstrap.proof_origins::read_origin_rows"]
+    fn read_rows(input: Bytes, position: *mut usize, rows: &mut OriginRows) -> ReadStatus;
 }
 
 impl OriginList {
@@ -85,7 +96,7 @@ impl OriginRows {
 }
 
 macro_rules! owned_sequence {
-    ($table:ty, $element:ty, $copy:ident, $drop:expr) => {
+    ($table:ty, $element:ty, $copy:ident, $drop:expr, $write:ident, $read:ident) => {
         impl Default for $table {
             fn default() -> Self { Self::new() }
         }
@@ -144,10 +155,11 @@ macro_rules! owned_sequence {
         impl Native for $table {
             fn empty() -> Self { Self::new() }
             unsafe fn write(&self, output: Slot) {
-                unsafe { contracts::write_slice(self, output) }
+                unsafe { $write(self, output, contracts::append) }
             }
             unsafe fn read(input: Slot, output: &mut Self) -> ReadStatus {
-                unsafe { contracts::read_elements(input, &mut |value| output.push(value)) }
+                let (bytes, position) = unsafe { contracts::input(input) };
+                unsafe { $read(bytes, position, output) }
             }
         }
     };
@@ -155,7 +167,7 @@ macro_rules! owned_sequence {
 
 owned_sequence!(OriginList, ValueIdentity, copy_list, |list: &mut OriginList| unsafe {
     super::facts::clear_tree(contracts::slot(list));
-});
+}, write_list, read_list);
 
 impl Ord for OriginList {
     fn cmp(&self, other: &Self) -> Ordering { self.as_slice().cmp(other.as_slice()) }
@@ -166,7 +178,7 @@ impl PartialOrd for OriginList {
 }
 owned_sequence!(OriginRows, OriginList, copy_rows, |rows: &mut OriginRows| unsafe {
     clear_rows(rows);
-});
+}, write_rows, read_rows);
 
 pub(in crate::check) struct OriginValues {
     list: OriginList,

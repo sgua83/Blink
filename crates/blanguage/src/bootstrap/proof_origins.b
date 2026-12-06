@@ -1,6 +1,8 @@
 module bootstrap.proof_origins;
 import bootstrap.ordered_tree;
 import bootstrap.fact_key;
+import bootstrap.contract_codec;
+import codec.value_wire;
 
 extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
@@ -187,6 +189,59 @@ extern "C" void origin_rows_merge_first(address output,address original) on cpu 
 extern "C" void origin_rows_clear(address rows) on cpu {
     origin_rows_resize(rows,0u64);
     fact_tree_clear(rows);
+}
+
+extern "C" void write_origin_list(address list,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    let row=unsafe_position<OrderedTree>(list);
+    wide(row.count,output,append);
+    usize index=0u64;
+    while(index<row.count){
+        numeric_write_identity_key(origin_at(row.records,index),output,append);
+        index+=1u64;
+    }
+}
+
+extern "C" ReadStatus read_origin_list(Bytes input,inout u64 position,address list) on cpu {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    usize index=0u64;
+    while(index<count.value){
+        IdentityKey identity=IdentityKey(IdentityKind::Register,0,0u64,0u64,0u64);
+        let status=numeric_read_identity_key(input,position,address_of(identity));
+        if(status!=ReadStatus::Success){return status;}
+        origin_list_insert(list,unsafe_position<OrderedTree>(list).count,address_of(identity));
+        index+=1u64;
+    }
+    return ReadStatus::Success;
+}
+
+extern "C" void write_origin_rows(address rows,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    let count=unsafe_position<OrderedTree>(rows).count;
+    wide(count,output,append);
+    usize index=0u64;
+    while(index<count){
+        write_origin_list(origin_row(rows,index),output,append);
+        index+=1u64;
+    }
+}
+
+extern "C" ReadStatus read_origin_rows(Bytes input,inout u64 position,address rows) on cpu {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    usize index=0u64;
+    while(index<count.value){
+        OrderedTree row=OrderedTree(address(),0u64,0u64,0u64);
+        let status=read_origin_list(input,position,address_of(row));
+        if(status!=ReadStatus::Success){
+            fact_tree_clear(address_of(row));
+            return status;
+        }
+        append_origin_row(rows,row);
+        index+=1u64;
+    }
+    return ReadStatus::Success;
 }
 
 extern "C" void select_proof_addresses(address rows, usize addresses, ProofAddressPriority priority,

@@ -253,7 +253,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                 "capture_inputs" => &["declarations", "ordered_tree"],
                 "output_bindings" => &["fact_key", "proof_facts", "proof_origins", "ordered_tree"],
                 "length_proof" => &["output_bindings", "fact_key", "proof_facts", "scalar_fold", "builtin_type", "scalar_ranges", "ordered_tree", "proof_range_storage"],
-                "proof_origins" => &["fact_key", "ordered_tree"],
+                "proof_origins" => &["fact_key", "ordered_tree", "value_wire", "contract_codec"],
                 "proof_domain_join" => &["proof_facts", "fact_key", "scalar_fold", "proof_origins", "ordered_tree", "proof_range_storage", "known_bits"],
                 "application_snapshot" => &["ir_dataflow", "source_writes", "scalar_values"],
                 "call_aliases" => &["fact_key"],
