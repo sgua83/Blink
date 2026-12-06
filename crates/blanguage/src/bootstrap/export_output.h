@@ -23,7 +23,7 @@ struct AssembledImage { EncodedBytes image; u32 status; };
 enum ImageProduct:u32 { Deployment=0; GpuLibrary=1; };
 
 extern "C" ImageExportResult link_entry_image(ImageExportPath source, ImageExportPath target,
-    u64 input_count, ImageProduct product, ArtifactSink report,
+    u64 input_count, ImageProduct product, ArtifactSink report, address cpu_context,
     cfn<AssembledImage,address,EncodedBytes,EncodedBytes> assemble_cpu,
     cfn<AssembledImage,address,EncodedBytes> assemble_gpu) on cpu
     requires nonzero(report.append) requires nonzero(assemble_cpu) requires nonzero(assemble_gpu);

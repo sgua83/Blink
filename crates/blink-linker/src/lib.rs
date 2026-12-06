@@ -1,4 +1,4 @@
-use blanguage::linker::ImageExportResult;
+use blanguage::{PluginInputIssue, linker::ImageExportResult};
 use std::{
     borrow::Cow, ffi::{OsString, c_void}, io::Write,
     os::windows::ffi::OsStringExt, path::Path, ptr, slice, str,
@@ -10,6 +10,7 @@ type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 struct LinkCommandHost {
     context: *mut c_void,
     append_input: unsafe extern "C" fn(*mut c_void, CommandPath),
+    plugin_failure: unsafe extern "C" fn(*mut c_void, CommandPath, PluginInputIssue),
     diagnostic: unsafe extern "C" fn(*mut c_void, *const u8, usize),
     help: unsafe extern "C" fn(*mut c_void, *const u8, usize),
     version: unsafe extern "C" fn(*mut c_void),
@@ -18,7 +19,7 @@ struct LinkCommandHost {
     assemble_gpu_library: unsafe extern "C" fn(*mut c_void, ImageBytes) -> AssembledImage,
     host_archive: unsafe extern "C" fn(*mut c_void, CommandPath) -> u32,
     stack_report: unsafe extern "C" fn(*mut c_void, CommandPath, u64, u64) -> u32,
-    complete: unsafe extern "C" fn(*mut c_void, CommandPath, *const u8, usize),
+    complete: unsafe extern "C" fn(*mut c_void, CommandPath, u64, *const u8, usize),
     image: unsafe extern "C" fn(*mut c_void, ImageExportResult),
     assemble_image: unsafe extern "C" fn(*mut c_void, ImageBytes, ImageBytes) -> AssembledImage,
     append_image_report: unsafe extern "C" fn(*mut c_void, *const u8, usize),
@@ -102,6 +103,7 @@ fn run() -> Result {
     let host = LinkCommandHost {
         context: ptr::from_mut(&mut invocation).cast(),
         append_input,
+        plugin_failure,
         diagnostic,
         help,
         version,
@@ -160,17 +162,13 @@ unsafe fn produce(
     u32::from(invocation.result.is_ok())
 }
 
-fn module_inputs<'a>(inputs: &'a [Cow<'_, Path>]) -> std::io::Result<Vec<Cow<'a, Path>>> {
-    let mut modules = blanguage::ModuleInputs::default();
-    let mut paths = Vec::new();
-    for input in inputs {
-        paths.extend(modules.expand(input)?);
-    }
-    Ok(paths)
+unsafe extern "C" fn plugin_failure(context: *mut c_void, input: CommandPath, issue: PluginInputIssue) {
+    let invocation = unsafe { &mut *context.cast::<LinkInvocation>() };
+    invocation.result = issue.into_result(&unsafe { input.path() }).map_err(Into::into);
 }
 
 unsafe extern "C" fn link(context: *mut c_void, output: CommandPath) -> u32 {
-    unsafe { produce(context, output, |inputs, path| blanguage::linker::link_inputs(&module_inputs(inputs)?, path)) }
+    unsafe { produce(context, output, |inputs, path| blanguage::linker::link_inputs(inputs, path)) }
 }
 
 unsafe extern "C" fn archive(context: *mut c_void, output: CommandPath) -> u32 {
@@ -188,14 +186,14 @@ unsafe extern "C" fn host_archive(context: *mut c_void, output: CommandPath) -> 
 
 unsafe extern "C" fn stack_report(context: *mut c_void, output: CommandPath, budget: u64, has_budget: u64) -> u32 {
     let budget = (has_budget != 0).then_some(budget);
-    unsafe { produce(context, output, |inputs, path| blanguage::linker::write_stack_report(&module_inputs(inputs)?, path, budget)) }
+    unsafe { produce(context, output, |inputs, path| blanguage::linker::write_stack_report(inputs, path, budget)) }
 }
 
-unsafe extern "C" fn complete(context: *mut c_void, output: CommandPath, text: *const u8, length: usize) {
+unsafe extern "C" fn complete(context: *mut c_void, output: CommandPath, inputs: u64, text: *const u8, length: usize) {
     let invocation = unsafe { &mut *context.cast::<LinkInvocation>() };
     let label = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(text, length)) };
     let path = unsafe { output.path() };
-    invocation.result = writeln!(std::io::stdout().lock(), "{label} {} input(s) -> {}", invocation.paths.len(), path.display())
+    invocation.result = writeln!(std::io::stdout().lock(), "{label} {inputs} input(s) -> {}", path.display())
         .map_err(Into::into);
 }
 
@@ -210,11 +208,9 @@ unsafe extern "C" fn assemble_image(
     context: *mut c_void, image: ImageBytes, contracts: ImageBytes,
 ) -> AssembledImage {
     let invocation = unsafe { &mut *context.cast::<LinkInvocation>() };
-    let paths: Vec<_> = invocation.paths[1..].iter().map(|input| unsafe { input.path() }).collect();
-    let result = module_inputs(&paths).map_err(Into::into).and_then(|inputs| {
-        // B owns the original compiled snapshot until assembly and the output write finish.
-        blanguage::linker::cpu_image(unsafe { image.as_slice() }, unsafe { contracts.as_slice() }, &inputs)
-    });
+    let paths: Vec<_> = invocation.paths.iter().map(|input| unsafe { input.path() }).collect();
+    // B owns the original compiled snapshot until assembly and the output write finish.
+    let result = blanguage::linker::cpu_image(unsafe { image.as_slice() }, unsafe { contracts.as_slice() }, &paths);
     invocation.publish_image(result)
 }
 

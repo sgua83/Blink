@@ -28,6 +28,7 @@ extern "C" JoinPlan join_prepare(UnitSpan base,UnitSpan path,address scratch) on
 extern "C" void join_encode(UnitSpan base,UnitSpan path,address scratch,
     JoinPlan plan,address output) on cpu;
 extern "C" UnitSpan file_stem(UnitSpan path) on cpu;
+UnitSpan file_extension(UnitSpan path) on cpu;
 extern "C" ExtensionPlan extension_prepare(UnitSpan path,u64 extension_length) on cpu;
 extern "C" void extension_encode(UnitSpan path,UnitSpan extension,
     ExtensionPlan plan,address output) on cpu;

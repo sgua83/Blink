@@ -63,7 +63,7 @@ bool bll_extension(OutputDirectory path) on cpu {
 }
 
 extern "C" ImageExportResult link_entry_image(ImageExportPath source, ImageExportPath target,
-    u64 input_count, ImageProduct product, ArtifactSink report,
+    u64 input_count, ImageProduct product, ArtifactSink report, address cpu_context,
     cfn<AssembledImage,address,EncodedBytes,EncodedBytes> assemble_cpu,
     cfn<AssembledImage,address,EncodedBytes> assemble_gpu) on cpu
     requires nonzero(report.append) requires nonzero(assemble_cpu) requires nonzero(assemble_gpu) {
@@ -85,7 +85,7 @@ extern "C" ImageExportResult link_entry_image(ImageExportPath source, ImageExpor
                 image = compiled.image;
                 result.assembly_status = compiled.status;
             } else if (envelope.contracts.bytes != address()) {
-                let compiled = assemble_cpu(report.context,image,EncodedBytes(envelope.contracts.bytes,envelope.contracts.length));
+                let compiled = assemble_cpu(cpu_context,image,EncodedBytes(envelope.contracts.bytes,envelope.contracts.length));
                 image = compiled.image;
                 result.assembly_status = compiled.status;
             } else if (input_count != 1u64) {

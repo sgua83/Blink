@@ -53,20 +53,18 @@ PackagePush push_module_package(address packages,OpenPlugin package,UnitSpan par
 }
 
 PluginInputIssue emit_module_archive(OpenPlugin package,PluginArtifact artifact,address context,
-    cfn<void,address,UnitSpan> archive) on cpu requires nonzero(archive) {
+    cfn<u32,address,NativePath> archive) on cpu requires nonzero(archive) {
     if (artifact.requires.kind!=JsonKind::Array) { return PluginInputIssue(9,0); }
     match (plugin_artifact_path(package,artifact,ARCHIVE_EXTENSION)) {
         Err(error) { return describe_plugin_error(error); }
         Ok(path) {
-            archive(context,native_span(path));
-            release_native_path(path);
-            return PluginInputIssue(0,0);
+            return archive(context,path)!=0 ? PluginInputIssue(0,0) : PluginInputIssue(1,8);
         }
     }
 }
 
 PackagePush walk_module_packages(address packages,UnitSpan start,address context,
-    cfn<void,address,UnitSpan> archive) on cpu requires nonzero(archive) {
+    cfn<u32,address,NativePath> archive) on cpu requires nonzero(archive) {
     UnitSpan top=start;
     while (top.data!=address()) {
         let current=find_package(packages,top).entry;
@@ -121,19 +119,36 @@ void discard_open_packages(address packages,UnitSpan start) on cpu {
 }
 
 PluginInputIssue collect_modules(address packages,OpenPlugin package,address context,
-    cfn<void,address,UnitSpan> archive) on cpu requires nonzero(archive) {
+    cfn<u32,address,NativePath> archive) on cpu requires nonzero(archive) {
     let pushed=push_module_package(packages,package,UnitSpan(address(),0u64));
     let result=walk_module_packages(packages,pushed.top,context,archive);
     discard_open_packages(packages,result.top);
     return result.issue;
 }
 
-extern "C" PluginInputIssue resolve_module_inputs(address packages,UnitSpan manifest,address context,
-    cfn<void,address,UnitSpan> archive) on cpu requires nonzero(archive) {
+PluginInputIssue resolve_owned_module_inputs(address packages,UnitSpan manifest,address context,
+    cfn<u32,address,NativePath> archive) on cpu requires nonzero(archive) {
     match (open_plugin_path(manifest)) {
         Err(error) { return describe_plugin_error(error); }
         Ok(package) { return collect_modules(packages,package,context,archive); }
     }
+}
+
+struct ModuleArchiveBorrow { address context; cfn<void,address,UnitSpan> accept; };
+
+extern "C" u32 borrow_module_archive(address context,NativePath archive) on cpu {
+    let host=unsafe_position<ModuleArchiveBorrow>(context);
+    if (host.accept!=cfn<void,address,UnitSpan>()) {
+        host.accept(host.context,native_span(archive));
+    }
+    release_native_path(archive);
+    return 1;
+}
+
+extern "C" PluginInputIssue resolve_module_inputs(address packages,UnitSpan manifest,address context,
+    cfn<void,address,UnitSpan> archive) on cpu requires nonzero(archive) {
+    let host=ModuleArchiveBorrow(context,archive);
+    return resolve_owned_module_inputs(packages,manifest,address_of(host),c_function(borrow_module_archive));
 }
 
 extern "C" void close_module_inputs(address packages) on cpu {

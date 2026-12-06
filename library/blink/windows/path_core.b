@@ -130,6 +130,13 @@ extern "C" UnitSpan file_stem(UnitSpan path) on cpu {
     return UnitSpan(stem,name.stem-name.start);
 }
 
+UnitSpan file_extension(UnitSpan path) on cpu {
+    let name=extension_name(path,lexical_prefix(path,false));
+    if (!name.found || name.stem==name.end) { return UnitSpan(address(),0u64); }
+    u64 start=name.stem+1u64;
+    return UnitSpan(unsafe_address(address_bits(path.data)+start*2u64),name.end-start);
+}
+
 extern "C" ExtensionPlan extension_prepare(UnitSpan path,u64 extension_length) on cpu {
     ExtensionScan name=extension_name(path,lexical_prefix(path,false));
     if (!name.found) { return ExtensionPlan(path.length,path.length,0u64); }

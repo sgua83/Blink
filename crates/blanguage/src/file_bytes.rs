@@ -140,13 +140,13 @@ struct HostArtifact {
 }
 
 #[repr(C)]
-struct PluginInputIssue {
+pub struct PluginInputIssue {
     kind: u32,
     detail: u32,
 }
 
 impl PluginInputIssue {
-    fn into_result(self, input: &Path) -> io::Result<()> {
+    pub fn into_result(self, input: &Path) -> io::Result<()> {
         let cause = match self.kind {
             0 => return Ok(()),
             1 => return Err(io::Error::from_raw_os_error(self.detail as i32)),
