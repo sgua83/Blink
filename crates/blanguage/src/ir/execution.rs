@@ -2,7 +2,7 @@
 use super::*;
 use super::dataflow::{Host, Node, Span, HOST};
 use crate::resource::Value;
-use std::ptr;
+use std::{ffi::c_void, ptr};
 use std::{collections::{BTreeMap, BTreeSet}, ops::Deref};
 
 /// A common field value in the original Scalar's ordered numeric encoding.
@@ -18,13 +18,13 @@ pub struct ElementRange {
 }
 impl ElementRange {
     pub fn within(&self, required: &Self) -> bool {
-        scalar_ranges::within(self.scalar, &self.intervals, &required.intervals, self.known_bits, required.known_bits)
+        within(self.scalar, &self.intervals, &required.intervals, self.known_bits, required.known_bits)
     }
 
     /// Intersect the two interval unions and fixed bits, keeping ordered, disjoint intervals.
     pub fn intersect(&mut self, other: &Self) {
-        let (intervals, known_bits) = scalar_ranges::intersect(
-            &mut self.intervals, &other.intervals, self.known_bits, other.known_bits,
+        let (intervals, known_bits) = intersect(
+            &self.intervals, &other.intervals, self.known_bits, other.known_bits,
         );
         self.known_bits = known_bits;
         if intervals.is_empty() {
@@ -34,6 +34,110 @@ impl ElementRange {
         }
     }
 }
+pub(crate) type Pair = (Bits, Bits);
+type Read = unsafe extern "C" fn(*const c_void, usize) -> BitRange;
+type Push = unsafe extern "C" fn(*mut c_void, BitRange);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct BitRange {
+    pub(crate) lower: Bits,
+    pub(crate) upper: Bits,
+}
+
+impl From<Pair> for BitRange {
+    fn from((lower, upper): Pair) -> Self {
+        Self { lower, upper }
+    }
+}
+
+impl From<BitRange> for Pair {
+    fn from(range: BitRange) -> Self {
+        (range.lower, range.upper)
+    }
+}
+
+#[repr(C)]
+pub(crate) struct BitPattern {
+    mask: Bits,
+    value: Bits,
+}
+
+impl From<Pair> for BitPattern {
+    fn from((mask, value): Pair) -> Self {
+        Self { mask, value }
+    }
+}
+
+#[repr(C)]
+struct RangeQuery {
+    order_bias: Bits,
+    range: BitRange,
+    known: BitPattern,
+    required: BitPattern,
+}
+
+#[repr(C)]
+pub(crate) struct RangeInput {
+    values: *const c_void,
+    count: usize,
+    get: Read,
+}
+
+impl RangeInput {
+    pub(crate) fn borrowed(values: &&[Pair]) -> Self {
+        Self { values: ptr::from_ref(values).cast(), count: values.len(), get: interval }
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn records(values: &[BitRange], get: Read) -> Self {
+        Self { values: values.as_ptr().cast(), count: values.len(), get }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.scalar_ranges::covers_range"]
+    fn covers_range(query: &RangeQuery, intervals: *const c_void, count: usize, get: Read) -> u32;
+    #[link_name = "codec.scalar_ranges::element_ranges_within"]
+    fn element_ranges_within(actual: RangeInput, allowed: RangeInput, order_bias: Bits,
+        known: BitPattern, required: BitPattern) -> u32;
+    #[link_name = "codec.scalar_ranges::intersect_element_ranges"]
+    fn intersect_element_ranges(left: RangeInput, right: RangeInput, left_bits: BitPattern, right_bits: BitPattern, output: *mut c_void,
+        push: Push) -> BitPattern;
+}
+
+pub(crate) unsafe extern "C" fn interval(source: *const c_void, index: usize) -> BitRange {
+    let ranges = unsafe { &*source.cast::<&[Pair]>() };
+    ranges[index].into()
+}
+
+pub(crate) unsafe extern "C" fn push(source: *mut c_void, value: BitRange) {
+    unsafe { &mut *source.cast::<Vec<Pair>>() }.push(value.into());
+}
+
+pub(super) fn covers(scalar: Scalar, range: Pair, known: Pair, intervals: &[Pair], required: Pair) -> bool {
+    let query = RangeQuery { order_bias: scalar.order_bias(), range: range.into(),
+        known: known.into(), required: required.into() };
+    let input = RangeInput::borrowed(&intervals);
+    unsafe { covers_range(&query, input.values, input.count, input.get) != 0 }
+}
+
+pub(super) fn within(scalar: Scalar, actual: &[Pair], allowed: &[Pair], known: Pair, required: Pair) -> bool {
+    unsafe {
+        element_ranges_within(RangeInput::borrowed(&actual), RangeInput::borrowed(&allowed),
+            scalar.order_bias(), known.into(), required.into()) != 0
+    }
+}
+
+fn intersect(left: &[Pair], right: &[Pair], left_bits: Pair, right_bits: Pair) -> (Vec<Pair>, Pair) {
+    let mut output = Vec::new();
+    let bits = unsafe {
+        intersect_element_ranges(RangeInput::borrowed(&left), RangeInput::borrowed(&right),
+            left_bits.into(), right_bits.into(), ptr::from_mut(&mut output).cast(), push)
+    };
+    (output, (bits.mask, bits.value))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ElementFact {
     Range(ElementRange),

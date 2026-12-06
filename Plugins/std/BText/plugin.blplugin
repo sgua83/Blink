@@ -1,0 +1,33 @@
+{
+    "format":  "blink.plugin",
+    "schema":  2,
+    "name":  "BText",
+    "author":  "BLEngine contributors",
+    "version":  "1.0",
+    "artifacts":  [
+                      {
+                          "kind":  "module-library",
+                          "target":  "windows-x64",
+                          "path":  "Binaries/windows-x64/BText.lib",
+                          "requires":  [
+
+                                       ],
+                          "inputs": [
+                            {
+                              "source": "blink/text_core.b"
+                            },
+                            {
+                              "source": "blink/text.b"
+                            }
+                          ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/blink/text.h",
+                          "requires":  [
+
+                                       ]
+                      }
+                  ]
+}

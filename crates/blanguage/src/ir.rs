@@ -1,4 +1,4 @@
-pub(crate) mod scalar_ranges;
+pub(crate) use execution as scalar_ranges;
 use crate::ast::{Access, Target, TextureDimension};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, num::NonZeroU64};
 #[cfg(feature = "compiler")]
@@ -25,7 +25,7 @@ pub use external::{ParameterOrigin, ArgumentOrigin};
 pub use external::{
     Call, CallArgument, CallParameter, CallParameterKind, CallReference, CallStorage, CallTarget, FunctionBody, MemoryAccess, MemoryAlias,
 };
-mod execution;
+pub(crate) mod execution;
 pub use execution::{
     DeviceRequirements, ElementRange, ElementFact, ExecutionPlan, ExecutionStage, ProgramInterface, ProgramLayout,
     ReductionLayout,

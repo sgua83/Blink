@@ -24,10 +24,8 @@ extern "C" u64 intersect_ranges(RangeInput left, RangeInput right,
 bool ranges_overlap(RangeInput left, RangeInput right) on cpu
     requires nonzero(left.get) requires nonzero(right.get);
 extern "C" BitPattern intersect_element_ranges(RangeInput left, RangeInput right,
-    cfn<void,address,u64,BitRange> write_left, cfn<void,address,u64,BitRange> write_right,
     BitPattern left_bits, BitPattern right_bits, address output, cfn<void,address,BitRange> push) on cpu
-    requires nonzero(left.get) requires nonzero(right.get)
-    requires nonzero(write_left) requires nonzero(write_right) requires nonzero(push);
+    requires nonzero(left.get) requires nonzero(right.get) requires nonzero(push);
 
 bool range_set_less(BitRange a, BitRange b) on cpu;
 bool range_set_joined(BitRange a, BitRange b) on cpu;

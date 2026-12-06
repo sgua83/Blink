@@ -144,20 +144,47 @@ void sort_ranges(address values, u64 count, cfn<BitRange,address,u64> get,
     }
 }
 
-void sort_if_unordered(RangeInput source, cfn<void,address,u64,BitRange> set) on cpu
-    requires nonzero(source.get) requires nonzero(set) {
-    if (source.count < 2u64) { return; }
-    BitRange previous = source.get(source.values, 0u64);
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
+address range_location(address values, u64 index) on cpu {
+    return unsafe_address(address_bits(values) + index * size_of<BitRange>());
+}
+
+extern "C" BitRange read_range_buffer(address values, u64 index) on cpu {
+    return unsafe_position<BitRange>(range_location(values, index));
+}
+
+extern "C" void write_range_buffer(address values, u64 index, BitRange value) on cpu {
+    unsafe_position<BitRange>(range_location(values, index)) = value;
+}
+
+bool range_input_ordered(RangeInput input) on cpu requires nonzero(input.get) {
+    if (input.count == 0u64) { return true; }
+    BitRange previous = input.get(input.values, 0u64);
     u64 index = 1u64;
-    while (index < source.count) {
-        BitRange value = source.get(source.values, index);
-        if (range_set_less(value, previous)) {
-            sort_ranges(source.values, source.count, source.get, set);
-            return;
-        }
-        previous = value;
+    while (index < input.count) {
+        let current = input.get(input.values, index);
+        if (range_set_less(current, previous)) { return false; }
+        previous = current;
         index += 1u64;
     }
+    return true;
+}
+
+address sort_range_input(RangeInput input) on cpu requires nonzero(input.get) {
+    if (range_input_ordered(input)) { return address(); }
+    let storage = HeapAlloc(GetProcessHeap(), 0, input.count * size_of<BitRange>());
+    if (storage == address()) { abort(); }
+    u64 index = 0u64;
+    while (index < input.count) {
+        write_range_buffer(storage, index, input.get(input.values, index));
+        index += 1u64;
+    }
+    sort_ranges(storage, input.count, c_function(read_range_buffer), c_function(write_range_buffer));
+    return storage;
 }
 
 u64 intersect<const Mode:u32>(RangeInput left, RangeInput right,
@@ -209,16 +236,18 @@ bool ranges_overlap(RangeInput left, RangeInput right) on cpu
 }
 
 extern "C" BitPattern intersect_element_ranges(RangeInput left, RangeInput right,
-    cfn<void,address,u64,BitRange> write_left, cfn<void,address,u64,BitRange> write_right,
     BitPattern left_bits, BitPattern right_bits, address output, cfn<void,address,BitRange> push) on cpu
-    requires nonzero(left.get) requires nonzero(right.get)
-    requires nonzero(write_left) requires nonzero(write_right) requires nonzero(push) {
-    BitPattern combined = BitPattern(left_bits.mask | right_bits.mask, left_bits.value | right_bits.value);
-    u64 conflict = (left_bits.value ^ right_bits.value) & left_bits.mask & right_bits.mask;
+    requires nonzero(left.get) requires nonzero(right.get) requires nonzero(push) {
+    let combined = BitPattern(left_bits.mask | right_bits.mask, left_bits.value | right_bits.value);
+    let conflict = (left_bits.value ^ right_bits.value) & left_bits.mask & right_bits.mask;
     if (conflict != 0u64 || left.count == 0u64 || right.count == 0u64) { return combined; }
-    sort_if_unordered(left, write_left);
-    sort_if_unordered(right, write_right);
-    intersect<1>(left, right, output, push);
+    let a = sort_range_input(left);
+    let b = sort_range_input(right);
+    let first = a == address() ? left : RangeInput(a, left.count, c_function(read_range_buffer));
+    let second = b == address() ? right : RangeInput(b, right.count, c_function(read_range_buffer));
+    intersect<1>(first, second, output, push);
+    if (a != address()) { HeapFree(GetProcessHeap(), 0, a); }
+    if (b != address()) { HeapFree(GetProcessHeap(), 0, b); }
     return combined;
 }
 
