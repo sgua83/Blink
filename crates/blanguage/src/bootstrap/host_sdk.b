@@ -30,11 +30,11 @@ extern "C" i32 MultiByteToWideChar(u32 page, u32 flags, address input, i32 bytes
 extern "C" i32 WideCharToMultiByte(u32 page, u32 flags, address input, i32 units,
     address output, i32 capacity, address default_character, address used_default) on cpu from "KERNEL32.dll";
 
-BlinkSdkOpen blink_sdk_failure(u32 status,u32 missing_root) on cpu {
-    return BlinkSdkOpen(BlinkSdkInput(UnitSpan(address(),0u64),handle()),status,missing_root);
+BSdkOpen blink_sdk_failure(u32 status,u32 missing_root) on cpu {
+    return BSdkOpen(BSdkInput(UnitSpan(address(),0u64),handle()),status,missing_root);
 }
 
-extern "C" BlinkSdkOpen open_installed_blink_sdk() on cpu {
+extern "C" BSdkOpen open_installed_blink_sdk() on cpu {
     let executable=executable_path();
     if (executable.status!=0) { return blink_sdk_failure(executable.status,0); }
     let canonical=canonicalize_path(executable.name,executable.units,address(),0);
@@ -62,10 +62,10 @@ extern "C" BlinkSdkOpen open_installed_blink_sdk() on cpu {
         release_native_path(canonical);
         return blink_sdk_failure(version.status,0);
     }
-    return BlinkSdkOpen(BlinkSdkInput(root,version.file),0,0);
+    return BSdkOpen(BSdkInput(root,version.file),0,0);
 }
 
-extern "C" void release_installed_blink_sdk(BlinkSdkInput sdk) on cpu {
+extern "C" void release_installed_blink_sdk(BSdkInput sdk) on cpu {
     CloseHandle(sdk.version);
     release_host_wide(sdk.root.data);
 }

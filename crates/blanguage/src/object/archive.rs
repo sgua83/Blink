@@ -5,23 +5,23 @@ use std::slice;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct BlinkSdkInput {
+struct BSdkInput {
     root: *const u16,
     units: usize,
     version: *mut std::ffi::c_void,
 }
 
 #[repr(C)]
-struct BlinkSdkOpen { sdk: BlinkSdkInput, status: u32, missing_root: u32 }
+struct BSdkOpen { sdk: BSdkInput, status: u32, missing_root: u32 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.host_sdk::open_installed_blink_sdk"]
-    fn open_installed_blink_sdk() -> BlinkSdkOpen;
+    fn open_installed_blink_sdk() -> BSdkOpen;
     #[link_name = "bootstrap.host_sdk::release_installed_blink_sdk"]
-    fn release_installed_blink_sdk(sdk: BlinkSdkInput);
+    fn release_installed_blink_sdk(sdk: BSdkInput);
 }
 
-pub(crate) struct InstalledSdk(BlinkSdkInput);
+pub(crate) struct InstalledSdk(BSdkInput);
 
 // The UTF-16 root is read-only. B closes the shared file after the last owner.
 unsafe impl Send for InstalledSdk {}

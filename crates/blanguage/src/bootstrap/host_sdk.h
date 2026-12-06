@@ -7,10 +7,10 @@ const u32 SDK_RUNTIME_PREFIX_BYTES = 24;
 const array<u8,SDK_RUNTIME_PREFIX_BYTES> SDK_RUNTIME_PREFIX = "crates/blcompute/native/";
 
 // The path and shared VERSION handle are held through the last SDK input consumer.
-struct BlinkSdkInput { UnitSpan root; handle version; };
-struct BlinkSdkOpen { BlinkSdkInput sdk; u32 status; u32 missing_root; };
-extern "C" BlinkSdkOpen open_installed_blink_sdk() on cpu;
-extern "C" void release_installed_blink_sdk(BlinkSdkInput sdk) on cpu;
+struct BSdkInput { UnitSpan root; handle version; };
+struct BSdkOpen { BSdkInput sdk; u32 status; u32 missing_root; };
+extern "C" BSdkOpen open_installed_blink_sdk() on cpu;
+extern "C" void release_installed_blink_sdk(BSdkInput sdk) on cpu;
 
 // The original process-heap allocation owns the selected UTF-16 span.
 struct HostWide {
