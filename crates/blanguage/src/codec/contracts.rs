@@ -4,8 +4,6 @@
 pub(crate) use super::types::Bytes;
 use super::types::reading;
 use super::{ReadStatus, Reader, Result, Writer};
-#[cfg(feature = "compiler")]
-use crate::check::ContractRelationGraph;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
@@ -36,21 +34,65 @@ pub(crate) fn encode<T: Native>(value: &T, writer: &mut Writer) {
 }
 
 #[cfg(feature = "compiler")]
-pub(crate) unsafe fn relation_reference(output: Slot, graph: &ContractRelationGraph) -> usize {
-    let output = unsafe { &*output.cast::<Writer>() };
-    output.1.get(graph).copied().unwrap_or(usize::MAX)
+pub(crate) type ReleaseRelation = unsafe extern "C" fn(Address);
+
+#[cfg(feature = "compiler")]
+#[derive(Default)]
+#[repr(C)]
+struct RelationRows {
+    records: Slot,
+    root: u64,
+    count: u64,
+    capacity: u64,
 }
 
 #[cfg(feature = "compiler")]
-pub(crate) unsafe fn publish_relation(output: Slot, graph: Arc<ContractRelationGraph>) {
-    let output = unsafe { &mut *output.cast::<Writer>() };
-    // The reader numbers each definition after its nested definitions have been read.
-    let id = output.1.len();
-    output.1.insert(graph, id);
+#[derive(Default)]
+pub(crate) struct Relations<const INDEXED: bool> {
+    rows: RelationRows,
+    release: Option<ReleaseRelation>,
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) type EncodedRelations = Relations<true>;
+
+#[cfg(feature = "compiler")]
+pub(crate) type DecodedRelations = Relations<false>;
+
+#[cfg(feature = "compiler")]
+impl<const INDEXED: bool> Relations<INDEXED> {
+    pub(crate) fn writable(&mut self, release: ReleaseRelation) -> Slot {
+        self.release = Some(release);
+        slot(&mut self.rows)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_clear_relations"]
+            fn clear(rows: Slot, indexed: u32, release: ReleaseRelation);
+        }
+        if let Some(release) = self.release.take() {
+            unsafe { clear(slot(&mut self.rows), u32::from(INDEXED), release) };
+        }
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl<const INDEXED: bool> Drop for Relations<INDEXED> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) unsafe fn encoded_relations(output: Slot, release: ReleaseRelation) -> Slot {
+    let relations = unsafe { &mut *ptr::addr_of_mut!((*output.cast::<Writer>()).1) };
+    relations.writable(release)
 }
 
 #[cfg(feature = "compiler")]
 pub(crate) use reading::decoded_relations;
+
 pub(crate) fn decode<T: Native>(reader: &mut Reader<'_>) -> Result<T> {
     reading::with_context(reader, |context| {
         let mut value = T::empty();
@@ -69,9 +111,8 @@ pub(crate) unsafe extern "C" fn read_value<T: Native>(context: Slot, output: Slo
     unsafe { T::read(context, &mut *output.cast::<T>()) }
 }
 pub(crate) unsafe extern "C" fn append(output: Slot, bytes: *const u8, count: usize) {
-    unsafe { &mut *output.cast::<Writer>() }
-        .0
-        .extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, count) });
+    let destination = unsafe { &mut *ptr::addr_of_mut!((*output.cast::<Writer>()).0) };
+    destination.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, count) });
 }
 pub(crate) unsafe fn input(context: Slot) -> (Bytes, *mut usize) {
     unsafe { reading::input(context) }

@@ -3647,10 +3647,10 @@ const _: () = {
         element: ReadCallback,
         projection: ReadCallback,
         contents: ReadCallback,
-        relation: ReadCallback,
+        relation: unsafe extern "C" fn(Slot, Slot) -> DecodedRelation,
         task: ReadCallback,
         task_output: ReadCallback,
-        relation_reference: unsafe extern "C" fn(Slot, Slot, usize) -> ReadStatus,
+        relation_reference: unsafe extern "C" fn(Slot, *const RelationGraph) -> ReadStatus,
     }
     unsafe extern "C" fn build_data(context: Slot, destination: Slot) -> ReadStatus {
         let mut id = <ValueIdentity as Native>::empty();
@@ -3897,26 +3897,45 @@ const _: () = {
         }
         ReadStatus::Success
     }
-    unsafe extern "C" fn build_relation(context: Slot, destination: Slot) -> ReadStatus {
-        let mut graph = <view_contracts::relation::Graph as Native>::empty();
-        let status = unsafe { <view_contracts::relation::Graph as Native>::read(context, &mut graph) };
+    type RelationGraph = view_contracts::relation::Graph;
+
+    #[repr(C)]
+    struct DecodedRelation {
+        status: ReadStatus,
+        graph: *const RelationGraph,
+    }
+
+    unsafe extern "C" fn build_relation(context: Slot, destination: Slot) -> DecodedRelation {
+        let mut graph = <RelationGraph as Native>::empty();
+        let status = unsafe { <RelationGraph as Native>::read(context, &mut graph) };
         if status != ReadStatus::Success {
-            return status;
+            return DecodedRelation { status, graph: std::ptr::null() };
         }
         let graph = Arc::new(graph);
+        let retained = Arc::into_raw(Arc::clone(&graph));
+        unsafe { *destination.cast::<Source>() = Source::Relation(graph, 0) };
+        DecodedRelation { status, graph: retained }
+    }
+
+    unsafe extern "C" fn build_relation_reference(destination: Slot, graph: *const RelationGraph) -> ReadStatus {
+        // The B decoder retains each definition through all its references.
         unsafe {
-            contracts::decoded_relations(context).push(Arc::clone(&graph));
-            *destination.cast::<Source>() = Source::Relation(graph, 0);
+            Arc::increment_strong_count(graph);
+            *destination.cast::<Source>() = Source::Relation(Arc::from_raw(graph), 0);
         }
         ReadStatus::Success
     }
-    unsafe extern "C" fn build_relation_reference(context: Slot, destination: Slot, reference: usize) -> ReadStatus {
-        let Some(graph) = (unsafe { contracts::decoded_relations(context) }).get(reference) else {
-            return ReadStatus::ContractBorrowSource;
-        };
-        unsafe { *destination.cast::<Source>() = Source::Relation(Arc::clone(graph), 0); }
-        ReadStatus::Success
+
+    unsafe extern "C" fn compare_relation(key: contracts::Address, row: contracts::Address) -> i32 {
+        // The first field of the B ordered entry holds its graph address.
+        let other = unsafe { *row.cast::<*const RelationGraph>() };
+        unsafe { (&*key.cast::<RelationGraph>()).cmp(&*other) as i32 }
     }
+
+    unsafe extern "C" fn release_relation(graph: contracts::Address) {
+        unsafe { drop(Arc::from_raw(graph.cast::<RelationGraph>())) };
+    }
+
     unsafe extern "C" fn build_task(context: Slot, destination: Slot) -> ReadStatus {
         let mut captures = <Box<Borrow> as Native>::empty();
         let mut outputs = <Vec<Borrow> as Native>::empty();
@@ -4021,6 +4040,7 @@ const _: () = {
             position: *mut usize,
             context: Slot,
             output: Slot,
+            relations: Slot,
             host: Reader,
         ) -> ReadStatus;
     }
@@ -4271,29 +4291,29 @@ const _: () = {
                     }
                 }
                 Self::Relation(graph, root) => {
-                    let selected = graph.published(*root);
+                    let selected = Arc::into_raw(graph.published(*root));
                     unsafe extern "C" {
                         #[link_name = "bootstrap.contract_codec::contract_write_borrow_source_relation"]
                         fn write(
                             output: Slot,
-                            graph: contracts::Address,
-                            reference: usize,
+                            relations: Slot,
+                            graph: *const RelationGraph,
+                            compare: unsafe extern "C" fn(contracts::Address, contracts::Address) -> i32,
                             write: WriteCallback,
+                            release: contracts::ReleaseRelation,
                             append: unsafe extern "C" fn(Slot, *const u8, usize),
                         );
                     }
                     unsafe {
-                        let reference = contracts::relation_reference(destination, &selected);
                         write(
                             destination,
-                            contracts::address(selected.as_ref()),
-                            reference,
-                            contracts::write_value::<view_contracts::relation::Graph>,
+                            contracts::encoded_relations(destination, release_relation),
+                            selected,
+                            compare_relation,
+                            contracts::write_value::<RelationGraph>,
+                            release_relation,
                             contracts::append,
                         );
-                        if reference == usize::MAX {
-                            contracts::publish_relation(destination, selected);
-                        }
                     }
                 }
                 Self::Task {
@@ -4394,6 +4414,7 @@ const _: () = {
                     position,
                     context,
                     contracts::slot(destination),
+                    contracts::decoded_relations(context, release_relation),
                     Reader {
                         data: build_data,
                         parameter: build_parameter,

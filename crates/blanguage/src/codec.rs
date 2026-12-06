@@ -1,15 +1,13 @@
 //! 模块产物的接口编码。该字节合同随实际定义／引用交给对象与链接器。
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "compiler")]
-use std::sync::Arc;
-#[cfg(feature = "compiler")]
-use crate::check::ContractRelationGraph;
+use contracts::{DecodedRelations, EncodedRelations};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
 pub(crate) struct Writer(
     pub Vec<u8>,
     #[cfg(feature = "compiler")]
-    BTreeMap<Arc<ContractRelationGraph>, usize>,
+    EncodedRelations,
 );
 
 impl Writer {
@@ -17,7 +15,7 @@ impl Writer {
         Self(
             bytes,
             #[cfg(feature = "compiler")]
-            BTreeMap::new(),
+            EncodedRelations::default(),
         )
     }
 
@@ -32,7 +30,7 @@ pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
     #[cfg(feature = "compiler")]
-    relations: Vec<Arc<ContractRelationGraph>>,
+    relations: DecodedRelations,
 }
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
@@ -40,7 +38,7 @@ impl<'a> Reader<'a> {
             bytes,
             position: 0,
             #[cfg(feature = "compiler")]
-            relations: Vec::new(),
+            relations: DecodedRelations::default(),
         }
     }
     fn take(&mut self, size: usize) -> Result<&'a [u8]> {

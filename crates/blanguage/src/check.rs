@@ -10,7 +10,6 @@ mod collective;
 mod bounds;
 pub(crate) use bounds::{Proof, RequiredCache, clear_ordered_tree};
 pub(crate) use view_contracts::PreparedViewEffects;
-pub(crate) use view_contracts::relation::Graph as ContractRelationGraph;
 use external::callback;
 #[path = "check/constant/model.rs"]
 mod constant;
