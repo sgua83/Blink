@@ -218,6 +218,48 @@ extern "C" ConditionRead decode_conditions(Bytes input, inout u64 position, addr
     return result;
 }
 
+// A standalone condition carries one pair of clause roots in the proof wire layout.
+ReadStatus read_empty_proof_columns(Bytes input, inout u64 position, u64 count) on cpu {
+    u64 index = 0u64;
+    while (index < count) {
+        let column = fixed_value(input, position, 8);
+        if (column.status != ReadStatus::Success) { return column.status; }
+        if (column.value != 0u64) { return ReadStatus::Condition; }
+        index += 1u64;
+    }
+    return ReadStatus::Success;
+}
+
+extern "C" ConditionRead read_proof_condition(Bytes input, inout u64 position, address output) on cpu {
+    let origins = read_empty_proof_columns(input, position, 1u64);
+    if (origins != ReadStatus::Success) { return ConditionRead(origins, 0); }
+
+    OrderedTree slots = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let owner = address_of(slots);
+    ConditionRead result = decode_conditions(input, position, owner);
+    if (result.wire == ReadStatus::Success && result.invalid_reference == 0) {
+        result.wire = read_empty_proof_columns(input, position, 5u64);
+        if (result.wire == ReadStatus::Success) {
+            address payload = address();
+            if (slots.count == 1u64) {
+                payload = unsafe_position<address>(clause_cell(slots.records, 0u64));
+            }
+            if (payload == address()) {
+                result.wire = ReadStatus::Condition;
+            } else {
+                let source = clause_source(address_of(payload));
+                let no = unsafe_position<address>(source.left);
+                let yes = unsafe_position<address>(source.right);
+                clause_retain(no);
+                clause_retain(yes);
+                unsafe_position<array<address,2>>(output) = array<address,2>(no, yes);
+            }
+        }
+    }
+    condition_slots_clear(owner);
+    return result;
+}
+
 extern "C" void encode_borrow_sources(address tree,u64 stride,u64 path,address output,BorrowSourceWriter host) on cpu
     requires nonzero(stride) requires nonzero(host.source) requires nonzero(host.condition) requires nonzero(host.append) {
     let count=unsafe_position<OrderedTree>(tree).count;

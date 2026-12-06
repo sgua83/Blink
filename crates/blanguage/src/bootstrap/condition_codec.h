@@ -9,6 +9,7 @@ extern "C" void encode_conditions(ConditionView source, address output, cfn<void
 extern "C" void write_proof_condition(address cases, address output, cfn<void,address,address,u64> append) on cpu
     requires nonzero(append);
 extern "C" ConditionRead decode_conditions(Bytes input, inout u64 position, address output) on cpu;
+extern "C" ConditionRead read_proof_condition(Bytes input, inout u64 position, address output) on cpu;
 
 struct BorrowSourceWriter {
     cfn<u32,address,address> source;

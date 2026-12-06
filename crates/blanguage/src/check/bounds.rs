@@ -2892,29 +2892,6 @@ const _: () = {
             )
         }
     }
-    impl Native for Condition {
-        fn empty() -> Self {
-            Self::constant(false)
-        }
-        unsafe fn write(&self, output: Slot) {
-            codec::write_condition(self, output);
-        }
-
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let mut proof = Proof::default();
-            let status = unsafe { Proof::read(context, &mut proof) };
-            if status != ReadStatus::Success {
-                return status;
-            }
-            match proof.conditions.into_iter().next().flatten() {
-                Some(value) => {
-                    *output = (*value).clone();
-                    ReadStatus::Success
-                }
-                None => unsafe { contracts::fail(context, "模块资源位置缺少条件合同") },
-            }
-        }
-    }
     impl Native for Proof {
         fn empty() -> Self {
             Self::default()
@@ -2990,8 +2967,6 @@ const _: () = {
         }
     }
 };
-
-crate::codec::contracts::codec!(Condition);
 
 pub(super) fn residency_scope(path: &Clause, environment: &BTreeMap<String, Binding>) -> Clause {
     Clause::both(path, &Clause::facts(environment_facts(environment)))

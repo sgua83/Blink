@@ -2,9 +2,9 @@
 use super::tree::Facts;
 use crate::codec::{
     ReadStatus,
-    contracts::{self, Address, Bytes, Slot, address, append, slot},
+    contracts::{self, Address, Bytes, Native, Slot, address, append, slot},
 };
-use std::{ffi::c_void, mem::ManuallyDrop, ptr::{self, NonNull}};
+use std::{ffi::c_void, mem::{ManuallyDrop, MaybeUninit}, ptr::{self, NonNull}};
 
 #[path = "condition_slots.rs"]
 mod slots;
@@ -96,6 +96,8 @@ unsafe extern "C" {
     fn write_proof_condition(cases: &[Clause; 2], output: Slot, append: Append);
     #[link_name = "bootstrap.condition_codec::decode_conditions"]
     fn decode_conditions(input: Bytes, position: *mut usize, output: Slot) -> ConditionRead;
+    #[link_name = "bootstrap.condition_codec::read_proof_condition"]
+    fn read_proof_condition(input: Bytes, position: *mut usize, output: *mut Condition) -> ConditionRead;
     #[link_name = "bootstrap.condition_order::equal_condition_structure"]
     fn equal(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> bool;
     #[link_name = "bootstrap.condition_order::compare_proof_condition"]
@@ -178,15 +180,41 @@ pub(crate) fn write_condition(condition: &Condition, output: Slot) {
 pub(crate) unsafe fn read_conditions(context: Slot) -> crate::codec::Result<ConditionSlots> {
     let (bytes, position) = unsafe { contracts::input(context) };
     let mut output = ConditionSlots::new();
-    let result = unsafe { decode_conditions(bytes, position, slot(&mut output)) };
-    if let Some(message) = result.wire.message() {
-        return Err(message.into());
-    }
-    if result.invalid_reference != 0 {
-        return Err("模块条件节点引用无效".into());
-    }
+    unsafe { decode_conditions(bytes, position, slot(&mut output)) }.check()?;
     Ok(output)
 }
+
+impl ConditionRead {
+    fn check(self) -> crate::codec::Result<()> {
+        if let Some(message) = self.wire.message() {
+            return Err(message.into());
+        }
+        if self.invalid_reference != 0 {
+            return Err("模块条件节点引用无效".into());
+        }
+        Ok(())
+    }
+}
+
+impl Native for Condition {
+    fn empty() -> Self {
+        Self::constant(false)
+    }
+
+    unsafe fn write(&self, output: Slot) {
+        write_condition(self, output);
+    }
+
+    unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+        let (bytes, position) = unsafe { contracts::input(context) };
+        let mut condition = MaybeUninit::uninit();
+        let result = unsafe { read_proof_condition(bytes, position, condition.as_mut_ptr()) };
+        let decoded = result.check().map(|()| unsafe { condition.assume_init() });
+        unsafe { contracts::finish(context, decoded, output) }
+    }
+}
+
+crate::codec::contracts::codec!(Condition);
 
 #[derive(Clone)]
 #[repr(C)]
