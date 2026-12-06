@@ -664,16 +664,16 @@ struct ResidencyNormalizationHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::normalize_residency_value"]
+    #[link_name = "bootstrap.native_model::normalize_residency_value"]
     fn normalize_residency_value(normal: Context, residency: Context, host: ResidencyNormalizationHost);
-    #[link_name = "bootstrap.ownership_path::normalize_residency_arguments"]
+    #[link_name = "bootstrap.native_model::normalize_residency_arguments"]
     fn normalize_residency_arguments(normal: Context, cursor: Context,
         next: unsafe extern "C" fn(Context) -> Context, host: ResidencyNormalizationHost);
-    #[link_name = "bootstrap.ownership_path::normalize_residency_origins"]
+    #[link_name = "bootstrap.native_model::normalize_residency_origins"]
     fn normalize_residency_origins(normal: Context, cursor: Context,
         next: unsafe extern "C" fn(Context) -> ResidencyNormalizationOrigin,
         publish: unsafe extern "C" fn(Context), host: ResidencyNormalizationHost);
-    #[link_name = "bootstrap.ownership_path::normalize_residency_calls"]
+    #[link_name = "bootstrap.native_model::normalize_residency_calls"]
     fn normalize_residency_calls(normal: Context, calls: Context, count: usize, stride: usize,
         project: unsafe extern "C" fn(Context) -> ResidencyNormalizationCall,
         clause: unsafe extern "C" fn(Context, Context), host: ResidencyNormalizationHost);

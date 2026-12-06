@@ -8,6 +8,7 @@ import bootstrap.branch_refinement;
 import bootstrap.common_facts;
 import bootstrap.proof_origins;
 import bootstrap.proof_columns;
+import bootstrap.element_proofs;
 
 struct PrefixRow {
     u64 domain;
@@ -106,9 +107,6 @@ struct PrefixWrite { u32 start; u32 end; u32 present; };
 extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     PrefixRow required, u32 domain_bytes, address writes, cfn<PrefixWrite,address> next_write) on cpu
     requires nonzero(read_row) requires nonzero(next_write);
-
-struct PrefixFieldTree { address owner; usize stride; usize value; };
-struct PrefixFieldSpot { address row; u32 inserted; };
 
 extern "C" PrefixFieldSpot prefix_field_at(PrefixFieldTree tree, u32 word, u32 create) on cpu
     requires nonzero(tree.stride);
@@ -224,11 +222,6 @@ struct ElementOrderHost {
 
 extern "C" u64 order_element_requirements(address facts,u64 count,ElementOrderHost host) on cpu
     requires nonzero(host.before) requires nonzero(host.swap);
-
-extern "C" PrefixFieldSpot element_proof_slot(PrefixFieldTree tree,u64 binding,u32 create) on cpu requires nonzero(tree.stride);
-extern "C" void drop_element_proofs(PrefixFieldTree fields,cfn<void,address> drop) on cpu requires nonzero(drop);
-extern "C" void visit_element_proofs(PrefixFieldTree fields,address context,cfn<void,address,u64,address> visit) on cpu
-    requires nonzero(visit);
 
 struct ElementComponentSpan { u32 word; u32 bytes; };
 struct ElementWriteSpan { u32 first; u32 last; };

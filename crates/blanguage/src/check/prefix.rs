@@ -134,11 +134,11 @@ struct ElementComponentSpan { word: u32, bytes: u32 }
 struct ElementWriteSpan { first: u32, last: u32 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::element_proof_slot"]
+    #[link_name = "bootstrap.element_proofs::element_proof_slot"]
     fn element_proof_slot(tree: ElementProofTree, binding: u64, create: u32) -> ElementProofSlot;
-    #[link_name = "bootstrap.prefix_facts::drop_element_proofs"]
+    #[link_name = "bootstrap.element_proofs::drop_element_proofs"]
     fn drop_element_proofs(tree: ElementProofTree, drop: unsafe extern "C" fn(*mut bounds::Proof));
-    #[link_name = "bootstrap.prefix_facts::visit_element_proofs"]
+    #[link_name = "bootstrap.element_proofs::visit_element_proofs"]
     fn visit_element_proofs(tree: ElementProofTree, context: *mut c_void,
         visit: unsafe extern "C" fn(*mut c_void, usize, *const bounds::Proof));
 

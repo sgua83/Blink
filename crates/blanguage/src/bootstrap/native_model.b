@@ -224,3 +224,56 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
     normalize_public_initialization(fields.initialization,normal,host.initialization);
     if(address_bits(fields.elements.owner)!=0u64){visit_element_proofs(fields.elements,normal,host.element_proof);}
 }
+
+extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
+    requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins) {
+    let node = host.project(residency);
+    if (node.condition != address()) {
+        host.condition(normal,node.condition);
+        normalize_residency_value(normal,node.yes,host);
+        normalize_residency_value(normal,node.no,host);
+    } else if (node.origins != address()) {
+        host.origins(normal,node.origins);
+    }
+}
+
+extern "C" void normalize_residency_arguments(address normal,address cursor,
+    cfn<address,address> next,ResidencyNormalizationHost host) on cpu
+    requires nonzero(next) requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins) {
+    address value = next(cursor);
+    while (value != address()) {
+        normalize_residency_value(normal,value,host);
+        value = next(cursor);
+    }
+}
+
+void normalize_residency_model(address normal,ResidencyNormalizationModel model,ResidencyNormalizationHost host) on cpu
+    requires nonzero(host.arguments) requires nonzero(host.bindings) {
+    host.arguments(normal,model.arguments);
+    host.bindings(normal,model.bindings);
+}
+
+extern "C" void normalize_residency_origins(address normal,address cursor,
+    cfn<ResidencyNormalizationOrigin,address> next,cfn<void,address> publish,
+    ResidencyNormalizationHost host) on cpu
+    requires nonzero(next) requires nonzero(publish) requires nonzero(host.arguments) requires nonzero(host.bindings) {
+    ResidencyNormalizationOrigin origin = next(cursor);
+    while (origin.present != 0) {
+        if (origin.model.arguments != address()) { normalize_residency_model(normal,origin.model,host); }
+        publish(cursor);
+        origin = next(cursor);
+    }
+}
+
+extern "C" void normalize_residency_calls(address normal,address calls,u64 count,u64 stride,
+    cfn<ResidencyNormalizationCall,address> project,cfn<void,address,address> clause,
+    ResidencyNormalizationHost host) on cpu
+    requires nonzero(project) requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings) {
+    u64 index = 0u64;
+    while (index < count) {
+        let call = project(unsafe_address(address_bits(calls)+index*stride));
+        normalize_residency_model(normal,call.model,host);
+        clause(normal,call.path);
+        index += 1u64;
+    }
+}

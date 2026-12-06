@@ -1,6 +1,6 @@
 module bootstrap.native_model;
 import bootstrap.contract_codec;
-import bootstrap.prefix_facts;
+import bootstrap.element_proofs;
 
 enum Kind:u32 { Unit=0; Value=1; Owned=2; Data=3; };
 struct ModelView { u64 children; Kind kind; u32 variants; };
@@ -118,3 +118,35 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
     requires nonzero(host.initialization.project) requires nonzero(host.initialization.origin)
     requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
     requires nonzero(host.residency) requires nonzero(host.accesses) requires nonzero(host.element_proof);
+
+struct ResidencyNormalization {
+    address condition;
+    address yes;
+    address no;
+    address origins;
+};
+struct ResidencyNormalizationModel { address arguments; address bindings; };
+struct ResidencyNormalizationOrigin { ResidencyNormalizationModel model; u32 present; };
+struct ResidencyNormalizationCall { ResidencyNormalizationModel model; address path; };
+
+struct ResidencyNormalizationHost {
+    cfn<ResidencyNormalization,address> project;
+    cfn<void,address,address> condition;
+    cfn<void,address,address> origins;
+    cfn<void,address,address> arguments;
+    cfn<void,address,address> bindings;
+};
+
+extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
+    requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins);
+extern "C" void normalize_residency_arguments(address normal,address cursor,
+    cfn<address,address> next,ResidencyNormalizationHost host) on cpu
+    requires nonzero(next) requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins);
+extern "C" void normalize_residency_origins(address normal,address cursor,
+    cfn<ResidencyNormalizationOrigin,address> next,cfn<void,address> publish,
+    ResidencyNormalizationHost host) on cpu
+    requires nonzero(next) requires nonzero(publish) requires nonzero(host.arguments) requires nonzero(host.bindings);
+extern "C" void normalize_residency_calls(address normal,address calls,u64 count,u64 stride,
+    cfn<ResidencyNormalizationCall,address> project,cfn<void,address,address> clause,
+    ResidencyNormalizationHost host) on cpu
+    requires nonzero(project) requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings);
