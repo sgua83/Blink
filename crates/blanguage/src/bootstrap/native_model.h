@@ -79,7 +79,8 @@ struct PublicValueRegisters { address ty; address data; u64 count; u64 component
 struct PublicProjectionHost {
     address descriptions;
     cfn<address,address,u64> root;
-    cfn<PublicContractModel,address> model;
+    cfn<PublicContractModel,address> owned_model;
+    cfn<PublicContractModel,address> dataset_model;
     cfn<PublicContractElements,address> elements;
     cfn<address,address,u64> payload;
     cfn<PublicParameter,address,u64> parameter;
@@ -110,7 +111,8 @@ struct PublicContractHost {
 
 extern "C" void project_public_contract(address roots,u64 parameters,u64 count,address normal,
     PublicContractFields fields,PublicContractHost host) on cpu
-    requires nonzero(host.models.root) requires nonzero(host.models.model) requires nonzero(host.models.elements)
+    requires nonzero(host.models.root) requires nonzero(host.models.owned_model) requires nonzero(host.models.dataset_model)
+    requires nonzero(host.models.elements)
     requires nonzero(host.models.payload) requires nonzero(host.models.value) requires nonzero(host.models.dataset)
     requires nonzero(host.models.parameter) requires nonzero(host.models.input_dataset) requires nonzero(host.models.registers)
     requires nonzero(host.models.component) requires nonzero(host.models.scalar)

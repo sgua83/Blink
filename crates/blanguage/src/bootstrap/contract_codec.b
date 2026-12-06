@@ -807,9 +807,6 @@ extern "C" void contract_write_data_layout_parameter(address output,ContractData
 
 extern "C" ReadStatus contract_read_data_layout_parameter(address context,ContractDataLayoutParameterFields fields,ContractDataLayoutParameterReader host) on cpu requires nonzero(host.parameter) requires nonzero(host.stride) requires nonzero(host.offset){ReadStatus s0=host.parameter(context,fields.parameter);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.stride(context,fields.stride);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.offset(context,fields.offset);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
 
-// Shared with the C-layout Returned enum used by semantic checking.
-struct ContractReturned { u32 tag; address payload; };
-
 extern "C" void contract_write_returned(address source,address output,ContractReturnedWriter host,
     cfn<void,address,address,u64> append) on cpu
     requires nonzero(host.value) requires nonzero(host.dataset) requires nonzero(host.owned_value)

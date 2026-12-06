@@ -3170,7 +3170,7 @@ async fn kernel_parameters<'a>(
 
 // 已编译符号的空合同表示没有B函数合同；非空合同由原所有者交接规范身份。
 pub(crate) fn read_function_contract(bytes: &[u8], same_producer: bool) -> crate::module::codec::Result<Vec<u8>> {
-    use crate::module::codec::{Decode, Encode};
+    use crate::module::codec::Decode;
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -3179,7 +3179,7 @@ pub(crate) fn read_function_contract(bytes: &[u8], same_producer: bool) -> crate
         drop(contract);
         Ok(bytes.to_vec())
     } else {
-        Ok(contract.bytes())
+        Ok(contract.into_canonical_bytes())
     }
 }
 

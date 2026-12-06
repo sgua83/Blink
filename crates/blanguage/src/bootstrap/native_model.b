@@ -146,13 +146,20 @@ void project_public_value(address value,address normal,PublicProjectionPhase pha
 }
 
 void public_model(address model,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
-    requires nonzero(host.model) requires nonzero(host.elements)
+    requires nonzero(host.owned_model) requires nonzero(host.dataset_model) requires nonzero(host.elements)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
-    PublicContractModel row=host.model(model);
-    if(address_bits(row.value)!=0u64){project_public_value(row.value,normal,phase,host);}
-    if(address_bits(row.length)!=0u64){
+    let tag=unsafe_position<u32>(model);
+    if (tag == 0) { return; }
+    let payload=unsafe_position<ContractReturned>(model).payload;
+    if (tag == 1) {
+        project_public_value(payload,normal,phase,host);
+        return;
+    }
+    let row=tag == 2 ? host.dataset_model(payload) : host.owned_model(payload);
+    project_public_value(row.value,normal,phase,host);
+    if (tag == 2) {
         project_public_value(row.length,normal,phase,host);
         if(phase==PublicProjectionPhase::Describe){
             host.dataset(host.descriptions,row.value,row.length);
@@ -175,7 +182,7 @@ void public_model(address model,address normal,PublicProjectionPhase phase,Publi
 }
 
 void public_elements(address elements,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
-    requires nonzero(host.model) requires nonzero(host.elements)
+    requires nonzero(host.owned_model) requires nonzero(host.dataset_model) requires nonzero(host.elements)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
@@ -191,7 +198,8 @@ void public_elements(address elements,address normal,PublicProjectionPhase phase
 }
 
 void project_public_models(address roots,u64 parameters,u64 count,address normal,PublicProjectionHost host) on cpu
-    requires nonzero(host.root) requires nonzero(host.model) requires nonzero(host.elements)
+    requires nonzero(host.root) requires nonzero(host.owned_model) requires nonzero(host.dataset_model)
+    requires nonzero(host.elements)
     requires nonzero(host.parameter) requires nonzero(host.input_dataset)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
@@ -210,7 +218,8 @@ void project_public_models(address roots,u64 parameters,u64 count,address normal
 
 extern "C" void project_public_contract(address roots,u64 parameters,u64 count,address normal,
     PublicContractFields fields,PublicContractHost host) on cpu
-    requires nonzero(host.models.root) requires nonzero(host.models.model) requires nonzero(host.models.elements)
+    requires nonzero(host.models.root) requires nonzero(host.models.owned_model) requires nonzero(host.models.dataset_model)
+    requires nonzero(host.models.elements)
     requires nonzero(host.models.payload) requires nonzero(host.models.value) requires nonzero(host.models.dataset)
     requires nonzero(host.models.parameter) requires nonzero(host.models.input_dataset) requires nonzero(host.models.registers)
     requires nonzero(host.models.component) requires nonzero(host.models.scalar)

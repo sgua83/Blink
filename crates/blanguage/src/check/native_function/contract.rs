@@ -1,5 +1,6 @@
-//! The sole public contract projection. Checking retains its shared facts;
-//! only normalized fields need temporary copies for the original encoder.
+//! Normalization and serialization of compiled function contracts.
+//! Source checking retains its facts. Restored object contracts transfer the
+//! decoded fields directly into the same normalization.
 use super::*;
 
 #[derive(Default)]
@@ -42,7 +43,8 @@ struct PublicElements { value: Slot, condition: Slot, left: Slot, right: Slot }
 struct PublicProjectionHost {
     descriptions: Slot,
     root: unsafe extern "C" fn(Slot, usize) -> Slot,
-    model: unsafe extern "C" fn(Slot) -> PublicModel,
+    owned_model: unsafe extern "C" fn(Slot) -> PublicModel,
+    dataset_model: unsafe extern "C" fn(Slot) -> PublicModel,
     elements: unsafe extern "C" fn(Slot) -> PublicElements,
     payload: unsafe extern "C" fn(Slot, usize) -> Slot,
     parameter: unsafe extern "C" fn(Borrowed, usize) -> PublicParameter,
@@ -104,25 +106,24 @@ unsafe extern "C" fn public_root(roots: Slot, index: usize) -> Slot {
     root.as_mut().map_or(std::ptr::null_mut(), slot)
 }
 
-unsafe extern "C" fn public_model(model: Slot) -> PublicModel {
-    match unsafe { &mut *model.cast::<Returned>() } {
-        Returned::Unit => PublicModel::default(),
-        Returned::Value(value) => PublicModel { value: slot(value.as_mut()), ..Default::default() },
-        Returned::OwnedValue(value) => PublicModel {
-            value: slot(&mut value.value), payloads: slot(&mut value.payloads),
-            payload_count: value.payloads.len(), ..Default::default()
-        },
-        Returned::Dataset(data) => {
-            let (stride, offset) = match &mut data.layout {
-                application::DataLayout::Parameter { stride, offset, .. } => (slot(stride), slot(offset)),
-                _ => (std::ptr::null_mut(), std::ptr::null_mut()),
-            };
-            PublicModel {
-                value: slot(&mut data.root), length: slot(&mut data.length),
-                residency: slot(&mut data.residency), elements: slot(&mut data.elements),
-                prefixes: slot(&mut data.prefixes), stride, offset, ..Default::default()
-            }
-        }
+unsafe extern "C" fn public_owned_model(payload: Slot) -> PublicModel {
+    let value = unsafe { &mut *payload.cast::<owned_values::OwnedValuePayload>() };
+    PublicModel {
+        value: slot(&mut value.value), payloads: slot(&mut value.payloads),
+        payload_count: value.payloads.len(), ..Default::default()
+    }
+}
+
+unsafe extern "C" fn public_dataset_model(payload: Slot) -> PublicModel {
+    let data = unsafe { &mut *payload.cast::<application::DataPayload>() };
+    let (stride, offset) = match &mut data.layout {
+        application::DataLayout::Parameter { stride, offset, .. } => (slot(stride), slot(offset)),
+        _ => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    PublicModel {
+        value: slot(&mut data.root), length: slot(&mut data.length),
+        residency: slot(&mut data.residency), elements: slot(&mut data.elements),
+        prefixes: slot(&mut data.prefixes), stride, offset, ..Default::default()
     }
 }
 
@@ -396,20 +397,55 @@ unsafe extern "C" fn public_domain_proof(normal: Slot, _: usize, proof: Slot) {
     unsafe { normalize_proof(normal, proof) };
 }
 
-pub(super) fn encode(original:&Contract,writer:&mut crate::module::codec::Writer) {
+struct Projection {
+    returned: Option<Returned>,
+    written: Vec<Option<Returned>>,
+    residency: residency::Contract,
+    view_access: Option<BTreeSet<PublicAccess>>,
+    initialized: Option<Vec<address::Initialization>>,
+    domain: Option<crate::module::domain::Interface>,
+}
+
+pub(super) fn encode(original: &Contract, writer: &mut crate::module::codec::Writer) {
+    let projection = Projection {
+        returned: original.returned.clone(),
+        written: original.written.clone(),
+        residency: original.residency.clone(),
+        view_access: original.view_access.clone(),
+        initialized: original.initialization.clone(),
+        domain: original.domain.clone(),
+    };
+    encode_projection(original, projection, writer);
+}
+
+impl Contract {
+    pub(in crate::check) fn into_canonical_bytes(mut self) -> Vec<u8> {
+        let projection = Projection {
+            returned: self.returned.take(),
+            written: std::mem::take(&mut self.written),
+            residency: std::mem::take(&mut self.residency),
+            view_access: self.view_access.take(),
+            initialized: self.initialization.take(),
+            domain: self.domain.take(),
+        };
+        let mut writer = crate::module::codec::Writer::default();
+        encode_projection(&self, projection, &mut writer);
+        writer.0
+    }
+}
+
+fn encode_projection(original: &Contract, projection: Projection, writer: &mut crate::module::codec::Writer) {
+    let Projection {
+        mut returned, mut written, mut residency, mut view_access, mut initialized, mut domain,
+    } = projection;
     let mut normal = bounds::Normalizer::new();
-    let mut returned=original.returned.clone();
-    let mut written=original.written.clone();
-    let mut residency=original.residency.clone();
-    let mut view_access=original.view_access.clone();
-    let mut initialized=original.initialization.clone();
-    let mut domain=original.domain.clone();
     let count = written.len() + 1;
     let mut roots = PublicRoots { parameters: &original.parameters, returned: &mut returned, written: &mut written };
     let normal_slot = slot(&mut normal);
     let models = PublicProjectionHost {
         descriptions: unsafe { bounds::Normalizer::descriptions(normal_slot.cast()) },
-        root: public_root, model: public_model, elements: public_elements, payload: public_payload,
+        root: public_root, owned_model: public_owned_model, dataset_model: public_dataset_model,
+        elements: public_elements, payload: public_payload,
         parameter: public_parameter, registers: public_registers, component: public_component,
         scalar: describe_scalar, input_dataset: describe_input, value: public_value,
         dataset: public_dataset, residency: public_residency,

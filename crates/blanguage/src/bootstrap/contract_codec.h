@@ -119,6 +119,9 @@ struct ContractDataLayoutParameterWriter {cfn<void,address,address> parameter;cf
 
 struct ContractDataLayoutParameterReader {cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> stride;cfn<ReadStatus,address,address> offset;};
 
+// Shared with the C-layout Returned enum used by semantic checking.
+struct ContractReturned { u32 tag; address payload; };
+
 struct ContractReturnedWriter {
     cfn<void,address,address> value;
     cfn<void,address,address> dataset;
