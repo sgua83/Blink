@@ -12,7 +12,8 @@ import blink.windows.process;
 extern "C" void ExitProcess(u32 status) on cpu from "KERNEL32.dll";
 
 result<NativePath,PluginError> select_linker_image(read OpenPlugin package) on cpu {
-    if (!equal_ascii(package.text,package.description.identity,"BlinkLinker")) {
+    if (package.description.schema!=2) { return Err(PluginError::Description(ManifestError::Description())); }
+    if (!equal_ascii(package.text,package.description.identity,"BLinker")) {
         return Err(PluginError::DirectoryIdentity());
     }
     match (select_artifact(package.text,package.description,"host-library","windows-x64")) {
@@ -35,7 +36,7 @@ result<OpenPlugin,PluginError> open_linker() on cpu {
         release_native_path(executable);
         return Err(PluginError::InstallRoot());
     }
-    let manifest=join_ascii(root,"Plugins\\BlinkLinker\\plugin.blplugin");
+    let manifest=join_ascii(root,"Plugins\\BLinker\\plugin.blplugin");
     release_native_path(executable);
     if (manifest.status!=0) { return Err(PluginError::Native(manifest.status)); }
     return open_plugin_file(manifest);
@@ -72,7 +73,7 @@ void native_message(handle output,u32 status) on cpu {
 }
 
 void show_source_error(handle output,HostReadError error) on cpu {
-    message(output,"BlinkLinker plugin.blplugin: ");
+    message(output,"BLinker plugin.blplugin: ");
     if (error.native_code!=0) { native_message(output,error.native_code); }
     else { message(output,"cannot read manifest bytes\n"); }
 }
@@ -83,8 +84,8 @@ void show_plugin_error(handle output,PluginError error) on cpu {
         PluginError::Source(source) { show_source_error(output,source); }
         PluginError::Description(problem) {
             match (problem) {
-                ManifestError::Entry() { message(output,"BlinkLinker requires one Windows x64 library\n"); }
-                ManifestError::Repeated() { message(output,"BlinkLinker requires one Windows x64 library\n"); }
+                ManifestError::Entry() { message(output,"BLinker requires one Windows x64 library\n"); }
+                ManifestError::Repeated() { message(output,"BLinker requires one Windows x64 library\n"); }
                 ManifestError::Description() { message(output,"Invalid Blink plugin description\n"); }
                 ManifestError::Identity() { message(output,"Invalid Blink plugin identity\n"); }
                 ManifestError::Artifacts() { message(output,"Invalid Blink plugin artifact list\n"); }
@@ -92,12 +93,12 @@ void show_plugin_error(handle output,PluginError error) on cpu {
             }
         }
         PluginError::InstallRoot() { message(output,"Blink tool has no installation root\n"); }
-        PluginError::DirectoryIdentity() { message(output,"Expected the BlinkLinker plugin\n"); }
-        PluginError::ArtifactPath() { message(output,"Invalid BlinkLinker DLL path\n"); }
-        PluginError::OutsidePackage() { message(output,"BlinkLinker DLL is outside the plugin directory\n"); }
-        PluginError::Dependency() { message(output,"Missing or invalid BlinkLinker dependency\n"); }
-        PluginError::AmbiguousDependency() { message(output,"BlinkLinker dependency has multiple providers\n"); }
-        PluginError::DependencyVersion() { message(output,"BlinkLinker dependency version differs\n"); }
+        PluginError::DirectoryIdentity() { message(output,"Expected the BLinker plugin\n"); }
+        PluginError::ArtifactPath() { message(output,"Invalid BLinker DLL path\n"); }
+        PluginError::OutsidePackage() { message(output,"BLinker DLL is outside the plugin directory\n"); }
+        PluginError::Dependency() { message(output,"Missing or invalid BLinker dependency\n"); }
+        PluginError::AmbiguousDependency() { message(output,"BLinker dependency has multiple providers\n"); }
+        PluginError::DependencyVersion() { message(output,"BLinker dependency version differs\n"); }
         PluginError::Exists(exists) {
             match (exists) {
                 ExistsError::Query(code) { native_message(output,code); }

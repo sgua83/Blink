@@ -272,6 +272,12 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "host_file" => {
                     &["path_core"]
                 }
+                "plugin_json" => &["unicode_scalar"],
+                "plugin_package" => &["plugin_json", "path_core"],
+                "plugin_paths" => &["plugin_json", "plugin_package", "path_core", "host_file"],
+                "plugin_dependencies" => &["plugin_json", "plugin_package", "plugin_paths", "path_core"],
+                "plugin_inputs" => &["host_file", "ordered_tree", "plugin_json", "plugin_package",
+                    "plugin_paths", "plugin_dependencies", "path_core"],
                 "host_sdk" => {
                     &["path_core", "host_file", "names"]
                 }
@@ -361,6 +367,18 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     "is_token<7>", "is_token<8>", "is_token<9>", "is_token<10>", "is_token<14>",
                     "is_token<16>", "is_token<21>",
                 ];
+            }
+            if name == "plugin_json" {
+                jobs[index].instances = &["equal_ascii<2>", "equal_ascii<4>", "equal_ascii<6>",
+                    "equal_ascii<7>", "equal_ascii<8>", "equal_ascii<9>", "equal_ascii<11>",
+                    "equal_ascii<12>", "equal_ascii<14>", "equal_ascii<18>"];
+            }
+            if name == "plugin_package" {
+                jobs[index].instances = &["select_artifact<12,11>", "select_artifact<14,11>",
+                    "select_artifact<18,11>", "next_artifact<14,11>"];
+            }
+            if name == "plugin_paths" {
+                jobs[index].instances = &["join_ascii<1>", "join_ascii<15>", "join_ascii<31>", "join_ascii<40>"];
             }
             if name == "names" {
                 jobs[index].instances = &[
@@ -460,6 +478,11 @@ const MODULES: &[&str] = &[
     "native_select",
     "entry_contracts",
     "host_file",
+    "plugin_json",
+    "plugin_package",
+    "plugin_paths",
+    "plugin_dependencies",
+    "plugin_inputs",
     "host_sdk",
     "artifact_publish",
     "runtime_report",

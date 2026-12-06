@@ -1440,13 +1440,13 @@ blink --bll scale.blbi -o scale.bll
 
 ### 编译与链接的独立边界
 
-Windows 工具包中的 bin/blink.exe 读取安装根的 Plugins/BlinkLinker/plugin.blplugin，按其声明装入插件中的 BlinkLinker.dll。该包与 GPU 库使用同一 Blink 插件描述标准。
+Windows 工具包中的 bin/blink.exe 读取安装根的 Plugins/BLinker/plugin.blplugin，按其声明装入插件中的 BLinker.dll。该包与 GPU 库使用同一 Blink 插件描述标准。
 
 `bc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>]` 只输出 Windows x64 COFF 目标文件；普通应用默认选择 main，`--program` 选择具体算法入口。目标文件保存已经生成的机器码、SPIR-V、符号、标准地址重定位及必要的原生执行入口和运行库依赖，不保存待编译的实现源码或值IR；独立模块携带其公开.h接口。
 
 `blink <input.obj> [module.obj|library.lib ...] -o <output.exe|output.dll>` 链接已编译对象及模块库：普通应用生成 exe，算法单元生成 DLL 和宿主调用接口。链接器和归档器共用 B 的文件读取，按归档签名辨别实际输入。归档成员和从对象恢复的执行入口共享各自的原输入字节范围，直至最后一个消费者结束。链接选择按实际机器符号引用继续查找显式对象与所需归档成员，并比较实际调用方和提供方的类型、布局、访问及函数事实。选择完成后，PE、MSVC、栈报告和原生 CPU 映像使用选中的物理定义、节、重定位以及各自需要的栈或资源材料。原生 CPU 映像直接接收组合后的机器节、节相对地址及外部导入，供映像编码和原生装入使用。装入按映像中的原 DLL 名和符号名解析外部地址，由代码分配持有实际 DLL 句柄，直至最后一个执行消费者结束。模块资源定义直接消费同一映像已重定位的工厂表，派生 CPU 程序共享所属代码分配。运行时资源目录按根资源、所选模块资源的顺序交接，沿链接布局解释类型与程序索引。原生 CPU 范围入口从装入后的实际展开表取得阶段和后续阶段地址，普通函数按实际符号解析。Windows 展开登记及代码区由同一个执行分配持有。链接可以在没有 B 源码、bc、Cargo 或 rustc 的目录执行。含执行框架的目标文件需要 Visual Studio C++ 本机链接工具和 Windows SDK。本次链接释放自己创建的暂存输入，交回准备、链接或释放中最早发生的错误。MSVC 链接失败时交回本机进程的退出状态、目标路径与诊断。链接器从 Windows 安装注册表读取 SDK 根路径，按数字版本选择实际 SDK 库目录，再将目录交给原生链接工具。文件路径沿 Windows 原生表示传递。算法 DLL 的文件主名用于生成 Rust 绑定，必须能表示为 UTF-8。仅含普通值的应用由 Blink 自有 PE 链接器输出。链接器按选中节、对齐与重定位确定布局，将机器节写入最终 PE 文件位置，再完成地址修正。
 
-编译需要执行框架的应用或算法时，目标文件中保存原生入口和对 BlinkRuntime 的依赖。链接器由同套 SDK 的 Plugins/runtime/BlinkRuntime/plugin.blplugin 取得运行库的预编译归档及 Windows 系统链接输入。更换同合同的运行库可以直接重新链接原目标文件。根应用入口把链接时确定的模块工厂表与错误回调交给运行库。运行库创建本次执行的 Frame，并处理应用失败时的错误报告、Frame 释放和进程退出。算法 DLL 的前缀入口把实际映像、资源工厂和调用参数交给运行库的 C ABI。运行库负责装入所选后端、按程序布局读取 uniform 字段、同步执行和释放句柄；宿主通过生成的 C 或 Rust 接口交接数据与错误缓冲。独立原生模块与模块静态库按后节的明确导入和链接方式组合。`bc check` 与阶段代码导出 `bc build` 保留，不承担最终应用链接；旧的 `build-exe/build-dll` 合并命令已移除。
+编译需要执行框架的应用或算法时，目标文件中保存原生入口和运行库链接标记。链接器由同套 SDK 的 Plugins/runtime/BRuntime/plugin.blplugin 取得运行库的预编译归档及 Windows 系统链接输入。更换同合同的运行库可以直接重新链接原目标文件。根应用入口把链接时确定的模块工厂表与错误回调交给运行库。运行库创建本次执行的 Frame，并处理应用失败时的错误报告、Frame 释放和进程退出。算法 DLL 的前缀入口把实际映像、资源工厂和调用参数交给运行库的 C ABI。运行库负责装入所选后端、按程序布局读取 uniform 字段、同步执行和释放句柄；宿主通过生成的 C 或 Rust 接口交接数据与错误缓冲。独立原生模块与模块静态库按后节的明确导入和链接方式组合。`bc check` 与阶段代码导出 `bc build` 保留，不承担最终应用链接；旧的 `build-exe/build-dll` 合并命令已移除。
 
 `bool println(value)`接受单个当前整数、f32、f64或bool标量。整数使用十进制，bool 使用 `true／false`；f64使用17位有效数字，f32按C数值区域的 `%.9g` 格式输出，最多 9 位有效十进制数字，小数点为 `.`，按数值使用普通或科学计数法并去除末尾无用零。负零保留符号，无穷和 NaN 使用系统 UCRT 的 `inf／nan` 形式（NaN 可以带符号或分类后缀）；文本不保存 NaN 的负载。末尾附加一个 LF，完整写出返回 true，格式化失败、写入失败或部分写出返回 false，不自动重试。参数只求值一次，不使用返回值也保留这次输出。CPU 普通函数与 CPU 计算函数 均可使用；输出是可观察副作用，不能当作纯数值表达式消除，也不承诺 parallel 参与者的输出顺序。GPU／compute 目标报 B260，参数数量、向量等不支持的类型报 B261。
 

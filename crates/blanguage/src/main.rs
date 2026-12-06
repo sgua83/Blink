@@ -233,7 +233,7 @@ fn attach_compiler_devices(compiler: blanguage::Compiler) -> std::io::Result<bla
     let executable = std::env::current_exe()?;
     let root = executable.parent().and_then(Path::parent)
         .ok_or_else(|| io::Error::other("Blink 工具缺少安装根"))?;
-    let descriptor = root.join("Plugins/compiler/BlinkConditionEval/plugin.blplugin");
+    let descriptor = root.join("Plugins/compiler/BConditionEval/plugin.blplugin");
     let image = unsafe { blcompute::gpu_plugin::load(&descriptor, "raw_required::evaluate") }?;
     unsafe { attach(compiler, grants, image) }
 }
@@ -435,7 +435,7 @@ struct Query<'a> {
     source: std::path::PathBuf,
     root: Option<std::path::PathBuf>,
     imports: Vec<std::path::PathBuf>,
-    module_inputs: blink_plugin::ModuleInputs,
+    module_inputs: blanguage::ModuleInputs,
     interfaces: Vec<blanguage::module::CompiledInterface>,
     bytes: Vec<u8>,
     observations: Option<Vec<u8>>,
@@ -967,7 +967,7 @@ struct ObjectCommand<'a> {
     compiler: &'a blanguage::Compiler,
     args: &'a ToolArguments,
     operands: &'a Operands,
-    module_inputs: blink_plugin::ModuleInputs,
+    module_inputs: blanguage::ModuleInputs,
     imports: Vec<blanguage::module::CompiledInterface>,
     result: ObjectCommandResult,
 }
@@ -988,7 +988,7 @@ fn build_object(
 }
 
 fn read_interfaces(
-    modules: &mut blink_plugin::ModuleInputs, path: &Path,
+    modules: &mut blanguage::ModuleInputs, path: &Path,
 ) -> Result<Vec<blanguage::module::CompiledInterface>, Box<dyn std::error::Error>> {
     let mut interfaces = Vec::new();
     for input in modules.expand(path)? {

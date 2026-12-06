@@ -1,12 +1,16 @@
 use crate::source_path::UnitSpan;
 use std::{
+    borrow::Cow,
+    ffi::c_void,
     io,
+    mem::MaybeUninit,
     ops::Deref,
     os::windows::{
         ffi::OsStrExt,
         process::ExitStatusExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
+    ptr,
     process::ExitStatus,
 };
 
@@ -135,7 +139,99 @@ struct HostArtifact {
     contracts: HostFilePart,
 }
 
+#[repr(C)]
+struct PluginInputIssue {
+    kind: u32,
+    detail: u32,
+}
+
+impl PluginInputIssue {
+    fn into_result(self, input: &Path) -> io::Result<()> {
+        let cause = match self.kind {
+            0 => return Ok(()),
+            1 => return Err(io::Error::from_raw_os_error(self.detail as i32)),
+            2 => return Err(host_read_error(HostReadError { kind: self.detail, native_code: 0 })),
+            3 => "Invalid Blink plugin description",
+            4 => "Invalid Blink plugin identity",
+            5 => "Invalid Blink plugin artifacts",
+            6 => "Plugin directory and declared name differ",
+            7 => "The selected artifact must use a relative path and the expected extension",
+            8 => "The selected artifact points outside the plugin directory",
+            9 => "Missing or invalid plugin dependency",
+            10 => "Plugin dependency has multiple providers",
+            11 => "Plugin dependency version differs",
+            12 => "Missing Blink installation root",
+            13 => "Missing Windows x64 runtime artifact",
+            14 => "Repeated Windows x64 runtime artifact",
+            15 => "Cyclic module dependency",
+            16 => "Missing Windows x64 module archive",
+            _ => "Unknown Blink plugin input error",
+        };
+        Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: {cause}", input.display())))
+    }
+}
+
+/// Resolves compiled module archives once per compiler or linker invocation.
+#[derive(Default)]
+#[repr(C)]
+pub struct ModuleInputs {
+    records: *mut c_void,
+    root: u64,
+    count: u64,
+    capacity: u64,
+}
+
+impl ModuleInputs {
+    pub fn expand<'a>(&mut self, input: &'a Path) -> io::Result<Vec<Cow<'a, Path>>> {
+        if input.extension().and_then(|value| value.to_str()) != Some("blplugin") {
+            return Ok(vec![Cow::Borrowed(input)]);
+        }
+        unsafe extern "C" fn accept(context: *mut c_void, path: UnitSpan) {
+            let archives = unsafe { &mut *context.cast::<Vec<PathBuf>>() };
+            archives.push(unsafe { path.to_path() });
+        }
+        let manifest = host_path(input)?;
+        let mut archives: Vec<PathBuf> = Vec::new();
+        let status = unsafe {
+            resolve_module_inputs(self, UnitSpan::of(&manifest[..manifest.len() - 1]),
+                ptr::from_mut(&mut archives).cast(), accept)
+        };
+        status.into_result(input)?;
+        Ok(archives.into_iter().map(Cow::Owned).collect())
+    }
+}
+
+impl Drop for ModuleInputs {
+    fn drop(&mut self) {
+        unsafe { close_module_inputs(self) }
+    }
+}
+
+pub(crate) fn runtime_plugin_inputs(root: &[u16]) -> io::Result<(PathBuf, PathBuf)> {
+    unsafe extern "C" fn accept(context: *mut c_void, archive: UnitSpan, report: UnitSpan) {
+        let inputs = context.cast::<(PathBuf, PathBuf)>();
+        unsafe { inputs.write((archive.to_path(), report.to_path())) };
+    }
+    let mut inputs = MaybeUninit::<(PathBuf, PathBuf)>::uninit();
+    let status = unsafe { resolve_runtime_inputs(UnitSpan::of(root), inputs.as_mut_ptr().cast(), accept) };
+    if status.kind != 0 {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        let root = PathBuf::from(OsString::from_wide(root));
+        status.into_result(&root.join("Plugins/runtime/BRuntime/plugin.blplugin"))?;
+    }
+    // The B reader calls accept exactly once when both artifacts are ready.
+    Ok(unsafe { inputs.assume_init() })
+}
+
 unsafe extern "C" {
+    #[link_name = "bootstrap.plugin_inputs::resolve_module_inputs"]
+    fn resolve_module_inputs(packages: &mut ModuleInputs, manifest: UnitSpan,
+        context: *mut c_void, accept: unsafe extern "C" fn(*mut c_void, UnitSpan)) -> PluginInputIssue;
+    #[link_name = "bootstrap.plugin_inputs::close_module_inputs"]
+    fn close_module_inputs(packages: &mut ModuleInputs);
+    #[link_name = "bootstrap.plugin_inputs::resolve_runtime_inputs"]
+    fn resolve_runtime_inputs(root: UnitSpan, context: *mut c_void,
+        accept: unsafe extern "C" fn(*mut c_void, UnitSpan, UnitSpan)) -> PluginInputIssue;
     #[link_name = "bootstrap.host_file::read_host_file"]
     fn read_host_file(path: *const u16, units: usize) -> HostFileRead;
     #[link_name = "bootstrap.artifact_publish::entry_publication"]

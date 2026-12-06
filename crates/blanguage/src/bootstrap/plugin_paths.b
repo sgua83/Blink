@@ -35,7 +35,7 @@ result<OpenPlugin,PluginError> open_description(UnitSpan directory,JsonText text
         Ok(description) {
             let canonical=canonicalize_path(directory.data,directory.length,address(),0);
             if (canonical.status!=0) { return Err(PluginError::Native(canonical.status)); }
-            if (!equal_units(text,description.identity,leaf_span(native_span(canonical)))) {
+            if (description.schema==2&&!equal_units(text,description.identity,leaf_span(native_span(canonical)))) {
                 release_native_path(canonical);
                 return Err(PluginError::DirectoryIdentity());
             }

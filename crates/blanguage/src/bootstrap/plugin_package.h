@@ -3,6 +3,7 @@ import bootstrap.plugin_json;
 import blink.windows.path_core;
 
 struct PluginDescription {
+    u32 schema;
     JsonValue identity;
     JsonValue version;
     JsonValue artifacts;

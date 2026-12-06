@@ -142,7 +142,7 @@ result<void,PluginError> dependency_fields(read OpenPlugin package,JsonValue req
 
 result<void,PluginError> match_dependency(read OpenPlugin provider,UnitSpan name,
     read OpenPlugin package,JsonValue version) on cpu {
-    if (output_name_order(leaf_span(native_span(provider.directory)),name,1)!=i32(0)) {
+    if (provider.description.schema!=2||output_name_order(leaf_span(native_span(provider.directory)),name,1)!=i32(0)) {
         return Err(PluginError::Dependency());
     }
     if (version.kind==JsonKind::Invalid) { return Ok(); }

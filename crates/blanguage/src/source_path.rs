@@ -6,6 +6,12 @@ use std::{ffi::{OsStr, OsString}, io, mem::MaybeUninit, os::windows::ffi::{OsStr
 pub(crate) struct UnitSpan { data: *const u16, length: u64 }
 impl UnitSpan {
     pub(crate) fn of(units: &[u16]) -> Self { Self { data: units.as_ptr(), length: units.len() as u64 } }
+
+    // The caller guarantees this span belongs to a live UTF-16 path.
+    pub(crate) unsafe fn to_path(self) -> PathBuf {
+        let units = unsafe { std::slice::from_raw_parts(self.data, self.length as usize) };
+        PathBuf::from(OsString::from_wide(units))
+    }
 }
 
 #[repr(C)]

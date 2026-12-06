@@ -6,13 +6,13 @@
 
 `U64Map<V>` 保存 `u64` 键和普通可复制的 `V`。`create<V>()` 创建空映射。`lookup` 交付 `Missing` 或带值的 `Present`。`put` 插入新键或替换已有值，容量耗尽由 `Err` 将拥有的原映射交还调用者。`erase` 删除指定键，采用尾元素填补移除的位置。查找按现有条目扫描。映射通过单一枚举载荷持有 dataset，修改时交接整份拥有载荷。
 
-安装包在 `Plugins/std/BlinkMap` 交付 `u32` 值的原生实例及 B 泛型源码。其它普通值类型可从包内 `SDK/blink/map.b` 用 `--instance` 编译自己的实例。公开声明在 `SDK/blink/map.h`。
+安装包在 `Plugins/std/BMap` 交付 `u32` 值的原生实例及 B 泛型源码。其它普通值类型可从包内 `SDK/blink/map.b` 用 `--instance` 编译自己的实例。公开声明在 `SDK/blink/map.h`。
 
 ## blink.vector
 
 `dot3` 和 `cross3` 计算两个 `float3` 值的点积和叉积。`dot3_many` 对两个等长的 `dataset<float3>` 按相同下标逐项计算点积，将 `f32` 结果写入同长度的输出。B 头保有长度合同。
 
-安装包在 `Plugins/std/BlinkVector` 交付 CPU B 模块库和 Vulkan `VectorDot.bll`。B 应用把包描述交给 `bc --import` 和 `blink`。Vulkan 运行从同一描述选择 `blink.vector::dot3_many`，实际程序和数据布局由 BLL 提供。
+安装包在 `Plugins/std/BVector` 交付 CPU B 模块库和 Vulkan `VectorDot.bll`。B 应用把包描述交给 `bc --import` 和 `blink`。Vulkan 运行从同一描述选择 `blink.vector::dot3_many`，实际程序和数据布局由 BLL 提供。
 
 ## blink.sequence
 

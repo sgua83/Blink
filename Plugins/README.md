@@ -4,34 +4,37 @@ Blink plugins are organized around independently usable functions with their own
 
 | Package | Purpose | Source availability | Current status |
 |---|---|---|---|
-| [BlinkLinker](BlinkLinker/plugin.blplugin) | Links compiled objects and builds native archives | Open source | Windows x64 |
-| [BlinkConditionEval](compiler/BlinkConditionEval/plugin.blplugin) | Evaluates conditions during compilation on authorized GPU devices | Open source | Vulkan |
-| [BlinkRuntime](runtime/BlinkRuntime/plugin.blplugin) | Provides the execution runtime and Windows system library inputs for native linking | Open source | Windows x64 |
+| [BLinker](BLinker/plugin.blplugin) | Links compiled objects and builds native archives | Open source | Windows x64 |
+| [BConditionEval](compiler/BConditionEval/plugin.blplugin) | Evaluates conditions during compilation on authorized GPU devices | Open source | Vulkan |
+| [BRuntime](runtime/BRuntime/plugin.blplugin) | Provides the execution runtime and Windows system library inputs for native linking | Open source | Windows x64 |
 | [DomainBuild](DomainBuild/README.md) | Distributed compilation | Closed source | Planned |
 | [DomainCompute](DomainCompute/README.md) | Distributed native execution | Closed source | Planned |
 | [DomainFoundation](DomainFoundation/README.md) | Integration of the shared BLCluster, BLNode, Supervisor and Admin | Closed source | Planned |
+
+
+Plugin names start with `B`. The declaration, installation directory, and dependency references use the same name.
 
 ## Standard library
 
 The Blink standard library consists of the standard packages in `Plugins/std/`. Each package includes its public B header in `SDK/`. Pass a package manifest to `bc --import` for compilation and to `blink` for linking. Both tools read the required Windows x64 module archives through the declared package dependencies.
 
 ```powershell
-bc -c app.b --import "$blink/Plugins/std/BlinkFileIO/plugin.blplugin" -o app.obj
-blink app.obj "$blink/Plugins/std/BlinkFileIO/plugin.blplugin" -o app.exe
+bc -c app.b --import "$blink/Plugins/std/BFileIO/plugin.blplugin" -o app.obj
+blink app.obj "$blink/Plugins/std/BFileIO/plugin.blplugin" -o app.exe
 ```
 
 | Package | Purpose | Direct package dependencies |
 |---|---|---|
-| [BlinkMap](std/BlinkMap/plugin.blplugin) | An associative map of u64 keys and ordinary copyable values | |
-| [BlinkVector](std/BlinkVector/plugin.blplugin) | Three-dimensional f32 dot and cross products and batched dot products on CPU and Vulkan | |
-| [BlinkSequence](std/BlinkSequence/plugin.blplugin) | Generic dataset sequence operations and the instances used by other standard packages | |
-| [BlinkText](std/BlinkText/plugin.blplugin) | Integer and hexadecimal formatting | |
-| [BlinkUnicode](std/BlinkUnicode/plugin.blplugin) | Unicode encoding, decoding and conversion | BlinkSequence |
-| [BlinkFileIO](std/BlinkFileIO/plugin.blplugin) | Windows file I/O | BlinkSequence, BlinkUnicode |
+| [BMap](std/BMap/plugin.blplugin) | An associative map of u64 keys and ordinary copyable values | |
+| [BVector](std/BVector/plugin.blplugin) | Three-dimensional f32 dot and cross products and batched dot products on CPU and Vulkan | |
+| [BSequence](std/BSequence/plugin.blplugin) | Generic dataset sequence operations and the instances used by other standard packages | |
+| [BText](std/BText/plugin.blplugin) | Integer and hexadecimal formatting | |
+| [BUnicode](std/BUnicode/plugin.blplugin) | Unicode encoding, decoding and conversion | BSequence |
+| [BFileIO](std/BFileIO/plugin.blplugin) | Windows file I/O | BSequence, BUnicode |
 
-The map ships u32 instances and its generic source. Its entry storage uses a linear key search, with deletion filling the slot from the tail. Additional sequence instances compile from `BlinkSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. Standard packages own their source inputs and generic instances in the artifact entries of their manifests. Windows CPU libraries use `Binaries/windows-x64/` and Vulkan GPU libraries use `Binaries/vulkan/`.
+The map ships u32 instances and its generic source. Its entry storage uses a linear key search, with deletion filling the slot from the tail. Additional sequence instances compile from `BSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. Standard packages own their source inputs and generic instances in the artifact entries of their manifests. Windows CPU libraries use `Binaries/windows-x64/` and Vulkan GPU libraries use `Binaries/vulkan/`.
 
-BlinkVector ships the B module archive for B callers, `VectorDot.dll` with its generated C header and import library for native hosts, and `VectorDot.bll` for Vulkan. The DLL and BLL use the same `blink.vector::dot3_many` implementation. Native hosts use the DLL's `VectorDot_create`, `VectorDot_run` and `VectorDot_destroy` entry points. Vulkan callers select the qualified B entry through the package manifest.
+BVector ships the B module archive for B callers, `VectorDot.dll` with its generated C header and import library for native hosts, and `VectorDot.bll` for Vulkan. The DLL and BLL use the same `blink.vector::dot3_many` implementation. Native hosts use the DLL's `VectorDot_create`, `VectorDot_run` and `VectorDot_destroy` entry points. Vulkan callers select the qualified B entry through the package manifest.
 
 ## Domain plugins
 

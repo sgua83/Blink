@@ -518,7 +518,7 @@ mod windows_output {
     }
 
     fn runtime_libraries(sdk: &InstalledSdk) -> Result<Vec<String>> {
-        use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, slice, str};
+        use std::{slice, str};
         #[repr(C)]
         struct ReportPart { data: *const u8, length: usize }
         unsafe extern "C" {
@@ -533,18 +533,10 @@ mod windows_output {
             names.push(word.to_owned());
         }
 
-        let root = PathBuf::from(OsString::from_wide(sdk.root()));
-        let descriptor = root.join("Plugins/runtime/BlinkRuntime/plugin.blplugin");
-        let package = blink_plugin::Package::open(&descriptor)?;
-        let archives = package.named_artifacts("native-runtime", "windows-x64", "lib")?;
-        let reports = package.named_artifacts("system-link-inputs", "windows-x64", "txt")?;
-        let ([archive], [report]) = (archives.as_slice(), reports.as_slice()) else {
-            return Err(format!("{} must declare one Windows runtime archive and its system link inputs", descriptor.display()).into());
-        };
-        archive.bind()?;
-        report.bind()?;
-        let path = archive.path().to_str().ok_or("The BlinkRuntime archive path cannot be encoded as UTF-8")?;
-        let report = std::fs::read_to_string(report.path())?;
+        let (archive, report) = crate::file_bytes::runtime_plugin_inputs(sdk.root())?;
+        let path = archive.to_str().ok_or("The BRuntime archive path cannot be encoded as UTF-8")?;
+        let report_bytes = crate::file_bytes::FileBytes::read_path(&report)?;
+        let report = str::from_utf8(&report_bytes)?;
         let mut names = vec![path.to_owned()];
         let bytes = ReportPart { data: report.as_ptr(), length: report.len() };
         // The B tokenizer lends each word synchronously while the report remains owned here.
@@ -557,7 +549,7 @@ mod windows_output {
         let mut sdk = None;
         let mut runtime = None;
         for archive in objects.iter_mut().filter_map(|object| object.archive.as_mut()) {
-            if let Some(index) = archive.libraries.iter().position(|name| name == crate::object::RUNTIME_PACKAGE) {
+            if let Some(index) = archive.libraries.iter().position(|name| name == crate::object::RUNTIME_LINK_INPUT) {
                 if runtime.is_none() {
                     runtime = Some(runtime_libraries(sdk.insert(InstalledSdk::open()?))?);
                 }

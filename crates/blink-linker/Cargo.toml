@@ -9,5 +9,4 @@ name = "blinklinker"
 crate-type = ["cdylib"]
 
 [dependencies]
-blink-plugin = { path = "../blink-plugin" }
 blanguage = { path = "../blanguage" }

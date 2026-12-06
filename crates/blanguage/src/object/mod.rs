@@ -26,7 +26,8 @@ pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::ReadBuild as CoffBuildInputs;
 pub(crate) use coff::facts::Layout as CodeLayout;
 pub(crate) use archive::{compile as compile_archive, encode_dll_entry, EntryArchive};
-pub(crate) const RUNTIME_PACKAGE: &str = "BlinkRuntime";
+// This name is stored in compiled objects. The linker resolves it through the installed runtime package.
+pub(crate) const RUNTIME_LINK_INPUT: &str = "BlinkRuntime";
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) use archive::InstalledSdk;
 use crate::native::{NativeCode, NativeSymbol};

@@ -160,6 +160,6 @@ pub(crate) fn encode_dll_entry(
 }
 
 pub(crate) fn compile(bytes: super::ObjectBytes, exports: Vec<String>, runtime: bool) -> Archive {
-    let libraries = if runtime { vec![super::RUNTIME_PACKAGE.into()] } else { Vec::new() };
+    let libraries = if runtime { vec![super::RUNTIME_LINK_INPUT.into()] } else { Vec::new() };
     Archive { bytes, libraries, exports, resources: None }
 }

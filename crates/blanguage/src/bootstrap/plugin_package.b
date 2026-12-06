@@ -57,6 +57,7 @@ result<PluginDescription,ManifestError> read_description(JsonText text) on cpu {
     JsonValue missing=JsonValue(JsonKind::Invalid,root.first,root.first);
     JsonValue format=missing;
     JsonValue schema_field=missing;
+    JsonValue id=missing;
     JsonValue name=missing;
     JsonValue author=missing;
     JsonValue version=missing;
@@ -66,6 +67,7 @@ result<PluginDescription,ManifestError> read_description(JsonText text) on cpu {
         let field=next_member(text,at);
         if (equal_ascii(text,field.name,"format")) { format=field.value; }
         else if (equal_ascii(text,field.name,"schema")) { schema_field=field.value; }
+        else if (equal_ascii(text,field.name,"id")) { id=field.value; }
         else if (equal_ascii(text,field.name,"name")) { name=field.value; }
         else if (equal_ascii(text,field.name,"author")) { author=field.value; }
         else if (equal_ascii(text,field.name,"version")) { version=field.value; }
@@ -76,6 +78,17 @@ result<PluginDescription,ManifestError> read_description(JsonText text) on cpu {
 
     match (unsigned_value(text,schema_field)) {
         Ok(schema) {
+            if (schema==1u64) {
+                match (string_units(text,id)) {
+                    Ok(decoded_id) {
+                        let populated=decoded_id.units!=0u64;
+                        release_native_path(decoded_id);
+                        if (!populated) { return Err(ManifestError::Identity()); }
+                        return Ok(PluginDescription(1,id,version,artifacts));
+                    }
+                    Err(code) { return Err(code==8 ? ManifestError::System(code) : ManifestError::Identity()); }
+                }
+            }
             if (schema!=2u64) { return Err(ManifestError::Description()); }
 
             let identity=name;
@@ -103,7 +116,7 @@ result<PluginDescription,ManifestError> read_description(JsonText text) on cpu {
                 }
                 Err(code) { return Err(code==8 ? ManifestError::System(code) : ManifestError::Identity()); }
             }
-            return Ok(PluginDescription(identity,version,artifacts));
+            return Ok(PluginDescription(2,identity,version,artifacts));
         }
         Err(_) { return Err(ManifestError::Description()); }
     }

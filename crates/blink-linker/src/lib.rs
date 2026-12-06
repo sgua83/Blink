@@ -131,7 +131,7 @@ unsafe fn produce(
 }
 
 fn module_inputs<'a>(inputs: &'a [Cow<'_, Path>]) -> std::io::Result<Vec<Cow<'a, Path>>> {
-    let mut modules = blink_plugin::ModuleInputs::default();
+    let mut modules = blanguage::ModuleInputs::default();
     let mut paths = Vec::new();
     for input in inputs {
         paths.extend(modules.expand(input)?);
