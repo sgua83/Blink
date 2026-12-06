@@ -284,7 +284,7 @@ impl Drop for ElementProofs {
 
 pub(super) struct Facts {
     pub(super) scopes: Scopes,
-    pub outputs: Vec<crate::module::domain::Output>,
+    pub outputs: Vec<crate::check::compiled_contract::domain::Output>,
     pub elements: ElementProofs,
 }
 
@@ -350,18 +350,18 @@ pub(super) struct DomainOutputs<'a> {
     context: *const c_void,
     count: usize,
     read: unsafe extern "C" fn(*const c_void, usize) -> DomainOutput,
-    borrow: std::marker::PhantomData<&'a [crate::module::domain::Output]>,
+    borrow: std::marker::PhantomData<&'a [crate::check::compiled_contract::domain::Output]>,
 }
 
 impl<'a> DomainOutputs<'a> {
-    pub(super) fn new(outputs: &'a [crate::module::domain::Output]) -> Self {
+    pub(super) fn new(outputs: &'a [crate::check::compiled_contract::domain::Output]) -> Self {
         Self { context: outputs.as_ptr().cast(), count: outputs.len(), read: read_domain_output,
             borrow: std::marker::PhantomData }
     }
 }
 
 unsafe extern "C" fn read_domain_output(outputs: *const c_void, index: usize) -> DomainOutput {
-    let output = unsafe { &*outputs.cast::<crate::module::domain::Output>().add(index) };
+    let output = unsafe { &*outputs.cast::<crate::check::compiled_contract::domain::Output>().add(index) };
     DomainOutput {
         binding: output.binding, domain: output.domain.unwrap_or_default(),
         fields: output.words.as_ptr(), count: output.words.len(),
@@ -374,7 +374,7 @@ unsafe extern "C" fn initialized_length(context: *const c_void, domain: usize, b
     u32::from(program.same_length(domain, binding))
 }
 
-pub(super) fn initialized(program: &Program, outputs: &[crate::module::domain::Output], binding: usize, word: u32) -> bool {
+pub(super) fn initialized(program: &Program, outputs: &[crate::check::compiled_contract::domain::Output], binding: usize, word: u32) -> bool {
     let count = program.buffers[binding].count;
     unsafe {
         stage_initialized(u32::from(count.is_some()), count.unwrap_or_default(), binding, word,

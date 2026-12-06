@@ -392,7 +392,7 @@ struct ExpandedDomain {
     tail_writes: BTreeMap<usize, BTreeSet<(u32, u32)>>,
     scopes: BTreeMap<usize, RangeContext>,
     calls: Vec<DomainCall>,
-    outputs: Vec<crate::module::domain::Output>,
+    outputs: Vec<crate::check::compiled_contract::domain::Output>,
     elements: prefix::ElementProofs,
 }
 pub(crate) async fn compile_program(
@@ -1274,7 +1274,7 @@ fn promote_stage_access(env:&mut BTreeMap<String,Root>,program:&Program,facts:&p
 
     });
 }
-fn parallel_initialized_outputs(b:&Builder<'_>,outputs:&mut Vec<crate::module::domain::Output>,first:usize,domain:usize,prefix:bool,selection:bool) {
+fn parallel_initialized_outputs(b:&Builder<'_>,outputs:&mut Vec<crate::check::compiled_contract::domain::Output>,first:usize,domain:usize,prefix:bool,selection:bool) {
     let mut control=StageWriteInitFacts{writes:b.writes.len()as u64,appends:b.appends.len()as u64,components:0,binding:0,append_output:0,append_count:0,selected:0,access:0,prefix:u32::from(prefix),selection:u32::from(selection),local:0,known:0};
     let mut writes=b.writes.iter();let mut appends=None;let mut words=Vec::new();let mut binding=0;let mut offset=0;
     run_publish_parallel_initialization(&mut control, |need, part, control| match need {
@@ -1283,10 +1283,10 @@ fn parallel_initialized_outputs(b:&Builder<'_>,outputs:&mut Vec<crate::module::d
         StageWriteInitNeed::Component=>{offset=b.program.buffers[binding].ty.components[part].1;control.local=u32::from(b.initialized.contains(&Position::Element(binding,offset)));},
         StageWriteInitNeed::Known=>control.known=u32::from(prefix::initialized(b.program,&outputs[first..],binding,offset)),
         StageWriteInitNeed::Word=>{words.push(offset);control.selected=words.len()as u64;},
-        StageWriteInitNeed::Emit=>outputs.push(crate::module::domain::Output{binding,domain:Some(domain),words:std::mem::take(&mut words)}),
+        StageWriteInitNeed::Emit=>outputs.push(crate::check::compiled_contract::domain::Output{binding,domain:Some(domain),words:std::mem::take(&mut words)}),
     });
 }
-fn collective_initialized_outputs(program:&Program,stages:&[Stage],outputs:&mut Vec<crate::module::domain::Output>) {
+fn collective_initialized_outputs(program:&Program,stages:&[Stage],outputs:&mut Vec<crate::check::compiled_contract::domain::Output>) {
     let mut control=CollectiveInitFacts{stages:stages.len()as u64,components:0,target:0,source:0,count:0,kind:0,prefix:0,target_word:0,count_word:0,offset:0};
     let mut entries=stages.iter();let mut stage=None;let mut ty=None;let mut words=Vec::new();
     run_publish_collective_initialization(&mut control, |step, part, control| match step.need {
@@ -1306,7 +1306,7 @@ fn collective_initialized_outputs(program:&Program,stages:&[Stage],outputs:&mut 
         },
         CollectiveInitNeed::Component=>control.offset=ty.unwrap().components[part].1,
         CollectiveInitNeed::Word=>words.push(step.word),
-        CollectiveInitNeed::Emit=>{outputs.push(crate::module::domain::Output{binding:step.binding as usize,domain:match step.flags{1=>Some(step.domain as usize),_=>None},words:std::mem::take(&mut words)});ty.take();stage.take();},
+        CollectiveInitNeed::Emit=>{outputs.push(crate::check::compiled_contract::domain::Output{binding:step.binding as usize,domain:match step.flags{1=>Some(step.domain as usize),_=>None},words:std::mem::take(&mut words)});ty.take();stage.take();},
 
     });
 }

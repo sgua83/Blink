@@ -723,7 +723,7 @@ mod prefix_append {
     pub(in crate::check) fn clear_prefix(
         program: &mut Program, env: &BTreeMap<String, Root>, args: &Expressions, d: &Definition,
         span: Span, facts: &mut prefix::Facts, trigger: Option<Arc<SourceSite>>,
-    ) -> Result<crate::module::domain::Output> {
+    ) -> Result<crate::check::compiled_contract::domain::Output> {
         let source = args.source_view();
         let output = unsafe { prefix_output(source.storage(), args.source_slice(), 2) };
         let (target, target_access) = match output.kind {
@@ -761,7 +761,7 @@ mod prefix_append {
             prefix_guarantees: vec![relation], element_guarantees: Vec::new(),
             cross_access: Vec::new(), tiles: Vec::new(),
         });
-        Ok(crate::module::domain::Output { binding, domain: None, words: vec![word] })
+        Ok(crate::check::compiled_contract::domain::Output { binding, domain: None, words: vec![word] })
     }
 
     struct AppendFields<'a, 'w> {

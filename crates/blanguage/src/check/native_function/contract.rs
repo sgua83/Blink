@@ -9,6 +9,53 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod domain {
+    use crate::{ast::Target, ir::*};
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Output {
+        pub binding: usize,
+        pub domain: Option<usize>,
+        pub words: Vec<u32>,
+    }
+    #[derive(Clone)]
+    pub(crate) struct Interface {
+        pub instance: String,
+        pub target: Target,
+        pub buffers: Vec<Buffer>,
+        pub textures: Vec<TextureBinding>,
+        pub write_regions: std::collections::BTreeMap<usize, std::collections::BTreeSet<(u32, u32)>>,
+        pub uniforms: Vec<Uniform>,
+        pub length_requirements: Vec<(usize, usize)>,
+        pub element_requirements: Vec<ElementFact>,
+        pub prefix_guarantees: Vec<PrefixRelation>,
+        pub outputs: Vec<Output>,
+        pub elements: crate::check::ElementProofs,
+    }
+
+    crate::codec::contracts::projected_record!(Output,
+        "bootstrap.contract_codec::contract_write_domain_output", "bootstrap.contract_codec::contract_read_domain_output", {
+            binding: usize,
+            domain: Option<usize>,
+            words: Vec<u32>,
+        });
+
+    crate::codec::contracts::projected_record!(Interface,
+        "bootstrap.contract_codec::contract_write_domain_interface", "bootstrap.contract_codec::contract_read_domain_interface", {
+            instance: String,
+            target: Target,
+            buffers: Vec<Buffer>,
+            textures: Vec<TextureBinding>,
+            write_regions: std::collections::BTreeMap<usize, std::collections::BTreeSet<(u32, u32)>>,
+            uniforms: Vec<Uniform>,
+            length_requirements: Vec<(usize, usize)>,
+            element_requirements: Vec<ElementFact>,
+            prefix_guarantees: Vec<PrefixRelation>,
+            outputs: Vec<Output>,
+            elements: crate::check::ElementProofs,
+        });
+}
+
 #[derive(Clone)]
 pub(crate) struct Contract {
     pub(super) parameters: Vec<CallParameter>,
@@ -21,7 +68,7 @@ pub(crate) struct Contract {
     pub(super) target: Target,
     pub(super) frame: bool,
     pub(super) fallible: bool,
-    pub(super) domain: Option<crate::module::domain::Interface>,
+    pub(super) domain: Option<domain::Interface>,
     pub(super) residency: residency::Contract,
     pub(super) view_access:Option<BTreeSet<view_contracts::Access>>,
     pub(super) initialization:Option<Vec<address::Initialization>>,
@@ -427,7 +474,7 @@ struct Projection {
     residency: residency::Contract,
     view_access: Option<BTreeSet<PublicAccess>>,
     initialized: Option<Vec<address::Initialization>>,
-    domain: Option<crate::module::domain::Interface>,
+    domain: Option<domain::Interface>,
 }
 
 fn encode(original: &Contract, writer: &mut crate::codec::Writer) {
@@ -493,7 +540,7 @@ fn encode_projection(original: &Contract, projection: Projection, writer: &mut c
 }
 
 // 已编译符号的空合同表示没有B函数合同；非空合同由原所有者交接规范身份。
-pub(crate) fn read_function_contract(bytes: &[u8], same_producer: bool) -> crate::module::codec::Result<Vec<u8>> {
+pub(crate) fn read_function_contract(bytes: &[u8], same_producer: bool) -> crate::codec::Result<Vec<u8>> {
     use crate::codec::Decode;
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -621,7 +668,7 @@ const _: () = {
             target: &Target,
             frame: &bool,
             fallible: &bool,
-            domain: &Option<crate::module::domain::Interface>,
+            domain: &Option<domain::Interface>,
             residency: &residency::Contract,
             view_access: &BTreeSet<view_contracts::Access>,
             initialization: &Vec<address::Initialization>,
@@ -650,7 +697,7 @@ const _: () = {
                         returned: contracts::write_value::<Option<Returned>>,
                         written: contracts::write_value::<Vec<Option<Returned>>>,
                         requires: contracts::write_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
-                        domain: contracts::write_value::<Option<crate::module::domain::Interface>>,
+                        domain: contracts::write_value::<Option<domain::Interface>>,
                         residency: contracts::write_value::<residency::Contract>,
                         view_access: contracts::write_value::<BTreeSet<view_contracts::Access>>,
                         initialization: contracts::write_value::<Vec<address::Initialization>>,
@@ -674,7 +721,7 @@ const _: () = {
                 target: <Target as Native>::empty(),
                 frame: <bool as Native>::empty(),
                 fallible: <bool as Native>::empty(),
-                domain: <Option<crate::module::domain::Interface> as Native>::empty(),
+                domain: <Option<domain::Interface> as Native>::empty(),
                 residency: <residency::Contract as Native>::empty(),
                 view_access: Some(<BTreeSet<view_contracts::Access> as Native>::empty()),
                 initialization: Some(<Vec<address::Initialization> as Native>::empty()),
@@ -713,7 +760,7 @@ const _: () = {
                         returned: contracts::read_value::<Option<Returned>>,
                         written: contracts::read_value::<Vec<Option<Returned>>>,
                         requires: contracts::read_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
-                        domain: contracts::read_value::<Option<crate::module::domain::Interface>>,
+                        domain: contracts::read_value::<Option<domain::Interface>>,
                         residency: contracts::read_value::<residency::Contract>,
                         view_access: contracts::read_value::<BTreeSet<view_contracts::Access>>,
                         initialization: contracts::read_value::<Vec<address::Initialization>>,

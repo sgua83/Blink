@@ -2726,7 +2726,7 @@ impl Builder<'_> {
     }
     fn initialize_application_domain(
         &mut self,
-        interface: &crate::module::domain::Interface,
+        interface: &crate::check::compiled_contract::domain::Interface,
         data: &[DataReference],
     ) {
         #[repr(C)]
@@ -4558,12 +4558,12 @@ impl Builder<'_> {
     }
 
     fn require_domain_input_contract(
-        &self, declaration: bool, interface: &crate::module::domain::Interface,
+        &self, declaration: bool, interface: &crate::check::compiled_contract::domain::Interface,
         data: &[DataReference], arguments: &[DomainCallArgument], span: Span,
     ) -> Result<()> {
         struct Check<'a, 'world> {
             builder: &'a Builder<'world>,
-            interface: &'a crate::module::domain::Interface,
+            interface: &'a crate::check::compiled_contract::domain::Interface,
             data: &'a [DataReference],
             arguments: &'a [DomainCallArgument],
             span: Span,

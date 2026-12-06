@@ -4028,7 +4028,7 @@ async fn module_instance(
     {
         let targets = unsafe { world.call(domain_declaration(world, instance, &signature, functions)).await }?;
         if plan.publish != 0 {
-            roots.extend(targets.iter().map(|&target| crate::module::domain::symbol(&instance.name, target)));
+            roots.extend(targets.iter().map(|&target| crate::module::domain_symbol(&instance.name, target)));
         }
         return Ok(());
     }
@@ -4177,8 +4177,8 @@ async fn ensure_domain<'a>(
     functions: &'a mut Module,
     target: Target,
     parameters: Option<&[Param]>,
-) -> Result<&'a crate::module::domain::Interface> {
-    let name = crate::module::domain::symbol(input.name(), target);
+) -> Result<&'a crate::check::compiled_contract::domain::Interface> {
+    let name = crate::module::domain_symbol(input.name(), target);
     if !functions.units.contains_key(&name) {
         if let DomainInput::Declaration { instance, .. } = input
             && instance.definition.compiled.is_some() {
@@ -4208,7 +4208,7 @@ impl Builder<'_> {
         input: DomainInput<'_>,
         target: Target,
         parameters: &[Param],
-    ) -> Result<crate::module::domain::Interface> {
+    ) -> Result<crate::check::compiled_contract::domain::Interface> {
         let interface = unsafe {
             self.world.call(ensure_domain(self.world, input, &mut self.functions, target, Some(parameters))).await
         }?;
@@ -4229,7 +4229,7 @@ impl Builder<'_> {
         self.code.push(Inst::generated(InstKind::Call(Call {
             failure,
             error: None,
-            target: CallTarget::Defined(crate::module::domain::symbol(name, target)),
+            target: CallTarget::Defined(crate::module::domain_symbol(name, target)),
             arguments,
             memory: Vec::new(),
             memory_use,
@@ -4388,7 +4388,7 @@ async fn build_domain(
         },
         DomainInput::Parallel{site,..}=>site.clone().map(GenerationAnchor::Syntax),
     };
-    let mut interface = crate::module::domain::Interface {
+    let mut interface = crate::check::compiled_contract::domain::Interface {
         instance: signature.name.clone(), target,
         buffers: signature.buffers.clone(), textures: signature.textures.clone(), uniforms: signature.uniforms.clone(),
         write_regions: expanded.tail_writes,
@@ -4474,7 +4474,7 @@ async fn build_domain(
         code.push(Inst { source_site: call.source, ..Inst::new(InstKind::Call(Call {
             failure: Some(FailureContinuation::Return),
             error: None,
-            target: CallTarget::Defined(crate::module::domain::symbol(&call.instance.name, target)),
+            target: CallTarget::Defined(crate::module::domain_symbol(&call.instance.name, target)),
             arguments,
             memory: Vec::new(),
             memory_use: None,
@@ -4510,7 +4510,7 @@ async fn build_domain(
     )?;
     interface.outputs.sort();
     interface.outputs.dedup();
-    let name = crate::module::domain::symbol(input.name(), target);
+    let name = crate::module::domain_symbol(input.name(), target);
     let body = ValueCode {
         entry_origin: None,
         generated_origin: Some(Arc::new(GeneratedOrigin {

@@ -708,7 +708,7 @@ pub(super) async fn execute_domain_call(
     let mut elements: Option<Vec<crate::ir::ElementFact>> = None;
     let mut context = None;
     let mut child_path = None;
-    let mut contract: Option<crate::module::domain::Interface> = None;
+    let mut contract: Option<crate::check::compiled_contract::domain::Interface> = None;
     let mut parameters = None;
     let mut bindings: Vec<usize> = Vec::new();
     let mut prefix_guarantees = Vec::new();
@@ -766,7 +766,7 @@ pub(super) async fn execute_domain_call(
                     required.take();
                     use crate::module::codec::Decode;
                     let target = if callee.function.target() == Target::Gpu { Target::Gpu } else { Target::Cpu };
-                    let symbol = crate::module::domain::symbol(&instance.name, target);
+                    let symbol = crate::module::domain_symbol(&instance.name, target);
                     let bytes = callee.compiled.as_ref().unwrap().get(&symbol)
                         .ok_or_else(|| Diagnostic { source: d.source.clone(), span, code: "B270", message: format!("缺少已编译整域入口合同 {symbol}") })?;
                     let decoded = NativeContract::from_bytes(bytes)
