@@ -107,12 +107,18 @@ extern "C" bool query_word_less(address left,address right,address context) on c
     return unsafe_position<usize>(left)<unsafe_position<usize>(right);
 }
 
-void query_terms(address plan,usize root,NodeKind kind,usize list) on cpu {
+void query_terms(address plan,usize root,NodeKind kind,usize list,usize other) on cpu {
+    let nodes=unsafe_position<OrderedTree>(query_nodes(plan)).count;
+    address storage=address_of(unsafe_position<QueryPlan>(plan).seen);
+    while(unsafe_position<TraversalStack>(storage).length<nodes){
+        stack_push(unsafe_position<TraversalStack>(storage),u8(0));
+    }
     address output=query_list_slot(plan,list);
     unsafe_position<TraversalStack>(output).length=0u64;
     address pending=address_of(unsafe_position<QueryPlan>(plan).pending);
     address seen=unsafe_position<QueryPlan>(plan).seen.records;
     query_enqueue(seen,pending,root);
+    if(other!=NO_QUERY_NODE){query_enqueue(seen,pending,other);}
     usize next=0u64;
     while(next<unsafe_position<TraversalStack>(pending).length){
         address rows=unsafe_position<TraversalStack>(pending).records;
@@ -261,11 +267,19 @@ usize query_join_terms(address plan,NodeKind kind,Span terms) on cpu {
     return root;
 }
 
+usize query_canonical_gate(address plan,NodeFields gate) on cpu {
+    if(query_node(plan,gate.first).kind!=gate.kind&&query_node(plan,gate.second).kind!=gate.kind){
+        return query_join(plan,gate.kind,gate.first,gate.second);
+    }
+    query_terms(plan,gate.first,gate.kind,REQUIREMENTS,gate.second);
+    return query_join_terms(plan,gate.kind,query_list(plan,REQUIREMENTS));
+}
+
 struct QueryRoots {usize first;usize second;u32 directions;};
 
-QueryRoots query_comparison(address plan,usize first,usize second,usize count) on cpu {
- query_terms(plan,first,NodeKind::Either,LEFT_TERMS);
- query_terms(plan,second,NodeKind::Either,RIGHT_TERMS);
+QueryRoots query_comparison(address plan,usize first,usize second) on cpu {
+ query_terms(plan,first,NodeKind::Either,LEFT_TERMS,NO_QUERY_NODE);
+ query_terms(plan,second,NodeKind::Either,RIGHT_TERMS,NO_QUERY_NODE);
  Span older=query_list(plan,LEFT_TERMS);Span newer=query_list(plan,RIGHT_TERMS);
  usize narrower=first;
  if(query_subset(older,newer)==0){
@@ -277,14 +291,14 @@ QueryRoots query_comparison(address plan,usize first,usize second,usize count) o
  usize old_at=0u64;
  while(old_at<older.count){
   usize i=old_at;old_at+=1u64;
-  query_terms(plan,word_at(older,i),NodeKind::Both,PATHS+i);
+  query_terms(plan,word_at(older,i),NodeKind::Both,PATHS+i,NO_QUERY_NODE);
  }
  usize new_at=0u64;
  while(new_at<newer.count){
   usize i=new_at;new_at+=1u64;
   usize id=word_at(newer,i);
   if(query_contains(older,id)!=0){continue;}
-  query_terms(plan,id,NodeKind::Both,REQUIREMENTS);
+  query_terms(plan,id,NodeKind::Both,REQUIREMENTS,NO_QUERY_NODE);
   Span requirements=query_list(plan,REQUIREMENTS);
   if(query_contains(requirements,narrower)!=0){continue;}
   u32 covered=0;
@@ -297,17 +311,6 @@ QueryRoots query_comparison(address plan,usize first,usize second,usize count) o
  }
  Span difference=query_list(plan,DELTA);
  if(difference.count==0u64){return QueryRoots(0u64,0u64,0);}
- usize gate_at=0u64;
- while(gate_at<count){
-  usize i=gate_at;gate_at+=1u64;
-  NodeFields node=query_node(plan,i);
-  if(u32(node.kind)>=2){
-   address gates=address_of(unsafe_position<QueryPlan>(plan).gates);
-   QueryGate key=query_gate_key(node,i);
-   OrderedPlace place=ordered_tree_seek(gates,size_of<QueryGateRow>(),address_of(key),c_function(query_gate_order));
-   query_store_gate(gates,place,key);
-  }
- }
  usize delta=query_join_terms(plan,NodeKind::Either,difference);
  if(older.count==1u64){return QueryRoots(delta,narrower,1);}
 
@@ -358,8 +361,8 @@ QueryRoots query_normalize(address plan,usize first,usize second,usize count) on
             if(node.first==node.second){set_word(indices,source,node.first);continue;}
             NodeKind split=node.kind==NodeKind::Both ? NodeKind::Either : NodeKind::Both;
             if(query_node(plan,node.first).kind==split||query_node(plan,node.second).kind==split){
-                query_terms(plan,node.first,split,LEFT_TERMS);
-                query_terms(plan,node.second,split,RIGHT_TERMS);
+                query_terms(plan,node.first,split,LEFT_TERMS,NO_QUERY_NODE);
+                query_terms(plan,node.second,split,RIGHT_TERMS,NO_QUERY_NODE);
                 Span left=query_list(plan,LEFT_TERMS);
                 Span right=query_list(plan,RIGHT_TERMS);
                 if(split==NodeKind::Both){
@@ -373,14 +376,16 @@ QueryRoots query_normalize(address plan,usize first,usize second,usize count) on
                     ? query_atoms_subset(plan,RIGHT_TERMS,LEFT_TERMS) : query_subset(right,left);
                 if(right_subset!=0){set_word(indices,source,node.second);continue;}
             }
-            query_write(plan,source,node);
+            // Synthesized parents follow the canonical children in the same store.
+            set_word(indices,source,query_canonical_gate(plan,node));
+        }else{
+            set_word(indices,source,source);
         }
-        set_word(indices,source,source);
     }
     usize left=word_at(indices,first);
     usize right=word_at(indices,second);
     if(left==right){return QueryRoots(0u64,0u64,0);}
-    return query_comparison(plan,left,right,count);
+    return query_comparison(plan,left,right);
 }
 
 struct PackedQuery { usize first; usize second; };
@@ -450,11 +455,6 @@ extern "C" EquivalenceQuery prepare_equivalence_query(inout OrderedTree nodes,us
     TraversalStack empty=TraversalStack(address(),0u64,0u64);
     OrderedTree empty_tree=OrderedTree(address(),0u64,0u64,0u64);
     QueryPlan plan=QueryPlan(address_of(nodes),empty,empty,empty,empty,array<OrderedTree,2>(empty_tree,empty_tree),empty_tree);
-    usize i=0u64;
-    while(i<count){
-        stack_push(plan.seen,u8(0));
-        i+=1u64;
-    }
     address local=address_of(plan);
     QueryRoots roots=query_normalize(local,first,second,count);
     if(roots.directions==0){
