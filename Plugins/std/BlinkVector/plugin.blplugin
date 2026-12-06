@@ -1,0 +1,50 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BlinkVector",
+  "author": "BLEngine contributors",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BlinkVector.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/vector.b"
+        }
+      ]
+    },
+    {
+      "kind": "algorithm-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/VectorDot.dll",
+      "requires": [],
+      "input": {
+        "source": "blink/vector.b",
+        "program": "dot3_many"
+      },
+      "companions": [
+        "Binaries/windows-x64/VectorDot.abi.h",
+        "Binaries/windows-x64/VectorDot.lib"
+      ]
+    },
+    {
+      "kind": "gpu-image",
+      "target": "vulkan",
+      "path": "Binaries/vulkan/VectorDot.bll",
+      "requires": [],
+      "input": {
+        "source": "blink/vector.b",
+        "program": "dot3_many"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/vector.h",
+      "requires": []
+    }
+  ]
+}

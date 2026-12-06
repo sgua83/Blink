@@ -1,0 +1,43 @@
+{
+    "format":  "blink.plugin",
+    "schema":  2,
+    "name":  "BlinkFileIO",
+    "author":  "BLEngine contributors",
+    "version":  "1.0",
+    "artifacts":  [
+                      {
+                          "kind":  "module-library",
+                          "target":  "windows-x64",
+                          "path":  "Binaries/windows-x64/BlinkFileIO.lib",
+                          "requires":  [
+                                           {
+                                               "name":  "BlinkSequence"
+                                           },
+                                           {
+                                               "name":  "BlinkUnicode"
+                                           }
+                                       ],
+                          "inputs": [
+                            {
+                              "source": "blink/windows/path_core.b"
+                            },
+                            {
+                              "source": "blink/windows/file.b"
+                            }
+                          ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/blink/windows/file.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BlinkSequence"
+                                           },
+                                           {
+                                               "name":  "BlinkUnicode"
+                                           }
+                                       ]
+                      }
+                  ]
+}
