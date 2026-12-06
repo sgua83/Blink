@@ -7,6 +7,7 @@ import bootstrap.call_arguments;
 import bootstrap.branch_refinement;
 import bootstrap.common_facts;
 import bootstrap.proof_origins;
+import bootstrap.proof_columns;
 
 struct PrefixRow {
     u64 domain;
@@ -297,60 +298,45 @@ extern "C" u32 prove_application_element(address requirements,usize at,ElementPr
 extern "C" void proof_element_ranges(ElementProofView proof,address scalar,address output) on cpu;
 extern "C" BitRange proof_element_hull(ElementProofView proof,address scalar) on cpu;
 
-struct ElementProjectionSlots { address ranges; address domains; };
 struct ElementTarget { address ranges; usize count; address domains; };
 struct ElementProjectionHost {
     address context;
     cfn<ElementTarget,address,usize> target;
-    cfn<ElementProjectionSlots,address,usize,usize> prepare;
-    cfn<void,address,usize> nonzero;
 };
+
 extern "C" void project_element_domains(address proof,usize component,address original,
-    ElementProjectionSlots output,ElementProjectionHost host) on cpu
-    requires nonzero(host.target) requires nonzero(host.nonzero);
+    ElementProjectionHost host) on cpu requires nonzero(host.target);
+extern "C" void project_element_facts(address output,address source_proof,address components,
+    usize count,usize width,ElementProjectionHost host) on cpu requires nonzero(host.target);
 
-enum ProofFieldMode:u32 { Assign=0; Forget=1; Reset=2; Select=3; Copy=4; Move=5; Take=6; NumericCopy=7; Conjoin=8; Length=9; };
-struct ProofFieldInput {
-    address origins; address conditions; address ranges; usize range_count;
-    address domains; usize domain_count; address nonzero; usize nonzero_count;
-};
-struct ProofFieldOutput { address origins; address conditions; address ranges; address domains; address nonzero; };
-struct ProofFieldHost {
-    cfn<ProofFieldOutput,address,usize,ProofFieldMode,address> prepare;
-    cfn<ProofFieldInput,address> input;
-    cfn<ProofFieldInput,address> owned;
-    cfn<void,address,usize,address,usize,ProofFieldMode> storage;
-};
-
-extern "C" void project_element_facts(address output,ProofFieldInput original,address components,
-    usize count,usize width,ElementProjectionHost host) on cpu
-    requires nonzero(host.target) requires nonzero(host.prepare) requires nonzero(host.nonzero);
-
-extern "C" void assign_proof_fields(address proof,address fresh,address components,usize count,usize width,
-    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input);
+extern "C" void assign_proof_fields(address proof,address fresh,address components,usize count,usize width) on cpu;
 extern "C" void forget_proof_fields(address proof,address components,usize count,usize width,
-    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.storage);
-extern "C" void copy_proof_fields(address result,address source,ProofFieldHost host) on cpu
-    requires nonzero(host.prepare) requires nonzero(host.input);
+    ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
+extern "C" void copy_proof_fields(address result,address source,ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy);
 extern "C" void select_proof_fields(address output,address source,address components,usize count,usize width,
-    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input) requires nonzero(host.storage);
+    ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy);
 extern "C" void write_element_proof(PrefixFieldTree proofs,usize binding,ElementWriteSpan write,
     address layout,usize width,address fresh,cfn<ElementComponentSpan,address,usize> field,
-    cfn<void,address> initialize,ProofFieldHost host) on cpu requires nonzero(proofs.stride)
-    requires nonzero(field) requires nonzero(initialize) requires nonzero(host.prepare)
-    requires nonzero(host.input) requires nonzero(host.storage);
-
+    ProofStorageRows host) on cpu requires nonzero(proofs.stride) requires nonzero(field)
+    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
 extern "C" void copy_selected_proof_fields(address proof,address source,address components,usize count,usize width,
-    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input) requires nonzero(host.storage);
+    ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy);
 extern "C" void move_proof_fields(address proof,address fresh,address components,usize count,usize width,
-    u32 same_indices,ProofFieldHost host) on cpu
-    requires nonzero(host.prepare) requires nonzero(host.owned) requires nonzero(host.storage);
-extern "C" void copy_numeric_proof_fields(address result,address source,ProofFieldHost host) on cpu
-    requires nonzero(host.prepare) requires nonzero(host.input);
-extern "C" void conjoin_proof_fields(address proof,address source,usize width,ProofFieldHost host) on cpu
-    requires nonzero(host.prepare) requires nonzero(host.input);
-extern "C" void share_proof_length(address proof,address source,ProofFieldHost host) on cpu
-    requires nonzero(host.prepare) requires nonzero(host.input);
+    u32 same_indices,ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
+extern "C" void copy_numeric_proof_fields(address result,address source) on cpu;
+extern "C" void conjoin_proof_fields(address proof,address source,usize width) on cpu;
+extern "C" void share_proof_length(address proof,address source) on cpu;
 
 struct CapturedLengthPair { usize first; usize second; };
 struct CapturedLengthHost {

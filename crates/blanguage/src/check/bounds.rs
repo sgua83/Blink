@@ -453,6 +453,7 @@ impl KnownBits {
     fn shifted(self,left:bool,counts:ScalarRanges)->Option<Self> {known_bits::shifted(self,left,&counts.0)}
 }
 #[derive(Default)]
+#[repr(C)]
 pub(crate) struct Proof {
     // 首项是实际来源，其余是当前路径已经证明相等的快照。
     pub(super) origins: OriginRows,
@@ -485,135 +486,16 @@ impl PartialEq for Proof {
 }
 impl Eq for Proof {}
 
-unsafe extern "C" fn proof_field_input(proof: *const Proof) -> prefix::ProofFieldInput {
-    let proof = unsafe { &*proof };
-    prefix::ProofFieldInput {
-        origins: std::ptr::from_ref(&proof.origins).cast(),
-        conditions: std::ptr::from_ref(&proof.conditions).cast(),
-        ranges: proof.ranges.as_ptr().cast(),
-        range_count: proof.ranges.len(),
-        domains: proof.domains.as_ptr().cast(),
-        domain_count: proof.domains.len(),
-        nonzero: proof.nonzero.as_ptr().cast(),
-        nonzero_count: proof.nonzero.len(),
-    }
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct ProofFieldHost {
+    views: OwnedRows,
+    addresses: OwnedRows,
 }
 
-unsafe extern "C" fn proof_field_owned(proof: *mut Proof) -> prefix::ProofFieldInput {
-    let proof = unsafe { &mut *proof };
-    prefix::ProofFieldInput {
-        origins: std::ptr::from_mut(&mut proof.origins).cast(),
-        conditions: std::ptr::from_mut(&mut proof.conditions).cast(),
-        ranges: proof.ranges.as_mut_ptr().cast(),
-        range_count: proof.ranges.len(),
-        domains: proof.domains.as_mut_ptr().cast(),
-        domain_count: proof.domains.len(),
-        nonzero: proof.nonzero.as_mut_ptr().cast(),
-        nonzero_count: proof.nonzero.len(),
-    }
-}
-
-fn proof_field_output(proof: &mut Proof) -> prefix::ProofFieldOutput {
-    prefix::ProofFieldOutput {
-        origins: std::ptr::from_mut(&mut proof.origins).cast(),
-        conditions: std::ptr::from_mut(&mut proof.conditions).cast(),
-        ranges: proof.ranges.as_mut_ptr().cast(),
-        domains: proof.domains.as_mut_ptr().cast(),
-        nonzero: proof.nonzero.as_mut_ptr().cast(),
-    }
-}
-
-unsafe extern "C" fn prepare_proof_fields(
-    output: *mut Proof, width: usize, mode: prefix::ProofFieldMode, source: *const Proof,
-) -> prefix::ProofFieldOutput {
-    use prefix::ProofFieldMode;
-    let proof = unsafe { &mut *output };
-    match mode {
-        ProofFieldMode::Reset => {
-            let mut views = std::mem::take(&mut proof.views);
-            views.resize_empty(width);
-            *proof = Proof { views, ..Proof::default() };
-            return proof_field_output(proof);
-        }
-        ProofFieldMode::Take => {
-            *proof = std::mem::take(unsafe { &mut *source.cast_mut() });
-            return proof_field_output(proof);
-        }
-        ProofFieldMode::Copy | ProofFieldMode::NumericCopy => {
-            let source = unsafe { &*source };
-            *proof = Proof::default();
-            proof.ranges.resize_empty(source.ranges.len());
-            proof.domains.resize_empty(source.domains.len());
-            proof.nonzero.resize_empty(source.nonzero.len());
-            if matches!(mode, ProofFieldMode::Copy) {
-                proof.views = source.views.clone();
-                proof.addresses = source.addresses.clone();
-            }
-            return proof_field_output(proof);
-        }
-        ProofFieldMode::Length => {
-            proof.ranges.resize_full(proof.ranges.len().max(1));
-            proof.domains.resize_empty(proof.domains.len().max(1));
-            proof.nonzero.resize_empty(proof.nonzero.len().max(1));
-            return proof_field_output(proof);
-        }
-        ProofFieldMode::Move => {
-            proof.views.resize_empty(width);
-            if !proof.addresses.is_empty() || !unsafe { &*source }.addresses.is_empty() {
-                proof.addresses.resize_empty(width);
-            }
-        }
-        ProofFieldMode::Select => {
-            proof.views.resize_empty(width);
-            if !unsafe { &*source }.addresses.is_empty() {
-                proof.addresses.resize_empty(width);
-            }
-        }
-        ProofFieldMode::Forget => {
-            proof.views.resize_empty(width);
-            if !proof.addresses.is_empty() {
-                proof.addresses.resize_empty(width);
-            }
-        }
-        ProofFieldMode::Assign | ProofFieldMode::Conjoin => {}
-    }
-    proof.ranges.resize_full(width);
-    proof.domains.resize_empty(width);
-    proof.nonzero.resize_empty(width);
-    proof_field_output(proof)
-}
-
-unsafe extern "C" fn transfer_proof_storage(
-    output: *mut Proof, index: usize, source: *const Proof, component: usize, mode: prefix::ProofFieldMode,
-) {
-    // B borrows the numerical columns while this callback only changes the typed storage columns.
-    let addresses = unsafe { &mut *std::ptr::addr_of_mut!((*output).addresses) };
-    if matches!(mode, prefix::ProofFieldMode::Move) {
-        let source = source.cast_mut();
-        let src_views = unsafe { &mut *std::ptr::addr_of_mut!((*source).views) };
-        let dst_views = unsafe { &mut *std::ptr::addr_of_mut!((*output).views) };
-        dst_views[index] = src_views.get_mut(component).map(std::mem::take).unwrap_or_default();
-        if !addresses.is_empty() {
-            let src_addresses = unsafe { &mut *std::ptr::addr_of_mut!((*source).addresses) };
-            addresses[index] = src_addresses.get_mut(component).and_then(Option::take);
-        }
-    } else if matches!(mode, prefix::ProofFieldMode::Select) {
-        let source = unsafe { &*source };
-        let views = unsafe { &mut *std::ptr::addr_of_mut!((*output).views) };
-        views[index] = source.view_borrow(component);
-        if !addresses.is_empty() {
-            addresses[index] = source.addresses.get(component).cloned().flatten();
-        }
-    } else if !addresses.is_empty() {
-        addresses[index] = None;
-    }
-}
-
-pub(super) const PROOF_FIELD_HOST: prefix::ProofFieldHost = prefix::ProofFieldHost {
-    prepare: prepare_proof_fields,
-    input: proof_field_input,
-    owned: proof_field_owned,
-    storage: transfer_proof_storage,
+pub(super) const PROOF_FIELD_HOST: ProofFieldHost = ProofFieldHost {
+    views: OwnedRows::of::<view::Borrow>(),
+    addresses: OwnedRows::of::<Option<address::Identity>>(),
 };
 
 struct ElementTargetInput<F> {
@@ -629,25 +511,6 @@ unsafe extern "C" fn resolve_element_target<F: Fn(usize) -> Proof>(context: *mut
     let domains = input.current.domains.first_mut()
         .map_or(std::ptr::null_mut(), |domains| std::ptr::from_mut(domains).cast());
     prefix::ElementTarget { ranges, count, domains }
-}
-
-unsafe extern "C" fn prepare_element_projection(
-    proof: *mut Proof, ranges: usize, domains: usize,
-) -> prefix::ElementProjectionSlots {
-    let proof = unsafe { &mut *proof };
-    proof.ranges.resize_empty(ranges);
-    proof.domains.resize_empty(domains);
-    prefix::ElementProjectionSlots {
-        ranges: proof.ranges.as_mut_ptr().cast(),
-        domains: proof.domains.as_mut_ptr().cast(),
-    }
-}
-
-unsafe extern "C" fn element_projection_nonzero(proof: *mut Proof, component: usize) {
-    // The other two columns are still borrowed by the native projection.
-    let nonzero = unsafe { &mut *std::ptr::addr_of_mut!((*proof).nonzero) };
-    nonzero.resize_empty(nonzero.len().max(component + 1));
-    nonzero[component] = true;
 }
 
 impl Proof {
@@ -670,12 +533,10 @@ impl Proof {
         let (components, count, width) =
             selection.map_or((std::ptr::null(), 0, 0), |(fields, width)| (fields.as_ptr(), fields.len(), width));
         unsafe {
-            prefix::project_element_facts(&mut facts, proof_field_input(self), components, count, width,
+            prefix::project_element_facts(&mut facts, self, components, count, width,
                 prefix::ElementProjectionHost {
                     context: std::ptr::from_mut(&mut input).cast(),
                     target: resolve_element_target::<F>,
-                    prepare: prepare_element_projection,
-                    nonzero: element_projection_nonzero,
                 });
         }
         facts
@@ -684,18 +545,10 @@ impl Proof {
     fn apply_element_domains<F: Fn(usize) -> Self>(&mut self, component: usize, domains: &Domains, target: F) {
         let mut input = ElementTargetInput { resolve: target, current: Self::default() };
         let proof = std::ptr::from_mut(self);
-        let output = unsafe {
-            prefix::ElementProjectionSlots {
-                ranges: (*proof).ranges.as_mut_ptr().add(component).cast(),
-                domains: (*proof).domains.as_mut_ptr().add(component).cast(),
-            }
-        };
         unsafe {
-            prefix::project_element_domains(proof, component, domains, output, prefix::ElementProjectionHost {
+            prefix::project_element_domains(proof, component, domains, prefix::ElementProjectionHost {
                 context: std::ptr::from_mut(&mut input).cast(),
                 target: resolve_element_target::<F>,
-                prepare: prepare_element_projection,
-                nonzero: element_projection_nonzero,
             });
         }
     }
@@ -755,19 +608,19 @@ impl Proof {
     }
 
     pub(super) fn assign_elements(&mut self, components: &[usize], width: usize, fresh: &Self) {
-        unsafe { prefix::assign_proof_fields(self, fresh, components.as_ptr(), components.len(), width, PROOF_FIELD_HOST) };
+        unsafe { prefix::assign_proof_fields(self, fresh, components.as_ptr(), components.len(), width) };
     }
     pub(super) fn constrain_common_ranges(&mut self, other: &Self, width: usize) {
-        unsafe { prefix::conjoin_proof_fields(self, other, width, PROOF_FIELD_HOST) };
+        unsafe { prefix::conjoin_proof_fields(self, other, width) };
     }
 
     pub(super) fn assume_same_length(&mut self, other: &Self) {
-        unsafe { prefix::share_proof_length(self, other, PROOF_FIELD_HOST) };
+        unsafe { prefix::share_proof_length(self, other) };
     }
     pub(super) fn borrow_state(&self)->Self {Self{views:self.views.clone(),..Self::default()}}
     pub(super) fn numeric_facts(&self) -> Self {
         let mut result = Self::default();
-        unsafe { prefix::copy_numeric_proof_fields(&mut result, self, PROOF_FIELD_HOST) };
+        unsafe { prefix::copy_numeric_proof_fields(&mut result, self) };
         result
     }
     pub(super) fn typed_view_borrow(&self,ty:&Ty)->view::Borrow {view_contracts::components(ty).into_iter().filter_map(|component|self.views.get(component)).fold(view::Borrow::default(),|mut all,value|{all.union(value);all})}

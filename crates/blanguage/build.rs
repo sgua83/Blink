@@ -224,7 +224,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "scalar_fold" => &["builtin_type", "scalar_ranges", "fact_key", "proof_facts", "ordered_tree", "proof_range_storage", "scalar_values", "integer_ranges", "known_bits", "float_ranges"],
                 "proof_ranges" => &["scalar_ranges", "proof_columns", "proof_range_storage"],
                 "branch_refinement" => &["proof_facts", "proof_origins", "fact_key", "output_bindings", "scalar_fold", "builtin_type", "scalar_ranges", "condition_slots", "clause_storage", "proof_ranges", "ordered_tree", "scalar_values", "proof_range_storage", "condition_required_evaluate"],
-                "prefix_facts" => &["proof_facts", "common_facts", "proof_origins", "shared_type_layout", "type_layout", "names", "clause_storage", "fact_key", "scalar_fold", "scalar_ranges", "condition_slots", "branch_refinement", "ordered_tree", "scalar_values", "proof_range_storage", "known_bits"],
+                "prefix_facts" => &["proof_facts", "common_facts", "proof_origins", "shared_type_layout", "type_layout", "names", "clause_storage", "fact_key", "scalar_fold", "scalar_ranges", "condition_slots", "branch_refinement", "ordered_tree", "scalar_values", "proof_range_storage", "proof_ranges", "proof_columns", "known_bits"],
                 "ownership_position" => &["fact_key"],
                 "ownership_projection" => &["numeric_literal"],
                 "ownership_presence" => &["ownership_position", "fact_key", "clause_storage", "proof_facts", "ordered_tree"],

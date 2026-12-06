@@ -1,4 +1,5 @@
 //! 函数类型作用域持有域关系与真实完成效果；模块只交接原输入／输出能力。
+use super::bounds::ProofFieldHost;
 use super::*;
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -153,43 +154,10 @@ unsafe extern "C" fn element_component(layout: *const Ty, index: usize) -> Eleme
 }
 
 
-#[repr(u32)]
-pub(super) enum ProofFieldMode { Assign, Forget, Reset, Select, Copy, Move, Take, NumericCopy, Conjoin, Length }
-
-#[repr(C)]
-pub(super) struct ProofFieldInput {
-    pub(super) origins: *const c_void,
-    pub(super) conditions: *const c_void,
-    pub(super) ranges: *const c_void,
-    pub(super) range_count: usize,
-    pub(super) domains: *const c_void,
-    pub(super) domain_count: usize,
-    pub(super) nonzero: *const c_void,
-    pub(super) nonzero_count: usize,
-}
-
-#[repr(C)]
-pub(super) struct ProofFieldOutput {
-    pub(super) origins: *mut c_void,
-    pub(super) conditions: *mut c_void,
-    pub(super) ranges: *mut c_void,
-    pub(super) domains: *mut c_void,
-    pub(super) nonzero: *mut c_void,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct ProofFieldHost {
-    pub(super) prepare: unsafe extern "C" fn(*mut bounds::Proof, usize, ProofFieldMode, *const bounds::Proof) -> ProofFieldOutput,
-    pub(super) input: unsafe extern "C" fn(*const bounds::Proof) -> ProofFieldInput,
-    pub(super) owned: unsafe extern "C" fn(*mut bounds::Proof) -> ProofFieldInput,
-    pub(super) storage: unsafe extern "C" fn(*mut bounds::Proof, usize, *const bounds::Proof, usize, ProofFieldMode),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::assign_proof_fields"]
     pub(super) fn assign_proof_fields(proof: &mut bounds::Proof, fresh: &bounds::Proof, components: *const usize,
-        count: usize, width: usize, host: ProofFieldHost);
+        count: usize, width: usize);
     #[link_name = "bootstrap.prefix_facts::forget_proof_fields"]
     pub(super) fn forget_proof_fields(proof: &mut bounds::Proof, components: *const usize, count: usize,
         width: usize, host: ProofFieldHost);
@@ -205,15 +173,15 @@ unsafe extern "C" {
     pub(super) fn copy_selected_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof,
         components: *const usize, count: usize, width: usize, host: ProofFieldHost);
     #[link_name = "bootstrap.prefix_facts::copy_numeric_proof_fields"]
-    pub(super) fn copy_numeric_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, host: ProofFieldHost);
+    pub(super) fn copy_numeric_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof);
     #[link_name = "bootstrap.prefix_facts::conjoin_proof_fields"]
-    pub(super) fn conjoin_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, width: usize, host: ProofFieldHost);
+    pub(super) fn conjoin_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, width: usize);
     #[link_name = "bootstrap.prefix_facts::share_proof_length"]
-    pub(super) fn share_proof_length(output: &mut bounds::Proof, source: &bounds::Proof, host: ProofFieldHost);
+    pub(super) fn share_proof_length(output: &mut bounds::Proof, source: &bounds::Proof);
     #[link_name = "bootstrap.prefix_facts::write_element_proof"]
     fn write_element_proof(proofs: ElementProofTree, binding: usize, write: ElementWriteSpan, layout: *const Ty, width: usize,
         fresh: *const bounds::Proof, field: unsafe extern "C" fn(*const Ty, usize) -> ElementComponentSpan,
-        initialize: unsafe extern "C" fn(*mut bounds::Proof), host: ProofFieldHost);
+        host: ProofFieldHost);
 }
 
 impl ElementProofs {
@@ -313,7 +281,7 @@ impl Facts {
         let fresh = output.map_or(std::ptr::null(), std::ptr::from_ref);
         unsafe {
             write_element_proof(tree, binding, ElementWriteSpan { first: start, last: end }, ty,
-                ty.components.len(), fresh, element_component, initialize_element_proof, bounds::PROOF_FIELD_HOST);
+                ty.components.len(), fresh, element_component, bounds::PROOF_FIELD_HOST);
             invalidate_relations(self.scopes.0, binding as u64, start, end);
         }
     }
@@ -886,12 +854,6 @@ pub(super) struct ElementProofView {
 }
 
 #[repr(C)]
-pub(super) struct ElementProjectionSlots {
-    pub(super) ranges: *mut c_void,
-    pub(super) domains: *mut c_void,
-}
-
-#[repr(C)]
 pub(super) struct ElementTarget {
     pub(super) ranges: *const crate::ir::scalar_ranges::BitRange,
     pub(super) count: usize,
@@ -902,8 +864,6 @@ pub(super) struct ElementTarget {
 pub(super) struct ElementProjectionHost {
     pub(super) context: *mut c_void,
     pub(super) target: unsafe extern "C" fn(*mut c_void, usize) -> ElementTarget,
-    pub(super) prepare: unsafe extern "C" fn(*mut bounds::Proof, usize, usize) -> ElementProjectionSlots,
-    pub(super) nonzero: unsafe extern "C" fn(*mut bounds::Proof, usize),
 }
 
 #[repr(C)]
@@ -971,10 +931,10 @@ unsafe extern "C" {
     fn proof_element_hull(proof: ElementProofView, scalar: &Scalar) -> crate::ir::scalar_ranges::BitRange;
     #[link_name = "bootstrap.prefix_facts::project_element_domains"]
     pub(super) fn project_element_domains(proof: *mut bounds::Proof, component: usize,
-        original: *const bounds::domain_store::Domains, output: ElementProjectionSlots,
+        original: *const bounds::domain_store::Domains,
         host: ElementProjectionHost);
     #[link_name = "bootstrap.prefix_facts::project_element_facts"]
-    pub(super) fn project_element_facts(proof: *mut bounds::Proof, original: ProofFieldInput,
+    pub(super) fn project_element_facts(proof: *mut bounds::Proof, original: &bounds::Proof,
         components: *const usize, count: usize, width: usize, host: ElementProjectionHost);
 }
 

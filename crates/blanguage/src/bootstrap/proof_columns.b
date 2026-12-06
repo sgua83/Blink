@@ -47,6 +47,23 @@ void proof_column_release_storage(address owner) on cpu {
     unsafe_position<ProofColumn>(owner) = ProofColumn(address(), 0u64, 0u64);
 }
 
+ProofRecordColumns proof_record_columns(address proof) on cpu {
+    return ProofRecordColumns(
+        address_of(unsafe_position<ProofRecord>(proof).origins),
+        address_of(unsafe_position<ProofRecord>(proof).conditions),
+        address_of(unsafe_position<ProofRecord>(proof).ranges),
+        address_of(unsafe_position<ProofRecord>(proof).nonzero),
+        address_of(unsafe_position<ProofRecord>(proof).domains),
+        address_of(unsafe_position<ProofRecord>(proof).views),
+        address_of(unsafe_position<ProofRecord>(proof).addresses));
+}
+
+void initialize_proof_record(address proof) on cpu {
+    let tree = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let column = ProofColumn(address(), 0u64, 0u64);
+    unsafe_position<ProofRecord>(proof) = ProofRecord(tree, tree, column, column, column, column, column);
+}
+
 address proof_column_domain(address rows, usize component) on cpu {
     return proof_column_position(rows, component, size_of<OrderedTree>());
 }
@@ -166,6 +183,25 @@ void proof_owned_column_reset_row(address owner, usize component, ProofOwnedRows
         let row = proof_column_position(column.rows, component, rows.stride);
         rows.drop(row);
         rows.empty(row);
+    }
+}
+
+void proof_owned_column_replace_row(address owner, usize component, address output, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.copy) requires nonzero(rows.empty) requires nonzero(rows.drop) {
+    rows.drop(output);
+    proof_owned_column_copy_row(owner, component, output, rows);
+}
+
+void proof_owned_column_move_row(address owner, usize component, address output, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop) {
+    let column = unsafe_position<ProofColumn>(owner);
+    rows.drop(output);
+    if (component < column.count) {
+        let original = proof_column_position(column.rows, component, rows.stride);
+        RtlMoveMemory(output, original, rows.stride);
+        rows.empty(original);
+    } else {
+        rows.empty(output);
     }
 }
 

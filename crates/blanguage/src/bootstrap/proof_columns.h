@@ -1,6 +1,31 @@
 module bootstrap.proof_columns;
+import bootstrap.ordered_tree;
 
 struct ProofColumn { address rows; usize count; usize capacity; };
+// The compiler borrows the original columns and keeps their ownership in this record.
+struct ProofRecord {
+    OrderedTree origins;
+    OrderedTree conditions;
+    ProofColumn ranges;
+    ProofColumn nonzero;
+    ProofColumn domains;
+    ProofColumn views;
+    ProofColumn addresses;
+};
+
+struct ProofRecordColumns {
+    address origins;
+    address conditions;
+    address ranges;
+    address nonzero;
+    address domains;
+    address views;
+    address addresses;
+};
+
+ProofRecordColumns proof_record_columns(address proof) on cpu;
+void initialize_proof_record(address proof) on cpu;
+
 enum ProofColumnKind:u32 { Nonzero=0; Domains=1; };
 
 extern "C" void proof_column_reserve(address owner, usize width, usize stride) on cpu requires nonzero(stride);
@@ -21,6 +46,8 @@ struct ProofOwnedRows {
     cfn<void,address> drop;
 };
 
+struct ProofStorageRows { ProofOwnedRows views; ProofOwnedRows addresses; };
+
 extern "C" void proof_owned_column_resize(address owner, usize width, ProofOwnedRows rows) on cpu
     requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop);
 extern "C" void proof_owned_column_copy(address source, address output, ProofOwnedRows rows) on cpu
@@ -28,6 +55,10 @@ extern "C" void proof_owned_column_copy(address source, address output, ProofOwn
 void proof_owned_column_copy_row(address owner, usize component, address output, ProofOwnedRows rows) on cpu
     requires nonzero(rows.stride) requires nonzero(rows.copy) requires nonzero(rows.empty);
 void proof_owned_column_reset_row(address owner, usize component, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop);
+void proof_owned_column_replace_row(address owner, usize component, address output, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.copy) requires nonzero(rows.empty) requires nonzero(rows.drop);
+void proof_owned_column_move_row(address owner, usize component, address output, ProofOwnedRows rows) on cpu
     requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop);
 extern "C" void proof_owned_column_repeat(address output, address source, usize width, ProofOwnedRows rows) on cpu
     requires nonzero(rows.stride) requires nonzero(rows.copy);
