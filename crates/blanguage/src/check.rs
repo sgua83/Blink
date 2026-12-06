@@ -23,13 +23,16 @@ mod contracts;
 use call_arguments as cooperative;
 mod effects;
 pub(crate) mod external;
+#[path = "check/native_function/contract.rs"]
+mod compiled_contract;
+pub(crate) use compiled_contract::{Contract as NativeContract, compiled_task_signature, read_function_contract};
 mod native_function;
 mod residency;
 pub(crate) use native_function::{
-    BoundModuleInstances, Contract as NativeContract, ModuleBinding, ModuleInstanceArguments, ModulePlan, ModuleRange, ModuleViews, ViewDependency,
+    BoundModuleInstances, ModuleBinding, ModuleInstanceArguments, ModulePlan, ModuleRange, ModuleViews, ViewDependency,
     bind_module_instance,
     bind_module_instances, check_domain, compile_module as compile_native_module, finish_module_views, prepare_module_views,
-    compiled_task_signature, module_bindings, module_instance_arguments,
+    module_bindings, module_instance_arguments,
 };
 mod flow;
 mod operators;
@@ -3167,21 +3170,6 @@ async fn kernel_parameters<'a>(
 
 
 
-
-// 已编译符号的空合同表示没有B函数合同；非空合同由原所有者交接规范身份。
-pub(crate) fn read_function_contract(bytes: &[u8], same_producer: bool) -> crate::module::codec::Result<Vec<u8>> {
-    use crate::module::codec::Decode;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let contract = native_function::Contract::from_bytes(bytes)?;
-    if same_producer {
-        drop(contract);
-        Ok(bytes.to_vec())
-    } else {
-        Ok(contract.into_canonical_bytes())
-    }
-}
 
 // Physical construction for the original public contract wire.
 crate::codec::contracts::codec!(Value);

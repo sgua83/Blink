@@ -1,5 +1,6 @@
 //! 普通 CPU 函数拥有独立调用帧；编译中的符号声明截断递归展开。
 use super::*;
+use super::compiled_contract::Contract;
 use cooperative::Argument;
 use returns::Returned;
 use std::{collections::{btree_map, btree_set}, ffi::c_void, ptr};
@@ -719,23 +720,6 @@ impl Module {
         true
     }
 }
-#[derive(Clone)]
-pub(crate) struct Contract {
-    parameters: Vec<CallParameter>,
-    result: Option<Ty>,
-    inputs: Vec<Reg>,
-    element_inputs:BTreeMap<residency::Input,(usize,usize)>,
-    returned: Option<Returned>,
-    pub(super) written: Vec<Option<Returned>>,
-    requires: BTreeSet<(ContractKind, ContractPredicate)>,
-    target: Target,
-    frame: bool,
-    fallible: bool,
-    pub(super) domain: Option<crate::module::domain::Interface>,
-    residency: residency::Contract,
-    view_access:Option<BTreeSet<view_contracts::Access>>,
-    initialization:Option<Vec<address::Initialization>>,
-}
 impl Contract {
     fn residency_dependencies(&self) -> BTreeSet<String> {
         residency::dependencies(&self.residency, self.returned.iter().chain(self.written.iter().flatten()))
@@ -758,20 +742,6 @@ impl Contract {
     }
 }
 
-
-mod contract;
-
-
-pub(crate) fn compiled_task_signature(bytes:&[u8]) -> std::result::Result<(Vec<CallParameter>,Option<Ty>,bool),&'static str> {
-    use crate::module::codec::Decode;
-    let mut contract=Contract::from_bytes(bytes).map_err(|_|"invalid compiled ordinary worker contract")?;
-    if !contract.frame
-        && matches!(contract.parameters.first().map(|parameter|&parameter.kind),Some(CallParameterKind::Value(ty)) if ty.name=="__blink_frame")
-    {
-        contract.parameters.remove(0);
-    }
-    Ok((contract.parameters,contract.result,contract.fallible))
-}
 
 pub(super) struct Unit {
     context: Option<CheckedContext>,
@@ -4678,222 +4648,6 @@ fn emit_domain_part(
     });
     Ok(())
 }
-
-// Physical construction for the original public contract wire.
-crate::codec::contracts::codec!(Contract);
-
-const _: () = {
-    use crate::codec::ReadStatus;
-    use crate::codec::contracts::{
-        self, Bytes, Native, Read as ReadCallback, Slot, Write as WriteCallback,
-    };
-
-    #[repr(C)]
-    struct Fields {
-        parameters: Slot,
-        result: Slot,
-        element_inputs: Slot,
-        returned: Slot,
-        written: Slot,
-        requires: Slot,
-        domain: Slot,
-        residency: Slot,
-        view_access: Slot,
-        initialization: Slot,
-    }
-
-    #[repr(C)]
-    struct Registers {
-        values: *const Reg,
-        count: usize,
-    }
-
-    #[repr(C)]
-    struct InputRegisters {
-        owner: Slot,
-        count: usize,
-    }
-
-    #[repr(C)]
-    struct Entry {
-        target: Target,
-        frame: u8,
-        fallible: u8,
-    }
-
-    #[repr(C)]
-    struct Writer {
-        parameters: WriteCallback,
-        result: WriteCallback,
-        element_inputs: WriteCallback,
-        returned: WriteCallback,
-        written: WriteCallback,
-        requires: WriteCallback,
-        domain: WriteCallback,
-        residency: WriteCallback,
-        view_access: WriteCallback,
-        initialization: WriteCallback,
-    }
-
-    #[repr(C)]
-    struct Reader {
-        parameters: ReadCallback,
-        result: ReadCallback,
-        element_inputs: ReadCallback,
-        returned: ReadCallback,
-        written: ReadCallback,
-        requires: ReadCallback,
-        domain: ReadCallback,
-        residency: ReadCallback,
-        view_access: ReadCallback,
-        initialization: ReadCallback,
-        reserve_inputs: unsafe extern "C" fn(Slot, usize) -> *mut Reg,
-    }
-
-    type Append = unsafe extern "C" fn(Slot, *const u8, usize);
-
-    unsafe extern "C" fn reserve_inputs(output: Slot, count: usize) -> *mut Reg {
-        let registers = unsafe { &mut *output.cast::<Vec<Reg>>() };
-        registers.reserve_exact(count);
-        registers.as_mut_ptr()
-    }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.contract_codec::contract_write_ordinary_contract"]
-        fn write(output: Slot, fields: Fields, inputs: Registers, entry: Entry, host: Writer, append: Append);
-
-        #[link_name = "bootstrap.contract_codec::contract_read_ordinary_contract"]
-        fn read(
-            context: Slot, input: Bytes, position: *mut usize, fields: Fields,
-            registrations: &mut InputRegisters, entry: &mut Entry, host: Reader,
-        ) -> ReadStatus;
-    }
-
-    impl Contract {
-        pub(super) unsafe fn write_public(
-            output: *mut crate::codec::Writer,
-            parameters: &Vec<CallParameter>,
-            result: &Option<Ty>,
-            inputs: &[Reg],
-            element_inputs: &BTreeMap<residency::Input, (usize, usize)>,
-            returned: &Option<Returned>,
-            written: &Vec<Option<Returned>>,
-            requires: &BTreeSet<(ContractKind, ContractPredicate)>,
-            target: &Target,
-            frame: &bool,
-            fallible: &bool,
-            domain: &Option<crate::module::domain::Interface>,
-            residency: &residency::Contract,
-            view_access: &BTreeSet<view_contracts::Access>,
-            initialization: &Vec<address::Initialization>,
-        ) {
-            unsafe {
-                write(
-                    output.cast(),
-                    Fields {
-                        parameters: contracts::address(parameters).cast_mut(),
-                        result: contracts::address(result).cast_mut(),
-                        element_inputs: contracts::address(element_inputs).cast_mut(),
-                        returned: contracts::address(returned).cast_mut(),
-                        written: contracts::address(written).cast_mut(),
-                        requires: contracts::address(requires).cast_mut(),
-                        domain: contracts::address(domain).cast_mut(),
-                        residency: contracts::address(residency).cast_mut(),
-                        view_access: contracts::address(view_access).cast_mut(),
-                        initialization: contracts::address(initialization).cast_mut(),
-                    },
-                    Registers { values: inputs.as_ptr(), count: inputs.len() },
-                    Entry { target: *target, frame: u8::from(*frame), fallible: u8::from(*fallible) },
-                    Writer {
-                        parameters: contracts::write_value::<Vec<CallParameter>>,
-                        result: contracts::write_value::<Option<Ty>>,
-                        element_inputs: contracts::write_value::<BTreeMap<residency::Input, (usize, usize)>>,
-                        returned: contracts::write_value::<Option<Returned>>,
-                        written: contracts::write_value::<Vec<Option<Returned>>>,
-                        requires: contracts::write_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
-                        domain: contracts::write_value::<Option<crate::module::domain::Interface>>,
-                        residency: contracts::write_value::<residency::Contract>,
-                        view_access: contracts::write_value::<BTreeSet<view_contracts::Access>>,
-                        initialization: contracts::write_value::<Vec<address::Initialization>>,
-                    },
-                    contracts::append,
-                )
-            }
-        }
-    }
-
-    impl Native for Contract {
-        fn empty() -> Self {
-            Self {
-                parameters: <Vec<CallParameter> as Native>::empty(),
-                result: <Option<Ty> as Native>::empty(),
-                inputs: <Vec<Reg> as Native>::empty(),
-                element_inputs: <BTreeMap<residency::Input, (usize, usize)> as Native>::empty(),
-                returned: <Option<Returned> as Native>::empty(),
-                written: <Vec<Option<Returned>> as Native>::empty(),
-                requires: <BTreeSet<(ContractKind, ContractPredicate)> as Native>::empty(),
-                target: <Target as Native>::empty(),
-                frame: <bool as Native>::empty(),
-                fallible: <bool as Native>::empty(),
-                domain: <Option<crate::module::domain::Interface> as Native>::empty(),
-                residency: <residency::Contract as Native>::empty(),
-                view_access: Some(<BTreeSet<view_contracts::Access> as Native>::empty()),
-                initialization: Some(<Vec<address::Initialization> as Native>::empty()),
-            }
-        }
-        unsafe fn write(&self, output: Slot) {
-            unsafe { contract::encode(self, &mut *output.cast::<crate::codec::Writer>()) }
-        }
-
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let mut decoded = Self::empty();
-            let mut inputs = InputRegisters { owner: contracts::slot(&mut decoded.inputs), count: 0 };
-            let mut entry = Entry { target: Target::Compute, frame: 0, fallible: 0 };
-            let (input, position) = unsafe { contracts::input(context) };
-            let status = unsafe {
-                read(
-                    context, input, position,
-                    Fields {
-                        parameters: contracts::slot(&mut decoded.parameters),
-                        result: contracts::slot(&mut decoded.result),
-                        element_inputs: contracts::slot(&mut decoded.element_inputs),
-                        returned: contracts::slot(&mut decoded.returned),
-                        written: contracts::slot(&mut decoded.written),
-                        requires: contracts::slot(&mut decoded.requires),
-                        domain: contracts::slot(&mut decoded.domain),
-                        residency: contracts::slot(&mut decoded.residency),
-                        view_access: contracts::slot(decoded.view_access.as_mut().unwrap()),
-                        initialization: contracts::slot(decoded.initialization.as_mut().unwrap()),
-                    },
-                    &mut inputs,
-                    &mut entry,
-                    Reader {
-                        parameters: contracts::read_value::<Vec<CallParameter>>,
-                        result: contracts::read_value::<Option<Ty>>,
-                        element_inputs: contracts::read_value::<BTreeMap<residency::Input, (usize, usize)>>,
-                        returned: contracts::read_value::<Option<Returned>>,
-                        written: contracts::read_value::<Vec<Option<Returned>>>,
-                        requires: contracts::read_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
-                        domain: contracts::read_value::<Option<crate::module::domain::Interface>>,
-                        residency: contracts::read_value::<residency::Contract>,
-                        view_access: contracts::read_value::<BTreeSet<view_contracts::Access>>,
-                        initialization: contracts::read_value::<Vec<address::Initialization>>,
-                        reserve_inputs,
-                    },
-                )
-            };
-            if status == ReadStatus::Success {
-                // The B reader fills exactly these registers before publishing the count.
-                unsafe { decoded.inputs.set_len(inputs.count) };
-                decoded.target = entry.target;
-                decoded.frame = entry.frame != 0;
-                decoded.fallible = entry.fallible != 0;
-                *output = decoded;
-            }
-            status
-        }
-    }
-};
 
 // Typed owner callbacks for the native canonicalization entry points.
 

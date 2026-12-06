@@ -769,7 +769,7 @@ pub(super) async fn execute_domain_call(
                     let symbol = crate::module::domain::symbol(&instance.name, target);
                     let bytes = callee.compiled.as_ref().unwrap().get(&symbol)
                         .ok_or_else(|| Diagnostic { source: d.source.clone(), span, code: "B270", message: format!("缺少已编译整域入口合同 {symbol}") })?;
-                    let decoded = native_function::Contract::from_bytes(bytes)
+                    let decoded = NativeContract::from_bytes(bytes)
                         .map_err(|error| Diagnostic { source: d.source.clone(), span, code: "B270", message: error.to_string() })?;
                     contract = Some(decoded.domain.ok_or_else(|| Diagnostic {
                         source: d.source.clone(), span, code: "B270", message: format!("入口 {symbol} 不是整域合同"),
