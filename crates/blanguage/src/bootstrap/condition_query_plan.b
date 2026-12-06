@@ -275,7 +275,52 @@ usize query_canonical_gate(address plan,NodeFields gate) on cpu {
     return query_join_terms(plan,gate.kind,query_list(plan,REQUIREMENTS));
 }
 
-struct QueryRoots {usize first;usize second;u32 directions;};
+struct QueryRoots {usize first;usize second;usize shared;u32 directions;};
+
+QueryRoots query_conjunctions(address plan, usize first, usize second) on cpu {
+ query_terms(plan,first,NodeKind::Both,LEFT_TERMS,NO_QUERY_NODE);
+ query_terms(plan,second,NodeKind::Both,RIGHT_TERMS,NO_QUERY_NODE);
+ let left=query_list(plan,LEFT_TERMS);
+ let right=query_list(plan,RIGHT_TERMS);
+ unsafe_position<TraversalStack>(query_list_slot(plan,COMMON)).length=0u64;
+ unsafe_position<TraversalStack>(query_list_slot(plan,DELTA)).length=0u64;
+ unsafe_position<TraversalStack>(query_list_slot(plan,SUFFIX)).length=0u64;
+ usize a=0u64;
+ usize b=0u64;
+ while(a<left.count&&b<right.count){
+  let l=word_at(left,a);
+  let r=word_at(right,b);
+  if(l==r){
+   query_list_push(plan,COMMON,l);
+   a+=1u64;
+   b+=1u64;
+  }else if(l<r){
+   query_list_push(plan,DELTA,l);
+   a+=1u64;
+  }else{
+   query_list_push(plan,SUFFIX,r);
+   b+=1u64;
+  }
+ }
+ let common=query_list(plan,COMMON);
+ if(common.count==0u64){return QueryRoots(first,second,NO_QUERY_NODE,2);}
+ while(a<left.count){query_list_push(plan,DELTA,word_at(left,a));a+=1u64;}
+ while(b<right.count){query_list_push(plan,SUFFIX,word_at(right,b));b+=1u64;}
+ let remaining_left=query_list(plan,DELTA);
+ let remaining_right=query_list(plan,SUFFIX);
+ if(remaining_left.count==0u64&&remaining_right.count==0u64){
+  return QueryRoots(0u64,0u64,NO_QUERY_NODE,0);
+ }
+ let context=query_join_terms(plan,NodeKind::Both,common);
+ if(remaining_left.count==0u64){
+  return QueryRoots(context,query_join_terms(plan,NodeKind::Both,remaining_right),NO_QUERY_NODE,1);
+ }
+ if(remaining_right.count==0u64){
+  return QueryRoots(context,query_join_terms(plan,NodeKind::Both,remaining_left),NO_QUERY_NODE,1);
+ }
+ return QueryRoots(query_join_terms(plan,NodeKind::Both,remaining_left),
+  query_join_terms(plan,NodeKind::Both,remaining_right),context,2);
+}
 
 QueryRoots query_comparison(address plan,usize first,usize second) on cpu {
  query_terms(plan,first,NodeKind::Either,LEFT_TERMS,NO_QUERY_NODE);
@@ -283,7 +328,7 @@ QueryRoots query_comparison(address plan,usize first,usize second) on cpu {
  Span older=query_list(plan,LEFT_TERMS);Span newer=query_list(plan,RIGHT_TERMS);
  usize narrower=first;
  if(query_subset(older,newer)==0){
-  if(query_subset(newer,older)==0){return QueryRoots(first,second,2);}
+  if(query_subset(newer,older)==0){return query_conjunctions(plan,first,second);}
   Span swap=older;older=newer;newer=swap;narrower=second;
  }
  // All old disjuncts must be false in the only remaining direction.
@@ -310,9 +355,9 @@ QueryRoots query_comparison(address plan,usize first,usize second) on cpu {
   if(covered==0){query_list_push(plan,DELTA,id);}
  }
  Span difference=query_list(plan,DELTA);
- if(difference.count==0u64){return QueryRoots(0u64,0u64,0);}
+ if(difference.count==0u64){return QueryRoots(0u64,0u64,NO_QUERY_NODE,0);}
  usize delta=query_join_terms(plan,NodeKind::Either,difference);
- if(older.count==1u64){return QueryRoots(delta,narrower,1);}
+ if(older.count==1u64){return QueryRoots(delta,narrower,NO_QUERY_NODE,1);}
 
  Span first_path=query_list(plan,PATHS);
  usize first_at=0u64;
@@ -327,7 +372,7 @@ QueryRoots query_comparison(address plan,usize first,usize second) on cpu {
   if(common!=0){query_list_push(plan,COMMON,id);}
  }
  Span common=query_list(plan,COMMON);
- if(common.count==0u64){return QueryRoots(delta,narrower,1);}
+ if(common.count==0u64){return QueryRoots(delta,narrower,NO_QUERY_NODE,1);}
  // A false shared prefix rules out every old disjunct.
  usize prefix=query_join_terms(plan,NodeKind::Both,common);
  usize suffix_at=0u64;
@@ -340,11 +385,11 @@ QueryRoots query_comparison(address plan,usize first,usize second) on cpu {
    if(query_contains(common,id)!=0){continue;}
    residual=residual==NO_QUERY_NODE ? id : query_join(plan,NodeKind::Both,residual,id);
   }
-  if(residual==NO_QUERY_NODE){return QueryRoots(delta,prefix,1);}
+  if(residual==NO_QUERY_NODE){return QueryRoots(delta,prefix,NO_QUERY_NODE,1);}
   query_list_push(plan,SUFFIX,residual);
  }
  usize suffix=query_join_terms(plan,NodeKind::Either,query_list(plan,SUFFIX));
- return QueryRoots(delta,query_join(plan,NodeKind::Both,prefix,suffix),1);
+ return QueryRoots(delta,query_join(plan,NodeKind::Both,prefix,suffix),NO_QUERY_NODE,1);
 }
 
 QueryRoots query_normalize(address plan,usize first,usize second,usize count) on cpu {
@@ -384,11 +429,11 @@ QueryRoots query_normalize(address plan,usize first,usize second,usize count) on
     }
     usize left=word_at(indices,first);
     usize right=word_at(indices,second);
-    if(left==right){return QueryRoots(0u64,0u64,0);}
+    if(left==right){return QueryRoots(0u64,0u64,NO_QUERY_NODE,0);}
     return query_comparison(plan,left,right);
 }
 
-struct PackedQuery { usize first; usize second; };
+struct PackedQuery { usize first; usize second; usize shared; };
 
 PackedQuery query_pack(address plan,QueryRoots roots) on cpu {
     address nodes=query_nodes(plan);
@@ -396,6 +441,9 @@ PackedQuery query_pack(address plan,QueryRoots roots) on cpu {
     Span indices=query_indices(plan,count);
     set_word(indices,roots.first,1u64);
     set_word(indices,roots.second,word_at(indices,roots.second)|2u64);
+    if(roots.shared!=NO_QUERY_NODE){
+        set_word(indices,roots.shared,word_at(indices,roots.shared)|4u64);
+    }
     usize left_count=0u64;
     usize right_count=0u64;
     usize remaining=count;
@@ -431,7 +479,9 @@ PackedQuery query_pack(address plan,QueryRoots roots) on cpu {
     let left=word_at(indices,roots.first);
     let right=word_at(indices,roots.second);
     // Either counterexample settles equivalence. Search from the smaller antecedent first.
-    return roots.directions==2&&right_count<left_count ? PackedQuery(right,left) : PackedQuery(left,right);
+    let shared=roots.shared==NO_QUERY_NODE ? NO_QUERY_NODE : word_at(indices,roots.shared);
+    return roots.directions==2&&right_count<left_count
+        ? PackedQuery(right,left,shared) : PackedQuery(left,right,shared);
 }
 
 void query_drop(address plan) on cpu {
@@ -459,11 +509,11 @@ extern "C" EquivalenceQuery prepare_equivalence_query(inout OrderedTree nodes,us
     QueryRoots roots=query_normalize(local,first,second,count);
     if(roots.directions==0){
         query_drop(local);
-        return EquivalenceQuery(ConditionNodes(address(),0u64),0u64,0u64,0);
+        return EquivalenceQuery(ConditionNodes(address(),0u64),0u64,0u64,NO_QUERY_NODE,0);
     }
     PackedQuery packed=query_pack(local,roots);
     OrderedTree stored=unsafe_position<OrderedTree>(query_nodes(local));
     ConditionNodes packed_nodes=ConditionNodes(stored.records,stored.count);
     query_drop(local);
-    return EquivalenceQuery(packed_nodes,packed.first,packed.second,roots.directions);
+    return EquivalenceQuery(packed_nodes,packed.first,packed.second,packed.shared,roots.directions);
 }

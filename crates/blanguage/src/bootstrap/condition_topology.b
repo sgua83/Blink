@@ -39,7 +39,7 @@ extern "C" u32 overlap(address left,address right,u32 right_truth) on cpu {
     CanonicalGraph numbered=CanonicalGraph(OrderedTree(address(),0u64,0u64,0u64),IdentityTable(address(),0u64,0u64));
     let owner=address_of(numbered);
     let roots=number_condition_pair(owner,left,right);
-    let found=search_numbered_conditions(condition_seal(owner),roots.left,roots.right,right_truth,1);
+    let found=search_numbered_conditions(condition_seal(owner),roots.left,roots.right,right_truth,1,NO_SHARED_CONDITION);
     condition_graph_drop(owner);
     return found;
 }
@@ -54,7 +54,7 @@ extern "C" u32 equivalent(address left,address right) on cpu {
         condition_seal(owner);
         let query=prepare_equivalence_query(numbered.nodes,roots.left,roots.right);
         if (query.directions!=0) {
-            equal=u32(search_numbered_conditions(query.nodes,query.first,query.second,0,query.directions)==0);
+            equal=u32(search_numbered_conditions(query.nodes,query.first,query.second,0,query.directions,query.shared)==0);
         }
     }
     condition_graph_drop(owner);

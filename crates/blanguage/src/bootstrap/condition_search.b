@@ -59,6 +59,67 @@ void write_parent(Graph graph,usize child,usize parent) on cpu {
  unsafe_position<usize>(parent_address(graph.parents,index))=parent;
 }
 
+// The query borrows fact keys until the original numbered graph is released.
+struct QueryAtom { address key; usize node; };
+
+extern "C" i32 compare_query_atom(address key,address row) on cpu {
+    return order_fact<0>(key,unsafe_position<QueryAtom>(row).key);
+}
+
+usize query_fact_node(address nodes,address table,address key) on cpu {
+    u64 stride=size_of<OrderedNode>()+size_of<QueryAtom>();
+    OrderedPlace place=ordered_tree_seek(table,stride,key,c_function(compare_query_atom));
+    if(place.entry!=address()){return unsafe_position<QueryAtom>(place.entry).node;}
+    usize node=unsafe_position<TraversalStack>(nodes).length;
+    stack_push(unsafe_position<TraversalStack>(nodes),NodeFields(NodeKind::Facts,key,0u64,0u64));
+    address row=ordered_tree_insert_slot(table,stride,place.parent,place.order);
+    unsafe_position<QueryAtom>(row)=QueryAtom(key,node);
+    return node;
+}
+
+usize query_fact_group(address nodes,address atoms,address facts) on cpu {
+    FactCursor cursor=fact_tree_cursor(facts);
+    address key=fact_tree_next(facts,address_of(cursor),0);
+    if(key==address()){return 0u64;}
+    usize root=query_fact_node(nodes,atoms,key);
+    while(true){
+        key=fact_tree_next(facts,address_of(cursor),0);
+        if(key==address()){return root;}
+        usize child=query_fact_node(nodes,atoms,key);
+        usize both=unsafe_position<TraversalStack>(nodes).length;
+        stack_push(unsafe_position<TraversalStack>(nodes),NodeFields(NodeKind::Both,address(),root,child));
+        root=both;
+    }
+}
+
+TraversalStack read_query_graph(ConditionNodes original,address mapped) on cpu {
+    TraversalStack nodes=TraversalStack(address(),0u64,0u64);
+    OrderedTree atoms=OrderedTree(address(),0u64,0u64,0u64);
+    // Share the unconditional and impossible nodes across the whole query.
+    stack_push(nodes,NodeFields(NodeKind::Facts,address(),0u64,0u64));
+    stack_push(nodes,NodeFields(NodeKind::Impossible,address(),0u64,0u64));
+    usize id=0u64;
+    while(id<original.count){
+        NodeFields node=condition_fields(original,id);
+        usize root=1u64;
+        if(node.kind==NodeKind::Facts){
+            root=query_fact_group(address_of(nodes),address_of(atoms),node.facts);
+        }else if(u32(node.kind)>=2){
+            usize left=unsafe_position<usize>(parent_address(mapped,node.first));
+            usize right=unsafe_position<usize>(parent_address(mapped,node.second));
+            root=left;
+            if(left!=right){
+                root=nodes.length;
+                stack_push(nodes,NodeFields(node.kind,address(),left,right));
+            }
+        }
+        unsafe_position<usize>(parent_address(mapped,id))=root;
+        id+=1u64;
+    }
+    fact_tree_clear(address_of(atoms));
+    return nodes;
+}
+
 Graph connect_parents(ConditionNodes nodes) on cpu {
  usize slots=nodes.count+1u64;
  u64 offsets_bytes=slots*size_of<usize>();
@@ -102,14 +163,8 @@ void drop_query_graph(Graph graph) on cpu {
 }
 
 struct QueryAssignment { usize node; u32 truth; };
-struct QueryFactsCursor { address source; FactCursor position; };
-struct QueryCheckpoint { usize nodes; usize facts; usize negative; usize choice; };
-struct QueryAlternative {
- QueryAssignment gate;
- address key;
- QueryFactsCursor remaining;
- QueryCheckpoint checkpoint;
-};
+struct QueryCheckpoint { usize nodes; usize facts; usize choice; };
+struct QueryAlternative { QueryAssignment gate; QueryCheckpoint checkpoint; };
 struct QuerySearch {
  TraversalStack pending;
  TraversalStack trail;
@@ -157,33 +212,12 @@ void query_undo(inout QuerySearch search) on cpu {
  else if(search.prepared){prepared_remove_conflict_fact(address_of(search.conflicts),key);}
 }
 
-void query_add_leaf(inout QuerySearch search,address facts) on cpu {
- FactCursor cursor=fact_tree_cursor(facts);
- address key=fact_tree_next(facts,address_of(cursor),0);
- while(key!=address()){
-  query_add(search,key);
-  key=fact_tree_next(facts,address_of(cursor),0);
- }
-}
-
 bool query_has_conflict(inout QuerySearch search) on cpu {
  if(!search.prepared){
   prepare_conflicts(address_of(search.conflicts),address_of(search.facts));
   search.prepared=true;
  }
  return prepared_conflict(address_of(search.conflicts),address_of(search.facts))!=0;
-}
-
-void seed_query(inout TraversalStack pending,ConditionNodes nodes) on cpu {
- usize id=0u64;
- while(id<nodes.count){
-  NodeFields node=condition_fields(nodes,id);
-  if(node.kind==NodeKind::Impossible){stack_push(pending,QueryAssignment(id,0));}
-  else if(node.kind==NodeKind::Facts&&unsafe_position<OrderedTree>(node.facts).count==0u64){
-   stack_push(pending,QueryAssignment(id,1));
-  }
-  id+=1u64;
- }
 }
 
 u32 value_at(address values,usize index) on compute {
@@ -197,13 +231,10 @@ void query_rewind(inout TraversalStack trail,address values,usize length) on cpu
  while(trail.length>length){set_value(values,stack_pop<usize>(trail),0);}
 }
 
-void query_clear_search(inout QuerySearch search,address values) on cpu {
- query_rewind(search.trail,values,0u64);
+void query_rewind_to(inout QuerySearch search,address values,QueryCheckpoint checkpoint) on cpu {
  search.pending.length=0u64;
- search.alternatives.length=0u64;
- search.additions.length=0u64;
- search.prepared=false;
- ordered_tree_reset(address_of(search.facts));
+ query_rewind(search.trail,values,checkpoint.nodes);
+ while(search.additions.length>checkpoint.facts){query_undo(search);}
 }
 
 bool propagate(inout QuerySearch search,Graph graph) on cpu {
@@ -243,44 +274,30 @@ bool propagate(inout QuerySearch search,Graph graph) on cpu {
  return true;
 }
 
-bool query_accept_facts(inout QuerySearch search,Graph graph,Span trail,usize from,address next) on cpu {
+bool query_accept_facts(inout QuerySearch search,Graph graph,Span trail,usize from) on cpu {
     usize before=search.additions.length;
+    FactKey inverse;
+    let key_buffer=unsafe_address(address_bits(address_of(inverse)));
+    u8 unsigned32=u8(u32(BuiltinScalar::U32));
     usize at=from;
     while(at<trail.count){
         usize id=word_at(trail,at);
         NodeFields node=condition_fields(graph.nodes,id);
-        if(value_at(graph.values,id)==2&&node.kind==NodeKind::Facts){query_add_leaf(search,node.facts);}
+        if(node.kind==NodeKind::Facts&&node.facts!=address()){
+            if(value_at(graph.values,id)==2){
+                query_add(search,node.facts);
+            }else{
+                FactView fact=inspect_fact(node.facts);
+                let order=fact.kind==FactKind::NotEqual ? order_identity(fact.first,fact.second) : i32(0);
+                FactView opposite=complement_fact(fact,address_of(unsigned32),order);
+                if(opposite.present==0){return false;}
+                materialize_fact(opposite,key_buffer);
+                query_add(search,key_buffer);
+            }
+        }
         at+=1u64;
     }
-    if(next!=address()){query_add(search,next);}
     return search.additions.length==before||!query_has_conflict(search);
-}
-
-QueryFactsCursor query_next_negative(Graph graph,Span trail,inout usize at) on cpu {
-    while(at<trail.count){
-        usize id=word_at(trail,at);
-        at+=1u64;
-        NodeFields node=condition_fields(graph.nodes,id);
-        if(node.kind==NodeKind::Facts&&value_at(graph.values,id)==1){
-            return QueryFactsCursor(node.facts,fact_tree_cursor(node.facts));
-        }
-    }
-    return QueryFactsCursor(address(),FactCursor(0u64,0u64));
-}
-
-address query_invert_next(inout QueryFactsCursor cursor,address inverse) on cpu {
-    u8 unsigned32=u8(u32(BuiltinScalar::U32));
-    while(true){
-        address key=fact_tree_next(cursor.source,address_of(cursor.position),0);
-        if(key==address()){return address();}
-        FactView fact=inspect_fact(key);
-        let order=fact.kind==FactKind::NotEqual ? order_identity(fact.first,fact.second) : i32(0);
-        FactView opposite=complement_fact(fact,address_of(unsigned32),order);
-        if(opposite.present!=0){
-            materialize_fact(opposite,inverse);
-            return key;
-        }
-    }
 }
 
 QueryAssignment query_unassigned_gate(Graph graph,Span trail,inout usize choice) on cpu {
@@ -297,86 +314,61 @@ QueryAssignment query_unassigned_gate(Graph graph,Span trail,inout usize choice)
     return QueryAssignment(NO_QUERY_NODE,0);
 }
 
-QueryAlternative query_restore(inout QuerySearch search,address values) on cpu {
-    QueryAlternative alternative=stack_pop<QueryAlternative>(search.alternatives);
-    search.pending.length=0u64;
-    query_rewind(search.trail,values,alternative.checkpoint.nodes);
-    while(search.additions.length>alternative.checkpoint.facts){query_undo(search);}
-    return alternative;
-}
-
-struct SearchPosition {
-    QueryCheckpoint checkpoint;
-    QueryFactsCursor negative;
-    address next;
-};
-
-enum PathResult : u32 { Closed=0; Pending=1; Satisfiable=2; };
-
-PathResult query_negation(inout QuerySearch search,inout SearchPosition position,address inverse) on cpu {
-    address key=query_invert_next(position.negative,inverse);
-    if(key==address()){return PathResult::Closed;}
-    if(position.negative.position.front!=0u64){
-        stack_push(search.alternatives,QueryAlternative(QueryAssignment(0u64,0),key,position.negative,position.checkpoint));
-    }
-    position.negative=QueryFactsCursor(address(),FactCursor(0u64,0u64));
-    position.next=inverse;
-    return PathResult::Pending;
-}
-
-PathResult query_gate_choice(inout QuerySearch search,Graph graph,Span trail,inout SearchPosition position) on cpu {
-    QueryAssignment gate=query_unassigned_gate(graph,trail,position.checkpoint.choice);
-    if(gate.node==NO_QUERY_NODE){return PathResult::Satisfiable;}
-    QueryAssignment other=QueryAssignment(gate.node,1-gate.truth);
-    stack_push(search.alternatives,QueryAlternative(other,address(),position.negative,position.checkpoint));
-    stack_push(search.pending,gate);
-    position.checkpoint.choice+=1u64;
-    position.next=address();
-    return PathResult::Pending;
-}
-
-PathResult query_path(inout QuerySearch search,Graph graph,inout SearchPosition position,address inverse) on cpu {
-    if(!propagate(search,graph)){return PathResult::Closed;}
-    Span trail=Span(search.trail.records,search.trail.length);
-    if(!query_accept_facts(search,graph,trail,position.checkpoint.nodes,position.next)){return PathResult::Closed;}
-    position.checkpoint.nodes=trail.count;
-    position.checkpoint.facts=search.additions.length;
-    // A false leaf constrains this path before any further gate choice.
-    if(position.negative.source==address()){
-        position.negative=query_next_negative(graph,trail,position.checkpoint.negative);
-    }
-    if(position.negative.source!=address()){return query_negation(search,position,inverse);}
-    return query_gate_choice(search,graph,trail,position);
-}
-
-u32 query_search(usize first,usize second,u32 right_truth,inout QuerySearch search,Graph graph) on cpu {
-    seed_query(search.pending,graph.nodes);
-    stack_push(search.pending,QueryAssignment(first,1));
+u32 query_search(usize first,usize second,u32 right_truth,inout QuerySearch search,Graph graph,
+    QueryCheckpoint base) on cpu {
+    QueryCheckpoint position=base;
     stack_push(search.pending,QueryAssignment(second,right_truth));
-    SearchPosition position=SearchPosition(QueryCheckpoint(0u64,0u64,0u64,0u64),
-        QueryFactsCursor(address(),FactCursor(0u64,0u64)),address());
-    FactKey inverted;
-    let inverse=unsafe_address(address_bits(address_of(inverted)));
+    stack_push(search.pending,QueryAssignment(first,1));
     while(true){
-        PathResult result=query_path(search,graph,position,inverse);
-        if(result==PathResult::Pending){continue;}
-        if(result==PathResult::Satisfiable){return 1;}
+        if(propagate(search,graph)){
+            Span trail=Span(search.trail.records,search.trail.length);
+            if(query_accept_facts(search,graph,trail,position.nodes)){
+                position.nodes=trail.count;
+                position.facts=search.additions.length;
+                QueryAssignment gate=query_unassigned_gate(graph,trail,position.choice);
+                if(gate.node==NO_QUERY_NODE){return 1;}
+                QueryAssignment other=QueryAssignment(gate.node,1-gate.truth);
+                stack_push(search.alternatives,QueryAlternative(other,position));
+                stack_push(search.pending,gate);
+                position.choice+=1u64;
+                continue;
+            }
+        }
         if(search.alternatives.length==0u64){return 0;}
-        QueryAlternative alternative=query_restore(search,graph.values);
-        position=SearchPosition(alternative.checkpoint,alternative.remaining,alternative.key);
-        if(alternative.key==address()){stack_push(search.pending,alternative.gate);}
+        QueryAlternative alternate=stack_pop<QueryAlternative>(search.alternatives);
+        query_rewind_to(search,graph.values,alternate.checkpoint);
+        position=alternate.checkpoint;
+        stack_push(search.pending,alternate.gate);
     }
 }
 
-extern "C" u32 search_numbered_conditions(ConditionNodes nodes,usize first,usize second,u32 right_truth,u32 directions) on cpu {
-    Graph graph=connect_parents(nodes);
+extern "C" u32 search_numbered_conditions(ConditionNodes nodes,usize first,usize second,u32 right_truth,
+    u32 directions,usize shared) on cpu {
+    address mapped=query_storage(nodes.count*size_of<usize>());
+    TraversalStack data=read_query_graph(nodes,mapped);
+    usize left=unsafe_position<usize>(parent_address(mapped,first));
+    usize right=unsafe_position<usize>(parent_address(mapped,second));
+    usize common=shared==NO_SHARED_CONDITION ? shared : unsafe_position<usize>(parent_address(mapped,shared));
+    HeapFree(GetProcessHeap(),0,mapped);
+    Graph graph=connect_parents(ConditionNodes(data.records,data.length));
     QuerySearch search=query_create();
-    u32 found=query_search(first,second,right_truth,search,graph);
-    if(found==0&&directions==2){
-        query_clear_search(search,graph.values);
-        found=query_search(second,first,0,search,graph);
+    stack_push(search.pending,QueryAssignment(0u64,1));
+    stack_push(search.pending,QueryAssignment(1u64,0));
+    if(common!=NO_SHARED_CONDITION){stack_push(search.pending,QueryAssignment(common,1));}
+    u32 found=0;
+    if(propagate(search,graph)){
+        Span trail=Span(search.trail.records,search.trail.length);
+        if(query_accept_facts(search,graph,trail,0u64)){
+            let base=QueryCheckpoint(trail.count,search.additions.length,0u64);
+            found=query_search(left,right,right_truth,search,graph,base);
+            if(found==0&&directions==2){
+                query_rewind_to(search,graph.values,base);
+                found=query_search(right,left,0,search,graph,base);
+            }
+        }
     }
     query_drop_search(search);
     drop_query_graph(graph);
+    traversal_stack_drop(data);
     return found;
 }
