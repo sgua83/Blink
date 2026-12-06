@@ -1,5 +1,6 @@
 module bootstrap.spirv_envelope;
 import bootstrap.ir_dataflow;
+import bootstrap.ir_reduction;
 import bootstrap.shader_requirements;
 import codec.ir_dataflow;
 import codec.builtin_type;
@@ -1033,6 +1034,5 @@ struct WorkgroupVariables {
 extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, inout ShaderStreams streams,
     address output) on cpu;
 
-// The pass class is Main, Add, Root, Arguments, or the remaining identity-bearing pass.
-enum KernelPreparation:u32 { Original=0; ProjectIdentity=1; Identity=2; Combine=3; };
-extern "C" KernelPreparation custom_kernel_preparation(EntryPass pass, u32 segmented) on cpu;
+extern "C" ReductionInput custom_kernel_preparation(Node operation,u32 entry,EntryPass pass,Host ir) on cpu
+    requires nonzero(ir.inspect);

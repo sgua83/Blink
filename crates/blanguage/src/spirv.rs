@@ -542,8 +542,8 @@ pub(crate) mod program {
             Pass::DispatchArguments(prefix) => (EntryPass::DispatchArguments, prefix.binding, prefix.word),
         };
         let pass = unsafe { shader_pass(kind, parameter, word) };
-        let reduction = prepare_reduction(stage, pass);
         let route = unsafe { stage_route(Node::operation(&stage.operation), Span::slice(&program.buffers), dataflow::HOST) };
+        let reduction = prepare_reduction(stage, route, pass);
         emit_shader(program, stage, route, pass, &inputs, &layout, features, reduction.as_ref(), None, true,
             TextureSampling {
                 bindings: program.textures.as_ptr().cast(),
@@ -559,18 +559,10 @@ pub(crate) mod program {
         let (layout, inputs, _) = stage.tile_layout(true);
         (layout, inputs)
     }
-    #[allow(dead_code)]
-    #[repr(u32)]
-    enum KernelPreparation {
-        Original,
-        ProjectIdentity,
-        Identity,
-        Combine,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.spirv_envelope::custom_kernel_preparation"]
-        fn custom_kernel_preparation(pass: EntryPass, segmented: u32) -> KernelPreparation;
+        fn custom_kernel_preparation(operation: Node, entry: u32, pass: EntryPass,
+            ir: dataflow::Host) -> crate::optimize::ReductionInput;
     }
 
     struct ShaderStageFacts {
@@ -599,20 +591,13 @@ pub(crate) mod program {
         facts: ShaderStageFacts,
     }
 
-    fn prepare_reduction(stage: &Stage, pass: ShaderPass) -> Option<PreparedReduction<'_>> {
-        let (reduction, segmented) = match &stage.operation {
-            Operation::CustomReduce(value)
-            | Operation::CustomScan(CustomScan { values: value, .. }) => (value, false),
-            Operation::CustomSegmentedReduce(value) => (&value.values, true),
-            _ => return None,
-        };
-        let (project, identity) = match unsafe { custom_kernel_preparation(pass.kind, u32::from(segmented)) } {
-            KernelPreparation::Original => return None,
-            KernelPreparation::ProjectIdentity => (true, true),
-            KernelPreparation::Identity => (false, true),
-            KernelPreparation::Combine => (false, false),
-        };
-        let kernel = crate::optimize::prepare_shader_reduction(reduction, project, identity);
+    fn prepare_reduction(stage: &Stage, route: StageRoute, pass: ShaderPass) -> Option<PreparedReduction<'_>> {
+        let input = unsafe { custom_kernel_preparation(
+            Node::operation(&stage.operation), route.operation, pass.kind, dataflow::HOST,
+        ) };
+        // The selected node borrows the reduction inside this stage.
+        let reduction = unsafe { input.source.data.cast::<CustomReduction>().as_ref()? };
+        let kernel = crate::optimize::prepare_shader_reduction(input);
         let facts = ShaderStageFacts::from_instructions(
             &stage.operation, ShaderInstructions::prepared(&kernel), &kernel.stage.registers,
             pass.numeric != 0, pass.kind == EntryPass::Main,
@@ -1010,7 +995,7 @@ pub(crate) mod program {
 
     unsafe extern "C" fn prepare(context: *mut c_void, pass: ShaderPass, slot: u32) {
         let emission = unsafe { &mut *context.cast::<StageEmission>() };
-        emission.kernels[slot as usize] = prepare_reduction(emission.stage, pass);
+        emission.kernels[slot as usize] = prepare_reduction(emission.stage, emission.route, pass);
     }
 
     unsafe extern "C" fn emit_entry(context: *mut c_void, request: StageEntryRequest,

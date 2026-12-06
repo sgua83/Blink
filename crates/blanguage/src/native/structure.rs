@@ -581,7 +581,7 @@ pub(super) fn emit_custom(
     let has_head = u32::from(head_word.is_some());
     let plan = unsafe { cpu_range_plan(pass, r.ty.size, has_head, u32::from(counted), private) };
     let stage = &program.stages[index];
-    let kernel = crate::optimize::prepare_cpu_reduction(r, plan.project != 0, plan.identity != 0);
+    let kernel = crate::optimize::prepare_cpu_reduction(r, plan.project, plan.identity);
     let mut lowered = kernel.stage;
     let [_, mut project, mut combine] = kernel.parts;
 

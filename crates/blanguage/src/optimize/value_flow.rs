@@ -151,7 +151,7 @@ struct ReductionEnds { invariant_end: usize, initialize_end: usize, project_end:
 
 unsafe extern "C" {
     #[link_name = "bootstrap.stage_fusion::prepare_reduction"]
-    fn prepare_reduction(input: PrepareInput, kernel: PrepareHost, consumer: ReductionConsumer,
+    fn prepare_reduction(input: ReductionInput, kernel: PrepareHost, consumer: ReductionConsumer,
         flow_rows: unsafe extern "C" fn(*mut ReductionParts) -> ReductionRows,
         move_part: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
         host: Host, writer: OriginWriter, origins: InputOrigins) -> ReductionEnds;
@@ -247,9 +247,14 @@ const HOST: Host = Host {
 };
 
 #[repr(C)]
-struct PrepareNode { data: *const c_void, kind: u32 }
+pub(crate) struct PrepareNode { pub(crate) data: *const c_void, kind: u32 }
 #[repr(C)]
-struct PrepareInput { source: PrepareNode, project: u32, identity: u32 }
+pub(crate) struct ReductionInput { pub(crate) source: PrepareNode, project: u32, identity: u32 }
+impl ReductionInput {
+    fn new(reduction: &CustomReduction, project: u32, identity: u32) -> Self {
+        Self { source: PrepareNode { data: ptr::from_ref(reduction).cast(), kind: 23 }, project, identity }
+    }
+}
 #[repr(C)]
 struct PrepareHeader { registers: usize, locals: usize }
 #[repr(C)]
@@ -289,27 +294,25 @@ pub(crate) fn prepare(
     reduction: &CustomReduction, project: bool, identity: bool,
     inputs: &mut Vec<ReductionInputReadForward>,
 ) -> PreparedReductionKernel {
-    let (parts, ends) = assemble(reduction, project, identity, ReductionConsumer::Packed, Some(inputs));
+    let input = ReductionInput::new(reduction, u32::from(project), u32::from(identity));
+    let (parts, ends) = assemble(input, ReductionConsumer::Packed, Some(inputs));
     let ReductionParts { stage, source, projected, initial, left, right, result, .. } = parts;
     PreparedReductionKernel { stage, invariant_end: ends.invariant_end, initialize_end: ends.initialize_end,
         project_end: ends.project_end, source, projected, initial, left, right, result }
 }
 
-pub(crate) fn prepare_cpu(reduction: &CustomReduction, project: bool, identity: bool) -> ReductionParts {
-    assemble(reduction, project, identity, ReductionConsumer::CpuRange, None).0
+pub(crate) fn prepare_cpu(reduction: &CustomReduction, project: u32, identity: u32) -> ReductionParts {
+    assemble(ReductionInput::new(reduction, project, identity), ReductionConsumer::CpuRange, None).0
 }
 
-pub(crate) fn prepare_shader(reduction: &CustomReduction, project: bool, identity: bool) -> ReductionParts {
-    assemble(reduction, project, identity, ReductionConsumer::Shader, None).0
+pub(crate) fn prepare_shader(input: ReductionInput) -> ReductionParts {
+    assemble(input, ReductionConsumer::Shader, None).0
 }
 
 fn assemble(
-    reduction: &CustomReduction, project: bool, identity: bool, consumer: ReductionConsumer,
-    inputs: Option<&mut Vec<ReductionInputReadForward>>,
+    input: ReductionInput, consumer: ReductionConsumer, inputs: Option<&mut Vec<ReductionInputReadForward>>,
 ) -> (ReductionParts, ReductionEnds) {
     let mut kernel = ReductionParts::default();
-    let input = PrepareInput { source: PrepareNode { data: ptr::from_ref(reduction).cast(), kind: 23 },
-        project: u32::from(project), identity: u32::from(identity) };
     let context = &raw mut kernel;
     let native = PrepareHost {
         ir: dataflow::HOST, context, entry: unsafe { &raw mut (*context).stage.code },

@@ -7305,12 +7305,16 @@ extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, inout ShaderSt
     return 1;
 }
 
-extern "C" KernelPreparation custom_kernel_preparation(EntryPass pass, u32 segmented) on cpu {
-    if (argument_pass(pass)) { return KernelPreparation::Original; }
+extern "C" ReductionInput custom_kernel_preparation(Node operation,u32 entry,EntryPass pass,Host ir) on cpu
+    requires nonzero(ir.inspect) {
+    bool segmented = entry == ENTRY_CUSTOM_SEGMENTED;
+    bool custom = segmented || entry == ENTRY_CUSTOM_REDUCE || entry == ENTRY_CUSTOM_SCAN;
+    if (!custom || argument_pass(pass)) { return ReductionInput(Node(address(),0),0,0); }
+    let source = ir.inspect(operation).left;
     bool root = pass == EntryPass::ScanRootAdd || pass == EntryPass::SegmentedSingleGroup;
-    if (pass == EntryPass::Main || (root && segmented != 0)) { return KernelPreparation::ProjectIdentity; }
-    if (pass == EntryPass::ScanAdd || root) { return KernelPreparation::Combine; }
-    return KernelPreparation::Identity;
+    bool project = pass == EntryPass::Main || (root && segmented);
+    bool identity = project || (pass != EntryPass::ScanAdd && !root);
+    return ReductionInput(source,u32(project),u32(identity));
 }
 
 ShaderStreams begin_shader_emission() on cpu {
