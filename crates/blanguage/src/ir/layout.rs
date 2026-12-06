@@ -699,3 +699,20 @@ impl Builtin {
         }
     }
 }
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AddressLayout {
+    pub size: u32,
+    pub align: u32,
+    pub parts: std::sync::Arc<[(Scalar, u32)]>,
+}
+impl AddressLayout {
+    pub fn of(ty: &Ty) -> Self { Self { size: ty.size, align: ty.align, parts: ty.components.clone().into() } }
+}
+
+crate::codec::contracts::projected_record!(AddressLayout,
+    "bootstrap.contract_codec::contract_write_address_layout", "bootstrap.contract_codec::contract_read_address_layout", {
+        size: u32,
+        align: u32,
+        parts: std::sync::Arc<[(Scalar, u32)]>,
+    });

@@ -1,17 +1,7 @@
 //! CPU位置取址和解释共用原存储、权限、初始化及借用来源。
 use super::*;
 use bounds::{ProofAddresses, origin_store::OriginList};
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Layout {
-    pub size: u32,
-    pub align: u32,
-    pub parts: Arc<[(Scalar, u32)]>,
-}
-impl Layout {
-    pub fn of(ty: &Ty) -> Self { Self { size: ty.size, align: ty.align, parts: ty.components.clone().into() } }
-}
-
+pub(super) use crate::ir::layout::AddressLayout as Layout;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Root {
@@ -3484,87 +3474,6 @@ fn project_address_tail(source:&mut Origin,first:u32,align:u32){
 }
 unsafe extern "C" fn data_source_next<'a,I:Iterator<Item=&'a view::Source>>(context:*mut std::ffi::c_void)->u32{match unsafe{&mut *context.cast::<I>()}.next(){None=>0,Some(view::Source::External)=>1,Some(_)=>2}}
 fn data_sources_external<'a,I:Iterator<Item=&'a view::Source>>(pending:bool,mut sources:I)->bool{unsafe{b_data_external_sources(u32::from(pending),std::ptr::from_mut(&mut sources).cast(),data_source_next::<I>)!=0}}
-
-// Physical construction for the original public contract wire.
-crate::codec::contracts::codec!(Layout);
-
-const _: () = {
-    use crate::codec::ReadStatus;
-    use crate::codec::contracts::{
-        self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
-    };
-    #[repr(C)]
-    struct Fields {
-        size: Slot,
-        align: Slot,
-        parts: Slot,
-    }
-    #[repr(C)]
-    struct Writer {
-        size: WriteCallback,
-        align: WriteCallback,
-        parts: WriteCallback,
-    }
-    #[repr(C)]
-    struct Reader {
-        size: ReadCallback,
-        align: ReadCallback,
-        parts: ReadCallback,
-    }
-    unsafe extern "C" {
-        #[link_name = "bootstrap.contract_codec::contract_write_address_layout"]
-        fn write(output: Slot, fields: Fields, host: Writer);
-        #[link_name = "bootstrap.contract_codec::contract_read_address_layout"]
-        fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
-    }
-    impl Native for Layout {
-        fn empty() -> Self {
-            Self {
-                size: <u32 as Native>::empty(),
-                align: <u32 as Native>::empty(),
-                parts: <Arc<[(Scalar, u32)]> as Native>::empty(),
-            }
-        }
-        unsafe fn write(&self, output: Slot) {
-            unsafe {
-                write(
-                    output,
-                    Fields {
-                        size: contracts::address(&self.size).cast_mut(),
-                        align: contracts::address(&self.align).cast_mut(),
-                        parts: contracts::address(&self.parts).cast_mut(),
-                    },
-                    Writer {
-                        size: contracts::write_value::<u32>,
-                        align: contracts::write_value::<u32>,
-                        parts: contracts::write_value::<Arc<[(Scalar, u32)]>>,
-                    },
-                )
-            }
-        }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let status = unsafe {
-                read(
-                    context,
-                    Fields {
-                        size: contracts::slot(&mut output.size),
-                        align: contracts::slot(&mut output.align),
-                        parts: contracts::slot(&mut output.parts),
-                    },
-                    Reader {
-                        size: contracts::read_value::<u32>,
-                        align: contracts::read_value::<u32>,
-                        parts: contracts::read_value::<Arc<[(Scalar, u32)]>>,
-                    },
-                )
-            };
-            if status != ReadStatus::Success {
-                return status;
-            }
-            ReadStatus::Success
-        }
-    }
-};
 
 crate::codec::contracts::codec!(Root);
 
