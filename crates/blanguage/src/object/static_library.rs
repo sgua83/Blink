@@ -1,7 +1,7 @@
 //! 标准 COFF 静态库保存原对象；目录归库所有，实际符号绑定仍归链接器。
 use super::{Kind, Object, ReadMode, ReadSection, Result, coff};
-use crate::{file_bytes::FileBytes, module::CompiledInterface};
-use std::{ffi::c_void, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
+use crate::file_bytes::FileBytes;
+use std::{collections::BTreeMap, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
 fn has_signature(bytes: &[u8]) -> bool {
     unsafe { archive_has_signature(bytes.as_ptr(), bytes.len()) }
 }
@@ -13,17 +13,6 @@ pub enum Input {
 impl Input {
     pub fn read(path: &Path) -> Result<Self> {
         ObjectBytes::read(path)?.decode_input(ReadMode::Full, Self::Object, Self::Library)
-    }
-    pub(crate) fn imports(&self, imports: &mut crate::module::Imports) -> Result<()> {
-        match self {
-            Self::Object(object) => imports.object(object)?,
-            Self::Library(library) => {
-                for interface in library.interfaces() {
-                    imports.interface(interface?)?;
-                }
-            }
-        }
-        Ok(())
     }
     /// 编译导入已有模块接口；不重编库成员。
     pub fn objects(self) -> Result<Vec<Object>> {
@@ -40,6 +29,13 @@ impl Input {
         }
     }
 }
+/// The compiled declarations and contracts consumed by source compilation.
+pub struct CompiledInterface {
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
+    pub(crate) definitions: BTreeMap<String, Vec<u8>>,
+}
+
 impl CompiledInterface {
     /// Reads source-facing interfaces in the original COFF input order.
     pub fn read(path: &Path) -> Result<Vec<Self>> {
@@ -233,7 +229,7 @@ pub struct Library {
     native: bool,
 }
 impl Library {
-    fn interfaces(&self) -> impl Iterator<Item = Result<CompiledInterface>> + '_ {
+    pub(crate) fn interfaces(&self) -> impl Iterator<Item = Result<CompiledInterface>> + '_ {
         (0..self.member_count()).filter_map(move |index| {
             let member = self.member(index);
             (member.available != 0).then(|| {

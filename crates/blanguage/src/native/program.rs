@@ -49,6 +49,12 @@ pub(crate) fn compile_in<P: Deref<Target = Program>>(
     Ok(unsafe { ProgramImage::from_compiler_output(plan, stages, functions,resources) })
 }
 impl crate::Compiler {
+    /// Generates CPU code for inspection or for a later link step.
+    #[doc(hidden)]
+    pub fn compile_native<'source>(&self, program: &'source Program) -> Result<ProgramImage<&'source Program>, String> {
+        self.execute(|worker| compile_in(worker, program)).map_err(|error| error.to_string())
+    }
+
     pub fn native<P: Deref<Target = Program>>(&self, program: P) -> Result<ProgramImage<P>, String> {
         self.native_with_inputs(program, Vec::new())
     }
@@ -57,8 +63,7 @@ impl crate::Compiler {
         &self, program: P, inputs: Vec<crate::object::Input>,
     ) -> Result<ProgramImage<P>, String> {
         let source = &*program;
-        let mut image = self.execute(|worker| compile_in(worker, source))
-            .map_err(|error| error.to_string())?;
+        let mut image = self.compile_native(source)?;
         let root = image.module_link();
         let contracts = crate::linker::bind_root_contracts(&root.external, |name| source.imports.get(name).map(Vec::as_slice))?;
         crate::linker::link_module(root, inputs, std::iter::empty(), contracts)?;

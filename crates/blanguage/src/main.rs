@@ -1235,7 +1235,7 @@ unsafe extern "C" fn open_image(context: *mut c_void, target: Target) -> Span {
     let export = unsafe { &mut *context.cast::<Export>() };
     let image = match target {
         Target::Gpu => export.compiler.spirv(export.program).map(ExportedImage::Gpu),
-        Target::Cpu => export.compiler.native(export.program).map(ExportedImage::Cpu),
+        Target::Cpu => export.compiler.compile_native(export.program).map(ExportedImage::Cpu),
         Target::Compute => unreachable!("the export owner requests one concrete target"),
     };
     match image {

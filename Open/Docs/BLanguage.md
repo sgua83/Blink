@@ -226,7 +226,7 @@ components交接Ty保存的Scalar分量、字节偏移、宽度和覆盖的四�
 
 Rust API `Compiler::type_layout(path, root, request)`返回原Ty；`Compiler::type_layout_json(path, root, request, field)`在本次源码World内取得根类型名、所选字节偏移和布局JSON，CLI使用同一入口解析dataset元素引用。`Ty::layout_json()`只序列化已有值布局，dataset保留element_reference，不重开源码解析引用。`blanguage::ir::interface_layout_json(&program)`直接消费已有ProgramInterface，输出kind=interface_layout、原程序目标、uniform_bytes、buffer实际binding／access／stride／固定数量／已有元素布局，以及uniform原offset和类型；其中dataset引用也只交接原名称。接口查询可用于已编译执行映像，不重读源码、不调用Compiler，运行角色无需启用compiler功能。两类查询各消费原所有者持有的材料，不增加运行时反射或另一布局权威，也不改变运行布局。
 
-`bc build`沿原完整生成路径在既有.layout之外导出.layout.json，其中是本次程序的buffer／uniform接口布局；该JSON不声称包含全部阶段、共享存储、栈或运行状态。已有.x64／.reloc／.spv／.layout继续按原职责输出；新增文件属于调用者指定的生成目录，正常应用执行不因此序列化布局或保留另一份状态。总体工具设计与剩余能力见Architecture对应职责及双台账。
+`bc build` 在调用者指定的生成目录导出本次编译的 .x64、.reloc、.spv、.layout 和 .layout.json。CPU 导出直接读取编译器生成的机器码与重定位，产物供代码检查。部署映像由独立链接命令从已编译产物组装。.layout.json 描述本次程序的 buffer／uniform 接口布局。总体工具设计与剩余能力见Architecture对应职责及双台账。
 
 ## 实际IR的按需结构查询
 

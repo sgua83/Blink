@@ -1,6 +1,5 @@
 //! COFF 节、符号与 AMD64 重定位；Blink 元数据不替代标准重定位表。
 use super::*;
-use crate::module::Requirement;
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, ffi::c_void, sync::Arc};
 const META: &str = ".blmeta";
 const ARCHIVE: &str = ".blrt";

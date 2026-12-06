@@ -1,6 +1,6 @@
 //! 编译完成的 Windows x64 COFF 目标文件；机器码、重定位及运行库依赖在编译阶段确定。
 mod archive;
-mod static_library;
+pub(crate) mod static_library;
 pub use static_library::{Input, archive};
 pub(crate) use static_library::{member_sources as library_member_sources, encode as library_bytes};
 pub(crate) use static_library::{Library, ObjectBytes};
@@ -180,11 +180,21 @@ pub(crate) struct Archive {
 }
 
 
+/// Execution participation carried by a compiled module's public interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub(crate) enum Requirement {
+    #[default]
+    Invocation,
+    Domain,
+    Host,
+}
+
 #[derive(Clone)]
 pub(crate) enum Kind {
     Module {
         interface: Arc<str>,
-        requirements: Arc<std::collections::BTreeMap<String, crate::module::Requirement>>,
+        requirements: Arc<BTreeMap<String, Requirement>>,
         stack_bytes: u32,
     },
     Application {

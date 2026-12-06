@@ -138,6 +138,11 @@ extern "C" MetaPrefix prefix(inout MetaCursor cursor,u64 format,MetaNameSink sin
     if (value.header.error != 0) { return value; }
     u64 start = cursor.position;
     if (value.header.kind == 2u64) {
+        if (receives(sink,MetaNameGroup::RequirementText) && !receives(sink,MetaNameGroup::Requirement)) {
+            // Native linking validates the source declaration without retaining it.
+            sink.emit(sink.context,MetaNameGroup::RequirementText,value.header.interface,0u64);
+            value.header.interface.length=0u64;
+        }
         value.header.error = read_requirements(cursor,value.header.requirements,sink);
         if (value.header.error != 0) { return value; }
         if (!receives(sink,MetaNameGroup::Requirement)) { value.requirements = since(cursor,start); }
@@ -214,7 +219,7 @@ extern "C" u32 restore_kind(MetaHeader header, MetaReceiver sink) on cpu
     requires nonzero(sink.kind) requires nonzero(sink.valid_text) {
     if (sink.valid_text(sink.context, header.name) == 0) { return 0; }
     if (header.kind == 2u64) {
-        if (sink.valid_text(sink.context, header.interface) == 0) { return 0; }
+        if (header.interface.length != 0u64 && sink.valid_text(sink.context, header.interface) == 0) { return 0; }
     } else if (header.kind == 1u64) {
         if (sink.valid_text(sink.context, header.prefix) == 0) { return 0; }
         if (sink.valid_text(sink.context, header.header) == 0) { return 0; }

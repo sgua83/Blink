@@ -38,7 +38,11 @@ pub fn cpu_image(image: &[u8], contracts: &[u8], inputs: &[impl AsRef<Path>]) ->
     let mut module = unsafe { resource::from_compiler_output(image) }?;
     let root = module.entry_link().ok_or("CPU entry object has no CPU root")?;
     let bindings = selection::bind_wire_root_contracts(&root.external, contracts)?;
-    let inputs = inputs.iter().map(|path| Input::read(path.as_ref())).collect::<Result<_>>()?;
+    let inputs = inputs.iter().map(|path| {
+        ObjectBytes::read(path.as_ref())?.decode_input(
+            ReadMode::Link { stack: false }, Input::Object, Input::Library,
+        )
+    }).collect::<Result<_>>()?;
     link_module(root, inputs, std::iter::empty(), bindings)?;
     Ok(resource::compiler_output(&module))
 }

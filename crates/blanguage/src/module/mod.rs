@@ -65,15 +65,8 @@ use crate::{
 };
 use std::{borrow::Cow, cell::UnsafeCell, collections::{BTreeMap, BTreeSet}, path::Path, sync::{Arc, OnceLock}};
 
-/// Execution participation carried by a compiled module's public interface.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u32)]
-pub(crate) enum Requirement {
-    #[default]
-    Invocation,
-    Domain,
-    Host,
-}
+pub(crate) use crate::object::Requirement;
+pub use crate::object::static_library::CompiledInterface;
 
 #[derive(Clone)]
 pub(crate) struct ModuleInterface {
@@ -154,13 +147,6 @@ impl ContractDefinitions {
     }
 }
 
-/// The compiled declarations and contracts consumed by source compilation.
-pub struct CompiledInterface {
-    pub(crate) name: String,
-    pub(crate) kind: Kind,
-    pub(crate) definitions: BTreeMap<String, Vec<u8>>,
-}
-
 #[derive(Default)]
 pub(crate) struct Imports {
     pub modules: BTreeMap<String, Imported>,
@@ -173,7 +159,16 @@ impl Imports {
     }
     pub(crate) fn inputs(inputs: &[object::Input]) -> codec::Result<Self> {
         let mut imports = Self::default();
-        for input in inputs { input.imports(&mut imports)?; }
+        for input in inputs {
+            match input {
+                object::Input::Object(object) => imports.object(object)?,
+                object::Input::Library(library) => {
+                    for interface in library.interfaces() {
+                        imports.interface(interface?)?;
+                    }
+                }
+            }
+        }
         Ok(imports)
     }
     pub(crate) fn interfaces(interfaces: Vec<CompiledInterface>) -> codec::Result<Self> {
