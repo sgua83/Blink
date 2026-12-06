@@ -1315,7 +1315,7 @@ pub use code_observation::{code_facts, image_code_facts, source_facts, image_sou
 pub(crate) use inputs::Inputs;
 pub use identity::{Declaration, Inputs as InputFacts, Selection, SourceInput, SourceInputs};
 pub use object::{ObjectCompilation, ObjectKind, compile_object};
-use crate::{file_bytes::{ArtifactPublication, FileBytes}, native::program::ModuleLink};
+use crate::{file_bytes::{ArtifactPublication, FileBytes}, native::ModuleLink};
 use crate::resource::{BuildImageStatus, ByteField, decode_build_image as decode};
 use crate::{Compiler, ExecutableProgram, TemplateProgram, ast::Target, object::Object, resource, source_path};
 use inputs::{Capture, CapturedUnit, ProviderInterface};
@@ -1546,9 +1546,9 @@ impl PreparedEntry {
     fn complete<'object>(mut self, inputs: Vec<crate::object::Input>,
         borrowed: impl ExactSizeIterator<Item = &'object crate::object::Object>) -> Result<Compilation> {
         let changed = if (!inputs.is_empty() || borrowed.len() != 0) && let Some(link) = self.code.image.entry_link() {
-            crate::native::program::link_inputs(link, inputs, borrowed, |names| {
-                crate::linker::bind_root_contracts(names, |name| self.contracts.get(name).map(Vec::as_slice))
-            }).map_err(io::Error::other)?
+            let contracts = crate::linker::bind_root_contracts(&link.external, |name| self.contracts.get(name).map(Vec::as_slice))
+                .map_err(io::Error::other)?;
+            crate::linker::link_module(link, inputs, borrowed, contracts).map_err(io::Error::other)?
         } else {
             false
         };

@@ -38,7 +38,31 @@ struct RootBinding<'a> {
     roots: RootBindings<'a>,
     missing: Bytes,
 }
+#[repr(u32)]
+#[expect(dead_code, reason = "contract decoding in Blink produces these results")]
+enum WireRootStatus { Ready, Overflow, Truncated, InvalidName, Duplicate, Trailing }
+
+#[repr(C)]
+struct WireRootBinding<'a> {
+    binding: RootBinding<'a>,
+    diagnostic: Bytes,
+    status: WireRootStatus,
+}
+
+impl<'a> RootBinding<'a> {
+    fn into_roots(self) -> std::result::Result<RootBindings<'a>, String> {
+        if self.missing.bytes.is_null() {
+            Ok(self.roots)
+        } else {
+            Err(format!("缺少模块函数接口 {}", text(&self.missing)))
+        }
+    }
+}
+
 unsafe extern "C" {
+    #[link_name = "bootstrap.entry_contracts::bind_wire_root_contracts"]
+    fn bind_wire_roots<'a>(names: *const ModuleName<'a>, count: u64, input: Bytes,
+        valid_text: unsafe extern "C" fn(Bytes) -> u32) -> WireRootBinding<'a>;
     #[link_name = "bootstrap.native_select::bind_root_contracts"]
     fn bind_native_roots<'a>(names: *const ModuleName<'a>, count: u64, context: *const c_void,
         lookup: unsafe extern "C" fn(*const c_void, Bytes) -> Bytes) -> RootBinding<'a>;
@@ -63,12 +87,29 @@ where
     let binding = unsafe {
         bind_native_roots(names.as_ptr(), names.len() as u64, std::ptr::from_ref(&lookup).cast(), lookup_contract::<F>)
     };
-    if binding.missing.bytes.is_null() {
-        Ok(binding.roots)
-    } else {
-        Err(format!("缺少模块函数接口 {}", text(&binding.missing)))
+    binding.into_roots()
+}
+
+unsafe extern "C" fn valid_contract_name(bytes: Bytes) -> u32 {
+    let bytes = unsafe { std::slice::from_raw_parts(bytes.bytes, bytes.length as usize) };
+    u32::from(std::str::from_utf8(bytes).is_ok())
+}
+
+pub(super) fn bind_wire_root_contracts<'a>(names: &[ModuleName<'a>], contracts: &'a [u8]) -> Result<RootBindings<'a>> {
+    let result = unsafe { bind_wire_roots(names.as_ptr(), names.len() as u64, borrowed(contracts), valid_contract_name) };
+    match result.status {
+        WireRootStatus::Ready => Ok(result.binding.into_roots()?),
+        WireRootStatus::Overflow => Err("模块接口长度溢出".into()),
+        WireRootStatus::Truncated => Err("模块接口被截断".into()),
+        WireRootStatus::InvalidName => {
+            let bytes = unsafe { std::slice::from_raw_parts(result.diagnostic.bytes, result.diagnostic.length as usize) };
+            Err(std::str::from_utf8(bytes).unwrap_err().into())
+        }
+        WireRootStatus::Duplicate => Err(format!("duplicate CPU entry contract {}", text(&result.diagnostic)).into()),
+        WireRootStatus::Trailing => Err("模块接口有未消费内容".into()),
     }
 }
+
 #[repr(C)]
 struct View {
     objects:*mut ObjectView,object_count:u64,sections:*mut SectionView,section_count:u64,

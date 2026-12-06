@@ -396,9 +396,19 @@ pub enum RegionKind {
     Literal,
 }
 
+/// The names borrow existing code. The linker may replace only the assembled module.
+#[cfg(feature = "compiler")]
+pub(crate) struct ModuleLink<'a> {
+    pub(crate) local: Vec<crate::names::ModuleName<'a>>,
+    pub(crate) external: Vec<crate::names::ModuleName<'a>>,
+    pub(crate) types: usize,
+    pub(crate) programs: usize,
+    pub(crate) output: &'a mut Option<super::ModuleCode>,
+}
+
 #[cfg(feature = "compiler")]
 impl<P> ProgramImage<P> {
-    pub(crate) fn module_link(&mut self) -> super::program::ModuleLink<'_> {
+    pub(crate) fn module_link(&mut self) -> ModuleLink<'_> {
         let resources = self.resources.as_ref();
         let local = self.functions.iter().chain(Self::cpu_resources(resources)
             .flat_map(|image| &image.functions)).map(|(name, _)| name.as_str());
@@ -411,7 +421,7 @@ impl<P> ProgramImage<P> {
             });
         let (local, external) = crate::names::module_names(local, references);
         let (types, programs) = resources.map_or((0, 0), |module| (module.types.len(), module.images.len()));
-        super::program::ModuleLink { local, external, types, programs, output: &mut self.module_code }
+        ModuleLink { local, external, types, programs, output: &mut self.module_code }
     }
 
     fn own_code_mut<'a>(stages: &'a mut [StageCode], functions: &'a mut [(String, NativeCode)]) -> impl Iterator<Item = &'a mut NativeCode> {

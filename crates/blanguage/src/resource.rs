@@ -171,7 +171,7 @@ pub struct Module<C = native::NativeCode> {
 
 #[cfg(feature = "compiler")]
 impl Module {
-    pub(crate) fn entry_link(&mut self) -> Option<native::program::ModuleLink<'_>> {
+    pub(crate) fn entry_link(&mut self) -> Option<native::ModuleLink<'_>> {
         // The selected entry produces one root; module_link visits its nested CPU resources.
         self.images.iter_mut().find_map(|image| match image {
             Image::Cpu(image) => Some(image.module_link()),

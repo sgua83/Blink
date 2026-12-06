@@ -33,27 +33,35 @@ pub fn gpu_library(image: &[u8]) -> Result<Vec<u8>> {
 /// Assembles the CPU entry using only its compiled root and original object or archive providers.
 #[doc(hidden)]
 pub fn cpu_image(image: &[u8], contracts: &[u8], inputs: &[impl AsRef<Path>]) -> Result<Vec<u8>> {
-    use crate::codec::{Decode, Reader};
     use crate::resource;
-
-    let mut reader = Reader::new(contracts);
-    let mut bindings = BTreeMap::new();
-    for _ in 0..usize::decode(&mut reader)? {
-        let name = reader.text()?;
-        let bytes = reader.byte_slice()?;
-        if bindings.insert(name, bytes).is_some() {
-            return Err(format!("duplicate CPU entry contract {name}").into());
-        }
-    }
-    reader.finish()?;
 
     let mut module = unsafe { resource::from_compiler_output(image) }?;
     let root = module.entry_link().ok_or("CPU entry object has no CPU root")?;
+    let bindings = selection::bind_wire_root_contracts(&root.external, contracts)?;
     let inputs = inputs.iter().map(|path| Input::read(path.as_ref())).collect::<Result<_>>()?;
-    crate::native::program::link_inputs(root, inputs, std::iter::empty(), |names| {
-        bind_root_contracts(names, |name| bindings.get(name).copied())
-    })?;
+    link_module(root, inputs, std::iter::empty(), bindings)?;
     Ok(resource::compiler_output(&module))
+}
+
+/// Assemble the external providers for an already compiled CPU image.
+pub(crate) fn link_module<'a, 'object>(
+    image: crate::native::ModuleLink<'a>, inputs: Vec<Input>,
+    borrowed: impl IntoIterator<Item = &'object Object>,
+    roots: RootBindings<'a>,
+) -> std::result::Result<bool, String> {
+    let linked = if image.external.is_empty() {
+        None
+    } else {
+        let types = u32::try_from(image.types).map_err(|error| error.to_string())?;
+        let programs = u32::try_from(image.programs).map_err(|error| error.to_string())?;
+        native::modules(inputs, borrowed, &roots, &image.local, types, programs)
+            .map_err(|error| error.to_string())?
+    };
+    if *image.output == linked {
+        return Ok(false);
+    }
+    *image.output = linked;
+    Ok(true)
 }
 
 pub fn link_inputs(inputs: &[impl AsRef<Path>], output: &Path) -> Result<()> {

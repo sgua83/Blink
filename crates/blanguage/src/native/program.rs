@@ -1,6 +1,5 @@
 //! 完整程序的机器码编译由编译器拥有；执行器只装载已生成的范围与集合入口。
 use super::*;
-use crate::names::ModuleName;
 use std::{ffi::c_void, ops::Deref};
 
 pub fn compile_program<P: Deref<Target = Program>>(program: P) -> Result<ProgramImage<P>, String> {
@@ -60,42 +59,12 @@ impl crate::Compiler {
         let source = &*program;
         let mut image = self.execute(|worker| compile_in(worker, source))
             .map_err(|error| error.to_string())?;
-        link_inputs(image.module_link(), inputs, std::iter::empty(), |names| {
-            crate::linker::bind_root_contracts(names, |name| source.imports.get(name).map(Vec::as_slice))
-        })?;
+        let root = image.module_link();
+        let contracts = crate::linker::bind_root_contracts(&root.external, |name| source.imports.get(name).map(Vec::as_slice))?;
+        crate::linker::link_module(root, inputs, std::iter::empty(), contracts)?;
         // The worker compiled the original program borrowed from P.
         Ok(unsafe { image.with_entry_type() })
     }
-}
-
-/// Names borrow the original root code. Only the linked output can change.
-pub(crate) struct ModuleLink<'a> {
-    pub(crate) local: Vec<ModuleName<'a>>,
-    pub(crate) external: Vec<ModuleName<'a>>,
-    pub(crate) types: usize,
-    pub(crate) programs: usize,
-    pub(crate) output: &'a mut Option<crate::native::ModuleCode>,
-}
-
-pub(crate) fn link_inputs<'a, 'object>(
-    image: ModuleLink<'a>, inputs: Vec<crate::object::Input>,
-    borrowed: impl IntoIterator<Item = &'object crate::object::Object>,
-    bind_roots: impl FnOnce(&[ModuleName<'a>]) -> Result<crate::linker::RootBindings<'a>, String>,
-) -> Result<bool, String> {
-    let linked = if image.external.is_empty() {
-        None
-    } else {
-        let roots = bind_roots(&image.external)?;
-        let types = u32::try_from(image.types).map_err(|error| error.to_string())?;
-        let programs = u32::try_from(image.programs).map_err(|error| error.to_string())?;
-        crate::linker::native::modules(inputs, borrowed, &roots, &image.local, types, programs)
-            .map_err(|error| error.to_string())?
-    };
-    if *image.output == linked {
-        return Ok(false);
-    }
-    *image.output = linked;
-    Ok(true)
 }
 
 // The standalone exports use the same range emission as a complete CPU stage.
