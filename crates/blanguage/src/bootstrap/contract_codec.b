@@ -807,19 +807,21 @@ extern "C" void contract_write_data_layout_parameter(address output,ContractData
 
 extern "C" ReadStatus contract_read_data_layout_parameter(address context,ContractDataLayoutParameterFields fields,ContractDataLayoutParameterReader host) on cpu requires nonzero(host.parameter) requires nonzero(host.stride) requires nonzero(host.offset){ReadStatus s0=host.parameter(context,fields.parameter);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.stride(context,fields.stride);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.offset(context,fields.offset);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
 
-extern "C" void contract_write_returned_unit(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(0,output,append);}
+// Shared with the C-layout Returned enum used by semantic checking.
+struct ContractReturned { u32 tag; address payload; };
 
-extern "C" void contract_write_returned_value(address output,ContractReturnedValueFields fields,ContractReturnedValueWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.value) requires nonzero(append){word(1,output,append);host.value(fields.value,output);}
-
-extern "C" ReadStatus contract_read_returned_value(address context,ContractReturnedValueFields fields,ContractReturnedValueReader host) on cpu requires nonzero(host.value){ReadStatus s0=host.value(context,fields.value);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_returned_dataset(address output,ContractReturnedDatasetFields fields,ContractReturnedDatasetWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.data) requires nonzero(append){word(2,output,append);host.data(fields.data,output);}
-
-extern "C" ReadStatus contract_read_returned_dataset(address context,ContractReturnedDatasetFields fields,ContractReturnedDatasetReader host) on cpu requires nonzero(host.data){ReadStatus s0=host.data(context,fields.data);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_returned_owned_value(address output,ContractReturnedOwnedValueFields fields,ContractReturnedOwnedValueWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.value) requires nonzero(append){word(3,output,append);host.value(fields.value,output);}
-
-extern "C" ReadStatus contract_read_returned_owned_value(address context,ContractReturnedOwnedValueFields fields,ContractReturnedOwnedValueReader host) on cpu requires nonzero(host.value){ReadStatus s0=host.value(context,fields.value);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
+extern "C" void contract_write_returned(address source,address output,ContractReturnedWriter host,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.value) requires nonzero(host.dataset) requires nonzero(host.owned_value)
+    requires nonzero(append) {
+    let tag=unsafe_position<u32>(source);
+    word(tag,output,append);
+    if (tag == 0) { return; }
+    let payload=unsafe_position<ContractReturned>(source).payload;
+    if (tag == 1) { host.value(payload,output); }
+    else if (tag == 2) { host.dataset(payload,output); }
+    else { host.owned_value(payload,output); }
+}
 
 extern "C" void contract_write_owned_value_payload(address output,ContractOwnedValuePayloadFields fields,ContractOwnedValuePayloadWriter host) on cpu requires nonzero(host.value) requires nonzero(host.payloads) requires nonzero(host.ownership){host.value(fields.value,output);host.payloads(fields.payloads,output);host.ownership(fields.ownership,output);}
 
@@ -1125,7 +1127,24 @@ extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position
 
 extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,address context,address output,ContractDataLayoutVariants host) on cpu requires nonzero(host.declared) requires nonzero(host.parameter){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.declared(context,output);}if(tag.value==1u64){return host.parameter(context,output);}return ReadStatus::ContractDataLayout;}
 
-extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,address context,address output,ContractReturnedVariants host) on cpu requires nonzero(host.unit) requires nonzero(host.value) requires nonzero(host.dataset) requires nonzero(host.owned_value){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.unit(context,output);}if(tag.value==1u64){return host.value(context,output);}if(tag.value==2u64){return host.dataset(context,output);}if(tag.value==3u64){return host.owned_value(context,output);}return ReadStatus::ContractReturned;}
+extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,address context,address output,
+    ContractReturnedReader host) on cpu
+    requires nonzero(host.value) requires nonzero(host.dataset) requires nonzero(host.owned_value) {
+    let tag=fixed_value(input,position,4);
+    if (tag.status != ReadStatus::Success) { return tag.status; }
+    if (tag.value > 3u64) { return ReadStatus::ContractReturned; }
+
+    address payload=address();
+    ReadStatus status=ReadStatus::Success;
+    if (tag.value == 1u64) { status=host.value(context,address_of(payload)); }
+    else if (tag.value == 2u64) { status=host.dataset(context,address_of(payload)); }
+    else if (tag.value == 3u64) { status=host.owned_value(context,address_of(payload)); }
+
+    if (status == ReadStatus::Success) {
+        unsafe_position<ContractReturned>(output)=ContractReturned(u32(tag.value),payload);
+    }
+    return status;
+}
 
 extern "C" ReadStatus contract_read_task_projection(Bytes input,inout u64 position,address context,address output,ContractTaskProjectionVariants host) on cpu requires nonzero(host.returned) requires nonzero(host.writes) requires nonzero(host.places) requires nonzero(host.initialized){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.returned(context,output);}if(tag.value==1u64){return host.writes(context,output);}if(tag.value==2u64){return host.places(context,output);}if(tag.value==3u64){return host.initialized(context,output);}return ReadStatus::ContractTaskProjection;}
 

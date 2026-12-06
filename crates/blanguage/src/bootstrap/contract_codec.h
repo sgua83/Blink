@@ -119,23 +119,17 @@ struct ContractDataLayoutParameterWriter {cfn<void,address,address> parameter;cf
 
 struct ContractDataLayoutParameterReader {cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> stride;cfn<ReadStatus,address,address> offset;};
 
-struct ContractReturnedValueFields {address value;};
+struct ContractReturnedWriter {
+    cfn<void,address,address> value;
+    cfn<void,address,address> dataset;
+    cfn<void,address,address> owned_value;
+};
 
-struct ContractReturnedValueWriter {cfn<void,address,address> value;};
-
-struct ContractReturnedValueReader {cfn<ReadStatus,address,address> value;};
-
-struct ContractReturnedDatasetFields {address data;};
-
-struct ContractReturnedDatasetWriter {cfn<void,address,address> data;};
-
-struct ContractReturnedDatasetReader {cfn<ReadStatus,address,address> data;};
-
-struct ContractReturnedOwnedValueFields {address value;};
-
-struct ContractReturnedOwnedValueWriter {cfn<void,address,address> value;};
-
-struct ContractReturnedOwnedValueReader {cfn<ReadStatus,address,address> value;};
+struct ContractReturnedReader {
+    cfn<ReadStatus,address,address> value;
+    cfn<ReadStatus,address,address> dataset;
+    cfn<ReadStatus,address,address> owned_value;
+};
 
 struct ContractOwnedValuePayloadFields {address value;address payloads;address ownership;};
 
@@ -452,8 +446,6 @@ struct ContractElementFactsVariants{cfn<ReadStatus,address,address> unknown;cfn<
 
 struct ContractDataLayoutVariants{cfn<ReadStatus,address,address> declared;cfn<ReadStatus,address,address> parameter;};
 
-struct ContractReturnedVariants{cfn<ReadStatus,address,address> unit;cfn<ReadStatus,address,address> value;cfn<ReadStatus,address,address> dataset;cfn<ReadStatus,address,address> owned_value;};
-
 struct ContractTaskProjectionVariants{cfn<ReadStatus,address,address> returned;cfn<ReadStatus,address,address> writes;cfn<ReadStatus,address,address> places;cfn<ReadStatus,address,address> initialized;};
 
 struct ContractExclusionVariants{cfn<ReadStatus,address,address> resource;cfn<ReadStatus,address,address> ownership;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> view;};
@@ -596,19 +588,10 @@ extern "C" void contract_write_data_layout_parameter(address output,ContractData
 
 extern "C" ReadStatus contract_read_data_layout_parameter(address context,ContractDataLayoutParameterFields fields,ContractDataLayoutParameterReader host) on cpu requires nonzero(host.parameter) requires nonzero(host.stride) requires nonzero(host.offset);
 
-extern "C" void contract_write_returned_unit(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void contract_write_returned_value(address output,ContractReturnedValueFields fields,ContractReturnedValueWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.value) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_returned_value(address context,ContractReturnedValueFields fields,ContractReturnedValueReader host) on cpu requires nonzero(host.value);
-
-extern "C" void contract_write_returned_dataset(address output,ContractReturnedDatasetFields fields,ContractReturnedDatasetWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.data) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_returned_dataset(address context,ContractReturnedDatasetFields fields,ContractReturnedDatasetReader host) on cpu requires nonzero(host.data);
-
-extern "C" void contract_write_returned_owned_value(address output,ContractReturnedOwnedValueFields fields,ContractReturnedOwnedValueWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.value) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_returned_owned_value(address context,ContractReturnedOwnedValueFields fields,ContractReturnedOwnedValueReader host) on cpu requires nonzero(host.value);
+extern "C" void contract_write_returned(address source,address output,ContractReturnedWriter host,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.value) requires nonzero(host.dataset) requires nonzero(host.owned_value)
+    requires nonzero(append);
 
 extern "C" void contract_write_owned_value_payload(address output,ContractOwnedValuePayloadFields fields,ContractOwnedValuePayloadWriter host) on cpu requires nonzero(host.value) requires nonzero(host.payloads) requires nonzero(host.ownership);
 
@@ -871,7 +854,9 @@ extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position
 
 extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,address context,address output,ContractDataLayoutVariants host) on cpu requires nonzero(host.declared) requires nonzero(host.parameter);
 
-extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,address context,address output,ContractReturnedVariants host) on cpu requires nonzero(host.unit) requires nonzero(host.value) requires nonzero(host.dataset) requires nonzero(host.owned_value);
+extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,address context,address output,
+    ContractReturnedReader host) on cpu
+    requires nonzero(host.value) requires nonzero(host.dataset) requires nonzero(host.owned_value);
 
 extern "C" ReadStatus contract_read_task_projection(Bytes input,inout u64 position,address context,address output,ContractTaskProjectionVariants host) on cpu requires nonzero(host.returned) requires nonzero(host.writes) requires nonzero(host.places) requires nonzero(host.initialized);
 
