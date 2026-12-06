@@ -1883,6 +1883,8 @@ CPU并行范围可以创建局部dataset，也可接收普通CPU函数返回的�
 
 Rust SDK的`blanguage::object::Input::read(...).objects()`、`blanguage::object::archive(...)`、`blanguage::linker::link_inputs(...)`及原生宿主产物入口`blanguage::linker::host_archive(...)`分别复用同一输入、归档和链接所有者。Object::write(path)和Application::write_object(path)沿共用B文件写入者保存COFF，调用者继续持有原Object；本次编码缓冲在完整写入及句柄结束后释放。对象与两类归档写出均直接使用调用者的原路径，只按实际父目录关系创建目录，沿原Result交回文件I/O结果；不把事先绝对化作为写出前置。当前支持Microsoft COFF双链接成员目录中的B模块；成员保留原B对象元数据，资源模块遵守实际资源C ABI与映像版本。一般外部C静态库绑定、符号泛型模板、完整版本依赖及热更新继续开放。
 
+独立编译的普通函数按公开头文件及实际原生 ABI 交接值结果。未声明输出保证、且结果无需交接借用、拥有或函数入口时，公开合同只交接结果类型与布局；函数体的数值和分支推导服务于提供侧编译。替换这类模块的私有实现时，相同公开合同的已编译调用方可以直接重链。已有对象随其原编译合同交接。
+
 ## 独立模块的整域CPU／GPU入口
 现有模块编译也支持dataset借用及普通uniform组成的整域函数。库中的普通返回类型声明保持同一语法，例如`void step(inout dataset<Item> items, u32 amount) on compute;`；模块编译交付CPU与GPU的实际代码及入口，应用通过已编译接口调用：
 
