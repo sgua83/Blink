@@ -1,7 +1,6 @@
 module bootstrap.plugin_paths;
 import bootstrap.plugin_json;
 import bootstrap.plugin_package;
-import bootstrap.ast_storage;
 import bootstrap.host_file;
 import blink.windows.path_core;
 
@@ -20,7 +19,7 @@ UnitSpan leaf_span(UnitSpan path) on cpu {
 }
 
 void close_plugin(OpenPlugin package) on cpu {
-    release_source(package.text.bytes);
+    release_host_bytes(package.text.bytes);
     release_native_path(package.directory);
 }
 
@@ -52,7 +51,7 @@ result<OpenPlugin,PluginError> open_plugin_file(NativePath manifest) on cpu {
         return Err(PluginError::Native(source.open_status));
     }
     if (source.bytes.error.kind!=0) {
-        if (source.bytes.data!=address()) { release_source(source.bytes.data); }
+        if (source.bytes.data!=address()) { release_host_bytes(source.bytes.data); }
         release_native_path(manifest);
         return Err(PluginError::Source(source.bytes.error));
     }
@@ -65,7 +64,7 @@ result<OpenPlugin,PluginError> open_plugin_file(NativePath manifest) on cpu {
     match (opened) {
         Ok(package) { return Ok(package); }
         Err(error) {
-            release_source(source.bytes.data);
+            release_host_bytes(source.bytes.data);
             return Err(error);
         }
     }

@@ -270,13 +270,13 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "contract_codec" => &["value_wire", "fact_key", "proof_facts", "ordered_tree", "proof_range_storage"],
                 "condition_slots" => &["ordered_tree", "proof_facts", "fact_key", "clause_storage", "condition_index", "output_bindings", "proof_origins", "scalar_values"],
                 "host_file" => {
-                    &["path_core", "ast_storage"]
+                    &["path_core"]
                 }
                 "host_sdk" => {
-                    &["path_core", "ast_storage", "host_file", "names"]
+                    &["path_core", "host_file", "names"]
                 }
                 "artifact_publish" => {
-                    &["path_core", "ast_storage", "host_file", "metadata", "names"]
+                    &["path_core", "host_file", "metadata", "names"]
                 }
                 "metadata_read" => &["coff_read"],
                 "bindings" => &["names"],
@@ -302,7 +302,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
                 "msvc_link" => {
                     &[
-                        "artifact_encoding", "ast_storage", "bindings", "export_output", "host_file", "host_sdk",
+                        "artifact_encoding", "bindings", "export_output", "host_file", "host_sdk",
                         "metadata", "names", "native_select", "native_resources", "path_core",
                     ]
                 }
@@ -326,16 +326,16 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "operation_observation_read" => &["operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
                 "abi_observation_read" => &["abi_observation", "operation_observation_read", "operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
                 "export_output" => {
-                    &["host_file", "path_core", "ast_storage", "metadata_read", "artifact_encoding"]
+                    &["host_file", "path_core", "metadata_read", "artifact_encoding"]
                 }
                 "command_arguments" => &["process_core"],
                 "link_command" => &["command_arguments", "process_core", "number_text", "export_output", "artifact_encoding"],
                 "cli" => {
                     &["artifact_buffer", "artifact_encoding", "spirv_observation", "spirv_reports", "spirv_file",
-                        "export_output", "program_description", "host_file", "ast_storage", "metadata_read", "build_digest", "number_text", "command_arguments", "process_core"]
+                        "export_output", "program_description", "host_file", "metadata_read", "build_digest", "number_text", "command_arguments", "process_core"]
                 }
                 "spirv_file" => {
-                    &["spirv_observation", "spirv_reports", "host_file", "path_core", "ast_storage"]
+                    &["spirv_observation", "spirv_reports", "host_file", "path_core"]
                 }
                 "pe" => &["coff_read", "combine"],
                 "function_body" => &["names", "ordered_tree"],

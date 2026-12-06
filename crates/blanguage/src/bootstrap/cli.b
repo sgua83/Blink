@@ -6,7 +6,6 @@ import bootstrap.spirv_reports;
 import bootstrap.spirv_observation;
 import spirv.scan_roles;
 import bootstrap.artifact_encoding;
-import bootstrap.ast_storage;
 import bootstrap.build_digest;
 import bootstrap.export_output;
 import bootstrap.host_file;
@@ -906,7 +905,7 @@ void run_artifact_command(address paths,CompileCommandLine line,CompileDispatchH
         if (input.record.present != 0u64) { sha256(bytes.data,bytes.length,fingerprint); }
         host.inputs(host.context,artifact,input,fingerprint);
     }
-    if (bytes.data != address()) { release_source(bytes.data); }
+    if (bytes.data != address()) { release_host_bytes(bytes.data); }
 }
 
 extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands, u32 inherited,

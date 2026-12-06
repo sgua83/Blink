@@ -1,4 +1,4 @@
-use crate::{source_path::UnitSpan, syntax};
+use crate::source_path::UnitSpan;
 use std::{
     io,
     ops::Deref,
@@ -11,10 +11,17 @@ use std::{
 };
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct HostReadError {
+    kind: u32,
+    native_code: u32,
+}
+
+#[repr(C)]
 pub(crate) struct FileBytes {
     data: *mut u8,
     length: usize,
-    error: syntax::wire::StorageError,
+    error: HostReadError,
 }
 
 #[repr(C)]
@@ -142,8 +149,8 @@ unsafe extern "C" {
     fn create_output_directories(path: *const u16, units: usize) -> u32;
     #[link_name = "bootstrap.host_file::write_host_output"]
     fn write_host_output(path: *const u16, units: usize, data: *const u8, bytes: usize) -> HostWriteResult;
-    #[link_name = "bootstrap.ast_storage::release_source"]
-    fn release_source(data: *mut u8) -> i32;
+    #[link_name = "bootstrap.host_file::release_host_bytes"]
+    fn release_host_bytes(data: *mut u8) -> i32;
 }
 
 // ReadFile finishes before the buffer is shared. Every consumer only borrows
@@ -154,7 +161,7 @@ unsafe impl Sync for FileBytes {}
 impl FileBytes {
     /// Takes ownership of initialized bytes allocated from the Windows process heap.
     pub(crate) unsafe fn from_heap(data: *mut u8, length: usize) -> Self {
-        Self { data, length, error: syntax::wire::StorageError { kind: 0, native_code: 0 } }
+        Self { data, length, error: HostReadError { kind: 0, native_code: 0 } }
     }
 
     pub(crate) fn read_path(path: &Path) -> io::Result<Self> {
@@ -188,7 +195,7 @@ impl FileBytes {
     }
 
     pub(crate) fn read_error(&self) -> io::Error {
-        source_read_error(self.error)
+        host_read_error(self.error)
     }
 }
 
@@ -197,15 +204,15 @@ pub fn artifact_read_error(open: u32, kind: u32, code: u32) -> io::Error {
     if open != 0 {
         return io::Error::from_raw_os_error(open as i32);
     }
-    source_read_error(crate::syntax::wire::StorageError { kind, native_code: code })
+    host_read_error(HostReadError { kind, native_code: code })
 }
 
-pub(crate) fn source_read_error(error: syntax::wire::StorageError) -> io::Error {
-    const SOURCE_READ_ERROR: u32 = 4;
+pub(crate) fn host_read_error(error: HostReadError) -> io::Error {
+    const READ_SYSTEM_FAILURE: u32 = 4;
     let native_code = error.native_code;
     match error.kind {
-        SOURCE_READ_ERROR => io::Error::from_raw_os_error(native_code as i32),
-        kind => io::Error::other(syntax::StorageFailure { kind, native_code }),
+        READ_SYSTEM_FAILURE => io::Error::from_raw_os_error(native_code as i32),
+        kind => io::Error::other(format!("B file buffer error {kind}, native code {native_code}")),
     }
 }
 
@@ -220,7 +227,7 @@ impl Deref for FileBytes {
 
 impl Drop for FileBytes {
     fn drop(&mut self) {
-        if !self.data.is_null() && unsafe { release_source(self.data) } == 0 {
+        if !self.data.is_null() && unsafe { release_host_bytes(self.data) } == 0 {
             panic!("无法释放 B 文件缓冲");
         }
     }

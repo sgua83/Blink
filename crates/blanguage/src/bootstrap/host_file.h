@@ -1,5 +1,4 @@
 module bootstrap.host_file;
-import bootstrap.ast_storage;
 import blink.windows.path_core;
 
 struct HostFileOpen { handle file; u32 status; };
@@ -12,8 +11,15 @@ TemporaryIdentity temporary_identity() on cpu;
 // The caller owns the returned handle, with only shared reading permitted.
 extern "C" HostFileOpen open_shared_read(address path, usize units) on cpu;
 
+// The synchronous read borrows the handle and transfers the initialized
+// prefix and its native-heap allocation even when the read reports an error.
+struct HostReadError { u32 kind; u32 native_code; };
+struct HostBytes { address data; u64 length; HostReadError error; };
+extern "C" HostBytes read_host_bytes(handle file) on cpu;
+extern "C" i32 release_host_bytes(address data) on cpu;
+
 // The handle ends before this call returns. A successful read transfers its buffer.
-struct HostFileRead { SourceBytes bytes; u32 open_status; };
+struct HostFileRead { HostBytes bytes; u32 open_status; };
 extern "C" HostFileRead read_host_file(address path, usize units) on cpu;
 
 enum HostWriteKind:u32 { Written=0; OpenError=1; WriteError=2; NoProgress=3; CloseError=4; };
@@ -38,7 +44,7 @@ struct ReportFile { UnitSpan path; handle file; };
 
 // A false result leaves the consumer's diagnostic in its context.
 extern "C" bool write_disk_stack_report(address files, usize count, UnitSpan output, UnitSpan parent,
-    address context, cfn<bool,address,SourceBytes> accept, cfn<HostFilePart,address> render,
+    address context, cfn<bool,address,HostBytes> accept, cfn<HostFilePart,address> render,
     write HostWriteResult written) on cpu
     requires nonzero(accept) requires nonzero(render)
     ensures initialized(written, returned);

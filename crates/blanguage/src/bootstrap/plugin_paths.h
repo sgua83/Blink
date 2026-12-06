@@ -1,13 +1,13 @@
 module bootstrap.plugin_paths;
 import bootstrap.plugin_json;
 import bootstrap.plugin_package;
-import bootstrap.ast_storage;
+import bootstrap.host_file;
 import blink.windows.path;
 import blink.windows.path_core;
 
 enum PluginError : u32 {
     Native(u32)=1;
-    Source(StorageError)=2;
+    Source(HostReadError)=2;
     Description(ManifestError)=3;
     DirectoryIdentity()=4;
     ArtifactPath()=5;

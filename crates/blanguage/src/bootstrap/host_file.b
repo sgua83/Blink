@@ -49,12 +49,58 @@ extern "C" HostFileOpen open_shared_read(address path, usize units) on cpu {
     return open_host_file(path, units, GENERIC_READ, SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
 }
 
+const u32 READ_LENGTH_OVERFLOW = 1;
+const u32 READ_ALLOCATION_FAILURE = 2;
+const u32 READ_SYSTEM_FAILURE = 4;
+const u32 ERROR_HANDLE_EOF = 38;
+const u32 ERROR_BROKEN_PIPE = 109;
+
+extern "C" HostBytes read_host_bytes(handle file) on cpu {
+    handle heap = GetProcessHeap();
+    u64 capacity = 4095u64;
+    address data = HeapAlloc(heap, 0, capacity);
+    u64 length = 0u64;
+    if (data == address()) {
+        return HostBytes(data, length, HostReadError(READ_ALLOCATION_FAILURE, 0));
+    }
+    while (true) {
+        if (length == capacity) {
+            if (capacity == 0xffffffffffffffffu64) {
+                return HostBytes(data, length, HostReadError(READ_LENGTH_OVERFLOW, 0));
+            }
+            u64 next_capacity = capacity * 2u64 + 1u64;
+            address next = HeapReAlloc(heap, 0, data, next_capacity);
+            if (next == address()) {
+                return HostBytes(data, length, HostReadError(READ_ALLOCATION_FAILURE, 0));
+            }
+            data = next;
+            capacity = next_capacity;
+        }
+        u64 available = capacity - length;
+        u32 request = available > 0xffffffffu64 ? 0xffffffff : u32(available);
+        address buffer = unsafe_address(address_bits(data) + length);
+        u32 received = 0;
+        if (ReadFile(file, buffer, request, received, address()) == 0) {
+            u32 code = GetLastError();
+            if (code == ERROR_HANDLE_EOF || code == ERROR_BROKEN_PIPE) { break; }
+            return HostBytes(data, length, HostReadError(READ_SYSTEM_FAILURE, code));
+        }
+        length += u64(received);
+        if (received == 0) { break; }
+    }
+    return HostBytes(data, length, HostReadError(0, 0));
+}
+
+extern "C" i32 release_host_bytes(address data) on cpu {
+    return HeapFree(GetProcessHeap(), 0, data);
+}
+
 extern "C" HostFileRead read_host_file(address path, usize units) on cpu {
     HostFileOpen opened = open_host_file(path, units, GENERIC_READ, SHARE_ALL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     if (opened.status != 0) {
-        return HostFileRead(SourceBytes(address(), 0u64, StorageError(0, 0)), opened.status);
+        return HostFileRead(HostBytes(address(), 0u64, HostReadError(0, 0)), opened.status);
     }
-    SourceBytes bytes = read_source(opened.file);
+    HostBytes bytes = read_host_bytes(opened.file);
     CloseHandle(opened.file);
     return HostFileRead(bytes, 0);
 }
@@ -142,7 +188,7 @@ address report_file_at(address files, usize index) on cpu {
 }
 
 extern "C" bool write_disk_stack_report(address files, usize count, UnitSpan output, UnitSpan parent,
-    address context, cfn<bool,address,SourceBytes> accept, cfn<HostFilePart,address> render,
+    address context, cfn<bool,address,HostBytes> accept, cfn<HostFilePart,address> render,
     write HostWriteResult written) on cpu
     requires nonzero(accept) requires nonzero(render)
     ensures initialized(written, returned) {
@@ -164,7 +210,7 @@ extern "C" bool write_disk_stack_report(address files, usize count, UnitSpan out
     if (opened == count) {
         usize input = 0u64;
         while (input < count) {
-            SourceBytes data = read_source(unsafe_position<ReportFile>(report_file_at(files, input)).file);
+            HostBytes data = read_host_bytes(unsafe_position<ReportFile>(report_file_at(files, input)).file);
             if (!accept(context, data)) {
                 completed = false;
                 break;
@@ -245,6 +291,7 @@ extern "C" i32 SwitchToThread() on cpu from "KERNEL32.dll";
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 
 address workspace_handle_slot(WorkspaceHandles entries,usize index) on cpu {
     return unsafe_address(address_bits(entries.data)+index*size_of<handle>());
@@ -359,7 +406,7 @@ extern "C" u32 remove_runtime_workspace(address path,usize units) on cpu {
     status=push_workspace_handle(entries,opened.file);
     if (status!=0) {
         CloseHandle(opened.file);
-        release_source(buffer);
+        release_host_bytes(buffer);
         return status;
     }
     while (entries.length!=0u64 && status==0) {
@@ -378,8 +425,8 @@ extern "C" u32 remove_runtime_workspace(address path,usize units) on cpu {
         entries.length-=1u64;
         CloseHandle(unsafe_position<handle>(workspace_handle_slot(entries,entries.length)));
     }
-    release_source(entries.data);
-    release_source(buffer);
+    release_host_bytes(entries.data);
+    release_host_bytes(buffer);
     return status;
 }
 

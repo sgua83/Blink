@@ -3,7 +3,6 @@ import blink.windows.error;
 import blink.windows.path_core;
 import blink.windows.process;
 import blink.windows.system;
-import bootstrap.ast_storage;
 import bootstrap.host_file;
 import bootstrap.host_sdk;
 import installer_payload;
@@ -195,7 +194,7 @@ VersionOutput failed_version(VersionError error,u32 code) on cpu {
 }
 
 extern "C" void release_version_output(PayloadBytes output) on cpu {
-    if (output.data!=address()) { release_source(output.data); }
+    if (output.data!=address()) { release_host_bytes(output.data); }
 }
 
 bool matches_version(PayloadBytes text,PayloadBytes expected) on cpu {
@@ -214,13 +213,13 @@ bool matches_version(PayloadBytes text,PayloadBytes expected) on cpu {
 extern "C" VersionOutput installer_check_version(address tool,u64 units,PayloadBytes expected) on cpu {
     let arguments=array<u16,10>(u16(45),u16(45),u16(118),u16(101),u16(114),u16(115),u16(105),u16(111),u16(110),u16(0));
     HostProcessOutput captured=capture_host_process(tool,units,address_of(arguments[0]),10u64,CREATE_NO_WINDOW);
-    if (captured.stderr.data!=address()) { release_source(captured.stderr.data); }
+    if (captured.stderr.data!=address()) { release_host_bytes(captured.stderr.data); }
     PayloadBytes output=PayloadBytes(captured.stdout.data,captured.stdout.length);
     if (captured.status!=0) {
         release_version_output(output);
         return failed_version(VersionError::Process,captured.status);
     }
-    StorageError capture_error=captured.stdout.error.kind!=0 ? captured.stdout.error : captured.stderr.error;
+    HostReadError capture_error=captured.stdout.error.kind!=0 ? captured.stdout.error : captured.stderr.error;
     if (capture_error.kind!=0) {
         release_version_output(output);
         return failed_version(VersionError::Output,capture_error.native_code);

@@ -623,11 +623,11 @@ HostChild start_host_child(read HostLaunch launch, handle stdout, handle stderr)
 
 struct HostProcessExit { u32 exit_code; u32 status; };
 
-struct HostReadWork { handle pipe; SourceBytes bytes; };
+struct HostReadWork { handle pipe; HostBytes bytes; };
 
 extern "C" u32 read_host_stderr(address parameter) on cpu {
     handle pipe = unsafe_position<HostReadWork>(parameter).pipe;
-    SourceBytes bytes = read_source(pipe);
+    HostBytes bytes = read_host_bytes(pipe);
     CloseHandle(pipe);
     unsafe_position<HostReadWork>(parameter).bytes = bytes;
     return 0;
@@ -646,7 +646,7 @@ extern "C" HostProcessOutput capture_host_process(address executable, usize unit
 }
 
 HostProcessOutput capture_host_output(read HostLaunch launch) on cpu {
-    SourceBytes empty = SourceBytes(address(), 0u64, StorageError(0, 0));
+    HostBytes empty = HostBytes(address(), 0u64, HostReadError(0, 0));
     HostPipe stdout = host_pipe();
     if (stdout.status != 0) { return HostProcessOutput(empty, empty, 0, stdout.status); }
     HostPipe stderr = host_pipe();
@@ -676,7 +676,7 @@ HostProcessOutput capture_host_output(read HostLaunch launch) on cpu {
         CloseHandle(child.process);
         return HostProcessOutput(empty, empty, 0, status);
     }
-    SourceBytes output = read_source(stdout.read_end);
+    HostBytes output = read_host_bytes(stdout.read_end);
     CloseHandle(stdout.read_end);
     WaitForSingleObject(reader, INFINITE);
     CloseHandle(reader);
@@ -694,7 +694,7 @@ HostProcessExit finish_host_child(handle process) on cpu {
 
 extern "C" HostProcessOutput run_compiler_process(address directory, address arguments,
     usize argument_units, usize mask, u16 group) on cpu {
-    SourceBytes empty = SourceBytes(address(), 0u64, StorageError(0, 0));
+    HostBytes empty = HostBytes(address(), 0u64, HostReadError(0, 0));
     handle job = handle();
     if (mask != 0u64) {
         job = CreateJobObjectW(address(), address());
@@ -736,8 +736,8 @@ UnitSpan decoded_units(HostWide text) on cpu {
     return UnitSpan(unsafe_address(address_bits(text.data)+u64(text.first)*2u64),u64(text.units));
 }
 
-void release_tool_bytes(SourceBytes bytes) on cpu {
-    if(address_bits(bytes.data)!=0u64){release_source(bytes.data);}
+void release_tool_bytes(HostBytes bytes) on cpu {
+    if(address_bits(bytes.data)!=0u64){release_host_bytes(bytes.data);}
 }
 
 bool tool_path_has_nul(UnitSpan path) on cpu {
@@ -772,7 +772,7 @@ void locate_vc_tools(UnitSpan installation,inout MsvcTools tools) on cpu {
     HostFileRead input=read_host_file(file.data,file.length);
     release_tool_path(file);
     if(input.open_status!=0){tools.failure=MsvcDiscovery::System;tools.status=input.open_status;return;}
-    SourceBytes bytes=input.bytes;
+    HostBytes bytes=input.bytes;
     if(bytes.error.kind!=0){
         tools.output.stdout=bytes;tools.failure=MsvcDiscovery::FileRead;return;
     }
@@ -832,7 +832,7 @@ void locate_sdk_libraries(inout MsvcTools tools) on cpu {
 }
 
 extern "C" MsvcTools discover_msvc_tools(UnitSpan program_files) on cpu {
-    SourceBytes empty=SourceBytes(address(),0u64,StorageError(0,0));
+    HostBytes empty=HostBytes(address(),0u64,HostReadError(0,0));
     MsvcTools tools=MsvcTools(array<UnitSpan,4>(empty_tool_path()),HostProcessOutput(empty,empty,0,0),MsvcDiscovery::Found,0);
     UnitSpan installer=join_tool_literal(program_files,"Microsoft Visual Studio/Installer/vswhere.exe");
     if(address_bits(installer.data)==0u64){fail_tool_allocation(tools);return tools;}

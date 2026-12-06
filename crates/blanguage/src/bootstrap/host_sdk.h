@@ -1,5 +1,5 @@
 module bootstrap.host_sdk;
-import bootstrap.ast_storage;
+import bootstrap.host_file;
 import blink.windows.path_core;
 
 // This prefix is written into installed application objects and interpreted by the linker.
@@ -55,8 +55,8 @@ struct SdkVersionResult { u32 units; u32 status; };
 extern "C" SdkVersionResult find_sdk_version(address pattern, usize units, address selected) on cpu;
 
 struct HostProcessOutput {
-    SourceBytes stdout;
-    SourceBytes stderr;
+    HostBytes stdout;
+    HostBytes stderr;
     u32 exit_code;
     u32 status;
 };

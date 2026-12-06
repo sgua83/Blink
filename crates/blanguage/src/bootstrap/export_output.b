@@ -1,6 +1,5 @@
 module bootstrap.export_output;
 import bootstrap.host_file;
-import bootstrap.ast_storage;
 import bootstrap.metadata_read;
 import blink.windows.coff;
 import blink.windows.path_core;
@@ -105,7 +104,7 @@ extern "C" ImageExportResult link_entry_image(ImageExportPath source, ImageExpor
             }
         }
     }
-    if (bytes.data != address()) { release_source(bytes.data); }
+    if (bytes.data != address()) { release_host_bytes(bytes.data); }
     if (!gpu_library && result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0 && result.assembly_status == 0 && result.write.kind == 0) {
         image_report_text(report,"{\"kind\":\"execution_image_export\",\"source_path\":");
         image_report_path(report,source);

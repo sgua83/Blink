@@ -1,6 +1,5 @@
 module bootstrap.msvc_link;
 import blink.windows.path_core;
-import bootstrap.ast_storage;
 import bootstrap.bindings;
 import bootstrap.host_sdk;
 import bootstrap.host_file;
@@ -402,7 +401,7 @@ LinkSources link_sources(usize objects,LinkHost host) on cpu
 }
 
 LinkResult link_result(LinkOutputFailure output) on cpu {
-    let empty=SourceBytes(address(),0u64,StorageError(0,0));
+    let empty=HostBytes(address(),0u64,HostReadError(0,0));
     return LinkResult(HostWriteResult(HostWriteKind::Written,0),HostProcessOutput(empty,empty,0,0),
         HostWide(address(),0,0,i32(0)),0,MsvcFailure::None,0,MsvcDiscovery::Found,output,ResourceIssue(0u64,BindingBytes(address(),0u64)),0);
 }

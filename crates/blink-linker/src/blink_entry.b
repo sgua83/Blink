@@ -1,5 +1,4 @@
 module blink_entry;
-import bootstrap.ast_storage;
 import bootstrap.host_file;
 import bootstrap.linker_plugin_entry;
 import bootstrap.plugin_dependencies;
@@ -72,7 +71,7 @@ void native_message(handle output,u32 status) on cpu {
     message(output,"\n");
 }
 
-void show_source_error(handle output,StorageError error) on cpu {
+void show_source_error(handle output,HostReadError error) on cpu {
     message(output,"BlinkLinker plugin.blplugin: ");
     if (error.native_code!=0) { native_message(output,error.native_code); }
     else { message(output,"cannot read manifest bytes\n"); }

@@ -1092,7 +1092,7 @@ pub use program::{Pass, compile_program, emit, emit_pass};
 mod report {
     use super::{ProgramImage, ShaderCode, StageCode, image::{ShaderWords, StageShaders}};
     use std::{ffi::c_void, ptr};
-    use crate::{file_bytes, syntax::wire::StorageError};
+    use crate::{file_bytes::{self, HostReadError}};
     use std::{error::Error, fmt, io, path::Path, slice, str};
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1162,7 +1162,7 @@ mod report {
     #[repr(C)]
     struct FileOutcome {
         report: SpirvByteEncoding,
-        read_error: StorageError,
+        read_error: HostReadError,
         open_status: u32,
         result: FileResult,
     }
@@ -1224,7 +1224,7 @@ mod report {
         match outcome.result {
             FileResult::Report => outcome.report.into_result(),
             FileResult::OpenError => Err(io::Error::from_raw_os_error(outcome.open_status as i32).into()),
-            FileResult::ReadError => Err(file_bytes::source_read_error(outcome.read_error).into()),
+            FileResult::ReadError => Err(file_bytes::host_read_error(outcome.read_error).into()),
         }
     }
 
