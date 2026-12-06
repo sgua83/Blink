@@ -1,10 +1,11 @@
 //! Normalization and serialization of compiled function contracts.
 //! Source checking retains its facts. Restored object contracts transfer the
 //! decoded fields directly into the same normalization.
-use super::{Value, ValueIdentity, address, application, bounds, owned_values, prefix, residency, returns::Returned,
+use super::{Value, address, application, bounds, owned_values, prefix, residency, returns::Returned,
     view, view_contracts};
 use crate::{
     ast::{ContractKind, ContractPredicate, Target},
+    compiled_facts::ValueIdentity,
     ir::{CallParameter, CallParameterKind, Reg, Ty},
 };
 use std::collections::{BTreeMap, BTreeSet};

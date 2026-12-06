@@ -145,60 +145,7 @@ enum TaskCompletionSource {
     Returned(Reg,usize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-enum ValueIdentity {
-    Register(Reg),
-    // 资源的长度身份不随每次装载而变化；只存在于编译期。
-    DataLength(usize),
-    TileLength,
-    // 原生位置参数入口的内容身份，与传递地址的机器寄存器分开。
-    ParameterContent(usize, usize),
-    // 资源叶输入与重叠载荷中的view值分开命名，不占机器参数。
-    ResourceParameter(usize, usize),
-    // Semantic storage input, separate from native pointer bits and parameter contents.
-    ParameterStorage(usize),
-    ElementComponent(usize),
-    ElementParent(usize, usize),
-    // Bound ordinal in the original Data.elements scope, never a machine register.
-    ElementIndex(usize),
-    DatasetContent(usize, usize, usize),
-    // The numeric storage snapshot produced by this actual call, not a machine argument.
-    MemoryValue(usize, usize),
-    LoopValue(usize, usize),
-    TaskResult(usize),
-    TaskCompletion(Reg, usize),
-    TaskWorkCompletion(u32,u32),
-    // 普通调用的实际任务返回句柄所确定的来源分支。
-    TaskControl(Reg),
-    // 普通返回实际交接的任务来源，按原结果分量命名。
-    TaskReturnSource(usize),
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-enum IndexDomain {
-    Data(usize),
-    Fixed(u32),
-    Tile,
-    DataLength(usize),
-    TileLength,
-    View([ValueIdentity; 3]),
-    ViewLength([ValueIdentity; 3]),
-    ApplicationData(ValueIdentity),
-    ApplicationLength(ValueIdentity),
-    // 无符号整数关系；距离按数学整数解释，不进行机器回绕。
-    Upper(ValueIdentity, u32), // value + distance <= limit
-    Lower(ValueIdentity, u32), // value >= base + distance
-    Room(ValueIdentity), // value + base <= u32::MAX
-    Sum(ValueIdentity, ValueIdentity), // value == left + right，已证明不回绕
-    Offset(ValueIdentity, u32), // value == base + amount，已证明不回绕
-    Shifted(ValueIdentity, ValueIdentity, u32), // value + distance <= base + limit
-    Computed(bounds::IntegerExpression),
-    // Selected numeric snapshots inherit common bounds, never common value identity.
-    CommonRange(ValueIdentity,Scalar,Scalar,Scalar,Scalar),
-    KnownBits(Scalar,Bits,Bits),
-    Floating(bounds::FloatingBound),
-}
+use crate::compiled_facts::{IndexDomain, ValueIdentity};
 use bounds::domain_store::Domains;
 #[derive(Clone)]
 struct Value {

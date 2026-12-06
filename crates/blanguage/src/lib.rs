@@ -83,3 +83,6 @@ pub use frontend::{Compilation, compile, compile_with_modules, compile_entry, co
 #[cfg(feature = "compiler")]
 pub(crate) use frontend::*;
 mod codec;
+#[cfg(feature = "linker")]
+#[path = "check/bounds/fact_key.rs"]
+pub(crate) mod compiled_facts;

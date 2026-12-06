@@ -21,7 +21,6 @@ pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings
 mod facts;
 pub(crate) use facts::clear_tree as clear_ordered_tree;
 pub(super) mod domain_store;
-mod fact_key;
 mod call_projection;
 mod range_sets;
 mod proof_ranges;
@@ -30,6 +29,8 @@ mod proof_columns;
 use proof_columns::{OwnedRows, ProofDomains, ProofNonzero, ProofViews};
 pub(super) use proof_columns::ProofAddresses;
 use super::*;
+use crate::compiled_facts::{Fact, FloatingForm, IndexSelection, ScalarPredicate};
+pub(super) use crate::compiled_facts::{FloatingBound, IntegerExpression, IntegerOperation, Operand, Selector};
 use crate::ir::scalar_ranges::BitRange;
 mod floating;
 mod known_bits;
@@ -48,43 +49,6 @@ pub(super) fn for_cursor(begin: &Value, limit: &Value, seeks: bool) -> Proof {
     let minimum = if seeks { 0 } else { begin.minimum() };
     Proof::unsigned(minimum, limit.maximum().saturating_sub(1))
         .with_domains(indices_below(&limit.proof.domains(0), true))
-}
-
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum Fact {
-    Equal(ValueIdentity, ValueIdentity),
-    Index(ValueIdentity, IndexDomain),
-    Minimum(ValueIdentity, Scalar, Bits),
-    Maximum(ValueIdentity, Scalar, Bits),
-    NonZero(ValueIdentity),
-    Boolean(ValueIdentity, bool),
-    Below(ValueIdentity, ValueIdentity, bool, Scalar),
-    Outside(ValueIdentity,IndexDomain),
-    Zero(ValueIdentity),
-    NotEqual(ValueIdentity, ValueIdentity),
-    Predicate(ScalarPredicate, bool),
-}
-impl PartialEq for Fact {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for Fact {}
-
-// 运算关系只引用已求值的快照；常量使用实际类型与位模式。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub(super) enum Operand {
-    Value(ValueIdentity),
-    Constant(Scalar, Bits),
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub(super) enum Selector {
-    Direct(Operand),
-    Affine { base: ValueIdentity, scale: i128, offset: i128 },
-    Prefix(Operand),
 }
 
 impl Selector {
@@ -162,16 +126,6 @@ impl Operand {
         }
     }
 }
-// Predicates retain the scalar type through substitution. Floating results
-// retain unordered semantics: NaN makes !(a < b) different from a >= b.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-struct ScalarPredicate {
-    op: Comparison,
-    scalar: Scalar,
-    a: Operand,
-    b: Operand,
-}
 impl ScalarPredicate {
     fn new(mut op: Comparison, scalar: Scalar, mut a: Operand, mut b: Operand) -> Self {
         match op {
@@ -185,21 +139,6 @@ impl ScalarPredicate {
 }
 
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-pub(super) enum IntegerOperation { Add, Subtract, Multiply, Divide, Remainder, And, Or, Xor, ShiftLeft, ShiftRight }
-// Numeric facts use eight-byte alignment. Keep the same selector without
-// imposing the alignment of its affine coefficients on every captured fact.
-#[repr(C, packed(8))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct IndexSelection(Selector);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub(super) enum IntegerExpression {
-    Binary(IntegerOperation, Scalar, Operand, Operand),
-    Selection(IndexSelection),
-}
 impl IntegerExpression {
     pub(super) fn selection(index: Selector) -> Self {
         Self::Selection(IndexSelection(index))
@@ -244,23 +183,6 @@ impl IntegerExpression {
     }
 }
 
-
-
-// The existing numeric fact owns one source snapshot and its valid integer domain.
-// Upper means value <= a*d+b+c/d (a >= 0); Cast names the actual F32 conversion.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-enum FloatingForm { Cast, Upper }
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub(super) struct FloatingBound {
-    source: ValueIdentity,
-    lower: Bits,
-    upper: Bits,
-    terms: [Bits; 3],
-    scalar: Scalar,
-    form: FloatingForm,
-}
 
 
 use facts::Facts;

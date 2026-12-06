@@ -99,7 +99,7 @@ pub(super) fn any_domain_identity<F: Fn(&ValueIdentity) -> bool>(domain: &IndexD
     unsafe { visit_domain_identities(domain, ptr::from_ref(test).cast(), matches::<F>) != 0 }
 }
 
-pub(super) use super::fact_key::order_identity as compare;
+pub(super) use crate::compiled_facts::order_identity as compare;
 
 #[repr(C)]
 pub(super) struct ScalarView {
