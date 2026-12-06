@@ -5,6 +5,7 @@ use super::{Value, address, application, bounds, owned_values, prefix, residency
     view, view_contracts};
 use crate::{
     ast::{ContractKind, ContractPredicate, Target},
+    codec::contracts::resources::Input as ResourceInput,
     compiled_facts::ValueIdentity,
     ir::{CallParameter, CallParameterKind, Reg, Ty},
 };
@@ -62,7 +63,7 @@ pub(crate) struct Contract {
     pub(super) parameters: Vec<CallParameter>,
     pub(super) result: Option<Ty>,
     pub(super) inputs: Vec<Reg>,
-    pub(super) element_inputs:BTreeMap<residency::Input,(usize,usize)>,
+    pub(super) element_inputs:BTreeMap<ResourceInput,(usize,usize)>,
     pub(super) returned: Option<Returned>,
     pub(super) written: Vec<Option<Returned>>,
     pub(super) requires: BTreeSet<(ContractKind, ContractPredicate)>,
@@ -662,7 +663,7 @@ const _: () = {
             parameters: &Vec<CallParameter>,
             result: &Option<Ty>,
             inputs: &[Reg],
-            element_inputs: &BTreeMap<residency::Input, (usize, usize)>,
+            element_inputs: &BTreeMap<ResourceInput, (usize, usize)>,
             returned: &Option<Returned>,
             written: &Vec<Option<Returned>>,
             requires: &BTreeSet<(ContractKind, ContractPredicate)>,
@@ -694,7 +695,7 @@ const _: () = {
                     Writer {
                         parameters: contracts::write_value::<Vec<CallParameter>>,
                         result: contracts::write_value::<Option<Ty>>,
-                        element_inputs: contracts::write_value::<BTreeMap<residency::Input, (usize, usize)>>,
+                        element_inputs: contracts::write_value::<BTreeMap<ResourceInput, (usize, usize)>>,
                         returned: contracts::write_value::<Option<Returned>>,
                         written: contracts::write_value::<Vec<Option<Returned>>>,
                         requires: contracts::write_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
@@ -715,7 +716,7 @@ const _: () = {
                 parameters: <Vec<CallParameter> as Native>::empty(),
                 result: <Option<Ty> as Native>::empty(),
                 inputs: <Vec<Reg> as Native>::empty(),
-                element_inputs: <BTreeMap<residency::Input, (usize, usize)> as Native>::empty(),
+                element_inputs: <BTreeMap<ResourceInput, (usize, usize)> as Native>::empty(),
                 returned: <Option<Returned> as Native>::empty(),
                 written: <Vec<Option<Returned>> as Native>::empty(),
                 requires: <BTreeSet<(ContractKind, ContractPredicate)> as Native>::empty(),
@@ -757,7 +758,7 @@ const _: () = {
                     Reader {
                         parameters: contracts::read_value::<Vec<CallParameter>>,
                         result: contracts::read_value::<Option<Ty>>,
-                        element_inputs: contracts::read_value::<BTreeMap<residency::Input, (usize, usize)>>,
+                        element_inputs: contracts::read_value::<BTreeMap<ResourceInput, (usize, usize)>>,
                         returned: contracts::read_value::<Option<Returned>>,
                         written: contracts::read_value::<Vec<Option<Returned>>>,
                         requires: contracts::read_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
