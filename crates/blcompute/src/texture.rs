@@ -1,6 +1,6 @@
 //! 不可变有类型纹理与独立资产；CPU描述只借用实际texel存储，不生成解码镜像。
 use crate::{Result, error};
-use crate::asset_file::AssetFile;
+use crate::{AssetFailure, asset_path};
 use std::{
     ffi::c_void,
     io::ErrorKind,
@@ -350,15 +350,18 @@ struct BltexSource {
     mip: unsafe extern "C-unwind" fn(*const c_void, u32) -> BltexMipInput,
 }
 
+#[repr(C)]
+struct BltexRead { status: BltexStatus, failure: AssetFailure }
+
 unsafe extern "C-unwind" {
     #[link_name = "codec.type_layout::texture_mip_accept"]
     fn texture_mip_accept(layout: &mut TextureMipLayout, extent: MipExtent, stride: usize) -> TextureMipResult;
 
     #[link_name = "codec.asset_format::read_bltex"]
-    fn read_bltex(file: &mut AssetFile, dimensions: u32, input: BltexInput) -> BltexStatus;
+    fn read_bltex(path: *const u16, units: usize, dimensions: u32, input: BltexInput) -> BltexRead;
 
     #[link_name = "codec.asset_format::write_bltex"]
-    fn write_bltex(dimensions: u32, format: u32, count: u32, source: BltexSource, file: &mut AssetFile) -> u32;
+    fn write_bltex(path: *const u16, units: usize, dimensions: u32, format: u32, count: u32, source: BltexSource) -> AssetFailure;
 }
 
 enum ReadMipLevels { Two(Vec<TextureMip>), Three(Vec<TextureMip3D>) }
@@ -393,7 +396,6 @@ struct TextureFile {
 impl TextureFile {
     fn read(path: &Path, levels: ReadMipLevels) -> Result<ReadMipLevels> {
         let dimensions = match &levels { ReadMipLevels::Two(_) => 2, ReadMipLevels::Three(_) => 3 };
-        let mut file = AssetFile::open(path, false)?;
         let mut source = Self { levels, format: None, pending: None, failure: None };
         let input = BltexInput {
             context: std::ptr::from_mut(&mut source).cast(),
@@ -402,10 +404,12 @@ impl TextureFile {
             reserve: reserve_bltex_bytes,
             commit: commit_bltex_mip,
         };
-        match unsafe { read_bltex(&mut file, dimensions, input) } {
+        let units = asset_path(path);
+        let result = unsafe { read_bltex(units.as_ptr(), units.len() - 1, dimensions, input) };
+        match result.status {
             BltexStatus::Valid => Ok(source.levels),
             BltexStatus::Input => Err(source.failure.unwrap_or_else(|| {
-                let failure = file.error();
+                let failure = result.failure.error();
                 if failure.kind() == ErrorKind::UnexpectedEof { error("纹理文件不完整") }
                 else { failure.into() }
             })),
@@ -493,10 +497,9 @@ unsafe extern "C-unwind" fn bltex_mip(context: *const c_void, index: u32) -> Blt
 }
 
 fn write_texture_file(path: &Path, dimensions: u32, format: TextureFormat, count: u32, mips: MipLevels<'_>) -> Result<()> {
-    let mut output = AssetFile::open(path, true)?;
+    let units = asset_path(path);
     let source = BltexSource { context: std::ptr::from_ref(&mips).cast(), mip: bltex_mip };
-    let ok = unsafe { write_bltex(dimensions, format as u32, count, source, &mut output) };
-    output.finish(ok)
+    unsafe { write_bltex(units.as_ptr(), units.len() - 1, dimensions, format as u32, count, source) }.finish()
 }
 
 /// x连续、其次y、最后z；pixels持有原格式的实际体数据。

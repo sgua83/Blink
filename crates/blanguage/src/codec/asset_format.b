@@ -39,8 +39,7 @@ void encode_bldata_header(write BldataWire bytes, u32 count, u32 stride, u32 ste
         encode_le_word(count), encode_le_word(stride), encode_le_word(steps));
 }
 
-extern "C" BldataStatus read_bldata(address file, BldataInput host, u32 little_endian) on cpu
-    requires nonzero(host.layout)
+BldataStatus decode_bldata(address file, BldataInput host, u32 little_endian) on cpu
     requires nonzero(host.allocate) {
     LittleEndianWord zero = encode_le_word(0);
     BldataWire bytes = BldataWire(zero, zero, zero, zero, zero, zero);
@@ -49,9 +48,11 @@ extern "C" BldataStatus read_bldata(address file, BldataInput host, u32 little_e
     BldataHeader header = decode_bldata_header(unsafe_position<BldataWire>(address_of(bytes)));
     if (header.status != BldataStatus::Valid) { return header.status; }
 
-    BldataLayout layout = host.layout(host.context);
+    let layout = host.layout;
     if (layout.valid == 0) { return BldataStatus::Binding; }
-    if (layout.stride != header.stride) { return BldataStatus::Stride; }
+    let alignment_mask = layout.alignment - 1;
+    let stride = (layout.size + alignment_mask) & ~alignment_mask;
+    if (stride != header.stride) { return BldataStatus::Stride; }
     u64 length = u64(header.stride) * u64(header.count);
     BldataLength storage = asset_length(file);
     if (storage.kind == BldataLengthKind::Error) { return BldataStatus::Platform; }
@@ -74,24 +75,42 @@ extern "C" BldataStatus read_bldata(address file, BldataInput host, u32 little_e
     return BldataStatus::Valid;
 }
 
-extern "C" u32 write_bldata(address file, u32 count, u32 stride, u32 steps,
-    address words, u32 little_endian) on cpu {
+extern "C" BldataRead read_bldata(address path, usize units, BldataInput host, u32 little_endian) on cpu
+    requires nonzero(host.allocate) {
+    AssetFile file = open_asset_file(path, units, 0);
+    if (file.failure.kind != AssetFailureKind::None) {
+        return BldataRead(BldataStatus::Platform, file.failure);
+    }
+    let owner = address_of(file);
+    let status = decode_bldata(owner, host, little_endian);
+    return BldataRead(status, close_asset_file(owner));
+}
+
+void encode_bldata(address file, u32 count, u32 stride, u32 steps, address words, u32 little_endian) on cpu {
     BldataWire bytes;
     encode_bldata_header(bytes, count, stride, steps);
-    if (asset_write_all(file, address_of(bytes), size_of<BldataWire>()) == 0) { return 0; }
+    if (asset_write_all(file, address_of(bytes), size_of<BldataWire>()) == 0) { return; }
     u64 length = u64(count) * u64(stride);
     if (little_endian != 0) {
-        if (asset_write_all(file, words, length) == 0) { return 0; }
+        if (asset_write_all(file, words, length) == 0) { return; }
     } else {
         u64 at = 0u64;
         while (at < length) {
             address word = unsafe_address(address_bits(words) + at);
             LittleEndianWord encoded = encode_le_word(unsafe_position<u32>(word));
-            if (asset_write_all(file, address_of(encoded), min(4u64, length - at)) == 0) { return 0; }
+            if (asset_write_all(file, address_of(encoded), min(4u64, length - at)) == 0) { return; }
             at += 4u64;
         }
     }
-    return asset_flush(file);
+    asset_flush(file);
+}
+extern "C" AssetFailure write_bldata(address path, usize units, u32 count, u32 stride, u32 steps,
+    address words, u32 little_endian) on cpu {
+    AssetFile file = open_asset_file(path, units, 1);
+    if (file.failure.kind != AssetFailureKind::None) { return file.failure; }
+    let owner = address_of(file);
+    encode_bldata(owner, count, stride, steps, words, little_endian);
+    return close_asset_file(owner);
 }
 
 const u32 BLTEX_MAGIC_LOW = 0x45544c42;
@@ -192,7 +211,7 @@ BltexStatus read_bltex_mip(address file, u32 dimensions, u64 stride, BltexInput 
     return BltexStatus::Valid;
 }
 
-extern "C" BltexStatus read_bltex(address file, u32 dimensions, BltexInput input) on cpu
+BltexStatus decode_bltex(address file, u32 dimensions, BltexInput input) on cpu
     requires nonzero(input.select_format) requires nonzero(input.begin)
     requires nonzero(input.reserve) requires nonzero(input.commit) {
     BldataLength length = asset_length(file);
@@ -212,6 +231,18 @@ extern "C" BltexStatus read_bltex(address file, u32 dimensions, BltexInput input
     return BltexStatus::Valid;
 }
 
+extern "C" BltexRead read_bltex(address path, usize units, u32 dimensions, BltexInput input) on cpu
+    requires nonzero(input.select_format) requires nonzero(input.begin)
+    requires nonzero(input.reserve) requires nonzero(input.commit) {
+    AssetFile file = open_asset_file(path, units, 0);
+    if (file.failure.kind != AssetFailureKind::None) {
+        return BltexRead(BltexStatus::Input, file.failure);
+    }
+    let owner = address_of(file);
+    let status = decode_bltex(owner, dimensions, input);
+    return BltexRead(status, close_asset_file(owner));
+}
+
 u64 encode_bltex_header(write BltexWire bytes, u32 dimensions, u32 format, u32 count) on cpu {
     bool volume = dimensions == 3;
     bytes = BltexWire(encode_le_word(BLTEX_MAGIC_LOW), encode_le_word(BLTEX_MAGIC_HIGH),
@@ -220,22 +251,31 @@ u64 encode_bltex_header(write BltexWire bytes, u32 dimensions, u32 format, u32 c
     return volume ? 24u64 : 20u64;
 }
 
-extern "C" u32 write_bltex(u32 dimensions, u32 format, u32 count, BltexSource source, address file) on cpu
+void encode_bltex(address file, u32 dimensions, u32 format, u32 count, BltexSource source) on cpu
     requires nonzero(source.mip) {
     BltexWire header;
     u64 length = encode_bltex_header(header, dimensions, format, count);
-    if (asset_write_all(file, address_of(header), length) == 0) { return 0; }
+    if (asset_write_all(file, address_of(header), length) == 0) { return; }
     for (index in 0..count) {
         BltexMipInput mip = source.mip(source.context, index);
         LittleEndianWord width = encode_le_word(mip.extent.width);
         LittleEndianWord height = encode_le_word(mip.extent.height);
         if (asset_write_all(file, address_of(width), 4u64) == 0 ||
-            asset_write_all(file, address_of(height), 4u64) == 0) { return 0; }
+            asset_write_all(file, address_of(height), 4u64) == 0) { return; }
         if (dimensions == 3) {
             LittleEndianWord depth = encode_le_word(mip.extent.depth);
-            if (asset_write_all(file, address_of(depth), 4u64) == 0) { return 0; }
+            if (asset_write_all(file, address_of(depth), 4u64) == 0) { return; }
         }
-        if (asset_write_all(file, mip.pixels.data, mip.pixels.count) == 0) { return 0; }
+        if (asset_write_all(file, mip.pixels.data, mip.pixels.count) == 0) { return; }
     }
-    return asset_flush(file);
+    asset_flush(file);
+}
+
+extern "C" AssetFailure write_bltex(address path, usize units, u32 dimensions, u32 format, u32 count,
+    BltexSource source) on cpu requires nonzero(source.mip) {
+    AssetFile file = open_asset_file(path, units, 1);
+    if (file.failure.kind != AssetFailureKind::None) { return file.failure; }
+    let owner = address_of(file);
+    encode_bltex(owner, dimensions, format, count, source);
+    return close_asset_file(owner);
 }

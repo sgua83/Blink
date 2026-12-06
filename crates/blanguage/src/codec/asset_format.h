@@ -4,19 +4,20 @@ import codec.type_layout;
 import codec.value_wire;
 
 enum BldataStatus : u32 { Valid=0; Magic=1; Version=2; Binding=3; Stride=4; Short=5; Extra=6; Platform=7; };
-struct BldataLayout { u32 valid; u32 stride; };
+struct BldataLayout { u32 valid; u32 size; u32 alignment; };
 
 struct BldataInput {
     address context;
-    cfn<BldataLayout,address> layout;
+    BldataLayout layout;
     cfn<address,address,u32> allocate;
 };
 
-// The input lends its initialized word storage through the end of this call.
-extern "C" BldataStatus read_bldata(address file, BldataInput host, u32 little_endian) on cpu
-    requires nonzero(host.layout)
+struct BldataRead { BldataStatus status; AssetFailure failure; };
+
+// The format entry owns the file. The input lends the destination word storage.
+extern "C" BldataRead read_bldata(address path, usize units, BldataInput host, u32 little_endian) on cpu
     requires nonzero(host.allocate);
-extern "C" u32 write_bldata(address file, u32 count, u32 stride, u32 steps,
+extern "C" AssetFailure write_bldata(address path, usize units, u32 count, u32 stride, u32 steps,
     address words, u32 little_endian) on cpu;
 
 enum BltexStatus:u32 {
@@ -36,8 +37,10 @@ struct BltexSource {
     cfn<BltexMipInput,address,u32> mip;
 };
 
-extern "C" BltexStatus read_bltex(address file, u32 dimensions, BltexInput input) on cpu
+struct BltexRead { BltexStatus status; AssetFailure failure; };
+
+extern "C" BltexRead read_bltex(address path, usize units, u32 dimensions, BltexInput input) on cpu
     requires nonzero(input.select_format) requires nonzero(input.begin)
     requires nonzero(input.reserve) requires nonzero(input.commit);
-extern "C" u32 write_bltex(u32 dimensions, u32 format, u32 count, BltexSource source, address file) on cpu
-    requires nonzero(source.mip);
+extern "C" AssetFailure write_bltex(address path, usize units, u32 dimensions, u32 format, u32 count,
+    BltexSource source) on cpu requires nonzero(source.mip);

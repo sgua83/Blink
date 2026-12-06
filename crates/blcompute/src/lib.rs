@@ -1,6 +1,5 @@
 //! 编译程序的设备执行、数据存储与生命周期所有者。
 pub mod application;
-mod asset_file;
 mod bindings;
 mod library;
 pub mod cpu;
@@ -16,7 +15,7 @@ pub mod vulkan;
 pub mod compiler_devices;
 pub use bindings::{DomainBindings, DomainRelation, DomainStorage};
 use blanguage::ir::{ExecutionPlan, ProgramInterface, Ty};
-use asset_file::AssetFile;
+use std::io;
 pub use views::{DatasetView, ReadDataset, ViewBinding};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(crate) fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
@@ -36,12 +35,57 @@ pub struct DatasetMemory {
     pub capacity_bytes: u64,
 }
 
+#[repr(u32)]
+#[allow(dead_code)] // Produced by the B file owner.
+enum FailureKind {
+    None,
+    System,
+    UnexpectedEnd,
+    InvalidName,
+    WriteZero,
+}
+
+#[repr(C)]
+struct AssetFailure {
+    kind: FailureKind,
+    code: u32,
+}
+
+impl AssetFailure {
+    fn error(&self) -> io::Error {
+        match self.kind {
+            FailureKind::None => unreachable!("the file owner reported no failure"),
+            FailureKind::System => io::Error::from_raw_os_error(self.code as i32),
+            FailureKind::UnexpectedEnd => io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"),
+            FailureKind::InvalidName => io::Error::new(io::ErrorKind::InvalidInput, "strings passed to WinAPI cannot contain NULs"),
+            FailureKind::WriteZero => io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"),
+        }
+    }
+}
+
+
+impl AssetFailure {
+    fn finish(self) -> Result<()> {
+        if matches!(self.kind, FailureKind::None) { Ok(()) } else { Err(self.error().into()) }
+    }
+}
+
+fn asset_path(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    units.push(0);
+    units
+}
+
 #[allow(dead_code)] // Produced by the B file reader.
 #[repr(u32)]
 enum BldataStatus { Valid, Magic, Version, Binding, Stride, Short, Extra, Platform }
 
 #[repr(C)]
-struct BldataLayout { valid: u32, stride: u32 }
+struct BldataLayout { valid: u32, size: u32, alignment: u32 }
+
+#[repr(C)]
+struct BldataRead { status: BldataStatus, failure: AssetFailure }
 
 type DataFileSlot = *mut std::ffi::c_void;
 type DataFileError = Box<dyn std::error::Error + Send + Sync>;
@@ -49,37 +93,23 @@ type DataFileError = Box<dyn std::error::Error + Send + Sync>;
 #[repr(C)]
 struct BldataInput {
     context: DataFileSlot,
-    layout: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataLayout,
+    layout: BldataLayout,
     allocate: unsafe extern "C-unwind" fn(DataFileSlot, u32) -> *mut u8,
 }
 
 unsafe extern "C-unwind" {
     #[link_name = "codec.asset_format::read_bldata"]
-    fn read_bldata(file: &mut AssetFile, input: BldataInput, little_endian: u32) -> BldataStatus;
+    fn read_bldata(path: *const u16, units: usize, input: BldataInput, little_endian: u32) -> BldataRead;
 
     #[link_name = "codec.asset_format::write_bldata"]
-    fn write_bldata(file: &mut AssetFile, count: u32, stride: u32, steps: u32,
-        words: *const u32, little_endian: u32) -> u32;
+    fn write_bldata(path: *const u16, units: usize, count: u32, stride: u32, steps: u32,
+        words: *const u32, little_endian: u32) -> AssetFailure;
 }
 
 struct DataFileInput<'a> {
-    program: &'a dyn ProgramInterface,
-    binding: usize,
     ty: Option<&'a Ty>,
     data: Option<Dataset>,
     failure: Option<DataFileError>,
-}
-
-unsafe extern "C-unwind" fn bldata_read_layout(context: DataFileSlot) -> BldataLayout {
-    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
-    match input.program.buffers().get(input.binding) {
-        Some(binding) => {
-            let ty = &binding.ty;
-            input.ty = Some(ty);
-            BldataLayout { valid: 1, stride: blanguage::ir::align_up(ty.size, ty.align) }
-        }
-        None => BldataLayout { valid: 0, stride: 0 },
-    }
 }
 
 unsafe extern "C-unwind" fn bldata_allocate(context: DataFileSlot, count: u32) -> *mut u8 {
@@ -171,16 +201,22 @@ impl Dataset {
         binding: usize,
         path: &std::path::Path,
     ) -> Result<Self> {
-        let mut file = AssetFile::open(path, false)?;
-        let mut input = DataFileInput {
-            program, binding, ty: None, data: None, failure: None,
+        let ty = program.buffers().get(binding).map(|buffer| &buffer.ty);
+        let layout = match ty {
+            Some(ty) => BldataLayout { valid: 1, size: ty.size, alignment: ty.align },
+            None => BldataLayout { valid: 0, size: 0, alignment: 0 },
         };
+        let mut input = DataFileInput { ty, data: None, failure: None };
         let host = BldataInput {
             context: std::ptr::from_mut(&mut input).cast(),
-            layout: bldata_read_layout,
+            layout,
             allocate: bldata_allocate,
         };
-        match unsafe { read_bldata(&mut file, host, u32::from(cfg!(target_endian = "little"))) } {
+        let units = asset_path(path);
+        let result = unsafe {
+            read_bldata(units.as_ptr(), units.len() - 1, host, u32::from(cfg!(target_endian = "little")))
+        };
+        match result.status {
             BldataStatus::Valid => Ok(input.data.unwrap()),
             BldataStatus::Magic => Err(error("不是 BLDATA 数据")),
             BldataStatus::Version => Err(error("不支持的 BLDATA 版本")),
@@ -190,16 +226,15 @@ impl Dataset {
             BldataStatus::Short => Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer",
             ).into()),
-            BldataStatus::Platform => Err(input.failure.unwrap_or_else(|| file.error().into())),
+            BldataStatus::Platform => Err(input.failure.unwrap_or_else(|| result.failure.error().into())),
         }
     }
     pub fn write_data(&self, path: &std::path::Path, steps: u32) -> Result<()> {
-        let mut output = AssetFile::open(path, true)?;
-        let ok = unsafe {
-            write_bldata(&mut output, self.count, self.stride, steps, self.words.as_ptr(),
-                u32::from(cfg!(target_endian = "little")))
-        };
-        output.finish(ok)
+        let units = asset_path(path);
+        unsafe {
+            write_bldata(units.as_ptr(), units.len() - 1, self.count, self.stride, steps,
+                self.words.as_ptr(), u32::from(cfg!(target_endian = "little")))
+        }.finish()
     }
     pub fn words(&self) -> &[u32] {
         &self.words

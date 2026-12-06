@@ -67,10 +67,11 @@ extern "C" AssetFile open_asset_file(address path, usize units, u32 writing) on 
     return AssetFile(file,buffer,0u64,AssetFailure(AssetFailureKind::None,0));
 }
 
-extern "C" void close_asset_file(address owner) on cpu {
+extern "C" AssetFailure close_asset_file(address owner) on cpu {
     let file=unsafe_position<AssetFile>(owner);
     if (file.buffer!=address()) { HeapFree(GetProcessHeap(),0,file.buffer); }
     CloseHandle(file.file);
+    return file.failure;
 }
 
 struct AssetRead { u32 bytes; bool ok; };
