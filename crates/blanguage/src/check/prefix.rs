@@ -229,25 +229,49 @@ impl crate::codec::contracts::Native for ElementProofs {
 
     unsafe fn write(&self, output: *mut c_void) {
         use crate::codec::contracts as wire;
-        unsafe extern "C" fn write_entry(output: *mut c_void, binding: usize, proof: *const bounds::Proof) {
-            unsafe { wire::write_pair_with(wire::address(&binding), proof.cast(), output,
-                wire::write_value::<usize>, wire::write_value::<bounds::Proof>) };
+        unsafe extern "C" {
+            #[link_name = "bootstrap.element_proofs::write_element_proofs"]
+            fn write(
+                tree: ElementProofTree, output: wire::Slot, proof: wire::Write,
+                append: unsafe extern "C" fn(wire::Slot, *const u8, usize),
+            );
         }
-        // The original map count and each key/value pair keep their wire format.
-        unsafe { self.count.write(output); self.visit(output, write_entry); }
+        let tree = ElementProofTree::new(std::ptr::from_ref(self));
+        unsafe { write(tree, output, wire::write_value::<bounds::Proof>, wire::append) };
     }
 
     unsafe fn read(context: *mut c_void, output: &mut Self) -> crate::codec::ReadStatus {
         use crate::codec::{ReadStatus, contracts as wire};
-        unsafe extern "C" fn read_entry(context: *mut c_void, output: *mut c_void) -> ReadStatus {
-            let mut pair = <(usize, bounds::Proof) as wire::Native>::empty();
-            let status = unsafe { wire::Native::read(context, &mut pair) };
+        use std::mem::{MaybeUninit, size_of};
+
+        unsafe extern "C" fn read_proof(context: wire::Slot, scratch: wire::Slot) -> ReadStatus {
+            let mut proof = <bounds::Proof as wire::Native>::empty();
+            let status = unsafe { wire::Native::read(context, &mut proof) };
             if status == ReadStatus::Success {
-                unsafe { &mut *output.cast::<ElementProofs>() }.insert(pair.0, pair.1);
+                unsafe { scratch.cast::<bounds::Proof>().write(proof) };
             }
             status
         }
-        unsafe { wire::read_entries(context, wire::slot(output), read_entry) }
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.element_proofs::read_element_proofs"]
+            fn read(
+                tree: ElementProofTree, input: wire::Bytes, position: *mut usize, context: wire::Slot,
+                scratch: *mut bounds::Proof, size: usize, proof: wire::Read,
+                drop: unsafe extern "C" fn(*mut bounds::Proof),
+            ) -> ReadStatus;
+        }
+
+        // B moves each successfully decoded value into the table before reusing this storage.
+        let mut scratch = MaybeUninit::<bounds::Proof>::uninit();
+        let tree = ElementProofTree::new(std::ptr::from_mut(output));
+        let (input, position) = unsafe { wire::input(context) };
+        unsafe {
+            read(
+                tree, input, position, context, scratch.as_mut_ptr(), size_of::<bounds::Proof>(),
+                read_proof, release_element_proof,
+            )
+        }
     }
 }
 
