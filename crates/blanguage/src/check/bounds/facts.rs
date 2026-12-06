@@ -1,4 +1,5 @@
 use super::Fact;
+pub(crate) use crate::compiled_facts::clear_tree;
 use std::{
     cmp::Ordering,
     ffi::c_void,
@@ -40,8 +41,6 @@ enum MergeOperation {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ordered_tree::fact_tree_clear"]
-    pub(crate) fn clear_tree(tree: Slot);
     #[link_name = "bootstrap.proof_facts::fact_tree_copy"]
     fn copy(original: &Facts, output: &mut Facts);
     #[link_name = "bootstrap.proof_facts::fact_tree_insert"]

@@ -1,34 +1,11 @@
 //! Borrows numerical proof values and their existing codec buffers for B.
 use super::*;
-use crate::codec::contracts::{self, Address, Bytes, Native, Slot, address, append, slot};
-use crate::module::codec::ReadStatus;
-
-type Append = unsafe extern "C" fn(Slot, *const u8, usize);
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.contract_codec::numeric_write_ranges"]
-    fn write_ranges(intervals: *const BitRange, count: usize, output: Slot, append: Append);
-    #[link_name = "bootstrap.contract_codec::numeric_read_ranges"]
-    fn read_ranges(input: Bytes, position: *mut usize, output: Slot) -> ReadStatus;
-}
-
-impl Native for ScalarRanges {
-    fn empty() -> Self {
-        Self::empty()
-    }
-
-    unsafe fn write(&self, output: Slot) {
-        unsafe { write_ranges(self.0.as_ptr(), self.0.len(), output, append) }
-    }
-
-    unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-        let (bytes, position) = unsafe { contracts::input(context) };
-        unsafe { read_ranges(bytes, position, slot(&mut output.0)) }
-    }
-}
-contracts::codec!(ScalarRanges);
+use crate::codec::contracts::{self, Address, Bytes, Slot, address, append, slot};
+use crate::codec::ReadStatus;
 
 use std::{ffi::c_void, ptr};
+
+type Append = unsafe extern "C" fn(Slot, *const u8, usize);
 
 #[repr(C)]
 #[derive(Default)]

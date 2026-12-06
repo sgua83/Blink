@@ -5,7 +5,7 @@ pub(crate) use condition_graph::RequiredCache;
 mod selection_proof;
 mod fact_fields;
 use fact_fields::map_domain;
-pub(super) mod origin_store;
+pub(super) use crate::compiled_facts::origins as origin_store;
 use origin_store::{OriginList, OriginRows};
 mod condition_slots;
 use condition_slots::ConditionSlots;
@@ -23,8 +23,8 @@ pub(crate) use facts::clear_tree as clear_ordered_tree;
 pub(super) mod domain_store;
 mod call_projection;
 mod range_sets;
-mod proof_ranges;
-use proof_ranges::ProofRanges;
+use crate::compiled_facts::ranges::ProofRanges;
+pub(super) use crate::compiled_facts::ranges::ScalarRanges;
 mod proof_columns;
 use proof_columns::{OwnedRows, ProofDomains, ProofNonzero, ProofViews};
 pub(super) use proof_columns::ProofAddresses;
@@ -342,16 +342,7 @@ pub(super) fn numeric_intervals(scalar: Scalar, intervals: impl IntoIterator<Ite
     Ok(ScalarRanges::from_intervals(intervals).0.to_pairs())
 }
 
-#[derive(Clone)]
-#[repr(transparent)]
-pub(super) struct ScalarRanges(range_sets::RangeStorage);
-impl Default for ScalarRanges {
-    fn default()->Self {range_sets::full()}
-}
 impl ScalarRanges {
-    fn empty() -> Self { Self(range_sets::RangeStorage::empty()) }
-    pub(super) fn to_pairs(&self) -> Vec<(Bits, Bits)> { self.0.to_pairs() }
-    pub(super) fn records(&self) -> &[crate::ir::scalar_ranges::BitRange] { self.0.as_slice() }
     fn cast(&self,source:Scalar,target:Scalar,nonzero:bool)->Self {range_sets::cast(&self.0,source,target,nonzero)}
     fn from_intervals(values:impl IntoIterator<Item=(Bits,Bits)>)->Self {range_sets::from_intervals(values)}
     fn from_sorted_intervals(values:impl IntoIterator<Item=(Bits,Bits)>)->Self {range_sets::from_sorted_intervals(values)}

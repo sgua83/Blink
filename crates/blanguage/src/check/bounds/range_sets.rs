@@ -2,7 +2,8 @@
 use super::{Bits, CallBindings, IntegerExpression, IntegerOperation, Operand, Scalar, ScalarRanges, Value, ValueIdentity};
 use super::integer::Wide;
 use crate::ir::scalar_ranges::{BitRange as Range, Pair};
-use std::{ffi::c_void, ops::Deref, ptr, slice};
+pub(super) use crate::compiled_facts::ranges::{RangeStorage, read_record};
+use std::{ffi::c_void, ptr};
 
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
@@ -72,70 +73,6 @@ impl ProofComponentInput {
         Self::new(value.proof.interval_source(component), value.constant.as_ref().map(|bits| bits[component]))
     }
 }
-/// B owns this physical layout. The payload holds one interval inline or the
-/// heap capacity and record address once more than one interval is present.
-#[repr(C)]
-pub(super) struct RangeStorage {
-    count: usize,
-    payload: Range,
-}
-
-impl RangeStorage {
-    pub(super) fn empty() -> Self {
-        Self { count: 0, payload: Range::default() }
-    }
-
-    pub(super) fn as_slice(&self) -> &[Range] {
-        match self.count {
-            0 => &[],
-            1 => slice::from_ref(&self.payload),
-            count => unsafe {
-                slice::from_raw_parts(ptr::with_exposed_provenance(self.payload.upper as usize), count)
-            },
-        }
-    }
-
-    pub(super) fn to_pairs(&self) -> Vec<Pair> {
-        self.as_slice().iter().copied().map(Pair::from).collect()
-    }
-
-    fn slot(&mut self) -> Slot {
-        ptr::from_mut(self).cast()
-    }
-}
-
-impl Deref for RangeStorage {
-    type Target = [Range];
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl PartialEq for RangeStorage {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Clone for RangeStorage {
-    fn clone(&self) -> Self {
-        let mut result = Self::empty();
-        unsafe { clone_ranges(ptr::from_ref(self).cast(), result.slot()) }
-        result
-    }
-}
-
-impl Drop for RangeStorage {
-    fn drop(&mut self) {
-        unsafe { drop_ranges(self.slot()) }
-    }
-}
-
-// Shared borrows only read initialized records. A move transfers the whole
-// allocation, and cloning gives each owner independent storage.
-unsafe impl Send for RangeStorage {}
-unsafe impl Sync for RangeStorage {}
-
 pub(super) struct BinaryEvidence {
     pub(super) same_value: bool,
     pub(super) zero_quotient: bool,
@@ -243,20 +180,12 @@ fn output(run: impl FnOnce(Slot)) -> ScalarRanges {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.proof_range_storage::proof_range_record"]
-    pub(super) fn read_record(records: Borrowed, index: usize) -> Range;
-    #[link_name = "bootstrap.proof_range_storage::proof_range_clone"]
-    fn clone_ranges(storage: Borrowed, output: Slot);
-    #[link_name = "bootstrap.proof_range_storage::proof_range_drop"]
-    fn drop_ranges(storage: Slot);
     #[link_name = "bootstrap.proof_range_storage::proof_range_append"]
     fn append_ranges(storage: Slot, source: Borrowed) -> usize;
     #[link_name = "bootstrap.proof_range_storage::proof_range_collect"]
     fn collect_ranges(input: Slot, pull: Pull, output: Slot);
     #[link_name = "bootstrap.proof_range_storage::range_set_sorted"]
     fn sorted(input: Slot, pull: Pull, output: Slot);
-    #[link_name = "bootstrap.proof_range_storage::range_set_full"]
-    fn all(output: Slot);
     #[link_name = "bootstrap.proof_range_storage::range_set_interval"]
     fn single(output: Slot, lower: u64, upper: u64);
     #[link_name = "bootstrap.scalar_fold::proof_range_hull"]
@@ -298,10 +227,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.scalar_fold::proof_known_value"]
     fn proof_known_value(scalar: u32, ranges: *const Range, count: usize,
         condition: Borrowed, possible: Possible) -> KnownProofValue;
-}
-
-pub(super) fn full() -> ScalarRanges {
-    output(|dest| unsafe { all(dest) })
 }
 
 pub(super) fn interval(lower: u64, upper: u64) -> ScalarRanges {

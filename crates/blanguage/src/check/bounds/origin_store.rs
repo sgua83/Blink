@@ -1,10 +1,11 @@
-use super::ValueIdentity;
+use super::{ValueIdentity, clear_tree};
+use crate::ir::Reg;
 use crate::codec::{ReadStatus, contracts::{self, Bytes, Native, Slot}};
 use std::{cmp::Ordering, mem::{self, ManuallyDrop}, ops::{Deref, DerefMut}, ptr, slice};
 
 /// The native list preserves source order, including the primary origin and repetitions.
 #[repr(C)]
-pub(in crate::check) struct OriginList {
+pub(crate) struct OriginList {
     records: *mut ValueIdentity,
     root: usize,
     count: usize,
@@ -13,7 +14,7 @@ pub(in crate::check) struct OriginList {
 
 /// Each initialized row owns its B origin list. Moving a row transfers that allocation.
 #[repr(C)]
-pub(in crate::check) struct OriginRows {
+pub(crate) struct OriginRows {
     records: *mut OriginList,
     root: usize,
     count: usize,
@@ -37,7 +38,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.proof_origins::origin_rows_push"]
     fn push_row(rows: &mut OriginRows, list: &mut OriginList);
     #[link_name = "bootstrap.proof_origins::origin_rows_bind_registers"]
-    fn bind_registers(owner: &mut OriginRows, registers: *const super::Reg, width: usize,
+    fn bind_registers(owner: &mut OriginRows, registers: *const Reg, width: usize,
                       register_count: usize, order: RegisterOriginOrder);
     #[link_name = "bootstrap.proof_origins::origin_rows_resize"]
     fn resize_rows(rows: &mut OriginRows, length: usize);
@@ -57,39 +58,39 @@ unsafe extern "C" {
 }
 
 impl OriginList {
-    pub(in crate::check) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 }
     }
 
-    pub(in crate::check) fn as_slice(&self) -> &[ValueIdentity] { self }
+    pub(crate) fn as_slice(&self) -> &[ValueIdentity] { self }
 
-    pub(in crate::check) fn push(&mut self, value: ValueIdentity) {
+    pub(crate) fn push(&mut self, value: ValueIdentity) {
         unsafe { insert(self, self.count, &value) }
     }
 
-    pub(super) fn promote(&mut self, identity: ValueIdentity) {
+    pub(crate) fn promote(&mut self, identity: ValueIdentity) {
         unsafe { promote(self, &identity); }
     }
 
 }
 
 #[repr(u32)]
-pub(super) enum RegisterOriginOrder { Preserve, Primary }
+pub(crate) enum RegisterOriginOrder { Preserve, Primary }
 
 impl OriginRows {
-    pub(super) fn bind_registers(&mut self, registers: &[super::Reg], width: usize, order: RegisterOriginOrder) {
+    pub(crate) fn bind_registers(&mut self, registers: &[Reg], width: usize, order: RegisterOriginOrder) {
         unsafe { bind_registers(self, registers.as_ptr(), width, registers.len(), order); }
     }
 
-    pub(in crate::check) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 }
     }
 
-    pub(in crate::check) fn resize(&mut self, length: usize) {
+    pub(crate) fn resize(&mut self, length: usize) {
         unsafe { resize_rows(self, length) }
     }
 
-    pub(in crate::check) fn push(&mut self, list: OriginList) {
+    pub(crate) fn push(&mut self, list: OriginList) {
         let mut moving = ManuallyDrop::new(list);
         unsafe { push_row(self, &mut moving); }
     }
@@ -166,7 +167,7 @@ macro_rules! owned_sequence {
 }
 
 owned_sequence!(OriginList, ValueIdentity, copy_list, |list: &mut OriginList| unsafe {
-    super::facts::clear_tree(contracts::slot(list));
+    clear_tree(contracts::slot(list));
 }, write_list, read_list);
 
 impl Ord for OriginList {
@@ -180,7 +181,7 @@ owned_sequence!(OriginRows, OriginList, copy_rows, |rows: &mut OriginRows| unsaf
     clear_rows(rows);
 }, write_rows, read_rows);
 
-pub(in crate::check) struct OriginValues {
+pub(crate) struct OriginValues {
     list: OriginList,
     index: usize,
 }
@@ -198,7 +199,7 @@ impl IntoIterator for OriginList {
     fn into_iter(self) -> Self::IntoIter { OriginValues { list: self, index: 0 } }
 }
 
-pub(in crate::check) struct OwnedOriginRows {
+pub(crate) struct OwnedOriginRows {
     rows: OriginRows,
     index: usize,
 }

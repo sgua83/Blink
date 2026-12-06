@@ -5,6 +5,16 @@ use crate::{
 };
 use std::{cmp::Ordering, ffi::c_void, ptr};
 
+#[path = "origin_store.rs"]
+pub(crate) mod origins;
+#[path = "proof_ranges.rs"]
+pub(crate) mod ranges;
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ordered_tree::fact_tree_clear"]
+    pub(crate) fn clear_tree(tree: Slot);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum ValueIdentity {
