@@ -65,7 +65,7 @@ mod file_bytes;
 #[doc(hidden)]
 pub use file_bytes::ModuleInputs;
 #[cfg(feature = "compiler")]
-mod source_path;
+pub(crate) use file_bytes::paths as source_path;
 #[cfg(all(feature = "compiler", windows))]
 #[doc(hidden)]
 pub use compiler::{ToolArgument, ToolArguments};

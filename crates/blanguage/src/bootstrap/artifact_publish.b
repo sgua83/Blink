@@ -29,10 +29,14 @@ HostPublishResult publish_artifact_parts(UnitSpan target, NativePath temporary, 
         address_of(parts[0]),cpu_object ? 6u64 : 4u64,replace_existing);
 }
 
-extern "C" HostPublishResult publish_host_file(UnitSpan target,UnitSpan parent,HostArtifact artifact,
+extern "C" HostPublishResult publish_host_file(UnitSpan target,HostArtifact artifact,
     u32 replace_existing,ArtifactPublication mode) on cpu {
+    let parent = UnitSpan(target.data,canonical_parent_length(target));
     if (mode == ArtifactPublication::Generation && parent.length != 0u64) {
-        let created = create_output_directories(parent.data,parent.length);
+        let directory = join_owned_path(parent,UnitSpan(address(),0u64));
+        if (directory.status != 0) { return publish_error(directory.status); }
+        let created = create_output_directories(directory.name,directory.units);
+        release_native_path(directory);
         if (created != 0) { return publish_error(created); }
     }
     let identity = temporary_identity();

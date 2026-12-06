@@ -7,5 +7,5 @@ struct HostArtifact { HostFilePart data; HostFilePart identity; HostFilePart con
 enum ArtifactPublication:u32 { None=0; Generation=1; Relink=2; };
 extern "C" ArtifactPublication entry_publication(u32 reused,u32 changed) on cpu;
 
-extern "C" HostPublishResult publish_host_file(UnitSpan target,UnitSpan parent,HostArtifact artifact,
+extern "C" HostPublishResult publish_host_file(UnitSpan target,HostArtifact artifact,
     u32 replace_existing,ArtifactPublication mode) on cpu;
