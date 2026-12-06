@@ -506,7 +506,7 @@ struct CompilerSlot { index: usize, status: u32 }
 #[repr(C)]
 struct AssignedProcessor { mask: usize, group: u16 }
 
-#[allow(dead_code)] // Produced by bootstrap.host_sdk.
+#[allow(dead_code)] // Produced by bootstrap.compiler_slots.
 #[repr(u32)]
 enum ProcessorSelectionError { None, Empty, Duplicate, OutsideMask }
 
@@ -514,16 +514,16 @@ enum ProcessorSelectionError { None, Empty, Duplicate, OutsideMask }
 struct CompilerSlotSelection { pool: *mut c_void, error: ProcessorSelectionError }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.host_sdk::create_compiler_slots"]
+    #[link_name = "bootstrap.compiler_slots::create_compiler_slots"]
     fn create_compiler_slots(workers: usize) -> *mut c_void;
-    #[link_name = "bootstrap.host_sdk::create_bound_compiler_slots"]
+    #[link_name = "bootstrap.compiler_slots::create_bound_compiler_slots"]
     fn create_bound_compiler_slots(workers: usize, processors: *const Processor) -> CompilerSlotSelection;
-    #[link_name = "bootstrap.host_sdk::take_compiler_slot"]
+    #[link_name = "bootstrap.compiler_slots::take_compiler_slot"]
     fn take_compiler_slot(pool: NonNull<c_void>, wait: u32) -> CompilerSlot;
-    #[link_name = "bootstrap.host_sdk::drop_compiler_slots"]
+    #[link_name = "bootstrap.compiler_slots::drop_compiler_slots"]
     fn drop_compiler_slots(pool: NonNull<c_void>);
     #[cfg(windows)]
-    #[link_name = "bootstrap.host_sdk::bind_compiler_thread"]
+    #[link_name = "bootstrap.compiler_slots::bind_compiler_thread"]
     fn bind_compiler_thread(group: u16, mask: usize) -> u32;
 }
 
@@ -583,13 +583,13 @@ struct CompilerLease {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.host_sdk::start_compiler_lease"]
+    #[link_name = "bootstrap.compiler_slots::start_compiler_lease"]
     fn start_compiler_lease(pool: *mut c_void, semaphore: *mut c_void, slot: usize) -> CompilerLease;
-    #[link_name = "bootstrap.host_sdk::compiler_lease_processor"]
+    #[link_name = "bootstrap.compiler_slots::compiler_lease_processor"]
     fn compiler_lease_processor(lease: *mut CompilerLease) -> AssignedProcessor;
-    #[link_name = "bootstrap.host_sdk::return_compiler_lease"]
+    #[link_name = "bootstrap.compiler_slots::return_compiler_lease"]
     fn return_compiler_lease(lease: *mut CompilerLease, release_shared: unsafe extern "C" fn(*mut c_void)) -> u32;
-    #[link_name = "bootstrap.host_sdk::resume_compiler_lease"]
+    #[link_name = "bootstrap.compiler_slots::resume_compiler_lease"]
     fn resume_compiler_lease(lease: *mut CompilerLease, acquire_shared: unsafe extern "C" fn(*mut c_void) -> u32) -> u32;
 }
 

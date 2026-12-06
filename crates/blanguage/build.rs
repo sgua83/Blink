@@ -170,7 +170,9 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
             "sort_rows<array<u64,4>>", "sort_rows<array<u64,5>>", "sort_rows<address>",
             "sort_rows<array<u32,7>>", "sort_rows<array<f64,6>>",
         ][..]),
+        ("ordered_tree", &[][..], &[][..]),
         ("host_file", &["path_core"][..], &[][..]),
+        ("host_sdk", &["host_file", "path_core"][..], &[][..]),
         ("plugin_json", &["unicode_scalar"][..], &[
             "equal_ascii<2>", "equal_ascii<3>", "equal_ascii<4>", "equal_ascii<5>",
             "equal_ascii<6>", "equal_ascii<7>", "equal_ascii<8>", "equal_ascii<9>",
@@ -185,6 +187,8 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
             "join_ascii<1>", "join_ascii<15>", "join_ascii<31>", "join_ascii<40>",
         ][..]),
         ("plugin_dependencies", &["plugin_json", "plugin_package", "plugin_paths", "path_core"][..], &[][..]),
+        ("plugin_inputs", &["host_file", "ordered_tree", "plugin_json", "plugin_package",
+            "plugin_paths", "plugin_dependencies", "path_core"][..], &[][..]),
         ("gpu_plugin", &["host_file", "plugin_dependencies", "plugin_json", "plugin_package", "plugin_paths"][..], &[][..]),
     ] {
         for extension in ["b", "h"] {
@@ -305,11 +309,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "condition_order" => &["condition_index", "condition_evaluation", "contract_codec", "clause_storage", "fact_key", "proof_facts", "ordered_tree"],
                 "contract_codec" => &["value_wire", "fact_key", "proof_facts", "ordered_tree", "proof_range_storage"],
                 "condition_slots" => &["ordered_tree", "proof_facts", "fact_key", "clause_storage", "condition_index", "output_bindings", "proof_origins", "scalar_values"],
-                "plugin_inputs" => &["host_file", "ordered_tree", "plugin_json", "plugin_package",
-                    "plugin_paths", "plugin_dependencies", "path_core"],
-                "host_sdk" => {
-                    &["path_core", "host_file", "names"]
-                }
+                "compiler_slots" => &["names"],
                 "artifact_publish" => {
                     &["path_core", "host_file", "metadata", "names"]
                 }
@@ -481,8 +481,7 @@ const MODULES: &[&str] = &[
     "static_uses",
     "native_select",
     "entry_contracts",
-    "plugin_inputs",
-    "host_sdk",
+    "compiler_slots",
     "artifact_publish",
     "runtime_report",
     "msvc_link",
@@ -553,7 +552,6 @@ const MODULES: &[&str] = &[
     "ownership_place",
     "fact_key",
     "proof_facts",
-    "ordered_tree",
     "active_types",
     "prefix_facts",
     "branch_refinement",

@@ -8,7 +8,6 @@ import blink.windows.process;
 import blink.windows.process_extended;
 import blink.windows.thread;
 import bootstrap.host_file;
-import bootstrap.names;
 
 const handle INVALID_SEARCH = unsafe_handle(0xffffffffffffffffu64);
 const u32 ERROR_FILE_NOT_FOUND = 2;
@@ -26,9 +25,6 @@ extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "K
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 extern "C" i32 MultiByteToWideChar(u32 page, u32 flags, address input, i32 bytes,
     address output, i32 capacity) on cpu from "KERNEL32.dll";
-
-extern "C" i32 WideCharToMultiByte(u32 page, u32 flags, address input, i32 units,
-    address output, i32 capacity, address default_character, address used_default) on cpu from "KERNEL32.dll";
 
 BSdkOpen blink_sdk_failure(u32 status,u32 missing_root) on cpu {
     return BSdkOpen(BSdkInput(UnitSpan(address(),0u64),handle()),status,missing_root);
@@ -68,192 +64,6 @@ extern "C" BSdkOpen open_installed_blink_sdk() on cpu {
 extern "C" void release_installed_blink_sdk(BSdkInput sdk) on cpu {
     CloseHandle(sdk.version);
     release_host_wide(sdk.root.data);
-}
-
-struct CompilerSlots { SRWLock lock; ConditionVariable ready; usize count; address processors; };
-const usize NO_COMPILER_SLOT = 0xffffffffffffffffu64;
-
-address compiler_slot_at(address pool,usize index) on cpu {
-    return unsafe_address(address_bits(pool)+size_of<CompilerSlots>()+index*size_of<usize>());
-}
-
-address reserve_compiler_slots(usize workers,usize stride) on cpu requires nonzero(stride) {
-    if(workers>(NO_COMPILER_SLOT-size_of<CompilerSlots>())/stride){return address();}
-    address pool=HeapAlloc(GetProcessHeap(),0,size_of<CompilerSlots>()+workers*stride);
-    if(pool==address()){return pool;}
-    InitializeSRWLock(unsafe_position<CompilerSlots>(pool).lock);
-    InitializeConditionVariable(unsafe_position<CompilerSlots>(pool).ready);
-    unsafe_position<CompilerSlots>(pool).count=workers;
-    unsafe_position<CompilerSlots>(pool).processors=address();
-    usize count=workers;
-    while(count!=0u64){
-        count-=1u64;
-        unsafe_position<usize>(compiler_slot_at(pool,count))=workers-1u64-count;
-    }
-    return pool;
-}
-
-extern "C" address create_compiler_slots(usize workers) on cpu {
-    return reserve_compiler_slots(workers,size_of<usize>());
-}
-
-CompilerProcessor requested_processor(address processors,usize index) on cpu {
-    return unsafe_position<CompilerProcessor>(unsafe_address(address_bits(processors)+index*size_of<CompilerProcessor>()));
-}
-
-address processor_at(address processors,usize slot) on cpu {
-    return unsafe_address(address_bits(processors)+slot*size_of<AssignedProcessor>());
-}
-
-address processor_key_at(address processors,usize slot) on cpu {
-    return unsafe_address(address_bits(processors)+slot*size_of<u32>());
-}
-
-extern "C" bool processor_key_before(address left,address right,address context) on cpu {
-    return unsafe_position<u32>(left)<unsafe_position<u32>(right);
-}
-
-ProcessorSelectionError assign_compiler_processors(address output,address input,usize workers) on cpu {
-    // Use the unpublished destination for sort keys. The assigned rows keep request order.
-    usize index=0u64;
-    while(index<workers){
-        CompilerProcessor processor=requested_processor(input,index);
-        unsafe_position<u32>(processor_key_at(output,index))=(u32(processor.group)<<8)|u32(processor.number);
-        index+=1u64;
-    }
-    sort_rows<u32>(output,workers,address(),c_function(processor_key_before));
-    index=1u64;
-    while(index<workers){
-        if(unsafe_position<u32>(processor_key_at(output,index-1u64))==
-            unsafe_position<u32>(processor_key_at(output,index))){
-            return ProcessorSelectionError::Duplicate;
-        }
-        index+=1u64;
-    }
-    index=0u64;
-    while(index<workers){
-        CompilerProcessor processor=requested_processor(input,index);
-        if(processor.number>=u8(64)){return ProcessorSelectionError::OutsideMask;}
-        unsafe_position<AssignedProcessor>(processor_at(output,index))=
-            AssignedProcessor(1u64<<u64(processor.number),processor.group);
-        index+=1u64;
-    }
-    return ProcessorSelectionError::None;
-}
-
-extern "C" CompilerSlotSelection create_bound_compiler_slots(usize workers,address processors) on cpu {
-    if(workers==0u64){return CompilerSlotSelection(address(),ProcessorSelectionError::Empty);}
-    address pool=reserve_compiler_slots(workers,size_of<usize>()+size_of<AssignedProcessor>());
-    if(pool==address()){return CompilerSlotSelection(pool,ProcessorSelectionError::None);}
-    address selected=compiler_slot_at(pool,workers);
-    ProcessorSelectionError error=assign_compiler_processors(selected,processors,workers);
-    if(error!=ProcessorSelectionError::None){
-        drop_compiler_slots(pool);
-        return CompilerSlotSelection(address(),error);
-    }
-    unsafe_position<CompilerSlots>(pool).processors=selected;
-    return CompilerSlotSelection(pool,error);
-}
-
-extern "C" CompilerSlot take_compiler_slot(address pool,u32 wait) on cpu {
-    address lock=address_of(unsafe_position<CompilerSlots>(pool).lock);
-    address ready=address_of(unsafe_position<CompilerSlots>(pool).ready);
-    AcquireSRWLockExclusive(lock);
-    while(wait!=0&&unsafe_position<CompilerSlots>(pool).count==0u64){
-        if(SleepConditionVariableSRW(ready,lock,INFINITE,0)==0){
-            u32 status=GetLastError();
-            ReleaseSRWLockExclusive(lock);
-            return CompilerSlot(NO_COMPILER_SLOT,status);
-        }
-    }
-    usize count=unsafe_position<CompilerSlots>(pool).count;
-    usize slot=NO_COMPILER_SLOT;
-    if(count!=0u64){
-        count-=1u64;
-        slot=unsafe_position<usize>(compiler_slot_at(pool,count));
-        unsafe_position<CompilerSlots>(pool).count=count;
-    }
-    ReleaseSRWLockExclusive(lock);
-    return CompilerSlot(slot,0);
-}
-
-extern "C" void release_compiler_slot(address pool,usize slot) on cpu {
-    address lock=address_of(unsafe_position<CompilerSlots>(pool).lock);
-    AcquireSRWLockExclusive(lock);
-    usize count=unsafe_position<CompilerSlots>(pool).count;
-    unsafe_position<usize>(compiler_slot_at(pool,count))=slot;
-    unsafe_position<CompilerSlots>(pool).count=count+1u64;
-    ReleaseSRWLockExclusive(lock);
-    WakeConditionVariable(address_of(unsafe_position<CompilerSlots>(pool).ready));
-}
-
-extern "C" void drop_compiler_slots(address pool) on cpu {
-    HeapFree(GetProcessHeap(),0,pool);
-}
-
-extern "C" AssignedProcessor compiler_slot_processor(address pool,usize slot) on cpu {
-    address processors=unsafe_position<CompilerSlots>(pool).processors;
-    if(processors==address()){return AssignedProcessor(0u64,u16(0));}
-    return unsafe_position<AssignedProcessor>(processor_at(processors,slot));
-}
-
-extern "C" CompilerLease start_compiler_lease(address pool,handle semaphore,usize slot) on cpu {
-    return CompilerLease(0u64,pool,semaphore,slot,1);
-}
-
-extern "C" AssignedProcessor compiler_lease_processor(address lease) on cpu {
-    address lock=address_of(unsafe_position<CompilerLease>(lease).lock);
-    AcquireSRWLockExclusive(lock);
-    AssignedProcessor processor=AssignedProcessor(0u64,u16(0));
-    if(unsafe_position<CompilerLease>(lease).active!=0 && unsafe_position<CompilerLease>(lease).semaphore==handle()) {
-        processor=compiler_slot_processor(unsafe_position<CompilerLease>(lease).pool,
-            unsafe_position<CompilerLease>(lease).slot);
-    }
-    ReleaseSRWLockExclusive(lock);
-    return processor;
-}
-
-extern "C" u32 return_compiler_lease(address lease,cfn<void,handle> release_shared) on cpu
-    requires nonzero(release_shared)
-{
-    address lock=address_of(unsafe_position<CompilerLease>(lease).lock);
-    AcquireSRWLockExclusive(lock);
-    let active=unsafe_position<CompilerLease>(lease).active;
-    let slot=unsafe_position<CompilerLease>(lease).slot;
-    unsafe_position<CompilerLease>(lease).active=0;
-    ReleaseSRWLockExclusive(lock);
-    if(active!=0) {
-        let semaphore=unsafe_position<CompilerLease>(lease).semaphore;
-        if(semaphore==handle()){release_compiler_slot(unsafe_position<CompilerLease>(lease).pool,slot);}
-        else{release_shared(semaphore);}
-    }
-    return active;
-}
-
-extern "C" u32 resume_compiler_lease(address lease,cfn<u32,handle> acquire_shared) on cpu
-    requires nonzero(acquire_shared)
-{
-    let semaphore=unsafe_position<CompilerLease>(lease).semaphore;
-    usize slot=NO_COMPILER_SLOT;
-    if(semaphore==handle()) {
-        let acquired=take_compiler_slot(unsafe_position<CompilerLease>(lease).pool,1);
-        if(acquired.status!=0){return acquired.status;}
-        slot=acquired.index;
-    } else {
-        let status=acquire_shared(semaphore);
-        if(status!=0){return status;}
-    }
-    address lock=address_of(unsafe_position<CompilerLease>(lease).lock);
-    AcquireSRWLockExclusive(lock);
-    unsafe_position<CompilerLease>(lease).slot=slot;
-    unsafe_position<CompilerLease>(lease).active=1;
-    ReleaseSRWLockExclusive(lock);
-    return 0;
-}
-
-extern "C" u32 bind_compiler_thread(u16 group,usize mask) on cpu {
-    GroupAffinity affinity=GroupAffinity(mask,group,array<u16,3>(u16(0),u16(0),u16(0)));
-    return SetThreadGroupAffinity(GetCurrentThread(),affinity,address())==0 ? GetLastError() : 0;
 }
 
 const u32 UTF8 = 65001;
@@ -460,11 +270,10 @@ HostPipe host_pipe() on cpu {
 
 struct HostChild { handle process; u32 status; };
 
-HostChild create_host_child(address executable,address command_line,address directory,u32 flags,
-    read array<handle,3> stdio,handle job) on cpu {
+HostChild create_host_child(address executable,address command_line,u32 flags,
+    read array<handle,3> stdio) on cpu {
     usize size = 0u64;
-    u32 count=job==handle() ? 1 : 2;
-    InitializeProcThreadAttributeList(address(), count, 0, size);
+    InitializeProcThreadAttributeList(address(), 1, 0, size);
     if (size == 0u64) { return HostChild(handle(), GetLastError()); }
 
     handle heap = GetProcessHeap();
@@ -472,7 +281,7 @@ HostChild create_host_child(address executable,address command_line,address dire
     if (address_bits(attributes) == 0u64) {
         return HostChild(handle(), u32(ERROR_NOT_ENOUGH_MEMORY));
     }
-    if (InitializeProcThreadAttributeList(attributes, count, 0, size) == i32(0)) {
+    if (InitializeProcThreadAttributeList(attributes, 1, 0, size) == i32(0)) {
         u32 status = GetLastError();
         HeapFree(heap, 0, attributes);
         return HostChild(handle(), status);
@@ -483,10 +292,6 @@ HostChild create_host_child(address executable,address command_line,address dire
             address_of(stdio[0]), size_of<array<handle,3>>(), address(), address()) == i32(0)) {
         child.status = GetLastError();
     }
-    if(child.status==0 && job!=handle()){
-        if(UpdateProcThreadAttribute(attributes,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,address_of(job),
-                size_of<handle>(),address(),address())==i32(0)){child.status=GetLastError();}
-    }
     if(child.status==0){
         StartupInfo startup = StartupInfo(u32(size_of<StartupInfoEx>()), address(), address(), address(),
             0, 0, 0, 0, 0, 0, 0, STARTF_USESTDHANDLES, u16(0), u16(0), address(),
@@ -494,7 +299,7 @@ HostChild create_host_child(address executable,address command_line,address dire
         StartupInfoEx extended = StartupInfoEx(startup, attributes);
         ProcessInformation info;
         if (blink.windows.process_extended::CreateProcessW(executable, command_line, address(), address(),
-                i32(1), EXTENDED_STARTUPINFO_PRESENT | flags, address(), directory,
+                i32(1), EXTENDED_STARTUPINFO_PRESENT | flags, address(), address(),
                 extended, info) == i32(0)) {
             child.status = GetLastError();
         } else {
@@ -580,21 +385,10 @@ address host_command_line(address executable, usize units, address arguments, us
     return data;
 }
 
-struct HostLaunch {
-    UnitSpan executable;
-    UnitSpan arguments;
-    address directory;
-    u32 flags;
-    handle job;
-    bool explicit_application;
-};
-
-HostChild start_host_child(read HostLaunch launch, handle stdout, handle stderr) on cpu {
-    NativePath path = NativePath(address(), address(), 0u64, 0);
-    if (launch.explicit_application) {
-        path = native_path(launch.executable.data, launch.executable.length, true);
-        if (path.status != 0) { return HostChild(handle(), path.status); }
-    }
+HostChild start_host_child(UnitSpan executable, UnitSpan arguments, u32 flags,
+    handle stdout, handle stderr) on cpu {
+    let path = native_path(executable.data, executable.length, true);
+    if (path.status != 0) { return HostChild(handle(), path.status); }
 
     let name = array<u16,4>(u16(78), u16(85), u16(76), u16(0)); // NUL
     handle stdin = CreateFileW(address_of(name[0]), GENERIC_READ, 7, address(), OPEN_EXISTING, 0, handle());
@@ -606,12 +400,11 @@ HostChild start_host_child(read HostLaunch launch, handle stdout, handle stderr)
             child.status = GetLastError();
         } else {
             let stdio = array<handle,3>(stdin, stdout, stderr);
-            address command_line = host_command_line(launch.executable.data, launch.executable.length,
-                launch.arguments.data, launch.arguments.length);
+            address command_line = host_command_line(executable.data, executable.length, arguments.data, arguments.length);
             if (command_line == address()) {
                 child.status = u32(ERROR_NOT_ENOUGH_MEMORY);
             } else {
-                child = create_host_child(path.name, command_line, launch.directory, launch.flags, stdio, launch.job);
+                child = create_host_child(path.name, command_line, flags, stdio);
                 release_host_wide(command_line);
             }
         }
@@ -640,12 +433,6 @@ extern "C" HostProcessOutput run_host_process(address executable, usize units,
 
 extern "C" HostProcessOutput capture_host_process(address executable, usize units,
     address arguments, usize argument_units, u32 flags) on cpu {
-    let launch = HostLaunch(UnitSpan(executable, units), UnitSpan(arguments, argument_units),
-        address(), flags, handle(), true);
-    return capture_host_output(launch);
-}
-
-HostProcessOutput capture_host_output(read HostLaunch launch) on cpu {
     HostBytes empty = HostBytes(address(), 0u64, HostReadError(0, 0));
     HostPipe stdout = host_pipe();
     if (stdout.status != 0) { return HostProcessOutput(empty, empty, 0, stdout.status); }
@@ -656,7 +443,8 @@ HostProcessOutput capture_host_output(read HostLaunch launch) on cpu {
         return HostProcessOutput(empty, empty, 0, stderr.status);
     }
 
-    HostChild child = start_host_child(launch, stdout.write_end, stderr.write_end);
+    HostChild child = start_host_child(UnitSpan(executable, units),
+        UnitSpan(arguments, argument_units), flags, stdout.write_end, stderr.write_end);
     CloseHandle(stdout.write_end);
     CloseHandle(stderr.write_end);
     if (child.status != 0) {
@@ -690,29 +478,6 @@ HostProcessExit finish_host_child(handle process) on cpu {
     if(WaitForSingleObject(process,INFINITE)!=0){status=GetLastError();}
     else {u32 code;if(GetExitCodeProcess(process,code)!=i32(0)){exit_code=code;}else{status=GetLastError();}}
     CloseHandle(process);return HostProcessExit(exit_code,status);
-}
-
-extern "C" HostProcessOutput run_compiler_process(address directory, address arguments,
-    usize argument_units, usize mask, u16 group) on cpu {
-    HostBytes empty = HostBytes(address(), 0u64, HostReadError(0, 0));
-    handle job = handle();
-    if (mask != 0u64) {
-        job = CreateJobObjectW(address(), address());
-        if (job == handle()) { return HostProcessOutput(empty, empty, 0, GetLastError()); }
-        GroupAffinity affinity = GroupAffinity(mask, group, array<u16,3>(u16(0), u16(0), u16(0)));
-        if (SetInformationJobObject(job, i32(14), address_of(affinity), u32(size_of<GroupAffinity>())) == i32(0)) {
-            u32 status = GetLastError();
-            CloseHandle(job);
-            return HostProcessOutput(empty, empty, 0, status);
-        }
-    }
-    let cargo = array<u16,10>(u16(99), u16(97), u16(114), u16(103), u16(111),
-        u16(46), u16(101), u16(120), u16(101), u16(0));
-    let launch = HostLaunch(UnitSpan(address_of(cargo[0]), 9u64), UnitSpan(arguments, argument_units),
-        directory, CREATE_NO_WINDOW, job, false);
-    let result = capture_host_output(launch);
-    if (job != handle()) { CloseHandle(job); }
-    return result;
 }
 
 UnitSpan empty_tool_path() on cpu { return UnitSpan(address(),0u64); }

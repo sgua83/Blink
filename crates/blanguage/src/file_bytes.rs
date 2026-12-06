@@ -1,6 +1,7 @@
 use self::paths::UnitSpan;
+#[cfg(feature = "compiler")]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     ffi::c_void,
     io,
     mem::MaybeUninit,
@@ -13,6 +14,49 @@ use std::{
     ptr,
     process::ExitStatus,
 };
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BSdkInput {
+    root: *const u16,
+    units: usize,
+    version: *mut std::ffi::c_void,
+}
+
+#[repr(C)]
+struct BSdkOpen { sdk: BSdkInput, status: u32, missing_root: u32 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.host_sdk::open_installed_blink_sdk"]
+    fn open_installed_blink_sdk() -> BSdkOpen;
+    #[link_name = "bootstrap.host_sdk::release_installed_blink_sdk"]
+    fn release_installed_blink_sdk(sdk: BSdkInput);
+}
+
+pub(crate) struct InstalledSdk(BSdkInput);
+
+// The UTF-16 root is read-only. B closes the shared file after the last owner.
+unsafe impl Send for InstalledSdk {}
+unsafe impl Sync for InstalledSdk {}
+
+impl InstalledSdk {
+    pub(crate) fn open() -> io::Result<Self> {
+        let opened = unsafe { open_installed_blink_sdk() };
+        if opened.missing_root != 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "没有找到安装工具所属的 SDK 根"));
+        }
+        if opened.status != 0 { return Err(io::Error::from_raw_os_error(opened.status as i32)); }
+        Ok(Self(opened.sdk))
+    }
+
+    pub(crate) fn root(&self) -> &[u16] {
+        unsafe { std::slice::from_raw_parts(self.0.root, self.0.units) }
+    }
+}
+
+impl Drop for InstalledSdk {
+    fn drop(&mut self) { unsafe { release_installed_blink_sdk(self.0); } }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -78,6 +122,7 @@ impl HostWriteResult {
     }
 }
 
+#[cfg(feature = "compiler")]
 #[repr(C)]
 pub(crate) struct HostPublishResult {
     written: HostWriteResult,
@@ -85,6 +130,7 @@ pub(crate) struct HostPublishResult {
     cleanup: u32,
 }
 
+#[cfg(feature = "compiler")]
 impl HostPublishResult {
     pub(crate) fn into_result(self, exclusive_path: Option<&Path>) -> io::Result<()> {
         let result = self.written.into_result().and_then(|()| {
@@ -123,15 +169,18 @@ impl From<&[u8]> for HostFilePart {
     }
 }
 
+#[cfg(feature = "compiler")]
 #[repr(u32)]
 pub(crate) enum ArtifactPublication { None, Generation, Relink }
 
+#[cfg(feature = "compiler")]
 impl ArtifactPublication {
     pub(crate) fn entry(reused: bool, changed: bool) -> Self {
         unsafe { entry_publication(u32::from(reused), u32::from(changed)) }
     }
 }
 
+#[cfg(feature = "compiler")]
 #[repr(C)]
 struct HostArtifact {
     data: HostFilePart,
@@ -171,7 +220,8 @@ impl PluginInputIssue {
     }
 }
 
-/// Resolves compiled module archives once per compiler or linker invocation.
+#[cfg(feature = "compiler")]
+/// Resolves compiled module archives for a compiler invocation.
 #[derive(Default)]
 #[repr(C)]
 pub struct ModuleInputs {
@@ -181,6 +231,7 @@ pub struct ModuleInputs {
     capacity: u64,
 }
 
+#[cfg(feature = "compiler")]
 impl ModuleInputs {
     pub fn expand<'a>(&mut self, input: &'a Path) -> io::Result<Vec<Cow<'a, Path>>> {
         if input.extension().and_then(|value| value.to_str()) != Some("blplugin") {
@@ -201,6 +252,7 @@ impl ModuleInputs {
     }
 }
 
+#[cfg(feature = "compiler")]
 impl Drop for ModuleInputs {
     fn drop(&mut self) {
         unsafe { close_module_inputs(self) }
@@ -224,9 +276,11 @@ pub(crate) fn runtime_plugin_inputs(root: &[u16]) -> io::Result<(PathBuf, PathBu
 }
 
 unsafe extern "C" {
+    #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.plugin_inputs::resolve_module_inputs"]
     fn resolve_module_inputs(packages: &mut ModuleInputs, manifest: UnitSpan,
         context: *mut c_void, accept: unsafe extern "C" fn(*mut c_void, UnitSpan)) -> PluginInputIssue;
+    #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.plugin_inputs::close_module_inputs"]
     fn close_module_inputs(packages: &mut ModuleInputs);
     #[link_name = "bootstrap.plugin_inputs::resolve_runtime_inputs"]
@@ -234,8 +288,10 @@ unsafe extern "C" {
         accept: unsafe extern "C" fn(*mut c_void, UnitSpan, UnitSpan)) -> PluginInputIssue;
     #[link_name = "bootstrap.host_file::read_host_file"]
     fn read_host_file(path: *const u16, units: usize) -> HostFileRead;
+    #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.artifact_publish::entry_publication"]
     fn entry_publication(reused: u32, changed: u32) -> ArtifactPublication;
+    #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.artifact_publish::publish_host_file"]
     fn publish_host_file(
         target: UnitSpan, artifact: HostArtifact,
@@ -356,6 +412,7 @@ pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn publish(
     path: &Path, data: &[u8], identity: Option<&[u8]>, contracts: Option<&[u8]>,
     replace_existing: bool, mode: ArtifactPublication,

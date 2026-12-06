@@ -59,11 +59,12 @@ impl std::ops::Deref for TemplateProgram {
         &self.0
     }
 }
-#[cfg(feature = "compiler")]
 mod file_bytes;
 #[cfg(feature = "compiler")]
 #[doc(hidden)]
-pub use file_bytes::{ModuleInputs, PluginInputIssue};
+pub use file_bytes::ModuleInputs;
+#[doc(hidden)]
+pub use file_bytes::PluginInputIssue;
 #[cfg(feature = "compiler")]
 pub(crate) use file_bytes::paths as source_path;
 #[cfg(all(feature = "compiler", windows))]

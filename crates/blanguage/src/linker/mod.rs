@@ -261,8 +261,8 @@ use windows_output::link_objects;
 mod windows_output {
     use super::*;
     use crate::{
-        file_bytes::{HostFilePart, HostWriteResult, ProcessOutput, host_path},
-        object::{CoffError, InstalledSdk, NativeImports, encode_native_with_imports},
+        file_bytes::{HostFilePart, HostWriteResult, InstalledSdk, ProcessOutput, host_path},
+        object::{CoffError, NativeImports, encode_native_with_imports},
         source_path,
     };
     use std::{ffi::c_void, io, ptr};

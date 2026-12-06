@@ -28,8 +28,6 @@ pub(crate) use coff::facts::Layout as CodeLayout;
 pub(crate) use archive::{compile as compile_archive, encode_dll_entry, EntryArchive};
 // This name is stored in compiled objects. The linker resolves it through the installed runtime package.
 pub(crate) const RUNTIME_LINK_INPUT: &str = "BlinkRuntime";
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(crate) use archive::InstalledSdk;
 use crate::native::{NativeCode, NativeSymbol};
 use stack::{Call, Frame};
 use std::{collections::BTreeMap, ffi::c_void, mem, path::Path, ptr, sync::Arc};

@@ -1,50 +1,6 @@
 //! 编译生成执行入口及其对原生执行库的依赖。
 use super::{Archive, Result};
 use crate::file_bytes::FileBytes;
-use std::slice;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct BSdkInput {
-    root: *const u16,
-    units: usize,
-    version: *mut std::ffi::c_void,
-}
-
-#[repr(C)]
-struct BSdkOpen { sdk: BSdkInput, status: u32, missing_root: u32 }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.host_sdk::open_installed_blink_sdk"]
-    fn open_installed_blink_sdk() -> BSdkOpen;
-    #[link_name = "bootstrap.host_sdk::release_installed_blink_sdk"]
-    fn release_installed_blink_sdk(sdk: BSdkInput);
-}
-
-pub(crate) struct InstalledSdk(BSdkInput);
-
-// The UTF-16 root is read-only. B closes the shared file after the last owner.
-unsafe impl Send for InstalledSdk {}
-unsafe impl Sync for InstalledSdk {}
-
-impl InstalledSdk {
-    pub(crate) fn open() -> std::io::Result<Self> {
-        let opened = unsafe { open_installed_blink_sdk() };
-        if opened.missing_root != 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "没有找到安装工具所属的 SDK 根"));
-        }
-        if opened.status != 0 { return Err(std::io::Error::from_raw_os_error(opened.status as i32)); }
-        Ok(Self(opened.sdk))
-    }
-
-    pub(crate) fn root(&self) -> &[u16] {
-        unsafe { slice::from_raw_parts(self.0.root, self.0.units) }
-    }
-}
-
-impl Drop for InstalledSdk {
-    fn drop(&mut self) { unsafe { release_installed_blink_sdk(self.0); } }
-}
 
 #[repr(C)]
 struct DllBytes {
