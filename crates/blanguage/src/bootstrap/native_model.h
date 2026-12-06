@@ -127,7 +127,7 @@ struct ResidencyNormalization {
 };
 struct ResidencyNormalizationModel { address arguments; address bindings; };
 struct ResidencyNormalizationOrigin { ResidencyNormalizationModel model; u32 present; };
-struct ResidencyNormalizationCall { ResidencyNormalizationModel model; address path; };
+struct ResidencyCallLayout { u64 stride; u64 arguments; u64 bindings; u64 path; };
 
 struct ResidencyNormalizationHost {
     cfn<ResidencyNormalization,address> project;
@@ -146,7 +146,6 @@ extern "C" void normalize_residency_origins(address normal,address cursor,
     cfn<ResidencyNormalizationOrigin,address> next,cfn<void,address> publish,
     ResidencyNormalizationHost host) on cpu
     requires nonzero(next) requires nonzero(publish) requires nonzero(host.arguments) requires nonzero(host.bindings);
-extern "C" void normalize_residency_calls(address normal,address calls,u64 count,u64 stride,
-    cfn<ResidencyNormalizationCall,address> project,cfn<void,address,address> clause,
-    ResidencyNormalizationHost host) on cpu
-    requires nonzero(project) requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings);
+extern "C" void normalize_residency_calls(address normal,address calls,u64 count,ResidencyCallLayout layout,
+    cfn<void,address,address> clause,ResidencyNormalizationHost host) on cpu
+    requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings);

@@ -600,8 +600,12 @@ pub(super) struct Call{
     pub arguments:SharedArguments,
     pub bindings:BTreeMap<ValueIdentity,bounds::Proof>,
     pub path:bounds::Clause,
-    pub source:Option<Source>,
-    pub span:Span,
+}
+
+pub(super) struct SourceCall {
+    pub call: Call,
+    pub source: Source,
+    pub span: Span,
 }
 // 每个定义只交接自己的原使用与调用；递归关系不展开成后代路径清单。
 #[derive(Clone,Default)]
@@ -619,8 +623,7 @@ impl Contract {
         unsafe {
             normalize_residency_calls(
                 ptr::from_mut(normal).cast(), self.calls.as_mut_ptr().cast(), self.calls.len(),
-                size_of::<Call>(), project_normalization_call, normalize_residency_clause,
-                RESIDENCY_NORMALIZATION,
+                ResidencyCallLayout::COMPILED, normalize_residency_clause, RESIDENCY_NORMALIZATION,
             );
         }
     }
@@ -652,7 +655,21 @@ struct ResidencyNormalizationModel { arguments: Context, bindings: Context }
 struct ResidencyNormalizationOrigin { model: ResidencyNormalizationModel, present: u32 }
 
 #[repr(C)]
-struct ResidencyNormalizationCall { model: ResidencyNormalizationModel, path: Context }
+struct ResidencyCallLayout {
+    stride: usize,
+    arguments: usize,
+    bindings: usize,
+    path: usize,
+}
+
+impl ResidencyCallLayout {
+    const COMPILED: Self = Self {
+        stride: size_of::<Call>(),
+        arguments: std::mem::offset_of!(Call, arguments),
+        bindings: std::mem::offset_of!(Call, bindings),
+        path: std::mem::offset_of!(Call, path),
+    };
+}
 
 #[repr(C)]
 struct ResidencyNormalizationHost {
@@ -674,8 +691,7 @@ unsafe extern "C" {
         next: unsafe extern "C" fn(Context) -> ResidencyNormalizationOrigin,
         publish: unsafe extern "C" fn(Context), host: ResidencyNormalizationHost);
     #[link_name = "bootstrap.native_model::normalize_residency_calls"]
-    fn normalize_residency_calls(normal: Context, calls: Context, count: usize, stride: usize,
-        project: unsafe extern "C" fn(Context) -> ResidencyNormalizationCall,
+    fn normalize_residency_calls(normal: Context, calls: Context, count: usize, layout: ResidencyCallLayout,
         clause: unsafe extern "C" fn(Context, Context), host: ResidencyNormalizationHost);
 }
 
@@ -767,17 +783,6 @@ unsafe extern "C" fn normalize_residency_binding_map(normal: Context, bindings: 
     bindings.values_mut().for_each(|proof| normal.proof(proof));
 }
 
-unsafe extern "C" fn project_normalization_call(call: Context) -> ResidencyNormalizationCall {
-    let call = unsafe { &mut *call.cast::<Call>() };
-    ResidencyNormalizationCall {
-        model: ResidencyNormalizationModel {
-            arguments: ptr::from_mut(&mut call.arguments).cast(),
-            bindings: ptr::from_mut(&mut call.bindings).cast(),
-        },
-        path: ptr::from_mut(&mut call.path).cast(),
-    }
-}
-
 unsafe extern "C" fn normalize_residency_clause(normal: Context, clause: Context) {
     let normal = unsafe { &mut *normal.cast::<bounds::Normalizer>() };
     let clause = unsafe { &mut *clause.cast::<bounds::Clause>() };
@@ -786,7 +791,7 @@ unsafe extern "C" fn normalize_residency_clause(normal: Context, clause: Context
 
 #[derive(Default)]
 pub(super) struct Inputs{
-    pub calls:Vec<Call>,
+    pub calls:Vec<SourceCall>,
     pub uses:Vec<Use>,
 }
 // 原使用点是局部检查与公共要求的共同来源，不维护另一份无条件输入状态。
@@ -1061,12 +1066,11 @@ pub(super) fn infer(inputs:&Inputs,parameters:&BTreeMap<ValueIdentity,bounds::Pr
     }
     let required = inference.required;
     let required=canonical(&required,parameters,source,span)?;
-    let calls=inputs.calls.iter().map(|call|Call{
+    let calls=inputs.calls.iter().map(|source|&source.call).map(|call|Call{
         function:call.function.clone(),
         arguments:Arc::new(call.arguments.iter().map(|(input,value)|(input.clone(),value.at_call(&scoped_indices(parameters,input.depth())))).collect()),
         bindings:call.bindings.iter().map(|(id,proof)|(*id,proof.at_call(parameters))).collect(),
         path:bounds::Condition::guard(call.path.clone()).projected_case(true, parameters),
-        source:None,span:Span::default(),
     }).collect();
     Ok(Contract{required,calls})
 }
@@ -1533,7 +1537,7 @@ unsafe extern "C" fn store_query_child(context: Context, child: Borrowed, path: 
     let bindings = declared.bindings.iter().map(|(id, proof)| (*id, proof.at_call(&parent.bindings))).collect();
     let path = unsafe { path.cast::<bounds::Clause>().read() };
     let child = Call {
-        function: declared.function.clone(), arguments: Arc::new(arguments), bindings, path, source: None, span: Span::default(),
+        function: declared.function.clone(), arguments: Arc::new(arguments), bindings, path,
     };
     let key = Rc::new(query_key(&child, query.wanted, query.outputs));
     if !query.active.insert(Rc::clone(&key)) {
@@ -1567,10 +1571,10 @@ fn query(call: &Call, known: &super::native_function::ResidencyContracts<'_>, ou
         None => Ok((query.required, query.deferred)),
     }
 }
-pub(super) fn check_calls<'a>(calls:impl Iterator<Item=&'a Call>,known:&super::native_function::ResidencyContracts<'_>,outputs:&Outputs)->Result<bool>{
+pub(super) fn check_calls<'a>(calls:impl Iterator<Item=&'a SourceCall>,known:&super::native_function::ResidencyContracts<'_>,outputs:&Outputs)->Result<bool>{
     let mut deferred=false;
     for call in calls{
-        deferred=query(call,known,outputs,None,call.source.as_ref().unwrap(),call.span,deferred)?.1;
+        deferred=query(&call.call,known,outputs,None,&call.source,call.span,deferred)?.1;
     }
     Ok(deferred)
 }
@@ -2133,7 +2137,7 @@ impl LoopCheck<'_> {
                 }).collect()),
                 bindings: self.parameters.values().filter_map(|proof| proof.known_identity(0))
                     .map(|id| (id, bounds::Proof::default().with_identity(id))).collect(),
-                path: bounds::Clause::default(), source: None, span: Span::default(),
+                path: bounds::Clause::default(),
             });
             let (queried, _) = query(call, self.known, self.outputs, Some(&input), &edge.source, edge.span, false)?;
             project_loop_requirements(&mut self.local, &queried, &self.inverse);
@@ -4065,8 +4069,6 @@ const _: () = {
                 arguments: <SharedArguments as Native>::empty(),
                 bindings: BTreeMap::new(),
                 path: bounds::Clause::default(),
-                source: None,
-                span: Span::default(),
             }
         }
         unsafe fn write(&self, output: Slot) {
@@ -4117,8 +4119,6 @@ const _: () = {
                     arguments,
                     bindings,
                     path: path.assume(&bounds::Clause::default(), true),
-                    source: None,
-                    span: Span::default(),
                 };
             }
             status

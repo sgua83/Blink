@@ -1513,18 +1513,20 @@ impl Builder<'_> {
         view_arguments.extend(contents.clone());view_arguments.extend(resource_inputs.clone());view_arguments.extend(storage_inputs.clone());view_arguments.extend(element_inputs.clone());
         let mut locations = (!locations.is_empty()).then(|| Arc::new(locations));
         if let Some(arguments) = &locations {
-            let call = residency::Call {
-                function: name.to_owned(),
-                arguments: Arc::clone(arguments),
-                bindings: view_arguments.iter().map(|(id,proof)|(*id,proof.numeric_facts())).collect(),
-                path: self.residency_path(),
-                source: Some(self.scope.source().clone()),
+            let call = residency::SourceCall {
+                call: residency::Call {
+                    function: name.to_owned(),
+                    arguments: Arc::clone(arguments),
+                    bindings: view_arguments.iter().map(|(id,proof)|(*id,proof.numeric_facts())).collect(),
+                    path: self.residency_path(),
+                },
+                source: self.scope.source().clone(),
                 span,
             };
             if !self.application_entry() {
                 // This range has no application caller whose later closure could consume the call.
                 // Consume the already closed imported contract with its actual CPU inputs now.
-                let (decoded, outputs) = residency_contracts(self.world, &self.functions, Some(&call), None)?;
+                let (decoded, outputs) = residency_contracts(self.world, &self.functions, Some(&call.call), None)?;
                 let known = ResidencyContracts { units: &self.functions.units, decoded: &decoded };
                 if residency::check_calls(std::iter::once(&call),&known,&outputs)? {
                     return self.fail(span,"B270","CPU范围尚不能交接该已编译函数所需的条件存储位置");
@@ -2953,11 +2955,12 @@ fn resolve_residencies(
             ValueIdentity::Register(index)=>index>=frame_width,
             _=>true,
         });
-        residency::check_calls(unit.residency.calls.iter().filter(|call|
+        residency::check_calls(unit.residency.calls.iter().filter(|source| {
+            let call = &source.call;
             !call.arguments.values().all(unbound)
             && !call.bindings.values().any(|proof|proof.any_scalar_identity(&pending))
             && !bounds::Clause::any_scalar_identity([&call.path],&pending)
-        ),&known,&outputs)?;
+        }),&known,&outputs)?;
         residency::check_loops(name,&unit.residency,&unit.contract.residency,&parameters,&outputs,&known,unit.input_access.len())?;
     }
     for unit in module.units.values_mut() {

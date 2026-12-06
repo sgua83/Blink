@@ -265,15 +265,16 @@ extern "C" void normalize_residency_origins(address normal,address cursor,
     }
 }
 
-extern "C" void normalize_residency_calls(address normal,address calls,u64 count,u64 stride,
-    cfn<ResidencyNormalizationCall,address> project,cfn<void,address,address> clause,
-    ResidencyNormalizationHost host) on cpu
-    requires nonzero(project) requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings) {
+extern "C" void normalize_residency_calls(address normal,address calls,u64 count,ResidencyCallLayout layout,
+    cfn<void,address,address> clause,ResidencyNormalizationHost host) on cpu
+    requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings) {
     u64 index = 0u64;
     while (index < count) {
-        let call = project(unsafe_address(address_bits(calls)+index*stride));
-        normalize_residency_model(normal,call.model,host);
-        clause(normal,call.path);
+        let call = address_bits(calls)+index*layout.stride;
+        let arguments = unsafe_address(call+layout.arguments);
+        let bindings = unsafe_address(call+layout.bindings);
+        normalize_residency_model(normal,ResidencyNormalizationModel(arguments,bindings),host);
+        clause(normal,unsafe_address(call+layout.path));
         index += 1u64;
     }
 }
