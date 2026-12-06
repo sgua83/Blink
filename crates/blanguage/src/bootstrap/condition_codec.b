@@ -104,6 +104,18 @@ extern "C" void encode_conditions(ConditionView source, address output, cfn<void
     condition_graph_drop(index);
 }
 
+// A standalone condition keeps the proof record's field order and carries only its condition graph.
+extern "C" void write_proof_condition(address cases, address output, cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    wide(0u64, output, append); // origins
+    encode_conditions(ConditionView(cases, 1u64, 0), output, append);
+    wide(0u64, output, append); // ranges
+    wide(0u64, output, append); // nonzero
+    wide(0u64, output, append); // domains
+    wide(0u64, output, append); // views
+    wide(0u64, output, append); // addresses
+}
+
 struct WireNode { ReadStatus status; u32 invalid_reference; address payload; };
 
 WireNode read_wire_facts(Bytes input, inout u64 position) on cpu {

@@ -13,6 +13,8 @@ pub(crate) mod ranges;
 pub(crate) mod tree;
 #[path = "codec.rs"]
 pub(crate) mod conditions;
+#[path = "proof_columns.rs"]
+pub(crate) mod columns;
 
 unsafe extern "C" {
     #[link_name = "bootstrap.ordered_tree::fact_tree_clear"]

@@ -24,9 +24,14 @@ mod call_projection;
 mod range_sets;
 use crate::compiled_facts::ranges::ProofRanges;
 pub(super) use crate::compiled_facts::ranges::ScalarRanges;
-mod proof_columns;
-use proof_columns::{OwnedRows, ProofDomains, ProofNonzero, ProofViews};
-pub(super) use proof_columns::ProofAddresses;
+use crate::compiled_facts::columns::{Kind, OwnedRows, ProofColumn, ProofColumnElement, ProofNonzero};
+unsafe impl ProofColumnElement for Domains { const NATIVE_KIND: Option<Kind> = Some(Kind::Domains); }
+unsafe impl ProofColumnElement for view::Borrow {}
+unsafe impl ProofColumnElement for Option<address::Identity> {}
+
+pub(super) type ProofDomains = ProofColumn<Domains>;
+pub(super) type ProofViews = ProofColumn<view::Borrow>;
+pub(in crate::check) type ProofAddresses = ProofColumn<Option<address::Identity>>;
 use super::*;
 use crate::compiled_facts::{Fact, FloatingForm, IndexSelection, ScalarPredicate};
 pub(super) use crate::compiled_facts::{FloatingBound, IntegerExpression, IntegerOperation, Operand, Selector};
@@ -2887,39 +2892,14 @@ const _: () = {
             )
         }
     }
-    unsafe extern "C" fn write_one(source: Address, output: Slot) {
-        unsafe { codec::write_condition(&*source.cast::<Condition>(), output) }
-    }
     impl Native for Condition {
         fn empty() -> Self {
             Self::constant(false)
         }
         unsafe fn write(&self, output: Slot) {
-            let blank = Proof::default();
-            unsafe {
-                write(
-                    output,
-                    Fields {
-                        origins: contracts::address(&blank.origins).cast_mut(),
-                        conditions: contracts::address(self).cast_mut(),
-                        ranges: contracts::address(&blank.ranges).cast_mut(),
-                        nonzero: contracts::address(&blank.nonzero).cast_mut(),
-                        domains: contracts::address(&blank.domains).cast_mut(),
-                        views: contracts::address(&blank.views).cast_mut(),
-                        addresses: contracts::address(&blank.addresses).cast_mut(),
-                    },
-                    Writer {
-                        origins: contracts::write_value::<OriginRows>,
-                        conditions: write_one,
-                        ranges: contracts::write_value::<ProofRanges>,
-                        nonzero: contracts::write_value::<ProofNonzero>,
-                        domains: contracts::write_value::<ProofDomains>,
-                        views: write_views,
-                        addresses: write_addresses,
-                    },
-                )
-            }
+            codec::write_condition(self, output);
         }
+
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
             let mut proof = Proof::default();
             let status = unsafe { Proof::read(context, &mut proof) };

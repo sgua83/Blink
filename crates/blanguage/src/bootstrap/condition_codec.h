@@ -6,6 +6,8 @@ struct ConditionRead { ReadStatus wire; u32 invalid_reference; };
 
 extern "C" void encode_conditions(ConditionView source, address output, cfn<void,address,address,u64> append) on cpu
     requires nonzero(append);
+extern "C" void write_proof_condition(address cases, address output, cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append);
 extern "C" ConditionRead decode_conditions(Bytes input, inout u64 position, address output) on cpu;
 
 struct BorrowSourceWriter {

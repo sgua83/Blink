@@ -1,30 +1,25 @@
 //! Typed borrows of the original proof facts held by Blink.
-use super::{Domains, address, view};
 use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
 use std::{ffi::c_void, mem::{ManuallyDrop, size_of}, ops::{Deref, DerefMut}, ptr, slice};
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
-pub(in crate::check) enum Kind { Nonzero, Domains }
+pub(crate) enum Kind { Nonzero, Domains }
 
 // Each implementation matches the native layout and ownership of its kind.
-pub(in crate::check) unsafe trait ProofColumnElement: Native + Default + Clone + Send + Sync {
+pub(crate) unsafe trait ProofColumnElement: Native + Default + Clone + Send + Sync {
     const NATIVE_KIND: Option<Kind> = None;
 }
 
-unsafe impl ProofColumnElement for bool { const NATIVE_KIND: Option<Kind> = Some(Kind::Nonzero); }
-unsafe impl ProofColumnElement for Domains { const NATIVE_KIND: Option<Kind> = Some(Kind::Domains); }
-unsafe impl ProofColumnElement for view::Borrow {}
-unsafe impl ProofColumnElement for Option<address::Identity> {}
+unsafe impl ProofColumnElement for bool {
+    const NATIVE_KIND: Option<Kind> = Some(Kind::Nonzero);
+}
 
-pub(super) type ProofNonzero = ProofColumn<bool>;
-pub(super) type ProofDomains = ProofColumn<Domains>;
-pub(super) type ProofViews = ProofColumn<view::Borrow>;
-pub(in crate::check) type ProofAddresses = ProofColumn<Option<address::Identity>>;
+pub(crate) type ProofNonzero = ProofColumn<bool>;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct OwnedRows {
+pub(crate) struct OwnedRows {
     stride: usize,
     empty: unsafe extern "C" fn(Slot),
     copy: unsafe extern "C" fn(*const c_void, Slot),
@@ -32,7 +27,7 @@ pub(super) struct OwnedRows {
 }
 
 impl OwnedRows {
-    pub(super) const fn of<T: ProofColumnElement>() -> Self {
+    pub(crate) const fn of<T: ProofColumnElement>() -> Self {
         unsafe extern "C" fn empty<T: Default>(slot: Slot) {
             unsafe { slot.cast::<T>().write(T::default()) };
         }
@@ -47,7 +42,7 @@ impl OwnedRows {
 }
 
 #[repr(C)]
-pub(in crate::check) struct ProofColumn<T: ProofColumnElement> {
+pub(crate) struct ProofColumn<T: ProofColumnElement> {
     rows: *mut T,
     count: usize,
     capacity: usize,
@@ -85,17 +80,17 @@ unsafe extern "C" {
 }
 
 impl<T: ProofColumnElement> ProofColumn<T> {
-    pub(in crate::check) fn with_capacity(width: usize) -> Self {
+    pub(crate) fn with_capacity(width: usize) -> Self {
         let mut output = Self::default();
         output.reserve(width);
         output
     }
 
-    pub(in crate::check) fn reserve(&mut self, width: usize) {
+    pub(crate) fn reserve(&mut self, width: usize) {
         unsafe { reserve(contracts::slot(self), width, size_of::<T>()) };
     }
 
-    pub(super) fn repeated(value: &T, width: usize) -> Self {
+    pub(crate) fn repeated(value: &T, width: usize) -> Self {
         let mut output = Self::default();
         let target = contracts::slot(&mut output);
         let source = contracts::address(value);
@@ -108,7 +103,7 @@ impl<T: ProofColumnElement> ProofColumn<T> {
         output
     }
 
-    pub(super) fn resize_empty(&mut self, width: usize) {
+    pub(crate) fn resize_empty(&mut self, width: usize) {
         let owner = contracts::slot(self);
         unsafe {
             match T::NATIVE_KIND {
@@ -118,16 +113,14 @@ impl<T: ProofColumnElement> ProofColumn<T> {
         };
     }
 
-    pub(in crate::check) fn push(&mut self, value: T) {
+    pub(crate) fn push(&mut self, value: T) {
         let moving = ManuallyDrop::new(value);
         unsafe { push(contracts::slot(self), contracts::address(&*moving), size_of::<T>()) };
     }
-}
 
-impl ProofDomains {
     /// The writer must initialize all appended rows during the call.
-    pub(super) unsafe fn append_output(&mut self, width: usize, write: impl FnOnce(*mut Domains)) {
-        let rows = unsafe { tail(contracts::slot(self), width, size_of::<Domains>()) };
+    pub(crate) unsafe fn append_output(&mut self, width: usize, write: impl FnOnce(*mut T)) {
+        let rows = unsafe { tail(contracts::slot(self), width, size_of::<T>()) };
         write(rows.cast());
         // The native output binding initializes all rows during the call.
         unsafe { commit(contracts::slot(self), width) };

@@ -92,6 +92,8 @@ unsafe extern "C" {
     fn canonical_drop(graph: Slot);
     #[link_name = "bootstrap.condition_codec::encode_conditions"]
     fn encode_conditions(source: ConditionView, output: Slot, append: Append);
+    #[link_name = "bootstrap.condition_codec::write_proof_condition"]
+    fn write_proof_condition(cases: &[Clause; 2], output: Slot, append: Append);
     #[link_name = "bootstrap.condition_codec::decode_conditions"]
     fn decode_conditions(input: Bytes, position: *mut usize, output: Slot) -> ConditionRead;
     #[link_name = "bootstrap.condition_order::equal_condition_structure"]
@@ -170,12 +172,7 @@ pub(crate) fn write_conditions(conditions: &ConditionSlots, output: Slot) {
 }
 
 pub(crate) fn write_condition(condition: &Condition, output: Slot) {
-    let source = ConditionView {
-        records: ptr::from_ref(&condition.cases).cast(),
-        width: 1,
-        slots: 0,
-    };
-    unsafe { encode_conditions(source, output, append) };
+    unsafe { write_proof_condition(&condition.cases, output, append) };
 }
 
 pub(crate) unsafe fn read_conditions(context: Slot) -> crate::codec::Result<ConditionSlots> {
