@@ -2392,7 +2392,7 @@ impl<'a> Builder<'a> {
                 let uniform = &self.program.uniforms[*index];
                 let mut proof = bounds::Proof::default();
                 for (component, intervals) in &uniform.ranges {
-                    prefix::constrain_element_range(proof.element_range_slot(*component), intervals);
+                    proof.constrain_range(*component, intervals);
                 }
                 self.env.insert(name.clone(), Binding::Value(Value {
                     proof, literal: false, ty: uniform.ty.clone(),

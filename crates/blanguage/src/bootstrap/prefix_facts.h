@@ -243,16 +243,6 @@ struct ElementContractInput {
     cfn<ElementContractField,address,usize> field;
     cfn<BitRange,address,usize> range;
 };
-struct ElementProofWrite {
-    cfn<void,address> initialize;
-    cfn<address,address,usize> range_slot;
-    cfn<address,address,usize> domain_slot;
-    cfn<void,address,usize> nonzero;
-};
-struct ElementProofRead {
-    cfn<ElementProofView,address,usize> component;
-    cfn<u32,address,usize,usize> same_length;
-};
 struct ElementContractOutput {
     address context;
     address writes;
@@ -260,22 +250,23 @@ struct ElementContractOutput {
     cfn<void,address,ElementContractFact> emit;
 };
 extern "C" void assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input,ElementProofWrite write) on cpu
+    ElementContractInput input) on cpu
     requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(write.initialize) requires nonzero(write.range_slot)
-    requires nonzero(write.domain_slot) requires nonzero(write.nonzero);
+    requires nonzero(input.field) requires nonzero(input.range);
 extern "C" u32 prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input,ElementProofRead read) on cpu
+    ElementContractInput input,cfn<u32,address,usize,usize> same_length) on cpu
     requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(read.component) requires nonzero(read.same_length);
+    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(same_length);
 extern "C" void emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
-    cfn<ElementContractField,address,usize> field,cfn<ElementProofView,address,usize> component,
-    ElementContractOutput output) on cpu
-    requires nonzero(field) requires nonzero(component) requires nonzero(output.next)
+    cfn<ElementContractField,address,usize> field,ElementContractOutput output) on cpu
+    requires nonzero(field) requires nonzero(output.next)
     requires nonzero(output.emit);
-extern "C" u32 proof_element_covers(ElementProofView proof,address scalar,BitPattern known,RangeInput required) on cpu
+extern "C" u32 proof_element_covers(address proof,usize component,address scalar,BitPattern known,RangeInput required) on cpu
     requires nonzero(required.get);
-extern "C" void restrict_element_proof(address slot,RangeInput requirement) on cpu requires nonzero(requirement.get);
+extern "C" ElementProofView proof_record_element(address proof,usize component,address full) on cpu;
+extern "C" void proof_record_mark_nonzero(address proof,usize component) on cpu;
+extern "C" void restrict_element_proof(address proof,usize component,RangeInput requirement) on cpu
+    requires nonzero(requirement.get);
 
 struct ApplicationElementSource { address layout; u32 root_offset; u32 empty; };
 struct ApplicationElementStep { usize next; usize binding; usize component; u32 present; };
@@ -290,18 +281,17 @@ extern "C" ApplicationElementStep next_application_element_requirement(address r
     ApplicationElementInput input) on cpu
     requires nonzero(input.source) requires nonzero(input.field) requires nonzero(input.requirement);
 
-extern "C" u32 prove_application_element(address requirements,usize at,ElementProofView proof,
+extern "C" u32 prove_application_element(address requirements,usize at,address proof,
     cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
     address context,cfn<u32,address,usize> index) on cpu
     requires nonzero(requirement) requires nonzero(range) requires nonzero(index);
 
-extern "C" void proof_element_ranges(ElementProofView proof,address scalar,address output) on cpu;
-extern "C" BitRange proof_element_hull(ElementProofView proof,address scalar) on cpu;
+extern "C" void proof_element_ranges(address proof,usize component,address scalar,address output) on cpu;
+extern "C" BitRange proof_element_hull(address proof,usize component,address scalar) on cpu;
 
-struct ElementTarget { address ranges; usize count; address domains; };
 struct ElementProjectionHost {
     address context;
-    cfn<ElementTarget,address,usize> target;
+    cfn<address,address,usize> target;
 };
 
 extern "C" void project_element_domains(address proof,usize component,address original,

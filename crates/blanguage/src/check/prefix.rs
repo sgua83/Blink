@@ -854,16 +854,9 @@ pub(super) struct ElementProofView {
 }
 
 #[repr(C)]
-pub(super) struct ElementTarget {
-    pub(super) ranges: *const crate::ir::scalar_ranges::BitRange,
-    pub(super) count: usize,
-    pub(super) domains: *mut c_void,
-}
-
-#[repr(C)]
 pub(super) struct ElementProjectionHost {
     pub(super) context: *mut c_void,
-    pub(super) target: unsafe extern "C" fn(*mut c_void, usize) -> ElementTarget,
+    pub(super) target: unsafe extern "C" fn(*mut c_void, usize) -> *const bounds::Proof,
 }
 
 #[repr(C)]
@@ -888,20 +881,6 @@ impl ElementContractInput {
 }
 
 #[repr(C)]
-struct ElementProofWrite {
-    initialize: unsafe extern "C" fn(*mut bounds::Proof),
-    range_slot: unsafe extern "C" fn(*mut bounds::Proof, usize) -> *mut c_void,
-    domain_slot: unsafe extern "C" fn(*mut bounds::Proof, usize) -> *mut c_void,
-    nonzero: unsafe extern "C" fn(*mut bounds::Proof, usize),
-}
-
-#[repr(C)]
-struct ElementProofRead {
-    component: unsafe extern "C" fn(*const bounds::Proof, usize) -> ElementProofView,
-    same_length: unsafe extern "C" fn(*const Program, usize, usize) -> u32,
-}
-
-#[repr(C)]
 struct ElementContractOutput {
     context: *mut c_void,
     writes: *mut c_void,
@@ -912,23 +891,28 @@ struct ElementContractOutput {
 unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::assume_element_contracts"]
     fn assume_element_contracts(proofs: ElementProofTree, required: *const ElementFact, count: usize,
-        input: ElementContractInput, write: ElementProofWrite);
+        input: ElementContractInput);
     #[link_name = "bootstrap.prefix_facts::prove_element_contracts"]
     fn prove_element_contracts(proofs: ElementProofTree, required: *const ElementFact, count: usize,
-        input: ElementContractInput, read: ElementProofRead) -> u32;
+        input: ElementContractInput,
+        same_length: unsafe extern "C" fn(*const Program, usize, usize) -> u32) -> u32;
     #[link_name = "bootstrap.prefix_facts::emit_element_contracts"]
     fn emit_element_contracts(proof: *const bounds::Proof, binding: usize, layout: ElementContractBuffer,
         indices: u32, field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
-        component: unsafe extern "C" fn(*const bounds::Proof, usize) -> ElementProofView, output: ElementContractOutput);
+        output: ElementContractOutput);
+    #[link_name = "bootstrap.prefix_facts::proof_record_element"]
+    pub(super) fn proof_record_element(proof: &bounds::Proof, component: usize, full: &crate::ir::scalar_ranges::BitRange) -> ElementProofView;
+    #[link_name = "bootstrap.prefix_facts::proof_record_mark_nonzero"]
+    pub(super) fn proof_record_mark_nonzero(proof: &mut bounds::Proof, component: usize);
     #[link_name = "bootstrap.prefix_facts::proof_element_covers"]
-    fn proof_element_covers(proof: ElementProofView, scalar: &Scalar, known: crate::ir::scalar_ranges::BitPattern,
+    fn proof_element_covers(proof: &bounds::Proof, component: usize, scalar: &Scalar, known: crate::ir::scalar_ranges::BitPattern,
         required: crate::ir::scalar_ranges::RangeInput) -> u32;
     #[link_name = "bootstrap.prefix_facts::restrict_element_proof"]
-    fn restrict_element_proof(slot: *mut c_void, required: crate::ir::scalar_ranges::RangeInput);
+    fn restrict_element_proof(proof: &mut bounds::Proof, component: usize, required: crate::ir::scalar_ranges::RangeInput);
     #[link_name = "bootstrap.prefix_facts::proof_element_ranges"]
-    pub(super) fn proof_element_ranges(proof: ElementProofView, scalar: &Scalar, output: *mut c_void);
+    pub(super) fn proof_element_ranges(proof: &bounds::Proof, component: usize, scalar: &Scalar, output: *mut c_void);
     #[link_name = "bootstrap.prefix_facts::proof_element_hull"]
-    fn proof_element_hull(proof: ElementProofView, scalar: &Scalar) -> crate::ir::scalar_ranges::BitRange;
+    fn proof_element_hull(proof: &bounds::Proof, component: usize, scalar: &Scalar) -> crate::ir::scalar_ranges::BitRange;
     #[link_name = "bootstrap.prefix_facts::project_element_domains"]
     pub(super) fn project_element_domains(proof: *mut bounds::Proof, component: usize,
         original: *const bounds::domain_store::Domains,
@@ -968,7 +952,7 @@ unsafe extern "C" {
     ) -> ApplicationElementStep;
     #[link_name = "bootstrap.prefix_facts::prove_application_element"]
     fn prove_application_element(
-        requirements: *const ElementFact, at: usize, proof: ElementProofView,
+        requirements: *const ElementFact, at: usize, proof: &bounds::Proof,
         requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
         range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange,
         context: *mut c_void, index: unsafe extern "C" fn(*mut c_void, usize) -> u32,
@@ -997,7 +981,7 @@ pub(super) fn application_element_proven<F: Fn(usize) -> bool>(
     }
 
     let proven = unsafe {
-        prove_application_element(requirements.as_ptr(), at, proof.element_view(0),
+        prove_application_element(requirements.as_ptr(), at, proof,
             element_contract_fact, read_element_requirement_range,
             std::ptr::from_mut(&mut test_index).cast(), index::<F>)
     };
@@ -1037,26 +1021,6 @@ unsafe extern "C" fn element_same_length(program: *const Program, binding: usize
     u32::from(unsafe { &*program }.same_length(binding, target))
 }
 
-unsafe extern "C" fn initialize_element_proof(proof: *mut bounds::Proof) {
-    unsafe { proof.write(bounds::Proof::default()) };
-}
-
-unsafe extern "C" fn element_range_slot(proof: *mut bounds::Proof, component: usize) -> *mut c_void {
-    unsafe { &mut *proof }.element_range_slot(component)
-}
-
-unsafe extern "C" fn element_domain_slot(proof: *mut bounds::Proof, component: usize) -> *mut c_void {
-    unsafe { &mut *proof }.element_domain_slot(component)
-}
-
-pub(super) unsafe extern "C" fn mark_element_nonzero(proof: *mut bounds::Proof, component: usize) {
-    unsafe { &mut *proof }.mark_nonzero(component);
-}
-
-unsafe extern "C" fn element_proof_view(proof: *const bounds::Proof, component: usize) -> ElementProofView {
-    unsafe { &*proof }.element_view(component)
-}
-
 fn decode_element_range(fact: ElementContractFact) -> ElementRange {
     let ElementContractFact { binding, word: offset, scalar, known: [mask, value], ranges, count, .. } = fact;
     // B borrows its projected range storage through this transfer.
@@ -1086,7 +1050,7 @@ pub(super) fn element_ranges(proof: &bounds::Proof, binding: usize, ty: &Ty) -> 
     let mut ranges = Vec::new();
     unsafe {
         emit_element_contracts(proof, binding, ElementContractBuffer::new(ty, None), 0,
-            element_contract_field, element_proof_view, ElementContractOutput {
+            element_contract_field, ElementContractOutput {
                 context: std::ptr::from_mut(&mut ranges).cast(), writes: std::ptr::null_mut(),
                 next: next_prefix_write::<std::collections::btree_set::Iter<'_, (u32, u32)>>, emit: append,
             });
@@ -1102,7 +1066,7 @@ pub(super) fn append_element_contracts(
     let mut writes = writes.map(BTreeSet::iter);
     unsafe {
         emit_element_contracts(proof, binding, ElementContractBuffer::new(ty, None), u32::from(indices),
-            element_contract_field, element_proof_view, ElementContractOutput {
+            element_contract_field, ElementContractOutput {
                 context: std::ptr::from_mut(facts).cast(),
                 writes: writes.as_mut().map_or(std::ptr::null_mut(), |iter| std::ptr::from_mut(iter).cast()),
                 next: next_prefix_write::<std::collections::btree_set::Iter<'_, (u32, u32)>>,
@@ -1112,17 +1076,17 @@ pub(super) fn append_element_contracts(
 }
 
 pub(super) fn element_range_covers(
-    proof: ElementProofView, scalar: Scalar, intervals: &[(Bits, Bits)], bits: (Bits, Bits),
+    proof: &bounds::Proof, component: usize, scalar: Scalar, intervals: &[(Bits, Bits)], bits: (Bits, Bits),
 ) -> bool {
-    unsafe { proof_element_covers(proof, &scalar, bits.into(), crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) != 0 }
+    unsafe { proof_element_covers(proof, component, &scalar, bits.into(), crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) != 0 }
 }
 
-pub(super) fn constrain_element_range(slot: *mut c_void, intervals: &[(Bits, Bits)]) {
-    unsafe { restrict_element_proof(slot, crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) };
+pub(super) fn constrain_element_range(proof: &mut bounds::Proof, component: usize, intervals: &[(Bits, Bits)]) {
+    unsafe { restrict_element_proof(proof, component, crate::ir::scalar_ranges::RangeInput::borrowed(&intervals)) };
 }
 
-pub(super) fn element_hull(proof: ElementProofView, scalar: Scalar) -> (Bits, Bits) {
-    unsafe { proof_element_hull(proof, &scalar) }.into()
+pub(super) fn element_hull(proof: &bounds::Proof, component: usize, scalar: Scalar) -> (Bits, Bits) {
+    unsafe { proof_element_hull(proof, component, &scalar) }.into()
 }
 
 #[repr(C)]
@@ -1196,13 +1160,7 @@ impl Facts {
         let tree = ElementProofTree::new(std::ptr::from_mut(&mut self.elements));
         let required = &program.element_requirements;
         unsafe {
-            assume_element_contracts(tree, required.as_ptr(), required.len(), ElementContractInput::new(program),
-                ElementProofWrite {
-                    initialize: initialize_element_proof,
-                    range_slot: element_range_slot,
-                    domain_slot: element_domain_slot,
-                    nonzero: mark_element_nonzero,
-                });
+            assume_element_contracts(tree, required.as_ptr(), required.len(), ElementContractInput::new(program));
         }
     }
     pub fn element_facts(
@@ -1216,7 +1174,7 @@ impl Facts {
         let tree = ElementProofTree::new(std::ptr::from_ref(&self.elements));
         let accepted = unsafe {
             prove_element_contracts(tree, required.as_ptr(), required.len(), ElementContractInput::new(program),
-                ElementProofRead { component: element_proof_view, same_length: element_same_length })
+                element_same_length)
         };
         if accepted == 0 { return source.fail(span, "B226", "整域调用前尚未证明共同字段的数值／目标索引前提"); }
         Ok(())

@@ -503,14 +503,10 @@ struct ElementTargetInput<F> {
     current: Proof,
 }
 
-unsafe extern "C" fn resolve_element_target<F: Fn(usize) -> Proof>(context: *mut std::ffi::c_void, binding: usize) -> prefix::ElementTarget {
+unsafe extern "C" fn resolve_element_target<F: Fn(usize) -> Proof>(context: *mut std::ffi::c_void, binding: usize) -> *const Proof {
     let input = unsafe { &mut *context.cast::<ElementTargetInput<F>>() };
     input.current = (input.resolve)(binding);
-    let intervals = input.current.interval_source(0);
-    let (ranges, count) = (intervals.as_ptr(), intervals.len());
-    let domains = input.current.domains.first_mut()
-        .map_or(std::ptr::null_mut(), |domains| std::ptr::from_mut(domains).cast());
-    prefix::ElementTarget { ranges, count, domains }
+    &input.current
 }
 
 impl Proof {
@@ -559,32 +555,17 @@ impl Proof {
     }
 
     pub(super) fn element_view(&self, component: usize) -> prefix::ElementProofView {
-        let intervals = self.interval_source(component);
-        prefix::ElementProofView {
-            ranges: intervals.as_ptr(), count: intervals.len(),
-            domains: self.domains.get(component).map_or(std::ptr::null(), |domains| std::ptr::from_ref(domains).cast()),
-            nonzero: u32::from(self.nonzero.get(component) == Some(&true)),
-        }
-    }
-
-    pub(super) fn element_range_slot(&mut self, component: usize) -> *mut std::ffi::c_void {
-        self.ranges.resize_full(self.ranges.len().max(component + 1));
-        std::ptr::from_mut(&mut self.ranges[component]).cast()
-    }
-
-    pub(super) fn element_domain_slot(&mut self, component: usize) -> *mut std::ffi::c_void {
-        self.domains.resize_empty(self.domains.len().max(component + 1));
-        std::ptr::from_mut(&mut self.domains[component]).cast()
+        unsafe { prefix::proof_record_element(self, component, &FULL_INTERVALS[0]) }
     }
 
     pub(super) fn element_hull(&self, component: usize, scalar: Scalar) -> (Bits, Bits) {
-        prefix::element_hull(self.element_view(component), scalar)
+        prefix::element_hull(self, component, scalar)
     }
 
     fn element_range(&self, component: usize, scalar: Scalar) -> ScalarRanges {
         let mut ranges = ScalarRanges::empty();
         unsafe {
-            prefix::proof_element_ranges(self.element_view(component), &scalar, std::ptr::from_mut(&mut ranges).cast());
+            prefix::proof_element_ranges(self, component, &scalar, std::ptr::from_mut(&mut ranges).cast());
         }
         ranges
     }
@@ -600,11 +581,11 @@ impl Proof {
     }
 
     pub(super) fn constrain_range(&mut self, component: usize, intervals: &[(Bits, Bits)]) {
-        prefix::constrain_element_range(self.element_range_slot(component), intervals);
+        prefix::constrain_element_range(self, component, intervals);
     }
 
     pub(super) fn holds_range(&self, component: usize, scalar: Scalar, intervals: &[(Bits, Bits)], required_bits: (Bits, Bits)) -> bool {
-        prefix::element_range_covers(self.element_view(component), scalar, intervals, required_bits)
+        prefix::element_range_covers(self, component, scalar, intervals, required_bits)
     }
 
     pub(super) fn assign_elements(&mut self, components: &[usize], width: usize, fresh: &Self) {
@@ -1086,9 +1067,7 @@ impl Proof {
         self.domains = ProofDomains::repeated(&self.domains[0], width);
     }
     pub(super) fn mark_nonzero(&mut self, component: usize) {
-        self.nonzero
-            .resize_empty(self.nonzero.len().max(component + 1));
-        self.nonzero[component] = true;
+        unsafe { prefix::proof_record_mark_nonzero(self, component) };
     }
     pub(super) fn mark_domain(&mut self, component: usize, domain: IndexDomain) {
         fact_fields::bind_domain(self, component, &domain);

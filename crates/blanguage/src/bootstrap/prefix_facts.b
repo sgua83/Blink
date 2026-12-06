@@ -946,7 +946,49 @@ void intersect_element_proof(address slot,RangeInput other) on cpu requires nonz
     unsafe_position<ProofRangeStorage>(slot)=result;
 }
 
-extern "C" void restrict_element_proof(address slot,RangeInput requirement) on cpu requires nonzero(requirement.get) {
+address element_range_slot(address column,usize component) on cpu {
+    let width=max(unsafe_position<ProofColumn>(column).count,component+1u64);
+    let rows=proof_range_column_resize(column,width,true);
+    return proof_field_address(rows,component,size_of<ProofRangeStorage>());
+}
+
+address element_domain_slot(address column,usize component) on cpu {
+    let width=max(unsafe_position<ProofColumn>(column).count,component+1u64);
+    let rows=proof_column_resize(column,ProofColumnKind::Domains,width);
+    return proof_field_address(rows,component,size_of<OrderedTree>());
+}
+
+void set_element_nonzero(address column,usize component) on cpu {
+    let width=max(unsafe_position<ProofColumn>(column).count,component+1u64);
+    let rows=proof_column_resize(column,ProofColumnKind::Nonzero,width);
+    unsafe_position<u8>(proof_field_address(rows,component,1u64))=u8(1);
+}
+
+extern "C" void proof_record_mark_nonzero(address proof,usize component) on cpu {
+    set_element_nonzero(proof_record_columns(proof).nonzero,component);
+}
+
+ElementProofView borrowed_element_proof(ProofRecordColumns fields,usize component,address full) on cpu {
+    let ranges=unsafe_position<ProofColumn>(fields.ranges);
+    let domains=unsafe_position<ProofColumn>(fields.domains);
+    let nonzero=unsafe_position<ProofColumn>(fields.nonzero);
+    address records=full;
+    usize count=1u64;
+    if(component<ranges.count){
+        let range=proof_field_address(ranges.rows,component,size_of<ProofRangeStorage>());
+        records=proof_range_records(range);
+        count=unsafe_position<ProofRangeStorage>(range).count;
+    }
+    let domain=component<domains.count ? proof_field_address(domains.rows,component,size_of<OrderedTree>()) : address();
+    let present=component<nonzero.count && unsafe_position<u8>(proof_field_address(nonzero.rows,component,1u64))!=u8(0);
+    return ElementProofView(records,count,domain,u32(present));
+}
+
+extern "C" ElementProofView proof_record_element(address proof,usize component,address full) on cpu {
+    return borrowed_element_proof(proof_record_columns(proof),component,full);
+}
+
+void restrict_element_range_slot(address slot,RangeInput requirement) on cpu requires nonzero(requirement.get) {
     ProofRangeStorage required=ProofRangeStorage(0u64,BitRange(0u64,0u64));
     let wanted=address_of(required);
     usize at=0u64;
@@ -960,11 +1002,15 @@ extern "C" void restrict_element_proof(address slot,RangeInput requirement) on c
     proof_range_drop(wanted);
 }
 
+extern "C" void restrict_element_proof(address proof,usize component,RangeInput requirement) on cpu
+    requires nonzero(requirement.get) {
+    restrict_element_range_slot(element_range_slot(proof_record_columns(proof).ranges,component),requirement);
+}
+
 extern "C" void assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input,ElementProofWrite write) on cpu
+    ElementContractInput input) on cpu
     requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(write.initialize) requires nonzero(write.range_slot)
-    requires nonzero(write.domain_slot) requires nonzero(write.nonzero) {
+    requires nonzero(input.field) requires nonzero(input.range) {
     usize at=0u64;
     while(at<count){
         let fact=input.requirement(required,at);
@@ -972,23 +1018,25 @@ extern "C" void assume_element_contracts(PrefixFieldTree proofs,address required
         let component=element_contract_component(input.field,buffer.layout,fact.word);
         let place=element_proof_slot(proofs,fact.binding,1);
         let proof=prefix_field_value(proofs,place.row);
-        if(place.inserted!=0){write.initialize(proof);}
+        if(place.inserted!=0){initialize_proof_record(proof);}
+        let fields=proof_record_columns(proof);
+        let range=element_range_slot(fields.ranges,component);
         if(fact.index!=0){
             IndexDomainKey key;
             let raw=unsafe_address(address_bits(address_of(key)));
             unsafe_position<DomainKind>(raw)=DomainKind::Data;
             unsafe_position<u64>(unsafe_address(address_bits(raw)+8u64))=fact.target;
-            constrain_proof_range(write.range_slot(proof,component),4294967295u64);
-            domain_tree_insert(write.domain_slot(proof,component),raw);
+            constrain_proof_range(range,4294967295u64);
+            domain_tree_insert(element_domain_slot(fields.domains,component),raw);
         }else{
-            restrict_element_proof(write.range_slot(proof,component),RangeInput(fact.ranges,fact.count,input.range));
+            restrict_element_range_slot(range,RangeInput(fact.ranges,fact.count,input.range));
             if(fact.known.mask!=0u64){
                 IndexDomainKey key;
                 let raw=unsafe_address(address_bits(address_of(key)));
                 unsafe_position<DomainKind>(raw)=DomainKind::KnownBits;
                 write_known_bits_cast(raw,unsafe_position<u8>(fact.scalar),fact.known.mask,fact.known.value);
-                if(fact.known.value!=0u64){write.nonzero(proof,component);}
-                domain_tree_insert(write.domain_slot(proof,component),raw);
+                if(fact.known.value!=0u64){set_element_nonzero(fields.nonzero,component);}
+                domain_tree_insert(element_domain_slot(fields.domains,component),raw);
             }
         }
         at+=1u64;
@@ -1004,7 +1052,7 @@ BitPattern element_numeric_bits(ElementProofView proof,FactScalarView scalar) on
     return known_proof(scalar.mask,scalar.bias,proof.ranges,proof.count,c_function(proof_range_record),proof.domains);
 }
 
-extern "C" u32 proof_element_covers(ElementProofView proof,address scalar,BitPattern known,RangeInput required) on cpu
+u32 element_view_covers(ElementProofView proof,address scalar,BitPattern known,RangeInput required) on cpu
     requires nonzero(required.get) {
     let encoding=inspect_fact_scalar(scalar);
     let facts=RangeSetRequirement(encoding.bias,element_numeric_bits(proof,encoding),known,
@@ -1014,8 +1062,15 @@ extern "C" u32 proof_element_covers(ElementProofView proof,address scalar,BitPat
         element_numeric_projection(encoding,proof.nonzero),facts));
 }
 
-bool element_index_accepted(ElementProofView proof,usize target,ElementContractInput input,ElementProofRead read) on cpu
-    requires nonzero(input.buffer) requires nonzero(read.same_length) {
+extern "C" u32 proof_element_covers(address proof,usize component,address scalar,BitPattern known,RangeInput required) on cpu
+    requires nonzero(required.get) {
+    let full=BitRange(0u64,18446744073709551615u64);
+    let value=proof_record_element(proof,component,address_of(full));
+    return element_view_covers(value,scalar,known,required);
+}
+
+bool element_index_accepted(ElementProofView proof,usize target,ElementContractInput input,cfn<u32,address,usize,usize> same_length) on cpu
+    requires nonzero(input.buffer) requires nonzero(same_length) {
     if(proof.domains!=address()){
         FactCursor cursor=domain_tree_cursor(proof.domains);
         while(true){
@@ -1023,7 +1078,7 @@ bool element_index_accepted(ElementProofView proof,usize target,ElementContractI
             if(key==address()){break;}
             if(unsafe_position<DomainKind>(key)==DomainKind::Data){
                 let binding=unsafe_position<u64>(unsafe_address(address_bits(key)+8u64));
-                if(read.same_length(input.environment,binding,target)!=0){return true;}
+                if(same_length(input.environment,binding,target)!=0){return true;}
             }
         }
     }
@@ -1034,9 +1089,10 @@ bool element_index_accepted(ElementProofView proof,usize target,ElementContractI
 }
 
 extern "C" u32 prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
-    ElementContractInput input,ElementProofRead read) on cpu
+    ElementContractInput input,cfn<u32,address,usize,usize> same_length) on cpu
     requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
-    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(read.component) requires nonzero(read.same_length) {
+    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(same_length) {
+    let full=BitRange(0u64,18446744073709551615u64);
     usize at=0u64;
     while(at<count){
         let fact=input.requirement(required,at);
@@ -1045,10 +1101,10 @@ extern "C" u32 prove_element_contracts(PrefixFieldTree proofs,address required,u
             let place=element_proof_slot(proofs,fact.binding,0);
             if(place.row==address()){return 0;}
             let component=element_contract_component(input.field,buffer.layout,fact.word);
-            let proof=read.component(prefix_field_value(proofs,place.row),component);
+            let proof=proof_record_element(prefix_field_value(proofs,place.row),component,address_of(full));
             if(fact.index!=0){
-                if(!element_index_accepted(proof,fact.target,input,read)){return 0;}
-            }else if(proof_element_covers(proof,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,input.range))==0){return 0;}
+                if(!element_index_accepted(proof,fact.target,input,same_length)){return 0;}
+            }else if(element_view_covers(proof,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,input.range))==0){return 0;}
         }
         at+=1u64;
     }
@@ -1071,19 +1127,25 @@ extern "C" ApplicationElementStep next_application_element_requirement(address r
     return ApplicationElementStep(at,0u64,0u64,0);
 }
 
-extern "C" u32 prove_application_element(address requirements,usize at,ElementProofView proof,
+extern "C" u32 prove_application_element(address requirements,usize at,address proof,
     cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
     address context,cfn<u32,address,usize> index) on cpu
     requires nonzero(requirement) requires nonzero(range) requires nonzero(index) {
     let fact=requirement(requirements,at);
     if(fact.index!=0){return index(context,fact.target);}
-    return proof_element_covers(proof,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,range));
+    return proof_element_covers(proof,0u64,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,range));
 }
 
-extern "C" void proof_element_ranges(ElementProofView proof,address scalar,address output) on cpu {
-    let records=proof.ranges;
-    range_set_project(address_of(records),proof.count,c_function(proof_range_side),output,c_function(proof_range_push),
-        element_numeric_projection(inspect_fact_scalar(scalar),proof.nonzero));
+extern "C" void proof_element_ranges(address proof,usize component,address scalar,address output) on cpu {
+    let full=BitRange(0u64,18446744073709551615u64);
+    let value=proof_record_element(proof,component,address_of(full));
+    project_element_view_ranges(value,scalar,output);
+}
+
+void project_element_view_ranges(ElementProofView value,address scalar,address output) on cpu {
+    let records=value.ranges;
+    range_set_project(address_of(records),value.count,c_function(proof_range_side),output,c_function(proof_range_push),
+        element_numeric_projection(inspect_fact_scalar(scalar),value.nonzero));
 }
 
 void emit_element_range(usize binding,ElementContractField field,ElementProofView proof,ElementContractOutput output) on cpu
@@ -1092,7 +1154,7 @@ void emit_element_range(usize binding,ElementContractField field,ElementProofVie
     let known=element_numeric_bits(proof,scalar);
     ProofRangeStorage result=ProofRangeStorage(0u64,BitRange(0u64,0u64));
     let storage=unsafe_address(address_bits(address_of(result)));
-    proof_element_ranges(proof,field.scalar,storage);
+    project_element_view_ranges(proof,field.scalar,storage);
     let ranges=proof_range_records(storage);
     let count=unsafe_position<ProofRangeStorage>(storage).count;
     if(visible_element_range(scalar,RangeInput(ranges,count,c_function(proof_range_record)),known)){
@@ -1102,11 +1164,12 @@ void emit_element_range(usize binding,ElementContractField field,ElementProofVie
 }
 
 extern "C" void emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
-    cfn<ElementContractField,address,usize> field,cfn<ElementProofView,address,usize> component,
-    ElementContractOutput output) on cpu
-    requires nonzero(field) requires nonzero(component) requires nonzero(output.next)
+    cfn<ElementContractField,address,usize> field,ElementContractOutput output) on cpu
+    requires nonzero(field) requires nonzero(output.next)
     requires nonzero(output.emit) {
     // Whole dataset fields and write intervals are in physical byte order.
+    let fields=proof_record_columns(proof);
+    let full=BitRange(0u64,18446744073709551615u64);
     let filtered=output.writes!=address();
     PrefixWrite written=PrefixWrite(0,0,0);
     if(filtered){written=output.next(output.writes);}
@@ -1118,7 +1181,7 @@ extern "C" void emit_element_contracts(address proof,usize binding,ElementContra
             if(written.present==0){return;}
         }
         if(!filtered || element_write_overlaps(ElementWriteSpan(written.start,written.end),selected.span)){
-            let value=component(proof,at);
+            let value=borrowed_element_proof(fields,at,address_of(full));
             emit_element_range(binding,selected,value,output);
             if(indices!=0 && u32(unsafe_position<u8>(selected.scalar))==u32(BuiltinScalar::U32) && value.domains!=address()){
                 FactCursor cursor=domain_tree_cursor(value.domains);
@@ -1155,10 +1218,12 @@ ElementObservedBits observed_element_range(address scalar,RangeInput ranges,addr
     return ElementObservedBits(known,u32(visible_element_range(encoding,ranges,known)));
 }
 
-extern "C" BitRange proof_element_hull(ElementProofView proof,address scalar) on cpu {
-    let records=proof.ranges;
-    return range_set_projected_hull(address_of(records),proof.count,c_function(proof_range_side),
-        element_numeric_projection(inspect_fact_scalar(scalar),proof.nonzero));
+extern "C" BitRange proof_element_hull(address proof,usize component,address scalar) on cpu {
+    let full=BitRange(0u64,18446744073709551615u64);
+    let value=proof_record_element(proof,component,address_of(full));
+    let records=value.ranges;
+    return range_set_projected_hull(address_of(records),value.count,c_function(proof_range_side),
+        element_numeric_projection(inspect_fact_scalar(scalar),value.nonzero));
 }
 
 struct ProofFieldInput {
@@ -1191,21 +1256,18 @@ ProofFieldOutput resize_proof_numeric(ProofRecordColumns fields,usize ranges,usi
 
 void project_element_domain_row(address nonzero,usize component,address original,address ranges,address domains,
     ElementProjectionHost host) on cpu requires nonzero(host.target) {
+    let full=BitRange(0u64,18446744073709551615u64);
     FactCursor cursor=domain_tree_cursor(original);
     while(true){
         let key=domain_tree_next(original,address_of(cursor),0);
         if(key==address()){break;}
         let kind=unsafe_position<DomainKind>(key);
         if(kind==DomainKind::KnownBits){
-            if(inspect_domain_cast(key).value!=0u64){
-                let width=max(unsafe_position<ProofColumn>(nonzero).count,component+1u64);
-                let cells=proof_column_resize(nonzero,ProofColumnKind::Nonzero,width);
-                unsafe_position<u8>(unsafe_address(address_bits(cells)+component))=u8(1);
-            }
+            if(inspect_domain_cast(key).value!=0u64){set_element_nonzero(nonzero,component);}
             domain_tree_insert(domains,key);
         }else if(kind==DomainKind::Data){
             let binding=unsafe_position<u64>(unsafe_address(address_bits(key)+8u64));
-            let bound=host.target(host.context,binding);
+            let bound=proof_record_element(host.target(host.context,binding),0u64,address_of(full));
             if(bound.domains!=address()){domain_tree_append(domains,bound.domains);}
             intersect_element_proof(ranges,RangeInput(bound.ranges,bound.count,c_function(proof_range_record)));
         }
