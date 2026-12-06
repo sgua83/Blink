@@ -70,8 +70,3 @@ extern "C" Step<UserNeed> user_step(Cursor state,Kind payload) on cpu {
     if(cursor.phase==4){cursor.phase=5;return Step<UserNeed>(cursor,UserNeed::Invoke);}
     return Step<UserNeed>(cursor,UserNeed::Complete);
 }
-extern "C" Step<u32> resource_step(Cursor state,u64 count) on cpu {
-    Cursor cursor=state;
-    if(cursor.index>=count){return Step<u32>(cursor,0);}
-    cursor.index+=1u64;return Step<u32>(cursor,1);
-}

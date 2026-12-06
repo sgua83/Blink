@@ -1556,3 +1556,228 @@ pub(super) mod places {
         merge: merge_task_source,
     };
 }
+
+pub(super) mod cleanup {
+    use super::*;
+    use std::{ffi::c_void,ptr};
+    type Address=*const c_void;
+    #[derive(Clone,Copy,Default)]
+    #[repr(u32)] enum Kind { #[default] Unknown = 0, Value = 2, Owned = 3, Data = 4 }
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct Info{flags:u32,count:u64}
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct Field{word:u32,ty:Address}
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct Host{
+     inspect:unsafe extern "C" fn(Address)->Info,
+     selected:unsafe extern "C" fn(Address,u32,Address,*mut c_void,Info),
+     fields:unsafe extern "C" fn(Address,u32,Address,*mut c_void),
+     child:unsafe extern "C" fn(Address,u64)->Address,
+     offset:unsafe extern "C" fn(Address,u64,u32)->u32,
+     word:unsafe extern "C" fn(Address,u64)->u32,
+     field:unsafe extern "C" fn(Address,u64)->Field,
+     emit:unsafe extern "C" fn(*mut c_void,u64,Address,Address),
+    }
+    type ViewEntry=unsafe extern "C" fn(Address,u32,Address,*mut c_void,Info,Host);
+    unsafe extern "C"{
+     #[link_name="bootstrap.ownership_cleanup::views"]fn views(node:Address,offset:u32,path:Address,context:*mut c_void,info:Info,host:Host);
+     #[link_name="bootstrap.ownership_cleanup::views_active"]fn views_active(node:Address,offset:u32,path:Address,context:*mut c_void,info:Info,host:Host);
+     #[link_name="bootstrap.ownership_cleanup::views_selected"]fn views_selected(node:Address,offset:u32,path:Address,context:*mut c_void,info:Info,host:Host);
+     #[link_name="bootstrap.ownership_cleanup::fields"]fn fields(list:Address,count:u64,offset:u32,path:Address,context:*mut c_void,host:Host);
+    }
+    fn info(value:&OwnedValuePayload)->Info{
+     let ty=&value.value.ty;
+     Info{flags:u32::from(value.ownership.may_own())|(u32::from(matches!(value.ownership,Ownership::Conditional(_)))<<1)|(u32::from(ty.cleanup.is_some())<<2)|(u32::from(ty.task_result().is_some())<<3)|(u32::from(ty.has_variants())<<4),count:value.payloads.len()as u64}
+    }
+    unsafe extern "C" fn inspect(node:Address)->Info{info(unsafe{&*node.cast::<OwnedValuePayload>()})}
+    unsafe extern "C" fn child(node:Address,index:u64)->Address{
+     match unsafe{&*node.cast::<OwnedValuePayload>()}.payloads[index as usize].as_deref(){Some(Returned::OwnedValue(value))=>ptr::from_ref(value.as_ref()).cast(),_=>ptr::null()}
+    }
+    unsafe extern "C" fn offset(node:Address,index:u64,variant:u32)->u32{
+     let ty=&unsafe{&*node.cast::<OwnedValuePayload>()}.value.ty;
+     if variant!=0{ty.variant_payload_offset()}else{ty.aggregate_part(index as usize).0}
+    }
+    struct Views<'a,F>{root:&'a Value,into:&'a mut view::Borrow,map:&'a F}
+    fn host<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>()->Host{Host{inspect,selected:selected::<F>,fields:borrow_fields::<F>,child,offset,word:word::<F>,field,emit:emit::<F>}}
+    unsafe extern "C" fn selected<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>(node:Address,offset:u32,path:Address,context:*mut c_void,info:Info){
+     let value=unsafe{&*node.cast::<OwnedValuePayload>()};let Ownership::Conditional(when)=&value.ownership else{unsafe{std::hint::unreachable_unchecked()}};
+     let selected=when.condition().assume(unsafe{&*path.cast::<bounds::Clause>()},true);
+     unsafe{views_selected(node,offset,ptr::from_ref(&selected).cast(),context,info,host::<F>())};
+    }
+    unsafe extern "C" fn borrow_fields<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>(node:Address,offset:u32,path:Address,context:*mut c_void){
+     let value=unsafe{&*node.cast::<OwnedValuePayload>()};let list=value.value.ty.borrow_fields();
+     unsafe{fields(ptr::from_ref(&list).cast(),list.len()as u64,offset,path,context,host::<F>())};
+    }
+    unsafe extern "C" fn field(list:Address,index:u64)->Field{
+     let list=unsafe{&*list.cast::<Vec<(u32,&Ty)>>()};let(word,ty)=list[index as usize];Field{word,ty:ptr::from_ref(ty).cast()}
+    }
+    unsafe extern "C" fn word<F>(context:Address,index:u64)->u32{unsafe{&*context.cast::<Views<'_,F>>()}.root.ty.components[index as usize].1}
+    unsafe extern "C" fn emit<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>(context:*mut c_void,index:u64,ty:Address,path:Address){
+     let context=unsafe{&mut *context.cast::<Views<'_,F>>()};let borrow=context.root.proof.view_borrow(index as usize).restricted(unsafe{&*path.cast::<bounds::Clause>()});
+     context.into.union(&(context.map)(index as usize,unsafe{&*ty.cast::<Ty>()},borrow));
+    }
+    fn accumulate_views<F:Fn(usize,&Ty,view::Borrow)->view::Borrow>(value:&OwnedValuePayload,into:&mut view::Borrow,map:&F,info:Info,entry:ViewEntry){
+     let mut context=Views{root:&value.value,into,map};let path=bounds::Clause::default();
+     unsafe{entry(ptr::from_ref(value).cast(),0,ptr::from_ref(&path).cast(),ptr::from_mut(&mut context).cast(),info,host::<F>())};
+    }
+
+    #[repr(C)]
+    struct CleanupNode {
+        node: Address,
+        kind: Kind,
+    }
+
+    impl CleanupNode {
+        fn owned(value: &OwnedValuePayload) -> Self {
+            Self { node: ptr::from_ref(value).cast(), kind: Kind::Owned }
+        }
+
+        fn data(value: &application::Data) -> Self {
+            Self { node: ptr::from_ref(value).cast(), kind: Kind::Data }
+        }
+
+        fn returned(value: Option<&Returned>) -> Self {
+            match value {
+                Some(Returned::OwnedValue(value)) => Self::owned(value),
+                Some(Returned::Dataset(value)) => Self::data(value),
+                Some(_) => Self { node: ptr::null(), kind: Kind::Value },
+                None => Self { node: ptr::null(), kind: Kind::Unknown },
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CleanupHost {
+        borrow_size: usize,
+        borrow_align: usize,
+        owner: unsafe extern "C" fn(Address) -> Info,
+        data: unsafe extern "C" fn(Address) -> u32,
+        owner_views: unsafe extern "C" fn(Address, *mut view::Borrow, Info),
+        child: unsafe extern "C" fn(Address, usize) -> CleanupNode,
+        element: unsafe extern "C" fn(Address) -> CleanupNode,
+        initialize: unsafe extern "C" fn(*mut view::Borrow),
+        drop_borrow: unsafe extern "C" fn(*mut view::Borrow),
+        restrict_owner: unsafe extern "C" fn(Address, &mut view::Borrow),
+        restrict_data: unsafe extern "C" fn(Address, &mut view::Borrow),
+        unresolved: unsafe extern "C" fn(&mut view::Borrow),
+        merge: unsafe extern "C" fn(&mut view::Borrow, &view::Borrow),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ownership_cleanup::cleanup_begin"]
+        fn cleanup_begin(subject: CleanupNode, output: &mut view::Borrow, host: CleanupHost) -> *mut c_void;
+        #[link_name = "bootstrap.ownership_cleanup::cleanup_advance"]
+        fn cleanup_advance(top: &mut *mut c_void, stored: bool, host: CleanupHost) -> *const application::Data;
+        #[link_name = "bootstrap.ownership_cleanup::cleanup_cancel"]
+        fn cleanup_cancel(top: *mut c_void, host: CleanupHost);
+    }
+
+    const CLEANUP_HOST: CleanupHost = CleanupHost {
+        borrow_size: std::mem::size_of::<view::Borrow>(),
+        borrow_align: std::mem::align_of::<view::Borrow>(),
+        owner: inspect,
+        data: data_flags,
+        owner_views,
+        child: cleanup_child,
+        element: cleanup_element,
+        initialize: initialize_borrow,
+        drop_borrow,
+        restrict_owner,
+        restrict_data,
+        unresolved,
+        merge,
+    };
+
+    unsafe extern "C" fn data_flags(node: Address) -> u32 {
+        let data = unsafe { &*node.cast::<application::Data>() };
+        let active = data.ownership.may_own() && data.length.maximum() != 0;
+        u32::from(active) | (u32::from(matches!(data.ownership, Ownership::Conditional(_))) << 1)
+    }
+
+    unsafe extern "C" fn owner_views(node: Address, output: *mut view::Borrow, info: Info) {
+        let owner = unsafe { &*node.cast::<OwnedValuePayload>() };
+        accumulate_views(owner, unsafe { &mut *output }, &|_, _, borrow| borrow, info, views_active);
+    }
+
+    unsafe extern "C" fn cleanup_child(node: Address, index: usize) -> CleanupNode {
+        let owner = unsafe { &*node.cast::<OwnedValuePayload>() };
+        CleanupNode::returned(owner.payloads[index].as_deref())
+    }
+
+    unsafe extern "C" fn cleanup_element(node: Address) -> CleanupNode {
+        let data = unsafe { &*node.cast::<application::Data>() };
+        CleanupNode::returned(data.elements.known())
+    }
+
+    unsafe extern "C" fn initialize_borrow(output: *mut view::Borrow) {
+        unsafe { output.write(view::Borrow::default()); }
+    }
+
+    unsafe extern "C" fn drop_borrow(output: *mut view::Borrow) {
+        unsafe { output.drop_in_place(); }
+    }
+
+    unsafe extern "C" fn restrict_owner(node: Address, output: &mut view::Borrow) {
+        restrict(&unsafe { &*node.cast::<OwnedValuePayload>() }.ownership, output);
+    }
+
+    unsafe extern "C" fn restrict_data(node: Address, output: &mut view::Borrow) {
+        restrict(&unsafe { &*node.cast::<application::Data>() }.ownership, output);
+    }
+
+    fn restrict(ownership: &Ownership, output: &mut view::Borrow) {
+        let Ownership::Conditional(when) = ownership else { unsafe { std::hint::unreachable_unchecked() } };
+        *output = std::mem::take(output).restricted_by(&when.condition().assume(&bounds::Clause::default(), true));
+    }
+
+    unsafe extern "C" fn unresolved(output: &mut view::Borrow) {
+        *output = view::Borrow::source(view::Source::Unresolved);
+    }
+
+    unsafe extern "C" fn merge(output: &mut view::Borrow, nested: &view::Borrow) {
+        output.union(nested);
+    }
+
+    struct CleanupWalk(*mut c_void);
+
+    impl Drop for CleanupWalk {
+        fn drop(&mut self) {
+            unsafe { cleanup_cancel(self.0, CLEANUP_HOST); }
+        }
+    }
+
+    async fn walk(builder: &Builder<'_>, subject: CleanupNode, output: &mut view::Borrow) -> Result<()> {
+        // The caller holds the original subject and output for the whole traversal.
+        let mut walk = CleanupWalk(unsafe { cleanup_begin(subject, output, CLEANUP_HOST) });
+        let mut stored = false;
+        loop {
+            let pending = unsafe { cleanup_advance(&mut walk.0, stored, CLEANUP_HOST).as_ref() };
+            let Some(data) = pending else { return Ok(()); };
+            stored = unsafe { builder.world.call(builder.world.stored_borrows(
+                &data.ty, builder.scope.source(), builder.scope.span(), builder.scope.module(), builder.scope.imports(), true,
+            )).await }?;
+        }
+    }
+
+    pub(in crate::check) async fn cleanup_borrow(builder: &Builder<'_>, value: &Binding, into: &mut view::Borrow) -> Result<()> {
+        let subject = match value {
+            Binding::OwnedValue(value) => CleanupNode::owned(value),
+            Binding::ApplicationData(value) => CleanupNode::data(value),
+            _ => return Ok(()),
+        };
+        walk(builder, subject, into).await
+    }
+
+    impl OwnedValuePayload {
+        pub(in crate::check) fn cleanup_views(&self, into: &mut view::Borrow,
+            map: &impl Fn(usize, &Ty, view::Borrow) -> view::Borrow,
+        ) {
+            accumulate_views(self, into, map, info(self), views);
+        }
+
+        pub(in crate::check) async fn cleanup_borrow(&self, builder: &Builder<'_>, into: &mut view::Borrow) -> Result<()> {
+            walk(builder, CleanupNode::owned(self), into).await
+        }
+    }
+}

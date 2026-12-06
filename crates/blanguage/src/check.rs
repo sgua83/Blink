@@ -36,8 +36,7 @@ mod operators;
 use operators::{atomic, matrix, records, results};
 use function_inputs::texture;
 mod owned_records;
-#[path = "check/user_owned/cleanup.rs"]
-mod user_owned;
+use owned_values::cleanup as user_owned;
 use owned_values::places as owned_borrows;
 mod owned_presence;
 mod owned_values;

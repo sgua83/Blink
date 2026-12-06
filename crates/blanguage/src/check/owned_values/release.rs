@@ -21,7 +21,6 @@ unsafe extern "C"{
  #[link_name="bootstrap.ownership_release::step"]fn step(state:Cursor,facts:Facts)->Step<Need>;
  #[link_name="bootstrap.ownership_release::variant_step"]fn variant_step(state:Cursor,facts:VariantFacts)->Step<VariantNeed>;
  #[link_name="bootstrap.ownership_release::user_step"]fn user_step(state:Cursor,payload:Kind)->Step<UserNeed>;
- #[link_name="bootstrap.ownership_release::resource_step"]fn resource_step(state:Cursor,count:u64)->Step<u32>;
 }
 fn kind(value:&Returned)->Kind{match value{Returned::OwnedValue(_)=>Kind::Owned,Returned::Dataset(_)=>Kind::Data,_=>Kind::Other}}
 fn ownership(value:&Ownership)->State{match value{Ownership::Owned=>State::Owned,Ownership::Conditional(_)=>State::Conditional,_=>State::Inactive}}
@@ -128,8 +127,13 @@ impl Builder<'_>{
     let Some(Returned::Dataset(data))=&payload else{unsafe{std::hint::unreachable_unchecked()}};self.application_movable(data,retained,span)?;
    }
    UserNeed::MovableTree=>{
-    let Some(Returned::OwnedValue(value))=&payload else{unsafe{std::hint::unreachable_unchecked()}};let resources=value.resources();let mut at=unsafe{start()};
-    loop{let next=unsafe{resource_step(at,resources.len()as u64)};at=next.cursor;if next.need==0{break;}self.application_movable(resources[(at.index-1)as usize],retained,span)?;}
+    let Some(Returned::OwnedValue(value)) = &payload else { unsafe { std::hint::unreachable_unchecked() } };
+    let mut failure = None;
+    value.any_resource(&mut |data| {
+        failure = self.application_movable(data,retained,span).err();
+        failure.is_some()
+    });
+    if let Some(failure) = failure { return Err(failure); }
    }
    UserNeed::Argument=>{argument=Some(cooperative::Argument::resource(unsafe{payload.take().unwrap_unchecked()}));}
    UserNeed::Instance=>{instance=Some(unsafe{self.world.call(self.specialized_arguments(value.value.ty.cleanup.as_ref().unwrap_unchecked().clone(),std::slice::from_ref(argument.as_ref().unwrap_unchecked()),None,span)).await}?);}

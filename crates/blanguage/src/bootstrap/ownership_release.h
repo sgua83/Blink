@@ -14,4 +14,3 @@ extern "C" Entry entry(u32 may_own,u32 pending,u32 stored_words) on cpu;
 extern "C" Step<Need> step(Cursor state,Facts facts) on cpu;
 extern "C" Step<VariantNeed> variant_step(Cursor state,VariantFacts facts) on cpu;
 extern "C" Step<UserNeed> user_step(Cursor state,Kind payload) on cpu;
-extern "C" Step<u32> resource_step(Cursor state,u64 count) on cpu;
