@@ -16,6 +16,7 @@ struct ExtensionPlan { u64 length; u64 copy; u64 append; };
 extern "C" u32 GetFullPathNameW(address path,u32 capacity,address buffer,
     address file_part) on cpu from "KERNEL32.dll";
 
+u16 unit(UnitSpan path,u64 index) on cpu;
 bool lexical_separator(u16 unit,bool literal) on cpu;
 LexicalPrefix lexical_prefix(UnitSpan path,bool nt_prefix) on cpu;
 u64 component_capacity(UnitSpan path,bool literal) on cpu;
@@ -33,6 +34,8 @@ extern "C" void extension_encode(UnitSpan path,UnitSpan extension,
 // The input retains its NUL terminator. A nonempty allocation belongs to this call.
 struct NativePath { address name; address allocation; usize units; u32 status; };
 // Derived paths own their returned Windows storage until release_native_path.
+result<bool,ExistsError> native_path_exists(address path) on cpu;
+extern "C" NativePath executable_path() on cpu;
 extern "C" NativePath join_owned_path(UnitSpan base,UnitSpan path) on cpu;
 extern "C" NativePath extend_owned_path(UnitSpan path,UnitSpan suffix) on cpu;
 extern "C" NativePath module_owned_path(UnitSpan root,UnitSpan name,u16 suffix) on cpu;

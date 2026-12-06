@@ -319,6 +319,37 @@ const u32 FILE_CASE_SENSITIVE_INFO_CLASS = 23;
 const u32 ERROR_ALREADY_EXISTS = 183;
 const u32 ERROR_FILENAME_EXCED_RANGE = 206;
 
+extern "C" u32 GetModuleFileNameW(handle image,address output,u32 capacity) on cpu from "KERNEL32.dll";
+
+extern "C" NativePath executable_path() on cpu {
+    let heap=GetProcessHeap();
+    u32 capacity=260;
+    while (true) {
+        let allocation=HeapAlloc(heap,0,u64(capacity)*2u64);
+        if (allocation==address()) { return NativePath(address(),address(),0u64,ERROR_NOT_ENOUGH_MEMORY); }
+        let units=GetModuleFileNameW(handle(),allocation,capacity);
+        if (units!=0 && units<capacity) { return NativePath(allocation,allocation,u64(units),0); }
+        let status=units==0 ? GetLastError() : 0;
+        HeapFree(heap,0,allocation);
+        if (units==0) { return NativePath(address(),address(),0u64,status); }
+        if (capacity>0x7fffffff) { return NativePath(address(),address(),0u64,206); }
+        capacity*=2;
+    }
+}
+
+result<bool,ExistsError> native_path_exists(address path) on cpu {
+    handle file=CreateFileW(path,0,7,address(),3,33554432,handle());
+    if (file == INVALID_HANDLE_VALUE) {
+        u32 code=GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) { return Ok(false); }
+        return Err(ExistsError::Query(code));
+    }
+    if (CloseHandle(file) == 0) {
+        return Err(ExistsError::Close(ExistsCloseError(file,GetLastError())));
+    }
+    return Ok(true);
+}
+
 extern "C" NativePath join_owned_path(UnitSpan base,UnitSpan path) on cpu {
     let heap=GetProcessHeap();
     let rows=join_scratch(base,path);

@@ -10,16 +10,7 @@ extern "C" handle CreateFileW(address path,u32 access,u32 sharing,address securi
     u32 creation,u32 flags,handle template_file) on cpu from "KERNEL32.dll";
 
 result<bool,ExistsError> try_exists(address path) on cpu {
-    handle file=CreateFileW(path,0,7,address(),3,33554432,handle());
-    if (file == INVALID_HANDLE_VALUE) {
-        u32 code=GetLastError();
-        if (code == 2 || code == 3) { return Ok(false); }
-        return Err(ExistsError::Query(code));
-    }
-    if (CloseHandle(file) == 0) {
-        return Err(ExistsError::Close(ExistsCloseError(file,GetLastError())));
-    }
-    return Ok(true);
+    return blink.windows.path_core::native_path_exists(path);
 }
 
 bool verbatim(address path) on cpu {

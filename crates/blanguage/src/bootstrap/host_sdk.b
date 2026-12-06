@@ -24,35 +24,18 @@ extern "C" i32 RegGetValueW(handle key, address subkey, address value, u32 flags
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" u32 GetModuleFileNameW(handle image,address output,u32 capacity) on cpu from "KERNEL32.dll";
 extern "C" i32 MultiByteToWideChar(u32 page, u32 flags, address input, i32 bytes,
     address output, i32 capacity) on cpu from "KERNEL32.dll";
 
 extern "C" i32 WideCharToMultiByte(u32 page, u32 flags, address input, i32 units,
     address output, i32 capacity, address default_character, address used_default) on cpu from "KERNEL32.dll";
 
-NativePath blink_executable_path() on cpu {
-    let heap=GetProcessHeap();
-    u32 capacity=260;
-    while (true) {
-        let allocation=HeapAlloc(heap,0,u64(capacity)*2u64);
-        if (allocation==address()) { return NativePath(address(),address(),0u64,8); }
-        let units=GetModuleFileNameW(handle(),allocation,capacity);
-        if (units!=0 && units<capacity) { return NativePath(allocation,allocation,u64(units),0); }
-        let status=units==0 ? GetLastError() : 0;
-        HeapFree(heap,0,allocation);
-        if (units==0) { return NativePath(address(),address(),0u64,status); }
-        if (capacity>0x7fffffff) { return NativePath(address(),address(),0u64,206); }
-        capacity*=2;
-    }
-}
-
 BlinkSdkOpen blink_sdk_failure(u32 status,u32 missing_root) on cpu {
     return BlinkSdkOpen(BlinkSdkInput(UnitSpan(address(),0u64),handle()),status,missing_root);
 }
 
 extern "C" BlinkSdkOpen open_installed_blink_sdk() on cpu {
-    let executable=blink_executable_path();
+    let executable=executable_path();
     if (executable.status!=0) { return blink_sdk_failure(executable.status,0); }
     let canonical=canonicalize_path(executable.name,executable.units,address(),0);
     release_native_path(executable);
