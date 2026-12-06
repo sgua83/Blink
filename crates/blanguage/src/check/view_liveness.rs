@@ -20,13 +20,8 @@ impl Bytes {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Step<'a> {
-    Field(&'a str),
-    Index(Option<u32>),
-}
-
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct PathStep {
     field: Bytes,
     kind: u32,
@@ -34,39 +29,20 @@ struct PathStep {
     index: u32,
 }
 
-impl PathStep {
-    fn from_step(step: Step<'_>) -> Self {
-        match step {
-            Step::Field(name) => Self { field: Bytes::from_str(name), kind: 0, known: 0, index: 0 },
-            Step::Index(index) => Self {
-                field: Bytes::from_str(""),
-                kind: 1,
-                known: u32::from(index.is_some()),
-                index: index.unwrap_or_default(),
-            },
-        }
-    }
-
-
-
-    fn step(&self) -> Step<'_> {
-        if self.kind == 0 {
-            Step::Field(unsafe { self.field.text() })
-        } else {
-            Step::Index((self.known != 0).then_some(self.index))
-        }
-    }
-}
-
 type Path<'a> = &'a [PathStep];
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct PathView {
     steps: *const PathStep,
     count: u64,
 }
 
 impl PathView {
+    fn of(path: Path<'_>) -> Self {
+        Self { steps: path.as_ptr(), count: path.len() as u64 }
+    }
+
     unsafe fn path<'a>(self) -> Path<'a> {
         if self.count == 0 {
             return &[];
@@ -105,6 +81,7 @@ struct ProjectionType {
     width: u64,
     fields: u64,
     view: u32,
+    elements: u64,
 }
 
 #[repr(C)]
@@ -193,8 +170,8 @@ impl<'a> Excluded<'a> {
         Self { tree: ptr::null(), prefix: None }
     }
 
-    fn prefix(self, step: Step<'a>) -> Prefix<'a> {
-        Prefix { prior: self.prefix, length: self.prefix.map_or(1, |value| value.length + 1), step: PathStep::from_step(step) }
+    fn prefix(self, step: PathStep) -> Prefix<'a> {
+        Prefix { prior: self.prefix, length: self.prefix.map_or(1, |value| value.length + 1), step }
     }
 
     fn below<'b>(self, prefix: &'b Prefix<'b>) -> Excluded<'b>
@@ -205,7 +182,7 @@ impl<'a> Excluded<'a> {
     }
 
     fn includes(self, ty: &Ty, path: Path<'_>, component: usize) -> bool {
-        let path = PathView { steps: path.as_ptr(), count: path.len() as u64 };
+        let path = PathView::of(path);
         let prefix = self.prefix.map_or(ptr::null(), ptr::from_ref).cast();
         unsafe {
             selected_view_component(
@@ -334,6 +311,121 @@ impl Builder<'_> {
 fn retained_component(borrow:view::Borrow,component:usize,omitted:&BTreeMap<usize,owned_presence::Presence>)->view::Borrow {
     match omitted.get(&component){Some(when)=>borrow.restricted(&when.condition().assume(&bounds::Clause::default(),false)),None=>borrow}
 }
+
+#[repr(C)]
+struct StoredRange {
+    first: usize,
+    end: usize,
+    suffix: PathView,
+}
+
+#[repr(C)]
+struct StoredLayout {
+    ty: *const Ty,
+    name: Bytes,
+    offset: u32,
+    kind: u32,
+}
+
+impl StoredLayout {
+    fn of(ty: &Ty, ordinal: usize) -> Self {
+        if ty.has_variants() {
+            return Self { ty: ty.variants[ordinal].ty.as_ref(), name: Bytes::from_str(""),
+                offset: ty.variant_payload_offset(), kind: 2 };
+        }
+        let (offset, child) = ty.aggregate_part(ordinal);
+        let (name, kind) = if ty.array.is_some() { ("", 1) } else { (ty.fields[ordinal].0.as_str(), 0) };
+        Self { ty: child, name: Bytes::from_str(name), offset, kind }
+    }
+}
+
+#[repr(C)]
+struct StoredChild {
+    ty: *const Ty,
+    prefix: PathStep,
+    offset: u32,
+    selected: u32,
+}
+
+#[repr(C)]
+struct StoredIndex {
+    suffix: PathView,
+    prefix: PathStep,
+    indexed: u32,
+    whole: u32,
+}
+
+#[repr(C)]
+struct TransferWords {
+    words: *const u32,
+    count: usize,
+    depth: usize,
+}
+
+#[repr(C)]
+struct TransferDepth {
+    depth: usize,
+    present: u32,
+}
+
+#[repr(C)]
+struct ComponentTransfer {
+    word: unsafe extern "C" fn(*const Ty, usize) -> u32,
+    retain: unsafe extern "C" fn(*mut c_void, usize, usize),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.view_liveness_store::stored_range"]
+    fn stored_range(owner: &Ty, path: PathView, count: usize, host: ComponentProjection) -> StoredRange;
+    #[link_name = "bootstrap.view_liveness_store::stored_child"]
+    fn stored_child(layout: StoredLayout, path: PathView, index: usize) -> StoredChild;
+    #[link_name = "bootstrap.view_liveness_store::stored_index"]
+    fn stored_index(path: PathView) -> StoredIndex;
+    #[link_name = "bootstrap.view_liveness_store::transfer_depth"]
+    fn transfer_depth(rows: *const c_void, count: usize, word: u32,
+        row: unsafe extern "C" fn(*const c_void, usize) -> TransferWords) -> TransferDepth;
+    #[link_name = "bootstrap.view_liveness_store::transfer_components"]
+    fn transfer_components(parent: &Ty, width: usize, child: &Ty, count: usize, offset: u32,
+        context: *mut c_void, host: ComponentTransfer);
+}
+
+unsafe extern "C" fn transfer_row(rows: *const c_void, index: usize) -> TransferWords {
+    let (depth, words) = unsafe { &*rows.cast::<(usize, Vec<u32>)>().add(index) };
+    TransferWords { words: words.as_ptr(), count: words.len(), depth: *depth }
+}
+
+fn retained_depth(passed: &[(usize, Vec<u32>)], word: u32) -> Option<usize> {
+    let result = unsafe { transfer_depth(passed.as_ptr().cast(), passed.len(), word, transfer_row) };
+    (result.present != 0).then_some(result.depth)
+}
+
+type Omitted = BTreeMap<usize, owned_presence::Presence>;
+
+struct TransferMap<'a> {
+    from: &'a Omitted,
+    output: &'a mut Omitted,
+}
+
+unsafe extern "C" fn component_word(ty: *const Ty, index: usize) -> u32 {
+    unsafe { &*ty }.components[index].1
+}
+
+unsafe extern "C" fn retain_component(context: *mut c_void, root: usize, child: usize) {
+    let context = unsafe { &mut *context.cast::<TransferMap<'_>>() };
+    if let Some(when) = context.from.get(&root) {
+        context.output.insert(child, when.clone());
+    }
+}
+
+fn child_omissions(parent: &Ty, child: &StoredChild, omitted: &Omitted) -> Omitted {
+    let ty = unsafe { &*child.ty };
+    let mut result = Omitted::new();
+    let mut map = TransferMap { from: omitted, output: &mut result };
+    unsafe { transfer_components(parent, parent.components.len(), ty, ty.components.len(), child.offset,
+        ptr::from_mut(&mut map).cast(), ComponentTransfer { word: component_word, retain: retain_component }); }
+    result
+}
+
 async fn stored_element_borrow(builder:&Builder<'_>,binding:&Binding,path:Path<'_>,excluded:Excluded<'_>,omitted:&BTreeMap<usize,owned_presence::Presence>,transferred:&[Transfer<'_>],cleanup:bool)->Result<view::Borrow> {
     fn external(borrow:view::Borrow,depth:Option<usize>)->view::Borrow{
         borrow.resources().map_sources(|source|match source{
@@ -350,9 +442,7 @@ async fn stored_element_borrow(builder:&Builder<'_>,binding:&Binding,path:Path<'
             if !excluded.includes(&value.ty, path, component) {
                 continue;
             }
-            let depth = passed.iter()
-                .filter(|(depth, words)| *depth != 0 || words.contains(&value.ty.components[component].1))
-                .map(|(depth, _)| *depth).max();
+            let depth = retained_depth(passed, value.ty.components[component].1);
             let borrow = retained_component(value.proof.view_borrow(component), component, omitted);
             out.union(&external(borrow, depth).at_call(bindings));
         }
@@ -381,23 +471,31 @@ async fn stored_element_borrow(builder:&Builder<'_>,binding:&Binding,path:Path<'
                         }
                     }}
                 }
-                for resource in value.resources(){for(scope,_,_)in builder.application_element_scopes(&[],&parent,resource,(&builder.path,&builder.env)){passed.push((scope.len()+1,Vec::new()));}}
+                value.visit_resources(&mut |resource| {
+                    for (scope, _, _) in builder.application_element_scopes(&[], &parent, resource, (&builder.path, &builder.env)) {
+                        passed.push((scope.len()+1, Vec::new()));
+                    }
+                });
             },
             Transfer::OwnedData(owner)=>{
                 if data.ownership.may_own()&&builder.application_element_scopes(&[],&parent,owner,(&builder.path,&builder.env)).iter().any(|(scope,complete,_)|scope.is_empty()&&*complete){return Ok(view::Borrow::default());}
             },
         }}
-        if let Some(Step::Index(Some(index)))=path.first().map(PathStep::step){
-            let selected=bounds::Operand::Constant(Scalar::U32,Bits::from(index));
-            bindings.insert(ValueIdentity::ElementIndex(0),bounds::Proof::element_operand(selected,(index,index)));
+        let selected = unsafe { stored_index(PathView::of(path)) };
+        if selected.indexed != 0 && selected.prefix.known != 0 {
+            let index = selected.prefix.index;
+            let value = bounds::Operand::Constant(Scalar::U32, Bits::from(index));
+            bindings.insert(ValueIdentity::ElementIndex(0), bounds::Proof::element_operand(value, (index,index)));
         }
         builder.bind_element_resource_borrows(data,&parent,&mut bindings);
         let out=match data.elements.known(){
-            Some(elements)if path.is_empty()=>unsafe { builder.world.call(model(builder,elements,path,excluded,true,&omitted,Some(&bindings),&passed,transferred,cleanup)).await }?,
-            Some(elements)=>if let Some(step@Step::Index(_))=path.first().map(PathStep::step){
-                let prefix=excluded.prefix(step);
-                unsafe { builder.world.call(model(builder,elements,&path[1..],excluded.below(&prefix),true,&omitted,Some(&bindings),&passed,transferred,cleanup)).await }?
-            }else{view::Borrow::default()},
+            Some(elements) if selected.whole != 0 || selected.indexed != 0 => {
+                let prefix = (selected.indexed != 0).then(|| excluded.prefix(selected.prefix));
+                let scoped = prefix.as_ref().map_or(excluded, |prefix| excluded.below(prefix));
+                let suffix = unsafe { selected.suffix.path() };
+                unsafe { builder.world.call(model(builder,elements,suffix,scoped,true,&omitted,Some(&bindings),&passed,transferred,cleanup)).await }?
+            }
+            Some(_) => view::Borrow::default(),
             None if unsafe { builder.world.call(builder.world.stored_borrows(&data.ty,builder.scope.source(),builder.scope.span(),builder.scope.module(),builder.scope.imports(),cleanup)).await }?=>view::Borrow::source(view::Source::Unresolved),
             None=>view::Borrow::default(),
         };
@@ -408,39 +506,26 @@ async fn stored_element_borrow(builder:&Builder<'_>,binding:&Binding,path:Path<'
             if root{
                 let mut borrow=view::Borrow::default();value.cleanup_views(&mut borrow,&|component,_,borrow|{
                     let borrow=retained_component(borrow,component,omitted);
-                    if stored{let depth=passed.iter().filter(|(depth,words)|*depth!=0||words.contains(&value.value.ty.components[component].1)).map(|(depth,_)|*depth).max();external(borrow,depth).at_call(bindings.unwrap())}else{borrow}
+                    if stored {
+                        let depth = retained_depth(passed, value.value.ty.components[component].1);
+                        external(borrow, depth).at_call(bindings.unwrap())
+                    } else { borrow }
                 });borrow
             }else{view::Borrow::default()}
         }else if stored{projected(&value.value,path,excluded,bindings.unwrap(),omitted,passed)}else{view::Borrow::default()};
-        let payload_omitted=|index:usize|{
-            let(offset,ty)=if value.value.ty.has_variants(){(value.value.ty.variant_payload_offset(),value.value.ty.variants[index].ty.as_ref())}else{value.value.ty.aggregate_part(index)};
-            ty.components.iter().enumerate().filter_map(|(index,(_,word))|{
-                let component=value.value.ty.components.iter().position(|(_,at)|*at==offset+word).unwrap();
-                omitted.get(&component).map(|when|(index,when.clone()))
-            }).collect::<BTreeMap<_,_>>()
-        };
-        if let Some(step)=path.first().map(PathStep::step){
-            let indices=match step{
-                Step::Field(name)=>value.value.ty.fields.iter().position(|(field,_,_)|field==name).into_iter().collect::<Vec<_>>(),
-                Step::Index(index)if value.value.ty.array.is_some()=>(0..value.value.ty.aggregate_len()).filter(|i|index.is_none_or(|index|index as usize==*i)).collect(),
-                _=>Vec::new(),
-            };
-            let prefix=excluded.prefix(step);
-            let selected=excluded.below(&prefix);
-            for index in indices{if let Some(payload)=value.payloads.get(index).and_then(Option::as_deref){out.union(&unsafe { builder.world.call(model(builder,payload,&path[1..],selected,false,&payload_omitted(index),bindings,passed,transferred,cleanup)).await }?);}}
-        }else{
-            for(index,payload)in value.payloads.iter().enumerate(){if let Some(payload)=payload{
-                let prefix;
-                let selected=if value.value.ty.has_variants(){
-                    excluded
-                }else{
-                    let step=if value.value.ty.array.is_some(){Step::Index(Some(index as u32))}
-                        else{Step::Field(value.value.ty.fields[index].0.as_str())};
-                    prefix=excluded.prefix(step);
-                    excluded.below(&prefix)
-                };
-                out.union(&unsafe { builder.world.call(model(builder,payload,path,selected,false,&payload_omitted(index),bindings,passed,transferred,cleanup)).await }?);
-            }}
+        let ty = &value.value.ty;
+        let path = PathView::of(path);
+        let range = unsafe { stored_range(ty, path, value.payloads.len(), COMPONENT_PROJECTION) };
+        let suffix = unsafe { range.suffix.path() };
+        for index in range.first..range.end {
+            let Some(payload) = value.payloads[index].as_deref() else { continue };
+            let child = unsafe { stored_child(StoredLayout::of(ty, index), path, index) };
+            let prefix = (child.selected != 0).then(|| excluded.prefix(child.prefix));
+            let selected = prefix.as_ref().map_or(excluded, |prefix| excluded.below(prefix));
+            let omitted = child_omissions(ty, &child, omitted);
+            out.union(&unsafe { builder.world.call(model(
+                builder,payload,suffix,selected,false,&omitted,bindings,passed,transferred,cleanup,
+            )).await }?);
         }
         Ok(out)
     }
@@ -469,6 +554,7 @@ unsafe extern "C" fn projection_type(ty: *const Ty) -> ProjectionType {
         width: ty.components.len() as u64,
         fields: ty.fields.len() as u64,
         view: u32::from(ty.view.is_some()),
+        elements: ty.aggregate_len() as u64,
     }
 }
 

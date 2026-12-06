@@ -432,6 +432,84 @@ extern "C" bool selected_view_component(address type_owner,PathView path,address
     return true;
 }
 
+
+PathStep no_step() on cpu { return PathStep(Bytes(address(),0u64),0,0,0); }
+
+PathView stored_suffix(PathView path) on cpu {
+    return PathView(at(path.steps,size_of<PathStep>()),path.count-1u64);
+}
+
+extern "C" StoredRange stored_range(address owner,PathView path,usize count,ComponentProjection host) on cpu
+    requires nonzero(host.shape) requires nonzero(host.field) {
+    if (path.count == 0u64) { return StoredRange(0u64,count,path); }
+    let step = path_step(path,0u64);
+    let suffix = stored_suffix(path);
+    let shape = host.shape(owner);
+    if (step.kind == 0) {
+        usize end = shape.fields < count ? shape.fields : count;
+        usize index = 0u64;
+        while (index < end) {
+            if (same(host.field(owner,index).name,step.field)) { return StoredRange(index,index+1u64,suffix); }
+            index = index + 1u64;
+        }
+        return StoredRange(0u64,0u64,suffix);
+    }
+    if (shape.element == address()) { return StoredRange(0u64,0u64,suffix); }
+    usize end = shape.elements < count ? shape.elements : count;
+    if (step.known == 0) { return StoredRange(0u64,end,suffix); }
+    usize selected = usize(step.index);
+    return selected < end ? StoredRange(selected,selected+1u64,suffix) : StoredRange(0u64,0u64,suffix);
+}
+
+extern "C" StoredChild stored_child(StoredLayout layout,PathView path,usize index) on cpu {
+    if (path.count != 0u64) { return StoredChild(layout.ty,path_step(path,0u64),layout.offset,1); }
+    if (layout.kind == 2) { return StoredChild(layout.ty,no_step(),layout.offset,0); }
+    let step = layout.kind == 1 ? PathStep(Bytes(address(),0u64),1,1,u32(index)) :
+        PathStep(layout.name,0,0,0);
+    return StoredChild(layout.ty,step,layout.offset,1);
+}
+
+extern "C" StoredIndex stored_index(PathView path) on cpu {
+    if (path.count == 0u64) { return StoredIndex(path,no_step(),0,1); }
+    let step = path_step(path,0u64);
+    return StoredIndex(stored_suffix(path),step,u32(step.kind == 1),0);
+}
+
+extern "C" TransferDepth transfer_depth(address context,usize count,u32 word,
+    cfn<TransferWords,address,usize> ensures memory(read) transfer) on cpu requires nonzero(transfer) {
+    TransferDepth result = TransferDepth(0u64,0);
+    usize index = 0u64;
+    while (index < count) {
+        let entry = transfer(context,index);
+        if (entry.depth != 0u64) {
+            if (entry.depth > result.depth) { result.depth = entry.depth; }
+            result.present = 1;
+        } else {
+            usize ordinal = 0u64;
+            while (ordinal < entry.count) {
+                if (unsafe_position<u32>(at(entry.words,ordinal*4u64)) == word) { result.present = 1; break; }
+                ordinal = ordinal + 1u64;
+            }
+        }
+        index = index + 1u64;
+    }
+    return result;
+}
+
+extern "C" void transfer_components(address parent,usize width,address child,usize count,u32 offset,
+    address context,ComponentTransfer host) on cpu requires nonzero(host.word) requires nonzero(host.retain) {
+    usize index = 0u64;
+    while (index < count) {
+        let word = offset + host.word(child,index);
+        usize root = 0u64;
+        while (root < width) {
+            if (host.word(parent,root) == word) { host.retain(context,root,index); break; }
+            root = root + 1u64;
+        }
+        index = index + 1u64;
+    }
+}
+
 address create_liveness_state() on cpu {
     address state=allocate(size_of<LiveState>());
     unsafe_position<LiveState>(state).points=empty_tree();
