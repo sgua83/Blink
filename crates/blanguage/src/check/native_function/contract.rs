@@ -57,9 +57,29 @@ struct PublicProjectionHost {
     condition: unsafe extern "C" fn(Slot, Slot),
 }
 
+#[repr(C)]
+struct PublicContractFields {
+    residency: Slot,
+    accesses: Slot,
+    initialization: PublicInitializationSpan,
+    elements: prefix::ElementProofTree,
+}
+
+#[repr(C)]
+struct PublicContractHost {
+    models: PublicProjectionHost,
+    initialization: PublicInitializationHost,
+    residency: unsafe extern "C" fn(Slot, Slot),
+    accesses: unsafe extern "C" fn(Slot, Slot),
+    element_proof: unsafe extern "C" fn(Slot, usize, Slot),
+}
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.native_model::project_public_models"]
-    fn project_public_models(roots: Slot, parameters: usize, count: usize, normal: Slot, host: PublicProjectionHost);
+    #[link_name = "bootstrap.native_model::project_public_contract"]
+    fn project_public_contract(
+        roots: Slot, parameters: usize, count: usize, normal: Slot,
+        fields: PublicContractFields, host: PublicContractHost,
+    );
     #[link_name = "bootstrap.contract_codec::describe_contract_scalar"]
     fn describe_scalar(descriptions: Slot, register: Reg, scalar: Borrowed);
     #[link_name = "bootstrap.contract_codec::describe_contract_input"]
@@ -167,6 +187,11 @@ unsafe extern "C" fn public_dataset(context: Slot, root: Borrowed, length: Borro
 unsafe extern "C" fn public_residency(context: Slot, residency: Slot) {
     let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
     unsafe { &mut *residency.cast::<residency::Residency>() }.normalize_contract(normal);
+}
+
+unsafe extern "C" fn public_contract_residency(context: Slot, residency: Slot) {
+    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
+    unsafe { &mut *residency.cast::<residency::Contract>() }.normalize_contract(normal);
 }
 
 unsafe extern "C" fn public_prefixes(context: Slot, prefixes: Slot) {
@@ -303,10 +328,6 @@ struct AccessGroupHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_codec::group_public_access_conditions"]
     fn group_public_access_conditions(stride: usize, host: AccessGroupHost);
-    #[link_name = "bootstrap.contract_codec::normalize_public_initialization"]
-    fn normalize_public_initialization(
-        values: PublicInitializationSpan, normal: Slot, host: PublicInitializationHost,
-    );
 }
 
 struct AccessGrouping<'a> {
@@ -366,6 +387,15 @@ fn accesses(values: &mut BTreeSet<PublicAccess>, normal: &mut bounds::Normalizer
     unsafe { group_public_access_conditions(STRIDE, host) };
 }
 
+unsafe extern "C" fn public_accesses(normal: Slot, access: Slot) {
+    accesses(unsafe { &mut *access.cast::<BTreeSet<PublicAccess>>() },
+        unsafe { &mut *normal.cast::<bounds::Normalizer>() });
+}
+
+unsafe extern "C" fn public_domain_proof(normal: Slot, _: usize, proof: Slot) {
+    unsafe { normalize_proof(normal, proof) };
+}
+
 pub(super) fn encode(original:&Contract,writer:&mut crate::module::codec::Writer) {
     let mut normal = bounds::Normalizer::new();
     let mut returned=original.returned.clone();
@@ -377,7 +407,7 @@ pub(super) fn encode(original:&Contract,writer:&mut crate::module::codec::Writer
     let count = written.len() + 1;
     let mut roots = PublicRoots { parameters: &original.parameters, returned: &mut returned, written: &mut written };
     let normal_slot = slot(&mut normal);
-    let host = PublicProjectionHost {
+    let models = PublicProjectionHost {
         descriptions: unsafe { bounds::Normalizer::descriptions(normal_slot.cast()) },
         root: public_root, model: public_model, elements: public_elements, payload: public_payload,
         parameter: public_parameter, registers: public_registers, component: public_component,
@@ -385,20 +415,19 @@ pub(super) fn encode(original:&Contract,writer:&mut crate::module::codec::Writer
         dataset: public_dataset, residency: public_residency,
         prefixes: public_prefixes, condition: public_condition,
     };
-    // Both passes borrow the same projected fields until the original encoder consumes them.
-    unsafe { project_public_models(slot(&mut roots), original.parameters.len(), count, normal_slot, host) };
-    residency.normalize_contract(&mut normal);
-    if let Some(access)=&mut view_access{accesses(access,&mut normal);}
-    if let Some(values) = &mut initialized {
-        unsafe {
-            normalize_public_initialization(
-                PublicInitializationSpan::of(values), slot(&mut normal), PublicInitializationHost::HOST,
-            )
-        };
-    }
-    if let Some(domain) = &mut domain {
-        domain.elements.for_each_mut(|proof| normal.proof(proof));
-    }
+    let fields = PublicContractFields {
+        residency: slot(&mut residency),
+        accesses: view_access.as_mut().map_or(std::ptr::null_mut(), slot),
+        initialization: initialized.as_deref_mut().map_or_else(Default::default, PublicInitializationSpan::of),
+        elements: domain.as_mut().map_or_else(Default::default,
+            |domain| prefix::ElementProofTree::borrowed_mut(&mut domain.elements)),
+    };
+    let host = PublicContractHost {
+        models, initialization: PublicInitializationHost::HOST,
+        residency: public_contract_residency, accesses: public_accesses,
+        element_proof: public_domain_proof,
+    };
+    unsafe { project_public_contract(slot(&mut roots), original.parameters.len(), count, normal_slot, fields, host) };
     drop(normal);
     unsafe{Contract::write_public(writer,&original.parameters,&original.result,&original.inputs,&original.element_inputs,&returned,&written,&original.requires,&original.target,&original.frame,&original.fallible,&domain,&residency,view_access.as_ref().unwrap(),initialized.as_ref().unwrap());}
 }

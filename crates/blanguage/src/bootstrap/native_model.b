@@ -190,7 +190,7 @@ void public_elements(address elements,address normal,PublicProjectionPhase phase
     }
 }
 
-extern "C" void project_public_models(address roots,u64 parameters,u64 count,address normal,PublicProjectionHost host) on cpu
+void project_public_models(address roots,u64 parameters,u64 count,address normal,PublicProjectionHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.model) requires nonzero(host.elements)
     requires nonzero(host.parameter) requires nonzero(host.input_dataset)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
@@ -206,4 +206,21 @@ extern "C" void project_public_models(address roots,u64 parameters,u64 count,add
             index+=1u64;
         }
     }
+}
+
+extern "C" void project_public_contract(address roots,u64 parameters,u64 count,address normal,
+    PublicContractFields fields,PublicContractHost host) on cpu
+    requires nonzero(host.models.root) requires nonzero(host.models.model) requires nonzero(host.models.elements)
+    requires nonzero(host.models.payload) requires nonzero(host.models.value) requires nonzero(host.models.dataset)
+    requires nonzero(host.models.parameter) requires nonzero(host.models.input_dataset) requires nonzero(host.models.registers)
+    requires nonzero(host.models.component) requires nonzero(host.models.scalar)
+    requires nonzero(host.models.residency) requires nonzero(host.models.prefixes) requires nonzero(host.models.condition)
+    requires nonzero(host.initialization.project) requires nonzero(host.initialization.origin)
+    requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
+    requires nonzero(host.residency) requires nonzero(host.accesses) requires nonzero(host.element_proof) {
+    project_public_models(roots,parameters,count,normal,host.models);
+    host.residency(normal,fields.residency);
+    if(address_bits(fields.accesses)!=0u64){host.accesses(normal,fields.accesses);}
+    normalize_public_initialization(fields.initialization,normal,host.initialization);
+    if(address_bits(fields.elements.owner)!=0u64){visit_element_proofs(fields.elements,normal,host.element_proof);}
 }

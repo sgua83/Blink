@@ -1,4 +1,6 @@
 module bootstrap.native_model;
+import bootstrap.contract_codec;
+import bootstrap.prefix_facts;
 
 enum Kind:u32 { Unit=0; Value=1; Owned=2; Data=3; };
 struct ModelView { u64 children; Kind kind; u32 variants; };
@@ -91,9 +93,28 @@ struct PublicProjectionHost {
     cfn<void,address,address> prefixes;
     cfn<void,address,address> condition;
 };
-extern "C" void project_public_models(address roots,u64 parameters,u64 count,address normal,PublicProjectionHost host) on cpu
-    requires nonzero(host.root) requires nonzero(host.model) requires nonzero(host.elements)
-    requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
-    requires nonzero(host.parameter) requires nonzero(host.input_dataset) requires nonzero(host.registers)
-    requires nonzero(host.component) requires nonzero(host.scalar)
-    requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition);
+struct PublicContractFields {
+    address residency;
+    address accesses;
+    PublicInitializationSpan initialization;
+    PrefixFieldTree elements;
+};
+
+struct PublicContractHost {
+    PublicProjectionHost models;
+    PublicInitializationHost initialization;
+    cfn<void,address,address> residency;
+    cfn<void,address,address> accesses;
+    cfn<void,address,u64,address> element_proof;
+};
+
+extern "C" void project_public_contract(address roots,u64 parameters,u64 count,address normal,
+    PublicContractFields fields,PublicContractHost host) on cpu
+    requires nonzero(host.models.root) requires nonzero(host.models.model) requires nonzero(host.models.elements)
+    requires nonzero(host.models.payload) requires nonzero(host.models.value) requires nonzero(host.models.dataset)
+    requires nonzero(host.models.parameter) requires nonzero(host.models.input_dataset) requires nonzero(host.models.registers)
+    requires nonzero(host.models.component) requires nonzero(host.models.scalar)
+    requires nonzero(host.models.residency) requires nonzero(host.models.prefixes) requires nonzero(host.models.condition)
+    requires nonzero(host.initialization.project) requires nonzero(host.initialization.origin)
+    requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
+    requires nonzero(host.residency) requires nonzero(host.accesses) requires nonzero(host.element_proof);

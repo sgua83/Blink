@@ -102,10 +102,15 @@ pub(crate) struct ElementProofs {
 unsafe impl Send for ElementProofs where bounds::Proof: Send {}
 unsafe impl Sync for ElementProofs where bounds::Proof: Sync {}
 
+#[derive(Default)]
 #[repr(C)]
-struct ElementProofTree { owner: *const c_void, stride: usize, value: usize }
+pub(super) struct ElementProofTree { owner: *const c_void, stride: usize, value: usize }
 
 impl ElementProofTree {
+    pub(super) fn borrowed_mut(owner: &mut ElementProofs) -> Self {
+        Self::new(std::ptr::from_mut(owner))
+    }
+
     fn new(owner: *const ElementProofs) -> Self {
         Self { owner: owner.cast(), stride: std::mem::size_of::<ElementProofCell>(),
             value: std::mem::offset_of!(ElementProofRow, proof) }
@@ -232,19 +237,6 @@ impl ElementProofs {
                 *proof = value;
             }
         }
-    }
-
-    pub(crate) fn for_each_mut(&mut self, mut visit: impl FnMut(&mut bounds::Proof)) {
-        unsafe extern "C" fn with_proof<F: FnMut(&mut bounds::Proof)>(context: *mut c_void, _: usize, proof: *const bounds::Proof) {
-            let visit = unsafe { &mut *context.cast::<F>() };
-            visit(unsafe { &mut *proof.cast_mut() });
-        }
-
-        fn each<F: FnMut(&mut bounds::Proof)>(owner: &mut ElementProofs, visit: &mut F) {
-            let tree = ElementProofTree::new(std::ptr::from_mut(owner));
-            unsafe { visit_element_proofs(tree, std::ptr::from_mut(visit).cast(), with_proof::<F>) };
-        }
-        each(self, &mut visit);
     }
 
     unsafe fn visit(&self, context: *mut c_void, visit: unsafe extern "C" fn(*mut c_void, usize, *const bounds::Proof)) {
