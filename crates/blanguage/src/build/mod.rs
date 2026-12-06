@@ -2110,7 +2110,7 @@ unsafe extern "C" fn graph_row(units: *const c_void, index: usize) -> GraphRow {
         count,
         kind: match unit.kind {
             UnitKind::Entry { target: Target::Cpu, .. }
-                if unit.dependencies.iter().any(|input| matches!(input, Dependency::Unit(_))) =>
+                if !unit.dependencies.is_empty() =>
                     GraphUnitKind::LinkedEntry,
             UnitKind::Entry { .. } => GraphUnitKind::Entry,
             UnitKind::Object(ObjectKind::Module(_)) => GraphUnitKind::Module,
@@ -2486,6 +2486,17 @@ impl<'source> GraphExecution<'_, 'source> {
         }
     }
 
+    fn link_entry(&self, index: usize, published: &Published) -> Result<WorkProduct> {
+        let providers = self.dependencies(index).map(|dependency| match dependency {
+            GraphProvider::Unit(id) => &published.object(id).object,
+            GraphProvider::Object(object) => object,
+            GraphProvider::Interface(..) => unreachable!("linked build entries consume objects"),
+        });
+        let compiled = published.take_entry(self.plan.contract(index));
+        let linked = compiled.complete(Vec::new(), providers)?;
+        Ok(WorkProduct::Published(GraphValue::Output(Output::Entry(linked))))
+    }
+
     fn module_contract(&self, worker: &crate::compiler::Worker, index: usize, published: &Published) -> Result<WorkProduct> {
         let unit = &self.prepared[index];
         let UnitKind::Object(ObjectKind::Module(instances)) = unit.source.kind else { unreachable!() };
@@ -2573,16 +2584,7 @@ impl<'source> GraphExecution<'_, 'source> {
                     inputs, import)?;
                 Ok(GraphValue::Output(Output::Object(Arc::new(value))))
             }
-            (work @ (BuildWork::EntryCode | BuildWork::EntryLink), UnitKind::Entry { entry, target }) => {
-                let providers = || self.dependencies(index).map(|dependency| match dependency {
-                    GraphProvider::Unit(id) => &published.object(id).object,
-                    GraphProvider::Object(object) => object,
-                    GraphProvider::Interface(..) => unreachable!("linked build entries consume objects"),
-                });
-                if let BuildWork::EntryLink = work {
-                    return published.take_entry(self.plan.contract(index)).complete(Vec::new(), providers())
-                        .map(|value| GraphValue::Output(Output::Entry(value)));
-                }
+            (BuildWork::EntryCode, UnitKind::Entry { entry, target }) => {
                 let imports = || {
                     if self.plan.dependency_ids(index).is_empty() { return Ok(None); }
                     import().map(Some)
@@ -2592,12 +2594,7 @@ impl<'source> GraphExecution<'_, 'source> {
                 if job != index {
                     return Ok(GraphValue::Entry(std::cell::UnsafeCell::new(Some(Box::new(prepared)))));
                 }
-                let result = if target == Target::Cpu {
-                    prepared.complete(Vec::new(), providers())
-                } else {
-                    prepared.complete(Vec::new(), std::iter::empty())
-                };
-                result.map(|value| GraphValue::Output(Output::Entry(value)))
+                prepared.publish(false).map(|value| GraphValue::Output(Output::Entry(value)))
             }
             _ => unreachable!(),
         }
@@ -2609,7 +2606,7 @@ unsafe extern "C" fn execute_unit(owner: *mut c_void, context: *const c_void, in
     let graph = unsafe { &*context.cast::<GraphExecution<'_, '_>>() };
     let published = Published(outputs.cast());
     let graph_address = owner as usize;
-    let result = graph.execute(semaphore, |worker| match node.work {
+    let compile = |worker: &crate::compiler::Worker| match node.work {
         BuildWork::SourceCheck => {
             let module = published.module(graph.plan.interface(node.source));
             let input = unsafe { &*module.source.get() }.as_ref().unwrap();
@@ -2679,7 +2676,11 @@ unsafe extern "C" fn execute_unit(owner: *mut c_void, context: *const c_void, in
         }
         BuildWork::ModuleContract => graph.module_contract(worker, node.source, &published),
         _ => graph.compile(worker, index, node, &published).map(WorkProduct::Published),
-    });
+    };
+    let result = match node.work {
+        BuildWork::EntryLink => graph.link_entry(node.source, &published),
+        _ => graph.execute(semaphore, compile),
+    };
     let complete = WorkResult {
         completion: WorkCompletion::Complete, checks: 0, children: 0,
         dependencies: ptr::null(), dependency_count: 0,
