@@ -19,6 +19,10 @@ enum PluginError : u32 {
     InstallRoot()=12;
 };
 struct OpenPlugin { NativePath directory; JsonText text; PluginDescription description; };
+struct PluginInputIssue { u32 kind; u32 detail; };
+
+PluginInputIssue describe_plugin_error(PluginError error) on cpu;
+result<OpenPlugin,PluginError> open_plugin_path(UnitSpan manifest) on cpu;
 
 // Consumes the owned absolute manifest path once its source and directory are resolved.
 result<OpenPlugin,PluginError> open_plugin_file(NativePath manifest) on cpu;

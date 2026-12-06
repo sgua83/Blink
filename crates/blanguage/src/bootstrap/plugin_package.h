@@ -14,6 +14,9 @@ struct PluginArtifact {
     JsonValue target;
     JsonValue path;
     JsonValue requires;
+    JsonValue entry;
+    JsonValue interface;
+    JsonValue abi;
 };
 
 enum ManifestError : u32 { Description()=1; Identity()=2; Artifacts()=3; Entry()=4; Repeated()=5; System(u32)=6; };

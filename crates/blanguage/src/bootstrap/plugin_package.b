@@ -124,7 +124,7 @@ result<PluginDescription,ManifestError> read_description(JsonText text) on cpu {
 
 PluginArtifact read_artifact(JsonText text,JsonValue element) on cpu {
     JsonValue missing=JsonValue(JsonKind::Invalid,element.first,element.first);
-    PluginArtifact artifact=PluginArtifact(missing,missing,missing,missing);
+    PluginArtifact artifact=PluginArtifact(missing,missing,missing,missing,missing,missing,missing);
     if (element.kind!=JsonKind::Object) { return artifact; }
     usize at=element.first+1u64;
     while (at<element.end-1u64) {
@@ -133,6 +133,9 @@ PluginArtifact read_artifact(JsonText text,JsonValue element) on cpu {
         else if (equal_ascii(text,field.name,"target")) { artifact.target=field.value; }
         else if (equal_ascii(text,field.name,"path")) { artifact.path=field.value; }
         else if (equal_ascii(text,field.name,"requires")) { artifact.requires=field.value; }
+        else if (equal_ascii(text,field.name,"entry")) { artifact.entry=field.value; }
+        else if (equal_ascii(text,field.name,"interface")) { artifact.interface=field.value; }
+        else if (equal_ascii(text,field.name,"abi")) { artifact.abi=field.value; }
     }
     return artifact;
 }
@@ -146,7 +149,7 @@ PluginArtifact next_artifact<const K:u32,const T:u32>(JsonText text,JsonValue ar
         }
     }
     let missing=JsonValue(JsonKind::Invalid,at,at);
-    return PluginArtifact(missing,missing,missing,missing);
+    return PluginArtifact(missing,missing,missing,missing,missing,missing,missing);
 }
 
 result<PluginArtifact,ManifestError> select_artifact<const K:u32,const T:u32>(JsonText text,PluginDescription package,

@@ -70,6 +70,17 @@ result<OpenPlugin,PluginError> open_plugin_file(NativePath manifest) on cpu {
     }
 }
 
+result<OpenPlugin,PluginError> open_plugin_path(UnitSpan manifest) on cpu {
+    NativePath path=absolute_path(manifest.data,manifest.length);
+    if (path.status!=0) { return Err(PluginError::Native(path.status)); }
+    // The manifest reader uses writable storage when it separates the directory.
+    if (path.allocation==address()) {
+        path=join_owned_path(UnitSpan(address(),0u64),native_span(path));
+        if (path.status!=0) { return Err(PluginError::Native(path.status)); }
+    }
+    return open_plugin_file(path);
+}
+
 bool relative_file(UnitSpan path,read array<u16,3> extension) on cpu {
     if (path.length<5u64||lexical_prefix(path,false).end!=0u64||
         lexical_separator(unit(path,0u64),false)) { return false; }
@@ -118,5 +129,40 @@ result<NativePath,PluginError> plugin_artifact_path(read OpenPlugin package,Plug
             }
             return Ok(canonical);
         }
+    }
+}
+
+PluginInputIssue describe_manifest_error(ManifestError error) on cpu {
+    match (error) {
+        ManifestError::Description() { return PluginInputIssue(3,0); }
+        ManifestError::Identity() { return PluginInputIssue(4,0); }
+        ManifestError::Artifacts() { return PluginInputIssue(5,0); }
+        ManifestError::Entry() { return PluginInputIssue(13,0); }
+        ManifestError::Repeated() { return PluginInputIssue(14,0); }
+        ManifestError::System(code) { return PluginInputIssue(1,code); }
+    }
+}
+
+PluginInputIssue describe_plugin_error(PluginError error) on cpu {
+    match (error) {
+        PluginError::Native(code) { return PluginInputIssue(1,code); }
+        PluginError::Source(read_error) {
+            if (read_error.kind==4) { return PluginInputIssue(1,read_error.native_code); }
+            return PluginInputIssue(2,read_error.kind);
+        }
+        PluginError::Description(manifest_error) { return describe_manifest_error(manifest_error); }
+        PluginError::DirectoryIdentity() { return PluginInputIssue(6,0); }
+        PluginError::ArtifactPath() { return PluginInputIssue(7,0); }
+        PluginError::OutsidePackage() { return PluginInputIssue(8,0); }
+        PluginError::Dependency() { return PluginInputIssue(9,0); }
+        PluginError::Exists(exists_error) {
+            match (exists_error) {
+                ExistsError::Query(code) { return PluginInputIssue(1,code); }
+                ExistsError::Close(closing) { return PluginInputIssue(1,closing.code); }
+            }
+        }
+        PluginError::AmbiguousDependency() { return PluginInputIssue(10,0); }
+        PluginError::DependencyVersion() { return PluginInputIssue(11,0); }
+        PluginError::InstallRoot() { return PluginInputIssue(12,0); }
     }
 }

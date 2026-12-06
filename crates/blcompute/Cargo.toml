@@ -18,11 +18,10 @@ required-features = ["compiler"]
 path = "../blanguage/src/main.rs"
 
 [dependencies]
-blink-plugin = { path = "../blink-plugin", optional = true }
 blanguage = { path = "../blanguage", default-features = false }
 
 [features]
 default = ["compiler"]
 compiler = ["blanguage/compiler", "gpu-library"]
-gpu-library = ["dep:blink-plugin"]
+gpu-library = []
 installed = ["blanguage/installed"]

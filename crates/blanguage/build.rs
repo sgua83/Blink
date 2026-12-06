@@ -158,13 +158,44 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     );
     collective.inputs.push(jobs.iter().position(|job| job.name == "builtin_type").unwrap());
     jobs.push(collective);
+    let unicode = jobs.len();
+    for extension in ["b", "h"] {
+        println!("cargo:rerun-if-changed=../../library/blink/unicode_scalar.{extension}");
+    }
+    jobs.push(compile("unicode_scalar", "../../library/blink/unicode_scalar.b",
+        "../../library", object("unicode_scalar")));
+    for (name, dependencies, instances) in [
+        ("host_file", &["path_core"][..], &[][..]),
+        ("plugin_json", &["unicode_scalar"][..], &[
+            "equal_ascii<2>", "equal_ascii<3>", "equal_ascii<4>", "equal_ascii<5>",
+            "equal_ascii<6>", "equal_ascii<7>", "equal_ascii<8>", "equal_ascii<9>",
+            "equal_ascii<11>", "equal_ascii<12>", "equal_ascii<14>", "equal_ascii<18>",
+            "equal_ascii<23>", "equal_ascii<25>",
+        ][..]),
+        ("plugin_package", &["plugin_json", "path_core"][..], &[
+            "select_artifact<12,11>", "select_artifact<14,11>", "select_artifact<18,11>",
+            "next_artifact<14,11>", "next_artifact<9,6>",
+        ][..]),
+        ("plugin_paths", &["plugin_json", "plugin_package", "path_core", "host_file"][..], &[
+            "join_ascii<1>", "join_ascii<15>", "join_ascii<31>", "join_ascii<40>",
+        ][..]),
+        ("plugin_dependencies", &["plugin_json", "plugin_package", "plugin_paths", "path_core"][..], &[][..]),
+        ("gpu_plugin", &["host_file", "plugin_dependencies", "plugin_json", "plugin_package", "plugin_paths"][..], &[][..]),
+    ] {
+        for extension in ["b", "h"] {
+            println!("cargo:rerun-if-changed=src/bootstrap/{name}.{extension}");
+        }
+        let mut job = compile(name, &format!("src/bootstrap/{name}.b"), "src", object(name));
+        job.inputs.extend(dependencies.iter().map(|input| {
+            jobs.iter().position(|producer| producer.name == *input).unwrap()
+        }));
+        job.instances = instances;
+        jobs.push(job);
+    }
     let compiler_start = jobs.len();
     if compiler {
         println!("cargo:rerun-if-changed=src/bootstrap");
         println!("cargo:rerun-if-changed=../../library/blink");
-        let unicode = jobs.len();
-        jobs.push(compile("unicode_scalar", "../../library/blink/unicode_scalar.b",
-            "../../library", object("unicode_scalar")));
         let mut process = compile("process_core", "../../library/blink/windows/process_core.b",
             "../../library", object("process_core"));
         process.inputs.push(unicode);
@@ -269,13 +300,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "condition_order" => &["condition_index", "condition_evaluation", "contract_codec", "clause_storage", "fact_key", "proof_facts", "ordered_tree"],
                 "contract_codec" => &["value_wire", "fact_key", "proof_facts", "ordered_tree", "proof_range_storage"],
                 "condition_slots" => &["ordered_tree", "proof_facts", "fact_key", "clause_storage", "condition_index", "output_bindings", "proof_origins", "scalar_values"],
-                "host_file" => {
-                    &["path_core"]
-                }
-                "plugin_json" => &["unicode_scalar"],
-                "plugin_package" => &["plugin_json", "path_core"],
-                "plugin_paths" => &["plugin_json", "plugin_package", "path_core", "host_file"],
-                "plugin_dependencies" => &["plugin_json", "plugin_package", "plugin_paths", "path_core"],
                 "plugin_inputs" => &["host_file", "ordered_tree", "plugin_json", "plugin_package",
                     "plugin_paths", "plugin_dependencies", "path_core"],
                 "host_sdk" => {
@@ -367,18 +391,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     "is_token<7>", "is_token<8>", "is_token<9>", "is_token<10>", "is_token<14>",
                     "is_token<16>", "is_token<21>",
                 ];
-            }
-            if name == "plugin_json" {
-                jobs[index].instances = &["equal_ascii<2>", "equal_ascii<4>", "equal_ascii<6>",
-                    "equal_ascii<7>", "equal_ascii<8>", "equal_ascii<9>", "equal_ascii<11>",
-                    "equal_ascii<12>", "equal_ascii<14>", "equal_ascii<18>"];
-            }
-            if name == "plugin_package" {
-                jobs[index].instances = &["select_artifact<12,11>", "select_artifact<14,11>",
-                    "select_artifact<18,11>", "next_artifact<14,11>"];
-            }
-            if name == "plugin_paths" {
-                jobs[index].instances = &["join_ascii<1>", "join_ascii<15>", "join_ascii<31>", "join_ascii<40>"];
             }
             if name == "names" {
                 jobs[index].instances = &[
@@ -477,11 +489,6 @@ const MODULES: &[&str] = &[
     "static_uses",
     "native_select",
     "entry_contracts",
-    "host_file",
-    "plugin_json",
-    "plugin_package",
-    "plugin_paths",
-    "plugin_dependencies",
     "plugin_inputs",
     "host_sdk",
     "artifact_publish",
