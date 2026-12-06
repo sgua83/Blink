@@ -4,6 +4,8 @@ struct NamePair { NameBytes first; NameBytes second; };
 struct NameRows {address data;u64 count;};
 extern "C" NameBytes name_at(address rows,u64 index) on cpu;
 address allocate_name_rows(u64 count,u64 text_bytes) on cpu;
+NameRows own_name_text(NameRows rows,u64 slots) on cpu;
+extern "C" NameRows retain_name_rows(NameRows rows) on cpu;
 extern "C" NameRows copy_name_rows(address source,u64 count) on cpu;
 extern "C" void release_name_rows(NameRows rows) on cpu;
 i32 compare_name(NameBytes left, NameBytes right) on cpu;

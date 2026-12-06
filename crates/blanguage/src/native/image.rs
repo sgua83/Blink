@@ -1,5 +1,9 @@
 //! 已编译CPU映像与范围ABI；编译器和执行器共享同一份代码及布局。
 use crate::ir::{ExecutionPlan,Scalar};
+#[cfg(feature = "compiler")]
+use crate::names::Bytes;
+#[cfg(feature = "compiler")]
+use std::{ffi::c_void, marker::PhantomData};
 
 /// CPU范围入口的同一绑定表：原地址和实际记录步长。纹理槽只消费地址。
 #[repr(C)]
@@ -396,11 +400,73 @@ pub enum RegionKind {
     Literal,
 }
 
+#[cfg(feature = "compiler")]
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct ModuleName<'a>(Bytes, PhantomData<&'a str>);
+
+#[cfg(feature = "compiler")]
+impl<'a> ModuleName<'a> {
+    fn new(value: &'a str) -> Self {
+        Self(Bytes::new(value), PhantomData)
+    }
+
+    pub(crate) fn as_str(&self) -> &'a str {
+        // The original image owns the UTF-8, and B only reorders these views.
+        unsafe { self.0.text() }
+    }
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" {
+    #[link_name = "bootstrap.names::collect_external_module_names"]
+    fn collect_external_module_names(
+        local: *const ModuleName<'_>, local_count: usize,
+        references: *mut c_void, next: unsafe extern "C" fn(*mut c_void) -> Bytes,
+        external: *mut c_void, push: unsafe extern "C" fn(*mut c_void, Bytes),
+    );
+    #[link_name = "bootstrap.names::order_imports"]
+    fn order_imports(names: *mut Bytes, count: u64) -> u64;
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" fn next_module_reference<'a, I: Iterator<Item = &'a str>>(source: *mut c_void) -> Bytes {
+    let references = unsafe { &mut *source.cast::<I>() };
+    references.next().map_or(Bytes::absent(), Bytes::new)
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" fn push_module_reference(output: *mut c_void, name: Bytes) {
+    let external = unsafe { &mut *output.cast::<Vec<ModuleName<'_>>>() };
+    external.push(ModuleName(name, PhantomData));
+}
+
+#[cfg(feature = "compiler")]
+fn module_names<'a, R: IntoIterator<Item = &'a str>>(
+    local: impl IntoIterator<Item = &'a str>, references: R,
+) -> (Vec<ModuleName<'a>>, Vec<ModuleName<'a>>) {
+    let mut local: Vec<_> = local.into_iter().map(ModuleName::new).collect();
+    let defined = unsafe { order_imports(local.as_mut_ptr().cast(), local.len() as u64) };
+    local.truncate(defined as usize);
+
+    let mut references = references.into_iter();
+    let mut external: Vec<ModuleName<'a>> = Vec::new();
+    // B borrows source names for this call; the original image outlives both outputs.
+    unsafe {
+        collect_external_module_names(local.as_ptr(), local.len(),
+            std::ptr::from_mut(&mut references).cast(), next_module_reference::<R::IntoIter>,
+            std::ptr::from_mut(&mut external).cast(), push_module_reference);
+    }
+    let used = unsafe { order_imports(external.as_mut_ptr().cast(), external.len() as u64) };
+    external.truncate(used as usize);
+    (local, external)
+}
+
 /// The names borrow existing code. The linker may replace only the assembled module.
 #[cfg(feature = "compiler")]
 pub(crate) struct ModuleLink<'a> {
-    pub(crate) local: Vec<crate::names::ModuleName<'a>>,
-    pub(crate) external: Vec<crate::names::ModuleName<'a>>,
+    pub(crate) local: Vec<ModuleName<'a>>,
+    pub(crate) external: Vec<ModuleName<'a>>,
     pub(crate) types: usize,
     pub(crate) programs: usize,
     pub(crate) output: &'a mut Option<super::ModuleCode>,
@@ -419,7 +485,7 @@ impl<P> ProgramImage<P> {
                     _ => None,
                 }
             });
-        let (local, external) = crate::names::module_names(local, references);
+        let (local, external) = module_names(local, references);
         let (types, programs) = resources.map_or((0, 0), |module| (module.types.len(), module.images.len()));
         ModuleLink { local, external, types, programs, output: &mut self.module_code }
     }

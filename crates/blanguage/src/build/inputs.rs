@@ -1,6 +1,6 @@
 //! 一次构建持有的解析输入；跨次复用仍由正式对象／映像拥有。
 use super::ProviderBindings;
-use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, frontend::{ModuleSource, declarations::{Catalog, Directory}}, object::{Kind, Object}, names::ImportLease as CaptureImports, parser, source_path, syntax};
+use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, frontend::{ModuleSource, declarations::{Catalog, Directory}}, object::{Kind, Object}, names::NameRows as CaptureImports, parser, source_path, syntax};
 use std::{
     ffi::c_void, marker::PhantomData, mem::{self, ManuallyDrop}, path::{Path, PathBuf}, ptr, sync::Arc,
 };
@@ -299,7 +299,6 @@ struct CaptureHost {
     open_provider: unsafe extern "C" fn(*mut c_void, CaptureName, usize) -> CaptureOpened,
     module_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
     bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void),
-    close: unsafe extern "C" fn(CaptureImports),
     provider: unsafe extern "C" fn(*const c_void, CaptureName) -> usize,
     export: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) -> u32,
 }
@@ -386,7 +385,7 @@ fn capture_host(context: *mut std::ffi::c_void) -> CaptureHost {
     let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
     CaptureHost { context, entry: state.path, sources: state.selected.catalog(),
         source: capture_open_source, open_provider: capture_open_provider, module_imports: capture_module_imports,
-        bind_provider: capture_bind_provider, close: capture_close, provider: capture_provider,
+        bind_provider: capture_bind_provider, provider: capture_provider,
         export: capture_export }
 }
 
@@ -407,7 +406,7 @@ unsafe extern "C" fn capture_open_provider(context: *mut c_void, name: CaptureNa
     state.open_provider(name, provider)
 }
 unsafe extern "C" fn capture_module_imports(value: *const c_void) -> CaptureImports {
-    unsafe { &*value.cast::<Arc<ModuleSource>>() }.imports.lease()
+    unsafe { &*value.cast::<Arc<ModuleSource>>() }.imports.view()
 }
 unsafe extern "C" fn capture_bind_provider(
     context: *mut c_void, name: CaptureName, value: *const c_void,
@@ -415,9 +414,6 @@ unsafe extern "C" fn capture_bind_provider(
     let source = unsafe { &*value.cast::<Arc<ModuleSource>>() }.clone();
     let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
     state.interfaces.put(unsafe { name.text() }, source.interface.source.text.clone(), Ok(source));
-}
-unsafe extern "C" fn capture_close(imports: CaptureImports) {
-    unsafe { imports.release() };
 }
 unsafe extern "C" fn capture_provider(context: *const c_void, name: CaptureName) -> usize {
     let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };

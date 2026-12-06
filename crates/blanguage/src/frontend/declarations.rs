@@ -1,6 +1,98 @@
 //! The B catalog holds the keys, ordering, and owning locations of native values.
-use crate::{frontend::{Definition, NameResolution}, names::{Bytes, Imports, NameRows}, syntax::wire};
+use crate::{frontend::{Definition, NameResolution}, syntax::wire};
+pub(crate) use crate::native::ModuleName;
 use std::{ffi::c_void, marker::PhantomData, ops::{Deref, Index}, sync::Arc};
+
+#[derive(Clone,Copy)]
+#[repr(C)]
+pub(crate) struct Bytes { bytes:*const u8, length:u64 }
+impl Bytes {
+    pub(crate) fn new(value:&str)->Self {Self::slice(value.as_bytes())}
+    pub(crate) fn slice(value:&[u8])->Self {Self{bytes:value.as_ptr(),length:value.len()as u64}}
+    pub(crate) fn absent()->Self {Self{bytes:std::ptr::null(),length:0}}
+    pub(crate) unsafe fn text<'a>(self)->&'a str {
+        unsafe{std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes,self.length as usize))}
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct NameRows {
+    data: *const Bytes,
+    count: u64,
+}
+
+impl NameRows {
+    pub(crate) const EMPTY: Self = Self { data: std::ptr::null(), count: 0 };
+}
+
+#[repr(C)]
+struct ImportSources {
+    interface: crate::syntax::wire::SignatureNode,
+    implementation: crate::syntax::wire::SignatureNode,
+    has_implementation: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.module_load::collect_module_imports"]
+    fn collect_module_imports(source: &ImportSources, ordered: u32) -> NameRows;
+    #[link_name = "bootstrap.names::copy_name_rows"]
+    fn copy_name_rows(source: *const Bytes, count: u64) -> NameRows;
+    #[link_name = "bootstrap.names::retain_name_rows"]
+    fn retain_name_rows(rows: NameRows) -> NameRows;
+    #[link_name = "bootstrap.names::release_name_rows"]
+    fn release_name_rows(rows: NameRows);
+}
+
+struct ImportNames(NameRows);
+
+// The native rows and text are immutable after publication.
+unsafe impl Send for ImportNames {}
+unsafe impl Sync for ImportNames {}
+impl Clone for ImportNames {
+    fn clone(&self) -> Self { Self(unsafe { retain_name_rows(self.0) }) }
+}
+impl Drop for ImportNames {
+    fn drop(&mut self) { unsafe { release_name_rows(self.0) } }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Imports(Option<ImportNames>);
+
+impl Imports {
+    pub(crate) const EMPTY: Self = Self(None);
+
+    fn from_rows(rows: NameRows) -> Self {
+        Self((rows.count != 0).then(|| ImportNames(rows)))
+    }
+
+    pub(crate) fn syntax(interface: &crate::syntax::Module, implementation: Option<&crate::syntax::Module>, ordered: bool) -> Self {
+        let root = interface.root.signature_node();
+        let source = ImportSources {
+            interface: root,
+            implementation: implementation.map_or(root, |body| body.root.signature_node()),
+            has_implementation: u32::from(implementation.is_some()),
+        };
+        Self::from_rows(unsafe { collect_module_imports(&source, u32::from(ordered)) })
+    }
+
+    pub(crate) fn owned<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let source: Vec<_> = names.into_iter().map(Bytes::new).collect();
+        Self::from_rows(unsafe { copy_name_rows(source.as_ptr(), source.len() as u64) })
+    }
+
+    pub(crate) fn view(&self) -> NameRows {
+        self.0.as_ref().map_or(NameRows::EMPTY, |owner| owner.0)
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        let names = self.view();
+        let rows = if names.count == 0 { &[] } else {
+            unsafe { std::slice::from_raw_parts(names.data, names.count as usize) }
+        };
+        rows.iter().map(|name| unsafe { name.text() })
+    }
+}
 
 #[repr(C)]
 struct InterfaceTypeCursor {

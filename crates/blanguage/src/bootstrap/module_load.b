@@ -17,6 +17,17 @@ NameBytes text(ModuleView module,Text name) on cpu {
     if(name.kind!=0){bytes=module.source.storage.text;}
     return NameBytes(at(bytes,name.range.start),name.range.end-name.range.start);
 }
+u64 import_name_bytes(ModuleView module,Slice imports) on cpu {
+    u64 bytes = 0u64;
+    u64 index = 0u64;
+    while (index < imports.count) {
+        let name = node<Text>(module,imports.offset + index * size_of<Text>());
+        bytes += text(module,name).length;
+        index += 1u64;
+    }
+    return bytes;
+}
+
 u64 write_imports(ModuleView module,Slice imports,address output,u64 start) on cpu {
     u64 index=0u64;
     while (index<imports.count) {
@@ -33,10 +44,12 @@ extern "C" NameRows collect_module_imports(read ImportSources sources,u32 ordere
     let declared=node<ModuleNode>(header,header.source.offset).imports;
     Slice implemented=Slice(0u64,0u64);
     if (sources.has_implementation!=0) { implemented=node<ModuleNode>(body,body.source.offset).imports; }
-    let rows=allocate_name_rows(declared.count+implemented.count,0u64);
+    let count=declared.count+implemented.count;
+    let bytes=import_name_bytes(header,declared)+import_name_bytes(body,implemented);
+    let rows=allocate_name_rows(count,bytes);
     let first=write_imports(header,declared,rows,0u64);
-    let count=write_imports(body,implemented,rows,first);
-    return NameRows(rows,ordered!=0 ? order_imports(rows,count) : count);
+    write_imports(body,implemented,rows,first);
+    return own_name_text(NameRows(rows,ordered!=0 ? order_imports(rows,count) : count),count);
 }
 
 bool named<const N:u32>(NameBytes name,read array<u8,N> expected) on cpu {

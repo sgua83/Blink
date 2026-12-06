@@ -5,33 +5,56 @@ extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL3
 extern "C" never abort() on cpu from "ucrtbase.dll";
 extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
+address name_allocation(address rows) on cpu {
+    return unsafe_address(address_bits(rows) - size_of<u64>());
+}
+
 address allocate_name_rows(u64 count,u64 text_bytes) on cpu {
-    if (count==0u64) { return address(); }
-    let rows=HeapAlloc(GetProcessHeap(),0,count*size_of<NameBytes>()+text_bytes);
-    if (rows==address()) { abort(); }
+    if (count == 0u64) { return address(); }
+    let storage = HeapAlloc(GetProcessHeap(), 0, size_of<u64>() + count * size_of<NameBytes>() + text_bytes);
+    if (storage == address()) { abort(); }
+    unsafe_position<u64>(storage) = 1u64;
+    return unsafe_address(address_bits(storage) + size_of<u64>());
+}
+
+extern "C" NameRows retain_name_rows(NameRows rows) on cpu {
+    if (rows.data != address()) {
+        atomic_add(unsafe_position<atomic<u64>>(name_allocation(rows.data)), 1u64, relaxed);
+    }
     return rows;
 }
 
 extern "C" void release_name_rows(NameRows rows) on cpu {
-    if (rows.data!=address()) { HeapFree(GetProcessHeap(),0,rows.data); }
+    if (rows.data != address()) {
+        let storage = name_allocation(rows.data);
+        if (atomic_sub(unsafe_position<atomic<u64>>(storage), 1u64, acq_rel) == 1u64) {
+            HeapFree(GetProcessHeap(), 0, storage);
+        }
+    }
+}
+
+NameRows own_name_text(NameRows rows,u64 slots) on cpu {
+    u64 offset = slots * size_of<NameBytes>();
+    u64 index = 0u64;
+    while (index < rows.count) {
+        let name = name_at(rows.data,index);
+        let destination = unsafe_address(address_bits(rows.data) + offset);
+        RtlMoveMemory(destination,name.bytes,name.length);
+        unsafe_position<NameBytes>(row_at<NameBytes>(rows.data,index)) = NameBytes(destination,name.length);
+        offset += name.length;
+        index += 1u64;
+    }
+    return rows;
 }
 
 extern "C" NameRows copy_name_rows(address source,u64 count) on cpu {
+    if (count == 0u64) { return NameRows(address(),0u64); }
     u64 bytes=0u64;
     u64 index=0u64;
     while (index<count) { bytes+=name_at(source,index).length;index+=1u64; }
     let rows=allocate_name_rows(count,bytes);
-    u64 offset=count*size_of<NameBytes>();
-    index=0u64;
-    while (index<count) {
-        let name=name_at(source,index);
-        let destination=unsafe_address(address_bits(rows)+offset);
-        RtlMoveMemory(destination,name.bytes,name.length);
-        unsafe_position<NameBytes>(row_at<NameBytes>(rows,index))=NameBytes(destination,name.length);
-        offset+=name.length;
-        index+=1u64;
-    }
-    return NameRows(rows,order_imports(rows,count));
+    RtlMoveMemory(rows,source,count*size_of<NameBytes>());
+    return own_name_text(NameRows(rows,order_imports(rows,count)),count);
 }
 
 
