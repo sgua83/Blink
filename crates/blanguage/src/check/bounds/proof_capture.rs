@@ -11,12 +11,11 @@ struct Source {
     origins: *const OriginRows,
     registers: *const Reg,
     registers_count: usize,
-    ranges: *const ScalarRanges,
-    range_count: usize,
-    nonzero: *const bool,
-    nonzero_count: usize,
-    domains: *const Domains,
-    domain_count: usize,
+    ranges: *const ProofRanges,
+    nonzero: *const ProofNonzero,
+    domains: *const ProofDomains,
+    views: *const ProofViews,
+    addresses: *const ProofAddresses,
     conditions: *const ConditionSlots,
     constants: *const Bits,
     scalar_fields: *const Scalar,
@@ -32,12 +31,11 @@ impl Source {
             origins: &proof.origins,
             registers: value.regs.as_ptr(),
             registers_count: value.regs.len(),
-            ranges: proof.ranges.as_ptr(),
-            range_count: proof.ranges.len(),
-            nonzero: proof.nonzero.as_ptr(),
-            nonzero_count: proof.nonzero.len(),
-            domains: proof.domains.as_ptr(),
-            domain_count: proof.domains.len(),
+            ranges: &proof.ranges,
+            nonzero: &proof.nonzero,
+            domains: &proof.domains,
+            views: &proof.views,
+            addresses: &proof.addresses,
             conditions: &proof.conditions,
             constants: value.constant.as_ref().map_or(ptr::null(), |bits| bits.as_ptr()),
             scalar_fields,
@@ -54,8 +52,6 @@ struct Input {
     output_ranges: *mut ProofRanges,
     output_nonzero: *mut ProofNonzero,
     output_domains: *mut ProofDomains,
-    source_views: *const ProofViews,
-    source_addresses: *const ProofAddresses,
     output_views: *mut ProofViews,
     output_addresses: *mut ProofAddresses,
     indices: *const usize,
@@ -67,14 +63,18 @@ struct Input {
 struct Host {
     views: OwnedRows,
     addresses: OwnedRows,
-    storage: unsafe extern "C" fn(*const Proof, usize, *mut view::Borrow, *mut Option<address::Identity>),
 }
+
+const PROOF_ROWS: Host = Host {
+    views: OwnedRows::of::<view::Borrow>(),
+    addresses: OwnedRows::of::<Option<address::Identity>>(),
+};
 
 unsafe extern "C" {
     #[link_name = "bootstrap.value_proof_capture::capture_value_condition"]
     fn capture_condition(source: Source, component: usize) -> Option<NonNull<StoredClause>>;
     #[link_name = "bootstrap.value_proof_capture::capture_value_proof"]
-    fn capture(source: *const Proof, input: Input, kind: CaptureKind, host: Host);
+    fn capture(input: Input, kind: CaptureKind, host: Host);
     #[link_name = "bootstrap.value_proof_capture::declared_range_path"]
     fn declared_range_path(source: Source, scalar: &Scalar, ranges: RangeInput) -> NonNull<std::ffi::c_void>;
     #[link_name = "bootstrap.value_proof_capture::observed_range_path"]
@@ -93,15 +93,6 @@ pub(super) fn value_condition(value: &Value, component: usize) -> Option<SharedC
     unsafe { capture_condition(Source::borrow(value), component) }.map(SharedCondition)
 }
 
-unsafe extern "C" fn storage(source: *const Proof, component: usize, view: *mut view::Borrow,
-    address: *mut Option<address::Identity>) {
-    let source = unsafe { &*source };
-    unsafe { view.write(source.view_borrow(component)) };
-    if !address.is_null() {
-        unsafe { address.write(source.addresses.get(component).cloned().flatten()) };
-    }
-}
-
 fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize], width: usize) {
     let input = Input {
         source: Source::borrow(value),
@@ -110,17 +101,13 @@ fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize]
         output_ranges: &mut output.ranges,
         output_nonzero: &mut output.nonzero,
         output_domains: &mut output.domains,
-        source_views: &value.proof.views,
-        source_addresses: &value.proof.addresses,
         output_views: &mut output.views,
         output_addresses: &mut output.addresses,
         indices: indices.as_ptr(),
         selected_count: indices.len(),
         selected_width: width,
     };
-    let host = Host { views: OwnedRows::of::<view::Borrow>(),
-        addresses: OwnedRows::of::<Option<address::Identity>>(), storage };
-    unsafe { capture(&value.proof, input, kind, host) };
+    unsafe { capture(input, kind, PROOF_ROWS) };
 }
 
 pub(super) fn full(value: &Value) -> Proof {
@@ -159,29 +146,19 @@ struct CastInput {
     range_column: *mut ProofRanges,
     nonzero: *mut ProofNonzero,
     domains: *mut ProofDomains,
+    views: *mut ProofViews,
+    addresses: *mut ProofAddresses,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.value_proof_capture::cast_value_proof"]
-    fn cast_proof(addresses: *mut ProofAddresses, input: CastInput, target: u32,
-        clear_address: unsafe extern "C" fn(*mut ProofAddresses, usize));
+    fn cast_proof(input: CastInput, target: u32, host: Host);
     #[link_name = "bootstrap.value_proof_capture::bitcast_value_proof"]
     fn bitcast_proof(source: Source, target: u32, output: &mut ProofRanges);
 }
 
-unsafe extern "C" fn clear_cast_address(addresses: *mut ProofAddresses, component: usize) {
-    let addresses = unsafe { &mut *addresses };
-    if let Some(address) = addresses.get_mut(component) {
-        *address = None;
-    }
-}
-
 pub(super) fn cast(value: &Value, target: Scalar) -> Proof {
-    let mut output = Proof {
-        views: value.proof.views.clone(),
-        addresses: value.proof.addresses.clone(),
-        ..Proof::default()
-    };
+    let mut output = Proof::default();
     let input = CastInput {
         source: Source::borrow(value),
         origins: &mut output.origins,
@@ -189,8 +166,10 @@ pub(super) fn cast(value: &Value, target: Scalar) -> Proof {
         range_column: &mut output.ranges,
         nonzero: &mut output.nonzero,
         domains: &mut output.domains,
+        views: &mut output.views,
+        addresses: &mut output.addresses,
     };
-    unsafe { cast_proof(&mut output.addresses, input, target as u32, clear_cast_address) };
+    unsafe { cast_proof(input, target as u32, PROOF_ROWS) };
     output
 }
 

@@ -9,11 +9,10 @@ struct ValueProofSource {
     address registers;
     usize registers_count;
     address ranges;
-    usize range_count;
     address nonzero;
-    usize nonzero_count;
     address domains;
-    usize domain_count;
+    address views;
+    address addresses;
     address conditions;
     address constants;
     address scalar_fields;
@@ -26,8 +25,6 @@ struct ValueProofCapture {
     address output_ranges;
     address output_nonzero;
     address output_domains;
-    address source_views;
-    address source_addresses;
     address output_views;
     address output_addresses;
     address indices;
@@ -37,18 +34,28 @@ struct ValueProofCapture {
 struct ValueProofCaptureHost {
     ProofOwnedRows views;
     ProofOwnedRows addresses;
-    cfn<void,address,usize,address,address> storage;
 };
 extern "C" address capture_value_condition(ValueProofSource source,usize component) on cpu;
-extern "C" void capture_value_proof(address context, ValueProofCapture input,
+extern "C" void capture_value_proof(ValueProofCapture input,
     ValueCaptureKind kind, ValueProofCaptureHost host) on cpu
-    requires nonzero(host.storage) requires nonzero(host.views.stride) requires nonzero(host.views.copy)
+    requires nonzero(host.views.stride) requires nonzero(host.views.copy) requires nonzero(host.views.empty)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
     requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
 
-struct ValueCastInput { ValueProofSource source; address origins; address conditions; address range_column; address nonzero; address domains; };
-extern "C" void cast_value_proof(address addresses,ValueCastInput input,u32 target,
-    cfn<void,address,usize> clear_address) on cpu requires nonzero(clear_address);
+struct ValueCastInput {
+    ValueProofSource source;
+    address origins;
+    address conditions;
+    address range_column;
+    address nonzero;
+    address domains;
+    address views;
+    address addresses;
+};
+extern "C" void cast_value_proof(ValueCastInput input,u32 target,ValueProofCaptureHost host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.copy)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
+    requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
 extern "C" void bitcast_value_proof(ValueProofSource source,u32 target,address output) on cpu;
 
 extern "C" address declared_range_path(ValueProofSource source,address scalar,RangeInput ranges) on cpu

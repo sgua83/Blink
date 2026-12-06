@@ -149,6 +149,26 @@ extern "C" void proof_owned_column_copy(address source, address output, ProofOwn
     proof_column_commit(output, column.count);
 }
 
+void proof_owned_column_copy_row(address owner, usize component, address output, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.copy) requires nonzero(rows.empty) {
+    let column = unsafe_position<ProofColumn>(owner);
+    if (component < column.count) {
+        rows.copy(proof_column_position(column.rows, component, rows.stride), output);
+    } else {
+        rows.empty(output);
+    }
+}
+
+void proof_owned_column_reset_row(address owner, usize component, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop) {
+    let column = unsafe_position<ProofColumn>(owner);
+    if (component < column.count) {
+        let row = proof_column_position(column.rows, component, rows.stride);
+        rows.drop(row);
+        rows.empty(row);
+    }
+}
+
 extern "C" void proof_owned_column_repeat(address output, address source, usize width, ProofOwnedRows rows) on cpu
     requires nonzero(rows.stride) requires nonzero(rows.copy) {
     let target = proof_column_tail(output, width, rows.stride);

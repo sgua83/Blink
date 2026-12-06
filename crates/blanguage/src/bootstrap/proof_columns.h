@@ -25,6 +25,10 @@ extern "C" void proof_owned_column_resize(address owner, usize width, ProofOwned
     requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop);
 extern "C" void proof_owned_column_copy(address source, address output, ProofOwnedRows rows) on cpu
     requires nonzero(rows.stride) requires nonzero(rows.copy);
+void proof_owned_column_copy_row(address owner, usize component, address output, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.copy) requires nonzero(rows.empty);
+void proof_owned_column_reset_row(address owner, usize component, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop);
 extern "C" void proof_owned_column_repeat(address output, address source, usize width, ProofOwnedRows rows) on cpu
     requires nonzero(rows.stride) requires nonzero(rows.copy);
 extern "C" void proof_owned_column_clear(address owner, ProofOwnedRows rows) on cpu
