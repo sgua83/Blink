@@ -429,11 +429,51 @@ struct ContractResidencyCallWriter {cfn<void,address,address> function;cfn<void,
 
 struct ContractResidencyCallReader {cfn<ReadStatus,address,address> function;cfn<ReadStatus,address,address> arguments;cfn<ReadStatus,address,address> bindings;cfn<ReadStatus,address,address> path;};
 
-struct ContractOrdinaryContractFields {address parameters;address result;address inputs;address element_inputs;address returned;address written;address requires;address target;address frame;address fallible;address domain;address residency;address view_access;address initialization;};
+struct ContractOrdinaryContractFields {
+    address parameters;
+    address result;
+    address element_inputs;
+    address returned;
+    address written;
+    address requires;
+    address domain;
+    address residency;
+    address view_access;
+    address initialization;
+};
 
-struct ContractOrdinaryContractWriter {cfn<void,address,address> parameters;cfn<void,address,address> result;cfn<void,address,address> inputs;cfn<void,address,address> element_inputs;cfn<void,address,address> returned;cfn<void,address,address> written;cfn<void,address,address> requires;cfn<void,address,address> target;cfn<void,address,address> frame;cfn<void,address,address> fallible;cfn<void,address,address> domain;cfn<void,address,address> residency;cfn<void,address,address> view_access;cfn<void,address,address> initialization;};
+struct ContractOrdinaryRegisters { address values; u64 count; };
 
-struct ContractOrdinaryContractReader {cfn<ReadStatus,address,address> parameters;cfn<ReadStatus,address,address> result;cfn<ReadStatus,address,address> inputs;cfn<ReadStatus,address,address> element_inputs;cfn<ReadStatus,address,address> returned;cfn<ReadStatus,address,address> written;cfn<ReadStatus,address,address> requires;cfn<ReadStatus,address,address> target;cfn<ReadStatus,address,address> frame;cfn<ReadStatus,address,address> fallible;cfn<ReadStatus,address,address> domain;cfn<ReadStatus,address,address> residency;cfn<ReadStatus,address,address> view_access;cfn<ReadStatus,address,address> initialization;};
+struct ContractOrdinaryRegisterInput { address owner; u64 count; };
+
+struct ContractOrdinaryEntry { u32 target; u8 frame; u8 fallible; };
+
+struct ContractOrdinaryContractWriter {
+    cfn<void,address,address> parameters;
+    cfn<void,address,address> result;
+    cfn<void,address,address> element_inputs;
+    cfn<void,address,address> returned;
+    cfn<void,address,address> written;
+    cfn<void,address,address> requires;
+    cfn<void,address,address> domain;
+    cfn<void,address,address> residency;
+    cfn<void,address,address> view_access;
+    cfn<void,address,address> initialization;
+};
+
+struct ContractOrdinaryContractReader {
+    cfn<ReadStatus,address,address> parameters;
+    cfn<ReadStatus,address,address> result;
+    cfn<ReadStatus,address,address> element_inputs;
+    cfn<ReadStatus,address,address> returned;
+    cfn<ReadStatus,address,address> written;
+    cfn<ReadStatus,address,address> requires;
+    cfn<ReadStatus,address,address> domain;
+    cfn<ReadStatus,address,address> residency;
+    cfn<ReadStatus,address,address> view_access;
+    cfn<ReadStatus,address,address> initialization;
+    cfn<address,address,u64> reserve_inputs;
+};
 
 struct ContractProofFields {address origins;address conditions;address ranges;address nonzero;address domains;address views;address addresses;};
 
@@ -841,9 +881,21 @@ extern "C" void contract_write_residency_call(address output,ContractResidencyCa
 
 extern "C" ReadStatus contract_read_residency_call(address context,ContractResidencyCallFields fields,ContractResidencyCallReader host) on cpu requires nonzero(host.function) requires nonzero(host.arguments) requires nonzero(host.bindings) requires nonzero(host.path);
 
-extern "C" void contract_write_ordinary_contract(address output,ContractOrdinaryContractFields fields,ContractOrdinaryContractWriter host) on cpu requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.inputs) requires nonzero(host.element_inputs) requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires) requires nonzero(host.target) requires nonzero(host.frame) requires nonzero(host.fallible) requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access) requires nonzero(host.initialization);
+extern "C" void contract_write_ordinary_contract(address output, ContractOrdinaryContractFields fields,
+    ContractOrdinaryRegisters inputs, ContractOrdinaryEntry entry, ContractOrdinaryContractWriter host,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.element_inputs)
+    requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires)
+    requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access)
+    requires nonzero(host.initialization) requires nonzero(append);
 
-extern "C" ReadStatus contract_read_ordinary_contract(address context,ContractOrdinaryContractFields fields,ContractOrdinaryContractReader host) on cpu requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.inputs) requires nonzero(host.element_inputs) requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires) requires nonzero(host.target) requires nonzero(host.frame) requires nonzero(host.fallible) requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access) requires nonzero(host.initialization);
+extern "C" ReadStatus contract_read_ordinary_contract(address context, Bytes input, address position,
+    ContractOrdinaryContractFields fields, inout ContractOrdinaryRegisterInput inputs, inout ContractOrdinaryEntry entry,
+    ContractOrdinaryContractReader host) on cpu
+    requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.element_inputs)
+    requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires)
+    requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access)
+    requires nonzero(host.initialization) requires nonzero(host.reserve_inputs);
 
 extern "C" void contract_write_proof(address output,ContractProofFields fields,ContractProofWriter host) on cpu requires nonzero(host.origins) requires nonzero(host.conditions) requires nonzero(host.ranges) requires nonzero(host.nonzero) requires nonzero(host.domains) requires nonzero(host.views) requires nonzero(host.addresses);
 

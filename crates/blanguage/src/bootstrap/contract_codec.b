@@ -1108,9 +1108,93 @@ extern "C" void contract_write_residency_call(address output,ContractResidencyCa
 
 extern "C" ReadStatus contract_read_residency_call(address context,ContractResidencyCallFields fields,ContractResidencyCallReader host) on cpu requires nonzero(host.function) requires nonzero(host.arguments) requires nonzero(host.bindings) requires nonzero(host.path){ReadStatus s0=host.function(context,fields.function);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.arguments(context,fields.arguments);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.bindings(context,fields.bindings);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.path(context,fields.path);if(s3!=ReadStatus::Success){return s3;}return ReadStatus::Success;}
 
-extern "C" void contract_write_ordinary_contract(address output,ContractOrdinaryContractFields fields,ContractOrdinaryContractWriter host) on cpu requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.inputs) requires nonzero(host.element_inputs) requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires) requires nonzero(host.target) requires nonzero(host.frame) requires nonzero(host.fallible) requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access) requires nonzero(host.initialization){host.parameters(fields.parameters,output);host.result(fields.result,output);host.inputs(fields.inputs,output);host.element_inputs(fields.element_inputs,output);host.returned(fields.returned,output);host.written(fields.written,output);host.requires(fields.requires,output);host.target(fields.target,output);host.frame(fields.frame,output);host.fallible(fields.fallible,output);host.domain(fields.domain,output);host.residency(fields.residency,output);host.view_access(fields.view_access,output);host.initialization(fields.initialization,output);}
+ReadStatus read_ordinary_registers(Bytes input, inout u64 position, inout ContractOrdinaryRegisterInput registers,
+    cfn<address,address,u64> reserve) on cpu requires nonzero(reserve) {
+    let count = fixed_value(input, position, 8);
+    if (count.status != ReadStatus::Success) { return count.status; }
+    if (count.value > (input.count - position) / 8u64) { return ReadStatus::Truncated; }
+    let values = reserve(registers.owner, count.value);
+    u64 index = 0u64;
+    while (index < count.value) {
+        let value = fixed_value(input, position, 8);
+        unsafe_position<u64>(unsafe_address(address_bits(values) + index * 8u64)) = value.value;
+        index += 1u64;
+    }
+    registers.count = count.value;
+    return ReadStatus::Success;
+}
 
-extern "C" ReadStatus contract_read_ordinary_contract(address context,ContractOrdinaryContractFields fields,ContractOrdinaryContractReader host) on cpu requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.inputs) requires nonzero(host.element_inputs) requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires) requires nonzero(host.target) requires nonzero(host.frame) requires nonzero(host.fallible) requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access) requires nonzero(host.initialization){ReadStatus s0=host.parameters(context,fields.parameters);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.result(context,fields.result);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.inputs(context,fields.inputs);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.element_inputs(context,fields.element_inputs);if(s3!=ReadStatus::Success){return s3;}ReadStatus s4=host.returned(context,fields.returned);if(s4!=ReadStatus::Success){return s4;}ReadStatus s5=host.written(context,fields.written);if(s5!=ReadStatus::Success){return s5;}ReadStatus s6=host.requires(context,fields.requires);if(s6!=ReadStatus::Success){return s6;}ReadStatus s7=host.target(context,fields.target);if(s7!=ReadStatus::Success){return s7;}ReadStatus s8=host.frame(context,fields.frame);if(s8!=ReadStatus::Success){return s8;}ReadStatus s9=host.fallible(context,fields.fallible);if(s9!=ReadStatus::Success){return s9;}ReadStatus s10=host.domain(context,fields.domain);if(s10!=ReadStatus::Success){return s10;}ReadStatus s11=host.residency(context,fields.residency);if(s11!=ReadStatus::Success){return s11;}ReadStatus s12=host.view_access(context,fields.view_access);if(s12!=ReadStatus::Success){return s12;}ReadStatus s13=host.initialization(context,fields.initialization);if(s13!=ReadStatus::Success){return s13;}return ReadStatus::Success;}
+ReadStatus read_ordinary_entry(Bytes input, inout u64 position, inout ContractOrdinaryEntry entry) on cpu {
+    let target = fixed_value(input, position, 4);
+    if (target.status != ReadStatus::Success) { return target.status; }
+    if (target.value > 2u64) { return ReadStatus::Target; }
+    let frame = read_boolean(input, position);
+    if (frame.status != ReadStatus::Success) { return frame.status; }
+    let fallible = read_boolean(input, position);
+    if (fallible.status != ReadStatus::Success) { return fallible.status; }
+    entry = ContractOrdinaryEntry(u32(target.value), u8(frame.value), u8(fallible.value));
+    return ReadStatus::Success;
+}
+
+extern "C" void contract_write_ordinary_contract(address output, ContractOrdinaryContractFields fields,
+    ContractOrdinaryRegisters inputs, ContractOrdinaryEntry entry, ContractOrdinaryContractWriter host,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.element_inputs)
+    requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires)
+    requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access)
+    requires nonzero(host.initialization) requires nonzero(append) {
+    host.parameters(fields.parameters, output);
+    host.result(fields.result, output);
+    wide(inputs.count, output, append);
+    u64 index = 0u64;
+    while (index < inputs.count) {
+        wide(unsafe_position<u64>(unsafe_address(address_bits(inputs.values) + index * 8u64)), output, append);
+        index += 1u64;
+    }
+    host.element_inputs(fields.element_inputs, output);
+    host.returned(fields.returned, output);
+    host.written(fields.written, output);
+    host.requires(fields.requires, output);
+    word(entry.target, output, append);
+    byte(entry.frame, output, append);
+    byte(entry.fallible, output, append);
+    host.domain(fields.domain, output);
+    host.residency(fields.residency, output);
+    host.view_access(fields.view_access, output);
+    host.initialization(fields.initialization, output);
+}
+
+extern "C" ReadStatus contract_read_ordinary_contract(address context, Bytes input, address position,
+    ContractOrdinaryContractFields fields, inout ContractOrdinaryRegisterInput inputs, inout ContractOrdinaryEntry entry,
+    ContractOrdinaryContractReader host) on cpu
+    requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.element_inputs)
+    requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires)
+    requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access)
+    requires nonzero(host.initialization) requires nonzero(host.reserve_inputs) {
+    ReadStatus status = host.parameters(context, fields.parameters);
+    if (status != ReadStatus::Success) { return status; }
+    status = host.result(context, fields.result);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_ordinary_registers(input, unsafe_position<u64>(position), inputs, host.reserve_inputs);
+    if (status != ReadStatus::Success) { return status; }
+    status = host.element_inputs(context, fields.element_inputs);
+    if (status != ReadStatus::Success) { return status; }
+    status = host.returned(context, fields.returned);
+    if (status != ReadStatus::Success) { return status; }
+    status = host.written(context, fields.written);
+    if (status != ReadStatus::Success) { return status; }
+    status = host.requires(context, fields.requires);
+    if (status != ReadStatus::Success) { return status; }
+    status = read_ordinary_entry(input, unsafe_position<u64>(position), entry);
+    if (status != ReadStatus::Success) { return status; }
+    status = host.domain(context, fields.domain);
+    if (status != ReadStatus::Success) { return status; }
+    status = host.residency(context, fields.residency);
+    if (status != ReadStatus::Success) { return status; }
+    status = host.view_access(context, fields.view_access);
+    if (status != ReadStatus::Success) { return status; }
+    return host.initialization(context, fields.initialization);
+}
 
 extern "C" void contract_write_proof(address output,ContractProofFields fields,ContractProofWriter host) on cpu requires nonzero(host.origins) requires nonzero(host.conditions) requires nonzero(host.ranges) requires nonzero(host.nonzero) requires nonzero(host.domains) requires nonzero(host.views) requires nonzero(host.addresses){host.origins(fields.origins,output);host.conditions(fields.conditions,output);host.ranges(fields.ranges,output);host.nonzero(fields.nonzero,output);host.domains(fields.domains,output);host.views(fields.views,output);host.addresses(fields.addresses,output);}
 
