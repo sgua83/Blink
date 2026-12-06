@@ -169,8 +169,7 @@ pub fn stack_report_inputs(inputs: &[impl AsRef<Path>], budget: Option<u64>) -> 
 /// The B host holds each input open for shared reading through report publication.
 pub fn write_stack_report(inputs: &[impl AsRef<Path>], output: &Path, budget: Option<u64>) -> Result<()> {
     use crate::{
-        file_bytes::{FileBytes, HostFilePart, HostWriteResult, host_path},
-        source_path::UnitSpan,
+        file_bytes::{FileBytes, HostFilePart, HostWriteResult, host_path, paths::UnitSpan},
     };
     use std::{ffi::c_void, mem::MaybeUninit, ptr};
 
@@ -212,7 +211,7 @@ pub fn write_stack_report(inputs: &[impl AsRef<Path>], output: &Path, budget: Op
 
     let paths = inputs.iter().map(|path| host_path(path.as_ref())).collect::<std::io::Result<Vec<_>>>()?;
     let mut files: Vec<_> = paths.iter().map(|path| ReportFile {
-        path: UnitSpan::of(&path[..path.len() - 1]),
+        path: UnitSpan::terminated(path),
         file: ptr::null_mut(),
     }).collect();
     let parent = host_path(output.parent().unwrap_or(Path::new("")))?;
@@ -223,8 +222,8 @@ pub fn write_stack_report(inputs: &[impl AsRef<Path>], output: &Path, budget: Op
     // A false result leaves the diagnostic from accept or render in report.text.
     let completed = unsafe {
         write_disk_stack_report(
-            files.as_mut_ptr(), files.len(), UnitSpan::of(&output[..output.len() - 1]),
-            UnitSpan::of(&parent[..parent.len() - 1]), ptr::from_mut(&mut report).cast(),
+            files.as_mut_ptr(), files.len(), UnitSpan::terminated(&output),
+            UnitSpan::terminated(&parent), ptr::from_mut(&mut report).cast(),
             accept, render, written.as_mut_ptr(),
         )
     };
@@ -263,26 +262,17 @@ mod windows_output {
     use crate::{
         file_bytes::{HostFilePart, HostWriteResult, InstalledSdk, ProcessOutput, host_path},
         object::{CoffError, NativeImports, encode_native_with_imports},
-        source_path,
+        file_bytes::paths::{UnitSpan, absolute},
     };
     use std::{ffi::c_void, io, ptr};
-
-    #[repr(C)]
-    struct PathUnits { data: *const u16, length: usize }
-
-    impl PathUnits {
-        fn of(units: &[u16]) -> Self { Self { data: units.as_ptr(), length: units.len() } }
-        fn terminated(units: &[u16]) -> Self { Self::of(&units[..units.len() - 1]) }
-        fn absent() -> Self { Self { data: ptr::null(), length: 0 } }
-    }
 
     #[repr(C)]
     struct LinkBindings { header: HostFilePart, rust: HostFilePart, prefix: HostFilePart }
 
     #[repr(C)]
     struct LinkRequest {
-        path: PathUnits,
-        parent: PathUnits,
+        path: UnitSpan,
+        parent: UnitSpan,
         plan: EntryPlan,
         bindings: LinkBindings,
         objects: usize,
@@ -307,7 +297,7 @@ mod windows_output {
         resource: unsafe extern "C" fn(*const c_void, usize) -> ResourceRow,
         input: unsafe extern "C" fn(*mut c_void, LinkInputKind, usize) -> LinkInput,
         consumed: unsafe extern "C" fn(*mut c_void),
-        sdk: unsafe extern "C" fn(*mut c_void) -> PathUnits,
+        sdk: unsafe extern "C" fn(*mut c_void) -> UnitSpan,
         pe: unsafe extern "C" fn(*mut c_void, u64) -> HostFilePart,
     }
 
@@ -498,16 +488,16 @@ mod windows_output {
         unsafe { &mut *context.cast::<Link<'_, '_>>() }.bytes = Vec::new();
     }
 
-    unsafe extern "C" fn open_sdk(context: *mut c_void) -> PathUnits {
+    unsafe extern "C" fn open_sdk(context: *mut c_void) -> UnitSpan {
         let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
         if let Some(sdk) = &link.sdk {
-            return PathUnits::of(sdk.root());
+            return UnitSpan::of(sdk.root());
         }
         match InstalledSdk::open() {
-            Ok(sdk) => PathUnits::of(link.sdk.insert(sdk).root()),
+            Ok(sdk) => UnitSpan::of(link.sdk.insert(sdk).root()),
             Err(error) => {
                 link.error = Err(error.into());
-                PathUnits::absent()
+                UnitSpan::absent()
             }
         }
     }
@@ -559,13 +549,13 @@ mod windows_output {
                 archive.libraries.splice(index..=index, runtime.as_ref().unwrap().iter().cloned());
             }
         }
-        let output = source_path::absolute(path)?;
+        let output = absolute(path)?;
         let path = host_path(&output)?;
         let parent = host_path(output.parent().unwrap())?;
         let (header, rust, prefix) = objects[0].library.as_ref().map_or(("", "", ""), |binding|
             (binding.header.as_str(), binding.binding.as_str(), binding.prefix.as_str()));
         let request = LinkRequest {
-            path: PathUnits::terminated(&path), parent: PathUnits::terminated(&parent),
+            path: UnitSpan::terminated(&path), parent: UnitSpan::terminated(&parent),
             plan, objects: objects.len(),
             bindings: LinkBindings {
                 header: header.as_bytes().into(), rust: rust.as_bytes().into(), prefix: prefix.as_bytes().into(),

@@ -439,6 +439,8 @@ pub(crate) mod paths {
     pub(crate) struct UnitSpan { data: *const u16, length: u64 }
     impl UnitSpan {
         pub(crate) fn of(units: &[u16]) -> Self { Self { data: units.as_ptr(), length: units.len() as u64 } }
+        pub(crate) fn terminated(units: &[u16]) -> Self { Self::of(&units[..units.len() - 1]) }
+        pub(crate) fn absent() -> Self { Self { data: std::ptr::null(), length: 0 } }
 
         // The caller guarantees this span belongs to a live UTF-16 path.
         pub(crate) unsafe fn to_path(self) -> PathBuf {
