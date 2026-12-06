@@ -1461,6 +1461,102 @@ impl Reader<'_, super::ObjectBytes> {
 }
 
 pub(super) mod facts;
+
+pub(super) mod stack_report {
+    use super::{BindingBytes, BindingDefinition, BindingRelocation, Definition, Section, SectionData, borrow_relocation};
+    use crate::{ir::dataflow::Span, json::ArtifactSink, linker::{CombineIssue, CombineSource}, object::stack::{Call, Frame}};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Position { section: u64, start: u32, present: u32 }
+
+    #[repr(C)]
+    struct FrameInfo { name: BindingBytes, position: Position, calls: u64, local: u32 }
+
+    #[repr(C)]
+    struct CallInfo {
+        name: BindingBytes, dll: BindingBytes, section: u64, start: u32,
+        kind: u32, target: u32, relocation: usize,
+    }
+
+    #[repr(C)]
+    struct StackSource { frames: Span, symbols: Span, sections: Span }
+
+    #[repr(C)]
+    struct Report {
+        name: BindingBytes, budget: u64, reserve: u64, has_budget: u32, has_reserve: u32,
+        runtime: u32, runtime_library: BindingBytes,
+    }
+
+    #[repr(C)]
+    struct Host {
+        frame: unsafe extern "C" fn(*const Frame) -> FrameInfo,
+        call: unsafe extern "C" fn(*const Frame, usize) -> CallInfo,
+        symbol: unsafe extern "C" fn(*const Definition) -> BindingDefinition,
+        section: unsafe extern "C" fn(*const c_void) -> Span,
+        relocation: unsafe extern "C" fn(*const c_void, usize) -> BindingRelocation,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.stack_report::report"]
+        fn write_report(source: StackSource, report: Report, sink: ArtifactSink, host: Host);
+        #[link_name = "bootstrap.stack_report::combined_report"]
+        fn write_combined_report(source: CombineSource, report: Report, sink: ArtifactSink, host: Host) -> CombineIssue;
+    }
+
+    unsafe extern "C" fn frame(value: *const Frame) -> FrameInfo {
+        let frame = unsafe { &*value };
+        let position = frame.coff.map_or(Position { section: 0, start: 0, present: 0 },
+            |(section, start)| Position { section: section as u64, start, present: 1 });
+        FrameInfo { name: BindingBytes::new(frame.name.as_bytes()), position, calls: frame.calls.len() as u64, local: frame.local }
+    }
+
+    unsafe extern "C" fn call(frame: *const Frame, index: usize) -> CallInfo {
+        let (kind, relocation, name) = match &unsafe { &*frame }.calls[index] {
+            Call::Reference { relocation, tail } => (u32::from(*tail), *relocation, ""),
+            Call::Indirect => (2, 0, ""),
+            Call::Unreported(reason) => (3, 0, reason.as_str()),
+        };
+        CallInfo { name: BindingBytes::new(name.as_bytes()), dll: BindingBytes::new(&[]),
+            section: 0, start: 0, kind, target: 0, relocation }
+    }
+
+    unsafe extern "C" fn symbol(value: *const Definition) -> BindingDefinition {
+        unsafe { &*value }.into()
+    }
+
+    unsafe extern "C" fn section<Bytes>(value: *const c_void) -> Span {
+        Span::slice(&unsafe { &*value.cast::<Section<SectionData<Bytes>>>() }.relocations)
+    }
+
+    fn host<Bytes>() -> Host {
+        Host { frame, call, symbol, section: section::<Bytes>, relocation: borrow_relocation }
+    }
+
+    fn request(name: &str, budget: Option<u64>, reserve: Option<u64>, runtime: bool, runtime_library: &str) -> Report {
+        Report { name: BindingBytes::new(name.as_bytes()), budget: budget.unwrap_or(0), reserve: reserve.unwrap_or(0),
+            has_budget: budget.is_some().into(), has_reserve: reserve.is_some().into(),
+            runtime: runtime.into(), runtime_library: BindingBytes::new(runtime_library.as_bytes()) }
+    }
+
+    pub(crate) fn report<Bytes>(
+        name: &str, frames: &[Frame], symbols: Span, sections: &[Section<SectionData<Bytes>>],
+        budget: Option<u64>, reserve: Option<u64>, runtime: bool, runtime_library: &str,
+    ) -> String {
+        let source = StackSource { frames: Span::slice(frames), symbols, sections: Span::slice(sections) };
+        let mut output = String::new();
+        unsafe { write_report(source, request(name, budget, reserve, runtime, runtime_library), ArtifactSink::string(&mut output), host::<Bytes>()); }
+        output
+    }
+
+    pub(crate) fn report_combined(source: CombineSource, name: &str, budget: Option<u64>, reserve: Option<u64>,
+        runtime: bool) -> crate::linker::Result<String> {
+        let mut output = String::new();
+        unsafe { write_combined_report(source, request(name, budget, reserve, runtime, ""),
+            ArtifactSink::string(&mut output), host::<usize>()) }.result()?;
+        Ok(output)
+    }
+}
 mod host;
 pub(crate) use host::HostMembers;
 pub(super) use host::HostArchiveMember;

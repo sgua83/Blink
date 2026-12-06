@@ -32,6 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|_| compiler_identity::Identity::new()).transpose()?;
     capture("blink_value_format", &out, identity.as_mut())?;
     println!("cargo:rustc-link-search=native={}", out.display());
+    if env::var_os("CARGO_FEATURE_LINKER").is_some() {
+        capture("blink_compiled_targets", &out, identity.as_mut())?;
+    }
     if let Some(mut identity) = identity {
         capture("blink_compiler_bootstrap", &out, Some(&mut identity))?;
         compiler_identity::emit(identity)?;

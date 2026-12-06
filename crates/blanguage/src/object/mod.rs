@@ -7,7 +7,7 @@ pub(crate) use static_library::{Library, ObjectBytes};
 mod coff;
 pub(crate) use coff::{CoffError, HostMembers, NativeImports, encode_native, encode_native_with_imports};
 pub(crate) mod stack {
-    pub(crate) use super::coff::facts::{report, report_combined};
+    pub(crate) use super::coff::stack_report::{report, report_combined};
 
     pub(crate) struct Frame {
         pub name: String,

@@ -19,5 +19,6 @@ jobserver = "0.1.35"
 
 [features]
 default = ["compiler"]
-compiler = ["dep:iced-x86"]
+compiler = ["linker", "dep:iced-x86"]
+linker = []
 installed = []

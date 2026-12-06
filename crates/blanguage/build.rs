@@ -21,7 +21,7 @@ fn compile(name: &'static str, source: &str, include: &str, output: PathBuf) -> 
     }
 }
 
-fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     // Cargo already owns one job for this build script and exposes the remaining budget.
     let cargo = unsafe { jobserver::Client::from_env() }
@@ -43,6 +43,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         println!("cargo:rerun-if-changed={}", seed.join(name).display());
     }
     let value_archive = out.join("blink_value_format.lib");
+    let target_archive = out.join("blink_compiled_targets.lib");
     let compiler_archive = out.join("blink_compiler_bootstrap.lib");
     let object = |name: &str| out.join(format!("blink_compiler_{name}.obj"));
     let coff_source = "library/blink/windows/coff";
@@ -201,19 +202,30 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         job.instances = instances;
         jobs.push(job);
     }
-    let compiler_start = jobs.len();
-    if compiler {
-        println!("cargo:rerun-if-changed=src/bootstrap");
-        println!("cargo:rerun-if-changed=../../library/blink");
+    let target_start = jobs.len();
+    let compiler_start = if linker {
+        for extension in ["b", "h"] {
+            println!("cargo:rerun-if-changed=../../library/blink/windows/process_core.{extension}");
+        }
         let mut process = compile("process_core", "../../library/blink/windows/process_core.b",
             "../../library", object("process_core"));
         process.inputs.push(unicode);
         jobs.push(process);
-        let first_module = jobs.len();
-        jobs.extend(MODULES.iter().map(|&name| {
+        jobs.extend(TARGET_MODULES.iter().map(|&name| {
+            for extension in ["b", "h"] {
+                println!("cargo:rerun-if-changed=src/bootstrap/{name}.{extension}");
+            }
             compile(name, &format!("src/bootstrap/{name}.b"), "src", object(name))
         }));
-        for index in first_module..jobs.len() {
+        let compiler_start = jobs.len();
+        if compiler {
+            println!("cargo:rerun-if-changed=src/bootstrap");
+            println!("cargo:rerun-if-changed=../../library/blink");
+            jobs.extend(COMPILER_MODULES.iter().map(|&name| {
+                compile(name, &format!("src/bootstrap/{name}.b"), "src", object(name))
+            }));
+        }
+        for index in target_start + 1..jobs.len() {
             let name = jobs[index].name;
             let inputs: &[&str] = match name {
                 "condition_index" => &["proof_facts", "clause_storage", "fact_key", "ordered_tree"],
@@ -398,8 +410,15 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 ];
             }
         }
+        compiler_start
+    } else {
+        target_start
+    };
+    let mut archives = vec![Archive { output: &value_archive, members: 0..target_start }];
+    if linker {
+        archives.push(Archive { output: &target_archive, members: target_start..compiler_start });
+        println!("cargo:rustc-link-lib=static=blink_compiled_targets");
     }
-    let mut archives = vec![Archive { output: &value_archive, members: 0..compiler_start }];
     if compiler {
         archives.push(Archive { output: &compiler_archive, members: compiler_start..jobs.len() });
     }
@@ -408,7 +427,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     if compiler {
         println!("cargo:rustc-link-lib=static=blink_compiler_bootstrap");
         let mut identity = compiler_identity::Identity::new()?;
-        for archive in [value_archive, compiler_archive] {
+        for archive in [value_archive, target_archive, compiler_archive] {
             identity.library(&mut fs::File::open(archive)?, io::sink())?;
         }
         compiler_identity::emit(identity)?;
@@ -416,7 +435,33 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-const MODULES: &[&str] = &[
+const TARGET_MODULES: &[&str] = &[
+    "archive",
+    "coff_format",
+    "coff",
+    "coff_write",
+    "metadata",
+    "bindings",
+    "metadata_read",
+    "object_read",
+    "combine",
+    "pe",
+    "native_import",
+    "native_resources",
+    "artifact_buffer",
+    "artifact_encoding",
+    "native_select",
+    "entry_contracts",
+    "runtime_report",
+    "msvc_link",
+    "export_output",
+    "command_arguments",
+    "link_command",
+    "build_digest",
+    "stack_report",
+];
+
+const COMPILER_MODULES: &[&str] = &[
     "lexer",
     "ast_storage",
     "parser",
@@ -441,21 +486,9 @@ const MODULES: &[&str] = &[
     "function_body",
     "return_exit",
     "written_output",
-    "archive",
-    "coff_format",
-    "coff",
-    "coff_write",
     "object_emit",
     "dll_output",
     "resource_factory",
-    "metadata",
-    "bindings",
-    "metadata_read",
-    "object_read",
-    "combine",
-    "pe",
-    "native_import",
-    "native_resources",
     "instance_domain",
     "unwind",
     "frame_layout",
@@ -465,10 +498,8 @@ const MODULES: &[&str] = &[
     "coloring",
     "spirv_envelope",
     "spirv_stage",
-    "artifact_buffer",
     "spirv_observation",
     "spirv_reports",
-    "artifact_encoding",
     "cpu_observation",
     "coff_observation",
     "source_observation",
@@ -479,12 +510,8 @@ const MODULES: &[&str] = &[
     "abi_observation_read",
     "spirv_file",
     "static_uses",
-    "native_select",
-    "entry_contracts",
     "compiler_slots",
     "artifact_publish",
-    "runtime_report",
-    "msvc_link",
     "module_load",
     "ir_dataflow",
     "ir_control",
@@ -514,15 +541,11 @@ const MODULES: &[&str] = &[
     "type_value",
     "generic_instance",
     "participation",
-    "export_output",
     "program_description",
-    "command_arguments",
-    "link_command",
     "cli",
     "numeric_literal",
     "build_graph",
     "build_schedule",
-    "build_digest",
     "build_dependencies",
     "view_liveness_store",
     "view_liveness_expression",
@@ -603,15 +626,15 @@ const MODULES: &[&str] = &[
     "common_facts",
     "proof_domain_join",
     "condition_slots",
-    "stack_report",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/build/bootstrap_jobs.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("缺少OUT_DIR")?);
+    let linker = env::var_os("CARGO_FEATURE_LINKER").is_some();
     let compiler = env::var_os("CARGO_FEATURE_COMPILER").is_some();
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=blink_value_format");
-    native_modules(&out, compiler)
+    native_modules(&out, linker, compiler)
 }
