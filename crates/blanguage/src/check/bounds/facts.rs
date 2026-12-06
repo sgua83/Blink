@@ -3,13 +3,11 @@ use std::{
     cmp::Ordering,
     ffi::c_void,
     iter::FusedIterator,
-    ops::{Bound, RangeBounds},
     ptr,
 };
 
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
-type Keep = unsafe extern "C" fn(Slot, Borrowed) -> u32;
 
 /// The node allocation and all order operations belong to the B fact tree.
 /// The original C-layout fact is stored and compared in place.
@@ -34,22 +32,6 @@ struct Cursor {
     back: usize,
 }
 
-#[repr(C)]
-struct KeyBound {
-    key: Borrowed,
-    exclusive: u32,
-}
-
-impl From<Bound<&Fact>> for KeyBound {
-    fn from(value: Bound<&Fact>) -> Self {
-        match value {
-            Bound::Included(key) => Self { key: ptr::from_ref(key).cast(), exclusive: 0 },
-            Bound::Excluded(key) => Self { key: ptr::from_ref(key).cast(), exclusive: 1 },
-            Bound::Unbounded => Self { key: ptr::null(), exclusive: 0 },
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum MergeOperation {
@@ -64,16 +46,8 @@ unsafe extern "C" {
     fn copy(original: &Facts, output: &mut Facts);
     #[link_name = "bootstrap.proof_facts::fact_tree_insert"]
     fn insert(tree: &mut Facts, key: Borrowed) -> u32;
-    #[link_name = "bootstrap.proof_facts::fact_tree_remove"]
-    fn remove(tree: &mut Facts, key: Borrowed) -> u32;
-    #[link_name = "bootstrap.proof_facts::fact_tree_contains"]
-    fn contains(tree: &Facts, key: Borrowed) -> u32;
-    #[link_name = "bootstrap.proof_facts::fact_tree_retain"]
-    fn retain(tree: &mut Facts, context: Slot, keep: Keep);
     #[link_name = "bootstrap.proof_facts::fact_tree_cursor"]
     fn cursor(tree: &Facts) -> Cursor;
-    #[link_name = "bootstrap.proof_facts::fact_tree_range"]
-    fn range(tree: &Facts, start: KeyBound, end: KeyBound) -> Cursor;
     #[link_name = "bootstrap.proof_facts::fact_tree_next"]
     fn next(tree: &Facts, cursor: &mut Cursor, reverse: u32) -> Borrowed;
     #[link_name = "bootstrap.proof_facts::fact_tree_merge"]
@@ -86,11 +60,6 @@ unsafe extern "C" {
     fn ordered(left: &Facts, right: &Facts) -> i32;
     #[link_name = "bootstrap.proof_facts::fact_tree_relation"]
     fn related(left: &Facts, right: &Facts, subset: u32) -> u32;
-}
-
-unsafe extern "C" fn keep<F: FnMut(&Fact) -> bool>(context: Slot, key: Borrowed) -> u32 {
-    let predicate = unsafe { &mut *context.cast::<F>() };
-    u32::from(predicate(unsafe { &*key.cast::<Fact>() }))
 }
 
 impl Facts {
@@ -114,26 +83,8 @@ impl Facts {
         unsafe { insert(self, ptr::from_ref(&key).cast()) != 0 }
     }
 
-    pub(super) fn remove(&mut self, key: &Fact) -> bool {
-        unsafe { remove(self, ptr::from_ref(key).cast()) != 0 }
-    }
-
-    pub(super) fn contains(&self, key: &Fact) -> bool {
-        unsafe { contains(self, ptr::from_ref(key).cast()) != 0 }
-    }
-
-    pub(super) fn retain<F: FnMut(&Fact) -> bool>(&mut self, mut predicate: F) {
-        unsafe { retain(self, ptr::from_mut(&mut predicate).cast(), keep::<F>) }
-    }
-
     pub(super) fn iter(&self) -> Iter<'_> {
         Iter { tree: Some(self), cursor: unsafe { cursor(self) } }
-    }
-
-    pub(super) fn range(&self, bounds: impl RangeBounds<Fact>) -> Iter<'_> {
-        let start = bounds.start_bound().into();
-        let end = bounds.end_bound().into();
-        Iter { tree: Some(self), cursor: unsafe { range(self, start, end) } }
     }
 
     pub(super) fn union<'a>(&'a self, other: &'a Self) -> Merge<'a> {
@@ -222,10 +173,6 @@ pub(super) struct Iter<'a> {
 }
 
 impl<'a> Iter<'a> {
-    pub(super) fn is_empty(&self) -> bool {
-        self.cursor.front == 0
-    }
-
     fn step(&mut self, reverse: bool) -> Option<&'a Fact> {
         let tree = self.tree?;
         // The borrow prevents relocation while a cursor or yielded fact lives.

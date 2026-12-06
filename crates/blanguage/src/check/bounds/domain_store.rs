@@ -22,10 +22,6 @@ struct Cursor {
     back: usize,
 }
 
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum MergeOperation { Union, Intersection }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.proof_facts::domain_tree_copy"]
     fn copy(original: &Domains, output: &mut Domains);
@@ -35,17 +31,10 @@ unsafe extern "C" {
     fn contains(tree: &Domains, key: &IndexDomain) -> u32;
     #[link_name = "bootstrap.proof_facts::domain_tree_contains_range"]
     fn contains_range(tree: &Domains, start: &IndexDomain, end: &IndexDomain) -> u32;
-    #[link_name = "bootstrap.proof_facts::domain_tree_append"]
-    fn append(tree: &mut Domains, incoming: &mut Domains);
-    #[link_name = "bootstrap.proof_facts::domain_tree_retain"]
-    fn retain(tree: &mut Domains, context: Slot, keep: unsafe extern "C" fn(Slot, &IndexDomain) -> u32);
     #[link_name = "bootstrap.proof_facts::domain_tree_cursor"]
     fn cursor(tree: &Domains) -> Cursor;
     #[link_name = "bootstrap.proof_facts::domain_tree_next"]
     fn next(tree: &Domains, cursor: &mut Cursor, reverse: u32) -> *const IndexDomain;
-    #[link_name = "bootstrap.proof_facts::domain_tree_merge"]
-    fn merge(left: &Domains, right: &Domains, left_position: &mut Cursor, right_position: &mut Cursor,
-             operation: MergeOperation) -> *const IndexDomain;
     #[link_name = "bootstrap.proof_facts::domain_tree_compare"]
     fn compare(left: &Domains, right: &Domains) -> i32;
 }
@@ -75,29 +64,10 @@ impl Domains {
         unsafe { contains_range(self, start, end) != 0 }
     }
 
-    pub(in crate::check) fn append(&mut self, other: &mut Self) {
-        unsafe { append(self, other) }
-    }
-
-    pub(in crate::check) fn retain<F: FnMut(&IndexDomain) -> bool>(&mut self, mut keep: F) {
-        unsafe extern "C" fn accept<F: FnMut(&IndexDomain) -> bool>(context: Slot, domain: &IndexDomain) -> u32 {
-            let keep = unsafe { &mut *context.cast::<F>() };
-            u32::from(keep(domain))
-        }
-        unsafe { retain(self, contracts::slot(&mut keep), accept::<F>) }
-    }
-
     pub(in crate::check) fn iter(&self) -> Iter<'_> {
         Iter { tree: Some(self), position: unsafe { cursor(self) } }
     }
 
-    pub(in crate::check) fn union<'a>(&'a self, other: &'a Self) -> Merge<'a> {
-        Merge::new(self, other, MergeOperation::Union)
-    }
-
-    pub(in crate::check) fn intersection<'a>(&'a self, other: &'a Self) -> Merge<'a> {
-        Merge::new(self, other, MergeOperation::Intersection)
-    }
 }
 
 impl Default for Domains {
@@ -205,24 +175,5 @@ impl IntoIterator for Domains {
     fn into_iter(self) -> Self::IntoIter {
         let position = unsafe { cursor(&self) };
         IntoIter { tree: self, position }
-    }
-}
-
-pub(in crate::check) struct Merge<'a> {
-    left: &'a Domains,
-    right: &'a Domains,
-    positions: [Cursor; 2],
-    operation: MergeOperation,
-}
-impl<'a> Merge<'a> {
-    fn new(left: &'a Domains, right: &'a Domains, operation: MergeOperation) -> Self {
-        Self { left, right, positions: unsafe { [cursor(left), cursor(right)] }, operation }
-    }
-}
-impl<'a> Iterator for Merge<'a> {
-    type Item = &'a IndexDomain;
-    fn next(&mut self) -> Option<Self::Item> {
-        let [left, right] = &mut self.positions;
-        unsafe { merge(self.left, self.right, left, right, self.operation).as_ref() }
     }
 }

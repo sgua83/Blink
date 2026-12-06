@@ -53,22 +53,6 @@ extern "C" void origin_list_truncate(address list,usize length) on cpu {
     unsafe_position<OrderedTree>(list).count=min(length,unsafe_position<OrderedTree>(list).count);
 }
 
-extern "C" void origin_list_retain(address list,address context,cfn<u32,address,address> accept) on cpu
-    requires nonzero(accept) {
-    OrderedTree input=unsafe_position<OrderedTree>(list);
-    usize write=0u64;
-    usize read=0u64;
-    while(read<input.count){
-        address source=origin_at(input.records,read);
-        if(accept(context,source)!=0){
-            if(write!=read){RtlMoveMemory(origin_at(input.records,write),source,size_of<IdentityKey>());}
-            write+=1u64;
-        }
-        read+=1u64;
-    }
-    unsafe_position<OrderedTree>(list).count=write;
-}
-
 address origin_row(address rows,usize index) on cpu {
     return unsafe_address(address_bits(unsafe_position<OrderedTree>(rows).records)+index*size_of<OrderedTree>());
 }

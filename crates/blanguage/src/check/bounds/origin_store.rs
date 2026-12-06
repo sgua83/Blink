@@ -1,6 +1,6 @@
 use super::ValueIdentity;
 use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
-use std::{cmp::Ordering, ffi::c_void, mem::{self, ManuallyDrop}, ops::{Deref, DerefMut}, ptr, slice};
+use std::{cmp::Ordering, mem::{self, ManuallyDrop}, ops::{Deref, DerefMut}, ptr, slice};
 
 /// The native list preserves source order, including the primary origin and repetitions.
 #[repr(C)]
@@ -32,11 +32,6 @@ unsafe extern "C" {
     fn copy_list(source: &OriginList, output: &mut OriginList);
     #[link_name = "bootstrap.proof_origins::origin_list_promote"]
     fn promote(list: &mut OriginList, identity: &ValueIdentity);
-    #[link_name = "bootstrap.proof_origins::origin_list_truncate"]
-    fn truncate(list: &mut OriginList, length: usize);
-    #[link_name = "bootstrap.proof_origins::origin_list_retain"]
-    fn retain(list: &mut OriginList, context: *mut c_void,
-              accept: unsafe extern "C" fn(*mut c_void, &ValueIdentity) -> u32);
     #[link_name = "bootstrap.proof_origins::origin_rows_push"]
     fn push_row(rows: &mut OriginRows, list: &mut OriginList);
     #[link_name = "bootstrap.proof_origins::origin_rows_bind_registers"]
@@ -65,23 +60,6 @@ impl OriginList {
         unsafe { promote(self, &identity); }
     }
 
-    pub(in crate::check) fn truncate(&mut self, length: usize) {
-        unsafe { truncate(self, length) }
-    }
-
-    pub(in crate::check) fn clear(&mut self) {
-        self.truncate(0);
-    }
-
-    pub(in crate::check) fn retain<F: FnMut(&ValueIdentity) -> bool>(&mut self, mut keep: F) {
-        unsafe extern "C" fn accept<F: FnMut(&ValueIdentity) -> bool>(
-            context: *mut c_void, identity: &ValueIdentity,
-        ) -> u32 {
-            let keep = unsafe { &mut *context.cast::<F>() };
-            u32::from(keep(identity))
-        }
-        unsafe { retain(self, ptr::from_mut(&mut keep).cast(), accept::<F>); }
-    }
 }
 
 #[repr(u32)]
