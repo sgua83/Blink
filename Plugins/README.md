@@ -7,9 +7,8 @@ Blink plugins are organized around independently usable functions with their own
 | [BLinker](BLinker/plugin.blplugin) | Links compiled objects and builds native archives | Open source | Windows x64 |
 | [BConditionEval](compiler/BConditionEval/plugin.blplugin) | Evaluates conditions during compilation on authorized GPU devices | Open source | Vulkan |
 | [BRuntime](runtime/BRuntime/plugin.blplugin) | Provides the execution runtime and Windows system library inputs for native linking | Open source | Windows x64 |
-| [DomainBuild](DomainBuild/README.md) | Distributed compilation | Closed source | Planned |
-| [DomainCompute](DomainCompute/README.md) | Distributed native execution | Closed source | Planned |
-| [DomainFoundation](DomainFoundation/README.md) | Integration of the shared BLCluster, BLNode, Supervisor and Admin | Closed source | Planned |
+| [BDomainBuild](domain/BDomainBuild/README.md) | Distributed builds and compiled artifact delivery | Closed source | Planned |
+| [BDomainCompute](domain/BDomainCompute/README.md) | Distributed native execution | Closed source | Planned |
 
 
 Plugin names start with `B`. The declaration, installation directory, and dependency references use the same name.
@@ -38,7 +37,7 @@ BVector ships the B module archive for B callers, `VectorDot.dll` with its gener
 
 ## Domain plugins
 
-Closed plugin directories contain public documentation and released binaries. Platform artifacts use `Binaries/<os>-<architecture>`. Distribution terms accompany each released closed package. Windows x64 is the current base toolchain target. Domain plugin binaries have not been released.
+The `Plugins/domain/` directories hold public documentation and released domain plugin binaries. The host programs and machine maintenance services follow their own deployment lifecycle. Platform artifacts use `Binaries/<os>-<architecture>`. Distribution terms accompany each released closed package. Windows x64 is the current base toolchain target. Domain plugin binaries have not been released.
 
 | Target directory | Native artifacts | Support |
 |---|---|---|
