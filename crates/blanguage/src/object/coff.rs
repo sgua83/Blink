@@ -1326,7 +1326,9 @@ impl<'input, Bytes: super::ReadSection> ObjectOwner<'_, 'input, Bytes> {
             SectionData::ZeroFill(zero_fill)
         };
         owner.sections.push(Section {
-            associated: Vec::new(), layout: None, name: unsafe { validated_text(name) }.to_owned(),
+            associated: Vec::new(), name: unsafe { validated_text(name) }.to_owned(),
+            #[cfg(feature = "compiler")]
+            layout: None,
             bytes, flags: flags as u32, relocations: Vec::new(),
         });
     }
@@ -1460,6 +1462,7 @@ impl Reader<'_, super::ObjectBytes> {
     }
 }
 
+#[cfg(feature = "compiler")]
 pub(super) mod facts;
 
 pub(super) mod stack_report {

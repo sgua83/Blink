@@ -18,10 +18,34 @@ pub(crate) const MODULE_RUNTIME_SYMBOLS: &[&str] = &[
     "blink_task_wait",
 ];
 #[cfg(feature = "compiler")]
-pub(crate) use build_artifact::{BuildImageStatus, ByteField, decode_build_image};
+pub(crate) use build_artifact::{ByteField, decode_build_image};
+
+#[cfg(feature = "linker")]
+#[repr(u32)]
+#[expect(dead_code, reason = "the B decoder produces every status")]
+pub(crate) enum BuildImageStatus {
+    Read = 0,
+    Unsupported = 1,
+    Truncated = 2,
+    Trailing = 3,
+}
+
+#[cfg(feature = "linker")]
+impl BuildImageStatus {
+    pub(crate) fn is_build_image(self) -> std::io::Result<bool> {
+        match self {
+            Self::Read => Ok(true),
+            Self::Unsupported => Ok(false),
+            Self::Truncated => Err(std::io::Error::other("模块接口被截断")),
+            Self::Trailing => Err(std::io::Error::other("模块接口有未消费内容")),
+        }
+    }
+}
 
 #[cfg(feature = "compiler")]
 mod build_artifact {
+    use super::BuildImageStatus;
+
     #[repr(C)]
     pub(crate) struct ByteField {
         pub(crate) bytes: *const u8,
@@ -31,26 +55,6 @@ mod build_artifact {
     impl From<&[u8]> for ByteField {
         fn from(bytes: &[u8]) -> Self {
             Self { bytes: bytes.as_ptr(), length: bytes.len() }
-        }
-    }
-
-    #[repr(u32)]
-    #[expect(dead_code, reason = "the B decoder produces every status")]
-    pub(crate) enum BuildImageStatus {
-        Read = 0,
-        Unsupported = 1,
-        Truncated = 2,
-        Trailing = 3,
-    }
-
-    impl BuildImageStatus {
-        pub(crate) fn is_build_image(self) -> std::io::Result<bool> {
-            match self {
-                Self::Read => Ok(true),
-                Self::Unsupported => Ok(false),
-                Self::Truncated => Err(std::io::Error::other("模块接口被截断")),
-                Self::Trailing => Err(std::io::Error::other("模块接口有未消费内容")),
-            }
         }
     }
 

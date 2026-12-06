@@ -326,6 +326,7 @@ impl<'a, Payload> Context<'a, Payload> {
                         bytes: section.bytes.as_ref().map(borrowed),
                         flags: section.flags,
                         associated: Vec::new(),
+                        #[cfg(feature = "compiler")]
                         layout: None,
                         relocations,
                     })

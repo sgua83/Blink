@@ -1009,7 +1009,9 @@ unsafe extern "C" fn resource_section(context: *mut c_void, name: ImportBytes, s
     let destination = bytes.as_mut_ptr();
     output.sections.push(Section::initialized(Section {
         name: unsafe { name.text() }.to_owned(), bytes, flags, associated: Vec::new(),
-        layout: None, relocations: Vec::new(),
+        #[cfg(feature = "compiler")]
+        layout: None,
+        relocations: Vec::new(),
     }));
     destination
 }
