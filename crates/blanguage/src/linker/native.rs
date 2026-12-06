@@ -1,6 +1,6 @@
 //! 原始CPU映像只消费原链接器已选择的COFF，不产生函数代码。
 use super::{Inputs, Result, RootBindings, Roots, Source, combine_module, selection::select};
-use crate::{names::ModuleName, native::ModuleCode, object::{Input, LinkSectionBytes}};
+use crate::{native::{ModuleCode, ModuleName}, object::{Input, LinkSectionBytes}};
 pub(crate) fn modules<'object>(
     inputs: Vec<Input>, borrowed: impl IntoIterator<Item = &'object crate::object::Object>,
     roots: &RootBindings<'_>, local: &[ModuleName<'_>], types: u32, programs: u32,

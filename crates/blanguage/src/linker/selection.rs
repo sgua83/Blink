@@ -1,7 +1,7 @@
 //! B owns this link's definition tree, section queue, resource closure and remapping.
 //! Rust keeps the original objects/libraries and only hands their current borrowed views across the synchronous call.
 use super::{EntryPlan, EntryProduct, Inputs, LibraryBinding, Result, Roots, Selected, Selection, Source, resource_object};
-use crate::{names::ModuleName, object::{self, Object, Kind, Target, Library, ReadSection}};
+use crate::{native::ModuleName, object::{self, Object, Kind, Target, Library, ReadSection}};
 use super::{ImportBytes as Bytes, ResourceLocal as LocalView, ResourceRuntime as RuntimeView};
 use std::{ffi::c_void, marker::PhantomData};
 #[derive(Clone,Copy)]#[repr(C)]
@@ -398,7 +398,7 @@ pub(super) fn select<'a, Payload: ReadSection>(
         Roots::Symbols(roots, types, programs) => (1, u64::from(types), u64::from(programs), roots.rows, roots.count, false),
     };
     let mut context=Context::new(inputs, stack_output, native_mode != 0);
-    let params=Params{native_mode,types,programs,roots,root_count,runtime_library:Bytes::new(crate::application::RUNTIME_LIBRARY)};
+    let params=Params{native_mode,types,programs,roots,root_count,runtime_library:Bytes::new(crate::resource::RUNTIME_LIBRARY)};
     let input=context.view();
     let result=unsafe{choose(input,params,std::ptr::from_mut(&mut context).cast(), extract::<Payload>, native_archive::<Payload>, binding::<Payload>)};
     match result.error{

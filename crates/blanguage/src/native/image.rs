@@ -1,8 +1,6 @@
 //! 已编译CPU映像与范围ABI；编译器和执行器共享同一份代码及布局。
 use crate::ir::{ExecutionPlan,Scalar};
-#[cfg(feature = "compiler")]
-use crate::names::Bytes;
-#[cfg(feature = "compiler")]
+use crate::codec::contracts::Bytes;
 use std::{ffi::c_void, marker::PhantomData};
 
 /// CPU范围入口的同一绑定表：原地址和实际记录步长。纹理槽只消费地址。
@@ -400,24 +398,21 @@ pub enum RegionKind {
     Literal,
 }
 
-#[cfg(feature = "compiler")]
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub(crate) struct ModuleName<'a>(Bytes, PhantomData<&'a str>);
 
-#[cfg(feature = "compiler")]
 impl<'a> ModuleName<'a> {
     fn new(value: &'a str) -> Self {
-        Self(Bytes::new(value), PhantomData)
+        Self(Bytes::of(value), PhantomData)
     }
 
     pub(crate) fn as_str(&self) -> &'a str {
         // The original image owns the UTF-8, and B only reorders these views.
-        unsafe { self.0.text() }
+        unsafe { self.0.as_str() }
     }
 }
 
-#[cfg(feature = "compiler")]
 unsafe extern "C" {
     #[link_name = "bootstrap.names::collect_external_module_names"]
     fn collect_external_module_names(
@@ -429,19 +424,16 @@ unsafe extern "C" {
     fn order_imports(names: *mut Bytes, count: u64) -> u64;
 }
 
-#[cfg(feature = "compiler")]
 unsafe extern "C" fn next_module_reference<'a, I: Iterator<Item = &'a str>>(source: *mut c_void) -> Bytes {
     let references = unsafe { &mut *source.cast::<I>() };
-    references.next().map_or(Bytes::absent(), Bytes::new)
+    references.next().map_or_else(Bytes::default, Bytes::of)
 }
 
-#[cfg(feature = "compiler")]
 unsafe extern "C" fn push_module_reference(output: *mut c_void, name: Bytes) {
     let external = unsafe { &mut *output.cast::<Vec<ModuleName<'_>>>() };
     external.push(ModuleName(name, PhantomData));
 }
 
-#[cfg(feature = "compiler")]
 fn module_names<'a, R: IntoIterator<Item = &'a str>>(
     local: impl IntoIterator<Item = &'a str>, references: R,
 ) -> (Vec<ModuleName<'a>>, Vec<ModuleName<'a>>) {
@@ -463,7 +455,6 @@ fn module_names<'a, R: IntoIterator<Item = &'a str>>(
 }
 
 /// The names borrow existing code. The linker may replace only the assembled module.
-#[cfg(feature = "compiler")]
 pub(crate) struct ModuleLink<'a> {
     pub(crate) local: Vec<ModuleName<'a>>,
     pub(crate) external: Vec<ModuleName<'a>>,
@@ -472,7 +463,6 @@ pub(crate) struct ModuleLink<'a> {
     pub(crate) output: &'a mut Option<super::ModuleCode>,
 }
 
-#[cfg(feature = "compiler")]
 impl<P> ProgramImage<P> {
     pub(crate) fn module_link(&mut self) -> ModuleLink<'_> {
         let resources = self.resources.as_ref();
@@ -490,6 +480,7 @@ impl<P> ProgramImage<P> {
         ModuleLink { local, external, types, programs, output: &mut self.module_code }
     }
 
+    #[cfg(feature = "compiler")]
     fn own_code_mut<'a>(stages: &'a mut [StageCode], functions: &'a mut [(String, NativeCode)]) -> impl Iterator<Item = &'a mut NativeCode> {
         stages.iter_mut().flat_map(|stage| {
             let (initialize, entries): (&mut [NativeCode], [Option<&mut NativeCode>; 3]) = match stage {
@@ -507,6 +498,7 @@ impl<P> ProgramImage<P> {
             initialize.iter_mut().chain(entries.into_iter().flatten())
         }).chain(functions.iter_mut().map(|(_, code)| code))
     }
+    #[cfg(feature = "compiler")]
     pub(crate) fn code_mut(&mut self) -> impl Iterator<Item = &mut NativeCode> {
         Self::own_code_mut(&mut self.stages, &mut self.functions).chain(self.resources.iter_mut()
             .flat_map(|module| &mut module.images)

@@ -1,6 +1,5 @@
 //! The B catalog holds the keys, ordering, and owning locations of native values.
 use crate::{frontend::{Definition, NameResolution}, syntax::wire};
-pub(crate) use crate::native::ModuleName;
 use std::{ffi::c_void, marker::PhantomData, ops::{Deref, Index}, sync::Arc};
 
 #[derive(Clone,Copy)]

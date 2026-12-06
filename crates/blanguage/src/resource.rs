@@ -169,7 +169,6 @@ pub struct Module<C = native::NativeCode> {
     pub images: Vec<Image<TemplateProgram, C>>,
 }
 
-#[cfg(feature = "compiler")]
 impl Module {
     pub(crate) fn entry_link(&mut self) -> Option<native::ModuleLink<'_>> {
         // The selected entry produces one root; module_link visits its nested CPU resources.

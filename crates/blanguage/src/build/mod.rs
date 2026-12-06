@@ -1836,7 +1836,7 @@ fn used_declarations<'a>(world: &'a crate::frontend::World, direct: &'a InputDec
 }
 
 fn referenced_symbols<'a>(link: Option<&ModuleLink<'a>>) -> impl Iterator<Item = &'a str> {
-    link.into_iter().flat_map(|link| link.external.iter().map(crate::names::ModuleName::as_str))
+    link.into_iter().flat_map(|link| link.external.iter().map(crate::native::ModuleName::as_str))
 }
 
 #[doc(hidden)]

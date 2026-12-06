@@ -18,7 +18,7 @@ macro_rules! pod {
 #[derive(Clone,Copy,Default)]
 pub(crate) struct Bytes { pub(crate) data:*const u8,pub(crate) count:usize }
 impl Bytes {
-    fn of(value:&str)->Self { Self { data:value.as_ptr(),count:value.len() } }
+    pub(crate) fn of(value:&str)->Self { Self { data:value.as_ptr(),count:value.len() } }
     pub(crate) unsafe fn as_str<'a>(self)->&'a str {
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data,self.count)) }
     }

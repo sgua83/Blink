@@ -6,8 +6,7 @@ mod imports;
 pub use imports::host_archive;
 pub(crate) mod native;
 use crate::{
-    names::ModuleName,
-    native::{CoffRelocationStatus, ModuleCode, ModuleRelocation, ModuleSection, ModuleTarget},
+    native::{CoffRelocationStatus, ModuleCode, ModuleName, ModuleRelocation, ModuleSection, ModuleTarget},
     object::{Archive, Kind, Relocation, Symbol, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadMode, ReadSection, Section, SectionData, stack},
 };
 use std::{collections::BTreeMap, ffi::c_void, path::Path};

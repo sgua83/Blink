@@ -165,6 +165,11 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     jobs.push(compile("unicode_scalar", "../../library/blink/unicode_scalar.b",
         "../../library", object("unicode_scalar")));
     for (name, dependencies, instances) in [
+        ("names", &[][..], &[
+            "sort_rows<u64>", "sort_rows<u32>", "sort_rows<array<u64,3>>",
+            "sort_rows<array<u64,4>>", "sort_rows<array<u64,5>>", "sort_rows<address>",
+            "sort_rows<array<u32,7>>", "sort_rows<array<f64,6>>",
+        ][..]),
         ("host_file", &["path_core"][..], &[][..]),
         ("plugin_json", &["unicode_scalar"][..], &[
             "equal_ascii<2>", "equal_ascii<3>", "equal_ascii<4>", "equal_ascii<5>",
@@ -392,18 +397,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     "is_token<16>", "is_token<21>",
                 ];
             }
-            if name == "names" {
-                jobs[index].instances = &[
-                    "sort_rows<u64>",
-                    "sort_rows<u32>",
-                    "sort_rows<array<u64,3>>",
-                    "sort_rows<array<u64,4>>",
-                    "sort_rows<array<u64,5>>",
-                    "sort_rows<address>",
-                    "sort_rows<array<u32,7>>",
-                    "sort_rows<array<f64,6>>",
-                ];
-            }
         }
     }
     let mut archives = vec![Archive { output: &value_archive, members: 0..compiler_start }];
@@ -428,7 +421,6 @@ const MODULES: &[&str] = &[
     "ast_storage",
     "parser",
     "source_parse",
-    "names",
     "signatures",
     "type_families",
     "type_layout",
