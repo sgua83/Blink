@@ -771,6 +771,220 @@ macro_rules! projected_record {
 }
 pub(crate) use {native_impl,native_codecs,projected_record};
 
+#[cfg(feature = "linker")]
+pub(crate) mod element_proofs {
+    use super::{Address, Bytes, Native, Read, ReadStatus, Slot, Write, append, input, slot, write_value};
+    use std::{
+        marker::PhantomData,
+        mem::{MaybeUninit, align_of, offset_of, size_of},
+        ptr,
+    };
+
+    // The B table owns its ordered rows, including each initialized proof.
+    #[repr(C)]
+    pub(crate) struct ElementProofs<Proof> {
+        records: Slot,
+        root: usize,
+        count: usize,
+        capacity: usize,
+        owned: PhantomData<Proof>,
+    }
+
+    unsafe impl<Proof: Send> Send for ElementProofs<Proof> {}
+    unsafe impl<Proof: Sync> Sync for ElementProofs<Proof> {}
+
+    impl<Proof> Default for ElementProofs<Proof> {
+        fn default() -> Self {
+            Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0, owned: PhantomData }
+        }
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    pub(crate) struct ElementProofTree {
+        owner: Address,
+        stride: usize,
+        value: usize,
+    }
+
+    #[repr(C)]
+    struct ElementProofRow<Proof> {
+        binding: u64,
+        proof: Proof,
+    }
+
+    #[repr(C)]
+    struct ElementProofCell<Proof> {
+        links: [u64; 4],
+        row: ElementProofRow<Proof>,
+    }
+
+    impl ElementProofTree {
+        pub(crate) fn borrowed<Proof>(owner: &ElementProofs<Proof>) -> Self {
+            Self::new(ptr::from_ref(owner))
+        }
+
+        pub(crate) fn borrowed_mut<Proof>(owner: &mut ElementProofs<Proof>) -> Self {
+            Self::new(ptr::from_mut(owner))
+        }
+
+        fn new<Proof>(owner: *const ElementProofs<Proof>) -> Self {
+            // The B ordered tree allocates and addresses rows using its u64-aligned node layout.
+            const { assert!(align_of::<ElementProofRow<Proof>>() == align_of::<u64>()) };
+            Self {
+                owner: owner.cast(),
+                stride: size_of::<ElementProofCell<Proof>>(),
+                value: offset_of!(ElementProofRow<Proof>, proof),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct ElementProofSlot {
+        row: Slot,
+        created: u32,
+    }
+
+    type Visit = unsafe extern "C" fn(Slot, usize, Address);
+    type Release = unsafe extern "C" fn(Slot);
+    unsafe extern "C" {
+        #[link_name = "bootstrap.element_proofs::element_proof_slot"]
+        fn find(tree: ElementProofTree, binding: usize, create: u32) -> ElementProofSlot;
+        #[link_name = "bootstrap.element_proofs::drop_element_proofs"]
+        fn release(tree: ElementProofTree, drop: Release);
+        #[link_name = "bootstrap.element_proofs::visit_element_proofs"]
+        fn visit(tree: ElementProofTree, context: Slot, visitor: Visit);
+        #[link_name = "bootstrap.element_proofs::write_element_proofs"]
+        fn write(tree: ElementProofTree, output: Slot, proof: Write,
+            append: unsafe extern "C" fn(Slot, *const u8, usize));
+        #[link_name = "bootstrap.element_proofs::read_element_proofs"]
+        fn read(tree: ElementProofTree, input: Bytes, position: *mut usize, context: Slot,
+            scratch: Slot, size: usize, proof: Read, drop: Release) -> ReadStatus;
+    }
+
+    unsafe extern "C" fn release_proof<Proof>(proof: Slot) {
+        unsafe { proof.cast::<Proof>().drop_in_place() };
+    }
+
+    unsafe extern "C" fn read_proof<Proof: Native>(context: Slot, scratch: Slot) -> ReadStatus {
+        let mut proof = Proof::empty();
+        let status = unsafe { Proof::read(context, &mut proof) };
+        if status == ReadStatus::Success {
+            unsafe { scratch.cast::<Proof>().write(proof) };
+        }
+        status
+    }
+
+    impl<Proof> ElementProofs<Proof> {
+        pub(crate) fn get(&self, binding: &usize) -> Option<&Proof> {
+            let row = unsafe { find(ElementProofTree::borrowed(self), *binding, 0) }.row;
+            unsafe { row.cast::<ElementProofRow<Proof>>().as_ref() }.map(|row| &row.proof)
+        }
+
+        fn insert(&mut self, binding: usize, value: Proof) {
+            let found = unsafe { find(ElementProofTree::borrowed_mut(self), binding, 1) };
+            let row = found.row.cast::<ElementProofRow<Proof>>();
+            unsafe {
+                let proof = ptr::addr_of_mut!((*row).proof);
+                if found.created == 0 {
+                    *proof = value;
+                } else {
+                    proof.write(value);
+                }
+            }
+        }
+
+        pub(crate) unsafe fn visit(&self, context: Slot, visitor: Visit) {
+            unsafe { visit(ElementProofTree::borrowed(self), context, visitor) };
+        }
+    }
+
+    impl<Proof: Clone> Clone for ElementProofs<Proof> {
+        fn clone(&self) -> Self {
+            unsafe extern "C" fn copy_to<Proof: Clone>(out: Slot, binding: usize, proof: Address) {
+                let copied = unsafe { &*proof.cast::<Proof>() }.clone();
+                unsafe { &mut *out.cast::<ElementProofs<Proof>>() }.insert(binding, copied);
+            }
+            let mut output = Self::default();
+            unsafe { self.visit(slot(&mut output), copy_to::<Proof>) };
+            output
+        }
+    }
+
+    impl<Proof: Native> Native for ElementProofs<Proof> {
+        fn empty() -> Self { Self::default() }
+
+        unsafe fn write(&self, output: Slot) {
+            unsafe { write(ElementProofTree::borrowed(self), output, write_value::<Proof>, append) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let mut scratch = MaybeUninit::<Proof>::uninit();
+            let (input, position) = unsafe { input(context) };
+            unsafe {
+                read(ElementProofTree::borrowed_mut(output), input, position, context,
+                    scratch.as_mut_ptr().cast(), size_of::<Proof>(), read_proof::<Proof>,
+                    release_proof::<Proof>)
+            }
+        }
+    }
+
+    impl<Proof> Drop for ElementProofs<Proof> {
+        fn drop(&mut self) {
+            unsafe { release(ElementProofTree::borrowed_mut(self), release_proof::<Proof>) };
+        }
+    }
+}
+
+#[cfg(feature = "linker")]
+pub(crate) mod domain {
+    use super::element_proofs::ElementProofs;
+    use crate::{ast::Target, ir::*};
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Output {
+        pub binding: usize,
+        pub domain: Option<usize>,
+        pub words: Vec<u32>,
+    }
+    #[derive(Clone)]
+    pub(crate) struct Interface<Proof> {
+        pub instance: String,
+        pub target: Target,
+        pub buffers: Vec<Buffer>,
+        pub textures: Vec<TextureBinding>,
+        pub write_regions: std::collections::BTreeMap<usize, std::collections::BTreeSet<(u32, u32)>>,
+        pub uniforms: Vec<Uniform>,
+        pub length_requirements: Vec<(usize, usize)>,
+        pub element_requirements: Vec<ElementFact>,
+        pub prefix_guarantees: Vec<PrefixRelation>,
+        pub outputs: Vec<Output>,
+        pub elements: ElementProofs<Proof>,
+    }
+
+    crate::codec::contracts::projected_record!(Output,
+        "bootstrap.contract_codec::contract_write_domain_output", "bootstrap.contract_codec::contract_read_domain_output", {
+            binding: usize,
+            domain: Option<usize>,
+            words: Vec<u32>,
+        });
+
+    crate::codec::contracts::projected_record!(@ [Proof], Interface<Proof>,
+        "bootstrap.contract_codec::contract_write_domain_interface", "bootstrap.contract_codec::contract_read_domain_interface", {
+            instance: String,
+            target: Target,
+            buffers: Vec<Buffer>,
+            textures: Vec<TextureBinding>,
+            write_regions: std::collections::BTreeMap<usize, std::collections::BTreeSet<(u32, u32)>>,
+            uniforms: Vec<Uniform>,
+            length_requirements: Vec<(usize, usize)>,
+            element_requirements: Vec<ElementFact>,
+            prefix_guarantees: Vec<PrefixRelation>,
+            outputs: Vec<Output>,
+            elements: ElementProofs<Proof>,
+        }, {});
+}
+
 
 #[cfg(feature = "linker")]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]

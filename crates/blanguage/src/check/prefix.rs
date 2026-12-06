@@ -1,6 +1,10 @@
 //! 函数类型作用域持有域关系与真实完成效果；模块只交接原输入／输出能力。
 use super::bounds::ProofFieldHost;
 use super::*;
+use crate::codec::contracts::element_proofs::ElementProofs as CompiledElementProofs;
+pub(super) use crate::codec::contracts::element_proofs::ElementProofTree;
+pub(crate) type ElementProofs = CompiledElementProofs<bounds::Proof>;
+
 use std::borrow::Cow;
 use std::ffi::c_void;
 
@@ -90,63 +94,10 @@ impl Drop for Scopes {
 }
 
 #[repr(C)]
-#[derive(Default)]
-pub(crate) struct ElementProofs {
-    records: *mut c_void,
-    root: usize,
-    count: usize,
-    capacity: usize,
-}
-
-// B owns the ordered slots. Each payload is a unique Proof and follows the
-// same borrow duration as the original element map.
-unsafe impl Send for ElementProofs where bounds::Proof: Send {}
-unsafe impl Sync for ElementProofs where bounds::Proof: Sync {}
-
-#[derive(Default)]
-#[repr(C)]
-pub(super) struct ElementProofTree { owner: *const c_void, stride: usize, value: usize }
-
-impl ElementProofTree {
-    pub(super) fn borrowed_mut(owner: &mut ElementProofs) -> Self {
-        Self::new(std::ptr::from_mut(owner))
-    }
-
-    fn new(owner: *const ElementProofs) -> Self {
-        Self { owner: owner.cast(), stride: std::mem::size_of::<ElementProofCell>(),
-            value: std::mem::offset_of!(ElementProofRow, proof) }
-    }
-}
-
-#[repr(C)]
-struct ElementProofRow { binding: u64, proof: bounds::Proof }
-
-#[repr(C)]
-struct ElementProofCell { links: [u64; 4], row: ElementProofRow }
-
-#[repr(C)]
-struct ElementProofSlot { row: *mut ElementProofRow, created: u32 }
-
-#[repr(C)]
 struct ElementComponentSpan { word: u32, bytes: u32 }
 
 #[repr(C)]
 struct ElementWriteSpan { first: u32, last: u32 }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.element_proofs::element_proof_slot"]
-    fn element_proof_slot(tree: ElementProofTree, binding: u64, create: u32) -> ElementProofSlot;
-    #[link_name = "bootstrap.element_proofs::drop_element_proofs"]
-    fn drop_element_proofs(tree: ElementProofTree, drop: unsafe extern "C" fn(*mut bounds::Proof));
-    #[link_name = "bootstrap.element_proofs::visit_element_proofs"]
-    fn visit_element_proofs(tree: ElementProofTree, context: *mut c_void,
-        visit: unsafe extern "C" fn(*mut c_void, usize, *const bounds::Proof));
-
-}
-
-unsafe extern "C" fn release_element_proof(proof: *mut bounds::Proof) {
-    unsafe { std::ptr::drop_in_place(proof) };
-}
 
 unsafe extern "C" fn element_component(layout: *const Ty, index: usize) -> ElementComponentSpan {
     let (scalar, word) = unsafe { &*layout }.components[index];
@@ -184,104 +135,6 @@ unsafe extern "C" {
         host: ProofFieldHost);
 }
 
-impl ElementProofs {
-    pub(super) fn get(&self, binding: &usize) -> Option<&bounds::Proof> {
-        let tree = ElementProofTree::new(std::ptr::from_ref(self));
-        unsafe { element_proof_slot(tree, *binding as u64, 0).row.as_ref() }.map(|row| &row.proof)
-    }
-
-    fn entry(&mut self, binding: usize) -> ElementProofSlot {
-        let tree = ElementProofTree::new(std::ptr::from_mut(self));
-        unsafe { element_proof_slot(tree, binding as u64, 1) }
-    }
-
-    fn insert(&mut self, binding: usize, value: bounds::Proof) {
-        let slot = self.entry(binding);
-        unsafe {
-            let proof = std::ptr::addr_of_mut!((*slot.row).proof);
-            if slot.created != 0 {
-                proof.write(value);
-            } else {
-                *proof = value;
-            }
-        }
-    }
-
-    unsafe fn visit(&self, context: *mut c_void, visit: unsafe extern "C" fn(*mut c_void, usize, *const bounds::Proof)) {
-        let tree = ElementProofTree::new(std::ptr::from_ref(self));
-        unsafe { visit_element_proofs(tree, context, visit) };
-    }
-}
-
-impl Clone for ElementProofs {
-    fn clone(&self) -> Self {
-        unsafe extern "C" fn copy_to(output: *mut c_void, binding: usize, proof: *const bounds::Proof) {
-            unsafe { &mut *output.cast::<ElementProofs>() }.insert(binding, unsafe { &*proof }.clone());
-        }
-        let mut result = Self::default();
-        unsafe { self.visit(std::ptr::from_mut(&mut result).cast(), copy_to) };
-        result
-    }
-}
-
-impl crate::codec::contracts::Native for ElementProofs {
-    fn empty() -> Self { Self::default() }
-
-    unsafe fn write(&self, output: *mut c_void) {
-        use crate::codec::contracts as wire;
-        unsafe extern "C" {
-            #[link_name = "bootstrap.element_proofs::write_element_proofs"]
-            fn write(
-                tree: ElementProofTree, output: wire::Slot, proof: wire::Write,
-                append: unsafe extern "C" fn(wire::Slot, *const u8, usize),
-            );
-        }
-        let tree = ElementProofTree::new(std::ptr::from_ref(self));
-        unsafe { write(tree, output, wire::write_value::<bounds::Proof>, wire::append) };
-    }
-
-    unsafe fn read(context: *mut c_void, output: &mut Self) -> crate::codec::ReadStatus {
-        use crate::codec::{ReadStatus, contracts as wire};
-        use std::mem::{MaybeUninit, size_of};
-
-        unsafe extern "C" fn read_proof(context: wire::Slot, scratch: wire::Slot) -> ReadStatus {
-            let mut proof = <bounds::Proof as wire::Native>::empty();
-            let status = unsafe { wire::Native::read(context, &mut proof) };
-            if status == ReadStatus::Success {
-                unsafe { scratch.cast::<bounds::Proof>().write(proof) };
-            }
-            status
-        }
-
-        unsafe extern "C" {
-            #[link_name = "bootstrap.element_proofs::read_element_proofs"]
-            fn read(
-                tree: ElementProofTree, input: wire::Bytes, position: *mut usize, context: wire::Slot,
-                scratch: *mut bounds::Proof, size: usize, proof: wire::Read,
-                drop: unsafe extern "C" fn(*mut bounds::Proof),
-            ) -> ReadStatus;
-        }
-
-        // B moves each successfully decoded value into the table before reusing this storage.
-        let mut scratch = MaybeUninit::<bounds::Proof>::uninit();
-        let tree = ElementProofTree::new(std::ptr::from_mut(output));
-        let (input, position) = unsafe { wire::input(context) };
-        unsafe {
-            read(
-                tree, input, position, context, scratch.as_mut_ptr(), size_of::<bounds::Proof>(),
-                read_proof, release_element_proof,
-            )
-        }
-    }
-}
-
-impl Drop for ElementProofs {
-    fn drop(&mut self) {
-        let tree = ElementProofTree::new(std::ptr::from_mut(self));
-        unsafe { drop_element_proofs(tree, release_element_proof) };
-    }
-}
-
 pub(super) struct Facts {
     pub(super) scopes: Scopes,
     pub outputs: Vec<crate::check::compiled_contract::domain::Output>,
@@ -300,7 +153,7 @@ impl Facts {
     }
 
     pub fn written(&mut self, program: &Program, binding: usize, start: u32, end: u32, output: Option<&bounds::Proof>) {
-        let tree = ElementProofTree::new(std::ptr::from_mut(&mut self.elements));
+        let tree = ElementProofTree::borrowed_mut(&mut self.elements);
         let ty = &program.buffers[binding].ty;
         let fresh = output.map_or(std::ptr::null(), std::ptr::from_ref);
         unsafe {
@@ -1171,17 +1024,17 @@ struct ElementPublication<'a> {
     output: Vec<ElementFact>,
 }
 
-unsafe extern "C" fn publish_element_proof(context: *mut c_void, binding: usize, proof: *const bounds::Proof) {
+unsafe extern "C" fn publish_element_proof(context: *mut c_void, binding: usize, proof: *const c_void) {
     let selected = unsafe { &mut *context.cast::<ElementPublication<'_>>() };
     let regions = selected.writes.and_then(|writes| writes.get(&binding));
     if selected.writes.is_some() && regions.is_none() { return; }
     let ty = &selected.program.buffers[binding].ty;
-    append_element_contracts(unsafe { &*proof }, binding, ty, true, regions, &mut selected.output);
+    append_element_contracts(unsafe { &*proof.cast::<bounds::Proof>() }, binding, ty, true, regions, &mut selected.output);
 }
 
 impl Facts {
     pub fn assume_elements(&mut self, program: &Program) {
-        let tree = ElementProofTree::new(std::ptr::from_mut(&mut self.elements));
+        let tree = ElementProofTree::borrowed_mut(&mut self.elements);
         let required = &program.element_requirements;
         unsafe {
             assume_element_contracts(tree, required.as_ptr(), required.len(), ElementContractInput::new(program));
@@ -1195,7 +1048,7 @@ impl Facts {
         canonical_elements(publication.output)
     }
     pub fn prove_elements(&self, program: &Program, required: &[ElementFact], source: &Source, span: Span) -> Result<()> {
-        let tree = ElementProofTree::new(std::ptr::from_ref(&self.elements));
+        let tree = ElementProofTree::borrowed(&self.elements);
         let accepted = unsafe {
             prove_element_contracts(tree, required.as_ptr(), required.len(), ElementContractInput::new(program),
                 element_same_length)
