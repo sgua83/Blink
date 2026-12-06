@@ -33,10 +33,10 @@ pub(crate) fn encode<T: Native>(value: &T, writer: &mut Writer) {
     unsafe { value.write(slot(writer)) }
 }
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 pub(crate) type ReleaseRelation = unsafe extern "C" fn(Address);
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 #[derive(Default)]
 #[repr(C)]
 struct RelationRows {
@@ -46,20 +46,20 @@ struct RelationRows {
     capacity: u64,
 }
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 #[derive(Default)]
 pub(crate) struct Relations<const INDEXED: bool> {
     rows: RelationRows,
     release: Option<ReleaseRelation>,
 }
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 pub(crate) type EncodedRelations = Relations<true>;
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 pub(crate) type DecodedRelations = Relations<false>;
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 impl<const INDEXED: bool> Relations<INDEXED> {
     pub(crate) fn writable(&mut self, release: ReleaseRelation) -> Slot {
         self.release = Some(release);
@@ -77,20 +77,20 @@ impl<const INDEXED: bool> Relations<INDEXED> {
     }
 }
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 impl<const INDEXED: bool> Drop for Relations<INDEXED> {
     fn drop(&mut self) {
         self.clear();
     }
 }
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 pub(crate) unsafe fn encoded_relations(output: Slot, release: ReleaseRelation) -> Slot {
     let relations = unsafe { &mut *ptr::addr_of_mut!((*output.cast::<Writer>()).1) };
     relations.writable(release)
 }
 
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 pub(crate) use reading::decoded_relations;
 
 pub(crate) fn decode<T: Native>(reader: &mut Reader<'_>) -> Result<T> {
@@ -773,7 +773,6 @@ pub(crate) use {native_impl,native_codecs,projected_record};
 
 
 #[cfg(feature = "linker")]
-/// Resource paths encoded in compiled objects, shared by the producer and its linker consumer.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TaskProjection {
     Returned(usize, Option<crate::compiled_facts::ValueIdentity>),
@@ -782,8 +781,10 @@ pub(crate) enum TaskProjection {
     Initialized(Vec<Option<crate::compiled_facts::ValueIdentity>>),
 }
 
+#[cfg(feature = "linker")]
 crate::codec::contracts::codec!(TaskProjection);
 
+#[cfg(feature = "linker")]
 const _: () = {
     use crate::compiled_facts::ValueIdentity;
     use crate::codec::ReadStatus;
@@ -1004,6 +1005,8 @@ const _: () = {
     }
 };
 
+#[cfg(feature = "linker")]
+/// Resource paths encoded in compiled objects, shared by the producer and its linker consumer.
 pub(crate) mod resources {
     use crate::compiled_facts::Selector;
 

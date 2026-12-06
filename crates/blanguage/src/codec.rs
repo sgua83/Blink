@@ -1,12 +1,12 @@
 //! 模块产物的接口编码。该字节合同随实际定义／引用交给对象与链接器。
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 use contracts::{DecodedRelations, EncodedRelations};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
 pub(crate) struct Writer(
     pub Vec<u8>,
-    #[cfg(feature = "compiler")]
+    #[cfg(feature = "linker")]
     EncodedRelations,
 );
 
@@ -14,14 +14,14 @@ impl Writer {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self(
             bytes,
-            #[cfg(feature = "compiler")]
+            #[cfg(feature = "linker")]
             EncodedRelations::default(),
         )
     }
 
     pub(crate) fn clear(&mut self) {
         self.0.clear();
-        #[cfg(feature = "compiler")]
+        #[cfg(feature = "linker")]
         self.1.clear();
     }
 }
@@ -29,7 +29,7 @@ impl Writer {
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
-    #[cfg(feature = "compiler")]
+    #[cfg(feature = "linker")]
     relations: DecodedRelations,
 }
 impl<'a> Reader<'a> {
@@ -37,7 +37,7 @@ impl<'a> Reader<'a> {
         Self {
             bytes,
             position: 0,
-            #[cfg(feature = "compiler")]
+            #[cfg(feature = "linker")]
             relations: DecodedRelations::default(),
         }
     }
