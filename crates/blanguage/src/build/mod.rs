@@ -1320,6 +1320,7 @@ use crate::resource::{BuildImageStatus, ByteField, decode_build_image as decode}
 use crate::{Compiler, ExecutableProgram, TemplateProgram, ast::Target, object::Object, resource, source_path};
 use inputs::{Capture, CapturedUnit, ProviderInterface};
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, c_void},
     io::{self, ErrorKind},
     marker::PhantomData,
@@ -1389,18 +1390,18 @@ impl crate::Compiler {
         &self, path: &Path, root: &Path, entry: &str, target: Target, output: &Path,
         dependencies: Vec<crate::object::Input>,
     ) -> Result<Compilation> {
-        self.execute(|worker| {
+        let (prepared, dependencies) = self.execute(move |worker| -> Result<_> {
             let prepared = prepare_entry(worker, path, root, entry, target,
                 EntryOutput::Directory(output), || {
                     if dependencies.is_empty() { return Ok(None); }
                     crate::module::Imports::inputs(&dependencies).map(Some)
                 }, None, None)?;
-            prepared.complete(dependencies, std::iter::empty())
-        })
-            .map_err(|error| match error {
-                crate::parallel::Error::Work(error) => error,
-                crate::parallel::Error::Resource(error) => Box::new(error) as Box<dyn std::error::Error + Send + Sync>,
-            })
+            Ok((prepared, dependencies))
+        }).map_err(|error| match error {
+            crate::parallel::Error::Work(error) => error,
+            crate::parallel::Error::Resource(error) => Box::new(error) as Box<dyn std::error::Error + Send + Sync>,
+        })?;
+        prepared.complete(dependencies, std::iter::empty())
     }
 }
 struct Artifact<'a> {
@@ -1533,7 +1534,7 @@ struct EntryCode {
 
 struct PreparedEntry {
     code: EntryCode,
-    declarations: Arc<crate::Declarations>,
+    contracts: BTreeMap<String, Vec<u8>>,
     artifact: PathBuf,
     replace_existing: bool,
     reused: bool,
@@ -1543,7 +1544,9 @@ impl PreparedEntry {
     fn complete<'object>(mut self, inputs: Vec<crate::object::Input>,
         borrowed: impl ExactSizeIterator<Item = &'object crate::object::Object>) -> Result<Compilation> {
         let changed = if (!inputs.is_empty() || borrowed.len() != 0) && let Some(link) = entry_link(&mut self.code.image) {
-            link_entry(link, inputs, borrowed, &self.declarations)?
+            crate::native::program::link_inputs(link, inputs, borrowed, |names| {
+                crate::linker::bind_root_contracts(names, |name| self.contracts.get(name).map(Vec::as_slice))
+            }).map_err(io::Error::other)?
         } else {
             false
         };
@@ -1625,7 +1628,13 @@ fn prepare_entry(
             Ok(EntryCode { image, identity: ArtifactIdentity::Captured(identity) })
         },
     )?;
-    Ok(PreparedEntry { code, declarations: world.declarations.clone(), artifact, replace_existing, reused })
+    let mut code = code;
+    let link = entry_link(&mut code.image);
+    let contracts = referenced_symbols(link.as_ref()).filter_map(|symbol| {
+        world.declarations.compiled_function(symbol)
+            .map(|(_, _, bytes)| (symbol.to_owned(), bytes.to_vec()))
+    }).collect();
+    Ok(PreparedEntry { code, contracts, artifact, replace_existing, reused })
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1817,17 +1826,6 @@ fn entry_link(image: &mut resource::Module) -> Option<ModuleLink<'_>> {
 
 fn referenced_symbols<'a>(link: Option<&ModuleLink<'a>>) -> impl Iterator<Item = &'a str> {
     link.into_iter().flat_map(|link| link.external.iter().map(crate::names::ModuleName::as_str))
-}
-
-fn link_entry<'object>(
-    link: ModuleLink<'_>, inputs: Vec<crate::object::Input>,
-    borrowed: impl IntoIterator<Item = &'object crate::object::Object>, declarations: &crate::Declarations,
-) -> std::io::Result<bool> {
-    crate::native::program::link_inputs(link, inputs, borrowed, |names| {
-        crate::linker::bind_root_contracts(names, |name| {
-            declarations.compiled_function(name).map(|(_, _, contract)| contract)
-        })
-    }).map_err(std::io::Error::other)
 }
 
 #[doc(hidden)]

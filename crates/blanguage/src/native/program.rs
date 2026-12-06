@@ -58,19 +58,13 @@ impl crate::Compiler {
         &self, program: P, inputs: Vec<crate::object::Input>,
     ) -> Result<ProgramImage<P>, String> {
         let source = &*program;
-        self.execute(|worker| {
-            let mut image = compile_in(worker, source)?;
-            let link = image.module_link();
-            link_inputs(link, inputs, std::iter::empty(), |names| {
-                crate::linker::bind_root_contracts(names, |name| {
-                    source.imports.get(name).map(Vec::as_slice)
-                })
-            })?;
-            Ok::<_, String>(image)
-        }).map_err(|error| error.to_string()).map(|image| {
-            // The worker compiled the original program borrowed from P.
-            unsafe { image.with_entry_type() }
-        })
+        let mut image = self.execute(|worker| compile_in(worker, source))
+            .map_err(|error| error.to_string())?;
+        link_inputs(image.module_link(), inputs, std::iter::empty(), |names| {
+            crate::linker::bind_root_contracts(names, |name| source.imports.get(name).map(Vec::as_slice))
+        })?;
+        // The worker compiled the original program borrowed from P.
+        Ok(unsafe { image.with_entry_type() })
     }
 }
 
