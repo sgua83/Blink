@@ -66,7 +66,7 @@ impl NativeImports<'_> {
     }
 
     pub(crate) fn append_archive(self, members: Option<&HostMembers<'_>>) -> Result<Vec<u8>> {
-        let runtime = BindingBytes::new(crate::application::RUNTIME_LIBRARY.as_bytes());
+        let runtime = BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes());
         let imports = unsafe { build_members(self.rows, runtime) };
         imports.coff_error.check()?;
         match imports.error {
