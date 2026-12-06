@@ -66,16 +66,16 @@ unsafe extern "C" {
     fn compare_loop_borrow_key(left: *const std::ffi::c_void, right: *const std::ffi::c_void) -> i32;
     #[link_name = "bootstrap.call_arguments::copy_loop_borrow_key"]
     fn copy_loop_borrow_key(source: *const std::ffi::c_void, output: *mut std::ffi::c_void);
-    #[link_name = "bootstrap.call_arguments::clone_borrow_edge_tree"]
+    #[link_name = "bootstrap.borrow_storage::clone_borrow_edge_tree"]
     fn clone_borrow_edge_tree(source: BorrowEdgeGroup, output: &mut OrderedEdgeTree, copy: Option<EdgeKey>);
-    #[link_name = "bootstrap.call_arguments::release_borrow_edge_payload"]
+    #[link_name = "bootstrap.borrow_storage::release_borrow_edge_payload"]
     fn release_borrow_edge_payload(entry: *mut std::ffi::c_void, condition: usize, drop: Option<DropEdgeKey>);
-    #[link_name = "bootstrap.call_arguments::take_borrow_edge"]
+    #[link_name = "bootstrap.borrow_storage::take_borrow_edge"]
     fn take_borrow_edge(group: BorrowEdgeGroup, entry: *mut std::ffi::c_void, drop: Option<DropEdgeKey>)
         -> Option<bounds::Clause>;
-    #[link_name = "bootstrap.call_arguments::release_borrow_edge_tree"]
+    #[link_name = "bootstrap.borrow_storage::release_borrow_edge_tree"]
     fn release_borrow_edge_tree(group: BorrowEdgeGroup, drop: Option<DropEdgeKey>);
-    #[link_name = "bootstrap.call_arguments::release_borrow_edge_tail"]
+    #[link_name = "bootstrap.borrow_storage::release_borrow_edge_tail"]
     fn release_borrow_edge_tail(group: BorrowEdgeGroup, cursor: &mut EdgeCursor, drop: Option<DropEdgeKey>);
 }
 

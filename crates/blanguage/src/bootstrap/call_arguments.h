@@ -1,4 +1,5 @@
 module bootstrap.call_arguments;
+import bootstrap.borrow_storage;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import codec.ir_dataflow;
@@ -382,17 +383,9 @@ struct OutputSourceHost {
 extern "C" void bind_output_borrow_source(CallSourceShape source,address bindings,OutputSourceHost host) on cpu
     requires nonzero(host.identity) requires nonzero(host.rename) requires nonzero(host.child) requires nonzero(host.task);
 
-struct BorrowEdgeGroup { address tree; usize stride; usize condition; };
 struct BorrowLoopInput { usize level; usize index; };
 extern "C" i32 compare_loop_borrow_key(address left,address right) on cpu;
 extern "C" void copy_loop_borrow_key(address source,address output) on cpu;
-extern "C" void clone_borrow_edge_tree(BorrowEdgeGroup source,address output,cfn<void,address,address> key) on cpu;
-extern "C" void release_borrow_edge_payload(address edge,usize condition,cfn<void,address> key) on cpu;
-extern "C" address take_borrow_edge(BorrowEdgeGroup group,address edge,cfn<void,address> key) on cpu
-    requires nonzero(group.stride);
-extern "C" void release_borrow_edge_tree(BorrowEdgeGroup group,cfn<void,address> key) on cpu;
-extern "C" void release_borrow_edge_tail(BorrowEdgeGroup group,address cursor,cfn<void,address> key) on cpu;
-
 enum BorrowEdgeMode : u32 { Union=0; Canonical=1; Normalized=2; };
 struct BorrowEdgeClauses {
     cfn<address,address,address> both;
