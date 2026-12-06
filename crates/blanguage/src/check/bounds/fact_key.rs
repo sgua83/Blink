@@ -9,6 +9,10 @@ use std::{cmp::Ordering, ffi::c_void, ptr};
 pub(crate) mod origins;
 #[path = "proof_ranges.rs"]
 pub(crate) mod ranges;
+#[path = "facts.rs"]
+pub(crate) mod tree;
+#[path = "codec.rs"]
+pub(crate) mod conditions;
 
 unsafe extern "C" {
     #[link_name = "bootstrap.ordered_tree::fact_tree_clear"]

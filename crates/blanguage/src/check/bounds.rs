@@ -7,8 +7,7 @@ mod fact_fields;
 use fact_fields::map_domain;
 pub(super) use crate::compiled_facts::origins as origin_store;
 use origin_store::{OriginList, OriginRows};
-mod condition_slots;
-use condition_slots::ConditionSlots;
+use crate::compiled_facts::conditions::ConditionSlots;
 mod combination;
 mod equality;
 use equality::Roots as EqualityRoots;
@@ -18,8 +17,8 @@ mod proof_facts;
 mod proof_capture;
 mod output_bindings;
 pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings};
-mod facts;
-pub(crate) use facts::clear_tree as clear_ordered_tree;
+use crate::compiled_facts::tree as facts;
+pub(crate) use crate::compiled_facts::clear_tree as clear_ordered_tree;
 pub(super) mod domain_store;
 mod call_projection;
 mod range_sets;
@@ -37,7 +36,9 @@ mod known_bits;
 mod integer;
 pub(super) use integer::Wide as IntegerWide;
 mod contract;
-mod codec;
+use crate::compiled_facts::conditions as codec;
+pub(super) use codec::{Clause, Condition, RelationPath, SharedCondition};
+use codec::{ClauseIdentity, ClauseNode, StoredClause, TraversalStack};
 pub(super) use contract::Normalizer;
 use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::ManuallyDrop};
 
@@ -1329,171 +1330,24 @@ unsafe extern "C" {
     fn compare_index_below(left: IndexConditionInput, right: IndexConditionInput, strict: u32) -> Condition;
 }
 
-#[derive(Clone)]
-#[repr(C)]
-pub(super) struct Condition {
-    // false／true 的条件图保留析取，实参代入后才提取各路径共有的事实。
-    cases: [Clause; 2],
-}
-impl Default for Condition {
-    fn default() -> Self {
-        Self {
-            cases: std::array::from_fn(|_| Clause::facts(Facts::new())),
-        }
-    }
-}
 unsafe extern "C" {
     #[link_name = "bootstrap.task_sources::task_return_sources"]
     fn task_source_ranges(root: &Clause, identity: &ValueIdentity, output: &mut ScalarRanges) -> u32;
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.canonical_terms::canonical_clause"]
-    fn canonical_clause(root: &Clause) -> std::ptr::NonNull<StoredClause>;
-
-    #[link_name = "bootstrap.condition_evaluation::negate_graph"]
-    fn negate_graph(root: &Clause) -> std::ptr::NonNull<StoredClause>;
-    #[link_name = "bootstrap.condition_evaluation::execution_condition"]
-    fn execution_condition(root: &Clause) -> Condition;
-}
-
-#[repr(transparent)]
-pub(super) struct Clause(std::ptr::NonNull<StoredClause>);
-
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum StoredClauseKind {
-    Impossible,
-    Facts,
-    Both,
-    Either,
-    Branch,
-    Condition,
-}
-
-#[repr(C)]
-struct StoredClause {
-    kind: StoredClauseKind,
-    truth: u32,
-}
-
-#[repr(C)]
-struct ClausePair {
-    first: Clause,
-    second: Clause,
-}
-
-#[repr(C)]
-struct StoredBranch {
-    parent: Clause,
-    condition: SharedCondition,
-}
-
-// B holds the initialized immutable payload until the last atomic strong release.
-unsafe impl Send for Clause {}
-unsafe impl Sync for Clause {}
-
-#[repr(transparent)]
-pub(super) struct SharedCondition(std::ptr::NonNull<StoredClause>);
-
-// A shared condition uses the same allocation and strong references as a clause.
-unsafe impl Send for SharedCondition {}
-unsafe impl Sync for SharedCondition {}
-
-impl SharedCondition {
-    fn raw(&self) -> *mut std::ffi::c_void {
-        self.0.as_ptr().cast()
-    }
-
-    fn into_raw(self) -> *mut std::ffi::c_void {
-        ManuallyDrop::new(self).raw()
-    }
-
-    fn key(&self) -> usize {
-        self.raw() as usize
-    }
-
-}
-
-impl std::ops::Deref for SharedCondition {
-    type Target = Condition;
-
-    fn deref(&self) -> &Condition {
-        // For a Condition node the tail holds its two actual Clause handles.
-        unsafe { &*self.0.as_ptr().add(1).cast::<Condition>() }
-    }
-}
-
-impl Clone for SharedCondition {
-    fn clone(&self) -> Self {
-        unsafe { clause_retain(self.raw()) };
-        Self(self.0)
-    }
-}
-
-impl Drop for SharedCondition {
-    fn drop(&mut self) {
-        unsafe { clause_release(self.raw()) };
-    }
-}
-
-struct ClauseIdentity(*mut std::ffi::c_void);
-
-// A pin keeps only the allocation address unique while a cache uses it.
-unsafe impl Send for ClauseIdentity {}
-unsafe impl Sync for ClauseIdentity {}
-impl Drop for ClauseIdentity {
-    fn drop(&mut self) {
-        unsafe { clause_release_identity(self.0) };
-    }
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.clause_storage::clause_impossible"]
-    fn clause_impossible() -> *mut StoredClause;
-    #[link_name = "bootstrap.clause_storage::clause_facts"]
-    fn clause_facts(facts: *mut Facts) -> *mut StoredClause;
     #[link_name = "bootstrap.clause_storage::clause_possible"]
     fn native_clause_possible(value: &Clause, query: unsafe extern "C" fn(&Clause) -> u32) -> u32;
     #[link_name = "bootstrap.clause_storage::condition_truth_in"]
     fn native_condition_truth_in(value: &Condition, path: &Clause,
         query: unsafe extern "C" fn(&Clause) -> u32) -> u32;
-    #[link_name = "bootstrap.clause_storage::clause_pair"]
-    fn clause_pair(
-        kind: StoredClauseKind,
-        truth: u32,
-        first: *mut std::ffi::c_void,
-        second: *mut std::ffi::c_void,
-    ) -> *mut StoredClause;
-    #[link_name = "bootstrap.clause_storage::clause_retain"]
-    fn clause_retain(payload: *mut std::ffi::c_void);
-    #[link_name = "bootstrap.clause_storage::clause_retain_identity"]
-    fn clause_retain_identity(payload: *mut std::ffi::c_void);
-    #[link_name = "bootstrap.clause_storage::clause_release_identity"]
-    fn clause_release_identity(payload: *mut std::ffi::c_void);
-    #[link_name = "bootstrap.clause_storage::clause_release"]
-    fn clause_release(payload: *mut std::ffi::c_void);
 }
 
-impl Clone for Clause {
-    fn clone(&self) -> Self {
-        unsafe { clause_retain(self.raw()) };
-        Self(self.0)
-    }
-}
 // One stored-output pass has one fixed public binding and owns its guard results.
 pub(super) struct PublicGuards<'a> {
     pub(super) bindings: &'a BTreeMap<ValueIdentity, Proof>,
     results: Option<std::cell::RefCell<std::collections::HashMap<usize, PublicGuard>>>,
     relation: Option<std::cell::OnceCell<RelationGuards>>,
-}
-
-// A source edge owns its established path. Reads may also supply an independent
-// exclusion path from their execution or write history.
-#[derive(Clone)]
-pub(super) enum RelationPath {
-    Guard(Clause),
-    Cases(Condition),
 }
 
 impl RelationPath {
@@ -1523,23 +1377,6 @@ impl RelationPath {
         *self = Self::Cases(normalized);
     }
 
-}
-
-impl PartialEq for RelationPath {
-    fn eq(&self, other: &Self) -> bool {
-        codec::equal_relation(self, other)
-    }
-}
-impl Eq for RelationPath {}
-impl PartialOrd for RelationPath {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for RelationPath {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        codec::order_relation(self, other)
-    }
 }
 
 pub(super) struct RelationGuards {
@@ -1657,83 +1494,6 @@ impl<'a> GuardProjection<'a> {
         }
     }
 }
-impl Default for Clause {
-    fn default() -> Self {
-        Self::facts(Facts::new())
-    }
-}
-enum ClauseNode<'a> {
-    Impossible,
-    Facts(&'a Facts),
-    Both(&'a Clause, &'a Clause),
-    Either(&'a Clause, &'a Clause),
-    Branch(&'a Clause, &'a SharedCondition, bool),
-}
-
-impl Drop for Clause {
-    fn drop(&mut self) {
-        unsafe { clause_release(self.raw()) };
-    }
-}
-#[repr(C)]
-#[derive(Default)]
-struct TraversalStack {
-    records: *mut std::ffi::c_void,
-    length: usize,
-    capacity: usize,
-}
-
-struct ClausePostorder<'a> {
-    stack: TraversalStack,
-    roots: std::marker::PhantomData<&'a Clause>,
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.clause_storage::clause_postorder_start"]
-    fn postorder_start(stack: &mut TraversalStack, context: *mut std::ffi::c_void,
-                       next: unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_void);
-    #[link_name = "bootstrap.clause_storage::clause_postorder_next"]
-    fn postorder_next(stack: &mut TraversalStack, context: *const std::ffi::c_void,
-                      completed: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> u32)
-                      -> *const std::ffi::c_void;
-    #[link_name = "bootstrap.clause_storage::traversal_stack_drop"]
-    fn traversal_stack_drop(stack: &mut TraversalStack);
-}
-
-impl<'a> ClausePostorder<'a> {
-    fn new<I: IntoIterator<Item = &'a Clause>>(roots: I) -> Self {
-        unsafe extern "C" fn next_root<'a, I: Iterator<Item = &'a Clause>>(context: *mut std::ffi::c_void) -> *const std::ffi::c_void {
-            unsafe { &mut *context.cast::<I>() }.next().map_or(std::ptr::null(), |clause| std::ptr::from_ref(clause).cast())
-        }
-        let mut stack = Self {
-            stack: TraversalStack::default(), roots: std::marker::PhantomData,
-        };
-        let mut roots = roots.into_iter();
-        unsafe { postorder_start(&mut stack.stack, std::ptr::from_mut(&mut roots).cast(), next_root::<I::IntoIter>) };
-        stack
-    }
-
-    fn next<F: Fn(usize) -> bool>(&mut self, completed: F) -> Option<&'a Clause> {
-        unsafe extern "C" fn is_complete<F: Fn(usize) -> bool>(
-            context: *const std::ffi::c_void,
-            clause: *const std::ffi::c_void,
-        ) -> u32 {
-            let clause = unsafe { &*clause.cast::<Clause>() };
-            let completed = unsafe { &*context.cast::<F>() };
-            u32::from(completed(clause.key()))
-        }
-        // Every stored and returned pointer borrows one of the original roots
-        // or its immutable children for the complete stack lifetime.
-        unsafe { postorder_next(&mut self.stack, std::ptr::from_ref(&completed).cast(), is_complete::<F>).cast::<Clause>().as_ref() }
-    }
-}
-
-impl Drop for TraversalStack {
-    fn drop(&mut self) {
-        unsafe { traversal_stack_drop(self) };
-    }
-}
-
 impl Clause {
     fn at_calls(
         roots: &[&Self],
@@ -1870,68 +1630,6 @@ impl Clause {
         )
     }
 
-    fn raw_facts(facts: Facts) -> Self {
-        let mut transferred = ManuallyDrop::new(facts);
-        let payload = unsafe { clause_facts(&mut *transferred) };
-        Self(unsafe { std::ptr::NonNull::new_unchecked(payload) })
-    }
-
-    fn pair_node(kind: StoredClauseKind, truth: bool,
-        first: *mut std::ffi::c_void, second: *mut std::ffi::c_void,
-    ) -> std::ptr::NonNull<StoredClause> {
-        let payload = unsafe { clause_pair(kind, u32::from(truth), first, second) };
-        unsafe { std::ptr::NonNull::new_unchecked(payload) }
-    }
-
-    fn both_node(first: Clause, second: Clause) -> Self {
-        Self(Self::pair_node(StoredClauseKind::Both, false, first.into_raw(), second.into_raw()))
-    }
-
-    fn either_node(first: Clause, second: Clause) -> Self {
-        Self(Self::pair_node(StoredClauseKind::Either, false, first.into_raw(), second.into_raw()))
-    }
-
-    fn view(&self) -> ClauseNode<'_> {
-        let header = unsafe { self.0.as_ref() };
-        let fields = unsafe { self.0.as_ptr().add(1) };
-        match header.kind {
-            StoredClauseKind::Impossible => ClauseNode::Impossible,
-            StoredClauseKind::Facts => ClauseNode::Facts(unsafe { &*fields.cast::<Facts>() }),
-            StoredClauseKind::Branch => {
-                let branch = unsafe { &*fields.cast::<StoredBranch>() };
-                ClauseNode::Branch(&branch.parent, &branch.condition, header.truth != 0)
-            }
-            StoredClauseKind::Both | StoredClauseKind::Either => {
-                let pair = unsafe { &*fields.cast::<ClausePair>() };
-                if matches!(header.kind, StoredClauseKind::Both) {
-                    ClauseNode::Both(&pair.first, &pair.second)
-                } else {
-                    ClauseNode::Either(&pair.first, &pair.second)
-                }
-            }
-            StoredClauseKind::Condition => unreachable!("a condition handle is not a clause"),
-        }
-    }
-
-    pub(super) fn raw(&self) -> *mut std::ffi::c_void {
-        self.0.as_ptr().cast()
-    }
-    pub(super) fn into_raw(self) -> *mut std::ffi::c_void {
-        ManuallyDrop::new(self).raw()
-    }
-    pub(super) unsafe fn from_raw(payload: std::ptr::NonNull<std::ffi::c_void>) -> Self {
-        Self(payload.cast())
-    }
-    fn same_node(&self, other: &Self) -> bool {
-        self.raw() == other.raw()
-    }
-    fn retain_identity(&self) -> ClauseIdentity {
-        let payload = self.raw();
-        unsafe { clause_retain_identity(payload) };
-        ClauseIdentity(payload)
-    }
-
-    fn negate(&self)->Self { Self(unsafe { negate_graph(self) }) }
     pub(super) fn output_bound(&self, bindings: &OutputBindings) -> Self {
         Self::output_bounds(std::slice::from_ref(self), bindings).pop().unwrap()
     }
@@ -1961,22 +1659,9 @@ impl Clause {
         NonNull::new(selected).map(|path| unsafe { Self::from_raw(path) })
     }
 
-    pub(super) fn impossible() -> Self {
-        Self(unsafe { std::ptr::NonNull::new_unchecked(clause_impossible()) })
-    }
-    fn facts(facts: Facts) -> Self { combination::facts(facts) }
-    pub(super) fn both(a: &Self, b: &Self) -> Self { combination::both(a, b) }
     fn observed(parent:&Self,facts:Facts)->Self {
         let known=Condition{cases:[Self::impossible(),Self::facts(facts)]}.shared();
         Self::branch(parent,&known,true)
-    }
-    fn branch(parent: &Self, condition: &SharedCondition, truth: bool) -> Self {
-        combination::branch(parent, condition, truth)
-    }
-    pub(super) fn either(a: &Self, b: &Self) -> Self { combination::either(a, b) }
-
-    fn key(&self) -> usize {
-        self.raw() as usize
     }
     pub(super) fn scalar_identities<'a>(roots:impl IntoIterator<Item=&'a Self>)->BTreeSet<ValueIdentity> {
         let identities=std::cell::RefCell::new(BTreeSet::new());
@@ -1994,7 +1679,6 @@ impl Clause {
 
     // 按子节点在先的顺序只访问每个共享节点一次，不展开路径的笛卡尔积。
     // 同一资源来源的路径按事实合取去重，保留每个来源实际成立的完整条件。
-    pub(super) fn canonical(&self) -> Self { Self(unsafe { canonical_clause(self) }) }
     pub(super) fn task_return_source(component:usize,source:u32) -> Self {
         let id=ValueIdentity::TaskReturnSource(component);
         let source=Bits::from(source);
@@ -2063,35 +1747,6 @@ fn contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> bool {
     unsafe { numeric_contradictory_with_roots(facts, roots) != 0 }
 }
 
-
-
-impl PartialEq for Clause {
-    fn eq(&self, other: &Self) -> bool { codec::equal_clause(self, other) }
-}
-impl Eq for Clause {}
-impl PartialOrd for Clause {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
-}
-impl Ord for Clause {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        codec::order_clause(self, other)
-    }
-}
-
-impl PartialEq for Condition {
-    fn eq(&self, other: &Self) -> bool {
-        codec::equal_condition(self, other)
-    }
-}
-impl Eq for Condition {}
-impl PartialOrd for Condition {
-    fn partial_cmp(&self,other:&Self)->Option<std::cmp::Ordering>{Some(self.cmp(other))}
-}
-impl Ord for Condition {
-    fn cmp(&self,other:&Self)->std::cmp::Ordering {
-        codec::order(self, other)
-    }
-}
 
 
 impl Proof{
@@ -2201,8 +1856,6 @@ impl Condition {
         let second = IndexConditionInput::borrow(operands[1].as_ref(), b_proof);
         unsafe { compare_index_below(first, second, u32::from(strict)) }
     }
-    pub(super) fn guard(path:Clause)->Self{Self{cases:[path.negate(),path]}}
-    pub(super) fn execution(path:&Clause)->Self {unsafe { execution_condition(path) }}
     pub(super) fn projected_case(&self, truth: bool, bindings: &BTreeMap<ValueIdentity, Proof>) -> Clause {
         let index = usize::from(truth);
         Clause::at_calls(
@@ -2232,7 +1885,6 @@ impl Condition {
         })}
     }
     pub(super) fn impossible(&self)->bool{self.cases.iter().all(|case|!case.possible())}
-    pub(super) fn paths(yes:Clause,no:Clause)->Self{Self{cases:[no,yes]}}
     pub(super) fn unconstrained(&self)->bool{self.cases.iter().all(|case|matches!(case.view(),ClauseNode::Facts(facts)if facts.is_empty()))}
     pub(super) fn exclusive(&self)->bool{!Clause::both(&self.cases[0],&self.cases[1]).possible()}
     pub(super) fn at_call(&self,bindings:&impl CallBindings)->Self{
@@ -2243,7 +1895,6 @@ impl Condition {
         let cases=Clause::output_bounds(&self.cases,bindings);
         Self{cases:std::array::from_fn(|i|cases[i].clone())}
     }
-    pub(super) fn path(&self, truth: bool) -> &Clause { &self.cases[usize::from(truth)] }
     pub(super) fn assume(&self,path:&Clause,truth:bool)->Clause{Clause::both(path,self.path(truth))}
     pub(super) fn truth_in(&self, path: &Clause) -> Option<bool> {
         match unsafe { native_condition_truth_in(self, path, condition_query) } {
@@ -2265,7 +1916,6 @@ impl Condition {
         inputs
     }
 
-    pub(super) fn constant(truth:bool)->Self{let mut value=Self::default();value.cases[usize::from(!truth)]=Clause::impossible();value}
     pub(super) fn selected(index:ownership::ApplicationIndex,element:usize)->Self{
         let ownership::ApplicationIndex::Value(id,_)=index else{return Self::constant(matches!(index,ownership::ApplicationIndex::Constant(i)if i as usize==element))};
         let n=element as u32;let mut no=Clause::impossible();
@@ -2307,17 +1957,6 @@ impl Condition {
             base, proof.domains.get(component), proof.interval_source(component),
             proof.nonzero.get(component) == Some(&true))
     }
-    pub fn negate(mut self) -> Self {
-        self.cases.swap(0, 1);
-        self
-    }
-    pub(super) fn shared(self) -> SharedCondition {
-        let [no, yes] = self.cases;
-        SharedCondition(Clause::pair_node(
-            StoredClauseKind::Condition, false, no.into_raw(), yes.into_raw(),
-        ))
-    }
-
     pub(super) fn branch(c: Self, a: Self, b: Self) -> Self {
         combination::select_condition(&c, &a, &b)
     }

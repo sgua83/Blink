@@ -13,7 +13,7 @@ type Slot = *mut c_void;
 /// The node allocation and all order operations belong to the B fact tree.
 /// The original C-layout fact is stored and compared in place.
 #[repr(C)]
-pub(super) struct Facts {
+pub(crate) struct Facts {
     records: Slot,
     root: usize,
     count: usize,
@@ -62,43 +62,43 @@ unsafe extern "C" {
 }
 
 impl Facts {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 }
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.count
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         unsafe { clear_tree(ptr::from_mut(self).cast()) }
     }
 
-    pub(super) fn insert(&mut self, key: Fact) -> bool {
+    pub(crate) fn insert(&mut self, key: Fact) -> bool {
         unsafe { insert(self, ptr::from_ref(&key).cast()) != 0 }
     }
 
-    pub(super) fn iter(&self) -> Iter<'_> {
+    pub(crate) fn iter(&self) -> Iter<'_> {
         Iter { tree: Some(self), cursor: unsafe { cursor(self) } }
     }
 
-    pub(super) fn union<'a>(&'a self, other: &'a Self) -> Merge<'a> {
+    pub(crate) fn union<'a>(&'a self, other: &'a Self) -> Merge<'a> {
         Merge::new(self, other, MergeOperation::Union)
     }
 
-    pub(super) fn difference<'a>(&'a self, other: &'a Self) -> Merge<'a> {
+    pub(crate) fn difference<'a>(&'a self, other: &'a Self) -> Merge<'a> {
         Merge::new(self, other, MergeOperation::Difference)
     }
 
-    pub(super) fn is_subset(&self, other: &Self) -> bool {
+    pub(crate) fn is_subset(&self, other: &Self) -> bool {
         unsafe { related(self, other, 1) != 0 }
     }
 
-    pub(super) fn is_disjoint(&self, other: &Self) -> bool {
+    pub(crate) fn is_disjoint(&self, other: &Self) -> bool {
         unsafe { related(self, other, 0) != 0 }
     }
 }
@@ -166,7 +166,7 @@ impl<const N: usize> From<[Fact; N]> for Facts {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Iter<'a> {
+pub(crate) struct Iter<'a> {
     tree: Option<&'a Facts>,
     cursor: Cursor,
 }
@@ -202,7 +202,7 @@ impl<'a> IntoIterator for &'a Facts {
     }
 }
 
-pub(super) struct IntoIter {
+pub(crate) struct IntoIter {
     tree: Facts,
     cursor: Cursor,
 }
@@ -223,7 +223,7 @@ impl IntoIterator for Facts {
     }
 }
 
-pub(super) struct Merge<'a> {
+pub(crate) struct Merge<'a> {
     left: &'a Facts,
     right: &'a Facts,
     positions: [Cursor; 2],
@@ -236,7 +236,7 @@ impl<'a> Merge<'a> {
         Self { left, right, positions, operation }
     }
 
-    pub(super) fn into_facts(mut self) -> Facts {
+    pub(crate) fn into_facts(mut self) -> Facts {
         let mut output = Facts::new();
         unsafe { collect_merge(self.left, self.right, &mut self.positions, self.operation, &mut output) };
         output

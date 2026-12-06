@@ -1,9 +1,9 @@
-use super::{Clause, Condition, SharedCondition, StoredClause, combination};
+use super::{Clause, Condition, SharedCondition, StoredClause};
 use std::{ffi::c_void, ops::Deref, ptr::NonNull, slice};
 
 /// The B buffer owns the strong reference in each present slot.
 #[repr(C)]
-pub(super) struct ConditionSlots {
+pub(crate) struct ConditionSlots {
     records: *mut Option<SharedCondition>,
     root: usize,
     count: usize,
@@ -31,30 +31,30 @@ unsafe extern "C" {
 }
 
 impl ConditionSlots {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { records: std::ptr::null_mut(), root: 0, count: 0, capacity: 0 }
     }
 
-    pub(super) fn resize(&mut self, width: usize) {
+    pub(crate) fn resize(&mut self, width: usize) {
         unsafe { resize(self, width) }
     }
 
-    pub(super) fn push(&mut self, condition: Option<SharedCondition>) {
+    pub(crate) fn push(&mut self, condition: Option<SharedCondition>) {
         let payload = condition.map_or(std::ptr::null_mut(), SharedCondition::into_raw);
         unsafe { push(self, payload) }
     }
 
-    pub(super) fn set(&mut self, index: usize, condition: Option<SharedCondition>) {
+    pub(crate) fn set(&mut self, index: usize, condition: Option<SharedCondition>) {
         assert!(index < self.count);
         let payload = condition.map_or(std::ptr::null_mut(), SharedCondition::into_raw);
         unsafe { set(self, index, payload) }
     }
 
-    pub(super) fn merge(&mut self, index: usize, condition: &Condition) {
+    pub(crate) fn merge(&mut self, index: usize, condition: &Condition) {
         self.conjoin(index, &condition.cases[0], &condition.cases[1]);
     }
 
-    pub(super) fn constrain(&mut self, index: usize, path: &Clause) {
+    pub(crate) fn constrain(&mut self, index: usize, path: &Clause) {
         self.conjoin(index, path, path);
     }
 
@@ -117,7 +117,7 @@ impl<const N: usize> From<[Option<SharedCondition>; N]> for ConditionSlots {
     fn from(source: [Option<SharedCondition>; N]) -> Self { source.into_iter().collect() }
 }
 
-pub(super) struct IntoIter {
+pub(crate) struct IntoIter {
     slots: ConditionSlots,
     index: usize,
 }
