@@ -1851,35 +1851,9 @@ impl ArtifactInput {
     }
 }
 
-#[doc(hidden)]
-#[repr(C)]
-pub struct ImageExportResult {
-    envelope_status: BuildImageStatus,
-    write: crate::file_bytes::HostWriteResult,
-    length: usize,
-}
-
-impl ImageExportResult {
-    pub fn into_result(self) -> Result<usize> {
-        if !self.envelope_status.is_build_image()? {
-            return Err("不支持的入口构建映像".into());
-        }
-        self.write.into_result()?;
-        Ok(self.length)
-    }
-}
-
-#[repr(C)]
-struct ImageDestination {
-    data: *const u16,
-    units: usize,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.metadata_read::read_artifact_input"]
     fn read_artifact_input(input: ByteField) -> ArtifactInput;
-    #[link_name = "bootstrap.export_output::write_execution_image"]
-    fn write_image_file(input: ByteField, target: ImageDestination) -> ImageExportResult;
 }
 
 unsafe extern "C" {
@@ -1937,13 +1911,7 @@ fn input_manifest(bytes: &[u8]) -> Result<&[u8]> {
     unsafe { read_artifact_input(bytes.into()).manifest(bytes) }
 }
 
-#[doc(hidden)]
-pub fn artifact_read_error(open: u32, kind: u32, code: u32) -> io::Error {
-    if open != 0 {
-        return io::Error::from_raw_os_error(open as i32);
-    }
-    crate::file_bytes::source_read_error(crate::syntax::wire::StorageError { kind, native_code: code })
-}
+pub use crate::file_bytes::artifact_read_error;
 
 fn decode_input_facts(bytes: &[u8]) -> Result<InputFacts> {
     identity::decode(input_manifest(bytes)?)?.ok_or_else(|| MISSING_INPUT_FACTS.into())
@@ -1956,14 +1924,6 @@ pub fn execution_image(path: &Path) -> Result<Vec<u8>> {
     Ok(decode(&bytes)?.1.to_vec())
 }
 
-/// Delivers the compiler tool's decoded image to its new output file.
-#[doc(hidden)]
-pub fn write_execution_image(path: &Path, output: &Path) -> Result<usize> {
-    let bytes = FileBytes::read_path(path)?;
-    let output = crate::file_bytes::host_path(output)?;
-    let target = ImageDestination { data: output.as_ptr(), units: output.len() - 1 };
-    unsafe { write_image_file((&*bytes).into(), target) }.into_result()
-}
 /// 独立执行可只装入产物，不读取B源码或调用编译器后端。
 ///
 /// # Safety

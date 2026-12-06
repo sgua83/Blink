@@ -670,8 +670,6 @@ extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagn
     } else if (error == CompileError::X64Repeated) {
         host.argument(host.context, index);
         command_message(host.context, host.text, "不能重复指定");
-    } else if (error == CompileError::ImageUsage) {
-        command_message(host.context, host.text, "用法：bc image <entry.blbi> -o <deployment.blri>");
     } else if (error == CompileError::SpirvUsage) {
         command_message(host.context, host.text, "usage: bc spirv <module.spv>");
     } else if (error == CompileError::X64RangeStart) {
@@ -687,7 +685,7 @@ extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagn
 
 extern "C" void write_compile_help(address context, cfn<void,address,address,u64> emit) on cpu
     requires nonzero(emit) {
-    command_message(context, emit, "Blink compiler\nbc --version\nbc inputs <compiled.obj|entry.blbi>\nbc image <entry.blbi> -o <deployment.blri>\nbc code <entry.blbi> [--observations <ranges.blcr>]\nbc code --image <deployment.blri> [--observations <ranges.blcr>]\nbc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol]\nbc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]\nbc spirv <module.spv>\nbc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]\nbc layout <module.h|module.b> <type> [-I module-root] [--field path]\nGlobal compile options before command: [--jobs N | --cpus group:number,...] [--max-parameter-bytes N]\nbc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>] [--stack-report report.txt [--stack-budget bytes]]\nbc -c <module.b> --gpu <program> -o <entry.blbi> [-I module-root] [--import module.obj|library.lib]\nbc check <module.b> [module-root] [program<args>]\nbc build <module.b> <output-directory> [module-root] [program<args>]\nLink separately: blink <input.obj> -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\n");
+    command_message(context, emit, "Blink compiler\nbc --version\nbc inputs <compiled.obj|entry.blbi>\nbc code <entry.blbi> [--observations <ranges.blcr>]\nbc code --image <deployment.blri> [--observations <ranges.blcr>]\nbc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol]\nbc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]\nbc spirv <module.spv>\nbc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]\nbc layout <module.h|module.b> <type> [-I module-root] [--field path]\nGlobal compile options before command: [--jobs N | --cpus group:number,...] [--max-parameter-bytes N]\nbc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>] [--stack-report report.txt [--stack-budget bytes]]\nbc -c <module.b> --gpu <program> -o <entry.blbi> [-I module-root] [--import module.obj|library.lib]\nbc check <module.b> [module-root] [program<args>]\nbc build <module.b> <output-directory> [module-root] [program<args>]\nLink separately: blink <input.obj> -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\n");
 }
 
 enum ResourceOption:u32 { None=0; Jobs=1; Cpus=2; ParameterLimit=3; };
@@ -732,7 +730,6 @@ CompileError parse_cpus(CommandArgument argument, OperandSink operands) on cpu
 CompileCommand early_command(CommandArgument argument) on cpu {
     if (is_token(argument, "inputs")) { return CompileCommand::Inputs; }
     if (is_token(argument, "x64")) { return CompileCommand::X64; }
-    if (is_token(argument, "image")) { return CompileCommand::Image; }
     if (is_token(argument, "code")) { return CompileCommand::Code; }
     if (is_token(argument, "spirv")) { return CompileCommand::Spirv; }
     return CompileCommand::Unknown;
@@ -816,13 +813,6 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
             else {
                 result.error = result.command == CompileCommand::Inputs ? CompileError::InputsUsage : CompileError::SpirvUsage;
             }
-        } else if (result.command == CompileCommand::Image) {
-            if (count != 4u64 || !is_token(argument_at(arguments, 2u64), "-o")) {
-                result.error = CompileError::ImageUsage;
-            } else {
-                result.source_index = 1u64;
-                result.output_index = 3u64;
-            }
         }
         return result;
     }
@@ -890,19 +880,11 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
     return result;
 }
 
-ImageExportPath artifact_path(address arguments,address paths,u64 index) on cpu {
-    let row = argument_at(arguments,index);
-    let wide = unsafe_position<CommandLineSpan>(unsafe_address(address_bits(paths) + index * size_of<CommandLineSpan>()));
-    return ImageExportPath(OutputDirectory(wide.data,u64(wide.length)),EncodedBytes(row.bytes,row.length),row.text!=0u64);
-}
-
-void run_artifact_command(address arguments,address paths,CompileCommandLine line,CompileDispatchHost host) on cpu
-    requires nonzero(host.inputs) requires nonzero(host.image) requires nonzero(host.spirv)
-    requires nonzero(host.artifact_read_error) requires nonzero(host.append_artifact_report) {
-    let source = artifact_path(arguments,paths,line.source_index);
-    let path = source.native_path;
+void run_artifact_command(address paths,CompileCommandLine line,CompileDispatchHost host) on cpu
+    requires nonzero(host.inputs) requires nonzero(host.spirv) requires nonzero(host.artifact_read_error) {
+    let path = path_at(paths,line.source_index);
     if (line.command == CompileCommand::Spirv) {
-        let result = bootstrap.spirv_file::read_path(path.data,path.length);
+        let result = bootstrap.spirv_file::read_path(path.data,u64(path.length));
         if (result.result != bootstrap.spirv_file::FileResult::Report) {
             host.artifact_read_error(host.context,result.open_status,result.read_error.kind,result.read_error.native_code);
         } else {
@@ -910,23 +892,17 @@ void run_artifact_command(address arguments,address paths,CompileCommandLine lin
         }
         return;
     }
-    let file = read_host_file(path.data,path.length);
+    let file = read_host_file(path.data,u64(path.length));
     let bytes = file.bytes;
     if (file.open_status != 0 || bytes.error.kind != 0) {
         host.artifact_read_error(host.context,file.open_status,bytes.error.kind,bytes.error.native_code);
     } else {
         let artifact = EncodedBytes(bytes.data,bytes.length);
-        if (line.command == CompileCommand::Inputs) {
-            let input = read_artifact_input(ReadBytes(bytes.data,bytes.length));
-            array<u64,4> digest = array<u64,4>(0u64,0u64,0u64,0u64);
-            address fingerprint = address_of(digest[0]);
-            if (input.record.present != 0u64) { sha256(bytes.data,bytes.length,fingerprint); }
-            host.inputs(host.context,artifact,input,fingerprint);
-        } else {
-            let target = artifact_path(arguments,paths,line.output_index);
-            let result = export_execution_image(artifact,source,target,ArtifactSink(host.context,host.append_artifact_report));
-            host.image(host.context,result);
-        }
+        let input = read_artifact_input(ReadBytes(bytes.data,bytes.length));
+        array<u64,4> digest = array<u64,4>(0u64,0u64,0u64,0u64);
+        address fingerprint = address_of(digest[0]);
+        if (input.record.present != 0u64) { sha256(bytes.data,bytes.length,fingerprint); }
+        host.inputs(host.context,artifact,input,fingerprint);
     }
     if (bytes.data != address()) { release_source(bytes.data); }
 }
@@ -935,8 +911,8 @@ extern "C" void run_compile_command(address arguments,address paths,u64 count, O
     CompileDispatchHost host) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
-    requires nonzero(host.inputs) requires nonzero(host.raw_query) requires nonzero(host.image)
-    requires nonzero(host.artifact_read_error) requires nonzero(host.append_artifact_report)
+    requires nonzero(host.inputs) requires nonzero(host.raw_query)
+    requires nonzero(host.artifact_read_error)
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
     requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
     requires nonzero(host.bootstrap_build) {
@@ -953,11 +929,11 @@ extern "C" void run_compile_command(address arguments,address paths,u64 count, O
         host.help(host.context);
     } else if (command == CompileCommand::X64 || command == CompileCommand::Code) {
         host.raw_query(host.context,command);
-    } else if (command == CompileCommand::Inputs || command == CompileCommand::Image || command == CompileCommand::Spirv) {
+    } else if (command == CompileCommand::Inputs || command == CompileCommand::Spirv) {
         if (line.error != CompileError::None) {
             host.diagnostic(host.context, line.error, line.error_index);
         } else {
-            run_artifact_command(arguments,paths,line,host);
+            run_artifact_command(paths,line,host);
         }
     } else {
         cfn<void,address,address,address> action = host.program_command;

@@ -328,7 +328,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     &["host_file", "path_core", "ast_storage", "metadata_read", "artifact_encoding"]
                 }
                 "command_arguments" => &["process_core"],
-                "link_command" => &["command_arguments", "process_core", "number_text"],
+                "link_command" => &["command_arguments", "process_core", "number_text", "export_output", "artifact_encoding"],
                 "cli" => {
                     &["artifact_buffer", "artifact_encoding", "spirv_observation", "spirv_reports", "spirv_file",
                         "export_output", "program_description", "host_file", "ast_storage", "metadata_read", "build_digest", "number_text", "command_arguments", "process_core"]

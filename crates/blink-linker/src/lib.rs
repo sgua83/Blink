@@ -1,4 +1,4 @@
-use blanguage::{ToolArgument, ToolArguments};
+use blanguage::{linker::ImageExportResult, ToolArgument, ToolArguments};
 use std::{borrow::Cow, ffi::c_void, io::Write, path::Path, ptr, slice, str};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -16,17 +16,20 @@ struct LinkCommandHost {
     host_archive: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     stack_report: unsafe extern "C" fn(*mut c_void, usize, u64, u64) -> u32,
     complete: unsafe extern "C" fn(*mut c_void, usize, *const u8, usize),
+    image: unsafe extern "C" fn(*mut c_void, ImageExportResult),
+    append_image_report: unsafe extern "C" fn(*mut c_void, *const u8, usize),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.link_command::run_link_command"]
-    fn run_link_command(arguments: *const ToolArgument, count: usize, host: LinkCommandHost);
+    fn run_link_command(arguments: *const ToolArgument, paths: *const c_void, count: usize, host: LinkCommandHost);
 }
 
 struct LinkInvocation<'a> {
     args: &'a ToolArguments,
     paths: Vec<Cow<'a, Path>>,
     result: Result,
+    image_report: Vec<u8>,
 }
 
 #[unsafe(no_mangle)]
@@ -43,7 +46,9 @@ pub extern "C" fn blink_linker_run() -> u32 {
 fn run() -> Result {
     let tool_args = ToolArguments::read();
     let arguments = tool_args.native();
-    let mut invocation = LinkInvocation { args: &tool_args, paths: Vec::new(), result: Ok(()) };
+    let mut invocation = LinkInvocation {
+        args: &tool_args, paths: Vec::new(), result: Ok(()), image_report: Vec::new(),
+    };
     let host = LinkCommandHost {
         context: ptr::from_mut(&mut invocation).cast(),
         append_input,
@@ -56,10 +61,16 @@ fn run() -> Result {
         host_archive,
         stack_report,
         complete,
+        image,
+        append_image_report,
     };
     // B consumes the borrowed argument bytes and returns before their owner drops.
-    unsafe { run_link_command(arguments.as_ptr(), arguments.len(), host); }
-    invocation.result
+    unsafe { run_link_command(arguments.as_ptr(), tool_args.native_paths(), arguments.len(), host); }
+    invocation.result?;
+    if !invocation.image_report.is_empty() {
+        std::io::stdout().lock().write_all(&invocation.image_report)?;
+    }
+    Ok(())
 }
 
 unsafe extern "C" fn append_input(context: *mut c_void, index: usize) {
@@ -138,4 +149,15 @@ unsafe extern "C" fn complete(context: *mut c_void, output: usize, text: *const 
     let path = invocation.args.path(output);
     invocation.result = writeln!(std::io::stdout().lock(), "{label} {} input(s) -> {}", invocation.paths.len(), path.display())
         .map_err(Into::into);
+}
+
+unsafe extern "C" fn image(context: *mut c_void, result: ImageExportResult) {
+    let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
+    invocation.result = result.into_result();
+}
+
+unsafe extern "C" fn append_image_report(context: *mut c_void, data: *const u8, length: usize) {
+    let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
+    let bytes = unsafe { slice::from_raw_parts(data, length) };
+    invocation.image_report.extend_from_slice(bytes);
 }

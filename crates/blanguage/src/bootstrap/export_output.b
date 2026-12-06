@@ -1,5 +1,6 @@
 module bootstrap.export_output;
 import bootstrap.host_file;
+import bootstrap.ast_storage;
 import bootstrap.metadata_read;
 import blink.windows.coff;
 import blink.windows.path_core;
@@ -50,17 +51,23 @@ void image_report_path(ArtifactSink report,ImageExportPath path) on cpu requires
     else { image_report_text(report,"null"); }
 }
 
-extern "C" ImageExportResult write_execution_image(EncodedBytes artifact,OutputDirectory target) on cpu {
-    let envelope = read_build_image(ReadBytes(artifact.data,artifact.length));
-    if (envelope.status != 0) { return ImageExportResult(envelope.status,OutputIo(0,0),0u64); }
-    let result = create_host_output(target.data,target.length,envelope.image.bytes,envelope.image.length);
-    return ImageExportResult(0,OutputIo(u32(result.kind),result.status),envelope.image.length);
-}
-
-extern "C" ImageExportResult export_execution_image(EncodedBytes artifact,ImageExportPath source,
-    ImageExportPath target,ArtifactSink report) on cpu requires nonzero(report.append) {
-    let result = write_execution_image(artifact,target.native_path);
-    if (result.envelope_status == 0 && result.write.kind == 0) {
+extern "C" ImageExportResult export_execution_image(ImageExportPath source, ImageExportPath target,
+    ArtifactSink report) on cpu requires nonzero(report.append) {
+    let file = read_host_file(source.native_path.data,source.native_path.length);
+    let bytes = file.bytes;
+    ImageExportResult result = ImageExportResult(file.open_status,bytes.error.kind,bytes.error.native_code,0,OutputIo(0,0));
+    u64 length = 0u64;
+    if (file.open_status == 0 && bytes.error.kind == 0) {
+        let envelope = read_build_image(ReadBytes(bytes.data,bytes.length));
+        result.envelope_status = envelope.status;
+        if (envelope.status == 0) {
+            length = envelope.image.length;
+            let write = create_host_output(target.native_path.data,target.native_path.length,envelope.image.bytes,length);
+            result.write = OutputIo(u32(write.kind),write.status);
+        }
+    }
+    if (bytes.data != address()) { release_source(bytes.data); }
+    if (result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0 && result.write.kind == 0) {
         image_report_text(report,"{\"kind\":\"execution_image_export\",\"source_path\":");
         image_report_path(report,source);
         image_report_text(report,",\"source_path_encoded_bytes\":");
@@ -70,8 +77,8 @@ extern "C" ImageExportResult export_execution_image(EncodedBytes artifact,ImageE
         image_report_text(report,",\"output_path_encoded_bytes\":");
         json_hex(report,target.name);
         image_report_text(report,",\"byte_length\":");
-        decimal(report,result.length);
-        image_report_text(report,"}");
+        decimal(report,length);
+        image_report_text(report,"}\n");
     }
     return result;
 }

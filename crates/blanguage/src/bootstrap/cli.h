@@ -44,7 +44,7 @@ extern "C" void run_runner_command(address arguments, u64 count, RunnerCommandHo
     requires nonzero(host.make_output_dir) requires nonzero(host.write_output) requires nonzero(host.finish);
 
 enum CompileCommand:u32 {
-    Unknown=0; Version=1; Help=2; Inputs=3; X64=4; Image=5; Code=6; Spirv=7;
+    Unknown=0; Version=1; Help=2; Inputs=3; X64=4; Code=6; Spirv=7;
     Layout=8; Ir=9; Object=10; Check=11; Build=12; BootstrapBuild=13;
 };
 
@@ -57,7 +57,7 @@ enum CompileError:u32 {
     CodeUsage=24; ObjectCodeUsage=25; IrUsage=26; IrModeRepeated=27; IrFunctionRepeated=28;
     IrStageRepeated=29; IrOption=30; IrFunctionMode=31; IrStageMode=32; IrInstanceMode=33;
     LayoutUsage=35; LayoutOption=36; X64Usage=37; X64Option=38;
-    X64Repeated=39; ImageUsage=40; SpirvUsage=41;
+    X64Repeated=39; SpirvUsage=41;
     X64RangeStart=42; X64RangeOverflow=43; X64RangeOutside=44;
     BootstrapUsage=45; GpuStackReport=46;
 };
@@ -144,9 +144,7 @@ struct CompileDispatchHost {
     cfn<void,address> help;
     cfn<void,address,EncodedBytes,ArtifactInput,address> inputs;
     cfn<void,address,CompileCommand> raw_query;
-    cfn<void,address,ImageExportResult> image;
     cfn<void,address,u32,u32,u32> artifact_read_error;
-    cfn<void,address,address,u64> append_artifact_report;
     cfn<void,address,SpirvByteEncoding> spirv;
     cfn<void,address,address,cfn<void,address,address,address>> with_compiler;
     cfn<void,address,address,address> typed_query;
@@ -160,8 +158,8 @@ extern "C" void run_compile_command(address arguments,address paths,u64 count, O
     CompileDispatchHost host) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
-    requires nonzero(host.inputs) requires nonzero(host.raw_query) requires nonzero(host.image)
-    requires nonzero(host.artifact_read_error) requires nonzero(host.append_artifact_report)
+    requires nonzero(host.inputs) requires nonzero(host.raw_query)
+    requires nonzero(host.artifact_read_error)
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
     requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
     requires nonzero(host.bootstrap_build);

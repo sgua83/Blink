@@ -1059,7 +1059,7 @@ value_ir增加entry_origin：没有集合入口为null，否则kind为value_entr
 
 compiler Rust接口的NativeCode.sources统一表示三种互斥状态：Emitted持有原可选operation_ranges与function_abi，Restored持有源文本之外的SavedSources，Unavailable表示执行解码没有来源。原两个顶层字段由该字段替代；code_json的function_abi与operation_ranges输出模式及未知／空列表语义保持。原Emitter::finish一次交接ABI和操作材料；COFF按值接收同一sources，BLCR恢复替换原来源时释放其Source引用，不维护第二份权威。保存只借用原事实，恢复后的重复保存产生同一材料；执行编码和运行库均不消费这些字段。
 
-原新生成的`build::Compilation`可显式调用`code_observations()`取得独立字节，由调用者保存为`.blcr`；`resource::Module`提供同名方法。只读捕获不修改执行文件、构建键或缓存。当前SDK是捕获入口，`bc build`的`.x64.json`不等同这份材料；未保存材料的缓存结果不能重新导出范围，不为取得材料自动重编。正式执行文件不要求携带`.blcr`，部署映像仍由`build::execution_image`／`bc image`交接。
+原新生成的`build::Compilation`可显式调用`code_observations()`取得独立字节，由调用者保存为`.blcr`；`resource::Module`提供同名方法。只读捕获不修改执行文件、构建键或缓存。当前SDK是捕获入口，`bc build`的`.x64.json`不等同这份材料；未保存材料的缓存结果不能重新导出范围，不为取得材料自动重编。正式执行文件不要求携带`.blcr`，部署映像仍由`build::execution_image`／`blink --image`交接。
 
 BLCR7由8字节`BLCR\x07\0\0\0`、u64条目数量及逐条记录组成；整数均为小端。每条记录依次为32字节SHA-256、u64尾部分区数量及各分区的u64排他末端／u32类别（0探栈辅助、1对齐、2字面量），再是可选尾部引用、可选FunctionAbi及可选OperationRange序列。可选值以一字节bool标明是否存在，序列以u64数量开头；每个TailReference含u64 target及u64数量的rel32字段位置序列。ABI、操作、定义／声明／语法及变换记录与下文BLCF10共用同一native/facts/material字段编码；只读SavedSources不含Source或源码文本，原未知与已采集空列表分别保持。BLCR1至4不再受支持。摘要消费同一NativeCode的原执行字段编码，覆盖原字节、重定位、帧、调用、主末端和展开，不含观察材料、源码、SDK版本或工具链身份；材料不复制机器码、执行图或主末端。它配对同一执行编码，不能证明材料来源、指令安全、硬件支持或真实执行，调用者应保留原生产材料。
 
@@ -5218,10 +5218,10 @@ BLEngine算法准备、compute与simulate消费入口复用API，映像位于其
 BLBI1包络依次保存identity构建输入记录和image执行映像两段长度前缀字节。共享解码器借用本次文件缓冲，完整校验两段范围和末端；input_facts只借identity解出原InputFacts，不物化image。`blanguage::build::execution_image(path) -> build::Result<Vec<u8>>`只将原image复制成调用者独立拥有的Vec，不物化identity、不解析其内部版本，不读取B源码、不创建Compiler或设备、不重新编译／重编码代码，也不修改原BLBI。入口复用与可信load使用同一包络解码和实际字节借用期；构建缓存继续保存完整原输入身份，按原规则命中或失效。B按小端格式形成24字节头，借用原identity和image，按格式顺序写入同一暂存文件。全部写入后沿原句柄原子发布，再关闭句柄。COFF原字节共用该发布者。
 
 ```powershell
-bc image target/cache/entry.blbi -o target/deployment.blri
+blink --image target/cache/entry.blbi -o target/deployment.blri
 ```
 
-CLI在Compiler初始化前读取并校验原BLBI包络。Windows上的B宿主文件实现直接消费原生UTF-16目标路径，以CREATE_NEW排他创建输出，借用包络中的原image完整写入并关闭句柄。源文件缓冲持有到关闭结束。已有构建、缓存或部署文件保持原所有者，读取、包络或首个输出I/O错误直接报告。关闭成功后才打印kind=execution_image_export的JSON，source_path／output_path及其原生编码字段保存本次实际路径参数，byte_length为原image的完整字节数。成功导出只确认文件写出。扩展名只是示例，输入与恢复分别按原BLBI包络、原BLRI编码及兼容身份解释。
+独立链接 CLI 直接读取并校验原 BLBI 包络。Windows上的B宿主文件实现直接消费原生UTF-16目标路径，以CREATE_NEW排他创建输出，借用包络中的原image完整写入并关闭句柄。源文件缓冲持有到关闭结束。已有构建、缓存或部署文件保持原所有者，读取、包络或首个输出I/O错误直接报告。关闭成功后才打印kind=execution_image_export的JSON，source_path／output_path及其原生编码字段保存本次实际路径参数，byte_length为原image的完整字节数。成功导出只确认文件写出。扩展名只是示例，输入与恢复分别按原BLBI包络、原BLRI编码及兼容身份解释。
 
 部署文件逐字节等于原image，包含原resource::Module的类型与CPU机器码／GPU SPIR-V、实际执行布局／顺序、必要重定位、原生展开和访问／前缀合同；不包含原identity的源码位置、工作目录和构建输入清单。原映像中运行所需的程序／类型名及系统库引用保持，不能把这些合同当调试材料删除。本入口不做符号裁剪、Shader改写或正式安装，可选观察材料的保存／装入仍沿C-021.7.9.5.2.2，平台符号选择沿原.63／.64。
 

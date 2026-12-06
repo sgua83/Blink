@@ -11,7 +11,12 @@ extern "C" OutputIo write_export_output(OutputDirectory directory,address name,u
     address data,u64 bytes) on cpu;
 
 struct ImageExportPath { OutputDirectory native_path; EncodedBytes name; bool text; };
-struct ImageExportResult { u32 envelope_status; OutputIo write; u64 length; };
-extern "C" ImageExportResult write_execution_image(EncodedBytes artifact,OutputDirectory target) on cpu;
-extern "C" ImageExportResult export_execution_image(EncodedBytes artifact,ImageExportPath source,
-    ImageExportPath target,ArtifactSink report) on cpu requires nonzero(report.append);
+struct ImageExportResult {
+    u32 open_status;
+    u32 read_kind;
+    u32 read_code;
+    u32 envelope_status;
+    OutputIo write;
+};
+extern "C" ImageExportResult export_execution_image(ImageExportPath source, ImageExportPath target,
+    ArtifactSink report) on cpu requires nonzero(report.append);

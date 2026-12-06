@@ -191,6 +191,14 @@ impl FileBytes {
     }
 }
 
+#[doc(hidden)]
+pub fn artifact_read_error(open: u32, kind: u32, code: u32) -> io::Error {
+    if open != 0 {
+        return io::Error::from_raw_os_error(open as i32);
+    }
+    source_read_error(crate::syntax::wire::StorageError { kind, native_code: code })
+}
+
 pub(crate) fn source_read_error(error: syntax::wire::StorageError) -> io::Error {
     const SOURCE_READ_ERROR: u32 = 4;
     let native_code = error.native_code;

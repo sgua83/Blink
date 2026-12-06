@@ -5,6 +5,10 @@ CommandArgument argument_at(address arguments, u64 index) on cpu {
     return unsafe_position<CommandArgument>(unsafe_address(address_bits(arguments) + index * size_of<CommandArgument>()));
 }
 
+CommandLineSpan path_at(address paths, u64 index) on cpu {
+    return unsafe_position<CommandLineSpan>(unsafe_address(address_bits(paths) + index * size_of<CommandLineSpan>()));
+}
+
 u8 argument_byte(CommandArgument argument, u64 index) on cpu {
     return unsafe_position<u8>(unsafe_address(address_bits(argument.bytes) + index));
 }

@@ -119,9 +119,7 @@ struct CompileDispatchHost {
     help: unsafe extern "C-unwind" fn(*mut c_void),
     inputs: unsafe extern "C-unwind" fn(*mut c_void, QueryBytes, blanguage::build::ArtifactInput, &[u8; 32]),
     raw_query: unsafe extern "C-unwind" fn(*mut c_void, CompileCommand),
-    image: unsafe extern "C-unwind" fn(*mut c_void, blanguage::build::ImageExportResult),
     artifact_read_error: unsafe extern "C-unwind" fn(*mut c_void, u32, u32, u32),
-    append_artifact_report: unsafe extern "C" fn(*mut c_void, *const u8, usize),
     spirv: unsafe extern "C-unwind" fn(*mut c_void, blanguage::spirv::SpirvByteEncoding),
     with_compiler: unsafe extern "C-unwind" fn(*mut c_void, &CompileCommandLine, CompilerAction),
     typed_query: CompilerAction,
@@ -271,9 +269,7 @@ fn run() -> CommandResult {
         help: command_help,
         inputs: command_inputs,
         raw_query: command_raw_query,
-        image: command_image,
         artifact_read_error,
-        append_artifact_report,
         spirv: command_spirv,
         with_compiler: with_compiler,
         typed_query: command_typed_query,
@@ -320,20 +316,9 @@ unsafe extern "C-unwind" fn command_inputs(
         .map_err(|error| error as Box<dyn std::error::Error>);
 }
 
-unsafe extern "C-unwind" fn command_image(context: *mut c_void, result: blanguage::build::ImageExportResult) {
-    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = result.into_result().map(|_| ())
-        .map_err(|error| error as Box<dyn std::error::Error>);
-}
-
 unsafe extern "C-unwind" fn artifact_read_error(context: *mut c_void, open: u32, kind: u32, code: u32) {
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
     invocation.result = Err(blanguage::build::artifact_read_error(open, kind, code).into());
-}
-
-unsafe extern "C" fn append_artifact_report(context: *mut c_void, bytes: *const u8, length: usize) {
-    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    unsafe { append_query(std::ptr::from_mut(&mut invocation.artifact_report).cast(), bytes, length); }
 }
 
 unsafe extern "C-unwind" fn command_spirv(context: *mut c_void, report: blanguage::spirv::SpirvByteEncoding) {

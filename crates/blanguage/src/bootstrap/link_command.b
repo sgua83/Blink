@@ -1,5 +1,7 @@
 module bootstrap.link_command;
 import bootstrap.command_arguments;
+import bootstrap.export_output;
+import bootstrap.artifact_encoding;
 import blink.windows.process_core;
 import codec.number_text;
 
@@ -11,6 +13,7 @@ enum LinkCommand:u32 {
     Help=4;
     Version=5;
     GpuLibrary=6;
+    Image=7;
 };
 
 enum LinkArgumentError:u32 {
@@ -24,12 +27,15 @@ enum LinkArgumentError:u32 {
     MissingOutputOperand=7;
     BudgetWithoutReport=8;
     MissingOutput=9;
+    ImageUsage=10;
 };
 
 struct LinkCommandLine {
     LinkCommand command;
     LinkArgumentError error;
     u64 output_index;
+    u64 first_input;
+    u64 input_count;
     u64 budget;
     u64 has_budget;
 };
@@ -42,6 +48,7 @@ struct LinkBudget {
 LinkCommand product(CommandArgument argument) on cpu {
     if (is_token(argument, "--archive")) { return LinkCommand::Archive; }
     if (is_token(argument, "--bll")) { return LinkCommand::GpuLibrary; }
+    if (is_token(argument, "--image")) { return LinkCommand::Image; }
     if (is_token(argument, "--host-archive")) { return LinkCommand::HostArchive; }
     if (is_token(argument, "--stack-report")) { return LinkCommand::StackReport; }
     return LinkCommand::Link;
@@ -59,7 +66,7 @@ LinkBudget parse_budget(CommandArgument argument) on cpu {
 
 LinkCommandLine parse_link_arguments(address arguments, u64 count, address context, cfn<void,address,u64> append_input) on cpu
     requires nonzero(append_input) {
-    LinkCommandLine result = LinkCommandLine(LinkCommand::Link, LinkArgumentError::None, count, 0u64, 0u64);
+    LinkCommandLine result = LinkCommandLine(LinkCommand::Link, LinkArgumentError::None, count, count, 0u64, 0u64, 0u64);
     if (count == 0u64) {
         result.command = LinkCommand::Help;
         return result;
@@ -105,6 +112,8 @@ LinkCommandLine parse_link_arguments(address arguments, u64 count, address conte
             }
             result.output_index = index;
         } else {
+            if (result.input_count == 0u64) { result.first_input = index; }
+            result.input_count += 1u64;
             append_input(context, index);
         }
         index += 1u64;
@@ -113,6 +122,8 @@ LinkCommandLine parse_link_arguments(address arguments, u64 count, address conte
         result.error = LinkArgumentError::BudgetWithoutReport;
     } else if (result.output_index == count) {
         result.error = LinkArgumentError::MissingOutput;
+    } else if (result.command == LinkCommand::Image && result.input_count != 1u64) {
+        result.error = LinkArgumentError::ImageUsage;
     }
     return result;
 }
@@ -148,6 +159,9 @@ void link_error(LinkArgumentError error, LinkCommandHost host) on cpu
     else if (error == LinkArgumentError::BudgetWithoutReport) {
         command_message(host.context, host.diagnostic, "--stack-budget只用于--stack-report命令");
     }
+    else if (error == LinkArgumentError::ImageUsage) {
+        command_message(host.context, host.diagnostic, "用法：blink --image <entry.blbi> -o <deployment.blri>");
+    }
     else if (error == LinkArgumentError::MissingOutput) {
         command_message(host.context, host.diagnostic, "用法：blink <input.obj|library.lib>... -o <output.exe|output.dll>；B接口库使用 --archive，原生宿主库使用 --host-archive");
     }
@@ -158,15 +172,22 @@ void link_complete<const N:u32>(LinkCommandHost host, u64 output, read array<u8,
     host.complete(host.context, output, address_of(label[0]), u64(N));
 }
 
-extern "C" void run_link_command(address arguments, u64 count, LinkCommandHost host) on cpu
+ImageExportPath image_path(address arguments, address paths, u64 index) on cpu {
+    let encoded = argument_at(arguments,index);
+    let wide = path_at(paths,index);
+    return ImageExportPath(OutputDirectory(wide.data,u64(wide.length)),EncodedBytes(encoded.bytes,encoded.length),encoded.text!=0u64);
+}
+
+extern "C" void run_link_command(address arguments, address paths, u64 count, LinkCommandHost host) on cpu
     requires nonzero(host.append_input) requires nonzero(host.diagnostic) requires nonzero(host.help)
     requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive) requires nonzero(host.gpu_library)
-    requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete) {
+    requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete)
+    requires nonzero(host.image) requires nonzero(host.append_image_report) {
     LinkCommandLine line = parse_link_arguments(arguments, count, host.context, host.append_input);
     if (line.error != LinkArgumentError::None) {
         link_error(line.error, host);
     } else if (line.command == LinkCommand::Help) {
-        command_message(host.context, host.help, "Blink linker\nblink --version\nblink <input.obj|library.lib>... -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --archive <module.obj|library.lib>... -o <library.lib>\nblink --host-archive <module.obj|library.lib>... -o <host.lib>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n");
+        command_message(host.context, host.help, "Blink linker\nblink --version\nblink <input.obj|library.lib>... -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> -o <deployment.blri>\nblink --archive <module.obj|library.lib>... -o <library.lib>\nblink --host-archive <module.obj|library.lib>... -o <host.lib>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n");
     } else if (line.command == LinkCommand::Version) {
         host.version(host.context);
     } else if (line.command == LinkCommand::StackReport) {
@@ -181,6 +202,10 @@ extern "C" void run_link_command(address arguments, u64 count, LinkCommandHost h
         if (host.gpu_library(host.context, line.output_index) != 0) {
             link_complete(host, line.output_index, "linked GPU library");
         }
+    } else if (line.command == LinkCommand::Image) {
+        let source = image_path(arguments,paths,line.first_input);
+        let target = image_path(arguments,paths,line.output_index);
+        host.image(host.context,export_execution_image(source,target,ArtifactSink(host.context,host.append_image_report)));
     } else if (line.command == LinkCommand::HostArchive) {
         if (host.host_archive(host.context, line.output_index) != 0) {
             link_complete(host, line.output_index, "host archived");

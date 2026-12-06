@@ -1042,3 +1042,26 @@ where
     output.name = "@blink.resources@".into();
     Ok(Some(output))
 }
+
+#[doc(hidden)]
+#[repr(C)]
+pub struct ImageExportResult {
+    open_status: u32,
+    read_kind: u32,
+    read_code: u32,
+    envelope_status: crate::resource::BuildImageStatus,
+    write: crate::file_bytes::HostWriteResult,
+}
+
+impl ImageExportResult {
+    pub fn into_result(self) -> Result<()> {
+        if self.open_status != 0 || self.read_kind != 0 {
+            return Err(crate::file_bytes::artifact_read_error(self.open_status, self.read_kind, self.read_code).into());
+        }
+        if !self.envelope_status.is_build_image()? {
+            return Err("不支持的入口构建映像".into());
+        }
+        self.write.into_result()?;
+        Ok(())
+    }
+}
