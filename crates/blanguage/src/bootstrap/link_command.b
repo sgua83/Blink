@@ -64,14 +64,21 @@ LinkBudget parse_budget(CommandArgument argument) on cpu {
     return LinkBudget(number.value, LinkArgumentError::None);
 }
 
-LinkCommandLine parse_link_arguments(address arguments, u64 count, address context, cfn<void,address,u64> append_input) on cpu
-    requires nonzero(append_input) {
+ImageExportPath image_path(NativeArguments arguments, u64 index) on cpu {
+    let encoded = argument_at(arguments.rows,index);
+    let wide = path_at(arguments.spans,index);
+    return ImageExportPath(OutputDirectory(wide.data,u64(wide.length)),EncodedBytes(encoded.bytes,encoded.length),encoded.text!=0u64);
+}
+
+LinkCommandLine parse_link_arguments(NativeArguments arguments, LinkCommandHost host) on cpu
+    requires nonzero(host.append_input) {
+    let count = arguments.count;
     LinkCommandLine result = LinkCommandLine(LinkCommand::Link, LinkArgumentError::None, count, count, 0u64, 0u64, 0u64);
     if (count == 0u64) {
         result.command = LinkCommand::Help;
         return result;
     }
-    CommandArgument first = argument_at(arguments, 0u64);
+    CommandArgument first = argument_at(arguments.rows, 0u64);
     if (count == 1u64 && is_token(first, "--version")) {
         result.command = LinkCommand::Version;
         return result;
@@ -83,7 +90,7 @@ LinkCommandLine parse_link_arguments(address arguments, u64 count, address conte
 
     u64 index = 0u64;
     while (index < count) {
-        CommandArgument argument = argument_at(arguments, index);
+        CommandArgument argument = argument_at(arguments.rows, index);
         LinkCommand requested = product(argument);
         if (requested != LinkCommand::Link) {
             if (result.command != LinkCommand::Link && result.command != requested) {
@@ -97,7 +104,7 @@ LinkCommandLine parse_link_arguments(address arguments, u64 count, address conte
                 result.error = LinkArgumentError::MissingBudget;
                 return result;
             }
-            LinkBudget budget = parse_budget(argument_at(arguments, index));
+            LinkBudget budget = parse_budget(argument_at(arguments.rows, index));
             if (budget.error != LinkArgumentError::None) {
                 result.error = budget.error;
                 return result;
@@ -114,7 +121,7 @@ LinkCommandLine parse_link_arguments(address arguments, u64 count, address conte
         } else {
             if (result.input_count == 0u64) { result.first_input = index; }
             result.input_count += 1u64;
-            append_input(context, index);
+            host.append_input(host.context, image_path(arguments, index));
         }
         index += 1u64;
     }
@@ -167,60 +174,53 @@ void link_error(LinkArgumentError error, LinkCommandHost host) on cpu
     }
 }
 
-void link_complete<const N:u32>(LinkCommandHost host, u64 output, read array<u8,N> label) on cpu
+void link_complete<const N:u32>(LinkCommandHost host, ImageExportPath output, read array<u8,N> label) on cpu
     requires nonzero(host.complete) {
     host.complete(host.context, output, address_of(label[0]), u64(N));
 }
 
-ImageExportPath image_path(address arguments, address paths, u64 index) on cpu {
-    let encoded = argument_at(arguments,index);
-    let wide = path_at(paths,index);
-    return ImageExportPath(OutputDirectory(wide.data,u64(wide.length)),EncodedBytes(encoded.bytes,encoded.length),encoded.text!=0u64);
-}
-
-extern "C" void run_link_command(address arguments, address paths, u64 count, LinkCommandHost host) on cpu
+extern "C" void run_link_command(LinkCommandHost host) on cpu
     requires nonzero(host.append_input) requires nonzero(host.diagnostic) requires nonzero(host.help)
     requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive) requires nonzero(host.assemble_gpu_library)
     requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete)
     requires nonzero(host.image) requires nonzero(host.assemble_image) requires nonzero(host.append_image_report) {
-    LinkCommandLine line = parse_link_arguments(arguments, count, host.context, host.append_input);
+    let arguments = read_tool_arguments();
+    let line = parse_link_arguments(arguments, host);
     if (line.error != LinkArgumentError::None) {
         link_error(line.error, host);
     } else if (line.command == LinkCommand::Help) {
         command_message(host.context, host.help, "Blink linker\nblink --version\nblink <input.obj|library.lib>... -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|plugin.blplugin>...] -o <deployment.blri>\nblink --archive <module.obj|library.lib>... -o <library.lib>\nblink --host-archive <module.obj|library.lib>... -o <host.lib>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n");
     } else if (line.command == LinkCommand::Version) {
         host.version(host.context);
-    } else if (line.command == LinkCommand::StackReport) {
-        if (host.stack_report(host.context, line.output_index, line.budget, line.has_budget) != 0) {
-            link_complete(host, line.output_index, "stack report");
+    } else if (line.command == LinkCommand::GpuLibrary && line.input_count != 1u64) {
+        command_message(host.context,host.diagnostic,"blink --bll requires one compiled .blbi input");
+    } else {
+        let output = image_path(arguments,line.output_index);
+        if (line.command == LinkCommand::StackReport) {
+            if (host.stack_report(host.context, output, line.budget, line.has_budget) != 0) {
+                link_complete(host, output, "stack report");
+            }
+        } else if (line.command == LinkCommand::Archive) {
+            if (host.archive(host.context, output) != 0) {
+                link_complete(host, output, "archived");
+            }
+        } else if (line.command == LinkCommand::GpuLibrary || line.command == LinkCommand::Image) {
+            let source = image_path(arguments,line.first_input);
+            let report = ArtifactSink(host.context,host.append_image_report);
+            let product = line.command == LinkCommand::GpuLibrary ? ImageProduct::GpuLibrary : ImageProduct::Deployment;
+            let result = link_entry_image(source,output,line.input_count,product,report,host.assemble_image,host.assemble_gpu_library);
+            host.image(host.context,result);
+            if (product == ImageProduct::GpuLibrary && result.open_status == 0 && result.read_kind == 0
+                && result.envelope_status == 0 && result.write.kind == 0 && result.assembly_status == 0) {
+                link_complete(host,output,"linked GPU library");
+            }
+        } else if (line.command == LinkCommand::HostArchive) {
+            if (host.host_archive(host.context, output) != 0) {
+                link_complete(host, output, "host archived");
+            }
+        } else if (host.link(host.context, output) != 0) {
+            link_complete(host, output, "linked");
         }
-    } else if (line.command == LinkCommand::Archive) {
-        if (host.archive(host.context, line.output_index) != 0) {
-            link_complete(host, line.output_index, "archived");
-        }
-    } else if (line.command == LinkCommand::GpuLibrary || line.command == LinkCommand::Image) {
-        bool gpu_library = line.command == LinkCommand::GpuLibrary;
-        if (gpu_library && line.input_count != 1u64) {
-            command_message(host.context,host.diagnostic,"blink --bll requires one compiled .blbi input");
-            return;
-        }
-        let source = image_path(arguments,paths,line.first_input);
-        let target = image_path(arguments,paths,line.output_index);
-        let report = ArtifactSink(host.context,host.append_image_report);
-        ImageProduct product = ImageProduct::Deployment;
-        if (gpu_library) { product = ImageProduct::GpuLibrary; }
-        let result = link_entry_image(source,target,line.input_count,product,report,host.assemble_image,host.assemble_gpu_library);
-        host.image(host.context,result);
-        if (gpu_library && result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0
-            && result.write.kind == 0 && result.assembly_status == 0) {
-            link_complete(host,line.output_index,"linked GPU library");
-        }
-    } else if (line.command == LinkCommand::HostArchive) {
-        if (host.host_archive(host.context, line.output_index) != 0) {
-            link_complete(host, line.output_index, "host archived");
-        }
-    } else if (host.link(host.context, line.output_index) != 0) {
-        link_complete(host, line.output_index, "linked");
     }
+    release_tool_arguments(arguments);
 }
-
