@@ -26,7 +26,7 @@ enum BindingStatus {
 struct BindingRequest { kind: BindingStatus, reference: u64 }
 
 #[repr(C)]
-struct BindingSlot { cursor: BindingCursor, depth: usize }
+struct BindingSlot { cursor: *mut BindingCursor, depth: usize }
 
 #[repr(C)]
 struct BindingHost {
@@ -39,8 +39,7 @@ struct BindingHost {
     clone_actual: unsafe extern "C" fn(*mut c_void, *const c_void),
     wrap: unsafe extern "C" fn(*mut c_void, u32, u32, u32, wire::Optional<u32>),
     current: unsafe extern "C" fn(*mut c_void) -> BindingSlot,
-    save: unsafe extern "C" fn(*mut c_void, BindingCursor),
-    descend: unsafe extern "C" fn(*mut c_void, BindingCursor),
+    descend: unsafe extern "C" fn(*mut c_void) -> *mut BindingCursor,
     append_child: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -65,14 +64,14 @@ fn count(value: wire::Optional<u32>) -> Option<Shape> {
 }
 
 struct BindingFrame {
-    cursor: BindingCursor,
+    cursor: MaybeUninit<BindingCursor>,
     arguments: Vec<GenericArgument>,
     contracts: Vec<ContractPredicate>,
     result: MaybeUninit<TypeName>,
 }
 
 impl BindingFrame {
-    fn new(cursor: BindingCursor) -> Self {
+    fn new(cursor: MaybeUninit<BindingCursor>) -> Self {
         Self { cursor, arguments: Vec::new(), contracts: Vec::new(), result: MaybeUninit::uninit() }
     }
 }
@@ -91,15 +90,18 @@ impl<'a> SourceBinding<'a> {
         source: syntax::SourceView<'a>, bindings: &'a Arc<Bindings>, cursor: BindingCursor,
         context: (&'a Source, &'a str, &'a crate::names::Imports), span: Span,
     ) -> Self {
-        Self { source, bindings, context, span, frames: vec![BindingFrame::new(cursor)], error: None }
+        Self { source, bindings, context, span, frames: vec![BindingFrame::new(MaybeUninit::new(cursor))], error: None }
     }
 
-    fn frame(&mut self) -> &mut BindingFrame { self.frames.last_mut().unwrap() }
+    fn frame(&mut self) -> *mut BindingFrame {
+        // B borrows the cursor while Rust writes the disjoint typed fields.
+        unsafe { self.frames.as_mut_ptr().add(self.frames.len()-1) }
+    }
 
     unsafe fn state<'b>(raw: *mut c_void) -> &'b mut Self { unsafe { &mut *raw.cast() } }
 
     unsafe extern "C" fn reserve_arguments(raw: *mut c_void, count: u64) {
-        unsafe { Self::state(raw) }.frame().arguments.reserve(count as usize);
+        unsafe { (*Self::state(raw).frame()).arguments.reserve(count as usize); }
     }
 
     unsafe extern "C" fn check_type(raw: *mut c_void, reference: wire::TypeRef) -> u32 {
@@ -114,17 +116,17 @@ impl<'a> SourceBinding<'a> {
     }
 
     unsafe extern "C" fn append_value(raw: *mut c_void, value: u32) {
-        unsafe { Self::state(raw) }.frame().arguments.push(GenericArgument::Value(Shape::Literal(value)));
+        unsafe { (*Self::state(raw).frame()).arguments.push(GenericArgument::Value(Shape::Literal(value))); }
     }
 
     unsafe extern "C" fn begin_contracts(raw: *mut c_void, count: u64) {
-        unsafe { Self::state(raw) }.frame().contracts.reserve(count as usize);
+        unsafe { (*Self::state(raw).frame()).contracts.reserve(count as usize); }
     }
 
     unsafe extern "C" fn append_predicate(raw: *mut c_void, reference: wire::PredicateRef, parameters: u64) {
         let state = unsafe { Self::state(raw) };
         let value = predicate(state.source, state.bindings.view(), reference, wire::Optional { present: 1, value: parameters });
-        state.frame().contracts.push(value);
+        unsafe { (*state.frame()).contracts.push(value); }
     }
 
     unsafe extern "C" fn construct_type(
@@ -133,20 +135,23 @@ impl<'a> SourceBinding<'a> {
         let state = unsafe { Self::state(raw) };
         let name = state.source.text(name).into();
         let frame = state.frame();
-        frame.result.write(TypeName {
-            name, canonical: canonical != 0, arguments: mem::take(&mut frame.arguments),
-            dataset: false, view: false, tile: false, count: count(size),
-            contracts: (contracts != 0).then(|| Box::new(mem::take(&mut frame.contracts))),
-        });
+        unsafe {
+            let arguments = mem::take(&mut (*frame).arguments);
+            let contracts = (contracts != 0).then(|| Box::new(mem::take(&mut (*frame).contracts)));
+            (*frame).result.write(TypeName {
+                name, canonical: canonical != 0, arguments,
+                dataset: false, view: false, tile: false, count: count(size), contracts,
+            });
+        }
     }
 
     unsafe extern "C" fn clone_actual(raw: *mut c_void, actual: *const c_void) {
-        unsafe { Self::state(raw) }.frame().result.write(unsafe { &*actual.cast::<TypeName>() }.clone());
+        unsafe { (*Self::state(raw).frame()).result.write((&*actual.cast::<TypeName>()).clone()); }
     }
 
     unsafe extern "C" fn wrap_type(raw: *mut c_void, dataset: u32, view: u32, tile: u32, size: wire::Optional<u32>) {
         let state = unsafe { Self::state(raw) };
-        let result = unsafe { state.frame().result.assume_init_mut() };
+        let result = unsafe { (*state.frame()).result.assume_init_mut() };
         result.dataset = dataset != 0;
         result.view = view != 0;
         result.tile = tile != 0;
@@ -156,29 +161,27 @@ impl<'a> SourceBinding<'a> {
     unsafe extern "C" fn current(raw: *mut c_void) -> BindingSlot {
         let state = unsafe { Self::state(raw) };
         let depth = state.frames.len();
-        BindingSlot { cursor: state.frame().cursor, depth }
+        BindingSlot { cursor: unsafe { (*state.frame()).cursor.as_mut_ptr() }, depth }
     }
 
-    unsafe extern "C" fn save(raw: *mut c_void, cursor: BindingCursor) {
-        unsafe { Self::state(raw) }.frame().cursor = cursor;
-    }
-
-    unsafe extern "C" fn descend(raw: *mut c_void, cursor: BindingCursor) {
-        unsafe { Self::state(raw) }.frames.push(BindingFrame::new(cursor));
+    unsafe extern "C" fn descend(raw: *mut c_void) -> *mut BindingCursor {
+        let state = unsafe { Self::state(raw) };
+        state.frames.push(BindingFrame::new(MaybeUninit::uninit()));
+        unsafe { (*state.frame()).cursor.as_mut_ptr() }
     }
 
     unsafe extern "C" fn append_child(raw: *mut c_void) {
         let state = unsafe { Self::state(raw) };
         let child = state.frames.pop().unwrap();
         let value = unsafe { child.result.assume_init() };
-        state.frame().arguments.push(GenericArgument::Type(value));
+        unsafe { (*state.frame()).arguments.push(GenericArgument::Type(value)); }
     }
 
     const HOST: BindingHost = BindingHost {
         reserve: Self::reserve_arguments, check: Self::check_type, append_value: Self::append_value,
         begin_contracts: Self::begin_contracts, append_predicate: Self::append_predicate,
         construct: Self::construct_type, clone_actual: Self::clone_actual, wrap: Self::wrap_type,
-        current: Self::current, save: Self::save, descend: Self::descend, append_child: Self::append_child,
+        current: Self::current, descend: Self::descend, append_child: Self::append_child,
     };
 
     async fn bind(mut self, world: &World) -> Result<BindingFrame> {

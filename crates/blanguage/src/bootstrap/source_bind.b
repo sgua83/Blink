@@ -45,10 +45,10 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
     requires nonzero(host.reserve) requires nonzero(host.check) requires nonzero(host.append_value)
     requires nonzero(host.begin_contracts) requires nonzero(host.append_predicate) requires nonzero(host.construct)
     requires nonzero(host.clone_actual) requires nonzero(host.wrap)
-    requires nonzero(host.current) requires nonzero(host.save) requires nonzero(host.descend) requires nonzero(host.append_child) {
+    requires nonzero(host.current) requires nonzero(host.descend) requires nonzero(host.append_child) {
     while(true) {
         BindingSlot frame=host.current(context);
-        BindingCursor cursor=frame.cursor;
+        BindingCursor cursor=unsafe_position<BindingCursor>(frame.cursor);
         if(cursor.stage==0) {
             host.reserve(context,cursor.arguments.count);
             cursor.stage=1;
@@ -77,15 +77,16 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
                         return BindingRequest(2,0u64);
                     }
                     cursor.index+=1u64;
-                    host.save(context,cursor);
-                    host.descend(context,type_start(storage,reference.offset));
+                    unsafe_position<BindingCursor>(frame.cursor)=cursor;
+                    let child=host.descend(context);
+                    unsafe_position<BindingCursor>(child)=type_start(storage,reference.offset);
                     descended=true;
                 }
                 ArgumentNode::Value(reference) {
                     Optional<u32> literal=literal_shape(storage,reference);
                     if(literal.present==0) {
                         cursor.stage=2;
-                        host.save(context,cursor);
+                        unsafe_position<BindingCursor>(frame.cursor)=cursor;
                         return BindingRequest(1,reference.offset);
                     }
                     host.append_value(context,literal.value);
@@ -105,7 +106,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
             shape=literal_shape(storage,ty.count.value);
             if(shape.present==0) {
                 cursor.stage=3;
-                host.save(context,cursor);
+                unsafe_position<BindingCursor>(frame.cursor)=cursor;
                 return BindingRequest(1,ty.count.value.offset);
             }
         }

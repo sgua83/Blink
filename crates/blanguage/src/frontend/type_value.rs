@@ -660,7 +660,10 @@ impl Drop for TypeState {
 #[repr(u32)]
 enum Query {Function=1,Dataset=3,SpecializeCleanup,Bind,ShapeArgument,Family,VariantTag,Reference,FieldCount,RecordStride}
 #[repr(C)]
-struct Request {kind:Query,site:Site,binding:Binding,index:u64}
+struct Request {kind:Query,site:Site,binding:Binding,index:u64,temporary:TypeInfo}
+
+#[repr(C,u32)]
+enum TypeReply { Unit, Bound(TypeInfo), Scalar(u32), Extent(Count) }
 
 #[repr(C)]
 struct Host {
@@ -707,7 +710,7 @@ unsafe extern "C" {
     #[link_name="bootstrap.type_value::type_release"]
     fn type_release(state:*mut TypeState);
     #[link_name="bootstrap.type_value::type_advance"]
-    fn type_advance(frames:FramesHost,host:Host,pending:*mut Request)->bool;
+    fn type_advance(frames:FramesHost,host:Host,reply:TypeReply,pending:*mut Request)->bool;
 }
 fn host() -> Host {
     Host {
@@ -1042,7 +1045,7 @@ struct FrameView {
 struct FramesHost {
     context: *mut c_void,
     top: unsafe extern "C" fn(*mut c_void) -> FrameView,
-    child: unsafe extern "C" fn(*mut c_void, FrameView, Site, u64),
+    child: unsafe extern "C" fn(*mut c_void, FrameView, TypeInfo, Site, u64),
     finish: unsafe extern "C" fn(*mut c_void) -> bool,
 }
 struct TypeFrames<'a> {
@@ -1055,12 +1058,12 @@ unsafe extern "C" fn top_frame(context: *mut c_void) -> FrameView {
     let stack = active.data.stack;
     FrameView { state: &mut active.state, context: ptr::from_mut(&mut active.data).cast(), active: stack }
 }
-unsafe extern "C" fn push_child(context: *mut c_void, frame: FrameView, site: Site, index: u64) {
+unsafe extern "C" fn push_child(context: *mut c_void, frame: FrameView, value: TypeInfo, site: Site, index: u64) {
     let walk = unsafe { &mut *context.cast::<TypeFrames<'_>>() };
     let parent = unsafe { &*frame.context.cast::<Frame<'_>>() };
     let scope = scope(parent.context, &parent.record, &parent.release, site, index);
     let input = match site {
-        Site::Root => parent.input.child(unsafe { (*frame.state).cursor.temporary }),
+        Site::Root => parent.input.child(value),
         _ => TypeInput::shared(parent.bound.as_ref().unwrap()),
     };
     let child = ActiveFrame::new(scope, input, frame.active, parent.referenced_layout());
@@ -1087,24 +1090,24 @@ pub(super) async fn resolve(
     let root=ActiveFrame::new(context,TypeInput::borrowed(value),stack,false);
     let mut walk=TypeFrames{frames:vec![root],result:mem::MaybeUninit::uninit()};
     let mut pending=mem::MaybeUninit::uninit();
+    let mut reply=TypeReply::Unit;
     while unsafe { type_advance(FramesHost {
         context:ptr::from_mut(&mut walk).cast(),top:top_frame,child:push_child,finish:finish_frame,
-    },host(),pending.as_mut_ptr()) } {
+    },host(),reply,pending.as_mut_ptr()) } {
         let request=unsafe { pending.assume_init_read() };
-        let active=walk.frames.last_mut().unwrap();
-        match request.kind {
-            Query::Function=>unsafe { world.call(function(&mut active.data)).await }?,
-            Query::Dataset=>unsafe { world.call(dataset(&mut active.data,active.state.cursor.temporary,request.site,request.index)).await }?,
-            Query::SpecializeCleanup=>unsafe { world.call(specialize_cleanup(&mut active.data)).await }?,
-            Query::Bind=>active.state.cursor.temporary=unsafe { world.call(bind(&mut active.data,request.binding,request.index)).await }?,
-            Query::ShapeArgument=>active.state.cursor.scalar=unsafe { world.call(shape_argument(&mut active.data,request.index)).await }?,
-            Query::Family=>active.state.cursor.scalar=u32::from(unsafe { world.call(family(&mut active.data,request.index)).await }?),
-            Query::VariantTag=>active.state.cursor.scalar=unsafe { world.call(variant_tag(&mut active.data,request.index)).await }?,
-            Query::Reference=>unsafe { world.call(reference(&mut active.data,active.state.cursor.temporary,request.site,request.index)).await }?,
-            Query::FieldCount=>active.state.cursor.count=unsafe { world.call(field_count(&mut active.data,request.index)).await }?,
-            Query::RecordStride=>active.state.cursor.scalar=unsafe { world.call(record_stride(&mut active.data)).await }?,
-        }
-
+        let active=&mut walk.frames.last_mut().unwrap().data;
+        reply=match request.kind {
+            Query::Function=>{unsafe { world.call(function(active)).await }?;TypeReply::Unit}
+            Query::Dataset=>{unsafe { world.call(dataset(active,request.temporary,request.site,request.index)).await }?;TypeReply::Unit}
+            Query::SpecializeCleanup=>{unsafe { world.call(specialize_cleanup(active)).await }?;TypeReply::Unit}
+            Query::Bind=>TypeReply::Bound(unsafe { world.call(bind(active,request.binding,request.index)).await }?),
+            Query::ShapeArgument=>TypeReply::Scalar(unsafe { world.call(shape_argument(active,request.index)).await }?),
+            Query::Family=>TypeReply::Scalar(u32::from(unsafe { world.call(family(active,request.index)).await }?)),
+            Query::VariantTag=>TypeReply::Scalar(unsafe { world.call(variant_tag(active,request.index)).await }?),
+            Query::Reference=>{unsafe { world.call(reference(active,request.temporary,request.site,request.index)).await }?;TypeReply::Unit}
+            Query::FieldCount=>TypeReply::Extent(unsafe { world.call(field_count(active,request.index)).await }?),
+            Query::RecordStride=>TypeReply::Scalar(unsafe { world.call(record_stride(active)).await }?),
+        };
     }
     unsafe { walk.result.assume_init() }
 }

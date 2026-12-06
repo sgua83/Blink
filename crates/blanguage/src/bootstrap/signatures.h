@@ -17,11 +17,12 @@ enum CallbackSyntaxKind:u32 { Name=0; Explicit=1; Count=2; Invalid=3; };
 struct CallbackSyntax { CallbackSyntaxKind kind; Text name; Slice types; };
 extern "C" CallbackSyntax callback_syntax(StorageView store,Slice arguments) on cpu;
 
-enum InterfaceTypeNeed:u32 { Result=0; Parameter=1; Match=2; Mismatch=3; };
+enum InterfaceTypeNeed:u32 { Bind=0; Match=1; Mismatch=2; };
 struct InterfaceTypeCursor { u64 next; u32 matches; };
-struct InterfaceTypeStep { InterfaceTypeCursor cursor; InterfaceTypeNeed need; };
-extern "C" InterfaceTypeStep interface_type_step(InterfaceTypeCursor cursor,
-    u64 declared, u64 implemented, u32 matches) on cpu;
+struct InterfaceTypeNode { TypeRef value; Span span; };
+struct InterfaceTypeStep { InterfaceTypeCursor cursor; InterfaceTypeNeed need; InterfaceTypeNode left; InterfaceTypeNode right; };
+extern "C" InterfaceTypeStep interface_type_step(InterfaceTypeCursor cursor,SignatureNode declared,
+    SignatureNode implemented,u32 matches) on cpu;
 
 enum RecordMember : u32 {
     Missing() = 0;

@@ -15,7 +15,7 @@ struct BindingCursor {
     u32 stage;
 };
 struct BindingRequest { u32 kind; u64 reference; };
-struct BindingSlot { BindingCursor cursor; u64 depth; };
+struct BindingSlot { address cursor; u64 depth; };
 struct BindingHost {
     cfn<void,address,u64> reserve;
     cfn<u32,address,TypeRef> check;
@@ -26,8 +26,7 @@ struct BindingHost {
     cfn<void,address,address> clone_actual;
     cfn<void,address,u32,u32,u32,Optional<u32>> wrap;
     cfn<BindingSlot,address> current;
-    cfn<void,address,BindingCursor> save;
-    cfn<void,address,BindingCursor> descend;
+    cfn<address,address> descend;
     cfn<void,address> append_child;
 };
 extern "C" BindingCursor type_start(StorageView storage,u64 offset) on cpu;
@@ -36,7 +35,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
     requires nonzero(host.reserve) requires nonzero(host.check) requires nonzero(host.append_value)
     requires nonzero(host.begin_contracts) requires nonzero(host.append_predicate) requires nonzero(host.construct)
     requires nonzero(host.clone_actual) requires nonzero(host.wrap)
-    requires nonzero(host.current) requires nonzero(host.save) requires nonzero(host.descend) requires nonzero(host.append_child);
+    requires nonzero(host.current) requires nonzero(host.descend) requires nonzero(host.append_child);
 
 // parameters is present only for a cfn signature. returned remains a runtime
 // output name only in initialized/cleanup conditions, as in the source contract.

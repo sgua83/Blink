@@ -51,10 +51,11 @@ struct TypeFrame { address state; address context; address active; };
 struct TypeFrames {
     address context;
     cfn<TypeFrame,address> top;
-    cfn<void,address,TypeFrame,Site,u64> child;
+    cfn<void,address,TypeFrame,Type,Site,u64> child;
     cfn<bool,address> finish;
 };
-struct Request { Query kind; Site site; Binding binding; u64 index; };
+struct Request { Query kind; Site site; Binding binding; u64 index; Type temporary; };
+enum TypeReply:u32 { Unit()=0; Bound(Type)=1; Scalar(u32)=2; Extent(Count)=3; };
 
 struct Host {
     cfn<void,address,Site,u64,Problem,u64> failure;
@@ -98,7 +99,7 @@ struct Host {
 
 extern "C" TypeState type_start(Type value,BuiltinKind kind) on cpu;
 extern "C" void type_release(address state) on cpu;
-extern "C" bool type_advance(TypeFrames frames,Host host,address pending) on cpu
+extern "C" bool type_advance(TypeFrames frames,Host host,TypeReply reply,address pending) on cpu
     requires nonzero(frames.top) requires nonzero(frames.child) requires nonzero(frames.finish)
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)

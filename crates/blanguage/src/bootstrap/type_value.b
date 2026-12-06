@@ -27,16 +27,18 @@ address member_storage(address state) on cpu {
 extern "C" void type_release(address state) on cpu {
     fact_tree_clear(member_storage(state));
 }
-Request request(address state,Cursor cursor,Query kind,Site site,Binding binding,u64 index) on cpu {
+struct Step { Query kind; Site site; Binding binding; u64 index; };
+
+Step request(address state,Cursor cursor,Query kind,Site site,Binding binding,u64 index) on cpu {
     unsafe_position<TypeState>(state).cursor=cursor;
-    return Request(kind,site,binding,index);
+    return Step(kind,site,binding,index);
 }
-Request complete(Cursor cursor,Host host,address context,bool success) on cpu
+Step complete(Cursor cursor,Host host,address context,bool success) on cpu
     requires nonzero(host.view) {
     if(success&&cursor.wrap!=0){host.view(context);}
-    return Request(Query::Complete,Site::Root,Binding::Representation,0u64);
+    return Step(Query::Complete,Site::Root,Binding::Representation,0u64);
 }
-Request step_record_fields(address state, Cursor initial, Host host, address context, address active) on cpu
+Step step_record_fields(address state, Cursor initial, Host host, address context, address active) on cpu
     requires nonzero(host.dataset_field) requires nonzero(host.failure) requires nonzero(host.field) requires nonzero(host.member_name)
     requires nonzero(host.record_done) requires nonzero(host.record_identity) requires nonzero(host.reference_dataset)
     requires nonzero(host.set_stride) requires nonzero(host.stride_accepts) requires nonzero(host.use_record) requires nonzero(host.view) {
@@ -71,7 +73,7 @@ Request step_record_fields(address state, Cursor initial, Host host, address con
     }
 }
 
-Request step_record_variants(address state, Cursor initial, Host host, address context, address active) on cpu
+Step step_record_variants(address state, Cursor initial, Host host, address context, address active) on cpu
     requires nonzero(host.begin_variants) requires nonzero(host.facts) requires nonzero(host.failure) requires nonzero(host.member_name)
     requires nonzero(host.record_identity) requires nonzero(host.simple_enum) requires nonzero(host.unit)
     requires nonzero(host.use_record) requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.view)
@@ -115,7 +117,7 @@ Request step_record_variants(address state, Cursor initial, Host host, address c
     }
 }
 
-Request step_record(address state, Cursor initial, Host host, address context, address active, bool starting) on cpu
+Step step_record(address state, Cursor initial, Host host, address context, address active, bool starting) on cpu
     requires nonzero(host.argument) requires nonzero(host.arguments_done) requires nonzero(host.begin_record) requires nonzero(host.begin_variants)
     requires nonzero(host.const_argument) requires nonzero(host.const_domain) requires nonzero(host.dataset_field) requires nonzero(host.facts)
     requires nonzero(host.failure) requires nonzero(host.field) requires nonzero(host.member_name)
@@ -179,7 +181,7 @@ Request step_record(address state, Cursor initial, Host host, address context, a
     }
 }
 
-Request type_step(address state,Host host,address context,address active) on cpu
+Step type_step(address state,Host host,address context,address active) on cpu
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
     requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
@@ -353,7 +355,16 @@ Request type_step(address state,Host host,address context,address active) on cpu
     return step_record(state, cursor, host, context, active, starting);
 }
 
-extern "C" bool type_advance(TypeFrames frames,Host host,address pending) on cpu
+void resume_type(address state,TypeReply reply) on cpu {
+    match(reply){
+        TypeReply::Unit(){}
+        TypeReply::Bound(value){unsafe_position<TypeState>(state).cursor.temporary=value;}
+        TypeReply::Scalar(value){unsafe_position<TypeState>(state).cursor.scalar=value;}
+        TypeReply::Extent(value){unsafe_position<TypeState>(state).cursor.count=value;}
+    }
+}
+
+extern "C" bool type_advance(TypeFrames frames,Host host,TypeReply reply,address pending) on cpu
     requires nonzero(frames.top) requires nonzero(frames.child) requires nonzero(frames.finish)
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
@@ -368,15 +379,18 @@ extern "C" bool type_advance(TypeFrames frames,Host host,address pending) on cpu
     requires nonzero(host.record_done) requires nonzero(host.stride_accepts)
     requires nonzero(host.set_stride) requires nonzero(host.use_record) requires nonzero(host.facts)
     requires nonzero(host.task) requires nonzero(host.views) {
+    resume_type(frames.top(frames.context).state,reply);
     while(true){
         TypeFrame frame=frames.top(frames.context);
-        Request request=type_step(frame.state,host,frame.context,frame.active);
-        if(request.kind==Query::Child){
-            frames.child(frames.context,frame,request.site,request.index);
-        }else if(request.kind==Query::Complete){
+        Step next=type_step(frame.state,host,frame.context,frame.active);
+        if(next.kind==Query::Child){
+            Type temporary=unsafe_position<TypeState>(frame.state).cursor.temporary;
+            frames.child(frames.context,frame,temporary,next.site,next.index);
+        }else if(next.kind==Query::Complete){
             if(!frames.finish(frames.context)){return false;}
         }else{
-            unsafe_position<Request>(pending)=request;
+            Type temporary=unsafe_position<TypeState>(frame.state).cursor.temporary;
+            unsafe_position<Request>(pending)=Request(next.kind,next.site,next.binding,next.index,temporary);
             return true;
         }
     }
