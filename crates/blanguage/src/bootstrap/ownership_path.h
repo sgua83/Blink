@@ -385,3 +385,35 @@ extern "C" void refine_loop_origins(address context,LoopRefineOriginsHost host) 
     requires nonzero(host.next) requires nonzero(host.empty) requires nonzero(host.apply) requires nonzero(host.merge);
 extern "C" void refine_loop_guards(address value,address cursor,LoopRefineGuardsHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.select);
+
+struct ResidencyNormalization {
+    address condition;
+    address yes;
+    address no;
+    address origins;
+};
+struct ResidencyNormalizationModel { address arguments; address bindings; };
+struct ResidencyNormalizationOrigin { ResidencyNormalizationModel model; u32 present; };
+struct ResidencyNormalizationCall { ResidencyNormalizationModel model; address path; };
+
+struct ResidencyNormalizationHost {
+    cfn<ResidencyNormalization,address> project;
+    cfn<void,address,address> condition;
+    cfn<void,address,address> origins;
+    cfn<void,address,address> arguments;
+    cfn<void,address,address> bindings;
+};
+
+extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
+    requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins);
+extern "C" void normalize_residency_arguments(address normal,address cursor,
+    cfn<address,address> next,ResidencyNormalizationHost host) on cpu
+    requires nonzero(next) requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins);
+extern "C" void normalize_residency_origins(address normal,address cursor,
+    cfn<ResidencyNormalizationOrigin,address> next,cfn<void,address> publish,
+    ResidencyNormalizationHost host) on cpu
+    requires nonzero(next) requires nonzero(publish) requires nonzero(host.arguments) requires nonzero(host.bindings);
+extern "C" void normalize_residency_calls(address normal,address calls,u64 count,u64 stride,
+    cfn<ResidencyNormalizationCall,address> project,cfn<void,address,address> clause,
+    ResidencyNormalizationHost host) on cpu
+    requires nonzero(project) requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings);
