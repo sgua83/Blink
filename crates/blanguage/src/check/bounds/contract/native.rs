@@ -8,13 +8,13 @@ type Slot = *mut c_void;
 type Borrowed = *const c_void;
 
 #[repr(C)]
-#[derive(Default)]
 pub(super) struct IdentityTable {
     entries: *mut c_void,
     count: usize,
     capacity: usize,
 }
 
+#[cfg(feature = "compiler")]
 impl IdentityTable {
     pub(super) fn storage(&self) -> crate::compiler::AnalysisStorage {
         crate::compiler::AnalysisStorage::entries::<usize, usize>(self.count, Some(self.capacity))
@@ -22,7 +22,6 @@ impl IdentityTable {
 }
 
 #[repr(C)]
-#[derive(Default)]
 pub(super) struct ClauseMemo {
     pub(super) imported: IdentityTable,
     pub(super) emitted: IdentityTable,
@@ -30,10 +29,6 @@ pub(super) struct ClauseMemo {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_index::start_contract_clause_memo"]
-    fn start_clause_memo(memo: &mut ClauseMemo);
-    #[link_name = "bootstrap.condition_index::drop_contract_clause_memo"]
-    fn drop_clause_memo(memo: &mut ClauseMemo);
     #[link_name = "bootstrap.condition_index::contract_memo_imported"]
     fn memo_imported(memo: &ClauseMemo, clause: Borrowed) -> usize;
     #[link_name = "bootstrap.condition_index::remember_contract_import"]
@@ -49,12 +44,6 @@ unsafe impl Send for ClauseMemo {}
 unsafe impl Sync for ClauseMemo {}
 
 impl ClauseMemo {
-    pub(super) fn new() -> Self {
-        let mut memo = Self::default();
-        unsafe { start_clause_memo(&mut memo) };
-        memo
-    }
-
     fn imported(&self, clause: &Clause) -> Option<usize> {
         let value = unsafe { memo_imported(self, clause.raw()) };
         (value != usize::MAX).then_some(value)
@@ -75,12 +64,6 @@ impl ClauseMemo {
 
     fn remember_emitted(&mut self, node: usize, clause: Clause) {
         unsafe { remember_emission(self, node, clause.into_raw()) };
-    }
-}
-
-impl Drop for ClauseMemo {
-    fn drop(&mut self) {
-        unsafe { drop_clause_memo(self) };
     }
 }
 
@@ -183,7 +166,6 @@ impl Decision {
 }
 
 #[repr(C)]
-#[derive(Default)]
 pub(super) struct DecisionTree {
     records: Slot,
     root: usize,
@@ -196,8 +178,6 @@ unsafe extern "C" {
     fn normalize_decision(tree: &mut DecisionTree, key: Decision) -> usize;
     #[link_name = "bootstrap.condition_index::contract_decision_at"]
     fn decision_at(tree: &DecisionTree, node: usize) -> Decision;
-    #[link_name = "bootstrap.condition_index::drop_contract_decisions"]
-    fn drop_decisions(tree: &mut DecisionTree);
 }
 
 // This is an exclusively owned tree of immutable, Copy variables and cells.
@@ -216,6 +196,7 @@ impl DecisionTree {
         unsafe { decision_at(self, node) }
     }
 
+    #[cfg(feature = "compiler")]
     pub(super) fn storage(&self) -> crate::compiler::AnalysisStorage {
         crate::compiler::AnalysisStorage {
             len: self.count,
@@ -225,18 +206,11 @@ impl DecisionTree {
     }
 }
 
-impl Drop for DecisionTree {
-    fn drop(&mut self) {
-        unsafe { drop_decisions(self) };
-    }
-}
-
 pub(super) fn node(normal: &mut Normalizer, variable: Variable, mut cells: Vec<DecisionCell>) -> usize {
     normal.decisions.normalize(&variable, &mut cells)
 }
 
 #[repr(C)]
-#[derive(Default)]
 pub(super) struct OperationMemo {
     entries: Slot,
     count: usize,
@@ -251,22 +225,15 @@ unsafe extern "C" {
     #[link_name = "bootstrap.contract_apply::apply_contract_decisions"]
     fn apply_decisions(decisions: &mut DecisionTree, memo: &mut OperationMemo,
         left: usize, right: usize, either: u32) -> usize;
-    #[link_name = "bootstrap.contract_apply::drop_contract_operations"]
-    fn drop_operations(memo: &mut OperationMemo);
 }
 
+#[cfg(feature = "compiler")]
 impl OperationMemo {
     pub(super) fn storage(&self) -> crate::compiler::AnalysisStorage {
         crate::compiler::AnalysisStorage {
             len: self.count, capacity: Some(self.capacity),
             element_bytes: std::mem::size_of::<[usize; 4]>(),
         }
-    }
-}
-
-impl Drop for OperationMemo {
-    fn drop(&mut self) {
-        unsafe { drop_operations(self) };
     }
 }
 

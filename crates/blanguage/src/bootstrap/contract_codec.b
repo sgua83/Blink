@@ -1,6 +1,8 @@
 module bootstrap.contract_codec;
 import bootstrap.proof_range_storage;
 import bootstrap.ordered_tree;
+import bootstrap.condition_index;
+import bootstrap.contract_apply;
 import codec.builtin_type;
 
 void numeric_write_scalar(BuiltinScalar value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
@@ -1176,6 +1178,30 @@ extern "C" ReadStatus contract_read_borrow_source(Bytes input,inout u64 position
 }
 
 struct ContractDescriptions { OrderedTree scalars; OrderedTree lengths; };
+
+struct ContractNormalizer {
+    ContractDescriptions descriptions;
+    OrderedTree decisions;
+    ContractOperationMemo operations;
+    ContractClauseMemo memo;
+};
+
+extern "C" void start_contract_normalizer(address owner) on cpu {
+    OrderedTree empty_tree=OrderedTree(address(),0u64,0u64,0u64);
+    IdentityTable empty_table=IdentityTable(address(),0u64,0u64);
+    unsafe_position<ContractNormalizer>(owner)=ContractNormalizer(
+        ContractDescriptions(empty_tree,empty_tree),empty_tree,
+        ContractOperationMemo(address(),0u64,0u64),ContractClauseMemo(empty_table,empty_table,empty_table));
+    start_contract_clause_memo(address_of(unsafe_position<ContractNormalizer>(owner).memo));
+}
+
+extern "C" void drop_contract_normalizer(address owner) on cpu {
+    fact_tree_clear(address_of(unsafe_position<ContractNormalizer>(owner).descriptions.scalars));
+    fact_tree_clear(address_of(unsafe_position<ContractNormalizer>(owner).descriptions.lengths));
+    drop_contract_decisions(address_of(unsafe_position<ContractNormalizer>(owner).decisions));
+    drop_contract_operations(address_of(unsafe_position<ContractNormalizer>(owner).operations));
+    drop_contract_clause_memo(address_of(unsafe_position<ContractNormalizer>(owner).memo));
+}
 struct DescribedScalar { IdentityKey identity; u8 value; bool ambiguous; };
 struct DescribedScalarRow { OrderedNode links; DescribedScalar description; };
 struct DescribedLength { IdentityKey identity; IdentityKey length; };

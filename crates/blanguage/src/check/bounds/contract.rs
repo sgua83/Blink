@@ -2,7 +2,7 @@
 //! to the original Clause/Condition; no decision state survives the encoder.
 use super::*;
 mod native;
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, mem::MaybeUninit, ptr};
 
 // The B owner compares this C layout using the existing identity and fact keys.
 #[derive(Clone, Copy)]
@@ -11,7 +11,6 @@ enum Variable { Range(ValueIdentity, Scalar), Atom(Fact) }
 impl Variable {
     fn end(self) -> u128 { match self { Self::Range(_, scalar) => u128::from(scalar.bit_mask())+1, Self::Atom(_) => 2 } }
 }
-#[derive(Default)]
 #[repr(C)]
 struct DescriptionTree {
     records: *mut c_void,
@@ -20,13 +19,6 @@ struct DescriptionTree {
     capacity: usize,
 }
 
-impl Drop for DescriptionTree {
-    fn drop(&mut self) {
-        unsafe { super::facts::clear_tree(ptr::from_mut(self).cast()) };
-    }
-}
-
-#[derive(Default)]
 #[repr(C)]
 struct Descriptions {
     scalars: DescriptionTree,
@@ -73,17 +65,37 @@ unsafe extern "C" fn address_storage_borrow(slot: *mut c_void) -> *mut c_void {
     }
 }
 
+// Storage layout shared with bootstrap.contract_codec::ContractNormalizer.
+#[repr(C)]
 pub(in crate::check) struct Normalizer {
     descriptions: Descriptions,
     decisions: native::DecisionTree,
     operations: native::OperationMemo,
     memo: native::ClauseMemo,
 }
+unsafe extern "C" {
+    #[link_name = "bootstrap.contract_codec::start_contract_normalizer"]
+    fn start_normalizer(storage: *mut Normalizer);
+    #[link_name = "bootstrap.contract_codec::drop_contract_normalizer"]
+    fn drop_normalizer(storage: &mut Normalizer);
+}
+
+impl Drop for Normalizer {
+    fn drop(&mut self) {
+        unsafe { drop_normalizer(self) };
+    }
+}
+
 impl Normalizer {
     pub(in crate::check) fn new() -> Self {
-        Self { descriptions: Descriptions::default(), decisions: native::DecisionTree::default(),
-            operations:native::OperationMemo::default(), memo: native::ClauseMemo::new() }
+        let mut storage = MaybeUninit::uninit();
+        unsafe {
+            start_normalizer(storage.as_mut_ptr());
+            storage.assume_init()
+        }
     }
+
+    #[cfg(feature = "compiler")]
     pub(in crate::check) fn storage(&self) -> crate::compiler::ConditionStorage {
         use crate::compiler::{AnalysisStorage, ConditionStorage};
         ConditionStorage {

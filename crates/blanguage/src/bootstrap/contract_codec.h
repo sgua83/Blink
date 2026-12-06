@@ -896,6 +896,8 @@ extern "C" ReadStatus contract_read_address_identity(Bytes input,inout u64 posit
 extern "C" ReadStatus contract_read_borrow_source(Bytes input,inout u64 position,address context,address output,address relations,ContractBorrowSourceVariants host) on cpu requires nonzero(host.data) requires nonzero(host.parameter) requires nonzero(host.unresolved) requires nonzero(host.inactive) requires nonzero(host.external) requires nonzero(host.position) requires nonzero(host.element) requires nonzero(host.projection) requires nonzero(host.contents) requires nonzero(host.relation) requires nonzero(host.task) requires nonzero(host.task_output) requires nonzero(host.relation_reference);
 
 // Temporary input descriptions used by the ordinary public contract encoder.
+extern "C" void start_contract_normalizer(address owner) on cpu;
+extern "C" void drop_contract_normalizer(address owner) on cpu;
 extern "C" void describe_contract_scalar(address owner,u64 register,address scalar) on cpu;
 extern "C" void describe_contract_input(address owner,u64 root,u64 length) on cpu;
 extern "C" void describe_contract_length(address owner,address root,address length) on cpu;
