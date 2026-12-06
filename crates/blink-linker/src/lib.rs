@@ -25,10 +25,7 @@ struct LinkCommandHost {
     append_image_report: unsafe extern "C" fn(*mut c_void, *const u8, usize),
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.link_command::run_link_command"]
-    fn run_link_command(host: LinkCommandHost);
-}
+type LinkCommand = unsafe extern "C" fn(LinkCommandHost);
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -85,8 +82,8 @@ struct LinkInvocation {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn blink_linker_run() -> u32 {
-    match run() {
+extern "C" fn blink_linker_invoke(command: LinkCommand) -> u32 {
+    match run(command) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
@@ -95,7 +92,7 @@ pub extern "C" fn blink_linker_run() -> u32 {
     }
 }
 
-fn run() -> Result {
+fn run(command: LinkCommand) -> Result {
     let mut invocation = LinkInvocation {
         paths: Vec::new(), result: Ok(()),
         assembled_image: Vec::new(), image_report: Vec::new(),
@@ -118,7 +115,7 @@ fn run() -> Result {
         append_image_report,
     };
     // Only the synchronous callbacks read the paths borrowed from the B command.
-    unsafe { run_link_command(host); }
+    unsafe { command(host); }
     invocation.result?;
     if !invocation.image_report.is_empty() {
         std::io::stdout().lock().write_all(&invocation.image_report)?;

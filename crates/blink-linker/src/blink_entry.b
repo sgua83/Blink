@@ -1,5 +1,6 @@
 module blink_entry;
 import bootstrap.host_file;
+import bootstrap.link_command;
 import bootstrap.linker_plugin_entry;
 import bootstrap.plugin_dependencies;
 import bootstrap.plugin_json;
@@ -115,7 +116,7 @@ u32 launch() on cpu {
             return 1;
         }
         Ok(image) {
-            let result=invoke_linker_plugin(image.name);
+            let result=invoke_linker_plugin(image.name,function_address(c_function(run_link_command)));
             release_native_path(image);
             if (result.phase==LinkerEntryPhase::Exited) { return result.code; }
             native_message(GetStdHandle(STD_ERROR_HANDLE),result.code);

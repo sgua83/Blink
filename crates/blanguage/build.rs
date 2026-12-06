@@ -378,7 +378,6 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                     &["host_file", "path_core", "metadata_read", "artifact_encoding"]
                 }
                 "command_arguments" => &["process_core"],
-                "link_command" => &["command_arguments", "process_core", "number_text", "export_output", "artifact_encoding"],
                 "cli" => {
                     &["artifact_buffer", "artifact_encoding", "spirv_observation", "spirv_reports", "spirv_file",
                         "export_output", "program_description", "host_file", "metadata_read", "build_digest", "number_text", "command_arguments", "process_core"]
@@ -458,7 +457,6 @@ const TARGET_MODULES: &[&str] = &[
     "msvc_link",
     "export_output",
     "command_arguments",
-    "link_command",
     "build_digest",
     "stack_report",
     "scalar_values",
