@@ -1367,17 +1367,17 @@ impl crate::Compiler {
         self.build_entry_with_inputs(path, root, entry, target, output, Vec::new())
     }
     #[doc(hidden)]
-    pub fn build_gpu_object(
-        &self, path: &Path, root: &Path, entry: &str, interfaces: Vec<crate::module::CompiledInterface>,
+    pub fn build_entry_object(
+        &self, path: &Path, root: &Path, entry: &str, target: Target, interfaces: Vec<crate::module::CompiledInterface>,
         output: &Path,
     ) -> Result<()> {
         if output.extension() != Some(OsStr::new("blbi")) {
-            return Err("GPU object output requires a .blbi path".into());
+            return Err("CPU and GPU entry objects require a .blbi path".into());
         }
         let output = source_path::absolute(output)?;
         self.execute(|worker| {
-            let prepared = prepare_entry(worker, path, root, entry, Target::Gpu,
-                EntryOutput::Artifact(Artifact { path: &output, replace_existing: true }),
+            let prepared = prepare_entry(worker, path, root, entry, target,
+                EntryOutput::Object(Artifact { path: &output, replace_existing: true }),
                 || crate::module::Imports::interfaces(interfaces).map(Some), None, None)?;
             prepared.publish(false).map(drop)
         }).map_err(|error| match error {
@@ -1495,6 +1495,7 @@ fn produce<C, T>(
 enum EntryOutput<'a> {
     Directory(&'a Path),
     Artifact(Artifact<'a>),
+    Object(Artifact<'a>),
 }
 
 fn entry_backend(target: Target) -> Result<&'static str> {
@@ -1538,12 +1539,13 @@ struct PreparedEntry {
     artifact: PathBuf,
     replace_existing: bool,
     reused: bool,
+    cpu_object: bool,
 }
 
 impl PreparedEntry {
     fn complete<'object>(mut self, inputs: Vec<crate::object::Input>,
         borrowed: impl ExactSizeIterator<Item = &'object crate::object::Object>) -> Result<Compilation> {
-        let changed = if (!inputs.is_empty() || borrowed.len() != 0) && let Some(link) = entry_link(&mut self.code.image) {
+        let changed = if (!inputs.is_empty() || borrowed.len() != 0) && let Some(link) = self.code.image.entry_link() {
             crate::native::program::link_inputs(link, inputs, borrowed, |names| {
                 crate::linker::bind_root_contracts(names, |name| self.contracts.get(name).map(Vec::as_slice))
             }).map_err(io::Error::other)?
@@ -1554,10 +1556,22 @@ impl PreparedEntry {
     }
 
     fn publish(self, changed: bool) -> Result<Compilation> {
-        let Self { code: EntryCode { image, identity }, artifact, replace_existing, reused, .. } = self;
+        let Self { code: EntryCode { image, identity }, contracts, artifact, replace_existing, reused, cpu_object } = self;
         let publication = ArtifactPublication::entry(reused, changed);
         if !matches!(publication, ArtifactPublication::None) {
-            publish(&artifact, replace_existing, &resource::compiler_output(&image), Some(identity.bytes()), publication)?;
+            use crate::codec::{Encode, Writer};
+            let contracts = cpu_object.then(|| {
+                let mut encoded = Writer::default();
+                contracts.len().encode(&mut encoded);
+                for (name, bytes) in contracts {
+                    name.encode(&mut encoded);
+                    bytes.len().encode(&mut encoded);
+                    encoded.0.extend_from_slice(&bytes);
+                }
+                encoded.0
+            });
+            crate::file_bytes::publish(&artifact, &resource::compiler_output(&image), Some(identity.bytes()),
+                contracts.as_deref(), replace_existing, publication)?;
         }
         Ok(images(image, artifact, reused))
     }
@@ -1576,9 +1590,10 @@ fn prepare_entry(
     let imported = imports.as_ref();
     let (world, module, _) = crate::read_world(&path, &root, imported, &[], worker, inputs,
         Some(std::cell::RefCell::default()))?;
+    let cpu_object = target == Target::Cpu && matches!(output, EntryOutput::Object(_));
     let (artifact, replace_existing) = match output {
         EntryOutput::Directory(output) => (entry_artifact(&path, &root, entry, target_name, output), true),
-        EntryOutput::Artifact(output) => (output.path.to_owned(), output.replace_existing),
+        EntryOutput::Artifact(output) | EntryOutput::Object(output) => (output.path.to_owned(), output.replace_existing),
     };
     let source = identity::sources(&path, &root,
         Selection::Entry { entry: entry.into(), target: target_name.into() },
@@ -1591,11 +1606,15 @@ fn prepare_entry(
                 Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error.into()),
             };
-            let (identity, stored_image) = decode(&file)?;
+            let fields = decode(&file)?;
+            if fields.contracts.is_some() != cpu_object {
+                return Ok(None);
+            }
+            let identity = fields.identity;
             let Some(inputs) = identity::match_source(identity, &source)? else { return Ok(None); };
-            let mut image = unsafe { resource::from_compiler_output(stored_image) }
+            let mut image = unsafe { resource::from_compiler_output(fields.image) }
                 .map_err(|error| io::Error::other(error.to_string()))?;
-            let link = entry_link(&mut image);
+            let link = image.entry_link();
             if !inputs.matches_entry(&world.declarations, imported, referenced_symbols(link.as_ref())) {
                 return Ok(None);
             }
@@ -1620,7 +1639,7 @@ fn prepare_entry(
             let mut image = resource::Module { types: Vec::new(), images: compiled_images };
             let direct = world.build_declarations.as_ref().unwrap().borrow();
             let declarations = used_declarations(&world, &direct);
-            let link = entry_link(&mut image);
+            let link = image.entry_link();
             let imports_identity = identity::references(
                 &world.declarations, imported, referenced_symbols(link.as_ref()), declarations.iter(),
             );
@@ -1629,12 +1648,12 @@ fn prepare_entry(
         },
     )?;
     let mut code = code;
-    let link = entry_link(&mut code.image);
+    let link = code.image.entry_link();
     let contracts = referenced_symbols(link.as_ref()).filter_map(|symbol| {
         world.declarations.compiled_function(symbol)
             .map(|(_, _, bytes)| (symbol.to_owned(), bytes.to_vec()))
     }).collect();
-    Ok(PreparedEntry { code, contracts, artifact, replace_existing, reused })
+    Ok(PreparedEntry { code, contracts, artifact, replace_existing, reused, cpu_object })
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1816,14 +1835,6 @@ fn used_declarations<'a>(world: &'a crate::frontend::World, direct: &'a InputDec
     used
 }
 
-fn entry_link(image: &mut resource::Module) -> Option<ModuleLink<'_>> {
-    // The selected entry produces one root; module_link visits its nested CPU resources.
-    image.images.iter_mut().find_map(|image| match image {
-        resource::Image::Cpu(image) => Some(image.module_link()),
-        resource::Image::Gpu(_) => None,
-    })
-}
-
 fn referenced_symbols<'a>(link: Option<&ModuleLink<'a>>) -> impl Iterator<Item = &'a str> {
     link.into_iter().flat_map(|link| link.external.iter().map(crate::names::ModuleName::as_str))
 }
@@ -1919,7 +1930,7 @@ fn decode_input_facts(bytes: &[u8]) -> Result<InputFacts> {
 /// Code trust and execution contracts remain with the resource decoder and runtime.
 pub fn execution_image(path: &Path) -> Result<Vec<u8>> {
     let bytes = FileBytes::read_path(path)?;
-    Ok(decode(&bytes)?.1.to_vec())
+    Ok(decode(&bytes)?.execution_image()?.to_vec())
 }
 
 /// 独立执行可只装入产物，不读取B源码或调用编译器后端。
@@ -1942,7 +1953,7 @@ pub unsafe fn load_with_sha256(path: &Path) -> Result<(Compilation, String)> {
 }
 
 unsafe fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Compilation> {
-    let (_, image) = decode(bytes)?;
+    let image = decode(bytes)?.execution_image()?;
     let module = unsafe { resource::from_compiler_output(image) }
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(images(module, path.into(), true))
@@ -1971,7 +1982,7 @@ fn images(module: resource::Module, artifact: PathBuf, reused: bool) -> Compilat
 fn publish(
     path: &Path, replace_existing: bool, data: &[u8], identity: Option<&[u8]>, mode: ArtifactPublication,
 ) -> Result<()> {
-    Ok(crate::file_bytes::publish(path, data, identity, replace_existing, mode)?)
+    Ok(crate::file_bytes::publish(path, data, identity, None, replace_existing, mode)?)
 }
 
 #[derive(Clone, Copy)]
@@ -2995,7 +3006,7 @@ impl Compiler {
 }
 
 mod code_observation {
-    use super::{Compilation, Result, sha256_text};
+    use super::{Compilation, FileBytes, Result, sha256_text};
     use crate::{native::{NativeCode, material::cpu_ranges::{capture, restore}}, resource};
     use std::{ffi::c_void, ops::Range, path::Path, ptr};
 
@@ -3156,8 +3167,13 @@ mod code_observation {
     }
 
     fn build_query(path: &Path, material: Option<&[u8]>, selected: Option<Range<usize>>) -> Result<String> {
-        let (mut compilation, digest) = unsafe { super::load_with_sha256(path) }?;
+        let bytes = FileBytes::read_path(path)?;
+        let fields = super::decode(&bytes)?;
+        let module = unsafe { resource::from_compiler_output(fields.image) }
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let mut compilation = super::images(module, path.into(), true);
         if let Some(material) = material { compilation.restore_code_observations(material)?; }
+        let digest = sha256_text(&bytes);
         Query { images: Images::Build(&compilation), selected, current: String::new(), error: None }.write(&digest)
     }
 

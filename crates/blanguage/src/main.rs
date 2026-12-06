@@ -76,6 +76,7 @@ enum EntryMode {
     Application,
     Program,
     GpuProgram,
+    CpuProgram,
 }
 
 #[repr(u32)]
@@ -528,7 +529,7 @@ impl Query<'_> {
                     application.function_ir_json(name).ok_or_else(|| format!("本次应用没有保留普通函数 {name}"))?
                 } else { application.ir_json() }
             }
-            EntryMode::Program | EntryMode::GpuProgram => {
+            EntryMode::Program | EntryMode::GpuProgram | EntryMode::CpuProgram => {
                 let compilation = compiler.compile_entry_with_interfaces(&self.source, root, entry, interfaces)?;
                 let program = compilation.programs.iter().map(|p| &**p)
                     .chain(compilation.templates.iter().map(|p| &**p)).next().ok_or("本次入口没有并行IR")?;
@@ -1036,13 +1037,18 @@ impl ObjectCommand<'_> {
                 instances = self.operands.instances(arguments);
                 ObjectKind::Module(&instances)
             }
-            EntryMode::GpuProgram => {
+            EntryMode::GpuProgram | EntryMode::CpuProgram => {
                 let entry = unsafe { parsed_text(&arguments[line.entry_index]) };
-                self.compiler.build_gpu_object(
-                    path.as_ref(), root, entry, std::mem::take(&mut self.imports), output.as_ref(),
+                let (target, label) = if line.mode == EntryMode::CpuProgram {
+                    (blanguage::ast::Target::Cpu, "CPU")
+                } else {
+                    (blanguage::ast::Target::Gpu, "GPU")
+                };
+                self.compiler.build_entry_object(
+                    path.as_ref(), root, entry, target, std::mem::take(&mut self.imports), output.as_ref(),
                 ).map_err(|error| -> Box<dyn std::error::Error> { error })?;
                 use std::io::Write;
-                writeln!(std::io::stdout().lock(), "GPU object {entry} -> {}", output.display())?;
+                writeln!(std::io::stdout().lock(), "{label} object {entry} -> {}", output.display())?;
                 return Ok(());
             }
             EntryMode::Program => {

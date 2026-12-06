@@ -58,7 +58,23 @@ mod build_artifact {
     struct BuildImage {
         identity: ByteField,
         image: ByteField,
+        contracts: ByteField,
         status: BuildImageStatus,
+    }
+
+    pub(crate) struct BuildImageFields<'a> {
+        pub(crate) identity: &'a [u8],
+        pub(crate) image: &'a [u8],
+        pub(crate) contracts: Option<&'a [u8]>,
+    }
+
+    impl<'a> BuildImageFields<'a> {
+        pub(crate) fn execution_image(self) -> std::io::Result<&'a [u8]> {
+            if self.contracts.is_some() {
+                return Err(std::io::Error::other("CPU entry object requires linking before execution"));
+            }
+            Ok(self.image)
+        }
     }
 
     unsafe extern "C" {
@@ -66,14 +82,18 @@ mod build_artifact {
         fn read_build_image(input: ByteField) -> BuildImage;
     }
 
-    pub(crate) fn decode_build_image(bytes: &[u8]) -> std::io::Result<(&[u8], &[u8])> {
+    pub(crate) fn decode_build_image(bytes: &[u8]) -> std::io::Result<BuildImageFields<'_>> {
         let fields = unsafe { read_build_image(bytes.into()) };
         if !fields.status.is_build_image()? {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "不支持的入口构建映像"));
         }
-        // Both views borrow this unchanged input snapshot.
+        // Every field borrows the unchanged input snapshot.
         let slice = |field: ByteField| unsafe { std::slice::from_raw_parts(field.bytes, field.length) };
-        Ok((slice(fields.identity), slice(fields.image)))
+        Ok(BuildImageFields {
+            identity: slice(fields.identity),
+            image: slice(fields.image),
+            contracts: (!fields.contracts.bytes.is_null()).then(|| slice(fields.contracts)),
+        })
     }
 }
 
@@ -147,6 +167,17 @@ impl<P, C> Image<P, C> {
 pub struct Module<C = native::NativeCode> {
     pub types: Vec<Ty>,
     pub images: Vec<Image<TemplateProgram, C>>,
+}
+
+#[cfg(feature = "compiler")]
+impl Module {
+    pub(crate) fn entry_link(&mut self) -> Option<native::program::ModuleLink<'_>> {
+        // The selected entry produces one root; module_link visits its nested CPU resources.
+        self.images.iter_mut().find_map(|image| match image {
+            Image::Cpu(image) => Some(image.module_link()),
+            Image::Gpu(_) => None,
+        })
+    }
 }
 #[cfg(feature = "compiler")]
 mod compilation {

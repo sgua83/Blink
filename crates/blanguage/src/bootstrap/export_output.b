@@ -52,22 +52,33 @@ void image_report_path(ArtifactSink report,ImageExportPath path) on cpu requires
 }
 
 extern "C" ImageExportResult export_execution_image(ImageExportPath source, ImageExportPath target,
-    ArtifactSink report) on cpu requires nonzero(report.append) {
+    u64 input_count, ArtifactSink report, cfn<AssembledImage,address,EncodedBytes,EncodedBytes> assemble) on cpu
+    requires nonzero(report.append) requires nonzero(assemble) {
     let file = read_host_file(source.native_path.data,source.native_path.length);
     let bytes = file.bytes;
-    ImageExportResult result = ImageExportResult(file.open_status,bytes.error.kind,bytes.error.native_code,0,OutputIo(0,0));
+    ImageExportResult result = ImageExportResult(file.open_status,bytes.error.kind,bytes.error.native_code,0,OutputIo(0,0),0);
     u64 length = 0u64;
     if (file.open_status == 0 && bytes.error.kind == 0) {
         let envelope = read_build_image(ReadBytes(bytes.data,bytes.length));
         result.envelope_status = envelope.status;
         if (envelope.status == 0) {
-            length = envelope.image.length;
-            let write = create_host_output(target.native_path.data,target.native_path.length,envelope.image.bytes,length);
-            result.write = OutputIo(u32(write.kind),write.status);
+            EncodedBytes image = EncodedBytes(envelope.image.bytes,envelope.image.length);
+            if (envelope.contracts.bytes != address()) {
+                let compiled = assemble(report.context,image,EncodedBytes(envelope.contracts.bytes,envelope.contracts.length));
+                image = compiled.image;
+                result.assembly_status = compiled.status;
+            } else if (input_count != 1u64) {
+                result.assembly_status = 2;
+            }
+            if (result.assembly_status == 0) {
+                length = image.length;
+                let write = create_host_output(target.native_path.data,target.native_path.length,image.data,length);
+                result.write = OutputIo(u32(write.kind),write.status);
+            }
         }
     }
     if (bytes.data != address()) { release_source(bytes.data); }
-    if (result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0 && result.write.kind == 0) {
+    if (result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0 && result.assembly_status == 0 && result.write.kind == 0) {
         image_report_text(report,"{\"kind\":\"execution_image_export\",\"source_path\":");
         image_report_path(report,source);
         image_report_text(report,",\"source_path_encoded_bytes\":");

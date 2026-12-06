@@ -1389,6 +1389,17 @@ u32 main() on cpu {
 正常输出 `3` 和 LF 换行，进程退出码为 `0`。`bc -c <module.b> -o <output.obj> [-I module-root] [--entry main]` 默认以源文件所在目录作为模块根、选择本模块公开的 `main`；显式入口也沿用具体类型／const 参数选择。返回值的原始 32 位作为退出码，`i32(-7)` 保留相同比特。入口参数、其他返回类型或其他执行目标报 B262，私有或不存在的入口沿用 B240。函数体继续按既有类型、返回、初始化和索引规则检查。
 
 
+### CPU 域入口目标文件
+
+编译选定的 CPU 域入口时使用 `--cpu`。编译器从指定包读取已编译的公开接口，产出根机器码、执行布局和实际引用的外部符号合同。链接时可以指定任意满足这些合同的已编译对象、静态库或插件描述。更换同合同的提供方时可以继续使用同一个域目标文件。
+
+```powershell
+bc -c CpuEntry.b -I . --cpu fill --import Providers/plugin.blplugin -o fill.blbi
+blink --image fill.blbi Providers/plugin.blplugin -o fill.blri
+```
+
+链接器按实际符号引用选择编译产物并完成重定位。所需提供方缺失或合同不一致时，链接失败。目标文件中的源码输入清单可用 `bc inputs` 查询。CPU 运行库消费链接后的 `.blri`。
+
 ### Blink GPU 库和插件
 
 编译从 B 源码生成 GPU 目标中间文件。链接独立读取目标文件，按公开程序入口装配标准 GPU 库。
@@ -5217,15 +5228,15 @@ BLEngine算法准备、compute与simulate消费入口复用API，映像位于其
 
 ## 构建记录与可部署执行映像
 
-BLBI1包络依次保存identity构建输入记录和image执行映像两段长度前缀字节。共享解码器借用本次文件缓冲，完整校验两段范围和末端；input_facts只借identity解出原InputFacts，不物化image。`blanguage::build::execution_image(path) -> build::Result<Vec<u8>>`只将原image复制成调用者独立拥有的Vec，不物化identity、不解析其内部版本，不读取B源码、不创建Compiler或设备、不重新编译／重编码代码，也不修改原BLBI。入口复用与可信load使用同一包络解码和实际字节借用期；构建缓存继续保存完整原输入身份，按原规则命中或失效。B按小端格式形成24字节头，借用原identity和image，按格式顺序写入同一暂存文件。全部写入后沿原句柄原子发布，再关闭句柄。COFF原字节共用该发布者。
+BLBI1 包络依次保存 identity 构建输入记录和 image 执行映像两段长度前缀字节。独立 CPU 域目标采用 BLBI2，包含 identity、待链接的根映像和实际引用的外部符号合同三段。解码器借用本次文件缓冲并完整校验段范围及末端。input_facts 只从 identity 解出原 InputFacts。`blanguage::build::execution_image(path) -> build::Result<Vec<u8>>`只将原image复制成调用者独立拥有的Vec，不物化identity、不解析其内部版本，不读取B源码、不创建Compiler或设备、不重新编译／重编码代码，也不修改原 BLBI。execution_image 和可信 load 接受已有执行映像的 BLBI1。入口复用使用同一包络解码和实际字节借用期，构建缓存继续保存完整原输入身份。B 以小端写入格式标记与各段长度，再将各段借用范围按顺序写入同一暂存文件。全部写入后沿原句柄原子发布，再关闭句柄。COFF原字节共用该发布者。
 
 ```powershell
 blink --image target/cache/entry.blbi -o target/deployment.blri
 ```
 
-独立链接 CLI 直接读取并校验原 BLBI 包络。Windows上的B宿主文件实现直接消费原生UTF-16目标路径，以CREATE_NEW排他创建输出，借用包络中的原image完整写入并关闭句柄。源文件缓冲持有到关闭结束。已有构建、缓存或部署文件保持原所有者，读取、包络或首个输出I/O错误直接报告。关闭成功后才打印kind=execution_image_export的JSON，source_path／output_path及其原生编码字段保存本次实际路径参数，byte_length为原image的完整字节数。成功导出只确认文件写出。扩展名只是示例，输入与恢复分别按原BLBI包络、原BLRI编码及兼容身份解释。
+独立链接 CLI 直接读取并校验 BLBI 包络。BLBI1 已包含完整执行映像，直接写出原映像。BLBI2 结合实际提供方装配 CPU 部署映像。Windows 上的 B 宿主文件使用原生 UTF-16 目标路径，以 CREATE_NEW 排他创建输出，完整写入映像后关闭句柄。源文件缓冲持有到关闭结束。已有构建、缓存或部署文件保持原所有者，读取、包络或首个输出I/O错误直接报告。关闭成功后才打印kind=execution_image_export的JSON，source_path／output_path及其原生编码字段保存本次实际路径参数，byte_length 为实际输出映像的完整字节数。成功导出只确认文件写出。扩展名只是示例，输入与恢复分别按原BLBI包络、原BLRI编码及兼容身份解释。
 
-部署文件逐字节等于原image，包含原resource::Module的类型与CPU机器码／GPU SPIR-V、实际执行布局／顺序、必要重定位、原生展开和访问／前缀合同；不包含原identity的源码位置、工作目录和构建输入清单。原映像中运行所需的程序／类型名及系统库引用保持，不能把这些合同当调试材料删除。本入口不做符号裁剪、Shader改写或正式安装，可选观察材料的保存／装入仍沿C-021.7.9.5.2.2，平台符号选择沿原.63／.64。
+部署文件包含原resource::Module的类型与CPU机器码／GPU SPIR-V、实际执行布局／顺序、必要重定位、原生展开和访问／前缀合同；不包含原identity的源码位置、工作目录和构建输入清单。原映像中运行所需的程序／类型名及系统库引用保持，不能把这些合同当调试材料删除。本入口不做符号裁剪、Shader改写或正式安装，可选观察材料的保存／装入仍沿C-021.7.9.5.2.2，平台符号选择沿原.63／.64。
 
 Rust消费者可关闭blanguage／blcompute默认compiler功能，直接读取部署字节并调用原`unsafe resource::from_compiler_output(&bytes)`，随后把CPU／GPU映像交给原CpuTemplate::from_image／Device::load_template。原Module按TemplateProgram标记恢复，原DomainBindings继续消费真实前提及完成关系，不无条件转换为ExecutableProgram，不因移除构建记录而允许不相关数据取得prefix等合同。字节信任与实际执行权限仍由原装入边界承担；不新增Frame、B解释器、宿主转发、资源拥有表或另一运行库。输出字节／文件归调用者，代码、存储及本机／GPU资源继续由原所有者保持到最后真实消费者结束。
 

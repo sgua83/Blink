@@ -73,7 +73,7 @@ extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagn
 extern "C" void write_compile_help(address context, cfn<void,address,address,u64> emit) on cpu
     requires nonzero(emit);
 
-enum EntryMode:u32 { Module=0; Application=1; Program=2; GpuProgram=3; };
+enum EntryMode:u32 { Module=0; Application=1; Program=2; GpuProgram=3; CpuProgram=4; };
 
 struct OperandSink {
     address context;

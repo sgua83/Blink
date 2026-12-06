@@ -308,13 +308,22 @@ extern "C" MetaRecovery restore_metadata(inout MetaCursor cursor, MetaPrefix fie
 extern "C" BuildImage read_build_image(ReadBytes input) on cpu {
     MetaCursor cursor=MetaCursor(input,0u64);
     MetaWord signature=number(cursor,8u64,1);
-    if(signature.error!=0 || signature.value!=BUILD_IMAGE_MAGIC){return BuildImage(empty(),empty(),1);}
-    MetaField identity=resource_range(cursor,false);
-    if(identity.error!=0){return BuildImage(empty(),empty(),2);}
-    MetaField image=resource_range(cursor,false);
-    if(image.error!=0){return BuildImage(empty(),empty(),2);}
-    u32 status=cursor.position==input.length ? 0 : 3;
-    return BuildImage(identity.value,image.value,status);
+    bool cpu_object = signature.value == CPU_ENTRY_OBJECT_MAGIC;
+    if (signature.error != 0 || (!cpu_object && signature.value != BUILD_IMAGE_MAGIC)) {
+        return BuildImage(empty(),empty(),empty(),1);
+    }
+    let identity = resource_range(cursor,false);
+    if (identity.error != 0) { return BuildImage(empty(),empty(),empty(),2); }
+    let image = resource_range(cursor,false);
+    if (image.error != 0) { return BuildImage(empty(),empty(),empty(),2); }
+    ReadBytes contracts = empty();
+    if (cpu_object) {
+        let field = resource_range(cursor,false);
+        if (field.error != 0) { return BuildImage(empty(),empty(),empty(),2); }
+        contracts = field.value;
+    }
+    u32 status = cursor.position == input.length ? 0 : 3;
+    return BuildImage(identity.value,image.value,contracts,status);
 }
 
 extern "C" ArtifactInput read_artifact_input(ReadBytes input) on cpu {

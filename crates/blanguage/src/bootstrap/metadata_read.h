@@ -53,7 +53,7 @@ extern "C" MetaRecovery restore_metadata(inout MetaCursor cursor, MetaPrefix fie
     requires nonzero(sink.kind) requires nonzero(sink.valid_text) requires nonzero(sink.binding)
     requires nonzero(sink.resource) requires nonzero(sink.code);
 
-struct BuildImage {ReadBytes identity;ReadBytes image;u32 status;};
+struct BuildImage {ReadBytes identity;ReadBytes image;ReadBytes contracts;u32 status;};
 extern "C" BuildImage read_build_image(ReadBytes input) on cpu;
 struct ArtifactInput { ReadBuild record; u32 envelope_status; };
 extern "C" ArtifactInput read_artifact_input(ReadBytes input) on cpu;

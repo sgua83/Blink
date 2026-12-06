@@ -23,8 +23,8 @@ pub fn gpu_library(input: &Path, output: &Path) -> Result<()> {
         return Err("GPU library output requires a .bll path".into());
     }
     let file = crate::file_bytes::FileBytes::read_path(input)?;
-    let (_, image) = crate::resource::decode_build_image(&file)?;
-    let module = unsafe { crate::resource::from_compiler_output(image) }?;
+    let image = crate::resource::decode_build_image(&file)?;
+    let module = unsafe { crate::resource::from_compiler_output(image.image) }?;
     let [crate::resource::Image::Gpu(program)] = module.images.as_slice() else {
         return Err("GPU libraries require exactly one compiled GPU program".into());
     };
@@ -33,6 +33,32 @@ pub fn gpu_library(input: &Path, output: &Path) -> Result<()> {
     }
     crate::file_bytes::write(output, &program.compiler_output_bytes())?;
     Ok(())
+}
+
+/// Assembles the CPU entry using only its compiled root and original object or archive providers.
+#[doc(hidden)]
+pub fn cpu_image(image: &[u8], contracts: &[u8], inputs: &[impl AsRef<Path>]) -> Result<Vec<u8>> {
+    use crate::codec::{Decode, Reader};
+    use crate::resource;
+
+    let mut reader = Reader::new(contracts);
+    let mut bindings = BTreeMap::new();
+    for _ in 0..usize::decode(&mut reader)? {
+        let name = reader.text()?;
+        let bytes = reader.byte_slice()?;
+        if bindings.insert(name, bytes).is_some() {
+            return Err(format!("duplicate CPU entry contract {name}").into());
+        }
+    }
+    reader.finish()?;
+
+    let mut module = unsafe { resource::from_compiler_output(image) }?;
+    let root = module.entry_link().ok_or("CPU entry object has no CPU root")?;
+    let inputs = inputs.iter().map(|path| Input::read(path.as_ref())).collect::<Result<_>>()?;
+    crate::native::program::link_inputs(root, inputs, std::iter::empty(), |names| {
+        bind_root_contracts(names, |name| bindings.get(name).copied())
+    })?;
+    Ok(resource::compiler_output(&module))
 }
 
 pub fn link_inputs(inputs: &[impl AsRef<Path>], output: &Path) -> Result<()> {
@@ -1051,6 +1077,7 @@ pub struct ImageExportResult {
     read_code: u32,
     envelope_status: crate::resource::BuildImageStatus,
     write: crate::file_bytes::HostWriteResult,
+    assembly_status: u32,
 }
 
 impl ImageExportResult {
@@ -1060,6 +1087,9 @@ impl ImageExportResult {
         }
         if !self.envelope_status.is_build_image()? {
             return Err("不支持的入口构建映像".into());
+        }
+        if self.assembly_status != 0 {
+            return Err("extra module inputs require an unlinked CPU entry object".into());
         }
         self.write.into_result()?;
         Ok(())

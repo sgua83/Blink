@@ -17,6 +17,9 @@ struct ImageExportResult {
     u32 read_code;
     u32 envelope_status;
     OutputIo write;
+    u32 assembly_status;
 };
+struct AssembledImage { EncodedBytes image; u32 status; };
 extern "C" ImageExportResult export_execution_image(ImageExportPath source, ImageExportPath target,
-    ArtifactSink report) on cpu requires nonzero(report.append);
+    u64 input_count, ArtifactSink report, cfn<AssembledImage,address,EncodedBytes,EncodedBytes> assemble) on cpu
+    requires nonzero(report.append) requires nonzero(assemble);

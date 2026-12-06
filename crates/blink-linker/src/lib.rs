@@ -17,6 +17,7 @@ struct LinkCommandHost {
     stack_report: unsafe extern "C" fn(*mut c_void, usize, u64, u64) -> u32,
     complete: unsafe extern "C" fn(*mut c_void, usize, *const u8, usize),
     image: unsafe extern "C" fn(*mut c_void, ImageExportResult),
+    assemble_image: unsafe extern "C" fn(*mut c_void, ImageBytes, ImageBytes) -> AssembledImage,
     append_image_report: unsafe extern "C" fn(*mut c_void, *const u8, usize),
 }
 
@@ -25,10 +26,29 @@ unsafe extern "C" {
     fn run_link_command(arguments: *const ToolArgument, paths: *const c_void, count: usize, host: LinkCommandHost);
 }
 
+#[repr(C)]
+struct ImageBytes {
+    data: *const u8,
+    length: usize,
+}
+
+impl ImageBytes {
+    unsafe fn as_slice(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.data, self.length) }
+    }
+}
+
+#[repr(C)]
+struct AssembledImage {
+    image: ImageBytes,
+    status: u32,
+}
+
 struct LinkInvocation<'a> {
     args: &'a ToolArguments,
     paths: Vec<Cow<'a, Path>>,
     result: Result,
+    assembled_image: Vec<u8>,
     image_report: Vec<u8>,
 }
 
@@ -47,7 +67,8 @@ fn run() -> Result {
     let tool_args = ToolArguments::read();
     let arguments = tool_args.native();
     let mut invocation = LinkInvocation {
-        args: &tool_args, paths: Vec::new(), result: Ok(()), image_report: Vec::new(),
+        args: &tool_args, paths: Vec::new(), result: Ok(()),
+        assembled_image: Vec::new(), image_report: Vec::new(),
     };
     let host = LinkCommandHost {
         context: ptr::from_mut(&mut invocation).cast(),
@@ -62,6 +83,7 @@ fn run() -> Result {
         stack_report,
         complete,
         image,
+        assemble_image,
         append_image_report,
     };
     // B consumes the borrowed argument bytes and returns before their owner drops.
@@ -153,7 +175,33 @@ unsafe extern "C" fn complete(context: *mut c_void, output: usize, text: *const 
 
 unsafe extern "C" fn image(context: *mut c_void, result: ImageExportResult) {
     let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
-    invocation.result = result.into_result();
+    if invocation.result.is_ok() {
+        invocation.result = result.into_result();
+    }
+}
+
+unsafe extern "C" fn assemble_image(
+    context: *mut c_void, image: ImageBytes, contracts: ImageBytes,
+) -> AssembledImage {
+    let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
+    let result = module_inputs(&invocation.paths[1..]).map_err(Into::into).and_then(|inputs| {
+        // B owns the original compiled snapshot until assembly and the output write finish.
+        blanguage::linker::cpu_image(unsafe { image.as_slice() }, unsafe { contracts.as_slice() }, &inputs)
+    });
+    match result {
+        Ok(bytes) => {
+            invocation.assembled_image = bytes;
+            let image = ImageBytes {
+                data: invocation.assembled_image.as_ptr(),
+                length: invocation.assembled_image.len(),
+            };
+            AssembledImage { image, status: 0 }
+        }
+        Err(error) => {
+            invocation.result = Err(error);
+            AssembledImage { image: ImageBytes { data: ptr::null(), length: 0 }, status: 1 }
+        }
+    }
 }
 
 unsafe extern "C" fn append_image_report(context: *mut c_void, data: *const u8, length: usize) {

@@ -125,6 +125,7 @@ impl ArtifactPublication {
 struct HostArtifact {
     data: HostFilePart,
     identity: HostFilePart,
+    contracts: HostFilePart,
 }
 
 unsafe extern "C" {
@@ -253,11 +254,13 @@ pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn publish(
-    path: &Path, data: &[u8], identity: Option<&[u8]>, replace_existing: bool, mode: ArtifactPublication,
+    path: &Path, data: &[u8], identity: Option<&[u8]>, contracts: Option<&[u8]>,
+    replace_existing: bool, mode: ArtifactPublication,
 ) -> io::Result<()> {
     let artifact = HostArtifact {
         data: data.into(),
         identity: identity.map_or_else(HostFilePart::absent, HostFilePart::from),
+        contracts: contracts.map_or_else(HostFilePart::absent, HostFilePart::from),
     };
     let parent = host_path(path.parent().unwrap_or(Path::new("")))?;
     let target = host_path(path)?;

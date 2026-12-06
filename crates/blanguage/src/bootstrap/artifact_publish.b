@@ -18,12 +18,15 @@ HostPublishResult publish_artifact_parts(UnitSpan target, NativePath temporary, 
         return publish_file_parts(target.data,target.length,temporary.name,temporary.units,
             address_of(artifact.data),1u64,replace_existing);
     }
-    let header = array<u64,3>(BUILD_IMAGE_MAGIC,artifact.identity.bytes,artifact.data.bytes);
-    let parts = array<HostFilePart,4>(
+    bool cpu_object = artifact.contracts.data != address();
+    let header = array<u64,4>(cpu_object ? CPU_ENTRY_OBJECT_MAGIC : BUILD_IMAGE_MAGIC,
+        artifact.identity.bytes,artifact.data.bytes,artifact.contracts.bytes);
+    let parts = array<HostFilePart,6>(
         HostFilePart(address_of(header[0]),16u64),artifact.identity,
-        HostFilePart(address_of(header[2]),8u64),artifact.data);
+        HostFilePart(address_of(header[2]),8u64),artifact.data,
+        HostFilePart(address_of(header[3]),8u64),artifact.contracts);
     return publish_file_parts(target.data,target.length,temporary.name,temporary.units,
-        address_of(parts[0]),4u64,replace_existing);
+        address_of(parts[0]),cpu_object ? 6u64 : 4u64,replace_existing);
 }
 
 extern "C" HostPublishResult publish_host_file(UnitSpan target,UnitSpan parent,HostArtifact artifact,
