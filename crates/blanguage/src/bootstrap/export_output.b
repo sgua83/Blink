@@ -51,9 +51,27 @@ void image_report_path(ArtifactSink report,ImageExportPath path) on cpu requires
     else { image_report_text(report,"null"); }
 }
 
-extern "C" ImageExportResult export_execution_image(ImageExportPath source, ImageExportPath target,
-    u64 input_count, ArtifactSink report, cfn<AssembledImage,address,EncodedBytes,EncodedBytes> assemble) on cpu
-    requires nonzero(report.append) requires nonzero(assemble) {
+bool bll_extension(OutputDirectory path) on cpu {
+    let stem = file_stem(UnitSpan(path.data,path.length));
+    if (stem.data == address()) { return false; }
+    u64 suffix = address_bits(stem.data)-address_bits(path.data)+stem.length*2u64;
+    if (suffix+8u64 != path.length*2u64) { return false; }
+    u64 bytes = address_bits(path.data)+suffix;
+    return unsafe_position<u16>(unsafe_address(bytes)) == u16(46)
+        && unsafe_position<u16>(unsafe_address(bytes+2u64)) == u16(98)
+        && unsafe_position<u16>(unsafe_address(bytes+4u64)) == u16(108)
+        && unsafe_position<u16>(unsafe_address(bytes+6u64)) == u16(108);
+}
+
+extern "C" ImageExportResult link_entry_image(ImageExportPath source, ImageExportPath target,
+    u64 input_count, ImageProduct product, ArtifactSink report,
+    cfn<AssembledImage,address,EncodedBytes,EncodedBytes> assemble_cpu,
+    cfn<AssembledImage,address,EncodedBytes> assemble_gpu) on cpu
+    requires nonzero(report.append) requires nonzero(assemble_cpu) requires nonzero(assemble_gpu) {
+    bool gpu_library = product == ImageProduct::GpuLibrary;
+    if (gpu_library && !bll_extension(target.native_path)) {
+        return ImageExportResult(0,0,0,0,OutputIo(0,0),3);
+    }
     let file = read_host_file(source.native_path.data,source.native_path.length);
     let bytes = file.bytes;
     ImageExportResult result = ImageExportResult(file.open_status,bytes.error.kind,bytes.error.native_code,0,OutputIo(0,0),0);
@@ -63,8 +81,12 @@ extern "C" ImageExportResult export_execution_image(ImageExportPath source, Imag
         result.envelope_status = envelope.status;
         if (envelope.status == 0) {
             EncodedBytes image = EncodedBytes(envelope.image.bytes,envelope.image.length);
-            if (envelope.contracts.bytes != address()) {
-                let compiled = assemble(report.context,image,EncodedBytes(envelope.contracts.bytes,envelope.contracts.length));
+            if (gpu_library) {
+                let compiled = assemble_gpu(report.context,image);
+                image = compiled.image;
+                result.assembly_status = compiled.status;
+            } else if (envelope.contracts.bytes != address()) {
+                let compiled = assemble_cpu(report.context,image,EncodedBytes(envelope.contracts.bytes,envelope.contracts.length));
                 image = compiled.image;
                 result.assembly_status = compiled.status;
             } else if (input_count != 1u64) {
@@ -72,13 +94,19 @@ extern "C" ImageExportResult export_execution_image(ImageExportPath source, Imag
             }
             if (result.assembly_status == 0) {
                 length = image.length;
-                let write = create_host_output(target.native_path.data,target.native_path.length,image.data,length);
+                let path = target.native_path;
+                HostWriteResult write;
+                if (gpu_library) {
+                    write = write_host_output(path.data,path.length,image.data,length);
+                } else {
+                    write = create_host_output(path.data,path.length,image.data,length);
+                }
                 result.write = OutputIo(u32(write.kind),write.status);
             }
         }
     }
     if (bytes.data != address()) { release_source(bytes.data); }
-    if (result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0 && result.assembly_status == 0 && result.write.kind == 0) {
+    if (!gpu_library && result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0 && result.assembly_status == 0 && result.write.kind == 0) {
         image_report_text(report,"{\"kind\":\"execution_image_export\",\"source_path\":");
         image_report_path(report,source);
         image_report_text(report,",\"source_path_encoded_bytes\":");

@@ -180,7 +180,7 @@ ImageExportPath image_path(address arguments, address paths, u64 index) on cpu {
 
 extern "C" void run_link_command(address arguments, address paths, u64 count, LinkCommandHost host) on cpu
     requires nonzero(host.append_input) requires nonzero(host.diagnostic) requires nonzero(host.help)
-    requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive) requires nonzero(host.gpu_library)
+    requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive) requires nonzero(host.assemble_gpu_library)
     requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete)
     requires nonzero(host.image) requires nonzero(host.assemble_image) requires nonzero(host.append_image_report) {
     LinkCommandLine line = parse_link_arguments(arguments, count, host.context, host.append_input);
@@ -198,15 +198,23 @@ extern "C" void run_link_command(address arguments, address paths, u64 count, Li
         if (host.archive(host.context, line.output_index) != 0) {
             link_complete(host, line.output_index, "archived");
         }
-    } else if (line.command == LinkCommand::GpuLibrary) {
-        if (host.gpu_library(host.context, line.output_index) != 0) {
-            link_complete(host, line.output_index, "linked GPU library");
+    } else if (line.command == LinkCommand::GpuLibrary || line.command == LinkCommand::Image) {
+        bool gpu_library = line.command == LinkCommand::GpuLibrary;
+        if (gpu_library && line.input_count != 1u64) {
+            command_message(host.context,host.diagnostic,"blink --bll requires one compiled .blbi input");
+            return;
         }
-    } else if (line.command == LinkCommand::Image) {
         let source = image_path(arguments,paths,line.first_input);
         let target = image_path(arguments,paths,line.output_index);
         let report = ArtifactSink(host.context,host.append_image_report);
-        host.image(host.context,export_execution_image(source,target,line.input_count,report,host.assemble_image));
+        ImageProduct product = ImageProduct::Deployment;
+        if (gpu_library) { product = ImageProduct::GpuLibrary; }
+        let result = link_entry_image(source,target,line.input_count,product,report,host.assemble_image,host.assemble_gpu_library);
+        host.image(host.context,result);
+        if (gpu_library && result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0
+            && result.write.kind == 0 && result.assembly_status == 0) {
+            link_complete(host,line.output_index,"linked GPU library");
+        }
     } else if (line.command == LinkCommand::HostArchive) {
         if (host.host_archive(host.context, line.output_index) != 0) {
             link_complete(host, line.output_index, "host archived");

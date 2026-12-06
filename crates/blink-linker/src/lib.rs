@@ -12,7 +12,7 @@ struct LinkCommandHost {
     version: unsafe extern "C" fn(*mut c_void),
     link: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     archive: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-    gpu_library: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+    assemble_gpu_library: unsafe extern "C" fn(*mut c_void, ImageBytes) -> AssembledImage,
     host_archive: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     stack_report: unsafe extern "C" fn(*mut c_void, usize, u64, u64) -> u32,
     complete: unsafe extern "C" fn(*mut c_void, usize, *const u8, usize),
@@ -78,7 +78,7 @@ fn run() -> Result {
         version,
         link,
         archive,
-        gpu_library,
+        assemble_gpu_library,
         host_archive,
         stack_report,
         complete,
@@ -147,13 +147,9 @@ unsafe extern "C" fn archive(context: *mut c_void, output: usize) -> u32 {
     unsafe { produce(context, output, |inputs, path| blanguage::object::archive(inputs, path)) }
 }
 
-unsafe extern "C" fn gpu_library(context: *mut c_void, output: usize) -> u32 {
-    unsafe {
-        produce(context, output, |inputs, path| {
-            let [input] = inputs else { return Err("blink --bll requires one compiled .blbi input".into()); };
-            blanguage::linker::gpu_library(input, path)
-        })
-    }
+unsafe extern "C" fn assemble_gpu_library(context: *mut c_void, image: ImageBytes) -> AssembledImage {
+    let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
+    invocation.publish_image(blanguage::linker::gpu_library(unsafe { image.as_slice() }))
 }
 
 unsafe extern "C" fn host_archive(context: *mut c_void, output: usize) -> u32 {
@@ -188,18 +184,24 @@ unsafe extern "C" fn assemble_image(
         // B owns the original compiled snapshot until assembly and the output write finish.
         blanguage::linker::cpu_image(unsafe { image.as_slice() }, unsafe { contracts.as_slice() }, &inputs)
     });
-    match result {
-        Ok(bytes) => {
-            invocation.assembled_image = bytes;
-            let image = ImageBytes {
-                data: invocation.assembled_image.as_ptr(),
-                length: invocation.assembled_image.len(),
-            };
-            AssembledImage { image, status: 0 }
-        }
-        Err(error) => {
-            invocation.result = Err(error);
-            AssembledImage { image: ImageBytes { data: ptr::null(), length: 0 }, status: 1 }
+    invocation.publish_image(result)
+}
+
+impl LinkInvocation<'_> {
+    fn publish_image(&mut self, result: std::result::Result<Vec<u8>, Box<dyn std::error::Error>>) -> AssembledImage {
+        match result {
+            Ok(bytes) => {
+                self.assembled_image = bytes;
+                let image = ImageBytes {
+                    data: self.assembled_image.as_ptr(),
+                    length: self.assembled_image.len(),
+                };
+                AssembledImage { image, status: 0 }
+            }
+            Err(error) => {
+                self.result = Err(error);
+                AssembledImage { image: ImageBytes { data: ptr::null(), length: 0 }, status: 1 }
+            }
         }
     }
 }

@@ -10,7 +10,7 @@ struct LinkCommandHost {
     cfn<void,address> version;
     cfn<u32,address,u64> link;
     cfn<u32,address,u64> archive;
-    cfn<u32,address,u64> gpu_library;
+    cfn<AssembledImage,address,EncodedBytes> assemble_gpu_library;
     cfn<u32,address,u64> host_archive;
     cfn<u32,address,u64,u64,u64> stack_report;
     cfn<void,address,u64,address,u64> complete;
@@ -21,7 +21,7 @@ struct LinkCommandHost {
 
 extern "C" void run_link_command(address arguments, address paths, u64 count, LinkCommandHost host) on cpu
     requires nonzero(host.append_input) requires nonzero(host.diagnostic) requires nonzero(host.help)
-    requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive) requires nonzero(host.gpu_library)
+    requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive) requires nonzero(host.assemble_gpu_library)
     requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete)
     requires nonzero(host.image) requires nonzero(host.assemble_image) requires nonzero(host.append_image_report);
 

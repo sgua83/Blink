@@ -16,23 +16,18 @@ pub fn link(input: &Path, output: &Path) -> Result<()> {
     link_inputs(&[input], output)
 }
 /// Assembles the GPU program and its execution layout from an already compiled entry artifact.
-pub fn gpu_library(input: &Path, output: &Path) -> Result<()> {
+#[doc(hidden)]
+pub fn gpu_library(image: &[u8]) -> Result<Vec<u8>> {
     use crate::ir::ProgramInterface;
 
-    if output.extension() != Some(std::ffi::OsStr::new("bll")) {
-        return Err("GPU library output requires a .bll path".into());
-    }
-    let file = crate::file_bytes::FileBytes::read_path(input)?;
-    let image = crate::resource::decode_build_image(&file)?;
-    let module = unsafe { crate::resource::from_compiler_output(image.image) }?;
+    let module = unsafe { crate::resource::from_compiler_output(image) }?;
     let [crate::resource::Image::Gpu(program)] = module.images.as_slice() else {
         return Err("GPU libraries require exactly one compiled GPU program".into());
     };
     if program.program().requires_bindings() {
         return Err("GPU libraries require a standalone program".into());
     }
-    crate::file_bytes::write(output, &program.compiler_output_bytes())?;
-    Ok(())
+    Ok(program.compiler_output_bytes())
 }
 
 /// Assembles the CPU entry using only its compiled root and original object or archive providers.
@@ -1088,8 +1083,10 @@ impl ImageExportResult {
         if !self.envelope_status.is_build_image()? {
             return Err("不支持的入口构建映像".into());
         }
-        if self.assembly_status != 0 {
-            return Err("extra module inputs require an unlinked CPU entry object".into());
+        match self.assembly_status {
+            0 => {}
+            3 => return Err("GPU library output requires a .bll path".into()),
+            _ => return Err("extra module inputs require an unlinked CPU entry object".into()),
         }
         self.write.into_result()?;
         Ok(())

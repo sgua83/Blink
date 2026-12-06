@@ -20,6 +20,10 @@ struct ImageExportResult {
     u32 assembly_status;
 };
 struct AssembledImage { EncodedBytes image; u32 status; };
-extern "C" ImageExportResult export_execution_image(ImageExportPath source, ImageExportPath target,
-    u64 input_count, ArtifactSink report, cfn<AssembledImage,address,EncodedBytes,EncodedBytes> assemble) on cpu
-    requires nonzero(report.append) requires nonzero(assemble);
+enum ImageProduct:u32 { Deployment=0; GpuLibrary=1; };
+
+extern "C" ImageExportResult link_entry_image(ImageExportPath source, ImageExportPath target,
+    u64 input_count, ImageProduct product, ArtifactSink report,
+    cfn<AssembledImage,address,EncodedBytes,EncodedBytes> assemble_cpu,
+    cfn<AssembledImage,address,EncodedBytes> assemble_gpu) on cpu
+    requires nonzero(report.append) requires nonzero(assemble_cpu) requires nonzero(assemble_gpu);
