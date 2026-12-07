@@ -336,7 +336,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                 "bindings" => &["names"],
                 "coff_format" => &["bindings"],
                 "coff" => &["bindings", "coff_format"],
-                "coff_write" => &["bindings", "coff_format", "archive", "metadata"],
+                "coff_write" => &["bindings", "coff_format", "metadata"],
                 "native_import" => &["bindings", "names", "coff", "coff_format", "coff_write"],
                 "ir_dataflow" => &["shared_ir_dataflow"],
                 "ir_control" => &["ir_dataflow", "shared_ir_dataflow", "shared_type_layout"],

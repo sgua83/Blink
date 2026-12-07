@@ -25,7 +25,7 @@ extern "C" usize write_range_name(BindingBytes prefix,usize index,address output
 
 struct WrapperInput { BindingBytes prefix;BindingBytes factory;u32 types;u32 root;u32 tasks;usize programs;usize completions; };
 enum WrapperStatus:u32 { Complete=0; NumberRange=1; ProgramStack=2; CompletionStack=3; };
-struct WrapperResult {EntryArchive archive;WrapperStatus status;u32 coff;};
+struct WrapperResult {EntryObject entry;WrapperStatus status;u32 coff;};
 
 struct WrapperHost {
     Host ir;

@@ -1,7 +1,6 @@
 module bootstrap.coff_write;
 import bootstrap.bindings;
 import bootstrap.coff_format;
-import bootstrap.archive;
 import bootstrap.metadata;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
@@ -128,40 +127,12 @@ extern "C" void write_native_sections(read CoffPlan plan,address output) on cpu 
     }
 }
 
-struct EntryWriter {CoffPlan plan;address name;address bytes;bool listed;};
-
-extern "C" ArchiveEntry entry_member(address context,address writer) on cpu {
-    if(unsafe_position<EntryWriter>(context).listed){return ArchiveEntry(address(),0u64,0u64,0);}
-    unsafe_position<EntryWriter>(context).listed=true;
-    let input=unsafe_position<EntryWriter>(context).plan.input;
-    u64 index=0u64;
-    while(index<input.symbol_count){
-        let symbol=symbol_at(input,index);
-        if(symbol.external!=0u64 && symbol.section!=0u64){
-            declare_symbol(writer,symbol.name,symbol.name_length);
-        }
-        index+=1u64;
-    }
-    return ArchiveEntry(unsafe_position<EntryWriter>(context).name,9u64,
-        unsafe_position<EntryWriter>(context).plan.layout.length,1);
-}
-
-extern "C" address entry_archive_storage(address context,u64 length) on cpu {
+extern "C" EntryObject write_entry_object(CoffPlan plan) on cpu {
+    let length=plan.layout.length;
     let bytes=HeapAlloc(GetProcessHeap(),0,length);
-    unsafe_position<EntryWriter>(context).bytes=bytes;
-    return bytes;
-}
-
-extern "C" void entry_archive_body(address context,address output) on cpu {
-    write_native_sections(unsafe_position<EntryWriter>(context).plan,output);
-}
-
-extern "C" EntryArchive write_entry_archive(CoffPlan plan) on cpu {
-    array<u8,9> member="entry.obj";
-    EntryWriter writer=EntryWriter(plan,address_of(member[0]),address(),false);
-    let result=write_archive(address_of(writer),c_function(entry_member),
-        c_function(entry_archive_storage),c_function(entry_archive_body));
-    return EntryArchive(writer.bytes,result.length,result.error);
+    if(bytes==address()){return EntryObject(address(),0u64,6);}
+    write_native_sections(plan,bytes);
+    return EntryObject(bytes,length,0);
 }
 
 extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host) on cpu

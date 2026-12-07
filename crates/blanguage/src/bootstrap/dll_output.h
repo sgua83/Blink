@@ -47,6 +47,6 @@ struct DllEntrySink {
     cfn<void,address,LayoutText,LayoutText,LayoutText> exports;
 };
 enum EntryStatus:u32 { Complete=0; NumberRange=1; StackRange=2; };
-struct DllEntryResult { EntryArchive archive; EntryStatus status; u32 coff; };
+struct DllEntryResult { EntryObject entry; EntryStatus status; u32 coff; };
 extern "C" DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
     requires nonzero(input.function_name) requires nonzero(sink.exports);

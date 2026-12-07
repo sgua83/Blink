@@ -79,7 +79,7 @@ struct WrapperObject {
     u64 relocated;address record;address unwind;address associated;
     BindingBytes completion_target;
     BindingBytes rdata;BindingBytes text;BindingBytes pdata;BindingBytes xdata;
-    EntryArchive archive;
+    EntryObject entry;
 };
 
 BindingBytes empty_name() on cpu {return BindingBytes(address(),0u64);}
@@ -253,9 +253,9 @@ extern "C" BindingDefinition next_definition(address owner) on cpu {
     return definition_at(owner,index);
 }
 
-extern "C" void archive_wrappers(address owner,CoffPlan plan) on cpu {
-    let archive=write_entry_archive(plan);
-    unsafe_position<WrapperObject>(owner).archive=archive;
+extern "C" void write_wrappers(address owner,CoffPlan plan) on cpu {
+    let entry=write_entry_object(plan);
+    unsafe_position<WrapperObject>(owner).entry=entry;
 }
 
 void export_literal<const N:u32>(WrapperHost host,array<u8,N> name) on cpu
@@ -383,17 +383,17 @@ extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,Wr
         let object=unsafe_position<WrapperObject>(owner);
         let rows=CoffSource(input.prefix,section_rows,object.section_count,object.section_count,
             object.defined,cfn<CoffSection,address>(),c_function(next_definition),cfn<BindingRelocation,address,u64>());
-        coff=with_output(rows,CoffWork(owner,c_function(archive_wrappers),address()));
-        if(coff==0 && unsafe_position<WrapperObject>(owner).archive.error==0){
+        coff=with_output(rows,CoffWork(owner,c_function(write_wrappers),address()));
+        if(coff==0 && unsafe_position<WrapperObject>(owner).entry.error==0){
             export_wrappers(input,owner,host);
         }
     }
-    let archive=unsafe_position<WrapperObject>(owner).archive;
+    let entry=unsafe_position<WrapperObject>(owner).entry;
     u64 index=0u64;
     while(index<count){
         free(unsafe_position<address>(advance(blocks,index*8u64)));
         index+=1u64;
     }
     free(owner);
-    return WrapperResult(archive,status,coff);
+    return WrapperResult(entry,status,coff);
 }

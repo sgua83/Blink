@@ -1,5 +1,6 @@
 module bootstrap.msvc_link;
 import blink.windows.path_core;
+import bootstrap.archive;
 import bootstrap.bindings;
 import bootstrap.host_sdk;
 import bootstrap.host_file;
@@ -216,14 +217,14 @@ void put_number(inout WideWriter writer,u64 value) on cpu {
     for(index in start..20){put_unit(writer,u16(digits[index]));}
 }
 
-UnitSpan input_name(address output,UnitSpan identity,LinkInputKind kind,usize index) on cpu {
+UnitSpan input_name(address output,UnitSpan identity,LinkInputKind kind,usize index,bool is_archive) on cpu {
     WideWriter name=WideWriter(output,0u64);
     put_ascii(name,".blink-link-");
     put_wide(name,identity);
     put_ascii(name,"-");
     if(kind==LinkInputKind::Archive){
         put_number(name,index);
-        put_ascii(name,".lib");
+        if(is_archive){put_ascii(name,".lib");}else{put_ascii(name,".obj");}
     } else if(kind==LinkInputKind::Code){
         put_ascii(name,"code-");
         put_number(name,index);
@@ -433,7 +434,8 @@ struct StagedInputs { address paths; usize count; address filename; UnitSpan dir
 struct StagedResult { HostWriteResult written; bool complete; };
 
 HostWriteResult stage_input(inout StagedInputs staged,HostFilePart input,LinkInputKind kind,usize item) on cpu {
-    let path=join_tool_path(staged.directory,input_name(staged.filename,staged.identity,kind,item));
+    let archive=kind==LinkInputKind::Archive && has_signature(input.data,input.bytes);
+    let path=join_tool_path(staged.directory,input_name(staged.filename,staged.identity,kind,item,archive));
     if(path.data==address()){return HostWriteResult(HostWriteKind::OpenError,8);}
     let written=write_host_input(path.data,path.length,input.data,input.bytes);
     if(written.kind==HostWriteKind::OpenError){

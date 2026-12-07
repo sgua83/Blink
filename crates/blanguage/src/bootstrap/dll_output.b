@@ -312,7 +312,7 @@ struct DllObject {
     LayoutText text;
     LayoutText pdata;
     LayoutText xdata;
-    EntryArchive archive;
+    EntryObject entry;
 };
 
 struct DllSymbols {
@@ -485,9 +485,9 @@ extern "C" BindingDefinition next_dll_definition(address owner) on cpu {
     return entry_definition_at(owner,index);
 }
 
-extern "C" void archive_dll_members(address owner,CoffPlan plan) on cpu {
-    let result=write_entry_archive(plan);
-    unsafe_position<DllObject>(owner).archive=result;
+extern "C" void write_dll_entry(address owner,CoffPlan plan) on cpu {
+    let result=write_entry_object(plan);
+    unsafe_position<DllObject>(owner).entry=result;
 }
 
 LayoutText dll_export(address owner,u64 index) on cpu {
@@ -497,7 +497,7 @@ LayoutText dll_export(address owner,u64 index) on cpu {
 
 extern "C" DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
     requires nonzero(input.function_name) requires nonzero(sink.exports) {
-    let empty=EntryArchive(address(),0u64,0);
+    let empty=EntryObject(address(),0u64,0);
     if(input.datasets>4294967295u64){return DllEntryResult(empty,EntryStatus::NumberRange,0);}
     u64 index=0u64;
     u32 addresses=0;
@@ -534,11 +534,11 @@ extern "C" DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) 
     let object=unsafe_position<DllObject>(owner);
     let input_rows=CoffSource(BindingBytes(input.prefix.bytes,input.prefix.length),object.sections,object.count,
         object.count,object.defined,cfn<CoffSection,address>(),c_function(next_dll_definition),cfn<BindingRelocation,address,u64>());
-    let coff=with_output(input_rows,CoffWork(owner,c_function(archive_dll_members),address()));
-    let archive=unsafe_position<DllObject>(owner).archive;
-    if(coff==0 && archive.error==0){
+    let coff=with_output(input_rows,CoffWork(owner,c_function(write_dll_entry),address()));
+    let entry=unsafe_position<DllObject>(owner).entry;
+    if(coff==0 && entry.error==0){
         sink.exports(sink.context,dll_export(owner,0u64),dll_export(owner,1u64),dll_export(owner,2u64));
     }
     free(owner);
-    return DllEntryResult(archive,EntryStatus::Complete,coff);
+    return DllEntryResult(entry,EntryStatus::Complete,coff);
 }
