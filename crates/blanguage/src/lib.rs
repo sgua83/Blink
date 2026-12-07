@@ -13,7 +13,10 @@ pub use compiler::{Compiler, Processor};
 #[cfg(feature = "compiler")]
 mod check;
 #[cfg(feature = "compiler")]
-pub mod dll;
+pub mod dll {
+    pub use crate::application::dll::{build, compile_object};
+    pub(crate) use crate::application::dll::compile_in;
+}
 #[cfg(feature = "compiler")]
 #[path = "function_types/c_function.rs"]
 mod c_function;

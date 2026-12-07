@@ -1,6 +1,4 @@
 //! 编译完成的 Windows x64 COFF 目标文件；机器码、重定位及运行库依赖在编译阶段确定。
-#[cfg(feature = "compiler")]
-mod archive;
 pub(crate) mod static_library;
 pub use static_library::{Input, archive};
 pub(crate) use static_library::{Library, ObjectBytes};
@@ -26,8 +24,6 @@ pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::ReadBuild as CoffBuildInputs;
 #[cfg(feature = "compiler")]
 pub(crate) use coff::facts::Layout as CodeLayout;
-#[cfg(feature = "compiler")]
-pub(crate) use archive::{compile as compile_archive, encode_dll_entry, EntryArchive};
 // This name is stored in compiled objects. The linker resolves it through the installed runtime package.
 pub(crate) const RUNTIME_LINK_INPUT: &str = "BRuntime";
 use stack::{Call, Frame};
@@ -187,6 +183,25 @@ pub(crate) struct Archive {
     pub resources: Option<ResourceBinding>,
 }
 
+
+#[cfg(feature = "compiler")]
+#[repr(C)]
+pub(crate) struct EntryArchive {
+    bytes: *mut u8,
+    length: usize,
+    error: static_library::ArchiveError,
+}
+
+#[cfg(feature = "compiler")]
+impl EntryArchive {
+    pub(crate) fn finish(self, exports: Vec<String>, runtime: bool) -> Result<Archive> {
+        // The B archive writer transfers the initialized process-heap buffer.
+        let bytes = unsafe { crate::file_bytes::FileBytes::from_heap(self.bytes, self.length) };
+        self.error.check()?;
+        let libraries = if runtime { vec![RUNTIME_LINK_INPUT.into()] } else { Vec::new() };
+        Ok(Archive { bytes: ObjectBytes::captured(bytes), libraries, exports, resources: None })
+    }
+}
 
 /// Execution participation carried by a compiled module's public interface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

@@ -547,12 +547,6 @@ pub(crate) struct DllLayoutHost {
 }
 
 #[cfg(feature = "compiler")]
-unsafe extern "C" {
-    #[link_name = "bootstrap.type_layout::dll_identifier"]
-    fn b_dll_identifier(name: Text) -> bool;
-}
-
-#[cfg(feature = "compiler")]
 unsafe extern "C" fn dll_append(output: *mut c_void, text: Text) {
     unsafe { &mut *output.cast::<String>() }.push_str(unsafe { text.as_str() });
 }
@@ -566,15 +560,6 @@ unsafe extern "C" fn dll_component(ty: *const c_void, index: usize) -> DllCompon
 #[cfg(feature = "compiler")]
 pub(crate) fn invalid_dll_identifier(value: &str) -> Box<dyn std::error::Error> {
     format!("DLL 接口标识符需要 ASCII 字母、数字和下划线：{value}").into()
-}
-
-#[cfg(feature = "compiler")]
-pub(crate) fn dll_identifier(value: &str) -> Result<&str, Box<dyn std::error::Error>> {
-    if unsafe { b_dll_identifier(value.into()) } {
-        Ok(value)
-    } else {
-        Err(invalid_dll_identifier(value))
-    }
 }
 
 #[cfg(feature = "compiler")]

@@ -17,7 +17,7 @@ pub use layout::interface_layout_json;
 #[doc(hidden)]
 pub use layout::interface_layout_into;
 #[cfg(feature = "compiler")]
-pub(crate) use layout::{ExpandedLayout, dll_identifier};
+pub(crate) use layout::ExpandedLayout;
 mod external;
 pub(crate) use external::DatasetBorrow;
 #[cfg(feature = "compiler")]

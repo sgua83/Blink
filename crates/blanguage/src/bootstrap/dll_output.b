@@ -245,7 +245,7 @@ void render(DllText out,LayoutText template,InterfaceInput input,InterfaceHost h
     if(start<template.length){out.append(out.output,LayoutText(advance_text(template.bytes,start),template.length-start));}
 }
 
-extern "C" InterfaceResult write_interface(InterfaceInput input,InterfaceHost host) on cpu
+InterfaceResult write_interface(InterfaceInput input,InterfaceHost host) on cpu
     requires nonzero(host.layout.c.append) requires nonzero(host.layout.rust.append)
     requires nonzero(host.layout.shape) requires nonzero(host.layout.field) requires nonzero(host.layout.array_element)
     requires nonzero(host.layout.value) requires nonzero(host.layout.component)
@@ -298,6 +298,23 @@ extern "C" InterfaceResult write_interface(InterfaceInput input,InterfaceHost ho
     return InterfaceResult(uniforms,empty,InterfaceStatus::Complete);
 }
 
+struct DllEntryInput {
+    LayoutText prefix;
+    LayoutText cpu;
+    LayoutText gpu;
+    LayoutText range_table;
+    LayoutText factory;
+    address functions;
+    cfn<LayoutText,address,usize> function_name;
+    usize function_count;
+    address dataset_flags;
+    usize datasets;
+    u32 uniforms;
+};
+struct DllEntrySink {
+    address context;
+    cfn<void,address,LayoutText> export_name;
+};
 struct DllObject {
     LayoutText prefix;
     address sections;
@@ -495,8 +512,8 @@ LayoutText dll_export(address owner,u64 index) on cpu {
     return LayoutText(name.bytes,name.length);
 }
 
-extern "C" DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
-    requires nonzero(input.function_name) requires nonzero(sink.exports) {
+DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
+    requires nonzero(input.function_name) requires nonzero(sink.export_name) {
     let empty=EntryObject(address(),0u64,0);
     if(input.datasets>4294967295u64){return DllEntryResult(empty,EntryStatus::NumberRange,0);}
     u64 index=0u64;
@@ -537,8 +554,51 @@ extern "C" DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) 
     let coff=with_output(input_rows,CoffWork(owner,c_function(write_dll_entry),address()));
     let entry=unsafe_position<DllObject>(owner).entry;
     if(coff==0 && entry.error==0){
-        sink.exports(sink.context,dll_export(owner,0u64),dll_export(owner,1u64),dll_export(owner,2u64));
+        sink.export_name(sink.context,dll_export(owner,0u64));
+        sink.export_name(sink.context,dll_export(owner,1u64));
+        sink.export_name(sink.context,dll_export(owner,2u64));
+        if(input.factory.bytes!=address()){sink.export_name(sink.context,input.factory);}
     }
     free(owner);
     return DllEntryResult(entry,EntryStatus::Complete,coff);
+}
+
+extern "C" DllProduct compile_product(InterfaceInput input,DllTarget target,DllProductHost host) on cpu
+    requires nonzero(host.interface.layout.c.append) requires nonzero(host.interface.layout.rust.append)
+    requires nonzero(host.interface.layout.shape) requires nonzero(host.interface.layout.field)
+    requires nonzero(host.interface.layout.array_element) requires nonzero(host.interface.layout.value)
+    requires nonzero(host.interface.layout.component) requires nonzero(host.interface.values.buffer)
+    requires nonzero(host.interface.values.uniform) requires nonzero(host.interface.types.inspect)
+    requires nonzero(host.interface.types.child) requires nonzero(host.cpu) requires nonzero(host.gpu)
+    requires nonzero(host.build_factory) requires nonzero(host.function_name) requires nonzero(host.export_name) {
+    let empty=absent_text();
+    let no_entry=DllEntryResult(EntryObject(address(),0u64,0),EntryStatus::Complete,0);
+    if(!dll_identifier(input.prefix)){
+        return DllProduct(InterfaceResult(0u64,input.prefix,InterfaceStatus::Identifier),no_entry,0u64);
+    }
+    let interface=write_interface(input,host.interface);
+    if(interface.status!=InterfaceStatus::Complete){return DllProduct(interface,no_entry,0u64);}
+    if(interface.uniforms>4294967295u64){
+        return DllProduct(interface,DllEntryResult(no_entry.entry,EntryStatus::NumberRange,0),0u64);
+    }
+    DllCpuProduct cpu=DllCpuProduct(empty,0u64,true);
+    DllFactoryProduct factory=DllFactoryProduct(empty,empty,0u64,true);
+    if(target!=DllTarget::Gpu){
+        cpu=host.cpu(host.context);
+        if(!cpu.complete){return DllProduct(interface,no_entry,0u64);}
+        if(host.resources!=address()){
+            factory=host.build_factory(host.context,host.resources);
+            if(!factory.complete){return DllProduct(interface,no_entry,0u64);}
+        }
+    }
+    DllGpuProduct gpu=DllGpuProduct(empty,true);
+    if(target!=DllTarget::Cpu){
+        gpu=host.gpu(host.context);
+        if(!gpu.complete){return DllProduct(interface,no_entry,0u64);}
+    }
+    let functions=factory.factory.bytes==address() ? cpu.functions : factory.functions;
+    let entry=encode_entries(DllEntryInput(input.prefix,cpu.image,gpu.image,factory.range_table,factory.factory,
+        host.context,host.function_name,functions,host.interface.dataset_flags,input.datasets,u32(interface.uniforms)),
+        DllEntrySink(host.context,host.export_name));
+    return DllProduct(interface,entry,factory.functions);
 }

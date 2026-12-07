@@ -203,7 +203,7 @@ unsafe extern "C" fn export_name(context: *mut c_void, name: Text) {
 
 pub(super) fn wrappers(
     factory: &ResourceFactory, resources: &Resources, root: bool, tasks: bool,
-) -> object::Result<(object::ObjectBytes, Vec<String>)> {
+) -> object::Result<object::Archive> {
     let input = WrapperInput {
         prefix: factory.prefix.as_str().into(), factory: factory.symbol().into(),
         types: factory.types,
@@ -228,6 +228,6 @@ pub(super) fn wrappers(
         WrapperStatus::CompletionStack => return Err("应用完成包装超出 Windows x64 栈位移或代码范围".into()),
     }
     result.coff.check()?;
-    Ok((result.archive.into_bytes()?, exports))
+    result.archive.finish(exports, root)
 }
 
