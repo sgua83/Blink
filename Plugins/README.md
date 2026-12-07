@@ -13,11 +13,12 @@ Blink plugins are organized around independently usable functions with their own
 
 Plugin names start with `B`. The declaration, installation directory, and dependency references use the same name.
 
-## Native formats
+## Native formats and loading
 
 | Package | Purpose |
 |---|---|
 | [BCoff](native/BCoff/plugin.blplugin) | Reads Windows x64 COFF sections, symbols and relocations, and applies supported relocations |
+| [BNativeImage](native/BNativeImage/plugin.blplugin) | Maps Windows x64 code, relocates it, manages unwind tables and native-library references, and releases loaded images |
 
 BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
 

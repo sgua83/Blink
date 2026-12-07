@@ -41,6 +41,10 @@
         {
           "name": "BWork",
           "version": "1.0"
+        },
+        {
+          "name": "BNativeImage",
+          "version": "1.0"
         }
       ]
     },
