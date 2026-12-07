@@ -20,7 +20,12 @@
       "kind": "algorithm-library",
       "target": "windows-x64",
       "path": "Binaries/windows-x64/VectorDot.dll",
-      "requires": [],
+      "requires": [
+        {
+          "name": "BRuntime",
+          "version": "1.0"
+        }
+      ],
       "input": {
         "source": "blink/vector.b",
         "program": "dot3_many"

@@ -49,6 +49,14 @@
         {
           "name": "BNativeError",
           "version": "1.0"
+        },
+        {
+          "name": "BFileIO",
+          "version": "1.0"
+        },
+        {
+          "name": "BText",
+          "version": "1.0"
         }
       ]
     },

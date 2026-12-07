@@ -14,12 +14,22 @@
                                        ],
                           "inputs": [
                             {
-                              "source": "blink/text_core.b"
+                              "source": "blink/text_core.b",
+                              "object": "blink_compiler_text_core.obj"
                             },
                             {
                               "source": "blink/text.b"
                             }
                           ]
+                      },
+                      {
+                        "kind": "native-host-library",
+                        "target": "windows-x64",
+                        "path": "Binaries/windows-x64/BText-host.lib",
+                        "requires": [],
+                        "input": {
+                          "archive": "Binaries/windows-x64/BText.lib"
+                        }
                       },
                       {
                           "kind":  "b-header",

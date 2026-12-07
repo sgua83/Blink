@@ -22,7 +22,8 @@
       ],
       "inputs": [
         {
-          "source": "blink/windows/path_core.b"
+          "source": "blink/windows/path_core.b",
+          "object": "blink_compiler_path_core.obj"
         },
         {
           "source": "blink/windows/file.b"
@@ -31,6 +32,15 @@
           "source": "blink/windows/path.b"
         }
       ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BFileIO-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BFileIO.lib"
+      }
     },
     {
       "kind": "b-header",
