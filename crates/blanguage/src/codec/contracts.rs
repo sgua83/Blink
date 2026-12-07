@@ -1172,6 +1172,8 @@ pub(crate) mod results {
 #[cfg(feature = "linker")]
 pub(crate) mod element_proofs {
     use super::{Address, Bytes, Native, Read, ReadStatus, Slot, Write, append, input, slot, write_value};
+    use super::borrow::storage::{OrderedEdgeTree, clone_owned_tree, edge_cursor, edge_step};
+    use crate::ir::Scalar;
     use std::{
         marker::PhantomData,
         mem::{MaybeUninit, align_of, offset_of, size_of},
@@ -1324,6 +1326,160 @@ pub(crate) mod element_proofs {
                     scratch.as_mut_ptr().cast(), size_of::<Proof>(), read_proof::<Proof>,
                     release_proof::<Proof>)
             }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone)]
+    struct PrefixFieldRow<Value> {
+        word: u32,
+        value: Value,
+    }
+
+    #[repr(C)]
+    struct PrefixFieldCell<Value> {
+        links: [usize; 4],
+        row: PrefixFieldRow<Value>,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.element_proofs::prefix_field_at"]
+        fn prefix_field_at(tree: ElementProofTree, word: u32, create: u32) -> ElementProofSlot;
+        #[link_name = "bootstrap.element_proofs::invalidate_prefix_fields"]
+        fn invalidate_prefix_fields(tree: ElementProofTree, written: *const usize, count: usize,
+            layout: Address, word: unsafe extern "C" fn(Address, usize) -> u32, drop: Release);
+    }
+
+    pub(crate) struct PrefixFields<Value> {
+        rows: OrderedEdgeTree,
+        owned: PhantomData<Value>,
+    }
+
+    unsafe impl<Value: Send> Send for PrefixFields<Value> {}
+    unsafe impl<Value: Sync> Sync for PrefixFields<Value> {}
+
+    impl<Value> Default for PrefixFields<Value> {
+        fn default() -> Self {
+            Self { rows: OrderedEdgeTree::default(), owned: PhantomData }
+        }
+    }
+
+    impl<Value> PrefixFields<Value> {
+        fn tree_for(owner: *const OrderedEdgeTree) -> ElementProofTree {
+            ElementProofTree {
+                owner: owner.cast(),
+                stride: size_of::<PrefixFieldCell<Value>>(),
+                value: offset_of!(PrefixFieldRow<Value>, value),
+            }
+        }
+
+        pub(crate) fn tree(&self) -> ElementProofTree { Self::tree_for(ptr::from_ref(&self.rows)) }
+
+        pub(crate) fn is_empty(&self) -> bool { self.rows.count == 0 }
+
+        pub(crate) fn get(&self, word: &u32) -> Option<&Value> {
+            unsafe { prefix_field_at(self.tree(), *word, 0).row.cast::<PrefixFieldRow<Value>>().as_ref() }
+                .map(|row| &row.value)
+        }
+
+        pub(crate) fn field(&mut self, word: u32) -> &mut Value where Value: Default {
+            let entry = unsafe { prefix_field_at(Self::tree_for(ptr::from_mut(&mut self.rows)), word, 1) };
+            let row = entry.row.cast::<PrefixFieldRow<Value>>();
+            if entry.created != 0 {
+                unsafe { row.write(PrefixFieldRow { word, value: Value::default() }) };
+            }
+            unsafe { &mut (*row).value }
+        }
+
+        unsafe extern "C" fn drop_row(row: Slot) {
+            unsafe { row.cast::<PrefixFieldRow<Value>>().drop_in_place() };
+        }
+
+        pub(crate) fn clear(&mut self) {
+            unsafe { release(Self::tree_for(ptr::from_mut(&mut self.rows)), release_proof::<Value>) };
+        }
+
+        pub(crate) fn invalidate(&mut self, layout: &[(Scalar, u32)], written: &[usize]) {
+            unsafe extern "C" fn word(layout: Address, component: usize) -> u32 {
+                unsafe { (*layout.cast::<(Scalar, u32)>().add(component)).1 }
+            }
+            unsafe {
+                invalidate_prefix_fields(Self::tree_for(ptr::from_mut(&mut self.rows)), written.as_ptr(),
+                    written.len(), layout.as_ptr().cast(), word, Self::drop_row);
+            }
+        }
+
+        pub(crate) fn iter(&self) -> impl Iterator<Item = (&u32, &Value)> + Clone {
+            let stride = size_of::<PrefixFieldCell<Value>>();
+            let mut cursor = unsafe { edge_cursor(&self.rows, stride) };
+            std::iter::from_fn(move || {
+                unsafe { edge_step(&self.rows, stride, &mut cursor, 0).cast::<PrefixFieldRow<Value>>().as_ref() }
+                    .map(|row| (&row.word, &row.value))
+            })
+        }
+
+        pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+            let stride = size_of::<PrefixFieldCell<Value>>();
+            let mut cursor = unsafe { edge_cursor(&self.rows, stride) };
+            std::iter::from_fn(move || {
+                unsafe { edge_step(&self.rows, stride, &mut cursor, 0).cast::<PrefixFieldRow<Value>>().as_mut() }
+                    .map(|row| &mut row.value)
+            })
+        }
+    }
+
+    impl<Value: Clone> Clone for PrefixFields<Value> {
+        fn clone(&self) -> Self {
+            unsafe extern "C" fn clone_row<Value: Clone>(_: Address, input: Address, output: Slot) {
+                unsafe { output.cast::<PrefixFieldRow<Value>>().write((&*input.cast::<PrefixFieldRow<Value>>()).clone()) };
+            }
+            let mut output = Self::default();
+            unsafe {
+                clone_owned_tree(&self.rows, &mut output.rows, size_of::<PrefixFieldCell<Value>>(),
+                    ptr::null(), clone_row::<Value>);
+            }
+            output
+        }
+    }
+
+    impl<Value> Drop for PrefixFields<Value> {
+        fn drop(&mut self) { self.clear(); }
+    }
+
+    impl<Value: Default> FromIterator<(u32, Value)> for PrefixFields<Value> {
+        fn from_iter<I: IntoIterator<Item = (u32, Value)>>(items: I) -> Self {
+            let mut output = Self::default();
+            for (word, value) in items { *output.field(word) = value; }
+            output
+        }
+    }
+
+    impl<Value: Native + Default> Native for PrefixFields<Value> {
+        fn empty() -> Self { Self::default() }
+
+        unsafe fn write(&self, output: Slot) {
+            use crate::codec::contracts;
+            unsafe extern "C" fn write_row<Value: Native>(source: Address, output: Slot) {
+                let (word, value) = unsafe { *source.cast::<(&u32, &Value)>() };
+                unsafe {
+                    contracts::write_pair_with(contracts::address(word), contracts::address(value), output,
+                        write_value::<u32>, write_value::<Value>);
+                }
+            }
+            unsafe { contracts::write_entries(self.rows.count, self.iter(), output, write_row::<Value>) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            use crate::codec::contracts;
+            unsafe extern "C" fn read_row<Value: Native + Default>(context: Slot, output: Slot) -> ReadStatus {
+                let mut row = <(u32, Value)>::empty();
+                let status = unsafe { <(u32, Value)>::read(context, &mut row) };
+                if status == ReadStatus::Success {
+                    *unsafe { &mut *output.cast::<PrefixFields<Value>>() }.field(row.0) = row.1;
+                }
+                status
+            }
+            unsafe { contracts::read_entries(context, slot(output), read_row::<Value>) }
         }
     }
 

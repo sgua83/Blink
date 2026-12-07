@@ -388,23 +388,6 @@ extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixR
     return 1;
 }
 
-extern "C" i32 compare_prefix_word(address key,address row) on cpu {
-    let a = unsafe_position<u32>(key);
-    let b = unsafe_position<u32>(row);
-    return a < b ? i32(-1) : a > b ? i32(1) : i32(0);
-}
-
-OrderedPlace seek_prefix_field(PrefixFieldTree tree, u32 word) on cpu {
-    return ordered_tree_seek(tree.owner, tree.stride, address_of(word), c_function(compare_prefix_word));
-}
-
-extern "C" PrefixFieldSpot prefix_field_at(PrefixFieldTree tree, u32 word, u32 create) on cpu
-    requires nonzero(tree.stride) {
-    let at = seek_prefix_field(tree, word);
-    if (at.entry != address() || create == 0) { return PrefixFieldSpot(at.entry, 0); }
-    return PrefixFieldSpot(ordered_tree_insert_slot(tree.owner, tree.stride, at.parent, at.order), 1);
-}
-
 bool prefix_field_range(PrefixFieldTree fields, u32 low, u32 high) on cpu {
     let tree = unsafe_position<OrderedTree>(fields.owner);
     usize index = tree.root;
@@ -421,33 +404,6 @@ bool prefix_field_range(PrefixFieldTree fields, u32 low, u32 high) on cpu {
         }
     }
     return false;
-}
-
-extern "C" void clear_prefix_fields(PrefixFieldTree fields,cfn<void,address> drop) on cpu
-    requires nonzero(drop) {
-    let tree = unsafe_position<OrderedTree>(fields.owner);
-    usize index = 1u64;
-    while (index <= tree.count) {
-        drop(prefix_field_row(fields, tree, index));
-        index += 1u64;
-    }
-    fact_tree_clear(fields.owner);
-}
-
-extern "C" void invalidate_prefix_fields(PrefixFieldTree tree, address written, usize count,
-    address layout, cfn<u32,address,usize> word, cfn<void,address> drop) on cpu
-    requires nonzero(tree.stride) requires nonzero(word) requires nonzero(drop) {
-    if (unsafe_position<OrderedTree>(tree.owner).count == 0u64) { return; }
-    usize index = 0u64;
-    while (index < count) {
-        let component = unsafe_position<usize>(unsafe_address(address_bits(written) + index * size_of<usize>()));
-        let at = prefix_field_at(tree, word(layout, component), 0);
-        if (at.row != address()) {
-            drop(at.row);
-            ordered_tree_erase_slot(tree.owner, tree.stride, at.row);
-        }
-        index += 1u64;
-    }
 }
 
 extern "C" void join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
@@ -1319,14 +1275,6 @@ ProofFieldOutput prepare_proof_write(ProofRecordColumns fields,usize width) on c
     return output;
 }
 
-void clear_proof_numeric(ProofRecordColumns fields) on cpu {
-    origin_rows_clear(fields.origins);
-    condition_slots_clear(fields.conditions);
-    proof_range_column_clear(fields.ranges);
-    proof_column_clear(fields.nonzero,ProofColumnKind::Nonzero);
-    proof_column_clear(fields.domains,ProofColumnKind::Domains);
-}
-
 void reset_proof_fields(ProofRecordColumns fields,usize width,ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
@@ -1397,31 +1345,6 @@ extern "C" void forget_proof_fields(address proof,address components,usize count
         proof_owned_column_reset_row(fields.addresses,component,host.addresses);
         at+=1u64;
     }
-}
-
-void copy_proof_numeric(ProofRecordColumns output,ProofRecordColumns original) on cpu {
-    origin_rows_copy(original.origins,output.origins);
-    condition_slots_copy(original.conditions,output.conditions);
-    proof_range_column_copy(original.ranges,output.ranges);
-    proof_column_copy(original.nonzero,output.nonzero,ProofColumnKind::Nonzero);
-    proof_column_copy(original.domains,output.domains,ProofColumnKind::Domains);
-}
-
-extern "C" void copy_proof_fields(address result,address source,ProofStorageRows host) on cpu
-    requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
-    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy) {
-    let output=proof_record_columns(result);
-    let original=proof_record_columns(source);
-    clear_proof_numeric(output);
-    proof_owned_column_clear(output.views,host.views);
-    proof_owned_column_clear(output.addresses,host.addresses);
-    copy_proof_numeric(output,original);
-    proof_owned_column_copy(original.views,output.views,host.views);
-    proof_owned_column_copy(original.addresses,output.addresses,host.addresses);
-}
-
-extern "C" void copy_numeric_proof_fields(address result,address source) on cpu {
-    copy_proof_numeric(proof_record_columns(result),proof_record_columns(source));
 }
 
 extern "C" void select_proof_fields(address output,address source,address components,usize count,usize width,

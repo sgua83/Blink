@@ -24,7 +24,7 @@ mod call_projection;
 mod range_sets;
 use crate::compiled_facts::ranges::ProofRanges;
 pub(super) use crate::compiled_facts::ranges::ScalarRanges;
-use crate::compiled_facts::columns::{OwnedRows, ProofColumn, ProofColumnElement, ProofDomains, ProofNonzero, ProofView};
+use crate::compiled_facts::columns::{ProofColumn, ProofColumnElement, ProofDomains, ProofNonzero, ProofView};
 unsafe impl ProofColumnElement for view::Borrow {}
 unsafe impl ProofColumnElement for Option<address::Identity> {}
 
@@ -361,14 +361,6 @@ impl KnownBits {
 }
 pub(crate) type Proof = crate::compiled_facts::columns::ProofRecord<view::Borrow, Option<address::Identity>>;
 
-impl Clone for Proof {
-    fn clone(&self) -> Self {
-        let mut copy = Self::default();
-        unsafe { prefix::copy_proof_fields(&mut copy, self, PROOF_FIELD_HOST) };
-        copy
-    }
-}
-
 impl PartialEq for Proof {
     fn eq(&self,other:&Self)->bool {
         // The existing Condition equality owns canonical node identity.
@@ -380,17 +372,10 @@ impl PartialEq for Proof {
 }
 impl Eq for Proof {}
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct ProofFieldHost {
-    views: OwnedRows,
-    addresses: OwnedRows,
-}
+pub(super) use crate::compiled_facts::columns::ProofFieldHost;
 
-pub(super) const PROOF_FIELD_HOST: ProofFieldHost = ProofFieldHost {
-    views: OwnedRows::of::<view::Borrow>(),
-    addresses: OwnedRows::of::<Option<address::Identity>>(),
-};
+pub(super) const PROOF_FIELD_HOST: ProofFieldHost =
+    ProofFieldHost::of::<view::Borrow, Option<address::Identity>>();
 
 struct ElementTargetInput<F> {
     resolve: F,

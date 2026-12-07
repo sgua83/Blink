@@ -112,8 +112,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::forget_proof_fields"]
     pub(super) fn forget_proof_fields(proof: &mut bounds::Proof, components: *const usize, count: usize,
         width: usize, host: ProofFieldHost);
-    #[link_name = "bootstrap.prefix_facts::copy_proof_fields"]
-    pub(super) fn copy_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, host: ProofFieldHost);
     #[link_name = "bootstrap.prefix_facts::select_proof_fields"]
     pub(super) fn select_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, components: *const usize,
         count: usize, width: usize, host: ProofFieldHost);
@@ -123,7 +121,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::copy_selected_proof_fields"]
     pub(super) fn copy_selected_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof,
         components: *const usize, count: usize, width: usize, host: ProofFieldHost);
-    #[link_name = "bootstrap.prefix_facts::copy_numeric_proof_fields"]
+    #[link_name = "bootstrap.element_proofs::copy_numeric_proof_fields"]
     pub(super) fn copy_numeric_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof);
     #[link_name = "bootstrap.prefix_facts::conjoin_proof_fields"]
     pub(super) fn conjoin_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, width: usize);

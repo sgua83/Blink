@@ -1,5 +1,6 @@
 module bootstrap.element_proofs;
 import bootstrap.ordered_tree;
+import bootstrap.proof_columns;
 import codec.value_wire;
 
 struct PrefixFieldTree { address owner; usize stride; usize value; };
@@ -21,3 +22,16 @@ extern "C" ReadStatus read_element_proofs(PrefixFieldTree fields, Bytes input, a
     address context, address scratch, u64 proof_size, cfn<ReadStatus,address,address> read_proof,
     cfn<void,address> drop_proof) on cpu
     requires nonzero(fields.stride) requires nonzero(read_proof) requires nonzero(drop_proof);
+
+OrderedPlace seek_prefix_field(PrefixFieldTree tree, u32 word) on cpu;
+extern "C" PrefixFieldSpot prefix_field_at(PrefixFieldTree tree, u32 word, u32 create) on cpu
+    requires nonzero(tree.stride);
+extern "C" void invalidate_prefix_fields(PrefixFieldTree tree, address written, usize count,
+    address layout, cfn<u32,address,usize> word, cfn<void,address> drop) on cpu
+    requires nonzero(tree.stride) requires nonzero(word) requires nonzero(drop);
+
+void clear_proof_numeric(ProofRecordColumns fields) on cpu;
+extern "C" void copy_proof_fields(address result,address source,ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy);
+extern "C" void copy_numeric_proof_fields(address result,address source) on cpu;

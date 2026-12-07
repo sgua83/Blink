@@ -54,6 +54,34 @@ pub(crate) struct ProofColumn<T: ProofColumnElement> {
     capacity: usize,
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct ProofFieldHost {
+    views: OwnedRows,
+    addresses: OwnedRows,
+}
+
+impl ProofFieldHost {
+    pub(crate) const fn of<View: ProofColumnElement, OptionalAddress: ProofColumnElement>() -> Self {
+        Self { views: OwnedRows::of::<View>(), addresses: OwnedRows::of::<OptionalAddress>() }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.element_proofs::copy_proof_fields"]
+    fn copy_proof_fields(output: Slot, source: *const c_void, host: ProofFieldHost);
+}
+
+impl<View: ProofColumnElement, OptionalAddress: ProofColumnElement> Clone for ProofRecord<View, OptionalAddress> {
+    fn clone(&self) -> Self {
+        let mut output = Self::default();
+        unsafe {
+            copy_proof_fields(contracts::slot(&mut output), contracts::address(self), ProofFieldHost::of::<View, OptionalAddress>());
+        }
+        output
+    }
+}
+
 // Blink owns the allocation. Rust can only borrow initialized rows.
 unsafe impl<T: ProofColumnElement> Send for ProofColumn<T> {}
 unsafe impl<T: ProofColumnElement> Sync for ProofColumn<T> {}

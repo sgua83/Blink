@@ -109,14 +109,6 @@ extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixR
     PrefixRow required, u32 domain_bytes, address writes, cfn<PrefixWrite,address> next_write) on cpu
     requires nonzero(read_row) requires nonzero(next_write);
 
-extern "C" PrefixFieldSpot prefix_field_at(PrefixFieldTree tree, u32 word, u32 create) on cpu
-    requires nonzero(tree.stride);
-extern "C" void clear_prefix_fields(PrefixFieldTree fields,cfn<void,address> drop) on cpu
-    requires nonzero(drop);
-extern "C" void invalidate_prefix_fields(PrefixFieldTree tree, address written, usize count,
-    address layout, cfn<u32,address,usize> word, cfn<void,address> drop) on cpu
-    requires nonzero(tree.stride) requires nonzero(word) requires nonzero(drop);
-
 extern "C" void join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
     cfn<void,address,u32,address,address,address> emit) on cpu requires nonzero(emit);
 
@@ -298,9 +290,6 @@ extern "C" void forget_proof_fields(address proof,address components,usize count
     ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
-extern "C" void copy_proof_fields(address result,address source,ProofStorageRows host) on cpu
-    requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
-    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy);
 extern "C" void select_proof_fields(address output,address source,address components,usize count,usize width,
     ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
@@ -318,7 +307,6 @@ extern "C" void move_proof_fields(address proof,address fresh,address components
     u32 same_indices,ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.empty) requires nonzero(host.views.drop)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
-extern "C" void copy_numeric_proof_fields(address result,address source) on cpu;
 extern "C" void conjoin_proof_fields(address proof,address source,usize width) on cpu;
 extern "C" void share_proof_length(address proof,address source) on cpu;
 
