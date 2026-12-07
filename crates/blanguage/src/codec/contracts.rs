@@ -1335,10 +1335,188 @@ pub(crate) mod element_proofs {
 }
 
 #[cfg(feature = "linker")]
+pub(crate) trait NormalizeContract {
+    fn normalize_contract(&mut self, normal: &mut crate::compiled_facts::contract::Normalizer);
+}
+
+#[cfg(feature = "linker")]
 pub(crate) mod borrow {
     use super::{Address, Bytes, Native, Read, Slot, TaskProjection, Write, append, input, slot, write_value, read_value};
     use crate::{codec::ReadStatus, compiled_facts::{Selector, ValueIdentity, conditions::Condition}, ir::Ty};
     use std::sync::Arc;
+    use super::NormalizeContract;
+    use crate::compiled_facts::{conditions::Clause, contract::Normalizer};
+    use storage::{BorrowEdgeGroup, BorrowEdgeKey, EdgeKey, EdgePayload, EdgeTree, OrderedEdgeTree};
+
+    #[repr(u32)]
+    pub(crate) enum BorrowEdgeMode { Union, Canonical }
+
+    // B owns the retained handles. Typed callbacks borrow them for the duration
+    // of the call and return one owned handle under the Clause pointer ABI.
+    pub(crate) type EdgeArgument = std::mem::ManuallyDrop<Clause>;
+    pub(crate) type EdgeCombine = extern "C" fn(EdgeArgument, EdgeArgument) -> Clause;
+    #[repr(C)]
+    pub(crate) struct BorrowEdgeClauses {
+        both: EdgeCombine,
+        either: EdgeCombine,
+        canonical: extern "C" fn(EdgeArgument) -> Clause,
+        normalized: unsafe extern "C" fn(*mut Normalizer, EdgeArgument) -> Clause,
+    }
+
+    impl BorrowEdgeClauses {
+        pub(crate) const OPERATIONS: Self = Self {
+            both: intersect_edge_clauses, either: join_edge_clauses,
+            canonical: canonical_edge_clause, normalized: Normalizer::normalize_borrowed_clause,
+        };
+    }
+
+    #[repr(C)]
+    pub(crate) struct BorrowEdgeMerge {
+        clauses: BorrowEdgeClauses,
+        compare: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32,
+        key: EdgeKey,
+        normal: *mut Normalizer,
+    }
+
+    impl BorrowEdgeMerge {
+        pub(crate) fn new<K: BorrowEdgeKey>(key: EdgeKey, normal: *mut Normalizer) -> Self {
+            Self {
+                clauses: BorrowEdgeClauses::OPERATIONS,
+                compare: K::COMPARE, key, normal,
+            }
+        }
+    }
+
+    pub(crate) extern "C" fn intersect_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> Clause {
+        Clause::both(&left, &right)
+    }
+
+    pub(crate) extern "C" fn join_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> Clause {
+        Clause::either(&left, &right)
+    }
+
+    pub(crate) extern "C" fn canonical_edge_clause(clause: EdgeArgument) -> Clause { clause.canonical() }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.borrow_storage::merge_borrow_edge"]
+        pub(crate) fn merge_borrow_edge(group: BorrowEdgeGroup, key: *const std::ffi::c_void, when: &Clause,
+            mode: BorrowEdgeMode, host: BorrowEdgeMerge) -> u32;
+        #[link_name = "bootstrap.borrow_storage::union_borrow_edges"]
+        pub(crate) fn union_borrow_edges(group: BorrowEdgeGroup, source: BorrowEdgeGroup, path: *const Clause, host: BorrowEdgeMerge);
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct BorrowContractSpan {
+        data: *mut std::ffi::c_void,
+        stride: usize,
+        count: usize,
+    }
+
+    impl BorrowContractSpan {
+        fn field<T>(values: &mut [T], offset: usize) -> Self {
+            Self {
+                data: values.as_mut_ptr().cast::<u8>().wrapping_add(offset).cast(),
+                stride: size_of::<T>(), count: values.len(),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct BorrowContractSource {
+        origin: *mut std::ffi::c_void,
+        relation: *mut std::ffi::c_void,
+        first: *mut std::ffi::c_void,
+        second: *mut std::ffi::c_void,
+        children: [BorrowContractSpan; 3],
+    }
+
+    #[repr(C)]
+    struct BorrowContractHost {
+        sources: unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut OrderedEdgeTree,
+        project: unsafe extern "C" fn(*mut std::ffi::c_void) -> BorrowContractSource,
+        origin: unsafe extern "C" fn(*mut Normalizer, *mut std::ffi::c_void),
+        relation: unsafe extern "C" fn(*mut Normalizer, *mut std::ffi::c_void),
+        release_key: unsafe extern "C" fn(*mut std::ffi::c_void),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.borrow_storage::normalize_borrow_contract"]
+        fn normalize_borrow_contract(
+            owner: *mut std::ffi::c_void, stride: usize, condition: usize,
+            host: BorrowContractHost, merge: BorrowEdgeMerge,
+        );
+    }
+
+    type CompiledSource<B, O, R, M, P> =
+        Source<B, O, R, super::task_guard::Guard<B, M, P>, TaskCompletion<B>>;
+
+    pub(crate) trait CompiledSources<S: BorrowEdgeKey> {
+        fn compiled_sources(&mut self) -> &mut EdgeTree<S>;
+    }
+
+    pub(crate) fn normalize_public_borrow<B, O, R, M, P>(borrow: &mut B, normal: &mut Normalizer)
+    where
+        B: CompiledSources<CompiledSource<B, O, R, M, P>>,
+        O: Clone + NormalizeContract,
+        R: Clone + NormalizeContract,
+        CompiledSource<B, O, R, M, P>: BorrowEdgeKey,
+    {
+        let merge = BorrowEdgeMerge::new::<CompiledSource<B, O, R, M, P>>(
+            <CompiledSource<B, O, R, M, P> as BorrowEdgeKey>::MOVE, normal,
+        );
+        let host = BorrowContractHost {
+            sources: contract_sources::<B, CompiledSource<B, O, R, M, P>>,
+            project: contract_source::<B, O, R, M, P>,
+            origin: normalize_field::<O>,
+            relation: normalize_field::<R>,
+            release_key: storage::drop_edge_key::<CompiledSource<B, O, R, M, P>>,
+        };
+        unsafe {
+            normalize_borrow_contract(
+                std::ptr::from_mut(borrow).cast(), EdgeTree::<CompiledSource<B, O, R, M, P>>::STRIDE,
+                std::mem::offset_of!(EdgePayload<CompiledSource<B, O, R, M, P>>, when),
+                host, merge,
+            )
+        };
+    }
+
+    unsafe extern "C" fn normalize_field<T: NormalizeContract>(normal: *mut Normalizer, value: Slot) {
+        unsafe { &mut *value.cast::<T>() }.normalize_contract(unsafe { &mut *normal });
+    }
+
+    unsafe extern "C" fn contract_sources<B: CompiledSources<S>, S: BorrowEdgeKey>(owner: Slot) -> *mut OrderedEdgeTree {
+        let borrow = unsafe { &mut *owner.cast::<B>() };
+        std::ptr::from_mut(&mut borrow.compiled_sources().tree)
+    }
+
+    unsafe extern "C" fn contract_source<B, O: Clone, R: Clone, M, P>(row: Slot) -> BorrowContractSource {
+        let source = unsafe { &mut *row.cast::<CompiledSource<B, O, R, M, P>>() };
+        match source {
+            Source::Position(origin) | Source::Contents { origin, .. } => BorrowContractSource {
+                origin: std::ptr::from_mut(Arc::make_mut(origin)).cast(), ..Default::default()
+            },
+            Source::Relation(graph, _) => BorrowContractSource {
+                relation: std::ptr::from_mut(Arc::make_mut(graph)).cast(), ..Default::default()
+            },
+            Source::Element { parent, .. } | Source::Projection { parent, .. }
+            | Source::TaskOutput { task: parent, .. } => BorrowContractSource {
+                first: std::ptr::from_mut(parent.as_mut()).cast(), ..Default::default()
+            },
+            Source::Task { captures, outputs, initialized, guards, completions } => BorrowContractSource {
+                first: std::ptr::from_mut(captures.as_mut()).cast(),
+                second: std::ptr::from_mut(initialized.as_mut()).cast(),
+                children: [
+                    BorrowContractSpan::field(outputs, 0),
+                    BorrowContractSpan::field(guards, std::mem::offset_of!(super::task_guard::Guard<B, M, P>, target)),
+                    BorrowContractSpan::field(completions, std::mem::offset_of!(TaskCompletion<B>, task)),
+                ],
+                ..Default::default()
+            },
+            _ => BorrowContractSource::default(),
+        }
+    }
 
     pub(crate) mod storage {
         use crate::compiled_facts::conditions::Clause;
@@ -2760,6 +2938,16 @@ pub(crate) mod addresses {
         ir::{Bits, layout::AddressLayout as Layout},
     };
     use std::sync::Arc;
+
+    impl<Storage: super::NormalizeContract, Positions> super::NormalizeContract for Origin<Storage, Positions> {
+        fn normalize_contract(&mut self, normal: &mut crate::compiled_facts::contract::Normalizer) {
+            match &mut self.root {
+                Root::Resource { borrow, .. } | Root::Dataset { borrow, .. } | Root::Derived(borrow)
+                | Root::External(Identity::Storage(borrow)) => borrow.normalize_contract(normal),
+                _ => {}
+            }
+        }
+    }
 
     pub(crate) trait PublicAddressStorage: super::Native {
         fn public_address_storage(&self) -> Self;
@@ -5257,6 +5445,72 @@ pub(crate) mod relation {
 
     pub(crate) trait CompiledEpoch {
         fn input() -> Self;
+    }
+
+    use super::NormalizeContract;
+    use crate::compiled_facts::contract::Normalizer;
+
+    #[repr(C)]
+    struct RelationValueOps {
+        node: unsafe extern "C" fn(Slot, usize) -> usize,
+        edge: unsafe extern "C" fn(Slot, usize, usize),
+        frame: unsafe extern "C" fn(Slot, usize) -> usize,
+        write: unsafe extern "C" fn(Slot, usize, usize),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.compiled_relation::normalize_relation_values"]
+        fn normalize_relation_values(context: Slot, nodes: usize, frames: usize, ops: RelationValueOps);
+    }
+
+    struct NormalizeRelation<'a, Borrow, Origin, Epoch, Inputs> {
+        graph: &'a mut Graph<Borrow, Origin, Epoch, Inputs>,
+        normal: &'a mut Normalizer,
+    }
+
+    impl<Borrow: NormalizeContract, Origin: NormalizeContract, Epoch, Inputs>
+        NormalizeRelation<'_, Borrow, Origin, Epoch, Inputs> {
+        const OPS: RelationValueOps = RelationValueOps {
+            node: Self::node, edge: Self::edge, frame: Self::frame, write: Self::write,
+        };
+
+        unsafe extern "C" fn node(context: Slot, index: usize) -> usize {
+            let scope = unsafe { &mut *context.cast::<Self>() };
+            let node = &mut scope.graph.nodes[index];
+            node.seeds.normalize_contract(scope.normal);
+            node.edges.len()
+        }
+
+        unsafe extern "C" fn edge(context: Slot, node: usize, index: usize) {
+            let scope = unsafe { &mut *context.cast::<Self>() };
+            let edge = &mut scope.graph.nodes[node].edges[index];
+            edge.when = RelationPath::Cases(scope.normal.condition(&edge.when.condition()));
+            if let Op::Position(position) = &mut edge.op {
+                position.normalize_contract(scope.normal);
+            }
+        }
+
+        unsafe extern "C" fn frame(context: Slot, index: usize) -> usize {
+            let scope = unsafe { &*context.cast::<Self>() };
+            scope.graph.frames[index].writes.len()
+        }
+
+        unsafe extern "C" fn write(context: Slot, frame: usize, index: usize) {
+            let scope = unsafe { &mut *context.cast::<Self>() };
+            let write = &mut scope.graph.frames[frame].writes[index];
+            write.when = scope.normal.condition(&write.when);
+        }
+    }
+
+
+    impl<Borrow: NormalizeContract, Origin: NormalizeContract, Epoch, Inputs> NormalizeContract
+        for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn normalize_contract(&mut self, normal: &mut Normalizer) {
+            let nodes = self.nodes.len();
+            let frames = self.frames.len();
+            let mut scope = NormalizeRelation { graph: self, normal };
+            unsafe { normalize_relation_values(ptr::from_mut(&mut scope).cast(), nodes, frames, NormalizeRelation::<Borrow, Origin, Epoch, Inputs>::OPS) };
+        }
     }
 
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]

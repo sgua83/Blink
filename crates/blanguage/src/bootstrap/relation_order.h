@@ -205,17 +205,6 @@ extern "C" usize lexical_frame(address context, usize memory, PrefixHost host) o
 
 extern "C" void label_lexical_frames(WalkSlice runs, address frames, usize count) on cpu;
 
-struct RelationValueOps {
-    cfn<usize,address,usize> node;
-    cfn<void,address,usize,usize> edge;
-    cfn<usize,address,usize> frame;
-    cfn<void,address,usize,usize> write;
-};
-
-extern "C" void normalize_relation_values(address context, usize nodes, usize frames, RelationValueOps ops) on cpu
-    requires nonzero(ops.node) requires nonzero(ops.edge)
-    requires nonzero(ops.frame) requires nonzero(ops.write);
-
 extern "C" void expand_component_ports(address context, cfn<usize,address> count,
     cfn<void,address,usize> visit) on cpu
     requires nonzero(count) requires nonzero(visit);

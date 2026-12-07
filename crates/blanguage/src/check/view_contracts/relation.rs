@@ -507,57 +507,6 @@ impl RelationValues<'_> {
     }
 }
 
-#[repr(C)]
-struct RelationValueOps {
-    node: unsafe extern "C" fn(Slot, usize) -> usize,
-    edge: unsafe extern "C" fn(Slot, usize, usize),
-    frame: unsafe extern "C" fn(Slot, usize) -> usize,
-    write: unsafe extern "C" fn(Slot, usize, usize),
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::normalize_relation_values"]
-    fn normalize_relation_values(context: Slot, nodes: usize, frames: usize, ops: RelationValueOps);
-}
-
-struct NormalizeRelation<'a> {
-    graph: &'a mut Graph,
-    normal: &'a mut bounds::Normalizer,
-}
-
-impl NormalizeRelation<'_> {
-    const OPS: RelationValueOps = RelationValueOps {
-        node: Self::node, edge: Self::edge, frame: Self::frame, write: Self::write,
-    };
-
-    unsafe extern "C" fn node(context: Slot, index: usize) -> usize {
-        let scope = unsafe { &mut *context.cast::<Self>() };
-        let node = &mut scope.graph.nodes[index];
-        node.seeds.normalize_contract(scope.normal);
-        node.edges.len()
-    }
-
-    unsafe extern "C" fn edge(context: Slot, node: usize, index: usize) {
-        let scope = unsafe { &mut *context.cast::<Self>() };
-        let edge = &mut scope.graph.nodes[node].edges[index];
-        edge.when.normalize(scope.normal);
-        if let Op::Position(position) = &mut edge.op {
-            scope.normal.origin(position);
-        }
-    }
-
-    unsafe extern "C" fn frame(context: Slot, index: usize) -> usize {
-        let scope = unsafe { &*context.cast::<Self>() };
-        scope.graph.frames[index].writes.len()
-    }
-
-    unsafe extern "C" fn write(context: Slot, frame: usize, index: usize) {
-        let scope = unsafe { &mut *context.cast::<Self>() };
-        let write = &mut scope.graph.frames[frame].writes[index];
-        write.when = scope.normal.condition(&write.when);
-    }
-}
-
 unsafe extern "C" fn next_relation_root<I: Iterator<Item = usize>>(roots: Slot) -> usize {
     unsafe { &mut *roots.cast::<I>() }.next().unwrap_or(usize::MAX)
 }
@@ -1974,15 +1923,6 @@ impl Graph {
 
     pub(in crate::check) fn output_bound(&self, root: usize, values: &bounds::OutputBindings) -> Self {
         RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Outputs(values))
-    }
-
-    pub(in crate::check) fn normalize(&mut self, normal: &mut bounds::Normalizer) {
-        let nodes = self.nodes.len();
-        let frames = self.frames.len();
-        let mut scope = NormalizeRelation { graph: self, normal };
-        unsafe {
-            normalize_relation_values(ptr::from_mut(&mut scope).cast(), nodes, frames, NormalizeRelation::OPS);
-        }
     }
 
     pub(super) fn canonical(

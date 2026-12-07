@@ -399,3 +399,70 @@ const _: () = {
         }
     }
 };
+
+use crate::{
+    codec::contracts::{NormalizeContract, addresses::{Identity, Origin}},
+    compiled_facts::{conditions::Clause, contract::Normalizer},
+};
+
+#[repr(C)]
+struct ProofBorrowSpan {
+    data: *mut c_void,
+    count: usize,
+    stride: usize,
+}
+
+impl ProofBorrowSpan {
+    fn of<T>(items: &mut [T]) -> Self {
+        Self { data: items.as_mut_ptr().cast(), count: items.len(), stride: size_of::<T>() }
+    }
+}
+
+#[repr(C)]
+struct ProofContractHost {
+    clause: unsafe extern "C" fn(*mut Normalizer, std::mem::ManuallyDrop<Clause>) -> Clause,
+    borrow: unsafe extern "C" fn(*mut Normalizer, *mut c_void),
+    storage: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.condition_slots::normalize_public_proof"]
+    fn normalize_public_proof(
+        slots: &mut ConditionSlots, views: ProofBorrowSpan, addresses: ProofBorrowSpan,
+        context: *mut Normalizer, host: ProofContractHost,
+    );
+}
+
+unsafe extern "C" fn normalize_borrow_field<B: NormalizeContract>(normal: *mut Normalizer, borrow: *mut c_void) {
+    unsafe { &mut *borrow.cast::<B>() }.normalize_contract(unsafe { &mut *normal });
+}
+
+unsafe extern "C" fn address_storage_borrow<B>(slot: *mut c_void) -> *mut c_void {
+    match unsafe { &mut *slot.cast::<Option<Identity<B>>>() } {
+        Some(Identity::Storage(borrow)) => ptr::from_mut(borrow).cast(),
+        _ => ptr::null_mut(),
+    }
+}
+
+impl Normalizer {
+    pub(crate) fn proof<B: ProofView + NormalizeContract>(&mut self, proof: &mut ProofRecord<B, Option<Identity<B>>>)
+    where Option<Identity<B>>: ProofColumnElement {
+        let host = ProofContractHost {
+            clause: Self::normalize_borrowed_clause,
+            borrow: normalize_borrow_field::<B>,
+            storage: address_storage_borrow::<B>,
+        };
+        unsafe {
+            normalize_public_proof(
+                &mut proof.conditions, ProofBorrowSpan::of(&mut proof.views),
+                ProofBorrowSpan::of(&mut proof.addresses), self, host,
+            )
+        };
+    }
+}
+
+impl Normalizer {
+    pub(crate) fn origin<B: NormalizeContract, P>(&mut self, origin: &mut Origin<B, P>) {
+        origin.normalize_contract(self);
+    }
+}

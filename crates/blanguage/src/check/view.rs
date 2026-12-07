@@ -1,7 +1,12 @@
 //! view 的引用值拥有范围身份；读取共用同一 IR，由各后端解释物理地址。
 use super::*;
 use std::ops::ControlFlow;
-use crate::codec::contracts::borrow::{PublishedRelation, Source as CompiledSource, TaskCompletion};
+use crate::codec::contracts::NormalizeContract;
+use crate::codec::contracts::borrow::{self as borrow_wire, PublishedRelation, Source as CompiledSource, TaskCompletion};
+use borrow_wire::{BorrowEdgeClauses, BorrowEdgeMerge, BorrowEdgeMode, canonical_edge_clause,
+    merge_borrow_edge, union_borrow_edges};
+use borrow_wire::EdgeArgument;
+pub(super) use borrow_wire::{EdgeCombine, intersect_edge_clauses, join_edge_clauses};
 use crate::codec::contracts::borrow::storage::{CompareEdgeKey, DropEdgeKey, EdgeEntries, EdgeKey,
     EdgePayload, EdgeTree, IntoEdgeEntries, OrderedEdgeTree, clone_edge_key, clone_owned_tree,
     drop_edge_key, edge_cursor, edge_step, move_edge_key};
@@ -201,13 +206,6 @@ impl BorrowEdgeGroup {
     }
 }
 
-#[repr(u32)]
-enum BorrowEdgeMode { Union, Canonical }
-
-// B owns the retained handles. Typed callbacks borrow them for the duration
-// of the call and return one owned handle under the Clause pointer ABI.
-type EdgeArgument = std::mem::ManuallyDrop<bounds::Clause>;
-pub(super) type EdgeCombine = extern "C" fn(EdgeArgument, EdgeArgument) -> bounds::Clause;
 unsafe impl BorrowEdgeKey for Source {}
 unsafe impl BorrowEdgeKey for view_contracts::CallResult {
     const COMPARE: CompareEdgeKey = view_contracts::compare_call_key;
@@ -223,56 +221,6 @@ unsafe impl BorrowEdgeKey for LoopInput {
     const MOVE: EdgeKey = copy_loop_borrow_key;
     const OWNED_COPY: Option<EdgeKey> = None;
     const DROP: Option<DropEdgeKey> = None;
-}
-
-#[repr(C)]
-struct BorrowEdgeClauses {
-    both: EdgeCombine,
-    either: EdgeCombine,
-    canonical: extern "C" fn(EdgeArgument) -> bounds::Clause,
-    normalized: unsafe extern "C" fn(*mut bounds::Normalizer, EdgeArgument) -> bounds::Clause,
-}
-
-impl BorrowEdgeClauses {
-    const OPERATIONS: Self = Self {
-        both: intersect_edge_clauses, either: join_edge_clauses,
-        canonical: canonical_edge_clause, normalized: bounds::Normalizer::normalize_borrowed_clause,
-    };
-}
-
-#[repr(C)]
-struct BorrowEdgeMerge {
-    clauses: BorrowEdgeClauses,
-    compare: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32,
-    key: EdgeKey,
-    normal: *mut bounds::Normalizer,
-}
-
-impl BorrowEdgeMerge {
-    fn new<K: BorrowEdgeKey>(key: EdgeKey, normal: *mut bounds::Normalizer) -> Self {
-        Self {
-            clauses: BorrowEdgeClauses::OPERATIONS,
-            compare: K::COMPARE, key, normal,
-        }
-    }
-}
-
-pub(super) extern "C" fn intersect_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> bounds::Clause {
-    bounds::Clause::both(&left, &right)
-}
-
-pub(super) extern "C" fn join_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> bounds::Clause {
-    bounds::Clause::either(&left, &right)
-}
-
-extern "C" fn canonical_edge_clause(clause: EdgeArgument) -> bounds::Clause { clause.canonical() }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::merge_borrow_edge"]
-    fn merge_borrow_edge(group: BorrowEdgeGroup, key: *const std::ffi::c_void, when: &bounds::Clause,
-        mode: BorrowEdgeMode, host: BorrowEdgeMerge) -> u32;
-    #[link_name = "bootstrap.call_arguments::union_borrow_edges"]
-    fn union_borrow_edges(group: BorrowEdgeGroup, source: BorrowEdgeGroup, path: *const bounds::Clause, host: BorrowEdgeMerge);
 }
 
 #[repr(C)]
@@ -1049,103 +997,16 @@ impl Borrow {
         project(inputs, self, scope, source)
     }
 
-    pub(super) fn normalize_contract(&mut self, normal: &mut bounds::Normalizer) {
-        let merge = BorrowEdgeMerge::new::<Source>(move_edge_key::<Source>, normal);
-        let host = BorrowContractHost {
-            sources: contract_sources, project: contract_source,
-            origin: contract_origin, relation: contract_relation,
-            release_key: drop_edge_key::<Source>,
-        };
-        unsafe {
-            normalize_borrow_contract(
-                std::ptr::from_mut(self).cast(), EdgeTree::<Source>::STRIDE,
-                std::mem::offset_of!(EdgePayload<Source>, when), host, merge,
-            )
-        };
-    }
-}
-#[derive(Default)]
-#[repr(C)]
-struct BorrowContractSpan {
-    data: *mut std::ffi::c_void,
-    stride: usize,
-    count: usize,
-}
 
-impl BorrowContractSpan {
-    fn field<T>(values: &mut [T], offset: usize) -> Self {
-        Self {
-            data: values.as_mut_ptr().cast::<u8>().wrapping_add(offset).cast(),
-            stride: size_of::<T>(), count: values.len(),
-        }
+}
+impl NormalizeContract for Borrow {
+    fn normalize_contract(&mut self, normal: &mut bounds::Normalizer) {
+        borrow_wire::normalize_public_borrow(self, normal);
     }
 }
 
-#[derive(Default)]
-#[repr(C)]
-struct BorrowContractSource {
-    origin: *mut std::ffi::c_void,
-    relation: *mut std::ffi::c_void,
-    first: *mut std::ffi::c_void,
-    second: *mut std::ffi::c_void,
-    children: [BorrowContractSpan; 3],
-}
-
-#[repr(C)]
-struct BorrowContractHost {
-    sources: unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut OrderedEdgeTree,
-    project: unsafe extern "C" fn(*mut std::ffi::c_void) -> BorrowContractSource,
-    origin: unsafe extern "C" fn(*mut bounds::Normalizer, *mut std::ffi::c_void),
-    relation: unsafe extern "C" fn(*mut bounds::Normalizer, *mut std::ffi::c_void),
-    release_key: unsafe extern "C" fn(*mut std::ffi::c_void),
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::normalize_borrow_contract"]
-    fn normalize_borrow_contract(
-        owner: *mut std::ffi::c_void, stride: usize, condition: usize,
-        host: BorrowContractHost, merge: BorrowEdgeMerge,
-    );
-}
-
-unsafe extern "C" fn contract_sources(owner: *mut std::ffi::c_void) -> *mut OrderedEdgeTree {
-    let borrow = unsafe { &mut *owner.cast::<Borrow>() };
-    std::ptr::from_mut(&mut borrow.sources.0.tree)
-}
-
-unsafe extern "C" fn contract_source(row: *mut std::ffi::c_void) -> BorrowContractSource {
-    let source = unsafe { &mut *row.cast::<Source>() };
-    match source {
-        Source::Position(origin) | Source::Contents { origin, .. } => BorrowContractSource {
-            origin: std::ptr::from_mut(Arc::make_mut(origin)).cast(), ..Default::default()
-        },
-        Source::Relation(graph, _) => BorrowContractSource {
-            relation: std::ptr::from_mut(Arc::make_mut(graph)).cast(), ..Default::default()
-        },
-        Source::Element { parent, .. } | Source::Projection { parent, .. }
-        | Source::TaskOutput { task: parent, .. } => BorrowContractSource {
-            first: std::ptr::from_mut(parent.as_mut()).cast(), ..Default::default()
-        },
-        Source::Task { captures, outputs, initialized, guards, completions } => BorrowContractSource {
-            first: std::ptr::from_mut(captures.as_mut()).cast(),
-            second: std::ptr::from_mut(initialized.as_mut()).cast(),
-            children: [
-                BorrowContractSpan::field(outputs, 0),
-                BorrowContractSpan::field(guards, std::mem::offset_of!(outputs::TaskGuard, target)),
-                BorrowContractSpan::field(completions, std::mem::offset_of!(TaskInputCompletion, task)),
-            ],
-            ..Default::default()
-        },
-        _ => BorrowContractSource::default(),
-    }
-}
-
-unsafe extern "C" fn contract_origin(normal: *mut bounds::Normalizer, origin: *mut std::ffi::c_void) {
-    unsafe { &mut *normal }.origin(unsafe { &mut *origin.cast::<address::Origin>() });
-}
-
-unsafe extern "C" fn contract_relation(normal: *mut bounds::Normalizer, graph: *mut std::ffi::c_void) {
-    unsafe { &mut *graph.cast::<view_contracts::relation::Graph>() }.normalize(unsafe { &mut *normal });
+impl borrow_wire::CompiledSources<Source> for Borrow {
+    fn compiled_sources(&mut self) -> &mut EdgeTree<Source> { &mut self.sources.0 }
 }
 
 pub(super) type TaskInputCompletion = TaskCompletion<Borrow>;

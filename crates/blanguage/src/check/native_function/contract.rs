@@ -4,6 +4,7 @@
 use super::{Value, address, application, bounds, owned_values, prefix, residency, returns::Returned,
     view, view_contracts};
 use crate::{
+    codec::contracts::NormalizeContract,
     compiled_facts::ValueIdentity,
     frontend::declarations::Directory,
     module::{ContractDefinitions, ContractSlot, ModuleContract, ModuleInterface},
