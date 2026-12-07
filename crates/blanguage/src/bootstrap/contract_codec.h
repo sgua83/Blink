@@ -203,29 +203,23 @@ struct ContractResidencyInputWriter {cfn<void,address,address> parameter;cfn<voi
 
 struct ContractResidencyInputReader {cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> fields;};
 
-struct ContractResidencyOriginInputFields {address input;};
+enum ContractResidencyOriginKind : u32 { Cpu=0; Gpu=1; Input=2; Output=3; TaskTransfer=4; };
+struct ContractResidencyOriginFields { address input; address output; };
+struct ContractResidencyOriginWriter { cfn<void,address,address> input; cfn<void,address,address> output; };
+struct ContractResidencyOriginReader { cfn<ReadStatus,address,address> input; cfn<ReadStatus,address,address> output; };
 
-struct ContractResidencyOriginInputWriter {cfn<void,address,address> input;};
-
-struct ContractResidencyOriginInputReader {cfn<ReadStatus,address,address> input;};
-
-struct ContractResidencyOriginOutputFields {address output;};
-
-struct ContractResidencyOriginOutputWriter {cfn<void,address,address> output;};
-
-struct ContractResidencyOriginOutputReader {cfn<ReadStatus,address,address> output;};
-
-struct ContractResidencyOriginsFields {address origins;};
-
-struct ContractResidencyOriginsWriter {cfn<void,address,address> origins;};
-
-struct ContractResidencyOriginsReader {cfn<ReadStatus,address,address> origins;};
-
-struct ContractResidencySelectedFields {address when;address a;address b;};
-
-struct ContractResidencySelectedWriter {cfn<void,address,address> when;cfn<void,address,address> a;cfn<void,address,address> b;};
-
-struct ContractResidencySelectedReader {cfn<ReadStatus,address,address> when;cfn<ReadStatus,address,address> a;cfn<ReadStatus,address,address> b;};
+enum ContractResidencyKind : u32 { Absent=0; Origins=1; Selected=2; };
+struct ContractResidencyFields { address origins; address when; address yes; address no; };
+struct ContractResidencyWriter {
+    cfn<void,address,address> origins;
+    cfn<void,address,address> when;
+    cfn<void,address,address> branch;
+};
+struct ContractResidencyReader {
+    cfn<ReadStatus,address,address> origins;
+    cfn<ReadStatus,address,address> when;
+    cfn<ReadStatus,address,address> branch;
+};
 
 struct ContractResidencyOutputKindWrittenFields {address parameter;};
 
@@ -466,10 +460,6 @@ struct ContractViewAccessVariants{cfn<ReadStatus,address,address> resource;cfn<R
 
 struct ContractResidencyPartVariants{cfn<ReadStatus,address,address> field;cfn<ReadStatus,address,address> elements;cfn<ReadStatus,address,address> selected;};
 
-struct ContractResidencyOriginVariants{cfn<ReadStatus,address,address> cpu;cfn<ReadStatus,address,address> gpu;cfn<ReadStatus,address,address> input;cfn<ReadStatus,address,address> output;cfn<ReadStatus,address,address> task_transfer;};
-
-struct ContractResidencyVariants{cfn<ReadStatus,address,address> absent;cfn<ReadStatus,address,address> origins;cfn<ReadStatus,address,address> selected;};
-
 struct ContractResidencyOutputKindVariants{cfn<ReadStatus,address,address> returned;cfn<ReadStatus,address,address> written;};
 
 struct ContractRelationOpVariants{cfn<ReadStatus,address,address> identity;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> read;cfn<ReadStatus,address,address> element;cfn<ReadStatus,address,address> projection;cfn<ReadStatus,address,address> resources;cfn<ReadStatus,address,address> owners;cfn<ReadStatus,address,address> select;cfn<ReadStatus,address,address> initial;};
@@ -660,29 +650,13 @@ extern "C" void contract_write_residency_input(address output,ContractResidencyI
 
 extern "C" ReadStatus contract_read_residency_input(address context,ContractResidencyInputFields fields,ContractResidencyInputReader host) on cpu requires nonzero(host.parameter) requires nonzero(host.fields);
 
-extern "C" void contract_write_residency_origin_cpu(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+extern "C" void contract_write_residency_origin(address output,ContractResidencyOriginKind kind,
+    ContractResidencyOriginFields fields,ContractResidencyOriginWriter host,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.input) requires nonzero(host.output) requires nonzero(append);
 
-extern "C" void contract_write_residency_origin_gpu(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void contract_write_residency_origin_input(address output,ContractResidencyOriginInputFields fields,ContractResidencyOriginInputWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.input) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_residency_origin_input(address context,ContractResidencyOriginInputFields fields,ContractResidencyOriginInputReader host) on cpu requires nonzero(host.input);
-
-extern "C" void contract_write_residency_origin_output(address output,ContractResidencyOriginOutputFields fields,ContractResidencyOriginOutputWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.output) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_residency_origin_output(address context,ContractResidencyOriginOutputFields fields,ContractResidencyOriginOutputReader host) on cpu requires nonzero(host.output);
-
-extern "C" void contract_write_residency_origin_task_transfer(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void contract_write_residency_absent(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void contract_write_residency_origins(address output,ContractResidencyOriginsFields fields,ContractResidencyOriginsWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.origins) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_residency_origins(address context,ContractResidencyOriginsFields fields,ContractResidencyOriginsReader host) on cpu requires nonzero(host.origins);
-
-extern "C" void contract_write_residency_selected(address output,ContractResidencySelectedFields fields,ContractResidencySelectedWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.when) requires nonzero(host.a) requires nonzero(host.b) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_residency_selected(address context,ContractResidencySelectedFields fields,ContractResidencySelectedReader host) on cpu requires nonzero(host.when) requires nonzero(host.a) requires nonzero(host.b);
+extern "C" void contract_write_residency(address output,ContractResidencyKind kind,
+    ContractResidencyFields fields,ContractResidencyWriter host,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.origins) requires nonzero(host.when) requires nonzero(host.branch) requires nonzero(append);
 
 extern "C" void contract_write_residency_output_kind_returned(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 
@@ -870,9 +844,13 @@ extern "C" ReadStatus contract_read_view_access(Bytes input,inout u64 position,a
 
 extern "C" ReadStatus contract_read_residency_part(Bytes input,inout u64 position,address context,address output,ContractResidencyPartVariants host) on cpu requires nonzero(host.field) requires nonzero(host.elements) requires nonzero(host.selected);
 
-extern "C" ReadStatus contract_read_residency_origin(Bytes input,inout u64 position,address context,address output,ContractResidencyOriginVariants host) on cpu requires nonzero(host.cpu) requires nonzero(host.gpu) requires nonzero(host.input) requires nonzero(host.output) requires nonzero(host.task_transfer);
+extern "C" ReadStatus contract_read_residency_origin(Bytes input,inout u64 position,address context,
+    ContractResidencyOriginFields fields,ContractResidencyOriginReader host,inout ContractResidencyOriginKind kind) on cpu
+    requires nonzero(host.input) requires nonzero(host.output);
 
-extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,address context,address output,ContractResidencyVariants host) on cpu requires nonzero(host.absent) requires nonzero(host.origins) requires nonzero(host.selected);
+extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,address context,
+    ContractResidencyFields fields,ContractResidencyReader host,inout ContractResidencyKind kind) on cpu
+    requires nonzero(host.origins) requires nonzero(host.when) requires nonzero(host.branch);
 
 extern "C" ReadStatus contract_read_residency_output_kind(Bytes input,inout u64 position,address context,address output,ContractResidencyOutputKindVariants host) on cpu requires nonzero(host.returned) requires nonzero(host.written);
 

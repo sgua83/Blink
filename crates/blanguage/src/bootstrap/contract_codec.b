@@ -918,29 +918,26 @@ extern "C" void contract_write_residency_input(address output,ContractResidencyI
 
 extern "C" ReadStatus contract_read_residency_input(address context,ContractResidencyInputFields fields,ContractResidencyInputReader host) on cpu requires nonzero(host.parameter) requires nonzero(host.fields){ReadStatus s0=host.parameter(context,fields.parameter);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.fields(context,fields.fields);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
 
-extern "C" void contract_write_residency_origin_cpu(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(0,output,append);}
+extern "C" void contract_write_residency_origin(address output,ContractResidencyOriginKind kind,
+    ContractResidencyOriginFields fields,ContractResidencyOriginWriter host,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.input) requires nonzero(host.output) requires nonzero(append) {
+    word(u32(kind),output,append);
+    if (kind == ContractResidencyOriginKind::Input) { host.input(fields.input,output); }
+    else if (kind == ContractResidencyOriginKind::Output) { host.output(fields.output,output); }
+}
 
-extern "C" void contract_write_residency_origin_gpu(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(1,output,append);}
-
-extern "C" void contract_write_residency_origin_input(address output,ContractResidencyOriginInputFields fields,ContractResidencyOriginInputWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.input) requires nonzero(append){word(2,output,append);host.input(fields.input,output);}
-
-extern "C" ReadStatus contract_read_residency_origin_input(address context,ContractResidencyOriginInputFields fields,ContractResidencyOriginInputReader host) on cpu requires nonzero(host.input){ReadStatus s0=host.input(context,fields.input);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_residency_origin_output(address output,ContractResidencyOriginOutputFields fields,ContractResidencyOriginOutputWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.output) requires nonzero(append){word(3,output,append);host.output(fields.output,output);}
-
-extern "C" ReadStatus contract_read_residency_origin_output(address context,ContractResidencyOriginOutputFields fields,ContractResidencyOriginOutputReader host) on cpu requires nonzero(host.output){ReadStatus s0=host.output(context,fields.output);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_residency_origin_task_transfer(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(4,output,append);}
-
-extern "C" void contract_write_residency_absent(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(0,output,append);}
-
-extern "C" void contract_write_residency_origins(address output,ContractResidencyOriginsFields fields,ContractResidencyOriginsWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.origins) requires nonzero(append){word(1,output,append);host.origins(fields.origins,output);}
-
-extern "C" ReadStatus contract_read_residency_origins(address context,ContractResidencyOriginsFields fields,ContractResidencyOriginsReader host) on cpu requires nonzero(host.origins){ReadStatus s0=host.origins(context,fields.origins);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_residency_selected(address output,ContractResidencySelectedFields fields,ContractResidencySelectedWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.when) requires nonzero(host.a) requires nonzero(host.b) requires nonzero(append){word(2,output,append);host.when(fields.when,output);host.a(fields.a,output);host.b(fields.b,output);}
-
-extern "C" ReadStatus contract_read_residency_selected(address context,ContractResidencySelectedFields fields,ContractResidencySelectedReader host) on cpu requires nonzero(host.when) requires nonzero(host.a) requires nonzero(host.b){ReadStatus s0=host.when(context,fields.when);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.a(context,fields.a);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.b(context,fields.b);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
+extern "C" void contract_write_residency(address output,ContractResidencyKind kind,
+    ContractResidencyFields fields,ContractResidencyWriter host,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.origins) requires nonzero(host.when) requires nonzero(host.branch) requires nonzero(append) {
+    word(u32(kind),output,append);
+    if (kind == ContractResidencyKind::Origins) {
+        host.origins(fields.origins,output);
+    } else if (kind == ContractResidencyKind::Selected) {
+        host.when(fields.when,output);
+        host.branch(fields.yes,output);
+        host.branch(fields.no,output);
+    }
+}
 
 extern "C" void contract_write_residency_output_kind_returned(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(0,output,append);}
 
@@ -1302,9 +1299,40 @@ extern "C" ReadStatus contract_read_view_access(Bytes input,inout u64 position,a
 
 extern "C" ReadStatus contract_read_residency_part(Bytes input,inout u64 position,address context,address output,ContractResidencyPartVariants host) on cpu requires nonzero(host.field) requires nonzero(host.elements) requires nonzero(host.selected){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.field(context,output);}if(tag.value==1u64){return host.elements(context,output);}if(tag.value==2u64){return host.selected(context,output);}return ReadStatus::ContractResidencyPart;}
 
-extern "C" ReadStatus contract_read_residency_origin(Bytes input,inout u64 position,address context,address output,ContractResidencyOriginVariants host) on cpu requires nonzero(host.cpu) requires nonzero(host.gpu) requires nonzero(host.input) requires nonzero(host.output) requires nonzero(host.task_transfer){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.cpu(context,output);}if(tag.value==1u64){return host.gpu(context,output);}if(tag.value==2u64){return host.input(context,output);}if(tag.value==3u64){return host.output(context,output);}if(tag.value==4u64){return host.task_transfer(context,output);}return ReadStatus::ContractResidencyOrigin;}
+extern "C" ReadStatus contract_read_residency_origin(Bytes input,inout u64 position,address context,
+    ContractResidencyOriginFields fields,ContractResidencyOriginReader host,inout ContractResidencyOriginKind kind) on cpu
+    requires nonzero(host.input) requires nonzero(host.output) {
+    let tag = fixed_value(input,position,4);
+    if (tag.status != ReadStatus::Success) { return tag.status; }
+    if (tag.value > 4u64) { return ReadStatus::ContractResidencyOrigin; }
+    let selected = ContractResidencyOriginKind(u32(tag.value));
+    ReadStatus status = ReadStatus::Success;
+    if (selected == ContractResidencyOriginKind::Input) { status = host.input(context,fields.input); }
+    else if (selected == ContractResidencyOriginKind::Output) { status = host.output(context,fields.output); }
+    if (status == ReadStatus::Success) { kind = selected; }
+    return status;
+}
 
-extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,address context,address output,ContractResidencyVariants host) on cpu requires nonzero(host.absent) requires nonzero(host.origins) requires nonzero(host.selected){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.absent(context,output);}if(tag.value==1u64){return host.origins(context,output);}if(tag.value==2u64){return host.selected(context,output);}return ReadStatus::ContractResidency;}
+extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,address context,
+    ContractResidencyFields fields,ContractResidencyReader host,inout ContractResidencyKind kind) on cpu
+    requires nonzero(host.origins) requires nonzero(host.when) requires nonzero(host.branch) {
+    let tag = fixed_value(input,position,4);
+    if (tag.status != ReadStatus::Success) { return tag.status; }
+    if (tag.value > 2u64) { return ReadStatus::ContractResidency; }
+    let selected = ContractResidencyKind(u32(tag.value));
+    ReadStatus status = ReadStatus::Success;
+    if (selected == ContractResidencyKind::Origins) {
+        status = host.origins(context,fields.origins);
+    } else if (selected == ContractResidencyKind::Selected) {
+        status = host.when(context,fields.when);
+        if (status != ReadStatus::Success) { return status; }
+        status = host.branch(context,fields.yes);
+        if (status != ReadStatus::Success) { return status; }
+        status = host.branch(context,fields.no);
+    }
+    if (status == ReadStatus::Success) { kind = selected; }
+    return status;
+}
 
 extern "C" ReadStatus contract_read_residency_output_kind(Bytes input,inout u64 position,address context,address output,ContractResidencyOutputKindVariants host) on cpu requires nonzero(host.returned) requires nonzero(host.written){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.returned(context,output);}if(tag.value==1u64){return host.written(context,output);}return ReadStatus::ContractResidencyOutputKind;}
 
