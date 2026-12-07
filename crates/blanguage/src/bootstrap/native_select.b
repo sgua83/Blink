@@ -220,7 +220,19 @@ SelectImport required_import(SelectView view,SelectObject object,BindingBytes na
         SelectImport row=import_row(view,middle);i32 order=bytes_compare(row.name,name);if(order==0){return row;}if(order<0){begin=middle+1u64;}else{end=middle;}}
     return SelectImport(empty(),empty());
 }
+bool includes_native_runtime(SelectView view,u64 entry,bool runtime_import) on cpu {
+    if(runtime_import||object_at(view,entry).kind==2u64){return true;}
+    u64 at=0u64;
+    while(at<view.object_count){
+        let object=object_at(view,at);
+        if(object.selected!=0u64&&object.archive!=0u64&&object.has_resources!=0u64){return true;}
+        at+=1u64;
+    }
+    return false;
+}
+
 EntryPlan finish(SelectView view,bool native_mode,u64 entry,bool runtime_import) on cpu {
+    let keep_native_modules=!native_mode&&includes_native_runtime(view,entry,runtime_import);
     bool retained_archive=false;
     bool uses_runtime=runtime_import;
     u64 stack_bytes=0u64;
@@ -229,6 +241,10 @@ EntryPlan finish(SelectView view,bool native_mode,u64 entry,bool runtime_import)
             u64 mapping=0u64;u64 i=object.section_start;
             while(i<object.section_start+object.section_count){
                 address at=section_address(view,i);
+                // The native linker consumes the selected module as one COFF member.
+                if(keep_native_modules&&object.kind==0u64&&object.archive==0u64&&object.borrowed==0u64){
+                    unsafe_position<SelectSection>(at).live=1u64;
+                }
                 if(unsafe_position<SelectSection>(at).live!=0u64){
                     unsafe_position<SelectSection>(at).mapping=mapping;
                     mapping+=1u64;

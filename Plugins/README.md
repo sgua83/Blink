@@ -13,6 +13,14 @@ Blink plugins are organized around independently usable functions with their own
 
 Plugin names start with `B`. The declaration, installation directory, and dependency references use the same name.
 
+## Native formats
+
+| Package | Purpose |
+|---|---|
+| [BCoff](native/BCoff/plugin.blplugin) | Reads Windows x64 COFF sections, symbols and relocations, and applies supported relocations |
+
+BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
+
 ## Standard library
 
 The Blink standard library consists of the standard packages in `Plugins/std/`. Each package includes its public B header in `SDK/`. Pass a package manifest to `bc --import` for compilation and to `blink` for linking. Both tools read the required Windows x64 module archives through the declared package dependencies.

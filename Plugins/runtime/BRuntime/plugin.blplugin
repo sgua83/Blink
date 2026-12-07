@@ -9,7 +9,12 @@
       "kind": "native-runtime",
       "target": "windows-x64",
       "path": "Binaries/windows-x64/BRuntime.lib",
-      "requires": []
+      "requires": [
+        {
+          "name": "BCoff",
+          "version": "1.0"
+        }
+      ]
     },
     {
       "kind": "system-link-inputs",

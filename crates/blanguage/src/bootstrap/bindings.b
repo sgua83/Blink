@@ -221,7 +221,14 @@ address msvc_name_at(address rows, u64 index) on cpu {
     return unsafe_address(address_bits(rows) + index * size_of<MsvcName>());
 }
 
+bool has_prefix(BindingBytes name, BindingBytes prefix) on cpu {
+    return name.length >= prefix.length &&
+        bytes_compare(BindingBytes(name.bytes, prefix.length), prefix) == 0;
+}
+
 MsvcOrder order_msvc_names(address rows, u64 count, BindingBytes sdk_prefix, address nodes) on cpu {
+    let plugin_prefix = "Plugins/";
+    let installed_plugins = BindingBytes(address_of(plugin_prefix[0]), 8u64);
     BindingForest forest = BindingForest(nodes, 0u64, 0u64, 0u64);
     u64 root = 0u64;
     u64 index = 0u64;
@@ -235,8 +242,8 @@ MsvcOrder order_msvc_names(address rows, u64 count, BindingBytes sdk_prefix, add
     u64 at = first(forest, root);
     while (at != 0u64) {
         BindingBytes name = node_at(forest, at).key.first;
-        bool sdk = sdk_prefix.length != 0u64 && name.length >= sdk_prefix.length &&
-            bytes_compare(BindingBytes(name.bytes, sdk_prefix.length), sdk_prefix) == 0;
+        bool sdk = sdk_prefix.length != 0u64 &&
+            (has_prefix(name, sdk_prefix) || has_prefix(name, installed_plugins));
         unsafe_position<MsvcName>(msvc_name_at(rows, written)) = MsvcName(name, u64(sdk));
         needs_sdk = needs_sdk || sdk;
         written += 1u64;

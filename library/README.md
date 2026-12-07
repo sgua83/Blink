@@ -573,11 +573,12 @@ target/release/blink.exe target/main.obj target/environment.lib -o target/main.e
 
 error为0表示本次结构读取成功；1为当前机器／可选头不匹配，2为字节范围截断，4为COFF名称偏移错误，5为字符串表名称缺少结尾，6为溢出重定位计数错误，7为辅助记录越过符号表。调用者按实际结果使用后续字段。原未初始化节在没有物理载荷时保持bytes.length=0，并以zero_fill交接其声明长度，不伪造已存在的零字节。实际字符串转换和最终拥有容器仍归真实消费者，原错误及尚未覆盖的格式扩展如实保留。
 
-源码导入使用`import blink.windows.coff;`及`-I library`。分立模块直接从同一源生成并归档；应用以`--import target/coff.lib`编译，再与该库链接，不需要编译器私有bootstrap源码。
+由 [BCoff](../Plugins/native/BCoff/plugin.blplugin) 交付原模块的 B 头和 Windows x64 归档。B 程序使用 `import blink.windows.coff;`。从安装包编译时，包清单交接公开 B 接口，链接时从同一清单取得已装配的归档。
 
 ```powershell
-bc -c library/blink/windows/coff.b -I library --module -o target/coff.obj
-blink --archive target/coff.obj -o target/coff.lib
+$package = "$blink/Plugins/native/BCoff/plugin.blplugin"
+bc -c read_coff.b --import $package -o read_coff.obj
+blink read_coff.obj $package -o read_coff.exe
 ```
 
 ## blink.windows.file
