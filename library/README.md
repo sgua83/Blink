@@ -273,7 +273,7 @@ i32 status=StackWalk64(IMAGE_FILE_MACHINE_AMD64,process,thread,frame,context,
 
 ## blink.windows.time
 
-Windows x64的高精度区间计时接口只有`time.h`，直接导入Kernel32的原生函数，无B转发实现：
+Windows x64 的基础计时由 `Plugins/std/BTime` 交付。包内 `SDK/blink/windows/time.h` 声明高精度区间计时、`FileTime` 及线程和进程计时，`Binaries/windows-x64/BTime.lib` 提供普通 B 实现。应用导入 `blink.windows.time`，编译和链接分别传入 `BTime/plugin.blplugin`。高精度计数器和线程／进程计时沿原 Kernel32 ABI 交接。
 
 | 函数 | 输出与单位 | 返回及初始化 |
 |---|---|---|

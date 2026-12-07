@@ -30,6 +30,7 @@ blink app.obj "$blink/Plugins/std/BFileIO/plugin.blplugin" -o app.exe
 | [BText](std/BText/plugin.blplugin) | Integer and hexadecimal formatting | |
 | [BUnicode](std/BUnicode/plugin.blplugin) | Unicode encoding, decoding and conversion | BSequence |
 | [BFileIO](std/BFileIO/plugin.blplugin) | Windows file I/O | BSequence, BUnicode |
+| [BTime](std/BTime/plugin.blplugin) | Windows high-resolution intervals, file timestamps, and thread and process CPU time | |
 
 The map ships u32 instances and its generic source. Its entry storage uses a linear key search, with deletion filling the slot from the tail. Additional sequence instances compile from `BSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. Standard packages own their source inputs and generic instances in the artifact entries of their manifests. Windows CPU libraries use `Binaries/windows-x64/` and Vulkan GPU libraries use `Binaries/vulkan/`.
 
