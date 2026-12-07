@@ -20,6 +20,15 @@
       ]
     },
     {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BMemory-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BMemory.lib"
+      }
+    },
+    {
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/blink/windows/memory.h",

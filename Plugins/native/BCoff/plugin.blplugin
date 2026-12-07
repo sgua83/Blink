@@ -17,6 +17,15 @@
       ]
     },
     {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BCoff-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BCoff.lib"
+      }
+    },
+    {
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/blink/windows/coff.h",

@@ -21,6 +21,14 @@ Plugin names start with `B`. The declaration, installation directory, and depend
 
 BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
 
+## GPU devices
+
+| Package | Purpose | Direct package dependencies |
+|---|---|---|
+| [BVulkanDevice](gpu/BVulkanDevice/plugin.blplugin) | Vulkan instance, physical device and capability discovery, compute queues, and logical device lifecycle | BMemory |
+
+The device package ships B headers, a B module archive and a native host archive assembled from the same compiled modules. BRuntime depends on the host archive.
+
 ## Standard library
 
 The Blink standard library consists of the standard packages in `Plugins/std/`. Each package includes its public B header in `SDK/`. Pass a package manifest to `bc --import` for compilation and to `blink` for linking. Both tools read the required Windows x64 module archives through the declared package dependencies.
