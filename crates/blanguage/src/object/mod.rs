@@ -3,7 +3,7 @@
 mod archive;
 pub(crate) mod static_library;
 pub use static_library::{Input, archive};
-pub(crate) use static_library::{member_sources as library_member_sources, encode as library_bytes};
+pub(crate) use static_library::member_sources as library_member_sources;
 pub(crate) use static_library::{Library, ObjectBytes};
 mod coff;
 pub(crate) use coff::{CoffError, HostMembers, NativeImports, encode_native, encode_native_with_imports};

@@ -1,6 +1,6 @@
 module bootstrap.native_select;
 import bootstrap.bindings;
-const u64 OBJECT_BYTES=192u64;
+const u64 OBJECT_BYTES=208u64;
 const u64 SECTION_BYTES=64u64;
 const u64 RELOCATION_BYTES=56u64;
 const u64 SYMBOL_BYTES=56u64;
@@ -12,6 +12,7 @@ struct SelectObject {
     u64 kind;BindingBytes name;u64 section_start;u64 section_count;u64 symbol_start;u64 symbol_count;
     u64 import_start;u64 import_count;u64 export_start;u64 export_count;u64 code_start;u64 code_count;
     u64 frame_start;u64 frame_count;BindingBytes prefix;u64 archive;u64 has_resources;u64 selected;u64 active_archive;u64 keep_archive;u64 borrowed;u64 stack_bytes;
+    u64 relocation_start;u64 relocation_count;
 };
 struct SelectSection {u64 owner;u64 flags;address associated;u64 associated_count;u64 relocation_start;u64 relocation_count;u64 live;u64 mapping;};
 struct SelectRelocation {u64 kind;u64 section;BindingBytes name;BindingBytes dll;u64 rewrite;};
@@ -40,8 +41,17 @@ enum EntryProduct:u32 { None=0; Pe=1; HostApplication=2; Dll=3; DllWithoutArchiv
 struct EntryPlan {EntryProduct product;u32 uses_runtime;u64 stack_reserve;};
 struct SelectSlots {address rows;u64 count;};
 struct SelectResult {u64 error;BindingBytes name;BindingBytes owner;u64 entry;EntryPlan plan;SelectSlots slots;};
-extern "C" void release_slots(SelectSlots slots) on cpu;
-extern "C" SelectResult choose(SelectView input,SelectParams params,address context,
-    cfn<SelectAppend,address,address,u64,BindingBytes> extract,cfn<u64,address,u64> native_archive,
-    cfn<SelectAppend,address,address,SelectResource> resources) on cpu
-    requires nonzero(extract) requires nonzero(native_archive) requires nonzero(resources);
+struct SelectInput {u64 objects;u64 libraries;u64 runtime;};
+struct SelectHost {
+    cfn<SelectObject,address,u64> object;
+    cfn<void,address,u64,address,address> rows;
+    cfn<BindingBytes,address,u64> runtime;
+    cfn<SelectAppend,address,u64,BindingBytes> extract;
+    cfn<u64,address,u64> archive;
+    cfn<SelectAppend,address,address,SelectResource> resources;
+};
+struct SelectProduct {SelectResult result;SelectView view;};
+extern "C" void release_selection(read SelectProduct product) on cpu;
+extern "C" SelectProduct choose(SelectInput input,SelectParams params,address context,SelectHost host) on cpu
+    requires nonzero(host.object) requires nonzero(host.rows) requires nonzero(host.runtime)
+    requires nonzero(host.extract) requires nonzero(host.archive) requires nonzero(host.resources);

@@ -141,70 +141,7 @@ pub(crate) struct Member<'a> {
     bytes: &'a [u8],
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct MemberView<'a> {
-    name: &'a str,
-    body: MemberBody<'a>,
-}
-
-#[derive(Clone, Copy)]
-enum MemberBody<'a> {
-    Original(Member<'a>),
-    Host(&'a coff::HostArchiveMember),
-    Import { bytes: &'a [u8], symbol: &'a str },
-}
-
-impl<'a> MemberView<'a> {
-    pub(in crate::object) fn host(member: &'a coff::HostArchiveMember) -> Self {
-        Self { name: member.name(), body: MemberBody::Host(member) }
-    }
-
-    pub(crate) fn import(name: &'a str, bytes: &'a [u8], symbol: &'a str) -> Self {
-        Self { name, body: MemberBody::Import { bytes, symbol } }
-    }
-
-    fn output_length(&self) -> usize {
-        match self.body {
-            MemberBody::Original(member) => member.bytes.len(),
-            MemberBody::Host(member) => member.output_length(),
-            MemberBody::Import { bytes, .. } => bytes.len(),
-        }
-    }
-
-    fn declare_symbols(&self, writer: *mut c_void) -> Result<()> {
-        let mut expose = |name: &str| unsafe { declare_symbol(writer, name.as_ptr(), name.len()) };
-        match self.body {
-            MemberBody::Original(member) => {
-                if !member.archive_symbols(expose)? {
-                    return Err(format!("{} 不是独立模块产物", self.name).into());
-                }
-            }
-            MemberBody::Host(member) => member.declare(writer),
-            MemberBody::Import { symbol, .. } => expose(symbol),
-        }
-        Ok(())
-    }
-
-    unsafe fn write(&self, output: *mut u8) {
-        unsafe {
-            match self.body {
-                MemberBody::Original(member) => {
-                    std::ptr::copy_nonoverlapping(member.bytes.as_ptr(), output, member.bytes.len());
-                }
-                MemberBody::Host(member) => member.write(output),
-                MemberBody::Import { bytes, .. } => {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
-                }
-            }
-        }
-    }
-}
-
 impl<'a> Member<'a> {
-    fn view(self) -> MemberView<'a> {
-        MemberView { name: self.name, body: MemberBody::Original(self) }
-    }
-
     pub(crate) fn append_host_members(
         self, imports: &mut coff::NativeImports<'a>, members: &mut coff::HostMembers<'a>,
     ) -> Result<()> {
@@ -418,16 +355,18 @@ struct ArchiveSource<I> {
     error: Option<Box<dyn std::error::Error>>,
 }
 
-unsafe extern "C" fn next_entry<'a, I: Iterator<Item = MemberView<'a>>>(
+unsafe extern "C" fn next_entry<'a, I: Iterator<Item = Member<'a>>>(
     context: *mut c_void, writer: *mut c_void,
 ) -> ArchiveEntry {
     let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
     if let Some(member) = source.listing.next() {
-        match member.declare_symbols(writer) {
-            Ok(()) => return ArchiveEntry {
+        let expose = |name: &str| unsafe { declare_symbol(writer, name.as_ptr(), name.len()) };
+        match member.archive_symbols(expose) {
+            Ok(true) => return ArchiveEntry {
                 name: member.name.as_ptr(), name_length: member.name.len(),
-                byte_length: member.output_length(), status: 1,
+                byte_length: member.bytes.len(), status: 1,
             },
+            Ok(false) => source.error = Some(format!("{} 不是独立模块产物", member.name).into()),
             Err(error) => source.error = Some(error),
         }
     }
@@ -445,12 +384,13 @@ unsafe extern "C" fn reserve_output<I>(context: *mut c_void, length: usize) -> *
     source.output.as_mut_ptr()
 }
 
-unsafe extern "C" fn member_body<'a, I: Iterator<Item = MemberView<'a>>>(
+unsafe extern "C" fn member_body<'a, I: Iterator<Item = Member<'a>>>(
     context: *mut c_void, bytes: *mut u8,
 ) {
     let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
     // The iterator repeats the member enumeration that set the B directory.
-    unsafe { source.contents.next().unwrap().write(bytes); }
+    let member = source.contents.next().unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(member.bytes.as_ptr(), bytes, member.bytes.len()); }
 }
 
 unsafe extern "C" fn visit_member<Emit: FnMut(ArchiveReadMember)>(
@@ -475,7 +415,7 @@ fn visit_archive<Emit: FnMut(ArchiveReadMember)>(source: &[u8], mut emit: Emit) 
 pub fn archive(inputs: &[impl AsRef<Path>], path: &Path) -> Result<()> {
     let output = {
         let sources = member_sources(inputs)?;
-        encode(sources.iter().flat_map(MemberSource::members).map(Member::view))?
+        encode(sources.iter().flat_map(MemberSource::members))?
     };
     if let Some(parent) = path.parent() {
         crate::file_bytes::create_dir_all(parent)?;
@@ -529,7 +469,7 @@ pub(crate) fn member_sources(inputs: &[impl AsRef<Path>]) -> Result<Vec<MemberSo
     Ok(sources)
 }
 
-pub(crate) fn encode<'a, I: Iterator<Item = MemberView<'a>> + Clone>(members: I) -> Result<Vec<u8>> {
+fn encode<'a, I: Iterator<Item = Member<'a>> + Clone>(members: I) -> Result<Vec<u8>> {
     let mut source = ArchiveSource {
         listing: members.clone(), contents: members, output: Vec::new(), error: None,
     };

@@ -4,10 +4,17 @@ import bootstrap.coff;
 import bootstrap.coff_format;
 import bootstrap.coff_write;
 import bootstrap.names;
+import bootstrap.archive;
+import bootstrap.object_read;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+
+extern "C" void RtlMoveMemory(address to,address from,usize bytes) on cpu from "KERNEL32.dll";
+
+struct NativeImportMember { BindingBytes name; BindingBytes bytes; u64 slot_start; u64 slot_end; };
+struct NativeImportArchive { address members; u64 count; u32 error; u32 coff_error; };
 
 struct NativeImportInput { BindingBytes dll; BindingBytes name; BindingBytes runtime; };
 struct NativeImportPlan { u64 slot_start; u64 slot_end; u64 member; u64 hint; u64 sections; u64 error; };
@@ -186,7 +193,7 @@ address member_at(address members,u64 index) on cpu {
     return unsafe_address(address_bits(members)+index*size_of<NativeImportMember>());
 }
 
-extern "C" void release_members(address members,u64 count) on cpu {
+void release_members(address members,u64 count) on cpu {
     if(members==address()){return;}
     handle heap=GetProcessHeap();
     u64 at=0u64;
@@ -199,7 +206,7 @@ extern "C" void release_members(address members,u64 count) on cpu {
     HeapFree(heap,0,members);
 }
 
-extern "C" NativeImportArchive build_members(address storage,BindingBytes runtime) on cpu {
+NativeImportArchive build_members(address storage,BindingBytes runtime) on cpu {
     let rows=ordered_import_rows(storage);
     if(rows.count==0u64){return NativeImportArchive(address(),0u64,0,0);}
     let count=rows.count;
@@ -242,4 +249,64 @@ void encode_import_section(NativeImportInput input,NativeImportPlan plan,u64 sec
         put(output,begin,u8(0));
         begin+=1u64;
     }
+}
+
+struct NativeArchiveRows {
+    address output; address host_rows; u64 host_count; address imports; u64 import_count;
+    u64 listing; u64 writing;
+};
+
+extern "C" ArchiveEntry native_archive_entry(address context,address writer) on cpu {
+    let rows=unsafe_position<NativeArchiveRows>(context);
+    let index=rows.listing;
+    if(index==rows.host_count+rows.import_count){return ArchiveEntry(address(),0u64,0u64,0);}
+    unsafe_position<NativeArchiveRows>(context).listing=index+1u64;
+    if(index<rows.host_count){
+        let member=unsafe_position<HostArchiveMember>(archive_member_at(rows.host_rows,index));
+        declare_host_member(member,writer);
+        let length=member.kind==HostMemberKind::Trimmed ? member.build.length : member.bytes.length;
+        return ArchiveEntry(member.name.bytes,member.name.length,length,1);
+    }
+    let member=unsafe_position<NativeImportMember>(member_at(rows.imports,index-rows.host_count));
+    let symbol=unsafe_address(address_bits(member.name.bytes)+member.slot_start);
+    declare_symbol(writer,symbol,member.slot_end-member.slot_start);
+    return ArchiveEntry(member.name.bytes,member.name.length,member.bytes.length,1);
+}
+
+extern "C" address native_archive_output(address context,u64 length) on cpu {
+    let output=HeapAlloc(GetProcessHeap(),0,length);
+    unsafe_position<NativeArchiveRows>(context).output=output;
+    return output;
+}
+
+extern "C" void native_archive_body(address context,address output) on cpu {
+    let rows=unsafe_position<NativeArchiveRows>(context);
+    let index=rows.writing;
+    unsafe_position<NativeArchiveRows>(context).writing=index+1u64;
+    if(index<rows.host_count){
+        write_host_archive_member(unsafe_position<HostArchiveMember>(archive_member_at(rows.host_rows,index)),output);
+    }else{
+        let member=unsafe_position<NativeImportMember>(member_at(rows.imports,index-rows.host_count));
+        RtlMoveMemory(output,member.bytes.bytes,member.bytes.length);
+    }
+}
+
+HostBytes archive_buffer(address data,u64 length) on cpu {
+    return HostBytes(data,length,HostReadError(0,0));
+}
+
+NativeArchiveWrite write_native_rows(HostBuffer originals,address keys,BindingBytes runtime) on cpu {
+    let imports=build_members(keys,runtime);
+    if(imports.error!=0 || imports.coff_error!=0){
+        return NativeArchiveWrite(archive_buffer(address(),0u64),0,imports.error,imports.coff_error);
+    }
+    NativeArchiveRows rows=NativeArchiveRows(address(),originals.rows,originals.count,imports.members,imports.count,0u64,0u64);
+    let result=write_archive(address_of(rows),c_function(native_archive_entry),c_function(native_archive_output),c_function(native_archive_body));
+    release_members(imports.members,imports.count);
+    return NativeArchiveWrite(archive_buffer(rows.output,result.length),result.error,0,0);
+}
+
+extern "C" NativeArchiveWrite write_native_archive(address host,address imports,BindingBytes runtime) on cpu {
+    let members=host==address() ? HostBuffer(address(),0u64,0u64) : unsafe_position<HostBuffer>(host);
+    return write_native_rows(members,imports,runtime);
 }

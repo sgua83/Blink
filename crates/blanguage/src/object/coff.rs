@@ -1563,6 +1563,59 @@ pub(super) mod stack_report {
 }
 mod host;
 pub(crate) use host::HostMembers;
-pub(super) use host::HostArchiveMember;
-mod native_import;
-pub(crate) use native_import::NativeImports;
+
+#[repr(C)]
+struct NativeArchiveWrite {
+    bytes: crate::file_bytes::FileBytes,
+    archive: super::static_library::ArchiveError,
+    imports: u32,
+    coff: CoffError,
+}
+
+impl NativeArchiveWrite {
+    fn finish(self) -> Result<crate::file_bytes::FileBytes> {
+        self.coff.check()?;
+        match self.imports {
+            0 => {}
+            1 => return Err("原生导入材料超出COFF格式范围".into()),
+            2 => return Err("无法为原生导入成员分配内存".into()),
+            code => return Err(format!("原生导入布局失败 {code}").into()),
+        }
+        self.archive.check()?;
+        Ok(self.bytes)
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_import::write_native_archive"]
+    fn write_native_archive(host: *const c_void, rows: *mut c_void, runtime: BindingBytes) -> NativeArchiveWrite;
+    #[link_name = "bootstrap.bindings::release_imports"]
+    fn release_imports(rows: *mut c_void);
+}
+
+/// The original relocation names outlive the native key rows.
+#[derive(Default)]
+pub(crate) struct NativeImports<'a> {
+    rows: *mut c_void,
+    source: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> NativeImports<'a> {
+    pub(crate) fn is_empty(&self) -> bool { self.rows.is_null() }
+
+    fn slot(&mut self) -> *mut c_void {
+        std::ptr::from_mut(&mut self.rows).cast()
+    }
+
+    pub(crate) fn append_archive(self, members: Option<&HostMembers<'a>>) -> Result<crate::file_bytes::FileBytes> {
+        let runtime = BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes());
+        let host = members.map_or(std::ptr::null(), |members| std::ptr::from_ref(members).cast());
+        unsafe { write_native_archive(host, self.rows, runtime) }.finish()
+    }
+}
+
+impl Drop for NativeImports<'_> {
+    fn drop(&mut self) {
+        unsafe { release_imports(self.rows); }
+    }
+}

@@ -1,9 +1,6 @@
 module bootstrap.native_import;
 import bootstrap.bindings;
+import bootstrap.host_file;
 
-struct NativeImportMember { BindingBytes name; BindingBytes bytes; u64 slot_start; u64 slot_end; };
-struct NativeImportArchive { address members; u64 count; u32 error; u32 coff_error; };
-
-// The archive builder borrows these member names and full COFF bytes until writing finishes.
-extern "C" NativeImportArchive build_members(address storage,BindingBytes runtime) on cpu;
-extern "C" void release_members(address members,u64 count) on cpu;
+struct NativeArchiveWrite { HostBytes bytes; u32 archive; u32 imports; u32 coff; };
+extern "C" NativeArchiveWrite write_native_archive(address host,address imports,BindingBytes runtime) on cpu;

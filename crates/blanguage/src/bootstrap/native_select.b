@@ -8,8 +8,13 @@ extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL3
 extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct SelectBuffer {address data;u64 capacity;};
+struct SelectCapacity {
+    u64 objects;u64 sections;u64 relocations;u64 symbols;
+    u64 imports;u64 exports;u64 code;u64 frames;u64 runtime;
+};
 struct SelectState {
     SelectView view;
+    SelectCapacity capacity;
     BindingForest forest;
     SelectBuffer nodes;
     SelectBuffer pending;
@@ -49,42 +54,104 @@ SelectLocal local_at(address rows,u64 index) on cpu {
 void local_put(address rows,u64 index,SelectLocal row) on cpu {
     unsafe_position<SelectLocal>(unsafe_address(address_bits(rows)+index*LOCAL_BYTES))=row;
 }
-bool reserve(inout SelectBuffer buffer,u64 count,u64 stride) on cpu requires nonzero(stride) {
-    if(count<=buffer.capacity){return true;}
+bool reserve(inout address data,inout u64 current,u64 count,u64 stride) on cpu requires nonzero(stride) {
+    if(count<=current){return true;}
     u64 capacity=count;
-    if(buffer.capacity<=9223372036854775807u64&&buffer.capacity*2u64>count){
-        capacity=buffer.capacity*2u64;
+    if(current<=9223372036854775807u64&&current*2u64>count){
+        capacity=current*2u64;
     }
     if(capacity>18446744073709551615u64/stride){return false;}
     handle heap=GetProcessHeap();
-    address data=address();
-    if(buffer.capacity==0u64){data=HeapAlloc(heap,0,capacity*stride);}
-    else{data=HeapReAlloc(heap,0,buffer.data,capacity*stride);}
-    if(address_bits(data)==0u64){return false;}
-    buffer.data=data;
-    buffer.capacity=capacity;
+    address grown=address();
+    if(current==0u64){grown=HeapAlloc(heap,0,capacity*stride);}
+    else{grown=HeapReAlloc(heap,0,data,capacity*stride);}
+    if(address_bits(grown)==0u64){return false;}
+    data=grown;
+    current=capacity;
     return true;
 }
 void release(address data) on cpu {
     if(address_bits(data)!=0u64){HeapFree(GetProcessHeap(),0,data);}
 }
-extern "C" void release_slots(SelectSlots slots) on cpu {
+void release_slots(SelectSlots slots) on cpu {
     u64 index=0u64;
     while(index<slots.count){release(local_at(slots.rows,index).slot.bytes);index+=1u64;}
     release(slots.rows);
 }
+extern "C" void release_selection(read SelectProduct product) on cpu {
+    let view=product.view;
+    release(view.objects);
+    release(view.sections);
+    release(view.relocations);
+    release(view.symbols);
+    release(view.imports);
+    release(view.exports);
+    release(view.code);
+    release(view.frames);
+    release(view.runtime);
+    release_slots(product.result.slots);
+}
+
+bool append_object(inout SelectState state,address context,SelectHost host) on cpu
+    requires nonzero(host.object) requires nonzero(host.rows) {
+    let index=state.view.object_count;
+    SelectObject row=host.object(context,index);
+    row.section_start=state.view.section_count;
+    row.symbol_start=state.view.symbol_count;
+    if(index!=0u64){
+        let last=object_at(state.view,index-1u64);
+        row.relocation_start=last.relocation_start+last.relocation_count;
+        row.import_start=last.import_start+last.import_count;
+        row.export_start=last.export_start+last.export_count;
+        row.code_start=last.code_start+last.code_count;
+        row.frame_start=last.frame_start+last.frame_count;
+    }
+    let sections=row.section_start+row.section_count;
+    let symbols=row.symbol_start+row.symbol_count;
+    if(!reserve(state.view.objects,state.capacity.objects,index+1u64,OBJECT_BYTES)
+        ||!reserve(state.view.sections,state.capacity.sections,sections,SECTION_BYTES)
+        ||!reserve(state.view.relocations,state.capacity.relocations,row.relocation_start+row.relocation_count,RELOCATION_BYTES)
+        ||!reserve(state.view.symbols,state.capacity.symbols,symbols,SYMBOL_BYTES)
+        ||!reserve(state.view.imports,state.capacity.imports,row.import_start+row.import_count,IMPORT_BYTES)
+        ||!reserve(state.view.exports,state.capacity.exports,row.export_start+row.export_count,EXPORT_BYTES)
+        ||!reserve(state.view.code,state.capacity.code,row.code_start+row.code_count,size_of<BindingBytes>())
+        ||!reserve(state.view.frames,state.capacity.frames,row.frame_start+row.frame_count,FRAME_BYTES)){return false;}
+    object_put(state.view,index,row);
+    host.rows(context,index,address_of(row),address_of(state.view));
+    state.view.object_count=index+1u64;
+    state.view.section_count=sections;
+    state.view.symbol_count=symbols;
+    return true;
+}
+
+bool populate(inout SelectState state,SelectInput input,address context,SelectHost host) on cpu
+    requires nonzero(host.object) requires nonzero(host.rows) requires nonzero(host.runtime) {
+    if(!reserve(state.view.runtime,state.capacity.runtime,input.runtime,size_of<SelectRuntime>())){return false;}
+    u64 index=0u64;
+    while(index<input.runtime){
+        unsafe_position<SelectRuntime>(unsafe_address(address_bits(state.view.runtime)+index*size_of<SelectRuntime>()))=
+            SelectRuntime(host.runtime(context,index),0u64);
+        index+=1u64;
+    }
+    state.view.runtime_count=input.runtime;
+    while(state.view.object_count<input.objects){
+        if(!append_object(state,context,host)){return false;}
+    }
+    return true;
+}
+
 bool reserve_nodes(inout SelectState state,u64 count) on cpu {
-    if(!reserve(state.nodes,count,NODE_BYTES)){return false;}
+    if(!reserve(state.nodes.data,state.nodes.capacity,count,NODE_BYTES)){return false;}
     state.forest.nodes=state.nodes.data;
     return true;
 }
 bool grow(inout SelectState state) on cpu {
     return reserve_nodes(state,state.view.symbol_count+state.local_count)
-        &&reserve(state.pending,state.view.section_count,8u64);
+        &&reserve(state.pending.data,state.pending.capacity,state.view.section_count,8u64);
 }
 bool register_slot(inout SelectState state,BindingBytes dll,BindingBytes name) on cpu {
     u64 index=state.local_count;
-    if(!reserve(state.locals,index+1u64,LOCAL_BYTES)
+    if(!reserve(state.locals.data,state.locals.capacity,index+1u64,LOCAL_BYTES)
         ||!reserve_nodes(state,state.view.symbol_count+index+1u64)){return false;}
     u64 length=import_name_size(dll,name);
     address bytes=HeapAlloc(GetProcessHeap(),0,length);
@@ -108,7 +175,7 @@ SelectRoot root_at(SelectParams params,u64 i) on cpu {return unsafe_position<Sel
 extern "C" RootBinding bind_root_contracts(address names,u64 count,address context,
     cfn<BindingBytes,address,BindingBytes> lookup) on cpu requires nonzero(lookup) {
     SelectBuffer roots=SelectBuffer(address(),0u64);
-    if(!reserve(roots,count,size_of<SelectRoot>())){abort();}
+    if(!reserve(roots.data,roots.capacity,count,size_of<SelectRoot>())){abort();}
     u64 index=0u64;
     while(index<count) {
         let name=name_at(names,index);
@@ -186,15 +253,16 @@ void include(inout SelectState state,u64 object_index,u64 section) on cpu {
         while(i<object.section_start+object.section_count){if((section_at(state.view,i).flags&4096u64)==0u64){enqueue(state,i);}i+=1u64;}}
     enqueue(state,object.section_start+section);
 }
-SelectTarget resolve(inout SelectState state,u64 definition,BindingBytes name,BindingBytes contract,address context,cfn<SelectAppend,address,address,u64,BindingBytes> extract) on cpu requires nonzero(extract) {
+SelectTarget resolve(inout SelectState state,u64 definition,BindingBytes name,BindingBytes contract,address context,SelectHost host) on cpu
+    requires nonzero(host.object) requires nonzero(host.rows) requires nonzero(host.extract) {
     u64 at=definition;
     if(at==0u64){
         u64 library=0u64;u64 object_index=0u64;bool found=false;
         while(library<state.view.library_count){
-            SelectAppend appended=extract(context,address_of(state.view),library,name);
+            SelectAppend appended=host.extract(context,library,name);
             if(appended==SelectAppend::Failed){return SelectTarget(0u64,0u64,result(7u64,name,empty(),state.entry));}
             if(appended==SelectAppend::Appended){
-                if(!grow(state)){return SelectTarget(0u64,0u64,result(9u64,empty(),empty(),state.entry));}
+                if(!append_object(state,context,host)||!grow(state)){return SelectTarget(0u64,0u64,result(9u64,empty(),empty(),state.entry));}
                 object_index=state.view.object_count-1u64;
                 found=true;
                 break;
@@ -210,7 +278,7 @@ SelectTarget resolve(inout SelectState state,u64 definition,BindingBytes name,Bi
     if(!equal(symbol.contract,contract)){return SelectTarget(0u64,0u64,result(4u64,name,empty(),state.entry));}
     return SelectTarget(symbol.owner,symbol.section,success(state.entry));
 }
-bool defer_unbound(SelectState state,BindingBytes name,bool runtime) on cpu {
+bool defer_unbound(read SelectState state,BindingBytes name,bool runtime) on cpu {
     if(find(state.forest,state.forest.imports,BindingKey(name,empty()))!=0u64||runtime){return true;}
     u64 i=0u64;while(i<state.view.object_count){SelectObject object=object_at(state.view,i);
         if(object.has_resources!=0u64&&(suffixed(name,object.prefix,7017276058679997535u64,25971u64,10u64)||suffixed(name,object.prefix,7881706611452047455u64,435727458911u64,13u64))){return true;}i+=1u64;}return false;
@@ -316,10 +384,9 @@ EntryPlan finish(SelectView view,bool native_mode,u64 entry,bool runtime_import)
     if(retained_archive){return EntryPlan(EntryProduct::HostApplication,runtime,reserve);}
     return EntryPlan(EntryProduct::Pe,runtime,reserve);
 }
-SelectResult select(inout SelectState state,SelectParams params,address context,
-    cfn<SelectAppend,address,address,u64,BindingBytes> extract,cfn<u64,address,u64> native_archive,
-    cfn<SelectAppend,address,address,SelectResource> resources) on cpu
-    requires nonzero(extract) requires nonzero(native_archive) requires nonzero(resources) {
+SelectResult select(inout SelectState state,SelectParams params,address context,SelectHost host) on cpu
+    requires nonzero(host.object) requires nonzero(host.rows) requires nonzero(host.extract)
+    requires nonzero(host.archive) requires nonzero(host.resources) {
     if(params.native_mode==0u64){u64 count=0u64;u64 i=0u64;while(i<state.view.object_count){if(object_at(state.view,i).kind!=0u64){state.entry=i;count+=1u64;}i+=1u64;}
         if(count!=1u64){return result(1u64,empty(),empty(),0u64);}}
     u64 o=0u64;while(o<state.view.object_count){SelectResult defined=define(state,ordered(o,state.entry));if(defined.error!=0u64){return defined;}o+=1u64;}
@@ -331,7 +398,7 @@ SelectResult select(inout SelectState state,SelectParams params,address context,
         while(i<params.root_count){
             SelectRoot root=root_at(params,i);
             u64 definition=find(state.forest,state.forest.names,BindingKey(root.name,empty()));
-            SelectTarget target=resolve(state,definition,root.name,root.contract,context,extract);
+            SelectTarget target=resolve(state,definition,root.name,root.contract,context,host);
             if(target.result.error!=0u64){return target.result;}
             include(state,target.object,target.section);
             i+=1u64;
@@ -358,7 +425,7 @@ SelectResult select(inout SelectState state,SelectParams params,address context,
                         if(symbol.owner!=object_index){return result(6u64,name,empty(),state.entry);}include(state,object_index,symbol.section);c+=1u64;}
                     if(params.native_mode!=0u64){
                         if(object.active_archive==0u64){
-                            u64 library_count=native_archive(context,object_index);
+                            u64 library_count=host.archive(context,object_index);
                             if(library_count==0u64){return result(7u64,empty(),empty(),state.entry);}
                             state.view.library_count=library_count;
                             object.active_archive=1u64;
@@ -366,7 +433,7 @@ SelectResult select(inout SelectState state,SelectParams params,address context,
                             has_active_resources=has_active_resources||object.has_resources!=0u64;
                         }
                         u64 definition=find(state.forest,state.forest.names,BindingKey(relocation.name,empty()));
-                        SelectTarget target=resolve(state,definition,relocation.name,empty(),context,extract);if(target.result.error!=0u64){return target.result;}include(state,target.object,target.section);
+                        SelectTarget target=resolve(state,definition,relocation.name,empty(),context,host);if(target.result.error!=0u64){return target.result;}include(state,target.object,target.section);
                         // All local slots use the same runtime DLL prefix, so name and slot order agree.
                         u64 local=state.forest.imports;u64 found=0u64;
                         while(local!=0u64){BindingNode node=node_at(state.forest,local);SelectLocal row=local_at(state.locals.data,node.value-1u64);i32 order=bytes_compare(relocation.name,row.name);if(order==0){found=local;break;}if(order<0){local=node.left;}else{local=node.right;}}
@@ -386,7 +453,7 @@ SelectResult select(inout SelectState state,SelectParams params,address context,
                     if(definition!=0u64||params.native_mode==0u64||!defer_unbound(state,relocation.name,runtime)){
                         SelectImport imported=required_import(state.view,object,relocation.name);
                         if(imported.name.length==0u64){return result(8u64,relocation.name,object.name,state.entry);}
-                        SelectTarget target=resolve(state,definition,relocation.name,imported.contract,context,extract);
+                        SelectTarget target=resolve(state,definition,relocation.name,imported.contract,context,host);
                         if(target.result.error!=0u64){return target.result;}
                         include(state,target.object,target.section);
                     }
@@ -396,10 +463,10 @@ SelectResult select(inout SelectState state,SelectParams params,address context,
         }
         if(!bind||!has_active_resources){break;}bind=false;
         SelectResource request=SelectResource(state.view.runtime,state.view.runtime_count,state.locals.data,state.local_count,params.types,params.programs);
-        SelectAppend appended=resources(context,address_of(state.view),request);
+        SelectAppend appended=host.resources(context,address_of(state.view),request);
         if(appended==SelectAppend::Failed){return result(7u64,empty(),empty(),state.entry);}
         if(appended==SelectAppend::Appended){
-            if(!grow(state)){return result(9u64,empty(),empty(),state.entry);}
+            if(!append_object(state,context,host)||!grow(state)){return result(9u64,empty(),empty(),state.entry);}
             u64 index=state.view.object_count-1u64;
             SelectResult defined=define(state,index);
             if(defined.error!=0u64){return defined;}
@@ -413,17 +480,28 @@ SelectResult select(inout SelectState state,SelectParams params,address context,
     EntryPlan plan=finish(state.view,params.native_mode!=0u64,state.entry,state.runtime_import);
     return SelectResult(0u64,empty(),empty(),state.entry,plan,SelectSlots(state.locals.data,state.local_count));
 }
-extern "C" SelectResult choose(SelectView input,SelectParams params,address context,
-    cfn<SelectAppend,address,address,u64,BindingBytes> extract,cfn<u64,address,u64> native_archive,
-    cfn<SelectAppend,address,address,SelectResource> resources) on cpu
-    requires nonzero(extract) requires nonzero(native_archive) requires nonzero(resources) {
+extern "C" SelectProduct choose(SelectInput input,SelectParams params,address context,SelectHost host) on cpu
+    requires nonzero(host.object) requires nonzero(host.rows) requires nonzero(host.runtime)
+    requires nonzero(host.extract) requires nonzero(host.archive) requires nonzero(host.resources) {
     SelectBuffer available=SelectBuffer(address(),0u64);
-    SelectState state=SelectState(input,BindingForest(address(),0u64,0u64,0u64),available,available,available,
+    SelectCapacity capacity=SelectCapacity(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64);
+    SelectView view=SelectView(address(),0u64,address(),0u64,address(),address(),0u64,
+        address(),address(),address(),address(),address(),0u64,input.libraries);
+    SelectState state=SelectState(view,capacity,BindingForest(address(),0u64,0u64,0u64),available,available,available,
         0u64,0u64,0u64,0u64,false);
     SelectResult output=result(9u64,empty(),empty(),0u64);
-    if(grow(state)){output=select(state,params,context,extract,native_archive,resources);}
+    if(populate(state,input,context,host)&&grow(state)){
+        output=select(state,params,context,host);
+    }
     release(state.nodes.data);
     release(state.pending.data);
-    if(output.error!=0u64){release_slots(SelectSlots(state.locals.data,state.local_count));}
-    return output;
+    if(output.error!=0u64){
+        release_slots(SelectSlots(state.locals.data,state.local_count));
+    }else if(params.native_mode==0u64){
+        let first=object_at(state.view,0u64);
+        let entry=object_at(state.view,output.entry);
+        object_put(state.view,0u64,entry);
+        object_put(state.view,output.entry,first);
+    }
+    return SelectProduct(output,state.view);
 }

@@ -4,7 +4,6 @@ use selection::entry;
 pub(crate) use selection::{RootBindings, bind_root_contracts};
 mod imports;
 pub use imports::host_archive;
-pub(crate) mod native;
 use crate::{
     native::{CoffRelocationStatus, ModuleCode, ModuleName, ModuleRelocation, ModuleSection, ModuleTarget},
     object::{Archive, Kind, Relocation, Symbol, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadMode, ReadSection, Section, SectionData, stack},
@@ -57,8 +56,18 @@ pub(crate) fn link_module<'a, 'object>(
     } else {
         let types = u32::try_from(image.types).map_err(|error| error.to_string())?;
         let programs = u32::try_from(image.programs).map_err(|error| error.to_string())?;
-        native::modules(inputs, borrowed, &roots, &image.local, types, programs)
-            .map_err(|error| error.to_string())?
+        let mut linked = Inputs { sources: Vec::new(), libraries: Vec::new() };
+        for input in inputs {
+            linked.push(input);
+        }
+        linked.sources.extend(borrowed.into_iter().map(Source::Borrowed));
+        let selected = selection::select(linked, Roots::Symbols(&roots, types, programs), |bytes| LinkSectionBytes::Borrowed(bytes))
+            .map_err(|error| error.to_string())?;
+        if selected.objects.is_empty() {
+            None
+        } else {
+            Some(combine_module(selected.objects, &image.local).map_err(|error| error.to_string())?)
+        }
     };
     if *image.output == linked {
         return Ok(false);
@@ -260,7 +269,7 @@ use windows_output::link_objects;
 mod windows_output {
     use super::*;
     use crate::{
-        file_bytes::{HostFilePart, HostWriteResult, InstalledSdk, ProcessOutput, host_path},
+        file_bytes::{FileBytes, HostFilePart, HostWriteResult, InstalledSdk, ProcessOutput, host_path},
         object::{CoffError, NativeImports, encode_native_with_imports},
         file_bytes::paths::{UnitSpan, absolute},
     };
@@ -413,11 +422,25 @@ mod windows_output {
         }
     }
 
+    enum LinkBytes {
+        Code(Vec<u8>),
+        Imports(FileBytes),
+    }
+
+    impl LinkBytes {
+        fn as_slice(&self) -> &[u8] {
+            match self {
+                Self::Code(bytes) => bytes,
+                Self::Imports(bytes) => bytes,
+            }
+        }
+    }
+
     struct Link<'a, 'code> {
         objects: &'a [Selected<LinkSectionBytes<'code>>],
         sdk: Option<InstalledSdk>,
         imports: NativeImports<'a>,
-        bytes: Vec<u8>,
+        bytes: Option<LinkBytes>,
         error: Result<()>,
     }
 
@@ -451,18 +474,18 @@ mod windows_output {
     }
 
     impl Link<'_, '_> {
-        fn encode(&mut self, kind: LinkInputKind, index: usize) -> Result<Option<Vec<u8>>> {
+        fn encode(&mut self, kind: LinkInputKind, index: usize) -> Result<Option<LinkBytes>> {
             Ok(match kind {
                 LinkInputKind::Archive | LinkInputKind::Resources => unreachable!("B owns these link inputs"),
                 LinkInputKind::Code => {
                     let object = &self.objects[index];
-                    Some(encode_native_with_imports(
+                    Some(LinkBytes::Code(encode_native_with_imports(
                         &object.name, &object.sections, &object.definitions, &mut self.imports,
-                    )?)
+                    )?))
                 }
                 LinkInputKind::Imports => {
                     if self.imports.is_empty() { return Ok(None); }
-                    Some(std::mem::take(&mut self.imports).append_archive(None)?)
+                    Some(LinkBytes::Imports(std::mem::take(&mut self.imports).append_archive(None)?))
                 }
             })
         }
@@ -470,11 +493,11 @@ mod windows_output {
 
     unsafe extern "C" fn link_input(context: *mut c_void, kind: LinkInputKind, index: usize) -> LinkInput {
         let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        link.bytes = Vec::new();
+        link.bytes = None;
         match link.encode(kind, index) {
             Ok(Some(bytes)) => {
-                link.bytes = bytes;
-                LinkInput { bytes: link.bytes.as_slice().into(), failed: 0 }
+                let bytes = link.bytes.insert(bytes);
+                LinkInput { bytes: bytes.as_slice().into(), failed: 0 }
             }
             Ok(None) => LinkInput { bytes: HostFilePart::absent(), failed: 0 },
             Err(error) => {
@@ -485,7 +508,7 @@ mod windows_output {
     }
 
     unsafe extern "C" fn release_input(context: *mut c_void) {
-        unsafe { &mut *context.cast::<Link<'_, '_>>() }.bytes = Vec::new();
+        unsafe { &mut *context.cast::<Link<'_, '_>>() }.bytes = None;
     }
 
     unsafe extern "C" fn open_sdk(context: *mut c_void) -> UnitSpan {
@@ -505,7 +528,7 @@ mod windows_output {
     unsafe extern "C" fn link_pe(context: *mut c_void, reserve: u64) -> HostFilePart {
         let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
         match link_pe_image(link.objects, reserve) {
-            Ok(bytes) => { link.bytes = bytes; link.bytes.as_slice().into() }
+            Ok(bytes) => link.bytes.insert(LinkBytes::Code(bytes)).as_slice().into(),
             Err(error) => { link.error = Err(error); HostFilePart::absent() }
         }
     }
@@ -563,7 +586,7 @@ mod windows_output {
         };
         let mut link = Link {
             objects: &objects, sdk, imports: NativeImports::default(),
-            bytes: Vec::new(), error: Ok(()),
+            bytes: None, error: Ok(()),
         };
         let result = unsafe { deliver_link_output(request, LinkCallbacks {
             context: ptr::from_mut(&mut link).cast(), archive: link_archive, name: link_name,

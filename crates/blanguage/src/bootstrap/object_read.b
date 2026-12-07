@@ -467,7 +467,6 @@ address host_section(address output,u64 index) on cpu {
 struct HostGroupResult {u64 count;u32 error;};
 struct HostGroupRange {u64 start;u64 count;};
 struct HostGroupState {u64 start;u64 end;u64 seen;u64 required;};
-struct HostBuffer {address rows;u64 count;u64 capacity;};
 struct HostGroupSpan {address rows;u64 count;};
 struct HostSymbolView {HostGroupSpan external;HostGroupSpan anchors;};
 struct HostSymbolStore {HostBuffer external;address anchors;};

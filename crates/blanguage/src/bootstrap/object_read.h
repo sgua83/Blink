@@ -48,6 +48,7 @@ struct HostBuildSection {
     u64 index;u64 sections;u64 start;u64 end;u64 symbols;u64 length;HostBuildError error;
 };
 enum HostMemberKind:u32 { Borrowed=0; Trimmed=1; Generated=2; };
+struct HostBuffer {address rows;u64 count;u64 capacity;};
 struct HostArchiveMember {
     ReadBytes name;
     ReadBytes bytes;
@@ -68,6 +69,7 @@ struct HostArchiveStatus {ArchiveExportScan scan;u32 object;HostBuildError build
 extern "C" HostArchiveStatus read_host_archive(ReadBytes input,ReadBytes headers,u64 format,
     BindingBytes runtime,HostArchiveSink sink) on cpu
     requires nonzero(sink.section_name) requires nonzero(sink.symbol_name);
+address archive_member_at(address rows,u64 index) on cpu;
 extern "C" void declare_host_member(read HostArchiveMember member,address writer) on cpu;
 extern "C" void write_host_archive_member(read HostArchiveMember member,address output) on cpu;
 extern "C" void release_host_members(address rows,u64 count) on cpu;
