@@ -671,7 +671,7 @@ target/release/blink.exe --archive target/file.obj target/sequence.obj target/un
 
 `ExistsError::Query(u32)`保留打开失败后立即取得的原GetLastError。关闭失败交回`ExistsError::Close(ExistsCloseError)`，其中handle字段为正式不透明handle、本次原句柄身份保持，code是原OS错误；结果不宣称该句柄已释放，不自动再次关闭或重新查询。正常结果不把任何句柄或路径借用留给调用者。公开接口不依赖文件内容、Unicode或序列模块，CreateFileW等路径查询专用C ABI声明留在私有实现，共用CloseHandle由实现显式导入blink.windows.system，不在path重复声明。
 
-模块以`import blink.windows.path;`及`-I library`装入，也可将path.b编译为模块并归档；仅消费try_exists的调用方只需path.lib，无需提供者.h／.b、文件内容库、序列代码或运行库sidecar。绝对路径的实际代码依赖见下节。模块装入由原File单次打开决定实际存在与错误，不为读取先调用try_exists；独立存在性查询仍供确需它的消费者使用。规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台调用见[CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)，当前真实消费者语义见[Path::try_exists](https://doc.rust-lang.org/std/path/struct.Path.html#method.try_exists)。
+模块以 `import blink.windows.path;` 使用。安装包由 `Plugins/std/BFileIO` 同时交付公开路径头、路径操作和文件读写；编译和链接分别传入同一 `plugin.blplugin`。源码消费使用 `-I library`。绝对路径的实际代码依赖见下节。模块装入由原File单次打开决定实际存在与错误，不为读取先调用try_exists；独立存在性查询仍供确需它的消费者使用。规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台调用见[CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)，当前真实消费者语义见[Path::try_exists](https://doc.rust-lang.org/std/path/struct.Path.html#method.try_exists)。
 
 ### 取得绝对路径
 
@@ -688,7 +688,7 @@ target/release/blink.exe --archive target/file.obj target/sequence.obj target/un
 | `BufferTooSmall(u32)` | 本次取得结果所需容量，包含终止NUL；原缓冲内容不作为结果交付 |
 | `LengthOverflow()` | verbatim副本增长超过当前dataset可表达长度，沿原sequence::push交接；不是另一个路径长度阈值 |
 
-绝对路径的归档消费编译时导入path.lib，链接时同时提供实际使用的`push<u16>`序列实例；在absolute中它服务verbatim拥有副本，不成为纯值try_exists调用的链接前置。提供者源码不可读取时仍按已编译接口组合，根Frame和最后消费者规则保持。当前Rust构建图尚未采用本B函数；规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台规则见[GetFullPathNameW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew)及[本次真实Rust消费者的绝对路径实现](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/path/windows.rs#L169)。
+安装版沿 BFileIO 已声明的 BSequence 依赖提供 `push<u16>` 实例；absolute 使用它构造 verbatim 路径的拥有副本。提供者源码不可读取时仍按已编译接口组合，根Frame和最后消费者规则保持。当前Rust构建图尚未采用本B函数；规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台规则见[GetFullPathNameW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew)及[本次真实Rust消费者的绝对路径实现](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/path/windows.rs#L169)。
 
 ### 取得规范路径身份
 
@@ -713,7 +713,7 @@ enum CanonicalError : u32 {
 
 Open交回真实打开错误；Query表示查询失败且句柄已成功关闭。Close与QueryAndClose保留关闭失败时仍由调用者持有的原句柄及原错误，后者同时保留查询错误，不伪称资源已经释放。临时名称沿共享NativePath保持到同步打开返回并匹配释放；查询缓冲与成功拥有结果继续由原Frame和最后消费者管理，不新增路径缓存或释放链。
 
-归档消费编译只导入path.lib；链接提供path.lib及实际使用的`push<u16>`序列实例，提供者.h／.b不必可读取。当前Rust编译器的build/object.rs与build/mod.rs仍使用原Rust实现，本B库原生可用与编译器迁移、正式周发行及采用分别记录。平台契约见[GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)及[Rust当前Windows规范路径消费者](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/fs/windows.rs)。
+BFileIO 的编译归档提供 canonicalize，链接经清单取得实际需要的模块和依赖。当前Rust编译器的build/object.rs与build/mod.rs仍使用原Rust实现，本B库原生可用与编译器迁移、正式周发行及采用分别记录。平台契约见[GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)及[Rust当前Windows规范路径消费者](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/fs/windows.rs)。
 
 ### 替换路径扩展名
 
@@ -729,7 +729,7 @@ enum ExtensionError : u32 { Separator(u32)=1; LengthOverflow=2; };
 
 新扩展名中的第一个斜线或反斜线由Separator交回其UTF-16单元索引，即使原路径没有文件名也不把它当成有效扩展名。LengthOverflow仅表示最终拥有数据集无法用当前u32长度表达，没有MAX_PATH或其他固定路径长度阈值。输入只读、输出修改及资源释放沿原dataset／Frame与最后消费者，不建立路径对象缓存或第二拥有者。
 
-归档调用方编译导入path.lib和path_core.lib，链接提供两份实际归档及生成物的原运行库代码；也可将path.obj与path_core.obj沿原归档入口一起交付。with_extension不要求sequence.lib或提供者.h／.b。模块装入与构建输入的.h／.b路径已接入同源B算法，平台编码、临时缓冲和PathBuf仍归原宿主；实际文件打开和字节读取各归原所有者。直接替换规则见[Rust PathBuf::set_extension](https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.set_extension)。
+BFileIO 在同一归档交付 with_extension 与共享路径实现，链接沿符号引用取得实际代码。模块装入与构建输入的.h／.b路径已接入同源B算法，平台编码、临时缓冲和PathBuf仍归原宿主；实际文件打开和字节读取各归原所有者。直接替换规则见[Rust PathBuf::set_extension](https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.set_extension)。
 
 ### 组合路径
 
@@ -745,7 +745,7 @@ enum JoinError : u32 { LengthOverflow=1; };
 
 LengthOverflow表示实际拥有数据集在本次组合中无法用当前u32长度继续表达，结果及必要的临时组件数据均沿原dataset／resize规则交接；没有MAX_PATH或预设组件数上限。临时组件是本次算法的普通数据，结束后由原Frame释放，不形成路径缓存或新的运行时拥有表。
 
-源码消费使用`import blink.windows.path;`与`-I library`，由同一源码根装入path_core；归档消费导入path.lib与path_core.lib，或交付包含两个实际模块的同一归档，链接仍不读取提供者源码。join不要求sequence.lib。编译器模块名的点分隔映射、根组合及.h／.b后缀同样由该B纯算法处理，原模块图、File打开、错误及已打开字节的所有者保持。库与编译器的缓冲分别按实际调用者管理；其他文件与目录API的实际采用按各自入口说明。平台组合规则见[Rust PathBuf::push](https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.push)。
+BFileIO 的归档提供 join 所需的公开路径模块和共享路径实现，链接沿既有符号引用取得已编译代码。编译器模块名的点分隔映射、根组合及.h／.b后缀同样由该B纯算法处理，原模块图、File打开、错误及已打开字节的所有者保持。库与编译器的缓冲分别按实际调用者管理；其他文件与目录API的实际采用按各自入口说明。平台组合规则见[Rust PathBuf::push](https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.push)。
 
 ### 同源路径核心与原生宿主
 
@@ -773,5 +773,5 @@ module_tail在调用者为原模块名预留的两个UTF-16单元中写出点及
 
 FILE_STANDARD_INFO沿Windows x64的24字节、8字节对齐布局交接，目录标志为偏移21的BOOLEAN。DirectoryCloseError.handle为正式不透明handle，可直接交接匹配的原Windows文件HANDLE接口，不属于数值或B内存view；复制身份不取得对象或关闭责任，原资源仍归实际调用者，不自动再次关闭。分配／执行失败沿原Frame边界；业务Err不回滚已经发生的目录创建。
 
-源码消费导入blink.windows.path；独立消费编译path及path_core模块，并以原`--instance "push<u16>"`在sequence模块交付实际使用的泛型实例，应用编译导入相应path.lib、path_core.lib及sequence.lib，再由blink链接已编译产物。库实现及头文件不成为应用的编译／运行前置。当前Rust构建／缓存输出者尚未采用本B函数，目录枚举、完整缓存发布和编译器迁移分别按Issues推进；本入口可用不等于这些职责已迁移。平台行为见[CreateDirectoryW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createdirectoryw)及[FILE_STANDARD_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info)。
+BFileIO 的公开路径模块交付 create_dir_all，编译和链接使用其清单，实际采用的序列实例由 BSequence 提供。当前Rust构建／缓存输出者尚未采用本B函数，目录枚举、完整缓存发布和编译器迁移分别按Issues推进；本入口可用不等于这些职责已迁移。平台行为见[CreateDirectoryW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createdirectoryw)及[FILE_STANDARD_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info)。
 
