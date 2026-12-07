@@ -37,9 +37,6 @@ extern "C" u32 remove_runtime_workspace(address path, usize units) on cpu;
 
 struct HostFilePart { address data; usize bytes; };
 
-extern "C" HostWriteResult write_object_stack_report(UnitSpan input, UnitSpan output, UnitSpan parent,
-    address context, cfn<HostFilePart,address> render) on cpu requires nonzero(render);
-
 struct ReportFile { UnitSpan path; handle file; };
 
 // A false result leaves the consumer's diagnostic in its context.

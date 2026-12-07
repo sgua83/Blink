@@ -35,15 +35,6 @@ extern "C" void run_object_command(address command, address imports, u64 count,
     host.compile(context, command);
 }
 
-extern "C" void finish_object_command(address command, u64 arguments, address context,
-    cfn<u32,address,u64,u64,u64> report, cfn<void,address> complete) on cpu
-    requires nonzero(report) requires nonzero(complete) {
-    CompileCommandLine line = unsafe_position<CompileCommandLine>(command);
-    if (line.report_index != arguments
-        && report(context, line.report_index, line.budget, line.has_budget) == 0) { return; }
-    complete(context);
-}
-
 void export_byte(inout ExportSpan output, u8 value) on cpu {
     unsafe_position<u8>(unsafe_address(address_bits(output.data) + output.length)) = value;
     output.length += 1u64;
@@ -617,16 +608,10 @@ extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagn
     } else if (error == CompileError::UnknownOption) {
         command_message(host.context, host.text, "未知编译选项 ");
         host.argument(host.context, index);
-    } else if (error == CompileError::BudgetText) {
-        command_message(host.context, host.text, "栈预算不是UTF-8文本");
     } else if (error == CompileError::EntryText) {
         command_message(host.context, host.text, "入口不是UTF-8文本");
     } else if (error == CompileError::InstanceText) {
         command_message(host.context, host.text, "实例不是UTF-8文本");
-    } else if (error == CompileError::BudgetWithoutReport) {
-        command_message(host.context, host.text, "--stack-budget需要--stack-report输出");
-    } else if (error == CompileError::GpuStackReport) {
-        command_message(host.context, host.text, "--stack-report requires a COFF object");
     } else if (error == CompileError::MissingOutput) {
         command_message(host.context, host.text, "缺少 -o 目标文件路径");
     } else if (error == CompileError::CodeUsage) {
@@ -684,7 +669,7 @@ extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagn
 
 extern "C" void write_compile_help(address context, cfn<void,address,address,u64> emit) on cpu
     requires nonzero(emit) {
-    command_message(context, emit, "Blink compiler\nbc --version\nbc inputs <compiled.obj|entry.blbi>\nbc code <entry.blbi> [--observations <ranges.blcr>]\nbc code --image <deployment.blri> [--observations <ranges.blcr>]\nbc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol]\nbc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]\nbc spirv <module.spv>\nbc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]\nbc layout <module.h|module.b> <type> [-I module-root] [--field path]\nGlobal compile options before command: [--jobs N | --cpus group:number,...] [--max-parameter-bytes N]\nbc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>] [--stack-report report.txt [--stack-budget bytes]]\nbc -c <module.b> --cpu|--gpu <program> -o <entry.blbi> [-I module-root] [--import module.obj|library.lib|plugin.blplugin]\nbc check <module.b> [module-root] [program<args>]\nbc build <module.b> <output-directory> [module-root] [program<args>]\nLink separately: blink <input.obj> -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|plugin.blplugin>...] -o <deployment.blri>\n");
+    command_message(context, emit, "Blink compiler\nbc --version\nbc inputs <compiled.obj|entry.blbi>\nbc code <entry.blbi> [--observations <ranges.blcr>]\nbc code --image <deployment.blri> [--observations <ranges.blcr>]\nbc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol]\nbc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]\nbc spirv <module.spv>\nbc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]\nbc layout <module.h|module.b> <type> [-I module-root] [--field path]\nGlobal compile options before command: [--jobs N | --cpus group:number,...] [--max-parameter-bytes N]\nbc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>]\nbc -c <module.b> --cpu|--gpu <program> -o <entry.blbi> [-I module-root] [--import module.obj|library.lib|plugin.blplugin]\nbc check <module.b> [module-root] [program<args>]\nbc build <module.b> <output-directory> [module-root] [program<args>]\nLink separately: blink <input.obj> -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|plugin.blplugin>...] -o <deployment.blri>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n");
 }
 
 enum ResourceOption:u32 { None=0; Jobs=1; Cpus=2; ParameterLimit=3; };
@@ -763,14 +748,7 @@ CompileCommandLine parse_object_options(address arguments, u64 count, OperandSin
         CommandArgument argument = argument_at(arguments, operand);
         if (is_token(option, "-o")) { result.output_index = operand; }
         else if (is_token(option, "-I")) { result.root_index = operand; }
-        else if (is_token(option, "--stack-report")) { result.report_index = operand; }
-        else if (is_token(option, "--stack-budget")) {
-            if (argument.text == 0u64) { result.error = CompileError::BudgetText; return result; }
-            ParsedNumber budget = unsigned_number<10>(argument.bytes, 0u64, argument.length, 18446744073709551615u64);
-            if (budget.error != NumberError::None) { result.error = compile_number_error(budget.error); return result; }
-            result.budget = budget.value;
-            result.has_budget = 1u64;
-        } else if (is_token(option, "--entry") || is_token(option, "--program") || is_token(option, "--gpu") || is_token(option, "--cpu")) {
+        else if (is_token(option, "--entry") || is_token(option, "--program") || is_token(option, "--gpu") || is_token(option, "--cpu")) {
             if (argument.text == 0u64) { result.error = CompileError::EntryText; return result; }
             if (!is_token(option, "--entry")) {
                 if (result.mode != EntryMode::Module) {
@@ -793,9 +771,7 @@ CompileCommandLine parse_object_options(address arguments, u64 count, OperandSin
         }
         index += 2u64;
     }
-    if (result.has_budget != 0u64 && result.report_index == count) { result.error = CompileError::BudgetWithoutReport; }
-    else if (result.output_index == count) { result.error = CompileError::MissingOutput; }
-    else if ((result.mode == EntryMode::GpuProgram || result.mode == EntryMode::CpuProgram) && result.report_index != count) { result.error = CompileError::GpuStackReport; }
+    if (result.output_index == count) { result.error = CompileError::MissingOutput; }
     return result;
 }
 
@@ -803,7 +779,7 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor) {
     CompileCommandLine result = CompileCommandLine(
         CompileCommand::Unknown, CompileError::None, CompileError::None, 0,
-        0u64, count, count, count, count, count, count, 0u64, 0u64, EntryMode::Application, CompilerResources::Available, 0u64, 0u64);
+        0u64, count, count, count, count, count, EntryMode::Application, CompilerResources::Available, 0u64, 0u64);
     if (count == 0u64) { result.command = CompileCommand::Help; return result; }
     CommandArgument first = argument_at(arguments, 0u64);
     if (count == 1u64 && is_token(first, "--version")) { result.command = CompileCommand::Version; return result; }

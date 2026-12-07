@@ -52,14 +52,14 @@ enum CompileError:u32 {
     None=0; MissingResourceOperand=1; ResourceText=2; DuplicateJobs=3; DuplicateCpus=4;
     DuplicateParameterLimit=5; EmptyNumber=6; InvalidNumber=7; Overflow=8; ZeroJobs=9;
     CpuSyntax=10; ResourceConflict=11; InputsUsage=12; CommandText=13; MissingSource=14;
-    UnknownCommand=15; MissingOptionOperand=16; OptionText=17; UnknownOption=18; BudgetText=19;
-    EntryText=20; InstanceText=21; BudgetWithoutReport=22; MissingOutput=23;
+    UnknownCommand=15; MissingOptionOperand=16; OptionText=17; UnknownOption=18;
+    EntryText=20; InstanceText=21; MissingOutput=23;
     CodeUsage=24; ObjectCodeUsage=25; IrUsage=26; IrModeRepeated=27; IrFunctionRepeated=28;
     IrStageRepeated=29; IrOption=30; IrFunctionMode=31; IrStageMode=32; IrInstanceMode=33;
     LayoutUsage=35; LayoutOption=36; X64Usage=37; X64Option=38;
     X64Repeated=39; SpirvUsage=41;
     X64RangeStart=42; X64RangeOverflow=43; X64RangeOutside=44;
-    BootstrapUsage=45; GpuStackReport=46;
+    BootstrapUsage=45;
 };
 
 struct CompileDiagnosticHost {
@@ -95,9 +95,6 @@ struct CompileCommandLine {
     u64 output_index;
     u64 root_index;
     u64 entry_index;
-    u64 report_index;
-    u64 budget;
-    u64 has_budget;
     EntryMode mode;
     CompilerResources resources;
     u64 jobs;
@@ -200,10 +197,6 @@ struct ObjectCommandHost {
 extern "C" void run_object_command(address command, address imports, u64 count,
     address context, ObjectCommandHost host) on cpu
     requires nonzero(host.import_interface) requires nonzero(host.diagnostic) requires nonzero(host.compile);
-
-extern "C" void finish_object_command(address command, u64 arguments, address context,
-    cfn<u32,address,u64,u64,u64> report, cfn<void,address> complete) on cpu
-    requires nonzero(report) requires nonzero(complete);
 
 enum CodeInput:u32 { Entry=0; Image=1; Object=2; };
 enum CodeQuery:u32 { Code=0; Source=1; };

@@ -100,9 +100,6 @@ struct CompileCommandLine {
     output_index: usize,
     root_index: usize,
     entry_index: usize,
-    report_index: usize,
-    budget: u64,
-    has_budget: u64,
     mode: EntryMode,
     resources: CompilerResources,
     jobs: usize,
@@ -956,11 +953,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.cli::run_object_command"]
     fn run_object_command(line: *const CompileCommandLine, imports: *const usize,
         count: usize, context: *mut c_void, host: ObjectCommandHost);
-
-    #[link_name = "bootstrap.cli::finish_object_command"]
-    fn finish_object_command(line: *const CompileCommandLine, arguments: usize, context: *mut c_void,
-        report: unsafe extern "C" fn(*mut c_void, usize, u64, u64) -> u32,
-        complete: unsafe extern "C" fn(*mut c_void));
 }
 
 struct ObjectCommand<'a> {
@@ -1066,34 +1058,10 @@ impl ObjectCommand<'_> {
         let imports = std::mem::take(&mut self.imports);
         let compiled = self.compiler.build_object_with_interfaces(path.as_ref(), root, imports, kind, output.as_ref())
             .map_err(|error| -> Box<dyn std::error::Error> { error })?;
-        let mut completion = ObjectCompletion { args: self.args, output: output.as_ref(), compiled, result: Ok(()) };
-        unsafe {
-            finish_object_command(line, arguments.len(), std::ptr::from_mut(&mut completion).cast(),
-                write_object_report, announce_object);
-        }
-        completion.result
+        use std::io::Write;
+        writeln!(std::io::stdout().lock(), "object {} -> {}{}", compiled.object.name(), output.display(), if compiled.reused { " (reused)" } else { "" })?;
+        Ok(())
     }
-}
-
-struct ObjectCompletion<'a> {
-    args: &'a ToolArguments,
-    output: &'a Path,
-    compiled: blanguage::build::ObjectCompilation,
-    result: ObjectCommandResult,
-}
-
-unsafe extern "C" fn write_object_report(context: *mut c_void, index: usize, budget: u64, has_budget: u64) -> u32 {
-    let output = unsafe { &mut *context.cast::<ObjectCompletion<'_>>() };
-    output.result = output.compiled.write_stack_report(output.args.path(index).as_ref(), (has_budget != 0).then_some(budget))
-        .map_err(Into::into);
-    u32::from(output.result.is_ok())
-}
-
-unsafe extern "C" fn announce_object(context: *mut c_void) {
-    use std::io::Write;
-    let output = unsafe { &mut *context.cast::<ObjectCompletion<'_>>() };
-    output.result = writeln!(std::io::stdout().lock(), "object {} -> {}{}", output.compiled.object.name(),
-        output.output.display(), if output.compiled.reused { " (reused)" } else { "" }).map_err(Into::into);
 }
 
 type GpuImage<'a> = spirv::ProgramImage<&'a Program>;

@@ -57,7 +57,7 @@ unsafe_function<cfn<...>>(address)和function_address(value)仅作CPU显式签�
 
 ## 查看原生CPU调用链栈需求
 
-`bc -c ... --stack-report <report.txt>`查看本对象；`blink --stack-report <application.obj> <module.obj|library.lib>... -o <report.txt>`仅从原COFF生成已选调用图的报告，不输出PE。后者沿原独立链接器解析符号及按需成员，不读库.b或启动Cargo／rustc。模块外定义在单对象报告中保持unresolved，最终选择图才闭合；函数地址值不被误算为CALL。
+`blink --stack-report <application.obj> <module.obj|library.lib>... -o <report.txt>`从已编译 COFF 生成已选调用图的报告。链接器解析实际符号和归档成员。单对象查询通过 `Object::stack_report` 读取对象内的调用事实，模块之外的定义保持 unresolved。函数地址值与真实 CALL 分别识别。
 
 Local为真实局部、保存及出参区；Known path还计入返回地址并在未报告目标处停止，不能当作完整执行上界。Upper仅在全部可达调用均被报告且无环时成立。Windows DLL、间接函数地址和原资源／计算运行库的内部栈未知；B的声明检查不证明这些目标代码的栈。递归环表示尚未得到有限上界，不断言某输入无限递归。CPU／GPU执行完成和代码寿命仍归原所有者。
 

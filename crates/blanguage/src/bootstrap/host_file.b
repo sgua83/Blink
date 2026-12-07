@@ -169,20 +169,6 @@ extern "C" HostWriteResult create_host_output(address path, usize units, address
     return written;
 }
 
-extern "C" HostWriteResult write_object_stack_report(UnitSpan input, UnitSpan output, UnitSpan parent,
-    address context, cfn<HostFilePart,address> render) on cpu requires nonzero(render) {
-    u32 status = create_output_directories(parent.data, parent.length);
-    if (status != 0) { return HostWriteResult(HostWriteKind::OpenError, status); }
-
-    HostFileOpen source = open_shared_read(input.data, input.length);
-    if (source.status != 0) { return HostWriteResult(HostWriteKind::OpenError, source.status); }
-
-    HostFilePart report = render(context);
-    HostWriteResult written = write_host_output(output.data, output.length, report.data, report.bytes);
-    CloseHandle(source.file);
-    return written;
-}
-
 address report_file_at(address files, usize index) on cpu {
     return unsafe_address(address_bits(files) + index * size_of<ReportFile>());
 }
