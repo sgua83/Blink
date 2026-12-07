@@ -24,12 +24,14 @@ mod call_projection;
 mod range_sets;
 use crate::compiled_facts::ranges::ProofRanges;
 pub(super) use crate::compiled_facts::ranges::ScalarRanges;
-use crate::compiled_facts::columns::{Kind, OwnedRows, ProofColumn, ProofColumnElement, ProofNonzero};
-unsafe impl ProofColumnElement for Domains { const NATIVE_KIND: Option<Kind> = Some(Kind::Domains); }
+use crate::compiled_facts::columns::{OwnedRows, ProofColumn, ProofColumnElement, ProofDomains, ProofNonzero, ProofView};
 unsafe impl ProofColumnElement for view::Borrow {}
 unsafe impl ProofColumnElement for Option<address::Identity> {}
 
-pub(super) type ProofDomains = ProofColumn<Domains>;
+impl ProofView for view::Borrow {
+    fn has_compiled_sources(&self) -> bool { !self.sources.is_empty() }
+}
+
 pub(super) type ProofViews = ProofColumn<view::Borrow>;
 pub(in crate::check) type ProofAddresses = ProofColumn<Option<address::Identity>>;
 use super::*;
@@ -371,21 +373,8 @@ impl KnownBits {
     }
     fn shifted(self,left:bool,counts:ScalarRanges)->Option<Self> {known_bits::shifted(self,left,&counts.0)}
 }
-#[derive(Default)]
-#[repr(C)]
-pub(crate) struct Proof {
-    // 首项是实际来源，其余是当前路径已经证明相等的快照。
-    pub(super) origins: OriginRows,
-    conditions: ConditionSlots,
-    // 标量按数值次序编码；整数符号偏置和可逆浮点有序位复用同一区间集合。
-    ranges: ProofRanges,
-    nonzero: ProofNonzero,
-    domains: ProofDomains,
-    // view分量的实际借用来源，与数值事实分别合流；只存在于编译期。
-    views: ProofViews,
-    // Address bits describe storage numerically; they grant no borrow or lifetime.
-    pub(super) addresses: ProofAddresses,
-}
+pub(crate) type Proof = crate::compiled_facts::columns::ProofRecord<view::Borrow, Option<address::Identity>>;
+
 impl Clone for Proof {
     fn clone(&self) -> Self {
         let mut copy = Self::default();
@@ -2810,163 +2799,6 @@ fn apply_proof_scope(scope: Option<RequiredFacts>) -> impl Fn(&Ty, Proof) -> Pro
         proof
     }
 }
-
-// Physical construction for the original public contract wire.
-crate::codec::contracts::codec!(Proof);
-
-const _: () = {
-    use crate::codec::ReadStatus;
-    use crate::codec::contracts::{
-        self, Address, Native, Read as ReadCallback, Slot, Write as WriteCallback,
-    };
-    #[repr(C)]
-    struct Fields {
-        origins: Slot,
-        conditions: Slot,
-        ranges: Slot,
-        nonzero: Slot,
-        domains: Slot,
-        views: Slot,
-        addresses: Slot,
-    }
-    #[repr(C)]
-    struct Writer {
-        origins: WriteCallback,
-        conditions: WriteCallback,
-        ranges: WriteCallback,
-        nonzero: WriteCallback,
-        domains: WriteCallback,
-        views: WriteCallback,
-        addresses: WriteCallback,
-    }
-    #[repr(C)]
-    struct Reader {
-        origins: ReadCallback,
-        conditions: ReadCallback,
-        ranges: ReadCallback,
-        nonzero: ReadCallback,
-        domains: ReadCallback,
-        views: ReadCallback,
-        addresses: ReadCallback,
-    }
-    unsafe extern "C" {
-        #[link_name = "bootstrap.contract_codec::contract_write_proof"]
-        fn write(output: Slot, fields: Fields, host: Writer);
-        #[link_name = "bootstrap.contract_codec::contract_read_proof"]
-        fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
-    }
-    unsafe extern "C" fn write_conditions(source: Address, output: Slot) {
-        unsafe { codec::write_conditions(&*source.cast::<ConditionSlots>(), output) }
-    }
-    unsafe extern "C" fn read_conditions(context: Slot, output: Slot) -> ReadStatus {
-        let result = unsafe { codec::read_conditions(context) };
-        unsafe {
-            contracts::finish(
-                context,
-                result,
-                &mut *output.cast::<ConditionSlots>(),
-            )
-        }
-    }
-    unsafe extern "C" fn empty_view(source: Address) -> u32 {
-        u32::from(
-            unsafe { &*source.cast::<view::Borrow>() }
-                .sources
-                .is_empty(),
-        )
-    }
-    unsafe extern "C" fn empty_address(source: Address) -> u32 {
-        u32::from(unsafe { &*source.cast::<Option<address::Identity>>() }.is_none())
-    }
-    unsafe extern "C" fn write_views(source: Address, output: Slot) {
-        unsafe {
-            contracts::write_trimmed(&*source.cast::<ProofViews>(), output, empty_view)
-        }
-    }
-    unsafe extern "C" fn write_addresses(source: Address, output: Slot) {
-        unsafe {
-            contracts::write_trimmed(
-                &*source.cast::<ProofAddresses>(),
-                output,
-                empty_address,
-            )
-        }
-    }
-    impl Native for Proof {
-        fn empty() -> Self {
-            Self::default()
-        }
-        unsafe fn write(&self, output: Slot) {
-            unsafe {
-                write(
-                    output,
-                    Fields {
-                        origins: contracts::address(&self.origins).cast_mut(),
-                        conditions: contracts::address(&self.conditions).cast_mut(),
-                        ranges: contracts::address(&self.ranges).cast_mut(),
-                        nonzero: contracts::address(&self.nonzero).cast_mut(),
-                        domains: contracts::address(&self.domains).cast_mut(),
-                        views: contracts::address(&self.views).cast_mut(),
-                        addresses: contracts::address(&self.addresses).cast_mut(),
-                    },
-                    Writer {
-                        origins: contracts::write_value::<OriginRows>,
-                        conditions: write_conditions,
-                        ranges: contracts::write_value::<ProofRanges>,
-                        nonzero: contracts::write_value::<ProofNonzero>,
-                        domains: contracts::write_value::<ProofDomains>,
-                        views: write_views,
-                        addresses: write_addresses,
-                    },
-                )
-            }
-        }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let mut origins = <OriginRows as Native>::empty();
-            let mut conditions = ConditionSlots::new();
-            let mut ranges = <ProofRanges as Native>::empty();
-            let mut nonzero = <ProofNonzero as Native>::empty();
-            let mut domains = <ProofDomains as Native>::empty();
-            let mut views = <ProofViews as Native>::empty();
-            let mut addresses = <ProofAddresses as Native>::empty();
-            let status = unsafe {
-                read(
-                    context,
-                    Fields {
-                        origins: contracts::slot(&mut origins),
-                        conditions: contracts::slot(&mut conditions),
-                        ranges: contracts::slot(&mut ranges),
-                        nonzero: contracts::slot(&mut nonzero),
-                        domains: contracts::slot(&mut domains),
-                        views: contracts::slot(&mut views),
-                        addresses: contracts::slot(&mut addresses),
-                    },
-                    Reader {
-                        origins: contracts::read_value::<OriginRows>,
-                        conditions: read_conditions,
-                        ranges: contracts::read_value::<ProofRanges>,
-                        nonzero: contracts::read_value::<ProofNonzero>,
-                        domains: contracts::read_value::<ProofDomains>,
-                        views: contracts::read_value::<ProofViews>,
-                        addresses: contracts::read_value::<ProofAddresses>,
-                    },
-                )
-            };
-            if status == ReadStatus::Success {
-                *output = Self {
-                    origins,
-                    conditions,
-                    ranges,
-                    nonzero,
-                    domains,
-                    views,
-                    addresses,
-                };
-            }
-            status
-        }
-    }
-};
 
 pub(super) fn residency_scope(path: &Clause, environment: &BTreeMap<String, Binding>) -> Clause {
     Clause::both(path, &Clause::facts(environment_facts(environment)))

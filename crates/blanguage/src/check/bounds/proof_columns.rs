@@ -1,5 +1,11 @@
 //! Typed borrows of the original proof facts held by Blink.
 use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
+use crate::compiled_facts::{
+    conditions::{self, ConditionSlots},
+    domains::Domains,
+    origins::OriginRows,
+    ranges::ProofRanges,
+};
 use std::{ffi::c_void, mem::{ManuallyDrop, size_of}, ops::{Deref, DerefMut}, ptr, slice};
 
 #[repr(u32)]
@@ -208,3 +214,188 @@ impl<T: ProofColumnElement> Native for ProofColumn<T> {
         unsafe { contracts::read_elements(input, &mut |value| output.push(value)) }
     }
 }
+
+unsafe impl ProofColumnElement for Domains { const NATIVE_KIND: Option<Kind> = Some(Kind::Domains); }
+
+pub(crate) type ProofDomains = ProofColumn<Domains>;
+
+pub(crate) trait ProofView: ProofColumnElement {
+    fn has_compiled_sources(&self) -> bool;
+}
+
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct ProofRecord<View: ProofColumnElement, OptionalAddress: ProofColumnElement> {
+    // 首项是实际来源，其余是当前路径已经证明相等的快照。
+    pub(crate) origins: OriginRows,
+    pub(crate) conditions: ConditionSlots,
+    // 标量按数值次序编码；整数符号偏置和可逆浮点有序位复用同一区间集合。
+    pub(crate) ranges: ProofRanges,
+    pub(crate) nonzero: ProofNonzero,
+    pub(crate) domains: ProofDomains,
+    // view分量的实际借用来源，与数值事实分别合流；只存在于编译期。
+    pub(crate) views: ProofColumn<View>,
+    // Address bits describe storage numerically; they grant no borrow or lifetime.
+    pub(crate) addresses: ProofColumn<OptionalAddress>,
+}
+
+impl<View: ProofView, Address> crate::codec::Encode for ProofRecord<View, Option<Address>>
+where Option<Address>: ProofColumnElement {
+    fn encode(&self, writer: &mut crate::codec::Writer) {
+        contracts::encode(self, writer);
+    }
+}
+
+impl<View: ProofView, Address> crate::codec::Decode for ProofRecord<View, Option<Address>>
+where Option<Address>: ProofColumnElement {
+    fn decode(reader: &mut crate::codec::Reader<'_>) -> crate::codec::Result<Self> {
+        contracts::decode(reader)
+    }
+}
+
+const _: () = {
+    use crate::codec::ReadStatus;
+    use crate::codec::contracts::{
+        self, Address, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+    };
+    #[repr(C)]
+    struct Fields {
+        origins: Slot,
+        conditions: Slot,
+        ranges: Slot,
+        nonzero: Slot,
+        domains: Slot,
+        views: Slot,
+        addresses: Slot,
+    }
+    #[repr(C)]
+    struct Writer {
+        origins: WriteCallback,
+        conditions: WriteCallback,
+        ranges: WriteCallback,
+        nonzero: WriteCallback,
+        domains: WriteCallback,
+        views: WriteCallback,
+        addresses: WriteCallback,
+    }
+    #[repr(C)]
+    struct Reader {
+        origins: ReadCallback,
+        conditions: ReadCallback,
+        ranges: ReadCallback,
+        nonzero: ReadCallback,
+        domains: ReadCallback,
+        views: ReadCallback,
+        addresses: ReadCallback,
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.contract_codec::contract_write_proof"]
+        fn write(output: Slot, fields: Fields, host: Writer);
+        #[link_name = "bootstrap.contract_codec::contract_read_proof"]
+        fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+    }
+    unsafe extern "C" fn write_conditions(source: Address, output: Slot) {
+        unsafe { conditions::write_conditions(&*source.cast::<ConditionSlots>(), output) }
+    }
+    unsafe extern "C" fn read_conditions(context: Slot, output: Slot) -> ReadStatus {
+        let result = unsafe { conditions::read_conditions(context) };
+        unsafe {
+            contracts::finish(
+                context,
+                result,
+                &mut *output.cast::<ConditionSlots>(),
+            )
+        }
+    }
+    unsafe extern "C" fn empty_view<View: ProofView>(source: Address) -> u32 {
+        u32::from(!unsafe { &*source.cast::<View>() }.has_compiled_sources())
+    }
+    unsafe extern "C" fn empty_address<Address>(source: crate::codec::contracts::Address) -> u32 {
+        u32::from(unsafe { &*source.cast::<Option<Address>>() }.is_none())
+    }
+    unsafe extern "C" fn write_views<View: ProofView>(source: Address, output: Slot) {
+        unsafe { contracts::write_trimmed(&*source.cast::<ProofColumn<View>>(), output, empty_view::<View>) }
+    }
+    unsafe extern "C" fn write_addresses<Address>(source: crate::codec::contracts::Address, output: Slot)
+    where Option<Address>: ProofColumnElement {
+        unsafe {
+            contracts::write_trimmed(&*source.cast::<ProofColumn<Option<Address>>>(), output, empty_address::<Address>)
+        }
+    }
+
+    impl<View: ProofView, Address> Native for ProofRecord<View, Option<Address>>
+    where Option<Address>: ProofColumnElement {
+        fn empty() -> Self {
+            Self::default()
+        }
+        unsafe fn write(&self, output: Slot) {
+            unsafe {
+                write(
+                    output,
+                    Fields {
+                        origins: contracts::address(&self.origins).cast_mut(),
+                        conditions: contracts::address(&self.conditions).cast_mut(),
+                        ranges: contracts::address(&self.ranges).cast_mut(),
+                        nonzero: contracts::address(&self.nonzero).cast_mut(),
+                        domains: contracts::address(&self.domains).cast_mut(),
+                        views: contracts::address(&self.views).cast_mut(),
+                        addresses: contracts::address(&self.addresses).cast_mut(),
+                    },
+                    Writer {
+                        origins: contracts::write_value::<OriginRows>,
+                        conditions: write_conditions,
+                        ranges: contracts::write_value::<ProofRanges>,
+                        nonzero: contracts::write_value::<ProofNonzero>,
+                        domains: contracts::write_value::<ProofDomains>,
+                        views: write_views::<View>,
+                        addresses: write_addresses::<Address>,
+                    },
+                )
+            }
+        }
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let mut origins = <OriginRows as Native>::empty();
+            let mut conditions = ConditionSlots::new();
+            let mut ranges = <ProofRanges as Native>::empty();
+            let mut nonzero = <ProofNonzero as Native>::empty();
+            let mut domains = <ProofDomains as Native>::empty();
+            let mut views = <ProofColumn<View> as Native>::empty();
+            let mut addresses = <ProofColumn<Option<Address>> as Native>::empty();
+            let status = unsafe {
+                read(
+                    context,
+                    Fields {
+                        origins: contracts::slot(&mut origins),
+                        conditions: contracts::slot(&mut conditions),
+                        ranges: contracts::slot(&mut ranges),
+                        nonzero: contracts::slot(&mut nonzero),
+                        domains: contracts::slot(&mut domains),
+                        views: contracts::slot(&mut views),
+                        addresses: contracts::slot(&mut addresses),
+                    },
+                    Reader {
+                        origins: contracts::read_value::<OriginRows>,
+                        conditions: read_conditions,
+                        ranges: contracts::read_value::<ProofRanges>,
+                        nonzero: contracts::read_value::<ProofNonzero>,
+                        domains: contracts::read_value::<ProofDomains>,
+                        views: contracts::read_value::<ProofColumn<View>>,
+                        addresses: contracts::read_value::<ProofColumn<Option<Address>>>,
+                    },
+                )
+            };
+            if status == ReadStatus::Success {
+                *output = Self {
+                    origins,
+                    conditions,
+                    ranges,
+                    nonzero,
+                    domains,
+                    views,
+                    addresses,
+                };
+            }
+            status
+        }
+    }
+};
