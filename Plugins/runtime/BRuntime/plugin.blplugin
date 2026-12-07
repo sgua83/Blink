@@ -89,6 +89,18 @@
         {
           "name": "BValueCodec",
           "version": "1.0"
+        },
+        {
+          "name": "BPlugin",
+          "version": "1.0"
+        },
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BUnicode",
+          "version": "1.0"
         }
       ]
     },

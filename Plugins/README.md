@@ -29,6 +29,7 @@ Plugin names start with `B`. The declaration, installation directory, and depend
 | [BTypeLayout](native/BTypeLayout/plugin.blplugin) | Value and texture layouts and scalar range queries |
 | [BAssetCodec](native/BAssetCodec/plugin.blplugin) | BLDATA and BLTEX encoding and decoding |
 | [BValueCodec](native/BValueCodec/plugin.blplugin) | Value, address layout and condition record encoding |
+| [BPlugin](native/BPlugin/plugin.blplugin) | Reads installed package manifests and resolves declared dependencies, native archives and Vulkan libraries |
 
 BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
 
@@ -56,13 +57,13 @@ blink app.obj "$blink/Plugins/std/BFileIO/plugin.blplugin" -o app.exe
 
 | Package | Purpose | Direct package dependencies |
 |---|---|---|
-| [BMap](std/BMap/plugin.blplugin) | An associative map of u64 keys and ordinary copyable values | |
+| [BMap](std/BMap/plugin.blplugin) | An associative map of u64 keys and ordinary copyable values, and the native ordered tree | |
 | [BVector](std/BVector/plugin.blplugin) | Three-dimensional f32 dot and cross products and batched dot products on CPU and Vulkan | |
 | [BMemory](std/BMemory/plugin.blplugin) | Native heap and page operations, overlapping byte moves, and growable native row storage | |
 | [BSequence](std/BSequence/plugin.blplugin) | Generic dataset sequence operations and the instances used by other standard packages | |
 | [BText](std/BText/plugin.blplugin) | Integer and hexadecimal formatting | |
 | [BUnicode](std/BUnicode/plugin.blplugin) | Unicode encoding, decoding and conversion | BSequence |
-| [BFileIO](std/BFileIO/plugin.blplugin) | Windows file, path, and directory operations | BMemory, BSequence, BUnicode |
+| [BFileIO](std/BFileIO/plugin.blplugin) | Windows file, path, directory and host file byte operations | BMemory, BSequence, BSystem, BTime, BUnicode |
 | [BTime](std/BTime/plugin.blplugin) | Windows high-resolution intervals, file timestamps, and thread and process CPU time | |
 | [BProcess](std/BProcess/plugin.blplugin) | Windows command lines, process environments, child processes, and jobs | BMemory, BUnicode |
 | [BWork](std/BWork/plugin.blplugin) | Windows thread-pool work, task completion, and parallel range execution | BMemory, BTime |

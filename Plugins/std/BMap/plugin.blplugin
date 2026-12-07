@@ -19,8 +19,22 @@
             "put<u32>",
             "erase<u32>"
           ]
+        },
+        {
+          "source": "bootstrap/ordered_tree.b",
+          "object": "blink_compiler_ordered_tree.obj",
+          "sourceRoot": "crates/blanguage/src"
         }
       ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BMap-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BMap.lib"
+      }
     },
     {
       "kind": "b-header",
@@ -33,6 +47,13 @@
       "target": "portable",
       "path": "SDK/blink/map.b",
       "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ordered_tree.h",
+      "requires": [],
+      "sourceRoot": "crates/blanguage/src"
     }
   ]
 }

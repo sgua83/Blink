@@ -13,13 +13,14 @@ const u32 OPEN_EXISTING = 3;
 const u32 GENERIC_READ = 0x80000000;
 const u32 OPEN_ALWAYS = 4;
 const u32 ERROR_ALREADY_EXISTS = 183;
-const i32 FILE_ALLOCATION_INFO = i32(5);
+const i32 FILE_END_OF_FILE_INFO = i32(6);
 
 const u32 SHARE_READ = 1;
 const u32 SHARE_ALL = 7;
 const u32 FILE_ATTRIBUTE_NORMAL = 128;
 
 extern "C" u32 UuidCreate(address identity) on cpu from "RPCRT4.dll";
+extern "C" i32 memcmp(address first,address second,usize bytes) on cpu from "ucrtbase.dll";
 
 TemporaryIdentity temporary_identity() on cpu {
     array<u32,4> token=array<u32,4>(0);
@@ -145,19 +146,16 @@ struct FileStandardInfo {
     u16 padding;
 };
 
-const u32 FILE_TYPE_DISK = 1;
 const u32 FILE_STANDARD_INFO = 1;
 const u32 FILE_BEGIN = 0;
 
-bool existing_file_matches(handle file, address data, usize bytes) on cpu {
-    if (GetFileType(file) != FILE_TYPE_DISK) { return false; }
+result<bool,u32> existing_file_matches(handle file, address data, usize bytes) on cpu {
     FileStandardInfo info = FileStandardInfo(i64(0), i64(0), 0, u8(0), u8(0), u16(0));
     if (GetFileInformationByHandleEx(file, FILE_STANDARD_INFO, address_of(info),
             u32(size_of<FileStandardInfo>())) == i32(0)) {
-        return false;
+        return Err(GetLastError());
     }
-    if (info.directory != u8(0) || info.delete_pending != u8(0)) { return false; }
-    if (info.end_of_file < i64(0) || usize(info.end_of_file) != bytes) { return false; }
+    if (info.end_of_file < i64(0) || usize(info.end_of_file) != bytes) { return Ok(false); }
 
     array<u8, 4096> buffer = array<u8, 4096>(u8(0));
     usize compared = 0u64;
@@ -166,55 +164,59 @@ bool existing_file_matches(handle file, address data, usize bytes) on cpu {
         u32 request = remaining > 4096u64 ? 4096 : u32(remaining);
         u32 received = 0;
         if (ReadFile(file, address_of(buffer[0]), request, received, address()) == i32(0)) {
-            return false;
+            let status = GetLastError();
+            if (status == ERROR_HANDLE_EOF) { return Ok(false); }
+            return Err(status);
         }
-        if (received == 0 || received > request) { return false; }
-        for (index in 0..received) {
-            u8 expected = unsafe_position<u8>(unsafe_address(address_bits(data) + compared + usize(index)));
-            if (buffer[index] != expected) { return false; }
-        }
+        if (received == 0) { return Ok(false); }
+        let expected = unsafe_address(address_bits(data) + compared);
+        if (memcmp(address_of(buffer[0]), expected, u64(received)) != i32(0)) { return Ok(false); }
         compared += usize(received);
     }
     u8 extra = u8(0);
     u32 trailing = 0;
     if (ReadFile(file, address_of(extra), 1, trailing, address()) == i32(0)) {
-        return GetLastError() == ERROR_HANDLE_EOF;
+        let status = GetLastError();
+        if (status == ERROR_HANDLE_EOF) { return Ok(true); }
+        return Err(status);
     }
-    return trailing == 0;
+    return Ok(trailing == 0);
 }
 
 extern "C" HostWriteResult write_host_output(address path, usize units, address data, usize bytes) on cpu {
-    HostFileOpen opened = open_host_file(path, units, GENERIC_READ_WRITE, SHARE_ALL, OPEN_ALWAYS, 0);
-    bool readable = true;
-    if (opened.file == INVALID_HANDLE_VALUE && opened.status == ERROR_ACCESS_DENIED) {
-        opened = open_host_file(path, units, GENERIC_WRITE, SHARE_ALL, OPEN_ALWAYS, 0);
-        readable = false;
-    }
+    let opened = open_host_file(path, units, GENERIC_READ_WRITE, SHARE_ALL, OPEN_ALWAYS, 0);
     if (opened.file == INVALID_HANDLE_VALUE) {
         return HostWriteResult(HostWriteKind::OpenError, opened.status);
     }
 
     if (opened.status == ERROR_ALREADY_EXISTS) {
-        if (readable && existing_file_matches(opened.file, data, bytes)) {
-            CloseHandle(opened.file);
-            return HostWriteResult(HostWriteKind::Written, 0);
+        match (existing_file_matches(opened.file, data, bytes)) {
+            Err(status) { CloseHandle(opened.file); return HostWriteResult(HostWriteKind::WriteError, status); }
+            Ok(equal) {
+                if (equal) {
+                    let closed = CloseHandle(opened.file);
+                    if (closed == i32(0)) { return HostWriteResult(HostWriteKind::CloseError, GetLastError()); }
+                    return HostWriteResult(HostWriteKind::Written, 0);
+                }
+            }
         }
-        if (readable && SetFilePointerEx(opened.file, i64(0), address(), FILE_BEGIN) == i32(0)) {
+        if (SetFilePointerEx(opened.file, i64(0), address(), FILE_BEGIN) == i32(0)) {
             u32 status = GetLastError();
             CloseHandle(opened.file);
             return HostWriteResult(HostWriteKind::WriteError, status);
         }
-        // Truncate the existing file through its opened handle, preserving its identity.
         i64 length = i64(0);
-        if (SetFileInformationByHandle(opened.file, FILE_ALLOCATION_INFO, address_of(length),
+        if (SetFileInformationByHandle(opened.file, FILE_END_OF_FILE_INFO, address_of(length),
                 u32(size_of<i64>())) == i32(0)) {
             u32 status = GetLastError();
             CloseHandle(opened.file);
             return HostWriteResult(HostWriteKind::WriteError, status);
         }
     }
-    HostWriteResult written = write_host_bytes(opened.file, data, bytes);
-    CloseHandle(opened.file);
+    let written = write_host_bytes(opened.file, data, bytes);
+    if (CloseHandle(opened.file) == i32(0) && written.kind == HostWriteKind::Written) {
+        return HostWriteResult(HostWriteKind::CloseError, GetLastError());
+    }
     return written;
 }
 
@@ -308,7 +310,6 @@ const u32 WORKSPACE_LIST_DIRECTORY = 1;
 const u32 WORKSPACE_READ_ATTRIBUTES = 128;
 const u32 WORKSPACE_SYNCHRONIZE = 0x00100000;
 const u32 WORKSPACE_DIRECTORY_ACCESS = DELETE_ACCESS | WORKSPACE_LIST_DIRECTORY | WORKSPACE_READ_ATTRIBUTES | WORKSPACE_SYNCHRONIZE;
-const u32 WORKSPACE_DELETE_RETRIES = 50;
 const u32 WORKSPACE_DIRECTORY_BUFFER = 16384;
 
 struct WorkspaceName { u16 bytes; u16 capacity; address text; };
@@ -334,9 +335,7 @@ extern "C" i32 NtOpenFile(inout handle file,u32 access,address object,address st
     on cpu from "NTDLL.dll";
 extern "C" u32 RtlNtStatusToDosError(i32 status) on cpu from "NTDLL.dll";
 extern "C" i32 GetFileInformationByHandleEx(handle file,u32 kind,address buffer,u32 bytes) on cpu from "KERNEL32.dll";
-extern "C" u32 GetFileType(handle file) on cpu from "KERNEL32.dll";
 extern "C" i32 SetFilePointerEx(handle file,i64 distance,address new_pointer,u32 method) on cpu from "KERNEL32.dll";
-extern "C" i32 SwitchToThread() on cpu from "KERNEL32.dll";
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
@@ -365,20 +364,13 @@ HostFileOpen open_workspace_entry(handle parent,WorkspaceName name,u32 access) o
     let object=WorkspaceObject(u32(size_of<WorkspaceObject>()),parent,address_of(name),0x1000,address(),address());
     let io=WorkspaceIoStatus(0u64,0u64);
     handle file=INVALID_HANDLE_VALUE;
-    u32 attempt=0;
-    while (true) {
-        let status=NtOpenFile(file,access,address_of(object),address_of(io),SHARE_ALL,FILE_FLAG_OPEN_REPARSE_POINT | 32);
-        if (status>=i32(0)) { return HostFileOpen(file,0); }
-        let code=RtlNtStatusToDosError(status);
-        if (u32(status)==0xc0000056 || code==2 || code==3 || code==53 || code==67) {
-            return HostFileOpen(INVALID_HANDLE_VALUE,0);
-        }
-        attempt+=1;
-        if (code!=ERROR_SHARING_VIOLATION || attempt==WORKSPACE_DELETE_RETRIES) {
-            return HostFileOpen(INVALID_HANDLE_VALUE,code);
-        }
-        SwitchToThread();
+    let status=NtOpenFile(file,access,address_of(object),address_of(io),SHARE_ALL,FILE_FLAG_OPEN_REPARSE_POINT | 32);
+    if (status>=i32(0)) { return HostFileOpen(file,0); }
+    let code=RtlNtStatusToDosError(status);
+    if (u32(status)==0xc0000056 || code==2 || code==3 || code==53 || code==67) {
+        return HostFileOpen(INVALID_HANDLE_VALUE,0);
     }
+    return HostFileOpen(INVALID_HANDLE_VALUE,code);
 }
 
 u32 workspace_entry_attributes(handle file,address attributes) on cpu {
@@ -392,15 +384,10 @@ bool workspace_is_directory(u32 attributes) on cpu {
     return (attributes & (WORKSPACE_DIRECTORY|WORKSPACE_REPARSE_POINT))==WORKSPACE_DIRECTORY;
 }
 
-u32 remove_workspace_entry(handle file,u32 wait_status) on cpu {
-    u32 result=0;
-    for (attempt in 0..WORKSPACE_DELETE_RETRIES) {
-        result=remove_open_file(file);
-        if (result!=wait_status) { break; }
-        SwitchToThread();
-    }
-    CloseHandle(file);
-    return result;
+u32 remove_workspace_entry(handle file) on cpu {
+    let status=remove_open_file(file);
+    if (CloseHandle(file)==i32(0) && status==0) { return GetLastError(); }
+    return status;
 }
 
 u32 collect_workspace_directory(handle directory,address buffer,inout WorkspaceHandles entries) on cpu {
@@ -422,7 +409,7 @@ u32 collect_workspace_directory(handle directory,address buffer,inout WorkspaceH
                     status=push_workspace_handle(entries,opened.file);
                     if (status!=0) { CloseHandle(opened.file); }
                 } else if (status==0) {
-                    status=remove_workspace_entry(opened.file,ERROR_SHARING_VIOLATION);
+                    status=remove_workspace_entry(opened.file);
                 } else {
                     CloseHandle(opened.file);
                 }
@@ -444,7 +431,7 @@ extern "C" u32 remove_runtime_workspace(address path,usize units) on cpu {
         CloseHandle(opened.file);
         return status==0 ? 267 : status;
     }
-    if (!workspace_is_directory(attributes)) { return remove_workspace_entry(opened.file,ERROR_SHARING_VIOLATION); }
+    if (!workspace_is_directory(attributes)) { return remove_workspace_entry(opened.file); }
 
     let buffer=HeapAlloc(GetProcessHeap(),0,u64(WORKSPACE_DIRECTORY_BUFFER));
     if (buffer==address()) {
@@ -466,7 +453,7 @@ extern "C" u32 remove_runtime_workspace(address path,usize units) on cpu {
             status=GetLastError();
             if (status==18) {
                 entries.length-=1u64;
-                status=remove_workspace_entry(directory,145);
+                status=remove_workspace_entry(directory);
             }
         }
     }
