@@ -23,12 +23,12 @@ pub mod ir;
 mod json;
 #[cfg(feature = "compiler")]
 pub(crate) use frontend::declarations as names;
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 pub mod linker;
 #[cfg(feature = "compiler")]
 pub mod module;
 pub mod native;
-#[cfg(feature = "compiler")]
+#[cfg(feature = "linker")]
 pub mod object;
 #[cfg(feature = "compiler")]
 mod optimize;

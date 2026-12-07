@@ -26,7 +26,6 @@ use crate::compiled_facts::ranges::ProofRanges;
 pub(super) use crate::compiled_facts::ranges::ScalarRanges;
 use crate::compiled_facts::columns::{ProofColumn, ProofColumnElement, ProofDomains, ProofNonzero, ProofView};
 unsafe impl ProofColumnElement for view::Borrow {}
-unsafe impl ProofColumnElement for Option<address::Identity> {}
 
 impl ProofView for view::Borrow {
     fn has_compiled_sources(&self) -> bool { !self.sources.is_empty() }
@@ -360,17 +359,6 @@ impl KnownBits {
     fn shifted(self,left:bool,counts:ScalarRanges)->Option<Self> {known_bits::shifted(self,left,&counts.0)}
 }
 pub(crate) type Proof = crate::compiled_facts::columns::ProofRecord<view::Borrow, Option<address::Identity>>;
-
-impl PartialEq for Proof {
-    fn eq(&self,other:&Self)->bool {
-        // The existing Condition equality owns canonical node identity.
-        self.origins==other.origins && self.conditions==other.conditions
-            && self.ranges.iter().map(|range|&range.0).eq(other.ranges.iter().map(|range|&range.0))
-            && self.nonzero==other.nonzero && self.domains==other.domains
-            && self.views==other.views && self.addresses==other.addresses
-    }
-}
-impl Eq for Proof {}
 
 pub(super) use crate::compiled_facts::columns::ProofFieldHost;
 
@@ -1147,17 +1135,6 @@ impl Value {
 
     fn component_numeric_facts(&self, component: usize) -> (ScalarRanges, bool) {
         range_sets::component(self, component, true)
-    }
-    pub(super) fn identity(&self) -> ValueIdentity {
-        self.component_identity(0)
-    }
-    pub(super) fn component_identity(&self, index: usize) -> ValueIdentity {
-        self.proof
-            .origins
-            .get(index)
-            .and_then(|origins| origins.first())
-            .copied()
-            .unwrap_or(ValueIdentity::Register(self.regs[index]))
     }
     pub(super) fn component_origins(&self, index: usize) -> OriginList {
         self.proof

@@ -792,6 +792,7 @@ pub(crate) mod results {
     use super::{self as contracts, Address, Bytes, Native, Read, ReadStatus, Slot, Write, read_optional};
     use crate::{ast::Access, compiled_facts::conditions::Condition, ir::{Bits, Reg, Ty}};
     use std::mem::MaybeUninit;
+    use crate::compiled_facts::ValueIdentity;
 
     #[derive(Clone)]
     pub(crate) struct Value<Proof> {
@@ -802,6 +803,23 @@ pub(crate) mod results {
         pub(crate) regs: Vec<Reg>,
         pub(crate) uniform: bool,
         pub(crate) constant: Option<Vec<Bits>>,
+    }
+
+    impl<View: crate::compiled_facts::columns::ProofColumnElement,
+         OptionalAddress: crate::compiled_facts::columns::ProofColumnElement>
+        Value<crate::compiled_facts::columns::ProofRecord<View, OptionalAddress>>
+    {
+        pub(crate) fn identity(&self) -> ValueIdentity {
+            self.component_identity(0)
+        }
+        pub(crate) fn component_identity(&self, index: usize) -> ValueIdentity {
+            self.proof
+                .origins
+                .get(index)
+                .and_then(|origins| origins.first())
+                .copied()
+                .unwrap_or(ValueIdentity::Register(self.regs[index]))
+        }
     }
 
     crate::codec::contracts::projected_record!(@ [Proof], Value<Proof>,
@@ -4097,6 +4115,25 @@ pub(crate) mod access {
         Stored { borrows: Borrow, word: u32, value: Borrow, when: Path },
     }
 
+    impl<Borrow, Position, Initialization, Path> Access<Borrow, Position, Initialization, Path> {
+    pub(crate) fn replace_when<T>(self, when: T) -> (Access<Borrow, Position, Initialization, T>, Path) {
+        match self {
+            Self::Resource { resources, borrows, kind, when: original } =>
+                (Access::Resource { resources, borrows, kind, when }, original),
+            Self::Position { borrows, position, when: original } =>
+                (Access::Position { borrows, position, when }, original),
+            Self::Memory { borrows, access, when: original } =>
+                (Access::Memory { borrows, access, when }, original),
+            Self::Dataset { borrows, index, access, atomic, when: original } =>
+                (Access::Dataset { borrows, index, access, atomic, when }, original),
+            Self::Initialized { borrows, initialized, when: original } =>
+                (Access::Initialized { borrows, initialized, when }, original),
+            Self::Stored { borrows, word, value, when: original } =>
+                (Access::Stored { borrows, word, value, when }, original),
+        }
+    }
+    }
+
     impl<Proof: Native> Decode for PositionAccess<Proof> {
         fn decode(reader: &mut Reader<'_>) -> Result<Self> { super::decode(reader) }
     }
@@ -5349,6 +5386,494 @@ pub(crate) mod function {
     };
     use std::collections::{BTreeMap, BTreeSet};
 
+
+    use super::{NormalizeContract, access, addresses, element_proofs::{ElementProofTree, PrefixFields}, initialization, results};
+    use crate::{
+        compiled_facts::{ValueIdentity, columns::{ProofRecord, ProofView}, conditions::Condition, contract::Normalizer},
+        ir::CallParameterKind,
+    };
+
+    pub(crate) trait Model {
+        type Borrow: ProofView + addresses::PublicAddressStorage + NormalizeContract + Ord;
+        type AddressPositions: Clone + Default + Ord;
+        type Ownership: Native + Clone;
+        type Place: Clone;
+        type Position: Clone;
+    }
+
+    type ProofFor<M> = ProofRecord<<M as Model>::Borrow, Option<addresses::Identity<<M as Model>::Borrow>>>;
+    type OriginFor<M> = addresses::Origin<<M as Model>::Borrow, <M as Model>::AddressPositions>;
+    type ResidencyFor<M> = residency::Residency<residency::Output<ProofFor<M>>>;
+    type ResultPrefixes<M> = PrefixFields<<M as Model>::Borrow>;
+    type ReturnedFor<M> = results::Returned<ProofFor<M>, <M as Model>::Ownership, <M as Model>::Place, ResidencyFor<M>, ResultPrefixes<M>, <M as Model>::Position>;
+    type OwnedValueFor<M> = results::OwnedValue<ProofFor<M>, <M as Model>::Ownership, <M as Model>::Place, ResidencyFor<M>, ResultPrefixes<M>, <M as Model>::Position>;
+    type DataFor<M> = results::Data<ProofFor<M>, <M as Model>::Ownership, <M as Model>::Place, ResidencyFor<M>, ResultPrefixes<M>, <M as Model>::Position>;
+    type InitializationFor<M> = initialization::Fact<OriginFor<M>, <M as Model>::Borrow, Condition>;
+    type PublicAccess<M, Path = Condition> = access::Access<<M as Model>::Borrow, access::PositionAccess<ProofFor<M>>, InitializationFor<M>, Path>;
+    type AccessKey<M> = PublicAccess<M, ()>;
+    pub(crate) type ModelContract<M> = Contract<ReturnedFor<M>, ProofFor<M>, PublicAccess<M>, InitializationFor<M>>;
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct PublicParameter {
+        ty: Borrowed,
+        name: *const u8,
+        name_len: usize,
+        components: usize,
+        dataset: u32,
+    }
+
+    #[repr(C)]
+    struct PublicValueRegisters {
+        ty: Borrowed,
+        data: *const Reg,
+        count: usize,
+        components: usize,
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct PublicModel {
+        value: Slot,
+        length: Slot,
+        residency: Slot,
+        elements: Slot,
+        prefixes: Slot,
+        stride: Slot,
+        offset: Slot,
+        payloads: Slot,
+        payload_count: usize,
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct PublicElements { value: Slot, condition: Slot, left: Slot, right: Slot }
+
+    #[repr(C)]
+    struct PublicProjectionHost {
+        descriptions: Slot,
+        root: unsafe extern "C" fn(Slot, usize) -> Slot,
+        owned_model: unsafe extern "C" fn(Slot) -> PublicModel,
+        dataset_model: unsafe extern "C" fn(Slot) -> PublicModel,
+        elements: unsafe extern "C" fn(Slot) -> PublicElements,
+        payload: unsafe extern "C" fn(Slot, usize) -> Slot,
+        parameter: unsafe extern "C" fn(Borrowed, usize) -> PublicParameter,
+        registers: unsafe extern "C" fn(Borrowed) -> PublicValueRegisters,
+        component: unsafe extern "C" fn(Borrowed, usize) -> Borrowed,
+        scalar: unsafe extern "C" fn(Slot, Reg, Borrowed),
+        input_dataset: unsafe extern "C" fn(Slot, Reg, Reg),
+        value: unsafe extern "C" fn(Slot, Slot),
+        dataset: unsafe extern "C" fn(Slot, Borrowed, Borrowed),
+        residency: unsafe extern "C" fn(Slot, Slot),
+        prefixes: unsafe extern "C" fn(Slot, Slot),
+        condition: unsafe extern "C" fn(Slot, Slot),
+    }
+
+    #[repr(C)]
+    struct PublicContractFields {
+        residency: Slot,
+        accesses: Slot,
+        initialization: PublicInitializationSpan,
+        elements: ElementProofTree,
+    }
+
+    #[repr(C)]
+    struct PublicContractHost {
+        models: PublicProjectionHost,
+        initialization: PublicInitializationHost,
+        residency: unsafe extern "C" fn(Slot, Slot),
+        accesses: unsafe extern "C" fn(Slot, Slot),
+        element_proof: unsafe extern "C" fn(Slot, usize, Slot),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.native_model::project_public_contract"]
+        fn project_public_contract(
+            roots: Slot, parameters: usize, count: usize, normal: Slot,
+            fields: PublicContractFields, host: PublicContractHost,
+        );
+        #[link_name = "bootstrap.contract_codec::describe_contract_scalar"]
+        fn describe_scalar(descriptions: Slot, register: Reg, scalar: Borrowed);
+        #[link_name = "bootstrap.contract_codec::describe_contract_input"]
+        fn describe_input(descriptions: Slot, root: Reg, length: Reg);
+        #[link_name = "bootstrap.contract_codec::describe_contract_length"]
+        fn describe_length(descriptions: Slot, root: &ValueIdentity, length: &ValueIdentity);
+    }
+
+    type Payloads<M> = Vec<Option<Box<ReturnedFor<M>>>>;
+
+    struct PublicRoots<'a, M: Model> {
+        parameters: &'a [CallParameter],
+        returned: &'a mut Option<ReturnedFor<M>>,
+        written: &'a mut [Option<ReturnedFor<M>>],
+    }
+
+    fn slot<T>(value: &mut T) -> Slot { std::ptr::from_mut(value).cast() }
+
+    unsafe extern "C" fn public_root<M: Model>(roots: Slot, index: usize) -> Slot {
+        let roots = unsafe { &mut *roots.cast::<PublicRoots<'_, M>>() };
+        let root = if index == 0 { &mut *roots.returned } else { &mut roots.written[index - 1] };
+        root.as_mut().map_or(std::ptr::null_mut(), slot)
+    }
+
+    unsafe extern "C" fn public_owned_model<M: Model>(payload: Slot) -> PublicModel {
+        let value = unsafe { &mut *payload.cast::<OwnedValueFor<M>>() };
+        PublicModel {
+            value: slot(&mut value.value), payloads: slot(&mut value.payloads),
+            payload_count: value.payloads.len(), ..Default::default()
+        }
+    }
+
+    unsafe extern "C" fn public_dataset_model<M: Model>(payload: Slot) -> PublicModel {
+        let data = unsafe { &mut *payload.cast::<DataFor<M>>() };
+        let (stride, offset) = match &mut data.layout {
+            results::DataLayout::Parameter { stride, offset, .. } => (slot(stride), slot(offset)),
+            _ => (std::ptr::null_mut(), std::ptr::null_mut()),
+        };
+        PublicModel {
+            value: slot(&mut data.root), length: slot(&mut data.length),
+            residency: slot(&mut data.residency), elements: slot(&mut data.elements),
+            prefixes: slot(&mut data.prefixes), stride, offset, ..Default::default()
+        }
+    }
+
+    unsafe extern "C" fn public_elements<M: Model>(elements: Slot) -> PublicElements {
+        use results::ElementFacts;
+        match unsafe { &mut *elements.cast::<ElementFacts<ReturnedFor<M>>>() } {
+            ElementFacts::Unknown => PublicElements::default(),
+            ElementFacts::Known(value) => PublicElements { value: slot(value.as_mut()), ..Default::default() },
+            ElementFacts::Input(when) | ElementFacts::Cleanup(when) =>
+                PublicElements { condition: slot(when), ..Default::default() },
+            ElementFacts::Common(left, right) => PublicElements {
+                left: slot(left.as_mut()), right: slot(right.as_mut()), ..Default::default()
+            },
+            ElementFacts::Selected(when, left, right) => PublicElements {
+                condition: slot(when.as_mut()), left: slot(left.as_mut()), right: slot(right.as_mut()),
+                ..Default::default()
+            },
+        }
+    }
+
+    unsafe extern "C" fn public_payload<M: Model>(payloads: Slot, index: usize) -> Slot {
+        let payloads = unsafe { &mut *payloads.cast::<Payloads<M>>() };
+        payloads[index].as_deref_mut().map_or(std::ptr::null_mut(), slot)
+    }
+
+    unsafe extern "C" fn public_parameter<M: Model>(roots: Borrowed, index: usize) -> PublicParameter {
+        let roots = unsafe { &*roots.cast::<PublicRoots<'_, M>>() };
+        match &roots.parameters[index].kind {
+            CallParameterKind::Value(ty) => PublicParameter {
+                ty: std::ptr::from_ref(ty).cast(), name: ty.name.as_ptr(), name_len: ty.name.len(),
+                components: ty.components.len(), dataset: u32::from(ty.dataset.is_some()),
+            },
+            CallParameterKind::Reference { .. } => PublicParameter::default(),
+        }
+    }
+
+    unsafe extern "C" fn public_registers<M: Model>(value: Borrowed) -> PublicValueRegisters {
+        let value = unsafe { &*value.cast::<results::Value<ProofFor<M>>>() };
+        PublicValueRegisters {
+            ty: std::ptr::from_ref(&value.ty).cast(), data: value.regs.as_ptr(),
+            count: value.regs.len(), components: value.ty.components.len(),
+        }
+    }
+
+    unsafe extern "C" fn public_component(ty: Borrowed, index: usize) -> Borrowed {
+        let ty = unsafe { &*ty.cast::<Ty>() };
+        std::ptr::from_ref(&ty.components[index].0).cast()
+    }
+
+    unsafe extern "C" fn public_value<M: Model>(context: Slot, value: Slot) {
+        let normal = unsafe { &mut *context.cast::<Normalizer>() };
+        let value = unsafe { &mut *value.cast::<results::Value<ProofFor<M>>>() };
+        normal.proof(&mut value.proof);
+    }
+
+    unsafe extern "C" fn public_dataset<M: Model>(context: Slot, root: Borrowed, length: Borrowed) {
+        let root = unsafe { &*root.cast::<results::Value<ProofFor<M>>>() };
+        let length = unsafe { &*length.cast::<results::Value<ProofFor<M>>>() };
+        unsafe { describe_length(context, &root.identity(), &length.identity()) };
+    }
+
+    unsafe extern "C" fn public_residency<M: Model>(context: Slot, residency: Slot) {
+        let normal = unsafe { &mut *context.cast::<Normalizer>() };
+        unsafe { &mut *residency.cast::<ResidencyFor<M>>() }.normalize_contract(normal);
+    }
+
+    unsafe extern "C" fn public_contract_residency<M: Model>(context: Slot, residency: Slot) {
+        let normal = unsafe { &mut *context.cast::<Normalizer>() };
+        unsafe { &mut *residency.cast::<residency::Contract<ProofFor<M>>>() }.normalize_contract(normal);
+    }
+
+    unsafe extern "C" fn public_prefixes<M: Model>(context: Slot, prefixes: Slot) {
+        let normal = unsafe { &mut *context.cast::<Normalizer>() };
+        for borrow in unsafe { &mut *prefixes.cast::<PrefixFields<M::Borrow>>() }.values_mut() {
+            borrow.normalize_contract(normal);
+        }
+    }
+
+    unsafe extern "C" fn public_condition(context: Slot, condition: Slot) {
+        let normal = unsafe { &mut *context.cast::<Normalizer>() };
+        let condition = unsafe { &mut *condition.cast::<Condition>() };
+        *condition = normal.condition(condition);
+    }
+
+    type Slot = *mut std::ffi::c_void;
+    type Borrowed = *const std::ffi::c_void;
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct PublicInitializationSpan {
+        data: Slot,
+        count: usize,
+        stride: usize,
+    }
+
+    impl PublicInitializationSpan {
+        fn of<Item>(values: &mut [Item]) -> Self {
+            Self {
+                data: values.as_mut_ptr().cast(), count: values.len(),
+                stride: size_of::<Item>(),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct PublicInitializationFields { origin: Slot, borrow: Slot, condition: Slot }
+
+    #[repr(C)]
+    struct PublicInitializationHost {
+        project: unsafe extern "C" fn(Slot) -> PublicInitializationFields,
+        origin: unsafe extern "C" fn(Slot, Slot),
+        borrow: unsafe extern "C" fn(Slot, Slot),
+        condition: unsafe extern "C" fn(Slot, Slot),
+    }
+
+    impl PublicInitializationHost {
+        fn for_model<M: Model>() -> Self { Self {
+            project: initialization_fields::<M>, origin: normalize_origin::<M>, borrow: normalize_borrow::<M>,
+            condition: public_condition,
+        } }
+    }
+
+    unsafe extern "C" fn initialization_fields<M: Model>(value: Slot) -> PublicInitializationFields {
+        let value = unsafe { &mut *value.cast::<InitializationFor<M>>() };
+        let (origin, borrow) = match &mut value.source {
+            initialization::Source::Position(origin) => (slot(origin), std::ptr::null_mut()),
+            initialization::Source::Task(borrow) => (std::ptr::null_mut(), slot(borrow)),
+        };
+        PublicInitializationFields { origin, borrow, condition: slot(&mut value.when) }
+    }
+
+    unsafe extern "C" fn normalize_origin<M: Model>(normal: Slot, origin: Slot) {
+        unsafe { &mut *normal.cast::<Normalizer>() }.origin(unsafe { &mut *origin.cast::<OriginFor<M>>() });
+    }
+
+    unsafe extern "C" fn normalize_borrow<M: Model>(normal: Slot, borrow: Slot) {
+        unsafe { &mut *borrow.cast::<M::Borrow>() }.normalize_contract(unsafe { &mut *normal.cast::<Normalizer>() });
+    }
+
+    unsafe extern "C" fn normalize_proof<M: Model>(normal: Slot, proof: Slot) {
+        unsafe { &mut *normal.cast::<Normalizer>() }.proof(unsafe { &mut *proof.cast::<ProofFor<M>>() });
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct PublicAccessFields {
+        resources: Slot,
+        borrow: Slot,
+        proof: Slot,
+        stored: Slot,
+        initialized: PublicInitializationSpan,
+    }
+
+    unsafe extern "C" fn access_fields<M: Model>(access: Slot) -> PublicAccessFields {
+        use super::access::Access;
+        match unsafe { &mut *access.cast::<AccessKey<M>>() } {
+            Access::Resource { resources, borrows, .. } => PublicAccessFields {
+                resources: slot(resources), borrow: slot(borrows), ..Default::default()
+            },
+            Access::Position { borrows, position, .. } => PublicAccessFields {
+                borrow: slot(borrows), proof: position.written.as_mut().map_or(std::ptr::null_mut(), slot),
+                ..Default::default()
+            },
+            Access::Memory { borrows, .. } | Access::Dataset { borrows, .. } =>
+                PublicAccessFields { borrow: slot(borrows), ..Default::default() },
+            Access::Initialized { borrows, initialized, .. } => PublicAccessFields {
+                borrow: slot(borrows), initialized: PublicInitializationSpan::of(initialized), ..Default::default()
+            },
+            Access::Stored { borrows, value, .. } => PublicAccessFields {
+                borrow: slot(borrows), stored: slot(value), ..Default::default()
+            },
+        }
+    }
+
+    #[repr(C)]
+    struct AccessGroup<M: Model> {
+        key: AccessKey<M>,
+        condition: Condition,
+    }
+
+    #[repr(C)]
+    struct AccessGroupRow<M: Model> {
+        links: [usize; 4],
+        group: AccessGroup<M>,
+    }
+
+    #[repr(C)]
+    struct AccessGroupHost {
+        context: Slot,
+        normal: Slot,
+        initialization: PublicInitializationHost,
+        next: unsafe extern "C" fn(Slot) -> Slot,
+        project: unsafe extern "C" fn(Slot) -> PublicAccessFields,
+        proof: unsafe extern "C" fn(Slot, Slot),
+        compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
+        seed: unsafe extern "C" fn(Slot, Slot, Slot),
+        merge: unsafe extern "C" fn(Slot, Slot, Slot),
+        emit: unsafe extern "C" fn(Slot, Slot),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.contract_codec::group_public_access_conditions"]
+        fn group_public_access_conditions(stride: usize, host: AccessGroupHost);
+    }
+
+    struct AccessGrouping<'a, M: Model> {
+        input: std::collections::btree_set::IntoIter<PublicAccess<M>>,
+        output: &'a mut BTreeSet<PublicAccess<M>>,
+        current: Option<AccessGroup<M>>,
+    }
+
+    impl<M: Model> AccessGrouping<'_, M> {
+        unsafe extern "C" fn next(context: Slot) -> Slot {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            let Some(access) = state.input.next() else { return std::ptr::null_mut(); };
+            let (key, condition) = access.replace_when(());
+            slot(&mut state.current.insert(AccessGroup { key, condition }).key)
+        }
+
+        unsafe extern "C" fn compare(access: Borrowed, entry: Borrowed) -> i32 {
+            unsafe { (&*access.cast::<AccessKey<M>>()).cmp(&(*entry.cast::<AccessGroup<M>>()).key) as i32 }
+        }
+
+        unsafe extern "C" fn seed(context: Slot, normal: Slot, entry: Slot) {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
+            let mut group = state.current.take().unwrap();
+            group.condition = normal.condition(&group.condition);
+            unsafe { entry.cast::<AccessGroup<M>>().write(group) };
+        }
+
+        unsafe extern "C" fn merge(context: Slot, normal: Slot, entry: Slot) {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
+            let AccessGroup { condition, .. } = state.current.take().unwrap();
+            let group = unsafe { &mut *entry.cast::<AccessGroup<M>>() };
+            group.condition = normal.union(&group.condition, &condition);
+        }
+
+        unsafe extern "C" fn emit(context: Slot, entry: Slot) {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            let AccessGroup { key, condition } = unsafe { entry.cast::<AccessGroup<M>>().read() };
+            state.output.insert(key.replace_when(condition).0);
+        }
+    }
+
+    fn accesses<M: Model>(values: &mut BTreeSet<PublicAccess<M>>, normal: &mut Normalizer) {
+        let stride = const {
+            assert!(align_of::<AccessGroup<M>>() <= 16);
+            assert!(std::mem::offset_of!(AccessGroupRow<M>, group) == 32);
+            size_of::<AccessGroupRow<M>>()
+        };
+        let mut grouping = AccessGrouping::<M> { input: std::mem::take(values).into_iter(), output: values, current: None };
+        let host = AccessGroupHost {
+            context: slot(&mut grouping), normal: slot(normal), initialization: PublicInitializationHost::for_model::<M>(),
+            next: AccessGrouping::<M>::next, project: access_fields::<M>, proof: normalize_proof::<M>,
+            compare: AccessGrouping::<M>::compare, seed: AccessGrouping::<M>::seed,
+            merge: AccessGrouping::<M>::merge, emit: AccessGrouping::<M>::emit,
+        };
+        unsafe { group_public_access_conditions(stride, host) };
+    }
+
+    unsafe extern "C" fn public_accesses<M: Model>(normal: Slot, access: Slot) {
+        accesses::<M>(unsafe { &mut *access.cast::<BTreeSet<PublicAccess<M>>>() },
+            unsafe { &mut *normal.cast::<Normalizer>() });
+    }
+
+    unsafe extern "C" fn public_domain_proof<M: Model>(normal: Slot, _: usize, proof: Slot) {
+        unsafe { normalize_proof::<M>(normal, proof) };
+    }
+
+    struct Projection<M: Model> {
+        returned: Option<ReturnedFor<M>>,
+        written: Vec<Option<ReturnedFor<M>>>,
+        residency: residency::Contract<ProofFor<M>>,
+        view_access: Option<BTreeSet<PublicAccess<M>>>,
+        initialized: Option<Vec<InitializationFor<M>>>,
+        domain: Option<domain::Interface<ProofFor<M>>>,
+    }
+
+    pub(crate) fn encode_contract<M: Model>(original: &ModelContract<M>, writer: &mut crate::codec::Writer) {
+        let projection = Projection::<M> {
+            returned: original.returned.clone(),
+            written: original.written.clone(),
+            residency: original.residency.clone(),
+            view_access: original.view_access.clone(),
+            initialized: original.initialization.clone(),
+            domain: original.domain.clone(),
+        };
+        encode_projection::<M>(original, projection, writer);
+    }
+
+    pub(crate) fn canonical_bytes<M: Model>(mut contract: ModelContract<M>) -> Vec<u8> {
+        let projection = Projection::<M> {
+            returned: contract.returned.take(),
+            written: std::mem::take(&mut contract.written),
+            residency: std::mem::take(&mut contract.residency),
+            view_access: contract.view_access.take(),
+            initialized: contract.initialization.take(),
+            domain: contract.domain.take(),
+        };
+        let mut writer = crate::codec::Writer::default();
+        encode_projection::<M>(&contract, projection, &mut writer);
+        writer.0
+    }
+
+    fn encode_projection<M: Model>(original: &ModelContract<M>, projection: Projection<M>, writer: &mut crate::codec::Writer) {
+        let Projection {
+            mut returned, mut written, mut residency, mut view_access, mut initialized, mut domain,
+        } = projection;
+        let mut normal = Normalizer::new();
+        let count = written.len() + 1;
+        let mut roots = PublicRoots::<M> { parameters: &original.parameters, returned: &mut returned, written: &mut written };
+        let normal_slot = slot(&mut normal);
+        let models = PublicProjectionHost {
+            descriptions: unsafe { Normalizer::descriptions(normal_slot.cast()) },
+            root: public_root::<M>, owned_model: public_owned_model::<M>, dataset_model: public_dataset_model::<M>,
+            elements: public_elements::<M>, payload: public_payload::<M>,
+            parameter: public_parameter::<M>, registers: public_registers::<M>, component: public_component,
+            scalar: describe_scalar, input_dataset: describe_input, value: public_value::<M>,
+            dataset: public_dataset::<M>, residency: public_residency::<M>,
+            prefixes: public_prefixes::<M>, condition: public_condition,
+        };
+        let fields = PublicContractFields {
+            residency: slot(&mut residency),
+            accesses: view_access.as_mut().map_or(std::ptr::null_mut(), slot),
+            initialization: initialized.as_deref_mut().map_or_else(Default::default, PublicInitializationSpan::of),
+            elements: domain.as_mut().map_or_else(Default::default,
+                |domain| ElementProofTree::borrowed_mut(&mut domain.elements)),
+        };
+        let host = PublicContractHost {
+            models, initialization: PublicInitializationHost::for_model::<M>(),
+            residency: public_contract_residency::<M>, accesses: public_accesses::<M>,
+            element_proof: public_domain_proof::<M>,
+        };
+        unsafe { project_public_contract(slot(&mut roots), original.parameters.len(), count, normal_slot, fields, host) };
+        drop(normal);
+        unsafe{ModelContract::<M>::write_public(writer,&original.parameters,&original.result,&original.inputs,&original.element_inputs,&returned,&written,&original.requires,&original.target,&original.frame,&original.fallible,&domain,&residency,view_access.as_ref().unwrap(),initialized.as_ref().unwrap());}
+    }
+
     #[derive(Clone)]
     pub(crate) struct Contract<Returned, Proof, ViewAccess, Initialization> {
         pub(crate) parameters: Vec<CallParameter>,
@@ -5588,6 +6113,108 @@ pub(crate) mod function {
             }
         }
     };
+}
+
+#[cfg(feature = "linker")]
+pub(crate) mod compiled_function {
+    use super::{
+        Native, NormalizeContract, Slot,
+        addresses::{self, PublicAddressStorage},
+        borrow::{self, CompiledSources, PublishedRelation, TaskCompletion, storage::{BorrowEdgeKey, EdgeTree}},
+        element_proofs::PrefixFields,
+        function, relation, resources::residency, results, task_guard,
+    };
+    use crate::{
+        codec::ReadStatus,
+        compiled_facts::{columns::{ProofColumnElement, ProofRecord, ProofView}, contract::Normalizer},
+    };
+    use std::sync::Arc;
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct Borrow(EdgeTree<Source>);
+
+    impl Default for Borrow {
+        fn default() -> Self { Self(EdgeTree::new()) }
+    }
+
+    type Origin = addresses::Origin<Borrow, ()>;
+    type Relation = relation::Graph<Borrow, Origin, (), ()>;
+    type Identity = addresses::Identity<Borrow>;
+    type Proof = ProofRecord<Borrow, Option<Identity>>;
+    type Residency = residency::Residency<residency::Output<Proof>>;
+    type Ownership = results::Ownership<std::convert::Infallible>;
+    type Returned = results::Returned<Proof, Ownership, (), Residency, PrefixFields<Borrow>, ()>;
+    type Guard = task_guard::Guard<Borrow, Returned, Proof>;
+    type Source = borrow::Source<Borrow, Origin, Relation, Guard, TaskCompletion<Borrow>>;
+    struct Model;
+    impl function::Model for Model {
+        type Borrow = Borrow;
+        type AddressPositions = ();
+        type Ownership = Ownership;
+        type Place = ();
+        type Position = ();
+    }
+
+    type Contract = function::ModelContract<Model>;
+
+    pub(crate) fn read_function_contract(bytes: &[u8], same_producer: bool) -> crate::codec::Result<Vec<u8>> {
+        use crate::codec::Decode;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let contract = Contract::from_bytes(bytes)?;
+        if same_producer {
+            Ok(bytes.to_vec())
+        } else {
+            Ok(function::canonical_bytes::<Model>(contract))
+        }
+    }
+
+    impl Copy for Ownership {}
+    impl Clone for Ownership {
+        fn clone(&self) -> Self { *self }
+    }
+
+    unsafe impl BorrowEdgeKey for Source {}
+    unsafe impl ProofColumnElement for Borrow {}
+
+    impl ProofView for Borrow {
+        fn has_compiled_sources(&self) -> bool { !self.0.is_empty() }
+    }
+
+    impl CompiledSources<Source> for Borrow {
+        fn compiled_sources(&mut self) -> &mut EdgeTree<Source> { &mut self.0 }
+    }
+
+    impl Native for Borrow {
+        fn empty() -> Self { Self::default() }
+        unsafe fn write(&self, output: Slot) {
+            unsafe { self.0.write(output) };
+        }
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            unsafe { Native::read(context, &mut output.0) }
+        }
+    }
+
+    impl NormalizeContract for Borrow {
+        fn normalize_contract(&mut self, normal: &mut Normalizer) {
+            borrow::normalize_public_borrow(self, normal);
+        }
+    }
+
+    impl PublicAddressStorage for Borrow {
+        fn public_address_storage(&self) -> Self { self.clone() }
+    }
+
+    impl relation::CompiledEpoch for () {
+        fn input() -> Self {}
+    }
+
+    impl PublishedRelation for Relation {
+        fn publish_from(graph: &Arc<Self>, _root: usize) -> Arc<Self> {
+            Arc::clone(graph)
+        }
+    }
 }
 
 #[cfg(feature = "linker")]
@@ -7330,6 +7957,191 @@ pub(crate) mod resources {
     pub(crate) type Requirements = BTreeMap<Input, TargetRequirements>;
 
     pub(crate) mod residency {
+        use super::super::NormalizeContract;
+        use crate::compiled_facts::contract::Normalizer;
+
+        type Context = Slot;
+
+        impl<Proof: Clone + Encode + NormalizeContract> NormalizeContract for Contract<Proof> {
+            fn normalize_contract(&mut self, normal: &mut Normalizer) {
+                for conditions in self.required.values_mut().flat_map(BTreeMap::values_mut) {
+                    let mut result=normal.condition(&Condition::constant(false));
+                    for condition in std::mem::take(conditions){result=normal.union(&result,&condition);}
+                    conditions.insert(result);
+                }
+                unsafe {
+                    normalize_residency_calls(
+                        ptr::from_mut(normal).cast(), self.calls.as_mut_ptr().cast(), self.calls.len(),
+                        ResidencyCallLayout::for_proof::<Proof>(), normalize_residency_clause, residency_normalization::<Proof>(),
+                    );
+                }
+            }
+        }
+
+        impl<Proof: Clone + Encode + NormalizeContract> NormalizeContract for Residency<Output<Proof>> {
+            fn normalize_contract(&mut self, normal: &mut Normalizer) {
+                unsafe {
+                    normalize_residency_value(ptr::from_mut(normal).cast(), ptr::from_mut(self).cast(),
+                        residency_normalization::<Proof>());
+                }
+            }
+        }
+
+        #[derive(Default)]
+        #[repr(C)]
+        struct ResidencyNormalization {
+            condition: Context,
+            yes: Context,
+            no: Context,
+            origins: Context,
+        }
+
+        #[derive(Default)]
+        #[repr(C)]
+        struct ResidencyNormalizationModel { arguments: Context, bindings: Context }
+
+        #[repr(C)]
+        struct ResidencyNormalizationOrigin { model: ResidencyNormalizationModel, present: u32 }
+
+        #[repr(C)]
+        struct ResidencyCallLayout {
+            stride: usize,
+            arguments: usize,
+            bindings: usize,
+            path: usize,
+        }
+
+        impl ResidencyCallLayout {
+            const fn for_proof<Proof>() -> Self {
+                Self {
+                    stride: size_of::<Call<Proof>>(),
+                    arguments: std::mem::offset_of!(Call<Proof>, arguments),
+                    bindings: std::mem::offset_of!(Call<Proof>, bindings),
+                    path: std::mem::offset_of!(Call<Proof>, path),
+                }
+            }
+        }
+
+        #[repr(C)]
+        struct ResidencyNormalizationHost {
+            project: unsafe extern "C" fn(Context) -> ResidencyNormalization,
+            condition: unsafe extern "C" fn(Context, Context),
+            origins: unsafe extern "C" fn(Context, Context),
+            arguments: unsafe extern "C" fn(Context, Context),
+            bindings: unsafe extern "C" fn(Context, Context),
+        }
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.native_model::normalize_residency_value"]
+            fn normalize_residency_value(normal: Context, residency: Context, host: ResidencyNormalizationHost);
+            #[link_name = "bootstrap.native_model::normalize_residency_arguments"]
+            fn normalize_residency_arguments(normal: Context, cursor: Context,
+                next: unsafe extern "C" fn(Context) -> Context, host: ResidencyNormalizationHost);
+            #[link_name = "bootstrap.native_model::normalize_residency_origins"]
+            fn normalize_residency_origins(normal: Context, cursor: Context,
+                next: unsafe extern "C" fn(Context) -> ResidencyNormalizationOrigin,
+                publish: unsafe extern "C" fn(Context), host: ResidencyNormalizationHost);
+            #[link_name = "bootstrap.native_model::normalize_residency_calls"]
+            fn normalize_residency_calls(normal: Context, calls: Context, count: usize, layout: ResidencyCallLayout,
+                clause: unsafe extern "C" fn(Context, Context), host: ResidencyNormalizationHost);
+        }
+
+        fn residency_normalization<Proof: Clone + Encode + NormalizeContract>() -> ResidencyNormalizationHost {
+            ResidencyNormalizationHost {
+                project: project_residency_normalization::<Proof>,
+                condition: normalize_residency_condition,
+                origins: normalize_residency_origin_set::<Proof>,
+                arguments: normalize_residency_argument_map::<Proof>,
+                bindings: normalize_residency_binding_map::<Proof>,
+            }
+        }
+
+        unsafe extern "C" fn project_residency_normalization<Proof>(residency: Context) -> ResidencyNormalization {
+            match unsafe { &mut *residency.cast::<Residency<Output<Proof>>>() } {
+                Residency::Absent => ResidencyNormalization::default(),
+                Residency::Selected(condition, yes, no) => ResidencyNormalization {
+                    condition: ptr::from_mut(condition.as_mut()).cast(),
+                    yes: ptr::from_mut(yes.as_mut()).cast(),
+                    no: ptr::from_mut(no.as_mut()).cast(),
+                    origins: ptr::null_mut(),
+                },
+                Residency::Origins(origins) => ResidencyNormalization {
+                    origins: ptr::from_mut(origins).cast(),
+                    ..Default::default()
+                },
+            }
+        }
+
+        unsafe extern "C" fn normalize_residency_condition(normal: Context, condition: Context) {
+            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
+            let condition = unsafe { &mut *condition.cast::<Condition>() };
+            *condition = normal.condition(condition);
+        }
+
+        struct OriginNormalization<'a, Proof> {
+            input: std::collections::btree_set::IntoIter<Origin<Output<Proof>>>,
+            output: &'a mut BTreeSet<Origin<Output<Proof>>>,
+            current: Option<Origin<Output<Proof>>>,
+        }
+
+        impl<Proof: Encode> OriginNormalization<'_, Proof> {
+            unsafe extern "C" fn next(cursor: Context) -> ResidencyNormalizationOrigin {
+                let state = unsafe { &mut *cursor.cast::<Self>() };
+                let Some(origin) = state.input.next() else {
+                    return ResidencyNormalizationOrigin { model: Default::default(), present: 0 };
+                };
+                let model = match state.current.insert(origin) {
+                    Origin::Output(output) => ResidencyNormalizationModel {
+                        arguments: ptr::from_mut(&mut output.arguments).cast(),
+                        bindings: ptr::from_mut(&mut output.bindings).cast(),
+                    },
+                    _ => ResidencyNormalizationModel::default(),
+                };
+                ResidencyNormalizationOrigin { model, present: 1 }
+            }
+
+            unsafe extern "C" fn publish(cursor: Context) {
+                let state = unsafe { &mut *cursor.cast::<Self>() };
+                // B publishes each returned item after changing its ordered key.
+                state.output.insert(state.current.take().unwrap());
+            }
+        }
+
+        unsafe extern "C" fn normalize_residency_origin_set<Proof: Clone + Encode + NormalizeContract>(normal: Context, origins: Context) {
+            let output = unsafe { &mut *origins.cast::<BTreeSet<Origin<Output<Proof>>>>() };
+            let mut state = OriginNormalization { input: std::mem::take(output).into_iter(), output, current: None };
+            unsafe {
+                normalize_residency_origins(normal, ptr::from_mut(&mut state).cast(),
+                    OriginNormalization::<Proof>::next, OriginNormalization::<Proof>::publish, residency_normalization::<Proof>());
+            }
+        }
+
+        unsafe extern "C" fn normalize_residency_argument_map<Proof: Clone + Encode + NormalizeContract>(normal: Context, arguments: Context) {
+            let arguments = unsafe { &mut *arguments.cast::<SharedArguments<Proof>>() };
+            let mut entries = Arc::make_mut(arguments).values_mut();
+            unsafe {
+                normalize_residency_arguments(normal, ptr::from_mut(&mut entries).cast(),
+                    next_residency_argument::<Proof>, residency_normalization::<Proof>());
+            }
+        }
+
+        unsafe extern "C" fn next_residency_argument<Proof>(cursor: Context) -> Context {
+            let cursor = unsafe { &mut *cursor.cast::<std::collections::btree_map::ValuesMut<'_, Input, Residency<Output<Proof>>>>() };
+            cursor.next().map_or(ptr::null_mut(), |value| ptr::from_mut(value).cast())
+        }
+
+        unsafe extern "C" fn normalize_residency_binding_map<Proof: Clone + Encode + NormalizeContract>(normal: Context, bindings: Context) {
+            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
+            let bindings = unsafe { &mut *bindings.cast::<BTreeMap<ValueIdentity, Proof>>() };
+            for proof in bindings.values_mut() { proof.normalize_contract(normal); }
+        }
+
+        unsafe extern "C" fn normalize_residency_clause(normal: Context, clause: Context) {
+            let normal = unsafe { &mut *normal.cast::<Normalizer>() };
+            let clause = unsafe { &mut *clause.cast::<Clause>() };
+            *clause = normal.clause(clause);
+        }
+
         use super::{Input, OutputKind, Part, Requirements, read_requirements, write_requirements};
         use crate::{
             codec::{Encode, ReadStatus, contracts::{self, Address, Bytes, Native, Read, Slot, Write, read_optional}},

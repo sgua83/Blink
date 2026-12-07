@@ -1215,7 +1215,8 @@ impl MetadataOutput {
     unsafe extern "C" fn binding(context: *mut c_void, item: MetadataReadBinding, same_producer: u32) -> u32 {
         let output = unsafe { &mut *context.cast::<Self>() };
         match read_text(item.name).and_then(|name| {
-            let bytes = crate::check::read_function_contract(unsafe { item.value.borrowed() }, same_producer != 0)?;
+            let input = unsafe { item.value.borrowed() };
+            let bytes = crate::codec::contracts::compiled_function::read_function_contract(input, same_producer != 0)?;
             Ok((name, bytes))
         }) {
             Ok((name, bytes)) => { output.bindings.insert(name, bytes); 1 }

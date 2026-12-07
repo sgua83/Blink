@@ -26,7 +26,7 @@ pub(crate) mod external;
 #[path = "check/native_function/contract.rs"]
 mod compiled_contract;
 use compiled_contract::Contract as NativeContract;
-pub(crate) use compiled_contract::{ContractBuild, compiled_task_signature, read_function_contract};
+pub(crate) use compiled_contract::{ContractBuild, compiled_task_signature};
 mod native_function;
 mod residency;
 pub(crate) use native_function::{

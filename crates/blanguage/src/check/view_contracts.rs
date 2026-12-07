@@ -147,23 +147,6 @@ pub(super) type PositionAccess = CompiledPositionAccess<bounds::Proof>;
 pub(super) type Access<Path = bounds::Condition> = CompiledAccess<Borrow, PositionAccess, address::Initialization, Path>;
 
 impl<Path> Access<Path> {
-    pub(super) fn replace_when<T>(self, when: T) -> (Access<T>, Path) {
-        match self {
-            Self::Resource { resources, borrows, kind, when: original } =>
-                (Access::Resource { resources, borrows, kind, when }, original),
-            Self::Position { borrows, position, when: original } =>
-                (Access::Position { borrows, position, when }, original),
-            Self::Memory { borrows, access, when: original } =>
-                (Access::Memory { borrows, access, when }, original),
-            Self::Dataset { borrows, index, access, atomic, when: original } =>
-                (Access::Dataset { borrows, index, access, atomic, when }, original),
-            Self::Initialized { borrows, initialized, when: original } =>
-                (Access::Initialized { borrows, initialized, when }, original),
-            Self::Stored { borrows, word, value, when: original } =>
-                (Access::Stored { borrows, word, value, when }, original),
-        }
-    }
-
     fn accessed(&self)->Option<(&Borrow,&Path,super::Access)> {
         match self {
             Self::Position{borrows,when,position}=>{

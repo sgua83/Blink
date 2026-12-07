@@ -247,6 +247,9 @@ unsafe impl ProofColumnElement for Domains { const NATIVE_KIND: Option<Kind> = S
 
 pub(crate) type ProofDomains = ProofColumn<Domains>;
 
+unsafe impl<Storage> ProofColumnElement for Option<Identity<Storage>>
+where Storage: ProofView + crate::codec::contracts::addresses::PublicAddressStorage {}
+
 pub(crate) trait ProofView: ProofColumnElement {
     fn has_compiled_sources(&self) -> bool;
 }
@@ -486,6 +489,32 @@ impl Normalizer {
                 ProofBorrowSpan::of(&mut proof.addresses), self, host,
             )
         };
+    }
+}
+
+impl<View, OptionalAddress> PartialEq for ProofRecord<View, OptionalAddress>
+where
+    View: ProofColumnElement + PartialEq,
+    OptionalAddress: ProofColumnElement + PartialEq,
+{
+    fn eq(&self,other:&Self)->bool {
+        // The existing Condition equality owns canonical node identity.
+        self.origins==other.origins && self.conditions==other.conditions
+            && self.ranges.iter().map(|range|&range.0).eq(other.ranges.iter().map(|range|&range.0))
+            && self.nonzero==other.nonzero && self.domains==other.domains
+            && self.views==other.views && self.addresses==other.addresses
+    }
+}
+impl<View, OptionalAddress> Eq for ProofRecord<View, OptionalAddress>
+where
+    View: ProofColumnElement + Eq,
+    OptionalAddress: ProofColumnElement + Eq,
+{}
+
+impl<B: ProofView + NormalizeContract> NormalizeContract for ProofRecord<B, Option<Identity<B>>>
+where Option<Identity<B>>: ProofColumnElement {
+    fn normalize_contract(&mut self, normal: &mut Normalizer) {
+        normal.proof(self);
     }
 }
 
