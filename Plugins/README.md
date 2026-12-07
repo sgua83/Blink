@@ -35,7 +35,7 @@ BCoff provides a B interface and a Windows x64 module archive. It reads bytes ow
 
 Each Vulkan package ships B headers, a B module archive and a native host archive assembled from the same compiled modules. BRuntime consumes the host archives through its package manifest.
 
-A module source entry can declare its intermediate object filename with `object`. When BRuntime uses that module's native host archive, release assembly takes the named object's code from the owning package and removes the corresponding members from the runtime archive.
+A module source entry can declare its intermediate object filename with `object`. Release assembly passes the named objects from the compiler's intermediate output directory into the owning package's archives and removes the corresponding members from BRuntime. A standalone package build compiles the declared B sources before assembling its archives.
 
 ## Standard library
 
