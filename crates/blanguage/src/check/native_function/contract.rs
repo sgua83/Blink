@@ -4,35 +4,19 @@
 use super::{Value, address, application, bounds, owned_values, prefix, residency, returns::Returned,
     view, view_contracts};
 use crate::{
-    ast::{ContractKind, ContractPredicate, Target},
-    codec::contracts::resources::Input as ResourceInput,
     compiled_facts::ValueIdentity,
+    frontend::declarations::Directory,
+    module::{ContractDefinitions, ContractSlot, ModuleContract, ModuleInterface},
     ir::{CallParameter, CallParameterKind, Reg, Ty},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{cell::UnsafeCell, collections::{BTreeMap, BTreeSet}, sync::{Arc, OnceLock}};
 
 pub(super) mod domain {
     pub(crate) use crate::codec::contracts::domain::Output;
     pub(crate) type Interface = crate::codec::contracts::domain::Interface<super::bounds::Proof>;
 }
 
-#[derive(Clone)]
-pub(crate) struct Contract {
-    pub(super) parameters: Vec<CallParameter>,
-    pub(super) result: Option<Ty>,
-    pub(super) inputs: Vec<Reg>,
-    pub(super) element_inputs:BTreeMap<ResourceInput,(usize,usize)>,
-    pub(super) returned: Option<Returned>,
-    pub(super) written: Vec<Option<Returned>>,
-    pub(super) requires: BTreeSet<(ContractKind, ContractPredicate)>,
-    pub(super) target: Target,
-    pub(super) frame: bool,
-    pub(super) fallible: bool,
-    pub(super) domain: Option<domain::Interface>,
-    pub(super) residency: residency::Contract,
-    pub(super) view_access:Option<BTreeSet<view_contracts::Access>>,
-    pub(super) initialization:Option<Vec<address::Initialization>>,
-}
+pub(crate) type Contract = crate::codec::contracts::function::Contract<Returned, bounds::Proof, view_contracts::Access, address::Initialization>;
 
 #[derive(Default)]
 #[repr(C)]
@@ -525,218 +509,82 @@ pub(crate) fn compiled_task_signature(bytes:&[u8]) -> std::result::Result<(Vec<C
     Ok((contract.parameters,contract.result,contract.fallible))
 }
 
-// Physical construction for the original public contract wire.
-crate::codec::contracts::codec!(Contract);
-
-const _: () = {
-    use crate::codec::ReadStatus;
-    use crate::codec::contracts::{
-        self, Bytes, Native, Read as ReadCallback, Slot, Write as WriteCallback,
-    };
-
-    #[repr(C)]
-    struct Fields {
-        parameters: Slot,
-        result: Slot,
-        element_inputs: Slot,
-        returned: Slot,
-        written: Slot,
-        requires: Slot,
-        domain: Slot,
-        residency: Slot,
-        view_access: Slot,
-        initialization: Slot,
+impl crate::codec::Encode for Contract {
+    fn encode(&self, writer: &mut crate::codec::Writer) {
+        encode(self, writer);
     }
+}
 
-    #[repr(C)]
-    struct Registers {
-        values: *const Reg,
-        count: usize,
-    }
+pub(crate) struct ContractBuild {
+    pub(crate) contract: ModuleContract,
+    encodings: Vec<ContractEncoding>,
+}
 
-    #[repr(C)]
-    struct InputRegisters {
-        owner: Slot,
-        count: usize,
-    }
+struct ContractEncoding {
+    value: UnsafeCell<Option<Contract>>,
+    output: ContractSlot,
+}
 
-    #[repr(C)]
-    struct Entry {
-        target: Target,
-        frame: u8,
-        fallible: u8,
-    }
+// The build graph hands each contract input to a single encoder.
+unsafe impl Sync for ContractEncoding {}
 
-    #[repr(C)]
-    struct Writer {
-        parameters: WriteCallback,
-        result: WriteCallback,
-        element_inputs: WriteCallback,
-        returned: WriteCallback,
-        written: WriteCallback,
-        requires: WriteCallback,
-        domain: WriteCallback,
-        residency: WriteCallback,
-        view_access: WriteCallback,
-        initialization: WriteCallback,
-    }
-
-    #[repr(C)]
-    struct Reader {
-        parameters: ReadCallback,
-        result: ReadCallback,
-        element_inputs: ReadCallback,
-        returned: ReadCallback,
-        written: ReadCallback,
-        requires: ReadCallback,
-        domain: ReadCallback,
-        residency: ReadCallback,
-        view_access: ReadCallback,
-        initialization: ReadCallback,
-        reserve_inputs: unsafe extern "C" fn(Slot, usize) -> *mut Reg,
-    }
-
-    type Append = unsafe extern "C" fn(Slot, *const u8, usize);
-
-    unsafe extern "C" fn reserve_inputs(output: Slot, count: usize) -> *mut Reg {
-        let registers = unsafe { &mut *output.cast::<Vec<Reg>>() };
-        registers.reserve_exact(count);
-        registers.as_mut_ptr()
-    }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.contract_codec::contract_write_ordinary_contract"]
-        fn write(output: Slot, fields: Fields, inputs: Registers, entry: Entry, host: Writer, append: Append);
-
-        #[link_name = "bootstrap.contract_codec::contract_read_ordinary_contract"]
-        fn read(
-            context: Slot, input: Bytes, position: *mut usize, fields: Fields,
-            registrations: &mut InputRegisters, entry: &mut Entry, host: Reader,
-        ) -> ReadStatus;
-    }
-
-    impl Contract {
-        pub(super) unsafe fn write_public(
-            output: *mut crate::codec::Writer,
-            parameters: &Vec<CallParameter>,
-            result: &Option<Ty>,
-            inputs: &[Reg],
-            element_inputs: &BTreeMap<ResourceInput, (usize, usize)>,
-            returned: &Option<Returned>,
-            written: &Vec<Option<Returned>>,
-            requires: &BTreeSet<(ContractKind, ContractPredicate)>,
-            target: &Target,
-            frame: &bool,
-            fallible: &bool,
-            domain: &Option<domain::Interface>,
-            residency: &residency::Contract,
-            view_access: &BTreeSet<view_contracts::Access>,
-            initialization: &Vec<address::Initialization>,
-        ) {
-            unsafe {
-                write(
-                    output.cast(),
-                    Fields {
-                        parameters: contracts::address(parameters).cast_mut(),
-                        result: contracts::address(result).cast_mut(),
-                        element_inputs: contracts::address(element_inputs).cast_mut(),
-                        returned: contracts::address(returned).cast_mut(),
-                        written: contracts::address(written).cast_mut(),
-                        requires: contracts::address(requires).cast_mut(),
-                        domain: contracts::address(domain).cast_mut(),
-                        residency: contracts::address(residency).cast_mut(),
-                        view_access: contracts::address(view_access).cast_mut(),
-                        initialization: contracts::address(initialization).cast_mut(),
-                    },
-                    Registers { values: inputs.as_ptr(), count: inputs.len() },
-                    Entry { target: *target, frame: u8::from(*frame), fallible: u8::from(*fallible) },
-                    Writer {
-                        parameters: contracts::write_value::<Vec<CallParameter>>,
-                        result: contracts::write_value::<Option<Ty>>,
-                        element_inputs: contracts::write_value::<BTreeMap<ResourceInput, (usize, usize)>>,
-                        returned: contracts::write_value::<Option<Returned>>,
-                        written: contracts::write_value::<Vec<Option<Returned>>>,
-                        requires: contracts::write_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
-                        domain: contracts::write_value::<Option<domain::Interface>>,
-                        residency: contracts::write_value::<residency::Contract>,
-                        view_access: contracts::write_value::<BTreeSet<view_contracts::Access>>,
-                        initialization: contracts::write_value::<Vec<address::Initialization>>,
-                    },
-                    contracts::append,
-                )
-            }
+impl ContractBuild {
+    pub(in crate::check) fn new(
+        name: String,
+        interface: ModuleInterface,
+        mut imported: BTreeMap<String, Vec<u8>>,
+        imports: BTreeMap<String, Contract>,
+        exports: BTreeMap<String, Option<Contract>>,
+    ) -> Self {
+        let mut import_slots = Directory::default();
+        let mut export_slots = Directory::default();
+        let mut encodings = Vec::new();
+        for (name, contract) in imports {
+            imported.remove(&name);
+            let output = Arc::new(OnceLock::new());
+            import_slots.insert(&name, output.clone());
+            encodings.push(ContractEncoding { value: UnsafeCell::new(Some(contract)), output });
         }
-    }
-
-    impl Native for Contract {
-        fn empty() -> Self {
-            Self {
-                parameters: <Vec<CallParameter> as Native>::empty(),
-                result: <Option<Ty> as Native>::empty(),
-                inputs: <Vec<Reg> as Native>::empty(),
-                element_inputs: <BTreeMap<ResourceInput, (usize, usize)> as Native>::empty(),
-                returned: <Option<Returned> as Native>::empty(),
-                written: <Vec<Option<Returned>> as Native>::empty(),
-                requires: <BTreeSet<(ContractKind, ContractPredicate)> as Native>::empty(),
-                target: <Target as Native>::empty(),
-                frame: <bool as Native>::empty(),
-                fallible: <bool as Native>::empty(),
-                domain: <Option<domain::Interface> as Native>::empty(),
-                residency: <residency::Contract as Native>::empty(),
-                view_access: Some(<BTreeSet<view_contracts::Access> as Native>::empty()),
-                initialization: Some(<Vec<address::Initialization> as Native>::empty()),
-            }
+        for (name, bytes) in imported {
+            import_slots.insert(&name, Arc::new(OnceLock::from(bytes)));
         }
-        unsafe fn write(&self, output: Slot) {
-            unsafe { encode(self, &mut *output.cast::<crate::codec::Writer>()) }
-        }
-
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let mut decoded = Self::empty();
-            let mut inputs = InputRegisters { owner: contracts::slot(&mut decoded.inputs), count: 0 };
-            let mut entry = Entry { target: Target::Compute, frame: 0, fallible: 0 };
-            let (input, position) = unsafe { contracts::input(context) };
-            let status = unsafe {
-                read(
-                    context, input, position,
-                    Fields {
-                        parameters: contracts::slot(&mut decoded.parameters),
-                        result: contracts::slot(&mut decoded.result),
-                        element_inputs: contracts::slot(&mut decoded.element_inputs),
-                        returned: contracts::slot(&mut decoded.returned),
-                        written: contracts::slot(&mut decoded.written),
-                        requires: contracts::slot(&mut decoded.requires),
-                        domain: contracts::slot(&mut decoded.domain),
-                        residency: contracts::slot(&mut decoded.residency),
-                        view_access: contracts::slot(decoded.view_access.as_mut().unwrap()),
-                        initialization: contracts::slot(decoded.initialization.as_mut().unwrap()),
-                    },
-                    &mut inputs,
-                    &mut entry,
-                    Reader {
-                        parameters: contracts::read_value::<Vec<CallParameter>>,
-                        result: contracts::read_value::<Option<Ty>>,
-                        element_inputs: contracts::read_value::<BTreeMap<ResourceInput, (usize, usize)>>,
-                        returned: contracts::read_value::<Option<Returned>>,
-                        written: contracts::read_value::<Vec<Option<Returned>>>,
-                        requires: contracts::read_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
-                        domain: contracts::read_value::<Option<domain::Interface>>,
-                        residency: contracts::read_value::<residency::Contract>,
-                        view_access: contracts::read_value::<BTreeSet<view_contracts::Access>>,
-                        initialization: contracts::read_value::<Vec<address::Initialization>>,
-                        reserve_inputs,
-                    },
-                )
+        for (name, contract) in exports {
+            let output = if let Some(contract) = contract {
+                let output = Arc::new(OnceLock::new());
+                encodings.push(ContractEncoding { value: UnsafeCell::new(Some(contract)), output: output.clone() });
+                output
+            } else {
+                Arc::new(OnceLock::from(Vec::new()))
             };
-            if status == ReadStatus::Success {
-                // The B reader fills exactly these registers before publishing the count.
-                unsafe { decoded.inputs.set_len(inputs.count) };
-                decoded.target = entry.target;
-                decoded.frame = entry.frame != 0;
-                decoded.fallible = entry.fallible != 0;
-                *output = decoded;
-            }
-            status
+            export_slots.insert(&name, output);
+        }
+        Self {
+            contract: ModuleContract {
+                name, header: interface.header, requirements: interface.requirements,
+                definitions: Arc::new(ContractDefinitions { imports: import_slots.publish(), exports: export_slots.publish() }),
+            },
+            encodings,
         }
     }
-};
+
+    pub(crate) fn len(&self) -> usize { self.encodings.len() }
+
+    pub(crate) unsafe fn encode(&self, index: usize) {
+        use crate::codec::Encode;
+        let encoding = &self.encodings[index];
+        let value = unsafe { (&mut *encoding.value.get()).take().unwrap() };
+        encoding.output.get_or_init(|| value.bytes());
+    }
+
+    pub(crate) fn finish(&self, worker: &crate::compiler::Worker) -> std::io::Result<()> {
+        // The direct build lends these same disjoint slots to its original worker batch.
+        crate::parallel::try_map(worker, 0..self.len(), |_| (), |_, index| {
+            unsafe { self.encode(index) };
+            Ok::<_, std::convert::Infallible>(())
+        }).map_err(|error| match error {
+            crate::parallel::Error::Resource(error) => error,
+            crate::parallel::Error::Work(error) => match error {},
+        })?;
+        Ok(())
+    }
+}
