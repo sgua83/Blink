@@ -15,7 +15,8 @@
           "source": "blink/windows/memory.h"
         },
         {
-          "source": "blink/windows/native_rows.b"
+          "source": "blink/windows/native_rows.b",
+          "object": "blink_compiler_native_rows.obj"
         }
       ]
     },

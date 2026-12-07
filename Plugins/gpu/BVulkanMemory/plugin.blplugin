@@ -17,10 +17,12 @@
       ],
       "inputs": [
         {
-          "source": "blink/windows/vulkan_buffers.b"
+          "source": "blink/windows/vulkan_buffers.b",
+          "object": "blink_compiler_vulkan_buffers.obj"
         },
         {
-          "source": "blink/windows/vulkan_images.b"
+          "source": "blink/windows/vulkan_images.b",
+          "object": "blink_compiler_vulkan_images.obj"
         }
       ]
     },

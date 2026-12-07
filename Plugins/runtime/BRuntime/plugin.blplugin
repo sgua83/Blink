@@ -45,6 +45,10 @@
         {
           "name": "BNativeImage",
           "version": "1.0"
+        },
+        {
+          "name": "BNativeError",
+          "version": "1.0"
         }
       ]
     },

@@ -21,16 +21,20 @@
       ],
       "inputs": [
         {
-          "source": "blink/windows/vulkan_commands.b"
+          "source": "blink/windows/vulkan_commands.b",
+          "object": "blink_compiler_vulkan_commands.obj"
         },
         {
-          "source": "blink/windows/vulkan_fence.b"
+          "source": "blink/windows/vulkan_fence.b",
+          "object": "blink_compiler_vulkan_fence.obj"
         },
         {
-          "source": "blink/windows/vulkan_query.b"
+          "source": "blink/windows/vulkan_query.b",
+          "object": "blink_compiler_vulkan_query.obj"
         },
         {
-          "source": "blink/windows/gpu_dependencies.b"
+          "source": "blink/windows/gpu_dependencies.b",
+          "object": "blink_compiler_gpu_dependencies.obj"
         }
       ]
     },

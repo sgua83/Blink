@@ -17,13 +17,16 @@
       ],
       "inputs": [
         {
-          "source": "blink/windows/vulkan_instances.b"
+          "source": "blink/windows/vulkan_instances.b",
+          "object": "blink_compiler_vulkan_instances.obj"
         },
         {
-          "source": "blink/windows/vulkan_device_admission.b"
+          "source": "blink/windows/vulkan_device_admission.b",
+          "object": "blink_compiler_vulkan_device_admission.obj"
         },
         {
-          "source": "blink/windows/vulkan_logical_devices.b"
+          "source": "blink/windows/vulkan_logical_devices.b",
+          "object": "blink_compiler_vulkan_logical_devices.obj"
         }
       ]
     },

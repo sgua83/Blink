@@ -20,6 +20,7 @@ Plugin names start with `B`. The declaration, installation directory, and depend
 | [BCoff](native/BCoff/plugin.blplugin) | Reads Windows x64 COFF sections, symbols and relocations, and applies supported relocations |
 | [BNativeImage](native/BNativeImage/plugin.blplugin) | Maps Windows x64 code, relocates it, manages unwind tables and native-library references, and releases loaded images |
 | [BNativeDebug](native/BNativeDebug/plugin.blplugin) | Windows debug events, thread context snapshots, and native stack walking |
+| [BNativeError](native/BNativeError/plugin.blplugin) | Owns native execution error messages and records which resource positions were consumed |
 
 BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
 
@@ -33,6 +34,8 @@ BCoff provides a B interface and a Windows x64 module archive. It reads bytes ow
 | [BVulkanSubmission](gpu/BVulkanSubmission/plugin.blplugin) | Vulkan command recording, submission dependencies, fences, and timestamps | BMemory, BVulkanPipeline |
 
 Each Vulkan package ships B headers, a B module archive and a native host archive assembled from the same compiled modules. BRuntime consumes the host archives through its package manifest.
+
+A module source entry can declare its intermediate object filename with `object`. When BRuntime uses that module's native host archive, release assembly takes the named object's code from the owning package and removes the corresponding members from the runtime archive.
 
 ## Standard library
 

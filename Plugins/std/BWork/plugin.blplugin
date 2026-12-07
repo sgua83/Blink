@@ -21,7 +21,8 @@
       ],
       "inputs": [
         {
-          "source": "blink/windows/work.b"
+          "source": "blink/windows/work.b",
+          "object": "blink_compiler_cpu_work.obj"
         }
       ]
     },

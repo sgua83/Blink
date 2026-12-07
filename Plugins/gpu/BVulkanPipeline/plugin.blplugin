@@ -17,10 +17,12 @@
       ],
       "inputs": [
         {
-          "source": "blink/windows/vulkan_descriptors.b"
+          "source": "blink/windows/vulkan_descriptors.b",
+          "object": "blink_compiler_vulkan_descriptors.obj"
         },
         {
-          "source": "blink/windows/vulkan_pipelines.b"
+          "source": "blink/windows/vulkan_pipelines.b",
+          "object": "blink_compiler_vulkan_pipelines.obj"
         }
       ]
     },

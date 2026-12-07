@@ -12,7 +12,8 @@
       "requires": [],
       "inputs": [
         {
-          "source": "blink/windows/coff.b"
+          "source": "blink/windows/coff.b",
+          "object": "blink_compiler_coff_read.obj"
         }
       ]
     },

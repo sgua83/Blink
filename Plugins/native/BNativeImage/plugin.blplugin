@@ -21,7 +21,8 @@
       ],
       "inputs": [
         {
-          "source": "blink/windows/cpu_image.b"
+          "source": "blink/windows/cpu_image.b",
+          "object": "blink_compiler_cpu_image.obj"
         }
       ]
     },
