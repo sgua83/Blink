@@ -780,7 +780,7 @@ pub(crate) use {native_impl,native_codecs,projected_record};
 #[cfg(feature = "linker")]
 pub(crate) mod results {
     use super::{self as contracts, Address, Bytes, Native, Read, ReadStatus, Slot, Write};
-    use crate::ir::{Bits, Reg, Ty};
+    use crate::{ast::Access, compiled_facts::conditions::Condition, ir::{Bits, Reg, Ty}};
     use std::mem::MaybeUninit;
 
     #[derive(Clone)]
@@ -807,29 +807,255 @@ pub(crate) mod results {
     // B reads and writes the tag and the boxed payload in their original layout.
     #[derive(Clone)]
     #[repr(C, u32)]
-    pub(crate) enum Returned<Proof, Dataset, Owner, Place> {
+    pub(crate) enum Returned<Proof, Owner, Place, Residency, Prefixes, Position> {
         Unit = 0,
         Value(Box<Value<Proof>>) = 1,
-        Dataset(Box<Dataset>) = 2,
-        OwnedValue(Box<OwnedValue<Proof, Dataset, Owner, Place>>) = 3,
+        Dataset(Box<Data<Proof, Owner, Place, Residency, Prefixes, Position>>) = 2,
+        OwnedValue(Box<OwnedValue<Proof, Owner, Place, Residency, Prefixes, Position>>) = 3,
     }
 
     #[derive(Clone)]
-    pub(crate) struct OwnedValue<Proof, Dataset, Owner, Place> {
+    pub(crate) struct OwnedValue<Proof, Owner, Place, Residency, Prefixes, Position> {
         pub(crate) value: Value<Proof>,
-        pub(crate) payloads: Vec<Option<Box<Returned<Proof, Dataset, Owner, Place>>>>,
+        pub(crate) payloads: Vec<Option<Box<Returned<Proof, Owner, Place, Residency, Prefixes, Position>>>>,
         pub(crate) ownership: Owner,
         pub(crate) place: Option<Place>,
         pub(crate) declaration: usize,
     }
 
-    crate::codec::contracts::projected_record!(@ [(Proof: Native, Dataset: Native, Owner: Native, Place)],
-        OwnedValue<Proof, Dataset, Owner, Place>,
+    crate::codec::contracts::projected_record!(@ [(Proof: Native, Owner: Native, Place, Residency: Native, Prefixes: Native, Position)],
+        OwnedValue<Proof, Owner, Place, Residency, Prefixes, Position>,
         "bootstrap.contract_codec::contract_write_owned_value_payload", "bootstrap.contract_codec::contract_read_owned_value_payload", {
             value: Value<Proof>,
-            payloads: Vec<Option<Box<Returned<Proof, Dataset, Owner, Place>>>>,
+            payloads: Vec<Option<Box<Returned<Proof, Owner, Place, Residency, Prefixes, Position>>>>,
             ownership: Owner,
         }, { place: None, declaration: 0 });
+
+    #[derive(Clone)]
+    pub(crate) struct Data<Proof, Owner, Place, Residency, Prefixes, Position> {
+        // Frame-owned storage has a u32 handle. An invocation borrow has its actual u64 address.
+        pub(crate) root: Value<Proof>,
+        pub(crate) place: Option<Place>,
+        pub(crate) initialization: Option<Position>,
+        pub(crate) ty: Ty,
+        pub(crate) length: Value<Proof>,
+        pub(crate) ownership: Owner,
+        pub(crate) access: Access,
+        pub(crate) count: Option<u32>,
+        pub(crate) residency: Residency,
+        pub(crate) layout: DataLayout<Proof>,
+        pub(crate) elements: ElementFacts<Returned<Proof, Owner, Place, Residency, Prefixes, Position>>,
+        pub(crate) prefixes: Prefixes,
+    }
+
+    crate::codec::contracts::projected_record!(@ [(Proof: Native, Owner: Native, Place, Residency: Native, Prefixes: Native, Position)],
+        Data<Proof, Owner, Place, Residency, Prefixes, Position>,
+        "bootstrap.contract_codec::contract_write_data_payload", "bootstrap.contract_codec::contract_read_data_payload", {
+            root: Value<Proof>,
+            ty: Ty,
+            length: Value<Proof>,
+            ownership: Owner,
+            access: Access,
+            count: Option<u32>,
+            residency: Residency,
+            layout: DataLayout<Proof>,
+            elements: ElementFacts<Returned<Proof, Owner, Place, Residency, Prefixes, Position>>,
+            prefixes: Prefixes,
+        }, { place: None, initialization: None });
+
+    // Element facts describe the dataset's values. Storage and lifetime stay with Data.
+    #[derive(Clone, Default)]
+    pub(crate) enum ElementFacts<Result> {
+        #[default]
+        Unknown,
+        Input(Condition),
+        Known(Box<Result>),
+        Cleanup(Condition),
+        Common(Box<ElementFacts<Result>>, Box<ElementFacts<Result>>),
+        Selected(Box<Condition>, Box<ElementFacts<Result>>, Box<ElementFacts<Result>>),
+    }
+
+    #[repr(u32)]
+    #[derive(Clone, Copy)]
+    enum ElementFactsKind { Unknown, Known, Cleanup, Common, Selected, Input }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ElementFactsFields {
+        result: Slot,
+        when: Slot,
+        first: Slot,
+        second: Slot,
+    }
+
+    #[repr(C)]
+    struct ElementFactsWriter { result: Write, when: Write, child: Write }
+
+    #[repr(C)]
+    struct ElementFactsReader { result: Read, when: Read, child: Read }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.contract_codec::contract_write_element_facts"]
+        fn write_element_facts(output: Slot, kind: ElementFactsKind, fields: ElementFactsFields,
+            host: ElementFactsWriter, append: unsafe extern "C" fn(Slot, *const u8, usize));
+        #[link_name = "bootstrap.contract_codec::contract_read_element_facts"]
+        fn read_element_facts(input: Bytes, position: *mut usize, context: Slot, fields: ElementFactsFields,
+            host: ElementFactsReader, kind: &mut ElementFactsKind) -> ReadStatus;
+    }
+
+    unsafe extern "C" fn read_optional<T: Native>(context: Slot, output: Slot) -> ReadStatus {
+        let mut value = T::empty();
+        let status = unsafe { T::read(context, &mut value) };
+        if status == ReadStatus::Success {
+            unsafe { *output.cast::<Option<T>>() = Some(value) };
+        }
+        status
+    }
+
+    impl<Result: Native> Native for ElementFacts<Result> {
+        fn empty() -> Self { Self::Unknown }
+
+        unsafe fn write(&self, output: Slot) {
+            let mut fields = ElementFactsFields::default();
+            let kind = match self {
+                Self::Unknown => ElementFactsKind::Unknown,
+                Self::Known(value) => {
+                    fields.result = contracts::address(value.as_ref()).cast_mut();
+                    ElementFactsKind::Known
+                }
+                Self::Cleanup(when) => {
+                    fields.when = contracts::address(when).cast_mut();
+                    ElementFactsKind::Cleanup
+                }
+                Self::Common(first, second) => {
+                    fields.first = contracts::address(first.as_ref()).cast_mut();
+                    fields.second = contracts::address(second.as_ref()).cast_mut();
+                    ElementFactsKind::Common
+                }
+                Self::Selected(when, first, second) => {
+                    fields.when = contracts::address(when.as_ref()).cast_mut();
+                    fields.first = contracts::address(first.as_ref()).cast_mut();
+                    fields.second = contracts::address(second.as_ref()).cast_mut();
+                    ElementFactsKind::Selected
+                }
+                Self::Input(when) => {
+                    fields.when = contracts::address(when).cast_mut();
+                    ElementFactsKind::Input
+                }
+            };
+            let host = ElementFactsWriter {
+                result: contracts::write_value::<Result>,
+                when: contracts::write_value::<Condition>,
+                child: contracts::write_value::<Self>,
+            };
+            unsafe { write_element_facts(output, kind, fields, host, contracts::append) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let (input, position) = unsafe { contracts::input(context) };
+            let mut result = None::<Box<Result>>;
+            let mut when = None::<Condition>;
+            let mut first = None::<Box<Self>>;
+            let mut second = None::<Box<Self>>;
+            let fields = ElementFactsFields {
+                result: contracts::slot(&mut result),
+                when: contracts::slot(&mut when),
+                first: contracts::slot(&mut first),
+                second: contracts::slot(&mut second),
+            };
+            let host = ElementFactsReader {
+                result: read_optional::<Box<Result>>,
+                when: read_optional::<Condition>,
+                child: read_optional::<Box<Self>>,
+            };
+            let mut kind = ElementFactsKind::Unknown;
+            let status = unsafe { read_element_facts(input, position, context, fields, host, &mut kind) };
+            if status == ReadStatus::Success {
+                *output = match kind {
+                    ElementFactsKind::Unknown => Self::Unknown,
+                    ElementFactsKind::Known => Self::Known(result.unwrap()),
+                    ElementFactsKind::Cleanup => Self::Cleanup(when.unwrap()),
+                    ElementFactsKind::Common => Self::Common(first.unwrap(), second.unwrap()),
+                    ElementFactsKind::Selected => Self::Selected(Box::new(when.unwrap()), first.unwrap(), second.unwrap()),
+                    ElementFactsKind::Input => Self::Input(when.unwrap()),
+                };
+            }
+            status
+        }
+    }
+
+    crate::codec::contracts::native_codecs!([Result], ElementFacts<Result>);
+
+    #[derive(Clone)]
+    pub(crate) enum DataLayout<Proof> {
+        Declared,
+        Parameter { parameter: usize, stride: Value<Proof>, offset: Value<Proof> },
+    }
+
+    #[repr(u32)]
+    #[derive(Clone, Copy)]
+    enum DataLayoutKind { Declared, Parameter }
+
+    #[repr(C)]
+    struct DataLayoutEntry { kind: DataLayoutKind, parameter: usize }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DataLayoutFields { stride: Slot, offset: Slot }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.contract_codec::contract_write_data_layout"]
+        fn write_data_layout(output: Slot, entry: DataLayoutEntry, fields: DataLayoutFields,
+            value: Write, append: unsafe extern "C" fn(Slot, *const u8, usize));
+        #[link_name = "bootstrap.contract_codec::contract_read_data_layout"]
+        fn read_data_layout(input: Bytes, position: *mut usize, context: Slot, fields: DataLayoutFields,
+            value: Read, entry: &mut DataLayoutEntry) -> ReadStatus;
+    }
+
+    impl<Proof: Native> Native for DataLayout<Proof> {
+        fn empty() -> Self { Self::Declared }
+
+        unsafe fn write(&self, output: Slot) {
+            let (entry, fields) = match self {
+                Self::Declared => (
+                    DataLayoutEntry { kind: DataLayoutKind::Declared, parameter: 0 },
+                    DataLayoutFields::default(),
+                ),
+                Self::Parameter { parameter, stride, offset } => (
+                    DataLayoutEntry { kind: DataLayoutKind::Parameter, parameter: *parameter },
+                    DataLayoutFields {
+                        stride: contracts::address(stride).cast_mut(),
+                        offset: contracts::address(offset).cast_mut(),
+                    },
+                ),
+            };
+            unsafe { write_data_layout(output, entry, fields, contracts::write_value::<Value<Proof>>, contracts::append) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let (input, position) = unsafe { contracts::input(context) };
+            let mut stride = None::<Value<Proof>>;
+            let mut offset = None::<Value<Proof>>;
+            let fields = DataLayoutFields {
+                stride: contracts::slot(&mut stride),
+                offset: contracts::slot(&mut offset),
+            };
+            let mut entry = DataLayoutEntry { kind: DataLayoutKind::Declared, parameter: 0 };
+            let status = unsafe { read_data_layout(input, position, context, fields,
+                read_optional::<Value<Proof>>, &mut entry) };
+            if status == ReadStatus::Success {
+                *output = match entry.kind {
+                    DataLayoutKind::Declared => Self::Declared,
+                    DataLayoutKind::Parameter => Self::Parameter {
+                        parameter: entry.parameter, stride: stride.unwrap(), offset: offset.unwrap(),
+                    },
+                };
+            }
+            status
+        }
+    }
+
+    crate::codec::contracts::native_codecs!([Proof], DataLayout<Proof>);
 
     #[repr(C)]
     struct ReturnedWriter {
@@ -867,14 +1093,14 @@ pub(crate) mod results {
         status
     }
 
-    impl<Proof: Native, Dataset: Native, Owner: Native, Place> Native for Returned<Proof, Dataset, Owner, Place> {
+    impl<Proof: Native, Owner: Native, Place, Residency: Native, Prefixes: Native, Position> Native for Returned<Proof, Owner, Place, Residency, Prefixes, Position> {
         fn empty() -> Self { Self::Unit }
 
         unsafe fn write(&self, output: Slot) {
             let host = ReturnedWriter {
                 value: contracts::write_value::<Value<Proof>>,
-                dataset: contracts::write_value::<Dataset>,
-                owned_value: contracts::write_value::<OwnedValue<Proof, Dataset, Owner, Place>>,
+                dataset: contracts::write_value::<Data<Proof, Owner, Place, Residency, Prefixes, Position>>,
+                owned_value: contracts::write_value::<OwnedValue<Proof, Owner, Place, Residency, Prefixes, Position>>,
             };
             unsafe { write_returned(contracts::address(self), output, host, contracts::append) };
         }
@@ -883,8 +1109,8 @@ pub(crate) mod results {
             let (input, position) = unsafe { contracts::input(context) };
             let host = ReturnedReader {
                 value: read_payload::<Value<Proof>>,
-                dataset: read_payload::<Dataset>,
-                owned_value: read_payload::<OwnedValue<Proof, Dataset, Owner, Place>>,
+                dataset: read_payload::<Data<Proof, Owner, Place, Residency, Prefixes, Position>>,
+                owned_value: read_payload::<OwnedValue<Proof, Owner, Place, Residency, Prefixes, Position>>,
             };
             let mut returned = MaybeUninit::<Self>::uninit();
             let status = unsafe { read_returned(input, position, context, returned.as_mut_ptr().cast(), host) };
@@ -895,8 +1121,8 @@ pub(crate) mod results {
         }
     }
 
-    crate::codec::contracts::native_codecs!([(Proof: Native, Dataset: Native, Owner: Native, Place)],
-        Returned<Proof, Dataset, Owner, Place>);
+    crate::codec::contracts::native_codecs!([(Proof: Native, Owner: Native, Place, Residency: Native, Prefixes: Native, Position)],
+        Returned<Proof, Owner, Place, Residency, Prefixes, Position>);
 
     #[derive(PartialEq, Eq)]
     #[repr(C, u32)]

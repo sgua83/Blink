@@ -73,41 +73,24 @@ struct ContractDataPayloadWriter {cfn<void,address,address> root;cfn<void,addres
 
 struct ContractDataPayloadReader {cfn<ReadStatus,address,address> root;cfn<ReadStatus,address,address> ty;cfn<ReadStatus,address,address> length;cfn<ReadStatus,address,address> ownership;cfn<ReadStatus,address,address> access;cfn<ReadStatus,address,address> count;cfn<ReadStatus,address,address> residency;cfn<ReadStatus,address,address> layout;cfn<ReadStatus,address,address> elements;cfn<ReadStatus,address,address> prefixes;};
 
-struct ContractElementFactsKnownFields {address value;};
+enum ContractElementFactsKind : u32 {
+    Unknown=0; Known=1; Cleanup=2; Common=3; Selected=4; Input=5;
+};
+struct ContractElementFactsFields { address result; address when; address first; address second; };
+struct ContractElementFactsWriter {
+    cfn<void,address,address> result;
+    cfn<void,address,address> when;
+    cfn<void,address,address> child;
+};
+struct ContractElementFactsReader {
+    cfn<ReadStatus,address,address> result;
+    cfn<ReadStatus,address,address> when;
+    cfn<ReadStatus,address,address> child;
+};
 
-struct ContractElementFactsKnownWriter {cfn<void,address,address> value;};
-
-struct ContractElementFactsKnownReader {cfn<ReadStatus,address,address> value;};
-
-struct ContractElementFactsCleanupFields {address when;};
-
-struct ContractElementFactsCleanupWriter {cfn<void,address,address> when;};
-
-struct ContractElementFactsCleanupReader {cfn<ReadStatus,address,address> when;};
-
-struct ContractElementFactsCommonFields {address a;address b;};
-
-struct ContractElementFactsCommonWriter {cfn<void,address,address> a;cfn<void,address,address> b;};
-
-struct ContractElementFactsCommonReader {cfn<ReadStatus,address,address> a;cfn<ReadStatus,address,address> b;};
-
-struct ContractElementFactsSelectedFields {address when;address a;address b;};
-
-struct ContractElementFactsSelectedWriter {cfn<void,address,address> when;cfn<void,address,address> a;cfn<void,address,address> b;};
-
-struct ContractElementFactsSelectedReader {cfn<ReadStatus,address,address> when;cfn<ReadStatus,address,address> a;cfn<ReadStatus,address,address> b;};
-
-struct ContractElementFactsInputFields {address when;};
-
-struct ContractElementFactsInputWriter {cfn<void,address,address> when;};
-
-struct ContractElementFactsInputReader {cfn<ReadStatus,address,address> when;};
-
-struct ContractDataLayoutParameterFields {address parameter;address stride;address offset;};
-
-struct ContractDataLayoutParameterWriter {cfn<void,address,address> parameter;cfn<void,address,address> stride;cfn<void,address,address> offset;};
-
-struct ContractDataLayoutParameterReader {cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> stride;cfn<ReadStatus,address,address> offset;};
+enum ContractDataLayoutKind : u32 { Declared=0; Parameter=1; };
+struct ContractDataLayoutEntry { ContractDataLayoutKind kind; u64 parameter; };
+struct ContractDataLayoutFields { address stride; address offset; };
 
 // Shared with the C-layout Returned enum used by semantic checking.
 struct ContractReturned { u32 tag; address payload; };
@@ -475,10 +458,6 @@ struct ContractAddressRootVariants{cfn<ReadStatus,address,address> local;cfn<Rea
 
 struct ContractInitializationSourceVariants{cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> task;};
 
-struct ContractElementFactsVariants{cfn<ReadStatus,address,address> unknown;cfn<ReadStatus,address,address> known;cfn<ReadStatus,address,address> cleanup;cfn<ReadStatus,address,address> common;cfn<ReadStatus,address,address> selected;cfn<ReadStatus,address,address> input;};
-
-struct ContractDataLayoutVariants{cfn<ReadStatus,address,address> declared;cfn<ReadStatus,address,address> parameter;};
-
 struct ContractTaskProjectionVariants{cfn<ReadStatus,address,address> returned;cfn<ReadStatus,address,address> writes;cfn<ReadStatus,address,address> places;cfn<ReadStatus,address,address> initialized;};
 
 struct ContractExclusionVariants{cfn<ReadStatus,address,address> resource;cfn<ReadStatus,address,address> ownership;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> view;};
@@ -592,33 +571,13 @@ extern "C" void contract_write_data_payload(address output,ContractDataPayloadFi
 
 extern "C" ReadStatus contract_read_data_payload(address context,ContractDataPayloadFields fields,ContractDataPayloadReader host) on cpu requires nonzero(host.root) requires nonzero(host.ty) requires nonzero(host.length) requires nonzero(host.ownership) requires nonzero(host.access) requires nonzero(host.count) requires nonzero(host.residency) requires nonzero(host.layout) requires nonzero(host.elements) requires nonzero(host.prefixes);
 
-extern "C" void contract_write_element_facts_unknown(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+extern "C" void contract_write_element_facts(address output,ContractElementFactsKind kind,
+    ContractElementFactsFields fields,ContractElementFactsWriter host,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.result) requires nonzero(host.when) requires nonzero(host.child) requires nonzero(append);
 
-extern "C" void contract_write_element_facts_known(address output,ContractElementFactsKnownFields fields,ContractElementFactsKnownWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.value) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_element_facts_known(address context,ContractElementFactsKnownFields fields,ContractElementFactsKnownReader host) on cpu requires nonzero(host.value);
-
-extern "C" void contract_write_element_facts_cleanup(address output,ContractElementFactsCleanupFields fields,ContractElementFactsCleanupWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.when) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_element_facts_cleanup(address context,ContractElementFactsCleanupFields fields,ContractElementFactsCleanupReader host) on cpu requires nonzero(host.when);
-
-extern "C" void contract_write_element_facts_common(address output,ContractElementFactsCommonFields fields,ContractElementFactsCommonWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.a) requires nonzero(host.b) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_element_facts_common(address context,ContractElementFactsCommonFields fields,ContractElementFactsCommonReader host) on cpu requires nonzero(host.a) requires nonzero(host.b);
-
-extern "C" void contract_write_element_facts_selected(address output,ContractElementFactsSelectedFields fields,ContractElementFactsSelectedWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.when) requires nonzero(host.a) requires nonzero(host.b) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_element_facts_selected(address context,ContractElementFactsSelectedFields fields,ContractElementFactsSelectedReader host) on cpu requires nonzero(host.when) requires nonzero(host.a) requires nonzero(host.b);
-
-extern "C" void contract_write_element_facts_input(address output,ContractElementFactsInputFields fields,ContractElementFactsInputWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.when) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_element_facts_input(address context,ContractElementFactsInputFields fields,ContractElementFactsInputReader host) on cpu requires nonzero(host.when);
-
-extern "C" void contract_write_data_layout_declared(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void contract_write_data_layout_parameter(address output,ContractDataLayoutParameterFields fields,ContractDataLayoutParameterWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.parameter) requires nonzero(host.stride) requires nonzero(host.offset) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_data_layout_parameter(address context,ContractDataLayoutParameterFields fields,ContractDataLayoutParameterReader host) on cpu requires nonzero(host.parameter) requires nonzero(host.stride) requires nonzero(host.offset);
+extern "C" void contract_write_data_layout(address output,ContractDataLayoutEntry entry,
+    ContractDataLayoutFields fields,cfn<void,address,address> value,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(value) requires nonzero(append);
 
 extern "C" void contract_write_returned(address source,address output,ContractReturnedWriter host,
     cfn<void,address,address,u64> append) on cpu
@@ -891,9 +850,13 @@ extern "C" ReadStatus contract_read_address_root(Bytes input,inout u64 position,
 
 extern "C" ReadStatus contract_read_initialization_source(Bytes input,inout u64 position,address context,address output,ContractInitializationSourceVariants host) on cpu requires nonzero(host.position) requires nonzero(host.task);
 
-extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position,address context,address output,ContractElementFactsVariants host) on cpu requires nonzero(host.unknown) requires nonzero(host.known) requires nonzero(host.cleanup) requires nonzero(host.common) requires nonzero(host.selected) requires nonzero(host.input);
+extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position,address context,
+    ContractElementFactsFields fields,ContractElementFactsReader host,inout ContractElementFactsKind kind) on cpu
+    requires nonzero(host.result) requires nonzero(host.when) requires nonzero(host.child);
 
-extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,address context,address output,ContractDataLayoutVariants host) on cpu requires nonzero(host.declared) requires nonzero(host.parameter);
+extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,address context,
+    ContractDataLayoutFields fields,cfn<ReadStatus,address,address> value,inout ContractDataLayoutEntry entry) on cpu
+    requires nonzero(value);
 
 extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,address context,address output,
     ContractReturnedReader host) on cpu

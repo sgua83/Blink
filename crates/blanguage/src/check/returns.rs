@@ -4,7 +4,7 @@ mod body;
 mod recursive;
 
 pub(super) type Returned =
-    crate::codec::contracts::results::Returned<bounds::Proof, application::DataPayload, application::Ownership, Place>;
+    crate::codec::contracts::results::Returned<bounds::Proof, application::Ownership, Place, residency::Residency, prefix::Fields, Position>;
 #[derive(Clone)]
 enum Expected {
     Void,

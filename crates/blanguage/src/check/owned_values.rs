@@ -12,7 +12,7 @@ use returns::Returned;
 // 拥有聚合保持原资源树；间接持有其 CPU 元数据，不扩大设备表达式栈帧。
 pub(super) type OwnedValue = Box<OwnedValuePayload>;
 pub(super) type OwnedValuePayload =
-    crate::codec::contracts::results::OwnedValue<bounds::Proof, DataPayload, Ownership, Place>;
+    crate::codec::contracts::results::OwnedValue<bounds::Proof, Ownership, Place, residency::Residency, prefix::Fields, Position>;
 impl OwnedValuePayload {
     pub(super) fn place(&self)->Option<Place>{self.place.clone()}
     pub(super) fn all_available(&self)->bool{model::all_available(self)}

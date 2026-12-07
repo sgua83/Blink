@@ -801,33 +801,33 @@ extern "C" void contract_write_data_payload(address output,ContractDataPayloadFi
 
 extern "C" ReadStatus contract_read_data_payload(address context,ContractDataPayloadFields fields,ContractDataPayloadReader host) on cpu requires nonzero(host.root) requires nonzero(host.ty) requires nonzero(host.length) requires nonzero(host.ownership) requires nonzero(host.access) requires nonzero(host.count) requires nonzero(host.residency) requires nonzero(host.layout) requires nonzero(host.elements) requires nonzero(host.prefixes){ReadStatus s0=host.root(context,fields.root);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.ty(context,fields.ty);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.length(context,fields.length);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.ownership(context,fields.ownership);if(s3!=ReadStatus::Success){return s3;}ReadStatus s4=host.access(context,fields.access);if(s4!=ReadStatus::Success){return s4;}ReadStatus s5=host.count(context,fields.count);if(s5!=ReadStatus::Success){return s5;}ReadStatus s6=host.residency(context,fields.residency);if(s6!=ReadStatus::Success){return s6;}ReadStatus s7=host.layout(context,fields.layout);if(s7!=ReadStatus::Success){return s7;}ReadStatus s8=host.elements(context,fields.elements);if(s8!=ReadStatus::Success){return s8;}ReadStatus s9=host.prefixes(context,fields.prefixes);if(s9!=ReadStatus::Success){return s9;}return ReadStatus::Success;}
 
-extern "C" void contract_write_element_facts_unknown(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(0,output,append);}
+extern "C" void contract_write_element_facts(address output,ContractElementFactsKind kind,
+    ContractElementFactsFields fields,ContractElementFactsWriter host,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.result) requires nonzero(host.when) requires nonzero(host.child) requires nonzero(append) {
+    word(u32(kind),output,append);
+    if (kind == ContractElementFactsKind::Known) {
+        host.result(fields.result,output);
+        return;
+    }
+    if (kind == ContractElementFactsKind::Cleanup || kind == ContractElementFactsKind::Input || kind == ContractElementFactsKind::Selected) {
+        host.when(fields.when,output);
+    }
+    if (kind == ContractElementFactsKind::Common || kind == ContractElementFactsKind::Selected) {
+        host.child(fields.first,output);
+        host.child(fields.second,output);
+    }
+}
 
-extern "C" void contract_write_element_facts_known(address output,ContractElementFactsKnownFields fields,ContractElementFactsKnownWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.value) requires nonzero(append){word(1,output,append);host.value(fields.value,output);}
-
-extern "C" ReadStatus contract_read_element_facts_known(address context,ContractElementFactsKnownFields fields,ContractElementFactsKnownReader host) on cpu requires nonzero(host.value){ReadStatus s0=host.value(context,fields.value);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_element_facts_cleanup(address output,ContractElementFactsCleanupFields fields,ContractElementFactsCleanupWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.when) requires nonzero(append){word(2,output,append);host.when(fields.when,output);}
-
-extern "C" ReadStatus contract_read_element_facts_cleanup(address context,ContractElementFactsCleanupFields fields,ContractElementFactsCleanupReader host) on cpu requires nonzero(host.when){ReadStatus s0=host.when(context,fields.when);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_element_facts_common(address output,ContractElementFactsCommonFields fields,ContractElementFactsCommonWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.a) requires nonzero(host.b) requires nonzero(append){word(3,output,append);host.a(fields.a,output);host.b(fields.b,output);}
-
-extern "C" ReadStatus contract_read_element_facts_common(address context,ContractElementFactsCommonFields fields,ContractElementFactsCommonReader host) on cpu requires nonzero(host.a) requires nonzero(host.b){ReadStatus s0=host.a(context,fields.a);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.b(context,fields.b);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
-
-extern "C" void contract_write_element_facts_selected(address output,ContractElementFactsSelectedFields fields,ContractElementFactsSelectedWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.when) requires nonzero(host.a) requires nonzero(host.b) requires nonzero(append){word(4,output,append);host.when(fields.when,output);host.a(fields.a,output);host.b(fields.b,output);}
-
-extern "C" ReadStatus contract_read_element_facts_selected(address context,ContractElementFactsSelectedFields fields,ContractElementFactsSelectedReader host) on cpu requires nonzero(host.when) requires nonzero(host.a) requires nonzero(host.b){ReadStatus s0=host.when(context,fields.when);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.a(context,fields.a);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.b(context,fields.b);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
-
-extern "C" void contract_write_element_facts_input(address output,ContractElementFactsInputFields fields,ContractElementFactsInputWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.when) requires nonzero(append){word(5,output,append);host.when(fields.when,output);}
-
-extern "C" ReadStatus contract_read_element_facts_input(address context,ContractElementFactsInputFields fields,ContractElementFactsInputReader host) on cpu requires nonzero(host.when){ReadStatus s0=host.when(context,fields.when);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_data_layout_declared(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(0,output,append);}
-
-extern "C" void contract_write_data_layout_parameter(address output,ContractDataLayoutParameterFields fields,ContractDataLayoutParameterWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.parameter) requires nonzero(host.stride) requires nonzero(host.offset) requires nonzero(append){word(1,output,append);host.parameter(fields.parameter,output);host.stride(fields.stride,output);host.offset(fields.offset,output);}
-
-extern "C" ReadStatus contract_read_data_layout_parameter(address context,ContractDataLayoutParameterFields fields,ContractDataLayoutParameterReader host) on cpu requires nonzero(host.parameter) requires nonzero(host.stride) requires nonzero(host.offset){ReadStatus s0=host.parameter(context,fields.parameter);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.stride(context,fields.stride);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.offset(context,fields.offset);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
+extern "C" void contract_write_data_layout(address output,ContractDataLayoutEntry entry,
+    ContractDataLayoutFields fields,cfn<void,address,address> value,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(value) requires nonzero(append) {
+    word(u32(entry.kind),output,append);
+    if (entry.kind == ContractDataLayoutKind::Parameter) {
+        wide(entry.parameter,output,append);
+        value(fields.stride,output);
+        value(fields.offset,output);
+    }
+}
 
 extern "C" void contract_write_returned(address source,address output,ContractReturnedWriter host,
     cfn<void,address,address,u64> append) on cpu
@@ -1229,9 +1229,51 @@ extern "C" ReadStatus contract_read_address_root(Bytes input,inout u64 position,
 
 extern "C" ReadStatus contract_read_initialization_source(Bytes input,inout u64 position,address context,address output,ContractInitializationSourceVariants host) on cpu requires nonzero(host.position) requires nonzero(host.task){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.position(context,output);}if(tag.value==1u64){return host.task(context,output);}return ReadStatus::ContractInitializationSource;}
 
-extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position,address context,address output,ContractElementFactsVariants host) on cpu requires nonzero(host.unknown) requires nonzero(host.known) requires nonzero(host.cleanup) requires nonzero(host.common) requires nonzero(host.selected) requires nonzero(host.input){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.unknown(context,output);}if(tag.value==1u64){return host.known(context,output);}if(tag.value==2u64){return host.cleanup(context,output);}if(tag.value==3u64){return host.common(context,output);}if(tag.value==4u64){return host.selected(context,output);}if(tag.value==5u64){return host.input(context,output);}return ReadStatus::ContractElementFacts;}
+extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position,address context,
+    ContractElementFactsFields fields,ContractElementFactsReader host,inout ContractElementFactsKind kind) on cpu
+    requires nonzero(host.result) requires nonzero(host.when) requires nonzero(host.child) {
+    let tag = fixed_value(input,position,4);
+    if (tag.status != ReadStatus::Success) { return tag.status; }
+    if (tag.value > 5u64) { return ReadStatus::ContractElementFacts; }
+    let selected = ContractElementFactsKind(u32(tag.value));
+    ReadStatus status = ReadStatus::Success;
+    if (selected == ContractElementFactsKind::Known) {
+        status = host.result(context,fields.result);
+        if (status != ReadStatus::Success) { return status; }
+    }
+    if (selected == ContractElementFactsKind::Cleanup || selected == ContractElementFactsKind::Input || selected == ContractElementFactsKind::Selected) {
+        status = host.when(context,fields.when);
+        if (status != ReadStatus::Success) { return status; }
+    }
+    if (selected == ContractElementFactsKind::Common || selected == ContractElementFactsKind::Selected) {
+        status = host.child(context,fields.first);
+        if (status != ReadStatus::Success) { return status; }
+        status = host.child(context,fields.second);
+        if (status != ReadStatus::Success) { return status; }
+    }
+    kind = selected;
+    return ReadStatus::Success;
+}
 
-extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,address context,address output,ContractDataLayoutVariants host) on cpu requires nonzero(host.declared) requires nonzero(host.parameter){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.declared(context,output);}if(tag.value==1u64){return host.parameter(context,output);}return ReadStatus::ContractDataLayout;}
+extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,address context,
+    ContractDataLayoutFields fields,cfn<ReadStatus,address,address> value,inout ContractDataLayoutEntry entry) on cpu
+    requires nonzero(value) {
+    let tag = fixed_value(input,position,4);
+    if (tag.status != ReadStatus::Success) { return tag.status; }
+    if (tag.value == 0u64) {
+        entry = ContractDataLayoutEntry(ContractDataLayoutKind::Declared,0u64);
+        return ReadStatus::Success;
+    }
+    if (tag.value != 1u64) { return ReadStatus::ContractDataLayout; }
+    let parameter = fixed_value(input,position,8);
+    if (parameter.status != ReadStatus::Success) { return parameter.status; }
+    let stride = value(context,fields.stride);
+    if (stride != ReadStatus::Success) { return stride; }
+    let offset = value(context,fields.offset);
+    if (offset != ReadStatus::Success) { return offset; }
+    entry = ContractDataLayoutEntry(ContractDataLayoutKind::Parameter,parameter.value);
+    return ReadStatus::Success;
+}
 
 extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,address context,address output,
     ContractReturnedReader host) on cpu
