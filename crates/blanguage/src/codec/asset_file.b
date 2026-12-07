@@ -3,19 +3,16 @@ import blink.windows.file;
 import blink.windows.path_core;
 import blink.windows.system;
 import blink.windows.error;
+import blink.windows.memory;
 
 const u64 AssetOutputCapacity=8192u64;
 const u32 FileTypeDisk=1;
 const u32 BrokenPipe=109;
 const u32 AlreadyExists=183;
-const i32 FileAllocationInfo=i32(5);
 const i32 FileEndOfFileInfo=i32(6);
 
 extern "C" u32 GetFileType(handle file) on cpu from "KERNEL32.dll";
 extern "C" i32 GetFileSizeEx(handle file, write i64 bytes) on cpu from "KERNEL32.dll";
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 extern "C" address memcpy(address target, address source, usize bytes) on cpu from "ucrtbase.dll";
 
 address asset_offset(address base, u64 offset) on cpu {
@@ -28,7 +25,6 @@ AssetFile asset_open_error(AssetFailureKind kind, u32 code) on cpu {
 
 u32 asset_truncate(handle file) on cpu {
     let empty=i64(0);
-    if (SetFileInformationByHandle(file,FileAllocationInfo,address_of(empty),8)!=i32(0)) { return 0; }
     if (SetFileInformationByHandle(file,FileEndOfFileInfo,address_of(empty),8)!=i32(0)) { return 0; }
     return GetLastError();
 }
