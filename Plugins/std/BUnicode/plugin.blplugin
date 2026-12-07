@@ -32,6 +32,12 @@
                                                "name":  "BSequence"
                                            }
                                        ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/blink/unicode_scalar.h",
+                          "requires":  []
                       }
                   ]
 }

@@ -347,6 +347,8 @@ pattern为同步调用期间有效的NUL结尾UTF-16地址，保留Windows通配
 
 ## blink.windows.process
 
+安装包由 `Plugins/std/BProcess` 交付命令行、进程环境及基础和扩展进程接口。应用按需导入这三个公开模块，编译和链接分别传入同一 `BProcess/plugin.blplugin`。参数解析内部模块随 `BProcess.lib` 构建，UTF-8 标量编码沿已声明的 BUnicode 依赖取得。
+
 `command_line() on cpu`返回`dataset<u16>`，内容是本次Windows进程的原始命令行，不含末尾NUL。以`import blink.windows.process;`和`-I library`使用；返回值是调用者独立拥有的CPU序列，按UTF-16代码单元计数。引号、空格、制表、反斜线、BOM、补充平面字符的代理对和孤立代理单元原样保留，不按参数拆分、去引号、规范化或替换编码。需要严格UTF-8时由调用者显式使用`blink.unicode::to_utf8`并处理其真实解码结果；命令行代码单元不被自动认定为合法Unicode标量序列。
 
 ```b
@@ -362,14 +364,11 @@ u32 main() on cpu {
 
 配套`main.h`声明`module main; u32 main() on cpu;`。上例输出UTF-16代码单元数量，不是参数个数。原存储由Windows进程管理，库只同步读取、不修改或释放；纯B实现先同步扫描终止NUL取得实际代码单元数，再按该长度一次构造最终dataset并复制原单元，不在字符循环中调整拥有存储版本；输出最终由Frame及调用者的实际资源寿命释放。两次调用取得独立拥有序列，修改或释放一份不改变另一份或OS原存储；没有全局命令行缓存、外部地址泄漏或第二份资源权威。分配／执行失败仍遵循原运行库处理，GetCommandLineW本身没有定义额外失败状态，本接口不猜空指针错误或添加长度限制。
 
-独立对象与静态库仍沿正式阶段交付：
+使用已安装的 SDK 时，先由 bc 生成目标，再由 blink 装配：
 
 ```powershell
-target/release/bc.exe -c library/blink/windows/process_core.b -I library --module -o target/process_core.obj
-target/release/bc.exe -c library/blink/windows/process.b -I library --module --import target/process_core.obj -o target/process.obj
-target/release/blink.exe --archive target/process.obj target/process_core.obj -o target/process.lib
-target/release/bc.exe -c main.b -I library --import target/process.lib -o target/main.obj
-target/release/blink.exe target/main.obj target/process.lib -o target/main.exe
+bc -c main.b --import "$blink/Plugins/std/BProcess/plugin.blplugin" -o target/main.obj
+blink target/main.obj "$blink/Plugins/std/BProcess/plugin.blplugin" -o target/main.exe
 ```
 
 调用方以`--import`读取归档中的实际模块接口，提供者.h／.b可以不在交付机器上；原资源C ABI、Frame及对象／归档选择保持。程序名采用OS实际提供的形式，可能与启动器传入名称不同；启动器传空命令行也不保证进程收到空串。平台合同见[GetCommandLineW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew)及[CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)。Windows参数序列接口见下文；本模块的原生子进程接口见下节。
@@ -474,18 +473,11 @@ application、可写command_line、可选安全属性、environment与directory�
 
 属性值及其存储必须保持到`DeleteProcThreadAttributeList(address attributes)`；已初始化的列表存储保持到Delete结束，然后仍由原分配者释放。Delete返回void，只删除列表内部属性，不释放调用方缓冲、不关闭列表中的句柄或进程。创建后可删除该次列表，父进程中的输入／输出句柄按最后实际消费者各自关闭；子进程实际继承的句柄是它自己的OS引用。原始address互操作不为外部API所保留的地址自动建立B借用，调用方负责真实范围、对齐、权限和上述寿命；不能在最后原生消费者前移动、resize或释放存储。没有第二份拥有表、隐式关闭、等待或取消。
 
-纯头接口可直接作为模块编译输入，不需要空实现：
-
-```powershell
-bc -c library/blink/windows/process.b -I library --module -o target/process.obj
-blink --archive target/process.obj -o target/process.lib
-bc -c library/blink/windows/process_extended.h --import target/process.lib --module -o target/process_extended.obj
-blink --archive target/process_extended.obj -o target/process_extended.lib
-```
-
-独立模块及最终应用分别以--import导入实际接口依赖，链接时交付对应对象／归档；仅有桥接模块不代替process.lib与process_extended.lib。消费这些已编译接口不需要提供者.h／.b或library搜索路径。编译器Cargo启动、处理器组Job交接、等待及原生句柄结束已由bootstrap.host_sdk消费本接口；Rust只持有原参数、路径、stdio文件及最终Output，链接宿主继续共用原B启动接点。依据：[STARTUPINFOEXW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-startupinfoexw)、[初始化](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-initializeprocthreadattributelist)、[更新属性及值寿命](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)、[删除列表](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-deleteprocthreadattributelist)及[句柄属性](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-sethandleinformation)。
+标准构建将 `process_extended.h` 直接编译为接口目标，再与基础进程模块装配进同一 BProcess 归档。应用从 BProcess 清单获得对应接口和已编译代码。编译器Cargo启动、处理器组Job交接、等待及原生句柄结束已由bootstrap.host_sdk消费本接口；Rust只持有原参数、路径、stdio文件及最终Output，链接宿主继续共用原B启动接点。依据：[STARTUPINFOEXW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-startupinfoexw)、[初始化](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-initializeprocthreadattributelist)、[更新属性及值寿命](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)、[删除列表](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-deleteprocthreadattributelist)及[句柄属性](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-sethandleinformation)。
 
 ## blink.windows.environment
+
+从已安装的 `BProcess` 导入 `blink.windows.environment`，与进程命令行和创建接口共用同一个标准包。
 
 本模块直接交接Windows x64的环境原生接口，`environment.b`以普通B函数提供单个变量的拥有值读取。`GetEnvironmentStringsW()`返回`address`，零地址表示未取得快照；成功后可按UTF-16代码单元读取NUL分隔的条目，空条目结束。它提供本次进程环境的独立快照，条目及其顺序、空值、隐藏驱动器项和原始代码单元由OS提供；枚举时不按字符标量验证、大小写归一化、过滤或另建环境镜像。
 
