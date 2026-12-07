@@ -15,123 +15,114 @@ pub(super) struct Properties {
     pub scratch_alignment: u32,
 }
 #[repr(C)]
+struct RayFunctions {
+    create: *const c_void,
+    destroy: *const c_void,
+    sizes: *const c_void,
+    build: *const c_void,
+    address_of_as: *const c_void,
+}
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct Triangles {
+struct RayGeometry {
     kind: u32,
-    next: *const c_void,
-    format: u32,
-    vertices: u64,
+    primary: u64,
+    secondary: u64,
     stride: u64,
     max_vertex: u32,
-    index_type: u32,
-    indices: u64,
-    transform: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Instances {
-    kind: u32,
-    next: *const c_void,
     pointers: u32,
-    data: u64,
 }
 #[repr(C)]
-union GeometryData {
-    triangles: Triangles,
-    instances: Instances,
-}
-#[repr(C)]
-struct Geometry {
-    kind: u32,
-    next: *const c_void,
-    geometry_type: u32,
-    data: GeometryData,
-    flags: u32,
-}
-#[repr(C)]
-struct Build {
-    kind: u32,
-    next: *const c_void,
-    structure_type: u32,
-    flags: u32,
-    mode: u32,
-    source: u64,
-    target: u64,
-    geometry_count: u32,
-    geometries: *const Geometry,
-    pointers: *const *const Geometry,
-    scratch: u64,
-}
-#[repr(C)]
-struct Sizes {
-    kind: u32,
-    next: *const c_void,
+struct RayBuildSizes {
     structure: u64,
     update_scratch: u64,
     build_scratch: u64,
 }
 #[repr(C)]
-struct Create {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
-    buffer: u64,
-    offset: u64,
-    size: u64,
-    structure_type: u32,
-    address: u64,
+struct CreatedAcceleration {
+    handle: u64,
+    status: i32,
 }
-#[repr(C)]
-struct Range {
-    primitive_count: u32,
-    primitive_offset: u32,
-    first_vertex: u32,
-    transform_offset: u32,
-}
-#[repr(C)]
-struct AddressInfo {
-    kind: u32,
-    next: *const c_void,
-    structure: u64,
+const INSTANCE_RECORD_BYTES: usize = 64;
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_ray::load_ray_functions"]
+    fn load_ray_functions(
+        device: VkDevice,
+        resolve: Gdpa,
+        context: *mut c_void,
+        label: unsafe extern "C" fn(*mut c_void, *const u8, u64),
+    ) -> RayFunctions;
+    #[link_name = "blink.windows.vulkan_ray::query_build_sizes"]
+    fn query_build_sizes(
+        device: VkDevice,
+        get_sizes: *const c_void,
+        structure_type: u32,
+        flags: u32,
+        mode: u32,
+        source: u64,
+        geometry: RayGeometry,
+        count: u32,
+    ) -> RayBuildSizes;
+    #[link_name = "blink.windows.vulkan_ray::create_acceleration_structure"]
+    fn create_acceleration_structure(
+        device: VkDevice,
+        create_fn: *const c_void,
+        buffer: u64,
+        size: u64,
+        structure_type: u32,
+    ) -> CreatedAcceleration;
+    #[link_name = "blink.windows.vulkan_ray::record_acceleration_build"]
+    fn record_acceleration_build(
+        commands: VkCommandBuffer,
+        build_fn: *const c_void,
+        structure_type: u32,
+        flags: u32,
+        mode: u32,
+        source: u64,
+        target: u64,
+        scratch_address: u64,
+        scratch_alignment: u64,
+        geometry: RayGeometry,
+        count: u32,
+    );
+    #[link_name = "blink.windows.vulkan_ray::acceleration_device_address"]
+    fn acceleration_device_address(device: VkDevice, address_fn: *const c_void, handle: u64) -> u64;
+    #[link_name = "blink.windows.vulkan_ray::destroy_acceleration_structure"]
+    fn destroy_acceleration_structure(device: VkDevice, destroy_fn: *const c_void, handle: u64);
+    #[link_name = "blink.windows.vulkan_ray::write_instance_record"]
+    fn write_instance_record(destination: *mut c_void, transform: *const f32, blas_address: u64);
+    #[link_name = "blink.windows.vulkan_ray::write_page_instance_pointers"]
+    fn write_page_instance_pointers(destination: *mut c_void, page_base: u64, page_bytes: u64) -> u64;
+    #[link_name = "blink.windows.vulkan_ray::copy_buffer_region"]
+    fn copy_buffer_region(
+        commands: VkCommandBuffer,
+        copy_fn: unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy),
+        src: u64,
+        dst: u64,
+        src_offset: u64,
+        dst_offset: u64,
+        size: u64,
+    );
 }
 pub(super) struct RayDevice {
-    create: unsafe extern "system" fn(VkDevice, *const Create, *const c_void, *mut u64) -> i32,
-    destroy: unsafe extern "system" fn(VkDevice, u64, *const c_void),
-    sizes: unsafe extern "system" fn(VkDevice, u32, *const Build, *const u32, *mut Sizes),
-    build: unsafe extern "system" fn(VkCommandBuffer, u32, *const Build, *const *const Range),
-    address: unsafe extern "system" fn(VkDevice, *const AddressInfo) -> u64,
+    functions: RayFunctions,
     pub properties: Properties,
 }
 impl RayDevice {
     pub unsafe fn load(device: VkDevice, get: Gdpa, properties: Properties) -> Result<Self> {
-        unsafe {
-            Ok(Self {
-                create: function(
-                    get(device, c"vkCreateAccelerationStructureKHR".as_ptr()),
-                    c"vkCreateAccelerationStructureKHR",
-                )?,
-                destroy: function(
-                    get(device, c"vkDestroyAccelerationStructureKHR".as_ptr()),
-                    c"vkDestroyAccelerationStructureKHR",
-                )?,
-                sizes: function(
-                    get(device, c"vkGetAccelerationStructureBuildSizesKHR".as_ptr()),
-                    c"vkGetAccelerationStructureBuildSizesKHR",
-                )?,
-                build: function(
-                    get(device, c"vkCmdBuildAccelerationStructuresKHR".as_ptr()),
-                    c"vkCmdBuildAccelerationStructuresKHR",
-                )?,
-                address: function(
-                    get(
-                        device,
-                        c"vkGetAccelerationStructureDeviceAddressKHR".as_ptr(),
-                    ),
-                    c"vkGetAccelerationStructureDeviceAddressKHR",
-                )?,
-                properties,
-            })
+        let mut missing = String::new();
+        unsafe extern "C" fn record_missing(context: *mut c_void, bytes: *const u8, length: u64) {
+            let text = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+            unsafe { &mut *context.cast::<String>() }.push_str(&String::from_utf8_lossy(text));
         }
+        let functions = unsafe {
+            load_ray_functions(device, get, (&raw mut missing).cast(), record_missing)
+        };
+        if functions.create.is_null() {
+            return Err(error(format!("缺少 Vulkan 符号 {missing}")));
+        }
+        Ok(Self { functions, properties })
     }
 }
 pub(super) const BUILD_INPUT_READ_ONLY: u32 = 0x80000;
@@ -152,12 +143,12 @@ impl StructureStorage {
 impl Drop for StructureStorage {
     fn drop(&mut self) {
         if self.handle != 0 {
+            let inner = &self.allocation.inner;
             unsafe {
-                let inner = &self.allocation.inner;
-                (inner.ray.as_ref().unwrap().destroy)(
+                destroy_acceleration_structure(
                     inner.owner.device,
+                    inner.ray.as_ref().unwrap().functions.destroy,
                     self.handle,
-                    null(),
                 );
             }
         }
@@ -208,10 +199,6 @@ impl BottomLevel {
     pub fn wait(&self) -> Result<()> {
         self.0.built.wait()
     }
-    fn instance_tail(&self) -> [u32; 4] {
-        let address = self.0.instance_address;
-        [0xff000000, 0, address as u32, (address >> 32) as u32]
-    }
 }
 pub(super) struct InstanceInput {
     pub(super) pointers: Option<Allocation>,
@@ -227,11 +214,6 @@ pub struct RayInstance {
     pub model: BottomLevel,
     /// 行主序仿射 3x4，与 Vulkan instance transform 相同。
     pub transform: [f32; 12],
-}
-#[repr(C)]
-struct InstanceRecord {
-    transform: [f32; 12],
-    tail: [u32; 4],
 }
 #[derive(Clone)]
 pub struct Acceleration(Rc<Structure>);
@@ -295,18 +277,15 @@ impl Device {
             commands.barrier(data.producer.stage(), 0x1000, data.producer.access(), 0x800);
             let mut offset = 0;
             for page in &data.pages {
-                let copy = VkBufferCopy {
-                    srcOffset: 0,
-                    dstOffset: offset,
-                    size: page.size,
-                };
                 unsafe {
-                    (self.inner.functions.vkCmdCopyBuffer)(
+                    copy_buffer_region(
                         commands.raw(),
+                        self.inner.functions.vkCmdCopyBuffer,
                         page.buffer,
                         allocation.buffer,
-                        1,
-                        &copy,
+                        0,
+                        offset,
+                        page.size,
                     );
                 }
                 offset += page.size;
@@ -321,7 +300,7 @@ impl Device {
         count: u32,
         max_vertex: Option<u32>,
         operation: BuildOperation<'_>,
-        prepare: impl FnOnce(&mut BuildInputs) -> Result<(Geometry, Usage, Option<Rc<[BottomLevel]>>)>,
+        prepare: impl FnOnce(&mut BuildInputs) -> Result<(RayGeometry, Usage, Option<Rc<[BottomLevel]>>)>,
     ) -> Result<Structure> {
         let bottom_level = max_vertex.is_some();
         let structure_type = u32::from(bottom_level);
@@ -370,29 +349,20 @@ impl Device {
             dependencies.insert(previous);
         }
         let dependencies = dependencies.prepare()?;
-        let mut info = Build {
-            kind: 1000150000,
-            next: null(),
-            structure_type,
-            flags,
-            mode: u32::from(source.is_some()),
-            source: source.as_ref().map_or(0, |source| source.handle),
-            target: 0,
-            geometry_count: 1,
-            geometries: &geometry,
-            pointers: null(),
-            scratch: 0,
+        let mode = u32::from(source.is_some());
+        let source_handle = source.as_ref().map_or(0, |source| source.handle);
+        let sizes = unsafe {
+            query_build_sizes(
+                self.inner.owner.device,
+                ray.functions.sizes,
+                structure_type,
+                flags,
+                mode,
+                source_handle,
+                geometry,
+                count,
+            )
         };
-        let mut sizes = Sizes {
-            kind: 1000150020,
-            next: null(),
-            structure: 0,
-            update_scratch: 0,
-            build_scratch: 0,
-        };
-        unsafe {
-            (ray.sizes)(self.inner.owner.device, 1, &info, &count, &mut sizes);
-        }
         let storage = Allocation::new(self.inner.clone(), sizes.structure, 0x120000, 1, 1)?;
         let mut out = StructureStorage {
             handle: 0,
@@ -402,23 +372,18 @@ impl Device {
             flags,
             max_vertex,
         };
-        let ci = Create {
-            kind: 1000150017,
-            next: null(),
-            flags: 0,
-            buffer: out.allocation.buffer,
-            offset: 0,
-            size: sizes.structure,
-            structure_type,
-            address: 0,
+        let created = unsafe {
+            create_acceleration_structure(
+                self.inner.owner.device,
+                ray.functions.create,
+                out.allocation.buffer,
+                sizes.structure,
+                structure_type,
+            )
         };
-        unsafe {
-            check(
-                (ray.create)(self.inner.owner.device, &ci, null(), &mut out.handle),
-                "vkCreateAccelerationStructureKHR",
-            )?;
-        }
-        let alignment = ray.properties.scratch_alignment as u64;
+        check(created.status, "vkCreateAccelerationStructureKHR")?;
+        out.handle = created.handle;
+        let alignment = u64::from(ray.properties.scratch_alignment).max(1);
         let scratch = Allocation::new(
             self.inner.clone(),
             if source.is_some() {
@@ -431,15 +396,6 @@ impl Device {
             1,
             1,
         )?;
-        info.target = out.handle;
-        info.scratch = (scratch.address() + alignment - 1) & !(alignment - 1);
-        let range = Range {
-            primitive_count: count,
-            primitive_offset: 0,
-            first_vertex: 0,
-            transform_offset: 0,
-        };
-        let ranges = &range as *const Range;
         commands.barrier(
             producer.stage() | 0x1000 | 0x2000000,
             0x2000000,
@@ -447,7 +403,19 @@ impl Device {
             0x200020,
         );
         unsafe {
-            (ray.build)(commands.raw(), 1, &info, &ranges);
+            record_acceleration_build(
+                commands.raw(),
+                ray.functions.build,
+                structure_type,
+                flags,
+                mode,
+                source_handle,
+                out.handle,
+                scratch.address(),
+                alignment,
+                geometry,
+                count,
+            );
         }
         let built = Execution::submit(
             ExecutionResources::Acceleration {
@@ -460,12 +428,13 @@ impl Device {
             dependencies,
         )?;
         let instance_address = if bottom_level {
-            let address = AddressInfo {
-                kind: 1000150002,
-                next: null(),
-                structure: out.handle,
-            };
-            unsafe { (ray.address)(self.inner.owner.device, &address) }
+            unsafe {
+                acceleration_device_address(
+                    self.inner.owner.device,
+                    ray.functions.address_of_as,
+                    out.handle,
+                )
+            }
         } else {
             0
         };
@@ -621,24 +590,13 @@ impl Device {
     ) -> Result<BottomLevel> {
         self.build_acceleration(count, Some(max_vertex), operation, |inputs| {
             let ([vertices, indices], producer) = prepare(inputs)?;
-            let geometry = Geometry {
-                kind: 1000150006,
-                next: null(),
-                geometry_type: 0,
-                flags: 1,
-                data: GeometryData {
-                    triangles: Triangles {
-                        kind: 1000150005,
-                        next: null(),
-                        format: 106,
-                        vertices,
-                        stride,
-                        max_vertex,
-                        index_type: 1,
-                        indices,
-                        transform: 0,
-                    },
-                },
+            let geometry = RayGeometry {
+                kind: 0,
+                primary: vertices,
+                secondary: indices,
+                stride,
+                max_vertex,
+                pointers: 0,
             };
             Ok((geometry, producer, None))
         })
@@ -675,33 +633,28 @@ impl Device {
         }
         let count = u32::try_from(instances.len())?;
         let structure = self.build_acceleration(count, None, operation, |inputs| {
-            let bytes = u64::from(count) * std::mem::size_of::<InstanceRecord>() as u64;
+            let bytes = u64::from(count) * INSTANCE_RECORD_BYTES as u64;
             let input = self.stage_ray_input(bytes, 16, |source| {
-                let records = source.mapping()?.cast::<InstanceRecord>();
+                let records = source.mapping()?.cast::<u8>();
                 // The mapped range has one full native record for each admitted instance.
                 for (index, instance) in instances.iter().enumerate() {
                     unsafe {
-                        records.add(index).write(InstanceRecord {
-                            transform: instance.transform,
-                            tail: instance.model.instance_tail(),
-                        });
+                        write_instance_record(
+                            records.add(index * INSTANCE_RECORD_BYTES).cast(),
+                            instance.transform.as_ptr(),
+                            instance.model.0.instance_address,
+                        );
                     }
                 }
                 Ok(())
             }, inputs)?;
-            let geometry = Geometry {
-                kind: 1000150006,
-                next: null(),
-                geometry_type: 2,
-                flags: 0,
-                data: GeometryData {
-                    instances: Instances {
-                        kind: 1000150004,
-                        next: null(),
-                        pointers: 0,
-                        data: input.address(),
-                    },
-                },
+            let geometry = RayGeometry {
+                kind: 2,
+                primary: input.address(),
+                secondary: 0,
+                stride: 0,
+                max_vertex: 0,
+                pointers: 0,
             };
             let models = collect_models(instances.into_iter().map(|instance| instance.model));
             inputs.allocations.push(input);
@@ -747,7 +700,7 @@ impl Device {
             return Err(error("矩阵记录与实际BLAS实例数量不同"));
         }
         let components = (0..12).map(|i| (blanguage::ir::Scalar::F32, i * 4));
-        let stride = std::mem::size_of::<InstanceRecord>();
+        let stride = INSTANCE_RECORD_BYTES;
         if data_stride as usize != stride || !ty.components.iter().copied().eq(components) {
             return Err(error(
                 "Vulkan 实例输入需要 64 字节 stride 与 offset 0 的 3×4 f32 矩阵",
@@ -776,14 +729,15 @@ impl Device {
                     page,
                     page.size,
                     |source| {
-                        let mapped = source.mapping()?.cast::<InstanceRecord>();
+                        let mapped = source.mapping()?.cast::<u8>();
                         let count = page.size as usize / stride;
                         for (index, (transform, model)) in records.by_ref().take(count).enumerate() {
                             unsafe {
-                                mapped.add(index).write(InstanceRecord {
-                                    transform,
-                                    tail: model.instance_tail(),
-                                });
+                                write_instance_record(
+                                    mapped.add(index * stride).cast(),
+                                    transform.as_ptr(),
+                                    model.0.instance_address,
+                                );
                             }
                         }
                         Ok(())
@@ -797,16 +751,16 @@ impl Device {
                     pointers,
                     pointer_bytes,
                     |source| {
-                        let mut entry = source.mapping()?.cast::<[u32; 2]>();
+                        let mut entry = source.mapping()?.cast::<u64>();
                         // Each page holds whole instance records in the original input order.
                         for page in &target.pages {
-                            let base = page.address();
-                            for offset in (0..page.size).step_by(stride) {
-                                let address = base + offset;
-                                unsafe {
-                                    entry.write([address as u32, (address >> 32) as u32]);
-                                    entry = entry.add(1);
-                                }
+                            unsafe {
+                                let written = write_page_instance_pointers(
+                                    entry.cast(),
+                                    page.address(),
+                                    page.size,
+                                );
+                                entry = entry.add(written as usize);
                             }
                         }
                         Ok(())
@@ -866,19 +820,13 @@ impl Device {
                 Some(pointers) => (1, pointers.address()),
                 None => (0, data.pages[0].address()),
             };
-            let geometry = Geometry {
-                kind: 1000150006,
-                next: null(),
-                geometry_type: 2,
-                flags: 0,
-                data: GeometryData {
-                    instances: Instances {
-                        kind: 1000150004,
-                        next: null(),
-                        pointers,
-                        data: address,
-                    },
-                },
+            let geometry = RayGeometry {
+                kind: 2,
+                primary: address,
+                secondary: 0,
+                stride: 0,
+                max_vertex: 0,
+                pointers,
             };
             if let Some(previous) = data.dependency() {
                 inputs.dependencies.insert(previous);

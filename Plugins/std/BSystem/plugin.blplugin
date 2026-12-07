@@ -1,0 +1,44 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BSystem",
+  "author": "BLEngine contributors",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BSystem.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/windows/system.b"
+        },
+        {
+          "source": "blink/windows/thread.h"
+        },
+        {
+          "source": "blink/windows/error.h"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/system.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/thread.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/error.h",
+      "requires": []
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BNames",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BNames.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "bootstrap/names.b",
+          "object": "blink_compiler_names.obj",
+          "instances": [
+            "sort_rows<u64>",
+            "sort_rows<u32>",
+            "sort_rows<array<u64,3>>",
+            "sort_rows<array<u64,4>>",
+            "sort_rows<array<u64,5>>",
+            "sort_rows<address>",
+            "sort_rows<array<u32,7>>",
+            "sort_rows<array<f64,6>>"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BNames-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BNames.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/names.h",
+      "requires": []
+    }
+  ]
+}

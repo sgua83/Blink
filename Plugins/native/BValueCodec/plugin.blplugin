@@ -1,0 +1,70 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BValueCodec",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BValueCodec.lib",
+      "requires": [
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "codec/value_format.b",
+          "object": "blink_value_format.obj"
+        },
+        {
+          "source": "codec/condition_tree.b",
+          "object": "blink_compiler_condition_tree.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BValueCodec-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BValueCodec.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/value_format.h",
+      "requires": [
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/condition_tree.h",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}
