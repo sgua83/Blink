@@ -1,7 +1,7 @@
 //! B owns the numbered immutable decisions and Clause memo. This bridge
 //! supplies typed variables and the temporary values used by the normalizer.
-use super::super::facts;
-use super::super::fact_fields;
+use crate::compiled_facts::{fact_projections as fact_fields, tree as facts};
+use std::collections::HashSet;
 use super::*;
 use std::{ffi::c_void, mem::MaybeUninit, ptr};
 type Slot = *mut c_void;

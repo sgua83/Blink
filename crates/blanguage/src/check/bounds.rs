@@ -42,11 +42,10 @@ mod floating;
 mod known_bits;
 mod integer;
 pub(super) use integer::Wide as IntegerWide;
-mod contract;
 use crate::compiled_facts::conditions as codec;
 pub(super) use codec::{Clause, Condition, RelationPath, SharedCondition};
 use codec::{ClauseIdentity, ClauseNode, StoredClause, TraversalStack};
-pub(super) use contract::Normalizer;
+pub(super) use crate::compiled_facts::contract::Normalizer;
 use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::ManuallyDrop};
 
 pub(super) fn required_scope() -> impl Drop {
@@ -134,19 +133,6 @@ impl Operand {
         }
     }
 }
-impl ScalarPredicate {
-    fn new(mut op: Comparison, scalar: Scalar, mut a: Operand, mut b: Operand) -> Self {
-        match op {
-            Comparison::Greater => { op = Comparison::Less; std::mem::swap(&mut a, &mut b); }
-            Comparison::GreaterEqual => { op = Comparison::LessEqual; std::mem::swap(&mut a, &mut b); }
-            Comparison::Equal | Comparison::NotEqual if b < a => std::mem::swap(&mut a, &mut b),
-            _ => {}
-        }
-        Self { op, scalar, a, b }
-    }
-}
-
-
 impl IntegerExpression {
     pub(super) fn selection(index: Selector) -> Self {
         Self::Selection(IndexSelection(index))
