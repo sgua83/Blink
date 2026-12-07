@@ -11,6 +11,9 @@
       "path": "Binaries/windows-x64/BFileIO.lib",
       "requires": [
         {
+          "name": "BMemory"
+        },
+        {
           "name": "BSequence"
         },
         {

@@ -1,10 +1,8 @@
 module blink.windows.process_core;
+import blink.windows.memory;
 import blink.unicode_scalar;
 
 extern "C" address GetCommandLineW() on cpu from "KERNEL32.dll";
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
 
 u16 command_line_at(CommandLineSpan line,u32 index) on cpu {

@@ -1,15 +1,10 @@
 module blink.windows.cpu_image;
+import blink.windows.memory;
 import blink.windows.coff;
 import blink.windows.native_rows;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 size) on cpu from "KERNEL32.dll";
 extern "C" u32 GetLastError() on cpu from "KERNEL32.dll";
 extern "C" handle GetCurrentProcess() on cpu from "KERNEL32.dll";
-extern "C" address VirtualAlloc(address base, u64 size, u32 kind, u32 protection) on cpu from "KERNEL32.dll";
-extern "C" i32 VirtualFree(address base, u64 size, u32 kind) on cpu from "KERNEL32.dll";
-extern "C" i32 VirtualProtect(address base, u64 size, u32 protection, write u32 old_protection) on cpu
-    ensures initialized(old_protection, returned != 0) from "KERNEL32.dll";
 extern "C" u64 VirtualQuery(address base, write MemoryInformation info, u64 size) on cpu
     ensures initialized(info, returned != 0u64) from "KERNEL32.dll";
 extern "C" i32 FlushInstructionCache(handle process, address base, u64 size) on cpu from "KERNEL32.dll";
@@ -20,7 +15,6 @@ extern "C" i32 MultiByteToWideChar(u32 page, u32 flags, address input, i32 bytes
 extern "C" handle LoadLibraryW(address name) on cpu from "KERNEL32.dll";
 extern "C" address GetProcAddress(handle library, address name) on cpu from "KERNEL32.dll";
 extern "C" i32 FreeLibrary(handle library) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output, address input, u64 size) on cpu from "KERNEL32.dll";
 
 const u64 PAGE_SIZE = 4096u64;
 const u64 U32_MAX = 4294967295u64;

@@ -1,4 +1,5 @@
 module blink.windows.path_core;
+import blink.windows.memory;
 import blink.windows.error;
 import blink.windows.file;
 import blink.windows.system;
@@ -306,9 +307,6 @@ void module_tail(address name,u64 length,u16 suffix) on cpu {
     put(name,length,u16(46));put(name,length+1u64,suffix);
 }
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 extern "C" i32 CreateDirectoryW(address path,address security) on cpu from "KERNEL32.dll";
 extern "C" i32 GetFileInformationByHandleEx(handle file,u32 kind,address data,
     u32 bytes) on cpu from "KERNEL32.dll";

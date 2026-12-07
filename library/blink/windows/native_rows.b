@@ -1,10 +1,6 @@
 module blink.windows.native_rows;
+import blink.windows.memory;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 size) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, u64 size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output, address input, u64 size) on cpu from "KERNEL32.dll";
 
 Rows empty_rows() on cpu { return Rows(unsafe_address(0u64), 0u64, 0u64); }
 
