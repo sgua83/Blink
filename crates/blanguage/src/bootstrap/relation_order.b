@@ -97,7 +97,8 @@ extern "C" u32 replay_initial_write(address context, address path, InitialWrite 
                 let current = host.field(context, write.fields.data, field, address_of(selected));
                 if (current.coverage != InitialCoverage::Disjoint) {
                     if (!publishes) { stopped = true; break; }
-                    host.emit(context, current.value, address_of(selected));
+                    let value = current.coverage == InitialCoverage::Complete ? current.value : WALK_END;
+                    host.emit(context, value, address_of(selected));
                     let combined = host.either(hit, selected);
                     clause_release(hit);
                     hit = combined;
@@ -166,7 +167,8 @@ u32 replay_selected_content_write(address context,address yes,WalkSlice fields,R
             while (field < fields.count) {
                 let candidate = host.field(context,fields.data,field,address_of(selected));
                 if (candidate.coverage == ReadReplayCoverage::Partial || candidate.coverage == ReadReplayCoverage::Complete) {
-                    if (host.add(context,candidate.value,address_of(selected)) == 0) {
+                    let value = candidate.coverage == ReadReplayCoverage::Complete ? candidate.value : WALK_END;
+                    if (host.add(context,value,address_of(selected)) == 0) {
                         decision = REPLAY_FINISH_FRAME;
                         break;
                     }
