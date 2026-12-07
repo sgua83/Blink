@@ -1352,13 +1352,6 @@ impl RelationPath {
         }
     }
 
-    pub(super) fn condition(&self) -> Cow<'_, Condition> {
-        match self {
-            Self::Guard(path) => Cow::Owned(Condition::guard(path.clone())),
-            Self::Cases(value) => Cow::Borrowed(value),
-        }
-    }
-
     pub(super) fn project(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Clause {
         match self {
             Self::Guard(path) => path.project_guard(bindings),

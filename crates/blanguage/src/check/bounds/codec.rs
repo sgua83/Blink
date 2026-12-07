@@ -443,6 +443,15 @@ pub(crate) enum RelationPath {
     Cases(Condition),
 }
 
+impl RelationPath {
+    pub(crate) fn condition(&self) -> std::borrow::Cow<'_, Condition> {
+        match self {
+            Self::Guard(path) => std::borrow::Cow::Owned(Condition::guard(path.clone())),
+            Self::Cases(value) => std::borrow::Cow::Borrowed(value),
+        }
+    }
+}
+
 impl PartialEq for RelationPath {
     fn eq(&self, other: &Self) -> bool {
         equal_relation(self, other)

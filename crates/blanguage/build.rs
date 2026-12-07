@@ -266,7 +266,8 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                 "contract_apply" => &["condition_index"],
                 "build_graph" => &["ordered_tree"],
                 "proof_facts" => &["ordered_tree", "fact_key"],
-                "relation_order" => &["ordered_tree"],
+                "compiled_relation" => &["ordered_tree"],
+                "relation_order" => &["compiled_relation", "clause_storage", "ordered_tree"],
                 "stage_fusion" => &["ordered_tree", "ir_reduction"],
                 "value_proof_capture" => &["fact_key", "ordered_tree", "proof_facts", "proof_origins", "proof_columns", "proof_ranges", "proof_range_storage", "known_bits", "scalar_fold", "condition_slots", "clause_storage", "value_conditions", "branch_refinement", "scalar_ranges"],
                 "task_callbacks" => &["shared_ir_dataflow"],
@@ -439,6 +440,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
 }
 
 const TARGET_MODULES: &[&str] = &[
+    "compiled_relation",
     "archive",
     "coff_format",
     "coff",

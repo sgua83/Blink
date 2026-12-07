@@ -4520,6 +4520,1245 @@ pub(crate) mod function {
 }
 
 #[cfg(feature = "linker")]
+pub(crate) mod relation {
+    use crate::{
+        codec::{Decode, Encode, Reader, Result, Writer},
+        compiled_facts::{Selector, conditions::{Condition, RelationPath}},
+    };
+    use std::{collections::BTreeSet, ptr};
+    use super::{Address as Borrowed, Native, Slot};
+
+    pub(crate) trait CompiledEpoch {
+        fn input() -> Self;
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum Op<Origin, Epoch> {
+        Identity,
+        Position(Origin),
+        Initial { origin: Origin, frame: Option<usize> },
+        Read { word: u32, epoch: Epoch, frame: Option<usize> },
+        Element { fields: Vec<usize>, index: Option<Selector> },
+        Projection(Vec<usize>),
+        Resources,
+        Owners,
+        Select(Vec<Option<Selector>>),
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Edge<Origin, Epoch> {
+        pub(crate) from: usize,
+        pub(crate) op: Op<Origin, Epoch>,
+        pub(crate) when: RelationPath,
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Node<Borrow, Origin, Epoch> {
+        pub(crate) seeds: Borrow,
+        pub(crate) edges: Vec<Edge<Origin, Epoch>>,
+    }
+
+    impl<Borrow: Default, Origin, Epoch> Default for Node<Borrow, Origin, Epoch> {
+        fn default() -> Self { Self { seeds: Borrow::default(), edges: Vec::new() } }
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Write {
+        pub(crate) target: usize,
+        pub(crate) fields: Option<Vec<(u32, usize)>>,
+        pub(crate) when: Condition,
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Frame {
+        pub(crate) parent: Option<usize>,
+        pub(crate) writes: Vec<Write>,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Graph<Borrow, Origin, Epoch, Inputs> {
+        pub(crate) nodes: Vec<Node<Borrow, Origin, Epoch>>,
+        pub(crate) variables: BTreeSet<usize>,
+        pub(crate) frames: Vec<Frame>,
+        pub(crate) inputs: Inputs,
+    }
+
+    impl<Borrow, Origin, Epoch, Inputs: Default> Default for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn default() -> Self {
+            Self { nodes: Vec::new(), variables: BTreeSet::new(), frames: Vec::new(), inputs: Inputs::default() }
+        }
+    }
+
+    #[repr(C)]
+    struct GraphOrderOperand {
+        graph: Borrowed,
+        nodes: usize,
+        frames: usize,
+    }
+
+    #[repr(u32)]
+    enum GraphOrderPart { Node, Variables, Frame, Inputs }
+
+    #[repr(u32)]
+    enum GraphOrderMode { Full, Prefix }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.compiled_relation::compare_graph"]
+        fn compare_graph(
+            left: GraphOrderOperand,
+            right: GraphOrderOperand,
+            mode: GraphOrderMode,
+            item: unsafe extern "C" fn(Borrowed, Borrowed, GraphOrderPart, usize) -> i32,
+        ) -> i32;
+    }
+
+    impl<Borrow: Ord, Origin: Ord, Epoch: Ord, Inputs: Ord> Graph<Borrow, Origin, Epoch, Inputs> {
+        pub(crate) fn extension(&self, other: &Self) -> bool {
+            unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Prefix, Self::equal_item) == 0 }
+        }
+
+        fn order_operand(&self) -> GraphOrderOperand {
+            GraphOrderOperand { graph: ptr::from_ref(self).cast(), nodes: self.nodes.len(), frames: self.frames.len() }
+        }
+
+        unsafe extern "C" fn equal_item(left: Borrowed, right: Borrowed, part: GraphOrderPart, index: usize) -> i32 {
+            let (left, right) = unsafe { (&*left.cast::<Self>(), &*right.cast::<Self>()) };
+            let equal = match part {
+                GraphOrderPart::Node => left.nodes[index] == right.nodes[index],
+                GraphOrderPart::Variables => left.variables == right.variables,
+                GraphOrderPart::Frame => left.frames[index] == right.frames[index],
+                GraphOrderPart::Inputs => left.inputs == right.inputs,
+            };
+            i32::from(!equal)
+        }
+
+        unsafe extern "C" fn order_item(left: Borrowed, right: Borrowed, part: GraphOrderPart, index: usize) -> i32 {
+            let (left, right) = unsafe { (&*left.cast::<Self>(), &*right.cast::<Self>()) };
+            let order = match part {
+                GraphOrderPart::Node => left.nodes[index].cmp(&right.nodes[index]),
+                GraphOrderPart::Variables => left.variables.cmp(&right.variables),
+                GraphOrderPart::Frame => left.frames[index].cmp(&right.frames[index]),
+                GraphOrderPart::Inputs => left.inputs.cmp(&right.inputs),
+            };
+            order as i32
+        }
+    }
+
+    impl<Borrow: Ord, Origin: Ord, Epoch: Ord, Inputs: Ord> PartialEq for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn eq(&self, other: &Self) -> bool {
+            unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Full, Self::equal_item) == 0 }
+        }
+    }
+
+    impl<Borrow: Ord, Origin: Ord, Epoch: Ord, Inputs: Ord> Eq for Graph<Borrow, Origin, Epoch, Inputs> {}
+
+    impl<Borrow: Ord, Origin: Ord, Epoch: Ord, Inputs: Ord> PartialOrd for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+    }
+
+    impl<Borrow: Ord, Origin: Ord, Epoch: Ord, Inputs: Ord> Ord for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            unsafe { compare_graph(self.order_operand(), other.order_operand(), GraphOrderMode::Full, Self::order_item) }.cmp(&0)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(crate) struct WalkSlice { pub(crate) data: Borrowed, pub(crate) count: usize }
+    impl WalkSlice {
+        pub(crate) fn of<T>(values: &[T]) -> Self { Self { data: values.as_ptr().cast(), count: values.len() } }
+
+        pub(crate) fn optional<T>(values: Option<&[T]>) -> Self {
+            values.map_or(Self { data: ptr::null(), count: 0 }, Self::of)
+        }
+    }
+
+    #[repr(C)]
+    pub(crate) struct WalkEdge { pub(crate) source: usize, pub(crate) frame: usize, pub(crate) read: u32 }
+    #[repr(C)]
+    pub(crate) struct WalkFrame { pub(crate) parent: usize, pub(crate) writes: WalkSlice }
+    #[repr(C)]
+    pub(crate) struct WalkWrite { pub(crate) target: usize, pub(crate) fields: WalkSlice }
+
+    #[repr(C)]
+    pub(crate) struct RelationSource {
+        pub(crate) edges: unsafe extern "C" fn(Borrowed, usize) -> WalkSlice,
+        pub(crate) edge: unsafe extern "C" fn(Borrowed, usize) -> WalkEdge,
+        pub(crate) frame: unsafe extern "C" fn(Borrowed, usize) -> WalkFrame,
+        pub(crate) write: unsafe extern "C" fn(Borrowed, usize) -> WalkWrite,
+        pub(crate) field: unsafe extern "C" fn(Borrowed, usize) -> usize,
+    }
+
+    #[repr(C)]
+    pub(crate) struct WalkLimits { pub(crate) nodes: usize, pub(crate) frames: usize }
+
+    #[repr(C)]
+    pub(crate) struct PlanNode {
+        pub(crate) first: usize,
+        pub(crate) end: usize,
+        pub(crate) flags: u64,
+        pub(crate) slot: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(crate) struct PlanInput {
+        pub(crate) rows: *mut PlanNode,
+        pub(crate) dependencies: Borrowed,
+        pub(crate) count: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(crate) struct PlanWorkspace {
+        pub(crate) states: Slot,
+        pub(crate) users: Slot,
+        pub(crate) ready: Slot,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(crate) struct EvaluationPlan {
+        pub(crate) graph: PlanInput,
+        pub(crate) work: PlanWorkspace,
+        pub(crate) schedule_flags: *const u8,
+        pub(crate) inputs: Slot,
+        pub(crate) ordinary: usize,
+        pub(crate) values: Slot,
+        pub(crate) stride: usize,
+        pub(crate) value_count: usize,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.compiled_relation::prepare_relation_plan"]
+        pub(crate) fn prepare_relation_plan(
+            graph: Borrowed, limits: WalkLimits, root: usize, stride: usize, source: RelationSource,
+            variable: unsafe extern "C" fn(Borrowed, usize) -> u32,
+        ) -> EvaluationPlan;
+        #[link_name = "bootstrap.compiled_relation::release_relation_plan"]
+        pub(crate) fn release_relation_plan(plan: EvaluationPlan, release: unsafe extern "C" fn(Slot));
+        #[link_name = "bootstrap.compiled_relation::count_acyclic"]
+        fn count_acyclic(input: PlanInput, work: PlanWorkspace) -> usize;
+    }
+
+    pub(crate) unsafe extern "C" fn walk_edge<Origin, Epoch>(edges: Borrowed, index: usize) -> WalkEdge {
+        let edge = unsafe { &*edges.cast::<Edge<Origin, Epoch>>().add(index) };
+        let (frame, read) = match edge.op {
+            Op::Read { frame, .. } => (frame, 1),
+            Op::Initial { frame, .. } => (frame, 0),
+            _ => (None, 0),
+        };
+        WalkEdge { source: edge.from, frame: frame.unwrap_or(usize::MAX), read }
+    }
+
+    pub(crate) unsafe extern "C" fn walk_write(writes: Borrowed, index: usize) -> WalkWrite {
+        let write = unsafe { &*writes.cast::<Write>().add(index) };
+        WalkWrite { target: write.target, fields: WalkSlice::of(write.fields.as_deref().unwrap_or_default()) }
+    }
+
+    pub(crate) unsafe extern "C" fn walk_field(fields: Borrowed, index: usize) -> usize {
+        unsafe { (*fields.cast::<(u32, usize)>().add(index)).1 }
+    }
+
+
+    impl<Borrow, Origin, Epoch, Inputs> Graph<Borrow, Origin, Epoch, Inputs> {
+        fn valid_indices(&self) -> bool {
+            let nodes = self.nodes.len();
+            let frames = self.frames.len();
+            nodes != 0
+                && self.variables.iter().all(|id| *id < nodes)
+                && self.nodes.iter().all(|node| node.edges.iter().all(|edge| {
+                    edge.from < nodes
+                        && !matches!(&edge.op, Op::Read { frame: Some(frame), .. }
+                            | Op::Initial { frame: Some(frame), .. } if *frame >= frames)
+                }))
+                && self.frames.iter().enumerate().all(|(index, frame)| {
+                    frame.parent.is_none_or(|parent| parent < index) && frame.writes.iter().all(|write| {
+                        write.target < nodes && write.fields.iter().flatten().all(|(_, value)| *value < nodes)
+                    })
+                })
+        }
+
+        unsafe extern "C" fn validation_edges(graph: Borrowed, node: usize) -> WalkSlice {
+            let graph = unsafe { &*graph.cast::<Self>() };
+            WalkSlice::of(&graph.nodes[node].edges)
+        }
+
+        unsafe extern "C" fn validation_frame(graph: Borrowed, frame: usize) -> WalkFrame {
+            let graph = unsafe { &*graph.cast::<Self>() };
+            let frame = &graph.frames[frame];
+            WalkFrame { parent: frame.parent.unwrap_or(usize::MAX), writes: WalkSlice::of(&frame.writes) }
+        }
+
+        unsafe extern "C" fn validation_variable(graph: Borrowed, node: usize) -> u32 {
+            let graph = unsafe { &*graph.cast::<Self>() };
+            u32::from(graph.variables.contains(&node))
+        }
+
+        fn acyclic(&self) -> bool {
+            let source = RelationSource {
+                edges: Self::validation_edges, edge: walk_edge::<Origin, Epoch>, frame: Self::validation_frame,
+                write: walk_write, field: walk_field,
+            };
+            let limits = WalkLimits { nodes: self.nodes.len(), frames: self.frames.len() };
+            unsafe {
+                let plan = prepare_relation_plan(ptr::from_ref(self).cast(), limits, usize::MAX,
+                    size_of::<Borrow>(), source, Self::validation_variable);
+                let acyclic = count_acyclic(plan.graph, plan.work) == plan.ordinary;
+                release_relation_plan(plan, release_value::<Borrow>);
+                acyclic
+            }
+        }
+    }
+
+    pub(crate) unsafe extern "C" fn release_value<Borrow>(value: Slot) {
+        unsafe { ptr::drop_in_place(value.cast::<Borrow>()) };
+    }
+
+    impl<Origin: Native, Epoch: CompiledEpoch> Encode for Op<Origin, Epoch> {
+        fn encode(&self, writer: &mut Writer) { super::encode(self, writer); }
+    }
+    impl<Origin: Native, Epoch: CompiledEpoch> Decode for Op<Origin, Epoch> {
+        fn decode(reader: &mut Reader<'_>) -> Result<Self> { super::decode(reader) }
+    }
+
+    impl<Origin: Native, Epoch: CompiledEpoch> Encode for Edge<Origin, Epoch> {
+        fn encode(&self, writer: &mut Writer) { super::encode(self, writer); }
+    }
+    impl<Origin: Native, Epoch: CompiledEpoch> Decode for Edge<Origin, Epoch> {
+        fn decode(reader: &mut Reader<'_>) -> Result<Self> { super::decode(reader) }
+    }
+
+    impl<Borrow: Native, Origin: Native, Epoch: CompiledEpoch> Encode for Node<Borrow, Origin, Epoch> {
+        fn encode(&self, writer: &mut Writer) { super::encode(self, writer); }
+    }
+    impl<Borrow: Native, Origin: Native, Epoch: CompiledEpoch> Decode for Node<Borrow, Origin, Epoch> {
+        fn decode(reader: &mut Reader<'_>) -> Result<Self> { super::decode(reader) }
+    }
+
+    impl<Borrow: Native, Origin: Native, Epoch: CompiledEpoch, Inputs: Default> Encode for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn encode(&self, writer: &mut Writer) { super::encode(self, writer); }
+    }
+    impl<Borrow: Native, Origin: Native, Epoch: CompiledEpoch, Inputs: Default> Decode for Graph<Borrow, Origin, Epoch, Inputs> {
+        fn decode(reader: &mut Reader<'_>) -> Result<Self> { super::decode(reader) }
+    }
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Reader {
+            identity: ReadCallback,
+            position: ReadCallback,
+            read: ReadCallback,
+            element: ReadCallback,
+            projection: ReadCallback,
+            resources: ReadCallback,
+            owners: ReadCallback,
+            select: ReadCallback,
+            initial: ReadCallback,
+        }
+        unsafe extern "C" fn build_identity<Origin: Native, Epoch: CompiledEpoch>(_context: Slot, destination: Slot) -> ReadStatus {
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Identity;
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_position<Origin: Native, Epoch: CompiledEpoch>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut origin = <Origin as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                origin: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                origin: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_relation_op_position"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        origin: contracts::slot(&mut origin),
+                    },
+                    Host {
+                        origin: contracts::read_value::<Origin>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Position(origin);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_read<Origin: Native, Epoch: CompiledEpoch>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut word = <u32 as Native>::empty();
+            let mut frame = <Option<usize> as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                word: Slot,
+                frame: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                word: ReadCallback,
+                frame: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_relation_op_read"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        word: contracts::slot(&mut word),
+                        frame: contracts::slot(&mut frame),
+                    },
+                    Host {
+                        word: contracts::read_value::<u32>,
+                        frame: contracts::read_value::<Option<usize>>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Read {
+                    word,
+                    epoch: Epoch::input(),
+                    frame,
+                };
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_element<Origin: Native, Epoch: CompiledEpoch>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut fields = <Vec<usize> as Native>::empty();
+            let mut index = <Option<Selector> as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                fields: Slot,
+                index: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                fields: ReadCallback,
+                index: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_relation_op_element"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        fields: contracts::slot(&mut fields),
+                        index: contracts::slot(&mut index),
+                    },
+                    Host {
+                        fields: contracts::read_value::<Vec<usize>>,
+                        index: contracts::read_value::<Option<Selector>>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Element { fields, index };
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_projection<Origin: Native, Epoch: CompiledEpoch>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut fields = <Vec<usize> as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                fields: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                fields: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_relation_op_projection"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        fields: contracts::slot(&mut fields),
+                    },
+                    Host {
+                        fields: contracts::read_value::<Vec<usize>>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Projection(fields);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_resources<Origin: Native, Epoch: CompiledEpoch>(_context: Slot, destination: Slot) -> ReadStatus {
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Resources;
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_owners<Origin: Native, Epoch: CompiledEpoch>(_context: Slot, destination: Slot) -> ReadStatus {
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Owners;
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_select<Origin: Native, Epoch: CompiledEpoch>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut indices = <Vec<Option<Selector>> as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                indices: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                indices: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_relation_op_select"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        indices: contracts::slot(&mut indices),
+                    },
+                    Host {
+                        indices: contracts::read_value::<Vec<Option<Selector>>>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Select(indices);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_initial<Origin: Native, Epoch: CompiledEpoch>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut origin = <Origin as Native>::empty();
+            let mut frame = <Option<usize> as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                origin: Slot,
+                frame: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                origin: ReadCallback,
+                frame: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_relation_op_initial"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        origin: contracts::slot(&mut origin),
+                        frame: contracts::slot(&mut frame),
+                    },
+                    Host {
+                        origin: contracts::read_value::<Origin>,
+                        frame: contracts::read_value::<Option<usize>>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Op<Origin, Epoch>>() = Op::Initial { origin, frame };
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_read_relation_op"]
+            fn read(
+                input: contracts::Bytes,
+                position: *mut usize,
+                context: Slot,
+                output: Slot,
+                host: Reader,
+            ) -> ReadStatus;
+        }
+        impl<Origin: Native, Epoch: CompiledEpoch> Native for Op<Origin, Epoch> {
+            fn empty() -> Self {
+                Self::Identity
+            }
+            unsafe fn write(&self, destination: Slot) {
+                match self {
+                    Self::Identity => {
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_identity"]
+                            fn write(
+                                output: Slot,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe { write(destination, contracts::append) }
+                    }
+                    Self::Position(origin) => {
+                        #[repr(C)]
+                        struct Fields {
+                            origin: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            origin: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_position"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    origin: contracts::address(origin).cast_mut(),
+                                },
+                                Host {
+                                    origin: contracts::write_value::<Origin>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Read { word, frame, .. } => {
+                        #[repr(C)]
+                        struct Fields {
+                            word: Slot,
+                            frame: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            word: WriteCallback,
+                            frame: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_read"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    word: contracts::address(word).cast_mut(),
+                                    frame: contracts::address(frame).cast_mut(),
+                                },
+                                Host {
+                                    word: contracts::write_value::<u32>,
+                                    frame: contracts::write_value::<Option<usize>>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Element { fields, index } => {
+                        #[repr(C)]
+                        struct Fields {
+                            fields: Slot,
+                            index: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            fields: WriteCallback,
+                            index: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_element"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    fields: contracts::address(fields).cast_mut(),
+                                    index: contracts::address(index).cast_mut(),
+                                },
+                                Host {
+                                    fields: contracts::write_value::<Vec<usize>>,
+                                    index: contracts::write_value::<Option<Selector>>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Projection(fields) => {
+                        #[repr(C)]
+                        struct Fields {
+                            fields: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            fields: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_projection"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    fields: contracts::address(fields).cast_mut(),
+                                },
+                                Host {
+                                    fields: contracts::write_value::<Vec<usize>>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Resources => {
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_resources"]
+                            fn write(
+                                output: Slot,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe { write(destination, contracts::append) }
+                    }
+                    Self::Owners => {
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_owners"]
+                            fn write(
+                                output: Slot,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe { write(destination, contracts::append) }
+                    }
+                    Self::Select(indices) => {
+                        #[repr(C)]
+                        struct Fields {
+                            indices: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            indices: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_select"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    indices: contracts::address(indices).cast_mut(),
+                                },
+                                Host {
+                                    indices: contracts::write_value::<Vec<Option<Selector>>>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Initial { origin, frame } => {
+                        #[repr(C)]
+                        struct Fields {
+                            origin: Slot,
+                            frame: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            origin: WriteCallback,
+                            frame: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_relation_op_initial"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    origin: contracts::address(origin).cast_mut(),
+                                    frame: contracts::address(frame).cast_mut(),
+                                },
+                                Host {
+                                    origin: contracts::write_value::<Origin>,
+                                    frame: contracts::write_value::<Option<usize>>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                }
+            }
+            unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
+                let (bytes, position) = unsafe { contracts::input(context) };
+                unsafe {
+                    read(
+                        bytes,
+                        position,
+                        context,
+                        contracts::slot(destination),
+                        Reader {
+                            identity: build_identity::<Origin, Epoch>,
+                            position: build_position::<Origin, Epoch>,
+                            read: build_read::<Origin, Epoch>,
+                            element: build_element::<Origin, Epoch>,
+                            projection: build_projection::<Origin, Epoch>,
+                            resources: build_resources::<Origin, Epoch>,
+                            owners: build_owners::<Origin, Epoch>,
+                            select: build_select::<Origin, Epoch>,
+                            initial: build_initial::<Origin, Epoch>,
+                        },
+                    )
+                }
+            }
+        }
+    };
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Fields {
+            from: Slot,
+            op: Slot,
+            when: Slot,
+        }
+        #[repr(C)]
+        struct Writer {
+            from: WriteCallback,
+            op: WriteCallback,
+            when: WriteCallback,
+        }
+        #[repr(C)]
+        struct Reader {
+            from: ReadCallback,
+            op: ReadCallback,
+            when: ReadCallback,
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_write_relation_edge"]
+            fn write(output: Slot, fields: Fields, host: Writer);
+            #[link_name = "bootstrap.contract_codec::contract_read_relation_edge"]
+            fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+        }
+        impl<Origin: Native, Epoch: CompiledEpoch> Native for Edge<Origin, Epoch> {
+            fn empty() -> Self {
+                Self {
+                    from: <usize as Native>::empty(),
+                    op: <Op<Origin, Epoch> as Native>::empty(),
+                    when: RelationPath::Cases(<Condition as Native>::empty()),
+                }
+            }
+            unsafe fn write(&self, output: Slot) {
+                let when = self.when.condition();
+                unsafe {
+                    write(
+                        output,
+                        Fields {
+                            from: contracts::address(&self.from).cast_mut(),
+                            op: contracts::address(&self.op).cast_mut(),
+                            when: contracts::address(when.as_ref()).cast_mut(),
+                        },
+                        Writer {
+                            from: contracts::write_value::<usize>,
+                            op: contracts::write_value::<Op<Origin, Epoch>>,
+                            when: contracts::write_value::<Condition>,
+                        },
+                    )
+                }
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let mut when = <Condition as Native>::empty();
+                let status = unsafe {
+                    read(
+                        context,
+                        Fields {
+                            from: contracts::slot(&mut output.from),
+                            op: contracts::slot(&mut output.op),
+                            when: contracts::slot(&mut when),
+                        },
+                        Reader {
+                            from: contracts::read_value::<usize>,
+                            op: contracts::read_value::<Op<Origin, Epoch>>,
+                            when: contracts::read_value::<Condition>,
+                        },
+                    )
+                };
+                if status != ReadStatus::Success {
+                    return status;
+                }
+                output.when = RelationPath::Cases(when);
+                ReadStatus::Success
+            }
+        }
+    };
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Fields {
+            seeds: Slot,
+            edges: Slot,
+        }
+        #[repr(C)]
+        struct Writer {
+            seeds: WriteCallback,
+            edges: WriteCallback,
+        }
+        #[repr(C)]
+        struct Reader {
+            seeds: ReadCallback,
+            edges: ReadCallback,
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_write_relation_node"]
+            fn write(output: Slot, fields: Fields, host: Writer);
+            #[link_name = "bootstrap.contract_codec::contract_read_relation_node"]
+            fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+        }
+        impl<Borrow: Native, Origin: Native, Epoch: CompiledEpoch> Native for Node<Borrow, Origin, Epoch> {
+            fn empty() -> Self {
+                Self {
+                    seeds: <Borrow as Native>::empty(),
+                    edges: <Vec<Edge<Origin, Epoch>> as Native>::empty(),
+                }
+            }
+            unsafe fn write(&self, output: Slot) {
+                unsafe {
+                    write(
+                        output,
+                        Fields {
+                            seeds: contracts::address(&self.seeds).cast_mut(),
+                            edges: contracts::address(&self.edges).cast_mut(),
+                        },
+                        Writer {
+                            seeds: contracts::write_value::<Borrow>,
+                            edges: contracts::write_value::<Vec<Edge<Origin, Epoch>>>,
+                        },
+                    )
+                }
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let status = unsafe {
+                    read(
+                        context,
+                        Fields {
+                            seeds: contracts::slot(&mut output.seeds),
+                            edges: contracts::slot(&mut output.edges),
+                        },
+                        Reader {
+                            seeds: contracts::read_value::<Borrow>,
+                            edges: contracts::read_value::<Vec<Edge<Origin, Epoch>>>,
+                        },
+                    )
+                };
+                if status != ReadStatus::Success {
+                    return status;
+                }
+                ReadStatus::Success
+            }
+        }
+    };
+
+    crate::codec::contracts::codec!(Write);
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Fields {
+            target: Slot,
+            fields: Slot,
+            when: Slot,
+        }
+        #[repr(C)]
+        struct Writer {
+            target: WriteCallback,
+            fields: WriteCallback,
+            when: WriteCallback,
+        }
+        #[repr(C)]
+        struct Reader {
+            target: ReadCallback,
+            fields: ReadCallback,
+            when: ReadCallback,
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_write_relation_write"]
+            fn write(output: Slot, fields: Fields, host: Writer);
+            #[link_name = "bootstrap.contract_codec::contract_read_relation_write"]
+            fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+        }
+        impl Native for Write {
+            fn empty() -> Self {
+                Self {
+                    target: <usize as Native>::empty(),
+                    fields: <Option<Vec<(u32, usize)>> as Native>::empty(),
+                    when: <Condition as Native>::empty(),
+                }
+            }
+            unsafe fn write(&self, output: Slot) {
+                unsafe {
+                    write(
+                        output,
+                        Fields {
+                            target: contracts::address(&self.target).cast_mut(),
+                            fields: contracts::address(&self.fields).cast_mut(),
+                            when: contracts::address(&self.when).cast_mut(),
+                        },
+                        Writer {
+                            target: contracts::write_value::<usize>,
+                            fields: contracts::write_value::<Option<Vec<(u32, usize)>>>,
+                            when: contracts::write_value::<Condition>,
+                        },
+                    )
+                }
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let status = unsafe {
+                    read(
+                        context,
+                        Fields {
+                            target: contracts::slot(&mut output.target),
+                            fields: contracts::slot(&mut output.fields),
+                            when: contracts::slot(&mut output.when),
+                        },
+                        Reader {
+                            target: contracts::read_value::<usize>,
+                            fields: contracts::read_value::<Option<Vec<(u32, usize)>>>,
+                            when: contracts::read_value::<Condition>,
+                        },
+                    )
+                };
+                if status != ReadStatus::Success {
+                    return status;
+                }
+                ReadStatus::Success
+            }
+        }
+    };
+
+    crate::codec::contracts::codec!(Frame);
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Fields {
+            parent: Slot,
+            writes: Slot,
+        }
+        #[repr(C)]
+        struct Writer {
+            parent: WriteCallback,
+            writes: WriteCallback,
+        }
+        #[repr(C)]
+        struct Reader {
+            parent: ReadCallback,
+            writes: ReadCallback,
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_write_relation_frame"]
+            fn write(output: Slot, fields: Fields, host: Writer);
+            #[link_name = "bootstrap.contract_codec::contract_read_relation_frame"]
+            fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+        }
+        impl Native for Frame {
+            fn empty() -> Self {
+                Self {
+                    parent: <Option<usize> as Native>::empty(),
+                    writes: <Vec<Write> as Native>::empty(),
+                }
+            }
+            unsafe fn write(&self, output: Slot) {
+                unsafe {
+                    write(
+                        output,
+                        Fields {
+                            parent: contracts::address(&self.parent).cast_mut(),
+                            writes: contracts::address(&self.writes).cast_mut(),
+                        },
+                        Writer {
+                            parent: contracts::write_value::<Option<usize>>,
+                            writes: contracts::write_value::<Vec<Write>>,
+                        },
+                    )
+                }
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let status = unsafe {
+                    read(
+                        context,
+                        Fields {
+                            parent: contracts::slot(&mut output.parent),
+                            writes: contracts::slot(&mut output.writes),
+                        },
+                        Reader {
+                            parent: contracts::read_value::<Option<usize>>,
+                            writes: contracts::read_value::<Vec<Write>>,
+                        },
+                    )
+                };
+                if status != ReadStatus::Success {
+                    return status;
+                }
+                ReadStatus::Success
+            }
+        }
+    };
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Fields {
+            nodes: Slot,
+            variables: Slot,
+            frames: Slot,
+        }
+        #[repr(C)]
+        struct Writer {
+            nodes: WriteCallback,
+            variables: WriteCallback,
+            frames: WriteCallback,
+        }
+        #[repr(C)]
+        struct Reader {
+            nodes: ReadCallback,
+            variables: ReadCallback,
+            frames: ReadCallback,
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_write_relation_graph"]
+            fn write(output: Slot, fields: Fields, host: Writer);
+            #[link_name = "bootstrap.contract_codec::contract_read_relation_graph"]
+            fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+        }
+        impl<Borrow: Native, Origin: Native, Epoch: CompiledEpoch, Inputs: Default> Native for Graph<Borrow, Origin, Epoch, Inputs> {
+            fn empty() -> Self {
+                Self {
+                    nodes: <Vec<Node<Borrow, Origin, Epoch>> as Native>::empty(),
+                    variables: <BTreeSet<usize> as Native>::empty(),
+                    frames: <Vec<Frame> as Native>::empty(),
+                    inputs: Inputs::default(),
+                }
+            }
+            unsafe fn write(&self, output: Slot) {
+                unsafe {
+                    write(
+                        output,
+                        Fields {
+                            nodes: contracts::address(&self.nodes).cast_mut(),
+                            variables: contracts::address(&self.variables).cast_mut(),
+                            frames: contracts::address(&self.frames).cast_mut(),
+                        },
+                        Writer {
+                            nodes: contracts::write_value::<Vec<Node<Borrow, Origin, Epoch>>>,
+                            variables: contracts::write_value::<BTreeSet<usize>>,
+                            frames: contracts::write_value::<Vec<Frame>>,
+                        },
+                    )
+                }
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let status = unsafe {
+                    read(
+                        context,
+                        Fields {
+                            nodes: contracts::slot(&mut output.nodes),
+                            variables: contracts::slot(&mut output.variables),
+                            frames: contracts::slot(&mut output.frames),
+                        },
+                        Reader {
+                            nodes: contracts::read_value::<Vec<Node<Borrow, Origin, Epoch>>>,
+                            variables: contracts::read_value::<BTreeSet<usize>>,
+                            frames: contracts::read_value::<Vec<Frame>>,
+                        },
+                    )
+                };
+                if status != ReadStatus::Success {
+                    return status;
+                }
+                if !output.valid_indices() {
+                    return unsafe { contracts::fail(context, "invalid bound read relation") };
+                }
+                if !output.acyclic() {
+                    return unsafe {
+                        contracts::fail(context, "cyclic read expression without an input binding")
+                    };
+                }
+                ReadStatus::Success
+            }
+        }
+    };
+
+}
+
+#[cfg(feature = "linker")]
 pub(crate) mod initialization {
     use super::*;
 
