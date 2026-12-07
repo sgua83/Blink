@@ -73,6 +73,18 @@
         {
           "name": "BExecutionImage",
           "version": "1.0"
+        },
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        },
+        {
+          "name": "BAssetCodec",
+          "version": "1.0"
         }
       ]
     },
