@@ -30,7 +30,7 @@ pub(crate) use coff::facts::Layout as CodeLayout;
 #[cfg(feature = "compiler")]
 pub(crate) use archive::{compile as compile_archive, encode_dll_entry, EntryArchive};
 // This name is stored in compiled objects. The linker resolves it through the installed runtime package.
-pub(crate) const RUNTIME_LINK_INPUT: &str = "BlinkRuntime";
+pub(crate) const RUNTIME_LINK_INPUT: &str = "BRuntime";
 use stack::{Call, Frame};
 use std::{collections::BTreeMap, ffi::c_void, mem, path::Path, ptr, sync::Arc};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
