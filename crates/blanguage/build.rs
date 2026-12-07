@@ -117,6 +117,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
         ("vulkan_pipelines", "library/blink/windows/vulkan_pipelines"),
         ("vulkan_images", "library/blink/windows/vulkan_images"),
         ("vulkan_ray", "library/blink/windows/vulkan_ray"),
+        ("vulkan_present", "library/blink/windows/vulkan_present"),
         ("vulkan_instances", "library/blink/windows/vulkan_instances"),
         ("vulkan_device_admission", "library/blink/windows/vulkan_device_admission"),
         ("vulkan_logical_devices", "library/blink/windows/vulkan_logical_devices"),

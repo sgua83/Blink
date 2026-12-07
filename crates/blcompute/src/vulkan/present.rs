@@ -2,30 +2,6 @@ use super::*;
 use super::execution::NativeFence;
 use std::{collections::VecDeque, rc::Weak, task::Poll};
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetWindowDpiAwarenessContext(window: *mut c_void) -> *mut c_void;
-    fn SetThreadDpiAwarenessContext(context: *mut c_void) -> *mut c_void;
-}
-// WSI必须在该真实窗口的DPI上下文调用；离开操作后归还调用线程的原上下文。
-struct WindowDpi(*mut c_void);
-impl WindowDpi {
-    fn enter(context: *mut c_void) -> Result<Self> {
-        let previous = unsafe { SetThreadDpiAwarenessContext(context) };
-        if previous.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(Self(previous))
-    }
-}
-impl Drop for WindowDpi {
-    fn drop(&mut self) {
-        unsafe {
-            SetThreadDpiAwarenessContext(self.0);
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct Extent2D {
@@ -33,79 +9,164 @@ pub(super) struct Extent2D {
     height: u32,
 }
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct Capabilities {
-    min_count: u32,
-    max_count: u32,
-    current: Extent2D,
-    min: Extent2D,
-    max: Extent2D,
-    max_layers: u32,
-    transforms: u32,
-    current_transform: u32,
-    composite: u32,
-    usage: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Format {
-    format: u32,
-    color_space: u32,
-}
-#[repr(C)]
-struct Win32SurfaceInfo {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
-    instance: *mut c_void,
-    window: *mut c_void,
-}
-#[repr(C)]
 pub(super) struct SwapchainCreateInfo {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
-    surface: u64,
-    min_count: u32,
-    format: u32,
-    color_space: u32,
-    extent: Extent2D,
-    layers: u32,
-    usage: u32,
-    sharing: u32,
-    family_count: u32,
-    families: *const u32,
-    transform: u32,
-    composite: u32,
-    present_mode: u32,
-    clipped: u32,
-    old: u64,
+    _opaque: [u8; 0],
 }
 #[repr(C)]
 pub(super) struct SemaphoreCreateInfo {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
+    _opaque: [u8; 0],
 }
 #[repr(C)]
 pub(super) struct PresentInfo {
-    kind: u32,
-    next: *const c_void,
-    wait_count: u32,
-    wait: *const u64,
-    chain_count: u32,
-    chains: *const u64,
-    indices: *const u32,
-    results: *mut i32,
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct DpiContextResult {
+    context: *mut c_void,
+    os_code: u32,
 }
 #[repr(C)]
-struct PresentFenceInfo {
-    kind: u32,
-    next: *const c_void,
-    chain_count: u32,
-    fences: *const VkFence,
+#[derive(Clone, Copy)]
+struct SurfaceFunctions {
+    create_surface: *const c_void,
+    destroy_surface: *const c_void,
+    surface_support: *const c_void,
+    surface_capabilities: *const c_void,
+    surface_formats: *const c_void,
 }
-type DestroySurface = unsafe extern "system" fn(VkInstance, u64, *const c_void);
+#[repr(C)]
+struct SwapchainDriver {
+    create_swapchain: unsafe extern "system" fn(VkDevice, *const SwapchainCreateInfo, *const c_void, *mut u64) -> i32,
+    swapchain_images: unsafe extern "system" fn(VkDevice, u64, *mut u32, *mut u64) -> i32,
+    create_semaphore: unsafe extern "system" fn(VkDevice, *const SemaphoreCreateInfo, *const c_void, *mut u64) -> i32,
+    destroy_semaphore: unsafe extern "system" fn(VkDevice, u64, *const c_void),
+    destroy_swapchain: unsafe extern "system" fn(VkDevice, u64, *const c_void),
+}
+#[repr(u32)]
+#[allow(dead_code)] // Produced by blink.windows.vulkan_present.
+enum PresentStartStep {
+    Ready,
+    CreateSurface,
+    SurfaceSupport,
+    UnsupportedQueue,
+    SurfaceCapabilities,
+    ExtentMismatch,
+    SurfaceUsage,
+    SurfaceFormatCount,
+    FormatMemory,
+    SurfaceFormats,
+    UnsupportedFormat,
+    CreateSwapchain,
+    ImageCount,
+    ImageMemory,
+    Images,
+    AcquireSemaphore,
+    RenderSemaphore,
+}
+#[repr(C)]
+struct SwapchainStart {
+    surface: u64,
+    chain: u64,
+    acquired: u64,
+    images: *mut u64,
+    rendered: *mut u64,
+    image_count: u32,
+    actual_width: u32,
+    actual_height: u32,
+    step: PresentStartStep,
+    status: i32,
+}
+#[repr(C)]
+struct AcquireResult {
+    index: u32,
+    status: i32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_present::window_dpi_context"]
+    fn window_dpi_context(window: *mut c_void) -> DpiContextResult;
+    #[link_name = "blink.windows.vulkan_present::enter_dpi_context"]
+    fn enter_dpi_context(context: *mut c_void) -> DpiContextResult;
+    #[link_name = "blink.windows.vulkan_present::restore_dpi_context"]
+    fn restore_dpi_context(previous: *mut c_void);
+    #[link_name = "blink.windows.vulkan_present::load_surface_functions"]
+    fn load_surface_functions(
+        instance: VkInstance,
+        resolve: Gipa,
+        context: *mut c_void,
+        label: unsafe extern "C" fn(*mut c_void, *const u8, u64),
+    ) -> SurfaceFunctions;
+    #[link_name = "blink.windows.vulkan_present::create_swapchain_resources"]
+    fn create_swapchain_resources(
+        vk_instance: VkInstance,
+        physical: VkPhysicalDevice,
+        device: VkDevice,
+        family: u32,
+        hinstance: *mut c_void,
+        hwnd: *mut c_void,
+        width: u32,
+        height: u32,
+        surface_fns: SurfaceFunctions,
+        driver: SwapchainDriver,
+    ) -> SwapchainStart;
+    #[link_name = "blink.windows.vulkan_present::free_present_handles"]
+    fn free_present_handles(handles: *mut u64);
+    #[link_name = "blink.windows.vulkan_present::acquire_present_image"]
+    fn acquire_present_image(
+        device: VkDevice,
+        acquire_fn: unsafe extern "system" fn(VkDevice, u64, u64, u64, VkFence, *mut u32) -> i32,
+        chain: u64,
+        timeout: u64,
+        semaphore: u64,
+    ) -> AcquireResult;
+    #[link_name = "blink.windows.vulkan_present::record_present_barrier"]
+    fn record_present_barrier(
+        commands: VkCommandBuffer,
+        barrier_fn: commands::Barrier,
+        image: u64,
+        to_present: u32,
+    );
+    #[link_name = "blink.windows.vulkan_present::queue_present_image"]
+    fn queue_present_image(
+        queue: VkQueue,
+        present_fn: unsafe extern "system" fn(VkQueue, *const PresentInfo) -> i32,
+        chain: u64,
+        index: u32,
+        wait_semaphore: u64,
+        fence: VkFence,
+    ) -> i32;
+    #[link_name = "blink.windows.vulkan_present::destroy_present_resources"]
+    fn destroy_present_resources(
+        vk_instance: VkInstance,
+        device: VkDevice,
+        surface: u64,
+        chain: u64,
+        acquired: u64,
+        rendered: *const u64,
+        rendered_count: u32,
+        destroy_semaphore: unsafe extern "system" fn(VkDevice, u64, *const c_void),
+        destroy_swapchain: unsafe extern "system" fn(VkDevice, u64, *const c_void),
+        destroy_surface: *const c_void,
+    );
+}
+
+// WSI必须在该真实窗口的DPI上下文调用；离开操作后归还调用线程的原上下文。
+struct WindowDpi(*mut c_void);
+impl WindowDpi {
+    fn enter(context: *mut c_void) -> Result<Self> {
+        let entered = unsafe { enter_dpi_context(context) };
+        if entered.context.is_null() {
+            return Err(std::io::Error::from_raw_os_error(entered.os_code as i32).into());
+        }
+        Ok(Self(entered.context))
+    }
+}
+impl Drop for WindowDpi {
+    fn drop(&mut self) {
+        unsafe { restore_dpi_context(self.0) };
+    }
+}
 
 /// 两者均成功取得并提交图像；Suboptimal保留WSI报告的非最优表面事实。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +209,7 @@ pub struct Swapchain {
     inner: Rc<Inner>,
     functions: PresentFunctions,
     surface: u64,
-    destroy_surface: DestroySurface,
+    destroy_surface: *const c_void,
     chain: u64,
     images: Vec<u64>,
     acquired: u64,
@@ -168,10 +229,11 @@ impl Device {
     ) -> Result<Swapchain> {
         self.inner.active_sequence()?;
         unsafe {
-            let window_dpi = GetWindowDpiAwarenessContext(window);
-            if window_dpi.is_null() {
-                return Err(std::io::Error::last_os_error().into());
+            let dpi = window_dpi_context(window);
+            if dpi.context.is_null() {
+                return Err(std::io::Error::from_raw_os_error(dpi.os_code as i32).into());
             }
+            let window_dpi = dpi.context;
             let _dpi = WindowDpi::enter(window_dpi)?;
             width
                 .checked_mul(height)
@@ -181,168 +243,97 @@ impl Device {
             let library = &owner.library;
             let get = library.get(vk_instance, c"vkGetDeviceProcAddr")?;
             let functions = PresentFunctions::load(self.inner.owner.device, get)?;
-            let create: unsafe extern "system" fn(
-                VkInstance,
-                *const Win32SurfaceInfo,
-                *const c_void,
-                *mut u64,
-            ) -> i32 = library.get(vk_instance, c"vkCreateWin32SurfaceKHR")?;
-            let destroy_surface: DestroySurface =
-                library.get(vk_instance, c"vkDestroySurfaceKHR")?;
-            let support: unsafe extern "system" fn(VkPhysicalDevice, u32, u64, *mut u32) -> i32 =
-                library.get(vk_instance, c"vkGetPhysicalDeviceSurfaceSupportKHR")?;
-            let capabilities: unsafe extern "system" fn(
-                VkPhysicalDevice,
-                u64,
-                *mut Capabilities,
-            ) -> i32 = library.get(vk_instance, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?;
-            let formats: unsafe extern "system" fn(
-                VkPhysicalDevice,
-                u64,
-                *mut u32,
-                *mut Format,
-            ) -> i32 = library.get(vk_instance, c"vkGetPhysicalDeviceSurfaceFormatsKHR")?;
-            let mut out = Swapchain {
+            let mut missing = String::new();
+            unsafe extern "C" fn record_missing(context: *mut c_void, bytes: *const u8, length: u64) {
+                let text = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+                unsafe { &mut *context.cast::<String>() }.push_str(&String::from_utf8_lossy(text));
+            }
+            let surface_fns = load_surface_functions(
+                vk_instance,
+                library.gipa,
+                (&raw mut missing).cast(),
+                record_missing,
+            );
+            if surface_fns.create_surface.is_null() {
+                return Err(error(format!("Vulkan 缺少入口 {missing}")));
+            }
+            let driver = SwapchainDriver {
+                create_swapchain: functions.vkCreateSwapchainKHR,
+                swapchain_images: functions.vkGetSwapchainImagesKHR,
+                create_semaphore: functions.vkCreateSemaphore,
+                destroy_semaphore: functions.vkDestroySemaphore,
+                destroy_swapchain: functions.vkDestroySwapchainKHR,
+            };
+            let start = create_swapchain_resources(
+                vk_instance,
+                self.inner.physical,
+                self.inner.owner.device,
+                self.inner.family,
+                instance,
+                window,
+                width,
+                height,
+                surface_fns,
+                driver,
+            );
+            match start.step {
+                PresentStartStep::Ready => {}
+                PresentStartStep::CreateSurface => check(start.status, "vkCreateWin32SurfaceKHR")?,
+                PresentStartStep::SurfaceSupport => check(start.status, "vkGetPhysicalDeviceSurfaceSupportKHR")?,
+                PresentStartStep::UnsupportedQueue => return Err(error("选定计算队列不能呈现到目标窗口")),
+                PresentStartStep::SurfaceCapabilities => check(start.status, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")?,
+                PresentStartStep::ExtentMismatch => {
+                    return Err(error(format!(
+                        "窗口表面不是要求的 {width}x{height}，实际 {}x{}",
+                        start.actual_width, start.actual_height
+                    )));
+                }
+                PresentStartStep::SurfaceUsage => return Err(error("表面缺少传输目标或不透明合成能力")),
+                PresentStartStep::SurfaceFormatCount => check(start.status, "vkGetPhysicalDeviceSurfaceFormatsKHR(count)")?,
+                PresentStartStep::FormatMemory | PresentStartStep::ImageMemory => {
+                    return Err(error("交换链原生列表内存分配失败"));
+                }
+                PresentStartStep::SurfaceFormats => check(start.status, "vkGetPhysicalDeviceSurfaceFormatsKHR")?,
+                PresentStartStep::UnsupportedFormat => return Err(error("目标表面需要 BGRA8_UNORM 与 SRGB_NONLINEAR")),
+                PresentStartStep::CreateSwapchain => {
+                    check(self.inner.observe_device_loss(start.status), "vkCreateSwapchainKHR")?;
+                }
+                PresentStartStep::ImageCount => check(start.status, "vkGetSwapchainImagesKHR(count)")?,
+                PresentStartStep::Images => check(start.status, "vkGetSwapchainImagesKHR")?,
+                PresentStartStep::AcquireSemaphore => check(start.status, "vkCreateSemaphore(acquire)")?,
+                PresentStartStep::RenderSemaphore => check(start.status, "vkCreateSemaphore(present)")?,
+            }
+            let count = start.image_count as usize;
+            let images = if count == 0 || start.images.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(start.images, count).to_vec()
+            };
+            let rendered = if count == 0 || start.rendered.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(start.rendered, count).to_vec()
+            };
+            free_present_handles(start.images);
+            free_present_handles(start.rendered);
+            Ok(Swapchain {
                 window_dpi,
                 extent: Extent2D { width, height },
                 inner: self.inner.clone(),
                 functions,
-                surface: 0,
-                destroy_surface,
-                chain: 0,
-                images: Vec::new(),
-                acquired: 0,
-                rendered: Vec::new(),
+                surface: start.surface,
+                destroy_surface: surface_fns.destroy_surface,
+                chain: start.chain,
+                images,
+                acquired: start.acquired,
+                rendered,
                 acquisition: Acquisition::Idle,
                 presentation: if self.inner.present_fences {
                     PresentCompletion::Fenced(VecDeque::new())
                 } else {
                     PresentCompletion::NoPresent
                 },
-            };
-            let info = Win32SurfaceInfo {
-                kind: 1000009000,
-                next: null(),
-                flags: 0,
-                instance,
-                window,
-            };
-            check(
-                create(vk_instance, &info, null(), &mut out.surface),
-                "vkCreateWin32SurfaceKHR",
-            )?;
-            let mut supported = 0;
-            check(
-                support(
-                    self.inner.physical,
-                    self.inner.family,
-                    out.surface,
-                    &mut supported,
-                ),
-                "vkGetPhysicalDeviceSurfaceSupportKHR",
-            )?;
-            if supported == 0 {
-                return Err(error("选定计算队列不能呈现到目标窗口"));
-            }
-            let mut caps = zero();
-            check(
-                capabilities(self.inner.physical, out.surface, &mut caps),
-                "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
-            )?;
-            let wanted = Extent2D { width, height };
-            if (caps.current.width != u32::MAX
-                && (caps.current.width != wanted.width || caps.current.height != wanted.height))
-                || wanted.width < caps.min.width
-                || wanted.height < caps.min.height
-                || wanted.width > caps.max.width
-                || wanted.height > caps.max.height
-            {
-                return Err(error(format!(
-                    "窗口表面不是要求的 {width}x{height}，实际 {}x{}",
-                    caps.current.width, caps.current.height
-                )));
-            }
-            if caps.usage & 2 == 0 || caps.composite & 1 == 0 {
-                return Err(error("表面缺少传输目标或不透明合成能力"));
-            }
-            let mut count = 0;
-            check(
-                formats(self.inner.physical, out.surface, &mut count, null_mut()),
-                "vkGetPhysicalDeviceSurfaceFormatsKHR(count)",
-            )?;
-            let mut available = vec![zero::<Format>(); count as usize];
-            check(
-                formats(
-                    self.inner.physical,
-                    out.surface,
-                    &mut count,
-                    available.as_mut_ptr(),
-                ),
-                "vkGetPhysicalDeviceSurfaceFormatsKHR",
-            )?;
-            if !available
-                .iter()
-                .any(|f| f.format == 44 && f.color_space == 0)
-            {
-                return Err(error("目标表面需要 BGRA8_UNORM 与 SRGB_NONLINEAR"));
-            }
-            let count = if caps.max_count == 0 {
-                caps.min_count + 1
-            } else {
-                (caps.min_count + 1).min(caps.max_count)
-            };
-            let info = SwapchainCreateInfo {
-                kind: 1000001000,
-                next: null(),
-                flags: 0,
-                surface: out.surface,
-                min_count: count,
-                format: 44,
-                color_space: 0,
-                extent: wanted,
-                layers: 1,
-                usage: 2,
-                sharing: 0,
-                family_count: 0,
-                families: null(),
-                transform: caps.current_transform,
-                composite: 1,
-                present_mode: 2,
-                clipped: 1,
-                old: 0,
-            };
-            let f = &out.functions;
-            let device = self.inner.owner.device;
-            let result = (f.vkCreateSwapchainKHR)(device, &info, null(), &mut out.chain);
-            check(self.inner.observe_device_loss(result), "vkCreateSwapchainKHR")?;
-            let mut count = 0;
-            check(
-                (f.vkGetSwapchainImagesKHR)(device, out.chain, &mut count, null_mut()),
-                "vkGetSwapchainImagesKHR(count)",
-            )?;
-            out.images.resize(count as usize, 0);
-            check(
-                (f.vkGetSwapchainImagesKHR)(device, out.chain, &mut count, out.images.as_mut_ptr()),
-                "vkGetSwapchainImagesKHR",
-            )?;
-            let info = SemaphoreCreateInfo {
-                kind: 9,
-                next: null(),
-                flags: 0,
-            };
-            check(
-                (f.vkCreateSemaphore)(device, &info, null(), &mut out.acquired),
-                "vkCreateSemaphore(acquire)",
-            )?;
-            for _ in 0..count {
-                let mut semaphore = 0;
-                check(
-                    (f.vkCreateSemaphore)(device, &info, null(), &mut semaphore),
-                    "vkCreateSemaphore(present)",
-                )?;
-                out.rendered.push(semaphore);
-            }
-            Ok(out)
+            })
         }
     }
 }
@@ -409,22 +400,19 @@ impl Swapchain {
         }
         self.inner.active_sequence()?;
         unsafe {
-            let f = &self.inner.functions;
-            let d = self.inner.owner.device;
-            let mut index = 0;
-            let result = (self.functions.vkAcquireNextImageKHR)(
-                d,
+            let acquire = acquire_present_image(
+                self.inner.owner.device,
+                self.functions.vkAcquireNextImageKHR,
                 self.chain,
                 timeout,
                 self.acquired,
-                0,
-                &mut index,
             );
-            let result = self.inner.observe_device_loss(result);
+            let result = self.inner.observe_device_loss(acquire.status);
             if result == 1 || result == 2 {
                 return Ok(Poll::Pending);
             }
             let acquired = PresentStatus::read(result, "vkAcquireNextImageKHR")?;
+            let index = acquire.index;
             self.acquisition = Acquisition::Acquired;
             let previous = Execution::prepare_one(display.dependency())?;
             let commands = Commands::new(self.inner.clone())?;
@@ -435,65 +423,12 @@ impl Swapchain {
                 0x800,
             );
             let image = self.images[index as usize];
-            let range = || SubresourceRange {
-                aspect: 1,
-                base_mip: 0,
-                levels: 1,
-                base_layer: 0,
-                layers: 1,
-            };
-            let barrier = ImageBarrier {
-                kind: 45,
-                next: null(),
-                source_access: 0,
-                target_access: 0x1000,
-                old_layout: 0,
-                new_layout: 7,
-                source_family: u32::MAX,
-                target_family: u32::MAX,
-                image,
-                range: range(),
-            };
-            (f.vkCmdPipelineBarrier)(
-                commands.raw(),
-                1,
-                0x1000,
-                0,
-                0,
-                null(),
-                0,
-                null(),
-                1,
-                (&barrier as *const ImageBarrier).cast(),
-            );
+            record_present_barrier(commands.raw(), self.inner.functions.vkCmdPipelineBarrier, image, 0);
             let mut source_pages = Vec::new();
             commands.copy_dataset_to_image(
                 display, image, 0, [self.extent.width, self.extent.height], 0, self.extent.width, &mut source_pages,
             );
-            let barrier = ImageBarrier {
-                kind: 45,
-                next: null(),
-                source_access: 0x1000,
-                target_access: 0,
-                old_layout: 7,
-                new_layout: 1000001002,
-                source_family: u32::MAX,
-                target_family: u32::MAX,
-                image,
-                range: range(),
-            };
-            (f.vkCmdPipelineBarrier)(
-                commands.raw(),
-                0x1000,
-                0x2000,
-                0,
-                0,
-                null(),
-                0,
-                null(),
-                1,
-                (&barrier as *const ImageBarrier).cast(),
-            );
+            record_present_barrier(commands.raw(), self.inner.functions.vkCmdPipelineBarrier, image, 1);
             let signal = self.rendered[index as usize];
             let execution = Execution::submit_with(
                 ExecutionResources::Present { commands, _source_pages: source_pages },
@@ -516,23 +451,16 @@ impl Swapchain {
             PresentCompletion::NoPresent | PresentCompletion::Unfenced => None,
         };
         let fence = next_fence.as_ref().map_or(0, NativeFence::handle);
-        let fence_info = PresentFenceInfo {
-            kind: 1000275001,
-            next: null(),
-            chain_count: 1,
-            fences: &fence,
+        let result = unsafe {
+            queue_present_image(
+                self.inner.queue,
+                self.functions.vkQueuePresentKHR,
+                self.chain,
+                index,
+                self.rendered[index as usize],
+                fence,
+            )
         };
-        let info = PresentInfo {
-            kind: 1000001001,
-            next: if fence != 0 { (&fence_info as *const PresentFenceInfo).cast() } else { null() },
-            wait_count: 1,
-            wait: &self.rendered[index as usize],
-            chain_count: 1,
-            chains: &self.chain,
-            indices: &index,
-            results: null_mut(),
-        };
-        let result = unsafe { (self.functions.vkQueuePresentKHR)(self.inner.queue, &info) };
         let result = self.inner.observe_device_loss(result);
         // These rejection results still enqueue the wait on the copy signal.
         if matches!(result, 0 | 1000001003 | -1000000000 | -1000001004 | -1000255000 | -1000208000) {
@@ -628,18 +556,18 @@ impl Drop for Swapchain {
                     copy.point.finish_for_drop();
                 }
             }
-            for s in &self.rendered {
-                (f.vkDestroySemaphore)(d, *s, null());
-            }
-            if self.acquired != 0 {
-                (f.vkDestroySemaphore)(d, self.acquired, null());
-            }
-            if self.chain != 0 {
-                (f.vkDestroySwapchainKHR)(d, self.chain, null());
-            }
-            if self.surface != 0 {
-                (self.destroy_surface)(self.inner.owner._instance.instance, self.surface, null());
-            }
+            destroy_present_resources(
+                self.inner.owner._instance.instance,
+                d,
+                self.surface,
+                self.chain,
+                self.acquired,
+                self.rendered.as_ptr(),
+                self.rendered.len() as u32,
+                f.vkDestroySemaphore,
+                f.vkDestroySwapchainKHR,
+                self.destroy_surface,
+            );
         }
     }
 }
