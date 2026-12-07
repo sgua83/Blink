@@ -249,12 +249,7 @@ Windows x64数据访问断点直接使用原DR0至DR3、DR6和DR7：四个槽分
 
 原`blink.windows.debug`事件交接`EXCEPTION_SINGLE_STEP`（0x80000004）。在事件仍待继续时，按实际进程／线程、异常原因、DR6及所选地址读取真实Context和存储；单步异常码本身不证明命中本断点，数据断点现场保留原陷阱PC，不推造访问前指令或源码变量位置。目标代码、地址存储和调试槽归原所有者；在实际最后使用或目标存储失效前清除／恢复原选定状态，再沿同一事件调用ContinueDebugEvent。设置成功、真实命中、清除与目标继续分别取得实际结果，库不加循环、隐藏暂停／重放、软件补丁、缓存或自动调试服务。[原事件停止范围](https://learn.microsoft.com/en-us/windows/win32/debug/writing-the-debugger-s-main-loop)
 
-模块可按普通B编译为对象并归档；使用方保留头模块，通过`--import`消费该库，不需要提供方B实现：
-
-```powershell
-bc -c library/blink/windows/context.b -I library --module -o target/context.obj
-blink --archive target/context.obj -o target/context.lib
-```
+事件、现场与展开声明随 `BNativeDebug` 插件交付。使用方通过 `bc --import <SDK>/Plugins/native/BNativeDebug/plugin.blplugin` 读取已编译合同，并将同一插件描述交给 `blink` 装配已编译归档。
 
 ## blink.windows.unwind
 

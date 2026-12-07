@@ -19,6 +19,7 @@ Plugin names start with `B`. The declaration, installation directory, and depend
 |---|---|
 | [BCoff](native/BCoff/plugin.blplugin) | Reads Windows x64 COFF sections, symbols and relocations, and applies supported relocations |
 | [BNativeImage](native/BNativeImage/plugin.blplugin) | Maps Windows x64 code, relocates it, manages unwind tables and native-library references, and releases loaded images |
+| [BNativeDebug](native/BNativeDebug/plugin.blplugin) | Windows debug events, thread context snapshots, and native stack walking |
 
 BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
 
