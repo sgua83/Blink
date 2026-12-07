@@ -281,10 +281,15 @@ void finish_output_renaming(inout OutputRenaming renaming) on cpu {
     drop_contract_clause_memo(address_of(renaming.memo));
 }
 
+ProofConditionCases rename_output_cases(inout OutputRenaming renaming,ProofConditionCases cases,address bindings) on cpu {
+    let no=rename_graph_root(cases.no,bindings,renaming);
+    let yes=rename_graph_root(cases.yes,bindings,renaming);
+    return ProofConditionCases(no,yes);
+}
+
 address rename_output_pair(inout OutputRenaming renaming,address no,address yes,address bindings) on cpu {
-    let renamed_no = rename_graph_root(no,bindings,renaming);
-    let renamed_yes = rename_graph_root(yes,bindings,renaming);
-    return clause_pair(StoredClauseKind::Condition,0,renamed_no,renamed_yes);
+    let cases=rename_output_cases(renaming,ProofConditionCases(no,yes),bindings);
+    return clause_pair(StoredClauseKind::Condition,0,cases.no,cases.yes);
 }
 
 extern "C" void rename_output_clauses(address output,OutputClauseSpan roots,address bindings) on cpu {

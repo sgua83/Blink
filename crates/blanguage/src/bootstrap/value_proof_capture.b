@@ -61,12 +61,8 @@ address retain_capture_condition(address condition) on cpu {
     return condition;
 }
 
-address build_captured_condition(CaptureSource source,usize component,address scalar,ProofComponentInput input,
-    address domain,bool nonzero) on cpu {
-    let base=condition_field(source.proof.conditions,component);
-    if(inspect_fact_scalar(scalar).kind==2){
-        return retain_capture_condition(base);
-    }
+ProjectionCases captured_component_cases(CaptureSource source,usize component,address scalar,
+    ProofComponentInput input,address domain,bool nonzero,address base) on cpu {
     ProjectionCases original=ProjectionCases(address(),address());
     if(base!=address()){
         let node=clause_source(address_of(base));
@@ -75,8 +71,24 @@ address build_captured_condition(CaptureSource source,usize component,address sc
     let register=captured_register(source,component);
     let borrowed=component_identity(source,component);
     let identity=borrowed==address() ? unsafe_address(address_bits(address_of(register))) : borrowed;
-    let cases=value_condition(ValueConditionInput(identity,scalar,input,domain,original,u32(nonzero)));
+    return value_condition(ValueConditionInput(identity,scalar,input,domain,original,u32(nonzero)));
+}
+
+address build_captured_condition(CaptureSource source,usize component,address scalar,ProofComponentInput input,
+    address domain,bool nonzero) on cpu {
+    let base=condition_field(source.proof.conditions,component);
+    if(inspect_fact_scalar(scalar).kind==2){return retain_capture_condition(base);}
+    let cases=captured_component_cases(source,component,scalar,input,domain,nonzero,base);
     return clause_pair(StoredClauseKind::Condition,0,cases.no,cases.yes);
+}
+
+extern "C" ProjectionCases capture_value_cases(ValueProofSource value,usize component) on cpu {
+    let source=capture_source(value);
+    let scalar=capture_slot(value.scalar_fields,component,value.scalar_stride);
+    let full=BitRange(0u64,18446744073709551615u64);
+    let input=capture_component(source,component,unsafe_address(address_bits(address_of(full))));
+    return captured_component_cases(source,component,scalar,input,capture_domain(source,component),
+        capture_nonzero(source,component),condition_field(source.proof.conditions,component));
 }
 
 extern "C" address capture_value_condition(ValueProofSource value,usize component) on cpu {

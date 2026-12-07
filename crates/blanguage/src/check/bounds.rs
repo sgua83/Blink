@@ -1935,14 +1935,7 @@ impl Condition {
         !rejected.overlaps(&Clause::both(&observed, path))
     }
     fn component(value: &Value, component: usize) -> Self {
-        let scalar = &value.ty.components[component].0;
-        let identity = value.component_identity(component);
-        let proof = &value.proof;
-        let base = proof.component_condition(component).map_or_else(ValueConditionBases::default,
-            |condition| ValueConditionBases::borrow(&condition.cases));
-        project_value_condition(&identity, scalar, value.constant.as_ref().map(|bits| bits[component]),
-            base, proof.domains.get(component), proof.interval_source(component),
-            proof.nonzero.get(component) == Some(&true))
+        proof_capture::project_component_condition(value, component)
     }
     pub(super) fn branch(c: Self, a: Self, b: Self) -> Self {
         combination::select_condition(&c, &a, &b)

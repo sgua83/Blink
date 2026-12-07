@@ -51,4 +51,5 @@ struct OutputRenaming { ContractClauseMemo memo; TraversalStack stack; };
 ProofConditionCases borrowed_condition_cases(address payload) on cpu;
 OutputRenaming begin_output_renaming() on cpu;
 void finish_output_renaming(inout OutputRenaming renaming) on cpu;
+ProofConditionCases rename_output_cases(inout OutputRenaming renaming,ProofConditionCases cases,address bindings) on cpu;
 address rename_output_pair(inout OutputRenaming renaming,address no,address yes,address bindings) on cpu;

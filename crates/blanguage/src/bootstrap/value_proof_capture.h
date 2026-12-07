@@ -1,5 +1,6 @@
 module bootstrap.value_proof_capture;
 import bootstrap.proof_columns;
+import bootstrap.value_conditions;
 import codec.scalar_ranges;
 
 enum ValueCaptureKind:u32 { Full=0; Selected=1; Append=2; Returned=3; Projected=4; };
@@ -21,6 +22,7 @@ struct ValueProofCapture {
     usize selected_width;
 };
 
+extern "C" ProjectionCases capture_value_cases(ValueProofSource value,usize component) on cpu;
 extern "C" address capture_value_condition(ValueProofSource value,usize component) on cpu;
 extern "C" void capture_value_proof(ValueProofCapture input,
     ValueCaptureKind kind, ProofStorageRows host) on cpu

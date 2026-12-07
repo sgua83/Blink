@@ -7,7 +7,7 @@ use std::{mem::{offset_of, size_of}, ptr::{self, NonNull}};
 enum CaptureKind { Full, Selected, Append, Returned, Projected }
 
 #[repr(C)]
-struct Source {
+pub(super) struct Source {
     proof: *const Proof,
     registers: *const Reg,
     registers_count: usize,
@@ -17,16 +17,35 @@ struct Source {
 }
 
 impl Source {
-    fn borrow(value: &Value) -> Self {
-        let components = value.ty.components.as_ptr().cast::<u8>();
+    pub(super) fn borrow(value: &Value) -> Self {
+        let mut source = Self::proof(&value.proof, &value.ty);
+        source.registers = value.regs.as_ptr();
+        source.registers_count = value.regs.len();
+        source.constants = value.constant.as_ref().map_or(ptr::null(), |bits| bits.as_ptr());
+        source
+    }
+
+    pub(super) fn proof(proof: &Proof, ty: &Ty) -> Self {
+        let components = ty.components.as_ptr().cast::<u8>();
         let scalar_fields = components.wrapping_add(offset_of!((Scalar, u32), 0)).cast();
         Self {
-            proof: &value.proof,
-            registers: value.regs.as_ptr(),
-            registers_count: value.regs.len(),
-            constants: value.constant.as_ref().map_or(ptr::null(), |bits| bits.as_ptr()),
+            proof,
+            registers: ptr::null(),
+            registers_count: ty.components.len(),
+            constants: ptr::null(),
             scalar_fields,
             scalar_stride: size_of::<(Scalar, u32)>(),
+        }
+    }
+
+    pub(super) fn scalar(proof: &Proof, scalar: &Scalar) -> Self {
+        Self {
+            proof,
+            registers: ptr::null(),
+            registers_count: 0,
+            constants: ptr::null(),
+            scalar_fields: scalar,
+            scalar_stride: 0,
         }
     }
 }
@@ -41,6 +60,8 @@ struct Input {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.value_proof_capture::capture_value_cases"]
+    fn capture_cases(source: Source, component: usize) -> OwnedValueCases;
     #[link_name = "bootstrap.value_proof_capture::capture_value_condition"]
     fn capture_condition(source: Source, component: usize) -> Option<NonNull<StoredClause>>;
     #[link_name = "bootstrap.value_proof_capture::capture_value_proof"]
@@ -61,6 +82,11 @@ pub(super) fn observed_range(value: &Value, scalar: Scalar) -> Clause {
 
 pub(super) fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
     unsafe { capture_condition(Source::borrow(value), component) }.map(SharedCondition)
+}
+
+pub(super) fn project_component_condition(value: &Value, component: usize) -> Condition {
+    let OwnedValueCases { no, yes } = unsafe { capture_cases(Source::borrow(value), component) };
+    Condition { cases: unsafe { [Clause::from_raw(no), Clause::from_raw(yes)] } }
 }
 
 fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize], width: usize) {
