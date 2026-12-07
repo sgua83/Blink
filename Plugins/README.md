@@ -30,6 +30,8 @@ Plugin names start with `B`. The declaration, installation directory, and depend
 | [BAssetCodec](native/BAssetCodec/plugin.blplugin) | BLDATA and BLTEX encoding and decoding |
 | [BValueCodec](native/BValueCodec/plugin.blplugin) | Value, address layout and condition record encoding |
 | [BPlugin](native/BPlugin/plugin.blplugin) | Reads installed package manifests and resolves declared dependencies, native archives and Vulkan libraries |
+| [BHostTools](native/BHostTools/plugin.blplugin) | Locates installed SDKs and native tools, invokes them and reads their output |
+| [BNames](native/BNames/plugin.blplugin) | Stores, orders and encodes language symbol names |
 
 BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
 

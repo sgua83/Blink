@@ -101,6 +101,14 @@
         {
           "name": "BUnicode",
           "version": "1.0"
+        },
+        {
+          "name": "BHostTools",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
         }
       ]
     },

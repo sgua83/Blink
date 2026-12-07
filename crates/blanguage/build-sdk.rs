@@ -20,7 +20,7 @@ fn capture(
     } else {
         io::copy(&mut library, &mut output)?;
     }
-    println!("cargo:rustc-link-lib=static={name}");
+    println!("cargo:rustc-link-lib=static:-bundle={name}");
     Ok(())
 }
 
