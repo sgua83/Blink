@@ -22,12 +22,13 @@ Plugin names start with `B`. The declaration, installation directory, and depend
 | [BNativeDebug](native/BNativeDebug/plugin.blplugin) | Windows debug events, thread context snapshots, and native stack walking |
 | [BNativeError](native/BNativeError/plugin.blplugin) | Owns native execution error messages and records which resource positions were consumed |
 | [BTypeInfo](native/BTypeInfo/plugin.blplugin) | Built-in type identity and layout information for native consumers |
-| [BParallel](native/BParallel/plugin.blplugin) | Native sorting, reduction, scan, and compaction |
+| [BParallel](native/BParallel/plugin.blplugin) | Native sorting, reduction, scan, compaction, and GPU scan roles |
 | [BWire](native/BWire/plugin.blplugin) | Shared binary fields and device capability records |
 | [BExecutionImage](native/BExecutionImage/plugin.blplugin) | Reads and writes execution plans and CPU or GPU images |
 | [BIR](native/BIR/plugin.blplugin) | IR traversal and inspection queries |
 | [BTypeLayout](native/BTypeLayout/plugin.blplugin) | Value and texture layouts and scalar range queries |
 | [BAssetCodec](native/BAssetCodec/plugin.blplugin) | BLDATA and BLTEX encoding and decoding |
+| [BValueCodec](native/BValueCodec/plugin.blplugin) | Value, address layout and condition record encoding |
 
 BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
 
@@ -42,7 +43,7 @@ BCoff provides a B interface and a Windows x64 module archive. It reads bytes ow
 
 Each Vulkan package ships B headers, a B module archive and a native host archive assembled from the same compiled modules. BRuntime consumes the host archives through its package manifest.
 
-A module source entry can declare its intermediate object filename with `object`. Release assembly builds the selected package set in manifest dependency order. It passes named objects from the compiler's intermediate output directory into their owning packages' archives and removes those members from BRuntime. BFileIO supplies native path operations and the file streams used by asset loading and writing and BText supplies the text operations used by diagnostic and JSON output. The Windows BVector DLL links against the assembled BRuntime package. A standalone package build compiles the declared B sources before assembling its archives. Each source input and installed header can declare its source root within the build snapshot. Entries without their own root use the package source root. Library modules use the shared library tree by default. BParallel consumes BTypeInfo's type identities and layouts alongside the ordinary work, time, and memory packages. BWire encodes the shared binary fields and device capability records used by compiler contracts and the runtime. BExecutionImage uses BWire to encode and decode the plan and code records of the same CPU or GPU execution image. BAssetCodec uses BFileIO for file ownership, BWire for byte ranges and BTypeLayout for mip extents. BText provides shared numeric text parsing.
+A module source entry can declare its intermediate object filename with `object`. Release assembly builds the selected package set in manifest dependency order. It passes named objects from the compiler's intermediate output directory into their owning packages' archives and removes those members from BRuntime. BFileIO supplies native path operations and the file streams used by asset loading and writing and BText supplies the text operations used by diagnostic and JSON output. The Windows BVector DLL links against the assembled BRuntime package. A standalone package build compiles the declared B sources before assembling its archives. Each source input and installed header can declare its source root within the build snapshot. Entries without their own root use the package source root. Library modules use the shared library tree by default. BParallel consumes BTypeInfo's type identities and layouts alongside the ordinary work, time, and memory packages. BWire encodes the shared binary fields and device capability records used by compiler contracts and the runtime. BExecutionImage uses BWire to encode and decode the plan and code records of the same CPU or GPU execution image. BAssetCodec uses BFileIO for file ownership, BWire for byte ranges and BTypeLayout for mip extents. BText provides shared numeric text parsing. BValueCodec owns value and condition records and uses BWire and BTypeInfo. BParallel supplies GPU scan shader roles through the BIR interface.
 
 ## Standard library
 

@@ -463,3 +463,27 @@ extern "C" void contract_write_triple(address output,ContractTripleFields fields
 extern "C" ReadStatus contract_read_triple(address context,ContractTripleFields fields,ContractTripleReader host) on cpu requires nonzero(host.first) requires nonzero(host.second) requires nonzero(host.third);
 
 address item(Span values,u64 index) on cpu;
+
+struct ContractAddressLayoutFields {
+    address size;
+    address align;
+    address parts;
+};
+
+struct ContractAddressLayoutWriter {
+    cfn<void, address, address> size;
+    cfn<void, address, address> align;
+    cfn<void, address, address> parts;
+};
+
+struct ContractAddressLayoutReader {
+    cfn<ReadStatus, address, address> size;
+    cfn<ReadStatus, address, address> align;
+    cfn<ReadStatus, address, address> parts;
+};
+
+extern "C" void contract_write_address_layout(address output, ContractAddressLayoutFields fields, ContractAddressLayoutWriter host) on cpu
+    requires nonzero(host.size) requires nonzero(host.align) requires nonzero(host.parts);
+
+extern "C" ReadStatus contract_read_address_layout(address context, ContractAddressLayoutFields fields, ContractAddressLayoutReader host) on cpu
+    requires nonzero(host.size) requires nonzero(host.align) requires nonzero(host.parts);

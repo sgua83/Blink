@@ -25,6 +25,10 @@
         {
           "name": "BTime",
           "version": "1.0"
+        },
+        {
+          "name": "BIR",
+          "version": "1.0"
         }
       ],
       "inputs": [
@@ -35,6 +39,11 @@
         {
           "source": "blink/windows/cpu_collective.b",
           "object": "blink_compiler_cpu_collective.obj"
+        },
+        {
+          "source": "spirv/scan_roles.b",
+          "sourceRoot": "crates/blanguage/src",
+          "object": "blink_compiler_scan_roles.obj"
         }
       ]
     },
@@ -69,6 +78,18 @@
       "requires": [
         {
           "name": "BTypeInfo",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/spirv/scan_roles.h",
+      "sourceRoot": "crates/blanguage/src",
+      "requires": [
+        {
+          "name": "BIR",
           "version": "1.0"
         }
       ]

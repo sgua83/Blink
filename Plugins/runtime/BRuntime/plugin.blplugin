@@ -85,6 +85,10 @@
         {
           "name": "BAssetCodec",
           "version": "1.0"
+        },
+        {
+          "name": "BValueCodec",
+          "version": "1.0"
         }
       ]
     },

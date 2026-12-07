@@ -11,12 +11,6 @@ struct ContractValueWriter {cfn<void,address,address> proof;cfn<void,address,add
 
 struct ContractValueReader {cfn<ReadStatus,address,address> proof;cfn<ReadStatus,address,address> literal;cfn<ReadStatus,address,address> ty;cfn<ReadStatus,address,address> regs;cfn<ReadStatus,address,address> uniform;cfn<ReadStatus,address,address> constant;};
 
-struct ContractAddressLayoutFields {address size;address align;address parts;};
-
-struct ContractAddressLayoutWriter {cfn<void,address,address> size;cfn<void,address,address> align;cfn<void,address,address> parts;};
-
-struct ContractAddressLayoutReader {cfn<ReadStatus,address,address> size;cfn<ReadStatus,address,address> align;cfn<ReadStatus,address,address> parts;};
-
 struct ContractAddressRootLocalFields {address base;address len;};
 
 struct ContractAddressRootLocalWriter {cfn<void,address,address> base;cfn<void,address,address> len;};
@@ -516,10 +510,6 @@ extern "C" void contract_write_requirement(address key,address guards,address ou
 extern "C" void contract_write_value(address output,ContractValueFields fields,ContractValueWriter host) on cpu requires nonzero(host.proof) requires nonzero(host.literal) requires nonzero(host.ty) requires nonzero(host.regs) requires nonzero(host.uniform) requires nonzero(host.constant);
 
 extern "C" ReadStatus contract_read_value(address context,ContractValueFields fields,ContractValueReader host) on cpu requires nonzero(host.proof) requires nonzero(host.literal) requires nonzero(host.ty) requires nonzero(host.regs) requires nonzero(host.uniform) requires nonzero(host.constant);
-
-extern "C" void contract_write_address_layout(address output,ContractAddressLayoutFields fields,ContractAddressLayoutWriter host) on cpu requires nonzero(host.size) requires nonzero(host.align) requires nonzero(host.parts);
-
-extern "C" ReadStatus contract_read_address_layout(address context,ContractAddressLayoutFields fields,ContractAddressLayoutReader host) on cpu requires nonzero(host.size) requires nonzero(host.align) requires nonzero(host.parts);
 
 extern "C" void contract_write_address_root_local(address output,ContractAddressRootLocalFields fields,ContractAddressRootLocalWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.base) requires nonzero(host.len) requires nonzero(append);
 

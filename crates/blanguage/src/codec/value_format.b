@@ -1151,3 +1151,19 @@ extern "C" ReadStatus contract_read_triple(address context,ContractTripleFields 
  ReadStatus second=host.second(context,fields.second);if(second!=ReadStatus::Success){return second;}
  return host.third(context,fields.third);
 }
+
+extern "C" void contract_write_address_layout(address output, ContractAddressLayoutFields fields, ContractAddressLayoutWriter host) on cpu
+    requires nonzero(host.size) requires nonzero(host.align) requires nonzero(host.parts) {
+    host.size(fields.size, output);
+    host.align(fields.align, output);
+    host.parts(fields.parts, output);
+}
+
+extern "C" ReadStatus contract_read_address_layout(address context, ContractAddressLayoutFields fields, ContractAddressLayoutReader host) on cpu
+    requires nonzero(host.size) requires nonzero(host.align) requires nonzero(host.parts) {
+    ReadStatus size = host.size(context, fields.size);
+    if(size != ReadStatus::Success) { return size; }
+    ReadStatus align = host.align(context, fields.align);
+    if(align != ReadStatus::Success) { return align; }
+    return host.parts(context, fields.parts);
+}
