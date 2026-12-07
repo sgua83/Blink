@@ -3,16 +3,8 @@ use super::*;
 mod body;
 mod recursive;
 
-// Tag and boxed payload layout shared with bootstrap.contract_codec.
-#[derive(Clone)]
-#[repr(C, u32)]
-pub(super) enum Returned {
-    Unit = 0,
-    // 跨阶段结果移动唯一载荷；普通表达式仍直接使用 Value。
-    Value(Box<Value>) = 1,
-    Dataset(application::Data) = 2,
-    OwnedValue(owned_values::OwnedValue) = 3,
-}
+pub(super) type Returned =
+    crate::codec::contracts::results::Returned<bounds::Proof, application::DataPayload, application::Ownership, Place>;
 #[derive(Clone)]
 enum Expected {
     Void,
@@ -640,79 +632,3 @@ impl Builder<'_> {
         Ok(())
     }
 }
-
-// Physical construction for the original public contract wire.
-crate::codec::contracts::codec!(Returned);
-
-const _: () = {
-    use crate::codec::ReadStatus;
-    use crate::codec::contracts::{
-        self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
-    };
-    use std::mem::MaybeUninit;
-
-    #[repr(C)]
-    struct Writer {
-        value: WriteCallback,
-        dataset: WriteCallback,
-        owned_value: WriteCallback,
-    }
-
-    #[repr(C)]
-    struct Reader {
-        value: ReadCallback,
-        dataset: ReadCallback,
-        owned_value: ReadCallback,
-    }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.contract_codec::contract_write_returned"]
-        fn write(
-            source: &Returned, output: Slot, host: Writer,
-            append: unsafe extern "C" fn(Slot, *const u8, usize),
-        );
-        #[link_name = "bootstrap.contract_codec::contract_read_returned"]
-        fn read(
-            input: contracts::Bytes, position: *mut usize, context: Slot,
-            output: *mut Returned, host: Reader,
-        ) -> ReadStatus;
-    }
-
-    unsafe extern "C" fn read_payload<T: Native>(context: Slot, output: Slot) -> ReadStatus {
-        let mut value = Box::new(T::empty());
-        let status = unsafe { T::read(context, value.as_mut()) };
-        if status == ReadStatus::Success {
-            unsafe { output.cast::<*mut T>().write(Box::into_raw(value)) };
-        }
-        status
-    }
-
-    impl Native for Returned {
-        fn empty() -> Self { Self::Unit }
-
-        unsafe fn write(&self, output: Slot) {
-            let host = Writer {
-                value: contracts::write_value::<Value>,
-                dataset: contracts::write_value::<application::DataPayload>,
-                owned_value: contracts::write_value::<owned_values::OwnedValuePayload>,
-            };
-            unsafe { write(self, output, host, contracts::append) };
-        }
-
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let (input, position) = unsafe { contracts::input(context) };
-            let host = Reader {
-                value: read_payload::<Value>,
-                dataset: read_payload::<application::DataPayload>,
-                owned_value: read_payload::<owned_values::OwnedValuePayload>,
-            };
-            let mut returned = MaybeUninit::uninit();
-            let status = unsafe { read(input, position, context, returned.as_mut_ptr(), host) };
-            if status == ReadStatus::Success {
-                // The B decoder commits the tag and payload only after the complete variant is read.
-                *output = unsafe { returned.assume_init() };
-            }
-            status
-        }
-    }
-};

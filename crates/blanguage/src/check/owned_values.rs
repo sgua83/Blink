@@ -11,14 +11,8 @@ use returns::Returned;
 
 // 拥有聚合保持原资源树；间接持有其 CPU 元数据，不扩大设备表达式栈帧。
 pub(super) type OwnedValue = Box<OwnedValuePayload>;
-#[derive(Clone)]
-pub(super) struct OwnedValuePayload {
-    pub value: Value,
-    pub payloads: Vec<Option<Box<Returned>>>,
-    pub ownership: Ownership,
-    pub place: Option<Place>,
-    pub declaration: usize,
-}
+pub(super) type OwnedValuePayload =
+    crate::codec::contracts::results::OwnedValue<bounds::Proof, DataPayload, Ownership, Place>;
 impl OwnedValuePayload {
     pub(super) fn place(&self)->Option<Place>{self.place.clone()}
     pub(super) fn all_available(&self)->bool{model::all_available(self)}
@@ -656,89 +650,6 @@ impl Builder<'_> {
         Ok(value)
     }
 }
-
-// Physical construction for the original public contract wire.
-crate::codec::contracts::codec!(OwnedValuePayload);
-
-const _: () = {
-    use crate::codec::ReadStatus;
-    use crate::codec::contracts::{
-        self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
-    };
-    #[repr(C)]
-    struct Fields {
-        value: Slot,
-        payloads: Slot,
-        ownership: Slot,
-    }
-    #[repr(C)]
-    struct Writer {
-        value: WriteCallback,
-        payloads: WriteCallback,
-        ownership: WriteCallback,
-    }
-    #[repr(C)]
-    struct Reader {
-        value: ReadCallback,
-        payloads: ReadCallback,
-        ownership: ReadCallback,
-    }
-    unsafe extern "C" {
-        #[link_name = "bootstrap.contract_codec::contract_write_owned_value_payload"]
-        fn write(output: Slot, fields: Fields, host: Writer);
-        #[link_name = "bootstrap.contract_codec::contract_read_owned_value_payload"]
-        fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
-    }
-    impl Native for OwnedValuePayload {
-        fn empty() -> Self {
-            Self {
-                value: <Value as Native>::empty(),
-                payloads: <Vec<Option<Box<Returned>>> as Native>::empty(),
-                ownership: <Ownership as Native>::empty(),
-                place: None,
-                declaration: 0,
-            }
-        }
-        unsafe fn write(&self, output: Slot) {
-            unsafe {
-                write(
-                    output,
-                    Fields {
-                        value: contracts::address(&self.value).cast_mut(),
-                        payloads: contracts::address(&self.payloads).cast_mut(),
-                        ownership: contracts::address(&self.ownership).cast_mut(),
-                    },
-                    Writer {
-                        value: contracts::write_value::<Value>,
-                        payloads: contracts::write_value::<Vec<Option<Box<Returned>>>>,
-                        ownership: contracts::write_value::<Ownership>,
-                    },
-                )
-            }
-        }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let status = unsafe {
-                read(
-                    context,
-                    Fields {
-                        value: contracts::slot(&mut output.value),
-                        payloads: contracts::slot(&mut output.payloads),
-                        ownership: contracts::slot(&mut output.ownership),
-                    },
-                    Reader {
-                        value: contracts::read_value::<Value>,
-                        payloads: contracts::read_value::<Vec<Option<Box<Returned>>>>,
-                        ownership: contracts::read_value::<Ownership>,
-                    },
-                )
-            };
-            if status != ReadStatus::Success {
-                return status;
-            }
-            ReadStatus::Success
-        }
-    }
-};
 
 #[repr(C)]#[derive(Clone,Copy)]struct OwnedFacts {collision:u32,rebound:u32,variants:u32}
 #[repr(u32)]enum OwnedNeed {Collision,Rebound,Variants,Bind}

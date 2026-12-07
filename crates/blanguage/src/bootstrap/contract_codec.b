@@ -1010,11 +1010,14 @@ extern "C" void contract_write_relation_graph(address output,ContractRelationGra
 
 extern "C" ReadStatus contract_read_relation_graph(address context,ContractRelationGraphFields fields,ContractRelationGraphReader host) on cpu requires nonzero(host.nodes) requires nonzero(host.variables) requires nonzero(host.frames){ReadStatus s0=host.nodes(context,fields.nodes);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.variables(context,fields.variables);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.frames(context,fields.frames);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
 
-extern "C" void contract_write_ownership_owned(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(0,output,append);}
-
-extern "C" void contract_write_ownership_borrowed(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(1,output,append);}
-
-extern "C" void contract_write_ownership_moved(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(2,output,append);}
+extern "C" void contract_write_ownership(address source,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    let kind = unsafe_position<u32>(source);
+    u32 tag = 0;
+    if (kind == u32(ContractOwnershipKind::Moved)) { tag = 2; }
+    else if (kind == u32(ContractOwnershipKind::Borrowed)) { tag = 1; }
+    word(tag,output,append);
+}
 
 extern "C" void contract_write_address_identity_constant(address output,ContractAddressIdentityConstantFields fields,ContractAddressIdentityConstantWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.bits) requires nonzero(append){byte(u8(0),output,append);host.bits(fields.bits,output);}
 
@@ -1265,7 +1268,15 @@ extern "C" ReadStatus contract_read_residency_output_kind(Bytes input,inout u64 
 
 extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,address context,address output,ContractRelationOpVariants host) on cpu requires nonzero(host.identity) requires nonzero(host.position) requires nonzero(host.read) requires nonzero(host.element) requires nonzero(host.projection) requires nonzero(host.resources) requires nonzero(host.owners) requires nonzero(host.select) requires nonzero(host.initial){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.identity(context,output);}if(tag.value==1u64){return host.position(context,output);}if(tag.value==2u64){return host.read(context,output);}if(tag.value==3u64){return host.element(context,output);}if(tag.value==4u64){return host.projection(context,output);}if(tag.value==5u64){return host.resources(context,output);}if(tag.value==6u64){return host.owners(context,output);}if(tag.value==7u64){return host.select(context,output);}if(tag.value==8u64){return host.initial(context,output);}return ReadStatus::ContractRelationOp;}
 
-extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,address context,address output,ContractOwnershipVariants host) on cpu requires nonzero(host.owned) requires nonzero(host.borrowed) requires nonzero(host.moved){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.owned(context,output);}if(tag.value==1u64){return host.borrowed(context,output);}if(tag.value==2u64){return host.moved(context,output);}return ReadStatus::ContractOwnership;}
+extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,inout ContractOwnershipKind kind) on cpu {
+    let tag = fixed_value(input,position,4);
+    if (tag.status != ReadStatus::Success) { return tag.status; }
+    if (tag.value == 0u64) { kind = ContractOwnershipKind::Owned; }
+    else if (tag.value == 1u64) { kind = ContractOwnershipKind::Borrowed; }
+    else if (tag.value == 2u64) { kind = ContractOwnershipKind::Moved; }
+    else { return ReadStatus::ContractOwnership; }
+    return ReadStatus::Success;
+}
 
 extern "C" ReadStatus contract_read_address_identity(Bytes input,inout u64 position,address context,address output,ContractAddressIdentityVariants host) on cpu requires nonzero(host.constant) requires nonzero(host.value) requires nonzero(host.storage){ReadValue tag=fixed_value(input,position,1);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.constant(context,output);}if(tag.value==1u64){return host.value(context,output);}if(tag.value==2u64){return host.storage(context,output);}return ReadStatus::ContractAddressIdentity;}
 

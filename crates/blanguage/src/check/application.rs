@@ -820,14 +820,7 @@ pub(super) struct Context {
     pub frame: Option<Vec<Reg>>,
     pub range: bool,
 }
-#[repr(C, u32)]
-#[derive(PartialEq, Eq)]
-pub(super) enum Ownership {
-    Moved = 0,
-    Owned = 1,
-    Borrowed = 2,
-    Conditional(owned_presence::PresenceNode) = 3,
-}
+pub(super) type Ownership = crate::codec::contracts::results::Ownership<owned_presence::PresenceNode>;
 // Current element facts belong to this Data, including conditional cleanup
 // premises supplied by a real input declaration. They are not type invariants.
 #[derive(Clone,Default)]
@@ -7175,112 +7168,6 @@ const _: () = {
                     Reader {
                         declared: build_declared,
                         parameter: build_parameter,
-                    },
-                )
-            }
-        }
-    }
-};
-
-crate::codec::contracts::codec!(Ownership);
-
-const _: () = {
-    use crate::codec::ReadStatus;
-    use crate::codec::contracts::{self, Native, Read as ReadCallback, Slot};
-    #[repr(C)]
-    struct Reader {
-        owned: ReadCallback,
-        borrowed: ReadCallback,
-        moved: ReadCallback,
-    }
-    unsafe extern "C" fn build_owned(_context: Slot, destination: Slot) -> ReadStatus {
-        unsafe {
-            *destination.cast::<Ownership>() = Ownership::Owned;
-        }
-        ReadStatus::Success
-    }
-    unsafe extern "C" fn build_borrowed(_context: Slot, destination: Slot) -> ReadStatus {
-        unsafe {
-            *destination.cast::<Ownership>() = Ownership::Borrowed;
-        }
-        ReadStatus::Success
-    }
-    unsafe extern "C" fn build_moved(_context: Slot, destination: Slot) -> ReadStatus {
-        unsafe {
-            *destination.cast::<Ownership>() = Ownership::Moved;
-        }
-        ReadStatus::Success
-    }
-    unsafe extern "C" {
-        #[link_name = "bootstrap.contract_codec::contract_read_ownership"]
-        fn read(
-            input: contracts::Bytes,
-            position: *mut usize,
-            context: Slot,
-            output: Slot,
-            host: Reader,
-        ) -> ReadStatus;
-    }
-    impl Native for Ownership {
-        fn empty() -> Self {
-            Self::Owned
-        }
-        unsafe fn write(&self, destination: Slot) {
-            match self {
-                Self::Owned => {
-                    unsafe extern "C" {
-                        #[link_name = "bootstrap.contract_codec::contract_write_ownership_owned"]
-                        fn write(
-                            output: Slot,
-                            append: unsafe extern "C" fn(Slot, *const u8, usize),
-                        );
-                    }
-                    unsafe { write(destination, contracts::append) }
-                }
-                Self::Borrowed => {
-                    unsafe extern "C" {
-                        #[link_name = "bootstrap.contract_codec::contract_write_ownership_borrowed"]
-                        fn write(
-                            output: Slot,
-                            append: unsafe extern "C" fn(Slot, *const u8, usize),
-                        );
-                    }
-                    unsafe { write(destination, contracts::append) }
-                }
-                Self::Moved => {
-                    unsafe extern "C" {
-                        #[link_name = "bootstrap.contract_codec::contract_write_ownership_moved"]
-                        fn write(
-                            output: Slot,
-                            append: unsafe extern "C" fn(Slot, *const u8, usize),
-                        );
-                    }
-                    unsafe { write(destination, contracts::append) }
-                }
-                Self::Conditional(_) => {
-                    unsafe extern "C" {
-                        #[link_name = "bootstrap.contract_codec::contract_write_ownership_owned"]
-                        fn write(
-                            output: Slot,
-                            append: unsafe extern "C" fn(Slot, *const u8, usize),
-                        );
-                    }
-                    unsafe { write(destination, contracts::append) }
-                }
-            }
-        }
-        unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
-            let (bytes, position) = unsafe { contracts::input(context) };
-            unsafe {
-                read(
-                    bytes,
-                    position,
-                    context,
-                    contracts::slot(destination),
-                    Reader {
-                        owned: build_owned,
-                        borrowed: build_borrowed,
-                        moved: build_moved,
                     },
                 )
             }

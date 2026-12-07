@@ -495,7 +495,7 @@ struct ContractResidencyOutputKindVariants{cfn<ReadStatus,address,address> retur
 
 struct ContractRelationOpVariants{cfn<ReadStatus,address,address> identity;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> read;cfn<ReadStatus,address,address> element;cfn<ReadStatus,address,address> projection;cfn<ReadStatus,address,address> resources;cfn<ReadStatus,address,address> owners;cfn<ReadStatus,address,address> select;cfn<ReadStatus,address,address> initial;};
 
-struct ContractOwnershipVariants{cfn<ReadStatus,address,address> owned;cfn<ReadStatus,address,address> borrowed;cfn<ReadStatus,address,address> moved;};
+enum ContractOwnershipKind : u32 { Moved=0; Owned=1; Borrowed=2; };
 
 struct ContractAddressIdentityVariants{cfn<ReadStatus,address,address> constant;cfn<ReadStatus,address,address> value;cfn<ReadStatus,address,address> storage;};
 
@@ -793,11 +793,8 @@ extern "C" void contract_write_relation_graph(address output,ContractRelationGra
 
 extern "C" ReadStatus contract_read_relation_graph(address context,ContractRelationGraphFields fields,ContractRelationGraphReader host) on cpu requires nonzero(host.nodes) requires nonzero(host.variables) requires nonzero(host.frames);
 
-extern "C" void contract_write_ownership_owned(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void contract_write_ownership_borrowed(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void contract_write_ownership_moved(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+extern "C" void contract_write_ownership(address source,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append);
 
 extern "C" void contract_write_address_identity_constant(address output,ContractAddressIdentityConstantFields fields,ContractAddressIdentityConstantWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.bits) requires nonzero(append);
 
@@ -918,7 +915,7 @@ extern "C" ReadStatus contract_read_residency_output_kind(Bytes input,inout u64 
 
 extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,address context,address output,ContractRelationOpVariants host) on cpu requires nonzero(host.identity) requires nonzero(host.position) requires nonzero(host.read) requires nonzero(host.element) requires nonzero(host.projection) requires nonzero(host.resources) requires nonzero(host.owners) requires nonzero(host.select) requires nonzero(host.initial);
 
-extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,address context,address output,ContractOwnershipVariants host) on cpu requires nonzero(host.owned) requires nonzero(host.borrowed) requires nonzero(host.moved);
+extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,inout ContractOwnershipKind kind) on cpu;
 
 extern "C" ReadStatus contract_read_address_identity(Bytes input,inout u64 position,address context,address output,ContractAddressIdentityVariants host) on cpu requires nonzero(host.constant) requires nonzero(host.value) requires nonzero(host.storage);
 

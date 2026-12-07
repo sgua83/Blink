@@ -726,15 +726,21 @@ impl<A: Native, B: Native, C: Native> Native for (A, B, C) {
 // Expand physical typed projections at the existing synchronous codec boundary.
 macro_rules! native_impl {
     ([], $ty:ty, $body:tt) => { impl $crate::codec::contracts::Native for $ty $body };
-    ([$generic:ident], $ty:ty, $body:tt) => { impl<$generic: $crate::codec::contracts::Native> $crate::codec::contracts::Native for $ty $body };
+    ([$generic:ident], $ty:ty, $body:tt) => {
+        $crate::codec::contracts::native_impl!([($generic: $crate::codec::contracts::Native)], $ty, $body);
+    };
+    ([($($generic:tt)+)], $ty:ty, $body:tt) => { impl<$($generic)+> $crate::codec::contracts::Native for $ty $body };
 }
 macro_rules! native_codecs {
     ([], $ty:ty) => { $crate::codec::contracts::codec!($ty); };
     ([$generic:ident], $ty:ty) => {
-        impl<$generic: $crate::codec::contracts::Native> $crate::codec::Encode for $ty {
+        $crate::codec::contracts::native_codecs!([($generic: $crate::codec::contracts::Native)], $ty);
+    };
+    ([($($generic:tt)+)], $ty:ty) => {
+        impl<$($generic)+> $crate::codec::Encode for $ty {
             fn encode(&self, writer: &mut $crate::codec::Writer) { $crate::codec::contracts::encode(self, writer) }
         }
-        impl<$generic: $crate::codec::contracts::Native> $crate::codec::Decode for $ty {
+        impl<$($generic)+> $crate::codec::Decode for $ty {
             fn decode(reader: &mut $crate::codec::Reader<'_>) -> $crate::codec::Result<Self> { $crate::codec::contracts::decode(reader) }
         }
     };
@@ -770,6 +776,171 @@ macro_rules! projected_record {
     };
 }
 pub(crate) use {native_impl,native_codecs,projected_record};
+
+#[cfg(feature = "linker")]
+pub(crate) mod results {
+    use super::{self as contracts, Address, Bytes, Native, Read, ReadStatus, Slot, Write};
+    use crate::ir::{Bits, Reg, Ty};
+    use std::mem::MaybeUninit;
+
+    #[derive(Clone)]
+    pub(crate) struct Value<Proof> {
+        pub(crate) proof: Proof,
+        // 尚未由绑定、参数、返回值或显式构造固定类型的数值字面量表达式。
+        pub(crate) literal: bool,
+        pub(crate) ty: Ty,
+        pub(crate) regs: Vec<Reg>,
+        pub(crate) uniform: bool,
+        pub(crate) constant: Option<Vec<Bits>>,
+    }
+
+    crate::codec::contracts::projected_record!(@ [Proof], Value<Proof>,
+        "bootstrap.contract_codec::contract_write_value", "bootstrap.contract_codec::contract_read_value", {
+            proof: Proof,
+            literal: bool,
+            ty: Ty,
+            regs: Vec<Reg>,
+            uniform: bool,
+            constant: Option<Vec<Bits>>,
+        }, {});
+
+    // B reads and writes the tag and the boxed payload in their original layout.
+    #[derive(Clone)]
+    #[repr(C, u32)]
+    pub(crate) enum Returned<Proof, Dataset, Owner, Place> {
+        Unit = 0,
+        Value(Box<Value<Proof>>) = 1,
+        Dataset(Box<Dataset>) = 2,
+        OwnedValue(Box<OwnedValue<Proof, Dataset, Owner, Place>>) = 3,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct OwnedValue<Proof, Dataset, Owner, Place> {
+        pub(crate) value: Value<Proof>,
+        pub(crate) payloads: Vec<Option<Box<Returned<Proof, Dataset, Owner, Place>>>>,
+        pub(crate) ownership: Owner,
+        pub(crate) place: Option<Place>,
+        pub(crate) declaration: usize,
+    }
+
+    crate::codec::contracts::projected_record!(@ [(Proof: Native, Dataset: Native, Owner: Native, Place)],
+        OwnedValue<Proof, Dataset, Owner, Place>,
+        "bootstrap.contract_codec::contract_write_owned_value_payload", "bootstrap.contract_codec::contract_read_owned_value_payload", {
+            value: Value<Proof>,
+            payloads: Vec<Option<Box<Returned<Proof, Dataset, Owner, Place>>>>,
+            ownership: Owner,
+        }, { place: None, declaration: 0 });
+
+    #[repr(C)]
+    struct ReturnedWriter {
+        value: Write,
+        dataset: Write,
+        owned_value: Write,
+    }
+
+    #[repr(C)]
+    struct ReturnedReader {
+        value: Read,
+        dataset: Read,
+        owned_value: Read,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.contract_codec::contract_write_returned"]
+        fn write_returned(
+            source: Address, output: Slot, host: ReturnedWriter,
+            append: unsafe extern "C" fn(Slot, *const u8, usize),
+        );
+        #[link_name = "bootstrap.contract_codec::contract_read_returned"]
+        fn read_returned(
+            input: Bytes, position: *mut usize, context: Slot,
+            output: Slot, host: ReturnedReader,
+        ) -> ReadStatus;
+    }
+
+    unsafe extern "C" fn read_payload<T: Native>(context: Slot, output: Slot) -> ReadStatus {
+        let mut value = Box::new(T::empty());
+        let status = unsafe { T::read(context, value.as_mut()) };
+        if status == ReadStatus::Success {
+            unsafe { output.cast::<*mut T>().write(Box::into_raw(value)) };
+        }
+        status
+    }
+
+    impl<Proof: Native, Dataset: Native, Owner: Native, Place> Native for Returned<Proof, Dataset, Owner, Place> {
+        fn empty() -> Self { Self::Unit }
+
+        unsafe fn write(&self, output: Slot) {
+            let host = ReturnedWriter {
+                value: contracts::write_value::<Value<Proof>>,
+                dataset: contracts::write_value::<Dataset>,
+                owned_value: contracts::write_value::<OwnedValue<Proof, Dataset, Owner, Place>>,
+            };
+            unsafe { write_returned(contracts::address(self), output, host, contracts::append) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let (input, position) = unsafe { contracts::input(context) };
+            let host = ReturnedReader {
+                value: read_payload::<Value<Proof>>,
+                dataset: read_payload::<Dataset>,
+                owned_value: read_payload::<OwnedValue<Proof, Dataset, Owner, Place>>,
+            };
+            let mut returned = MaybeUninit::<Self>::uninit();
+            let status = unsafe { read_returned(input, position, context, returned.as_mut_ptr().cast(), host) };
+            if status == ReadStatus::Success {
+                *output = unsafe { returned.assume_init() };
+            }
+            status
+        }
+    }
+
+    crate::codec::contracts::native_codecs!([(Proof: Native, Dataset: Native, Owner: Native, Place)],
+        Returned<Proof, Dataset, Owner, Place>);
+
+    #[derive(PartialEq, Eq)]
+    #[repr(C, u32)]
+    pub(crate) enum Ownership<Presence> {
+        Moved = 0,
+        Owned = 1,
+        Borrowed = 2,
+        Conditional(Presence) = 3,
+    }
+
+    #[repr(u32)]
+    enum OwnershipKind { Moved = 0, Owned = 1, Borrowed = 2 }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.contract_codec::contract_write_ownership"]
+        fn write_ownership(source: Address, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+        #[link_name = "bootstrap.contract_codec::contract_read_ownership"]
+        fn read_ownership(input: Bytes, position: *mut usize, output: *mut OwnershipKind) -> ReadStatus;
+    }
+
+    impl<Presence> Native for Ownership<Presence> {
+        fn empty() -> Self { Self::Owned }
+
+        unsafe fn write(&self, output: Slot) {
+            unsafe { write_ownership(contracts::address(self), output, contracts::append) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let (input, position) = unsafe { contracts::input(context) };
+            let mut kind = OwnershipKind::Owned;
+            let status = unsafe { read_ownership(input, position, &mut kind) };
+            if status == ReadStatus::Success {
+                *output = match kind {
+                    OwnershipKind::Moved => Self::Moved,
+                    OwnershipKind::Owned => Self::Owned,
+                    OwnershipKind::Borrowed => Self::Borrowed,
+                };
+            }
+            status
+        }
+    }
+
+    crate::codec::contracts::native_codecs!([(Presence)], Ownership<Presence>);
+}
 
 #[cfg(feature = "linker")]
 pub(crate) mod element_proofs {
