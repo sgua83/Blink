@@ -763,13 +763,12 @@ extern "C" void contract_write_address_root_dataset(address output,ContractAddre
 
 extern "C" ReadStatus contract_read_address_root_dataset(address context,ContractAddressRootDatasetFields fields,ContractAddressRootDatasetReader host) on cpu requires nonzero(host.borrow) requires nonzero(host.index){ReadStatus s0=host.borrow(context,fields.borrow);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.index(context,fields.index);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
 
-extern "C" void contract_write_initialization_source_position(address output,ContractInitializationSourcePositionFields fields,ContractInitializationSourcePositionWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.origin) requires nonzero(append){word(0,output,append);host.origin(fields.origin,output);}
-
-extern "C" ReadStatus contract_read_initialization_source_position(address context,ContractInitializationSourcePositionFields fields,ContractInitializationSourcePositionReader host) on cpu requires nonzero(host.origin){ReadStatus s0=host.origin(context,fields.origin);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-
-extern "C" void contract_write_initialization_source_task(address output,ContractInitializationSourceTaskFields fields,ContractInitializationSourceTaskWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrow) requires nonzero(append){word(1,output,append);host.borrow(fields.borrow,output);}
-
-extern "C" ReadStatus contract_read_initialization_source_task(address context,ContractInitializationSourceTaskFields fields,ContractInitializationSourceTaskReader host) on cpu requires nonzero(host.borrow){ReadStatus s0=host.borrow(context,fields.borrow);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
+extern "C" void contract_write_initialization_source(address output,InitializationSourceKind kind,address value,
+        cfn<void,address,address> write,cfn<void,address,address,u64> append) on cpu
+        requires nonzero(write) requires nonzero(append) {
+    word(u32(kind),output,append);
+    write(value,output);
+}
 
 extern "C" void contract_write_initialization(address output,ContractInitializationFields fields,ContractInitializationWriter host) on cpu requires nonzero(host.source) requires nonzero(host.when){host.source(fields.source,output);host.when(fields.when,output);}
 

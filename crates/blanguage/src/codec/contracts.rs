@@ -937,6 +937,128 @@ pub(crate) mod element_proofs {
 }
 
 #[cfg(feature = "linker")]
+pub(crate) mod initialization {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum Source<Origin, Borrow> {
+        Position(Origin),
+        Task(Borrow),
+    }
+
+    /// A normal-return guarantee names actual initialized locations.
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Fact<Origin, Borrow, Condition> {
+        pub source: Source<Origin, Borrow>,
+        pub when: Condition,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    enum SourceKind { Position, Task }
+
+    #[repr(C)]
+    struct SourceReader {
+        position: Read,
+        task: Read,
+    }
+
+    #[repr(C)]
+    struct Fields {
+        source: Slot,
+        when: Slot,
+    }
+
+    #[repr(C)]
+    struct Writer {
+        source: Write,
+        when: Write,
+    }
+
+    #[repr(C)]
+    struct Reader {
+        source: Read,
+        when: Read,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.contract_codec::contract_write_initialization_source"]
+        fn write_source(
+            output: Slot, kind: SourceKind, value: Address, write: Write,
+            append: unsafe extern "C" fn(Slot, *const u8, usize),
+        );
+        #[link_name = "bootstrap.contract_codec::contract_read_initialization_source"]
+        fn read_source(
+            input: Bytes, position: *mut usize, context: Slot, output: Slot, host: SourceReader,
+        ) -> ReadStatus;
+        #[link_name = "bootstrap.contract_codec::contract_write_initialization"]
+        fn write_fact(output: Slot, fields: Fields, host: Writer);
+        #[link_name = "bootstrap.contract_codec::contract_read_initialization"]
+        fn read_fact(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+    }
+
+    unsafe extern "C" fn read_position<Origin: Native, Borrow>(
+        context: Slot, destination: Slot,
+    ) -> ReadStatus {
+        let mut origin = Origin::empty();
+        let status = unsafe { Origin::read(context, &mut origin) };
+        if status == ReadStatus::Success {
+            unsafe { *destination.cast::<Source<Origin, Borrow>>() = Source::Position(origin) };
+        }
+        status
+    }
+
+    unsafe extern "C" fn read_task<Origin, Borrow: Native>(
+        context: Slot, destination: Slot,
+    ) -> ReadStatus {
+        let mut borrow = Borrow::empty();
+        let status = unsafe { Borrow::read(context, &mut borrow) };
+        if status == ReadStatus::Success {
+            unsafe { *destination.cast::<Source<Origin, Borrow>>() = Source::Task(borrow) };
+        }
+        status
+    }
+
+    impl<Origin: Native, Borrow: Native> Native for Source<Origin, Borrow> {
+        fn empty() -> Self { Self::Task(Borrow::empty()) }
+
+        unsafe fn write(&self, destination: Slot) {
+            let (kind, value, write): (_, _, Write) = match self {
+                Self::Position(origin) => (SourceKind::Position, address(origin), write_value::<Origin>),
+                Self::Task(borrow) => (SourceKind::Task, address(borrow), write_value::<Borrow>),
+            };
+            unsafe { write_source(destination, kind, value, write, append) };
+        }
+
+        unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
+            let (bytes, position) = unsafe { input(context) };
+            unsafe {
+                read_source(bytes, position, context, slot(destination), SourceReader {
+                    position: read_position::<Origin, Borrow>,
+                    task: read_task::<Origin, Borrow>,
+                })
+            }
+        }
+    }
+
+    impl<Origin: Native, Borrow: Native, Condition: Native> Native for Fact<Origin, Borrow, Condition> {
+        fn empty() -> Self { Self { source: Source::empty(), when: Condition::empty() } }
+
+        unsafe fn write(&self, output: Slot) {
+            let fields = Fields { source: address(&self.source).cast_mut(), when: address(&self.when).cast_mut() };
+            let host = Writer { source: write_value::<Source<Origin, Borrow>>, when: write_value::<Condition> };
+            unsafe { write_fact(output, fields, host) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let fields = Fields { source: slot(&mut output.source), when: slot(&mut output.when) };
+            let host = Reader { source: read_value::<Source<Origin, Borrow>>, when: read_value::<Condition> };
+            unsafe { read_fact(context, fields, host) }
+        }
+    }
+}
+
+#[cfg(feature = "linker")]
 pub(crate) mod domain {
     use super::element_proofs::ElementProofs;
     use crate::{ast::Target, ir::*};

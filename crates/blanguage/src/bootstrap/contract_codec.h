@@ -59,17 +59,7 @@ struct ContractAddressRootDatasetWriter {cfn<void,address,address> borrow;cfn<vo
 
 struct ContractAddressRootDatasetReader {cfn<ReadStatus,address,address> borrow;cfn<ReadStatus,address,address> index;};
 
-struct ContractInitializationSourcePositionFields {address origin;};
-
-struct ContractInitializationSourcePositionWriter {cfn<void,address,address> origin;};
-
-struct ContractInitializationSourcePositionReader {cfn<ReadStatus,address,address> origin;};
-
-struct ContractInitializationSourceTaskFields {address borrow;};
-
-struct ContractInitializationSourceTaskWriter {cfn<void,address,address> borrow;};
-
-struct ContractInitializationSourceTaskReader {cfn<ReadStatus,address,address> borrow;};
+enum InitializationSourceKind : u32 { Position=0; Task=1; };
 
 struct ContractInitializationFields {address source;address when;};
 
@@ -587,13 +577,9 @@ extern "C" void contract_write_address_root_dataset(address output,ContractAddre
 
 extern "C" ReadStatus contract_read_address_root_dataset(address context,ContractAddressRootDatasetFields fields,ContractAddressRootDatasetReader host) on cpu requires nonzero(host.borrow) requires nonzero(host.index);
 
-extern "C" void contract_write_initialization_source_position(address output,ContractInitializationSourcePositionFields fields,ContractInitializationSourcePositionWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.origin) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_initialization_source_position(address context,ContractInitializationSourcePositionFields fields,ContractInitializationSourcePositionReader host) on cpu requires nonzero(host.origin);
-
-extern "C" void contract_write_initialization_source_task(address output,ContractInitializationSourceTaskFields fields,ContractInitializationSourceTaskWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrow) requires nonzero(append);
-
-extern "C" ReadStatus contract_read_initialization_source_task(address context,ContractInitializationSourceTaskFields fields,ContractInitializationSourceTaskReader host) on cpu requires nonzero(host.borrow);
+extern "C" void contract_write_initialization_source(address output,InitializationSourceKind kind,address value,
+    cfn<void,address,address> write,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write) requires nonzero(append);
 
 extern "C" void contract_write_initialization(address output,ContractInitializationFields fields,ContractInitializationWriter host) on cpu requires nonzero(host.source) requires nonzero(host.when);
 
