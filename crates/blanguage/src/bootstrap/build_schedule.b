@@ -508,7 +508,6 @@ extern "C" handle CreateEventW(address attributes,i32 manual_reset,i32 initial,a
 extern "C" i32 SetEvent(handle event) on cpu from "KERNEL32.dll";
 extern "C" u32 WaitForMultipleObjects(u32 count,address objects,i32 wait_all,u32 milliseconds) on cpu from "KERNEL32.dll";
 
-const u32 ENVVAR_NOT_FOUND=203;
 const u32 JOBSERVER_ACCESS=0x00100002;
 
 u16 jobserver_unit(address value,u64 index) on cpu {
@@ -531,18 +530,8 @@ u64 last_jobserver_argument(address value,u64 length,address argument,u64 width)
 
 extern "C" handle open_inherited_jobserver() on cpu {
     let cargo=array<u16,16>(u16(67),u16(65),u16(82),u16(71),u16(79),u16(95),u16(77),u16(65),u16(75),u16(69),u16(70),u16(76),u16(65),u16(71),u16(83),u16(0));
-    let make=array<u16,10>(u16(77),u16(65),u16(75),u16(69),u16(70),u16(76),u16(65),u16(71),u16(83),u16(0));
-    let legacy=array<u16,7>(u16(77),u16(70),u16(76),u16(65),u16(71),u16(83),u16(0));
-    address name=address_of(cargo[0]);
-    u32 capacity=GetEnvironmentVariableW(name,address(),0);
-    if (capacity==0 && GetLastError()==ENVVAR_NOT_FOUND) {
-        name=address_of(make[0]);
-        capacity=GetEnvironmentVariableW(name,address(),0);
-    }
-    if (capacity==0 && GetLastError()==ENVVAR_NOT_FOUND) {
-        name=address_of(legacy[0]);
-        capacity=GetEnvironmentVariableW(name,address(),0);
-    }
+    let name=address_of(cargo[0]);
+    let capacity=GetEnvironmentVariableW(name,address(),0);
     if (capacity==0) { return unsafe_handle(0u64); }
 
     let heap=GetProcessHeap();
@@ -552,11 +541,7 @@ extern "C" handle open_inherited_jobserver() on cpu {
     handle semaphore=unsafe_handle(0u64);
     if (written<capacity) {
         let auth=array<u16,17>(u16(45),u16(45),u16(106),u16(111),u16(98),u16(115),u16(101),u16(114),u16(118),u16(101),u16(114),u16(45),u16(97),u16(117),u16(116),u16(104),u16(61));
-        let fds=array<u16,16>(u16(45),u16(45),u16(106),u16(111),u16(98),u16(115),u16(101),u16(114),u16(118),u16(101),u16(114),u16(45),u16(102),u16(100),u16(115),u16(61));
-        u64 start=last_jobserver_argument(flags,u64(written),address_of(auth[0]),17u64);
-        if (start==NO_UNIT) {
-            start=last_jobserver_argument(flags,u64(written),address_of(fds[0]),16u64);
-        }
+        let start=last_jobserver_argument(flags,u64(written),address_of(auth[0]),17u64);
         if (start!=NO_UNIT) {
             u64 end=start;
             while (end<u64(written) && jobserver_unit(flags,end)!=u16(32)) { end+=1u64; }
