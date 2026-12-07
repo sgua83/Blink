@@ -21,13 +21,15 @@ Plugin names start with `B`. The declaration, installation directory, and depend
 
 BCoff provides a B interface and a Windows x64 module archive. It reads bytes owned by the caller. Programs import the package while compiling and pass its manifest to `blink` with their compiled objects.
 
-## GPU devices
+## Vulkan plugins
 
 | Package | Purpose | Direct package dependencies |
 |---|---|---|
 | [BVulkanDevice](gpu/BVulkanDevice/plugin.blplugin) | Vulkan instance, physical device and capability discovery, compute queues, and logical device lifecycle | BMemory |
+| [BVulkanMemory](gpu/BVulkanMemory/plugin.blplugin) | Vulkan buffer and image storage, mapping, views, and samplers | BMemory |
+| [BVulkanPipeline](gpu/BVulkanPipeline/plugin.blplugin) | Vulkan pipeline layouts, shader stages, and descriptor writes | BMemory |
 
-The device package ships B headers, a B module archive and a native host archive assembled from the same compiled modules. BRuntime depends on the host archive.
+Each Vulkan package ships B headers, a B module archive and a native host archive assembled from the same compiled modules. BRuntime consumes the host archives through its package manifest.
 
 ## Standard library
 
