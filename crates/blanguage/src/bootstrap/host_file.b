@@ -136,13 +136,74 @@ extern "C" HostWriteResult write_host_input(address path, usize units, address d
     return written;
 }
 
+struct FileStandardInfo {
+    i64 allocation_size;
+    i64 end_of_file;
+    u32 number_of_links;
+    u8 delete_pending;
+    u8 directory;
+    u16 padding;
+};
+
+const u32 FILE_TYPE_DISK = 1;
+const u32 FILE_STANDARD_INFO = 1;
+const u32 FILE_BEGIN = 0;
+
+bool existing_file_matches(handle file, address data, usize bytes) on cpu {
+    if (GetFileType(file) != FILE_TYPE_DISK) { return false; }
+    FileStandardInfo info = FileStandardInfo(i64(0), i64(0), 0, u8(0), u8(0), u16(0));
+    if (GetFileInformationByHandleEx(file, FILE_STANDARD_INFO, address_of(info),
+            u32(size_of<FileStandardInfo>())) == i32(0)) {
+        return false;
+    }
+    if (info.directory != u8(0) || info.delete_pending != u8(0)) { return false; }
+    if (info.end_of_file < i64(0) || usize(info.end_of_file) != bytes) { return false; }
+
+    array<u8, 4096> buffer = array<u8, 4096>(u8(0));
+    usize compared = 0u64;
+    while (compared < bytes) {
+        usize remaining = bytes - compared;
+        u32 request = remaining > 4096u64 ? 4096 : u32(remaining);
+        u32 received = 0;
+        if (ReadFile(file, address_of(buffer[0]), request, received, address()) == i32(0)) {
+            return false;
+        }
+        if (received == 0 || received > request) { return false; }
+        for (index in 0..received) {
+            u8 expected = unsafe_position<u8>(unsafe_address(address_bits(data) + compared + usize(index)));
+            if (buffer[index] != expected) { return false; }
+        }
+        compared += usize(received);
+    }
+    u8 extra = u8(0);
+    u32 trailing = 0;
+    if (ReadFile(file, address_of(extra), 1, trailing, address()) == i32(0)) {
+        return GetLastError() == ERROR_HANDLE_EOF;
+    }
+    return trailing == 0;
+}
+
 extern "C" HostWriteResult write_host_output(address path, usize units, address data, usize bytes) on cpu {
-    HostFileOpen opened = open_host_file(path, units, GENERIC_WRITE, SHARE_ALL, OPEN_ALWAYS, 0);
+    HostFileOpen opened = open_host_file(path, units, GENERIC_READ_WRITE, SHARE_ALL, OPEN_ALWAYS, 0);
+    bool readable = true;
+    if (opened.file == INVALID_HANDLE_VALUE && opened.status == ERROR_ACCESS_DENIED) {
+        opened = open_host_file(path, units, GENERIC_WRITE, SHARE_ALL, OPEN_ALWAYS, 0);
+        readable = false;
+    }
     if (opened.file == INVALID_HANDLE_VALUE) {
         return HostWriteResult(HostWriteKind::OpenError, opened.status);
     }
 
     if (opened.status == ERROR_ALREADY_EXISTS) {
+        if (readable && existing_file_matches(opened.file, data, bytes)) {
+            CloseHandle(opened.file);
+            return HostWriteResult(HostWriteKind::Written, 0);
+        }
+        if (readable && SetFilePointerEx(opened.file, i64(0), address(), FILE_BEGIN) == i32(0)) {
+            u32 status = GetLastError();
+            CloseHandle(opened.file);
+            return HostWriteResult(HostWriteKind::WriteError, status);
+        }
         // Truncate the existing file through its opened handle, preserving its identity.
         i64 length = i64(0);
         if (SetFileInformationByHandle(opened.file, FILE_ALLOCATION_INFO, address_of(length),
@@ -273,6 +334,8 @@ extern "C" i32 NtOpenFile(inout handle file,u32 access,address object,address st
     on cpu from "NTDLL.dll";
 extern "C" u32 RtlNtStatusToDosError(i32 status) on cpu from "NTDLL.dll";
 extern "C" i32 GetFileInformationByHandleEx(handle file,u32 kind,address buffer,u32 bytes) on cpu from "KERNEL32.dll";
+extern "C" u32 GetFileType(handle file) on cpu from "KERNEL32.dll";
+extern "C" i32 SetFilePointerEx(handle file,i64 distance,address new_pointer,u32 method) on cpu from "KERNEL32.dll";
 extern "C" i32 SwitchToThread() on cpu from "KERNEL32.dll";
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
