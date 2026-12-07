@@ -3,10 +3,9 @@
 mod archive;
 pub(crate) mod static_library;
 pub use static_library::{Input, archive};
-pub(crate) use static_library::member_sources as library_member_sources;
 pub(crate) use static_library::{Library, ObjectBytes};
 mod coff;
-pub(crate) use coff::{CoffError, HostMembers, NativeImports, encode_native, encode_native_with_imports};
+pub(crate) use coff::{CoffError, NativeImports, encode_native, encode_native_with_imports};
 pub(crate) mod stack {
     pub(crate) use super::coff::stack_report::{report, report_combined};
 

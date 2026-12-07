@@ -342,7 +342,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                 "coff_format" => &["bindings"],
                 "coff" => &["bindings", "coff_format"],
                 "coff_write" => &["bindings", "coff_format", "metadata"],
-                "native_import" => &["archive", "bindings", "names", "coff", "coff_format", "coff_write", "host_file", "object_read"],
+                "native_import" => &["archive", "bindings", "names", "coff", "coff_format", "coff_write", "host_file", "object_read", "unicode_scalar"],
                 "ir_dataflow" => &["shared_ir_dataflow"],
                 "ir_control" => &["ir_dataflow", "shared_ir_dataflow", "shared_type_layout"],
                 "ir_rewrite" => &["ir_dataflow", "shared_ir_dataflow", "shared_type_layout"],

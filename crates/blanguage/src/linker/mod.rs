@@ -2,8 +2,7 @@
 mod selection;
 use selection::entry;
 pub(crate) use selection::{RootBindings, bind_root_contracts};
-mod imports;
-pub use imports::host_archive;
+pub use crate::object::static_library::host_archive;
 use crate::{
     native::{CoffRelocationStatus, ModuleCode, ModuleName, ModuleRelocation, ModuleSection, ModuleTarget},
     object::{Archive, Kind, Relocation, Symbol, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadMode, ReadSection, Section, SectionData, stack},
@@ -485,7 +484,7 @@ mod windows_output {
                 }
                 LinkInputKind::Imports => {
                     if self.imports.is_empty() { return Ok(None); }
-                    Some(LinkBytes::Imports(std::mem::take(&mut self.imports).append_archive(None)?))
+                    Some(LinkBytes::Imports(std::mem::take(&mut self.imports).archive()?))
                 }
             })
         }

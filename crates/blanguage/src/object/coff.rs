@@ -123,9 +123,9 @@ unsafe extern "C" fn borrow_relocation(records: *const c_void, index: usize) -> 
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ReadBytes { bytes: *const u8, length: usize }
+pub(super) struct ReadBytes { bytes: *const u8, length: usize }
 impl ReadBytes {
-    fn new(bytes: &[u8]) -> Self { Self { bytes: bytes.as_ptr(), length: bytes.len() } }
+    pub(super) fn new(bytes: &[u8]) -> Self { Self { bytes: bytes.as_ptr(), length: bytes.len() } }
     unsafe fn borrowed<'a>(self) -> &'a [u8] { unsafe { std::slice::from_raw_parts(self.bytes, self.length) } }
     fn as_binding(self) -> BindingBytes { BindingBytes { bytes: self.bytes, length: self.length } }
 }
@@ -1049,13 +1049,6 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         if let Some(error) = invalid { return Err(error.into()); }
         scan.module()
     }
-    /// Native archives additionally consume the actual DLL import relocations.
-    pub(super) fn append_host_members(
-        &self, name: &'a str, imports: &mut NativeImports<'a>, members: &mut HostMembers<'a>,
-    ) -> Result<bool> {
-        host::append(self.bytes.as_ref(), self.headers, name, imports, members)
-    }
-
     /// 从库成员借用公开接口与合同。完整对象负责代码、重定位和诊断材料。
     pub(crate) fn interface(&self) -> Result<(String, Kind, BTreeMap<String, Vec<u8>>)> {
         let (parts, table) = self.metadata_sections(false)?;
@@ -1561,9 +1554,6 @@ pub(super) mod stack_report {
         Ok(output)
     }
 }
-mod host;
-pub(crate) use host::HostMembers;
-
 #[repr(C)]
 struct NativeArchiveWrite {
     bytes: crate::file_bytes::FileBytes,
@@ -1586,9 +1576,46 @@ impl NativeArchiveWrite {
     }
 }
 
+#[repr(C)]
+struct HostArchiveStatus {
+    scan: ArchiveExportScan,
+    object: ObjectReadError,
+    build: HostBuildError,
+    coff: CoffError,
+}
+
+impl HostArchiveStatus {
+    fn check(self, invalid: Option<std::str::Utf8Error>) -> Result<()> {
+        self.scan.format_error.check()?;
+        if let Some(error) = invalid {
+            return Err(error.into());
+        }
+        self.object.check()?;
+        self.scan.module()?;
+        match self.build {
+            HostBuildError::None => {}
+            HostBuildError::Truncated => ReadError::Truncated.check()?,
+            HostBuildError::Placement => return Err("宿主模块的构建记录不在原COFF元数据区".into()),
+        }
+        self.coff.check()
+    }
+}
+
+#[repr(C)]
+struct HostArchiveProduct {
+    failed_member: ReadBytes,
+    invalid_name: ReadBytes,
+    headers_error: ReadError,
+    content: HostArchiveStatus,
+    written: NativeArchiveWrite,
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.native_import::write_native_archive"]
-    fn write_native_archive(host: *const c_void, rows: *mut c_void, runtime: BindingBytes) -> NativeArchiveWrite;
+    fn write_native_archive(rows: *mut c_void, runtime: BindingBytes) -> NativeArchiveWrite;
+    #[link_name = "bootstrap.native_import::collect_host_archive"]
+    fn collect_host_archive(members: *const super::static_library::MemberRow, count: usize,
+        format: u64, runtime: BindingBytes) -> HostArchiveProduct;
     #[link_name = "bootstrap.bindings::release_imports"]
     fn release_imports(rows: *mut c_void);
 }
@@ -1607,10 +1634,9 @@ impl<'a> NativeImports<'a> {
         std::ptr::from_mut(&mut self.rows).cast()
     }
 
-    pub(crate) fn append_archive(self, members: Option<&HostMembers<'a>>) -> Result<crate::file_bytes::FileBytes> {
+    pub(crate) fn archive(self) -> Result<crate::file_bytes::FileBytes> {
         let runtime = BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes());
-        let host = members.map_or(std::ptr::null(), |members| std::ptr::from_ref(members).cast());
-        unsafe { write_native_archive(host, self.rows, runtime) }.finish()
+        unsafe { write_native_archive(self.rows, runtime) }.finish()
     }
 }
 
@@ -1618,4 +1644,24 @@ impl Drop for NativeImports<'_> {
     fn drop(&mut self) {
         unsafe { release_imports(self.rows); }
     }
+}
+
+pub(super) fn host_archive_bytes(members: &[super::static_library::MemberRow]) -> Result<crate::file_bytes::FileBytes> {
+    let product = unsafe {
+        collect_host_archive(members.as_ptr(), members.len(), u64::from(FORMAT),
+            BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()))
+    };
+    if product.failed_member.bytes.is_null() {
+        return product.written.finish();
+    }
+    let name = unsafe { validated_text(product.failed_member) };
+    let invalid = if product.invalid_name.bytes.is_null() {
+        None
+    } else {
+        // B hands back the original invalid bytes for the SDK's precise UTF-8 error.
+        std::str::from_utf8(unsafe { product.invalid_name.borrowed() }).err()
+    };
+    product.headers_error.check().and_then(|()| product.content.check(invalid))
+        .map_err(|error| format!("静态库成员 {name}：{error}"))?;
+    Err(format!("{name} 不是独立模块产物").into())
 }

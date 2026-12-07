@@ -142,15 +142,6 @@ pub(crate) struct Member<'a> {
 }
 
 impl<'a> Member<'a> {
-    pub(crate) fn append_host_members(
-        self, imports: &mut coff::NativeImports<'a>, members: &mut coff::HostMembers<'a>,
-    ) -> Result<()> {
-        let module = coff::Reader::new(self.bytes)
-            .and_then(|reader| reader.append_host_members(self.name, imports, members))
-            .map_err(|error| format!("静态库成员 {}：{error}", self.name))?;
-        if !module { return Err(format!("{} 不是独立模块产物", self.name).into()); }
-        Ok(())
-    }
     fn archive_symbols(self, emit: impl FnMut(&'a str)) -> Result<bool> {
         coff::Reader::new(self.bytes).and_then(|reader| reader.archive_symbols(emit))
             .map_err(|error|format!("静态库成员 {}：{error}",self.name).into())
@@ -417,11 +408,32 @@ pub fn archive(inputs: &[impl AsRef<Path>], path: &Path) -> Result<()> {
         let sources = member_sources(inputs)?;
         encode(sources.iter().flat_map(MemberSource::members))?
     };
+    write_archive_file(path, &output)
+}
+
+/// Publish the compiled modules and their native import members for static host linking.
+pub fn host_archive(inputs: &[impl AsRef<Path>], path: &Path) -> Result<()> {
+    let sources = member_sources(inputs)?;
+    let rows: Vec<_> = sources.iter().flat_map(MemberSource::members)
+        .map(|member| MemberRow {
+            name: coff::ReadBytes::new(member.name.as_bytes()),
+            input: coff::ReadBytes::new(member.bytes),
+        }).collect();
+    write_archive_file(path, &coff::host_archive_bytes(&rows)?)
+}
+
+fn write_archive_file(path: &Path, output: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         crate::file_bytes::create_dir_all(parent)?;
     }
-    crate::file_bytes::write(&path, &output)?;
+    crate::file_bytes::write(path, output)?;
     Ok(())
+}
+
+#[repr(C)]
+pub(super) struct MemberRow {
+    name: coff::ReadBytes,
+    input: coff::ReadBytes,
 }
 
 pub(crate) struct MemberSource<'a> {
