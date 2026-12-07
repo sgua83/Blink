@@ -323,7 +323,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                 "condition_order" => &["condition_index", "condition_evaluation", "contract_codec", "clause_storage", "fact_key", "proof_facts", "ordered_tree"],
                 "element_proofs" => &["ordered_tree", "value_wire"],
                 "native_model" => &["contract_codec", "element_proofs"],
-                "contract_codec" => &["value_wire", "fact_key", "proof_facts", "ordered_tree", "proof_range_storage"],
+                "contract_codec" => &["value_wire", "fact_key", "proof_facts", "ordered_tree", "proof_range_storage", "clause_storage", "condition_evaluation"],
                 "condition_slots" => &["ordered_tree", "proof_facts", "fact_key", "clause_storage", "condition_index", "output_bindings", "proof_origins", "scalar_values"],
                 "compiler_slots" => &["names"],
                 "artifact_publish" => {

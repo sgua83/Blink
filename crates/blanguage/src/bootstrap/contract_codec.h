@@ -539,7 +539,10 @@ extern "C" ReadStatus numeric_read_fact(Bytes input,inout u64 position,address o
 extern "C" void numeric_write_ranges(address intervals,u64 count,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 extern "C" ReadStatus numeric_read_ranges(Bytes input,inout u64 position,address output) on cpu;
 
-extern "C" void contract_write_requirement(address key,address condition,address output,cfn<void,address,address> key_write,cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append);
+extern "C" void contract_write_requirement(address key,address guards,address output,
+    cfn<address,address> next,cfn<void,address,address> key_write,
+    cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(next) requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append);
 
 extern "C" void contract_write_value(address output,ContractValueFields fields,ContractValueWriter host) on cpu requires nonzero(host.proof) requires nonzero(host.literal) requires nonzero(host.ty) requires nonzero(host.regs) requires nonzero(host.uniform) requires nonzero(host.constant);
 

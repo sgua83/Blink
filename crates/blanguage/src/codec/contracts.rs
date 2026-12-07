@@ -1344,7 +1344,9 @@ const _: () = {
 #[cfg(feature = "linker")]
 /// Resource paths encoded in compiled objects, shared by the producer and its linker consumer.
 pub(crate) mod resources {
-    use crate::compiled_facts::Selector;
+    use super::{self as contracts, Address, Native, Read as ReadCallback, Slot, Write as WriteCallback};
+    use crate::{ast::Target, codec::ReadStatus, compiled_facts::{Selector, conditions::Condition}};
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) enum Part {
@@ -1363,6 +1365,70 @@ pub(crate) mod resources {
     pub(crate) enum OutputKind {
         Returned,
         Written(usize),
+    }
+
+    pub(crate) type TargetRequirements = BTreeMap<Target, BTreeSet<Condition>>;
+    pub(crate) type Requirements = BTreeMap<Input, TargetRequirements>;
+
+    pub(crate) unsafe extern "C" fn write_requirements(value: Address, output: Slot) {
+        let required = unsafe { &*value.cast::<Requirements>() };
+        let count = required.values().map(BTreeMap::len).sum();
+        let entries = required.iter().flat_map(|(input, targets)| {
+            targets.iter().map(move |(target, guards)| ((input, target), guards))
+        });
+        unsafe { contracts::write_entries(count, entries, output, write_requirement) }
+    }
+
+    type RequirementKey<'a> = (&'a Input, &'a Target);
+    type GuardCursor<'a> = std::collections::btree_set::Iter<'a, Condition>;
+
+    unsafe extern "C" fn write_requirement(value: Address, output: Slot) {
+        let (key, guards) = unsafe { &*value.cast::<(RequirementKey<'_>, &BTreeSet<Condition>)>() };
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_write_requirement"]
+            fn write(
+                key: Address, guards: Slot, output: Slot,
+                next: unsafe extern "C" fn(Slot) -> Address,
+                key_write: WriteCallback, condition_write: WriteCallback,
+                append: unsafe extern "C" fn(Slot, *const u8, usize),
+            );
+        }
+        unsafe {
+            write(
+                contracts::address(key), contracts::slot(&mut guards.iter()), output,
+                next_guard, write_requirement_key, contracts::write_value::<Condition>, contracts::append,
+            )
+        }
+    }
+
+    unsafe extern "C" fn next_guard(cursor: Slot) -> Address {
+        unsafe { &mut *cursor.cast::<GuardCursor<'_>>() }.next()
+            .map_or(std::ptr::null(), contracts::address)
+    }
+
+    unsafe extern "C" fn write_requirement_key(value: Address, output: Slot) {
+        let (input, target) = unsafe { *value.cast::<RequirementKey<'_>>() };
+        unsafe {
+            contracts::write_pair_with(
+                contracts::address(input), contracts::address(target), output,
+                contracts::write_value::<Input>, contracts::write_value::<Target>,
+            )
+        }
+    }
+
+    pub(crate) unsafe extern "C" fn read_requirements(context: Slot, output: Slot) -> ReadStatus {
+        unsafe { contracts::read_entries(context, output, read_requirement) }
+    }
+
+    unsafe extern "C" fn read_requirement(context: Slot, output: Slot) -> ReadStatus {
+        type Entry = ((Input, Target), BTreeSet<Condition>);
+        let mut entry = Entry::empty();
+        let status = unsafe { Entry::read(context, &mut entry) };
+        if status == ReadStatus::Success {
+            let ((input, target), guards) = entry;
+            unsafe { &mut *output.cast::<Requirements>() }.entry(input).or_default().insert(target, guards);
+        }
+        status
     }
 
     // Physical construction for the original public contract wire.

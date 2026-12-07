@@ -3,6 +3,8 @@ import bootstrap.proof_range_storage;
 import bootstrap.ordered_tree;
 import bootstrap.condition_index;
 import bootstrap.contract_apply;
+import bootstrap.clause_storage;
+import bootstrap.condition_evaluation;
 import codec.builtin_type;
 
 void numeric_write_scalar(BuiltinScalar value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
@@ -725,7 +727,28 @@ extern "C" ReadStatus numeric_read_ranges(Bytes input,inout u64 position,address
     return ReadStatus::Success;
 }
 
-extern "C" void contract_write_requirement(address key,address condition,address output,cfn<void,address,address> key_write,cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append){key_write(key,output);wide(1u64,output,append);condition_write(condition,output);}
+extern "C" void contract_write_requirement(address key,address guards,address output,
+    cfn<address,address> next,cfn<void,address,address> key_write,
+    cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(next) requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append) {
+    OrderedTree empty = OrderedTree(address(),0u64,0u64,0u64);
+    EvaluatedCondition condition = EvaluatedCondition(checked_clause_facts(address_of(empty)),clause_impossible());
+    address current = next(guards);
+    while (current != address()) {
+        let guard = unsafe_position<EvaluatedCondition>(current);
+        let combined = EvaluatedCondition(combine_clause_both(condition.no,guard.no),
+            combine_clause_either(condition.yes,guard.yes));
+        clause_release(condition.no);
+        clause_release(condition.yes);
+        condition = combined;
+        current = next(guards);
+    }
+    key_write(key,output);
+    wide(1u64,output,append);
+    condition_write(address_of(condition),output);
+    clause_release(condition.no);
+    clause_release(condition.yes);
+}
 
 extern "C" void contract_write_value(address output,ContractValueFields fields,ContractValueWriter host) on cpu requires nonzero(host.proof) requires nonzero(host.literal) requires nonzero(host.ty) requires nonzero(host.regs) requires nonzero(host.uniform) requires nonzero(host.constant){host.proof(fields.proof,output);host.literal(fields.literal,output);host.ty(fields.ty,output);host.regs(fields.regs,output);host.uniform(fields.uniform,output);host.constant(fields.constant,output);}
 

@@ -1,6 +1,7 @@
 //! 资源位置属于函数的静态访问合同；逻辑输入路径不成为运行期状态。
 use super::*;
 pub(super) use crate::codec::contracts::resources::{Input, OutputKind, Part};
+use crate::codec::contracts::resources::{Requirements, TargetRequirements, read_requirements, write_requirements};
 use returns::Returned;
 use std::{borrow::Cow, ffi::c_void, ptr, rc::Rc, sync::Arc};
 
@@ -419,8 +420,6 @@ impl Residency {
         self.bind_into(arguments, &mut result, true).then_some(result)
     }
 }
-type TargetRequirements = BTreeMap<Target, BTreeSet<bounds::Condition>>;
-type Requirements = BTreeMap<Input, TargetRequirements>;
 
 #[repr(C)]
 struct ResidencyBinding {
@@ -3516,7 +3515,7 @@ crate::codec::contracts::codec!(Contract);
 const _: () = {
     use crate::codec::ReadStatus;
     use crate::codec::contracts::{
-        self, Address, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
     };
     #[repr(C)]
     struct Fields {
@@ -3539,67 +3538,6 @@ const _: () = {
         #[link_name = "bootstrap.contract_codec::contract_read_residency_contract"]
         fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
     }
-    unsafe extern "C" fn write_required(value: Address, output: Slot) {
-        let required = unsafe { &*value.cast::<Requirements>() };
-        let count = required.values().map(BTreeMap::len).sum();
-        let entries = required.iter().flat_map(|(input, targets)| {
-            targets.iter().map(move |(target, guards)| ((input, target), guards))
-        });
-        unsafe { contracts::write_entries(count, entries, output, write_requirement) }
-    }
-    unsafe extern "C" fn write_requirement(value: Address, output: Slot) {
-        let (key, guards) =
-            unsafe { &*value.cast::<((&Input, &Target), &BTreeSet<bounds::Condition>)>() };
-        let condition = guards
-            .iter()
-            .cloned()
-            .fold(bounds::Condition::constant(false), |a, b| {
-                a.logical(b, true)
-            });
-        unsafe extern "C" {
-            #[link_name = "bootstrap.contract_codec::contract_write_requirement"]
-            fn write(
-                key: Address,
-                condition: Address,
-                output: Slot,
-                key_write: WriteCallback,
-                condition_write: WriteCallback,
-                append: unsafe extern "C" fn(Slot, *const u8, usize),
-            );
-        }
-        unsafe {
-            write(
-                contracts::address(key),
-                contracts::address(&condition),
-                output,
-                write_requirement_key,
-                contracts::write_value::<bounds::Condition>,
-                contracts::append,
-            )
-        }
-    }
-    unsafe extern "C" fn write_requirement_key(value: Address, output: Slot) {
-        let (input, target) = unsafe { *value.cast::<(&Input, &Target)>() };
-        unsafe {
-            contracts::write_pair_with(
-                contracts::address(input), contracts::address(target), output,
-                contracts::write_value::<Input>, contracts::write_value::<Target>,
-            )
-        }
-    }
-    unsafe extern "C" fn read_required(context: Slot, output: Slot) -> ReadStatus {
-        unsafe { contracts::read_entries(context, output, read_requirement) }
-    }
-    unsafe extern "C" fn read_requirement(context: Slot, output: Slot) -> ReadStatus {
-        type Entry = ((Input, Target), BTreeSet<bounds::Condition>);
-        let mut entry = Entry::empty();
-        let status = unsafe { Entry::read(context, &mut entry) };
-        if status == ReadStatus::Success {
-            let ((input, target), guards) = entry;
-            unsafe { &mut *output.cast::<Requirements>() }.entry(input).or_default().insert(target, guards);
-        }
-        status
-    }
     impl Native for Contract {
         fn empty() -> Self {
             Self::default()
@@ -3613,7 +3551,7 @@ const _: () = {
                         calls: contracts::address(&self.calls).cast_mut(),
                     },
                     Writer {
-                        required: write_required,
+                        required: write_requirements,
                         calls: contracts::write_value::<Vec<Call>>,
                     },
                 )
@@ -3630,7 +3568,7 @@ const _: () = {
                         calls: contracts::slot(&mut calls),
                     },
                     Reader {
-                        required: read_required,
+                        required: read_requirements,
                         calls: contracts::read_value::<Vec<Call>>,
                     },
                 )
