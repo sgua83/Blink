@@ -164,3 +164,18 @@ extern "C" InstanceStatus physical_devices(cfn<address,address,address> resolve,
     free_bytes(rows);
     return status == 0 ? InstanceStatus(InstanceStep::Ready,i32(0)) : InstanceStatus(InstanceStep::Physical,status);
 }
+
+extern "C" void visit_device_candidates(usize count,address context,
+    cfn<u32,address,usize> discrete,cfn<u32,address,usize> visit) on cpu
+    requires nonzero(discrete) requires nonzero(visit) {
+    usize index=0u64;
+    while (index < count) {
+        if (discrete(context,index) != 0 && visit(context,index) != 0) { return; }
+        index+=1u64;
+    }
+    index=0u64;
+    while (index < count) {
+        if (discrete(context,index) == 0 && visit(context,index) != 0) { return; }
+        index+=1u64;
+    }
+}

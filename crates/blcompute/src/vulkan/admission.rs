@@ -1,4 +1,4 @@
-use super::{DeviceRequirements, Program, Result, VkPhysicalDevice, VkPhysicalDeviceProperties, error};
+use super::{DeviceRequirements, Program, VkPhysicalDeviceProperties};
 use blanguage::ir::TextureBindingKind;
 use std::{ffi::c_void, ptr};
 
@@ -17,7 +17,7 @@ pub(super) struct DeviceDemand {
     shared_bytes: u64, uniforms: u32, workgroup_width: u32,
 }
 #[repr(C)]
-struct Limits {
+pub(super) struct Limits {
     api_version: u32, push_constants: u32, stage_samplers: u32, stage_sampled_images: u32,
     set_samplers: u32, set_sampled_images: u32, stage_storage_images: u32, set_storage_images: u32,
     stage_storage: u32, set_storage: u32,
@@ -54,21 +54,12 @@ pub(super) enum Rejection {
 pub(super) struct PropertyAdmission {
     pub subgroup: u32, pub preserve32: u32, pub preserve64: u32, pub rejection: Rejection,
 }
-#[repr(C)]
-pub(super) struct QueueFamily {
-    pub index: u32, pub timestamp_bits: u32, found: u32, allocation_failed: u32,
-}
-
-pub(super) type QueueFamilies = unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut c_void);
-
 unsafe extern "C" {
     #[link_name = "blink.windows.vulkan_device_admission::program_demand"]
     fn program_demand(context: *mut c_void, next: unsafe extern "C" fn(*mut c_void) -> ProgramShape,
         stage: unsafe extern "C" fn(*mut c_void, u64) -> StageShape) -> DeviceDemand;
     #[link_name = "blink.windows.vulkan_device_admission::reject_limits"]
     fn reject_limits(demand: DeviceDemand, limits: Limits) -> Rejection;
-    #[link_name = "blink.windows.vulkan_device_admission::compute_queue"]
-    fn compute_queue(physical: VkPhysicalDevice, enumerate: QueueFamilies) -> QueueFamily;
 }
 
 pub(super) fn demand<'a, I: Iterator<Item = (&'a Program, usize)>>(programs: I) -> (DeviceDemand, DeviceRequirements) {
@@ -106,17 +97,28 @@ pub(super) fn demand<'a, I: Iterator<Item = (&'a Program, usize)>>(programs: I) 
     (demand,state.requirements)
 }
 
-pub(super) fn limits(demand: DeviceDemand, properties: &VkPhysicalDeviceProperties) -> Option<String> {
+pub(super) fn device_limits(properties: &VkPhysicalDeviceProperties) -> Limits {
     let limits = &properties.limits;
-    let actual = Limits { api_version: properties.apiVersion, push_constants: limits.maxPushConstantsSize,
+    Limits { api_version: properties.apiVersion, push_constants: limits.maxPushConstantsSize,
         stage_samplers: limits.maxPerStageDescriptorSamplers, stage_sampled_images: limits.maxPerStageDescriptorSampledImages,
         set_samplers: limits.maxDescriptorSetSamplers, set_sampled_images: limits.maxDescriptorSetSampledImages,
         stage_storage_images: limits.maxPerStageDescriptorStorageImages, set_storage_images: limits.maxDescriptorSetStorageImages,
         stage_storage: limits.maxPerStageDescriptorStorageBuffers, set_storage: limits.maxDescriptorSetStorageBuffers,
         stage_resources: limits.maxPerStageResources, invocations: limits.maxComputeWorkGroupInvocations,
-        workgroup_width: limits.maxComputeWorkGroupSize[0], shared_bytes: limits.maxComputeSharedMemorySize };
-    let message = match unsafe { reject_limits(demand,actual) } {
-        Rejection::Ready => return None,
+        workgroup_width: limits.maxComputeWorkGroupSize[0], shared_bytes: limits.maxComputeSharedMemorySize }
+}
+
+pub(super) fn limits(demand: DeviceDemand, properties: &VkPhysicalDeviceProperties) -> Option<String> {
+    let rejection = unsafe { reject_limits(demand, device_limits(properties)) };
+    match rejection {
+        Rejection::Ready => None,
+        _ => Some(limit_failure(demand, properties, rejection)),
+    }
+}
+
+pub(super) fn limit_failure(demand: DeviceDemand, properties: &VkPhysicalDeviceProperties, rejection: Rejection) -> String {
+    let limits = &properties.limits;
+    match rejection {
         Rejection::Version => "目标 GPU 需要 Vulkan 1.2".into(),
         Rejection::PushConstants => format!("程序推送常量需要{}字节，maxPushConstantsSize为{}", demand.uniforms, limits.maxPushConstantsSize),
         Rejection::Textures => format!("采样图像描述符需要{}项，maxPerStageDescriptorSamplers={}，maxPerStageDescriptorSampledImages={}，maxDescriptorSetSamplers={}，maxDescriptorSetSampledImages={}",
@@ -131,8 +133,7 @@ pub(super) fn limits(demand: DeviceDemand, properties: &VkPhysicalDeviceProperti
             demand.workgroup_width, limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]),
         Rejection::SharedMemory => format!("程序共享内存需要{}字节，maxComputeSharedMemorySize为{}", demand.shared_bytes, limits.maxComputeSharedMemorySize),
         _ => unreachable!(),
-    };
-    Some(message)
+    }
 }
 
 pub(super) fn feature_failure(rejection: Rejection) -> Option<&'static str> {
@@ -169,8 +170,3 @@ pub(super) fn property_failure(need: RequiredFeatures, admitted: &PropertyAdmiss
     Some(message)
 }
 
-pub(super) fn queue(physical: VkPhysicalDevice, enumerate: QueueFamilies) -> Result<Option<QueueFamily>> {
-    let family = unsafe { compute_queue(physical,enumerate) };
-    if family.allocation_failed != 0 { return Err(error("分配 Vulkan 队列族属性失败")); }
-    Ok((family.found != 0).then_some(family))
-}

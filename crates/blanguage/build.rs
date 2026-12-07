@@ -119,6 +119,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
         ("vulkan_instances", "library/blink/windows/vulkan_instances"),
         ("vulkan_device_admission", "library/blink/windows/vulkan_device_admission"),
         ("vulkan_logical_devices", "library/blink/windows/vulkan_logical_devices"),
+        ("vulkan_device_start", "library/blink/windows/vulkan_device_start"),
         ("path_core", "library/blink/windows/path_core"),
         ("text_core", "library/blink/text_core"),
     ] {
@@ -127,7 +128,11 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
         }
         jobs.push(compile(name, &format!("../../{source}.b"), "../../library", object(name)));
     }
+    let admission = jobs.iter().position(|job| job.name == "vulkan_device_admission").unwrap();
     let native_rows = jobs.iter().position(|job| job.name == "native_rows").unwrap();
+    jobs.iter_mut().find(|job| job.name == "vulkan_logical_devices").unwrap().inputs.extend([admission, native_rows]);
+    let logical_devices = jobs.iter().position(|job| job.name == "vulkan_logical_devices").unwrap();
+    jobs.iter_mut().find(|job| job.name == "vulkan_device_start").unwrap().inputs.extend([admission, logical_devices]);
     let cpu_time = jobs.iter().position(|job| job.name == "cpu_time").unwrap();
     jobs.iter_mut().find(|job| job.name == "cpu_work").unwrap().inputs.push(cpu_time);
     let cpu_work = jobs.iter().position(|job| job.name == "cpu_work").unwrap();

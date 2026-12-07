@@ -2,8 +2,6 @@
 mod admission;
 mod commands;
 mod execution;
-mod instances;
-mod logical_devices;
 mod present;
 mod raw;
 mod ray;
@@ -83,6 +81,57 @@ impl Library {
         unsafe { function((self.gipa)(instance, name.as_ptr()), name) }
     }
 }
+#[repr(u32)]
+#[allow(dead_code)] // The matching Blink instance module produces these values.
+enum InstanceStep {
+    Ready, CreateEntry, ExtensionsEntry, ExtensionsCount, Extensions, Create,
+    DestroyEntry, PhysicalEntry, PropertiesEntry, PhysicalCount, Physical,
+}
+
+#[repr(C)]
+struct InstanceStatus { step: InstanceStep, code: i32 }
+
+impl InstanceStatus {
+    fn result(self) -> Result<()> {
+        let missing = match self.step {
+            InstanceStep::Ready => return Ok(()),
+            InstanceStep::CreateEntry => "vkCreateInstance",
+            InstanceStep::ExtensionsEntry => "vkEnumerateInstanceExtensionProperties",
+            InstanceStep::DestroyEntry => "vkDestroyInstance",
+            InstanceStep::PhysicalEntry => "vkEnumeratePhysicalDevices",
+            InstanceStep::PropertiesEntry => "vkGetPhysicalDeviceProperties",
+            InstanceStep::ExtensionsCount => return check(self.code, "vkEnumerateInstanceExtensionProperties(count)"),
+            InstanceStep::Extensions => return check(self.code, "vkEnumerateInstanceExtensionProperties"),
+            InstanceStep::Create => return check(self.code, "vkCreateInstance"),
+            InstanceStep::PhysicalCount => return check(self.code, "vkEnumeratePhysicalDevices(count)"),
+            InstanceStep::Physical => return check(self.code, "vkEnumeratePhysicalDevices"),
+        };
+        Err(error(format!("Vulkan 缺少入口 {missing}")))
+    }
+}
+
+#[repr(C)]
+struct InstanceStart {
+    instance: VkInstance,
+    destroy: *const c_void,
+    maintenance: u32,
+    status: InstanceStatus,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_instances::create_instance"]
+    fn create_instance(resolve: Gipa, presentation: u32) -> InstanceStart;
+    #[link_name = "blink.windows.vulkan_instances::destroy_instance"]
+    fn destroy_instance(instance: VkInstance, destroy: DestroyInstance);
+    #[link_name = "blink.windows.vulkan_instances::physical_devices"]
+    fn physical_devices(resolve: Gipa, instance: VkInstance, context: *mut c_void,
+        slot: unsafe extern "C" fn(*mut c_void, VkPhysicalDevice) -> *mut VkPhysicalDeviceProperties) -> InstanceStatus;
+    #[link_name = "blink.windows.vulkan_instances::visit_device_candidates"]
+    fn visit_device_candidates(count: usize, context: *mut c_void,
+        discrete: unsafe extern "C" fn(*const c_void, usize) -> u32,
+        visit: unsafe extern "C" fn(*mut c_void, usize) -> u32);
+}
+
 struct InstanceOwner {
     instance: VkInstance,
     destroy: DestroyInstance,
@@ -92,7 +141,7 @@ struct InstanceOwner {
 }
 impl Drop for InstanceOwner {
     fn drop(&mut self) {
-        unsafe { instances::destroy_instance(self.instance, self.destroy) };
+        unsafe { destroy_instance(self.instance, self.destroy) };
     }
 }
 /// Vulkan 实例；物理设备与逻辑设备共同持有其实际生命周期。
@@ -110,14 +159,29 @@ impl Instance {
     }
     fn create(presentation: bool) -> Result<Self> {
         let library = Library::new()?;
-        let (instance, destroy, present_maintenance) = instances::create(&library, presentation)?;
+        let started = unsafe { create_instance(library.gipa, u32::from(presentation)) };
+        started.status.result()?;
+        let destroy = unsafe { std::mem::transmute::<*const c_void, DestroyInstance>(started.destroy) };
         Ok(Self { owner: Rc::new(InstanceOwner {
-            instance, destroy, library, presentation, present_maintenance,
+            instance: started.instance, destroy, library, presentation, present_maintenance: started.maintenance,
         }) })
     }
     /// 返回本实例的真实物理句柄；保留驱动顺序，不筛去集成 GPU 或其他类型。
     pub fn physical_devices(&self) -> Result<Vec<PhysicalDevice>> {
-        instances::devices(&self.owner)
+        struct Collection<'a> { owner: &'a Rc<InstanceOwner>, devices: Vec<PhysicalDevice> }
+        unsafe extern "C" fn slot(context: *mut c_void, physical: VkPhysicalDevice) -> *mut VkPhysicalDeviceProperties {
+            let collection = unsafe { &mut *context.cast::<Collection<'_>>() };
+            let index = collection.devices.len();
+            collection.devices.push(PhysicalDevice { owner: collection.owner.clone(), physical, properties: zero() });
+            std::ptr::from_mut(&mut collection.devices[index].properties)
+        }
+        let owner = &self.owner;
+        let mut collection = Collection { owner, devices: Vec::new() };
+        let status = unsafe {
+            physical_devices(owner.library.gipa, owner.instance, std::ptr::from_mut(&mut collection).cast(), slot)
+        };
+        status.result()?;
+        Ok(collection.devices)
     }
 }
 #[repr(C)]
@@ -141,32 +205,14 @@ impl PhysicalDevice {
     /// 通过实际物理设备的 Vulkan UUID 在不同设备线程上保留同一身份。
     #[doc(hidden)]
     pub fn device_uuid(&self) -> Result<[u8; 16]> {
-        #[repr(C)]
-        struct Identity {
-            kind: u32,
-            next: *mut c_void,
-            device: [u8; 16],
-            driver: [u8; 16],
-            luid: [u8; 8],
-            node_mask: u32,
-            luid_valid: u32,
-        }
-        #[repr(C)]
-        struct Properties {
-            kind: u32,
-            next: *mut c_void,
-            base: VkPhysicalDeviceProperties,
-        }
-        let mut identity: Identity = zero();
-        let mut properties: Properties = zero();
-        identity.kind = 1000071004;
-        properties.kind = 1000059001;
-        properties.next = std::ptr::from_mut(&mut identity).cast();
-        let get: logical_devices::QueryProperties = unsafe {
+        let get = unsafe {
             self.owner.library.get(self.owner.instance, c"vkGetPhysicalDeviceProperties2")
         }?;
-        unsafe { get(self.physical, std::ptr::from_mut(&mut properties).cast()) };
-        Ok(identity.device)
+        let mut uuid = std::mem::MaybeUninit::uninit();
+        unsafe {
+            query_device_uuid(self.physical, get, uuid.as_mut_ptr());
+            Ok(uuid.assume_init())
+        }
     }
     /// 本物理句柄已查询的推送常量容量，单位为字节。
     pub fn max_push_constant_bytes(&self) -> u32 {
@@ -196,7 +242,7 @@ struct DeviceOwner {
 }
 impl Drop for DeviceOwner {
     fn drop(&mut self) {
-        unsafe { logical_devices::destroy_device(self.device, self.destroy) };
+        unsafe { destroy_device(self.device, self.destroy) };
     }
 }
 
@@ -354,6 +400,87 @@ impl Inner {
         }
     }
 }
+#[repr(C)]
+struct DeviceCandidate {
+    instance: VkInstance,
+    physical: VkPhysicalDevice,
+    limits: admission::Limits,
+    need: admission::RequiredFeatures,
+    demand: admission::DeviceDemand,
+    presentation: u32,
+    maintenance: u32,
+}
+
+#[repr(u32)]
+#[allow(dead_code)] // Blink produces the actual first decision.
+enum DeviceStep {
+    Ready, Entry, Limits, Features, Properties, QueueMemory, NoQueue,
+    RequiredExtension, ExtensionCount, ExtensionList, Create,
+}
+
+#[repr(C)]
+struct DeviceStart {
+    device: VkDevice,
+    destroy: *const c_void,
+    get_device: *const c_void,
+    query_memory: *const c_void,
+    query_budget: *const c_void,
+    max_buffer_size: u64,
+    limited: u32,
+    family: u32,
+    timestamp_bits: u32,
+    present_fences: u32,
+    properties: admission::PropertyAdmission,
+    rejection: admission::Rejection,
+    step: DeviceStep,
+    status: i32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_logical_devices::query_device_uuid"]
+    fn query_device_uuid(physical: VkPhysicalDevice,
+        get: unsafe extern "system" fn(VkPhysicalDevice, *mut c_void), output: *mut [u8; 16]);
+    #[link_name = "blink.windows.vulkan_device_start::prepare_device"]
+    fn prepare_device(candidate: DeviceCandidate, resolve: Gipa, ray: *mut ray::Properties,
+        context: *mut c_void, label: unsafe extern "C" fn(*mut c_void, *const u8, usize)) -> DeviceStart;
+    #[link_name = "blink.windows.vulkan_logical_devices::device_queue"]
+    fn device_queue(device: VkDevice, family: u32,
+        get: unsafe extern "system" fn(VkDevice,u32,u32,*mut VkQueue)) -> VkQueue;
+    #[link_name = "blink.windows.vulkan_logical_devices::destroy_device"]
+    fn destroy_device(device: VkDevice, destroy: DestroyDevice);
+}
+
+unsafe extern "C" fn device_label(context: *mut c_void, bytes: *const u8, count: usize) {
+    let output = unsafe { &mut *context.cast::<String>() };
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, count) };
+    // Blink supplies names from its Vulkan entry and extension declarations.
+    output.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+}
+
+struct DeviceSelection<'a> {
+    candidates: &'a [PhysicalDevice],
+    demand: admission::DeviceDemand,
+    required: admission::RequiredFeatures,
+    requirements: DeviceRequirements,
+    unavailable: Vec<String>,
+    selected: Option<Result<Device>>,
+}
+
+unsafe extern "C" fn select_discrete(context: *const c_void, index: usize) -> u32 {
+    let selection = unsafe { &*context.cast::<DeviceSelection<'_>>() };
+    selection.candidates[index].is_discrete().into()
+}
+
+unsafe extern "C" fn try_device(context: *mut c_void, index: usize) -> u32 {
+    let selection = unsafe { &mut *context.cast::<DeviceSelection<'_>>() };
+    match Device::open_candidate(&selection.candidates[index], selection.demand, selection.required,
+        &selection.requirements, &mut selection.unavailable) {
+        Ok(None) => 0,
+        Ok(Some(device)) => { selection.selected = Some(Ok(device)); 1 }
+        Err(error) => { selection.selected = Some(Err(error)); 1 }
+    }
+}
+
 #[derive(Clone)]
 pub struct Device {
     inner: Rc<Inner>,
@@ -404,122 +531,100 @@ impl Device {
         let layouts = programs.into_iter().map(|program| (program, program.auxiliary_buffers()));
         let (demand, requirements) = admission::demand(layouts);
         let required = admission::RequiredFeatures::new(&requirements, subgroup_operation_mask(requirements.subgroup));
-        let DeviceRequirements { ray_query, sorting, maximal_reconvergence, texture_indexing,
-            position_fetch, float64, integer8, integer16, atomic64, shared_atomic64, subgroup, .. } = requirements;
-        let subgroup_extended_types = subgroup.extended_types;
-        let mut candidates: Vec<_> = candidates.into_iter().collect();
-        candidates.sort_by_key(|candidate| !candidate.is_discrete());
-        let mut unavailable = Vec::new();
-        'physical: for selected in candidates {
-            unsafe {
-                let PhysicalDevice {
-                    owner,
-                    physical,
-                    properties,
-                } = selected;
-                let instance = owner.instance;
-                let presentation = owner.presentation;
-                let device_name = CStr::from_ptr(properties.deviceName.as_ptr()).to_string_lossy();
-                let families_fn: admission::QueueFamilies = owner.library.get(instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?;
-                let memory_fn: unsafe extern "system" fn(
-                    VkPhysicalDevice,
-                    *mut VkPhysicalDeviceMemoryProperties,
-                ) = owner
-                    .library
-                    .get(instance, c"vkGetPhysicalDeviceMemoryProperties")?;
-                let create_device: logical_devices::CreateDevice = owner.library.get(instance, c"vkCreateDevice")?;
-                let destroy_device: DestroyDevice = owner.library.get(instance, c"vkDestroyDevice")?;
-                let get_device: Gdpa = owner.library.get(instance, c"vkGetDeviceProcAddr")?;
-                if let Some(reason) = admission::limits(demand, &properties) {
-                    unavailable.push(format!("{device_name}: {reason}"));
-                    continue 'physical;
-                }
-                let features_fn: logical_devices::QueryFeatures = owner.library.get(instance, c"vkGetPhysicalDeviceFeatures2")?;
-                let features = logical_devices::query_features(physical, features_fn, required);
-                if let Some(reason) = admission::feature_failure(features.rejection) {
-                    unavailable.push(format!("{device_name}: {reason}"));
-                    continue 'physical;
-                }
-                let get: logical_devices::QueryProperties = owner.library.get(instance, c"vkGetPhysicalDeviceProperties2")?;
-                let mut ray_properties: ray::Properties = zero();
-                let admitted = logical_devices::query_properties(physical, get, required, features,
-                    demand.accelerations, &mut ray_properties);
-                if let Some(reason) = admission::property_failure(required, &admitted, demand.accelerations, &ray_properties) {
-                    unavailable.push(format!("{device_name}: {reason}"));
-                    continue 'physical;
-                }
-                let Some(queue_family) = admission::queue(physical, families_fn)? else {
-                    unavailable.push(format!("{device_name}: 缺少计算队列"));
-                    continue 'physical;
-                };
-                let family = queue_family.index;
-                let enumerate: logical_devices::EnumerateExtensions =
-                    owner.library.get(instance, c"vkEnumerateDeviceExtensionProperties")?;
-                let extensions = match logical_devices::extensions(physical, enumerate, required,
-                    presentation, owner.present_maintenance)?
-                {
-                    logical_devices::DeviceExtensions::Enabled(extensions) => extensions,
-                    logical_devices::DeviceExtensions::Missing(extension) => {
-                        unavailable.push(format!("{device_name}: 需要设备扩展{extension}"));
-                        continue 'physical;
-                    }
-                };
-                let memory_budget = if extensions & logical_devices::MEMORY_BUDGET != 0 {
-                    Some(owner.library.get(instance, c"vkGetPhysicalDeviceMemoryProperties2")?)
+        let candidates: Vec<_> = candidates.into_iter().collect();
+        let mut selection = DeviceSelection {
+            candidates: &candidates, demand, required, requirements, unavailable: Vec::new(), selected: None,
+        };
+        unsafe {
+            visit_device_candidates(candidates.len(), std::ptr::from_mut(&mut selection).cast(), select_discrete, try_device);
+        }
+        match selection.selected {
+            Some(result) => result,
+            None => Err(error(format!("没有满足本次程序需求的Vulkan计算设备：{:?}", selection.unavailable))),
+        }
+    }
+
+    fn open_candidate(
+        candidate: &PhysicalDevice, demand: admission::DeviceDemand, need: admission::RequiredFeatures,
+        requirements: &DeviceRequirements, unavailable: &mut Vec<String>,
+    ) -> Result<Option<Self>> {
+        let owner = &candidate.owner;
+        let physical = candidate.physical;
+        let properties = candidate.properties;
+        let request = DeviceCandidate {
+            instance: owner.instance, physical, limits: admission::device_limits(&properties), need, demand,
+            presentation: owner.presentation.into(), maintenance: owner.present_maintenance,
+        };
+        let mut label = String::new();
+        let mut ray_properties: ray::Properties = zero();
+        let started = unsafe {
+            prepare_device(request, owner.library.gipa, &mut ray_properties, std::ptr::from_mut(&mut label).cast(), device_label)
+        };
+        let reason = match started.step {
+            DeviceStep::Ready => {
+                let device = started.device;
+                let destroy = unsafe { std::mem::transmute::<*const c_void, DestroyDevice>(started.destroy) };
+                let device_owner = Rc::new(DeviceOwner { device, destroy, _instance: owner.clone() });
+                let get = unsafe { std::mem::transmute::<*const c_void, Gdpa>(started.get_device) };
+                let functions = unsafe { Functions::load(device, get) }?;
+                let ray = if requirements.ray_query {
+                    Some(unsafe { ray::RayDevice::load(device, get, ray_properties) }?)
                 } else { None };
-                let max_buffer_size = (properties.apiVersion >= ((1 << 22) | (3 << 12)))
-                    .then(|| logical_devices::max_buffer_size(physical, get));
-                let (device, present_fences) = logical_devices::open(physical, features_fn, create_device,
-                    required, extensions, family)?;
-                let device_owner = Rc::new(DeviceOwner {
-                    device,
-                    destroy: destroy_device,
-                    _instance: owner,
-                });
-                let functions = Functions::load(device, get_device)?;
-                let ray = if ray_query {
-                    Some(ray::RayDevice::load(device, get_device, ray_properties)?)
-                } else {
-                    None
-                };
-                let queue = logical_devices::device_queue(device, family, functions.vkGetDeviceQueue);
+                let queue = unsafe { device_queue(device, started.family, functions.vkGetDeviceQueue) };
+                type QueryMemory = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
+                let read_memory = unsafe { std::mem::transmute::<*const c_void, QueryMemory>(started.query_memory) };
                 let mut memory = zero();
-                memory_fn(physical, &mut memory);
-                return Ok(Self {
+                unsafe { read_memory(physical, &mut memory) };
+                let memory_budget = unsafe {
+                    std::mem::transmute::<*const c_void, Option<QueryMemoryProperties>>(started.query_budget)
+                };
+                return Ok(Some(Self {
                     inner: Rc::new(Inner {
                         owner: device_owner,
                         functions,
                         physical,
                         queue,
-                        family,
-                        present_fences,
+                        family: started.family,
+                        present_fences: started.present_fences != 0,
                         memory,
                         memory_budget,
                         buffer_memory: std::cell::UnsafeCell::default(),
                         samplers: RefCell::default(),
-                        max_buffer_size,
+                        max_buffer_size: (started.limited != 0).then_some(started.max_buffer_size),
                         properties,
-                        timestamp_bits: queue_family.timestamp_bits,
+                        timestamp_bits: started.timestamp_bits,
                         ray,
-                        sorting,
-                        maximal_reconvergence,
-                        texture_indexing,
-                        position_fetch,
-                        subgroup_extended_types,
-                        subgroup_operations: admitted.subgroup,
+                        sorting: requirements.sorting,
+                        maximal_reconvergence: requirements.maximal_reconvergence,
+                        texture_indexing: requirements.texture_indexing,
+                        position_fetch: requirements.position_fetch,
+                        subgroup_extended_types: requirements.subgroup.extended_types,
+                        subgroup_operations: started.properties.subgroup,
                         submission_sequence: Cell::new(Some(0)),
-                        float64,
-                        integer8,
-                        integer16,
-                        atomic64,
-                        shared_atomic64,
-                        float64_preserve: admitted.preserve64 != 0,
-                        float32_preserve: admitted.preserve32 != 0,
+                        float64: requirements.float64,
+                        integer8: requirements.integer8,
+                        integer16: requirements.integer16,
+                        atomic64: requirements.atomic64,
+                        shared_atomic64: requirements.shared_atomic64,
+                        float64_preserve: started.properties.preserve64 != 0,
+                        float32_preserve: started.properties.preserve32 != 0,
                     }),
-                });
+                }));
             }
-        }
-        Err(error(format!("没有满足本次程序需求的Vulkan计算设备：{unavailable:?}")))
+            DeviceStep::Entry => return Err(error(format!("Vulkan 缺少入口 {label}"))),
+            DeviceStep::Limits => admission::limit_failure(demand, &properties, started.rejection),
+            DeviceStep::Features => admission::feature_failure(started.rejection).unwrap().into(),
+            DeviceStep::Properties => admission::property_failure(need, &started.properties,
+                demand.accelerations, &ray_properties).unwrap(),
+            DeviceStep::QueueMemory => return Err(error("分配 Vulkan 队列族属性失败")),
+            DeviceStep::NoQueue => "缺少计算队列".into(),
+            DeviceStep::RequiredExtension => format!("需要设备扩展{label}"),
+            DeviceStep::ExtensionCount => return check(started.status, "vkEnumerateDeviceExtensionProperties(count)").map(|_| None),
+            DeviceStep::ExtensionList => return check(started.status, "vkEnumerateDeviceExtensionProperties").map(|_| None),
+            DeviceStep::Create => return check(started.status, "vkCreateDevice").map(|_| None),
+        };
+        unavailable.push(format!("{}: {reason}", candidate.name()));
+        Ok(None)
     }
     pub fn name(&self) -> String {
         unsafe { CStr::from_ptr(self.inner.properties.deviceName.as_ptr()) }

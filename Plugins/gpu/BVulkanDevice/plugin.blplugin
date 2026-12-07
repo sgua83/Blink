@@ -27,6 +27,10 @@
         {
           "source": "blink/windows/vulkan_logical_devices.b",
           "object": "blink_compiler_vulkan_logical_devices.obj"
+        },
+        {
+          "source": "blink/windows/vulkan_device_start.b",
+          "object": "blink_compiler_vulkan_device_start.obj"
         }
       ]
     },
@@ -55,6 +59,12 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/blink/windows/vulkan_logical_devices.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/vulkan_device_start.h",
       "requires": []
     }
   ]

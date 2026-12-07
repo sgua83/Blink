@@ -132,10 +132,23 @@ struct VkAccelerationProperties {
 // These queries consume the extension records appended to the base properties.
 struct VkProperties2 { u32 kind; address next; array<u64,103> properties; };
 struct VkMaintenance4Properties { u32 kind; address next; u64 max_buffer_size; };
+struct VkPhysicalDeviceIDProperties {
+    u32 kind; address next; array<u8,16> device_uuid; array<u8,16> driver_uuid;
+    array<u8,8> luid; u32 node_mask; u32 luid_valid;
+};
 
 void query_property_chain(address physical,cfn<void,address,address> get,address next) on cpu requires nonzero(get) {
     VkProperties2 properties=VkProperties2(PROPERTIES_2,next,array<u64,103>(0u64));
     get(physical,address_of(properties));
+}
+
+extern "C" void query_device_uuid(address physical,cfn<void,address,address> get,write array<u8,16> output) on cpu
+    requires nonzero(get)
+{
+    VkPhysicalDeviceIDProperties identity=VkPhysicalDeviceIDProperties(1000071004,address(),
+        array<u8,16>(u8(0)),array<u8,16>(u8(0)),array<u8,8>(u8(0)),0,0);
+    query_property_chain(physical,get,address_of(identity));
+    output=identity.device_uuid;
 }
 
 extern "C" u64 max_buffer_size(address physical,cfn<void,address,address> get) on cpu requires nonzero(get) {
@@ -327,4 +340,15 @@ extern "C" address device_queue(address device,u32 family,cfn<void,address,u32,u
 
 extern "C" void destroy_device(address device,cfn<void,address,address> destroy) on cpu requires nonzero(destroy) {
     destroy(device,address());
+}
+
+extern "C" void label_extension(u32 index,address context,cfn<void,address,address,u64> label) on cpu requires nonzero(label) {
+    let names=extension_names();
+    let addresses=extension_addresses(names);
+    let name=unsafe_position<address>(unsafe_address(address_bits(address_of(addresses[0]))+u64(index)*size_of<address>()));
+    u64 count=0u64;
+    while (unsafe_position<u8>(unsafe_address(address_bits(name)+count)) != u8(0)) {
+        count+=1u64;
+    }
+    label(context,name,count);
 }

@@ -17,3 +17,9 @@ extern "C" void destroy_instance(address instance,cfn<void,address,address> dest
 extern "C" InstanceStatus physical_devices(cfn<address,address,address> resolve,address instance,
     address context,cfn<address,address,address> slot) on cpu
     requires nonzero(resolve) requires nonzero(slot);
+
+// The original physical-device list remains in driver order. Stop immediately
+// when the consumer accepts a device or receives a terminal error.
+extern "C" void visit_device_candidates(usize count,address context,
+    cfn<u32,address,usize> discrete,cfn<u32,address,usize> visit) on cpu
+    requires nonzero(discrete) requires nonzero(visit);
