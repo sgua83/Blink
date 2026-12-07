@@ -1,4 +1,5 @@
 use super::*;
+use crate::codec::contracts::relation::WalkEdge;
 use bounds::RelationPath;
 use crate::codec::contracts::relation::{
     self as relation_wire, CompiledEpoch, EvaluationPlan, Frame, PlanNode, RelationSource, WalkFrame,
@@ -10,7 +11,6 @@ use std::{borrow::Cow, ffi::c_void, mem::MaybeUninit, ptr};
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
 
-const BOUND_NODE: u8 = 8;
 const VALUE_LIVE: u8 = 16;
 
 struct EvaluationGraph(EvaluationPlan);
@@ -50,9 +50,6 @@ impl PlanValues<'_> {
         unsafe { self.values[self.nodes[id].slot].assume_init_ref() }
     }
 
-    pub(super) fn bound(&self, id: usize) -> Option<&Borrow> {
-        (self.flags[id] & BOUND_NODE != 0).then(|| self.value(id))
-    }
 }
 
 impl Drop for EvaluationGraph {
@@ -67,12 +64,12 @@ pub(in crate::check) enum Epoch {
     Local {
         memory: usize,
         snapshots: Option<Arc<[ValueSnapshot]>>,
-        replayed: Arc<[usize]>,
+        captures: Arc<[ReadCapture]>,
     },
 }
 impl Epoch {
     fn local(memory: usize, snapshots: Option<Arc<[ValueSnapshot]>>) -> Self {
-        Self::Local { memory, snapshots, replayed: Arc::default() }
+        Self::Local { memory, snapshots, captures: Arc::default() }
     }
     fn key(&self)->Option<usize>{match self{Self::Input=>None,Self::Local{memory,..}=>Some(*memory)}}
 }
@@ -87,14 +84,33 @@ type Edge = relation_wire::Edge<address::Origin, Epoch>;
 type Node = relation_wire::Node<Borrow, address::Origin, Epoch>;
 pub(crate) type Graph = relation_wire::Graph<Borrow, address::Origin, Epoch, BTreeMap<LoopInput, usize>>;
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(in crate::check) struct ReadCapture { position: usize, value: usize }
+
+impl ReadCapture {
+    const ABSENT: Self = Self { position: usize::MAX, value: usize::MAX };
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CaptureRemap { nodes: *const usize, offset: usize }
+
+impl CaptureRemap {
+    unsafe fn slot(self, id: usize) -> usize {
+        if id == usize::MAX { id } else { self.offset + unsafe { *self.nodes.add(id) } - 1 }
+    }
+}
+
 impl CompiledEpoch for Epoch {
     fn input() -> Self { Self::Input }
 }
 
 impl RelationSource {
     const GRAPH: Self = Self {
-        edges: walk_edges, edge: walk_edge::<address::Origin, Epoch>, frame: walk_frame, write: walk_write, field: walk_field,
+        edges: walk_edges, edge: walk_captured_edge, frame: walk_frame, write: walk_write, field: walk_field,
     };
+    const WITHOUT_LOCAL_CAPTURES: Self = Self { edge: walk_edge::<address::Origin, Epoch>, ..Self::GRAPH };
 }
 
 unsafe extern "C" {
@@ -179,11 +195,15 @@ impl<'g> RelationView<'g> {
     }
 
     fn selected(self, root: usize, values: RelationValues<'_>) -> Graph {
-        self.compact(&self.reachable(root, true), values)
+        let reachable = Reachable(unsafe {
+            reachable_relation(ptr::from_ref(&self).cast(), self.limits(), root, values.source(), 1)
+        });
+        self.compact(&reachable, values)
     }
 
     fn compact(self, reachable: &Reachable, values: RelationValues<'_>) -> Graph {
         let selection = reachable.0;
+        let source = values.source();
         let mut selected = SelectedRelation {
             source: self,
             values,
@@ -196,7 +216,7 @@ impl<'g> RelationView<'g> {
         unsafe {
             compact_relation(
                 ptr::from_ref(&self).cast(), ptr::from_mut(&mut selected).cast(),
-                selection, ptr::from_ref(&values).cast(), RelationSource::GRAPH, SelectedRelation::OUTPUT,
+                selection, ptr::from_ref(&values).cast(), source, SelectedRelation::OUTPUT,
             );
         }
         if !matches!(values, RelationValues::Public(_)) {
@@ -212,6 +232,15 @@ impl<'g> RelationView<'g> {
 unsafe extern "C" fn walk_edges(graph: Borrowed, node: usize) -> WalkSlice {
     let graph = unsafe { *graph.cast::<RelationView<'_>>() };
     WalkSlice::of(graph.node(node).edges)
+}
+
+unsafe extern "C" fn walk_captured_edge(edges: Borrowed, index: usize) -> WalkEdge {
+    let mut output = unsafe { walk_edge::<address::Origin, Epoch>(edges,index) };
+    let edge = unsafe { &*edges.cast::<Edge>().add(index) };
+    if let Op::Read { epoch: Epoch::Local { captures, .. }, .. } = &edge.op {
+        output.captures = WalkSlice::of(captures);
+    }
+    output
 }
 
 unsafe extern "C" fn walk_frame(graph: Borrowed, frame: usize) -> WalkFrame {
@@ -235,7 +264,7 @@ struct RelationSelection {
 #[repr(C)]
 struct RelationOutput {
     node: unsafe extern "C" fn(Slot, usize, usize, usize) -> Slot,
-    edge: unsafe extern "C" fn(Slot, Borrowed, usize, usize, usize, Borrowed),
+    edge: unsafe extern "C" fn(Slot, Borrowed, usize, usize, usize, Borrowed, CaptureRemap),
     frame: unsafe extern "C" fn(Slot, usize, usize) -> Slot,
     write: unsafe extern "C" fn(Slot, Borrowed, usize, usize, Borrowed) -> Slot,
     field: unsafe extern "C" fn(Slot, Borrowed, usize, usize),
@@ -277,12 +306,12 @@ impl SelectedRelation<'_, '_> {
     }
 
     unsafe extern "C" fn edge(
-        destination: Slot, edges: Borrowed, index: usize, from: usize, frame: usize, bindings: Borrowed,
+        destination: Slot, edges: Borrowed, index: usize, from: usize, frame: usize, bindings: Borrowed, capture: CaptureRemap,
     ) {
         let node = unsafe { &mut *destination.cast::<Node>() };
         let old = unsafe { &*edges.cast::<Edge>().add(index) };
         let values = unsafe { *bindings.cast::<RelationValues<'_>>() };
-        append_relation_edge(node, old, from, frame, None, values);
+        append_relation_edge(node, old, from, frame, None, values, capture);
     }
 
     unsafe extern "C" fn frame(destination: Slot, parent: usize, count: usize) -> Slot {
@@ -308,16 +337,17 @@ fn append_relation_frame(frames: &mut Vec<Frame>, parent: usize, count: usize) -
 }
 
 unsafe extern "C" fn emit_relation_edge(
-    destination: Slot, edges: Borrowed, index: usize, from: usize, frame: usize, entry: Borrowed,
+    destination: Slot, edges: Borrowed, index: usize, from: usize, frame: usize, entry: Borrowed, capture: CaptureRemap,
 ) {
     let node = unsafe { &mut *destination.cast::<Node>() };
     let old = unsafe { &*edges.cast::<Edge>().add(index) };
     let local = unsafe { entry.cast::<Epoch>().as_ref() };
-    append_relation_edge(node, old, from, frame, local, RelationValues::Unchanged);
+    append_relation_edge(node, old, from, frame, local, RelationValues::Unchanged, capture);
 }
 
 fn append_relation_edge(
     node: &mut Node, old: &Edge, from: usize, frame: usize, local: Option<&Epoch>, values: RelationValues<'_>,
+    capture: CaptureRemap,
 ) {
     let mut op = values.operation(&old.op);
     let parent = (frame != usize::MAX).then_some(frame);
@@ -326,6 +356,10 @@ fn append_relation_edge(
             *frame = parent;
             if let Some(local) = local {
                 *epoch = local.clone();
+            } else if let Epoch::Local { captures, .. } = epoch {
+                *captures = captures.iter().map(|row| unsafe {
+                    ReadCapture { position: capture.slot(row.position), value: capture.slot(row.value) }
+                }).collect();
             }
         }
         Op::Initial { frame, .. } => *frame = parent,
@@ -446,6 +480,13 @@ enum RelationValues<'a> {
 }
 
 impl RelationValues<'_> {
+    fn source(self) -> RelationSource {
+        match self {
+            Self::Public(_) => RelationSource::WITHOUT_LOCAL_CAPTURES,
+            _ => RelationSource::GRAPH,
+        }
+    }
+
     fn seed(self, seed: &Borrow) -> Borrow {
         match self {
             Self::Unchanged => seed.clone(),
@@ -1073,13 +1114,17 @@ unsafe extern "C" {
     fn collect_address_captures(count: usize, indexed: u32, context: Slot, host: CaptureHost);
 }
 
+enum CaptureLookup<'a, 'env> {
+    Direct(&'a mut BorrowEvaluation<'env>),
+    Plan(&'a Query<'env>, &'a [ReadCapture]),
+}
+
 struct AddressCaptures<'a, 'env> {
-    evaluation: &'a mut BorrowEvaluation<'env>,
+    lookup: CaptureLookup<'a, 'env>,
     snapshots: &'a [ValueSnapshot],
     position: &'a Position,
     path: &'a bounds::Clause,
     index: Option<bounds::Operand>,
-    replayed: &'a [usize],
     value: Option<Borrow>,
 }
 
@@ -1092,7 +1137,10 @@ impl AddressCaptures<'_, '_> {
         }
         let same = match (&snapshot.position, read.position) {
             (Position::Borrowed(borrow, base, word), Position::Borrowed(expected, layout, offset)) =>
-                word == offset && base == layout && read.evaluation.evaluate(borrow) == **expected,
+                word == offset && base == layout && match &mut read.lookup {
+                    CaptureLookup::Direct(evaluation) => evaluation.evaluate(borrow) == **expected,
+                    CaptureLookup::Plan(query, slots) => query.node(slots[at].position) == expected.as_ref(),
+                },
             (Position::Borrowed(..), _) => false,
             (position, expected) => position == expected,
         };
@@ -1112,16 +1160,16 @@ impl AddressCaptures<'_, '_> {
             bounds::Condition::index_equal(selected, index).truth_in(read.path) == Some(true)))
     }
 
-    fn before_replay(&self, snapshot: &ValueSnapshot) -> Borrow {
+    fn before_replay(snapshot: &ValueSnapshot, replayed: &[usize]) -> Borrow {
         let mut value = snapshot.proof.view_borrow(0);
-        if self.replayed.is_empty() {
+        if replayed.is_empty() {
             return value;
         }
         // Replay owns these writes. Recover the value saved before each write.
         let mut pending: Vec<_> = std::mem::take(&mut value.reads).into_entries().collect();
         while let Some((read, path)) = pending.pop() {
             if let ContentRead::Snapshot { memory, position, index, initial, .. } = &read
-                && self.replayed.contains(memory) && *position == snapshot.position && *index == snapshot.index
+                && replayed.contains(memory) && *position == snapshot.position && *index == snapshot.index
             {
                 let mut prior = initial.view_borrow(0).restricted_by(&path);
                 pending.extend(std::mem::take(&mut prior.reads).into_entries());
@@ -1136,8 +1184,10 @@ impl AddressCaptures<'_, '_> {
     unsafe extern "C" fn accept(context: Slot, at: usize) {
         let read = unsafe { &mut *context.cast::<Self>() };
         let snapshot = &read.snapshots[at];
-        let initial = read.before_replay(snapshot);
-        let value = read.evaluation.evaluate(&initial);
+        let value = match &mut read.lookup {
+            CaptureLookup::Direct(evaluation) => evaluation.evaluate(&snapshot.proof.view_borrow(0)),
+            CaptureLookup::Plan(query, slots) => query.node(slots[at].value).clone(),
+        };
         let value = if let Some(bounds::Operand::Value(id @ ValueIdentity::ElementIndex(_))) = snapshot.index {
             let proof = read.index.map_or_else(bounds::Proof::default,
                 |index| bounds::Proof::element_operand(index, (0, u32::MAX)));
@@ -1153,13 +1203,12 @@ impl AddressCaptures<'_, '_> {
     }
 }
 
-impl BorrowEvaluation<'_> {
-    pub(super) fn captured_address(&mut self, origin: &address::Origin, word: u32,
-        position: Option<&Position>, memory: usize, snapshots: &[ValueSnapshot], replayed: &[usize],
+impl<'a,'env> AddressCaptures<'a,'env> {
+    fn collect(
+        lookup: CaptureLookup<'a,'env>, origin: &address::Origin, word: u32, position: Option<&Position>,
+        path: &'a bounds::Clause, snapshots: &'a [ValueSnapshot],
     ) -> Option<Borrow> {
-        if snapshots.is_empty() {
-            return None;
-        }
+        if snapshots.is_empty() { return None; }
         let (position, index) = match &origin.root {
             address::Root::Resource { borrow, index } | address::Root::Dataset { borrow, index } => {
                 let offset = content_word(origin, word)?;
@@ -1167,17 +1216,21 @@ impl BorrowEvaluation<'_> {
             }
             _ => (Cow::Borrowed(position?), None),
         };
-        let path = &self.function.uses[memory].path;
-        let mut read = AddressCaptures { evaluation: self, snapshots, position: &position, path, index, replayed, value: None };
-        let host = CaptureHost {
-            candidate: AddressCaptures::candidate,
-            same_index: AddressCaptures::same_index,
-            accept: AddressCaptures::accept,
-        };
+        let mut read = AddressCaptures { lookup, snapshots, position: &position, path, index, value: None };
+        let host = CaptureHost { candidate: Self::candidate, same_index: Self::same_index, accept: Self::accept };
         unsafe {
             collect_address_captures(snapshots.len(), u32::from(index.is_some()), ptr::from_mut(&mut read).cast(), host);
         }
         read.value
+    }
+}
+
+impl BorrowEvaluation<'_> {
+    pub(super) fn captured_address(&mut self, origin: &address::Origin, word: u32,
+        position: Option<&Position>, memory: usize, snapshots: &[ValueSnapshot],
+    ) -> Option<Borrow> {
+        let function = self.function;
+        AddressCaptures::collect(CaptureLookup::Direct(self), origin, word, position, &function.uses[memory].path, snapshots)
     }
 }
 
@@ -1316,7 +1369,7 @@ impl Builder<'_> {
     }
 
     fn read_frame(&mut self, epoch: &mut Epoch) -> (Option<usize>, bool) {
-        let Epoch::Local { memory, snapshots, replayed } = epoch else { return (None, false); };
+        let Epoch::Local { memory, snapshots, captures } = epoch else { return (None, false); };
         let memory = *memory;
         let mut current = self.frame(memory);
         let mut frames = Vec::new();
@@ -1377,7 +1430,16 @@ impl Builder<'_> {
                 memory, tables: normal.storage(),
             });
         }
-        *replayed = replayed_events.into();
+        let inputs = snapshots.as_deref().unwrap_or_default();
+        *captures = inputs.iter().map(|snapshot| {
+            if snapshot.scalar != Scalar::U64 { return ReadCapture::ABSENT; }
+            let position = match &snapshot.position {
+                Position::Borrowed(borrow, ..) => self.borrow(borrow, &Epoch::Input),
+                _ => usize::MAX,
+            };
+            let value = AddressCaptures::before_replay(snapshot, &replayed_events);
+            ReadCapture { position, value: self.borrow(&value, &Epoch::Input) }
+        }).collect();
         (parent, carried)
     }
     fn key(&mut self,key:Key)->usize{
@@ -1426,7 +1488,7 @@ impl Builder<'_> {
             },
             Key::Read(read)=>{
                 let epoch=match &read{ContentRead::Snapshot{memory,..}|ContentRead::Returned{memory}=>Epoch::local(*memory,None),_=>Epoch::Input};
-                let mut evaluation=BorrowEvaluation{function:self.function,state:self.state,known:self.known,expand_loops:false,deferred_reads:true,loop_bindings:None,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};let value=evaluation.content_read(&read,LoopSources::Deferred);self.fill(id,&value,&epoch);
+                let mut evaluation=BorrowEvaluation{function:self.function,state:self.state,known:self.known,expand_loops:false,deferred_reads:true,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};let value=evaluation.content_read(&read,LoopSources::Deferred);self.fill(id,&value,&epoch);
             },
             Key::Call(result)=>{let call=&self.function.calls[result.call];let value=self.known[&call.function].interface.outputs.get(&result.output).map(|output|call_content_sources(output,call,&call.arguments).at_call(&call.arguments)).unwrap_or_else(||Borrow::source(Origin::Unresolved));self.fill(id,&value,&Epoch::local(call.memory,call.snapshots.clone()));},
         }id
@@ -1442,10 +1504,11 @@ impl Builder<'_> {
             Epoch::Input => ptr::null(),
             Epoch::Local { .. } => ptr::from_ref(entry).cast(),
         };
+        let input = if entry.is_null() { RelationSource::GRAPH } else { RelationSource::WITHOUT_LOCAL_CAPTURES };
         let mut import = RelationImport { builder: self, graph };
         unsafe {
             import_relation_graph(ptr::from_ref(&source).cast(), ptr::from_mut(&mut import).cast(),
-                root, source.limits(), offsets, entry, RelationSource::GRAPH, RelationImport::OUTPUT)
+                root, source.limits(), offsets, entry, input, RelationImport::OUTPUT)
         }
     }
 }
@@ -1591,7 +1654,7 @@ impl<F> ComponentCallInputs<'_, '_, '_, '_, '_, F> {
         let local = Arc::new(graph);
         let mut evaluation = BorrowEvaluation {
             function, state, known, expand_loops: true, deferred_reads: false,
-            loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None,
+             values: BTreeMap::new(), stored: None, exit_writes: None,
             stored_paths: Default::default(),
         };
         let port = &inputs.ports[port];
@@ -1692,7 +1755,7 @@ impl Graph {
         let graph = Arc::new(builder.graph);
         let mut evaluation = BorrowEvaluation {
             function, state, known, expand_loops: true, deferred_reads: false,
-            loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None,
+             values: BTreeMap::new(), stored: None, exit_writes: None,
             stored_paths: Default::default(),
         };
         let parameters = residency::input_parameters(&function.parameters, function.input_width);
@@ -1755,7 +1818,7 @@ impl Graph {
         let graph = Arc::new(inputs.builder.graph);
         let mut evaluation = BorrowEvaluation {
             function, state, known, expand_loops: true, deferred_reads: false,
-            loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None,
+             values: BTreeMap::new(), stored: None, exit_writes: None,
             stored_paths: Default::default(),
         };
         inputs.ports.into_iter().map(|ComponentPort { name, mut scalars, roots }| {
@@ -1978,7 +2041,7 @@ impl Graph {
         }).collect::<BTreeMap<_, _>>();
         let plan = self.evaluation_graph(Some(root));
         let mut solve = RelationSolve {
-            root, graph: self, evaluation, loop_scopes, plan: &plan, memo: BTreeMap::new(), stored: None,
+            root, graph: self, evaluation, loop_scopes, plan: &plan,
         };
         solve.run();
         let query = Query { graph: self, values: plan.values() };
@@ -2086,7 +2149,6 @@ struct RoundHost {
     equivalent_path: unsafe extern "C" fn(&bounds::Clause, &bounds::Clause) -> u32,
     release: unsafe extern "C" fn(Slot),
     replace: unsafe extern "C" fn(Slot, Slot),
-    advance: unsafe extern "C" fn(Slot),
 }
 
 unsafe extern "C" {
@@ -2102,8 +2164,6 @@ struct RelationSolve<'graph, 'scope> {
     evaluation: &'scope BorrowEvaluation<'scope>,
     loop_scopes: BTreeMap<usize, (usize, &'scope LoopHistory)>,
     plan: &'scope EvaluationGraph,
-    memo: BTreeMap<(LoopSources, super::EvaluationInput), Borrow>,
-    stored: Option<Arc<super::StoredLocations>>,
 }
 
 impl RelationSolve<'_, '_> {
@@ -2111,7 +2171,7 @@ impl RelationSolve<'_, '_> {
         let host = RoundHost {
             initialize: Self::initialize, evaluate: Self::evaluate, observe: Self::observe,
             edges: Self::edges, same_source: RoundEdges::same_source, equivalent_path: Self::equivalent_path,
-            release: relation_wire::release_value::<Borrow>, replace: Self::replace, advance: Self::advance,
+            release: relation_wire::release_value::<Borrow>, replace: Self::replace,
         };
         let plan = self.plan.0;
         unsafe { solve_relation(ptr::from_mut(self).cast(), plan, host) };
@@ -2130,25 +2190,8 @@ impl RelationSolve<'_, '_> {
     fn definition(&mut self, id: usize, input: u32) -> Borrow {
         let evaluation = self.evaluation;
         let values = self.plan.values();
-        let bindings = LoopBindings {
-            outer: evaluation.loop_bindings, inputs: &self.graph.inputs, values,
-        };
-        let mut scope = BorrowEvaluation {
-            function: evaluation.function,
-            state: evaluation.state,
-            known: evaluation.known,
-            expand_loops: evaluation.expand_loops,
-            deferred_reads: evaluation.deferred_reads,
-            loop_bindings: Some(&bindings),
-            values: std::mem::take(&mut self.memo),
-            stored: self.stored.take(),
-            exit_writes: None,
-            stored_paths: super::StoredPaths::Borrowed(evaluation.stored_paths.paths()),
-        };
         let query = Query { graph: self.graph, values };
-        let mut value = query.definition(id, &mut scope);
-        self.memo = scope.values;
-        self.stored = scope.stored;
+        let mut value = query.definition(id, evaluation.function);
         if input != 0 && let Some((level, history)) = self.loop_scopes.get(&id) {
             // A carried source can come from any earlier iteration.
             let bindings = bounds::Clause::scalar_identities(value.sources.paths()).into_iter()
@@ -2197,11 +2240,6 @@ impl RelationSolve<'_, '_> {
         drop(unsafe { previous.cast::<Borrow>().replace(next.cast::<Borrow>().read()) });
     }
 
-    unsafe extern "C" fn advance(context: Slot) {
-        let solve = unsafe { &mut *context.cast::<Self>() };
-        solve.memo.clear();
-        solve.stored = None;
-    }
 }
 
 #[derive(Default)]
@@ -2768,7 +2806,7 @@ impl<'g> Query<'g> {
         self.values.value(id)
     }
 
-    fn definition(&self, id: usize, evaluation: &mut BorrowEvaluation<'_>) -> Borrow {
+    fn definition(&self, id: usize, function: &Function) -> Borrow {
         let node = &self.graph.nodes[id];
         let mut sources = node.seeds.sources.clone();
         let mut bindings = InitialBindings { query: self, node, sources: &mut sources, spans: Vec::new(), values: Vec::new() };
@@ -2781,17 +2819,17 @@ impl<'g> Query<'g> {
             }
             let edge = &node.edges[index];
             let from = self.node(edge.from);
-            (edge.when.path(), self.apply(id, edge.from, &edge.op, from, evaluation))
+            (edge.when.path(), self.apply(id, edge.from, &edge.op, from, function))
         });
         Borrow { sources, ..Borrow::default() }
     }
     fn deferred(&self,id:usize)->Borrow{Borrow::source(Origin::Relation(Arc::clone(self.graph),id))}
     fn apply<'a>(
-        &self, id: usize, from_id: usize, op: &Op, from: &'a Borrow, evaluation: &mut BorrowEvaluation<'_>,
+        &self, id: usize, from_id: usize, op: &Op, from: &'a Borrow, function: &Function,
     ) -> Cow<'a, Borrow> {
         let value = match op {
             Op::Identity => return Cow::Borrowed(from),
-            Op::Read { word, epoch, frame } => self.read(id, from_id, from, *word, epoch, *frame, evaluation),
+            Op::Read { word, epoch, frame } => self.read(id, from_id, from, *word, epoch, *frame, function),
             Op::Resources => from.resources(),
             Op::Owners => from.owners(),
             Op::Select(indices) => from.map_sources(|source| Borrow::source(source).select_elements(indices)),
@@ -2888,7 +2926,7 @@ impl<'g> Query<'g> {
 
     fn read(
         &self, id: usize, from_id: usize, from: &Borrow, word: u32, epoch: &Epoch, frame: Option<usize>,
-        evaluation: &mut BorrowEvaluation<'_>,
+        function: &Function,
     ) -> Borrow {
         let location = std::cell::OnceCell::new();
         from.replay_reads(|source, path, sources| {
@@ -2916,8 +2954,9 @@ impl<'g> Query<'g> {
                 }
                 let initial = match epoch {
                     Epoch::Input => None,
-                    Epoch::Local { memory, snapshots, replayed } => snapshots.as_ref().and_then(|snapshots| {
-                        evaluation.captured_address(origin, word, position.as_ref(), *memory, snapshots, replayed)
+                    Epoch::Local { memory, snapshots, captures, .. } => snapshots.as_ref().and_then(|snapshots| {
+                        AddressCaptures::collect(CaptureLookup::Plan(self, captures), origin, word, position.as_ref(),
+                            &function.uses[*memory].path, snapshots)
                     }),
                 };
                 let base = initial.unwrap_or_else(|| input_contents(origin, word));

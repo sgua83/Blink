@@ -29,30 +29,27 @@ bool required_has_computed(address facts) on cpu {
     }
 }
 
-void project_required_facts(address environment,address roots,EqualityMembers members,address source,address numeric) on cpu {
-    if (members.count == 0u64) { return; }
+void project_required_facts(address environment,address roots,address source,address numeric) on cpu {
+    if (unsafe_position<OrderedTree>(roots).count == 0u64) { return; }
+    let members=build_equality_members(roots);
     OrderedTree projected = OrderedTree(address(), 0u64, 0u64, 0u64);
     let projection=address_of(projected);
     project_alias_facts(environment,source,roots,members,address(),projection);
     if (source!=numeric) { project_alias_facts(environment,numeric,roots,members,address(),projection); }
+    release_equality_members(members.records);
     append_required_facts(environment,projection);
     fact_tree_clear(projection);
 }
 
-RequiredInput start_required_closure(address input,address output,address roots) on cpu {
+void start_required_closure(address input,address output,address roots) on cpu {
     fact_tree_copy(input,output);
-    let members=build_equality_members(roots);
-    project_required_facts(output,roots,members,output,output);
-    return RequiredInput(output,roots,members);
+    project_required_facts(output,roots,output,output);
 }
 
-RequiredRound finish_required_round(RequiredInput input,RequiredEvaluation evaluation) on cpu {
+RequiredClosureResult finish_required_round(address environment,address roots,RequiredEvaluation evaluation) on cpu {
     let value=evaluation.value;
-    if (value.facts==address()) { return RequiredRound(input.members,RequiredClosureResult::Impossible); }
+    if (value.facts==address()) { return RequiredClosureResult::Impossible; }
 
-    let environment=input.environment;
-    let roots=input.roots;
-    EqualityMembers members=input.members;
     let additions=value.facts;
     let added=unsafe_position<OrderedTree>(additions).count!=0u64;
     u32 changed=0;
@@ -86,14 +83,10 @@ RequiredRound finish_required_round(RequiredInput input,RequiredEvaluation evalu
             if(!added&&!numeric_added){
                 result=RequiredClosureResult::Fixed;
             }else if(conflict_with_roots_in(conflicts,environment,roots)==0){
-                if(changed!=0){
-                    release_equality_members(members.records);
-                    members=build_equality_members(roots);
-                }
                 if(changed!=0||transferred){
-                    project_required_facts(environment,roots,members,environment,environment);
+                    project_required_facts(environment,roots,environment,environment);
                 }else{
-                    project_required_facts(environment,roots,members,additions,numeric_slot);
+                    project_required_facts(environment,roots,additions,numeric_slot);
                 }
                 result=RequiredClosureResult::Continue;
             }
@@ -101,5 +94,5 @@ RequiredRound finish_required_round(RequiredInput input,RequiredEvaluation evalu
         }
     }
     release_required(evaluation.records,value);
-    return RequiredRound(members,result);
+    return result;
 }

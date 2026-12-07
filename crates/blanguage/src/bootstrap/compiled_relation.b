@@ -105,6 +105,13 @@ u32 walk_inputs(address graph,address work,WalkVisit visit,u32 feedback,WalkEdge
         u32 read = visit.read | (feedback & edge.read);
         reads |= edge.read;
         host.publish(work,WalkVisit(edge.source,read));
+        usize capture = 0u64;
+        while (capture < edge.captures.count) {
+            let binding = unsafe_position<ReadCapture>(relation_cell(edge.captures.data,capture,size_of<ReadCapture>()));
+            if (binding.position != WALK_END) { host.publish(work,WalkVisit(binding.position,read)); }
+            if (binding.value != WALK_END) { host.publish(work,WalkVisit(binding.value,read)); }
+            capture += 1u64;
+        }
         index += 1u64;
     }
 
@@ -769,7 +776,7 @@ bool round_unchanged(EvaluationPlan plan,WalkSlice inputs,address output,inout R
 extern "C" void solve_relation(address context, EvaluationPlan plan, RoundHost host) on cpu
     requires nonzero(host.initialize) requires nonzero(host.evaluate) requires nonzero(host.observe)
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
-    requires nonzero(host.release) requires nonzero(host.replace) requires nonzero(host.advance)
+    requires nonzero(host.release) requires nonzero(host.replace)
 {
     let input = plan.graph;
     let work = plan.work;
@@ -849,7 +856,6 @@ extern "C" void solve_relation(address context, EvaluationPlan plan, RoundHost h
             host.replace(job_value(plan,id),relation_cell(next_values,index,plan.stride));
             index += 1u64;
         }
-        host.advance(context);
         initial = false;
     }
 }
@@ -893,7 +899,8 @@ void transfer_node(address graph, address destination, RelationIndices map, usiz
     usize index = 0u64;
     while (index < edges.count) {
         WalkEdge edge = source.edge(edges.data,index);
-        output.edge(node,edges.data,index,relation_node_index(map,edge.source),relation_frame_index(map,edge.frame),entry);
+        output.edge(node,edges.data,index,relation_node_index(map,edge.source),relation_frame_index(map,edge.frame),
+            entry,CaptureRemap(map.nodes,map.offsets.nodes));
         index += 1u64;
     }
 }

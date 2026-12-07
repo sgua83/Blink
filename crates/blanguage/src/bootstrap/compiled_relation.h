@@ -30,7 +30,9 @@ address relation_cell(address data, usize index, u64 stride) on cpu;
 
 struct WalkSlice { address data; usize count; };
 struct WalkVisit { usize node; u32 read; };
-struct WalkEdge { usize source; usize frame; u32 read; };
+struct ReadCapture { usize position; usize value; };
+struct CaptureRemap { address nodes; usize offset; };
+struct WalkEdge { usize source; usize frame; u32 read; WalkSlice captures; };
 struct WalkFrame { usize parent; WalkSlice writes; };
 struct WalkWrite { usize target; WalkSlice fields; };
 
@@ -107,13 +109,12 @@ struct RoundHost {
     cfn<u32,address,address> equivalent_path;
     cfn<void,address> release;
     cfn<void,address,address> replace;
-    cfn<void,address> advance;
 };
 
 extern "C" void solve_relation(address context, EvaluationPlan plan, RoundHost host) on cpu
     requires nonzero(host.initialize) requires nonzero(host.evaluate) requires nonzero(host.observe)
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
-    requires nonzero(host.release) requires nonzero(host.replace) requires nonzero(host.advance);
+    requires nonzero(host.release) requires nonzero(host.replace);
 
 struct RelationSelection {
     WalkSlice nodes;
@@ -125,7 +126,7 @@ struct RelationSelection {
 
 struct RelationOutput {
     cfn<address,address,usize,usize,usize> node;
-    cfn<void,address,address,usize,usize,usize,address> edge;
+    cfn<void,address,address,usize,usize,usize,address,CaptureRemap> edge;
     cfn<address,address,usize,usize> frame;
     cfn<address,address,address,usize,usize,address> write;
     cfn<void,address,address,usize,usize> field;

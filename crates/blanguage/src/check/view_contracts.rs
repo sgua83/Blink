@@ -1241,28 +1241,8 @@ impl Ord for EvaluationInput {
 
 type StoredLocations = BTreeSet<(Arc<address::Origin>, u32)>;
 
-struct LoopBindings<'a> {
-    outer: Option<&'a LoopBindings<'a>>,
-    inputs: &'a BTreeMap<LoopInput, usize>,
-    values: relation::PlanValues<'a>,
-}
-
-impl LoopBindings<'_> {
-    fn get(&self, input: &LoopInput) -> Option<&Borrow> {
-        let mut bindings = Some(self);
-        while let Some(scope) = bindings {
-            if let Some(value) = scope.inputs.get(input).and_then(|id| scope.values.bound(*id)) {
-                return Some(value);
-            }
-            bindings = scope.outer;
-        }
-        None
-    }
-}
-
 struct BorrowEvaluation<'a>{
     function:&'a Function,state:LoopScope<'a>,known:&'a States,expand_loops:bool,deferred_reads:bool,
-    loop_bindings: Option<&'a LoopBindings<'a>>,
     values: BTreeMap<(LoopSources, EvaluationInput), Borrow>,
     stored: Option<Arc<StoredLocations>>,
     exit_writes: Option<&'a ReturnedWrites>,
@@ -1382,7 +1362,7 @@ impl BorrowEvaluation<'_>{
 
         let position=content_position(origin,word);
         if let Some(snapshots) = snapshots
-            && let Some(value) = self.captured_address(origin, word, position.as_ref(), memory, snapshots, &[])
+            && let Some(value) = self.captured_address(origin, word, position.as_ref(), memory, snapshots)
         {
             return value;
         }
@@ -1457,8 +1437,7 @@ impl BorrowEvaluation<'_>{
             ContentRead::Returned{memory}=>{
                 let mut value=Borrow::default();
                 let parameters = std::cell::LazyCell::new(|| public_parameters(function));
-                if let Some(history) = self.exit_writes.filter(|_| matches!(sources, LoopSources::Resolved)
-                    && self.loop_bindings.is_none()) {
+                if let Some(history) = self.exit_writes.filter(|_| matches!(sources, LoopSources::Resolved)) {
                     for location in history {
                         let mut result = ContentAtRead::default();
                         location.replay(*memory, |at, writes| {
@@ -1578,12 +1557,8 @@ impl BorrowEvaluation<'_>{
             value.union_restricted(&resolved, &when);
         }
         for(input,when)in borrow.inputs.entries(){if matches!(sources,LoopSources::Resolved){
-            let bound = self.loop_bindings.and_then(|scope| scope.get(input));
-            match (bound, state.loops) {
-                (Some(bound), _) => value.union_restricted(bound, &when),
-                (None, Some(graph)) =>
-                    value.union_restricted(&self.relation(graph, graph.input_root(*input), sources), &when),
-                (None, None) => {}
+            if let Some(graph) = state.loops {
+                value.union_restricted(&self.relation(graph, graph.input_root(*input), sources), &when);
             }
         }else{value.inputs.insert_when(*input,when.clone());}}
         for(read,when)in borrow.reads.entries(){if matches!(sources,LoopSources::Deferred){value.reads.insert_when(read.clone(),when);}else{value.union_restricted(&self.content_read(read,sources), &when);}}
@@ -1617,7 +1592,7 @@ fn stored_target<'p>(
     canonical_relation(Borrow::source(Origin::Position(Arc::new(origin))), function, None, exposed, parameters(), BorrowProjection::Input)
 }
 fn evaluate(borrow:&Borrow,function:&Function,state:&State,known:&States,expand_loops:bool)->Borrow {
-    BorrowEvaluation{function,state:state.loop_scope(),known,expand_loops,deferred_reads:false,loop_bindings:None,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()}.evaluate(borrow)
+    BorrowEvaluation{function,state:state.loop_scope(),known,expand_loops,deferred_reads:false,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()}.evaluate(borrow)
 }
 
 #[derive(Clone, Copy)]
@@ -2336,7 +2311,7 @@ fn converge_access(
         let mut access=BTreeMap::new();
         let mut evaluation = BorrowEvaluation {
             function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
-            loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: Default::default(),
+            values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: Default::default(),
         };
         for value in state.interface.access.iter().filter(|access|matches!(access,Access::Stored{..})) {insert(&mut access,value.clone());}
         for usage in &function.uses {
@@ -2451,7 +2426,7 @@ fn converge_access(
             let component = components.get(name.as_str());
             let evaluation = || BorrowEvaluation {
                 function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
-                loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: Default::default(),
+                values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: Default::default(),
             };
             let internal = |call: &Call| {
                 component.is_some_and(|(members, _, _)| members.contains(&call.function.as_str()))
@@ -2647,7 +2622,7 @@ fn stored_outputs<'p>(
     let results = crate::parallel::try_map(worker, stored, |_| {
         (BorrowEvaluation {
             function, state, known, expand_loops: true, deferred_reads: false,
-            loop_bindings: None, values: BTreeMap::new(),
+            values: BTreeMap::new(),
             stored: Some(locations.clone()), exit_writes: None, stored_paths: StoredPaths::Borrowed(paths),
         }, bounds::PublicGuards::stored(bindings))
     }, |(evaluation, guards), entry| Ok(store(evaluation, guards, entry)))?;
@@ -2695,7 +2670,7 @@ fn converge(
             let scope = LoopScope { loops: loops.as_ref(), ..state.loop_scope() };
             let recursive = relation::Graph::recursive_inputs(name, function, scope, known);
             let entry_bindings = recursive.as_ref().and_then(|inputs| inputs.forwarding.as_ref());
-            let mut evaluation=BorrowEvaluation{function,state:scope,known,expand_loops:true,deferred_reads:false,loop_bindings:None,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};
+            let mut evaluation=BorrowEvaluation{function,state:scope,known,expand_loops:true,deferred_reads:false,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};
             let physical=function.outputs.iter().map(|(output,definition)|{
                 let basis=match entry_bindings{
                     Some(bindings)if function.forwards_recursive_output(name,output,definition)=>{
@@ -3128,7 +3103,7 @@ fn prepare_returned_writes(
     let Some(latest) = function.latest_shared_stored_return() else { return Ok(None); };
     let evaluation = || BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
-        loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None,
+        values: BTreeMap::new(), stored: None, exit_writes: None,
         stored_paths: StoredPaths::Borrowed(paths),
     };
     let mut source = evaluation();
@@ -3162,7 +3137,7 @@ async fn finish_memory_effects(
 ) -> Result<(MemoryEffects, Option<ScalarValues>)> {
     let mut evaluation = BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
-        loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: Default::default(),
+        values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: Default::default(),
     };
     let mut effects = MemoryEffects::new();
     let mut resolved = BTreeMap::new();
@@ -3292,12 +3267,12 @@ fn finish_function_uses(
         |_| {
             let evaluation = BorrowEvaluation {
                 function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
-                loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: history.as_ref(),
+                values: BTreeMap::new(), stored: None, exit_writes: history.as_ref(),
                 stored_paths: StoredPaths::Borrowed(&paths),
             };
             let symbolic = BorrowEvaluation {
                 function, state: state.loop_scope(), known, expand_loops: false, deferred_reads: false,
-                loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None,
+                values: BTreeMap::new(), stored: None, exit_writes: None,
                 stored_paths: StoredPaths::Borrowed(&symbolic_paths),
             };
             (bounds::required_scope(), evaluation, symbolic)
@@ -3343,7 +3318,7 @@ fn finish_function_uses(
     })?;
     let mut evaluation = BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
-        loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None,
+        values: BTreeMap::new(), stored: None, exit_writes: None,
         stored_paths: StoredPaths::Borrowed(&paths),
     };
     for call in &function.calls{

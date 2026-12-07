@@ -6438,7 +6438,12 @@ pub(crate) mod relation {
     }
 
     #[repr(C)]
-    pub(crate) struct WalkEdge { pub(crate) source: usize, pub(crate) frame: usize, pub(crate) read: u32 }
+    pub(crate) struct WalkEdge {
+        pub(crate) source: usize,
+        pub(crate) frame: usize,
+        pub(crate) read: u32,
+        pub(crate) captures: WalkSlice,
+    }
     #[repr(C)]
     pub(crate) struct WalkFrame { pub(crate) parent: usize, pub(crate) writes: WalkSlice }
     #[repr(C)]
@@ -6512,7 +6517,9 @@ pub(crate) mod relation {
             Op::Initial { frame, .. } => (frame, 0),
             _ => (None, 0),
         };
-        WalkEdge { source: edge.from, frame: frame.unwrap_or(usize::MAX), read }
+        WalkEdge {
+            source: edge.from, frame: frame.unwrap_or(usize::MAX), read, captures: WalkSlice::optional::<()>(None),
+        }
     }
 
     pub(crate) unsafe extern "C" fn walk_write(writes: Borrowed, index: usize) -> WalkWrite {
