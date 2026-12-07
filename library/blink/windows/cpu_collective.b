@@ -1,8 +1,7 @@
 module blink.windows.cpu_collective;
 
 import codec.builtin_type;
-
-extern "C" void RtlMoveMemory(address destination, address source, u64 bytes) on cpu from "KERNEL32.dll";
+import blink.windows.memory;
 
 address offset_at(address data, u64 offset) on cpu {
     return unsafe_address(address_bits(data) + offset);

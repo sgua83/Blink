@@ -2,10 +2,7 @@ module blink.windows.cpu_sort;
 
 import blink.windows.work;
 import blink.windows.time;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address bytes) on cpu from "KERNEL32.dll";
+import blink.windows.memory;
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
 struct Histogram { u32 shift; array<u32,16> bins; };

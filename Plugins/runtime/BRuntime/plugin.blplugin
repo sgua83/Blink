@@ -57,6 +57,14 @@
         {
           "name": "BText",
           "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BParallel",
+          "version": "1.0"
         }
       ]
     },

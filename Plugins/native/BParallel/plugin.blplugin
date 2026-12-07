@@ -1,0 +1,77 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BParallel",
+  "author": "Blink",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BParallel.lib",
+      "requires": [
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
+          "name": "BWork",
+          "version": "1.0"
+        },
+        {
+          "name": "BTime",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "blink/windows/cpu_sort.b",
+          "object": "blink_compiler_cpu_sort.obj"
+        },
+        {
+          "source": "blink/windows/cpu_collective.b",
+          "object": "blink_compiler_cpu_collective.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BParallel-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BParallel.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/cpu_sort.h",
+      "requires": [
+        {
+          "name": "BWork",
+          "version": "1.0"
+        },
+        {
+          "name": "BTime",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/cpu_collective.h",
+      "requires": [
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}
