@@ -266,12 +266,13 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                 "contract_apply" => &["condition_index"],
                 "build_graph" => &["ordered_tree"],
                 "proof_facts" => &["ordered_tree", "fact_key"],
+                "compiled_task_inputs" => &["names", "ordered_tree"],
                 "compiled_relation" => &["ordered_tree"],
                 "relation_order" => &["compiled_relation", "clause_storage", "ordered_tree"],
                 "stage_fusion" => &["ordered_tree", "ir_reduction"],
                 "value_proof_capture" => &["fact_key", "ordered_tree", "proof_facts", "proof_origins", "proof_columns", "proof_ranges", "proof_range_storage", "known_bits", "scalar_fold", "condition_slots", "clause_storage", "value_conditions", "branch_refinement", "scalar_ranges"],
                 "task_callbacks" => &["shared_ir_dataflow"],
-                "task_parameters" => &["type_layout", "shared_type_layout", "ordered_tree", "names", "fact_key", "output_bindings", "integer_ranges"],
+                "task_parameters" => &["compiled_task_inputs", "type_layout", "shared_type_layout", "ordered_tree", "names", "fact_key", "output_bindings", "integer_ranges"],
                 "task_sources" => &["clause_storage", "proof_facts", "fact_key", "condition_index", "ordered_tree", "proof_range_storage", "scalar_fold"],
                 "predicate_cases" => &["clause_storage", "condition_evaluation", "fact_key", "ordered_tree", "proof_facts", "scalar_values", "proof_range_storage", "float_ranges", "scalar_fold", "condition_slots", "value_conditions", "builtin_type", "scalar_ranges"],
                 "canonical_terms" => &["condition_index", "clause_storage", "proof_facts", "fact_key", "numeric_bounds", "ordered_tree"],
@@ -440,6 +441,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
 }
 
 const TARGET_MODULES: &[&str] = &[
+    "compiled_task_inputs",
     "compiled_relation",
     "archive",
     "coff_format",

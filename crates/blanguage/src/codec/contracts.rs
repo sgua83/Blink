@@ -4269,6 +4269,327 @@ pub(crate) mod access {
 }
 
 #[cfg(feature = "linker")]
+pub(crate) mod task_guard {
+    use crate::{ast::OutputCondition, codec::{ReadStatus, types::Bytes},
+        compiled_facts::{Operand, ValueIdentity}, ir::{Reg, Scalar, Ty}};
+    use std::{collections::BTreeMap, ffi::c_void, sync::Arc};
+    use super::{self as contracts, Native, Slot};
+
+    type Address = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct SnapshotOperand {
+        value: Operand,
+        present: u32,
+    }
+
+    impl From<Option<Operand>> for SnapshotOperand {
+        fn from(value: Option<Operand>) -> Self {
+            Self {
+                value: value.unwrap_or(Operand::Constant(Scalar::U32, 0)),
+                present: u32::from(value.is_some()),
+            }
+        }
+    }
+
+    impl SnapshotOperand {
+        pub(crate) fn operand(self) -> Option<Operand> { (self.present != 0).then_some(self.value) }
+    }
+
+    impl Native for SnapshotOperand {
+        fn empty() -> Self { None.into() }
+
+        unsafe fn write(&self, output: Slot) {
+            unsafe { self.operand().write(output) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let mut value = None::<Operand>;
+            let status = unsafe { Native::read(context, &mut value) };
+            if status == ReadStatus::Success { *output = value.into(); }
+            status
+        }
+    }
+
+    #[repr(C)]
+    struct SnapshotRow {
+        name: Bytes,
+        ty: *const Ty,
+        words: *const SnapshotOperand,
+        count: usize,
+    }
+
+    #[repr(C)]
+    struct Cursor { front: usize, back: usize }
+
+    #[derive(Default)]
+    #[repr(C)]
+    pub(crate) struct TaskSnapshots {
+        records: Address,
+        root: usize,
+        pub(crate) count: usize,
+        capacity: usize,
+    }
+
+    // The native store mutates only through an exclusive borrow. Each retained Ty
+    // has its own shared lifetime. Read cursors borrow storage without retaining it.
+    unsafe impl Send for TaskSnapshots where Ty: Send + Sync {}
+    unsafe impl Sync for TaskSnapshots where Ty: Send + Sync {}
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.compiled_task_inputs::insert_task_snapshot"]
+        fn insert_snapshot(output: &mut TaskSnapshots, row: SnapshotRow, drop_type: unsafe extern "C" fn(*const Ty));
+        #[link_name = "bootstrap.compiled_task_inputs::clone_task_snapshots"]
+        fn clone_snapshots(source: &TaskSnapshots, output: &mut TaskSnapshots,
+            retain_type: unsafe extern "C" fn(*const Ty) -> *const Ty);
+        #[link_name = "bootstrap.compiled_task_inputs::clear_task_snapshots"]
+        fn clear_snapshots(output: &mut TaskSnapshots, drop_type: unsafe extern "C" fn(*const Ty));
+        #[link_name = "bootstrap.compiled_task_inputs::task_snapshot_cursor"]
+        fn snapshot_cursor(source: &TaskSnapshots) -> Cursor;
+        #[link_name = "bootstrap.compiled_task_inputs::next_task_snapshot"]
+        fn next_snapshot(source: &TaskSnapshots, cursor: &mut Cursor) -> *const SnapshotRow;
+        #[link_name = "codec.value_format::contract_write_text"]
+        fn write_text(value: Bytes, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+    }
+
+    pub(crate) unsafe extern "C" fn keep_type(ty: *const Ty) -> *const Ty {
+        Arc::into_raw(Arc::new(unsafe { &*ty }.clone()))
+    }
+
+    unsafe extern "C" fn retain_type(ty: *const Ty) -> *const Ty {
+        unsafe { Arc::increment_strong_count(ty) };
+        ty
+    }
+
+    pub(crate) unsafe extern "C" fn drop_type(ty: *const Ty) {
+        drop(unsafe { Arc::from_raw(ty) });
+    }
+
+    impl Clone for TaskSnapshots {
+        fn clone(&self) -> Self {
+            let mut output = Self::default();
+            unsafe { clone_snapshots(self, &mut output, retain_type) };
+            output
+        }
+    }
+
+    impl Drop for TaskSnapshots {
+        fn drop(&mut self) {
+            unsafe { clear_snapshots(self, drop_type) };
+        }
+    }
+
+    impl Native for TaskSnapshots {
+        fn empty() -> Self { Self::default() }
+
+        unsafe fn write(&self, output: Slot) {
+            unsafe extern "C" fn name(name: contracts::Address, output: Slot) {
+                unsafe { write_text(*name.cast::<Bytes>(), output, contracts::append) };
+            }
+
+            unsafe extern "C" fn fields(source: contracts::Address, output: Slot) {
+                let row = unsafe { &*source.cast::<SnapshotRow>() };
+                let words = unsafe { std::slice::from_raw_parts(row.words, row.count) };
+                unsafe {
+                    contracts::write_pair_with(row.ty.cast(), contracts::address(&words), output,
+                        contracts::write_value::<Ty>, contracts::write_slice_value::<SnapshotOperand>);
+                }
+            }
+
+            unsafe extern "C" fn row(source: contracts::Address, output: Slot) {
+                let row = unsafe { *source.cast::<&SnapshotRow>() };
+                unsafe { contracts::write_pair_with(contracts::address(&row.name), contracts::address(row), output, name, fields) };
+            }
+
+            let mut cursor = unsafe { snapshot_cursor(self) };
+            let rows = std::iter::from_fn(|| unsafe { next_snapshot(self, &mut cursor).as_ref() });
+            unsafe { contracts::write_entries(self.count, rows, output, row) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            unsafe extern "C" fn row(context: Slot, destination: Slot) -> ReadStatus {
+                let mut row = <(String, (Ty, Vec<SnapshotOperand>))>::empty();
+                let status = unsafe { Native::read(context, &mut row) };
+                if status == ReadStatus::Success {
+                    let (name, (ty, words)) = row;
+                    let row = SnapshotRow { name: Bytes::of(&name), ty: Arc::into_raw(Arc::new(ty)),
+                        words: words.as_ptr(), count: words.len() };
+                    let destination = unsafe { &mut *destination.cast::<TaskSnapshots>() };
+                    unsafe { insert_snapshot(destination, row, drop_type) };
+                }
+                status
+            }
+
+            unsafe { contracts::read_entries(context, contracts::slot(output), row) }
+        }
+    }
+
+    // The task keeps the original output predicate and the actual input words it names.
+    #[derive(Clone)]
+    pub(crate) struct Guard<Borrow, Model, Proof> {
+        pub(crate) target:Borrow,
+        pub(crate) ty:Ty,
+        pub(crate) clauses:Vec<(Vec<usize>,OutputCondition)>,
+        pub(crate) result:Ty,
+        pub(crate) model:Option<Model>,
+        pub(crate) arguments:BTreeMap<ValueIdentity,Proof>,
+        pub(crate) returned:Vec<Reg>,
+        pub(crate) inputs:TaskSnapshots,
+    }
+
+    impl<Borrow: Native, Model: Native, Proof: Native> Ord for Guard<Borrow, Model, Proof> {
+        fn cmp(&self,other:&Self)->std::cmp::Ordering {
+            use crate::codec::Encode;
+            self.bytes().cmp(&other.bytes())
+        }
+    }
+    impl<Borrow: Native, Model: Native, Proof: Native> PartialOrd for Guard<Borrow, Model, Proof> {
+        fn partial_cmp(&self,other:&Self)->Option<std::cmp::Ordering> {Some(self.cmp(other))}
+    }
+    impl<Borrow: Native, Model: Native, Proof: Native> PartialEq for Guard<Borrow, Model, Proof> {
+        fn eq(&self,other:&Self)->bool {self.cmp(other).is_eq()}
+    }
+    impl<Borrow: Native, Model: Native, Proof: Native> Eq for Guard<Borrow, Model, Proof> {}
+
+    // Physical construction for the original public contract wire.
+    impl<Borrow: Native, Model: Native, Proof: Native> crate::codec::Encode for Guard<Borrow, Model, Proof> {
+        fn encode(&self, writer: &mut crate::codec::Writer) { contracts::encode(self, writer); }
+    }
+
+    impl<Borrow: Native, Model: Native, Proof: Native> crate::codec::Decode for Guard<Borrow, Model, Proof> {
+        fn decode(reader: &mut crate::codec::Reader<'_>) -> crate::codec::Result<Self> { contracts::decode(reader) }
+    }
+
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Fields {
+            target: Slot,
+            ty: Slot,
+            clauses: Slot,
+            result: Slot,
+            model: Slot,
+            arguments: Slot,
+            returned: Slot,
+            inputs: Slot,
+        }
+        #[repr(C)]
+        struct Writer {
+            target: WriteCallback,
+            ty: WriteCallback,
+            clauses: WriteCallback,
+            result: WriteCallback,
+            model: WriteCallback,
+            arguments: WriteCallback,
+            returned: WriteCallback,
+            inputs: WriteCallback,
+        }
+        #[repr(C)]
+        struct Reader {
+            target: ReadCallback,
+            ty: ReadCallback,
+            clauses: ReadCallback,
+            result: ReadCallback,
+            model: ReadCallback,
+            arguments: ReadCallback,
+            returned: ReadCallback,
+            inputs: ReadCallback,
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_write_task_guard"]
+            fn write(output: Slot, fields: Fields, host: Writer);
+            #[link_name = "bootstrap.contract_codec::contract_read_task_guard"]
+            fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+        }
+        impl<Borrow: Native, Model: Native, Proof: Native> Native for Guard<Borrow, Model, Proof> {
+            fn empty() -> Self {
+                Self {
+                    target: <Borrow as Native>::empty(),
+                    ty: <Ty as Native>::empty(),
+                    clauses: <Vec<(Vec<usize>, crate::ast::OutputCondition)> as Native>::empty(),
+                    result: <Ty as Native>::empty(),
+                    model: <Option<Model> as Native>::empty(),
+                    arguments: <BTreeMap<ValueIdentity, Proof> as Native>::empty(),
+                    returned: <Vec<Reg> as Native>::empty(),
+                    inputs: <TaskSnapshots as Native>::empty(),
+                }
+            }
+            unsafe fn write(&self, output: Slot) {
+                unsafe {
+                    write(
+                        output,
+                        Fields {
+                            target: contracts::address(&self.target).cast_mut(),
+                            ty: contracts::address(&self.ty).cast_mut(),
+                            clauses: contracts::address(&self.clauses).cast_mut(),
+                            result: contracts::address(&self.result).cast_mut(),
+                            model: contracts::address(&self.model).cast_mut(),
+                            arguments: contracts::address(&self.arguments).cast_mut(),
+                            returned: contracts::address(&self.returned).cast_mut(),
+                            inputs: contracts::address(&self.inputs).cast_mut(),
+                        },
+                        Writer {
+                            target: contracts::write_value::<Borrow>,
+                            ty: contracts::write_value::<Ty>,
+                            clauses: contracts::write_value::<
+                                Vec<(Vec<usize>, crate::ast::OutputCondition)>,
+                            >,
+                            result: contracts::write_value::<Ty>,
+                            model: contracts::write_value::<Option<Model>>,
+                            arguments: contracts::write_value::<BTreeMap<ValueIdentity, Proof>>,
+                            returned: contracts::write_value::<Vec<Reg>>,
+                            inputs: contracts::write_value::<
+                                TaskSnapshots,
+                            >,
+                        },
+                    )
+                }
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let status = unsafe {
+                    read(
+                        context,
+                        Fields {
+                            target: contracts::slot(&mut output.target),
+                            ty: contracts::slot(&mut output.ty),
+                            clauses: contracts::slot(&mut output.clauses),
+                            result: contracts::slot(&mut output.result),
+                            model: contracts::slot(&mut output.model),
+                            arguments: contracts::slot(&mut output.arguments),
+                            returned: contracts::slot(&mut output.returned),
+                            inputs: contracts::slot(&mut output.inputs),
+                        },
+                        Reader {
+                            target: contracts::read_value::<Borrow>,
+                            ty: contracts::read_value::<Ty>,
+                            clauses: contracts::read_value::<
+                                Vec<(Vec<usize>, crate::ast::OutputCondition)>,
+                            >,
+                            result: contracts::read_value::<Ty>,
+                            model: contracts::read_value::<Option<Model>>,
+                            arguments: contracts::read_value::<BTreeMap<ValueIdentity, Proof>>,
+                            returned: contracts::read_value::<Vec<Reg>>,
+                            inputs: contracts::read_value::<
+                                TaskSnapshots,
+                            >,
+                        },
+                    )
+                };
+                if status != ReadStatus::Success {
+                    return status;
+                }
+                ReadStatus::Success
+            }
+        }
+    };
+}
+
+#[cfg(feature = "linker")]
 pub(crate) mod function {
     use super::{Native, domain, resources::{Input as ResourceInput, residency}};
     use crate::{
