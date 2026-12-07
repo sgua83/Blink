@@ -1673,26 +1673,51 @@ extern "C" MemberValueNeed member_value_need(u32 array,u32 view,address bytes,us
  return MemberValueNeed::Project;
 }
 
-extern "C" RayQueryStep ray_query_step(LocalCursor cursor,RayQueryFacts facts) on cpu {
- LocalCursor c=cursor;
- if(c.phase==0){if(facts.count!=5u64&&facts.count!=6u64){return RayQueryStep(c,RayQueryNeed::BadArguments);}c.phase=1;return RayQueryStep(c,RayQueryNeed::Name);}
- if(c.phase==1){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::MissingName);}c.phase=2;return RayQueryStep(c,RayQueryNeed::Binding);}
- if(c.phase==2){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::BadSource);}c.phase=3;return RayQueryStep(c,RayQueryNeed::Origin);}
- if(c.phase==3){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty);}c.phase=4;return RayQueryStep(c,RayQueryNeed::Minimum);}
- if(c.phase==4){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty);}c.phase=5;return RayQueryStep(c,RayQueryNeed::Direction);}
- if(c.phase==5){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty);}c.phase=6;return RayQueryStep(c,RayQueryNeed::Maximum);}
- if(c.phase==6){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty);}c.phase=7;return RayQueryStep(c,RayQueryNeed::OriginType);}
- if(c.phase==7){c.phase=8;return RayQueryStep(c,RayQueryNeed::MinimumType);}
- if(c.phase==8){c.phase=9;return RayQueryStep(c,RayQueryNeed::DirectionType);}
- if(c.phase==9){c.phase=10;return RayQueryStep(c,RayQueryNeed::MaximumType);}
- if(c.phase==10){if(facts.count==6u64){c.phase=11;return RayQueryStep(c,RayQueryNeed::Cull);}c.phase=13;}
- if(c.phase==11){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty);}c.phase=12;return RayQueryStep(c,RayQueryNeed::CullType);}
- if(c.phase==12){c.phase=13;}
- if(c.phase==13){c.phase=14;return RayQueryStep(c,facts.any!=0 ? RayQueryNeed::AnyType : RayQueryNeed::ClosestType);}
- if(c.phase==14){c.phase=15;return RayQueryStep(c,RayQueryNeed::Registers);}
- if(c.phase==15){c.phase=16;return RayQueryStep(c,facts.any!=0 ? RayQueryNeed::AnyResult : RayQueryNeed::ClosestResult);}
- if(c.phase==16){c.phase=17;return RayQueryStep(c,RayQueryNeed::Emit);}
- return RayQueryStep(c,RayQueryNeed::Value);
+bool ray_cull_name<const N:u32 in {9,10}>(StorageView source,Text name,read array<u8,N> expected) on cpu {
+ return binding_name(source.source,source.text,name,address_of(expected[0]),u64(N));
+}
+u32 ray_cull_mode(StorageView source,Text name) on cpu {
+ if(ray_cull_name(source,name,"cull_none")){return 1;}
+ if(ray_cull_name(source,name,"cull_back")){return 2;}
+ if(ray_cull_name(source,name,"cull_front")){return 3;}
+ return 0;
+}
+extern "C" RayQueryStep ray_query_step(LocalCursor cursor,StorageView source,Slice arguments,RayQueryFacts facts) on cpu {
+ LocalCursor c=cursor;Text empty=Text(0,Span(0u64,0u64));
+ if(c.phase==0){
+  if(arguments.count!=5u64&&arguments.count!=6u64){return RayQueryStep(c,RayQueryNeed::BadArguments,empty,0);}
+  let name=source_argument_name(source,arguments,0u64);
+  if(name.present==0){return RayQueryStep(c,RayQueryNeed::MissingName,empty,0);}
+  c.phase=2;return RayQueryStep(c,RayQueryNeed::Binding,name.value,0);
+ }
+ if(c.phase==2){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::BadSource,empty,0);}c.phase=3;return RayQueryStep(c,RayQueryNeed::Origin,empty,0);}
+ if(c.phase==3){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty,empty,0);}c.phase=4;return RayQueryStep(c,RayQueryNeed::Minimum,empty,0);}
+ if(c.phase==4){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty,empty,0);}c.phase=5;return RayQueryStep(c,RayQueryNeed::Direction,empty,0);}
+ if(c.phase==5){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty,empty,0);}c.phase=6;return RayQueryStep(c,RayQueryNeed::Maximum,empty,0);}
+ if(c.phase==6){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty,empty,0);}c.phase=7;return RayQueryStep(c,RayQueryNeed::OriginType,empty,0);}
+ if(c.phase==7){c.phase=8;return RayQueryStep(c,RayQueryNeed::MinimumType,empty,0);}
+ if(c.phase==8){c.phase=9;return RayQueryStep(c,RayQueryNeed::DirectionType,empty,0);}
+ if(c.phase==9){c.phase=10;return RayQueryStep(c,RayQueryNeed::MaximumType,empty,0);}
+ if(c.phase==10){
+  if(arguments.count==6u64){
+   let arg5=source_argument_name(source,arguments,5u64);
+   u32 mode=arg5.present!=0 ? ray_cull_mode(source,arg5.value) : 0;
+   if(mode!=0){c.phase=11;return RayQueryStep(c,RayQueryNeed::CullBinding,arg5.value,mode-1);}
+   c.phase=12;return RayQueryStep(c,RayQueryNeed::Cull,empty,0);
+  }
+  c.phase=14;
+ }
+ if(c.phase==11){
+  if(facts.present!=0){c.phase=12;return RayQueryStep(c,RayQueryNeed::Cull,empty,0);}
+  c.phase=14;
+ }
+ if(c.phase==12){if(facts.present==0){return RayQueryStep(c,RayQueryNeed::Empty,empty,0);}c.phase=13;return RayQueryStep(c,RayQueryNeed::CullType,empty,0);}
+ if(c.phase==13){c.phase=14;}
+ if(c.phase==14){c.phase=15;return RayQueryStep(c,facts.any!=0 ? RayQueryNeed::AnyType : RayQueryNeed::ClosestType,empty,0);}
+ if(c.phase==15){c.phase=16;return RayQueryStep(c,RayQueryNeed::Registers,empty,0);}
+ if(c.phase==16){c.phase=17;return RayQueryStep(c,facts.any!=0 ? RayQueryNeed::AnyResult : RayQueryNeed::ClosestResult,empty,0);}
+ if(c.phase==17){c.phase=18;return RayQueryStep(c,RayQueryNeed::Emit,empty,0);}
+ return RayQueryStep(c,RayQueryNeed::Value,empty,0);
 }
 
 extern "C" TextureArgumentStep texture_argument_step(Cursor cursor,SignatureNode source,TextureArgumentFacts facts) on cpu {

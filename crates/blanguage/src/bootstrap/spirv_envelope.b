@@ -3881,7 +3881,8 @@ RayQuery ray_declaration(Span queries, usize result) on cpu {
     return ray_at(queries, low - 1u64);
 }
 
-void block_ray_query(View source, Span direction_values, BlockValues values, Span queries, StructuredHost host) on cpu {
+void block_ray_query(View source, Span direction_values, BlockValues values, Span queries, StructuredHost host) on cpu
+    requires nonzero(values.scalar) {
     Span results = source.first;
     RayQuery declared = ray_declaration(queries, unsafe_position<usize>(results.data));
     u32 used = declared.used;
@@ -3910,13 +3911,25 @@ void block_ray_query(View source, Span direction_values, BlockValues values, Spa
     }
 
     bool culling = source.right.data != address();
+    usize cull_reg = culling ? unsafe_position<usize>(source.right.data) : 0u64;
+    bool cull_mode = culling && values.scalar(stream.context, cull_reg) != BuiltinScalar::Bool;
     u64 base_flags = closest ? 1u64 : 5u64;
     u32 flags = shader_constant(stream.streams, BuiltinScalar::U32, base_flags);
     u32 cull_flags = 0;
+    u32 front_flags = 0;
+    u32 one = 0;
+    u32 two = 0;
     u32 selected = 0;
     if (culling) {
         cull_flags = shader_constant(stream.streams, BuiltinScalar::U32, base_flags | 16u64);
-        selected = shader_ids(stream.streams, 1);
+        if (cull_mode) {
+            front_flags = shader_constant(stream.streams, BuiltinScalar::U32, base_flags | 32u64);
+            one = shader_constant(stream.streams, BuiltinScalar::U32, 1u64);
+            two = shader_constant(stream.streams, BuiltinScalar::U32, 2u64);
+            selected = shader_ids(stream.streams, 4);
+        } else {
+            selected = shader_ids(stream.streams, 1);
+        }
     }
     u32 mask = shader_constant(stream.streams, BuiltinScalar::U32, 255u64);
     u32 committed = shader_constant(stream.streams, BuiltinScalar::U32, 1u64);
@@ -3925,12 +3938,20 @@ void block_ray_query(View source, Span direction_values, BlockValues values, Spa
     u32 u32_type = shader_scalar_id(stream.streams, BuiltinScalar::U32);
     u32 bool_type = shader_scalar_id(stream.streams, BuiltinScalar::Bool);
     u32 first = shader_ids(stream.streams, 9);
-    address body = shader_body_tail(host.streams, (closest ? 587u64 : 61u64) + (culling ? 6u64 : 0u64));
+    address body = shader_body_tail(host.streams, (closest ? 587u64 : 61u64) + (culling ? (cull_mode ? 22u64 : 6u64) : 0u64));
     u64 at = 0u64;
     if (culling) {
-        u32 condition = block_register(registers, unsafe_position<usize>(source.right.data));
-        at = select_words(body, at, u32_type, selected, condition, cull_flags, flags);
-        flags = selected;
+        u32 condition = block_register(registers, cull_reg);
+        if (cull_mode) {
+            at = words_four(body, at, 170, bool_type, selected, condition, one);
+            at = words_four(body, at, 170, bool_type, selected + 1, condition, two);
+            at = select_words(body, at, u32_type, selected + 2, selected, cull_flags, flags);
+            at = select_words(body, at, u32_type, selected + 3, selected + 1, front_flags, selected + 2);
+            flags = selected + 3;
+        } else {
+            at = select_words(body, at, u32_type, selected, condition, cull_flags, flags);
+            flags = selected;
+        }
     }
     u32 acceleration = first;
     u32 origin = first + 1;

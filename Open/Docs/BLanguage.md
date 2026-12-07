@@ -3203,7 +3203,7 @@ object_to_world与world_to_object来自本次实际命中的TLAS实例，分别�
 
 优化后的IR分别识别顶点、正向矩阵和逆向矩阵的真实消费；只读取矩阵不申请位置扩展，不消费某矩阵就不发射该矩阵读取。B 发射器直接使用[SPV_KHR_ray_query](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_ray_query.html)的OpRayQueryGetIntersectionObjectToWorldKHR／WorldToObjectKHR（6031／6032）；标准结果为四列float3，逐分量转换为B的三行float4。两项仍属于原RayQueryKHR能力，无额外设备扩展。只在真实命中分支读取，未命中分支形成零值Phi；不把CPU矩阵表作为GPU查询结果。
 
-两个查询都可在最后提供 `bool cull_back_faces`。省略或传 `false` 时按原行为接受两面，传 `true` 时 Vulkan 在候选确认前剔除背面三角形。同一个加速结构可接收不同射线的选择。查询处理不透明三角形，使用固定 0xff 可见掩码，`trace_closest` 返回最近的合规交点，`trace_any` 在首次合规命中时结束。面向按 [Vulkan 三角形面向剔除语义](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html#ray-face-culling) 判定。
+两个查询都可在最后提供可选的第六参数指定面向剔除：`bool cull_back_faces` 或具名面向模式 `cull_none`／`cull_back`／`cull_front`。省略、传 `false` 或 `cull_none` 时按原行为接受两面；传 `true` 或 `cull_back` 时 Vulkan 在候选确认前剔除背面三角形（`CullBackFacingTrianglesKHR`）；传 `cull_front` 时在候选确认前剔除正面三角形（`CullFrontFacingTrianglesKHR`）。当作用域内存在同名局部布尔绑定时，仍按布尔变量求值保持兼容。单次查询只选择双面、剔除背面或剔除正面之一，不会同时启用正背面剔除；同一个加速结构可接收不同射线的选择。查询处理不透明三角形，使用固定 0xff 可见掩码，`trace_closest` 返回最近的合规交点，`trace_any` 在首次合规命中时结束。面向按 [Vulkan 三角形面向剔除语义](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html#ray-face-culling) 判定。
 
 前端生成封闭的 RayQuery IR，B 发射器写出 SPIR-V 1.4 与 SPV_KHR_ray_query 的初始化、遍历和结果合流。同一着色器按实际使用共享顶点数组和矩阵的类型声明。CPU 后端明确拒绝硬件查询操作，不转成另一种求交算法。GPU 值函数可借用命名的 `read acceleration` 并调用其他 GPU 函数；内联时绑定调用方的真实资源下标，不复制加速结构、不增加描述符，也不允许把资源当普通值返回。仅借用 acceleration 与普通值的辅助函数同样使用该资源调用规则，不要求同时声明 dataset／texture。查询最终仍在调用 计算函数 的并行域执行；不可变数据 view 可以经 CPU／compute／GPU 函数组合。
 

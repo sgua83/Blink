@@ -2871,13 +2871,12 @@ impl<'a> Builder<'a> {
         Ok(value)
     }
     async fn ray_query_call(&mut self,args:&Expressions,span:Span,any:bool)->Result<Option<Value>>{
-        let mut cursor=SourceValueCursor{phase:0};let mut facts=RayQueryFacts{count:args.len()as u64,any:u32::from(any),present:0};
-        let mut first=None;let mut scene=None;let mut origin=None;let mut minimum=None;let mut direction=None;let mut maximum=None;let mut cull=None;let mut cull_back_faces=None;let mut ty=None;let mut regs:Option<Vec<Reg>>=None;let mut result=None;
-        loop{let step=unsafe{ray_query_step(cursor,RayQueryFacts{..facts})};cursor=step.cursor;match step.need{
-            RayQueryNeed::BadArguments=>return self.fail(span,"B183","光线查询需要 acceleration、origin、minimum、direction、maximum，以及可选的 bool cull_back_faces"),
-            RayQueryNeed::Name=>{let argument=args.at(0);facts.present=u32::from(matches!(argument.kind(),ExprKind::Name(_)));first=Some(argument);},
+        let source=args.source_view();let mut cursor=SourceValueCursor{phase:0};let mut facts=RayQueryFacts{any:u32::from(any),present:0};
+        let mut scene=None;let mut origin=None;let mut minimum=None;let mut direction=None;let mut maximum=None;let mut cull=None;let mut cull_back_faces=None;let mut ty=None;let mut regs:Option<Vec<Reg>>=None;let mut result=None;
+        loop{let step=unsafe{ray_query_step(cursor,source.storage(),args.source_slice(),RayQueryFacts{..facts})};cursor=step.cursor;match step.need{
+            RayQueryNeed::BadArguments=>return self.fail(span,"B183","光线查询需要 acceleration、origin、minimum、direction、maximum，以及可选的 bool 或 cull_none／cull_back／cull_front"),
             RayQueryNeed::MissingName=>return self.fail(span,"B183","光线查询需要命名 acceleration 资源"),
-            RayQueryNeed::Binding=>{let argument=first.take().unwrap();let ExprKind::Name(name)=argument.kind()else{unsafe{std::hint::unreachable_unchecked()}};scene=match self.env.get(name){Some(Binding::Acceleration(scene))=>Some(*scene),_=>None};facts.present=u32::from(scene.is_some());},
+            RayQueryNeed::Binding=>{scene=match self.env.get(source.text(step.name)){Some(Binding::Acceleration(scene))=>Some(*scene),_=>None};facts.present=u32::from(scene.is_some());},
             RayQueryNeed::BadSource=>return self.fail(span,"B183","光线查询需要 read acceleration 资源"),
             RayQueryNeed::Origin=>{origin=unsafe{self.world.call(self.expr(&args.at(1))).await}?;facts.present=u32::from(origin.is_some());},
             RayQueryNeed::Minimum=>{minimum=unsafe{self.world.call(self.expr(&args.at(2))).await}?;facts.present=u32::from(minimum.is_some());},
@@ -2888,6 +2887,7 @@ impl<'a> Builder<'a> {
             RayQueryNeed::MinimumType=>self.require_same(&Ty::scalar(Scalar::F32),&minimum.as_ref().unwrap().ty,args.at(2).span())?,
             RayQueryNeed::DirectionType=>self.require_same(&origin.as_ref().unwrap().ty,&direction.as_ref().unwrap().ty,args.at(3).span())?,
             RayQueryNeed::MaximumType=>self.require_same(&minimum.as_ref().unwrap().ty,&maximum.as_ref().unwrap().ty,args.at(4).span())?,
+            RayQueryNeed::CullBinding=>{facts.present=u32::from(self.env.contains_key(source.text(step.name)));if facts.present==0&&step.mode!=0{cull_back_faces=Some(self.constant(Scalar::U32,u64::from(step.mode)).regs[0]);}},
             RayQueryNeed::Cull=>{cull=unsafe{self.world.call(self.expr(&args.at(5))).await}?;facts.present=u32::from(cull.is_some());},
             RayQueryNeed::CullType=>{let value=cull.take().unwrap();self.require_same(&Ty::scalar(Scalar::Bool),&value.ty,args.at(5).span())?;cull_back_faces=Some(value.regs[0]);},
             RayQueryNeed::AnyType=>ty=Some(Ty::scalar(Scalar::Bool)),
@@ -3420,7 +3420,7 @@ unsafe extern "C" {
 #[repr(C)]struct OrdinalStep {cursor:SourceValueCursor,need:OrdinalNeed,name:crate::syntax::wire::Text,minimum:u32,maximum:u32}
 unsafe extern "C" {#[link_name="bootstrap.function_body::ordinal_step"]fn ordinal_step(cursor:SourceValueCursor,source:crate::syntax::wire::StorageView,arguments:crate::syntax::wire::Slice,facts:OrdinalFacts)->OrdinalStep;}
 
-#[repr(C)]struct RayQueryFacts{count:u64,any:u32,present:u32}
-#[repr(u32)]enum RayQueryNeed{BadArguments,Name,MissingName,Binding,BadSource,Origin,Minimum,Direction,Maximum,Empty,OriginType,MinimumType,DirectionType,MaximumType,Cull,CullType,AnyType,ClosestType,Registers,AnyResult,ClosestResult,Emit,Value}
-#[repr(C)]struct RayQueryStep{cursor:SourceValueCursor,need:RayQueryNeed}
-unsafe extern "C"{#[link_name="bootstrap.function_body::ray_query_step"]fn ray_query_step(cursor:SourceValueCursor,facts:RayQueryFacts)->RayQueryStep;}
+#[repr(C)]struct RayQueryFacts{any:u32,present:u32}
+#[repr(u32)]enum RayQueryNeed{BadArguments,MissingName,Binding,BadSource,Origin,Minimum,Direction,Maximum,Empty,OriginType,MinimumType,DirectionType,MaximumType,CullBinding,Cull,CullType,AnyType,ClosestType,Registers,AnyResult,ClosestResult,Emit,Value}
+#[repr(C)]struct RayQueryStep{cursor:SourceValueCursor,need:RayQueryNeed,name:crate::syntax::wire::Text,mode:u32}
+unsafe extern "C"{#[link_name="bootstrap.function_body::ray_query_step"]fn ray_query_step(cursor:SourceValueCursor,source:crate::syntax::wire::StorageView,arguments:crate::syntax::wire::Slice,facts:RayQueryFacts)->RayQueryStep;}
