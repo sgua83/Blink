@@ -29,6 +29,10 @@
         {
           "name": "BVulkanPipeline",
           "version": "1.0"
+        },
+        {
+          "name": "BVulkanSubmission",
+          "version": "1.0"
         }
       ]
     },
