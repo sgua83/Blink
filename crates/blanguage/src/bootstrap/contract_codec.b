@@ -1,6 +1,7 @@
 module bootstrap.contract_codec;
 import bootstrap.proof_range_storage;
 import bootstrap.ordered_tree;
+import bootstrap.proof_origins;
 import bootstrap.condition_index;
 import bootstrap.contract_apply;
 import bootstrap.clause_storage;
@@ -1518,4 +1519,57 @@ extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHos
         host.emit(host.context,slot);
     }
     fact_tree_clear(address_of(groups));
+}
+
+extern "C" void write_origin_list(address list,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    let row=unsafe_position<OrderedTree>(list);
+    wide(row.count,output,append);
+    usize index=0u64;
+    while(index<row.count){
+        numeric_write_identity_key(origin_list_entry(list,index),output,append);
+        index+=1u64;
+    }
+}
+
+extern "C" ReadStatus read_origin_list(Bytes input,inout u64 position,address list) on cpu {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    usize index=0u64;
+    while(index<count.value){
+        IdentityKey identity=IdentityKey(IdentityKind::Register,0,0u64,0u64,0u64);
+        let status=numeric_read_identity_key(input,position,address_of(identity));
+        if(status!=ReadStatus::Success){return status;}
+        origin_list_insert(list,unsafe_position<OrderedTree>(list).count,address_of(identity));
+        index+=1u64;
+    }
+    return ReadStatus::Success;
+}
+
+extern "C" void write_origin_rows(address rows,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    let count=unsafe_position<OrderedTree>(rows).count;
+    wide(count,output,append);
+    usize index=0u64;
+    while(index<count){
+        write_origin_list(origin_row(rows,index),output,append);
+        index+=1u64;
+    }
+}
+
+extern "C" ReadStatus read_origin_rows(Bytes input,inout u64 position,address rows) on cpu {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    usize index=0u64;
+    while(index<count.value){
+        OrderedTree row=OrderedTree(address(),0u64,0u64,0u64);
+        let status=read_origin_list(input,position,address_of(row));
+        if(status!=ReadStatus::Success){
+            fact_tree_clear(address_of(row));
+            return status;
+        }
+        origin_rows_push(rows,address_of(row));
+        index+=1u64;
+    }
+    return ReadStatus::Success;
 }

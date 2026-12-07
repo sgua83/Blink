@@ -47,13 +47,13 @@ unsafe extern "C" {
     #[link_name = "bootstrap.proof_origins::origin_rows_clear"]
     fn clear_rows(rows: &mut OriginRows);
 
-    #[link_name = "bootstrap.proof_origins::write_origin_list"]
+    #[link_name = "bootstrap.contract_codec::write_origin_list"]
     fn write_list(list: &OriginList, output: Slot, append: Append);
-    #[link_name = "bootstrap.proof_origins::read_origin_list"]
+    #[link_name = "bootstrap.contract_codec::read_origin_list"]
     fn read_list(input: Bytes, position: *mut usize, list: &mut OriginList) -> ReadStatus;
-    #[link_name = "bootstrap.proof_origins::write_origin_rows"]
+    #[link_name = "bootstrap.contract_codec::write_origin_rows"]
     fn write_rows(rows: &OriginRows, output: Slot, append: Append);
-    #[link_name = "bootstrap.proof_origins::read_origin_rows"]
+    #[link_name = "bootstrap.contract_codec::read_origin_rows"]
     fn read_rows(input: Bytes, position: *mut usize, rows: &mut OriginRows) -> ReadStatus;
 }
 

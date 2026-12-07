@@ -909,3 +909,13 @@ extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHos
     requires nonzero(host.initialization.project) requires nonzero(host.initialization.origin)
     requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
     requires nonzero(host.seed) requires nonzero(host.merge) requires nonzero(host.emit);
+
+extern "C" void write_origin_list(address list,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append);
+
+extern "C" ReadStatus read_origin_list(Bytes input,inout u64 position,address list) on cpu;
+
+extern "C" void write_origin_rows(address rows,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append);
+
+extern "C" ReadStatus read_origin_rows(Bytes input,inout u64 position,address rows) on cpu;
