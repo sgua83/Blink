@@ -2,9 +2,9 @@ module bootstrap.host_sdk;
 import bootstrap.host_file;
 import blink.windows.path_core;
 
-// This prefix is written into installed application objects and interpreted by the linker.
-const u32 SDK_RUNTIME_PREFIX_BYTES = 24;
-const array<u8,SDK_RUNTIME_PREFIX_BYTES> SDK_RUNTIME_PREFIX = "crates/blcompute/native/";
+// Installed native-link inputs identify package artifacts relative to the SDK root.
+const u32 SDK_RUNTIME_PREFIX_BYTES = 8;
+const array<u8,SDK_RUNTIME_PREFIX_BYTES> SDK_RUNTIME_PREFIX = "Plugins/";
 
 // The path and shared VERSION handle are held through the last SDK input consumer.
 struct BSdkInput { UnitSpan root; handle version; };

@@ -119,16 +119,6 @@ u32 read_requirements(inout MetaCursor cursor,u64 count,MetaNameSink sink) on cp
     return 0;
 }
 
-bool equal_metadata_bytes(ReadBytes left, ReadBytes right) on cpu {
-    if (left.length != right.length) { return false; }
-    u64 i = 0u64;
-    while (i < left.length) {
-        if (unsafe_position<u8>(at(left.bytes,i)) != unsafe_position<u8>(at(right.bytes,i))) { return false; }
-        i += 1u64;
-    }
-    return true;
-}
-
 u32 read_names(inout MetaCursor cursor,MetaNameGroup group,MetaNameSink sink) on cpu requires nonzero(sink.emit) {
     MetaWord count = word(cursor);
     if (count.error != 0) { return count.error; }
@@ -137,14 +127,7 @@ u32 read_names(inout MetaCursor cursor,MetaNameGroup group,MetaNameSink sink) on
     while (left != 0u64) {
         MetaField name = bytes(cursor);
         if (name.error != 0) { return name.error; }
-        if (publish) {
-            let former_runtime = "BlinkRuntime";
-            let runtime = "BRuntime";
-            let legacy = ReadBytes(address_of(former_runtime[0]), 12u64);
-            let published_name = group == MetaNameGroup::Library && equal_metadata_bytes(name.value, legacy)
-                ? ReadBytes(address_of(runtime[0]), 8u64) : name.value;
-            sink.emit(sink.context,group,published_name,0u64);
-        }
+        if (publish) { sink.emit(sink.context,group,name.value,0u64); }
         left -= 1u64;
     }
     return 0;
@@ -496,10 +479,20 @@ bool comparing_manifest(ManifestScan scan) on cpu {
     return scan.same_source && address_bits(scan.expected) != 0u64;
 }
 
+bool equal_manifest_bytes(ReadBytes left, ReadBytes right) on cpu {
+    if (left.length != right.length) { return false; }
+    u64 i = 0u64;
+    while (i < left.length) {
+        if (unsafe_position<u8>(at(left.bytes,i)) != unsafe_position<u8>(at(right.bytes,i))) { return false; }
+        i += 1u64;
+    }
+    return true;
+}
+
 bool equal_manifest_identity(ManifestIdentity left, ManifestIdentity right) on cpu {
     return left.max_parameter_bytes == right.max_parameter_bytes
-        && equal_metadata_bytes(left.path,right.path) && equal_metadata_bytes(left.root,right.root)
-        && equal_metadata_bytes(left.module_name,right.module_name) && equal_metadata_bytes(left.compiler,right.compiler);
+        && equal_manifest_bytes(left.path,right.path) && equal_manifest_bytes(left.root,right.root)
+        && equal_manifest_bytes(left.module_name,right.module_name) && equal_manifest_bytes(left.compiler,right.compiler);
 }
 
 
@@ -554,7 +547,7 @@ void manifest_names(inout ManifestScan scan, ManifestReceiver receiver, bool ins
         if (scan.status == 0 && scan.same_source) {
             if (instances && comparing_manifest(scan)) {
                 address names = unsafe_position<ManifestExpected>(scan.expected).selection.instances;
-                scan.same_source = equal_metadata_bytes(name,receiver.current_name(names,index));
+                scan.same_source = equal_manifest_bytes(name,receiver.current_name(names,index));
             } else if (receiver.json.output != address()) {
                 if(index!=0u64){manifest_json(receiver.json,",");}
                 manifest_json_text(receiver.json,name);
@@ -588,8 +581,8 @@ void manifest_selection(inout ManifestScan scan, ManifestReceiver receiver) on c
         if (comparing_manifest(scan)) {
             ManifestChoice choice = unsafe_position<ManifestExpected>(scan.expected).selection;
             if (tag != 1) {
-                scan.same_source = equal_metadata_bytes(entry,choice.first)
-                    && (tag == 0 || equal_metadata_bytes(target,choice.second));
+                scan.same_source = equal_manifest_bytes(entry,choice.first)
+                    && (tag == 0 || equal_manifest_bytes(target,choice.second));
             }
         } else if (receiver.json.output != address()) {
             if(tag==1){manifest_json(receiver.json,"]");}
@@ -635,9 +628,9 @@ void manifest_source(inout ManifestScan scan, ManifestReceiver receiver, u64 ind
     if (scan.status == 0) {
         if (comparing_manifest(scan)) {
             ManifestReadSource current = receiver.current_source(unsafe_position<ManifestExpected>(scan.expected).context,index);
-            scan.same_source = equal_metadata_bytes(module_name,current.module_name)
-                && equal_metadata_bytes(path,current.path) && equal_metadata_bytes(scope,current.scope)
-                && equal_metadata_bytes(ReadBytes(fingerprint,32u64),ReadBytes(current.fingerprint,32u64));
+            scan.same_source = equal_manifest_bytes(module_name,current.module_name)
+                && equal_manifest_bytes(path,current.path) && equal_manifest_bytes(scope,current.scope)
+                && equal_manifest_bytes(ReadBytes(fingerprint,32u64),ReadBytes(current.fingerprint,32u64));
         } else if(receiver.json.output!=address()){
             if(index!=0u64){manifest_json(receiver.json,",");}
             manifest_json(receiver.json,"{\"module\":");
@@ -663,7 +656,7 @@ void manifest_requirement(inout ManifestScan scan, ManifestReceiver receiver, u6
     if (scan.status == 0) {
         if (comparing_manifest(scan)) {
             ManifestReadRequirement current = receiver.current_requirement(unsafe_position<ManifestExpected>(scan.expected).context,index);
-            scan.same_source = equal_metadata_bytes(name,current.name) && equal_metadata_bytes(kind,current.kind);
+            scan.same_source = equal_manifest_bytes(name,current.name) && equal_manifest_bytes(kind,current.kind);
         } else if(receiver.json.output!=address()){
             if(index!=0u64){manifest_json(receiver.json,",");}
             manifest_json(receiver.json,"{\"name\":");

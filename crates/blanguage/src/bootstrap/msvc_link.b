@@ -1,6 +1,5 @@
 module bootstrap.msvc_link;
 import blink.windows.path_core;
-import bootstrap.archive;
 import bootstrap.bindings;
 import bootstrap.host_sdk;
 import bootstrap.host_file;
@@ -16,8 +15,6 @@ extern "C" i32 MultiByteToWideChar(u32 page,u32 flags,address bytes,i32 length,a
 extern "C" u32 GetLastError() on cpu from "KERNEL32.dll";
 extern "C" void SetLastError(u32 status) on cpu from "KERNEL32.dll";
 extern "C" u32 GetEnvironmentVariableW(address name,address buffer,u32 capacity) on cpu from "KERNEL32.dll";
-extern "C" handle GetModuleHandleW(address name) on cpu from "KERNEL32.dll";
-extern "C" address GetProcAddress(handle library,address name) on cpu from "KERNEL32.dll";
 extern "C" u32 GetTempPathW(u32 capacity,address output) on cpu from "KERNEL32.dll";
 extern "C" void RtlMoveMemory(address destination,address source,usize count) on cpu from "KERNEL32.dll";
 extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address text,i32 units,address output,i32 length,
@@ -217,14 +214,14 @@ void put_number(inout WideWriter writer,u64 value) on cpu {
     for(index in start..20){put_unit(writer,u16(digits[index]));}
 }
 
-UnitSpan input_name(address output,UnitSpan identity,LinkInputKind kind,usize index,bool is_archive) on cpu {
+UnitSpan input_name(address output,UnitSpan identity,LinkInputKind kind,usize index) on cpu {
     WideWriter name=WideWriter(output,0u64);
     put_ascii(name,".blink-link-");
     put_wide(name,identity);
     put_ascii(name,"-");
     if(kind==LinkInputKind::Archive){
         put_number(name,index);
-        if(is_archive){put_ascii(name,".lib");}else{put_ascii(name,".obj");}
+        put_ascii(name,".obj");
     } else if(kind==LinkInputKind::Code){
         put_ascii(name,"code-");
         put_number(name,index);
@@ -434,8 +431,7 @@ struct StagedInputs { address paths; usize count; address filename; UnitSpan dir
 struct StagedResult { HostWriteResult written; bool complete; };
 
 HostWriteResult stage_input(inout StagedInputs staged,HostFilePart input,LinkInputKind kind,usize item) on cpu {
-    let archive=kind==LinkInputKind::Archive && has_signature(input.data,input.bytes);
-    let path=join_tool_path(staged.directory,input_name(staged.filename,staged.identity,kind,item,archive));
+    let path=join_tool_path(staged.directory,input_name(staged.filename,staged.identity,kind,item));
     if(path.data==address()){return HostWriteResult(HostWriteKind::OpenError,8);}
     let written=write_host_input(path.data,path.length,input.data,input.bytes);
     if(written.kind==HostWriteKind::OpenError){
@@ -554,18 +550,6 @@ NativePath msvc_program_files() on cpu {
     }
 }
 
-u32 msvc_temp_path(address output,u32 capacity) on cpu {
-    let module_name=array<u16,13>(u16(75),u16(69),u16(82),u16(78),u16(69),u16(76),
-        u16(51),u16(50),u16(46),u16(100),u16(108),u16(108),u16(0));
-    let api_name=array<u8,14>(u8(71),u8(101),u8(116),u8(84),u8(101),u8(109),u8(112),u8(80),
-        u8(97),u8(116),u8(104),u8(50),u8(87),u8(0));
-    let kernel=GetModuleHandleW(address_of(module_name[0]));
-    let entry=kernel==handle() ? address() : GetProcAddress(kernel,address_of(api_name[0]));
-    if (entry==address()) { return GetTempPathW(capacity,output); }
-    let temp=unsafe_function<cfn<u32,u32,address>>(entry);
-    return temp(capacity,output);
-}
-
 LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFilePart resources) on cpu
     requires nonzero(host.archive) requires nonzero(host.name)
     requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
@@ -581,7 +565,7 @@ LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFi
     release_native_path(program_files);
     if(tools.failure==MsvcDiscovery::Found){
         array<u16,261> directory=array<u16,261>(u16(0));
-        let units=msvc_temp_path(address_of(directory[0]),261);
+        let units=GetTempPathW(261,address_of(directory[0]));
         if(units==0||units>=261){
             result.discovery=MsvcDiscovery::System;
             result.status=units==0 ? GetLastError() : 206;

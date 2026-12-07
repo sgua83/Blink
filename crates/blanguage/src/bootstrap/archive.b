@@ -1,4 +1,5 @@
 module bootstrap.archive;
+import blink.windows.coff;
 
 const u64 ARCHIVE_SIGNATURE = 0x0a3e686372613c21u64;
 const u64 MEMBER_HEADER_BYTES = 60u64;
@@ -331,16 +332,16 @@ void directory_member_put(address library,u64 index,LibraryMember member) on cpu
 address directory_symbols(address library) on cpu {
     return unsafe_address(address_bits(library)+unsafe_position<LibraryDirectory>(library).symbol_offset);
 }
-u64 directory_body_start(address symbols,u64 count,ArchiveSymbol name) on cpu {
+address directory_symbol(address symbols,u64 count,ArchiveSymbol name) on cpu {
     u64 first=0u64;u64 end=count;
     while(first<end){
         u64 middle=first+(end-first)/2u64;
         ArchiveSymbol candidate=symbol_at(symbols,middle);
         i32 order=compare_names(candidate,name);
-        if(order==i32(0)){return candidate.member+MEMBER_HEADER_BYTES;}
+        if(order==i32(0)){return unsafe_address(address_bits(symbols)+middle*size_of<ArchiveSymbol>());}
         if(order<i32(0)){first=middle+1u64;}else{end=middle;}
     }
-    return 0u64;
+    return address();
 }
 struct SymbolOrder { u64 count; bool unordered; };
 
@@ -381,8 +382,9 @@ extern "C" ArchiveSelection library_take(address library,address name,u64 length
     ArchiveRange empty=ArchiveRange(0u64,0u64);
     ArchiveReadMember missing=ArchiveReadMember(empty,empty);
     ArchiveSymbol key=ArchiveSymbol(name,length,0u64);
-    u64 body_start=directory_body_start(directory_symbols(library),value.symbol_count,key);
-    if(body_start==0u64){return ArchiveSelection(missing,0);}
+    let found=directory_symbol(directory_symbols(library),value.symbol_count,key);
+    if(found==address()){return ArchiveSelection(missing,0);}
+    let body_start=unsafe_position<ArchiveSymbol>(found).member;
     u64 first=0u64;u64 end=value.member_count;
     while(first<end){
         u64 middle=first+(end-first)/2u64;
@@ -423,7 +425,7 @@ ArchiveReadResult read_entries(address bytes,u64 length,ArchiveReadLayout layout
         if(validate(name_context,name)==0){return ArchiveReadResult(11,at);}
         if(address_bits(symbols)!=0u64){
             u32 offset=read_word(bytes,layout.offsets+u64(index-1)*4u64);
-            symbol_put(symbols,u64(i),ArchiveSymbol(unsafe_address(address_bits(bytes)+at),name.length,u64(offset)));
+            symbol_put(symbols,u64(i),ArchiveSymbol(unsafe_address(address_bits(bytes)+at),name.length,u64(offset)+MEMBER_HEADER_BYTES));
         }
         at=name_end.at+1u64;
     }
@@ -461,9 +463,8 @@ ArchiveReadLayout invalid_read(u32 error,u64 at) on cpu {
     ArchiveRange empty=ArchiveRange(0u64,0u64);
     return ArchiveReadLayout(empty,empty,0u64,0u64,0u64,0,0,ArchiveReadResult(error,at));
 }
-ArchiveReadLayout inspect(address bytes,u64 length,bool recognized) on cpu {
+ArchiveReadLayout inspect(address bytes,u64 length) on cpu {
     if(length<8u64){return invalid_read(1,0u64);}
-    if(!recognized && !matches_signature(bytes)){return invalid_read(13,0u64);}
     u64 at=8u64;
     u32 links=0;
     u64 member_count=0u64;
@@ -495,15 +496,54 @@ ArchiveReadLayout inspect(address bytes,u64 length,bool recognized) on cpu {
 extern "C" ArchiveReadResult visit_members(address bytes,u64 length,address name_context,
     cfn<u32,address,ArchiveRange> validate,address member_context,
     cfn<void,address,ArchiveRange,ArchiveRange> emit) on cpu requires nonzero(validate) requires nonzero(emit) {
-    ArchiveReadLayout layout=inspect(bytes,length,true);
+    ArchiveReadLayout layout=inspect(bytes,length);
     if(layout.result.error!=0){return layout.result;}
     return read_entries(bytes,length,layout,unsafe_address(0u64),name_context,validate,member_context,emit);
 }
 
-extern "C" ArchiveLoad load(address bytes,u64 length,bool recognized,address context,
+ArchiveLoad load_embedded_object(ReadBytes input,address context,cfn<u32,address,ArchiveRange> validate) on cpu
+    requires nonzero(validate) {
+    let section_headers=blink.windows.coff::headers(input);
+    if(section_headers.error!=0){return ArchiveLoad(address(),ArchiveReadResult(2,0u64));}
+    let table=blink.windows.coff::symbols(input);
+    if(table.error!=0){return ArchiveLoad(address(),ArchiveReadResult(2,table.offset));}
+    let symbol_offset=directory_member_offset(1u64);
+    let library=malloc(symbol_offset+table.count*size_of<ArchiveSymbol>());
+    if(library==address()){return ArchiveLoad(address(),ArchiveReadResult(12,0u64));}
+    unsafe_position<LibraryDirectory>(library)=LibraryDirectory(1u64,0u64,symbol_offset);
+    let names=directory_symbols(library);
+    ArchiveRange member_name=ArchiveRange(0u64,0u64);
+    u64 index=0u64;
+    u64 count=0u64;
+    while(index<table.count){
+        let position=blink.windows.coff::symbol(input,table,index);
+        if(position.error!=0){
+            library_destroy(library);
+            return ArchiveLoad(address(),ArchiveReadResult(2,table.offset+index*18u64));
+        }
+        if(position.storage==2u64&&position.section>0){
+            let start=address_bits(position.name.bytes)-address_bits(input.bytes);
+            let name=ArchiveRange(start,position.name.length);
+            if(validate(context,name)==0){
+                library_destroy(library);
+                return ArchiveLoad(address(),ArchiveReadResult(11,start));
+            }
+            if(count==0u64){member_name=name;}
+            symbol_put(names,count,ArchiveSymbol(position.name.bytes,position.name.length,0u64));
+            count+=1u64;
+        }
+        index=position.next;
+    }
+    directory_member_put(library,0u64,LibraryMember(ArchiveReadMember(member_name,ArchiveRange(0u64,input.length)),0));
+    unsafe_position<LibraryDirectory>(library).symbol_count=order_directory_symbols(names,count);
+    return ArchiveLoad(library,ArchiveReadResult(0,0u64));
+}
+
+extern "C" ArchiveLoad load(address bytes,u64 length,bool external_archive,address context,
     cfn<u32,address,ArchiveRange> validate) on cpu requires nonzero(validate) {
+    if(!external_archive){return load_embedded_object(ReadBytes(bytes,length),context,validate);}
     address empty=unsafe_address(0u64);
-    ArchiveReadLayout layout=inspect(bytes,length,recognized);
+    ArchiveReadLayout layout=inspect(bytes,length);
     if(layout.result.error!=0){return ArchiveLoad(empty,layout.result);}
     u64 symbol_offset=directory_member_offset(layout.member_count);
     address library=malloc(symbol_offset+u64(layout.symbol_entries)*size_of<ArchiveSymbol>());
