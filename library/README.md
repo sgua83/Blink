@@ -145,6 +145,8 @@ target/release/blink.exe --archive target/unicode.obj target/sequence.obj target
 
 ## blink.windows.system
 
+安装包通过 `Plugins/std/BSystem/plugin.blplugin` 提供本模块。句柄等待和关闭、原生同步、处理器信息及系统内存由同一标准包交付。
+
 `blink.windows.system`提供Windows x64系统信息、共用句柄及独占同步接口。普通记录`SystemInfo`和`extern "C" void GetNativeSystemInfo(write SystemInfo info) on cpu`直接交接原Kernel32输出，没有B转发实现或常驻服务。记录未初始化时可作为这个完整write输出；同步返回后记录仍由原B调用者持有。
 
 `blink.windows.system::system_memory_counters(write SystemMemoryCounters counters)`读取Windows x64原`PERFORMANCE_INFORMATION`。记录大小104、对齐8，`size`和末尾句柄、进程、线程数为u32，其余计数为`usize`。提交、提交上限、开机以来的原峰值、物理内存、缓存和内核池按页交接，`page_bytes`按字节交接。非零i32状态才交付已初始化记录，零状态可立即读取`GetLastError()`。调用者按实际时点比较原全机计数与进程私有提交。[Windows 系统计数查询](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getperformanceinfo) [原始计数字段](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-performance_information)
@@ -197,6 +199,8 @@ println(info.number_of_processors);
 持有独占SRW锁时，`SleepConditionVariableSRW(address condition,address lock,u32 milliseconds,u32 flags)`以`flags=0`原子释放该锁并进入等待，返回前重新取得同一把锁。返回原i32 BOOL。有限等待超时返回零，立即由`GetLastError()`取得`ERROR_TIMEOUT`。许可队列可以复用`INFINITE`。`WakeConditionVariable(address condition)`唤醒一个等待者，许可的取得仍由锁内的可用队列决定。原持有者先归还许可，再唤醒等待者。等待者每次返回都在锁内检查同一可用条件，正确处理虚假唤醒及许可被其他线程先取得。队列、锁及条件变量的存储寿命由原调用者负责。[等待语义](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleepconditionvariablesrw)、[初始化与存储寿命](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initializeconditionvariable)、[单个等待者唤醒](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-wakeconditionvariable)。
 
 ## blink.windows.thread
+
+安装包通过 `Plugins/std/BSystem/plugin.blplugin` 提供本模块。线程 ABI 及其 Windows 组信息从同一标准包取得。
 
 本模块只有`.h`，各入口直接调用Windows x64 Kernel32，不通过Rust转发或任务服务；与共用等待／关闭一起使用时显式导入`blink.windows.thread`和`blink.windows.system`。
 
@@ -305,6 +309,8 @@ if (!println(seconds)) { return 2; }
 官方合同：[QueryPerformanceCounter](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter)、[QueryPerformanceFrequency](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency)、[高精度时间戳](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps)。日历时间的转换、错误文本与调用上下文、跨平台时间抽象及BLEngine计时职责的实际迁移仍未交付；原线程错误码接口见下节。
 
 ## blink.windows.error
+
+安装包通过 `Plugins/std/BSystem/plugin.blplugin` 提供本模块。线程错误码接口与实际系统调用共用 Windows ABI。
 
 Windows x64的`blink.windows.error`只有`error.h`，通过`-I library`装入，直接按原生C ABI调用Kernel32：
 
