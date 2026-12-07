@@ -17,6 +17,15 @@
       "requires": []
     },
     {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTime-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BTime.lib"
+      }
+    },
+    {
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/blink/windows/time.h",

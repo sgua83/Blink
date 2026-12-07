@@ -33,6 +33,14 @@
         {
           "name": "BVulkanSubmission",
           "version": "1.0"
+        },
+        {
+          "name": "BTime",
+          "version": "1.0"
+        },
+        {
+          "name": "BWork",
+          "version": "1.0"
         }
       ]
     },

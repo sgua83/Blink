@@ -1,4 +1,5 @@
 module blink.windows.work;
+import blink.windows.memory;
 import blink.windows.time;
 
 extern "C" handle CreateThreadpoolWork(cfn<void,address,address,address> callback,
@@ -7,10 +8,6 @@ extern "C" void SubmitThreadpoolWork(handle work) on cpu from "KERNEL32.dll";
 extern "C" void WaitForThreadpoolWorkCallbacks(handle work, i32 cancel) on cpu from "KERNEL32.dll";
 extern "C" void CloseThreadpoolWork(handle work) on cpu from "KERNEL32.dll";
 extern "C" u32 GetLastError() on cpu from "KERNEL32.dll";
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address bytes) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
 
 extern "C" CreatedWork open_work(cfn<void,address,address,address> entry, address context) on cpu
