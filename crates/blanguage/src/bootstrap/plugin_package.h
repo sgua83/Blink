@@ -3,7 +3,6 @@ import bootstrap.plugin_json;
 import blink.windows.path_core;
 
 struct PluginDescription {
-    u32 schema;
     JsonValue identity;
     JsonValue version;
     JsonValue artifacts;
@@ -14,9 +13,6 @@ struct PluginArtifact {
     JsonValue target;
     JsonValue path;
     JsonValue requires;
-    JsonValue entry;
-    JsonValue interface;
-    JsonValue abi;
 };
 
 enum ManifestError : u32 { Description()=1; Identity()=2; Artifacts()=3; Entry()=4; Repeated()=5; System(u32)=6; };

@@ -108,7 +108,7 @@ UnitSpan plugin_root(UnitSpan directory) on cpu {
         if (output_name_order(leaf_span(cursor),name,1)==i32(0)) { return cursor; }
         cursor=parent_span(cursor);
     }
-    return parent;
+    return UnitSpan(address(),0u64);
 }
 
 result<void,PluginError> collect_provider(UnitSpan root,UnitSpan name,inout NativePath found) on cpu {
@@ -142,7 +142,7 @@ result<void,PluginError> dependency_fields(read OpenPlugin package,JsonValue req
 
 result<void,PluginError> match_dependency(read OpenPlugin provider,UnitSpan name,
     read OpenPlugin package,JsonValue version) on cpu {
-    if (provider.description.schema!=2||output_name_order(leaf_span(native_span(provider.directory)),name,1)!=i32(0)) {
+    if (output_name_order(leaf_span(native_span(provider.directory)),name,1)!=i32(0)) {
         return Err(PluginError::Dependency());
     }
     if (version.kind==JsonKind::Invalid) { return Ok(); }
@@ -163,6 +163,7 @@ result<void,PluginError> match_dependency(read OpenPlugin provider,UnitSpan name
 }
 
 result<OpenPlugin,PluginError> open_dependency(read OpenPlugin package,UnitSpan root,JsonValue requirement) on cpu {
+    if (root.length==0u64) { return Err(PluginError::InstallRoot()); }
     JsonValue name=JsonValue(JsonKind::Invalid,requirement.first,requirement.first);
     JsonValue version=name;
     try(dependency_fields(package,requirement,name,version));

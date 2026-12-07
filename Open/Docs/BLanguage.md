@@ -1413,13 +1413,13 @@ blink --bll scale.blbi -o scale.bll
 
 `brun [--gpu-timestamps] gpu-image <file.bll|plugin.blplugin> <entry> <output-directory> <binding.bldata|:count>... [texture.bltex...] [-- value...]` 使用已有 Vulkan 装入、数据绑定、队列提交、真实等待和结果写出。入口使用映像中完整的限定名。命令接收可直接调用的普通数据／纹理程序；带前置条件或专用原生绑定的模板由相应原生消费者使用。直接路径与描述路径都进入同一个 GPU 映像解码器。原 `brun cpu|gpu <module.b> ...` 仍执行源码入口。
 
-插件根描述 `plugin.blplugin` 使用 UTF-8 无 BOM 的 JSON。`format` 为 `blink.plugin`，`schema` 为 2。`name` 是区分大小写的实际插件名称，`author` 为作者或团队，`version` 使用固定两段十进制版本号，新插件默认 `"1.0"`。每项 `artifacts` 记录 `kind`、`target`、包内相对 `path` 和直接依赖 `requires`。依赖直接写提供方的 `name`，可指定精确两段 `version`。同一功能插件可含 CPU DLL、GPU BLL、B 头文件和模块归档。所有公开 CPU 和 GPU 声明由 B 的 `.h` 提供，实际入口由编译产物交付。
+插件根描述 `plugin.blplugin` 使用 UTF-8 无 BOM 的 JSON。`format` 为 `blink.plugin`，`schema` 为 2。`name` 是区分大小写的实际插件名称，`author` 为作者或团队，`version` 使用固定两段十进制版本号，新插件默认 `"1.0"`。每项 `artifacts` 记录 `kind`、`target`、包内相对 `path` 和直接依赖 `requires`。依赖直接写提供方的 `name`，可指定精确两段 `version`。提供方从声明包所在的 `Plugins/` 根内查找。同一功能插件可含 CPU DLL、GPU BLL、B 头文件和模块归档。所有公开 CPU 和 GPU 声明由 B 的 `.h` 提供，实际入口由编译产物交付。
 
 ```json
 {
   "format": "blink.plugin",
   "schema": 2,
-  "name": "MapScale",
+  "name": "BMapScale",
   "author": "Plugin contributors",
   "version": "1.0",
   "artifacts": [

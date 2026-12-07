@@ -13,7 +13,6 @@ import blink.windows.process;
 extern "C" void ExitProcess(u32 status) on cpu from "KERNEL32.dll";
 
 result<NativePath,PluginError> select_linker_image(read OpenPlugin package) on cpu {
-    if (package.description.schema!=2) { return Err(PluginError::Description(ManifestError::Description())); }
     if (!equal_ascii(package.text,package.description.identity,"BLinker")) {
         return Err(PluginError::DirectoryIdentity());
     }
