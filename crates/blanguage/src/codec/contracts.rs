@@ -1335,6 +1335,959 @@ pub(crate) mod element_proofs {
 }
 
 #[cfg(feature = "linker")]
+pub(crate) mod addresses {
+    use crate::{
+        codec::{Decode, Encode, Reader, Result, Writer},
+        compiled_facts::{Operand, origins::OriginList},
+        ir::{Bits, layout::AddressLayout as Layout},
+    };
+    use std::sync::Arc;
+
+    pub(crate) trait PublicAddressStorage: super::Native {
+        fn public_address_storage(&self) -> Self;
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum Root<Storage> {
+        Local { base: usize, len: usize },
+        Parameter(usize),
+        Resource { borrow: Storage, index: Option<Operand> },
+        Buffer(usize),
+        Derived(Storage),
+        External(Identity<Storage>),
+        Dataset { borrow: Storage, index: Option<Operand> },
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum Identity<Storage> {
+        Constant(Bits),
+        Value(OriginList),
+        Storage(Storage),
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Origin<Storage, Positions> {
+        pub(crate) root: Root<Storage>,
+        pub(crate) layout: Layout,
+        pub(crate) base: Layout,
+        pub(crate) words: Arc<[u32]>,
+        pub(crate) positions: Positions,
+        pub(crate) writable: bool,
+        pub(crate) initialized: Arc<[bool]>,
+    }
+
+    impl<Storage: PublicAddressStorage> Encode for Root<Storage> {
+        fn encode(&self, writer: &mut Writer) { super::encode(self, writer); }
+    }
+    impl<Storage: PublicAddressStorage> Decode for Root<Storage> {
+        fn decode(reader: &mut Reader<'_>) -> Result<Self> { super::decode(reader) }
+    }
+
+    impl<Storage: PublicAddressStorage> Encode for Identity<Storage> {
+        fn encode(&self, writer: &mut Writer) { super::encode(self, writer); }
+    }
+    impl<Storage: PublicAddressStorage> Decode for Identity<Storage> {
+        fn decode(reader: &mut Reader<'_>) -> Result<Self> { super::decode(reader) }
+    }
+
+    impl<Storage: PublicAddressStorage, Positions: Default> Encode for Origin<Storage, Positions> {
+        fn encode(&self, writer: &mut Writer) { super::encode(self, writer); }
+    }
+    impl<Storage: PublicAddressStorage, Positions: Default> Decode for Origin<Storage, Positions> {
+        fn decode(reader: &mut Reader<'_>) -> Result<Self> { super::decode(reader) }
+    }
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Reader {
+            local: ReadCallback,
+            parameter: ReadCallback,
+            resource: ReadCallback,
+            buffer: ReadCallback,
+            derived: ReadCallback,
+            external: ReadCallback,
+            dataset: ReadCallback,
+        }
+        unsafe extern "C" fn build_local<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut base = <usize as Native>::empty();
+            let mut len = <usize as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                base: Slot,
+                len: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                base: ReadCallback,
+                len: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_root_local"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        base: contracts::slot(&mut base),
+                        len: contracts::slot(&mut len),
+                    },
+                    Host {
+                        base: contracts::read_value::<usize>,
+                        len: contracts::read_value::<usize>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Root<Storage>>() = Root::Local { base, len };
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_parameter<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut index = <usize as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                index: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                index: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_root_parameter"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        index: contracts::slot(&mut index),
+                    },
+                    Host {
+                        index: contracts::read_value::<usize>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Root<Storage>>() = Root::Parameter(index);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_resource<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut borrow = <Storage as Native>::empty();
+            let mut index = <Option<Operand> as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                borrow: Slot,
+                index: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                borrow: ReadCallback,
+                index: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_root_resource"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        borrow: contracts::slot(&mut borrow),
+                        index: contracts::slot(&mut index),
+                    },
+                    Host {
+                        borrow: contracts::read_value::<Storage>,
+                        index: contracts::read_value::<Option<Operand>>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Root<Storage>>() = Root::Resource { borrow, index };
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_buffer<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut binding = <usize as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                binding: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                binding: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_root_buffer"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        binding: contracts::slot(&mut binding),
+                    },
+                    Host {
+                        binding: contracts::read_value::<usize>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Root<Storage>>() = Root::Buffer(binding);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_derived<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut borrow = <Storage as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                borrow: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                borrow: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_root_derived"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        borrow: contracts::slot(&mut borrow),
+                    },
+                    Host {
+                        borrow: contracts::read_value::<Storage>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Root<Storage>>() = Root::Derived(borrow);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_external<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut identity = <Identity<Storage> as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                identity: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                identity: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_root_external"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        identity: contracts::slot(&mut identity),
+                    },
+                    Host {
+                        identity: contracts::read_value::<Identity<Storage>>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Root<Storage>>() = Root::External(identity);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_dataset<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut borrow = <Storage as Native>::empty();
+            let mut index = <Option<Operand> as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                borrow: Slot,
+                index: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                borrow: ReadCallback,
+                index: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_root_dataset"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        borrow: contracts::slot(&mut borrow),
+                        index: contracts::slot(&mut index),
+                    },
+                    Host {
+                        borrow: contracts::read_value::<Storage>,
+                        index: contracts::read_value::<Option<Operand>>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Root<Storage>>() = Root::Dataset { borrow, index };
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_read_address_root"]
+            fn read(
+                input: contracts::Bytes,
+                position: *mut usize,
+                context: Slot,
+                output: Slot,
+                host: Reader,
+            ) -> ReadStatus;
+        }
+        impl<Storage: PublicAddressStorage> Native for Root<Storage> {
+            fn empty() -> Self {
+                Self::Parameter(0)
+            }
+            unsafe fn write(&self, destination: Slot) {
+                match self {
+                    Self::Local { base, len } => {
+                        #[repr(C)]
+                        struct Fields {
+                            base: Slot,
+                            len: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            base: WriteCallback,
+                            len: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_root_local"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    base: contracts::address(base).cast_mut(),
+                                    len: contracts::address(len).cast_mut(),
+                                },
+                                Host {
+                                    base: contracts::write_value::<usize>,
+                                    len: contracts::write_value::<usize>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Parameter(index) => {
+                        #[repr(C)]
+                        struct Fields {
+                            index: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            index: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_root_parameter"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    index: contracts::address(index).cast_mut(),
+                                },
+                                Host {
+                                    index: contracts::write_value::<usize>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Resource { borrow, index } => {
+                        #[repr(C)]
+                        struct Fields {
+                            borrow: Slot,
+                            index: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            borrow: WriteCallback,
+                            index: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_root_resource"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    borrow: contracts::address(borrow).cast_mut(),
+                                    index: contracts::address(index).cast_mut(),
+                                },
+                                Host {
+                                    borrow: contracts::write_value::<Storage>,
+                                    index: contracts::write_value::<Option<Operand>>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Buffer(binding) => {
+                        #[repr(C)]
+                        struct Fields {
+                            binding: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            binding: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_root_buffer"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    binding: contracts::address(binding).cast_mut(),
+                                },
+                                Host {
+                                    binding: contracts::write_value::<usize>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Derived(borrow) => {
+                        #[repr(C)]
+                        struct Fields {
+                            borrow: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            borrow: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_root_derived"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    borrow: contracts::address(borrow).cast_mut(),
+                                },
+                                Host {
+                                    borrow: contracts::write_value::<Storage>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::External(identity) => {
+                        #[repr(C)]
+                        struct Fields {
+                            identity: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            identity: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_root_external"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    identity: contracts::address(identity).cast_mut(),
+                                },
+                                Host {
+                                    identity: contracts::write_value::<Identity<Storage>>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Dataset { borrow, index } => {
+                        #[repr(C)]
+                        struct Fields {
+                            borrow: Slot,
+                            index: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            borrow: WriteCallback,
+                            index: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_root_dataset"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    borrow: contracts::address(borrow).cast_mut(),
+                                    index: contracts::address(index).cast_mut(),
+                                },
+                                Host {
+                                    borrow: contracts::write_value::<Storage>,
+                                    index: contracts::write_value::<Option<Operand>>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                }
+            }
+            unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
+                let (bytes, position) = unsafe { contracts::input(context) };
+                unsafe {
+                    read(
+                        bytes,
+                        position,
+                        context,
+                        contracts::slot(destination),
+                        Reader {
+                            local: build_local::<Storage>,
+                            parameter: build_parameter::<Storage>,
+                            resource: build_resource::<Storage>,
+                            buffer: build_buffer::<Storage>,
+                            derived: build_derived::<Storage>,
+                            external: build_external::<Storage>,
+                            dataset: build_dataset::<Storage>,
+                        },
+                    )
+                }
+            }
+        }
+    };
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Reader {
+            constant: ReadCallback,
+            value: ReadCallback,
+            storage: ReadCallback,
+        }
+        unsafe extern "C" fn build_constant<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut bits = <Bits as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                bits: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                bits: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_identity_constant"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        bits: contracts::slot(&mut bits),
+                    },
+                    Host {
+                        bits: contracts::read_value::<Bits>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Identity<Storage>>() = Identity::Constant(bits);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_value<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut ids = OriginList::new();
+            #[repr(C)]
+            struct Fields {
+                ids: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                ids: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_identity_value"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        ids: contracts::slot(&mut ids),
+                    },
+                    Host {
+                        ids: contracts::read_value::<OriginList>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Identity<Storage>>() = Identity::Value(ids);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" fn build_storage<Storage: PublicAddressStorage>(context: Slot, destination: Slot) -> ReadStatus {
+            let mut borrow = <Storage as Native>::empty();
+            #[repr(C)]
+            struct Fields {
+                borrow: Slot,
+            }
+            #[repr(C)]
+            struct Host {
+                borrow: ReadCallback,
+            }
+            unsafe extern "C" {
+                #[link_name = "bootstrap.contract_codec::contract_read_address_identity_storage"]
+                fn payload(context: Slot, fields: Fields, host: Host) -> ReadStatus;
+            }
+            let status = unsafe {
+                payload(
+                    context,
+                    Fields {
+                        borrow: contracts::slot(&mut borrow),
+                    },
+                    Host {
+                        borrow: contracts::read_value::<Storage>,
+                    },
+                )
+            };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            unsafe {
+                *destination.cast::<Identity<Storage>>() = Identity::Storage(borrow);
+            }
+            ReadStatus::Success
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_read_address_identity"]
+            fn read(
+                input: contracts::Bytes,
+                position: *mut usize,
+                context: Slot,
+                output: Slot,
+                host: Reader,
+            ) -> ReadStatus;
+        }
+        impl<Storage: PublicAddressStorage> Native for Identity<Storage> {
+            fn empty() -> Self {
+                Self::Constant(0)
+            }
+            unsafe fn write(&self, destination: Slot) {
+                match self {
+                    Self::Constant(bits) => {
+                        #[repr(C)]
+                        struct Fields {
+                            bits: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            bits: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_identity_constant"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    bits: contracts::address(bits).cast_mut(),
+                                },
+                                Host {
+                                    bits: contracts::write_value::<Bits>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Value(ids) => {
+                        #[repr(C)]
+                        struct Fields {
+                            ids: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            ids: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_identity_value"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    ids: contracts::address(ids).cast_mut(),
+                                },
+                                Host {
+                                    ids: contracts::write_value::<OriginList>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                    Self::Storage(borrow) => {
+                        let projected = borrow.public_address_storage();
+                        let borrow = &projected;
+                        #[repr(C)]
+                        struct Fields {
+                            borrow: Slot,
+                        }
+                        #[repr(C)]
+                        struct Host {
+                            borrow: WriteCallback,
+                        }
+                        unsafe extern "C" {
+                            #[link_name = "bootstrap.contract_codec::contract_write_address_identity_storage"]
+                            fn write(
+                                output: Slot,
+                                fields: Fields,
+                                host: Host,
+                                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                            );
+                        }
+                        unsafe {
+                            write(
+                                destination,
+                                Fields {
+                                    borrow: contracts::address(borrow).cast_mut(),
+                                },
+                                Host {
+                                    borrow: contracts::write_value::<Storage>,
+                                },
+                                contracts::append,
+                            )
+                        }
+                    }
+                }
+            }
+            unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
+                let (bytes, position) = unsafe { contracts::input(context) };
+                unsafe {
+                    read(
+                        bytes,
+                        position,
+                        context,
+                        contracts::slot(destination),
+                        Reader {
+                            constant: build_constant::<Storage>,
+                            value: build_value::<Storage>,
+                            storage: build_storage::<Storage>,
+                        },
+                    )
+                }
+            }
+        }
+    };
+
+    const _: () = {
+        use crate::codec::ReadStatus;
+        use crate::codec::contracts::{
+            self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
+        };
+        #[repr(C)]
+        struct Fields {
+            root: Slot,
+            layout: Slot,
+            base: Slot,
+            words: Slot,
+            writable: Slot,
+            initialized: Slot,
+        }
+        #[repr(C)]
+        struct Writer {
+            root: WriteCallback,
+            layout: WriteCallback,
+            base: WriteCallback,
+            words: WriteCallback,
+            writable: WriteCallback,
+            initialized: WriteCallback,
+        }
+        #[repr(C)]
+        struct Reader {
+            root: ReadCallback,
+            layout: ReadCallback,
+            base: ReadCallback,
+            words: ReadCallback,
+            writable: ReadCallback,
+            initialized: ReadCallback,
+        }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.contract_codec::contract_write_address_origin"]
+            fn write(output: Slot, fields: Fields, host: Writer);
+            #[link_name = "bootstrap.contract_codec::contract_read_address_origin"]
+            fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+        }
+        unsafe extern "C" fn read_public_root<Storage: PublicAddressStorage>(context: Slot, output: Slot) -> ReadStatus {
+            let root = unsafe { &mut *output.cast::<Root<Storage>>() };
+            let status = unsafe { Root::read(context, root) };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            if matches!(root, Root::Local { .. } | Root::Buffer(_)) {
+                return unsafe {
+                    contracts::fail(context, "模块公开地址合同不能包含被调函数的私有存储")
+                };
+            }
+            ReadStatus::Success
+        }
+        impl<Storage: PublicAddressStorage, Positions: Default> Native for Origin<Storage, Positions> {
+            fn empty() -> Self {
+                Self {
+                    root: <Root<Storage> as Native>::empty(),
+                    layout: <Layout as Native>::empty(),
+                    base: <Layout as Native>::empty(),
+                    words: <Arc<[u32]> as Native>::empty(),
+                    writable: <bool as Native>::empty(),
+                    initialized: <Arc<[bool]> as Native>::empty(),
+                    positions: Default::default(),
+                }
+            }
+            unsafe fn write(&self, output: Slot) {
+                unsafe {
+                    write(
+                        output,
+                        Fields {
+                            root: contracts::address(&self.root).cast_mut(),
+                            layout: contracts::address(&self.layout).cast_mut(),
+                            base: contracts::address(&self.base).cast_mut(),
+                            words: contracts::address(&self.words).cast_mut(),
+                            writable: contracts::address(&self.writable).cast_mut(),
+                            initialized: contracts::address(&self.initialized).cast_mut(),
+                        },
+                        Writer {
+                            root: contracts::write_value::<Root<Storage>>,
+                            layout: contracts::write_value::<Layout>,
+                            base: contracts::write_value::<Layout>,
+                            words: contracts::write_value::<Arc<[u32]>>,
+                            writable: contracts::write_value::<bool>,
+                            initialized: contracts::write_value::<Arc<[bool]>>,
+                        },
+                    )
+                }
+            }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let status = unsafe {
+                    read(
+                        context,
+                        Fields {
+                            root: contracts::slot(&mut output.root),
+                            layout: contracts::slot(&mut output.layout),
+                            base: contracts::slot(&mut output.base),
+                            words: contracts::slot(&mut output.words),
+                            writable: contracts::slot(&mut output.writable),
+                            initialized: contracts::slot(&mut output.initialized),
+                        },
+                        Reader {
+                            root: read_public_root::<Storage>,
+                            layout: contracts::read_value::<Layout>,
+                            base: contracts::read_value::<Layout>,
+                            words: contracts::read_value::<Arc<[u32]>>,
+                            writable: contracts::read_value::<bool>,
+                            initialized: contracts::read_value::<Arc<[bool]>>,
+                        },
+                    )
+                };
+                if status != ReadStatus::Success {
+                    return status;
+                }
+                ReadStatus::Success
+            }
+        }
+    };
+}
+
+#[cfg(feature = "linker")]
 pub(crate) mod initialization {
     use super::*;
 
