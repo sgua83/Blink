@@ -610,15 +610,16 @@ pub enum UnaryOp {
     Bitcast,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
 pub enum BinaryOp {
     FAdd,
     FSub,
     FMul,
     FDiv,
     IAdd,
-    ISub,
+    ISub = 5,
     IMul,
-    Compare(Comparison),
+    Compare(Comparison) = 7,
     And,
     Or,
     Xor,
@@ -849,6 +850,7 @@ impl Inst {
     pub fn generated_origin(&self) -> Option<&GeneratedOrigin> { self.generated_origin.as_deref() }
 }
 #[derive(Clone, Debug)]
+#[repr(u32)]
 pub enum InstKind {
     /// 普通CPU调用借用原纹理绑定项或固定数组首项，不交接所有权。
     TextureBindingAddress { dst: Reg, texture: TextureSource },
@@ -941,15 +943,15 @@ pub enum InstKind {
         cull_back_faces: Option<Reg>,
         result: RayResult,
     },
-    Constant(Reg, Scalar, Bits),
+    Constant(Reg, Scalar, Bits) = 23,
     FunctionAddress(Reg, CallTarget),
     PositionAddress { dst: Reg, address: CallReference },
     /// Actual CPU BufferAddress stride; metadata only, never a payload read.
     BufferStride(Reg, usize),
     Index(Reg),
     Uniform(Reg, u32),
-    LoadLocal(Reg, usize),
-    StoreLocal(usize, Reg),
+    LoadLocal(Reg, usize) = 29,
+    StoreLocal(usize, Reg) = 30,
     LoadLocalIndexed {
         dst: Reg,
         base: usize,
@@ -986,7 +988,7 @@ pub enum InstKind {
         op: BinaryOp,
         a: Reg,
         b: Reg,
-    },
+    } = 36,
     IntegerDivide {
         result: IntegerDivisionResult,
         src: Reg,
@@ -1011,12 +1013,12 @@ pub enum InstKind {
         condition: Reg,
         yes: Vec<Inst>,
         no: Vec<Inst>,
-    },
+    } = 41,
     Loop {
         condition: Vec<Inst>,
         test: Reg,
         body: Vec<Inst>,
-    },
+    } = 42,
     Break,
     Continue,
     // 当前静态展开函数的退出域；Exit 只离开最近的 Scope，不结束 invocation。

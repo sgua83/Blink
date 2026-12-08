@@ -973,3 +973,38 @@ mod compiler {
 
 #[cfg(feature = "compiler")]
 pub(crate) use compiler::*;
+
+#[cfg(feature = "compiler")]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct NativeBlocks {
+    pub(crate) first: *mut c_void,
+    pub(crate) second: *mut c_void,
+    pub(crate) bytes: usize,
+    pub(crate) take: unsafe extern "C" fn(*mut c_void, *mut c_void),
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) unsafe extern "C" fn take_block(source: *mut c_void, output: *mut c_void) {
+    let code = std::mem::take(unsafe { &mut *source.cast::<Vec<Inst>>() });
+    unsafe { output.cast::<Vec<Inst>>().write(code) };
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" {
+    #[link_name = "codec.ir_dataflow::write_branch"]
+    fn write_branch(output: *mut InstKind, condition: Reg, blocks: NativeBlocks);
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn native_branch(condition: Reg, mut yes: Vec<Inst>, mut no: Vec<Inst>) -> InstKind {
+    let blocks = NativeBlocks {
+        first: (&raw mut yes).cast(), second: (&raw mut no).cast(),
+        bytes: size_of::<Vec<Inst>>(), take: take_block,
+    };
+    let mut instruction = MaybeUninit::uninit();
+    unsafe {
+        write_branch(instruction.as_mut_ptr(), condition, blocks);
+        instruction.assume_init()
+    }
+}

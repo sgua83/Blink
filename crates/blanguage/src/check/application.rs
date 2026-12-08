@@ -5,11 +5,8 @@ use crate::ir::dataflow;
 use std::{ffi::c_void, ptr};
 struct DatasetLoopCode<'a, 'w> {
     builder: &'a mut Builder<'w>,
-    length: Reg,
     trigger: Option<GenerationAnchor>,
     condition_origin: Arc<GeneratedOrigin>,
-    outer: Vec<Inst>,
-    condition: Vec<Inst>,
 }
 
 fn dataset_drop_origin(reason: GenerationReason, trigger: &Option<GenerationAnchor>) -> Arc<GeneratedOrigin> {
@@ -17,70 +14,32 @@ fn dataset_drop_origin(reason: GenerationReason, trigger: &Option<GenerationAnch
 }
 
 impl DatasetLoopCode<'_, '_> {
-    const HOST: super::dataset_drop::LoopHost = super::dataset_drop::LoopHost {
-        start: Self::start, load: Self::load, constant: Self::constant, binary: Self::binary,
-        body: Self::body, advance: Self::advance, finish: Self::finish,
-    };
-
-    fn origin(&self, site: super::dataset_drop::LoopSite) -> Arc<GeneratedOrigin> {
-        match site {
-            super::dataset_drop::LoopSite::Condition => self.condition_origin.clone(),
-            super::dataset_drop::LoopSite::Index => dataset_drop_origin(GenerationReason::DatasetDropIndex, &self.trigger),
-        }
+    unsafe extern "C" fn slot(context: *mut c_void) -> usize {
+        let code = unsafe { &mut *context.cast::<Self>() };
+        code.builder.local_slots(&Ty::scalar(Scalar::U32)).0[0]
     }
 
-    unsafe extern "C" fn start(context: *mut c_void) -> usize {
+    unsafe extern "C" fn reg(context: *mut c_void, scalar: Scalar) -> Reg {
         let code = unsafe { &mut *context.cast::<Self>() };
-        let slot = code.builder.local_slots(&Ty::scalar(Scalar::U32)).0[0];
-        let origin = dataset_drop_origin(GenerationReason::DatasetDropCursor, &code.trigger);
-        code.builder.code.push(Inst::generated(InstKind::StoreLocal(slot, code.length), origin));
-        code.outer = std::mem::take(&mut code.builder.code);
-        slot
+        code.builder.reg(scalar)
     }
 
-    unsafe extern "C" fn load(context: *mut c_void, slot: usize) -> Reg {
+    unsafe extern "C" fn emit(context: *mut c_void, output: *mut InstKind, site: super::dataset_drop::LoopSite) {
+        use super::dataset_drop::LoopSite;
         let code = unsafe { &mut *context.cast::<Self>() };
-        let reg = code.builder.reg(Scalar::U32);
-        code.builder.code.push(Inst::generated(InstKind::LoadLocal(reg, slot), code.condition_origin.clone()));
-        reg
-    }
-
-    unsafe extern "C" fn constant(context: *mut c_void, bits: u32, site: super::dataset_drop::LoopSite) -> Reg {
-        let code = unsafe { &mut *context.cast::<Self>() };
-        let origin = code.origin(site);
-        code.builder.constant_with_origin(Scalar::U32, bits.into(), Some(origin)).regs[0]
-    }
-
-    unsafe extern "C" fn binary(context: *mut c_void, operator: super::dataset_drop::LoopBinary, a: Reg, b: Reg) -> Reg {
-        use super::dataset_drop::{LoopBinary, LoopSite};
-        let code = unsafe { &mut *context.cast::<Self>() };
-        let (op, scalar, site) = match operator {
-            LoopBinary::Positive => (ir::BinaryOp::Compare(ir::Comparison::Greater), Scalar::Bool, LoopSite::Condition),
-            LoopBinary::Previous => (ir::BinaryOp::ISub, Scalar::U32, LoopSite::Index),
+        let origin = match site {
+            LoopSite::Condition => code.condition_origin.clone(),
+            LoopSite::Cursor => dataset_drop_origin(GenerationReason::DatasetDropCursor, &code.trigger),
+            LoopSite::Index => dataset_drop_origin(GenerationReason::DatasetDropIndex, &code.trigger),
+            LoopSite::Advance => dataset_drop_origin(GenerationReason::DatasetDropAdvance, &code.trigger),
+            LoopSite::Loop => dataset_drop_origin(GenerationReason::DatasetDropLoop, &code.trigger),
         };
-        let dst = code.builder.reg(scalar);
-        let origin = code.origin(site);
-        code.builder.code.push(Inst::generated(InstKind::Binary { dst, op, a, b }, origin));
-        dst
+        code.builder.code.push(Inst::generated(unsafe { output.read() }, origin));
     }
 
-    unsafe extern "C" fn body(context: *mut c_void) {
+    unsafe extern "C" fn swap(context: *mut c_void, other: *mut Vec<Inst>) {
         let code = unsafe { &mut *context.cast::<Self>() };
-        code.condition = std::mem::take(&mut code.builder.code);
-    }
-
-    unsafe extern "C" fn advance(context: *mut c_void, slot: usize, index: Reg) {
-        let code = unsafe { &mut *context.cast::<Self>() };
-        let origin = dataset_drop_origin(GenerationReason::DatasetDropAdvance, &code.trigger);
-        code.builder.code.push(Inst::generated(InstKind::StoreLocal(slot, index), origin));
-    }
-
-    unsafe extern "C" fn finish(context: *mut c_void, test: Reg) {
-        let code = unsafe { &mut *context.cast::<Self>() };
-        let body = std::mem::replace(&mut code.builder.code, std::mem::take(&mut code.outer));
-        let condition = std::mem::take(&mut code.condition);
-        let origin = dataset_drop_origin(GenerationReason::DatasetDropLoop, &code.trigger);
-        code.builder.code.push(Inst::generated(InstKind::Loop { condition, test, body }, origin));
+        std::mem::swap(&mut code.builder.code, unsafe { &mut *other });
     }
 }
 
@@ -174,10 +133,20 @@ impl Builder<'_> {
         let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
         let condition_origin = dataset_drop_origin(GenerationReason::DatasetDropCondition, &trigger);
         let mut code = DatasetLoopCode {
-            builder: self, length: data.length.regs[0], trigger, condition_origin,
-            outer: Vec::new(), condition: Vec::new(),
+            builder: self, trigger, condition_origin,
         };
-        let plan = unsafe { drop_plan::begin_drop_loop(ptr::from_mut(&mut code).cast(), data.length.maximum(), DatasetLoopCode::HOST) };
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let mut condition = Vec::<Inst>::new();
+        let mut outer = Vec::<Inst>::new();
+        let emitter = drop_plan::LoopCode {
+            output: output.as_mut_ptr().cast(),
+            blocks: dataflow::NativeBlocks {
+                first: (&raw mut condition).cast(), second: (&raw mut outer).cast(),
+                bytes: std::mem::size_of::<Vec<Inst>>(), take: dataflow::take_block,
+            },
+            slot: DatasetLoopCode::slot, reg: DatasetLoopCode::reg, emit: DatasetLoopCode::emit, swap: DatasetLoopCode::swap,
+        };
+        let plan = unsafe { drop_plan::begin_drop_loop(ptr::from_mut(&mut code).cast(), data.length.maximum(), data.length.regs[0], emitter) };
         let index = Value {
             ty: Ty::scalar(Scalar::U32), regs: vec![plan.index],
             proof: bounds::Proof::unsigned(0, plan.index_maximum).with_domains(Domains::from([IndexDomain::Upper(data.length.identity(), 1)])),
@@ -190,7 +159,7 @@ impl Builder<'_> {
         let release = release_element(code.builder, data, place).await;
         code.builder.path = previous;
         release?;
-        unsafe { drop_plan::finish_drop_loop(ptr::from_mut(&mut code).cast(), plan, DatasetLoopCode::HOST) };
+        unsafe { drop_plan::finish_drop_loop(ptr::from_mut(&mut code).cast(), plan, emitter) };
         Ok(())
     }
 }

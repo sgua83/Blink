@@ -73,3 +73,21 @@ extern "C" u32 operands(Node source, Host host, address context, cfn<u32,address
 struct MutableCallFields { Span first; Span second; u32 call; u32 cleanup; };
 extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fields, address context,
     cfn<void,address,address,u32> visit) on cpu requires nonzero(fields) requires nonzero(visit);
+
+// The native instruction tag and scalar-only fields are written in the final InstKind.
+// The Rust container owner transfers its opaque code blocks into the selected fields.
+const u8 NATIVE_U32=u8(1);
+const u8 NATIVE_BOOL=u8(3);
+const u32 NATIVE_SUBTRACT=5;
+const u32 NATIVE_COMPARE=7;
+struct NativeBlocks {
+    address first;
+    address second;
+    usize bytes;
+    cfn<void,address,address> take;
+};
+void write_local(address output,u32 operation,usize first,usize second) on cpu;
+void write_constant(address output,usize dst,u8 scalar,u64 bits) on cpu;
+void write_binary(address output,usize dst,u32 operation,u8 comparison,usize left,usize right) on cpu;
+extern "C" void write_branch(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take);
+void write_loop(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take);

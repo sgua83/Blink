@@ -6,25 +6,21 @@ pub(super) enum ParentRelease { Handle, StoredHandle, Elements, RefreshElements 
 #[repr(u32)]
 pub(super) enum ElementRelease { Owned, Native }
 
-#[derive(Clone, Copy)]
 #[repr(u32)]
-pub(super) enum LoopSite { Condition, Index }
-
-#[repr(u32)]
-pub(super) enum LoopBinary { Positive, Previous }
+pub(super) enum LoopSite { Cursor, Condition, Index, Advance, Loop }
 
 #[repr(C)]
 pub(super) struct DropLoop { slot: usize, pub(super) index: usize, test: usize, pub(super) index_maximum: u32 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
-pub(super) struct LoopHost {
-    pub(super) start: unsafe extern "C" fn(*mut c_void) -> usize,
-    pub(super) load: unsafe extern "C" fn(*mut c_void, usize) -> usize,
-    pub(super) constant: unsafe extern "C" fn(*mut c_void, u32, LoopSite) -> usize,
-    pub(super) binary: unsafe extern "C" fn(*mut c_void, LoopBinary, usize, usize) -> usize,
-    pub(super) body: unsafe extern "C" fn(*mut c_void),
-    pub(super) advance: unsafe extern "C" fn(*mut c_void, usize, usize),
-    pub(super) finish: unsafe extern "C" fn(*mut c_void, usize),
+pub(super) struct LoopCode {
+    pub(super) output: *mut c_void,
+    pub(super) blocks: crate::ir::dataflow::NativeBlocks,
+    pub(super) slot: unsafe extern "C" fn(*mut c_void) -> usize,
+    pub(super) reg: unsafe extern "C" fn(*mut c_void, crate::ir::Scalar) -> usize,
+    pub(super) emit: unsafe extern "C" fn(*mut c_void, *mut crate::ir::InstKind, LoopSite),
+    pub(super) swap: unsafe extern "C" fn(*mut c_void, *mut Vec<crate::ir::Inst>),
 }
 
 unsafe extern "C" {
@@ -33,9 +29,9 @@ unsafe extern "C" {
     #[link_name = "bootstrap.dataset_drop::element_release"]
     pub(super) fn element_release(model: *const super::application::ElementFacts) -> ElementRelease;
     #[link_name = "bootstrap.dataset_drop::begin_drop_loop"]
-    pub(super) fn begin_drop_loop(context: *mut c_void, maximum: u32, host: LoopHost) -> DropLoop;
+    pub(super) fn begin_drop_loop(context: *mut c_void, maximum: u32, length: usize, code: LoopCode) -> DropLoop;
     #[link_name = "bootstrap.dataset_drop::finish_drop_loop"]
-    pub(super) fn finish_drop_loop(context: *mut c_void, state: DropLoop, host: LoopHost);
+    pub(super) fn finish_drop_loop(context: *mut c_void, state: DropLoop, code: LoopCode);
 }
 
 #[repr(u32)]

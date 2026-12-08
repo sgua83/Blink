@@ -183,3 +183,32 @@ extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fi
     cfn<void,address,address,u32> visit) on cpu requires nonzero(fields) requires nonzero(visit) {
     visit_calls(code,fields,context,visit,0);
 }
+
+struct NativeLocal { u32 tag; usize first; usize second; };
+struct NativeConstant { u32 tag; usize dst; u8 scalar; u64 bits; };
+struct NativeBinary { u32 tag; usize dst; u32 operation; u8 comparison; usize left; usize right; };
+struct NativeBranch { u32 tag; usize test; };
+
+void write_local(address output,u32 operation,usize first,usize second) on cpu {
+    unsafe_position<NativeLocal>(output)=NativeLocal(operation,first,second);
+}
+void write_constant(address output,usize dst,u8 scalar,u64 bits) on cpu {
+    unsafe_position<NativeConstant>(output)=NativeConstant(OP_CONSTANT,dst,scalar,bits);
+}
+void write_binary(address output,usize dst,u32 operation,u8 comparison,usize left,usize right) on cpu {
+    unsafe_position<NativeBinary>(output)=NativeBinary(OP_BINARY,dst,operation,comparison,left,right);
+}
+extern "C" void write_branch(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take) {
+    unsafe_position<NativeBranch>(output)=NativeBranch(OP_BRANCH,test);
+    u64 first=address_bits(output)+16u64;
+    blocks.take(blocks.first,unsafe_address(first));
+    blocks.take(blocks.second,unsafe_address(first+blocks.bytes));
+}
+void write_loop(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take) {
+    unsafe_position<u32>(output)=OP_LOOP_VALUE;
+    u64 first=address_bits(output)+8u64;
+    u64 test_at=first+blocks.bytes;
+    blocks.take(blocks.first,unsafe_address(first));
+    unsafe_position<usize>(unsafe_address(test_at))=test;
+    blocks.take(blocks.second,unsafe_address(test_at+8u64));
+}

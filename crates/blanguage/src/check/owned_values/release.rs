@@ -105,7 +105,7 @@ impl Builder<'_>{
    VariantNeed::Rest=>{unsafe{self.world.call(self.drop_variant(value,index+1,retained,span,drop_dataset)).await}?;}
    VariantNeed::Emit=>{
     let no=std::mem::replace(&mut self.code,std::mem::take(&mut outer));
-    self.code.push(Inst::generated(InstKind::If{condition:unsafe{condition.as_ref().unwrap_unchecked()}.regs[0],yes:std::mem::take(&mut yes),no},unsafe{branch.take().unwrap_unchecked()}));
+    self.code.push(Inst::generated(ir::dataflow::native_branch(unsafe{condition.as_ref().unwrap_unchecked()}.regs[0],std::mem::take(&mut yes),no),unsafe{branch.take().unwrap_unchecked()}));
    }
    VariantNeed::Complete=>return Ok(()),
   }}
