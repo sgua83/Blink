@@ -1,4 +1,6 @@
 module bootstrap.program_description;
+import codec.type_layout;
+import bootstrap.ordered_tree;
 
 void text(ReportSink sink,ReportText value) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,value.data,value.length);
@@ -107,7 +109,7 @@ void subgroup(ReportSink sink,u32 flags) on cpu requires nonzero(sink.append) {
     literal(sink," }\n");
 }
 
-extern "C" void describe_tile_group(ReportSink sink,ReportTileGroup row) on cpu requires nonzero(sink.append) {
+void describe_tile_group(ReportSink sink,ReportTileGroup row) on cpu requires nonzero(sink.append) {
     literal(sink,"    tile_width=");
     number(sink,u64(row.width));
     literal(sink,", shared_values=");
@@ -121,7 +123,7 @@ extern "C" void describe_tile_group(ReportSink sink,ReportTileGroup row) on cpu 
     literal(sink,"\n");
 }
 
-extern "C" void describe_tile(ReportSink sink,ReportTile row) on cpu requires nonzero(sink.append) {
+void describe_tile(ReportSink sink,ReportTile row) on cpu requires nonzero(sink.append) {
     if (row.from_input != 0) {
         literal(sink,"      input ");
         text(sink,row.binding);
@@ -136,12 +138,67 @@ extern "C" void describe_tile(ReportSink sink,ReportTile row) on cpu requires no
     literal(sink,"\n");
 }
 
-extern "C" void describe_program(ReportProgram source,ReportSink sink) on cpu
+const u64 REPORT_TILE_STRIDE = size_of<OrderedNode>() + size_of<u64>();
+
+extern "C" i32 order_report_tile(address left,address right) on cpu {
+    let a = unsafe_position<u64>(left);
+    let b = unsafe_position<u64>(right);
+    return a < b ? i32(-1) : (a > b ? i32(1) : i32(0));
+}
+
+extern "C" void include_report_tile(address owner,u64 tile) on cpu {
+    let found = ordered_tree_seek(owner,REPORT_TILE_STRIDE,address_of(tile),c_function(order_report_tile));
+    if (found.entry == address()) {
+        let entry = ordered_tree_insert_slot(owner,REPORT_TILE_STRIDE,found.parent,found.order);
+        unsafe_position<u64>(entry) = tile;
+    }
+}
+
+u64 report_tile_phases(Span code,Host host) on cpu requires nonzero(host.inspect) {
+    u64 phases = 1u64;
+    u64 index = 0u64;
+    while (index < code.count) {
+        let instruction = host.inspect(node_at(code,index,N_INSTRUCTION));
+        if (instruction.tag == OP_TILE_PUBLISH || instruction.tag == OP_TILE_COLLECTIVE
+            || instruction.tag == OP_TILE_BARRIER) {
+            phases += 1u64;
+        }
+        index += 1u64;
+    }
+    return phases;
+}
+
+void describe_stage_tiles(ReportProgram source,ReportSink sink,Host host,u64 stage,ReportStage row) on cpu
+    requires nonzero(sink.append) requires nonzero(host.inspect)
+    requires nonzero(source.tile_budget) requires nonzero(source.tile) {
+    OrderedTree used = OrderedTree(address(),0u64,0u64,0u64);
+    let owner = address_of(used);
+    let present = tile_uses(row.code,u32(row.tile_count != 0u64),host,owner,c_function(include_report_tile));
+    if (present != 0) {
+        let budget = source.tile_budget(source.context,stage);
+        let scratch = tile_scratch_bytes(budget.width,row.code,row.registers,host);
+        describe_tile_group(sink,ReportTileGroup(used.count,report_tile_phases(row.code,host),
+            budget.bytes + scratch,scratch,budget.width));
+        let cursor = ordered_tree_cursor(owner,REPORT_TILE_STRIDE);
+        address entry = ordered_tree_step(owner,REPORT_TILE_STRIDE,address_of(cursor),0);
+        while (entry != address()) {
+            let tile = unsafe_position<u64>(entry);
+            describe_tile(sink,source.tile(source.context,stage,tile));
+            entry = ordered_tree_step(owner,REPORT_TILE_STRIDE,address_of(cursor),0);
+        }
+    }
+    fact_tree_clear(owner);
+}
+
+extern "C" void describe_program(ReportProgram source,ReportSink sink,IrHost host) on cpu
     requires nonzero(sink.append)
     requires nonzero(source.header) requires nonzero(source.buffer) requires nonzero(source.field)
     requires nonzero(source.uniform) requires nonzero(source.acceleration) requires nonzero(source.texture)
-    requires nonzero(source.relation) requires nonzero(source.stage) requires nonzero(source.operation)
-    requires nonzero(source.tiles) {
+    requires nonzero(source.relation) requires nonzero(source.stage)
+    requires nonzero(source.tile_budget) requires nonzero(source.tile)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
+    requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
+    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     ProgramRow facts = source.header(source.context);
     literal(sink,"program ");
     text(sink,facts.name);
@@ -248,7 +305,7 @@ extern "C" void describe_program(ReportProgram source,ReportSink sink) on cpu
         literal(sink,"  stage ");
         number(sink,index);
         literal(sink,": ");
-        source.operation(source.context,index,sink);
+        write_report(row.operation,address_of(sink),host);
         literal(sink,", domain=");
         text(sink,row.domain);
         literal(sink,", reads=");
@@ -256,7 +313,7 @@ extern "C" void describe_program(ReportProgram source,ReportSink sink) on cpu
         literal(sink,", writes=");
         numbers(sink,row.writes);
         literal(sink,", scalar_values=");
-        number(sink,row.registers);
+        number(sink,row.registers.count);
         literal(sink,", locals=");
         number(sink,row.locals);
         literal(sink,", prefix=");
@@ -264,7 +321,7 @@ extern "C" void describe_program(ReportProgram source,ReportSink sink) on cpu
         literal(sink,", selection=");
         section_index(sink,row.selection,1);
         literal(sink,"\n");
-        source.tiles(source.context,index,sink);
+        describe_stage_tiles(source,sink,host.ir,index,row);
         index += 1u64;
     }
 }

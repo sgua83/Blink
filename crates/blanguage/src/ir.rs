@@ -779,8 +779,6 @@ pub(crate) mod layout {
             parts: std::sync::Arc<[(Scalar, u32)]>,
         });
 }
-#[cfg(feature = "compiler")]
-mod program_description;
 pub(crate) mod properties {
     //! Synchronously borrow the original Ty containers for B layout queries.
     use super::{Scalar, TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty};
@@ -4692,7 +4690,7 @@ impl Program {
     }
     #[cfg(feature = "compiler")]
     pub fn describe(&self) -> String {
-        program_description::describe(self)
+        query::describe_summary(self)
     }
 }
 pub fn align_up(n: u32, a: u32) -> u32 {

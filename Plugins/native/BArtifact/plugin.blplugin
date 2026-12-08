@@ -25,6 +25,18 @@
         {
           "name": "BText",
           "version": "1.0"
+        },
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
         }
       ],
       "inputs": [
@@ -95,7 +107,12 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/bootstrap/program_description.h",
-      "requires": []
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        }
+      ]
     }
   ]
 }
