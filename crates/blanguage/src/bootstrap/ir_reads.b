@@ -235,8 +235,7 @@ void schedule_read_block(address input,address output,address scratch,Span write
     // A child borrows the emptied scheduler after the parent finishes every producer.
     read_finish(output,scratch,host);
     if(tag==OP_BRANCH||tag==OP_LOOP_VALUE||tag==OP_SCOPE){
-     u32 count=tag==OP_SCOPE ? 1 : 2;
-     node=host.children(input,scratch,ReadChildren(tag,count,inst.a,inst.first,inst.second));
+     node=host.children(input,scratch,ReadChildren(tag,inst.a,inst.first,inst.second));
     }
    }
    bool owned=record_read_output(output,node,host.materialize_prefix);
@@ -286,10 +285,20 @@ extern "C" bool place_reads(address input,address pending,Span original,Span wri
  return output.owned;
 }
 
-extern "C" bool place_read_children(address context, address scratch, ReadChildren children,
-    cfn<bool,address,address,u32,Span> place) on cpu requires nonzero(place) {
-    bool first = place(context, scratch, 0, children.first);
-    if (children.count == 1) { return first; }
-    bool second = place(context, scratch, 1, children.second);
-    return first || second;
+extern "C" bool place_read_children(address context,address scratch,ReadChildren children,ReadChildBlocks output) on cpu
+ requires nonzero(output.place) requires nonzero(output.materialize) requires nonzero(output.blocks.take) {
+    NativeBlocks blocks=output.blocks;
+    usize first_offset=children.tag==OP_BRANCH ? 16u64 : 8u64;
+    bool first=output.place(context,scratch,first_offset,children.first,blocks.first);
+    if(children.tag==OP_SCOPE){
+        if(first){write_scope(output.instruction,blocks.first,blocks.take);}
+        return first;
+    }
+    bool second=output.place(context,scratch,16u64+blocks.bytes,children.second,blocks.second);
+    if(!first&&!second){return false;}
+    if(!first){output.materialize(blocks.first,children.first);}
+    if(!second){output.materialize(blocks.second,children.second);}
+    if(children.tag==OP_BRANCH){write_branch(output.instruction,children.test,blocks);}
+    else{write_loop(output.instruction,children.test,blocks);}
+    return true;
 }

@@ -80,6 +80,7 @@ extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fi
 const u8 NATIVE_U32=u8(1);
 const u8 NATIVE_BOOL=u8(3);
 const u8 NATIVE_U64=u8(4);
+const u32 NATIVE_ADD=4;
 const u32 NATIVE_SUBTRACT=5;
 const u32 NATIVE_COMPARE=7;
 const u32 NATIVE_AND=8;
@@ -109,5 +110,11 @@ void write_scope(address output,address body,cfn<void,address,address> take) on 
 void write_local(address output,u32 operation,usize first,usize second) on cpu;
 void write_constant(address output,usize dst,u8 scalar,u64 bits) on cpu;
 void write_binary(address output,usize dst,u32 operation,u8 comparison,usize left,usize right) on cpu;
+void write_unary(address output,usize dst,u8 operation,usize source) on cpu;
+void write_select(address output,usize dst,usize condition,usize yes,usize no) on cpu;
+void write_register(address output,u32 tag,usize reg) on cpu;
+void write_uniform(address output,usize dst,u32 slot) on cpu;
+void write_bound_load(address output,usize dst,usize binding,usize index,u32 word) on cpu;
+void write_bound_store(address output,usize binding,usize index,u32 word,usize value) on cpu;
 extern "C" void write_branch(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take);
 void write_loop(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take);

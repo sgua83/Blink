@@ -601,6 +601,7 @@ pub enum Comparison {
     GreaterEqual,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum UnaryOp {
     FloatNegate,
     SignedNegate,
@@ -736,6 +737,7 @@ impl IntegerDivisionResult {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 pub enum MathOp {
     Abs,
     Floor,
@@ -1209,6 +1211,7 @@ pub struct Append {
     pub values: Vec<(u32, Reg)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum TileOp {
     ReduceSum,
     ScanExclusiveSum,

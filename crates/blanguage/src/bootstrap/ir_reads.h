@@ -4,7 +4,7 @@ import codec.ir_dataflow;
 // The host lends or moves whole instructions. The scheduler owns their order.
 // B reports whether the original block was materialized and writes each output phase end.
 struct ReadPhases { Span ends; usize instructions; usize registers; };
-struct ReadChildren { u32 tag; u32 count; usize test; Span first; Span second; };
+struct ReadChildren { u32 tag; usize test; Span first; Span second; };
 struct ReadHost {
  Host ir;
  // The occupied flag precedes an aligned, movable host Inst payload.
@@ -31,5 +31,11 @@ extern "C" bool place_read_block(address input,address pending,Span original,add
  requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
  requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.append) requires nonzero(host.materialize_prefix);
 
-extern "C" bool place_read_children(address context, address scratch, ReadChildren children,
-    cfn<bool,address,address,u32,Span> place) on cpu requires nonzero(place);
+struct ReadChildBlocks {
+ address instruction;
+ NativeBlocks blocks;
+ cfn<bool,address,address,usize,Span,address> place;
+ cfn<void,address,Span> materialize;
+};
+extern "C" bool place_read_children(address context,address scratch,ReadChildren children,ReadChildBlocks output) on cpu
+ requires nonzero(output.place) requires nonzero(output.materialize) requires nonzero(output.blocks.take);

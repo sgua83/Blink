@@ -50,7 +50,7 @@ struct RangePlacement {
 extern "C" CpuRangeBody prepare_collective_body(CpuRangeInput input, CpuRangePlan plan, address context,
     CpuRangeHost writer, RangePlacement placement) on cpu
     requires nonzero(writer.ir.inspect) requires nonzero(writer.reg) requires nonzero(writer.local)
-    requires nonzero(writer.put) requires nonzero(writer.move_block) requires nonzero(writer.branch)
+    requires nonzero(writer.emit) requires nonzero(writer.move_block) requires nonzero(writer.take)
     requires nonzero(writer.size) requires nonzero(writer.keep_slot) requires nonzero(placement.place);
 
 struct MapEntrySource { address graph; ColorLayout scalar; Span strides; Span written; };

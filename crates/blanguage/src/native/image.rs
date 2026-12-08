@@ -156,6 +156,7 @@ pub struct AbiRange {
 }
 #[cfg(feature = "compiler")]
 #[derive(Clone, Debug)]
+#[repr(C, u32)]
 pub enum AbiRangeKind {
     HiddenResultHome { slot: usize },
     ParameterHome { slot: usize, parameter_index: usize, origin: Option<std::sync::Arc<crate::ir::ParameterOrigin>> },
@@ -176,6 +177,7 @@ pub enum AbiRangeKind {
 }
 #[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug)]
+#[repr(C, u32)]
 pub enum ParallelRangePart {
     Enter { frame_bytes: u32 },
     ScalarBounds,
@@ -203,6 +205,7 @@ pub enum ParallelRangePart {
 }
 #[cfg(feature = "compiler")]
 #[derive(Clone, Copy, Debug)]
+#[repr(C, u32)]
 pub enum TileCollectivePart {
     Setup { input_offset: u32, output_offset: u32, length_offset: u32, plane_stride: u32 },
     Identity { bits: crate::ir::Bits },

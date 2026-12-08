@@ -27,28 +27,59 @@ usize range_local(inout usize end,CpuRangeType type,usize fields,address context
  return slot;
 }
 
+void range_constant(CpuRangeHost host,address output,usize dst,u8 scalar,u64 bits) on cpu requires nonzero(host.emit) {
+ write_constant(host.scratch,dst,scalar,bits);
+ host.emit(output,host.scratch);
+}
+
+void range_local_word(CpuRangeHost host,address output,u32 operation,usize first,usize second) on cpu requires nonzero(host.emit) {
+ write_local(host.scratch,operation,first,second);
+ host.emit(output,host.scratch);
+}
+
+void range_binary(CpuRangeHost host,address output,usize dst,u32 operation,usize left,usize right) on cpu requires nonzero(host.emit) {
+ write_binary(host.scratch,dst,operation,u8(0),left,right);
+ host.emit(output,host.scratch);
+}
+
+void range_load(CpuRangeHost host,address output,usize dst,usize binding,usize index,u32 word) on cpu requires nonzero(host.emit) {
+ write_bound_load(host.scratch,dst,binding,index,word);
+ host.emit(output,host.scratch);
+}
+
+void range_store(CpuRangeHost host,address output,usize value,usize binding,usize index,u32 word) on cpu requires nonzero(host.emit) {
+ write_bound_store(host.scratch,binding,index,word,value);
+ host.emit(output,host.scratch);
+}
+
+void range_branch(CpuRangeHost host,address output,usize test,address yes,address no) on cpu
+ requires nonzero(host.emit) requires nonzero(host.take) {
+ write_branch(host.scratch,test,NativeBlocks(yes,no,host.block_bytes,host.take));
+ host.emit(output,host.scratch);
+}
+
 void range_store_locals(Span values,usize carry,address part,address context,CpuRangeHost host) on cpu
- requires nonzero(host.put) {
+ requires nonzero(host.emit) {
  usize slot=0u64;
  while(slot<values.count) {
-  host.put(context,part,CpuRangeOp::LocalStore,carry+slot,word_at(values,slot),0u64,0);
+  range_local_word(host,part,OP_STORE_LOCAL,carry+slot,word_at(values,slot));
   slot+=1u64;
  }
 }
 
 void range_add_count(usize slot,usize value,address part,address context,CpuRangeHost host) on cpu
- requires nonzero(host.reg) requires nonzero(host.put) {
+ requires nonzero(host.reg) requires nonzero(host.emit) {
  usize before=host.reg(context,CpuRangeType::U32,0u64);
  usize after=host.reg(context,CpuRangeType::U32,0u64);
- host.put(context,part,CpuRangeOp::LocalLoad,before,slot,0u64,0);
- host.put(context,part,CpuRangeOp::Add,after,before,value,0);
- host.put(context,part,CpuRangeOp::LocalStore,slot,after,0u64,0);
+ range_local_word(host,part,OP_LOAD_LOCAL,before,slot);
+ range_binary(host,part,after,NATIVE_ADD,before,value);
+ range_local_word(host,part,OP_STORE_LOCAL,slot,after);
 }
 
 void range_segment_tail(CpuRangeInput input,usize carry,usize index,usize length_slot,
  inout usize local_end,address context,CpuRangeHost host) on cpu
  requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.ir.inspect)
- requires nonzero(host.put) requires nonzero(host.branch) {
+ requires nonzero(host.emit) requires nonzero(host.take) {
  address body=input.blocks.body;
  address yes=input.blocks.yes;
  address no=input.blocks.no;
@@ -56,40 +87,39 @@ void range_segment_tail(CpuRangeInput input,usize carry,usize index,usize length
  usize next=host.reg(context,CpuRangeType::U32,0u64);
  usize length=host.reg(context,CpuRangeType::U32,0u64);
  usize last=host.reg(context,CpuRangeType::Bool,0u64);
- host.put(context,body,CpuRangeOp::Constant,one,1u64,0u64,0);
- host.put(context,body,CpuRangeOp::Add,next,index,one,0);
- host.put(context,body,CpuRangeOp::LocalLoad,length,length_slot,0u64,0);
- host.put(context,body,CpuRangeOp::Equal,last,next,length,0);
+ range_constant(host,body,one,NATIVE_U32,1u64);
+ range_binary(host,body,next,NATIVE_ADD,index,one);
+ range_local_word(host,body,OP_LOAD_LOCAL,length,length_slot);
+ range_binary(host,body,last,NATIVE_COMPARE,next,length);
  usize tail_slot=range_local(local_end,CpuRangeType::Bool,input.values.count,context,host);
  usize is_last=host.reg(context,CpuRangeType::Bool,0u64);
  usize next_head=host.reg(context,CpuRangeType::Bool,0u64);
- host.put(context,yes,CpuRangeOp::Constant,is_last,1u64,0u64,0);
- host.put(context,yes,CpuRangeOp::LocalStore,tail_slot,is_last,0u64,0);
- host.put(context,no,CpuRangeOp::Load,next_head,input.source,next,input.head_word);
- host.put(context,no,CpuRangeOp::LocalStore,tail_slot,next_head,0u64,0);
- host.branch(body,last,yes,no);
+ range_constant(host,yes,is_last,NATIVE_BOOL,1u64);
+ range_local_word(host,yes,OP_STORE_LOCAL,tail_slot,is_last);
+ range_load(host,no,next_head,input.source,next,input.head_word);
+ range_local_word(host,no,OP_STORE_LOCAL,tail_slot,next_head);
+ range_branch(host,body,last,yes,no);
 
  usize tail=host.reg(context,CpuRangeType::Bool,0u64);
- host.put(context,body,CpuRangeOp::LocalLoad,tail,tail_slot,0u64,0);
+ range_local_word(host,body,OP_LOAD_LOCAL,tail,tail_slot);
  usize segments=host.reg(context,CpuRangeType::U32,0u64);
  usize target=host.reg(context,CpuRangeType::U32,0u64);
- host.put(context,yes,CpuRangeOp::LocalLoad,segments,carry+input.values.count+1u64,0u64,0);
- host.put(context,yes,CpuRangeOp::Subtract,target,segments,one,0);
+ range_local_word(host,yes,OP_LOAD_LOCAL,segments,carry+input.values.count+1u64);
+ range_binary(host,yes,target,NATIVE_SUBTRACT,segments,one);
  usize tail_field=0u64;
  while(tail_field<input.values.count) {
   usize value=host.reg(context,CpuRangeType::Value,tail_field);
-  host.put(context,yes,CpuRangeOp::LocalLoad,value,carry+tail_field,0u64,0);
-  host.put(context,yes,CpuRangeOp::Store,value,input.target,target,
-   input.target_word+range_field_offset(input.values,tail_field,host.ir));
+  range_local_word(host,yes,OP_LOAD_LOCAL,value,carry+tail_field);
+  range_store(host,yes,value,input.target,target,input.target_word+range_field_offset(input.values,tail_field,host.ir));
   tail_field+=1u64;
  }
- host.branch(body,tail,yes,no);
+ range_branch(host,body,tail,yes,no);
 }
 
 extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,address context,CpuRangeHost host) on cpu
  requires nonzero(host.ir.inspect)
- requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.put)
- requires nonzero(host.move_block) requires nonzero(host.branch) requires nonzero(host.size)
+ requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.emit)
+ requires nonzero(host.move_block) requires nonzero(host.take) requires nonzero(host.size)
  requires nonzero(host.keep_slot) {
  address body=input.blocks.body;
  address yes=input.blocks.yes;
@@ -121,59 +151,61 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
   host.keep_slot(context,count_slot,true);
  }
  usize private_index=host.reg(context,CpuRangeType::U32,0u64);
- if(apply || finish){host.put(context,body,CpuRangeOp::Constant,private_index,0u64,0u64,0);}
+ if(apply || finish){range_constant(host,body,private_index,NATIVE_U32,0u64);}
  usize length_slot=0u64;
  if(finish) {
   length_slot=range_local(local_end,CpuRangeType::U32,input.values.count,context,host);
   host.keep_slot(context,length_slot,true);
   usize length=host.reg(context,CpuRangeType::U32,0u64);
-  host.put(context,body,CpuRangeOp::Load,length,input.temporary,private_index,payload);
-  host.put(context,body,CpuRangeOp::LocalStore,length_slot,length,0u64,0);
+  range_load(host,body,length,input.temporary,private_index,payload);
+  range_local_word(host,body,OP_STORE_LOCAL,length_slot,length);
  }
  if(apply || finish) {
   usize input_field=0u64;
   while(input_field<input.values.count) {
    usize value=host.reg(context,CpuRangeType::Value,input_field);
-   host.put(context,body,CpuRangeOp::Load,value,input.temporary,private_index,range_field_offset(input.values,input_field,host.ir));
-   host.put(context,body,CpuRangeOp::LocalStore,carry+input_field,value,0u64,0);
+   range_load(host,body,value,input.temporary,private_index,range_field_offset(input.values,input_field,host.ir));
+   range_local_word(host,body,OP_STORE_LOCAL,carry+input_field,value);
    input_field+=1u64;
   }
  }else{
   range_store_locals(input.initial,carry,body,context,host);
   if(history) {
    usize zero=host.reg(context,CpuRangeType::Bool,0u64);
-   host.put(context,body,CpuRangeOp::Constant,zero,0u64,0u64,0);
-   host.put(context,body,CpuRangeOp::LocalStore,flag_slot,zero,0u64,0);
+   range_constant(host,body,zero,NATIVE_BOOL,0u64);
+   range_local_word(host,body,OP_STORE_LOCAL,flag_slot,zero);
   }
  }
  if(counted) {
   usize value=host.reg(context,CpuRangeType::U32,0u64);
   if(finish) {
-   host.put(context,body,CpuRangeOp::Load,value,input.temporary,private_index,payload+4);
+   range_load(host,body,value,input.temporary,private_index,payload+4);
   }else{
-   host.put(context,body,CpuRangeOp::Constant,value,0u64,0u64,0);
+   range_constant(host,body,value,NATIVE_U32,0u64);
   }
-  host.put(context,body,CpuRangeOp::LocalStore,count_slot,value,0u64,0);
+  range_local_word(host,body,OP_STORE_LOCAL,count_slot,value);
  }
  usize initialization_end=host.size(body);
  usize index=host.reg(context,CpuRangeType::U32,0u64);
- host.put(context,body,CpuRangeOp::Index,index,0u64,0u64,0);
+ write_register(host.scratch,OP_INDEX_VALUE,index);
+ host.emit(body,host.scratch);
  usize head=0u64;
  if(has_head) {
   usize raw=host.reg(context,CpuRangeType::Bool,0u64);
-  host.put(context,body,CpuRangeOp::Load,raw,input.source,index,packed ? payload : input.head_word);
+  range_load(host,body,raw,input.source,index,packed ? payload : input.head_word);
   head=raw;
   if(counted && !packed) {
    usize zero=host.reg(context,CpuRangeType::U32,0u64);
    usize first=host.reg(context,CpuRangeType::Bool,0u64);
    head=host.reg(context,CpuRangeType::Bool,0u64);
-   host.put(context,body,CpuRangeOp::Constant,zero,0u64,0u64,0);
-   host.put(context,body,CpuRangeOp::Equal,first,index,zero,0);
-   host.put(context,body,CpuRangeOp::Or,head,raw,first,0);
+   range_constant(host,body,zero,NATIVE_U32,0u64);
+   range_binary(host,body,first,NATIVE_COMPARE,index,zero);
+   range_binary(host,body,head,NATIVE_OR,raw,first);
   }
   if(apply) {
-   host.put(context,yes,CpuRangeOp::Break,0u64,0u64,0u64,0);
-   host.branch(body,head,yes,no);
+   unsafe_position<u32>(host.scratch)=OP_BREAK_VALUE;
+   host.emit(yes,host.scratch);
+   range_branch(host,body,head,yes,no);
   }else if(reset_on_head) {
    usize initial=0u64;
    while(initial<input.initial.count){
@@ -183,25 +215,25 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
    range_store_locals(input.initial,carry,yes,context,host);
    if(history) {
     usize flag=host.reg(context,CpuRangeType::Bool,0u64);
-    host.put(context,yes,CpuRangeOp::Constant,flag,1u64,0u64,0);
-    host.put(context,yes,CpuRangeOp::LocalStore,flag_slot,flag,0u64,0);
+    range_constant(host,yes,flag,NATIVE_BOOL,1u64);
+    range_local_word(host,yes,OP_STORE_LOCAL,flag_slot,flag);
    }
    if(counted) {
     usize before=host.reg(context,CpuRangeType::U32,0u64);
     usize one=host.reg(context,CpuRangeType::U32,0u64);
     usize after=host.reg(context,CpuRangeType::U32,0u64);
-    host.put(context,yes,CpuRangeOp::LocalLoad,before,count_slot,0u64,0);
-    host.put(context,yes,CpuRangeOp::Constant,one,1u64,0u64,0);
-    host.put(context,yes,CpuRangeOp::Add,after,before,one,0);
-    host.put(context,yes,CpuRangeOp::LocalStore,count_slot,after,0u64,0);
+    range_local_word(host,yes,OP_LOAD_LOCAL,before,count_slot);
+    range_constant(host,yes,one,NATIVE_U32,1u64);
+    range_binary(host,yes,after,NATIVE_ADD,before,one);
+    range_local_word(host,yes,OP_STORE_LOCAL,count_slot,after);
    }
-   host.branch(body,head,yes,no);
+   range_branch(host,body,head,yes,no);
   }
  }
 
  usize left_field=0u64;
  while(left_field<input.left.count) {
-  host.put(context,body,CpuRangeOp::LocalLoad,word_at(input.left,left_field),carry+left_field,0u64,0);
+  range_local_word(host,body,OP_LOAD_LOCAL,word_at(input.left,left_field),carry+left_field);
   left_field+=1u64;
  }
  usize source_field=0u64;
@@ -209,43 +241,42 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
   u32 offset=packed ? range_field_offset(input.values,source_field,host.ir)
    : apply ? input.target_word+range_field_offset(input.values,source_field,host.ir)
    : input.source_word+range_field_offset(input.source_values,source_field,host.ir);
-  host.put(context,body,CpuRangeOp::Load,word_at(input.source_registers,source_field),
-   apply ? input.target : input.source,index,offset);
+  range_load(host,body,word_at(input.source_registers,source_field),apply ? input.target : input.source,index,offset);
   source_field+=1u64;
  }
  usize right_count=0u64;
  if(counted && packed) {
   right_count=host.reg(context,CpuRangeType::U32,0u64);
-  host.put(context,body,CpuRangeOp::Load,right_count,input.source,index,payload+4);
+  range_load(host,body,right_count,input.source,index,payload+4);
  }
  host.move_block(body,input.blocks.project);
  if(scan || prefix) {
   usize scan_field=0u64;
   while(scan_field<input.left.count) {
    u32 offset=range_field_offset(input.values,scan_field,host.ir)+(packed ? 0 : input.target_word);
-   host.put(context,body,CpuRangeOp::Store,word_at(input.left,scan_field),input.target,index,offset);
+   range_store(host,body,word_at(input.left,scan_field),input.target,index,offset);
    scan_field+=1u64;
   }
   if(input.pass==CpuRangePass::ScanPrefix && has_head) {
    usize flag=host.reg(context,CpuRangeType::Bool,0u64);
-   host.put(context,body,CpuRangeOp::LocalLoad,flag,flag_slot,0u64,0);
-   host.put(context,body,CpuRangeOp::Store,flag,input.target,index,payload);
+   range_local_word(host,body,OP_LOAD_LOCAL,flag,flag_slot);
+   range_store(host,body,flag,input.target,index,payload);
   }
   if(segment_prefix) {
    usize length=host.reg(context,CpuRangeType::U32,0u64);
    usize segments=host.reg(context,CpuRangeType::U32,0u64);
-   host.put(context,body,CpuRangeOp::Uniform,length,0u64,0u64,0);
-   host.put(context,body,CpuRangeOp::LocalLoad,segments,count_slot,0u64,0);
-   host.put(context,body,CpuRangeOp::Store,length,input.target,index,payload);
-   host.put(context,body,CpuRangeOp::Store,segments,input.target,index,payload+4);
+   write_uniform(host.scratch,length,0);
+ host.emit(body,host.scratch);
+   range_local_word(host,body,OP_LOAD_LOCAL,segments,count_slot);
+   range_store(host,body,length,input.target,index,payload);
+   range_store(host,body,segments,input.target,index,payload+4);
   }
  }
  address combine=input.blocks.combine;
  if(apply) {
   usize result_field=0u64;
   while(result_field<input.result.count) {
-   host.put(context,combine,CpuRangeOp::Store,word_at(input.result,result_field),input.target,
-    index,input.target_word+range_field_offset(input.values,result_field,host.ir));
+   range_store(host,combine,word_at(input.result,result_field),input.target,index,input.target_word+range_field_offset(input.values,result_field,host.ir));
    result_field+=1u64;
   }
  }else{
@@ -255,10 +286,10 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
   range_store_locals(input.projected,carry,yes,context,host);
   if(history) {
    usize flag=host.reg(context,CpuRangeType::Bool,0u64);
-   host.put(context,yes,CpuRangeOp::Constant,flag,1u64,0u64,0);
-   host.put(context,yes,CpuRangeOp::LocalStore,flag_slot,flag,0u64,0);
+   range_constant(host,yes,flag,NATIVE_BOOL,1u64);
+   range_local_word(host,yes,OP_STORE_LOCAL,flag_slot,flag);
   }
-  host.branch(body,head,yes,combine);
+  range_branch(host,body,head,yes,combine);
  }else{
   host.move_block(body,combine);
  }
@@ -268,9 +299,9 @@ extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,add
  if(segment_prefix) {
   usize zero=host.reg(context,CpuRangeType::U32,0u64);
   usize total=host.reg(context,CpuRangeType::U32,0u64);
-  host.put(context,body,CpuRangeOp::Constant,zero,0u64,0u64,0);
-  host.put(context,body,CpuRangeOp::LocalLoad,total,count_slot,0u64,0);
-  host.put(context,body,CpuRangeOp::Store,total,input.count_binding,zero,input.count_word);
+  range_constant(host,body,zero,NATIVE_U32,0u64);
+  range_local_word(host,body,OP_LOAD_LOCAL,total,count_slot);
+  range_store(host,body,total,input.count_binding,zero,input.count_word);
  }
  return CpuRangeBody(array<usize,2>(initialization_end,loop_end),carry,u32(apply && has_head));
 }

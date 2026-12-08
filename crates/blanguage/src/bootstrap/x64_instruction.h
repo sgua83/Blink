@@ -420,34 +420,23 @@ enum SampleBlock:u32 {
 };
 struct SampleOpcode { u32 tag; u32 operation; };
 struct SampleRegisters { array<u64,4> values; };
-struct SampleRead {
-    SampleOpcode opcode;
-    u32 dimensions;
-    u64 level;
-    u64 dst;
-    SampleRegisters coordinate;
-    SampleRegisters result;
-};
-struct SampleInstruction {
-    SampleOpcode opcode;
-    u64 dst;
-    u64 a;
-    u64 b;
-    u64 c;
-    u8 scalar;
-};
 struct SampleHost {
     address context;
     Span blocks;
+    address scratch;
+    usize block_bytes;
+    usize texture_bytes;
+    usize register_bytes;
     cfn<void,address,u8> register;
-    cfn<void,address,address,SampleInstruction> instruction;
-    cfn<void,address,address,SampleRead> read_texture;
+    cfn<void,address,address,address> emit;
+    cfn<void,address,address> texture;
+    cfn<void,address,address,usize> copy_registers;
     cfn<void,address,address> append;
-    cfn<void,address,address,address,address,u64> branch;
+    cfn<void,address,address> take;
 };
 extern "C" u64 texture_sample_ir(Span coordinate, u64 lod, Span result, u64 first_register, SampleHost storage) on cpu
-    requires nonzero(storage.register) requires nonzero(storage.instruction) requires nonzero(storage.read_texture)
-    requires nonzero(storage.append) requires nonzero(storage.branch);
+    requires nonzero(storage.register) requires nonzero(storage.emit) requires nonzero(storage.texture)
+    requires nonzero(storage.copy_registers) requires nonzero(storage.append) requires nonzero(storage.take);
 
 struct NativeCodeBuffer { address image; u64 end; };
 
@@ -507,12 +496,11 @@ enum ParallelRangeKind:u32 {
     TilePrivatePointer=16; TilePrivate=17; TilePublishPointer=18; TilePublishLoad=19;
     TilePublishShift=20; TilePublishStore=21; TileCollective=22;
 };
-struct ParallelMachineRange { array<u64,9> values; ParallelRangeKind kind; u32 collective; };
 struct TileBodyHost {
     Span reads;
     Span private_slots;
     u32 stack_end;
-    cfn<void,address,u64,u64,ParallelMachineRange> observe;
+    cfn<void,address,u64,u64,address> observe;
 };
 
 // Reduction body capacity is 256 bytes.
@@ -699,15 +687,15 @@ struct ScalarBodyHost {
     Span textures;
     usize buffer_count;
 };
-enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ResultAddress=3;
-    ScratchSave=4; FrameAllocate=5; NonvolatileSave=6; IntegerResult=7; FloatResult=8;
-    IndirectResult=9; SuccessStatus=10; NonvolatileRestore=11; FrameRelease=12;
-    ScratchRestore=13; FunctionReturn=14; };
-struct FunctionRange { u64 start; u64 end; u64 index; u64 position; FunctionRangeKind kind; };
+enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ScratchSave=3;
+    ScratchRestore=4; FrameAllocate=5; FrameRelease=6; NonvolatileSave=7; NonvolatileRestore=8;
+    ResultAddress=9; IndirectResult=10; FloatResult=11; IntegerResult=12; SuccessStatus=13; FunctionReturn=14; };
 struct FunctionHost {
     Host ir;
     cfn<Node,address,u64> ensures memory(read) parameter;
-    cfn<void,address,FunctionRange> publish;
+    address range;
+    cfn<void,address,u64,address> parameter_origin;
+    cfn<void,address,u64,u64,address> publish;
 };
 
 
@@ -725,7 +713,7 @@ struct FunctionCode { u64 stack; u32 oversized; u32 status; };
 
 extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input, FunctionHost abi, RangeFrameHost storage, ScalarBodyHost scalar) on cpu
     requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter)
-    requires nonzero(abi.publish)
+    requires nonzero(abi.parameter_origin) requires nonzero(abi.publish)
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)

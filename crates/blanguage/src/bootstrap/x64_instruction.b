@@ -3131,9 +3131,20 @@ u64 move_reference_parameter(u64 start, u32 home, Span registers, AbiOperands op
     return cursor;
 }
 
+struct NativeFunctionRange { FunctionRangeKind kind; u64 position; u64 index; };
+
+void publish_function_range(address context, FunctionHost host, u64 start, u64 end, u64 index, u64 position, FunctionRangeKind kind) on cpu
+    requires nonzero(host.parameter_origin) requires nonzero(host.publish) {
+    unsafe_position<NativeFunctionRange>(host.range)=NativeFunctionRange(kind,position,index);
+    if(kind==FunctionRangeKind::Home||kind==FunctionRangeKind::Input){
+        host.parameter_origin(context,index,unsafe_address(address_bits(host.range)+size_of<NativeFunctionRange>()));
+    }
+    host.publish(context,start,end,host.range);
+}
+
 u64 move_function_parameter(address context, u64 index, u64 slot, u64 home, inout u64 first,
     AbiType abi, Span inputs, AbiOperands operands, FunctionHost host,
-    u64 image, u64 start) on cpu requires nonzero(host.publish) {
+    u64 image, u64 start) on cpu requires nonzero(host.parameter_origin) requires nonzero(host.publish) {
     usize count = abi.value ? abi.components.count : usize(2);
     Span registers = Span(unsafe_address(address_bits(inputs.data) + first * u64(inputs.stride)), count, inputs.stride);
     u32 argument_home = u32(home + abi_slot_home(0u64, slot));
@@ -3146,20 +3157,20 @@ u64 move_function_parameter(address context, u64 index, u64 slot, u64 home, inou
     } else {
         cursor = move_reference_parameter(image + start, argument_home, registers, operands) - image;
     }
-    host.publish(context, FunctionRange(start, cursor, index, slot, FunctionRangeKind::Input));
+    publish_function_range(context, host, start, cursor, index, slot, FunctionRangeKind::Input);
     first += u64(count);
     return cursor;
 }
 
 FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
     u32 flags, FrameOutput output, FrameSaveLayout storage, Span inputs, AbiOperands operands, FunctionHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.publish) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.parameter_origin) requires nonzero(host.publish) {
     u64 image = address_bits(output.code);
     u64 cursor = 0u64;
     bool hidden = frame.result_location == ResultLocation::Indirect;
     if (hidden) {
         cursor = argument_register(u8(0), 0, true, output.code);
-        host.publish(context, FunctionRange(0u64, cursor, 0u64, 0u64, FunctionRangeKind::HiddenHome));
+        publish_function_range(context, host, 0u64, cursor, 0u64, 0u64, FunctionRangeKind::HiddenHome);
     }
     u64 first_slot = hidden ? 1u64 : 0u64;
     HomeParameter empty = HomeParameter(0u64, abi_type(Node(address(), 0), host.ir));
@@ -3171,7 +3182,7 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
         if (abi_has_slot(abi)) {
             homes[u32(slot)] = HomeParameter(index, abi);
             u64 end = cursor + argument_register(u8(slot), abi_float_width(abi.name), true, unsafe_address(image + cursor));
-            host.publish(context, FunctionRange(cursor, end, index, slot, FunctionRangeKind::Home));
+            publish_function_range(context, host, cursor, end, index, slot, FunctionRangeKind::Home);
             cursor = end;
             slot += 1u64;
         }
@@ -3179,16 +3190,16 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
     }
     FramePrologue saved = function_frame_prologue(u32(frame.bytes), (flags & 2) != 0, cursor, output, storage);
     if (saved.push_end != cursor) {
-        host.publish(context, FunctionRange(cursor, saved.push_end, 0u64, 0u64, FunctionRangeKind::ScratchSave));
+        publish_function_range(context, host, cursor, saved.push_end, 0u64, 0u64, FunctionRangeKind::ScratchSave);
     }
-    host.publish(context, FunctionRange(saved.push_end, saved.allocate_end, 0u64, frame.bytes, FunctionRangeKind::FrameAllocate));
-    host.publish(context, FunctionRange(saved.allocate_end, saved.end, 0u64, 0u64, FunctionRangeKind::NonvolatileSave));
+    publish_function_range(context, host, saved.push_end, saved.allocate_end, 0u64, frame.bytes, FunctionRangeKind::FrameAllocate);
+    publish_function_range(context, host, saved.allocate_end, saved.end, 0u64, 0u64, FunctionRangeKind::NonvolatileSave);
     cursor = saved.end;
     if (hidden) {
         MoveEncoding address_save = copy_scalar_move(abi_call_home(frame.result), abi_call_home(frame.home),
             8, false, unsafe_address(image + cursor));
         u64 end = cursor + address_save.length;
-        host.publish(context, FunctionRange(cursor, end, 0u64, frame.result, FunctionRangeKind::ResultAddress));
+        publish_function_range(context, host, cursor, end, 0u64, frame.result, FunctionRangeKind::ResultAddress);
         cursor = end;
     }
     u64 value = 0u64;
@@ -3240,7 +3251,7 @@ FunctionReturn function_result(FunctionFrame frame, u32 flags, AbiValue value,
 
 extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input, FunctionHost abi, RangeFrameHost storage, ScalarBodyHost scalar) on cpu
     requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter)
-    requires nonzero(abi.publish)
+    requires nonzero(abi.parameter_origin) requires nonzero(abi.publish)
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
@@ -3273,31 +3284,31 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     u64 result_end = buffer.end + result.length;
     scalar.commit(input.emitter, result_end);
     if (frame.result_location == ResultLocation::Integer) {
-        abi.publish(context, FunctionRange(buffer.end, value_end, 0u64, 0u64, FunctionRangeKind::IntegerResult));
+        publish_function_range(context, abi, buffer.end, value_end, 0u64, 0u64, FunctionRangeKind::IntegerResult);
     } else if (frame.result_location == ResultLocation::Float) {
-        abi.publish(context, FunctionRange(buffer.end, value_end, 0u64, 0u64, FunctionRangeKind::FloatResult));
+        publish_function_range(context, abi, buffer.end, value_end, 0u64, 0u64, FunctionRangeKind::FloatResult);
     } else if (frame.result_location == ResultLocation::Indirect) {
-        abi.publish(context, FunctionRange(buffer.end, value_end, 0u64, frame.result, FunctionRangeKind::IndirectResult));
+        publish_function_range(context, abi, buffer.end, value_end, 0u64, frame.result, FunctionRangeKind::IndirectResult);
     }
     if (result.literal_field != 0u64) {
         register_literal(unsafe_position<LiteralUses>(scalar.literals), buffer.end + result.literal_field, result.literal, false);
     }
     if ((input.flags & 1) != 0) {
-        abi.publish(context, FunctionRange(value_end, result_end, 0u64, 0u64, FunctionRangeKind::SuccessStatus));
+        publish_function_range(context, abi, value_end, result_end, 0u64, 0u64, FunctionRangeKind::SuccessStatus);
     }
 
     NativeCodeBuffer exiting = scalar.reserve(input.emitter, 10u64 + 9u64 * input.storage.count);
     FunctionEpilogue tail = function_epilogue(u32(frame.bytes), (input.flags & 2) >> 1,
         input.storage.saved, exiting.image, exiting.end, exits);
     scalar.commit(input.emitter, tail.end);
-    abi.publish(context, FunctionRange(exiting.end, tail.saved_end, 0u64, 0u64, FunctionRangeKind::NonvolatileRestore));
+    publish_function_range(context, abi, exiting.end, tail.saved_end, 0u64, 0u64, FunctionRangeKind::NonvolatileRestore);
     if (tail.frame_end != tail.saved_end) {
-        abi.publish(context, FunctionRange(tail.saved_end, tail.frame_end, 0u64, frame.bytes, FunctionRangeKind::FrameRelease));
+        publish_function_range(context, abi, tail.saved_end, tail.frame_end, 0u64, frame.bytes, FunctionRangeKind::FrameRelease);
     }
     if (tail.scratch_end != tail.frame_end) {
-        abi.publish(context, FunctionRange(tail.frame_end, tail.scratch_end, 0u64, 0u64, FunctionRangeKind::ScratchRestore));
+        publish_function_range(context, abi, tail.frame_end, tail.scratch_end, 0u64, 0u64, FunctionRangeKind::ScratchRestore);
     }
-    abi.publish(context, FunctionRange(tail.scratch_end, tail.end, 0u64, 0u64, FunctionRangeKind::FunctionReturn));
+    publish_function_range(context, abi, tail.scratch_end, tail.end, 0u64, 0u64, FunctionRangeKind::FunctionReturn);
     return FunctionCode(frame.stack, 0, 0);
 }
 
@@ -4542,39 +4553,69 @@ u64 sample_register(SampleBuilder host, BuiltinScalar scalar) on cpu requires no
     return dst;
 }
 
+void sample_instruction(SampleHost host, address output, SampleOpcode opcode, u8 scalar, u64 dst, u64 a, u64 b, u64 c) on cpu
+    requires nonzero(host.emit) requires nonzero(host.texture) requires nonzero(host.copy_registers) {
+    address raw = host.scratch;
+    if (opcode.tag == OP_CONSTANT) {
+        write_constant(raw, dst, scalar, a);
+    } else if (opcode.tag == OP_UNARY) {
+        write_unary(raw, dst, u8(opcode.operation), a);
+    } else if (opcode.tag == OP_BINARY) {
+        u32 op = opcode.operation;
+        if (op < 7) { write_binary(raw, dst, op, u8(0), a, b); }
+        else if (op <= 12) { write_binary(raw, dst, NATIVE_COMPARE, u8(op - 7), a, b); }
+        else { write_binary(raw, dst, op - 5, u8(0), a, b); }
+    } else if (opcode.tag == OP_CAST) {
+        write_local(raw, OP_CAST, dst, a);
+    } else if (opcode.tag == OP_SELECT_VALUE) {
+        write_select(raw, dst, a, b, c);
+    } else {
+        write_register(raw, opcode.tag, dst);
+        u64 data = address_bits(raw) + 16u64;
+        if (opcode.tag == OP_MATH) {
+            unsafe_position<u8>(unsafe_address(data)) = u8(opcode.operation);
+            array<u64,2> args = array<u64,2>(a,b);
+            host.copy_registers(unsafe_address(data + 8u64), address_of(args), 2u64);
+        } else {
+            host.texture(host.context, unsafe_address(data));
+        }
+    }
+    host.emit(host.context, output, raw);
+}
+
 u64 color_emit(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 a, u64 b, u64 c) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     u64 dst = sample_register(host, scalar);
     address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
-    host.storage.instruction(host.storage.context, output, SampleInstruction(opcode, dst, a, b, c, u8(u32(scalar))));
+    sample_instruction(host.storage, output, opcode, u8(u32(scalar)), dst, a, b, c);
     return dst;
 }
 
 u64 color_op(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 a, u64 b) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     return color_emit(host, opcode, scalar, a, b, 0u64);
 }
 
 void color_write(SampleBuilder host, SampleOpcode opcode, BuiltinScalar scalar, u64 dst, u64 source) on cpu
-    requires nonzero(host.storage.instruction) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) {
     address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
-    host.storage.instruction(host.storage.context, output, SampleInstruction(opcode, dst, source, 0u64, 0u64, u8(u32(scalar))));
+    sample_instruction(host.storage, output, opcode, u8(u32(scalar)), dst, source, 0u64, 0u64);
 }
 
-u64 color_word(SampleBuilder host, u32 bits) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+u64 color_word(SampleBuilder host, u32 bits) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     return color_op(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::U32, u64(bits), 0u64);
 }
 
-u64 color_float(SampleBuilder host, f32 value) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+u64 color_float(SampleBuilder host, f32 value) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     return color_op(host, SampleOpcode(OP_CONSTANT, 0), BuiltinScalar::F32, u64(bitcast_u32(value)), 0u64);
 }
 
 u64 color_select(SampleBuilder host, u64 condition, u64 yes, u64 no, BuiltinScalar scalar) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     return color_emit(host, SampleOpcode(OP_SELECT_VALUE, 0), scalar, condition, yes, no);
 }
 
-u64 color_srgb(SampleBuilder host, u64 value) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+u64 color_srgb(SampleBuilder host, u64 value) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     u64 threshold = color_float(host, 0.04045);
     u64 low = color_op(host, SampleOpcode(OP_BINARY, 11), BuiltinScalar::Bool, value, threshold);
     u64 divisor = color_float(host, 12.92);
@@ -4589,7 +4630,7 @@ u64 color_srgb(SampleBuilder host, u64 value) on cpu requires nonzero(host.stora
 }
 
 u64 color_unsigned_float(SampleBuilder host, u64 value, u32 mantissa_bits, u32 mask) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     u64 shift = color_word(host, mantissa_bits);
     u64 exponent = color_op(host, SampleOpcode(OP_BINARY, 17), BuiltinScalar::U32, value, shift);
     u64 fraction = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, value, color_word(host, mask));
@@ -4610,7 +4651,7 @@ u64 color_unsigned_float(SampleBuilder host, u64 value, u32 mantissa_bits, u32 m
     return color_select(host, tiny, subnormal, converted, BuiltinScalar::F32);
 }
 
-u64 color_binary16(SampleBuilder host, u64 raw) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+u64 color_binary16(SampleBuilder host, u64 raw) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     u64 fraction = color_op(host, SampleOpcode(OP_BINARY, 13), BuiltinScalar::U32, raw, color_word(host, 0x7fff));
     u64 magnitude = color_unsigned_float(host, fraction, 10, 0x3ff);
     u64 bits = color_op(host, SampleOpcode(OP_UNARY, 5), BuiltinScalar::U32, magnitude, 0u64);
@@ -4625,7 +4666,7 @@ u64 color_result(address result, u32 channel) on cpu {
 }
 
 void texture_color(TextureColor format, u64 raw, address result, SampleBuilder host) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     if (format == TextureColor::Srgb) {
         for (channel in 0..3) {
             u64 dst = color_result(result, channel);
@@ -4693,26 +4734,55 @@ void sample_append(SampleBuilder host, SampleBlock source) on cpu requires nonze
     host.storage.append(output, sample_target(host, source));
 }
 
-void sample_branch(SampleBuilder host, u64 test, SampleBlock yes, SampleBlock no) on cpu requires nonzero(host.storage.branch) {
+void sample_branch(SampleBuilder host, u64 test, SampleBlock yes, SampleBlock no) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.take) {
     address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
-    host.storage.branch(host.storage.context, output, sample_target(host, yes), sample_target(host, no), test);
+    SampleHost storage = host.storage;
+    write_branch(storage.scratch,test,NativeBlocks(sample_target(host,yes),sample_target(host,no),storage.block_bytes,storage.take));
+    storage.emit(storage.context,output,storage.scratch);
 }
 
 u64 sample_read_at(SampleBuilder host, SampleOpcode opcode, u32 dimensions, u64 level,
     SampleRegisters coordinate, SampleRegisters result) on cpu
-    requires nonzero(host.storage.read_texture) requires nonzero(host.storage.register) {
-    u64 dst = opcode.tag == OP_TEXTURE_READ ? sample_register(host, BuiltinScalar::U32) : 0u64;
-    address output = sample_target(host, unsafe_position<SampleCursor>(host.cursor).block);
-    host.storage.read_texture(host.storage.context, output, SampleRead(opcode, dimensions, level, dst, coordinate, result));
+    requires nonzero(host.storage.register) requires nonzero(host.storage.emit)
+    requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) {
+    SampleHost storage = host.storage;
+    address raw = storage.scratch;
+    u64 data = address_bits(raw) + 8u64;
+    u64 dst = 0u64;
+    unsafe_position<u32>(raw) = opcode.tag;
+    if (opcode.tag == OP_TEXTURE_SIZE) {
+        storage.copy_registers(unsafe_address(data),address_of(result),u64(dimensions));
+        data += storage.register_bytes;
+        storage.texture(storage.context,unsafe_address(data));
+        unsafe_position<u64>(unsafe_address(data + storage.texture_bytes)) = level;
+    } else {
+        if (opcode.tag == OP_TEXTURE_READ) {
+            dst = sample_register(host,BuiltinScalar::U32);
+            unsafe_position<u64>(unsafe_address(data)) = dst;
+            data += 8u64;
+        } else {
+            unsafe_position<SampleRegisters>(unsafe_address(data)) = result;
+            data += size_of<SampleRegisters>();
+        }
+        storage.texture(storage.context,unsafe_address(data));
+        data += storage.texture_bytes;
+        storage.copy_registers(unsafe_address(data),address_of(coordinate),u64(dimensions));
+        data += storage.register_bytes;
+        unsafe_position<u64>(unsafe_address(data)) = level;
+        if (opcode.tag == OP_TEXTURE_READ) {
+            unsafe_position<u8>(unsafe_address(data + 8u64)) = u8(opcode.operation);
+        }
+    }
+    storage.emit(storage.context,sample_target(host,unsafe_position<SampleCursor>(host.cursor).block),raw);
     return dst;
 }
 
-u64 sample_equal(SampleBuilder host, u64 value, u32 tag) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+u64 sample_equal(SampleBuilder host, u64 value, u32 tag) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     return color_op(host, SampleOpcode(OP_BINARY, 7), BuiltinScalar::Bool, value, color_word(host, tag));
 }
 
 SampleRegisters sample_texel(SampleBuilder host, SampleRegisters coordinate, u32 dimensions, u64 level, u64 format) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) requires nonzero(host.storage.read_texture) requires nonzero(host.storage.append) requires nonzero(host.storage.branch) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) requires nonzero(host.storage.append) requires nonzero(host.storage.take) {
     u64 r = sample_register(host, BuiltinScalar::F32);
     u64 g = sample_register(host, BuiltinScalar::F32);
     u64 b = sample_register(host, BuiltinScalar::F32);
@@ -4768,13 +4838,13 @@ SampleRegisters sample_texel(SampleBuilder host, SampleRegisters coordinate, u32
 struct SampleAxis { u64 first; u64 next; u64 weight; };
 struct SampleConstants { u64 one; u64 zero_i; u64 zero_u; u64 zero; u64 half; };
 
-u64 sample_min_index(SampleBuilder host, BuiltinScalar scalar, u64 a, u64 b) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+u64 sample_min_index(SampleBuilder host, BuiltinScalar scalar, u64 a, u64 b) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     u64 test = color_op(host, SampleOpcode(OP_BINARY, 9), BuiltinScalar::Bool, a, b);
     return color_select(host, test, a, b, scalar);
 }
 
 SampleAxis sample_axis(SampleBuilder host, SampleConstants k, u64 coordinate, u64 dimension, u64 address_mode, u32 bit) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     // Integer texel addressing stays in 64 bits even when the normalized
     // coordinate or the converted dimension rounds at an edge.
     u64 size = color_op(host, SampleOpcode(OP_CAST, 0), BuiltinScalar::I64, dimension, 0u64);
@@ -4814,14 +4884,14 @@ SampleAxis sample_axis(SampleBuilder host, SampleConstants k, u64 coordinate, u6
     return SampleAxis(first, next, amount);
 }
 
-u64 sample_lerp(SampleBuilder host, u64 a, u64 b, u64 weight) on cpu requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+u64 sample_lerp(SampleBuilder host, u64 a, u64 b, u64 weight) on cpu requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     u64 difference = color_op(host, SampleOpcode(OP_BINARY, 1), BuiltinScalar::F32, b, a);
     u64 scaled = color_op(host, SampleOpcode(OP_BINARY, 2), BuiltinScalar::F32, difference, weight);
     return color_op(host, SampleOpcode(OP_BINARY, 0), BuiltinScalar::F32, a, scaled);
 }
 
 SampleRegisters sample_blend(SampleBuilder host, read SampleRegisters a, read SampleRegisters b, u64 weight) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) {
     SampleRegisters result = sample_values(0u64, 0u64, 0u64, 0u64);
     for (channel in 0..4) {
         result.values[channel] = sample_lerp(host, a.values[channel], b.values[channel], weight);
@@ -4830,7 +4900,7 @@ SampleRegisters sample_blend(SampleBuilder host, read SampleRegisters a, read Sa
 }
 
 SampleRegisters sample_level(SampleBuilder host, read SampleRegisters coordinate, u32 dimensions, u64 level, u64 address_mode, u64 format) on cpu
-    requires nonzero(host.storage.instruction) requires nonzero(host.storage.register) requires nonzero(host.storage.read_texture) requires nonzero(host.storage.append) requires nonzero(host.storage.branch) {
+    requires nonzero(host.storage.emit) requires nonzero(host.storage.texture) requires nonzero(host.storage.copy_registers) requires nonzero(host.storage.register) requires nonzero(host.storage.append) requires nonzero(host.storage.take) {
     bool volume = dimensions == 3;
     u64 width = sample_register(host, BuiltinScalar::U32);
     u64 height = sample_register(host, BuiltinScalar::U32);
@@ -4873,8 +4943,8 @@ SampleRegisters sample_level(SampleBuilder host, read SampleRegisters coordinate
 }
 
 extern "C" u64 texture_sample_ir(Span coordinate, u64 lod, Span result, u64 first_register, SampleHost storage) on cpu
-    requires nonzero(storage.register) requires nonzero(storage.instruction) requires nonzero(storage.read_texture)
-    requires nonzero(storage.append) requires nonzero(storage.branch) {
+    requires nonzero(storage.register) requires nonzero(storage.emit) requires nonzero(storage.texture) requires nonzero(storage.copy_registers)
+    requires nonzero(storage.append) requires nonzero(storage.take) {
     u32 dimensions = u32(coordinate.count);
     SampleCursor cursor = SampleCursor(first_register, SampleBlock::Output);
     SampleBuilder host = SampleBuilder(storage, address_of(cursor));
@@ -5042,35 +5112,41 @@ u32 tile_publication_offset(usize tile, u32 word, Span reads, Span placed) on cp
     return slot + word % 4;
 }
 
+// The x64 ABI uses a u32 tag followed by the eight-byte-aligned variant payload.
+struct ParallelMachineRange { ParallelRangeKind kind; array<u64,7> payload; };
+
 ParallelMachineRange parallel_machine_range(ParallelRangeKind kind) on cpu {
-    return ParallelMachineRange(array<u64,9>(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64),kind,0);
+    return ParallelMachineRange(kind,array<u64,7>(0u64,0u64,0u64,0u64,0u64,0u64,0u64));
 }
 
 void observe_tile_publish(address context,TileBodyHost host,usize tile,u64 start,u64 value_start,
     TilePublishCode code,u32 word,usize value,u8 scalar,u32 size,u32 low,u32 high) on cpu
     requires nonzero(host.observe) {
     ParallelMachineRange row=parallel_machine_range(ParallelRangeKind::TilePublishPointer);
-    row.values[0]=tile;
-    if(start!=value_start){host.observe(context,start,value_start,row);}
+    address range=address_of(row);
+    row.payload[0]=tile;
+    row.payload[1]=u64(word);
+    row.payload[2]=value;
+    row.payload[3]=u64(scalar);
+    if(start!=value_start){host.observe(context,start,value_start,range);}
     row.kind=ParallelRangeKind::TilePublishLoad;
-    row.values[1]=u64(word);row.values[2]=value;row.values[3]=u64(scalar);
     let value_end=value_start+code.value_end;
     let high_start=value_start+code.high_start;
     let high_store=value_start+code.high_store;
     let end=value_start+code.length;
-    host.observe(context,value_start,value_end,row);
+    host.observe(context,value_start,value_end,range);
     if(value_end!=high_start){
         row.kind=ParallelRangeKind::TilePublishStore;
-        row.values[5]=u64(low);row.values[6]=u64(min(4,size));
-        host.observe(context,value_end,high_start,row);
+        row.payload[4]=u64(low)|(u64(min(4,size))<<32);
+        host.observe(context,value_end,high_start,range);
     }
     if(high_store!=end){
         row.kind=ParallelRangeKind::TilePublishShift;
-        row.values[4]=1u64;
-        host.observe(context,high_start,high_store,row);
+        row.payload[3]=u64(scalar)|(1u64<<32);
+        host.observe(context,high_start,high_store,range);
         row.kind=ParallelRangeKind::TilePublishStore;
-        row.values[5]=u64(high);row.values[6]=4u64;
-        host.observe(context,high_store,end,row);
+        row.payload[4]=u64(high)|(4u64<<32);
+        host.observe(context,high_store,end,range);
     }
 }
 
@@ -5087,27 +5163,30 @@ void observe_tile_collective(address context,TileBodyHost host,usize tile,u64 st
     TileCollectiveCode code,TileCollectiveField field,TileCollectiveInput input,u8 scalar,
     ReductionOperator operation,bool exclusive) on cpu requires nonzero(host.observe) {
     ParallelMachineRange row=parallel_machine_range(ParallelRangeKind::TileCollective);
-    row.values[0]=tile;row.values[1]=u64(field.word);row.values[2]=field.result;
-    row.values[3]=u64(scalar);row.values[4]=tile_abi_operation(operation,exclusive);
-    row.values[5]=u64(input.offset);row.values[6]=u64(field.output_offset);
-    row.values[7]=u64(layout.length_offset);row.values[8]=u64(layout.plane_stride);
+    row.payload[0]=tile;
+    row.payload[1]=u64(field.word);
+    row.payload[2]=field.result;
+    row.payload[3]=u64(scalar)|(tile_abi_operation(operation,exclusive)<<8);
+    row.payload[5]=u64(input.offset)|(u64(field.output_offset)<<32);
+    row.payload[6]=u64(layout.length_offset)|(u64(layout.plane_stride)<<32);
+    address range=address_of(row);
     let identity=start+code.identity_start;
     let loop_start=start+code.loop_start;
     let accumulate=start+code.accumulate_start;
     let fill=start+code.fill_start;
     let end=start+code.length;
-    host.observe(context,start,identity,row);
-    row.collective=1;row.values[5]=field.identity;
-    host.observe(context,identity,loop_start,row);
+    host.observe(context,start,identity,range);
+    row.payload[4]=1u64;row.payload[5]=field.identity;
+    host.observe(context,identity,loop_start,range);
     if(loop_start!=accumulate){
-        row.collective=2;
-        host.observe(context,loop_start,accumulate,row);
+        row.payload[4]=2u64;
+        host.observe(context,loop_start,accumulate,range);
     }
-    row.collective=3;row.values[5]=u64(input.high_delta);row.values[6]=loop_start;
-    host.observe(context,accumulate,fill,row);
+    row.payload[4]=3u64;row.payload[5]=u64(input.high_delta);row.payload[6]=loop_start;
+    host.observe(context,accumulate,fill,range);
     if(fill!=end){
-        row.collective=4;row.values[5]=u64(layout.length_offset);row.values[6]=start+code.fill_loop_start;
-        host.observe(context,fill,end,row);
+        row.payload[4]=4u64;row.payload[5]=u64(layout.length_offset);row.payload[6]=start+code.fill_loop_start;
+        host.observe(context,fill,end,range);
     }
 }
 
@@ -6653,16 +6732,17 @@ void map_range_detail(MapRangeHost host, u64 start, u64 end, usize index, u32 va
     ParallelMachineRange row=parallel_machine_range(kind);
     if(kind==ParallelRangeKind::Enter || kind==ParallelRangeKind::Exit || kind==ParallelRangeKind::TileBase ||
         kind==ParallelRangeKind::TileInputBoundary){
-        row.values[0]=u64(value);
+        row.payload[0]=u64(value);
     }else{
-        row.values[0]=index;row.values[1]=u64(value);
+        row.payload[0]=index;row.payload[1]=u64(value);
     }
-    host.scalar.tile.observe(host.emitter,start,end,row);
+    host.scalar.tile.observe(host.emitter,start,end,address_of(row));
 }
 
 void map_range_part(MapRangeHost host, ParallelRangeKind part, u64 start, u64 end) on cpu
     requires nonzero(host.scalar.tile.observe) {
-    host.scalar.tile.observe(host.emitter,start,end,parallel_machine_range(part));
+    ParallelMachineRange row=parallel_machine_range(part);
+    host.scalar.tile.observe(host.emitter,start,end,address_of(row));
 }
 
 u64 close_map_loop(MapRangeHost host, u64 begin, u64 exit_field, u64 skip_field, u8 step,
@@ -6766,8 +6846,10 @@ void emit_map_tile_input(MapRangeInput input, MapRangeHost host) on cpu
         end = buffer.end + tile_input_copy(copy, output);
         host.scalar.commit(host.emitter, end);
         ParallelMachineRange row=parallel_machine_range(ParallelRangeKind::TileInputCopy);
-        row.values[0]=binding;row.values[1]=u64(item.byte);row.values[2]=u64(storage);row.values[3]=u64(bytes);
-        host.scalar.tile.observe(host.emitter,buffer.end,end,row);
+        row.payload[0]=binding;
+        row.payload[1]=u64(item.byte)|(u64(storage)<<32);
+        row.payload[2]=u64(bytes);
+        host.scalar.tile.observe(host.emitter,buffer.end,end,address_of(row));
         index += 1u64;
     }
     buffer = host.scalar.reserve(host.emitter, 0u64);
@@ -6798,9 +6880,11 @@ void emit_tile_private_values(MapRangeHost host, Span slots, u64 phase, bool res
         end = buffer.end + tile_private_copy(copy, output);
         host.scalar.commit(host.emitter, end);
         ParallelMachineRange row=parallel_machine_range(ParallelRangeKind::TilePrivate);
-        row.values[0]=phase;row.values[1]=u64(u32(restore));row.values[2]=u64(u32(slot.space==TilePrivateSpace::Local));
-        row.values[3]=slot.index;row.values[4]=u64(placed.offset);row.values[5]=u64(placed.scalar);
-        host.scalar.tile.observe(host.emitter,buffer.end,end,row);
+        row.payload[0]=phase;
+        row.payload[1]=u64(restore)|(u64(slot.space==TilePrivateSpace::Local)<<8);
+        row.payload[2]=slot.index;
+        row.payload[3]=u64(placed.offset)|(u64(placed.scalar)<<32);
+        host.scalar.tile.observe(host.emitter,buffer.end,end,address_of(row));
         index += 1u64;
     }
 }

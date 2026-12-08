@@ -184,10 +184,14 @@ extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fi
     visit_calls(code,fields,context,visit,0);
 }
 
-struct NativeRaise { u32 tag; usize error; };
+struct NativeRegister { u32 tag; usize register; };
 struct NativeLocal { u32 tag; usize first; usize second; };
 struct NativeConstant { u32 tag; usize dst; u8 scalar; u64 bits; };
 struct NativeBinary { u32 tag; usize dst; u32 operation; u8 comparison; usize left; usize right; };
+struct NativeUnary { u32 tag; usize dst; u8 operation; usize source; };
+struct NativeUniform { u32 tag; usize dst; u32 slot; };
+struct NativeBoundLoad { u32 tag; usize dst; usize binding; usize index; u32 word; };
+struct NativeBoundStore { u32 tag; usize binding; usize index; u32 word; usize value; };
 struct NativeBranch { u32 tag; usize test; };
 struct NativeSelect { u32 tag; usize dst; usize condition; usize yes; usize no; };
 
@@ -208,13 +212,13 @@ usize emit_comparison(NativeEmitter code,u8 comparison,usize left,usize right) o
 usize emit_select_word(NativeEmitter code,usize condition,usize yes,usize no) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit) {
     let dst=code.reg(code.context,NATIVE_U32);
-    unsafe_position<NativeSelect>(code.output)=NativeSelect(OP_SELECT_VALUE,dst,condition,yes,no);
+    write_select(code.output,dst,condition,yes,no);
     code.emit(code.context,code.output);
     return dst;
 }
 
 void write_raise(address output,usize error) on cpu {
-    unsafe_position<NativeRaise>(output)=NativeRaise(OP_RAISE,error);
+    write_register(output,OP_RAISE,error);
 }
 void write_exit(address output) on cpu {
     unsafe_position<u32>(output)=OP_EXIT_VALUE;
@@ -233,6 +237,24 @@ void write_constant(address output,usize dst,u8 scalar,u64 bits) on cpu {
 }
 void write_binary(address output,usize dst,u32 operation,u8 comparison,usize left,usize right) on cpu {
     unsafe_position<NativeBinary>(output)=NativeBinary(OP_BINARY,dst,operation,comparison,left,right);
+}
+void write_unary(address output,usize dst,u8 operation,usize source) on cpu {
+    unsafe_position<NativeUnary>(output)=NativeUnary(OP_UNARY,dst,operation,source);
+}
+void write_select(address output,usize dst,usize condition,usize yes,usize no) on cpu {
+    unsafe_position<NativeSelect>(output)=NativeSelect(OP_SELECT_VALUE,dst,condition,yes,no);
+}
+void write_register(address output,u32 tag,usize reg) on cpu {
+    unsafe_position<NativeRegister>(output)=NativeRegister(tag,reg);
+}
+void write_uniform(address output,usize dst,u32 slot) on cpu {
+    unsafe_position<NativeUniform>(output)=NativeUniform(OP_UNIFORM,dst,slot);
+}
+void write_bound_load(address output,usize dst,usize binding,usize index,u32 word) on cpu {
+    unsafe_position<NativeBoundLoad>(output)=NativeBoundLoad(OP_LOAD,dst,binding,index,word);
+}
+void write_bound_store(address output,usize binding,usize index,u32 word,usize value) on cpu {
+    unsafe_position<NativeBoundStore>(output)=NativeBoundStore(OP_STORE,binding,index,word,value);
 }
 extern "C" void write_branch(address output,usize test,NativeBlocks blocks) on cpu requires nonzero(blocks.take) {
     unsafe_position<NativeBranch>(output)=NativeBranch(OP_BRANCH,test);
