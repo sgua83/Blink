@@ -679,11 +679,11 @@ pub(super) async fn parameter_type(world: &World, param: &Param, context: (&Sour
         module,
         imports,
     )).await }?;
-    match call_execution::parameter_error(param,&ty,kind,target){
-        call_execution::ParameterError::None=>{},
-        call_execution::ParameterError::Owned=>return source.fail(param.span,"B224","拥有聚合通过普通CPU函数按值交接或read／write／inout借用；其他访问与执行目标尚未实现"),
-        call_execution::ParameterError::Tile=>return source.fail(param.span,"B207","tile 借用只能包含普通值，不能包含资源 view"),
-        call_execution::ParameterError::Atomic=>return source.fail(param.span,"B223","原子借用参数不能包含资源 view"),
+    match invocation::parameter_error(param,&ty,kind,target){
+        invocation::ParameterError::None=>{},
+        invocation::ParameterError::Owned=>return source.fail(param.span,"B224","拥有聚合通过普通CPU函数按值交接或read／write／inout借用；其他访问与执行目标尚未实现"),
+        invocation::ParameterError::Tile=>return source.fail(param.span,"B207","tile 借用只能包含普通值，不能包含资源 view"),
+        invocation::ParameterError::Atomic=>return source.fail(param.span,"B223","原子借用参数不能包含资源 view"),
     }
     Ok(ty)
 }

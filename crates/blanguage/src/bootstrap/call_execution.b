@@ -17,25 +17,20 @@ extern "C" InvokeNeed advance_invoke(inout Phase cursor,InvokeFacts facts) on cp
  if((facts.callee_target==CallTarget::Cpu&&facts.target==CallTarget::Cpu)||(facts.entry!=0&&facts.callee_target!=CallTarget::Gpu)){return InvokeNeed::Native;}
  return InvokeNeed::Inline;
 }
-extern "C" CooperateNeed advance_cooperate(inout Phase cursor, CooperateFacts facts,
-    address context,cfn<CooperateDeclaration,address> resolve) on cpu requires nonzero(resolve) {
- if(cursor.phase==0){
-  if(facts.root==0){return CooperateNeed::InvalidRoot;}
-  CooperateDeclaration callee=resolve(context);
-  if(callee.present==0){return CooperateNeed::Unknown;}
-  if(callee.kind!=CallKind::Cooperative){return CooperateNeed::InvalidKind;}
-  if(facts.arguments!=callee.parameters){return CooperateNeed::CountMismatch;}
-  cursor.phase=2;return CooperateNeed::Arguments;
- }
- if(cursor.phase==2){
-  if(facts.present==0){return CooperateNeed::Empty;}
-  cursor.phase=3;
-  if(facts.explicit!=0){return CooperateNeed::Explicit;}
- }
- if(cursor.phase==3){cursor.phase=4;return CooperateNeed::Specialize;}
- if(cursor.phase==4){cursor.phase=5;return CooperateNeed::Inline;}
- return CooperateNeed::Return;
+extern "C" CooperateNeed cooperate_declaration(u32 root,u64 arguments,address context,
+    cfn<CooperateDeclaration,address> resolve) on cpu requires nonzero(resolve) {
+    if(root==0){return CooperateNeed::InvalidRoot;}
+    let callee=resolve(context);
+    if(callee.present==0){return CooperateNeed::Unknown;}
+    if(callee.kind!=CallKind::Cooperative){return CooperateNeed::InvalidKind;}
+    return arguments==callee.parameters ? CooperateNeed::Call : CooperateNeed::CountMismatch;
 }
+
+extern "C" CallBinding bind_invocation(u32 present,u32 explicit_source) on cpu {
+    if(present==0){return CallBinding::Empty;}
+    return explicit_source==0 ? CallBinding::Bound : CallBinding::Explicit;
+}
+
 extern "C" ParameterError parameter_error(ParameterFacts facts) on cpu {
  if(facts.owns!=0&&(facts.tile!=0||(facts.access!=CallAccess::Value&&facts.access!=CallAccess::Read&&facts.access!=CallAccess::Write&&facts.access!=CallAccess::InOut)||facts.kind!=CallKind::Value||facts.target!=CallTarget::Cpu)){return ParameterError::Owned;}
  if(facts.tile!=0&&facts.views!=0){return ParameterError::Tile;}
@@ -299,13 +294,6 @@ extern "C" DomainCallNeed prepare_domain_call(inout DomainCallCursor cursor, Dom
     return DomainCallNeed::Bind;
 }
 
-extern "C" void domain_actuals(u64 count, address context, cfn<void,address,u64> append) on cpu requires nonzero(append) {
-    u64 index = 0u64;
-    while (index < count) {
-        append(context, index);
-        index += 1u64;
-    }
-}
 
 DomainExecutionNeed execute_compiled_domain(inout DomainExecutionFacts facts, address context,
     cfn<u32,address,DomainAction,u64,inout<DomainExecutionFacts>> apply) on cpu requires nonzero(apply) {

@@ -111,18 +111,13 @@ SpecializedNeed specialized_operation(inout SourceCallCursor cursor,CallSyntax s
   cursor.phase=5;return SpecializedNeed::FunctionName;
  }
  if(cursor.phase==5||cursor.phase==13){
-  if(cursor.phase==5&&facts.present!=0){cursor.phase=6;return SpecializedNeed::Arguments;}
+  if(cursor.phase==5&&facts.present!=0){cursor.phase=8;return SpecializedNeed::Call;}
   if(syntax.name_class==CallName::SizeOf||syntax.name_class==CallName::AlignOf){
    if(arguments.count!=1u64||syntax.arguments.count!=0u64||host.is_type(arguments.data,0u64)==0){return SpecializedNeed::InvalidLayout;}
    cursor.phase=10;return SpecializedNeed::LayoutType;
   }
   return SpecializedNeed::Unknown;
  }
- if(cursor.phase==6){
-  if(facts.present==0){cursor.phase=9;return SpecializedNeed::Flow;}
-  cursor.phase=7;return SpecializedNeed::Instance;
- }
- if(cursor.phase==7){cursor.phase=8;return SpecializedNeed::Invoke;}
  if(cursor.phase==8){cursor.phase=9;return SpecializedNeed::Flow;}
  if(cursor.phase==10){cursor.phase=8;return syntax.name_class==CallName::SizeOf ? SpecializedNeed::LayoutSize : SpecializedNeed::LayoutAlign;}
  return facts.continuing!=0 ? SpecializedNeed::Value : SpecializedNeed::Empty;
@@ -209,15 +204,10 @@ ReturnedNeed returned_operation(inout SourceCallCursor cursor,CallSyntax syntax,
   cursor.phase=16;return ReturnedNeed::FunctionName;
  }
  if(cursor.phase==16){
-  if(facts.kind==1){cursor.phase=17;return ReturnedNeed::Arguments;}
+  if(facts.kind==1){return ReturnedNeed::Call;}
   if(facts.kind==2){return ReturnedNeed::Ambiguous;}
   cursor.phase=20;
  }
- if(cursor.phase==17){
-  if(facts.present==0){return ReturnedNeed::Empty;}
-  cursor.phase=18;return ReturnedNeed::Instance;
- }
- if(cursor.phase==18){return ReturnedNeed::Invoke;}
  if(syntax.form==CallForm::Explicit){cursor.phase=12;return ReturnedNeed::Specialized;}
  if(syntax.name_class==CallName::Ok||syntax.name_class==CallName::Err){return facts.expected==2 ? ReturnedNeed::ExpectedResult : ReturnedNeed::MissingResult;}
  if(syntax.name_class==CallName::Resize){return ReturnedNeed::Resize;}
@@ -263,25 +253,9 @@ extern "C" TargetStart target_start(SignatureNode source,u32 entry,u32 target) o
     return TargetStart(target==1 ? TargetStartNeed::Cpu : TargetStartNeed::Resolve,syntax);
 }
 
-extern "C" TargetNeed advance_target(inout SourceCallCursor cursor, CallSyntax syntax, u32 present,
-    address context,cfn<TargetDeclaration,address> resolve) on cpu requires nonzero(resolve) {
-    if(cursor.phase==0){
-        TargetDeclaration declaration=resolve(context);
-        if(declaration==TargetDeclaration::Missing){return TargetNeed::Unknown;}
-        if(declaration!=TargetDeclaration::Domain){return TargetNeed::InvalidDomain;}
-        cursor.phase=1;
-        return TargetNeed::Arguments;
-    }
-    if(cursor.phase==1){
-        if(present==0){return TargetNeed::Empty;}
-        cursor.phase=2;
-        if(syntax.types.present!=0){return TargetNeed::Explicit;}
-    }
-    if(cursor.phase==2){
-        cursor.phase=3;
-        return TargetNeed::Specialize;
-    }
-    return TargetNeed::Execute;
+extern "C" TargetNeed target_declaration(TargetDeclaration declaration) on cpu {
+    if(declaration==TargetDeclaration::Missing){return TargetNeed::Unknown;}
+    return declaration==TargetDeclaration::Domain ? TargetNeed::Call : TargetNeed::InvalidDomain;
 }
 
 u64 effect_text_length(Text text) on cpu {

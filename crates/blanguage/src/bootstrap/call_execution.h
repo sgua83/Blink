@@ -6,9 +6,9 @@ enum ArgumentKind:u32 {Other=0;Acceleration=1;Texture=2;Value=3;Dataset=4;Scoped
 struct Phase {u32 phase;};
 struct InvokeFacts {u32 external;u32 compiled;u32 domain;u32 application;u32 entry;CallTarget target;CallTarget callee_target;CallKind kind;u32 kernel;};
 enum InvokeNeed:u32 {External=0;InvalidCompiledTarget=1;Native=2;Kernel=3;Domain=4;InvalidDomain=5;InvalidCooperative=6;InvalidConstant=7;Inline=8;};
-struct CooperateFacts {u32 root;u32 present;u64 arguments;u32 explicit;};
 struct CooperateDeclaration {u32 present;CallKind kind;u64 parameters;};
-enum CooperateNeed:u32 {InvalidRoot=0;Unknown=1;InvalidKind=2;CountMismatch=3;Arguments=4;Empty=5;Explicit=6;Specialize=7;Inline=8;Return=9;};
+enum CooperateNeed:u32 {InvalidRoot=0;Unknown=1;InvalidKind=2;CountMismatch=3;Call=4;};
+enum CallBinding:u32 {Empty=0;Bound=1;Explicit=2;};
 struct ParameterFacts {CallAccess access;u32 tile;CallKind kind;CallTarget target;u32 owns;u32 views;};
 enum ParameterError:u32 {None=0;Owned=1;Tile=2;Atomic=3;};
 struct InlineCursor {u64 index;u64 part;u32 phase;u32 initialization;u32 bounds;};
@@ -35,8 +35,9 @@ struct BindingItem {u32 present;address value;};
 struct EnvironmentHost {cfn<BindingItem,address> next;cfn<u32,address> borrows;cfn<u32,address> owns;cfn<u32,address> facts;};
 struct PositionHost {cfn<u32,address,address> next;};
 extern "C" InvokeNeed advance_invoke(inout Phase cursor,InvokeFacts facts) on cpu;
-extern "C" CooperateNeed advance_cooperate(inout Phase cursor, CooperateFacts facts,
-    address context,cfn<CooperateDeclaration,address> resolve) on cpu requires nonzero(resolve);
+extern "C" CooperateNeed cooperate_declaration(u32 root,u64 arguments,address context,
+    cfn<CooperateDeclaration,address> resolve) on cpu requires nonzero(resolve);
+extern "C" CallBinding bind_invocation(u32 present,u32 explicit_source) on cpu;
 extern "C" ParameterError parameter_error(ParameterFacts facts) on cpu;
 extern "C" InlineNeed advance_inline(inout InlineCursor cursor, inout InlineFacts facts,
     address context, cfn<u32,address,InlineNeed,u64,u64,inout<InlineFacts>> apply) on cpu requires nonzero(apply);
@@ -64,7 +65,6 @@ struct DomainCallCursor { u64 index; DomainCallPhase phase; };
 struct DomainCallFacts { u64 arguments; u64 parameters; u32 domain; CallTarget target; CallTarget callee_target; u32 explicit; };
 enum DomainCallNeed:u32 { InvalidDomain=0; InvalidCount=1; InvalidTarget=2; Argument=3; Explicit=4; Specialize=5; Bind=6; };
 extern "C" DomainCallNeed prepare_domain_call(inout DomainCallCursor cursor, DomainCallFacts facts) on cpu;
-extern "C" void domain_actuals(u64 count, address context, cfn<void,address,u64> append) on cpu requires nonzero(append);
 
 enum DomainExecutionPhase:u32 { Start=0; Elements=1; Expanded=2; };
 enum DomainExecutionNeed:u32 { Elements=0; Expand=1; InvalidLength=2; InvalidPrefix=3; Failed=4; Complete=5; };

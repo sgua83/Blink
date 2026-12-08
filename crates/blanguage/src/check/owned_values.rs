@@ -619,7 +619,7 @@ impl Builder<'_> {
     ) -> Result<Option<Returned>> {
         let world = self.world;
         let mut returned = unsafe { world.call(self.at_source(expr.span(), SourceSyntax::Expression,
-            async |b| {b.view_uses.before(expr.span());b.require_returned_projection(expr)?;unsafe {world.call(source_call::returned(b,expr,expected)).await}})) .await }?;
+            async |b| {b.view_uses.before(expr.span());b.require_returned_projection(expr)?;unsafe {world.call(invocation::returned(b,expr,expected)).await}})) .await }?;
         match &mut returned {
             Some(Returned::Value(value)) => self.bound_value(value),
             Some(Returned::OwnedValue(value)) => self.bound_value(&mut value.value),
