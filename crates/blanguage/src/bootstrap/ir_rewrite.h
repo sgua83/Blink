@@ -42,3 +42,5 @@ void visit_addressable_locals(View value,Host host,address context,
  requires nonzero(host.inspect) requires nonzero(emit);
 address rewrite_word_at(RewriteSpan span,usize index) on cpu;
 void rewrite_offsets(RewriteSpan code,RewriteHost host,RewriteOffsets offsets) on cpu requires nonzero(host.inspect);
+
+void write_division_result(address output,u32 retained,usize quotient,usize remainder) on cpu;

@@ -75,10 +75,9 @@ struct LocalValue { u64 slot; u64 value; };
 
 
 
-struct InstructionStorage { address first_code; address second_code; address payload; address input; };
+struct InstructionStorage { address first_code; address second_code; address payload; };
 
 enum VfRegMap:u32 { Aliases=0; Locals=1; };
-enum VfDivisionChoice:u32 { Quotient=1; Remainder=2; Both=3; };
 enum VfAction:u32 { Discard=0; Keep=1; Stop=2; };
 enum VfReuseKind:u32 { Expression=0; LocalRead=1; IndexedStoreRead=2; IndexedRead=3; };
 enum VfRole:u32 { Value=0; Quotient=1; Remainder=2; };
@@ -116,8 +115,7 @@ struct VfHost {
     RewriteHost rewrite;
     cfn<Span,address> instruction_span;
     cfn<void,address,u64> truncate;
-    cfn<void,address,VfDivisionChoice,u64,u64> rewrite_division;
-    cfn<void,address,address,address,address,u64,u64,u64> pair;
+    cfn<void,address,address,address> pair_origin;
     VfOriginHost origin;
 };
 // All pointers borrow this invocation's actual nodes or native owning containers.
@@ -125,7 +123,7 @@ extern "C" u64 value_root(address values,u64 reg) on cpu;
 extern "C" void value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
-    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
@@ -139,7 +137,7 @@ extern "C" ReductionEnds prepare_reduction(ReductionInput input,ReductionHost ke
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
-    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
 
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)

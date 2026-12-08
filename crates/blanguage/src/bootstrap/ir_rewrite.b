@@ -248,6 +248,52 @@ void rewrite_result(RewriteNode source,RewriteHost host,address context,cfn<usiz
  if(source.kind==N_RAY_RESULT){rewrite_words(value.first,context,map);}
  else{rewrite_word(value.a,context,map);rewrite_optional(value.b,context,map);}
 }
+address native_field(address instruction,usize offset) on cpu {
+ return unsafe_address(address_bits(instruction)+offset);
+}
+
+// A fixed instruction lends its whole repr(u32) payload. Container-bearing
+// variants lend their typed fields through the existing host.
+RewriteView instruction_fields(RewriteView source) on cpu {
+ if(source.left.kind!=N_INSTRUCTION||source.left.data==address()){return source;}
+ RewriteView value=source;
+ let instruction=value.left.data;
+ u32 tag=value.tag;
+ if(tag==OP_STORE){
+  value.b=native_field(instruction,16u64);
+  value.d=native_field(instruction,32u64);
+  return value;
+ }
+ value.a=native_field(instruction,8u64);
+ if(tag==OP_PRINT||tag==OP_CAST||tag==OP_LOAD_LOCAL||tag==OP_STORE_LOCAL){
+  value.b=native_field(instruction,16u64);
+ }else if(tag==OP_LOAD_LOCAL_INDEXED){
+  value.b=native_field(instruction,16u64);
+  value.d=native_field(instruction,32u64);
+ }else if(tag==OP_STORE_LOCAL_INDEXED){
+  value.c=native_field(instruction,24u64);
+  value.d=native_field(instruction,40u64);
+ }else if(tag==OP_LOAD||tag==OP_TILE_LOAD){
+  value.c=native_field(instruction,24u64);
+ }else if(tag==OP_UNARY){
+  value.b=native_field(instruction,24u64);
+ }else if(tag==OP_BINARY){
+  value.b=native_field(instruction,24u64);
+  value.c=native_field(instruction,32u64);
+ }else if(tag==OP_SELECT_VALUE){
+  value.b=native_field(instruction,16u64);
+  value.c=native_field(instruction,24u64);
+  value.d=native_field(instruction,32u64);
+ }
+ return value;
+}
+
+struct NativeDivisionResult { u32 tag; usize first; usize second; };
+void write_division_result(address output,u32 retained,usize quotient,usize remainder) on cpu {
+ let first=retained==2 ? remainder : quotient;
+ unsafe_position<NativeDivisionResult>(output)=NativeDivisionResult(retained-1,first,remainder);
+}
+
 void rewrite_inputs(RewriteView value,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) {
  u32 kind=value.tag;
@@ -324,7 +370,7 @@ void rewrite_block(RewriteSpan code,RewriteHost host,RewriteMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) requires nonzero(mapping.slot) {
  usize entry=0u64;RewriteInputMap inputs=RewriteInputMap(mapping.context,mapping.reg);
  while(entry<code.count){
-  RewriteView value=host.inspect(rewrite_node_at(code,entry,N_INSTRUCTION));
+  RewriteView value=instruction_fields(host.inspect(rewrite_node_at(code,entry,N_INSTRUCTION)));
   rewrite_inputs(value,host,inputs);rewrite_outputs(value,host,mapping);
   if(value.tag==OP_SCOPE){rewrite_block(value.first,host,mapping);}
   else if(value.tag==OP_BRANCH||value.tag==OP_LOOP_VALUE){rewrite_block(value.first,host,mapping);rewrite_block(value.second,host,mapping);}
@@ -377,4 +423,4 @@ extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Spa
 }
 
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
- requires nonzero(host.inspect) requires nonzero(mapping.reg) {rewrite_inputs(host.inspect(source),host,mapping);}
+ requires nonzero(host.inspect) requires nonzero(mapping.reg) {rewrite_inputs(instruction_fields(host.inspect(source)),host,mapping);}

@@ -3,7 +3,6 @@ import codec.ir_dataflow;
 import bootstrap.stage_fusion;
 
 enum DceRemovalKind:u32 { Values=0; Division=1; DirectWrite=2; IndexedWrite=3; };
-enum DceDivisionChoice:u32 { Quotient=1; Remainder=2; Both=3; };
 struct DceResults { u32 present; u32 needed; };
 struct DceRemoval { DceRemovalKind kind; u64 value; u64 index; u64 length; u64 word; };
 struct CollectiveRows { Span rows; usize register_offset; };
@@ -13,7 +12,7 @@ struct DceHost {
     cfn<Span,address> read_block;
     cfn<void,address,u64> discard_prefix;
     cfn<void,address,address,DceRemoval> record;
-    cfn<void,address,address,DceDivisionChoice,u64,u64> prune_division;
+    cfn<void,address,u32,u32> prune_origin;
     cfn<CollectiveRows,address> collective_rows;
     cfn<void,address,u64> resize_collective;
 };
@@ -25,4 +24,4 @@ extern "C" void eliminate_values(address block,Span roots,address context,DceHos
    
     requires nonzero(host.discard_prefix)
     requires nonzero(host.record)
-    requires nonzero(host.prune_division) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective);
+    requires nonzero(host.prune_origin) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective);

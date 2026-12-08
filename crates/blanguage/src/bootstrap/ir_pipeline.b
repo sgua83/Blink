@@ -106,7 +106,7 @@ SelectionInspection selection_inspect(address instruction,Span following,address
    return SelectionInspection(plan,children,value.a,changed);
   }
  }
- return SelectionInspection(SelectionPlan(address(),0u64),InstructionStorage(address(),address(),address(),address()),0u64,changed);
+ return SelectionInspection(SelectionPlan(address(),0u64),InstructionStorage(address(),address(),address()),0u64,changed);
 }
 SelectionInspection selection_at(Span code,usize index,address work,SelectionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.empty) requires nonzero(host.release) {
  address next=unsafe_address(address_bits(code.data)+u64(index+1u64)*u64(code.stride));

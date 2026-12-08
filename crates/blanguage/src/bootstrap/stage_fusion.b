@@ -1262,7 +1262,7 @@ VfAction value_instruction(View node,address instruction,address retained_at,add
     inout VfRows divisions,inout VfFlow flow,address context,Span registers,VfHost host,bool keep_exits) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
-    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture) {
     address register_state=vf_registers(values);
     u32 kind=node.tag;
@@ -1293,12 +1293,6 @@ VfAction value_instruction(View node,address instruction,address retained_at,add
             } else {retained|=2;}
         }
         if(retained==0){return VfAction::Discard;}
-        VfDivisionChoice choice;
-        if(retained==1){choice=VfDivisionChoice::Quotient;}
-        else if(retained==2){choice=VfDivisionChoice::Remainder;}
-        else {choice=VfDivisionChoice::Both;}
-        InstructionStorage storage=host.storage(instruction);
-        host.rewrite_division(storage.payload,choice,quotient_result,remainder_result);
         u64 division=vf_division_lower(divisions,node.a,divisor_kind,divisor.a);
         VfDivision previous=vf_take_division(divisions,division,node.a,divisor_kind,divisor.a);
         if((previous.mask==1 && retained==2)||(previous.mask==2 && retained==1)){
@@ -1307,9 +1301,11 @@ VfAction value_instruction(View node,address instruction,address retained_at,add
             address earlier=unsafe_address(previous.instruction);
             address quotient_from=retained==1 ? instruction : earlier;
             address remainder_from=retained==2 ? instruction : earlier;
-            host.pair(earlier,quotient_from,remainder_from,storage.input,node.a,quotient,remainder);
+            write_division_result(host.storage(earlier).payload,3,quotient,remainder);
+            host.pair_origin(earlier,quotient_from,remainder_from);
             return VfAction::Discard;
         }
+        write_division_result(host.storage(instruction).payload,retained,quotient_result,remainder_result);
         if(retained!=3){
             VfDivision next=VfDivision(address_bits(retained_at),quotient_result,remainder_result,retained);
             vf_insert_division(divisions,division,VfDivisionEntry(node.a,divisor_kind,divisor.a,next));
@@ -1368,7 +1364,7 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
 
 
-    requires nonzero(host.rewrite.inspect) requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.rewrite.inspect) requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture) {
     address values=value_frame_values(frame);
     address register_state=vf_registers(values);
@@ -1473,7 +1469,7 @@ void vf_walk_values(address block,address values,address expressions,address con
     Span registers,VfHost host,bool keep_expressions) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
-    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate) {
     ValueChild root=ValueChild(block,vf_take_values(values),keep_expressions);
@@ -1517,7 +1513,7 @@ void vf_read_input_origins(address book,RewriteSpan roots,u32 role,VfOriginHost 
 extern "C" void value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
-    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
@@ -1552,7 +1548,7 @@ struct VfReduction { address parts; Span registers; address roots; };
 void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
-    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
@@ -1621,7 +1617,7 @@ extern "C" ReductionEnds prepare_reduction(ReductionInput input,ReductionHost ke
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
-    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
 
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
