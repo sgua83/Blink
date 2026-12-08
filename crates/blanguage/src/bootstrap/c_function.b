@@ -177,8 +177,7 @@ extern "C" AddressStep address_value_step(AddressCursor cursor,AddressFacts fact
  if(c.phase==1){if(facts.application==0){return AddressStep(c,AddressNeed::BadTarget);}c.phase=2;return AddressStep(c,AddressNeed::Signature);}
  if(c.phase==2){c.phase=3;return AddressStep(c,AddressNeed::ExternalKind);}
  if(c.phase==3){c.phase=4;return AddressStep(c,facts.external!=0?AddressNeed::ExternalTarget:AddressNeed::NativeTarget);}
- if(c.phase==4){c.phase=5;return AddressStep(c,AddressNeed::Register);}
- if(c.phase==5){c.phase=6;return AddressStep(c,AddressNeed::Emit);}
+ if(c.phase==4){c.phase=6;return AddressStep(c,AddressNeed::Emit);}
  if(c.phase==6){c.phase=7;return AddressStep(c,AddressNeed::Declaration);}
  if(c.phase==7){c.phase=8;if(facts.declaration!=0){return AddressStep(c,AddressNeed::Reference);}}
  return AddressStep(c,AddressNeed::Complete);

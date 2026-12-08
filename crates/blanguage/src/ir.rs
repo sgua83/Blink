@@ -1832,7 +1832,168 @@ pub use layout::interface_layout_json;
 pub use layout::interface_layout_into;
 #[cfg(feature = "compiler")]
 pub(crate) use layout::ExpandedLayout;
-mod external;
+mod external {
+    //! 原生调用共用实际值与位置 ABI；模块函数和外部符号明确区分。
+    use super::*;
+    /// Original allocation roots reached through a CPU address; these do not own storage.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum MemoryAlias {
+        Local { base: usize, len: usize },
+        Data(usize),
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct MemoryAccess {
+        pub alias: MemoryAlias,
+        pub access: Access,
+    }
+    #[derive(Clone, Debug)]
+    pub enum CallStorage {
+        Local { base: usize, len: usize },
+        Indexed(IndexedSource),
+    }
+    #[derive(Clone, Debug)]
+    pub struct CallReference {
+        pub storage: CallStorage,
+        pub offset: Option<Reg>,
+        pub word: u32,
+    }
+    #[derive(Clone, Debug)]
+    pub struct DatasetBorrow {
+        pub frame: [Reg; 2],
+        pub handle: Reg,
+        pub parameter: usize,
+        pub call: usize,
+    }
+    #[derive(Clone, Debug)]
+    pub enum CallArgument {
+        Value {
+            ty: Ty,
+            values: Vec<Reg>,
+            dataset_borrow: Option<Box<DatasetBorrow>>,
+            #[cfg(feature = "compiler")]
+            origin: Option<std::sync::Arc<ArgumentOrigin>>,
+        },
+        Reference {
+            ty: Ty,
+            access: Access,
+            address: CallReference,
+            #[cfg(feature = "compiler")]
+            origin: Option<std::sync::Arc<ArgumentOrigin>>,
+        },
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Debug)]
+    pub enum ArgumentOrigin {
+        Frame,
+        Parameter {
+            index: usize,
+            name: String,
+            site: Option<std::sync::Arc<SourceSite>>,
+        },
+    }
+    #[cfg(feature = "compiler")]
+    impl CallArgument {
+        pub fn origin(&self) -> Option<&ArgumentOrigin> {
+            match self { Self::Value { origin, .. } | Self::Reference { origin, .. } => origin.as_deref() }
+        }
+    }
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum CallTarget {
+        External(crate::ast::ExternalName),
+        Defined(String),
+        Indirect(Reg),
+    }
+    #[derive(Clone, Debug)]
+    pub enum CallParameterKind {
+        Value(Ty),
+        Reference { ty: Ty, access: Access },
+    }
+    /// The same logical ABI parameter owns its optional compiler observation facts.
+    #[derive(Clone, Debug)]
+    pub struct CallParameter {
+        pub kind: CallParameterKind,
+        #[cfg(feature = "compiler")]
+        pub(crate) origin: Option<std::sync::Arc<ParameterOrigin>>,
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Debug)]
+    pub enum ParameterOrigin {
+        Frame,
+        Parameter {
+            index: usize,
+            name: String,
+            instance: std::sync::Arc<str>,
+            generated: bool,
+            site: Option<std::sync::Arc<SourceSite>>,
+        },
+    }
+    impl CallParameter {
+        pub fn new(kind: CallParameterKind) -> Self {
+            Self { kind, #[cfg(feature = "compiler")] origin: None }
+        }
+        pub fn value(ty: Ty) -> Self { Self::new(CallParameterKind::Value(ty)) }
+        pub fn reference(ty: Ty, access: Access) -> Self { Self::new(CallParameterKind::Reference { ty, access }) }
+        #[cfg(feature = "compiler")]
+        pub fn origin(&self) -> Option<&ParameterOrigin> { self.origin.as_deref() }
+        #[cfg(feature = "compiler")]
+        pub(crate) fn with_origin(mut self, origin: Option<std::sync::Arc<ParameterOrigin>>) -> Self {
+            self.origin = origin; self
+        }
+    }
+    #[derive(Clone, Debug)]
+    pub struct FunctionBody {
+        /// 可失败B函数返回唯一拥有错误，业务结果只在成功时写出。
+        pub fallible: bool,
+        pub name: String,
+        #[cfg(feature = "compiler")]
+        pub source_origin: Option<SourceOrigin>,
+        pub parameters: Vec<CallParameter>,
+        pub result: Option<Ty>,
+        pub body: ValueCode,
+    }
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    struct CallInputSpan {
+        first: usize,
+        count: usize,
+    }
+
+    #[cfg(feature = "compiler")]
+    unsafe extern "C" {
+        #[link_name = "codec.ir_dataflow::call_input_span"]
+        fn call_input_span(offset: &mut usize, components: usize, reference: u32) -> CallInputSpan;
+    }
+
+    impl FunctionBody {
+        /// Logical IR inputs only; final machine register and stack locations belong to the backend.
+        #[cfg(feature = "compiler")]
+        pub fn parameter_inputs(&self) -> impl ExactSizeIterator<Item = (&CallParameter, &[Reg])> {
+            let mut offset = 0;
+            self.parameters.iter().map(move |parameter| {
+                let (components, reference) = match &parameter.kind {
+                    CallParameterKind::Value(ty) => (ty.components.len(), 0),
+                    CallParameterKind::Reference { .. } => (0, 1),
+                };
+                let slots = unsafe { call_input_span(&mut offset, components, reference) };
+                let inputs = &self.body.inputs[slots.first..slots.first + slots.count];
+                (parameter, inputs)
+            })
+        }
+    }
+    #[derive(Clone, Debug)]
+    pub struct Call {
+        #[cfg(feature = "compiler")]
+        pub(crate) failure: Option<crate::check::FailureContinuation>,
+        /// 同次实际调用交回的拥有错误；None保持普通调用ABI。
+        pub error: Option<Reg>,
+        pub target: CallTarget,
+        pub arguments: Vec<CallArgument>,
+        pub memory: Vec<MemoryAccess>,
+        pub memory_use: Option<usize>,
+        pub result: Option<Ty>,
+        pub values: Vec<Reg>,
+    }
+}
 pub(crate) use external::DatasetBorrow;
 #[cfg(feature = "compiler")]
 pub use external::{ParameterOrigin, ArgumentOrigin};

@@ -287,3 +287,25 @@ extern "C" void emit_clear_prefix_ir(address context,address output,cfn<void,add
     write_bound_store(output,binding,0u64,word,0u64);
     emit(context,output);
 }
+
+void write_call(address output, usize payload_offset, address context, cfn<void,address,address> take) on cpu
+    requires nonzero(take) {
+    unsafe_position<u32>(output) = OP_INVOKE;
+    take(context, unsafe_address(address_bits(output) + payload_offset));
+}
+
+extern "C" usize native_function_address(NativeEmitter code, address target, cfn<void,address,address> take) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(take) {
+    usize register = code.reg(code.context, NATIVE_U64);
+    write_register(code.output, OP_FUNCTION_ADDRESS, register);
+    take(target, unsafe_address(address_bits(code.output) + size_of<NativeRegister>()));
+    code.emit(code.context, code.output);
+    return register;
+}
+
+extern "C" CallInputSpan call_input_span(inout usize offset, usize components, u32 reference) on cpu {
+    usize count = reference != 0 ? 2u64 : components;
+    usize first = offset;
+    offset += count;
+    return CallInputSpan(first, count);
+}

@@ -124,3 +124,10 @@ extern "C" usize emit_append_ir(NativeEmitter emitter,usize target,NativeAppendC
  requires nonzero(emitter.reg) requires nonzero(emitter.emit) requires nonzero(take_fields);
 extern "C" void emit_clear_prefix_ir(address context,address output,cfn<void,address,address> emit,usize binding,u32 word,u64 bits) on cpu
  requires nonzero(emit);
+
+void write_call(address output, usize payload_offset, address context, cfn<void,address,address> take) on cpu
+    requires nonzero(take);
+extern "C" usize native_function_address(NativeEmitter code, address target, cfn<void,address,address> take) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(take);
+struct CallInputSpan { usize first; usize count; };
+extern "C" CallInputSpan call_input_span(inout usize offset, usize components, u32 reference) on cpu;

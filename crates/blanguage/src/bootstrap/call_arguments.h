@@ -110,18 +110,24 @@ struct CCallHost {
     cfn<void,address> materialize;
     cfn<u32,address,u64> append_value;
     cfn<void,address,u64,u32> append_reference;
-    cfn<void,address> registers;
-    cfn<void,address> emit;
+    NativeEmitter code;
+    usize payload_offset;
+    cfn<usize,address> result_count;
+    cfn<u8,address,usize> result_scalar;
+    cfn<void,address,usize> result_register;
+    cfn<void,address,address> take_call;
     cfn<CCallCounts,address> returned;
     cfn<void,address> take_output;
     cfn<void,address> all_guards;
     cfn<u32,address> forget;
     cfn<void,address> initialize;
 };
-extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,address context,CCallHost host) on cpu
+extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,CCallHost host) on cpu
     requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)
     requires nonzero(host.materialize) requires nonzero(host.append_value) requires nonzero(host.append_reference)
-    requires nonzero(host.registers) requires nonzero(host.emit) requires nonzero(host.returned)
+    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.take_call)
+    requires nonzero(host.result_count) requires nonzero(host.result_scalar)
+    requires nonzero(host.result_register) requires nonzero(host.returned)
     requires nonzero(host.take_output) requires nonzero(host.all_guards) requires nonzero(host.forget)
     requires nonzero(host.initialize);
 

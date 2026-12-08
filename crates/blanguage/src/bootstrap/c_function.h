@@ -53,6 +53,6 @@ extern "C" void reference_contracts(address context,u64 parameters,ReferenceHost
  requires nonzero(host.name) requires nonzero(host.rename) requires nonzero(host.condition);
 struct AddressCursor {u32 phase;};
 struct AddressFacts {u32 cpu;u32 application;u32 external;u32 declaration;};
-enum AddressNeed:u32 {BadTarget=0;Application=1;Signature=2;ExternalKind=3;ExternalTarget=4;NativeTarget=5;Register=6;Emit=7;Declaration=8;Reference=9;Complete=10;};
+enum AddressNeed:u32 {BadTarget=0;Application=1;Signature=2;ExternalKind=3;ExternalTarget=4;NativeTarget=5;Emit=7;Declaration=8;Reference=9;Complete=10;};
 struct AddressStep {AddressCursor cursor;AddressNeed need;};
 extern "C" AddressStep address_value_step(AddressCursor cursor,AddressFacts facts) on cpu;

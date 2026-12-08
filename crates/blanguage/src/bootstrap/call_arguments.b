@@ -345,12 +345,15 @@ CCallRequest c_request(CCallNeed need) on cpu {
     return CCallRequest(need,0u64,CallAccess::Value,0);
 }
 
-extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,address context,CCallHost host) on cpu
+extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,CCallHost host) on cpu
     requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)
     requires nonzero(host.materialize) requires nonzero(host.append_value) requires nonzero(host.append_reference)
-    requires nonzero(host.registers) requires nonzero(host.emit) requires nonzero(host.returned)
+    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.take_call)
+    requires nonzero(host.result_count) requires nonzero(host.result_scalar)
+    requires nonzero(host.result_register) requires nonzero(host.returned)
     requires nonzero(host.take_output) requires nonzero(host.all_guards) requires nonzero(host.forget)
     requires nonzero(host.initialize) {
+    address context = host.code.context;
     if(cursor.phase==0) {
         if(input.cpu==0) { return c_request(CCallNeed::BadTarget); }
         host.begin(context);
@@ -388,12 +391,19 @@ extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,
         if(input.contract!=0) { return c_request(CCallNeed::Prove); }
     }
     if(cursor.phase==3) {
-        host.registers(context);
+        usize count = host.result_count(context);
+        usize at = 0u64;
+        while (at < count) {
+            usize register = host.code.reg(context, host.result_scalar(context, at));
+            host.result_register(context, register);
+            at += 1u64;
+        }
         cursor.phase=4;
         return c_request(CCallNeed::Memory);
     }
     if(cursor.phase==4) {
-        host.emit(context);
+        write_call(host.code.output, host.payload_offset, context, host.take_call);
+        host.code.emit(context, host.code.output);
         if(input.never_returns!=0) { return c_request(CCallNeed::Stop); }
         let counts=host.returned(context);
         cursor.written=counts.written;
