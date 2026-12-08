@@ -3098,3 +3098,89 @@ extern "C" u32 initial_loop_progress(address context, LoopProgressHost host) on 
     }
     return added;
 }
+
+// The wrapping operation carries the tag before the payload of its selected variant.
+enum StageOperationTag:u32 {
+    Reduce=1; CustomReduce=2; CustomScan=3; CustomSegmented=4;
+    Segmented=5; Scan=6; Compact=7; Sort=8;
+};
+struct StageCompactFields {
+    usize source; usize flags; u32 flag_word; usize target; usize count; u32 count_word;
+};
+address stage_payload(StageValueStorage storage,StageOperationTag tag) on cpu {
+    unsafe_position<u32>(storage.output)=u32(tag);
+    return unsafe_address(address_bits(storage.output)+storage.payload_offset);
+}
+StageWrites stage_writes(usize target) on cpu {
+    return StageWrites(array<usize,2>(target,0u64),1u64);
+}
+StageWrites stage_counted_writes(usize target,usize count) on cpu {
+    return StageWrites(array<usize,2>(target,count),2u64);
+}
+void stage_segmented_end(u64 payload,StageCollectiveEnd end) on cpu {
+    unsafe_position<u32>(unsafe_address(payload))=end.head_word;
+    unsafe_position<StageCountField>(unsafe_address(payload+8u64))=end.count;
+}
+
+extern "C" StageWrites write_numeric_stage(ValueOperation operation,u32 operator,StageReductionFields fields,StageCollectiveEnd end,StageValueStorage storage) on cpu
+ requires nonzero(storage.move_value) requires nonzero(end.move_head) {
+    StageOperationTag tag=operation==ValueOperation::Reduce ? StageOperationTag::Reduce :
+        (operation==ValueOperation::Scan ? StageOperationTag::Scan : StageOperationTag::Segmented);
+    address payload=stage_payload(storage,tag);
+    unsafe_position<StageReductionFields>(payload)=fields;
+    u64 value=address_bits(payload)+size_of<StageReductionFields>();
+    storage.move_value(storage.source,unsafe_address(value));
+    u64 policy=value+storage.bytes;
+    unsafe_position<u32>(unsafe_address(policy))=operator;
+    if(operation==ValueOperation::Scan){
+        end.move_head(end.head,unsafe_address(policy+4u64));
+    }
+    if(operation==ValueOperation::SegmentedReduce){
+        stage_segmented_end(policy+8u64,end);
+        return stage_counted_writes(fields.target,end.count.binding);
+    }
+    return stage_writes(fields.target);
+}
+
+extern "C" StageWrites write_custom_stage(ValueOperation operation,usize target,StageCollectiveEnd end,StageValueStorage storage) on cpu
+ requires nonzero(storage.move_value) requires nonzero(end.move_head) {
+    StageOperationTag tag=operation==ValueOperation::Reduce ? StageOperationTag::CustomReduce :
+        (operation==ValueOperation::Scan ? StageOperationTag::CustomScan : StageOperationTag::CustomSegmented);
+    address payload=stage_payload(storage,tag);
+    storage.move_value(storage.source,payload);
+    u64 tail=address_bits(payload)+storage.bytes;
+    if(operation==ValueOperation::Scan){
+        end.move_head(end.head,unsafe_address(tail));
+    }
+    if(operation==ValueOperation::SegmentedReduce){
+        stage_segmented_end(tail,end);
+        return stage_counted_writes(target,end.count.binding);
+    }
+    return stage_writes(target);
+}
+
+extern "C" StageWrites write_record_stage(RecordKind operation,usize source,usize target,StageCountField predicate,StageCountField count,StageValueStorage storage) on cpu
+ requires nonzero(storage.move_value) {
+    if(operation==RecordKind::Compact){
+        address payload=stage_payload(storage,StageOperationTag::Compact);
+        unsafe_position<StageCompactFields>(payload)=StageCompactFields(source,predicate.binding,predicate.word,target,count.binding,count.word);
+        return stage_counted_writes(target,count.binding);
+    }
+    address payload=stage_payload(storage,StageOperationTag::Sort);
+    unsafe_position<usize>(payload)=source;
+    u64 keys=address_bits(payload)+8u64;
+    storage.move_value(storage.source,unsafe_address(keys));
+    unsafe_position<usize>(unsafe_address(keys+storage.bytes))=target;
+    return stage_writes(target);
+}
+// The source spelling determines its typed tile instruction once.
+extern "C" u8 tile_source_operation(address bytes,usize length) on cpu {
+    CollectiveBuiltin builtin=source_collective(bytes,length);
+    if (builtin.form==CollectiveForm::TileReduce) {
+        return array<u8,6>(u8(0),u8(2),u8(3),u8(6),u8(7),u8(8))[u32(builtin.operation)];
+    }
+    if (builtin.form==CollectiveForm::TileScan) {
+        return array<u8,6>(u8(1),u8(4),u8(5),u8(9),u8(10),u8(11))[u32(builtin.operation)];
+    }
+    return u8(255);
+}

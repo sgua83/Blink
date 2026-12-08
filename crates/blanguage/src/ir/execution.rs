@@ -352,7 +352,7 @@ pub struct ReductionLayout {
     pub fields: Reduction,
     pub ty: Ty,
 }
-impl custom_reduce::ReductionShape for ReductionLayout {
+impl ReductionShape for ReductionLayout {
     fn value_type(&self) -> &Ty {
         &self.ty
     }

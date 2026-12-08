@@ -270,3 +270,20 @@ void write_loop(address output,usize test,NativeBlocks blocks) on cpu requires n
     unsafe_position<usize>(unsafe_address(test_at))=test;
     blocks.take(blocks.second,unsafe_address(test_at+8u64));
 }
+
+struct NativeAppend { u32 tag; usize accepted; usize target; NativeAppendCount count; };
+extern "C" usize emit_append_ir(NativeEmitter emitter,usize target,NativeAppendCount count,address fields,cfn<void,address,address> take_fields) on cpu
+ requires nonzero(emitter.reg) requires nonzero(emitter.emit) requires nonzero(take_fields) {
+    usize accepted=emitter.reg(emitter.context,NATIVE_BOOL);
+    unsafe_position<NativeAppend>(emitter.output)=NativeAppend(OP_APPEND,accepted,target,count);
+    take_fields(fields,unsafe_address(address_bits(emitter.output)+size_of<NativeAppend>()));
+    emitter.emit(emitter.context,emitter.output);
+    return accepted;
+}
+extern "C" void emit_clear_prefix_ir(address context,address output,cfn<void,address,address> emit,usize binding,u32 word,u64 bits) on cpu
+ requires nonzero(emit) {
+    write_constant(output,0u64,NATIVE_U32,bits);
+    emit(context,output);
+    write_bound_store(output,binding,0u64,word,0u64);
+    emit(context,output);
+}

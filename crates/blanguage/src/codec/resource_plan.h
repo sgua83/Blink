@@ -407,3 +407,6 @@ extern "C" void resource_write_operation_compact(address source,address output,c
 extern "C" void resource_write_operation_stable_sort(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
 
 extern "C" ReadStatus resource_read_operation(Bytes input,inout u64 position,address context,address output,ResourceOperationReader host) on cpu requires nonzero(host.map) requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan) requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive) requires nonzero(host.compact) requires nonzero(host.stable_sort);
+
+extern "C" usize collective_summary_words(u32 value_bytes,u32 extra) on cpu;
+extern "C" u32 custom_scan_root(u32 count,u32 known) on cpu;

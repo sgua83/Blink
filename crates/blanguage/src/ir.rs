@@ -32,14 +32,6 @@ pub use execution::{
 };
 mod atomic;
 pub use atomic::{Atomic, AtomicOp, MemoryOrder};
-mod custom_reduce;
-pub use custom_reduce::{
-    CustomReduction, CustomScan, CustomSegmentedReduction, ValueCode,
-};
-#[cfg(feature = "compiler")]
-pub use custom_reduce::ReductionKernel;
-#[cfg(feature = "compiler")]
-pub(crate) use custom_reduce::{PreparedReductionKernel, ReductionBody, ReductionParts};
 
 pub type Reg = usize;
 pub type Bits = u64;
@@ -1057,6 +1049,171 @@ impl RayResult {
     }
 }
 #[derive(Clone, Debug)]
+pub struct ValueCode {
+    #[cfg(feature = "compiler")]
+    pub(crate) entry_origin: Option<std::sync::Arc<ValueCodeEntry>>,
+    #[cfg(feature = "compiler")]
+    pub(crate) generated_origin: Option<std::sync::Arc<GeneratedOrigin>>,
+    pub registers: Vec<Scalar>,
+    pub locals: BTreeMap<usize, Ty>,
+    pub code: Vec<Inst>,
+    pub inputs: Vec<Reg>,
+    pub outputs: Vec<Reg>,
+}
+#[derive(Clone, Debug)]
+#[repr(C)]
+pub struct CustomReduction {
+    pub fields: Reduction,
+    pub source_ty: Ty,
+    pub ty: Ty,
+    pub project: Option<ValueCode>,
+    pub identity: ValueCode,
+    pub combine: ValueCode,
+}
+#[derive(Clone, Debug)]
+#[repr(C)]
+pub struct CustomScan<R = CustomReduction> {
+    pub values: R,
+    pub head_word: Option<u32>,
+}
+#[derive(Clone, Debug)]
+#[repr(C)]
+pub struct CustomSegmentedReduction<R = CustomReduction> {
+    pub values: R,
+    pub head_word: u32,
+    pub count: PrefixCount,
+}
+unsafe extern "C" {
+    #[link_name = "codec.resource_plan::collective_summary_words"]
+    fn summary_words(value_bytes: u32, extra: u32) -> usize;
+    #[link_name = "codec.resource_plan::custom_scan_root"]
+    fn custom_scan_root(count: u32, known: u32) -> u32;
+}
+fn collective_summary_words(value_bytes: u32, extra: u32) -> usize {
+    unsafe { summary_words(value_bytes, extra) }
+}
+pub trait ReductionShape {
+    fn value_type(&self) -> &Ty;
+    fn fields(&self) -> &Reduction;
+}
+impl ReductionShape for CustomReduction {
+    fn value_type(&self) -> &Ty {
+        &self.ty
+    }
+    fn fields(&self) -> &Reduction {
+        &self.fields
+    }
+}
+impl<R: ReductionShape> CustomSegmentedReduction<R> {
+    pub fn summary_words(&self) -> usize {
+        collective_summary_words(self.values.value_type().size, 2)
+    }
+}
+impl<R: ReductionShape> CustomScan<R> {
+    pub fn summary_words(&self) -> usize {
+        collective_summary_words(self.values.value_type().size, u32::from(self.head_word.is_some()))
+    }
+    pub fn needs_root_add(&self, program: &dyn ProgramInterface) -> bool {
+        let count = program.buffers()[self.values.fields().source].count;
+        unsafe { custom_scan_root(count.unwrap_or_default(), u32::from(count.is_some())) != 0 }
+    }
+}
+#[cfg(feature = "compiler")]
+pub struct Kernel<S> {
+    pub stage: S,
+    pub invariant_end: usize,
+    pub initialize_end: usize,
+    pub project_end: usize,
+    pub source: Vec<Reg>,
+    pub projected: Vec<Reg>,
+    pub initial: Vec<Reg>,
+    pub left: Vec<Reg>,
+    pub right: Vec<Reg>,
+    pub result: Vec<Reg>,
+}
+#[cfg(feature = "compiler")]
+pub type ReductionKernel = Kernel<Stage>;
+
+#[cfg(feature = "compiler")]
+pub(crate) type PreparedReductionKernel = Kernel<ReductionBody>;
+
+#[cfg(feature = "compiler")]
+#[derive(Default)]
+pub(crate) struct ReductionBody {
+    pub(crate) registers: Vec<Scalar>,
+    pub(crate) locals: BTreeMap<usize, Ty>,
+    pub(crate) code: Vec<Inst>,
+}
+
+#[cfg(feature = "compiler")]
+#[derive(Default)]
+pub(crate) struct ReductionParts {
+    pub(crate) stage: ReductionBody,
+    pub(crate) parts: [Vec<Inst>; 3], // identity, project, combine
+    pub(crate) source: Vec<Reg>,
+    pub(crate) projected: Vec<Reg>,
+    pub(crate) initial: Vec<Reg>,
+    pub(crate) left: Vec<Reg>,
+    pub(crate) right: Vec<Reg>,
+    pub(crate) result: Vec<Reg>,
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" {
+    #[link_name = "bootstrap.ir_reduction::reduction_prefix_definitions"]
+    fn reduction_prefix_definitions(code: dataflow::Span, ir: dataflow::Host, definitions: *mut u8);
+}
+
+#[cfg(feature = "compiler")]
+fn prefix_definitions(code: &[Inst], registers: usize) -> Vec<u8> {
+    let mut definitions = vec![0; registers];
+    unsafe {
+        reduction_prefix_definitions(dataflow::Span::slice(code), dataflow::HOST, definitions.as_mut_ptr());
+    }
+    definitions
+}
+
+#[cfg(feature = "compiler")]
+impl ReductionKernel {
+    pub(crate) fn prefix_definitions(&self) -> Vec<u8> {
+        prefix_definitions(&self.stage.code[..self.invariant_end], self.stage.registers.len())
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl CustomReduction {
+    /// The original CPU and SPIR-V consumers share this B preparation.
+    pub fn kernel(&self, stage: &Stage, project: bool, identity: bool) -> ReductionKernel {
+        let mut inputs = Vec::new();
+        let PreparedReductionKernel {
+            stage: body, invariant_end, initialize_end, project_end, source, projected,
+            initial, left, right, result,
+        } = crate::optimize::prepare_reduction(self, project, identity, &mut inputs);
+        let generated_origin = if inputs.is_empty() {
+            stage.generated_origin.clone()
+        } else {
+            Some(std::sync::Arc::new(GeneratedOrigin {
+                reason: GenerationReason::LocalReadForward,
+                trigger: Some(GenerationAnchor::ReductionInputForward {
+                    retained: stage.generated_origin.clone(), inputs,
+                }),
+            }))
+        };
+        let stage = Stage {
+            domain: stage.domain, prefix: stage.prefix, selection: stage.selection,
+            operation: stage.operation.clone(), operation_source: stage.operation_source.clone(),
+            generated_origin, boundary_before: stage.boundary_before,
+            registers: body.registers, locals: body.locals, code: body.code,
+            reads: stage.reads.clone(), writes: stage.writes.clone(), write_regions: stage.write_regions.clone(),
+            prefix_guarantees: stage.prefix_guarantees.clone(), element_guarantees: stage.element_guarantees.clone(),
+            cross_access: stage.cross_access.clone(), tiles: Vec::new(),
+        };
+        ReductionKernel { stage, invariant_end, initialize_end, project_end, source, projected, initial, left, right, result }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Reduction {
     pub source: usize,
     pub source_word: u32,
@@ -1064,12 +1221,14 @@ pub struct Reduction {
     pub target_word: u32,
 }
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ReductionSpec {
     pub fields: Reduction,
     pub ty: Ty,
     pub operator: CollectiveOperator,
 }
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct SegmentedReduction {
     pub values: ReductionSpec,
     pub head_word: u32,
@@ -1077,10 +1236,11 @@ pub struct SegmentedReduction {
 }
 impl SegmentedReduction {
     pub fn summary_words(&self) -> usize {
-        self.values.ty.size.div_ceil(4) as usize + 2
+        collective_summary_words(self.values.ty.size, 2)
     }
 }
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Scan {
     pub values: Reduction,
     pub ty: Ty,
@@ -1090,7 +1250,7 @@ pub struct Scan {
 }
 impl Scan {
     pub fn summary_words(&self) -> usize {
-        self.ty.size.div_ceil(4) as usize + usize::from(self.head_word.is_some())
+        collective_summary_words(self.ty.size, u32::from(self.head_word.is_some()))
     }
     pub fn needs_root_add(&self, program: &dyn ProgramInterface) -> bool {
         self.head_word.is_some()
@@ -1099,6 +1259,7 @@ impl Scan {
     }
 }
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Compaction {
     pub source: usize,
     pub flags: usize,
@@ -1123,12 +1284,14 @@ pub enum SortOrder {
     Descending,
 }
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Sorting {
     pub source: usize,
     pub keys: Vec<(u32, Scalar, SortOrder)>,
     pub target: usize,
 }
 #[derive(Clone, Debug)]
+#[repr(C, u32)]
 pub enum Operation<R = CustomReduction> {
     Map,
     Reduce(ReductionSpec),
@@ -1141,6 +1304,7 @@ pub enum Operation<R = CustomReduction> {
     StableSort(Sorting),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C)]
 pub struct PrefixCount {
     pub binding: usize,
     pub word: u32,
@@ -1205,6 +1369,7 @@ pub struct Publication {
 }
 /// 一次有界接纳包含预留与完整记录写入；不向源码泄露可散写票号。
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Append {
     pub accepted: Reg,
     pub target: usize,

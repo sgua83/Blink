@@ -284,3 +284,10 @@ extern "C" ReadStatus resource_read_operation(Bytes input,inout u64 position,add
  if(tag.value==8u64){return host.stable_sort(context,output);}
  return ReadStatus::ResourceOperation;
 }
+
+extern "C" usize collective_summary_words(u32 value_bytes,u32 extra) on cpu {
+    return (u64(value_bytes)+3u64)/4u64+u64(extra);
+}
+extern "C" u32 custom_scan_root(u32 count,u32 known) on cpu {
+    return u32(known==0||count>64);
+}

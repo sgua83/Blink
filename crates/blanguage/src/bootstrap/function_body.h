@@ -770,3 +770,27 @@ extern "C" void close_loop_sources(address context,usize inputs,usize edges,usiz
     requires nonzero(host.seed) requires nonzero(host.add_edge) requires nonzero(host.classify)
     requires nonzero(host.seal) requires nonzero(host.publish)
     requires nonzero(host.write_value) requires nonzero(host.write_resources);
+
+struct StageReductionFields { usize source; u32 source_word; usize target; u32 target_word; };
+struct StageCountField { usize binding; u32 word; };
+struct StageValueStorage {
+    address output;
+    usize payload_offset;
+    address source;
+    usize bytes;
+    cfn<void,address,address> move_value;
+};
+struct StageCollectiveEnd {
+    StageCountField count;
+    address head;
+    u32 head_word;
+    cfn<void,address,address> move_head;
+};
+struct StageWrites { array<usize,2> bindings; usize count; };
+extern "C" StageWrites write_numeric_stage(ValueOperation operation,u32 operator,StageReductionFields fields,StageCollectiveEnd end,StageValueStorage storage) on cpu
+ requires nonzero(storage.move_value) requires nonzero(end.move_head);
+extern "C" StageWrites write_custom_stage(ValueOperation operation,usize target,StageCollectiveEnd end,StageValueStorage storage) on cpu
+ requires nonzero(storage.move_value) requires nonzero(end.move_head);
+extern "C" StageWrites write_record_stage(RecordKind operation,usize source,usize target,StageCountField predicate,StageCountField count,StageValueStorage storage) on cpu
+ requires nonzero(storage.move_value);
+extern "C" u8 tile_source_operation(address bytes,usize length) on cpu;

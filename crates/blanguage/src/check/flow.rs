@@ -2027,7 +2027,7 @@ impl Builder<'_> {
     },
     LetNeed::Publish=>{let(_,args)=call.as_ref().unwrap();return unsafe {self.world.call(self.tile_publish(annotation.is_some(),name,args,span,step.atomic!=0)).await};},
     LetNeed::Expected=>expected=Some(unsafe {self.world.call(self.expected_storage(annotation.as_ref().unwrap(),span)).await}?),
-    LetNeed::Collective=>{op=collective::from_source(call.as_ref().unwrap().0).tile();facts.tile=u32::from(op.is_some());},
+    LetNeed::Collective=>{op=collective::tile_operator(call.as_ref().unwrap().0);facts.tile=u32::from(op.is_some());},
     LetNeed::Cooperate=>{let(name,explicit,args)=cooperative.as_ref().unwrap();result=unsafe {self.world.call(self.cooperate(name,explicit.as_ref(),args,e.span())).await}?.map(returns::Returned::value);},
     LetNeed::Tile=>{result=Some(returns::Returned::value(self.tile_collective(op.take().unwrap(),&call.as_ref().unwrap().1,span)?));},
     LetNeed::Evaluate=>result=unsafe {self.world.call(self.evaluate_returned(e,expected.as_ref())).await}?,
