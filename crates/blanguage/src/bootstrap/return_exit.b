@@ -183,3 +183,110 @@ extern "C" usize load_exit_slot(NativeEmitter code,u8 scalar,usize slot) on cpu
     return reg;
 }
 
+
+void selection_stores(SelectionHost host, Span slots, usize count, u32 side) on cpu
+    requires nonzero(host.operand) requires nonzero(host.append) {
+    usize index = 0u64;
+    while (index < min(slots.count, count)) {
+        write_local(host.code.output, OP_STORE_LOCAL, word_at(slots, index), host.operand(host.context, side, index));
+        host.append(host.context, side, host.code.output);
+        index += 1u64;
+    }
+}
+
+void selection_branch(SelectionResultInput input, SelectionHost host) on cpu
+    requires nonzero(host.code.emit) requires nonzero(host.blocks.take) {
+    write_branch(host.code.output, input.condition, host.blocks);
+    host.code.emit(host.code.context, host.code.output);
+}
+
+extern "C" void selection_result(SelectionResultInput input, SelectionHost host) on cpu
+    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.blocks.take)
+    requires nonzero(host.storage) requires nonzero(host.layout) requires nonzero(host.operand)
+    requires nonzero(host.scalar) requires nonzero(host.append) requires nonzero(host.result)
+    requires nonzero(host.action) {
+    if (input.truth != 0) {
+        host.action(host.context, SelectionAction::Known, input.truth == 2 ? 0 : 1);
+        return;
+    }
+
+    SelectionStorage values = host.storage(host.context);
+    if (values.yes == 0 && values.no == 0) {
+        selection_branch(input, host);
+        return;
+    }
+
+    SelectionLayout layout = host.layout(host.context);
+    selection_stores(host, layout.slots, values.yes_regs, 0);
+    selection_stores(host, layout.slots, values.no_regs, 1);
+    selection_branch(input, host);
+
+    usize index = 0u64;
+    while (index < min(layout.slots.count, layout.components)) {
+        usize result = load_exit_slot(host.code, host.scalar(host.context, index), word_at(layout.slots, index));
+        host.result(host.context, result);
+        index += 1u64;
+    }
+
+    host.action(host.context, SelectionAction::BeginPaths, 0);
+    if (values.yes != 0) { host.action(host.context, SelectionAction::Aliases, 0); }
+    if (values.no != 0) { host.action(host.context, SelectionAction::Aliases, 1); }
+    host.action(host.context, SelectionAction::Path, 0);
+    bool both = values.yes != 0 && values.no != 0;
+    host.action(host.context, both ? SelectionAction::CommonProof : SelectionAction::CaptureProof, 0);
+    if (both) { host.action(host.context, SelectionAction::Join, 0); }
+    else { host.action(host.context, SelectionAction::Take, values.yes != 0 ? 0 : 1); }
+    u32 uniform = input.uniform != 0 && (values.yes == 0 || values.yes_uniform != 0)
+        && (values.no == 0 || values.no_uniform != 0) ? 1 : 0;
+    host.action(host.context, SelectionAction::Finish, uniform);
+}
+
+extern "C" usize task_origin_index(NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    return emit_constant(code, NATIVE_U32, 0u64);
+}
+
+usize emit_origin_identity(NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    let register = code.reg(code.context, NATIVE_U32);
+    write_constant(code.output, register, NATIVE_U32, register);
+    code.emit(code.context, code.output);
+    return register;
+}
+
+extern "C" void task_return_origin(NativeEmitter code, TaskOriginInput input, TaskOriginHost host) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(host.input)
+    requires nonzero(host.next) requires nonzero(host.guard) requires nonzero(host.bind)
+    requires nonzero(host.store) {
+    bool select = input.open == 0 && input.active > 1u64;
+    bool direct = true;
+    if (select) {
+        usize index = 0u64;
+        while (index < input.active && direct) {
+            direct = host.input(host.context, index) != 0;
+            index += 1u64;
+        }
+    }
+
+    usize exit = emit_origin_identity(code);
+    usize result = exit;
+    TaskOriginSource source = host.next(host.context, u32(select));
+    while (source.source != address()) {
+        usize origin = exit;
+        if (select && source.active != 0) {
+            TaskOriginGuard guard;
+            if (direct) {
+                guard = TaskOriginGuard(1, emit_comparison(code, u8(0), input.register, source.input));
+            } else {
+                guard = host.guard(host.context, source.source);
+            }
+            if (guard.present != 0) {
+                origin = emit_origin_identity(code);
+                result = emit_select_word(code, guard.register, origin, result);
+            }
+        }
+        host.bind(host.context, source.source, source.path, origin);
+        source = host.next(host.context, u32(select));
+    }
+    host.store(host.context, input.index, u32(input.slot) * 4, result);
+}

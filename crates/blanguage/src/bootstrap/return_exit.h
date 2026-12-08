@@ -47,3 +47,45 @@ extern "C" void publish_body_code(BodyCode body,u32 scoped) on cpu
     requires nonzero(body.take) requires nonzero(body.append);
 extern "C" usize load_exit_slot(NativeEmitter code,u8 scalar,usize slot) on cpu
     requires nonzero(code.reg) requires nonzero(code.emit);
+
+struct SelectionResultInput { u32 truth; u32 uniform; usize condition; };
+struct SelectionStorage {
+    u32 yes; u32 no; usize yes_regs; usize no_regs; u32 yes_uniform; u32 no_uniform;
+};
+struct SelectionLayout { Span slots; usize components; };
+enum SelectionAction:u32 {
+    Known=0; BeginPaths=1; Aliases=2; Path=3; CommonProof=4; CaptureProof=5; Join=6; Take=7; Finish=8;
+};
+struct SelectionHost {
+    address context; NativeEmitter code; NativeBlocks blocks;
+    cfn<SelectionStorage,address> storage;
+    cfn<SelectionLayout,address> layout;
+    cfn<usize,address,u32,usize> operand;
+    cfn<u8,address,usize> scalar;
+    cfn<void,address,u32,address> append;
+    cfn<void,address,usize> result;
+    cfn<void,address,SelectionAction,u32> action;
+};
+extern "C" void selection_result(SelectionResultInput input, SelectionHost host) on cpu
+    requires nonzero(host.code.reg) requires nonzero(host.code.emit) requires nonzero(host.blocks.take)
+    requires nonzero(host.storage) requires nonzero(host.layout) requires nonzero(host.operand)
+    requires nonzero(host.scalar) requires nonzero(host.append) requires nonzero(host.result)
+    requires nonzero(host.action);
+
+struct TaskOriginInput { usize register; usize index; usize slot; usize active; u32 open; };
+struct TaskOriginSource { address source; address path; u32 active; usize input; };
+struct TaskOriginGuard { u32 present; usize register; };
+struct TaskOriginHost {
+    address context;
+    cfn<u32,address,usize> input;
+    cfn<TaskOriginSource,address,u32> next;
+    cfn<TaskOriginGuard,address,address> guard;
+    cfn<void,address,address,address,usize> bind;
+    cfn<void,address,usize,u32,usize> store;
+};
+extern "C" usize task_origin_index(NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit);
+extern "C" void task_return_origin(NativeEmitter code, TaskOriginInput input, TaskOriginHost host) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(host.input)
+    requires nonzero(host.next) requires nonzero(host.guard) requires nonzero(host.bind)
+    requires nonzero(host.store);
