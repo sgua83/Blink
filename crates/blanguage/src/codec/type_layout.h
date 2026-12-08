@@ -139,8 +139,17 @@ PathEntry named_entry(address value, Text name, Child kind, usize count,
 
 extern "C" void linear_positions(u32 base, u32 stride, u64 count, address context,
     cfn<void,address,u64,u32> emit) on cpu requires nonzero(emit);
-extern "C" VectorLayout ray_hit_fields(address context,
-    cfn<void,address,Text,u32,BuiltinType> emit) on cpu requires nonzero(emit);
+struct ValueLayoutSink {
+    cfn<void,address,Text,u32,u32> begin;
+    cfn<void,address,BuiltinScalar,u32> scalar;
+    cfn<address,address,Text,u32> field;
+    cfn<void,address> finish;
+};
+extern "C" u32 intrinsic_value(BuiltinLayout layout, BuiltinScalar scalar, usize rows, usize columns,
+    address value, ValueLayoutSink sink) on cpu
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
+    requires nonzero(sink.finish);
+
 extern "C" address field_layout_at(address value, u32 offset, address expected, PathHost host,
     cfn<u32,address,address> ensures memory(read) equal) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) requires nonzero(equal);

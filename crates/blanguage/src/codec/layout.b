@@ -356,7 +356,7 @@ extern "C" u32 same_layout(address left, address right, LayoutMatchSource source
     requires nonzero(source.shape) requires nonzero(source.argument) requires nonzero(source.value)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.array_element) requires nonzero(source.view_element)
-    requires nonzero(source.contracts_match) requires nonzero(source.slots_match) {
+    requires nonzero(source.contracts_match) requires nonzero(source.slot) {
     LayoutMatchNode a = source.shape(left);
     LayoutMatchNode b = source.shape(right);
     if (a.layout.flags != b.layout.flags || a.layout.size != b.layout.size
@@ -410,9 +410,21 @@ extern "C" u32 same_layout(address left, address right, LayoutMatchSource source
 
     usize x = a.layout.components;
     usize y = b.layout.components;
-    if (x == y && source.slots_match(left, right, 0) != 0) { return 1; }
+    if (x == y) {
+        index = 0u64;
+        while (index < x) {
+            LayoutSlot l = source.slot(left, index);
+            LayoutSlot r = source.slot(right, index);
+            if (l.scalar != r.scalar || l.offset != r.offset) { return 0; }
+            index += 1u64;
+        }
+        return 1;
+    }
     if (a.variants != 0u64) {
-        return u32((x == 1u64 || y == 1u64) && source.slots_match(left, right, 1) != 0);
+        if (min(x, y) != 1u64) { return 0; }
+        LayoutSlot l = source.slot(left, 0u64);
+        LayoutSlot r = source.slot(right, 0u64);
+        return u32(l.scalar == r.scalar && l.offset == r.offset);
     }
     return u32(((a.layout.flags & LAYOUT_ARRAY) != 0 || a.fields != 0u64) && (x == 0u64 || y == 0u64));
 }

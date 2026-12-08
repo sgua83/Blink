@@ -349,25 +349,166 @@ extern "C" void linear_positions(u32 base, u32 stride, u64 count, address contex
     }
 }
 
-void ray_field<const N:u32 in {6,7,8,9,11,15}>(address context,
-    cfn<void,address,Text,u32,BuiltinType> emit, read array<u8,N> name,
-    u32 offset, BuiltinScalar scalar, u32 rows, u32 columns) on cpu requires nonzero(emit) {
-    emit(context, Text(address_of(name[0]), u64(N)), offset, BuiltinType(BuiltinKind::Numeric, scalar, rows, columns));
+void store_label<const N:u32 in {2,3,4,5,6,7}>(address data, read array<u8,N> name) on cpu {
+    for (index in 0..N) {
+        unsafe_position<u8>(unsafe_address(address_bits(data) + u64(index))) = name[index];
+    }
 }
 
-extern "C" VectorLayout ray_hit_fields(address context,
-    cfn<void,address,Text,u32,BuiltinType> emit) on cpu requires nonzero(emit) {
-    ray_field(context, emit, "exists", 0, BuiltinScalar::Bool, 1, 1);
-    ray_field(context, emit, "distance", 4, BuiltinScalar::F32, 1, 1);
-    ray_field(context, emit, "barycentric", 8, BuiltinScalar::F32, 1, 2);
-    ray_field(context, emit, "instance", 16, BuiltinScalar::U32, 1, 1);
-    ray_field(context, emit, "primitive", 20, BuiltinScalar::U32, 1, 1);
-    ray_field(context, emit, "vertex0", 32, BuiltinScalar::F32, 1, 3);
-    ray_field(context, emit, "vertex1", 48, BuiltinScalar::F32, 1, 3);
-    ray_field(context, emit, "vertex2", 64, BuiltinScalar::F32, 1, 3);
-    ray_field(context, emit, "object_to_world", 80, BuiltinScalar::F32, 3, 4);
-    ray_field(context, emit, "world_to_object", 128, BuiltinScalar::F32, 3, 4);
-    return VectorLayout(176u64, 16);
+usize scalar_label(address data, BuiltinScalar scalar) on cpu {
+    if (scalar == BuiltinScalar::F32) { store_label(data, "f32"); return 3u64; }
+    if (scalar == BuiltinScalar::U32) { store_label(data, "u32"); return 3u64; }
+    if (scalar == BuiltinScalar::I32) { store_label(data, "i32"); return 3u64; }
+    if (scalar == BuiltinScalar::Bool) { store_label(data, "bool"); return 4u64; }
+    if (scalar == BuiltinScalar::U64) { store_label(data, "u64"); return 3u64; }
+    if (scalar == BuiltinScalar::I64) { store_label(data, "i64"); return 3u64; }
+    if (scalar == BuiltinScalar::F64) { store_label(data, "f64"); return 3u64; }
+    if (scalar == BuiltinScalar::U8) { store_label(data, "u8"); return 2u64; }
+    if (scalar == BuiltinScalar::I8) { store_label(data, "i8"); return 2u64; }
+    if (scalar == BuiltinScalar::U16) { store_label(data, "u16"); return 3u64; }
+    store_label(data, "i16");
+    return 3u64;
+}
+
+usize label_number(address data, usize index, usize value) on cpu {
+    array<u8,20> digits = array<u8,20>(u8(0));
+    u32 first = 20;
+    usize pending = value;
+    usize output = index;
+    while (true) {
+        first -= 1;
+        unsafe_position<u8>(unsafe_address(address_bits(address_of(digits[0])) + u64(first))) =
+            u8(48u64 + pending % 10u64);
+        pending /= 10u64;
+        if (pending == 0u64) { break; }
+    }
+    for (byte in first..20) {
+        unsafe_position<u8>(unsafe_address(address_bits(data) + output)) = digits[byte];
+        output += 1u64;
+    }
+    return output;
+}
+
+usize vector_label(address data, BuiltinScalar scalar, usize count) on cpu {
+    if (count == 1u64) { return scalar_label(data, scalar); }
+    usize prefix;
+    if (scalar == BuiltinScalar::F32) {
+        store_label(data, "float");
+        prefix = 5u64;
+    } else if (scalar == BuiltinScalar::U32) {
+        store_label(data, "uint");
+        prefix = 4u64;
+    } else if (scalar == BuiltinScalar::I32) {
+        store_label(data, "int");
+        prefix = 3u64;
+    } else if (scalar == BuiltinScalar::Bool) {
+        store_label(data, "bool");
+        prefix = 4u64;
+    } else {
+        prefix = scalar_label(data, scalar);
+        unsafe_position<u8>(unsafe_address(address_bits(data) + prefix)) = u8(120);
+        prefix += 1u64;
+    }
+    return label_number(data, prefix, count);
+}
+
+VectorLayout lane_layout(BuiltinScalar scalar, usize count) on cpu {
+    u32 bytes = scalar_storage_bits(u32(scalar)) / 8;
+    return count == 1u64 ? VectorLayout(u64(bytes), bytes) : vector(bytes, bytes, count);
+}
+
+void emit_numeric(address value, Text name, BuiltinScalar scalar, usize count, ValueLayoutSink sink) on cpu
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) {
+    VectorLayout shape = lane_layout(scalar, count);
+    sink.begin(value, name, u32(shape.size), shape.alignment);
+    u32 bytes = scalar_storage_bits(u32(scalar)) / 8;
+    usize index = 0u64;
+    while (index < count) {
+        sink.scalar(value, scalar, u32(index) * bytes);
+        index += 1u64;
+    }
+}
+
+void emit_vector(address value, BuiltinScalar scalar, usize count, ValueLayoutSink sink) on cpu
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) {
+    array<u8,32> label = array<u8,32>(u8(0));
+    address name = address_of(label[0]);
+    emit_numeric(value, Text(name, vector_label(name, scalar, count)), scalar, count, sink);
+}
+
+void emit_matrix(address value, usize rows, usize columns, ValueLayoutSink sink) on cpu
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
+    requires nonzero(sink.finish) {
+    array<u8,48> label = array<u8,48>(u8(0));
+    address name = address_of(label[0]);
+    store_label(name, "float");
+    usize separator = label_number(name, 5u64, rows);
+    unsafe_position<u8>(unsafe_address(address_bits(name) + separator)) = u8(120);
+    usize length = label_number(name, separator + 1u64, columns);
+    VectorLayout row = lane_layout(BuiltinScalar::F32, columns);
+    u32 alignment = columns == 1u64 ? 4 : (columns == 2u64 ? 8 : 16);
+    ArrayLayout layout = fixed_array(u32(row.size), alignment, u32(rows));
+    sink.begin(value, Text(name, length), u32(layout.size), row.alignment);
+    usize index = 0u64;
+    while (index < rows) {
+        label[0] = u8(114);
+        usize field_length = label_number(name, 1u64, index);
+        address field = sink.field(value, Text(name, field_length), u32(index) * u32(layout.stride));
+        emit_vector(field, BuiltinScalar::F32, columns, sink);
+        index += 1u64;
+    }
+    sink.finish(value);
+}
+
+void ray_field<const N:u32 in {6,7,8,9,11,15}>(address value, ValueLayoutSink sink,
+    read array<u8,N> name, u32 offset, BuiltinScalar scalar, u32 rows, u32 columns) on cpu
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
+    requires nonzero(sink.finish) {
+    address field = sink.field(value, Text(address_of(name[0]), u64(N)), offset);
+    if (rows == 1) {
+        emit_vector(field, scalar, u64(columns), sink);
+    } else {
+        emit_matrix(field, u64(rows), u64(columns), sink);
+    }
+}
+
+void emit_ray_hit(address value, ValueLayoutSink sink) on cpu
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
+    requires nonzero(sink.finish) {
+    array<u8,6> label = "RayHit";
+    sink.begin(value, Text(address_of(label[0]), 6u64), 176, 16);
+    ray_field(value, sink, "exists", 0, BuiltinScalar::Bool, 1, 1);
+    ray_field(value, sink, "distance", 4, BuiltinScalar::F32, 1, 1);
+    ray_field(value, sink, "barycentric", 8, BuiltinScalar::F32, 1, 2);
+    ray_field(value, sink, "instance", 16, BuiltinScalar::U32, 1, 1);
+    ray_field(value, sink, "primitive", 20, BuiltinScalar::U32, 1, 1);
+    ray_field(value, sink, "vertex0", 32, BuiltinScalar::F32, 1, 3);
+    ray_field(value, sink, "vertex1", 48, BuiltinScalar::F32, 1, 3);
+    ray_field(value, sink, "vertex2", 64, BuiltinScalar::F32, 1, 3);
+    ray_field(value, sink, "object_to_world", 80, BuiltinScalar::F32, 3, 4);
+    ray_field(value, sink, "world_to_object", 128, BuiltinScalar::F32, 3, 4);
+    sink.finish(value);
+}
+
+extern "C" u32 intrinsic_value(BuiltinLayout layout, BuiltinScalar scalar, usize rows, usize columns,
+    address value, ValueLayoutSink sink) on cpu
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
+    requires nonzero(sink.finish) {
+    if (layout == BuiltinLayout::None) { return 0; }
+    if (layout == BuiltinLayout::Matrix) {
+        emit_matrix(value, rows, columns, sink);
+    } else if (layout == BuiltinLayout::RayHit) {
+        emit_ray_hit(value, sink);
+    } else if (layout == BuiltinLayout::Address) {
+        array<u8,7> label = "address";
+        emit_numeric(value, Text(address_of(label[0]), 7u64), BuiltinScalar::U64, 1u64, sink);
+    } else if (layout == BuiltinLayout::Handle) {
+        array<u8,6> label = "handle";
+        emit_numeric(value, Text(address_of(label[0]), 6u64), BuiltinScalar::U32, 2u64, sink);
+    } else {
+        emit_vector(value, scalar, columns, sink);
+    }
+    return 1;
 }
 
 extern "C" address field_layout_at(address value, u32 offset, address expected, PathHost host,

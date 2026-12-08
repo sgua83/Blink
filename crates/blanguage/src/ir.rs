@@ -7,10 +7,1824 @@ mod origin;
 pub use origin::{SourceOrigin, SourceDeclaration, DeclarationRepresentation, SourceSite, SourceSyntax, InlineSite, DomainSite, DomainTransition, ValueCodeEntry, GeneratedOrigin, GenerationReason, GenerationAnchor, IntegerKnownValueBasis, OperationOrigin, StageForBound, StageForIteration, ExpressionReuse, ReuseResult, LocalReadForward, IndexedStoreReadForward, InputReadForward, ReductionInputRole, ReductionInputReadForward, ReductionPartition, ReductionUniformOperation, EliminatedOperation};
 #[cfg(feature = "compiler")]
 pub(crate) use origin::SourceContext;
-pub(crate) mod layout;
+pub(crate) mod layout {
+    //! JSON of the original value and program interface layouts. Blink controls the
+    //! traversal and writes the schema. The host lends values and owns the buffers.
+    use super::{ProgramInterface, Scalar, Ty};
+    use crate::json::ArtifactSink;
+    #[cfg(feature = "compiler")]
+    use crate::ast::TypeName;
+    #[cfg(feature = "compiler")]
+    use std::collections::BTreeSet;
+    use std::{ffi::c_void, fmt::Write, ptr, slice, str};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct Text {
+        pub(crate) bytes: *const u8,
+        length: usize,
+    }
+
+    impl Text {
+        pub(crate) unsafe fn as_bytes(&self) -> &[u8] {
+            unsafe { slice::from_raw_parts(self.bytes, self.length) }
+        }
+
+        pub(crate) unsafe fn as_str(&self) -> &str {
+            unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+        }
+    }
+
+    impl From<&str> for Text {
+        fn from(value: &str) -> Self {
+            Self { bytes: value.as_ptr(), length: value.len() }
+        }
+    }
+
+    #[repr(C)]
+    struct LayoutNode {
+        name: Text,
+        flags: u32,
+        size: u32,
+        align: u32,
+        arguments: usize,
+        values: usize,
+        components: usize,
+    }
+
+    #[repr(C)]
+    struct LayoutComponent {
+        scalar: Text,
+        offset: u32,
+        size: u32,
+        bit_width: u32,
+    }
+
+    #[repr(C)]
+    struct LayoutField {
+        name: Text,
+        offset: u32,
+        value: *const c_void,
+    }
+
+    #[repr(C)]
+    struct LayoutVariant {
+        name: Text,
+        discriminant: u32,
+        offset: u32,
+        value: *const c_void,
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)] // Blink produces the continuation actions.
+    enum PartKind { Done, Value, Fields, Variants, Array, View, Dataset, End, Close, Release }
+
+    #[repr(C)]
+    struct Part {
+        kind: PartKind,
+        value: *const c_void,
+        index: usize,
+    }
+
+    #[cfg(feature = "compiler")]
+    #[repr(u32)]
+    #[allow(dead_code)] // Blink produces the requests.
+    enum Need { Done, Resolve, Release }
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    struct Request {
+        need: Need,
+        value: *const c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LayoutSink {
+        text: unsafe extern "C" fn(*mut c_void, Text),
+        string: unsafe extern "C" fn(*mut c_void, Text),
+        number: unsafe extern "C" fn(*mut c_void, u64),
+        push: unsafe extern "C" fn(*mut c_void, Part),
+        pop: unsafe extern "C" fn(*mut c_void) -> Part,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LayoutSource {
+        node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
+        argument: unsafe extern "C" fn(*const c_void, usize) -> Text,
+        value: unsafe extern "C" fn(*const c_void, usize) -> u32,
+        component: unsafe extern "C" fn(*const c_void, usize) -> LayoutComponent,
+        field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+        variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
+        array: unsafe extern "C" fn(*const c_void) -> *const c_void,
+        view: unsafe extern "C" fn(*const c_void) -> *const c_void,
+        dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void),
+        cleanup: unsafe extern "C" fn(*const c_void) -> Text,
+    }
+
+    #[repr(C)]
+    struct LayoutProgram {
+        name: Text,
+        target: u32,
+        uniform_bytes: u32,
+        buffers: usize,
+        uniforms: usize,
+    }
+
+    #[repr(C)]
+    struct LayoutBuffer {
+        name: Text,
+        access: u32,
+        stride: u32,
+        count_present: u32,
+        count: u32,
+        element: *const c_void,
+    }
+
+    #[repr(C)]
+    struct LayoutUniform {
+        name: Text,
+        offset: u32,
+        value: *const c_void,
+    }
+
+    #[repr(C)]
+    pub(crate) struct LayoutInterface {
+        owner: unsafe extern "C" fn(*const c_void) -> LayoutProgram,
+        buffer: unsafe extern "C" fn(*const c_void, usize) -> LayoutBuffer,
+        uniform: unsafe extern "C" fn(*const c_void, usize) -> LayoutUniform,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.layout::write_value"]
+        fn write_value(out: *mut c_void, value: *const c_void, sink: LayoutSink, source: LayoutSource);
+        #[cfg(feature = "compiler")]
+        #[link_name = "codec.layout::next_reference"]
+        fn next_reference(out: *mut c_void, sink: LayoutSink, source: LayoutSource) -> Request;
+        #[cfg(feature = "compiler")]
+        #[link_name = "codec.layout::resolved_element"]
+        fn resolved_element(out: *mut c_void, value: *const c_void, repeated: u32,
+            sink: LayoutSink, source: LayoutSource);
+        #[link_name = "codec.layout::write_interface"]
+        fn write_interface(out: *mut c_void, program: *const c_void, sink: LayoutSink,
+            source: LayoutSource, interface: LayoutInterface);
+    }
+
+    const SINK: LayoutSink = LayoutSink {
+        text: sink_text, string: sink_string, number: sink_number, push: push_part, pop: pop_part,
+    };
+    const SOURCE: LayoutSource = LayoutSource {
+        node, argument, value, component, field, variant, array, view, dataset_name, cleanup,
+    };
+
+    #[derive(Default)]
+    struct Output {
+        text: String,
+        parts: Vec<Part>,
+    }
+
+    struct Emission<'a> {
+        sink: ArtifactSink,
+        parts: &'a mut Vec<Part>,
+    }
+
+    impl Output {
+        fn emit<R>(&mut self, write: impl FnOnce(*mut c_void) -> R) -> R {
+            let mut emission = Emission { sink: ArtifactSink::string(&mut self.text), parts: &mut self.parts };
+            write(ptr::from_mut(&mut emission).cast())
+        }
+    }
+
+    impl Ty {
+        /// Describes this actual value layout. Referenced storage is separate from its descriptor.
+        pub fn layout_json(&self) -> String {
+            let mut out = Output::default();
+            out.emit(|output| unsafe { write_value(output, ptr::from_ref(self).cast(), SINK, SOURCE) });
+            out.text
+        }
+    }
+
+    /// The source query lends its root and holds only the nominal elements still referenced by Blink.
+    #[cfg(feature = "compiler")]
+    pub(crate) struct ExpandedLayout<'a> {
+        out: Output,
+        active: BTreeSet<String>,
+        resolved: Vec<Box<Ty>>,
+        _root: &'a Ty,
+    }
+
+    #[cfg(feature = "compiler")]
+    impl<'a> ExpandedLayout<'a> {
+        pub(crate) fn new(root: &'a Ty) -> Self {
+            let mut out = Output::default();
+            out.parts.push(Part { kind: PartKind::Value, value: ptr::from_ref(root).cast(), index: 0 });
+            Self { out, active: BTreeSet::from([root.name.clone()]), resolved: Vec::new(), _root: root }
+        }
+
+        pub(crate) fn next(&mut self) -> Option<&TypeName> {
+            loop {
+                let request = self.out.emit(|output| unsafe { next_reference(output, SINK, SOURCE) });
+                match request.need {
+                    Need::Done => return None,
+                    Need::Resolve => return unsafe { &*request.value.cast::<Ty>() }.dataset.as_deref(),
+                    Need::Release => {
+                        self.active.remove(&unsafe { &*request.value.cast::<Ty>() }.name);
+                        self.resolved.pop();
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn expand(&mut self, value: Ty) {
+            let repeated = !self.active.insert(value.name.clone());
+            if repeated {
+                self.out.emit(|output| unsafe { resolved_element(output, ptr::from_ref(&value).cast(), 1, SINK, SOURCE) });
+            } else {
+                let value = Box::new(value);
+                let pointer = ptr::from_ref(value.as_ref()).cast();
+                self.resolved.push(value);
+                self.out.emit(|output| unsafe { resolved_element(output, pointer, 0, SINK, SOURCE) });
+            }
+        }
+
+        pub(crate) fn finish(self) -> String {
+            self.out.text
+        }
+    }
+
+    /// JSON of the existing interface's data layouts, including interfaces loaded from an image.
+    pub fn interface_layout_json<P: ProgramInterface + ?Sized>(program: &P) -> String {
+        let mut output = String::new();
+        interface_layout_into(program, ArtifactSink::string(&mut output));
+        output
+    }
+
+    #[doc(hidden)]
+    pub fn interface_layout_into<P: ProgramInterface + ?Sized>(program: &P, sink: ArtifactSink) {
+        let mut parts = Vec::new();
+        let mut output = Emission { sink, parts: &mut parts };
+        unsafe { write_interface(ptr::from_mut(&mut output).cast(), ptr::from_ref(&program).cast(), SINK, SOURCE,
+            LayoutInterface::for_program::<P>()) };
+    }
+
+    impl LayoutInterface {
+        pub(crate) fn for_program<P: ProgramInterface + ?Sized>() -> Self {
+            Self { owner: interface_header::<P>, buffer: interface_buffer::<P>, uniform: interface_uniform::<P> }
+        }
+    }
+
+    unsafe extern "C" fn sink_text(out: *mut c_void, value: Text) {
+        unsafe { &mut *out.cast::<Emission>() }.sink.append(unsafe { value.as_str() });
+    }
+
+    unsafe extern "C" fn sink_string(out: *mut c_void, value: Text) {
+        unsafe { &*out.cast::<Emission>() }.sink.quoted(unsafe { value.as_str() });
+    }
+
+    unsafe extern "C" fn sink_number(out: *mut c_void, value: u64) {
+        write!(unsafe { &mut *out.cast::<Emission>() }.sink, "{value}").unwrap();
+    }
+
+    unsafe extern "C" fn push_part(out: *mut c_void, part: Part) {
+        unsafe { &mut *out.cast::<Emission>() }.parts.push(part);
+    }
+
+    unsafe extern "C" fn pop_part(out: *mut c_void) -> Part {
+        unsafe { &mut *out.cast::<Emission>() }.parts.pop()
+            .unwrap_or(Part { kind: PartKind::Done, value: ptr::null(), index: 0 })
+    }
+
+    unsafe extern "C" fn node(value: *const c_void) -> LayoutNode {
+        layout_node(unsafe { &*value.cast::<Ty>() })
+    }
+
+    fn layout_node(ty: &Ty) -> LayoutNode {
+        let flags = u32::from(ty.dataset.is_some())
+            | (u32::from(ty.view.is_some()) << 1)
+            | (u32::from(ty.array.is_some()) << 2)
+            | (u32::from(ty.result) << 3)
+            | (u32::from(ty.enumeration) << 4)
+            | (u32::from(ty.cleanup.is_some()) << 5)
+            | (u32::from(ty.function.is_some()) << 6)
+            | (u32::from(ty.name == "void") << 7)
+            | (u32::from(ty.has_variants()) << 8)
+            | (u32::from(!ty.fields.is_empty()) << 9);
+        LayoutNode {
+            name: ty.name.as_str().into(), flags, size: ty.size, align: ty.align,
+            arguments: ty.arguments.len(), values: ty.values.len(), components: ty.components.len(),
+        }
+    }
+
+    unsafe extern "C" fn argument(value: *const c_void, index: usize) -> Text {
+        unsafe { &*value.cast::<Ty>() }.arguments[index].name.as_str().into()
+    }
+
+    unsafe extern "C" fn value(value: *const c_void, index: usize) -> u32 {
+        unsafe { &*value.cast::<Ty>() }.values[index]
+    }
+
+    unsafe extern "C" fn component(value: *const c_void, index: usize) -> LayoutComponent {
+        let (scalar, offset) = unsafe { &*value.cast::<Ty>() }.components[index];
+        LayoutComponent { scalar: scalar.name().into(), offset, size: scalar.size(), bit_width: scalar.bit_width() }
+    }
+
+    unsafe extern "C" fn field(value: *const c_void, index: usize) -> LayoutField {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        match ty.fields.get(index) {
+            Some((name, offset, field)) => LayoutField {
+                name: name.as_str().into(), offset: *offset, value: ptr::from_ref(field.as_ref()).cast(),
+            },
+            None => LayoutField { name: "".into(), offset: 0, value: ptr::null() },
+        }
+    }
+
+    unsafe extern "C" fn variant(value: *const c_void, index: usize) -> LayoutVariant {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        match ty.variants.get(index) {
+            Some(variant) => LayoutVariant {
+                name: variant.name.as_str().into(), discriminant: variant.discriminant,
+                offset: ty.variant_payload_offset(), value: ptr::from_ref(variant.ty.as_ref()).cast(),
+            },
+            None => LayoutVariant { name: "".into(), discriminant: 0, offset: 0, value: ptr::null() },
+        }
+    }
+
+    unsafe extern "C" fn array(value: *const c_void) -> *const c_void {
+        unsafe { &*value.cast::<Ty>() }.array.as_deref().map_or(ptr::null(), |element| ptr::from_ref(element).cast())
+    }
+
+    unsafe extern "C" fn view(value: *const c_void) -> *const c_void {
+        unsafe { &*value.cast::<Ty>() }.view.as_deref().map_or(ptr::null(), |element| ptr::from_ref(element).cast())
+    }
+
+    unsafe extern "C" fn dataset_name(out: *mut c_void, value: *const c_void) {
+        let reference = unsafe { &*value.cast::<Ty>() }.dataset.as_deref().unwrap();
+        let name = crate::ast::type_name(reference);
+        unsafe { &*out.cast::<Emission>() }.sink.quoted(&name);
+    }
+
+    unsafe extern "C" fn cleanup(value: *const c_void) -> Text {
+        unsafe { &*value.cast::<Ty>() }.cleanup.as_deref().unwrap_or("").into()
+    }
+
+    unsafe extern "C" fn interface_header<P: ProgramInterface + ?Sized>(context: *const c_void) -> LayoutProgram {
+        let program = unsafe { *context.cast::<&P>() };
+        LayoutProgram {
+            name: program.name().into(), target: program.target() as u32, uniform_bytes: program.uniform_bytes(),
+            buffers: program.buffers().len(), uniforms: program.uniforms().len(),
+        }
+    }
+
+    unsafe extern "C" fn interface_buffer<P: ProgramInterface + ?Sized>(context: *const c_void, index: usize) -> LayoutBuffer {
+        let program = unsafe { *context.cast::<&P>() };
+        let buffer = &program.buffers()[index];
+        LayoutBuffer {
+            name: buffer.name.as_str().into(), access: buffer.access as u32, stride: buffer.stride,
+            count_present: u32::from(buffer.count.is_some()), count: buffer.count.unwrap_or(0),
+            element: ptr::from_ref(&buffer.ty).cast(),
+        }
+    }
+
+    unsafe extern "C" fn interface_uniform<P: ProgramInterface + ?Sized>(context: *const c_void, index: usize) -> LayoutUniform {
+        let program = unsafe { *context.cast::<&P>() };
+        let uniform = &program.uniforms()[index];
+        LayoutUniform { name: uniform.name.as_str().into(), offset: uniform.offset, value: ptr::from_ref(&uniform.ty).cast() }
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code, reason = "The shared B layout supplies the ABI tags.")]
+    enum SlotChildKind { Argument, Field, Variant, Element }
+
+    #[repr(C)]
+    struct SlotChild { value: *mut c_void, offset: u32 }
+
+    #[repr(C)]
+    struct SlotType {
+        arguments: usize,
+        fields: usize,
+        variants: usize,
+        components: usize,
+        array: u32,
+        count: u32,
+        size: u32,
+        alignment: u32,
+    }
+
+    #[repr(C)]
+    struct SlotHost {
+        shape: unsafe extern "C" fn(*const c_void) -> SlotType,
+        child: unsafe extern "C" fn(*mut c_void, SlotChildKind, usize) -> SlotChild,
+        prepare: unsafe extern "C" fn(*mut c_void, usize, usize),
+        copy: unsafe extern "C" fn(*mut c_void, *const c_void, u32),
+        payload_word: unsafe extern "C" fn(*mut c_void, u32),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.layout::fill_value_slots"]
+        fn b_fill_value_slots(value: *mut c_void, complete: u32, host: SlotHost);
+    }
+
+    pub(super) fn fill_value_slots(value: &mut Ty, complete: bool) {
+        let host = SlotHost {
+            shape: slot_type,
+            child: slot_child,
+            prepare: prepare_slots,
+            copy: copy_slots,
+            payload_word: append_payload_word,
+        };
+        unsafe { b_fill_value_slots(ptr::from_mut(value).cast(), u32::from(complete), host) };
+    }
+
+    unsafe extern "C" fn slot_type(value: *const c_void) -> SlotType {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        let array = ty.array.is_some();
+        SlotType {
+            arguments: ty.arguments.len(),
+            fields: ty.fields.len(),
+            variants: ty.variants.len(),
+            components: ty.components.len(),
+            array: u32::from(array),
+            count: if array { ty.values[0] } else { 0 },
+            size: ty.size,
+            alignment: ty.align,
+        }
+    }
+
+    unsafe extern "C" fn slot_child(value: *mut c_void, kind: SlotChildKind, index: usize) -> SlotChild {
+        let ty = unsafe { &mut *value.cast::<Ty>() };
+        match kind {
+            SlotChildKind::Argument => SlotChild { value: ptr::from_mut(&mut ty.arguments[index]).cast(), offset: 0 },
+            SlotChildKind::Field => {
+                let (_, offset, field) = &mut ty.fields[index];
+                SlotChild { value: ptr::from_mut(field.as_mut()).cast(), offset: *offset }
+            }
+            SlotChildKind::Variant => SlotChild { value: ptr::from_mut(ty.variants[index].ty.as_mut()).cast(), offset: 0 },
+            SlotChildKind::Element => SlotChild { value: ptr::from_mut(ty.array.as_deref_mut().unwrap()).cast(), offset: 0 },
+        }
+    }
+
+    unsafe extern "C" fn prepare_slots(value: *mut c_void, keep: usize, additional: usize) {
+        let slots = unsafe { &mut (*value.cast::<Ty>()).components };
+        slots.truncate(keep);
+        slots.reserve(additional);
+    }
+
+    unsafe extern "C" fn copy_slots(value: *mut c_void, child: *const c_void, base: u32) {
+        let slots = unsafe { &mut (*value.cast::<Ty>()).components };
+        let child_slots = unsafe { &(*child.cast::<Ty>()).components };
+        slots.extend(child_slots.iter().map(|&(scalar, offset)| (scalar, base + offset)));
+    }
+
+    unsafe extern "C" fn append_payload_word(value: *mut c_void, offset: u32) {
+        unsafe { &mut (*value.cast::<Ty>()).components }.push((super::Scalar::U32, offset));
+    }
+
+    #[repr(C)]
+    struct LayoutMatchNode {
+        layout: LayoutNode,
+        fields: usize,
+        variants: usize,
+    }
+
+    #[repr(C)]
+    struct LayoutMatchSource {
+        shape: unsafe extern "C" fn(*const c_void) -> LayoutMatchNode,
+        argument: unsafe extern "C" fn(*const c_void, usize) -> *const c_void,
+        value: unsafe extern "C" fn(*const c_void, usize) -> u32,
+        field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+        variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
+        array_element: unsafe extern "C" fn(*const c_void) -> *const c_void,
+        view_element: unsafe extern "C" fn(*const c_void) -> *const c_void,
+        contracts_match: unsafe extern "C" fn(*const c_void, *const c_void) -> u32,
+        slot: unsafe extern "C" fn(*const c_void, usize) -> LayoutSlot,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.layout::same_layout"]
+        fn b_same_layout(left: *const c_void, right: *const c_void, source: LayoutMatchSource) -> u32;
+    }
+
+    pub(super) fn same_layout(left: &Ty, right: &Ty) -> bool {
+        let source = LayoutMatchSource {
+            shape: match_node,
+            argument: argument_type,
+            value,
+            field,
+            variant,
+            array_element: array,
+            view_element: view,
+            contracts_match,
+            slot,
+        };
+        unsafe { b_same_layout(ptr::from_ref(left).cast(), ptr::from_ref(right).cast(), source) != 0 }
+    }
+
+    unsafe extern "C" fn match_node(value: *const c_void) -> LayoutMatchNode {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        LayoutMatchNode {
+            layout: layout_node(ty),
+            fields: ty.fields.len(),
+            variants: ty.variants.len(),
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    struct DllComponent {
+        scalar: crate::ir::layout::ScalarCode,
+        offset: u32,
+        size: u32,
+    }
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    struct DllText {
+        output: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, Text),
+    }
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    pub(crate) struct DllLayoutHost {
+        c: DllText,
+        rust: DllText,
+        shape: unsafe extern "C" fn(*const c_void) -> LayoutMatchNode,
+        field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+        array_element: unsafe extern "C" fn(*const c_void) -> *const c_void,
+        value: unsafe extern "C" fn(*const c_void, usize) -> u32,
+        component: unsafe extern "C" fn(*const c_void, usize) -> DllComponent,
+    }
+
+    #[cfg(feature = "compiler")]
+    unsafe extern "C" fn dll_append(output: *mut c_void, text: Text) {
+        unsafe { &mut *output.cast::<String>() }.push_str(unsafe { text.as_str() });
+    }
+
+    #[cfg(feature = "compiler")]
+    unsafe extern "C" fn dll_component(ty: *const c_void, index: usize) -> DllComponent {
+        let (scalar, offset) = unsafe { &*ty.cast::<Ty>() }.components[index];
+        DllComponent { scalar: scalar.into(), offset, size: scalar.size() }
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn invalid_dll_identifier(value: &str) -> Box<dyn std::error::Error> {
+        format!("DLL 接口标识符需要 ASCII 字母、数字和下划线：{value}").into()
+    }
+
+    #[cfg(feature = "compiler")]
+    impl DllLayoutHost {
+        pub(crate) fn new(c: &mut String, rust: &mut String) -> Self {
+            Self {
+                c: DllText { output: ptr::from_mut(c).cast(), append: dll_append },
+                rust: DllText { output: ptr::from_mut(rust).cast(), append: dll_append },
+                shape: match_node,
+                field,
+                array_element: array,
+                value,
+                component: dll_component,
+            }
+        }
+    }
+
+    unsafe extern "C" fn argument_type(value: *const c_void, index: usize) -> *const c_void {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        ptr::from_ref(&ty.arguments[index]).cast()
+    }
+
+    unsafe extern "C" fn contracts_match(left: *const c_void, right: *const c_void) -> u32 {
+        let a = unsafe { &*left.cast::<Ty>() };
+        let b = unsafe { &*right.cast::<Ty>() };
+        u32::from(a.dataset == b.dataset && a.cleanup == b.cleanup && a.function == b.function)
+    }
+
+    #[repr(C)]
+    struct LayoutSlot { scalar: ScalarCode, offset: u32 }
+
+    unsafe extern "C" fn slot(value: *const c_void, index: usize) -> LayoutSlot {
+        let (scalar, offset) = unsafe { &*value.cast::<Ty>() }.components[index];
+        LayoutSlot { scalar: scalar.into(), offset }
+    }
+
+    // These discriminants are produced by the B implementation of the static C ABI.
+    #[allow(dead_code)]
+    #[repr(u32)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Kind {
+        Missing = 0,
+        Numeric = 1,
+        Address = 2,
+        Handle = 3,
+        RayHit = 4,
+        Array = 5,
+        Result = 6,
+        Owned = 7,
+        Task = 8,
+        TaskStartError = 9,
+        Void = 10,
+        Never = 11,
+        CFunction = 12,
+    }
+
+    #[repr(u32)]
+    #[derive(Clone, Copy)]
+    pub(crate) enum ScalarCode { F32 = 0, U32 = 1, I32 = 2, Bool = 3, U64 = 4, I64 = 5, F64 = 6, U8 = 7, I8 = 8, U16 = 9, I16 = 10 }
+
+
+    impl From<Scalar> for ScalarCode {
+        fn from(scalar: Scalar) -> Self {
+            match scalar {
+                Scalar::F32 => Self::F32, Scalar::U32 => Self::U32, Scalar::I32 => Self::I32,
+                Scalar::Bool => Self::Bool, Scalar::U64 => Self::U64, Scalar::I64 => Self::I64,
+                Scalar::F64 => Self::F64, Scalar::U8 => Self::U8, Scalar::I8 => Self::I8,
+                Scalar::U16 => Self::U16, Scalar::I16 => Self::I16,
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct Builtin {
+        pub kind: Kind,
+        scalar: ScalarCode,
+        pub rows: u32,
+        pub columns: u32,
+    }
+    #[repr(u32)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[allow(dead_code)] // Returned by the B value layout classifier.
+    pub(crate) enum BuiltinLayout { None, Scalar, Vector, Matrix, Address, Handle, RayHit }
+
+    unsafe extern "C" {
+        #[link_name = "codec.builtin_type::recognize"]
+        fn recognize(name: *const u8, length: u64) -> Builtin;
+        #[link_name = "codec.builtin_type::value_layout"]
+        fn value_layout(builtin: Builtin) -> BuiltinLayout;
+    }
+    impl Builtin {
+        pub fn recognize(name: &str) -> Self { unsafe { recognize(name.as_ptr(), name.len() as u64) } }
+        pub(crate) fn layout(self) -> BuiltinLayout { unsafe { value_layout(self) } }
+        #[cfg(feature = "compiler")]
+        pub fn is_present(self) -> bool {
+            self.layout() != BuiltinLayout::None
+        }
+        #[cfg(feature = "compiler")]
+        pub fn is_scalar(self) -> bool {
+            matches!(self.layout(), BuiltinLayout::Scalar | BuiltinLayout::Address)
+        }
+        pub fn scalar(self) -> Scalar { self.scalar.into() }
+        pub(super) fn construct(self) -> Option<Ty> {
+            let mut output = Ty::unit();
+            write_intrinsic(self.layout(), self.scalar, self.rows as usize, self.columns as usize, &mut output)
+                .then_some(output)
+        }
+        #[cfg(feature = "compiler")]
+        pub fn canonical(self, name: &str) -> Option<&str> {
+            match self.layout() {
+                BuiltinLayout::None => None,
+                BuiltinLayout::Scalar => Some(self.scalar().name()),
+                _ => Some(name),
+            }
+        }
+    }
+
+    impl From<ScalarCode> for Scalar {
+        fn from(scalar: ScalarCode) -> Self {
+            match scalar {
+                ScalarCode::F32 => Scalar::F32,
+                ScalarCode::U32 => Scalar::U32,
+                ScalarCode::I32 => Scalar::I32,
+                ScalarCode::Bool => Scalar::Bool,
+                ScalarCode::U64 => Scalar::U64,
+                ScalarCode::I64 => Scalar::I64,
+                ScalarCode::F64 => Scalar::F64,
+                ScalarCode::U8 => Scalar::U8,
+                ScalarCode::I8 => Scalar::I8,
+                ScalarCode::U16 => Scalar::U16,
+                ScalarCode::I16 => Scalar::I16,
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct IntrinsicSink {
+        begin: unsafe extern "C" fn(*mut c_void, Text, u32, u32),
+        scalar: unsafe extern "C" fn(*mut c_void, ScalarCode, u32),
+        field: unsafe extern "C" fn(*mut c_void, Text, u32) -> *mut c_void,
+        finish: unsafe extern "C" fn(*mut c_void),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.type_layout::intrinsic_value"]
+        fn intrinsic_value(
+            layout: BuiltinLayout, scalar: ScalarCode, rows: usize, columns: usize,
+            output: *mut c_void, sink: IntrinsicSink,
+        ) -> u32;
+    }
+
+    unsafe extern "C" fn intrinsic_begin(output: *mut c_void, name: Text, size: u32, align: u32) {
+        let output = unsafe { &mut *output.cast::<Ty>() };
+        unsafe { name.as_str() }.clone_into(&mut output.name);
+        output.size = size;
+        output.align = align;
+    }
+
+    unsafe extern "C" fn intrinsic_scalar(output: *mut c_void, scalar: ScalarCode, offset: u32) {
+        unsafe { &mut *output.cast::<Ty>() }.components.push((scalar.into(), offset));
+    }
+
+    unsafe extern "C" fn intrinsic_field(output: *mut c_void, name: Text, offset: u32) -> *mut c_void {
+        let mut field = Box::new(Ty::unit());
+        let slot = ptr::from_mut(field.as_mut());
+        unsafe { &mut *output.cast::<Ty>() }.fields.push((unsafe { name.as_str() }.to_owned(), offset, field));
+        slot.cast()
+    }
+
+    unsafe extern "C" fn intrinsic_finish(output: *mut c_void) {
+        fill_value_slots(unsafe { &mut *output.cast::<Ty>() }, false);
+    }
+
+    fn write_intrinsic(
+        layout: BuiltinLayout, scalar: ScalarCode, rows: usize, columns: usize, output: &mut Ty,
+    ) -> bool {
+        let sink = IntrinsicSink {
+            begin: intrinsic_begin,
+            scalar: intrinsic_scalar,
+            field: intrinsic_field,
+            finish: intrinsic_finish,
+        };
+        unsafe { intrinsic_value(layout, scalar, rows, columns, ptr::from_mut(output).cast(), sink) != 0 }
+    }
+
+    pub(super) fn intrinsic(layout: BuiltinLayout, scalar: Scalar, rows: usize, columns: usize) -> Ty {
+        let mut output = Ty::unit();
+        write_intrinsic(layout, scalar.into(), rows, columns, &mut output);
+        output
+    }
+
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct AddressLayout {
+        pub size: u32,
+        pub align: u32,
+        pub parts: std::sync::Arc<[(Scalar, u32)]>,
+    }
+    impl AddressLayout {
+        pub fn of(ty: &Ty) -> Self { Self { size: ty.size, align: ty.align, parts: ty.components.clone().into() } }
+    }
+
+    crate::codec::contracts::projected_record!(AddressLayout,
+        "bootstrap.contract_codec::contract_write_address_layout", "bootstrap.contract_codec::contract_read_address_layout", {
+            size: u32,
+            align: u32,
+            parts: std::sync::Arc<[(Scalar, u32)]>,
+        });
+}
 #[cfg(feature = "compiler")]
 mod program_description;
-pub(crate) mod properties;
+pub(crate) mod properties {
+    //! Synchronously borrow the original Ty containers for B layout queries.
+    use super::{Scalar, TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty};
+    use super::{TaskResultAccess, TaskResultAction, TaskResultPosition, TaskResultPositions};
+    use std::{ffi::c_void, ptr};
+
+    fn address(value: &Ty) -> *const c_void { ptr::from_ref(value).cast() }
+
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    pub(super) enum Query { Dataset=0, Resources=1, Arrays=3, Views=4, Borrows=5 }
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    #[allow(dead_code)] // B supplies the child kind.
+    enum Child { Variant, Array, Field }
+    #[repr(C)]
+    struct Node {
+        task: u32, cleanup: u32, dataset: u32, view: u32, array: u32, address: u32,
+        variants: usize, fields: usize, count: u32, alignment: u32,
+    }
+    #[repr(C)]
+    pub(crate) struct Host {
+        inspect: unsafe extern "C" fn(*const c_void) -> Node,
+        child: unsafe extern "C" fn(*const c_void, Child, usize) -> *const c_void,
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) const DATASET_PATH_TYPES: Host = Host { inspect, child };
+
+    #[repr(C)]
+    struct NumericNode {
+        name:*const u8,length:usize,function:u32,enumeration:u32,variants:usize,
+        view:u32,array:u32,fields:usize,components:usize,
+    }
+    #[repr(C)]
+    struct NumericHost {
+        types:Host,
+        inspect:unsafe extern "C" fn(*const c_void)->NumericNode,
+        scalar:unsafe extern "C" fn(*const c_void,usize)->u32,
+    }
+    #[repr(C)]
+    struct Part { value: *const c_void, offset: u32 }
+    #[cfg(feature = "compiler")]
+    #[repr(u32)]
+    pub(super) enum FieldSelection { Borrow, Address }
+
+    #[repr(C)]
+    pub(crate) struct FieldHost {
+        types: Host,
+        part: unsafe extern "C" fn(*const c_void, usize) -> Part,
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) const FIELD_HOST: FieldHost = FieldHost { types: Host { inspect, child }, part };
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    pub(crate) struct TaskSlots { data: *mut c_void, capacity: usize }
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    struct TaskComponentHost {
+        fields: FieldHost,
+        word: unsafe extern "C" fn(*const Ty, usize) -> u32,
+        grow: unsafe extern "C" fn(*mut c_void, usize) -> TaskSlots,
+    }
+
+    #[cfg(feature = "compiler")]
+    unsafe extern "C" {
+        #[link_name = "bootstrap.task_parameters::task_components"]
+        fn b_task_components(value: *const Ty, output: *mut c_void, host: TaskComponentHost) -> usize;
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) unsafe extern "C" fn task_component_word(value: *const Ty, index: usize) -> u32 {
+        let ty = unsafe { &*value };
+        ty.components[index].1
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) unsafe extern "C" fn grow_task_slots<T>(output: *mut c_void, initialized: usize) -> TaskSlots {
+        let values = unsafe { &mut *output.cast::<Vec<T>>() };
+        // Blink has initialized this prefix before requesting more capacity.
+        unsafe { values.set_len(initialized) };
+        values.reserve(1);
+        TaskSlots { data: values.as_mut_ptr().cast(), capacity: values.capacity() }
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(super) fn task_components(value: &Ty) -> Vec<usize> {
+        let mut components = Vec::new();
+        let host = TaskComponentHost { fields: FIELD_HOST, word: task_component_word, grow: grow_task_slots::<usize> };
+        let count = unsafe { b_task_components(value, ptr::from_mut(&mut components).cast(), host) };
+        unsafe { components.set_len(count) };
+        components
+    }
+
+    #[cfg(feature = "compiler")]
+    type DatasetPathEmit = unsafe extern "C" fn(*mut c_void, *const usize, usize);
+    #[repr(C)]
+    struct Text { bytes: *const u8, length: usize }
+    #[repr(C)]
+    struct PathEntry { name: Text, part: Part, discriminant: u32 }
+    #[repr(C)]
+    pub(crate) struct PathHost {
+        fields: FieldHost,
+        entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry,
+        tag: unsafe extern "C" fn(*const c_void, u32) -> u32,
+    }
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    #[cfg(feature = "compiler")]
+    pub(crate) enum StorageMode { Borrow, CleanupBorrow, CleanupRequirement }
+    #[repr(u32)]
+    #[cfg(feature = "compiler")]
+    pub(crate) enum StorageNeed { Absent, Present, Contract, Field, Variant, Array, Dataset }
+    #[repr(C)]
+    #[cfg(feature = "compiler")]
+    struct StorageCursor {
+        next: usize,
+        mode: StorageMode,
+    }
+    #[repr(C)]
+    #[cfg(feature = "compiler")]
+    pub(crate) struct StorageStep {
+        pub(crate) index: usize,
+        pub(crate) need: StorageNeed,
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) struct StorageWalk<'a> {
+        cursor: StorageCursor,
+        node: Node,
+        empty_dataset: u32,
+        name: &'a str,
+    }
+
+    #[cfg(feature = "compiler")]
+    impl<'a> StorageWalk<'a> {
+        pub(crate) fn new(ty: &'a Ty, mode: StorageMode) -> Self {
+            Self {
+                cursor: StorageCursor { next: 0, mode },
+                node: unsafe { inspect(address(ty)) },
+                empty_dataset: u32::from(ty.values.first() == Some(&0)),
+                name: &ty.name,
+            }
+        }
+
+        pub(crate) fn mode(&self) -> StorageMode {
+            self.cursor.mode
+        }
+
+        pub(crate) fn step(&mut self, found: bool, visited: &mut crate::frontend::ActiveTypes) -> StorageStep {
+            unsafe { b_storage_step(&mut self.cursor, &self.node, self.empty_dataset, u32::from(found),
+                visited, crate::names::Bytes::new(self.name)) }
+        }
+    }
+
+    #[repr(u32)]
+    #[cfg(feature = "compiler")]
+    pub(crate) enum ReferenceNeed {
+        Done, Signature, Parameter, Result, Argument, Field, Variant, Array, View, Dataset,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    #[cfg(feature = "compiler")]
+    struct ReferenceCursor {
+        next: usize,
+        phase: u32,
+    }
+    #[repr(C)]
+    #[cfg(feature = "compiler")]
+    struct ReferenceShape {
+        arguments: usize,
+        fields: usize,
+        variants: usize,
+        parameters: usize,
+        signature: u32,
+        result: u32,
+        array: u32,
+        view: u32,
+        dataset: u32,
+    }
+    #[repr(C)]
+    #[cfg(feature = "compiler")]
+    pub(crate) struct ReferenceStep {
+        pub(crate) index: usize,
+        pub(crate) need: ReferenceNeed,
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) struct ReferenceWalk<'a> {
+        cursor: ReferenceCursor,
+        shape: ReferenceShape,
+        name: &'a str,
+    }
+
+    #[cfg(feature = "compiler")]
+    impl<'a> ReferenceWalk<'a> {
+        pub(crate) fn new(ty: &'a Ty) -> Self {
+            Self {
+                cursor: ReferenceCursor::default(),
+                name: &ty.name,
+                shape: ReferenceShape {
+                    arguments: ty.arguments.len(),
+                    fields: ty.fields.len(),
+                    variants: ty.variants.len(),
+                    parameters: 0,
+                    signature: u32::from(ty.function.is_some()),
+                    result: 0,
+                    array: u32::from(ty.array.is_some()),
+                    view: u32::from(ty.view.is_some()),
+                    dataset: u32::from(ty.dataset.is_some()),
+                },
+            }
+        }
+
+        pub(crate) fn signature(&mut self, parameters: usize, result: bool) {
+            self.shape.parameters = parameters;
+            self.shape.result = u32::from(result);
+        }
+
+        pub(crate) fn step(&mut self, visited: &mut crate::frontend::ActiveTypes) -> ReferenceStep {
+            unsafe { b_reference_step(&mut self.cursor, &self.shape, visited, crate::names::Bytes::new(self.name)) }
+        }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.type_layout::numeric"]
+        fn b_numeric(value:*const c_void,host:NumericHost)->u32;
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.type_layout::reference_step"]
+        fn b_reference_step(cursor: &mut ReferenceCursor, shape: &ReferenceShape,
+            visited: &mut crate::frontend::ActiveTypes, name: crate::names::Bytes) -> ReferenceStep;
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.type_layout::storage_step"]
+        fn b_storage_step(cursor: &mut StorageCursor, node: &Node, empty_dataset: u32, found: u32,
+            visited: &mut crate::frontend::ActiveTypes, name: crate::names::Bytes) -> StorageStep;
+        #[link_name = "codec.type_layout::contains"]
+        fn b_contains(value: *const c_void, query: Query, host: Host) -> u32;
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.type_layout::zero_valid"]
+        fn b_zero_valid(value: *const c_void, host: Host,
+            discriminant: unsafe extern "C" fn(*const c_void, usize) -> u32) -> u32;
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.type_layout::visit_fields"]
+        fn b_visit_fields(value: *const c_void, host: FieldHost, selection: FieldSelection, context: *mut c_void,
+            emit: unsafe extern "C" fn(*mut c_void, u32, *const c_void));
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.type_layout::select_snapshot_columns"]
+        fn b_select_snapshot_columns(columns: *mut SnapshotColumn, count: usize, ranges: usize,
+            write: u32, context: *const c_void, host: SnapshotColumnHost);
+        #[link_name = "codec.type_layout::task_output_owners"]
+        fn b_task_output_owners(value: *const c_void, base: u32, host: FieldHost, context: *mut c_void,
+            emit: unsafe extern "C" fn(*mut c_void, u32, *const c_void));
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.type_layout::dataset_count"]
+        fn source_dataset_count(value: *const c_void, host: Host) -> usize;
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.type_layout::dataset_path"]
+        fn source_dataset_path(value: *const c_void, ordinal: usize, host: Host, context: *mut c_void, emit: DatasetPathEmit);
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.type_layout::dataset_paths"]
+        fn source_dataset_paths(value: *const c_void, host: Host, context: *mut c_void, emit: DatasetPathEmit);
+        #[link_name = "codec.type_layout::field"]
+        fn b_field(value: *const c_void, path: Text, words: *const u32, word_count: usize,
+            active: u32, host: PathHost) -> Part;
+        #[link_name = "codec.type_layout::field_layout_at"]
+        fn b_field_layout_at(value: *const c_void, offset: u32, expected: *const c_void, host: PathHost,
+            equal: unsafe extern "C" fn(*const c_void, *const c_void) -> u32) -> *const c_void;
+        #[link_name = "codec.type_layout::linear_positions"]
+        fn linear_positions(base: u32, stride: u32, count: u64, context: *mut c_void,
+            emit: unsafe extern "C" fn(*mut c_void, u64, u32));
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn dataset_count(value: &Ty) -> usize {
+        unsafe { source_dataset_count(address(value), DATASET_PATH_TYPES) }
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) unsafe fn dataset_indices<'a>(indices: *const usize, count: usize) -> &'a [usize] {
+        if count == 0 { return &[]; }
+        unsafe { std::slice::from_raw_parts(indices, count) }
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn dataset_path(value: &Ty, ordinal: usize) -> Option<Vec<usize>> {
+        unsafe extern "C" fn emit(context: *mut c_void, indices: *const usize, count: usize) {
+            *unsafe { &mut *context.cast::<Option<Vec<usize>>>() } = Some(unsafe { dataset_indices(indices, count) }.to_vec());
+        }
+        let mut path = None;
+        unsafe {
+            source_dataset_path(address(value), ordinal, DATASET_PATH_TYPES, ptr::from_mut(&mut path).cast(), emit);
+        }
+        path
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn dataset_paths(value: &Ty) -> Vec<Vec<usize>> {
+        unsafe extern "C" fn emit(context: *mut c_void, indices: *const usize, count: usize) {
+            unsafe { &mut *context.cast::<Vec<Vec<usize>>>() }.push(unsafe { dataset_indices(indices, count) }.to_vec());
+        }
+        let mut rows = Vec::new();
+        unsafe {
+            source_dataset_paths(address(value), DATASET_PATH_TYPES, ptr::from_mut(&mut rows).cast(), emit);
+        }
+        rows
+    }
+
+    pub(super) fn contains(value: &Ty, query: Query) -> bool {
+        unsafe { b_contains(address(value), query, Host { inspect, child }) != 0 }
+    }
+    pub(super) fn numeric(value:&Ty)->bool {
+        unsafe { b_numeric(address(value),NumericHost {types:Host {inspect,child},inspect:numeric_node,scalar:numeric_scalar})!=0 }
+    }
+    unsafe extern "C" fn numeric_node(value:*const c_void)->NumericNode {
+        let ty=unsafe { &*value.cast::<Ty>() };
+        NumericNode {name:ty.name.as_ptr(),length:ty.name.len(),function:u32::from(ty.function.is_some()),
+            enumeration:u32::from(ty.enumeration),variants:ty.variants.len(),view:u32::from(ty.view.is_some()),
+            array:u32::from(ty.array.is_some()),fields:ty.fields.len(),components:ty.components.len()}
+    }
+    unsafe extern "C" fn numeric_scalar(value:*const c_void,index:usize)->u32 {
+        unsafe { &*value.cast::<Ty>() }.components[index].0 as u32
+    }
+    unsafe extern "C" fn inspect(value: *const c_void) -> Node {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        Node {
+            task: u32::from(ty.task_result().is_some()),
+            cleanup: u32::from(ty.cleanup.is_some()),
+            dataset: u32::from(ty.dataset.is_some()),
+            view: u32::from(ty.view.is_some()),
+            array: u32::from(ty.array.is_some()),
+            address: u32::from(ty.is_address()),
+            variants: ty.variants.len(), fields: ty.fields.len(),
+            count: if ty.array.is_some() { ty.values[0] } else { 0 }, alignment: ty.align,
+        }
+    }
+    unsafe extern "C" fn child(value: *const c_void, kind: Child, index: usize) -> *const c_void {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        address(match kind {
+            Child::Variant => ty.variants[index].ty.as_ref(),
+            Child::Array => ty.array.as_deref().unwrap(),
+            Child::Field => ty.fields[index].2.as_ref(),
+        })
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(super) fn borrows(value: &Ty) -> Vec<(u32, &Ty)> {
+        let mut output = Vec::new();
+        visit_fields(value, FieldSelection::Borrow, |offset, value| output.push((offset, value)));
+        output
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(super) fn visit_fields<'a, F: FnMut(u32, &'a Ty)>(value: &'a Ty, selection: FieldSelection, mut visit: F) {
+        unsafe extern "C" fn dispatch<'a, F: FnMut(u32, &'a Ty)>(
+            context: *mut c_void, offset: u32, value: *const c_void,
+        ) {
+            // B visits only the original value and layout children during this call.
+            unsafe { (&mut *context.cast::<F>())(offset, &*value.cast::<Ty>()) };
+        }
+        unsafe {
+            b_visit_fields(address(value), FieldHost { types: Host { inspect, child }, part }, selection,
+                ptr::from_mut(&mut visit).cast(), dispatch::<F>);
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub(crate) enum SnapshotColumn { Skip, Scalar, Address }
+
+    #[cfg(feature = "compiler")]
+    impl SnapshotColumn {
+        pub(crate) fn captured(self) -> bool { self != Self::Skip }
+        pub(crate) fn address(self) -> bool { self == Self::Address }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    struct MetadataRange { start: u32, end: u32 }
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    struct SnapshotColumnHost {
+        word: unsafe extern "C" fn(*const c_void, usize) -> u32,
+        metadata: unsafe extern "C" fn(*const c_void, usize) -> MetadataRange,
+    }
+
+    #[cfg(feature = "compiler")]
+    impl Ty {
+        pub(crate) fn snapshot_columns(
+            &self, count: usize, write: bool, ranges: &[std::ops::Range<u32>],
+        ) -> Vec<SnapshotColumn> {
+            struct Marks<'a> { ty: &'a Ty, columns: &'a mut [SnapshotColumn] }
+            struct Source<'a> { ty: &'a Ty, ranges: &'a [std::ops::Range<u32>] }
+
+            unsafe extern "C" fn mark(context: *mut c_void, word: u32, _: *const c_void) {
+                let source = unsafe { &mut *context.cast::<Marks<'_>>() };
+                let component = source.ty.components.iter().position(|(_, offset)| *offset == word).unwrap();
+                if let Some(mark) = source.columns.get_mut(component) {
+                    *mark = SnapshotColumn::Address;
+                }
+            }
+            unsafe extern "C" fn word(context: *const c_void, component: usize) -> u32 {
+                unsafe { &*context.cast::<Source<'_>>() }.ty.components[component].1
+            }
+            unsafe extern "C" fn metadata(context: *const c_void, index: usize) -> MetadataRange {
+                let range = &unsafe { &*context.cast::<Source<'_>>() }.ranges[index];
+                MetadataRange { start: range.start, end: range.end }
+            }
+
+            let mut columns = vec![SnapshotColumn::Skip; count];
+            unsafe {
+                let mut marks = Marks { ty: self, columns: &mut columns };
+                b_visit_fields(address(self), FieldHost { types: Host { inspect, child }, part },
+                    FieldSelection::Address, ptr::from_mut(&mut marks).cast(), mark);
+                let source = Source { ty: self, ranges };
+                b_select_snapshot_columns(columns.as_mut_ptr(), count, ranges.len(), u32::from(write),
+                    ptr::from_ref(&source).cast(), SnapshotColumnHost { word, metadata });
+            }
+            columns
+        }
+    }
+
+    pub(super) fn task_output_owners(value: &Ty) -> Vec<(u32, &Ty)> {
+        let mut output: Vec<(u32, &Ty)> = Vec::new();
+        unsafe {
+            b_task_output_owners(address(value), 0, FieldHost { types: Host { inspect, child }, part },
+                ptr::from_mut(&mut output).cast(), emit);
+        }
+        output
+    }
+
+    unsafe extern "C" fn part(value: *const c_void, index: usize) -> Part {
+        let (offset, value) = unsafe { &*value.cast::<Ty>() }.aggregate_part(index);
+        Part { value: address(value), offset }
+    }
+    // B emits only the original value or its owned layout children. The result
+    // remains borrowed from the input Ty; no reference escapes that ownership.
+    unsafe extern "C" fn emit(context: *mut c_void, offset: u32, value: *const c_void) {
+        let output = unsafe { &mut *context.cast::<Vec<(u32, &Ty)>>() };
+        output.push((offset, unsafe { &*value.cast::<Ty>() }));
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(super) fn zero_valid(value: &Ty) -> bool {
+        unsafe { b_zero_valid(address(value), Host { inspect, child }, discriminant) != 0 }
+    }
+    #[cfg(feature = "compiler")]
+    unsafe extern "C" fn discriminant(value: *const c_void, index: usize) -> u32 {
+        unsafe { &*value.cast::<Ty>() }.variants[index].discriminant
+    }
+
+    pub(super) fn field<'a>(value: &'a Ty, path: &str, words: Option<&[u32]>) -> Option<(u32, &'a Ty)> {
+        let (words, word_count, active) = match words {
+            Some(words) => (words.as_ptr(), words.len(), 1),
+            None => (ptr::null(), 0, 0),
+        };
+        let found = unsafe {
+            b_field(address(value), Text { bytes: path.as_ptr(), length: path.len() }, words, word_count,
+                active, path_host())
+        };
+        if found.value.is_null() { None } else { Some((found.offset, unsafe { &*found.value.cast::<Ty>() })) }
+    }
+    unsafe extern "C" fn entry(value: *const c_void, kind: Child, index: usize) -> PathEntry {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        let (name, offset, value, discriminant) = if matches!(kind, Child::Variant) {
+            let variant = &ty.variants[index];
+            (&variant.name, ty.variant_payload_offset(), variant.ty.as_ref(), variant.discriminant)
+        } else {
+            let (name, offset, field) = &ty.fields[index];
+            (name, *offset, field.as_ref(), 0)
+        };
+        PathEntry { name: Text { bytes: name.as_ptr(), length: name.len() },
+            part: Part { value: address(value), offset }, discriminant }
+    }
+    unsafe extern "C" fn tag(value: *const c_void, bits: u32) -> u32 {
+        unsafe { &*value.cast::<Ty>() }.variant_tag(bits)
+    }
+
+    pub(crate) fn path_host() -> PathHost {
+        PathHost { fields: FieldHost { types: Host { inspect, child }, part }, entry, tag }
+    }
+
+    #[repr(C)]
+    struct TaskPayloadShape { size: u32, tag_bytes: u32 }
+
+    #[repr(C)]
+    struct TaskPayloadStorage {
+        element: *const c_void,
+        data: *const u8,
+        stride: u32,
+        count: u32,
+        owned: u32,
+    }
+
+    #[repr(C)]
+    struct TaskPayloadHost {
+        paths: PathHost,
+        shape: unsafe extern "C" fn(*const c_void) -> TaskPayloadShape,
+        context: *mut c_void,
+        consumed: unsafe extern "C" fn(*const c_void, *const u8, u32) -> u32,
+        dataset: unsafe extern "C" fn(*mut c_void, usize) -> TaskPayloadStorage,
+        borrowed_field: Text,
+        selection: *mut c_void,
+        shared: u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.type_layout::select_task_payload"]
+        fn b_select_task_payload(value: *const c_void, data: *const u8, host: TaskPayloadHost) -> u32;
+    }
+
+    struct TaskPayloadInput<Consumed, Dataset> {
+        consumed: Consumed,
+        dataset: Dataset,
+    }
+
+    unsafe extern "C" fn task_payload_shape(value: *const c_void) -> TaskPayloadShape {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        let tag_bytes = if ty.variants.is_empty() { 0 } else { ty.components[0].0.size() };
+        TaskPayloadShape { size: ty.size, tag_bytes }
+    }
+
+    unsafe extern "C" fn task_payload_consumed<Consumed, Dataset>(
+        ctx: *const c_void, value: *const u8, size: u32,
+    ) -> u32
+    where
+        Consumed: Fn(*const u8, u32) -> bool,
+    {
+        let host = unsafe { &*ctx.cast::<TaskPayloadInput<Consumed, Dataset>>() };
+        u32::from((host.consumed)(value, size))
+    }
+
+    unsafe extern "C" fn task_payload_dataset<'a, Consumed, Dataset>(
+        ctx: *mut c_void, slot: usize,
+    ) -> TaskPayloadStorage
+    where
+        Dataset: FnMut(usize) -> Option<TaskPayloadElements<'a>>,
+    {
+        let host = unsafe { &mut *ctx.cast::<TaskPayloadInput<Consumed, Dataset>>() };
+        if let Some(storage) = (host.dataset)(slot) {
+            return TaskPayloadStorage {
+                element: address(storage.layout), data: storage.data, stride: storage.stride,
+                count: storage.count, owned: u32::from(storage.owned),
+            };
+        }
+        TaskPayloadStorage { element: ptr::null(), data: ptr::null(), stride: 0, count: 0, owned: 0 }
+    }
+
+    pub(super) unsafe fn select_task_payload<'a, Consumed, Dataset>(
+        value: &Ty, data: *const u8, selection: *mut c_void, shared: bool,
+        consumed: Consumed, dataset: Dataset,
+    ) -> Result<(), TaskPayloadError>
+    where
+        Consumed: Fn(*const u8, u32) -> bool,
+        Dataset: FnMut(usize) -> Option<TaskPayloadElements<'a>>,
+    {
+        let mut input = TaskPayloadInput { consumed, dataset };
+        let host = TaskPayloadHost { paths: path_host(), shape: task_payload_shape,
+            context: ptr::from_mut(&mut input).cast(), consumed: task_payload_consumed::<Consumed, Dataset>,
+            dataset: task_payload_dataset::<Consumed, Dataset>,
+            borrowed_field: task_bytes(Ty::TASK_READ_FIELD_PREFIX.as_bytes()), selection, shared: u32::from(shared) };
+        match unsafe { b_select_task_payload(address(value),data,host) } {
+            0 => Ok(()),
+            2 => Err(TaskPayloadError::OwnedStorage),
+            3 => Err(TaskPayloadError::CpuStorage),
+            4 => Err(TaskPayloadError::CrossBorrow),
+            _ => panic!("active task payload must use a declared variant tag"),
+        }
+    }
+
+    #[repr(C)]
+    struct TaskPacketCell { offset: u32, size: u32, pointer: u32 }
+    #[repr(C)]
+    struct TaskPacketHost {
+        paths: PathHost,
+        cell: unsafe extern "C" fn(*const c_void, usize) -> TaskPacketCell,
+    }
+    unsafe extern "C" fn task_packet_cell(ty: *const c_void, index: usize) -> TaskPacketCell {
+        let value = unsafe { &*ty.cast::<Ty>() };
+        let (scalar, offset) = value.components[index];
+        TaskPacketCell { offset, size: scalar.size(), pointer: u32::from(scalar == Scalar::U64) }
+    }
+
+    #[repr(C)]
+    struct TaskResultInput {
+        layout: *const c_void,
+        types: *const c_void,
+        input: Text,
+        flags: Text,
+        position_prefix: Text,
+        dataset_prefix: Text,
+        flag_stride: usize,
+    }
+
+    #[repr(C)]
+    struct TaskResultLayout {
+        packet: TaskPacketHost,
+        type_at: unsafe extern "C" fn(*const c_void, usize) -> *const c_void,
+        argument: unsafe extern "C" fn(*const c_void, usize) -> *const c_void,
+    }
+
+    #[repr(C)]
+    struct TaskResultSink {
+        context: *mut c_void,
+        visit: unsafe extern "C" fn(*mut c_void, TaskResultPosition, TaskResultAction) -> u32,
+    }
+
+    #[repr(C)]
+    struct TaskResultStorage {
+        check: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+        writable_base: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)] // B supplies the action.
+    enum TaskInputAction { Owned, Shared, Consumed }
+
+    #[repr(C)]
+    struct TaskInputValues {
+        context: *mut c_void,
+        visit: unsafe extern "C" fn(*mut c_void, TaskResultPosition, TaskInputAction) -> u32,
+    }
+
+    #[repr(C)]
+    struct TaskInputStorage {
+        lend: unsafe extern "C" fn(*mut c_void, usize, u32) -> u32,
+        row_base: unsafe extern "C" fn(*mut c_void, usize, u32) -> *const u8,
+        install: unsafe extern "C" fn(*mut c_void) -> u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.type_layout::bind_task_inputs"]
+        fn b_bind_task_inputs(input: TaskResultInput, read_prefix: Text, host: TaskResultLayout,
+            values: TaskInputValues, storage: TaskInputStorage) -> u32;
+        #[link_name = "codec.type_layout::retire_task_inputs"]
+        fn b_retire_task_inputs(input: TaskResultInput, host: TaskResultLayout, values: TaskInputValues) -> u32;
+        #[link_name = "codec.type_layout::consume_task_result_positions"]
+        fn b_consume_task_result_positions(positions: &TaskResultPositions, values: TaskInputValues);
+        #[link_name = "codec.type_layout::capture_task_results"]
+        fn b_capture_task_results(input: TaskResultInput, result: *const c_void, success: u32,
+            nested: *const TaskResultPosition, nested_count: usize,
+            host: TaskResultLayout, sink: TaskResultSink, storage: TaskResultStorage) -> u32;
+        #[link_name = "codec.type_layout::record_task_results"]
+        fn b_record_task_results(input: TaskResultInput, host: TaskResultLayout, positions: &mut TaskResultPositions) -> u32;
+        #[link_name = "codec.type_layout::merge_task_result_positions"]
+        fn b_merge_task_result_positions(parent: &mut TaskResultPositions, nested: &mut TaskResultPositions);
+        #[link_name = "codec.type_layout::release_task_result_positions"]
+        fn b_release_task_result_positions(positions: &mut TaskResultPositions);
+        #[link_name = "codec.type_layout::matches_task_completion"]
+        fn b_matches_task_completion(layout: *const c_void, output: *const u8, completion: *const u8,
+            host: PathHost) -> u32;
+    }
+
+    unsafe extern "C" fn task_result_type(types: *const c_void, index: usize) -> *const c_void {
+        let types = unsafe { &*types.cast::<&[Ty]>() };
+        address(&types[index])
+    }
+
+    unsafe extern "C" fn task_result_argument(ty: *const c_void, index: usize) -> *const c_void {
+        let ty = unsafe { &*ty.cast::<Ty>() };
+        address(&ty.arguments[index])
+    }
+
+    fn task_result_layout() -> TaskResultLayout {
+        TaskResultLayout { packet: TaskPacketHost { paths: path_host(), cell: task_packet_cell },
+            type_at: task_result_type, argument: task_result_argument }
+    }
+
+    fn task_bytes(bytes: &[u8]) -> Text { Text { bytes: bytes.as_ptr(), length: bytes.len() } }
+
+    fn task_packet_input(types: &&[Ty], input_type: usize, input: Text, flags: Text) -> TaskResultInput {
+        TaskResultInput {
+            layout: address(&types[input_type]), types: ptr::from_ref(types).cast(), input, flags,
+            position_prefix: task_bytes(Ty::TASK_OWNED_REFERENCE_PREFIX.as_bytes()),
+            dataset_prefix: task_bytes(Ty::TASK_BORROWED_DATASET_PREFIX.as_bytes()),
+            flag_stride: Scalar::Bool.size() as usize,
+        }
+    }
+
+    struct TaskBinding<'a,A: TaskInputAccess> {
+        access: &'a mut A,
+        error: Option<A::Error>,
+    }
+
+    impl<A: TaskInputAccess> TaskBinding<'_,A> {
+        unsafe extern "C" fn visit(
+            context: *mut c_void, position: TaskResultPosition, action: TaskInputAction,
+        ) -> u32 {
+            let binding = unsafe { &mut *context.cast::<Self>() };
+            binding.error = binding.access.gather(position, matches!(action, TaskInputAction::Shared)).err();
+            u32::from(binding.error.is_none())
+        }
+
+        unsafe extern "C" fn lend(context: *mut c_void, slot: usize, writable: u32) -> u32 {
+            let binding = unsafe { &mut *context.cast::<Self>() };
+            binding.error = binding.access.lend(slot,writable != 0).err();
+            u32::from(binding.error.is_none())
+        }
+
+        unsafe extern "C" fn row_base(context: *mut c_void, slot: usize, writable: u32) -> *const u8 {
+            let binding = unsafe { &mut *context.cast::<Self>() };
+            binding.access.row_base(slot,writable != 0)
+        }
+
+        unsafe extern "C" fn install(context: *mut c_void) -> u32 {
+            let binding = unsafe { &mut *context.cast::<Self>() };
+            binding.error = binding.access.install().err();
+            u32::from(binding.error.is_none())
+        }
+    }
+
+    pub(super) unsafe fn bind_task_inputs<A: TaskInputAccess>(
+        types: &[Ty], input_type: usize, input: &mut [u8], access: &mut A,
+    ) -> Result<(), A::Error> {
+        let input = task_packet_input(&types,input_type,
+            Text { bytes: input.as_mut_ptr(), length: input.len() },task_bytes(&[]));
+        let mut binding = TaskBinding { access, error: None };
+        let values = TaskInputValues { context: ptr::from_mut(&mut binding).cast(), visit: TaskBinding::<A>::visit };
+        let storage = TaskInputStorage { lend: TaskBinding::<A>::lend, row_base: TaskBinding::<A>::row_base,
+            install: TaskBinding::<A>::install };
+        let status = unsafe {
+            b_bind_task_inputs(input,task_bytes(Ty::TASK_READ_FIELD_PREFIX.as_bytes()),task_result_layout(),values,storage)
+        };
+        match status {
+            1 => Ok(()),
+            0 => Err(binding.error.expect("task binding stopped at the original storage error")),
+            _ => panic!("task input descriptors must match the generated packet"),
+        }
+    }
+
+    unsafe extern "C" fn consume_task_position<F: FnMut(&Ty,*mut u8)>(
+        context: *mut c_void, position: TaskResultPosition, _: TaskInputAction,
+    ) -> u32 {
+        let consumed = unsafe { &mut *context.cast::<F>() };
+        let (ty,address) = unsafe { position.parts() };
+        consumed(ty,address);
+        1
+    }
+
+    pub(super) unsafe fn retire_task_inputs<F: FnMut(&Ty,*mut u8)>(packet: TaskPacket<'_>, mut consumed: F) {
+        let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),task_bytes(&[]));
+        let values = TaskInputValues { context: ptr::from_mut(&mut consumed).cast(), visit: consume_task_position::<F> };
+        assert_eq!(unsafe { b_retire_task_inputs(input,task_result_layout(),values) },1,
+            "retired task descriptors must match the generated packet");
+    }
+
+    pub(super) unsafe fn consume_task_result_positions<F: FnMut(&Ty,*mut u8)>(
+        positions: &TaskResultPositions, mut consumed: F,
+    ) {
+        let values = TaskInputValues { context: ptr::from_mut(&mut consumed).cast(), visit: consume_task_position::<F> };
+        unsafe { b_consume_task_result_positions(positions,values); }
+    }
+
+    struct TaskCapture<'a, A: TaskResultAccess> {
+        access: &'a mut A,
+        error: Option<A::Error>,
+    }
+
+    impl<A: TaskResultAccess> TaskCapture<'_, A> {
+        unsafe extern "C" fn visit(
+            context: *mut c_void, position: TaskResultPosition, action: TaskResultAction,
+        ) -> u32 {
+            let capture = unsafe { &mut *context.cast::<Self>() };
+            capture.error = capture.access.visit(position, action).err();
+            u32::from(capture.error.is_none())
+        }
+
+        unsafe extern "C" fn check(context: *mut c_void, slot: usize) -> u32 {
+            let capture = unsafe { &mut *context.cast::<Self>() };
+            capture.error = capture.access.check_cpu(slot).err();
+            u32::from(capture.error.is_none())
+        }
+
+        unsafe extern "C" fn writable_base(context: *mut c_void, slot: usize) -> *mut u8 {
+            let capture = unsafe { &mut *context.cast::<Self>() };
+            capture.access.writable_base(slot)
+        }
+    }
+
+    pub(super) unsafe fn capture_task_results<A: TaskResultAccess>(
+        packet: TaskPacket<'_>, output: &mut [u8], success: bool,
+        nested: Option<&TaskResultPositions>, access: &mut A,
+    ) -> Result<(), A::Error> {
+        let mut capture = TaskCapture { access, error: None };
+        let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),
+            Text { bytes: output.as_mut_ptr(), length: output.len() });
+        let sink = TaskResultSink { context: ptr::from_mut(&mut capture).cast(), visit: TaskCapture::<A>::visit };
+        let storage = TaskResultStorage { check: TaskCapture::<A>::check, writable_base: TaskCapture::<A>::writable_base };
+        let result = address(&packet.types[packet.input_type + 1]);
+        let (positions,count) = nested.map_or((ptr::null(),0), |nested| (nested.rows.cast_const(),nested.count));
+        let status = unsafe {
+            b_capture_task_results(input, result, u32::from(success), positions, count,
+                task_result_layout(), sink, storage)
+        };
+        match status {
+            1 => Ok(()),
+            0 => Err(capture.error.expect("task result capture stopped at the original storage error")),
+            _ => panic!("task result descriptors must match the generated output"),
+        }
+    }
+
+    pub(super) unsafe fn record_task_results(
+        packet: TaskPacket<'_>, output: &[u8], positions: &mut TaskResultPositions,
+    ) {
+        let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),task_bytes(output));
+        let status = unsafe { b_record_task_results(input,task_result_layout(),positions) };
+        assert_eq!(status, 1, "task result descriptors must match the generated output");
+    }
+
+    pub(super) unsafe fn merge_task_result_positions(parent: &mut TaskResultPositions, nested: &mut TaskResultPositions) {
+        unsafe { b_merge_task_result_positions(parent,nested); }
+    }
+
+    pub(super) unsafe fn release_task_result_positions(positions: &mut TaskResultPositions) {
+        unsafe { b_release_task_result_positions(positions); }
+    }
+
+    pub(super) fn matches_task_completion(value: &Ty, output: *const u8, completion: *const u8) -> bool {
+        unsafe { b_matches_task_completion(address(value), output, completion, path_host()) != 0 }
+    }
+
+    #[repr(C)]
+    struct TaskCompletionWords { state: u32, extent: u32, payload: u32, success: u32, failed: u32 }
+    const TASK_COMPLETION_WORDS: TaskCompletionWords = TaskCompletionWords {
+        state: Ty::TASK_COMPLETION_STATUS, extent: Ty::TASK_COMPLETION_EXTENT,
+        payload: Ty::TASK_COMPLETION_PAYLOAD, success: Ty::TASK_COMPLETION_SUCCESS,
+        failed: Ty::TASK_COMPLETION_FAILED,
+    };
+
+    #[repr(C)]
+    struct TaskCompletionLayout {
+        paths: PathHost,
+        shape: unsafe extern "C" fn(*const c_void) -> TaskPayloadShape,
+    }
+
+    #[repr(C)]
+    struct PackedValueField { scalar: u32, offset: u32 }
+
+    #[repr(C)]
+    struct PackedValueLayout {
+        fields: *const c_void,
+        count: usize,
+        field: unsafe extern "C" fn(*const c_void, usize) -> PackedValueField,
+    }
+
+    impl PackedValueLayout {
+        fn new(fields: &[(Scalar, u32)]) -> Self {
+            unsafe extern "C" fn field(fields: *const c_void, index: usize) -> PackedValueField {
+                let (scalar, offset) = unsafe { *fields.cast::<(Scalar,u32)>().add(index) };
+                PackedValueField { scalar: scalar as u32, offset }
+            }
+            Self { fields: fields.as_ptr().cast(), count: fields.len(), field }
+        }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.type_layout::create_task_buffers"]
+        fn b_create_task_buffers(input: *const c_void, output: *const c_void, source: *const u8,
+            fields: PackedValueLayout, words: TaskCompletionWords, host: TaskCompletionLayout) -> TaskBuffers;
+        #[link_name = "codec.type_layout::release_task_buffers"]
+        fn b_release_task_buffers(allocation: *mut u8);
+        #[link_name = "codec.type_layout::clear_task_storage"]
+        fn b_clear_task_storage(output: *mut u8, bytes: usize);
+        #[link_name = "codec.type_layout::publish_task_start"]
+        fn b_publish_task_start(layout: *const c_void, output: *mut u8, success: u32, value: u64, host: PathHost);
+        #[link_name = "codec.type_layout::publish_task_completion"]
+        fn b_publish_task_completion(output: *mut u8, result: *const u8, count: usize,
+            error: *const c_void, words: TaskCompletionWords);
+        #[link_name = "codec.type_layout::copy_record_fields"]
+        fn b_copy_record_fields(source: *const u8, target: *mut u8, records: usize, stride: usize, layout: PackedValueLayout);
+        #[link_name = "codec.type_layout::encode_packed_uniform"]
+        fn b_encode_packed_uniform(source: *const c_void, layout: PackedValueLayout, target: *mut crate::resource::Value);
+    }
+
+    pub(super) unsafe fn create_task_buffers(input: &Ty, output: &Ty, source: *const u8) -> TaskBuffers {
+        let fields = PackedValueLayout::new(&input.components);
+        let host = TaskCompletionLayout { paths: path_host(), shape: task_payload_shape };
+        unsafe { b_create_task_buffers(address(input),address(output),source,fields,TASK_COMPLETION_WORDS,host) }
+    }
+
+    pub(super) unsafe fn release_task_buffers(allocation: *mut u8) {
+        unsafe { b_release_task_buffers(allocation); }
+    }
+
+    pub(super) unsafe fn clear_task_storage(output: *mut u8, bytes: usize) {
+        unsafe { b_clear_task_storage(output,bytes); }
+    }
+
+    pub(super) unsafe fn copy_initialized_fields(
+        layout: &Ty, records: usize, stride: usize, source: *const u8, target: *mut u8,
+    ) {
+        let fields = PackedValueLayout::new(&layout.components);
+        unsafe { b_copy_record_fields(source,target,records,stride,fields); }
+    }
+
+    pub(super) unsafe fn decode_packed_uniform(layout: &Ty, source: *const c_void, target: *mut crate::resource::Value) {
+        let fields = PackedValueLayout::new(&layout.components);
+        unsafe { b_encode_packed_uniform(source,fields,target); }
+    }
+
+    pub(super) unsafe fn publish_task_start(value: &Ty, output: *mut u8, success: bool, payload: u64) {
+        unsafe { b_publish_task_start(address(value), output, u32::from(success), payload, path_host()) }
+    }
+
+    pub(super) unsafe fn publish_task_completion(output: *mut u8, result: &[u8], error: *const c_void) {
+        unsafe { b_publish_task_completion(output, result.as_ptr(), result.len(), error, TASK_COMPLETION_WORDS) }
+    }
+
+    pub(super) unsafe extern "C" fn layout_equal(left: *const c_void, right: *const c_void) -> u32 {
+        u32::from(unsafe { *left.cast::<Ty>() == *right.cast::<Ty>() })
+    }
+
+    pub(super) fn field_layout_at<'a>(value: &'a Ty, offset: u32, expected: &Ty) -> Option<&'a Ty> {
+        let found = unsafe { b_field_layout_at(address(value), offset, address(expected), path_host(), layout_equal) };
+        unsafe { found.cast::<Ty>().as_ref() }
+    }
+
+    pub(super) fn vector_slots(scalar: Scalar, count: usize) -> Vec<(Scalar, u32)> {
+        let mut result = Vec::with_capacity(count);
+        append_linear_slots(&mut result, 0, scalar, count);
+        result
+    }
+
+    pub(super) fn append_linear_slots(result: &mut Vec<(Scalar, u32)>, base: u32, scalar: Scalar, count: usize) {
+        struct Slots<'a> {
+            scalar: Scalar,
+            result: &'a mut Vec<(Scalar, u32)>,
+        }
+        unsafe extern "C" fn append(context: *mut c_void, _: u64, offset: u32) {
+            let slots = unsafe { &mut *context.cast::<Slots<'_>>() };
+            slots.result.push((slots.scalar, offset));
+        }
+
+        let mut slots = Slots { scalar, result };
+        unsafe { linear_positions(base, scalar.size(), count as u64, ptr::from_mut(&mut slots).cast(), append) };
+    }
+
+    #[repr(u32)]
+    #[cfg(feature = "compiler")]
+    enum MemberKind {
+        Missing,
+        Variant,
+        HiddenView,
+        Length,
+        Declared,
+        Swizzle,
+        UnknownComponent,
+        ComponentBounds,
+    }
+    #[repr(C)]
+    #[cfg(feature = "compiler")]
+    struct MemberSelection {
+        kind: MemberKind,
+        count: u32,
+        part: Part,
+        lanes: [u32; 4],
+    }
+    #[repr(C)]
+    #[cfg(feature = "compiler")]
+    pub(crate) struct MemberHost {
+        inspect: unsafe extern "C" fn(*const c_void) -> Node,
+        entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry,
+        swizzle_width: unsafe extern "C" fn(*const c_void) -> usize,
+    }
+
+    #[cfg(feature = "compiler")]
+    #[repr(u32)]
+    pub(crate) enum MemberIssue {
+        Missing = 0,
+        Variant = 1,
+        HiddenView = 2,
+        UnknownComponent = 6,
+        ComponentBounds = 7,
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) enum SourceMember<'a> {
+        Issue(MemberIssue),
+        Length,
+        Declared { ty: &'a Ty, offset: u32 },
+        Swizzle { lanes: [u32; 4], count: u32 },
+    }
+    #[cfg(feature = "compiler")]
+    unsafe extern "C" {
+        #[link_name = "bootstrap.type_layout::source_member"]
+        fn b_source_member(value: *const c_void, name: Text, host: MemberHost) -> MemberSelection;
+    }
+    #[cfg(feature = "compiler")]
+    unsafe extern "C" fn swizzle_width(value: *const c_void) -> usize {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        if ty.is_handle() { 0 } else { ty.components.len() }
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn member_host() -> MemberHost {
+        MemberHost { inspect, entry, swizzle_width }
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn source_member<'a>(value: &'a Ty, name: &str) -> SourceMember<'a> {
+        let selected = unsafe {
+            b_source_member(address(value), Text { bytes: name.as_ptr(), length: name.len() },
+                member_host())
+        };
+        match selected.kind {
+            MemberKind::Missing => SourceMember::Issue(MemberIssue::Missing),
+            MemberKind::Variant => SourceMember::Issue(MemberIssue::Variant),
+            MemberKind::HiddenView => SourceMember::Issue(MemberIssue::HiddenView),
+            MemberKind::Length => SourceMember::Length,
+            MemberKind::Declared => SourceMember::Declared {
+                ty: unsafe { &*selected.part.value.cast::<Ty>() }, offset: selected.part.offset,
+            },
+            MemberKind::Swizzle => SourceMember::Swizzle { lanes: selected.lanes, count: selected.count },
+            MemberKind::UnknownComponent => SourceMember::Issue(MemberIssue::UnknownComponent),
+            MemberKind::ComponentBounds => SourceMember::Issue(MemberIssue::ComponentBounds),
+        }
+    }
+
+    #[repr(C)]
+    #[cfg(feature = "compiler")]
+    struct VariantMember {
+        present: u32,
+        discriminant: u32,
+    }
+    #[cfg(feature = "compiler")]
+    unsafe extern "C" {
+        #[link_name = "bootstrap.type_layout::declared_variant"]
+        fn b_declared_variant(value: *const c_void, name: Text, count: usize,
+            entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry) -> VariantMember;
+    }
+    #[cfg(feature = "compiler")]
+    impl Ty {
+        pub(crate) fn declared_variant(&self, name: &str) -> Option<u32> {
+            let selected = unsafe {
+                b_declared_variant(address(self), Text { bytes: name.as_ptr(), length: name.len() },
+                    self.variants.len(), entry)
+            };
+            (selected.present != 0).then_some(selected.discriminant)
+        }
+    }
+}
 #[cfg(feature = "compiler")]
 pub(crate) use properties::{ReferenceNeed, ReferenceWalk, SourceMember, StorageMode, StorageNeed, StorageWalk, source_member, dataset_count, dataset_path, dataset_paths, dataset_indices, Host as DatasetPathTypeHost, DATASET_PATH_TYPES, PathHost, path_host, MemberHost, MemberIssue, member_host};
 pub use layout::interface_layout_json;
@@ -1098,12 +2912,6 @@ struct VariantLayout {
 }
 
 #[repr(C)]
-struct VectorLayout {
-    size: u64,
-    alignment: u32,
-}
-
-#[repr(C)]
 pub(crate) struct ArrayLayout {
     pub(crate) size: u64,
     pub(crate) stride: u64,
@@ -1129,8 +2937,6 @@ unsafe extern "C" {
     #[cfg(feature = "compiler")]
     #[link_name = "codec.type_layout::task_completion"]
     fn task_completion_layout(size: u32, alignment: u32, header_size: u32, header_alignment: u32) -> FieldPlacement;
-    #[link_name = "codec.type_layout::vector"]
-    fn vector_layout(scalar_size: u32, scalar_alignment: u32, count: u64) -> VectorLayout;
     #[link_name = "codec.type_layout::fixed_array"]
     pub(crate) fn fixed_array_layout(element_size: u32, alignment: u32, count: u32) -> ArrayLayout;
     #[cfg(feature = "compiler")]
@@ -1429,43 +3235,11 @@ impl Ty {
             dataset: None, cleanup: None, function: None,
         }
     }
-    pub fn vector(s: Scalar, n: usize) -> Self {
-        if n == 1 {
-            return Self::scalar(s);
-        }
-        let layout = unsafe { vector_layout(s.size(), s.align(), n as u64) };
-        Self {
-            name: match s {
-                Scalar::F32 => format!("float{n}"),
-                Scalar::U32 => format!("uint{n}"),
-                Scalar::I32 => format!("int{n}"),
-                Scalar::Bool => format!("bool{n}"),
-                _ => format!("{}x{n}", s.name()),
-            },
-            arguments: Vec::new(),
-            values: Vec::new(),
-            size: layout.size as u32,
-            align: layout.alignment,
-            components: properties::vector_slots(s, n),
-            fields: Vec::new(),
-            view: None,
-            array: None,
-            enumeration: false,
-            result: false,
-            variants: Vec::new(),
-            dataset: None, cleanup: None, function: None,
-        }
+    pub fn vector(scalar: Scalar, lanes: usize) -> Self {
+        layout::intrinsic(layout::BuiltinLayout::Vector, scalar, 1, lanes)
     }
     pub fn matrix(rows: usize, columns: usize) -> Self {
-        let row = Self::vector(Scalar::F32, columns);
-        let layout = unsafe { fixed_array_layout(row.size, row.align, rows as u32) };
-        let mut ty = Self::unit();
-        ty.name = format!("float{rows}x{columns}");
-        ty.size = layout.size as u32;
-        ty.align = row.align;
-        ty.fields = properties::matrix_fields(&row, rows, layout.stride as u32);
-        layout::fill_value_slots(&mut ty, false);
-        ty
+        layout::intrinsic(layout::BuiltinLayout::Matrix, Scalar::F32, rows, columns)
     }
     pub fn matrix_shape(&self) -> Option<(usize, usize)> {
         let name = crate::ir::layout::Builtin::recognize(&self.name);
@@ -1475,34 +3249,8 @@ impl Ty {
     pub fn builtin(name: &str) -> Option<Self> {
         Self::from_builtin(crate::ir::layout::Builtin::recognize(name))
     }
-    pub(crate) fn from_builtin(builtin: crate::ir::layout::Builtin) -> Option<Self> {
-        use layout::BuiltinLayout;
-        match builtin.layout() {
-            BuiltinLayout::Scalar | BuiltinLayout::Vector =>
-                Some(Self::vector(builtin.scalar(), builtin.columns as usize)),
-            BuiltinLayout::Matrix => Some(Self::matrix(builtin.rows as usize, builtin.columns as usize)),
-            BuiltinLayout::Address => {
-                let mut ty = Self::scalar(Scalar::U64);
-                ty.name = "address".into();
-                Some(ty)
-            }
-            BuiltinLayout::Handle => {
-                let mut ty = Self::vector(Scalar::U32, 2);
-                ty.name = "handle".into();
-                Some(ty)
-            }
-            BuiltinLayout::RayHit => Some(Self::ray_hit()),
-            BuiltinLayout::None => None,
-        }
-    }
-    fn ray_hit() -> Self {
-        let mut ty = Self::unit();
-        ty.name = "RayHit".into();
-        let shape = properties::ray_hit_fields(&mut ty);
-        ty.size = shape.size as u32;
-        ty.align = shape.alignment;
-        layout::fill_value_slots(&mut ty, false);
-        ty
+    pub(crate) fn from_builtin(builtin: layout::Builtin) -> Option<Self> {
+        builtin.construct()
     }
     pub fn is_address(&self) -> bool {
         crate::ir::layout::Builtin::recognize(&self.name).kind == crate::ir::layout::Kind::Address
