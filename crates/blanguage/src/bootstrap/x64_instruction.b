@@ -258,20 +258,20 @@ void literal_padding(u64 base, u64 from, u64 start) on cpu {
 
 void write_tail_reference(address context,TailReferenceHost host,u64 target,Span fields) on cpu
     requires nonzero(host.reserve) requires nonzero(host.publish) {
-    address output=host.reserve(context,fields.count);
+    TailReferenceOutput output=host.reserve(context,target,fields.count);
     u64 source=address_bits(fields.data);
-    u64 destination=address_bits(output);
+    u64 destination=address_bits(output.fields);
     usize index=0u64;
     while(index<fields.count){
         u64 field=unsafe_position<u64>(unsafe_address(source+index*fields.stride));
         unsafe_position<u64>(unsafe_address(destination+index*size_of<u64>()))=field;
         index+=1u64;
     }
-    host.publish(context,target,fields.count);
+    host.publish(output.entry,fields.count);
 }
 
-extern "C" CodeTail finish_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
-    address context,TailHost host) on cpu requires nonzero(host.reserve)
+extern "C" void finish_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
+    address context,TailHost host) on cpu requires nonzero(host.reserve) requires nonzero(host.complete)
     requires nonzero(host.references.reserve) requires nonzero(host.references.publish) {
     address uses = literals.data;
     u64 use_count = literals.count;
@@ -334,7 +334,7 @@ extern "C" CodeTail finish_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUs
         tail_region(storage.regions,count,cursor,TailRegionKind::Literal);
         count+=1u64;
     }
-    return CodeTail(cursor,count,unwind_bytes,end,stack_bytes);
+    host.complete(context,CodeTail(cursor,count,unwind_bytes,end,stack_bytes));
 }
 
 u64 register_instruction(u64 at, u16 opcode, u8 prefix, bool wide, u8 reg, u8 operand) on cpu {
@@ -6510,16 +6510,16 @@ CodeTail builtin_range_body(View operation, RangeSource source, RangeEntry entry
     return plain_range(sort_key(sort, reserve_range_leaf(storage,160u64,0u64).range));
 }
 
-extern "C" CodeTail emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve)
+extern "C" void emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve) requires nonzero(storage.complete)
     requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish) {
     if (entry == RangeEntry::SortHistogram) {
-        return plain_range(sort_histogram(source.buffer_bytes, reserve_range_leaf(storage,96u64,0u64).range));
+        storage.complete(storage.context,plain_range(sort_histogram(source.buffer_bytes,reserve_range_leaf(storage,96u64,0u64).range)));
+    } else if (entry == RangeEntry::SortScatter) {
+        storage.complete(storage.context,plain_range(sort_scatter(source.buffer_bytes,reserve_range_leaf(storage,128u64,0u64).range)));
+    } else {
+        storage.complete(storage.context,builtin_range_body(source.ir.inspect(source.operation),source,entry,key,storage));
     }
-    if (entry == RangeEntry::SortScatter) {
-        return plain_range(sort_scatter(source.buffer_bytes, reserve_range_leaf(storage,128u64,0u64).range));
-    }
-    return builtin_range_body(source.ir.inspect(source.operation), source, entry, key, storage);
 }
 
 CustomSource custom_range_source(View operation,RangeEntry entry) on cpu {
@@ -6538,11 +6538,18 @@ extern "C" CustomSource resolve_custom_range(RangeSource source,CpuRangePass pas
     return custom_range_source(operation,entry);
 }
 
-void publish_builtin_range(View operation, RangeSource source, RangeEntry entry, usize key,
-    address destination, RangeSink sink) on cpu
-    requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve) requires nonzero(sink.publish)
-    requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish) {
-    sink.publish(sink.context, destination, builtin_range_body(operation, source, entry, key, sink.leaf));
+void complete_builtin_range(View operation, RangeSource source, RangeEntry entry, usize key,
+    RangeLeafStorage storage, address destination) on cpu
+    requires nonzero(source.ir.inspect) requires nonzero(storage.reserve) requires nonzero(storage.complete)
+    requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish) {
+    let output=RangeLeafStorage(destination,storage.reserve,storage.complete,storage.references);
+    output.complete(destination,builtin_range_body(operation,source,entry,key,output));
+}
+
+void publish_builtin_range(View operation,RangeSource source,RangeEntry entry,usize key,address slot,RangeSink sink) on cpu
+    requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve) requires nonzero(sink.leaf.complete)
+    requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish) requires nonzero(sink.entry) {
+    complete_builtin_range(operation,source,entry,key,sink.leaf,sink.entry(slot));
 }
 
 void publish_cpu_stage(RangeSink sink,CpuStageKind kind,u32 result,usize words,usize source,usize target) on cpu
@@ -6552,9 +6559,9 @@ void publish_cpu_stage(RangeSink sink,CpuStageKind kind,u32 result,usize words,u
 }
 
 extern "C" void emit_ranges(RangeSource source, RangeSink sink)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve) requires nonzero(sink.leaf.complete)
     requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish)
-    requires nonzero(sink.publish) requires nonzero(sink.initialize) requires nonzero(sink.map)
+    requires nonzero(sink.entry) requires nonzero(sink.initialize) requires nonzero(sink.map)
     requires nonzero(sink.custom) requires nonzero(sink.stage.move_code)
     requires nonzero(sink.stage.move_initializers) requires nonzero(sink.stage.put_continuation) {
     bool complete=sink.stage.output!=address();
@@ -6572,10 +6579,10 @@ extern "C" void emit_ranges(RangeSource source, RangeSink sink)
             publish_builtin_range(operation,source,entry,key,slots.first,sink);
             return;
         }
-        sink.initialize(sink.context,sink.code.initialize,builtin_range_body(operation,source,entry,key,sink.leaf));
+        complete_builtin_range(operation,source,entry,key,sink.leaf,sink.initialize(sink.code.initialize));
         while (key != 0u64) {
             key -= 1u64;
-            sink.initialize(sink.context,sink.code.initialize,builtin_range_body(operation,source,RangeEntry::SortKey,key,sink.leaf));
+            complete_builtin_range(operation,source,RangeEntry::SortKey,key,sink.leaf,sink.initialize(sink.code.initialize));
         }
         publish_builtin_range(operation,source,RangeEntry::SortHistogram,0u64,slots.first,sink);
         publish_builtin_range(operation,source,RangeEntry::SortScatter,0u64,slots.second,sink);

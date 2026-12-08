@@ -571,7 +571,7 @@ extern "C" ObservationTails cpu_observation_tails(u64 length,u64 function_end,En
     return end == length ? ObservationTails::Ready : ObservationTails::Coverage;
 }
 
-extern "C" ObservationReference cpu_observation_reference(EncodedBytes code,NativeTailReference reference) on cpu {
+ObservationReference cpu_observation_reference(EncodedBytes code,NativeTailReference reference) on cpu {
     if (reference.target > code.length) { return ObservationReference::Target; }
     u64 index = 0u64;
     while (index < reference.fields.length) {
@@ -586,6 +586,17 @@ extern "C" ObservationReference cpu_observation_reference(EncodedBytes code,Nati
         } else {
             if (target > next || next-target != 0x100000000u64-raw) { return ObservationReference::Displacement; }
         }
+        index += 1u64;
+    }
+    return ObservationReference::Ready;
+}
+
+extern "C" ObservationReference cpu_observation_references(EncodedBytes code,address context,usize count,
+    cfn<NativeTailReference,address,usize> get) on cpu requires nonzero(get) {
+    usize index = 0u64;
+    while (index < count) {
+        ObservationReference result = cpu_observation_reference(code,get(context,index));
+        if (result != ObservationReference::Ready) { return result; }
         index += 1u64;
     }
     return ObservationReference::Ready;

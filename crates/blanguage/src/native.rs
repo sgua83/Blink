@@ -1162,8 +1162,8 @@ mod x64 {
             context: *mut c_void,
             leaf: LeafStorage,
             code: CpuCodeParts,
-            publish: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>, CodeTail),
-            initialize: unsafe extern "C" fn(*mut c_void, *mut c_void, CodeTail),
+            entry: unsafe extern "C" fn(*mut Option<NativeCode>) -> *mut NativeCode,
+            initialize: unsafe extern "C" fn(*mut c_void) -> *mut NativeCode,
             map: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>) -> u32,
             custom: unsafe extern "C" fn(*mut c_void, CustomSource, structure::Pass, *mut Option<NativeCode>) -> u32,
             stage: CpuStageWrite,
@@ -1175,7 +1175,7 @@ mod x64 {
             #[link_name = "bootstrap.x64_instruction::resolve_custom_range"]
             fn resolve_custom_range(source: RangeSource, pass: structure::Pass) -> CustomSource;
             #[link_name = "bootstrap.x64_instruction::emit_builtin_range"]
-            fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, storage: LeafStorage) -> CodeTail;
+            fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, storage: LeafStorage);
         }
 
         struct RangeEmission<'a> {
@@ -1184,7 +1184,6 @@ mod x64 {
             inputs: crate::ir::dataflow::InputFragments,
             reads: Vec<crate::ir::dataflow::TileUse>,
             tile_layout: crate::ir::dataflow::TileLayout,
-            leaf: NativeLeaf,
             error: Option<&'static str>,
         }
 
@@ -1192,7 +1191,7 @@ mod x64 {
             fn new(program: &'a Program, index: usize) -> Self {
                 let (layout, inputs, reads) = program.stages()[index].tile_layout(false);
                 Self {
-                    program, index, inputs, reads, tile_layout: layout.words, leaf: NativeLeaf::new(),
+                    program, index, inputs, reads, tile_layout: layout.words,
                     error: None,
                 }
             }
@@ -1211,9 +1210,9 @@ mod x64 {
                 let context = std::ptr::from_mut(self);
                 let sink = RangeSink {
                     context: context.cast(),
-                    leaf: LeafStorage::new(unsafe { &raw mut (*context).leaf }),
+                    leaf: LeafStorage::new(std::ptr::null_mut()),
                     code: CpuCodeParts::new(&mut initializers, code),
-                    publish: publish_range_leaf,
+                    entry: allocate_range_leaf,
                     initialize: initialize_range_leaf,
                     map: emit_range_map,
                     custom: emit_range_custom,
@@ -1229,16 +1228,15 @@ mod x64 {
             }
         }
 
-        unsafe extern "C" fn publish_range_leaf(context: *mut c_void, destination: *mut Option<NativeCode>, facts: CodeTail) {
-            let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
-            let code = unsafe { emission.leaf.finish(facts) };
-            unsafe { *destination = Some(code) };
+        unsafe extern "C" fn allocate_range_leaf(destination: *mut Option<NativeCode>) -> *mut NativeCode {
+            unsafe { (*destination).insert(NativeCode::for_emission()) }
         }
 
-        unsafe extern "C" fn initialize_range_leaf(context: *mut c_void, output: *mut c_void, facts: CodeTail) {
-            let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
-            let code = unsafe { emission.leaf.finish(facts) };
-            unsafe { (&mut *output.cast::<Vec<NativeCode>>()).push(code) };
+        unsafe extern "C" fn initialize_range_leaf(output: *mut c_void) -> *mut NativeCode {
+            let entries = unsafe { &mut *output.cast::<Vec<NativeCode>>() };
+            let index = entries.len();
+            entries.push(NativeCode::for_emission());
+            unsafe { entries.as_mut_ptr().add(index) }
         }
 
         unsafe extern "C" fn emit_range_map(context: *mut c_void, destination: *mut Option<NativeCode>) -> u32 {
@@ -1279,9 +1277,10 @@ mod x64 {
         }
 
         fn standalone_leaf(program: &Program, operation: Node, entry: LeafEntry, key: usize) -> NativeCode {
-            let mut leaf = NativeLeaf::new();
-            let facts = unsafe { emit_builtin_range(RangeSource::new(program, operation), entry, key, leaf.storage()) };
-            unsafe { leaf.finish(facts) }
+            let mut leaf = NativeCode::for_emission();
+            let storage = LeafStorage::new(&raw mut leaf);
+            unsafe { emit_builtin_range(RangeSource::new(program, operation), entry, key, storage) };
+            leaf
         }
 
         pub fn emit_compact_scatter(program: &Program, value: &Compaction) -> NativeCode {
@@ -1725,45 +1724,53 @@ mod x64 {
     }
 
     #[repr(C)]
+    struct TailReferenceOutput {
+        fields: *mut usize,
+        entry: *mut super::TailReference,
+    }
+
+    #[repr(C)]
     #[derive(Clone, Copy)]
     struct TailReferenceHost {
-        reserve: unsafe extern "C" fn(*mut NativeLeaf, usize) -> *mut usize,
-        publish: unsafe extern "C" fn(*mut NativeLeaf, usize, usize),
+        reserve: unsafe extern "C" fn(*mut NativeCode, usize, usize) -> TailReferenceOutput,
+        publish: unsafe extern "C" fn(*mut super::TailReference, usize),
     }
 
     #[repr(C)]
     struct TailHost {
-        reserve: unsafe extern "C" fn(*mut NativeLeaf, usize, usize, usize, usize) -> TailStorage,
+        reserve: unsafe extern "C" fn(*mut NativeCode, usize, usize, usize, usize) -> TailStorage,
+        complete: unsafe extern "C" fn(*mut NativeCode, CodeTail),
         references: TailReferenceHost,
     }
 
     unsafe extern "C" fn reserve_tail(
-        context: *mut NativeLeaf, bytes: usize, regions: usize, references: usize, unwind: usize,
+        context: *mut NativeCode, bytes: usize, regions: usize, references: usize, unwind: usize,
     ) -> TailStorage {
         let output = unsafe { &mut *context };
+        let tail_regions = unsafe { output.tail_regions.as_mut().unwrap_unchecked() };
+        let tail_references = unsafe { output.tail_references.as_mut().unwrap_unchecked() };
         output.bytes.reserve_exact(bytes);
-        output.regions.reserve_exact(regions);
-        output.references.reserve_exact(references);
+        tail_regions.reserve_exact(regions);
+        tail_references.reserve_exact(references);
         output.unwind.reserve_exact(unwind);
         TailStorage {
             image: output.bytes.as_mut_ptr(),
-            regions: output.regions.as_mut_ptr(),
+            regions: tail_regions.as_mut_ptr(),
             unwind: output.unwind.as_mut_ptr(),
         }
     }
 
-    unsafe extern "C" fn reserve_tail_fields(context: *mut NativeLeaf, count: usize) -> *mut usize {
-        let fields = unsafe { &mut (*context).reference_fields };
-        fields.reserve_exact(count);
-        fields.as_mut_ptr()
+    unsafe extern "C" fn reserve_tail_fields(context: *mut NativeCode, target: usize, count: usize) -> TailReferenceOutput {
+        let output = unsafe { (*context).tail_references.as_mut().unwrap_unchecked() };
+        let index = output.len();
+        output.push(super::TailReference { target, rel32_fields: Vec::with_capacity(count) });
+        let entry = unsafe { output.as_mut_ptr().add(index) };
+        let fields = unsafe { (*entry).rel32_fields.as_mut_ptr() };
+        TailReferenceOutput { fields, entry }
     }
 
-    unsafe extern "C" fn publish_tail_reference(context: *mut NativeLeaf, target: usize, count: usize) {
-        let output = unsafe { &mut *context };
-        // B has initialized exactly this final field range before publication.
-        unsafe { output.reference_fields.set_len(count) };
-        let rel32_fields = std::mem::take(&mut output.reference_fields);
-        output.references.push(super::TailReference { target, rel32_fields });
+    unsafe extern "C" fn publish_tail_reference(entry: *mut super::TailReference, count: usize) {
+        unsafe { (*entry).rel32_fields.set_len(count) };
     }
 
     const TAIL_REFERENCE_HOST: TailReferenceHost = TailReferenceHost {
@@ -1785,7 +1792,7 @@ mod x64 {
         fn release_literal_uses(uses: &LiteralUses);
         #[link_name = "bootstrap.x64_instruction::finish_tail"]
         fn finish_tail(end: usize, stack_bytes: u32, probe: usize, literals: &LiteralUses, operations: Span, prolog: u8,
-            context: *mut NativeLeaf, host: TailHost) -> CodeTail;
+            context: *mut NativeCode, host: TailHost);
         #[link_name = "bootstrap.native_entries::emit_map_entry"]
         fn emit_map_entry(input: MapRangeInput, host: MapRangeHost, source: MapEntrySource) -> RangeBodyProduct;
     }
@@ -1802,72 +1809,51 @@ mod x64 {
         regions: *mut super::Region,
     }
 
-    #[derive(Default)]
-    struct NativeLeaf {
-        bytes: Vec<u8>,
-        unwind: Vec<u8>,
-        regions: Vec<super::Region>,
-        references: Vec<super::TailReference>,
-        reference_fields: Vec<usize>,
+    impl NativeCode {
+        fn for_emission() -> Self {
+            let mut code = <Self as crate::codec::contracts::Native>::empty();
+            code.tail_regions = Some(Vec::new());
+            code.tail_references = Some(Vec::new());
+            code.sources = super::CodeSources::Emitted { operation_ranges: None, function_abi: None };
+            code
+        }
     }
 
-    impl NativeLeaf {
-        fn new() -> Self { Self::default() }
-
-        fn storage(&mut self) -> LeafStorage { LeafStorage::new(std::ptr::from_mut(self)) }
-
-        unsafe fn finish(&mut self, facts: CodeTail) -> NativeCode {
-            unsafe {
-                self.complete(facts, Vec::new(), Vec::new(),
-                    super::CodeSources::Emitted { operation_ranges: None, function_abi: None })
-            }
+    unsafe extern "C" fn complete_tail(output: *mut NativeCode, facts: CodeTail) {
+        let output = unsafe { &mut *output };
+        unsafe {
+            output.bytes.set_len(facts.end);
+            output.tail_regions.as_mut().unwrap_unchecked().set_len(facts.region_count);
+            output.unwind.set_len(facts.unwind_bytes);
         }
-
-        unsafe fn complete(
-            &mut self, facts: CodeTail, relocations: Vec<Relocation>, calls: Vec<Option<usize>>,
-            sources: super::CodeSources,
-        ) -> NativeCode {
-            unsafe {
-                self.bytes.set_len(facts.end);
-                self.regions.set_len(facts.region_count);
-                self.unwind.set_len(facts.unwind_bytes);
-            }
-            NativeCode {
-                bytes: std::mem::take(&mut self.bytes),
-                relocations,
-                stack_bytes: facts.stack_bytes,
-                calls,
-                function_end: facts.function_end,
-                unwind: std::mem::take(&mut self.unwind),
-                tail_regions: Some(std::mem::take(&mut self.regions)),
-                tail_references: Some(std::mem::take(&mut self.references)),
-                sources,
-            }
-        }
+        output.stack_bytes = facts.stack_bytes;
+        output.function_end = facts.function_end;
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct LeafStorage {
-        context: *mut NativeLeaf,
-        reserve: unsafe extern "C" fn(*mut NativeLeaf, usize, usize) -> CollectiveLeafOutput,
+        context: *mut NativeCode,
+        reserve: unsafe extern "C" fn(*mut NativeCode, usize, usize) -> CollectiveLeafOutput,
+        complete: unsafe extern "C" fn(*mut NativeCode, CodeTail),
         references: TailReferenceHost,
     }
 
     impl LeafStorage {
-        fn new(context: *mut NativeLeaf) -> Self {
-            Self { context, reserve: reserve_leaf, references: TAIL_REFERENCE_HOST }
+        fn new(context: *mut NativeCode) -> Self {
+            Self { context, reserve: reserve_leaf, complete: complete_tail, references: TAIL_REFERENCE_HOST }
         }
     }
 
-    unsafe extern "C" fn reserve_leaf(leaf: *mut NativeLeaf, bytes: usize, regions: usize) -> CollectiveLeafOutput {
+    unsafe extern "C" fn reserve_leaf(leaf: *mut NativeCode, bytes: usize, regions: usize) -> CollectiveLeafOutput {
         let leaf = unsafe { &mut *leaf };
+        let tail_regions = unsafe { leaf.tail_regions.as_mut().unwrap_unchecked() };
         leaf.bytes.reserve(bytes);
         leaf.unwind.reserve(20);
-        leaf.regions.reserve_exact(regions);
+        tail_regions.reserve_exact(regions);
         CollectiveLeafOutput {
             range: LeafOutput { image: leaf.bytes.as_mut_ptr(), unwind: leaf.unwind.as_mut_ptr() },
-            regions: leaf.regions.as_mut_ptr(),
+            regions: tail_regions.as_mut_ptr(),
         }
     }
 
@@ -2049,12 +2035,10 @@ mod x64 {
 
     struct Emitter<'a> {
         tile_reads: Span,
-        code: Vec<u8>,
+        native: NativeCode,
         unwind: Vec<UnwindOperation>,
         prolog: u8,
         probe: usize,
-        relocations: Vec<Relocation>,
-        calls: Vec<Option<usize>>,
         operation_ranges: Vec<super::OperationRange>,
         function_abi: Option<super::FunctionAbi>,
         literals: LiteralUses,
@@ -2067,7 +2051,7 @@ mod x64 {
         fn entry(frame: NativeFrame<'a>, function_abi: Option<super::FunctionAbi>,
             textures: &'a [TextureBinding], buffer_count: usize) -> Self {
             Self {
-                code: Vec::new(), relocations: Vec::new(), calls: Vec::new(),
+                native: NativeCode::for_emission(),
                 unwind: Vec::new(), prolog: 0, probe: 0, literals: LiteralUses::default(),
                 operation_ranges: Vec::new(), function_abi, frame,
                 tile_reads: Span::EMPTY, range_origin: OperationOrigin::default(), buffer_count, textures,
@@ -2077,38 +2061,36 @@ mod x64 {
         // Literal bytes belong to this code image, after all returning instructions
         // and any local helpers. Their references move with the same image.
         fn finish(mut self, stack_bytes: u32) -> NativeCode {
-            let mut output = NativeLeaf { bytes: std::mem::take(&mut self.code), ..NativeLeaf::default() };
-            let facts = unsafe {
-                finish_tail(output.bytes.len(), stack_bytes, self.probe, &self.literals, Span::slice(&self.unwind),
-                    self.prolog, std::ptr::from_mut(&mut output),
-                    TailHost { reserve: reserve_tail, references: TAIL_REFERENCE_HOST })
-            };
             unsafe {
-                output.complete(facts, self.relocations, self.calls, super::CodeSources::Emitted {
-                    operation_ranges: Some(self.operation_ranges), function_abi: self.function_abi,
-                })
+                finish_tail(self.native.bytes.len(), stack_bytes, self.probe, &self.literals, Span::slice(&self.unwind),
+                    self.prolog, &raw mut self.native,
+                    TailHost { reserve: reserve_tail, complete: complete_tail, references: TAIL_REFERENCE_HOST });
             }
+            self.native.sources = super::CodeSources::Emitted {
+                operation_ranges: Some(self.operation_ranges), function_abi: self.function_abi,
+            };
+            self.native
         }
         fn reserve_frame(&mut self, code_bytes: usize, operations: usize) -> FrameOutput {
-            self.code.reserve(code_bytes);
+            self.native.bytes.reserve(code_bytes);
             self.unwind.reserve(operations);
             FrameOutput {
-                code: self.code.as_mut_ptr(), operations: self.unwind.as_mut_ptr(),
+                code: self.native.bytes.as_mut_ptr(), operations: self.unwind.as_mut_ptr(),
             }
         }
         unsafe fn publish_frame(&mut self, entry: FrameEntry) {
             unsafe {
-                self.code.set_len(entry.length);
+                self.native.bytes.set_len(entry.length);
                 self.unwind.set_len(entry.operations);
             }
             self.probe = entry.probe_field;
             self.prolog = entry.prolog;
         }
         fn bytes(&mut self, b: &[u8]) {
-            self.code.extend_from_slice(b);
+            self.native.bytes.extend_from_slice(b);
         }
         fn abi_range(&mut self, start: usize, kind: super::AbiRangeKind) {
-            self.record_abi_range(start..self.code.len(), kind);
+            self.record_abi_range(start..self.native.bytes.len(), kind);
         }
         fn record_abi_range(&mut self, range: std::ops::Range<usize>, kind: super::AbiRangeKind) {
             if let Some(abi) = &mut self.function_abi {
@@ -2193,11 +2175,11 @@ mod x64 {
 
     impl Emitter<'_> {
         pub(super) fn reserve_native_code(&mut self, count: usize) -> NativeCodeBuffer {
-            NativeCodeBuffer::reserve(&mut self.code, count)
+            NativeCodeBuffer::reserve(&mut self.native.bytes, count)
         }
 
         pub(super) unsafe fn commit_native_code(&mut self, end: usize) {
-            unsafe { self.code.set_len(end) };
+            unsafe { self.native.bytes.set_len(end) };
         }
     }
 
@@ -2342,29 +2324,29 @@ mod x64 {
         let target = NativeSymbol::External(crate::ast::ExternalName {
             library: native_name(library), symbol: native_name(symbol),
         });
-        unsafe { emitter(slot) }.relocations.push(Relocation { offset, target });
+        unsafe { emitter(slot) }.native.relocations.push(Relocation { offset, target });
     }
 
     unsafe extern "C" fn publish_defined(slot: Slot, offset: usize, name: Span) {
         let target = NativeSymbol::Function(native_name(name));
-        unsafe { emitter(slot) }.relocations.push(Relocation { offset, target });
+        unsafe { emitter(slot) }.native.relocations.push(Relocation { offset, target });
     }
 
     unsafe extern "C" fn publish_print(slot: Slot, offset: usize, scalar: Scalar) {
         let target = NativeSymbol::Print(scalar);
-        unsafe { emitter(slot) }.relocations.push(Relocation { offset, target });
+        unsafe { emitter(slot) }.native.relocations.push(Relocation { offset, target });
     }
 
     unsafe extern "C" fn publish_direct_call(slot: Slot, offset: usize) {
-        unsafe { emitter(slot) }.calls.push(Some(offset));
+        unsafe { emitter(slot) }.native.calls.push(Some(offset));
     }
 
     unsafe extern "C" fn publish_indirect_call(slot: Slot) {
-        unsafe { emitter(slot) }.calls.push(None);
+        unsafe { emitter(slot) }.native.calls.push(None);
     }
 
     unsafe extern "C" fn scalar_position(slot: Slot) -> usize {
-        unsafe { &*slot.cast::<Emitter<'_>>() }.code.len()
+        unsafe { &*slot.cast::<Emitter<'_>>() }.native.bytes.len()
     }
 
     fn publish_operation(slot: Slot, range: NativeOperationRange, origin: OperationOrigin) {

@@ -44,12 +44,14 @@ enum TailRegionKind:u32 { StackProbe=0; Alignment=1; Literal=2; };
 struct TailRegion { u64 end; TailRegionKind kind; };
 struct CodeTail { u64 end; u64 region_count; u64 unwind_bytes; u64 function_end; u32 stack_bytes; };
 struct TailStorage { address image; address regions; address unwind; };
+struct TailReferenceOutput { address fields; address entry; };
 struct TailReferenceHost {
-    cfn<address,address,u64> reserve;
-    cfn<void,address,u64,u64> publish;
+    cfn<TailReferenceOutput,address,u64,u64> reserve;
+    cfn<void,address,u64> publish;
 };
 struct TailHost {
     cfn<TailStorage,address,u64,u64,u64,u64> reserve;
+    cfn<void,address,CodeTail> complete;
     TailReferenceHost references;
 };
 
@@ -71,8 +73,8 @@ extern "C" u64 argument_register(u8 slot, u32 float_size, bool to_home, address 
 extern "C" u64 abi_stack_pointer(u32 offset, u32 slot, address output) on cpu;
 
 // The original owner lends the current image, tail records and unwind storage.
-extern "C" CodeTail finish_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
-    address context,TailHost host) on cpu requires nonzero(host.reserve)
+extern "C" void finish_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
+    address context,TailHost host) on cpu requires nonzero(host.reserve) requires nonzero(host.complete)
     requires nonzero(host.references.reserve) requires nonzero(host.references.publish);
 // The field address refers to the four-byte displacement at offset in the image.
 extern "C" void patch_relative(address field, u64 offset, u64 target) on cpu;
@@ -582,6 +584,7 @@ struct RangeSource { Node operation; Span buffers; u32 buffer_bytes; u32 stride_
 struct RangeLeafStorage {
     address context;
     cfn<CollectiveLeafOutput,address,u64,u64> reserve;
+    cfn<void,address,CodeTail> complete;
     TailReferenceHost references;
 };
 struct CustomSource {
@@ -595,19 +598,19 @@ struct RangeSink {
     address context;
     RangeLeafStorage leaf;
     CpuCodeParts code;
-    cfn<void,address,address,CodeTail> publish;
-    cfn<void,address,address,CodeTail> initialize;
+    cfn<address,address> entry;
+    cfn<address,address> initialize;
     cfn<u32,address,address> map;
     cfn<u32,address,CustomSource,CpuRangePass,address> custom;
     CpuStageWrite stage;
 };
-extern "C" CodeTail emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve)
+extern "C" void emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve) requires nonzero(storage.complete)
     requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish);
 extern "C" void emit_ranges(RangeSource source, RangeSink sink)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve) requires nonzero(sink.leaf.complete)
     requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish)
-    requires nonzero(sink.publish) requires nonzero(sink.initialize) requires nonzero(sink.map)
+    requires nonzero(sink.entry) requires nonzero(sink.initialize) requires nonzero(sink.map)
     requires nonzero(sink.custom) requires nonzero(sink.stage.move_code)
     requires nonzero(sink.stage.move_initializers) requires nonzero(sink.stage.put_continuation);
 extern "C" CustomSource resolve_custom_range(RangeSource source,CpuRangePass pass) on cpu

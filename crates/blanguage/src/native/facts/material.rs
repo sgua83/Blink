@@ -111,23 +111,26 @@ struct NativeReference { target: usize, fields: ReferenceSlice }
 enum ReferenceStatus { Ready, Target, Field, Displacement }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.artifact_encoding::cpu_observation_reference"]
-    fn reference(code: ReferenceSlice, reference: NativeReference) -> ReferenceStatus;
+    #[link_name = "bootstrap.artifact_encoding::cpu_observation_references"]
+    fn observe_references(code: ReferenceSlice, context: *const std::ffi::c_void, length: usize,
+        get: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> NativeReference) -> ReferenceStatus;
+}
+
+unsafe extern "C" fn borrow_tail_reference(context: *const std::ffi::c_void, index: usize) -> NativeReference {
+    let tail = unsafe { &*(*context.cast::<&[TailReference]>()).as_ptr().add(index) };
+    let fields = ReferenceSlice { data: tail.rel32_fields.as_ptr().cast(), length: tail.rel32_fields.len() };
+    NativeReference { target: tail.target, fields }
 }
 
 /// Checks the saved fields against their original, already patched bytes.
 pub(crate) fn references(code: &[u8], references: &[TailReference]) -> Result<()> {
-    for tail in references {
-        let code = ReferenceSlice { data: code.as_ptr(), length: code.len() };
-        let fields = ReferenceSlice { data: tail.rel32_fields.as_ptr().cast(), length: tail.rel32_fields.len() };
-        match unsafe { reference(code, NativeReference { target: tail.target, fields }) } {
-            ReferenceStatus::Ready => {}
-            ReferenceStatus::Target => return Err("CPU tail reference target is outside its code image".into()),
-            ReferenceStatus::Field => return Err("CPU tail reference field is outside its code image".into()),
-            ReferenceStatus::Displacement => return Err("CPU tail reference does not match its original rel32 field".into()),
-        }
+    let code = ReferenceSlice { data: code.as_ptr(), length: code.len() };
+    match unsafe { observe_references(code, (&raw const references).cast(), references.len(), borrow_tail_reference) } {
+        ReferenceStatus::Ready => Ok(()),
+        ReferenceStatus::Target => Err("CPU tail reference target is outside its code image".into()),
+        ReferenceStatus::Field => Err("CPU tail reference field is outside its code image".into()),
+        ReferenceStatus::Displacement => Err("CPU tail reference does not match its original rel32 field".into()),
     }
-    Ok(())
 }
 
 pub(crate) mod cpu_ranges {

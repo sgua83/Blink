@@ -154,7 +154,8 @@ extern "C" X64Encoding write_x64_instructions(address context,cfn<X64Step,addres
 enum ObservationTails:u32 { Ready=0; Function=1; Region=2; Coverage=3; };
 extern "C" ObservationTails cpu_observation_tails(u64 length,u64 function_end,EncodedBytes tails) on cpu;
 enum ObservationReference:u32 { Ready=0; Target=1; Field=2; Displacement=3; };
-extern "C" ObservationReference cpu_observation_reference(EncodedBytes code,NativeTailReference reference) on cpu;
+extern "C" ObservationReference cpu_observation_references(EncodedBytes code,address context,usize count,
+    cfn<NativeTailReference,address,usize> get) on cpu requires nonzero(get);
 
 struct ObservationQuery {
     EncodedBytes digest;
