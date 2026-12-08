@@ -234,7 +234,7 @@ impl<T> Drop for Directory<T> {
 impl<T> Directory<T> {
     pub(crate) fn catalog(&self) -> &Catalog { &self.catalog }
 
-    pub(super) unsafe fn catalog_address(directory: *mut Self) -> *mut Catalog {
+    pub(crate) unsafe fn catalog_address(directory: *mut Self) -> *mut Catalog {
         unsafe { &raw mut (*directory).catalog }
     }
 

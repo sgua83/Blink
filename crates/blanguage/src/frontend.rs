@@ -2,16 +2,17 @@ mod evaluation;
 pub(crate) use evaluation::Call;
 mod type_value;
 pub(crate) mod declarations;
-mod entry_checks;
-pub(crate) use entry_checks::EntryChecks;
 use declarations::{Directory, OrderedDirectory};
 use crate::names::{Bytes, Imports, NameRows};
 use crate::syntax::wire;
 use std::ffi::c_void;
 use crate::{file_bytes::FileBytes, *};
 use std::{
-    cell::RefCell,
+    cell::{RefCell, UnsafeCell},
     fmt::Write,
+    io,
+    mem::offset_of,
+    ptr,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -199,9 +200,6 @@ unsafe extern "C" {
     fn release_function_declarations(pairs: *mut c_void);
     #[link_name = "bootstrap.module_load::load"]
     fn load_module(host: ModuleLoadHost, request: ModuleRequestKind, name: Bytes) -> ModuleResult;
-    #[link_name = "bootstrap.module_load::load_export_types"]
-    fn load_export_types(storage: wire::StorageView, arguments: wire::Slice, context: *mut c_void,
-        visit: unsafe extern "C" fn(*mut c_void, Bytes) -> bool) -> u32;
     #[link_name = "bootstrap.module_load::load_export_modules"]
     fn load_export_modules(storage: wire::StorageView, arguments: wire::Slice, host: ModuleLoadHost) -> u32;
     #[link_name = "bootstrap.module_load::load_captured_modules"]
@@ -436,18 +434,6 @@ fn load_source_module(path: &Path, root: &Path, world: &mut DeclarationInput,
     let result = unsafe { load_module(state.host(), ModuleRequestKind::Entry, Bytes::absent()) };
     state.checked(result.success)?;
     Ok(unsafe { result.name.text() }.to_owned())
-}
-
-unsafe extern "C" fn visit_export_owner<F: FnMut(&str) -> bool>(context: *mut c_void, name: Bytes) -> bool {
-    let visit = unsafe { &mut *context.cast::<F>() };
-    visit(unsafe { name.text() })
-}
-
-fn visit_export_types<F: FnMut(&str) -> bool>(arguments: &syntax::List<wire::ArgumentNode>, mut visit: F) -> bool {
-    unsafe {
-        load_export_types(arguments.source_view().storage(), arguments.source_slice(),
-            std::ptr::from_mut(&mut visit).cast(), visit_export_owner::<F>) != 0
-    }
 }
 
 fn prepare_exports(
@@ -1104,6 +1090,99 @@ unsafe extern "C" fn build_source_application(context: *mut SourceInstance<'_>) 
     work.output.write(result.map(Output::Application));
 }
 
+type EntryCheckOutcome = Result<Arc<build::InputDeclarations>>;
+
+#[derive(Default)]
+#[repr(C)]
+struct EntryCheckTable {
+    lock: usize,
+    rows: *mut c_void,
+    root: usize,
+    count: usize,
+    capacity: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct EntryChecks {
+    table: UnsafeCell<EntryCheckTable>,
+}
+
+// Blink serializes the table and publishes each typed value through its own lock.
+unsafe impl Send for EntryChecks {}
+unsafe impl Sync for EntryChecks {}
+
+#[repr(C)]
+struct EntryCheckKey {
+    name: Bytes,
+    route: u32,
+    cpu_signature: u32,
+}
+
+#[repr(C)]
+struct EntryResult {
+    lock: usize,
+    value: EntryCheckOutcome,
+}
+
+const VALUE_OFFSET: u32 = offset_of!(EntryResult, value) as u32;
+
+#[repr(C)]
+struct EntryCheckHost {
+    context: *mut c_void,
+    produce: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    wait: unsafe extern "C" fn(*mut c_void, *mut c_void),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.capture_inputs::check_entry"]
+    fn check_entry(owner: *mut EntryCheckTable, key: EntryCheckKey, job_bytes: u32, value_offset: u32, host: EntryCheckHost) -> *const c_void;
+    #[link_name = "bootstrap.capture_inputs::wait_entry_check"]
+    fn wait_entry_check(job: *mut c_void);
+    #[link_name = "bootstrap.capture_inputs::release_entry_checks"]
+    fn release_entry_checks(owner: *mut EntryCheckTable, value_offset: u32, destroy: unsafe extern "C" fn(*mut c_void));
+}
+
+struct EntryCheckWork<'a, F> {
+    worker: &'a compiler::Worker,
+    check: Option<F>,
+    waited: io::Result<()>,
+}
+
+unsafe extern "C" fn write_entry_check<F: FnOnce() -> Result<build::InputDeclarations>>(context: *mut c_void, value: *mut c_void) {
+    let work = unsafe { &mut *context.cast::<EntryCheckWork<'_, F>>() };
+    // Blink invokes the producer only after it has inserted and locked the new result.
+    let check = unsafe { work.check.take().unwrap_unchecked() };
+    unsafe { value.cast::<EntryCheckOutcome>().write(check().map(Arc::new)) };
+}
+
+unsafe extern "C" fn wait_for_entry_check<F>(context: *mut c_void, job: *mut c_void) {
+    let work = unsafe { &mut *context.cast::<EntryCheckWork<'_, F>>() };
+    work.waited = work.worker.wait_for_work(|| unsafe { wait_entry_check(job) });
+}
+
+unsafe extern "C" fn drop_entry_check(value: *mut c_void) {
+    unsafe { ptr::drop_in_place(value.cast::<EntryCheckOutcome>()) };
+}
+
+impl Drop for EntryChecks {
+    fn drop(&mut self) {
+        unsafe { release_entry_checks(self.table.get(), VALUE_OFFSET, drop_entry_check) };
+    }
+}
+
+impl EntryChecks {
+    fn run<F: FnOnce() -> Result<build::InputDeclarations>>(&self, key: EntryCheckKey, worker: &compiler::Worker, source: &Path, check: F) -> EntryCheckOutcome {
+        let mut work = EntryCheckWork { worker, check: Some(check), waited: Ok(()) };
+        let value = unsafe {
+            check_entry(self.table.get(), key, size_of::<EntryResult>() as u32, VALUE_OFFSET, EntryCheckHost {
+                context: ptr::from_mut(&mut work).cast(), produce: write_entry_check::<F>, wait: wait_for_entry_check::<F>,
+            })
+        };
+        work.waited.map_err(|error| compiler::diagnostic(source, error))?;
+        unsafe { (&*value.cast::<EntryCheckOutcome>()).clone() }
+    }
+}
+
 pub(crate) fn compile_world(
     world: &World,
     entry: String,
@@ -1206,7 +1285,7 @@ pub(crate) fn compile_world(
 
     enum JobInputs {
         Owned(build::InputDeclarations),
-        Shared(entry_checks::SharedInputs),
+        Shared(Arc<build::InputDeclarations>),
     }
     let output = parallel::try_map(&world.worker, jobs, |worker| {
         let mut world = World::new(Arc::clone(declarations), worker.clone());
@@ -1218,8 +1297,9 @@ pub(crate) fn compile_world(
         {
             let worker = world.worker.clone();
             let source = instance.definition.source.path.clone();
-            let check = checks.select(&instance.name, *route, *cpu_signature);
-            let inputs = check.run(&worker, &source,
+            let key = EntryCheckKey { name: Bytes::new(&instance.name), route: *route as u32,
+                cpu_signature: u32::from(*cpu_signature) };
+            let inputs = checks.run(key, &worker, &source,
                 || compile(world, job).map(|(_, used)| used))?;
             return Ok((Output::Checked, JobInputs::Shared(inputs)));
         }
@@ -1287,9 +1367,6 @@ impl ExportRequest {
         Ok(Self { source, name, arguments })
     }
 
-    pub(crate) fn visit_type_owners(&self, visit: impl FnMut(&str) -> bool) -> bool {
-        self.arguments.as_ref().is_none_or(|arguments| visit_export_types(arguments, visit))
-    }
 }
 
 pub(crate) struct CapturedExport {

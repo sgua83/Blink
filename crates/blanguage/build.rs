@@ -257,7 +257,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                 "ownership_projection" => &["numeric_literal"],
                 "ownership_presence" => &["ownership_position", "fact_key", "clause_storage", "proof_facts", "ordered_tree"],
                 "clause_storage" => &["proof_facts", "fact_key", "numeric_bounds", "output_bindings", "ordered_tree"],
-                "capture_inputs" => &["declarations", "ordered_tree"],
+                "capture_inputs" => &["declarations", "ordered_tree", "module_load"],
                 "output_bindings" => &["fact_key", "proof_facts", "proof_origins", "ordered_tree"],
                 "length_proof" => &["output_bindings", "fact_key", "proof_facts", "scalar_fold", "builtin_type", "scalar_ranges", "ordered_tree", "proof_range_storage"],
                 "proof_origins" => &["fact_key", "ordered_tree"],

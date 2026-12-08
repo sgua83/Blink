@@ -1272,7 +1272,603 @@ mod identity {
         output
     }
 }
-mod inputs;
+mod inputs {
+    //! B 源码捕获与原构建图的类型化宿主接点。
+    use super::ProviderBindings;
+    use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, frontend::{ModuleSource, declarations::{Catalog, Directory}}, object::{Kind, Object}, names::NameRows as CaptureImports, parser, source_path, syntax};
+    use std::{
+        borrow::Cow, ffi::c_void, marker::PhantomData, mem::{self, ManuallyDrop, MaybeUninit}, path::{Path, PathBuf}, ptr, sync::Arc,
+    };
+    pub(super) enum ProviderInterface<'a> {
+        Unit(&'a PathBuf),
+        Object(&'a Object),
+        Interface(&'a Arc<str>),
+    }
+
+    struct SourceInput {
+        interface: Arc<syntax::Module>,
+        present: u32,
+        body: MaybeUninit<CapturedProvider>,
+        provider: MaybeUninit<Arc<ModuleSource>>,
+    }
+
+    #[repr(u32)]
+    enum SourceMember { Body = 1, Provider = 2 }
+
+    #[repr(C)]
+    struct SourceMembers { body: *mut c_void, provider: *mut c_void }
+
+    struct SourceBody<'a> { interface: &'a Arc<syntax::Module>, path: &'a Path }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.capture_inputs::open_capture_member"]
+        fn open_capture_member(present: &mut u32, members: SourceMembers, member: SourceMember, context: *const c_void,
+            publish: unsafe extern "C" fn(*const c_void, *mut c_void)) -> *const c_void;
+        #[link_name = "bootstrap.capture_inputs::captured_body"]
+        fn captured_body(present: u32, body: *const CapturedProvider) -> *const CapturedProvider;
+        #[link_name = "bootstrap.capture_inputs::release_captured_members"]
+        fn release_captured_members(present: u32, members: SourceMembers,
+            drop_body: unsafe extern "C" fn(*mut c_void), drop_provider: unsafe extern "C" fn(*mut c_void));
+    }
+
+    unsafe extern "C" fn publish_source_body(context: *const c_void, output: *mut c_void) {
+        let source = unsafe { &*context.cast::<SourceBody<'_>>() };
+        let implementation = source_path::with_extension(source.path, u16::from(b'b'));
+        let result = crate::read_implementation(&implementation)
+            .map(|implementation| Arc::new(ModuleSource::new(source.interface.clone(), implementation, false)));
+        unsafe { output.cast::<CapturedProvider>().write(result) };
+    }
+
+    unsafe extern "C" fn publish_source_provider(context: *const c_void, output: *mut c_void) {
+        let interface = unsafe { &*context.cast::<Arc<syntax::Module>>() };
+        unsafe { output.cast::<Arc<ModuleSource>>().write(Arc::new(ModuleSource::new(interface.clone(), None, true))) };
+    }
+
+    impl SourceInput {
+        fn parsed(interface: syntax::Module) -> Self {
+            Self { interface: Arc::new(interface), present: 0, body: MaybeUninit::uninit(), provider: MaybeUninit::uninit() }
+        }
+
+        fn members(&mut self) -> SourceMembers {
+            SourceMembers { body: self.body.as_mut_ptr().cast(), provider: self.provider.as_mut_ptr().cast() }
+        }
+
+        fn open_body(&mut self, path: &Path) -> &CapturedProvider {
+            let members = self.members();
+            let input = SourceBody { interface: &self.interface, path };
+            let output = unsafe { open_capture_member(&mut self.present, members, SourceMember::Body,
+                (&raw const input).cast(), publish_source_body) };
+            unsafe { &*output.cast() }
+        }
+
+        fn open_provider(&mut self) -> &Arc<ModuleSource> {
+            let members = self.members();
+            let output = unsafe { open_capture_member(&mut self.present, members, SourceMember::Provider,
+                (&raw const self.interface).cast(), publish_source_provider) };
+            unsafe { &*output.cast() }
+        }
+
+        fn body(&self) -> Option<&CapturedProvider> {
+            unsafe { captured_body(self.present, self.body.as_ptr()).as_ref() }
+        }
+    }
+
+    impl Drop for SourceInput {
+        fn drop(&mut self) {
+            unsafe { release_captured_members(self.present, self.members(), drop_row::<CapturedProvider>, drop_row::<Arc<ModuleSource>>) };
+        }
+    }
+    struct SourceFile {
+        path: PathBuf,
+        input: ast::Result<SourceInput>,
+    }
+
+    type RowOrder = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+
+    #[repr(C)]
+    struct CaptureRows<T> {
+        records: *mut c_void,
+        root: usize,
+        count: usize,
+        capacity: usize,
+        rows: PhantomData<T>,
+    }
+
+    // Records move only while Capture has exclusive access. Workers borrow
+    // the frozen table, so its thread traits are exactly those of its records.
+    unsafe impl<T: Send> Send for CaptureRows<T> {}
+    unsafe impl<T: Sync> Sync for CaptureRows<T> {}
+
+    impl<T> Default for CaptureRows<T> {
+        fn default() -> Self {
+            Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0, rows: PhantomData }
+        }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.capture_inputs::capture_row"]
+        fn capture_row(owner: *mut c_void, key: *const c_void, data: *mut c_void, bytes: u32, compare: RowOrder,
+            construct: unsafe extern "C" fn(*mut c_void, *mut c_void)) -> *mut c_void;
+        #[link_name = "bootstrap.capture_inputs::store_capture_row"]
+        fn store_capture_row(owner: *mut c_void, key: *const c_void, data: *mut c_void, bytes: u32, compare: RowOrder,
+            store: unsafe extern "C" fn(*mut c_void, *mut c_void, u32));
+        #[link_name = "bootstrap.capture_inputs::find_capture_row"]
+        fn find_capture_row(owner: *const c_void, key: *const c_void, bytes: u32, compare: RowOrder) -> *const c_void;
+        #[link_name = "bootstrap.capture_inputs::release_capture_rows"]
+        fn release_capture_rows(owner: *mut c_void, bytes: u32, destroy: unsafe extern "C" fn(*mut c_void));
+    }
+
+    unsafe extern "C" fn drop_row<T>(record: *mut c_void) {
+        unsafe { ptr::drop_in_place(record.cast::<T>()); }
+    }
+
+    impl<T> Drop for CaptureRows<T> {
+        fn drop(&mut self) {
+            unsafe { release_capture_rows(ptr::from_mut(self).cast(), size_of::<T>() as u32, drop_row::<T>); }
+        }
+    }
+
+    impl<T> CaptureRows<T> {
+        unsafe fn capture(&mut self, key: *const c_void, data: *mut c_void, compare: RowOrder,
+            construct: unsafe extern "C" fn(*mut c_void, *mut c_void)) -> &mut T
+        {
+            let record = unsafe { capture_row(ptr::from_mut(self).cast(), key, data, size_of::<T>() as u32, compare, construct) };
+            unsafe { &mut *record.cast::<T>() }
+        }
+
+        unsafe fn get(&self, key: *const c_void, compare: RowOrder) -> Option<&T> {
+            let record = unsafe { find_capture_row(ptr::from_ref(self).cast(), key, size_of::<T>() as u32, compare) };
+            unsafe { record.cast::<T>().as_ref() }
+        }
+    }
+
+    #[derive(Default)]
+    struct Sources {
+        files: CaptureRows<SourceFile>,
+        selected: Directory<PathBuf>,
+        library: Option<PathBuf>,
+    }
+
+    unsafe extern "C" fn compare_source_path(key: *const c_void, record: *const c_void) -> i32 {
+        unsafe { (*key.cast::<PathBuf>()).cmp(&(*record.cast::<SourceFile>()).path) as i32 }
+    }
+
+    unsafe extern "C" fn load_source(record: *mut c_void, data: *mut c_void) {
+        let path = unsafe { mem::take(&mut *data.cast::<PathBuf>()) };
+        let input = crate::read(&path).and_then(parser::parse)
+            .map(SourceInput::parsed);
+        unsafe { record.cast::<SourceFile>().write(SourceFile { path, input }); }
+    }
+
+    impl CaptureRows<SourceFile> {
+        fn open_source(&mut self, path: &Path) -> &mut ast::Result<SourceInput> {
+            let mut header = source_path::with_extension(path, u16::from(b'h'));
+            let key = ptr::from_mut(&mut header).cast();
+            let record = unsafe { self.capture(key, key, compare_source_path, load_source) };
+            &mut record.input
+        }
+
+        fn file(&self, header: &PathBuf) -> Option<&ast::Result<SourceInput>> {
+            unsafe { self.get(ptr::from_ref(header).cast(), compare_source_path) }.map(|record| &record.input)
+        }
+    }
+
+    unsafe extern "C" fn same_captured_path(prior: *const PathBuf, current: *const &Path) -> u32 {
+        u32::from(unsafe { *prior == *current })
+    }
+
+    unsafe extern "C" fn retain_captured_path(path: *const &Path) -> *mut PathBuf {
+        Box::into_raw(Box::new(unsafe { *path }.to_owned()))
+    }
+
+    impl Sources {
+        fn import_path(&self, root: &Path, name: &str) -> PathBuf {
+            let library = self.library.as_deref();
+            let name = CaptureName::from_str(name);
+            let selected = unsafe {
+                capture_import_path(self.selected.catalog(), ptr::from_ref(&root).cast(),
+                    library.as_ref().map_or(ptr::null(), |path| ptr::from_ref(path).cast()), name)
+            };
+            unsafe { selected.source(name) }.into_owned()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct InterfaceKey {
+        name: CaptureName,
+        text: CaptureName,
+    }
+
+    impl InterfaceKey {
+        fn new(name: &str, text: &str) -> Self {
+            Self { name: CaptureName::from_str(name), text: CaptureName::from_str(text) }
+        }
+    }
+
+    struct InterfaceRow<T> {
+        name: String,
+        text: Arc<str>,
+        value: T,
+    }
+
+    type Interfaces<T> = CaptureRows<InterfaceRow<T>>;
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.names::compare_pair"]
+        fn compare_interface_key(left: InterfaceKey, right: InterfaceKey) -> i32;
+    }
+
+    unsafe extern "C" fn compare_interface<T>(key: *const c_void, record: *const c_void) -> i32 {
+        let key = unsafe { *key.cast::<InterfaceKey>() };
+        let row = unsafe { &*record.cast::<InterfaceRow<T>>() };
+        unsafe { compare_interface_key(key, InterfaceKey::new(&row.name, &row.text)) }
+    }
+
+    unsafe extern "C" fn store_interface<T>(record: *mut c_void, data: *mut c_void, occupied: u32) {
+        let record = record.cast::<InterfaceRow<T>>();
+        let update = unsafe { data.cast::<InterfaceRow<T>>().read() };
+        if occupied != 0 {
+            unsafe { (*record).value = update.value; }
+        } else {
+            unsafe { record.write(update); }
+        }
+    }
+
+    impl<T> CaptureRows<InterfaceRow<T>> {
+        fn put(&mut self, name: &str, text: Arc<str>, value: T) {
+            let key = InterfaceKey::new(name, &text);
+            let mut row = ManuallyDrop::new(InterfaceRow { name: name.into(), text, value });
+            unsafe { store_capture_row(ptr::from_mut(self).cast(), ptr::from_ref(&key).cast(),
+                ptr::from_mut(&mut row).cast(), size_of::<InterfaceRow<T>>() as u32, compare_interface::<T>, store_interface::<T>); }
+        }
+
+        fn interface(&self, name: &str, text: &str) -> Option<&T> {
+            let key = InterfaceKey::new(name, text);
+            unsafe { self.get(ptr::from_ref(&key).cast(), compare_interface::<T>) }.map(|row| &row.value)
+        }
+    }
+
+    type CapturedProvider = ast::Result<Arc<ModuleSource>>;
+
+    struct ProviderInterfaceInput<'a> {
+        name: &'a str,
+        text: &'a Arc<str>,
+    }
+
+    unsafe extern "C" fn parse_provider_interface(record: *mut c_void, data: *mut c_void) {
+        let input = unsafe { &*data.cast::<ProviderInterfaceInput<'_>>() };
+        let text = input.text.clone();
+        let value = parser::parse(Source {
+            path: format!("<{}>.h", input.name).into(), text: text.clone(),
+        }).map(|interface| Arc::new(ModuleSource::new(Arc::new(interface), None, true)));
+        unsafe { record.cast::<InterfaceRow<CapturedProvider>>().write(InterfaceRow { name: input.name.into(), text, value }); }
+    }
+
+    pub(super) struct CapturedUnit {
+        interfaces: Interfaces<CapturedProvider>,
+        exports: Option<Vec<ast::Result<CapturedExport>>>,
+        checks: Option<crate::frontend::EntryChecks>,
+    }
+    pub(crate) struct Inputs {
+        sources: Arc<Sources>,
+        unit: CapturedUnit,
+    }
+    #[derive(Default)]
+    pub(super) struct Capture {
+        sources: Sources,
+        interfaces: Interfaces<CapturedProvider>,
+    }
+    impl Capture {
+        pub(super) fn new(library: Option<&Path>) -> Self {
+            Self {
+                sources: Sources { library: library.map(Path::to_owned), ..Sources::default() },
+                interfaces: Interfaces::default(),
+            }
+        }
+
+        pub(super) fn finish(self, units: Vec<CapturedUnit>) -> Vec<Inputs> {
+            let sources = Arc::new(self.sources);
+            units.into_iter().map(|unit| Inputs { sources: sources.clone(), unit }).collect()
+        }
+        pub(super) fn header(&mut self, path: &Path, selected: bool) -> ast::Result<Arc<syntax::Module>> {
+            let header = self.sources.files.open_source(path).as_ref().map(|input| input.interface.clone()).map_err(Clone::clone)?;
+            if selected {
+                let name = header.name();
+                let previous = unsafe {
+                    select_capture_source(Directory::catalog_address(&raw mut self.sources.selected),
+                        CaptureName::from_str(name), &raw const path, same_captured_path, retain_captured_path).as_ref()
+                };
+                if let Some(previous) = previous {
+                    return header.source.fail(Span::default(), "B020",
+                        format!("引导构建为模块 {name} 选择了两个源码：{}、{}", previous.display(), path.display()));
+                }
+            }
+            Ok(header)
+        }
+
+        pub(super) fn capture(
+            &mut self, path: &PathBuf, root: &Path, providers: ProviderBindings<'_, '_>,
+            requests: &[String], share_checks: bool,
+        ) -> Result<CapturedUnit, i32> {
+            let has_providers = !providers.is_empty();
+            let mut state = CaptureState {
+                files: &mut self.sources.files, selected: &self.sources.selected, parsed: &mut self.interfaces,
+                path, root, library: self.sources.library.as_deref(), providers, requests,
+                interfaces: Interfaces::default(), exports: Vec::new(),
+            };
+            let context = std::ptr::from_mut(&mut state).cast();
+            // Capture can stop at a failed read. The original loader consumes that
+            // result from the snapshot when it reaches this path or provider.
+            let result = unsafe { capture_build_inputs(capture_host(context), requests.len(), has_providers) };
+            if result.status != 0 { return Err(result.status); }
+            Ok(CapturedUnit {
+                interfaces: state.interfaces, exports: result.exports.then_some(state.exports),
+                checks: share_checks.then(crate::frontend::EntryChecks::default),
+            })
+        }
+
+    }
+
+    impl CaptureRows<InterfaceRow<CapturedProvider>> {
+        fn parse_interface(
+            &mut self, name: &str, text: &Arc<str>,
+        ) -> ast::Result<&Arc<ModuleSource>> {
+            let key = InterfaceKey::new(name, text);
+            let mut input = ProviderInterfaceInput { name, text };
+            let row = unsafe { self.capture(ptr::from_ref(&key).cast(), ptr::from_mut(&mut input).cast(),
+                compare_interface::<CapturedProvider>, parse_provider_interface) };
+            row.value.as_ref().map_err(Clone::clone)
+        }
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CaptureName { bytes: *const u8, length: usize }
+
+    impl CaptureName {
+        fn from_str(name: &str) -> Self { Self { bytes: name.as_ptr(), length: name.len() } }
+        // The loader only forwards Rust string spans held by the current open module or import list.
+        unsafe fn text<'a>(self) -> &'a str {
+            unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.length)) }
+        }
+    }
+
+    #[repr(u32)]
+    enum CaptureStatus { Failed = 0, Source = 2, Provider = 3 }
+
+    #[repr(C)]
+    struct CaptureOpened {
+        name: CaptureName,
+        // The row can move on the next open. The traversal consumes this borrow before then.
+        value: *const c_void,
+        status: CaptureStatus,
+    }
+
+    impl CaptureOpened {
+        fn failed(name: CaptureName) -> Self {
+            Self { name, value: ptr::null(), status: CaptureStatus::Failed }
+        }
+
+        fn from_module(module: &Arc<ModuleSource>, status: CaptureStatus) -> Self {
+            Self { name: CaptureName::from_str(module.interface.name()), value: ptr::from_ref(module).cast(), status }
+        }
+    }
+
+    #[repr(C)]
+    struct CapturePath { value: *const c_void, selected: u32 }
+
+    impl CapturePath {
+        unsafe fn source(&self, name: CaptureName) -> Cow<'_, Path> {
+            if self.selected != 0 {
+                Cow::Borrowed(unsafe { &*self.value.cast::<PathBuf>() }.as_path())
+            } else {
+                Cow::Owned(source_path::module(unsafe { *self.value.cast::<&Path>() }, unsafe { name.text() }, u16::from(b'b')))
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct CaptureExport {
+        owners: *mut Vec<String>,
+        storage: syntax::wire::StorageView,
+        arguments: syntax::wire::Slice,
+    }
+
+    impl CaptureExport {
+        const EMPTY: Self = Self {
+            owners: ptr::null_mut(),
+            storage: syntax::wire::StorageView {
+                nodes: ptr::null_mut(), node_bytes: 0, text: ptr::null_mut(), text_bytes: 0,
+                source: ptr::null_mut(), source_bytes: 0,
+            },
+            arguments: syntax::wire::Slice { offset: 0, count: 0 },
+        };
+    }
+
+    #[repr(u32)]
+    enum ProviderKind { Unsupported, Source, Compiled }
+
+    #[repr(C)]
+    struct CaptureProvider { input: *const c_void, kind: ProviderKind }
+
+    #[repr(C)]
+    struct CaptureHost {
+        context: *mut std::ffi::c_void,
+        entry: *const PathBuf,
+        sources: *const Catalog,
+        root: *const c_void,
+        library: *const c_void,
+        source: unsafe extern "C" fn(*mut c_void, CaptureName, CapturePath) -> CaptureOpened,
+        provider_input: unsafe extern "C" fn(*mut c_void, usize) -> CaptureProvider,
+        open_provider_source: unsafe extern "C" fn(*mut c_void, CaptureName, *const PathBuf) -> CaptureOpened,
+        open_provider_text: unsafe extern "C" fn(*mut c_void, CaptureName, *const Arc<str>) -> CaptureOpened,
+        module_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
+        bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void),
+        provider: unsafe extern "C" fn(*const c_void, CaptureName) -> usize,
+        export: unsafe extern "C" fn(*mut c_void, usize) -> CaptureExport,
+        export_owner: unsafe extern "C" fn(*mut Vec<String>, CaptureName),
+    }
+
+    #[repr(C)]
+    struct CaptureResult { status: i32, exports: bool }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.capture_inputs::select_capture_source"]
+        fn select_capture_source(sources: *mut Catalog, name: CaptureName, path: *const &Path,
+            same: unsafe extern "C" fn(*const PathBuf, *const &Path) -> u32,
+            retain: unsafe extern "C" fn(*const &Path) -> *mut PathBuf) -> *const PathBuf;
+        #[link_name = "bootstrap.capture_inputs::capture_import_path"]
+        fn capture_import_path(sources: &Catalog, root: *const c_void, library: *const c_void, name: CaptureName) -> CapturePath;
+        #[link_name = "bootstrap.capture_inputs::capture_build_inputs"]
+        fn capture_build_inputs(host: CaptureHost, requests: usize, providers: bool) -> CaptureResult;
+    }
+
+    struct CaptureState<'a, 'provider> {
+        files: &'a mut CaptureRows<SourceFile>,
+        selected: &'a Directory<PathBuf>,
+        parsed: &'a mut Interfaces<CapturedProvider>,
+        path: &'a PathBuf,
+        root: &'a Path,
+        library: Option<&'a Path>,
+        providers: ProviderBindings<'a, 'provider>,
+        requests: &'a [String],
+        interfaces: Interfaces<CapturedProvider>,
+        exports: Vec<ast::Result<CapturedExport>>,
+    }
+
+    impl CaptureState<'_, '_> {
+        fn source(&mut self, path: &Path) -> Option<CaptureOpened> {
+            let source = self.files.open_source(path).as_mut().ok()?;
+            let current = source.open_body(path).as_ref().ok()?;
+            Some(CaptureOpened::from_module(current, CaptureStatus::Source))
+        }
+    }
+
+    fn capture_host(context: *mut std::ffi::c_void) -> CaptureHost {
+        let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
+        CaptureHost { context, entry: state.path, sources: state.selected.catalog(),
+            root: ptr::from_ref(&state.root).cast(),
+            library: state.library.as_ref().map_or(ptr::null(), |path| ptr::from_ref(path).cast()),
+            source: capture_open_source, provider_input: capture_provider_input,
+            open_provider_source: capture_provider_source, open_provider_text: capture_provider_text,
+            module_imports: capture_module_imports,
+            bind_provider: capture_bind_provider, provider: capture_provider,
+            export: capture_export, export_owner: capture_export_owner }
+    }
+
+    unsafe extern "C" fn capture_open_source(context: *mut c_void, name: CaptureName, path: CapturePath) -> CaptureOpened {
+        let path = unsafe { path.source(name) };
+        let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
+        state.source(&path).unwrap_or_else(|| CaptureOpened::failed(name))
+    }
+    unsafe extern "C" fn capture_provider_input(context: *mut c_void, provider: usize) -> CaptureProvider {
+        let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
+        match state.providers.interface(provider) {
+            ProviderInterface::Unit(path) => CaptureProvider {
+                input: ptr::from_ref(path).cast(), kind: ProviderKind::Source,
+            },
+            ProviderInterface::Object(Object { kind: Kind::Module { interface, .. }, .. })
+            | ProviderInterface::Interface(interface) => CaptureProvider {
+                input: ptr::from_ref(interface).cast(), kind: ProviderKind::Compiled,
+            },
+            ProviderInterface::Object(_) => CaptureProvider { input: ptr::null(), kind: ProviderKind::Unsupported },
+        }
+    }
+
+    unsafe extern "C" fn capture_provider_source(context: *mut c_void, name: CaptureName, path: *const PathBuf) -> CaptureOpened {
+        let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
+        let Ok(input) = state.files.open_source(unsafe { &*path }) else { return CaptureOpened::failed(name); };
+        let module = input.open_provider();
+        CaptureOpened::from_module(module, CaptureStatus::Provider)
+    }
+
+    unsafe extern "C" fn capture_provider_text(context: *mut c_void, name: CaptureName, header: *const Arc<str>) -> CaptureOpened {
+        let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
+        let header = unsafe { &*header };
+        let requested = unsafe { name.text() };
+        match state.parsed.parse_interface(requested, header) {
+            Ok(module) => CaptureOpened::from_module(module, CaptureStatus::Provider),
+            Err(error) => {
+                state.interfaces.put(requested, header.clone(), Err(error));
+                CaptureOpened::failed(name)
+            }
+        }
+    }
+
+    unsafe extern "C" fn capture_module_imports(value: *const c_void) -> CaptureImports {
+        unsafe { &*value.cast::<Arc<ModuleSource>>() }.imports.view()
+    }
+    unsafe extern "C" fn capture_bind_provider(
+        context: *mut c_void, name: CaptureName, value: *const c_void,
+    ) {
+        let source = unsafe { &*value.cast::<Arc<ModuleSource>>() }.clone();
+        let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
+        state.interfaces.put(unsafe { name.text() }, source.interface.source.text.clone(), Ok(source));
+    }
+    unsafe extern "C" fn capture_provider(context: *const c_void, name: CaptureName) -> usize {
+        let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
+        state.providers.lookup(unsafe { name.text() })
+    }
+    unsafe extern "C" fn capture_export(context: *mut c_void, index: usize) -> CaptureExport {
+        let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
+        let exports = &mut state.exports;
+        let record = exports.len();
+        exports.push(ExportRequest::parse(&state.requests[index]).map(|request| CapturedExport { request, owners: Vec::new() }));
+        match &mut exports[record] {
+            Ok(request) => {
+                let mut view = CaptureExport { owners: &raw mut request.owners, ..CaptureExport::EMPTY };
+                if let Some(arguments) = &request.request.arguments {
+                    view.storage = arguments.source_view().storage();
+                    view.arguments = arguments.source_slice();
+                }
+                view
+            }
+            Err(_) => CaptureExport::EMPTY,
+        }
+    }
+
+    unsafe extern "C" fn capture_export_owner(owners: *mut Vec<String>, name: CaptureName) {
+        unsafe { (*owners).push(name.text().to_owned()) };
+    }
+
+    impl Inputs {
+        pub(crate) fn import_path(&self, root: &Path, name: &str) -> PathBuf {
+            self.sources.import_path(root, name)
+        }
+
+        pub(super) fn entry_checks(&self) -> Option<&crate::frontend::EntryChecks> {
+            self.unit.checks.as_ref()
+        }
+
+        pub(crate) fn exports(&self) -> Option<&[ast::Result<CapturedExport>]> {
+            self.unit.exports.as_deref()
+        }
+
+        pub(crate) fn interface(&self, name: &str, text: &str) -> ast::Result<Arc<ModuleSource>> {
+            self.unit.interfaces.interface(name, text).cloned()
+                .unwrap_or_else(|| Err(Diagnostic {
+                    source: Source { path: format!("<{name}>.h").into(), text: "".into() },
+                    span: Span::default(), code: "B020",
+                    message: "接口不在本次已捕获的构建输入中".into(),
+                }))
+        }
+        pub(crate) fn source(
+            &self, path: &Path,
+        ) -> ast::Result<Arc<ModuleSource>> {
+            let missing = |path| Diagnostic {
+                source: Source { path, text: "".into() },
+                span: Span::default(), code: "B020",
+                message: "模块不在本次已捕获的构建输入中".into(),
+            };
+            let header = crate::source_path::with_extension(path, u16::from(b'h'));
+            let input = self.sources.files.file(&header).ok_or_else(|| missing(header))?
+                .as_ref().map_err(Clone::clone)?;
+            let body = input.body().ok_or_else(|| missing(crate::source_path::with_extension(path, u16::from(b'b'))))?
+                .as_ref().map_err(Clone::clone)?;
+            Ok(body.clone())
+        }
+    }
+}
 pub use code_observation::{code_facts, image_code_facts, source_facts, image_source_facts};
 pub(crate) use inputs::Inputs;
 pub use identity::{Declaration, Inputs as InputFacts, Selection, SourceInput, SourceInputs};

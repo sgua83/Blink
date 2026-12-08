@@ -521,15 +521,6 @@ extern "C" u64 prepare_world(WorldPreparation host) on cpu
     return 0u64;
 }
 
-struct ExportRange { Slice arguments; u64 remaining; };
-struct ExportWalk {
-    ModuleView syntax;
-    ExportRange active;
-    address parents;
-    u64 depth;
-    u64 capacity;
-};
-
 void save_export_range(inout ExportWalk walk) on cpu {
     if(walk.depth==walk.capacity){
         u64 capacity=walk.capacity==0u64?4u64:walk.capacity*2u64;
@@ -544,7 +535,7 @@ void save_export_range(inout ExportWalk walk) on cpu {
     walk.depth+=1u64;
 }
 
-NameBytes next_export_owner(inout ExportWalk walk) on cpu {
+extern "C" NameBytes next_export_owner(inout ExportWalk walk) on cpu {
     while(true){
         if(walk.active.remaining==0u64){
             if(walk.depth==0u64){return NameBytes(address(),0u64);}
@@ -570,26 +561,13 @@ NameBytes next_export_owner(inout ExportWalk walk) on cpu {
     }
 }
 
-ExportWalk export_walk(StorageView storage,Slice arguments) on cpu {
+extern "C" ExportWalk export_walk(StorageView storage,Slice arguments) on cpu {
     return ExportWalk(ModuleView(address(),SignatureNode(storage,0u64)),
         ExportRange(arguments,arguments.count),address(),0u64,0u64);
 }
 
-void close_export_walk(ExportWalk walk) on cpu {
+extern "C" void close_export_walk(ExportWalk walk) on cpu {
     if(walk.parents!=address()){HeapFree(GetProcessHeap(),0,walk.parents);}
-}
-
-extern "C" u32 load_export_types(StorageView storage,Slice arguments,address context,cfn<bool,address,NameBytes> visit) on cpu
-    requires nonzero(visit) {
-    ExportWalk walk=export_walk(storage,arguments);
-    let owner=next_export_owner(walk);
-    bool success=true;
-    while(owner.bytes!=address()){
-        if(!visit(context,owner)){success=false;break;}
-        owner=next_export_owner(walk);
-    }
-    close_export_walk(walk);
-    return u32(success);
 }
 
 extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoadHost host) on cpu

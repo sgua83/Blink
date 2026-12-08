@@ -9,6 +9,7 @@ extern "C" NameRows retain_name_rows(NameRows rows) on cpu;
 extern "C" NameRows copy_name_rows(address source,u64 count) on cpu;
 extern "C" void release_name_rows(NameRows rows) on cpu;
 i32 compare_name(NameBytes left, NameBytes right) on cpu;
+extern "C" i32 compare_pair(NamePair left, NamePair right) on cpu;
 u64 qualification_separator(NameBytes name) on cpu;
 extern "C" u64 order_imports(address names, u64 count) on cpu;
 // Each row borrows two UTF-8 name spans. The unique rows occupy the prefix.

@@ -122,8 +122,18 @@ extern "C" u64 prepare_world(WorldPreparation host) on cpu
     requires nonzero(host.signature) requires nonzero(host.owns_type) requires nonzero(host.track)
     requires nonzero(host.constant) requires nonzero(host.ready);
 
-extern "C" u32 load_export_types(StorageView storage,Slice arguments,address context,
-    cfn<bool,address,NameBytes> visit) on cpu requires nonzero(visit);
+struct ExportRange { Slice arguments; u64 remaining; };
+struct ExportWalk {
+    ModuleView syntax;
+    ExportRange active;
+    address parents;
+    u64 depth;
+    u64 capacity;
+};
+
+extern "C" ExportWalk export_walk(StorageView storage,Slice arguments) on cpu;
+extern "C" NameBytes next_export_owner(inout ExportWalk walk) on cpu;
+extern "C" void close_export_walk(ExportWalk walk) on cpu;
 extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoadHost host) on cpu
     requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
     requires nonzero(host.enter)

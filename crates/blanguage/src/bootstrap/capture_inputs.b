@@ -2,6 +2,7 @@ module bootstrap.capture_inputs;
 import bootstrap.names;
 import bootstrap.declarations;
 import bootstrap.ordered_tree;
+import bootstrap.module_load;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";
@@ -23,28 +24,52 @@ extern "C" void discard_capture_value(address value) on cpu {}
 
 struct CaptureStep { NameRows imports; u32 status; };
 
-extern "C" u32 capture_library_namespace(NameBytes name) on cpu {
+bool capture_library_namespace(NameBytes name) on cpu {
     array<u8,6> prefix = "blink.";
     return name.length >= 6u64 && compare_name(NameBytes(name.bytes,6u64),
-        NameBytes(address_of(prefix[0]),6u64)) == i32(0) ? 1 : 0;
+        NameBytes(address_of(prefix[0]),6u64)) == i32(0);
 }
 
-extern "C" address capture_source_path(address sources, NameBytes name) on cpu {
+extern "C" address select_capture_source(address sources,NameBytes name,address path,
+    cfn<u32,address,address> same,cfn<address,address> retain) on cpu
+    requires nonzero(same) requires nonzero(retain) {
     let row=find(sources,name);
-    return row==address() ? address() : entry(row).value;
+    if (row!=address()) {
+        let prior=entry(row).value;
+        return same(prior,path)==0 ? prior : address();
+    }
+    let stored=insert(sources,name,retain(path));
+    if (stored.success==0) { abort(); }
+    return address();
+}
+
+extern "C" CapturePath capture_import_path(address sources,address root,address library,NameBytes name) on cpu {
+    let row=find(sources,name);
+    if (row!=address()) { return CapturePath(entry(row).value,1); }
+    let base=library!=address() && capture_library_namespace(name) ? library : root;
+    return CapturePath(base,0);
+}
+
+CaptureOpened open_capture_provider(CaptureHost host,NameBytes name,u64 provider) on cpu
+    requires nonzero(host.provider_input) requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) {
+    let input=host.provider_input(host.context,provider);
+    if (input.kind==ProviderKind::Source) { return host.open_provider_source(host.context,name,input.input); }
+    if (input.kind==ProviderKind::Compiled) { return host.open_provider_text(host.context,name,input.input); }
+    return CaptureOpened(name,address(),CaptureStatus::Ignored);
 }
 
 CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+    requires nonzero(host.source) requires nonzero(host.provider_input)
+    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
     requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
     CaptureOpened opened;
     if (name.bytes==address()) {
-        opened=host.source(host.context,name,host.entry);
+        opened=host.source(host.context,name,CapturePath(host.entry,1));
     } else {
         u64 provider=host.provider(host.context,name);
         opened=provider==NO_CAPTURE_PROVIDER ?
-            host.source(host.context,name,capture_source_path(host.sources,name)) :
-            host.open_provider(host.context,name,provider);
+            host.source(host.context,name,capture_import_path(host.sources,host.root,host.library,name)) :
+            open_capture_provider(host,name,provider);
     }
     NameRows empty=NameRows(address(),0u64);
     if (opened.status == CaptureStatus::Failed) { return CaptureStep(empty,0); }
@@ -89,7 +114,8 @@ void release_capture(inout CaptureStack stack,handle heap) on cpu {
 }
 
 u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+    requires nonzero(host.source) requires nonzero(host.provider_input)
+    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
     requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
     CaptureStep step=open_capture(host,visited,name);
     NameRows imports=step.imports;
@@ -125,30 +151,47 @@ u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
     return status;
 }
 
-extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
-    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+u32 capture_export(CaptureHost host,address visited,usize index) on cpu
+    requires nonzero(host.export) requires nonzero(host.export_owner)
+    requires nonzero(host.source) requires nonzero(host.provider_input)
+    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
+    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
+    let view=host.export(host.context,index);
+    if (view.owners==address()) { return 0; }
+    ExportWalk walk=export_walk(view.storage,view.arguments);
+    NameBytes name=next_export_owner(walk);
+    u32 status=1;
+    while (name.bytes!=address()) {
+        if (find(visited,name)==address() && host.provider(host.context,name)!=NO_CAPTURE_PROVIDER) {
+            status=capture_branch(host,visited,name);
+            if (status==CAPTURE_OUT_OF_MEMORY) { break; }
+            host.export_owner(view.owners,name);
+            if (status!=1) { break; }
+        }
+        name=next_export_owner(walk);
+    }
+    close_export_walk(walk);
+    return status;
+}
+
+extern "C" CaptureResult capture_build_inputs(CaptureHost host, usize requests, bool providers) on cpu
+    requires nonzero(host.source) requires nonzero(host.provider_input)
+    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
     requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.export) {
+    requires nonzero(host.export) requires nonzero(host.export_owner) {
     Catalog visited=Catalog(address(),0u64,0u64,address());
     // The export ABI borrows the catalog only for synchronous re-entry.
     address names=unsafe_address(address_bits(address_of(visited)));
     u32 complete=capture_branch(host,names,NameBytes(address(),0u64));
+    bool exports=providers && requests!=0u64;
     usize index = 0u64;
-    while (index<requests && complete==1) {
-        complete=host.export(host.context,names,index);
+    while (exports && index<requests && complete==1) {
+        complete=capture_export(host,names,index);
         index += 1u64;
     }
-    release(names,c_function(discard_capture_value));
+    bootstrap.declarations::release(names,c_function(discard_capture_value));
     // Source failures are held in the original snapshot for ordered replay.
-    return complete==CAPTURE_OUT_OF_MEMORY ? i32(CAPTURE_OUT_OF_MEMORY) : i32(0);
-}
-
-extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
-    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
-    if (find(visited,name)!=address() || host.provider(host.context,name)==NO_CAPTURE_PROVIDER) { return 1; }
-    u32 result=capture_branch(host,visited,name);
-    return result==1 ? 2 : result;
+    return CaptureResult(complete==CAPTURE_OUT_OF_MEMORY ? i32(CAPTURE_OUT_OF_MEMORY) : i32(0),exports);
 }
 
 struct CaptureSlot { address record; u32 occupied; };
@@ -194,6 +237,28 @@ extern "C" void release_capture_rows(address owner, u32 bytes, cfn<void,address>
     fact_tree_clear(owner);
 }
 
+extern "C" address open_capture_member(inout u32 present,SourceMembers members,SourceMember member,address context,
+    cfn<void,address,address> publish) on cpu requires nonzero(publish) {
+    let destination=member==SourceMember::Body ? members.body : members.provider;
+    let bit=u32(member);
+    if ((present & bit)==0) {
+        publish(context,destination);
+        present=present | bit;
+    }
+    return destination;
+}
+
+extern "C" address captured_body(u32 present,address body) on cpu {
+    return (present & u32(SourceMember::Body))!=0 ? body : address();
+}
+
+extern "C" void release_captured_members(u32 present,SourceMembers members,
+    cfn<void,address> drop_body,cfn<void,address> drop_provider) on cpu
+    requires nonzero(drop_body) requires nonzero(drop_provider) {
+    if ((present & u32(SourceMember::Body))!=0) { drop_body(members.body); }
+    if ((present & u32(SourceMember::Provider))!=0) { drop_provider(members.provider); }
+}
+
 // The ordered key table may move. A job's address and lock stay fixed while workers share it.
 struct EntryCheckTable { u64 lock; OrderedTree rows; };
 struct EntryCheckRow { EntryCheckKey key; address job; };
@@ -212,7 +277,8 @@ address entry_check_address(address base, u64 offset) on cpu {
     return unsafe_address(address_bits(base) + offset);
 }
 
-extern "C" EntryCheckLease select_entry_check(address owner, EntryCheckKey key, u32 job_bytes) on cpu {
+extern "C" address check_entry(address owner, EntryCheckKey key, u32 job_bytes, u32 value_offset, EntryCheckHost host) on cpu
+    requires nonzero(host.produce) requires nonzero(host.wait) {
     let lock = address_of(unsafe_position<EntryCheckTable>(owner).lock);
     let rows = address_of(unsafe_position<EntryCheckTable>(owner).rows);
     AcquireSRWLockExclusive(lock);
@@ -220,37 +286,31 @@ extern "C" EntryCheckLease select_entry_check(address owner, EntryCheckKey key, 
     if (slot.occupied != 0) {
         let job = unsafe_position<EntryCheckRow>(slot.record).job;
         ReleaseSRWLockExclusive(lock);
-        return EntryCheckLease(job, 0);
+        if (TryAcquireSRWLockShared(job) != u8(0)) {
+            ReleaseSRWLockShared(job);
+        } else {
+            host.wait(host.context,job);
+        }
+        return entry_check_address(job,u64(value_offset));
     }
 
-    let job = HeapAlloc(GetProcessHeap(), 0, u64(job_bytes) + key.name.length);
+    let job = HeapAlloc(GetProcessHeap(),0,u64(job_bytes)+key.name.length);
     if (job == address()) { abort(); }
     unsafe_position<u64>(job) = 0u64;
     AcquireSRWLockExclusive(job);
-    let name = entry_check_address(job, u64(job_bytes));
-    memcpy(name, key.name.bytes, key.name.length);
-    unsafe_position<EntryCheckRow>(slot.record) = EntryCheckRow(EntryCheckKey(NameBytes(name, key.name.length), key.route, key.cpu_signature), job);
+    let name = entry_check_address(job,u64(job_bytes));
+    memcpy(name,key.name.bytes,key.name.length);
+    unsafe_position<EntryCheckRow>(slot.record) = EntryCheckRow(EntryCheckKey(NameBytes(name,key.name.length),key.route,key.cpu_signature),job);
     ReleaseSRWLockExclusive(lock);
-    return EntryCheckLease(job, 1);
+    let value = entry_check_address(job,u64(value_offset));
+    host.produce(host.context,value);
+    ReleaseSRWLockExclusive(job);
+    return value;
 }
 
 extern "C" void wait_entry_check(address job) on cpu {
     AcquireSRWLockShared(job);
     ReleaseSRWLockShared(job);
-}
-
-extern "C" address finish_entry_check(EntryCheckLease lease, u32 value_offset, EntryCheckHost host) on cpu
-    requires nonzero(host.produce) requires nonzero(host.wait) {
-    let value = entry_check_address(lease.job, u64(value_offset));
-    if (lease.producer != 0) {
-        host.produce(host.context, value);
-        ReleaseSRWLockExclusive(lease.job);
-    } else if (TryAcquireSRWLockShared(lease.job) != u8(0)) {
-        ReleaseSRWLockShared(lease.job);
-    } else {
-        host.wait(host.context, lease.job);
-    }
-    return value;
 }
 
 extern "C" void release_entry_checks(address owner, u32 value_offset, cfn<void,address> destroy) on cpu
