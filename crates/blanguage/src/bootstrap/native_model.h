@@ -151,3 +151,7 @@ extern "C" void normalize_residency_origins(address normal,address cursor,
 extern "C" void normalize_residency_calls(address normal,address calls,u64 count,ResidencyCallLayout layout,
     cfn<void,address,address> clause,ResidencyNormalizationHost host) on cpu
     requires nonzero(clause) requires nonzero(host.arguments) requires nonzero(host.bindings);
+
+enum CleanupInput:u32 {Dataset=0; Owned=1; Value=2;};
+extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,usize count,
+    cfn<void,address,usize> emit_register) on cpu requires nonzero(emit_register);

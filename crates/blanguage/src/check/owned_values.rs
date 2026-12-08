@@ -5,10 +5,227 @@ mod model;
 pub(super) use model::{live_data_at, owned_data_at, owned_data_at_mut};
 pub(super) use model::{InitialWrite, LoopTarget, initial_root_incomplete, initial_write};
 pub(super) use model::{select_aggregate, select_dataset};
-mod release;
 use application::{Data, DataPayload, Ownership};
 use returns::Returned;
+use std::ffi::c_void;
 
+#[repr(u32)]
+enum ReleaseEntry { Present, ErrorPosition }
+
+#[derive(Default)]
+#[repr(C)]
+struct ReleaseTree { phase: u32, index: usize }
+
+#[repr(u32)]
+enum TreeReleaseAction { Conditional, Data, Load, Task, User, Field, Variant, Complete }
+
+#[repr(C)]
+struct TreeNext {
+    action: TreeReleaseAction,
+    field: usize,
+    condition: Option<owned_presence::PresenceNode>,
+}
+
+#[repr(u32)]
+enum VariantReleaseAction { Select, Drop, Rest, Complete }
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BranchCode {
+    builder: *mut c_void,
+    output: *mut c_void,
+    blocks: ir::dataflow::NativeBlocks,
+    condition: Reg,
+    origin: *const Arc<GeneratedOrigin>,
+    swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>),
+    emit: unsafe extern "C" fn(*mut c_void, *mut InstKind, *const Arc<GeneratedOrigin>),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_release::entry"]
+    fn release_entry(owner: *const Ownership, pending: u32, stored_words: u32) -> ReleaseEntry;
+    #[link_name = "bootstrap.ownership_release::resume_tree"]
+    fn resume_release_tree(tree: &mut ReleaseTree, value: *const Returned, ownership: *mut Ownership,
+        ty: *const Ty, placed: u32, fields: ir::properties::FieldHost, presence: &owned_presence::PresenceView) -> TreeNext;
+    #[link_name = "bootstrap.ownership_release::resume_variant"]
+    fn resume_release_variant(phase: &mut u32, index: usize, count: usize,
+        constant: *const Bits, code: BranchCode) -> VariantReleaseAction;
+}
+
+fn release_owner(value: &mut Returned) -> &mut OwnedValue {
+    let Returned::OwnedValue(owner) = value else { unsafe { std::hint::unreachable_unchecked() } };
+    owner
+}
+
+fn release_origin(reason: ir::GenerationReason, trigger: Option<ir::GenerationAnchor>) -> Arc<GeneratedOrigin> {
+    Arc::new(GeneratedOrigin { reason, trigger })
+}
+
+impl Builder<'_>{
+ pub(in crate::check) async fn drop_owned_tree(&mut self,value:Returned,retained:&view::Borrow,span:Span)->Result<()>{
+  unsafe{self.world.call(self.drop_owned_tree_with(value,retained,span,Self::application_drop)).await}
+ }
+ pub(in crate::check) async fn drop_owned_tree_with(
+  &mut self,value:Returned,retained:&view::Borrow,span:Span,
+  drop_dataset:impl std::ops::AsyncFn(&mut Self,&application::Data,&view::Borrow,Span)->Result<()>+Copy,
+ )->Result<()>{
+  let (owner, place) = match &value {
+   Returned::Dataset(data) => (&raw const data.ownership, data.place.as_ref()),
+   Returned::OwnedValue(value) => (&raw const value.ownership, value.place.as_ref()),
+   _ => (std::ptr::null(), None),
+  };
+  let stored_words = place.is_some_and(|place| !place.ty().components.is_empty());
+  match unsafe { release_entry(owner, u32::from(self.pending_error.is_some()), u32::from(stored_words)) } {
+   ReleaseEntry::Present=>unsafe{self.world.call(self.drop_present_owned_tree(value,retained,span,drop_dataset)).await},
+   ReleaseEntry::ErrorPosition=>{
+    let error=unsafe{self.pending_error.unwrap_unchecked()};let place=unsafe{place.unwrap_unchecked()};
+    let status=self.reg(Scalar::U64);self.emit(InstKind::LoadLocal(status,error.slot()));
+    let arguments=self.error_position_arguments(place,status,span)?;let consumed=self.reg(Scalar::Bool);
+    self.emit(application::runtime_call("error_consumed",arguments,Some(Ty::scalar(Scalar::Bool)),vec![consumed],None,None).kind);
+    let no_error=bounds::Condition::guard(bounds::Clause::zero_results([status]));
+    let consumed_proof=bounds::Proof::condition(no_error.negate().logical(bounds::Condition::default(),false));
+    let retained_owner=owned_presence::Presence::input(&Value{ty:Ty::scalar(Scalar::Bool),regs:vec![consumed],proof:consumed_proof,uniform:false,literal:false,constant:None}).not();
+    unsafe{self.world.call(self.owned_when(&retained_owner,None,None,async |builder|unsafe{builder.world.call(builder.drop_present_owned_tree(value,retained,span,drop_dataset)).await})).await}
+   }
+  }
+ }
+
+    async fn drop_present_owned_tree(
+        &mut self, mut value: Returned, retained: &view::Borrow, span: Span,
+        drop_dataset: impl std::ops::AsyncFn(&mut Self, &Data, &view::Borrow, Span) -> Result<()> + Copy,
+    ) -> Result<()> {
+        let mut tree = ReleaseTree::default();
+        let world = self.world;
+        loop {
+            let address = &raw mut value;
+            let (ownership, ty, placed) = match &mut value {
+                Returned::Dataset(data) => (&raw mut data.ownership, std::ptr::null(), 0),
+                Returned::OwnedValue(owner) => (
+                    &raw mut owner.ownership, &raw const owner.value.ty, u32::from(owner.place.is_some()),
+                ),
+                _ => (std::ptr::null_mut(), std::ptr::null(), 0),
+            };
+            let next = unsafe { resume_release_tree(
+                &mut tree, address.cast_const(), ownership, ty, placed,
+                ir::properties::FIELD_HOST, &owned_presence::PRESENCE_VIEW,
+            ) };
+            match next.action {
+                TreeReleaseAction::Conditional => {
+                    let when = unsafe { next.condition.unwrap_unchecked() };
+                    let trigger = self.source_site.clone().map(ir::GenerationAnchor::Syntax);
+                    let branch = release_origin(ir::GenerationReason::ConditionalDropBranch, trigger.clone());
+                    let condition = release_origin(ir::GenerationReason::ConditionalDropCondition, trigger);
+                    return unsafe { world.call(self.owned_when(&when, Some(branch), Some(condition), async |builder| {
+                        world.call(builder.drop_present_owned_tree(value, retained, span, drop_dataset)).await
+                    })).await };
+                }
+                TreeReleaseAction::Data => {
+                    let Returned::Dataset(data) = value else { unsafe { std::hint::unreachable_unchecked() } };
+                    self.application_frame(span)?;
+                    return drop_dataset(self, &data, retained, span).await;
+                }
+                TreeReleaseAction::Load => {
+                    let owner = release_owner(&mut value);
+                    let place = unsafe { owner.place().unwrap_unchecked() };
+                    unsafe { world.call(self.read_cleanup_storage(&place, async |builder| {
+                        world.call(builder.load_owned_value(owner, span)).await
+                    })).await }?;
+                }
+                TreeReleaseAction::Task => {
+                    let Returned::OwnedValue(owner) = value else { unsafe { std::hint::unreachable_unchecked() } };
+                    return unsafe { world.call(self.wait_task_value(owner.value, span, async |builder, value| {
+                        world.call(builder.drop_owned_tree_with(value, retained, span, drop_dataset)).await
+                    })).await };
+                }
+                TreeReleaseAction::User => {
+                    let Returned::OwnedValue(owner) = value else { unsafe { std::hint::unreachable_unchecked() } };
+                    return unsafe { world.call(self.drop_user_owned(owner, retained, span)).await };
+                }
+                TreeReleaseAction::Field => {
+                    let index = next.field;
+                    let owner = release_owner(&mut value);
+                    let field = self.unpack_record(owner, index);
+                    unsafe { owner.payloads[index].as_deref_mut().unwrap_unchecked() }.restrict_owned(&owned_presence::Presence::None);
+                    let mut remaining = retained.clone();
+                    unsafe { world.call(owner.cleanup_borrow(self, &mut remaining)).await }?;
+                    unsafe { world.call(self.drop_owned_tree_with(field, &remaining, span, drop_dataset)).await }?;
+                }
+                TreeReleaseAction::Variant => {
+                    let owner = release_owner(&mut value);
+                    owner.place = None;
+                    return unsafe { world.call(self.drop_variant(owner, 0, retained, span, drop_dataset)).await };
+                }
+                TreeReleaseAction::Complete => return Ok(()),
+            }
+        }
+    }
+
+    async fn drop_variant(
+        &mut self, value: &OwnedValue, index: usize, retained: &view::Borrow, span: Span,
+        drop_dataset: impl std::ops::AsyncFn(&mut Self, &Data, &view::Borrow, Span) -> Result<()> + Copy,
+    ) -> Result<()> {
+        let mut phase = 0;
+        let mut constant: Option<Vec<Bits>> = None;
+        let mut condition = 0;
+        let mut origin = None;
+        let mut yes = Vec::<Inst>::new();
+        let mut outer = Vec::<Inst>::new();
+        let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+        let world = self.world;
+        loop {
+            let code = BranchCode {
+                builder: std::ptr::from_mut(&mut *self).cast(), output: output.as_mut_ptr().cast(),
+                blocks: ir::dataflow::NativeBlocks {
+                    first: (&raw mut yes).cast(), second: (&raw mut outer).cast(),
+                    bytes: std::mem::size_of::<Vec<Inst>>(), take: ir::dataflow::take_block,
+                },
+                condition, origin: origin.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                swap: application::swap_drop_code, emit: application::emit_drop,
+            };
+            let action = {
+                let bits = constant.take();
+                let bits = bits.as_ref().map_or(std::ptr::null(), |bits| bits.as_ptr());
+                unsafe { resume_release_variant(&mut phase, index, value.payloads.len(), bits, code) }
+            };
+            match action {
+                VariantReleaseAction::Select => {
+                    let trigger = self.source_site.clone().map(ir::GenerationAnchor::Syntax);
+                    let selected = release_origin(ir::GenerationReason::VariantDropCondition, trigger.clone());
+                    let test = self.owned_variant_condition(value, index, span, Some(selected))?;
+                    constant = test.constant;
+                    if constant.is_none() {
+                        condition = test.regs[0];
+                        origin = Some(release_origin(ir::GenerationReason::VariantDropBranch, trigger));
+                    }
+                }
+                VariantReleaseAction::Drop => {
+                    let field = unsafe { world.call(self.unpack_variant(value, index)).await }?;
+                    unsafe { world.call(self.drop_owned_tree_with(field, retained, span, drop_dataset)).await }?;
+                }
+                VariantReleaseAction::Rest => unsafe {
+                    world.call(self.drop_variant(value, index + 1, retained, span, drop_dataset)).await
+                }?,
+                VariantReleaseAction::Complete => return Ok(()),
+            }
+        }
+    }
+
+    pub(in crate::check) async fn drop_user_owned(&mut self, value: OwnedValue, retained: &view::Borrow, span: Span) -> Result<()> {
+        let payload = self.unpack_record(&value, 0);
+        self.check_cleanup_movable(&payload, retained, span)?;
+        let argument = cooperative::Argument::resource(payload);
+        let key = unsafe { value.value.ty.cleanup.as_ref().unwrap_unchecked() }.clone();
+        let instance = unsafe {
+            self.world.call(self.specialized_arguments(key, std::slice::from_ref(&argument), None, span)).await
+        }?;
+        let origin = Arc::new(GeneratedOrigin {
+            reason: ir::GenerationReason::UserOwnedDrop,
+            trigger: self.source_site.clone().map(ir::GenerationAnchor::Syntax),
+        });
+        unsafe { self.world.call(self.invoke_returned(instance, vec![argument], span, Some(origin), None)).await }?;
+        Ok(())
+    }
+}
 // 拥有聚合保持原资源树；间接持有其 CPU 元数据，不扩大设备表达式栈帧。
 pub(super) type OwnedValue = Box<OwnedValuePayload>;
 pub(super) type OwnedValuePayload =

@@ -12,80 +12,88 @@ State ownership(address value) on cpu {
     if(state==3){return State::Conditional;}
     return State::Inactive;
 }
-extern "C" Cursor start() on cpu {return Cursor(0,0u64);}
-extern "C" Entry entry(u32 may_own,u32 pending,u32 stored_words) on cpu {
-    if(may_own!=0&&pending!=0&&stored_words!=0){return Entry::ErrorPosition;}
+
+extern "C" Entry entry(address owner,u32 pending,u32 stored_words) on cpu {
+    if(pending!=0 && stored_words!=0 && ownership(owner)!=State::Inactive){return Entry::ErrorPosition;}
     return Entry::Present;
 }
-extern "C" Step<Need> step(Cursor state,address value,address owner,address ty,u32 placed,FieldHost fields) on cpu
+
+extern "C" TreeNext resume_tree(inout Tree tree,address value,address owner,address ty,u32 placed,FieldHost fields,address presence) on cpu
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
-    Cursor cursor=state;
-    if(cursor.phase==0){
+    if(tree.phase==TreePhase::Enter){
         Kind kind=value_kind(value);
-        if(kind==Kind::Other){return Step<Need>(cursor,Need::Complete);}
-        State ownership_state=ownership(owner);
-        if(ownership_state==State::Conditional){return Step<Need>(cursor,Need::Conditional);}
-        if(ownership_state!=State::Owned){return Step<Need>(cursor,Need::Complete);}
-        if(kind==Kind::Data){cursor.phase=1;return Step<Need>(cursor,Need::Frame);}
-        cursor.phase=2;
-    }
-    if(cursor.phase==1){return Step<Need>(cursor,Need::Data);}
-    if(cursor.phase==2||cursor.phase==3){
-        TypeNode shape=fields.types.inspect(ty);
-        bool load=cursor.phase==2&&placed!=0&&(shape.task!=0||shape.cleanup!=0||shape.variants!=0u64);
-        cursor.phase=3;
-        if(load){return Step<Need>(cursor,Need::Load);}
-        if(shape.task!=0){return Step<Need>(cursor,Need::Task);}
-        if(shape.cleanup!=0){return Step<Need>(cursor,Need::User);}
-        if(shape.variants!=0u64){cursor.phase=20;return Step<Need>(cursor,Need::ClearPlace);}
-        cursor.index=shape.array!=0?u64(shape.count):shape.fields;
-        cursor.phase=10;
-    }
-    if(cursor.phase==10){
-        while(cursor.index!=0u64){
-            cursor.index-=1u64;
-            if(contains(fields.part(ty,cursor.index).value,Property::Resources,fields.types)!=0){
-                cursor.phase=12;
-                return Step<Need>(cursor,Need::Unpack);
+        if(kind==Kind::Other){return TreeNext(TreeAction::Complete,0u64,address());}
+        State state=ownership(owner);
+        if(state==State::Conditional){
+            let condition=read_ownership(owner,presence).presence;
+            unsafe_position<u32>(owner)=1;
+            tree.phase=TreePhase::Done;
+            return TreeNext(TreeAction::Conditional,0u64,condition);
+        }
+        if(state!=State::Owned){return TreeNext(TreeAction::Complete,0u64,address());}
+        if(kind==Kind::Data){
+            tree.phase=TreePhase::Done;
+            return TreeNext(TreeAction::Data,0u64,address());
+        }
+        tree.phase=TreePhase::Loaded;
+        if(placed!=0){
+            TypeNode shape=fields.types.inspect(ty);
+            if(shape.task!=0||shape.cleanup!=0||shape.variants!=0u64){
+                return TreeNext(TreeAction::Load,0u64,address());
             }
         }
-        return Step<Need>(cursor,Need::Complete);
     }
-    if(cursor.phase==12){cursor.phase=13;return Step<Need>(cursor,Need::Forget);}
-    if(cursor.phase==13){cursor.phase=14;return Step<Need>(cursor,Need::Borrow);}
-    if(cursor.phase==14){cursor.phase=10;return Step<Need>(cursor,Need::Recurse);}
-    return Step<Need>(cursor,Need::Variant);
+    if(tree.phase==TreePhase::Loaded){
+        TypeNode shape=fields.types.inspect(ty);
+        tree.phase=TreePhase::Done;
+        if(shape.task!=0){
+            return TreeNext(TreeAction::Task,0u64,address());
+        }
+        if(shape.cleanup!=0){
+            return TreeNext(TreeAction::User,0u64,address());
+        }
+        if(shape.variants!=0u64){
+            return TreeNext(TreeAction::Variant,0u64,address());
+        }
+        tree.index=shape.array!=0?u64(shape.count):shape.fields;
+        tree.phase=TreePhase::Fields;
+    }
+    if(tree.phase==TreePhase::Fields){
+        while(tree.index!=0u64){
+            tree.index-=1u64;
+            if(contains(fields.part(ty,tree.index).value,Property::Resources,fields.types)!=0){
+                return TreeNext(TreeAction::Field,tree.index,address());
+            }
+        }
+    }
+    return TreeNext(TreeAction::Complete,0u64,address());
 }
-extern "C" Step<VariantNeed> variant_step(Cursor state,VariantFacts facts) on cpu {
-    Cursor cursor=state;
-    if(cursor.phase==0){
-        if(cursor.index+1u64==facts.count){cursor.phase=20;return Step<VariantNeed>(cursor,VariantNeed::Unpack);}
-        cursor.phase=1;return Step<VariantNeed>(cursor,VariantNeed::Condition);
+
+extern "C" VariantAction resume_variant(inout VariantPhase phase,usize index,usize count,address constant,BranchCode code) on cpu
+    requires nonzero(code.swap) requires nonzero(code.emit) requires nonzero(code.blocks.take) {
+    if(phase==VariantPhase::Enter){
+        if(index+1u64==count){phase=VariantPhase::Done;return VariantAction::Drop;}
+        phase=VariantPhase::Select;
+        return VariantAction::Select;
     }
-    if(cursor.phase==1){
-        if(facts.known==2){cursor.phase=20;return Step<VariantNeed>(cursor,VariantNeed::Unpack);}
-        if(facts.known==1){cursor.phase=30;return Step<VariantNeed>(cursor,VariantNeed::Rest);}
-        cursor.phase=2;return Step<VariantNeed>(cursor,VariantNeed::Outer);
+    if(phase==VariantPhase::Select){
+        phase=VariantPhase::Done;
+        if(address_bits(constant)!=0u64){
+            return unsafe_position<u64>(constant)==0u64?VariantAction::Rest:VariantAction::Drop;
+        }
+        phase=VariantPhase::Yes;
+        code.swap(code.builder,code.blocks.second);
+        return VariantAction::Drop;
     }
-    if(cursor.phase==2){cursor.phase=3;return Step<VariantNeed>(cursor,VariantNeed::Unpack);}
-    if(cursor.phase==3){cursor.phase=4;return Step<VariantNeed>(cursor,VariantNeed::Drop);}
-    if(cursor.phase==4){cursor.phase=5;return Step<VariantNeed>(cursor,VariantNeed::Yes);}
-    if(cursor.phase==5){cursor.phase=6;return Step<VariantNeed>(cursor,VariantNeed::Rest);}
-    if(cursor.phase==6){cursor.phase=30;return Step<VariantNeed>(cursor,VariantNeed::Emit);}
-    if(cursor.phase==20){cursor.phase=30;return Step<VariantNeed>(cursor,VariantNeed::Drop);}
-    return Step<VariantNeed>(cursor,VariantNeed::Complete);
-}
-extern "C" Step<UserNeed> user_step(Cursor state,address payload) on cpu {
-    Cursor cursor=state;
-    if(cursor.phase==0){cursor.phase=1;return Step<UserNeed>(cursor,UserNeed::Payload);}
-    if(cursor.phase==1){
-        cursor.phase=2;
-        Kind kind=value_kind(payload);
-        if(kind==Kind::Data){return Step<UserNeed>(cursor,UserNeed::MovableData);}
-        if(kind==Kind::Owned){return Step<UserNeed>(cursor,UserNeed::MovableTree);}
+    if(phase==VariantPhase::Yes){
+        phase=VariantPhase::Emit;
+        code.swap(code.builder,code.blocks.first);
+        return VariantAction::Rest;
     }
-    if(cursor.phase==2){cursor.phase=3;return Step<UserNeed>(cursor,UserNeed::Argument);}
-    if(cursor.phase==3){cursor.phase=4;return Step<UserNeed>(cursor,UserNeed::Instance);}
-    if(cursor.phase==4){cursor.phase=5;return Step<UserNeed>(cursor,UserNeed::Invoke);}
-    return Step<UserNeed>(cursor,UserNeed::Complete);
+    if(phase==VariantPhase::Emit){
+        code.swap(code.builder,code.blocks.second);
+        write_branch(code.output,code.condition,code.blocks);
+        code.emit(code.builder,code.output,code.origin);
+    }
+    return VariantAction::Complete;
 }

@@ -5,6 +5,15 @@ use cooperative::Argument;
 use returns::Returned;
 use std::{collections::{btree_map, btree_set}, ffi::c_void, ptr};
 use crate::{ir::dataflow::{self, Host as IrHost, Span as IrSpan}, names::Bytes};
+#[repr(u32)]
+enum CleanupInput { Dataset, Owned, Value }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_model::prepare_cleanup_input"]
+    fn prepare_cleanup_input(context: *mut c_void, dataset: u32, owns: u32, count: usize,
+        emit_register: unsafe extern "C" fn(*mut c_void, usize)) -> CleanupInput;
+}
+
 struct CleanupSignature {
     parameters: Arc<[Param]>,
     lexical: LexicalScope,
@@ -38,22 +47,12 @@ impl Builder<'_> {
         &mut self, value: Returned, retained: &view::Borrow, span: Span, origin: Arc<GeneratedOrigin>,
     ) -> Result<()> {
         use std::borrow::Cow;
+        self.check_cleanup_movable(&value, retained, span)?;
         let ty = match &value {
             Returned::Unit => Cow::Owned(Ty::unit()),
             Returned::Value(value) => Cow::Borrowed(&value.ty),
-            Returned::OwnedValue(value) => {
-                let mut failure = None;
-                value.any_resource(&mut |data| {
-                    failure = self.application_movable(data, retained, span).err();
-                    failure.is_some()
-                });
-                if let Some(failure) = failure { return Err(failure); }
-                Cow::Borrowed(&value.value.ty)
-            }
-            Returned::Dataset(data) => {
-                self.application_movable(data, retained, span)?;
-                Cow::Owned(owned_values::storage::dataset_storage_type(data))
-            }
+            Returned::OwnedValue(value) => Cow::Borrowed(&value.value.ty),
+            Returned::Dataset(data) => Cow::Owned(owned_values::storage::dataset_storage_type(data)),
         };
         let name = crate::generics::key(&format!("{}::@dataset_element_drop", self.scope.module()), std::iter::once(ty.name.as_str()), &[]);
         let signature = CleanupSignature::new(self, &name, &ty, span);
@@ -79,7 +78,6 @@ impl Builder<'_> {
 async fn element_drop_declaration(
     world: &World, name: &str, ty: &Ty, signature: &CleanupSignature, functions: Module, span: Span,
 ) -> Result<Module> {
-    use super::dataset_drop::{self, CleanupInput};
     let lexical = &signature.lexical;
     let contract = signature.contract(name, span);
     let program = Arc::new(unsafe { world.call(function_program(
@@ -110,7 +108,7 @@ async fn element_drop_declaration(
         registers.values.push(registers.builder.reg(registers.ty.components[at].0));
     }
     let mut registers = Registers { builder: &mut builder, ty, values: Vec::with_capacity(ty.components.len()) };
-    let input = unsafe { dataset_drop::prepare_cleanup_input(
+    let input = unsafe { prepare_cleanup_input(
         ptr::from_mut(&mut registers).cast(), u32::from(signature.parameters[0].ty.dataset),
         u32::from(ty.owns_resources()), ty.components.len(), append_register,
     ) };

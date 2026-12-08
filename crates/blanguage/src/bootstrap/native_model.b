@@ -287,3 +287,15 @@ extern "C" void normalize_residency_calls(address normal,address calls,u64 count
         index += 1u64;
     }
 }
+
+extern "C" CleanupInput prepare_cleanup_input(address context,u32 dataset,u32 owns,usize count,
+    cfn<void,address,usize> emit_register) on cpu requires nonzero(emit_register)
+{
+    if (dataset != 0) { return CleanupInput::Dataset; }
+    usize component = 0u64;
+    while (component < count) {
+        emit_register(context,component);
+        component += 1u64;
+    }
+    return owns != 0 ? CleanupInput::Owned : CleanupInput::Value;
+}

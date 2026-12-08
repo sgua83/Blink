@@ -450,12 +450,16 @@ extern "C" void handles(address value,address context,cfn<u32,address,address> v
     requires nonzero(host.child)
     requires nonzero(host.state)
     requires nonzero(visit) { walk(value,1,context,visit,host);}
-extern "C" u32 resources(address value,address context,cfn<u32,address,address> visit,Host host) on cpu
+extern "C" u32 resources(Item item,address context,cfn<u32,address,address> visit,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.ownership)
     requires nonzero(host.child)
     requires nonzero(host.state)
-    requires nonzero(visit) { return walk(value,0,context,visit,host);}
+    requires nonzero(visit) {
+    if(item.kind==3){return visit(item.node,context);}
+    if(item.kind==4){return walk(item.node,0,context,visit,host);}
+    return 0;
+}
 
 extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address context, LivePathHost host) on cpu
     requires nonzero(host.inspect)

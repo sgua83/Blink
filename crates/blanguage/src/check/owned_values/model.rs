@@ -265,7 +265,7 @@ unsafe extern "C" {
     #[link_name="bootstrap.ownership_payload::invalidate_components"] fn source_components(value:Address,components:Indices,borrowed:Address,host:Host);
     #[link_name="bootstrap.ownership_payload::mark_moved"] fn source_moved(value:Address,host:Host);
     #[link_name="bootstrap.ownership_payload::handles"] fn source_handles(value:Address,context:Address,visit:unsafe extern "C" fn(Address,Address)->u32,host:Host);
-    #[link_name="bootstrap.ownership_payload::resources"] fn source_resources(value:Address,context:Address,visit:unsafe extern "C" fn(Address,Address)->u32,host:Host)->u32;
+    #[link_name="bootstrap.ownership_payload::resources"] fn source_resources(value:Item,context:Address,visit:unsafe extern "C" fn(Address,Address)->u32,host:Host)->u32;
     #[link_name="bootstrap.ownership_payload::visit_values"] fn source_values(value:Item,context:Address,visit:unsafe extern "C" fn(Address,Address),host:Host);
     #[link_name = "bootstrap.ownership_payload::data_at"]
     fn source_data_at(value: Address, path: Indices, live: u32, host: DataPathHost) -> *mut Data;
@@ -451,7 +451,7 @@ unsafe extern "C" fn test_resource<'a, F: FnMut(&'a Data) -> bool>(data: Address
 
 pub(super) fn any_resource<'a, F: FnMut(&'a Data) -> bool>(value: &'a OwnedValuePayload, visit: &mut F) -> bool {
     // The synchronous traversal only lends leaves from this immutable owner.
-    unsafe { source_resources(pointer(value), std::ptr::from_mut(visit).cast(), test_resource::<F>, HOST) != 0 }
+    unsafe { source_resources(LoopTarget::Aggregate(value).item(), std::ptr::from_mut(visit).cast(), test_resource::<F>, HOST) != 0 }
 }
 
 pub(super) fn resources(value: &OwnedValuePayload) -> Vec<&Data> {
@@ -475,11 +475,15 @@ unsafe extern "C" fn visit_mut<F: FnMut(&mut Data)>(data: Address, context: Addr
     0
 }
 
-pub(super) fn resources_mut<F: FnMut(&mut Data)>(value:&mut OwnedValuePayload,visit:&mut F){unsafe{source_resources(pointer_mut(value),(visit as *mut F).cast(),visit_mut::<F>,MUT_HOST)};}
+pub(super) fn resources_mut<F: FnMut(&mut Data)>(value:&mut OwnedValuePayload,visit:&mut F){unsafe{source_resources(Item { node: pointer_mut(value), kind: 4 },(visit as *mut F).cast(),visit_mut::<F>,MUT_HOST)};}
 unsafe extern "C" fn visit_value<F:FnMut(&mut Value)>(value:Address,context:Address){
     (unsafe{&mut *context.cast::<F>()})(unsafe{&mut *value.cast::<Value>()});
 }
 impl Returned {
+    pub(in crate::check) fn any_resource<'a, F: FnMut(&'a Data) -> bool>(&'a self, visit: &mut F) -> bool {
+        unsafe { source_resources(returned_item(Some(self)), std::ptr::from_mut(visit).cast(), test_resource::<F>, HOST) != 0 }
+    }
+
     pub(in crate::check) fn visit_values_mut<F:FnMut(&mut Value)>(&mut self,visit:&mut F){
         unsafe{source_values(mutable_item(Some(self)),(visit as *mut F).cast(),visit_value::<F>,MUT_HOST)};
     }

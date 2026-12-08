@@ -44,7 +44,6 @@ use owned_values::cleanup as user_owned;
 use owned_values::places as owned_borrows;
 mod owned_presence;
 mod owned_values;
-mod dataset_drop;
 mod ownership;
 pub(crate) mod outputs;
 mod prefix;

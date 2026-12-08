@@ -174,7 +174,7 @@ extern "C" address data_at(address value, Indices path, u32 live, DataPathHost h
     requires nonzero(host.child)
     requires nonzero(host.moved);
 
-extern "C" u32 resources(address value,address context,cfn<u32,address,address> visit,Host host) on cpu
+extern "C" u32 resources(Item item,address context,cfn<u32,address,address> visit,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.ownership)
     requires nonzero(host.child)

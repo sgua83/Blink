@@ -3,44 +3,57 @@ use super::cooperative::Argument;
 use super::*;
 use crate::ir::dataflow;
 use std::{ffi::c_void, ptr};
-struct DatasetLoopCode<'a, 'w> {
-    builder: &'a mut Builder<'w>,
-    trigger: Option<GenerationAnchor>,
-    condition_origin: Arc<GeneratedOrigin>,
+#[repr(u32)]
+enum ParentRelease { Handle, StoredHandle, Elements, RefreshElements }
+
+#[repr(u32)]
+enum ElementRelease { Owned, Native }
+
+#[derive(Default)]
+#[repr(C)]
+struct DropLoop { slot: usize, index: usize, test: usize, waiting: u32, maximum: u32 }
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct LoopCode {
+    output: *mut c_void,
+    blocks: dataflow::NativeBlocks,
+    origins: [*const Arc<GeneratedOrigin>; 5],
+    slot: unsafe extern "C" fn(*mut c_void) -> usize,
+    reg: unsafe extern "C" fn(*mut c_void, Scalar) -> usize,
+    emit: unsafe extern "C" fn(*mut c_void, *mut InstKind, *const Arc<GeneratedOrigin>),
+    swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.dataset_drop::parent_release"]
+    fn parent_release(children: u32, nonempty: u32, stored: u32) -> ParentRelease;
+    #[link_name = "bootstrap.dataset_drop::element_release"]
+    fn element_release(model: *const ElementFacts) -> ElementRelease;
+    #[link_name = "bootstrap.dataset_drop::resume_drop_loop"]
+    fn resume_drop_loop(state: &mut DropLoop, builder: *mut c_void, maximum: u32, length: Reg, code: LoopCode);
 }
 
 fn dataset_drop_origin(reason: GenerationReason, trigger: &Option<GenerationAnchor>) -> Arc<GeneratedOrigin> {
     Arc::new(GeneratedOrigin { reason, trigger: trigger.clone() })
 }
 
-impl DatasetLoopCode<'_, '_> {
-    unsafe extern "C" fn slot(context: *mut c_void) -> usize {
-        let code = unsafe { &mut *context.cast::<Self>() };
-        code.builder.local_slots(&Ty::scalar(Scalar::U32)).0[0]
-    }
+unsafe extern "C" fn drop_slot(builder: *mut c_void) -> usize {
+    unsafe { &mut *builder.cast::<Builder<'_>>() }.local_slots(&Ty::scalar(Scalar::U32)).0[0]
+}
 
-    unsafe extern "C" fn reg(context: *mut c_void, scalar: Scalar) -> Reg {
-        let code = unsafe { &mut *context.cast::<Self>() };
-        code.builder.reg(scalar)
-    }
+unsafe extern "C" fn drop_register(builder: *mut c_void, scalar: Scalar) -> Reg {
+    unsafe { &mut *builder.cast::<Builder<'_>>() }.reg(scalar)
+}
 
-    unsafe extern "C" fn emit(context: *mut c_void, output: *mut InstKind, site: super::dataset_drop::LoopSite) {
-        use super::dataset_drop::LoopSite;
-        let code = unsafe { &mut *context.cast::<Self>() };
-        let origin = match site {
-            LoopSite::Condition => code.condition_origin.clone(),
-            LoopSite::Cursor => dataset_drop_origin(GenerationReason::DatasetDropCursor, &code.trigger),
-            LoopSite::Index => dataset_drop_origin(GenerationReason::DatasetDropIndex, &code.trigger),
-            LoopSite::Advance => dataset_drop_origin(GenerationReason::DatasetDropAdvance, &code.trigger),
-            LoopSite::Loop => dataset_drop_origin(GenerationReason::DatasetDropLoop, &code.trigger),
-        };
-        code.builder.code.push(Inst::generated(unsafe { output.read() }, origin));
-    }
+pub(super) unsafe extern "C" fn emit_drop(builder: *mut c_void, output: *mut InstKind, origin: *const Arc<GeneratedOrigin>) {
+    let builder = unsafe { &mut *builder.cast::<Builder<'_>>() };
+    builder.code.push(Inst::generated(unsafe { output.read() }, unsafe { (*origin).clone() }));
+}
 
-    unsafe extern "C" fn swap(context: *mut c_void, other: *mut Vec<Inst>) {
-        let code = unsafe { &mut *context.cast::<Self>() };
-        std::mem::swap(&mut code.builder.code, unsafe { &mut *other });
-    }
+pub(super) unsafe extern "C" fn swap_drop_code(builder: *mut c_void, other: *mut Vec<Inst>) {
+    let code = &mut unsafe { &mut *builder.cast::<Builder<'_>>() }.code;
+    std::mem::swap(code, unsafe { &mut *other });
 }
 
 impl Builder<'_> {
@@ -59,14 +72,13 @@ impl Builder<'_> {
     async fn application_drop_with(&mut self, data: &Data, retained: &view::Borrow, span: Span,
         release_elements: impl std::ops::AsyncFnOnce(&mut Self, &DataReference, &view::Borrow, Span) -> Result<()>,
     ) -> Result<()> {
-        use super::dataset_drop::{self as drop_plan, ParentRelease};
         self.check_view_requirement(view::Requirement::Unborrowed {
             resource: view::resource_borrow(data), borrow: retained.clone(), kind: view::Exclusion::Resource, span,
         })?;
         if self.application_position_borrowed(data.root.identity()) {
             return self.fail(span, "B227", "dataset 的元素仍被当前游标或位置借用，不能结束父存储");
         }
-        let plan = unsafe { drop_plan::parent_release(
+        let plan = unsafe { parent_release(
             u32::from(data.ty.owns_resources()), u32::from(data.length.maximum() != 0), u32::from(data.place.is_some()),
         ) };
         let handle = match plan {
@@ -105,8 +117,7 @@ impl Builder<'_> {
     }
 
     async fn drop_dataset_element(&mut self, data: &DataReference, place: Place, retained: &view::Borrow, span: Span) -> Result<()> {
-        use super::dataset_drop::{self as drop_plan, ElementRelease};
-        match unsafe { drop_plan::element_release(&data.elements) } {
+        match unsafe { element_release(&data.elements) } {
             ElementRelease::Native => {
                 let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
                 let origin = dataset_drop_origin(GenerationReason::DatasetDropElementRead, &trigger);
@@ -125,46 +136,56 @@ impl Builder<'_> {
         }
     }
 
-    async fn drop_application_elements_with(&mut self, data: &DataReference, span: Span,
-        release_element: impl std::ops::AsyncFnOnce(&mut Self, &DataReference, Place) -> Result<()>,
-    ) -> Result<()> {
-        use super::dataset_drop as drop_plan;
+    async fn drop_application_elements_with<F>(&mut self, data: &DataReference, span: Span, release: F) -> Result<()>
+    where
+        F: AsyncFnOnce(&mut Self, &DataReference, Place) -> Result<()>,
+    {
         self.application_cpu(&data.data, span)?;
         let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
-        let condition_origin = dataset_drop_origin(GenerationReason::DatasetDropCondition, &trigger);
-        let mut code = DatasetLoopCode {
-            builder: self, trigger, condition_origin,
-        };
+        let origins = [
+            GenerationReason::DatasetDropCursor, GenerationReason::DatasetDropCondition,
+            GenerationReason::DatasetDropIndex, GenerationReason::DatasetDropAdvance, GenerationReason::DatasetDropLoop,
+        ].map(|reason| dataset_drop_origin(reason, &trigger));
         let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
         let mut condition = Vec::<Inst>::new();
         let mut outer = Vec::<Inst>::new();
-        let emitter = drop_plan::LoopCode {
+        let emitter = LoopCode {
             output: output.as_mut_ptr().cast(),
             blocks: dataflow::NativeBlocks {
                 first: (&raw mut condition).cast(), second: (&raw mut outer).cast(),
                 bytes: std::mem::size_of::<Vec<Inst>>(), take: dataflow::take_block,
             },
-            slot: DatasetLoopCode::slot, reg: DatasetLoopCode::reg, emit: DatasetLoopCode::emit, swap: DatasetLoopCode::swap,
+            origins: std::array::from_fn(|index| &raw const origins[index]),
+            slot: drop_slot, reg: drop_register, emit: emit_drop, swap: swap_drop_code,
         };
-        let plan = unsafe { drop_plan::begin_drop_loop(ptr::from_mut(&mut code).cast(), data.length.maximum(), data.length.regs[0], emitter) };
+        let mut state = DropLoop::default();
+        let length = data.length.regs[0];
+        let maximum = data.length.maximum();
+        unsafe { resume_drop_loop(&mut state, ptr::from_mut(&mut *self).cast(), maximum, length, emitter) };
         let index = Value {
-            ty: Ty::scalar(Scalar::U32), regs: vec![plan.index],
-            proof: bounds::Proof::unsigned(0, plan.index_maximum).with_domains(Domains::from([IndexDomain::Upper(data.length.identity(), 1)])),
+            ty: Ty::scalar(Scalar::U32), regs: vec![state.index],
+            proof: bounds::Proof::unsigned(0, state.maximum)
+                .with_domains(Domains::from([IndexDomain::Upper(data.length.identity(), 1)])),
             uniform: false, literal: false, constant: None,
         };
         let place = data.element(&index, (index.minimum(), index.maximum()));
-        let index_scope = bounds::Clause::values([(Scalar::U32, index.identity(), &index.proof)]);
-        let path = bounds::Clause::both(&code.builder.path, &index_scope);
-        let previous = std::mem::replace(&mut code.builder.path, path);
-        let release = release_element(code.builder, data, place).await;
-        code.builder.path = previous;
-        release?;
-        unsafe { drop_plan::finish_drop_loop(ptr::from_mut(&mut code).cast(), plan, emitter) };
+        let scope = bounds::Clause::values([(Scalar::U32, index.identity(), &index.proof)]);
+        let path = bounds::Clause::both(&self.path, &scope);
+        let previous = std::mem::replace(&mut self.path, path);
+        let result = release(self, data, place).await;
+        self.path = previous;
+        result?;
+        unsafe { resume_drop_loop(&mut state, ptr::from_mut(&mut *self).cast(), maximum, length, emitter) };
         Ok(())
     }
 }
 
-#[repr(C)]
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::collect_captured_lengths"]
+    fn collect_captured_lengths(context: *mut c_void, count: usize, host: CapturedLengthHost);
+    #[link_name = "bootstrap.prefix_facts::capture_elements_from"]
+    fn capture_elements_from(access: Access) -> u32;
+}#[repr(C)]
 struct CapturedUniformRangeInput {
     mask: u64,
     zero: u64,
@@ -233,12 +254,7 @@ impl CapturedLengths<'_, '_> {
     }
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::collect_captured_lengths"]
-    fn collect_captured_lengths(context: *mut c_void, count: usize, host: CapturedLengthHost);
-    #[link_name = "bootstrap.prefix_facts::capture_elements_from"]
-    fn capture_elements_from(access: Access) -> u32;
-}
+
 
 mod sdk_resources;
 pub(super) use sdk_resources::lower_sdk_resources;
@@ -3376,6 +3392,15 @@ impl Builder<'_> {
         }
         Ok(())
     }
+    pub(super) fn check_cleanup_movable(&mut self, value: &returns::Returned, retained: &view::Borrow, span: Span) -> Result<()> {
+        let mut result = Ok(());
+        value.any_resource(&mut |data| {
+            result = self.application_movable(data, retained, span);
+            result.is_err()
+        });
+        result
+    }
+
     fn application_root(&self, reg: Reg) -> Value {
         let mut value = Value {
             proof: bounds::Proof::default(),

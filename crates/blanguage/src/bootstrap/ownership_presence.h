@@ -18,6 +18,7 @@ struct EmitHost {
 };
 
 struct OwnershipNode { u32 kind; address presence; };
+OwnershipNode read_ownership(address value,address layout) on cpu;
 // Opaque nodes stay in their original Rust containers. Scoped callbacks borrow
 // actual Rust stack values synchronously; no address survives its owner.
 struct Host {
