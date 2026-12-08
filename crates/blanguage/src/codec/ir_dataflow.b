@@ -216,6 +216,15 @@ usize emit_select_word(NativeEmitter code,usize condition,usize yes,usize no) on
 void write_raise(address output,usize error) on cpu {
     unsafe_position<NativeRaise>(output)=NativeRaise(OP_RAISE,error);
 }
+void write_exit(address output) on cpu {
+    unsafe_position<u32>(output)=OP_EXIT_VALUE;
+}
+
+void write_scope(address output,address body,cfn<void,address,address> take) on cpu requires nonzero(take) {
+    unsafe_position<u32>(output)=OP_SCOPE;
+    take(body,unsafe_address(address_bits(output)+8u64));
+}
+
 void write_local(address output,u32 operation,usize first,usize second) on cpu {
     unsafe_position<NativeLocal>(output)=NativeLocal(operation,first,second);
 }

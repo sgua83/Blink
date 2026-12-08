@@ -1,4 +1,5 @@
 module bootstrap.return_exit;
+import codec.ir_dataflow;
 
 enum Statement:u32 {NoContext=0;VoidValue=1;EmptyValue=2;BadNever=3;Finish=4;Value=5;Dataset=6;Never=7;};
 enum Evaluation:u32 {Complete=0;Check=1;MissingValue=2;MissingDataset=3;BadNever=4;};
@@ -21,8 +22,9 @@ extern "C" u32 check_outputs(address context,CheckPass phase,cfn<ReturnedKind,ad
 extern "C" u32 project_initialization(u32 dataset,u32 write,u32 application) on cpu;
 extern "C" u32 keep_temporary(u32 temporary,u32 owner,u32 may_own) on cpu;
 extern "C" u32 hold_return(u32 kind) on cpu;
-extern "C" void write_exit_slots(address context,usize slots,usize registers,cfn<void,address,usize> store) on cpu
-    requires nonzero(store);
+extern "C" void write_function_exit(address context,address scratch,Span slots,usize registers,address value,
+    cfn<void,address,address> emit,cfn<usize,address,usize> reg) on cpu requires nonzero(emit) requires nonzero(reg);
+
 
 struct ExitRows {address data;usize first;usize count;usize capacity;};
 extern "C" void exit_push(inout ExitRows rows,address source,usize stride) on cpu requires nonzero(stride);
@@ -31,3 +33,17 @@ extern "C" void exit_select(inout ExitRows rows,usize first,usize yes_end,u32 tr
 extern "C" u32 exit_take(inout ExitRows rows,address target,usize stride) on cpu;
 extern "C" void exit_release(inout ExitRows rows,usize stride,cfn<void,address> drop_row) on cpu
     requires nonzero(drop_row);
+
+struct BodyCode {
+    NativeEmitter code;
+    Span body;
+    address storage;
+    Host ir;
+    cfn<void,address,address> take;
+    cfn<void,address,address,u32> append;
+};
+extern "C" void publish_body_code(BodyCode body,u32 scoped) on cpu
+    requires nonzero(body.ir.inspect) requires nonzero(body.code.emit)
+    requires nonzero(body.take) requires nonzero(body.append);
+extern "C" usize load_exit_slot(NativeEmitter code,u8 scalar,usize slot) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit);

@@ -42,19 +42,21 @@ bool consumed_status(View inst,address reads,LowerHost host) on cpu requires non
     return argument.tag==0&&status_read(reads,word_at(argument.first,0u64));
 }
 
-void replace_status_reads(Span code,address reads,LowerHost host) on cpu
+void replace_status_reads(Span code,address reads,address scratch,LowerHost host) on cpu
     requires nonzero(host.effects.ir.inspect) requires nonzero(host.replace) {
     usize index=0u64;
     while(index<code.count){
         let node=node_at(code,index,N_INSTRUCTION);
         let inst=host.effects.ir.inspect(node);
         if(inst.tag==OP_LOAD_LOCAL&&status_read(reads,inst.a)){
-            host.replace(node.data,inst.a,0);
+            write_constant(scratch,inst.a,NATIVE_U64,0u64);
+            host.replace(node.data,scratch);
         }else if(inst.tag==OP_INVOKE&&consumed_status(inst,reads,host)){
-            host.replace(node.data,word_at(inst.first,0u64),1);
+            write_constant(scratch,word_at(inst.first,0u64),NATIVE_BOOL,0u64);
+            host.replace(node.data,scratch);
         }else if(effect_blocks(inst.tag)){
-            replace_status_reads(inst.first,reads,host);
-            replace_status_reads(inst.second,reads,host);
+            replace_status_reads(inst.first,reads,scratch,host);
+            replace_status_reads(inst.second,reads,scratch,host);
         }
         index+=1u64;
     }
@@ -66,7 +68,7 @@ void fold_empty_status(FailureBlock block,LowerNode node,LowerHost host) on cpu
     let reads=HeapAlloc(GetProcessHeap(),8,(registers+7u64)/8u64);
     if(reads==address()){abort();}
     collect_status_reads(node.body,node.slot,reads,host.effects.ir);
-    replace_status_reads(node.body,reads,host);
+    replace_status_reads(node.body,reads,block.scratch,host);
     HeapFree(GetProcessHeap(),0,reads);
 }
 
@@ -122,58 +124,128 @@ extern "C" address start_failure_walk(address input,FailureWalkHost host) on cpu
 }
 
 void finish_failure(FailureBlock block,Word test,LowerHost host) on cpu
-    requires nonzero(host.reg) requires nonzero(host.constant) requires nonzero(host.compare) requires nonzero(host.finish_if) {
+    requires nonzero(host.reg) requires nonzero(host.emit) requires nonzero(host.take) {
     usize condition=test.value;
     if(test.present==0){
-        let zero=host.reg(block.owner,0);
-        condition=host.reg(block.owner,1);
-        host.constant(block.owner,block.output,zero,0u64);
-        host.compare(block.owner,block.output,condition,test.value,zero);
+        let zero=host.reg(block.owner,NATIVE_U64);
+        condition=host.reg(block.owner,NATIVE_BOOL);
+        write_constant(block.scratch,zero,NATIVE_U64,0u64);
+        host.emit(block.owner,block.output,block.scratch);
+        write_binary(block.scratch,condition,NATIVE_COMPARE,COMPARE_NOT_EQUAL,test.value,zero);
+        host.emit(block.owner,block.output,block.scratch);
     }
-    host.finish_if(block.owner,block.output,condition,block.yes,block.no);
+    write_branch(block.scratch,condition,NativeBlocks(block.yes,block.no,host.blocks_bytes,host.take));
+    host.emit(block.owner,block.output,block.scratch);
 }
 
 void merge_failure(FailureBlock block,usize slot,usize error,LowerHost host) on cpu
-    requires nonzero(host.reg) requires nonzero(host.load) requires nonzero(host.constant) requires nonzero(host.compare)
-    requires nonzero(host.join) requires nonzero(host.store) requires nonzero(host.finish_if) {
-    let previous=host.reg(block.owner,0);
-    let joined=host.reg(block.owner,0);
-    let zero=host.reg(block.owner,0);
-    let present=host.reg(block.owner,1);
-    host.load(block.owner,block.yes,previous,slot);
-    host.constant(block.owner,block.yes,zero,0u64);
-    host.compare(block.owner,block.yes,present,previous,zero);
+    requires nonzero(host.reg) requires nonzero(host.emit) requires nonzero(host.join) requires nonzero(host.take) {
+    let previous=host.reg(block.owner,NATIVE_U64);
+    let joined=host.reg(block.owner,NATIVE_U64);
+    let zero=host.reg(block.owner,NATIVE_U64);
+    let present=host.reg(block.owner,NATIVE_BOOL);
+    write_local(block.scratch,OP_LOAD_LOCAL,previous,slot);
+    host.emit(block.owner,block.yes,block.scratch);
+    write_constant(block.scratch,zero,NATIVE_U64,0u64);
+    host.emit(block.owner,block.yes,block.scratch);
+    write_binary(block.scratch,present,NATIVE_COMPARE,COMPARE_NOT_EQUAL,previous,zero);
+    host.emit(block.owner,block.yes,block.scratch);
     host.join(block.owner,block.joined,joined,previous,error);
-    host.store(block.owner,block.joined,slot,joined);
-    host.store(block.owner,block.unjoined,slot,error);
-    host.finish_if(block.owner,block.yes,present,block.joined,block.unjoined);
+    write_local(block.scratch,OP_STORE_LOCAL,slot,joined);
+    host.emit(block.owner,block.joined,block.scratch);
+    write_local(block.scratch,OP_STORE_LOCAL,slot,error);
+    host.emit(block.owner,block.unjoined,block.scratch);
+    write_branch(block.scratch,present,NativeBlocks(block.joined,block.unjoined,host.blocks_bytes,host.take));
+    host.emit(block.owner,block.yes,block.scratch);
 }
 
 struct PreparedCleanup { u64 error; u64 test; };
 
 PreparedCleanup prepare_cleanup(FailureBlock block,LowerNode node,LowerHost host) on cpu
-    requires nonzero(host.capture) requires nonzero(host.reg) requires nonzero(host.constant)
-    requires nonzero(host.store) requires nonzero(host.cleanup_body) requires nonzero(host.load) requires nonzero(host.compare) {
+    requires nonzero(host.capture) requires nonzero(host.reg) requires nonzero(host.emit) requires nonzero(host.take) {
     host.capture(block.owner,node.source,node.payload,1);
-    let zero=host.reg(block.owner,0);
-    let error=host.reg(block.owner,0);
-    let failed=host.reg(block.owner,1);
-    host.constant(block.owner,block.output,zero,0u64);
-    host.store(block.owner,block.output,node.slot,zero);
-    host.cleanup_body(block.owner,block.output,node.first);
-    host.load(block.owner,block.output,error,node.slot);
-    host.compare(block.owner,block.output,failed,error,zero);
+    let zero=host.reg(block.owner,NATIVE_U64);
+    let error=host.reg(block.owner,NATIVE_U64);
+    let failed=host.reg(block.owner,NATIVE_BOOL);
+    write_constant(block.scratch,zero,NATIVE_U64,0u64);
+    host.emit(block.owner,block.output,block.scratch);
+    write_local(block.scratch,OP_STORE_LOCAL,node.slot,zero);
+    host.emit(block.owner,block.output,block.scratch);
+    write_scope(block.scratch,node.first,host.take);
+    host.emit(block.owner,block.output,block.scratch);
+    write_local(block.scratch,OP_LOAD_LOCAL,error,node.slot);
+    host.emit(block.owner,block.output,block.scratch);
+    write_binary(block.scratch,failed,NATIVE_COMPARE,COMPARE_NOT_EQUAL,error,zero);
+    host.emit(block.owner,block.output,block.scratch);
     return PreparedCleanup(error,failed);
+}
+
+FailureAction lower_failure_site(address frame,FailureBlock block,LowerNode node,u32 operation,LowerHost host) on cpu
+    requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error)
+    requires nonzero(host.original) requires nonzero(host.preserve)
+    requires nonzero(host.emit) requires nonzero(host.take)
+    requires nonzero(host.registers) requires nonzero(host.replace)
+    requires nonzero(host.join)
+    requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains) {
+    usize error=0u64;
+    Word test=Word(0,0u64);
+    u32 branch=0;
+    u32 existing=0;
+    if(operation==OP_CLEANUP){
+        if(!effect_body(node.body,host.effects,1)){
+            fold_empty_status(block,node,host);
+            write_scope(block.scratch,node.first,host.take);
+            host.preserve(block.owner,block.output,block.scratch);
+            unsafe_position<FailureFrame>(frame).flags|=1;
+            return FailureAction(address(),address(),0,0,0u64,0u64);
+        }
+        let prepared=prepare_cleanup(block,node,host);
+        test=Word(1,prepared.test);
+        error=prepared.error;
+        branch=node.continuation==2 ? 2 : 1;
+        existing=1;
+    }else if(operation==OP_INVOKE&&node.continuation!=0){
+        let call=host.effects.ir.inspect(Node(node.source,N_INSTRUCTION)).left;
+        if(effect_call(call,host.effects,1)){
+            error=node.error.value;
+            if(node.error.present==0){
+                error=host.reg(block.owner,NATIVE_U64);
+                host.set_error(node.error_slot,error);
+            }
+            host.capture(block.owner,node.source,node.payload,0);
+            host.original(block.owner,block.output);
+            test=Word(0,error);
+            branch=node.continuation;
+        }
+    }
+    if(branch==0){
+        host.original(block.owner,block.output);
+        return FailureAction(address(),address(),0,0,0u64,0u64);
+    }
+    unsafe_position<FailureFrame>(frame).flags|=1;
+    if(branch==2){
+        unsafe_position<FailureFrame>(frame).flags|=2;
+        unsafe_position<FailureFrame>(frame).step=FailureStep::Scope;
+        unsafe_position<FailureFrame>(frame).test=test;
+        return FailureAction(block.owner,block.yes,0,existing,error,node.slot);
+    }
+    if(branch==1){
+        write_raise(block.scratch,error);
+        host.emit(block.owner,block.yes,block.scratch);
+    }
+    else{merge_failure(block,node.slot,error,host);}
+    finish_failure(block,test,host);
+    return FailureAction(address(),address(),0,0,0u64,0u64);
 }
 
 extern "C" FailureAction run_failure_walk(inout address cursor,FailureWalkHost host) on cpu
     requires nonzero(host.open) requires nonzero(host.close) requires nonzero(host.lower.next)
     requires nonzero(host.lower.reg) requires nonzero(host.lower.capture) requires nonzero(host.lower.set_error)
-    requires nonzero(host.lower.original) requires nonzero(host.lower.cleanup_body) requires nonzero(host.lower.cleanup_scope)
-    requires nonzero(host.lower.registers) requires nonzero(host.lower.replace) requires nonzero(host.lower.constant) requires nonzero(host.lower.load)
-    requires nonzero(host.lower.store) requires nonzero(host.lower.compare) requires nonzero(host.lower.raise)
-    requires nonzero(host.lower.join) requires nonzero(host.lower.finish_if) requires nonzero(host.lower.effects.ir.inspect)
-    requires nonzero(host.lower.effects.contains) {
+    requires nonzero(host.lower.original) requires nonzero(host.lower.preserve)
+    requires nonzero(host.lower.emit) requires nonzero(host.lower.take)
+    requires nonzero(host.lower.registers) requires nonzero(host.lower.replace)
+    requires nonzero(host.lower.join)
+    requires nonzero(host.lower.effects.ir.inspect) requires nonzero(host.lower.effects.contains) {
     while(true){
         let frame=cursor;
         let block=unsafe_position<FailureFrame>(frame).block;
@@ -203,57 +275,16 @@ extern "C" FailureAction run_failure_walk(inout address cursor,FailureWalkHost h
             unsafe_position<FailureFrame>(cursor).flags|=flags;
             continue;
         }
-        if(node.kind==3||node.kind==4||node.kind==5){
+        let operation=unsafe_position<u32>(node.operation);
+        if(operation==OP_SCOPE||operation==OP_BRANCH||operation==OP_LOOP_VALUE){
             unsafe_position<FailureFrame>(frame).second=node.second;
-            unsafe_position<FailureFrame>(frame).step=node.kind==3 ? FailureStep::LastChild : FailureStep::FirstChild;
+            unsafe_position<FailureFrame>(frame).step=operation==OP_SCOPE ? FailureStep::LastChild : FailureStep::FirstChild;
             cursor=failure_frame(frame,node.first,host);
             continue;
         }
 
-        usize error=0u64;
-        Word test=Word(0,0u64);
-        u32 branch=0;
-        u32 existing=0;
-        if(node.kind==1){
-            if(!effect_body(node.body,host.lower.effects,1)){
-                fold_empty_status(block,node,host.lower);
-                host.lower.cleanup_scope(block.owner,block.output,node.first);
-                unsafe_position<FailureFrame>(frame).flags|=1;
-                continue;
-            }
-            let prepared=prepare_cleanup(block,node,host.lower);
-            test=Word(1,prepared.test);
-            error=prepared.error;
-            branch=node.continuation==2 ? 2 : 1;
-            existing=1;
-        }else if(node.kind==2&&node.continuation!=0){
-            let instruction=host.lower.effects.ir.inspect(Node(node.source,N_INSTRUCTION));
-            if(effect_call(instruction.left,host.lower.effects,1)){
-                error=node.error.value;
-                if(node.error.present==0){
-                    error=host.lower.reg(block.owner,0);
-                    host.lower.set_error(node.error_slot,error);
-                }
-                host.lower.capture(block.owner,node.source,node.payload,0);
-                host.lower.original(block.owner,block.output);
-                test=Word(0,error);
-                branch=node.continuation;
-            }
-        }
-        if(branch==0){
-            host.lower.original(block.owner,block.output);
-            continue;
-        }
-        unsafe_position<FailureFrame>(frame).flags|=1;
-        if(branch==2){
-            unsafe_position<FailureFrame>(frame).flags|=2;
-            unsafe_position<FailureFrame>(frame).step=FailureStep::Scope;
-            unsafe_position<FailureFrame>(frame).test=test;
-            return FailureAction(block.owner,block.yes,0,existing,error,node.slot);
-        }
-        if(branch==1){host.lower.raise(block.owner,block.yes,error);}
-        else{merge_failure(block,node.slot,error,host.lower);}
-        finish_failure(block,test,host.lower);
+        let action=lower_failure_site(frame,block,node,operation,host.lower);
+        if(action.block!=address()){return action;}
     }
 }
 

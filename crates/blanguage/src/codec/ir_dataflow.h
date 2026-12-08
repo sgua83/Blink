@@ -15,6 +15,7 @@ const u32 N_COMPONENT=16;const u32 N_UNIFORM=21;const u32 N_TILE=25;
 const u32 N_TEXTURE_BINDING=43;
 const u32 N_MEMORY_ALIAS=11;const u32 N_MEMORY_EFFECT=12;
 const u32 INDEXED_DATA=0;const u32 INDEXED_POINTER=2;const u32 INDEXED_TILE=3;const u32 ALIAS_LOCAL=0;
+const u8 COMPARE_NOT_EQUAL=u8(1);
 const u32 COMPARE_LESS=2;const u32 COMPARE_GREATER=3;const u32 COMPARE_GREATER_EQUAL=5;
 const u32 OP_TEXTURE_BINDING_ADDRESS=0;const u32 OP_TEXTURE_SAMPLE=1;const u32 OP_TEXTURE_SIZE=2;
 const u32 OP_TEXTURE_LEVELS=3;const u32 OP_TEXTURE_ADDRESS=4;const u32 OP_TEXTURE_FORMAT=5;
@@ -78,6 +79,7 @@ extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fi
 // The Rust container owner transfers its opaque code blocks into the selected fields.
 const u8 NATIVE_U32=u8(1);
 const u8 NATIVE_BOOL=u8(3);
+const u8 NATIVE_U64=u8(4);
 const u32 NATIVE_SUBTRACT=5;
 const u32 NATIVE_COMPARE=7;
 const u32 NATIVE_AND=8;
@@ -102,6 +104,8 @@ struct NativeBlocks {
     cfn<void,address,address> take;
 };
 void write_raise(address output,usize error) on cpu;
+void write_exit(address output) on cpu;
+void write_scope(address output,address body,cfn<void,address,address> take) on cpu requires nonzero(take);
 void write_local(address output,u32 operation,usize first,usize second) on cpu;
 void write_constant(address output,usize dst,u8 scalar,u64 bits) on cpu;
 void write_binary(address output,usize dst,u32 operation,u8 comparison,usize left,usize right) on cpu;

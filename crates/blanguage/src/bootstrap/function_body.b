@@ -361,16 +361,7 @@ extern "C" FinishStep finish_step(Cursor state,FinishFacts facts) on cpu {
   c.phase=1;
  }
  if(c.phase==1){c.phase=2;return FinishStep(c,FinishNeed::Context);}
- if(c.phase==2){c.phase=3;return FinishStep(c,FinishNeed::Code);}
- if(c.phase==3){
-  if(facts.scoped!=0&&facts.last_exit!=0){c.phase=4;return FinishStep(c,FinishNeed::OtherExits);}
-  c.phase=5;
- }
- if(c.phase==4){
-  c.phase=5;
-  if(facts.other_exits==0){c.flags=1;return FinishStep(c,FinishNeed::PopExit);}
- }
- if(c.phase==5){c.phase=6;return FinishStep(c,facts.scoped!=0&&c.flags==0 ? FinishNeed::Scope : FinishNeed::Append);}
+ if(c.phase==2){c.phase=6;return FinishStep(c,FinishNeed::Code);}
  if(c.phase==6){c.phase=7;return FinishStep(c,FinishNeed::Initial);}
  if(c.phase==7){c.phase=8;return FinishStep(c,FinishNeed::First);}
  if(c.phase==8){
@@ -439,13 +430,6 @@ extern "C" FinishStep finish_step(Cursor state,FinishFacts facts) on cpu {
  if(c.phase==41){c.phase=42;if(facts.top!=0){return FinishStep(c,FinishNeed::Publish);}}
  return FinishStep(c,FinishNeed::Complete);
 }
-extern "C" u32 owns_exit(CodeSpan code,ExitHost host) on cpu requires nonzero(host.inspect) {
- u64 i=0u64;while(i<code.count){ExitNode node=host.inspect(code.data,i);
-  if(node.kind==1){return 1;}
-  if(node.kind==2&&(owns_exit(node.first,host)!=0||owns_exit(node.second,host)!=0)){return 1;}
-  i+=1u64;
- }return 0;
-}
 extern "C" u32 allocate_written(address context,WrittenHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.allocate) requires nonzero(host.finish) {
  u32 consumer=0;
@@ -455,12 +439,6 @@ extern "C" u32 allocate_written(address context,WrittenHost host) on cpu
   u64 index=0u64;while(index<item.fields){host.allocate(context,index);index+=1u64;}
   host.finish(context);
  }
-}
-extern "C" void models(address context,ModelsHost host) on cpu requires nonzero(host.next) requires nonzero(host.visit) {
- while(host.next(context)!=0){host.visit(context);}
-}
-extern "C" void snapshot(u64 count,address context,cfn<void,address,u64> append) on cpu requires nonzero(append) {
- u64 index=0u64;while(index<count){append(context,index);index+=1u64;}
 }
 extern "C" u64 parameter(u64 count,address context,cfn<u32,address,u64> equal) on cpu requires nonzero(equal) {
  u64 index=0u64;while(index<count){if(equal(context,index)!=0){return index;}index+=1u64;}return count;

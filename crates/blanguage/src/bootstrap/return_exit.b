@@ -75,11 +75,17 @@ extern "C" u32 keep_temporary(u32 temporary,u32 owner,u32 may_own) on cpu {
 
 extern "C" u32 hold_return(u32 kind) on cpu {return kind==2 || kind==3 ? 1 : 0;}
 
-extern "C" void write_exit_slots(address context,usize slots,usize registers,cfn<void,address,usize> store) on cpu
-    requires nonzero(store) {
-    let count=min(slots,registers);
+extern "C" void write_function_exit(address context,address scratch,Span slots,usize registers,address value,
+    cfn<void,address,address> emit,cfn<usize,address,usize> reg) on cpu requires nonzero(emit) requires nonzero(reg) {
+    let count=min(slots.count,registers);
     usize at=0u64;
-    while(at<count){store(context,at);at+=1u64;}
+    while(at<count){
+        write_local(scratch,OP_STORE_LOCAL,word_at(slots,at),reg(value,at));
+        emit(context,scratch);
+        at+=1u64;
+    }
+    write_exit(scratch);
+    emit(context,scratch);
 }
 
 address exit_address(ExitRows rows,usize index,usize stride) on cpu {
@@ -138,3 +144,42 @@ extern "C" void exit_release(inout ExitRows rows,usize stride,cfn<void,address> 
     while(index<rows.count){drop_row(exit_address(rows,index,stride));index+=1u64;}
     if(rows.data!=address()){HeapFree(GetProcessHeap(),0,rows.data);}
 }
+
+bool owns_exit(Span code,Host ir) on cpu requires nonzero(ir.inspect) {
+ usize at=0u64;
+ while(at<code.count){
+  let node=ir.inspect(node_at(code,at,N_INSTRUCTION));
+  if(node.tag==OP_EXIT_VALUE){return true;}
+  if((node.tag==OP_BRANCH||node.tag==OP_LOOP_VALUE)&&(owns_exit(node.first,ir)||owns_exit(node.second,ir))){return true;}
+  at+=1u64;
+ }
+ return false;
+}
+
+extern "C" void publish_body_code(BodyCode body,u32 scoped) on cpu
+    requires nonzero(body.ir.inspect) requires nonzero(body.code.emit)
+    requires nonzero(body.take) requires nonzero(body.append) {
+    if(scoped==0){
+        body.append(body.code.context,body.storage,0);
+        return;
+    }
+    if(body.body.count!=0u64){
+        let last=body.body.count-1u64;
+        let tail=body.ir.inspect(node_at(body.body,last,N_INSTRUCTION));
+        if(tail.tag==OP_EXIT_VALUE && !owns_exit(Span(body.body.data,last,body.body.stride),body.ir)){
+            body.append(body.code.context,body.storage,1);
+            return;
+        }
+    }
+    write_scope(body.code.output,body.storage,body.take);
+    body.code.emit(body.code.context,body.code.output);
+}
+
+extern "C" usize load_exit_slot(NativeEmitter code,u8 scalar,usize slot) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    let reg=code.reg(code.context,scalar);
+    write_local(code.output,OP_LOAD_LOCAL,reg,slot);
+    code.emit(code.context,code.output);
+    return reg;
+}
+
