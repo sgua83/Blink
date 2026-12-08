@@ -6,7 +6,7 @@ Pass four numbers from C++ to a B function that computes `value * 2 + 1`, then r
 
 ## Prepare
 
-Complete [installation](GettingStarted.en.md#install), including Rust MSVC and the Windows build tools needed to generate a compute DLL. Open **x64 Developer PowerShell**, create an empty folder, and work there. No repository checkout is needed.
+Complete [installation](GettingStarted.en.md#install), including the Windows build tools for generating the compute DLL. Open **x64 Developer PowerShell**, create an empty folder, and work there. No repository checkout is needed.
 
 ## Write the B computation
 

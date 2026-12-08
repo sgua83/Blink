@@ -6,10 +6,174 @@
   "version": "1.0",
   "artifacts": [
     {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BLinker.lib",
+      "requires": [
+        {
+          "name": "BFileIO",
+          "version": "1.0"
+        },
+        {
+          "name": "BFileSystem"
+        },
+        {
+          "name": "BHostTools",
+          "version": "1.0"
+        },
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BObject",
+          "version": "1.0"
+        },
+        {
+          "name": "BWire",
+          "version": "1.0"
+        },
+        {
+          "name": "BMemory"
+        },
+        {
+          "name": "BSystem"
+        },
+        {
+          "name": "BPlugin"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/native_select.b",
+          "object": "blink_compiler_native_select.obj"
+        },
+        {
+          "source": "bootstrap/entry_contracts.b",
+          "object": "blink_compiler_entry_contracts.obj"
+        },
+        {
+          "source": "bootstrap/native_resources.b",
+          "object": "blink_compiler_native_resources.obj"
+        },
+        {
+          "source": "bootstrap/runtime_report.b",
+          "object": "blink_compiler_runtime_report.obj"
+        },
+        {
+          "source": "bootstrap/msvc_link.b",
+          "object": "blink_compiler_msvc_link.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BLinker-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BLinker.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/native_select.h",
+      "requires": [
+        {
+          "name": "BObject",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/entry_contracts.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/native_resources.h",
+      "requires": [
+        {
+          "name": "BObject",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/runtime_report.h",
+      "requires": [
+        {
+          "name": "BFileSystem"
+        },
+        {
+          "name": "BPlugin"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/msvc_link.h",
+      "requires": [
+        {
+          "name": "BFileIO",
+          "version": "1.0"
+        },
+        {
+          "name": "BFileSystem"
+        },
+        {
+          "name": "BHostTools",
+          "version": "1.0"
+        },
+        {
+          "name": "BObject",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
       "kind": "host-library",
       "target": "windows-x64",
       "path": "Binaries/windows-x64/BLinker.dll",
-      "requires": []
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BLinker-host.lib",
+        "exports": [
+          "blink_linker_invoke"
+        ],
+        "packages": [
+          "BBorrow",
+          "BCoff",
+          "BExecutionImage",
+          "BFileIO",
+          "BFileSystem",
+          "BHostTools",
+          "BIR",
+          "BLinkImage",
+          "BMap",
+          "BNames",
+          "BNativeDebug",
+          "BObject",
+          "BParallel",
+          "BPlugin",
+          "BProof",
+          "BScalar",
+          "BText",
+          "BTypeInfo",
+          "BTypeLayout",
+          "BUnicode",
+          "BValueCodec",
+          "BWire"
+        ]
+      }
     }
-  ]
+  ],
+  "sourceRoot": "crates/blanguage/src"
 }

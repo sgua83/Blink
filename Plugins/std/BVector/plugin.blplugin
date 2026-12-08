@@ -28,7 +28,7 @@
       ],
       "input": {
         "source": "blink/vector.b",
-        "program": "dot3_many"
+        "program": "dot3_batch"
       },
       "companions": [
         "Binaries/windows-x64/VectorDot.abi.h",
@@ -42,7 +42,7 @@
       "requires": [],
       "input": {
         "source": "blink/vector.b",
-        "program": "dot3_many"
+        "program": "dot3_batch"
       }
     },
     {
@@ -50,6 +50,13 @@
       "target": "portable",
       "path": "SDK/blink/vector.h",
       "requires": []
+    },
+    {
+      "kind": "b-source",
+      "target": "portable",
+      "path": "SDK/blink/vector.b",
+      "requires": []
     }
-  ]
+  ],
+  "sourceRoot": "Plugins/std/BVector/SDK"
 }

@@ -28,6 +28,18 @@ struct LinkRequest {
     LinkBindings bindings;
     usize objects;
 };
+// The original process-heap allocation owns the selected UTF-16 span.
+struct HostWide {
+    address data;
+    u32 first;
+    u32 units;
+    i32 status;
+};
+
+enum MsvcDiscovery:u32 {
+    Found=0; System=1; Locator=2; MissingTools=3; FileRead=4;
+    VersionText=5; SdkRoot=6; MissingSdk=7; InvalidPath=8; TextLength=9;
+};
 enum MsvcFailure:u32 { None=0; InvalidTool=1; InvalidText=2; TextLength=3; TextSystem=4; };
 enum LinkOutputFailure:u32 { None=0; Native=1; MissingArchive=2; LibraryName=3; NoProduct=4; MissingProgramFiles=5; };
 struct LinkResult {

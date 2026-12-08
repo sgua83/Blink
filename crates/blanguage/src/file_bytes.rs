@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::{
     ffi::c_void,
     io,
-    mem::MaybeUninit,
     ops::Deref,
     os::windows::{
         ffi::OsStrExt,
@@ -259,22 +258,6 @@ impl Drop for ModuleInputs {
     }
 }
 
-pub(crate) fn runtime_plugin_inputs(root: &[u16]) -> io::Result<(PathBuf, PathBuf)> {
-    unsafe extern "C" fn accept(context: *mut c_void, archive: UnitSpan, report: UnitSpan) {
-        let inputs = context.cast::<(PathBuf, PathBuf)>();
-        unsafe { inputs.write((archive.to_path(), report.to_path())) };
-    }
-    let mut inputs = MaybeUninit::<(PathBuf, PathBuf)>::uninit();
-    let status = unsafe { resolve_runtime_inputs(UnitSpan::of(root), inputs.as_mut_ptr().cast(), accept) };
-    if status.kind != 0 {
-        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-        let root = PathBuf::from(OsString::from_wide(root));
-        status.into_result(&root.join("Plugins/runtime/BRuntime/plugin.blplugin"))?;
-    }
-    // The B reader calls accept exactly once when both artifacts are ready.
-    Ok(unsafe { inputs.assume_init() })
-}
-
 unsafe extern "C" {
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.plugin_inputs::resolve_module_inputs"]
@@ -283,9 +266,6 @@ unsafe extern "C" {
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.plugin_inputs::close_module_inputs"]
     fn close_module_inputs(packages: &mut ModuleInputs);
-    #[link_name = "bootstrap.plugin_inputs::resolve_runtime_inputs"]
-    fn resolve_runtime_inputs(root: UnitSpan, context: *mut c_void,
-        accept: unsafe extern "C" fn(*mut c_void, UnitSpan, UnitSpan)) -> PluginInputIssue;
     #[link_name = "bootstrap.host_file::read_host_file"]
     fn read_host_file(path: *const u16, units: usize) -> HostFileRead;
     #[cfg(feature = "compiler")]

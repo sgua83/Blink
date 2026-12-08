@@ -124,11 +124,21 @@ PluginArtifact read_artifact(JsonText text,JsonValue element) on cpu {
     return artifact;
 }
 
+array<u16,N> artifact_units<const N:u32>(read array<u8,N> name) on cpu {
+    array<u16,N> units;
+    for (index in 0..N) { units[index]=u16(name[index]); }
+    return units;
+}
+
 PluginArtifact next_artifact<const K:u32,const T:u32>(JsonText text,JsonValue artifacts,inout usize at,
     read array<u8,K> kind,read array<u8,T> target) on cpu {
+    let kind_units=artifact_units(kind);
+    let target_units=artifact_units(target);
+    let expected_kind=UnitSpan(address_of(kind_units),u64(K));
+    let expected_target=UnitSpan(address_of(target_units),u64(T));
     while (at<artifacts.end-1u64) {
         let current=read_artifact(text,next_element(text,at));
-        if (equal_ascii(text,current.kind,kind)&&equal_ascii(text,current.target,target)) {
+        if (equal_units(text,current.kind,expected_kind)&&equal_units(text,current.target,expected_target)) {
             return current;
         }
     }
@@ -144,4 +154,8 @@ result<PluginArtifact,ManifestError> select_artifact<const K:u32,const T:u32>(Js
     let second=next_artifact(text,package.artifacts,at,kind,target);
     if (second.kind.kind!=JsonKind::Invalid) { return Err(ManifestError::Repeated()); }
     return Ok(selected);
+}
+
+result<PluginArtifact,ManifestError> select_native_host_archive(JsonText text,PluginDescription package) on cpu {
+    return select_artifact(text,package,"native-host-library","windows-x64");
 }

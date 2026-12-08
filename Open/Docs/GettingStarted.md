@@ -18,7 +18,7 @@ blink --version
 
 本页命令直接使用安装后的工具名。已有终端可能仍保留安装前的环境，关闭后重新打开即可。
 
-后面的并行程序和计算 DLL 还需要 [Rust stable MSVC 工具链](https://rust-lang.org/tools/install)及 [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（x64 C++ 工具与 Windows SDK）。安装后使用 **x64 Developer PowerShell** 执行命令。这些是当前运行框架的构建依赖，不要求你编写 Rust；运行编译好的程序不需要这些构建工具。
+后面的并行程序和计算 DLL 使用 [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 的 x64 C++ 工具与 Windows SDK。在 **x64 Developer PowerShell** 内运行构建命令。用 Rust 编写宿主或从源码构建 Blink 时，另需 [Rust stable MSVC 工具链](https://rust-lang.org/tools/install)。
 
 ### 写一个程序
 
@@ -194,7 +194,7 @@ Set-Location Blink-main
 cargo build --workspace --release
 ```
 
-研发工具使用 `target/release/bc.exe` 与 `target/release/blink.exe` 显式调用。源码构建默认使用已安装种子；`BLINK_BOOTSTRAP_SDK` 可选择独立上一代 SDK，构建完成前保持该种子可用。`main` 可能领先已安装正式版，使用时核对 [VERSION](../../VERSION) 与配套源码。
+Cargo 生成研发版 `target/release/bc.exe` 和 `target/release/brun.exe`。独立链接器启动器、BLinker.dll 及运行插件由完整 SDK 发行构建装配。前面的示例使用同一次完整安装中的 bc 和 blink。源码构建默认使用已安装种子；`BLINK_BOOTSTRAP_SDK` 可选择独立上一代 SDK，构建完成前保持该种子可用。`main` 可能领先已安装正式版，使用时核对 [VERSION](../../VERSION) 与配套源码。
 
 ## 能力与发展方向
 

@@ -1,7 +1,7 @@
 module installer_payload;
 import blink.unicode_scalar;
 import blink.windows.error;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.path_core;
 import blink.windows.system;
 

@@ -10,17 +10,17 @@
 
 本目录的 `map.c`、`map.cpp` 和 `map.rs` 保留对应的仓库示例；使用这些源码时，在仓库根目录生成 `target/interop/map.dll` 及配套接口，再构建所选宿主即可。完整 ABI 与部署规则见[原生集成文档](../../Open/Docs/NativeInterop.md)。
 
-以下保留已有工程的高级示例。在仓库根目录的 x64 Developer PowerShell 中，先按[源码构建说明](../../Open/Docs/GettingStarted.md#从-main-构建研发工具)构建同源 Release 工具，再执行这些研发命令。
+在仓库根目录的 x64 Developer PowerShell 中，用同一次 Blink 安装中的工具生成下面的计算 DLL。C++ 和 Rust 宿主各用自己的工具链构建。
 
 ## 性能对照专用：一百万像素分形的完整调用计时
 
 ```powershell
-.\target\release\bc.exe -c `
+bc -c `
     sample/interop/fractal.b `
     -o target/interop/fractal.obj `
     -I sample `
     --program render
-.\target\release\blink.exe `
+blink `
     target/interop/fractal.obj `
     -o target/interop/fractal.dll
 

@@ -1,18 +1,18 @@
 # Blink 标准库
 
-`library`是正式B模块的源码根。应用以`-I library`装入，用普通泛型、模块和资源规则编译；库代码不反向依赖BLEngine。
+Blink 标准库由 `Plugins/std/` 中的独立插件组成。应用将包清单交给 `bc --import` 和 `blink`。从源码构建时，以插件清单声明的源根定位模块与头文件；共享构建输入可位于 `library/`。库代码不反向依赖 BLEngine。
 
 ## blink.map
 
 `U64Map<V>` 保存 `u64` 键和普通可复制的 `V`。`create<V>()` 创建空映射。`lookup` 交付 `Missing` 或带值的 `Present`。`put` 插入新键或替换已有值，容量耗尽由 `Err` 将拥有的原映射交还调用者。`erase` 删除指定键，采用尾元素填补移除的位置。查找按现有条目扫描。映射通过单一枚举载荷持有 dataset，修改时交接整份拥有载荷。
 
-安装包在 `Plugins/std/BMap` 交付 `u32` 值的原生实例及 B 泛型源码。其它普通值类型可从包内 `SDK/blink/map.b` 用 `--instance` 编译自己的实例。公开声明在 `SDK/blink/map.h`。
+安装包在 `Plugins/std/BMap` 交付 `u32` 值的原生实例及 B 泛型源码。其它普通值类型可从包内 `SDK/blink/map.b` 用 `--instance` 编译自己的实例。包内 `SDK/blink/map.b` 与 `SDK/blink/map.h` 同时是源码构建输入和公开 SDK 文件。
 
 ## blink.vector
 
 `dot3` 和 `cross3` 计算两个 `float3` 值的点积和叉积。`dot3_many` 对两个等长的 `dataset<float3>` 按相同下标逐项计算点积，将 `f32` 结果写入同长度的输出。B 头保有长度合同。
 
-安装包在 `Plugins/std/BVector` 交付 CPU B 模块库和 Vulkan `VectorDot.bll`。B 应用把包描述交给 `bc --import` 和 `blink`。Vulkan 运行从同一描述选择 `blink.vector::dot3_many`，实际程序和数据布局由 BLL 提供。
+安装包在 `Plugins/std/BVector` 交付 CPU B 模块库和 Vulkan `VectorDot.bll`。B 应用把包描述交给 `bc --import` 和 `blink`。Vulkan 运行从同一描述选择 `blink.vector::dot3_many`，实际程序和数据布局由 BLL 提供。CPU 与 Vulkan 产物共用 BVector 包内的 `SDK/blink/vector.b` 和 `SDK/blink/vector.h`。
 
 ## blink.sequence
 
@@ -62,7 +62,7 @@ target/main.exe
 也可用`blink.sequence::push`等限定名。开放泛型按装入的B源码实例化；独立对象／归档只导出明确请求的实例，例如：
 
 ```powershell
-target/release/bc.exe -c library/blink/sequence.b -I library --module --instance 'push<u32>' -o target/sequence.obj
+target/release/bc.exe -c Plugins/std/BSequence/SDK/blink/sequence.b -I Plugins/std/BSequence/SDK --module --instance 'push<u32>' -o target/sequence.obj
 target/release/blink.exe --archive target/sequence.obj -o target/sequence.lib
 ```
 
@@ -76,17 +76,18 @@ target/release/blink.exe --archive target/sequence.obj -o target/sequence.lib
 
 `blink.text_core`以共享普通CPU算法同步写十六进制字节。原生`write_hexadecimal(address input,u64 count,address output)`借用count个输入字节和可写两倍字节的非重叠输出区，完整写出ASCII，不持有地址或Frame。普通B接口在原Frame分配最终序列；编译查询与构建／来源摘要在原String分配最终文本区，同步写完后提交其有效长度，不另造编码副本或调用宿主格式化。
 
-可用`blink.sequence`拼接记录，用`blink.windows.file::write_bytes`交给已有输出句柄。源码直接导入仍用`-I library`。分立模块先生成共享核心，再生成text并把二者归档；实际应用通过`--import target/text.lib`编译并与同一库链接，既有十进制函数也沿该同一库交付。
+用 `blink.sequence` 拼接记录时导入 BSequence，用 `blink.windows.file::write_bytes` 交给已有输出句柄时导入 BFileIO。BText 包持有 `SDK/blink/text.b` 和 `SDK/blink/text.h`。普通应用通过包清单取得已编译接口，链接时使用清单指定的归档。
 
 ```powershell
-bc -c library/blink/text_core.b -I library --module -o target/text_core.obj
-bc -c library/blink/text.b -I library --module --import target/text_core.obj -o target/text.obj
-blink --archive target/text.obj target/text_core.obj -o target/text.lib
+$package = '<Blink SDK>/Plugins/std/BText/plugin.blplugin'
+bc -c main.b --import $package -o main.obj
+blink main.obj $package -o main.exe
 ```
+
 
 ## blink.unicode
 
-`blink.unicode`以纯B实现严格UTF-8／UTF-16标量编解码、标量长度、UTF-8／UTF-16借用切片、拥有切片和整段转换。以`import blink.unicode;`导入，源码根仍为`-I library`。标量接口可在普通CPU函数和CPU并行域调用；拥有输出的切片与整段转换属于普通CPU资源组织。
+`blink.unicode`以纯B实现严格UTF-8／UTF-16标量编解码、标量长度、UTF-8／UTF-16借用切片、拥有切片和整段转换。以 `import blink.unicode;` 导入。BUnicode 从包内 `SDK/blink/unicode.b` 和 `SDK/blink/unicode.h` 构建，序列实例经 BSequence 包交接。标量接口可在普通CPU函数和CPU并行域调用；拥有输出的切片与整段转换属于普通CPU资源组织。
 
 | 函数 | 成功与失败 |
 |---|---|
@@ -128,16 +129,15 @@ result<dataset<u8>,TextError> roundtrip(read dataset<u8> text) on cpu {
 }
 ```
 
-同名.h按原模块规则声明上述函数；wide在调用期间只读借用，返回后沿原退出释放。独立模块按实际依赖分别编译共同纯值模块、序列和Unicode，再组成标准COFF静态库：
+同名头文件声明上述函数。wide 在调用期间只读借用，返回后沿原退出释放。安装包中的 BUnicode 归档交付字符与文本转换及共享标量操作；BSequence 归档交付已编译的序列实例。应用以 BUnicode 清单取得公开合同和依赖，链接时消费声明的模块归档。
 
 ```powershell
-target/release/bc.exe -c library/blink/unicode_scalar.b -I library --module -o target/unicode_scalar.obj
-target/release/bc.exe -c library/blink/sequence.b -I library --module --instance 'push<u8>' --instance 'push<u16>' -o target/sequence.obj
-target/release/bc.exe -c library/blink/unicode.b -I library --module --import target/sequence.obj --import target/unicode_scalar.obj -o target/unicode.obj
-target/release/blink.exe --archive target/unicode.obj target/sequence.obj target/unicode_scalar.obj -o target/unicode.lib
+$package = '<Blink SDK>/Plugins/std/BUnicode/plugin.blplugin'
+bc -c main.b --import $package -o main.obj
+blink main.obj $package -o main.exe
 ```
 
-调用方用`--import target/unicode.lib`编译，并与同一库链接；使用分立对象时同时导入并链接unicode.obj、sequence.obj及unicode_scalar.obj。三份提供者.b无需进入调用方编译或链接，公开.h继续提供接口。UTF-8公开标量输入检查和整段转换共用`blink.unicode_scalar`的纯值位布局，原Unicode函数只把同一字节交回既有Utf8Encoding变体；转换只将成功解码的标量交给它。UTF-16继续使用原私有编码载荷生产者。
+UTF-8公开标量输入检查和整段转换共用`blink.unicode_scalar`的纯值位布局，原Unicode函数只把同一字节交回既有Utf8Encoding变体；转换只将成功解码的标量交给它。UTF-16继续使用原私有编码载荷生产者。
 
 `blink.unicode_scalar`提供普通CPU纯值接口`is_scalar(u32)`及`utf8_units(u32)`。前者判定U+0000至U+10FFFF且排除代理区间；后者消费调用者已验证的合法标量，返回`Utf8Units {u32 length; u32 bits;}`：length为1至4个字节，bits从低八位开始依次保存实际UTF-8字节。它不返回第二份文本或资源，也不代替带Err的`encode_utf8`输入验证。原UTF-8接口、转换及源文本解析共用这一位布局；调用方不对无效标量解释其输出。
 
@@ -416,7 +416,7 @@ u32 main() on cpu {
 target/release/bc.exe -c library/blink/windows/process_core.b -I library --module -o target/process_core.obj
 target/release/bc.exe -c library/blink/windows/process.b -I library --module --import target/process_core.obj -o target/process.obj
 target/release/blink.exe --archive target/process.obj target/process_core.obj -o target/process.lib
-target/release/bc.exe -c library/blink/sequence.b -I library --module --instance 'get<u16>' -o target/sequence-u16.obj
+target/release/bc.exe -c Plugins/std/BSequence/SDK/blink/sequence.b -I Plugins/std/BSequence/SDK --module --instance 'get<u16>' -o target/sequence-u16.obj
 target/release/blink.exe --archive target/sequence-u16.obj -o target/sequence-u16.lib
 target/release/bc.exe -c main.b -I . --import target/process.lib --import target/sequence-u16.lib -o target/main.obj
 target/release/blink.exe target/main.obj target/process.lib target/sequence-u16.lib -o target/main.exe
@@ -578,7 +578,7 @@ blink read_coff.obj $package -o read_coff.exe
 
 ## blink.windows.file
 
-本模块以普通B代码提供Windows x64文件I/O，使用`import blink.windows.file;`和`-I library`。路径为调用期间有效、NUL结尾的UTF-16地址，名称、相对基准与代码单元由调用者和OS解释；库不改大小写、不规范化路径、不建立文件缓存或第二份来源。
+本模块以普通B代码提供Windows x64文件I/O，使用 `import blink.windows.file;`，从 BFileIO 清单导入。路径为调用期间有效、NUL结尾的UTF-16地址，名称、相对基准与代码单元由调用者和OS解释；库不改大小写、不规范化路径、不建立文件缓存或第二份来源。
 
 ### 读取原始字节或UTF-8
 
@@ -644,18 +644,13 @@ rename的准备长度错误为LengthOverflow，NUL名称框架错误为Nul(u32)�
 
 平台依据：[SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)、[FILE_RENAME_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)及实际Windows SDK的FILE_DISPOSITION_INFO_EX／FILE_INFO_BY_HANDLE_CLASS定义。其他平台与文件系统能力按原Issues记录，不构成永久语言边界。
 
-独立文件模块按实际调用依赖生成对象，并把这份交付需要的对象组合成一个标准库：
+BFileIO 包交付文件流。编译器和安装器的底层 Win32 文件接口由 BFileSystem 的 `blink.windows.file_native` 声明，文件内容和文本处理由 `blink.windows.file` 提供，源码与公开头位于包内 `SDK/blink/windows/`。BFileIO 通过声明依赖使用 BFileSystem、BUnicode 的文本转换及 BSequence 的序列实例。应用以 BFileIO 清单编译和链接。
 
 ```powershell
-target/release/bc.exe -c library/blink/sequence.b -I library --module --instance 'push<u8>' --instance 'push<u16>' --instance 'extend<u8>' -o target/sequence.obj
-target/release/bc.exe -c library/blink/unicode_scalar.b -I library --module -o target/unicode_scalar.obj
-target/release/bc.exe -c library/blink/unicode.b -I library --module --import target/sequence.obj --import target/unicode_scalar.obj -o target/unicode.obj
-target/release/bc.exe -c library/blink/windows/path_core.b -I library --module -o target/path_core.obj
-target/release/bc.exe -c library/blink/windows/file.b -I library --module --import target/sequence.obj --import target/unicode_scalar.obj --import target/unicode.obj --import target/path_core.obj -o target/file.obj
-target/release/blink.exe --archive target/file.obj target/sequence.obj target/unicode_scalar.obj target/unicode.obj target/path_core.obj -o target/file.lib
+$package = '<Blink SDK>/Plugins/std/BFileIO/plugin.blplugin'
+bc -c main.b --import $package -o main.obj
+blink main.obj $package -o main.exe
 ```
-
-调用方用`--import target/file.lib`编译并与同一归档链接，无需提供者.h／.b或提供者源码搜索路径；自身模块声明仍按原入口提供。同一归档包含文件接口、共享路径实现、Unicode／标量编码及这次实际交付的序列实例，不再另行加入本块的重复对象或旧分立归档。开放sequence声明不等于已交付其所有类型实例，未导出的实例仍按原规则拒绝；链接不重新编译源码。
 
 ## blink.windows.path
 
@@ -663,9 +658,9 @@ target/release/blink.exe --archive target/file.obj target/sequence.obj target/un
 
 原CreateFileW返回／模板、CloseHandle及GetFinalPathNameByHandleW直接使用不透明handle；空模板为handle()，INVALID_HANDLE_VALUE以unsafe_handle解释完整64位平台哨兵，同型直接比较，不取得地址位。文件句柄、错误载荷及最后关闭沿同一原身份交接，不作为B内存view；名称、security及实际字符缓冲仍为address。实现通过一次零desired-access的CreateFileW元数据打开，允许读／写／删除共享，以FILE_FLAG_BACKUP_SEMANTICS打开目录且不使用FILE_FLAG_OPEN_REPARSE_POINT。打开成功后关闭本次原句柄再交回Ok(true)；不要求内容可读，不保存路径缓存、存在性镜像或目录状态，也不保证后续读取时目标仍未改变。只有原OS错误2／3交接为真实不存在；非法名称、访问失败、链接环等其他结果均保留原错误，不能被压成false。
 
-`ExistsError::Query(u32)`保留打开失败后立即取得的原GetLastError。关闭失败交回`ExistsError::Close(ExistsCloseError)`，其中handle字段为正式不透明handle、本次原句柄身份保持，code是原OS错误；结果不宣称该句柄已释放，不自动再次关闭或重新查询。正常结果不把任何句柄或路径借用留给调用者。公开接口不依赖文件内容、Unicode或序列模块，CreateFileW等路径查询专用C ABI声明留在私有实现，共用CloseHandle由实现显式导入blink.windows.system，不在path重复声明。
+`ExistsError::Query(u32)`保留打开失败后立即取得的原GetLastError。关闭失败交回`ExistsError::Close(ExistsCloseError)`，其中handle字段为正式不透明handle、本次原句柄身份保持，code是原OS错误；结果不宣称该句柄已释放，不自动再次关闭或重新查询。正常结果不把任何句柄或路径借用留给调用者。路径公开接口只使用路径参数及错误类型。路径核心从 `blink.windows.file_native` 导入 `CreateFileW`，从 `blink.windows.system` 导入 `CloseHandle`。
 
-模块以 `import blink.windows.path;` 使用。安装包由 `Plugins/std/BFileIO` 同时交付公开路径头、路径操作和文件读写；编译和链接分别传入同一 `plugin.blplugin`。源码消费使用 `-I library`。绝对路径的实际代码依赖见下节。模块装入由原File单次打开决定实际存在与错误，不为读取先调用try_exists；独立存在性查询仍供确需它的消费者使用。规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台调用见[CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)，当前真实消费者语义见[Path::try_exists](https://doc.rust-lang.org/std/path/struct.Path.html#method.try_exists)。
+模块以 `import blink.windows.path;` 使用。安装包由 `Plugins/std/BFileSystem` 交付公开路径头、路径操作和目录能力；编译和链接分别传入同一 `plugin.blplugin`。源码消费使用 `-I library`。绝对路径的实际代码依赖见下节。模块装入由原File单次打开决定实际存在与错误，不为读取先调用try_exists；独立存在性查询仍供确需它的消费者使用。规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台调用见[CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)，当前真实消费者语义见[Path::try_exists](https://doc.rust-lang.org/std/path/struct.Path.html#method.try_exists)。
 
 ### 取得绝对路径
 
@@ -682,7 +677,7 @@ target/release/blink.exe --archive target/file.obj target/sequence.obj target/un
 | `BufferTooSmall(u32)` | 本次取得结果所需容量，包含终止NUL；原缓冲内容不作为结果交付 |
 | `LengthOverflow()` | verbatim副本增长超过当前dataset可表达长度，沿原sequence::push交接；不是另一个路径长度阈值 |
 
-安装版沿 BFileIO 已声明的 BSequence 依赖提供 `push<u16>` 实例；absolute 使用它构造 verbatim 路径的拥有副本。提供者源码不可读取时仍按已编译接口组合，根Frame和最后消费者规则保持。当前Rust构建图尚未采用本B函数；规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台规则见[GetFullPathNameW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew)及[本次真实Rust消费者的绝对路径实现](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/path/windows.rs#L169)。
+absolute 对 verbatim 路径按实际 UTF-16 长度分配并复制。BFileSystem 的归档提供已编译接口。提供者源码不可读取时仍按已编译接口组合，根Frame和最后消费者规则保持。当前Rust构建图尚未采用本B函数；规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台规则见[GetFullPathNameW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew)及[本次真实Rust消费者的绝对路径实现](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/path/windows.rs#L169)。
 
 ### 取得规范路径身份
 
@@ -707,7 +702,7 @@ enum CanonicalError : u32 {
 
 Open交回真实打开错误；Query表示查询失败且句柄已成功关闭。Close与QueryAndClose保留关闭失败时仍由调用者持有的原句柄及原错误，后者同时保留查询错误，不伪称资源已经释放。临时名称沿共享NativePath保持到同步打开返回并匹配释放；查询缓冲与成功拥有结果继续由原Frame和最后消费者管理，不新增路径缓存或释放链。
 
-BFileIO 的编译归档提供 canonicalize，链接经清单取得实际需要的模块和依赖。当前Rust编译器的build/object.rs与build/mod.rs仍使用原Rust实现，本B库原生可用与编译器迁移、正式周发行及采用分别记录。平台契约见[GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)及[Rust当前Windows规范路径消费者](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/fs/windows.rs)。
+BFileSystem 的编译归档提供 canonicalize，链接经清单取得实际需要的模块和依赖。当前Rust编译器的build/object.rs与build/mod.rs仍使用原Rust实现，本B库原生可用与编译器迁移、正式周发行及采用分别记录。平台契约见[GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)及[Rust当前Windows规范路径消费者](https://github.com/rust-lang/rust/blob/1.97.1/library/std/src/sys/fs/windows.rs)。
 
 ### 替换路径扩展名
 
@@ -723,7 +718,7 @@ enum ExtensionError : u32 { Separator(u32)=1; LengthOverflow=2; };
 
 新扩展名中的第一个斜线或反斜线由Separator交回其UTF-16单元索引，即使原路径没有文件名也不把它当成有效扩展名。LengthOverflow仅表示最终拥有数据集无法用当前u32长度表达，没有MAX_PATH或其他固定路径长度阈值。输入只读、输出修改及资源释放沿原dataset／Frame与最后消费者，不建立路径对象缓存或第二拥有者。
 
-BFileIO 在同一归档交付 with_extension 与共享路径实现，链接沿符号引用取得实际代码。模块装入与构建输入的.h／.b路径已接入同源B算法，平台编码、临时缓冲和PathBuf仍归原宿主；实际文件打开和字节读取各归原所有者。直接替换规则见[Rust PathBuf::set_extension](https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.set_extension)。
+BFileSystem 在同一归档交付 with_extension 与共享路径实现，链接沿符号引用取得实际代码。模块装入与构建输入的.h／.b路径已接入同源B算法，平台编码、临时缓冲和PathBuf仍归原宿主；实际文件打开和字节读取各归原所有者。直接替换规则见[Rust PathBuf::set_extension](https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.set_extension)。
 
 ### 组合路径
 
@@ -739,7 +734,7 @@ enum JoinError : u32 { LengthOverflow=1; };
 
 LengthOverflow表示实际拥有数据集在本次组合中无法用当前u32长度继续表达，结果及必要的临时组件数据均沿原dataset／resize规则交接；没有MAX_PATH或预设组件数上限。临时组件是本次算法的普通数据，结束后由原Frame释放，不形成路径缓存或新的运行时拥有表。
 
-BFileIO 的归档提供 join 所需的公开路径模块和共享路径实现，链接沿既有符号引用取得已编译代码。编译器模块名的点分隔映射、根组合及.h／.b后缀同样由该B纯算法处理，原模块图、File打开、错误及已打开字节的所有者保持。库与编译器的缓冲分别按实际调用者管理；其他文件与目录API的实际采用按各自入口说明。平台组合规则见[Rust PathBuf::push](https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.push)。
+BFileSystem 的归档提供 join 所需的公开路径模块和共享路径实现，链接沿既有符号引用取得已编译代码。编译器模块名的点分隔映射、根组合及.h／.b后缀同样由该B纯算法处理，原模块图、File打开、错误及已打开字节的所有者保持。库与编译器的缓冲分别按实际调用者管理；其他文件与目录API的实际采用按各自入口说明。平台组合规则见[Rust PathBuf::push](https://doc.rust-lang.org/std/path/struct.PathBuf.html#method.push)。
 
 ### 同源路径核心与原生宿主
 
@@ -767,5 +762,5 @@ module_tail在调用者为原模块名预留的两个UTF-16单元中写出点及
 
 FILE_STANDARD_INFO沿Windows x64的24字节、8字节对齐布局交接，目录标志为偏移21的BOOLEAN。DirectoryCloseError.handle为正式不透明handle，可直接交接匹配的原Windows文件HANDLE接口，不属于数值或B内存view；复制身份不取得对象或关闭责任，原资源仍归实际调用者，不自动再次关闭。分配／执行失败沿原Frame边界；业务Err不回滚已经发生的目录创建。
 
-BFileIO 的公开路径模块交付 create_dir_all，编译和链接使用其清单，实际采用的序列实例由 BSequence 提供。当前Rust构建／缓存输出者尚未采用本B函数，目录枚举、完整缓存发布和编译器迁移分别按Issues推进；本入口可用不等于这些职责已迁移。平台行为见[CreateDirectoryW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createdirectoryw)及[FILE_STANDARD_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info)。
+BFileSystem 的公开路径模块交付 create_dir_all，编译和链接使用其清单。当前Rust构建／缓存输出者尚未采用本B函数，目录枚举、完整缓存发布和编译器迁移分别按Issues推进；本入口可用不等于这些职责已迁移。平台行为见[CreateDirectoryW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createdirectoryw)及[FILE_STANDARD_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info)。
 

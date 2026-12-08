@@ -387,7 +387,7 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
                 "operation_observation_read" => &["operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
                 "abi_observation_read" => &["abi_observation", "operation_observation_read", "operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
                 "export_output" => {
-                    &["host_file", "path_core", "metadata_read", "artifact_encoding"]
+                    &["host_file", "path_core"]
                 }
                 "command_arguments" => &["process_core"],
                 "cli" => {

@@ -1,17 +1,7 @@
 module blink.windows.file;
 import blink.sequence;
 import blink.unicode;
-
-const handle INVALID_HANDLE_VALUE=unsafe_handle(18446744073709551615u64);
-
-extern "C" handle CreateFileW(address path,u32 access,u32 sharing,address security,
-    u32 creation,u32 flags,handle template_file) on cpu
-    from "KERNEL32.dll";
-extern "C" u32 GetFileAttributesW(address path) on cpu from "KERNEL32.dll";
-extern "C" i32 ReadFile(handle file,address buffer,u32 capacity,write u32 received,
-    address overlapped) on cpu from "KERNEL32.dll";
-extern "C" i32 WriteFile(handle file,address buffer,u32 bytes,write u32 written,
-    address overlapped) on cpu from "KERNEL32.dll";
+import blink.windows.file_native;
 
 enum ReadError : u32 {
     System(u32) = 1;
@@ -45,9 +35,6 @@ enum OutputError : u32 {
 result<u32,WriteError> write_bytes(handle file,read dataset<u8> data) on cpu;
 result<u32,OutputError> write_binary(address path,read dataset<u8> data) on cpu;
 result<u32,OutputError> create_new_binary(address path,read dataset<u8> data) on cpu;
-
-extern "C" i32 SetFileInformationByHandle(handle file,i32 information_class,
-    address information,u32 bytes) on cpu from "KERNEL32.dll";
 
 struct FileApplyCloseError { u32 code; CloseError close; };
 enum FileChangeError : u32 {

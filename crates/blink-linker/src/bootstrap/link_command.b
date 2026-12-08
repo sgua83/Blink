@@ -2,6 +2,9 @@ module bootstrap.link_command;
 import bootstrap.command_arguments;
 import bootstrap.export_output;
 import bootstrap.artifact_encoding;
+import bootstrap.host_file;
+import bootstrap.metadata_read;
+import blink.windows.coff;
 import bootstrap.ordered_tree;
 import bootstrap.plugin_inputs;
 import blink.windows.native_rows;
@@ -256,40 +259,106 @@ bool publish_link_inputs(NativeArguments arguments,Rows inputs,u64 first,bool ex
     return index==inputs.count;
 }
 
-struct CpuImageInputs { NativeArguments arguments; Rows inputs; LinkCommandHost host; };
+void image_report_text<const N:u32>(ArtifactSink report,array<u8,N> text) on cpu
+    requires nonzero(report.append) {
+    report.append(report.context,address_of(text[0]),u64(N));
+}
 
-extern "C" AssembledImage assemble_cpu_entry(address context,EncodedBytes image,EncodedBytes contracts) on cpu {
-    let command=unsafe_position<CpuImageInputs>(context);
-    let host=command.host;
-    if (host.assemble_image!=cfn<AssembledImage,address,EncodedBytes,EncodedBytes>()
-        && host.append_input!=cfn<void,address,ImageExportPath>()
-        && host.plugin_failure!=cfn<void,address,ImageExportPath,PluginInputIssue>()) {
-        Rows archives=empty_rows();
-        AssembledImage output=AssembledImage(EncodedBytes(address(),0u64),1);
-        if (publish_link_inputs(command.arguments,command.inputs,1u64,true,archives,host)) {
-            output=host.assemble_image(host.context,image,contracts);
-        }
-        release_link_archives(archives);
-        return output;
+void image_report_path(ArtifactSink report,ImageExportPath path) on cpu requires nonzero(report.append) {
+    if (path.text) { json_string(report,path.name); }
+    else { image_report_text(report,"null"); }
+}
+
+bool bll_extension(OutputDirectory path) on cpu {
+    let stem = file_stem(UnitSpan(path.data,path.length));
+    if (stem.data == address()) { return false; }
+    u64 suffix = address_bits(stem.data)-address_bits(path.data)+stem.length*2u64;
+    if (suffix+8u64 != path.length*2u64) { return false; }
+    u64 bytes = address_bits(path.data)+suffix;
+    return unsafe_position<u16>(unsafe_address(bytes)) == u16(46)
+        && unsafe_position<u16>(unsafe_address(bytes+2u64)) == u16(98)
+        && unsafe_position<u16>(unsafe_address(bytes+4u64)) == u16(108)
+        && unsafe_position<u16>(unsafe_address(bytes+6u64)) == u16(108);
+}
+
+ImageExportResult link_entry_image(ImageExportPath source,ImageExportPath target,
+    NativeArguments arguments,Rows inputs,bool gpu_library,LinkCommandHost host) on cpu
+    requires nonzero(host.append_input) requires nonzero(host.plugin_failure)
+    requires nonzero(host.assemble_image) requires nonzero(host.assemble_gpu_library)
+    requires nonzero(host.append_image_report) {
+    let report=ArtifactSink(host.context,host.append_image_report);
+    if (gpu_library && !bll_extension(target.native_path)) {
+        return ImageExportResult(0,0,0,0,OutputIo(0,0),3);
     }
-    return AssembledImage(EncodedBytes(address(),0u64),1);
+    let file = read_host_file(source.native_path.data,source.native_path.length);
+    let bytes = file.bytes;
+    ImageExportResult result = ImageExportResult(file.open_status,bytes.error.kind,bytes.error.native_code,0,OutputIo(0,0),0);
+    u64 length = 0u64;
+    if (file.open_status == 0 && bytes.error.kind == 0) {
+        let envelope = read_build_image(ReadBytes(bytes.data,bytes.length));
+        result.envelope_status = envelope.status;
+        if (envelope.status == 0) {
+            EncodedBytes image = EncodedBytes(envelope.image.bytes,envelope.image.length);
+            if (gpu_library) {
+                let compiled = host.assemble_gpu_library(host.context,image);
+                image = compiled.image;
+                result.assembly_status = compiled.status;
+            } else if (envelope.contracts.bytes != address()) {
+                Rows archives=empty_rows();
+                if (publish_link_inputs(arguments,inputs,1u64,true,archives,host)) {
+                    let contracts=EncodedBytes(envelope.contracts.bytes,envelope.contracts.length);
+                    let compiled=host.assemble_image(host.context,image,contracts);
+                    image=compiled.image;
+                    result.assembly_status=compiled.status;
+                } else {
+                    result.assembly_status=1;
+                }
+                release_link_archives(archives);
+            } else if (inputs.count != 1u64) {
+                result.assembly_status = 2;
+            }
+            if (result.assembly_status == 0) {
+                length = image.length;
+                let path = target.native_path;
+                HostWriteResult write;
+                if (gpu_library) {
+                    write = write_host_output(path.data,path.length,image.data,length);
+                } else {
+                    write = create_host_output(path.data,path.length,image.data,length);
+                }
+                result.write = OutputIo(u32(write.kind),write.status);
+            }
+        }
+    }
+    if (bytes.data != address()) { release_host_bytes(bytes.data); }
+    if (!gpu_library && result.open_status == 0 && result.read_kind == 0 && result.envelope_status == 0 && result.assembly_status == 0 && result.write.kind == 0) {
+        image_report_text(report,"{\"kind\":\"execution_image_export\",\"source_path\":");
+        image_report_path(report,source);
+        image_report_text(report,",\"source_path_encoded_bytes\":");
+        json_hex(report,source.name);
+        image_report_text(report,",\"output_path\":");
+        image_report_path(report,target);
+        image_report_text(report,",\"output_path_encoded_bytes\":");
+        json_hex(report,target.name);
+        image_report_text(report,",\"byte_length\":");
+        decimal(report,length);
+        image_report_text(report,"}\n");
+    }
+    return result;
 }
 
 void link_command_product(NativeArguments arguments,Rows inputs,LinkCommandLine line,LinkCommandHost host) on cpu
     requires nonzero(host.append_input) requires nonzero(host.plugin_failure)
     requires nonzero(host.link) requires nonzero(host.archive) requires nonzero(host.assemble_gpu_library)
     requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete)
-    requires nonzero(host.image) requires nonzero(host.append_image_report) {
+    requires nonzero(host.image) requires nonzero(host.assemble_image) requires nonzero(host.append_image_report) {
     let output=image_path(arguments,line.output_index);
     if (line.command==LinkCommand::GpuLibrary || line.command==LinkCommand::Image) {
         let source=image_path(arguments,unsafe_position<u64>(input_row(inputs,0u64)));
-        let report=ArtifactSink(host.context,host.append_image_report);
-        let product=line.command==LinkCommand::GpuLibrary ? ImageProduct::GpuLibrary : ImageProduct::Deployment;
-        let cpu=CpuImageInputs(arguments,inputs,host);
-        let result=link_entry_image(source,output,inputs.count,product,report,address_of(cpu),
-            c_function(assemble_cpu_entry),host.assemble_gpu_library);
+        bool gpu_library=line.command==LinkCommand::GpuLibrary;
+        let result=link_entry_image(source,output,arguments,inputs,gpu_library,host);
         host.image(host.context,result);
-        if (product==ImageProduct::GpuLibrary && result.open_status==0 && result.read_kind==0
+        if (gpu_library && result.open_status==0 && result.read_kind==0
             && result.envelope_status==0 && result.write.kind==0 && result.assembly_status==0) {
             link_complete(host,output,inputs.count,"linked GPU library");
         }

@@ -4,6 +4,7 @@
   "name": "BUnicode",
   "author": "BLEngine contributors",
   "version": "1.0",
+  "sourceRoot": "Plugins/std/BUnicode/SDK",
   "artifacts": [
     {
       "kind": "module-library",
@@ -17,7 +18,8 @@
       "inputs": [
         {
           "source": "blink/unicode_scalar.b",
-          "object": "blink_compiler_unicode_scalar.obj"
+          "object": "blink_compiler_unicode_scalar.obj",
+          "sourceRoot": "library"
         },
         {
           "source": "blink/unicode.b"
@@ -47,7 +49,18 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/blink/unicode_scalar.h",
-      "requires": []
+      "requires": [],
+      "sourceRoot": "library"
+    },
+    {
+      "kind": "b-source",
+      "target": "portable",
+      "path": "SDK/blink/unicode.b",
+      "requires": [
+        {
+          "name": "BSequence"
+        }
+      ]
     }
   ]
 }

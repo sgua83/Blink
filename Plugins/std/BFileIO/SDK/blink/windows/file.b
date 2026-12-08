@@ -1,7 +1,10 @@
 module blink.windows.file;
 import blink.windows.system;
 import blink.windows.error;
+import blink.windows.memory;
 import blink.windows.path_core;
+
+const u32 ERROR_NOT_ENOUGH_MEMORY = 8;
 
 result<dataset<u8>,ReadError> read_bytes(handle file) on cpu {
     dataset<u8> data=dataset<u8>(0);
@@ -100,10 +103,49 @@ result<u32,OutputError> create_new_binary(address path,read dataset<u8> data) on
     return write_file(path,data,1);
 }
 
+result<void,FileChangeError> change_file(address path,i32 information_class,
+    address information,u32 bytes,u32 flags) on cpu {
+    handle file=CreateFileW(path,65536,7,address(),3,flags,handle());
+    if (file == INVALID_HANDLE_VALUE) {
+        return Err(FileChangeError::Open(GetLastError()));
+    }
+    i32 applied=SetFileInformationByHandle(file,information_class,information,bytes);
+    u32 apply_error=0;
+    if (applied == 0) { apply_error=GetLastError(); }
+    i32 closed=CloseHandle(file);
+    u32 close_error=0;
+    if (closed == 0) { close_error=GetLastError(); }
+    if (applied == 0) {
+        if (closed == 0) {
+            return Err(FileChangeError::ApplyAndClose(FileApplyCloseError(
+                apply_error,CloseError(file,close_error))));
+        }
+        return Err(FileChangeError::Apply(apply_error));
+    }
+    if (closed == 0) { return Err(FileChangeError::Close(CloseError(file,close_error))); }
+    return Ok();
+}
+
 result<void,RenameError> rename(address source,read dataset<u16> target) on cpu {
     address data=address();
     if (target.length!=0) { data=address_of(target[0]); }
-    return rename_path(source,UnitSpan(data,u64(target.length)),true);
+    match (rename_information(UnitSpan(data,u64(target.length)),true)) {
+        Ok(information) {
+            result<void,FileChangeError> outcome=change_file(source,i32(22),information.data,information.bytes,35651584);
+            HeapFree(GetProcessHeap(),0,information.data);
+            match (outcome) {
+                Ok() { return Ok(); }
+                Err(error) { return Err(RenameError::Change(error)); }
+            }
+        }
+        Err(error) {
+            match (error) {
+                LengthOverflow() { return Err(RenameError::LengthOverflow()); }
+                Allocation() { return Err(RenameError::Change(FileChangeError::Apply(ERROR_NOT_ENOUGH_MEMORY))); }
+                Nul(index) { return Err(RenameError::Nul(index)); }
+            }
+        }
+    }
 }
 
 struct DispositionInfo { u32 flags; };

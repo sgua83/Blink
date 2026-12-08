@@ -7,10 +7,6 @@ extern "C" void sha256_hex(address input,u64 length,address output) on cpu;
 
 struct DigestField { address bytes; u64 length; };
 
-// Write the 69 ASCII bytes of the cache filename into the caller's buffer.
-extern "C" void entry_image_name(DigestField source, DigestField root, DigestField entry,
-    DigestField target, address output) on cpu;
-
 // One caller-owned state per input stream. Update borrows the bytes only for the call.
 struct DigestState {
     array<u32,8> words;

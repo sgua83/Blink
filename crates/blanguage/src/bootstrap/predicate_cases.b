@@ -246,6 +246,19 @@ address comparison_call_below(ComparisonOperands input,u32 strict) on cpu {
     if(input.same!=0&&!comparison_overlaps(input.left.ranges,input.right.ranges,info.mask)){return clause_impossible();}
     u64 upper=comparison_right_max(input.right.ranges,right,info.mask);
     if(input.same==0&&(left.lower>upper||(strict!=0&&left.lower==upper))){return clause_impossible();}
+    // A right operand already bounded by the left can contradict this projected ordering.
+    if(info.kind==0&&input.right.source.domains!=address()){
+        FactCursor cursor=domain_tree_cursor(input.right.source.domains);
+        while(true){
+            let domain=domain_tree_next(input.right.source.domains,address_of(cursor),0);
+            if(domain==address()){break;}
+            if(unsafe_position<DomainKind>(domain)==DomainKind::Upper
+                && order_identity(input.left.source.identity,domain_field(domain,8u64))==0
+                && (strict!=0||unsafe_position<u32>(domain_field(domain,40u64))!=0)){
+                return clause_impossible();
+            }
+        }
+    }
     OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
     address owner=unsafe_address(address_bits(address_of(facts)));
     comparison_constraint_ends(owner,input.left.source,input.right.source,strict,input.scalar,info,left.lower,upper);

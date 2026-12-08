@@ -4,7 +4,7 @@ import bootstrap.plugin_package;
 import bootstrap.plugin_paths;
 import blink.windows.directory;
 import blink.windows.error;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.path_core;
 
 const u32 FILE_ATTRIBUTE_DIRECTORY=0x10;

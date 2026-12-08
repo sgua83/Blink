@@ -388,6 +388,21 @@ u64 host_header_offset(ReadBytes headers,u64 index) on cpu {
     return u64(byte_at(headers,index))|u64(byte_at(headers,index+1u64))<<8u64|
         u64(byte_at(headers,index+2u64))<<16u64|u64(byte_at(headers,index+3u64))<<24u64;
 }
+extern "C" void entry_image_name(DigestField source, DigestField root, DigestField entry,
+    DigestField target, address output) on cpu {
+    DigestState state = sha256_start();
+    digest_field(state, source);
+    digest_field(state, root);
+    digest_field(state, entry);
+    digest_field(state, target);
+    array<u8,32> digest = array<u8,32>(u8(0));
+    address bytes = address_of(digest[0]);
+    sha256_finish(state, bytes);
+    write_hexadecimal(bytes, 32u64, output);
+    let suffix = unsafe_address(address_bits(output) + 64u64);
+    unsafe_position<array<u8,5>>(suffix) = ".blbi";
+}
+
 void host_digest_field(inout DigestState digest,ReadBytes field) on cpu {
     digest_field(digest,DigestField(field.bytes,field.length));
 }

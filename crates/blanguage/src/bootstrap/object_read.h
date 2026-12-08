@@ -3,6 +3,7 @@ import blink.windows.coff;
 
 import bootstrap.metadata_read;
 import bootstrap.bindings;
+import bootstrap.build_digest;
 
 // Borrowed rows replace the original physical-to-loaded section map.
 struct ObjectSection {
@@ -112,3 +113,7 @@ extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjec
     requires nonzero(names.emit)
     requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
     requires nonzero(metadata.resource) requires nonzero(metadata.code);
+
+// Write the 69 ASCII bytes of the cache filename into the caller's buffer.
+extern "C" void entry_image_name(DigestField source, DigestField root, DigestField entry,
+    DigestField target, address output) on cpu;

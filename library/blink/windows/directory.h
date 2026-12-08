@@ -1,5 +1,5 @@
 module blink.windows.directory;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.time;
 
 struct FindData {

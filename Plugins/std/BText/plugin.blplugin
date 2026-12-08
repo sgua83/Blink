@@ -16,7 +16,8 @@
           "object": "blink_compiler_text_core.obj"
         },
         {
-          "source": "blink/text.b"
+          "source": "blink/text.b",
+          "sourceRoot": "Plugins/std/BText/SDK"
         },
         {
           "source": "codec/number_text.b",
@@ -38,6 +39,7 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/blink/text.h",
+      "sourceRoot": "Plugins/std/BText/SDK",
       "requires": []
     },
     {
@@ -46,6 +48,13 @@
       "path": "SDK/codec/number_text.h",
       "sourceRoot": "crates/blanguage/src",
       "requires": []
+    },
+    {
+      "kind": "b-source",
+      "target": "portable",
+      "path": "SDK/blink/text.b",
+      "requires": [],
+      "sourceRoot": "Plugins/std/BText/SDK"
     }
   ]
 }

@@ -347,7 +347,7 @@ const u32 MANIFEST_DECLARATION = 13;
 const u32 MANIFEST_TRAILING = 14;
 
 // The first format error ends the cursor and prevents another record from reaching the receiver.
-struct ManifestScan { MetaCursor cursor; u32 status; address expected; bool same_source; u32 version; };
+struct ManifestScan { MetaCursor cursor; u32 status; address expected; bool same_source; };
 
 void manifest_json<const N:u32>(ManifestWriter out, array<u8,N> text) on cpu
     requires nonzero(out.append) {
@@ -598,7 +598,7 @@ void manifest_declaration(inout ManifestScan scan, ManifestReceiver receiver,u64
     requires nonzero(receiver.declaration) requires nonzero(receiver.current_name)
     requires nonzero(receiver.json.append) {
     u32 tag = u32(manifest_number(scan,4u64));
-    if (tag > 8 || (tag == 8 && scan.version < 13)) { scan.status = MANIFEST_DECLARATION; return; }
+    if (tag > 8) { scan.status = MANIFEST_DECLARATION; return; }
     ReadBytes name = manifest_text(scan,receiver);
     ReadBytes module_name = empty();
     bool has_imports=tag>=4 && tag<=6;
@@ -773,15 +773,13 @@ extern "C" ManifestReadResult read_manifest(ReadBytes input, ManifestReceiver re
     requires nonzero(receiver.current_requirement) requires nonzero(receiver.json.append) {
     MetaCursor cursor = MetaCursor(input,0u64);
     MetaWord signature = number(cursor,8u64,8);
-    bool known = signature.value == BUILD_MANIFEST_MAGIC ||
-        (expected == address() && signature.value == PREVIOUS_MANIFEST_MAGIC);
-    if (signature.error != 0 || !known) {
+    if (signature.error != 0 || signature.value != BUILD_MANIFEST_MAGIC) {
         ManifestIdentity identity = ManifestIdentity(empty(),empty(),empty(),empty(),empty(),0);
         address absent = unsafe_address(0u64);
         return ManifestReadResult(identity,absent,absent,ManifestReferences(empty(),0u64),0,MANIFEST_ABSENT);
     }
     ReadBytes payload = ReadBytes(at(input.bytes,cursor.position),input.length-cursor.position);
-    ManifestScan scan = ManifestScan(MetaCursor(payload,0u64),0,expected,true,u32(signature.value>>32u64));
+    ManifestScan scan = ManifestScan(MetaCursor(payload,0u64),0,expected,true);
     ManifestReadResult result = manifest_records(scan,receiver);
     if (expected != address() && result.status == 0 && result.same_source == 0) {
         result.status = MANIFEST_ABSENT;

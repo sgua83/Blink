@@ -1,6 +1,6 @@
 module bootstrap.host_file;
 import blink.windows.error;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.path_core;
 import blink.windows.system;
 
@@ -469,28 +469,10 @@ extern "C" u32 remove_runtime_workspace(address path,usize units) on cpu {
 u32 rename_host_file(handle file,address target,usize target_units,bool replace_existing) on cpu {
     NativePath to = native_path(target,target_units,true);
     if (to.status!=0) { return to.status; }
-    result<void,RenameError> outcome = rename_open_file(file,UnitSpan(to.name,to.units),replace_existing);
+    u32 status=rename_open_file(file,UnitSpan(to.name,to.units),replace_existing);
     release_native_path(to);
-    match (outcome) {
-        Ok() { return 0; }
-        Err(error) {
-            match (error) {
-                LengthOverflow() { return 206; }
-                Nul(index) { return 123; }
-                Change(change) {
-                    u32 status = 0;
-                    match (change) {
-                        Open(code) { return code; }
-                        Apply(code) { status=code; }
-                        Close(cause) { return cause.code; }
-                        ApplyAndClose(cause) { status=cause.code; }
-                    }
-                    // The build interface reports a denied destination replacement as access denied.
-                    return status==ERROR_SHARING_VIOLATION ? ERROR_ACCESS_DENIED : status;
-                }
-            }
-        }
-    }
+    // The build interface reports a denied destination replacement as access denied.
+    return status==ERROR_SHARING_VIOLATION ? ERROR_ACCESS_DENIED : status;
 }
 
 extern "C" HostPublishResult publish_file_parts(address target,usize target_units,

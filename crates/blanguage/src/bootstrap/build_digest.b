@@ -174,17 +174,3 @@ extern "C" void digest_field(inout DigestState state, DigestField field) on cpu 
     sha256_update(state,address_of(prefix),8u64);
     sha256_update(state,field.bytes,field.length);
 }
-
-extern "C" void entry_image_name(DigestField source, DigestField root, DigestField entry,
-    DigestField target, address output) on cpu {
-    DigestState state = sha256_start();
-    digest_field(state, source);
-    digest_field(state, root);
-    digest_field(state, entry);
-    digest_field(state, target);
-    array<u8,32> digest = array<u8,32>(u8(0));
-    address bytes = address_of(digest[0]);
-    sha256_finish(state, bytes);
-    write_hexadecimal(bytes, 32u64, output);
-    unsafe_position<array<u8,5>>(at(output, 64u64)) = ".blbi";
-}

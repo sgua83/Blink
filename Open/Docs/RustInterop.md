@@ -6,7 +6,7 @@
 
 ## 准备环境
 
-先完成[安装](GettingStarted.md#安装)，包括生成计算 DLL 所需的 Rust MSVC 与 Windows 构建工具。打开 **x64 Developer PowerShell**，新建一个空目录，在该目录完成下面步骤；不需要克隆仓库。
+先完成[安装](GettingStarted.md#安装)，包括生成计算 DLL 所需的 Windows 构建工具。构建 Rust 宿主另需 Rust stable MSVC 工具链。打开 **x64 Developer PowerShell**，新建一个空目录，在该目录完成下面步骤；不需要克隆仓库。
 
 ## 编写 B 计算函数
 

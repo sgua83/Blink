@@ -2,12 +2,6 @@ module blink.windows.path;
 import blink.windows.system;
 import blink.windows.error;
 import blink.windows.path_core;
-import blink.sequence;
-
-const handle INVALID_HANDLE_VALUE=unsafe_handle(18446744073709551615u64);
-
-extern "C" handle CreateFileW(address path,u32 access,u32 sharing,address security,
-    u32 creation,u32 flags,handle template_file) on cpu from "KERNEL32.dll";
 
 result<bool,ExistsError> try_exists(address path) on cpu {
     return blink.windows.path_core::native_path_exists(path);
@@ -28,17 +22,17 @@ bool verbatim(address path) on cpu {
 }
 
 result<dataset<u16>,AbsoluteError> copy_verbatim(address path) on cpu {
-    dataset<u16> output=dataset<u16>(0);
-    usize cursor=address_bits(path);
-    while (true) {
-        u16 unit=unsafe_position<u16>(unsafe_address(cursor));
-        if (unit == u16(0)) { return Ok(output); }
-        match (push(output,unit)) {
-            Ok(next) { output=next; }
-            Err(failure) { return Err(AbsoluteError::LengthOverflow()); }
-        }
-        cursor+=2;
+    usize start=address_bits(path);
+    u32 units=0;
+    while (unsafe_position<u16>(unsafe_address(start+usize(units)*2u64)) != u16(0)) {
+        if (units==4294967295) { return Err(AbsoluteError::LengthOverflow()); }
+        units+=1;
     }
+    dataset<u16> output=dataset<u16>(units);
+    for (index in 0..units) {
+        output[index]=unsafe_position<u16>(unsafe_address(start+usize(index)*2u64));
+    }
+    return Ok(output);
 }
 
 result<dataset<u16>,AbsoluteError> absolute(address path) on cpu {

@@ -55,5 +55,6 @@
       "requires": [],
       "sourceRoot": "crates/blanguage/src"
     }
-  ]
+  ],
+  "sourceRoot": "Plugins/std/BMap/SDK"
 }

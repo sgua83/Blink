@@ -1,30 +1,13 @@
 module bootstrap.host_sdk;
-import blink.windows.directory;
+import blink.windows.memory;
 import blink.windows.error;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.system;
 import blink.windows.path_core;
 import blink.windows.process;
 import blink.windows.process_extended;
 import blink.windows.thread;
 import bootstrap.host_file;
-
-const handle INVALID_SEARCH = unsafe_handle(0xffffffffffffffffu64);
-const u32 ERROR_FILE_NOT_FOUND = 2;
-const u32 ERROR_NO_MORE_FILES = 18;
-const u32 FILE_ATTRIBUTE_DIRECTORY = 0x10;
-
-extern "C" handle FindFirstFileExW(address pattern, i32 information, write FindData data,
-    i32 search, address filter, u32 flags) on cpu
-    ensures initialized(data, returned != INVALID_SEARCH) from "KERNEL32.dll";
-
-extern "C" i32 RegGetValueW(handle key, address subkey, address value, u32 flags,
-    address type_output, address data, inout u32 size) on cpu from "ADVAPI32.dll";
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" i32 MultiByteToWideChar(u32 page, u32 flags, address input, i32 bytes,
-    address output, i32 capacity) on cpu from "KERNEL32.dll";
 
 BSdkOpen blink_sdk_failure(u32 status,u32 missing_root) on cpu {
     return BSdkOpen(BSdkInput(UnitSpan(address(),0u64),handle()),status,missing_root);
@@ -66,45 +49,7 @@ extern "C" void release_installed_blink_sdk(BSdkInput sdk) on cpu {
     release_host_wide(sdk.root.data);
 }
 
-const u32 UTF8 = 65001;
-const u32 REJECT_INVALID_UTF16 = 128;
-
-const handle HKEY_LOCAL_MACHINE = unsafe_handle(0xffffffff80000002u64);
-const u32 READ_64BIT_STRING = 0x10010002;
 const i32 ERROR_NOT_ENOUGH_MEMORY = i32(8);
-
-extern "C" HostWide read_sdk_root() on cpu {
-    let subkey = array<u16,48>(
-        u16(83), u16(79), u16(70), u16(84), u16(87), u16(65), u16(82), u16(69), u16(92), u16(77), u16(105), u16(99),
-        u16(114), u16(111), u16(115), u16(111), u16(102), u16(116), u16(92), u16(87), u16(105), u16(110), u16(100), u16(111),
-        u16(119), u16(115), u16(32), u16(75), u16(105), u16(116), u16(115), u16(92), u16(73), u16(110), u16(115), u16(116),
-        u16(97), u16(108), u16(108), u16(101), u16(100), u16(32), u16(82), u16(111), u16(111), u16(116), u16(115), u16(0)
-    );
-    let name = array<u16,11>(
-        u16(75), u16(105), u16(116), u16(115), u16(82), u16(111), u16(111), u16(116), u16(49), u16(48), u16(0)
-    );
-    address key_address = address_of(subkey[0]);
-    address name_address = address_of(name[0]);
-    u32 size = 0;
-    i32 status = RegGetValueW(HKEY_LOCAL_MACHINE, key_address, name_address, READ_64BIT_STRING,
-        address(), address(), size);
-    if (status != i32(0)) { return HostWide(address(), 0, 0, status); }
-
-    // RegGetValueW includes the terminator on success. Reserve its WCHAR
-    // even when the stored REG_SZ value omitted it.
-    size += 2;
-    handle heap = GetProcessHeap();
-    address path = HeapAlloc(heap, 0, usize(size));
-    if (address_bits(path) == 0) { return HostWide(address(), 0, 0, ERROR_NOT_ENOUGH_MEMORY); }
-
-    status = RegGetValueW(HKEY_LOCAL_MACHINE, key_address, name_address, READ_64BIT_STRING,
-        address(), path, size);
-    if (status != i32(0)) {
-        HeapFree(heap, 0, path);
-        return HostWide(address(), 0, 0, status);
-    }
-    return HostWide(path, 0, size / 2 - 1, i32(0));
-}
 
 extern "C" i32 release_host_wide(address data) on cpu {
     return HeapFree(GetProcessHeap(), 0, data);
@@ -112,135 +57,6 @@ extern "C" i32 release_host_wide(address data) on cpu {
 
 u32 wide_unit(address data, usize index) on cpu {
     return u32(unsafe_position<u16>(unsafe_address(address_bits(data) + index * 2u64)));
-}
-
-bool version_space(u32 unit) on cpu {
-    return (unit >= 0x9 && unit <= 0xd) || unit == 0x20 || unit == 0x85 || unit == 0xa0
-        || unit == 0x1680 || (unit >= 0x2000 && unit <= 0x200a) || unit == 0x2028
-        || unit == 0x2029 || unit == 0x202f || unit == 0x205f || unit == 0x3000;
-}
-
-extern "C" HostWide decode_host_text(address input, i32 bytes, HostText kind) on cpu {
-    u32 page = kind == HostText::LinkOutput ? 0 : 65001;
-    i32 capacity = MultiByteToWideChar(page, 8, input, bytes, address(), i32(0));
-    if (capacity == i32(0)) { return HostWide(address(), 0, 0, i32(GetLastError())); }
-
-    handle heap = GetProcessHeap();
-    address data = HeapAlloc(heap, 0, usize(capacity) * 2u64);
-    if (address_bits(data) == 0) { return HostWide(address(), 0, 0, ERROR_NOT_ENOUGH_MEMORY); }
-    i32 count = MultiByteToWideChar(page, 8, input, bytes, data, capacity);
-    if (count == i32(0)) {
-        i32 status = i32(GetLastError());
-        HeapFree(heap, 0, data);
-        return HostWide(address(), 0, 0, status);
-    }
-
-    u32 first = 0;
-    u32 end = u32(count);
-    if (kind == HostText::ToolVersion) {
-        while (first < end && version_space(wide_unit(data, usize(first)))) { first += 1; }
-        while (first < end && version_space(wide_unit(data, usize(end - 1)))) { end -= 1; }
-    } else if (kind == HostText::InstallationPath) {
-        while (end > 0) {
-            u32 unit = wide_unit(data, usize(end - 1));
-            if (unit != 13 && unit != 10) { break; }
-            end -= 1;
-        }
-    }
-    return HostWide(data, first, end - first, i32(0));
-}
-
-struct SdkVersionName {
-    address data;
-    usize units;
-};
-
-struct VersionPart {
-    u32 value;
-    usize next;
-    bool valid;
-};
-
-u32 version_unit(SdkVersionName name, usize index) on cpu {
-    return wide_unit(name.data, index);
-}
-
-VersionPart version_part(SdkVersionName name, usize start) on cpu {
-    usize index = start;
-    if (index < name.units && version_unit(name, index) == 43) { index += 1u64; }
-    usize first_digit = index;
-    u32 number = 0;
-    while (index < name.units) {
-        u32 unit = version_unit(name, index);
-        if (unit == 46) { break; }
-        if (unit < 48 || unit > 57) { return VersionPart(0, index, false); }
-        u32 digit = unit - 48;
-        if (number > (0xffffffff - digit) / 10) { return VersionPart(0, index, false); }
-        number = number * 10 + digit;
-        index += 1u64;
-    }
-    return VersionPart(number, index + 1u64, index != first_digit);
-}
-
-bool select_sdk_version(SdkVersionName name, SdkVersionName selected) on cpu {
-    usize index = 0u64;
-    usize selected_index = 0u64;
-    bool equal_prefix = selected.units != 0u64;
-    while (index <= name.units) {
-        VersionPart part = version_part(name, index);
-        if (!part.valid) { return false; }
-        if (equal_prefix && selected_index <= selected.units) {
-            VersionPart previous = version_part(selected, selected_index);
-            if (part.value < previous.value) { return false; }
-            equal_prefix = part.value == previous.value;
-            selected_index = previous.next;
-        } else {
-            equal_prefix = false;
-        }
-        index = part.next;
-    }
-    // For equal versions, the current directory entry replaces the previous one.
-    return !equal_prefix || selected_index > selected.units;
-}
-
-extern "C" SdkVersionResult find_sdk_version(address pattern, usize units, address selected) on cpu {
-    NativePath path = native_path(pattern, units, true);
-    if (path.status != 0) { return SdkVersionResult(0, path.status); }
-    FindData data;
-    // FindExInfoBasic omits the unused alternate filename.
-    handle search = FindFirstFileExW(path.name, i32(1), data, i32(0), address(), 0);
-    u32 open_status = search == INVALID_SEARCH ? GetLastError() : 0;
-    release_native_path(path);
-    if (search == INVALID_SEARCH) {
-        if (open_status == ERROR_FILE_NOT_FOUND) { return SdkVersionResult(0, 0); }
-        return SdkVersionResult(0, open_status);
-    }
-
-    usize selected_units = 0u64;
-    i32 more = i32(1);
-    while (more != i32(0)) {
-        if ((data.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            address name = address_of(data.name[0]);
-            SdkVersionName entry = SdkVersionName(name, 0u64);
-            while (version_unit(entry, entry.units) != 0) { entry.units += 1u64; }
-            if (select_sdk_version(entry, SdkVersionName(selected, selected_units))) {
-                usize index = 0u64;
-                while (index < entry.units) {
-                    address unit = unsafe_address(address_bits(selected) + index * 2u64);
-                    unsafe_position<u16>(unit) = u16(version_unit(entry, index));
-                    index += 1u64;
-                }
-                selected_units = entry.units;
-            }
-        }
-        more = FindNextFileW(search, data);
-    }
-    u32 status = GetLastError();
-    if (FindClose(search) == i32(0) && status == ERROR_NO_MORE_FILES) {
-        return SdkVersionResult(0, GetLastError());
-    }
-    if (status != ERROR_NO_MORE_FILES) { return SdkVersionResult(0, status); }
-    return SdkVersionResult(u32(selected_units), 0);
 }
 
 extern "C" i32 CreatePipe(inout handle read_end, inout handle write_end,
@@ -480,151 +296,7 @@ HostProcessExit finish_host_child(handle process) on cpu {
     CloseHandle(process);return HostProcessExit(exit_code,status);
 }
 
-UnitSpan empty_tool_path() on cpu { return UnitSpan(address(),0u64); }
-
-void release_tool_path(UnitSpan path) on cpu {
-    if(address_bits(path.data)!=0u64){release_host_wide(path.data);}
-}
-
 extern "C" UnitSpan join_tool_path(UnitSpan base,UnitSpan tail) on cpu {
     let path=join_owned_path(base,tail);
     return UnitSpan(path.name,path.units);
-}
-
-UnitSpan join_tool_literal<const N:u32>(UnitSpan base,read array<u8,N> tail) on cpu {
-    array<u16,N> units=array<u16,N>(u16(0));
-    for(index in 0..N){units[index]=u16(tail[index]);}
-    return join_tool_path(base,UnitSpan(address_of(units[0]),u64(N)));
-}
-
-UnitSpan decoded_units(HostWide text) on cpu {
-    return UnitSpan(unsafe_address(address_bits(text.data)+u64(text.first)*2u64),u64(text.units));
-}
-
-void release_tool_bytes(HostBytes bytes) on cpu {
-    if(address_bits(bytes.data)!=0u64){release_host_bytes(bytes.data);}
-}
-
-bool tool_path_has_nul(UnitSpan path) on cpu {
-    usize index=0u64;
-    while(index<path.length){
-        if(wide_unit(path.data,index)==0){return true;}
-        index+=1u64;
-    }
-    return false;
-}
-
-HostProcessOutput run_vswhere<const N:u32>(UnitSpan installer,read array<u8,N> arguments) on cpu {
-    array<u16,N> units=array<u16,N>(u16(0));
-    for(index in 0..N){
-        u8 byte=arguments[index];
-        units[index]=byte==u8(124) ? u16(0) : u16(byte);
-    }
-    return run_host_process(installer.data,installer.length,address_of(units[0]),u64(N));
-}
-
-void fail_tool_allocation(inout MsvcTools tools) on cpu {
-    tools.failure=MsvcDiscovery::System;
-    tools.status=u32(ERROR_NOT_ENOUGH_MEMORY);
-}
-
-void locate_vc_tools(UnitSpan installation,inout MsvcTools tools) on cpu {
-    UnitSpan file=join_tool_literal(installation,"VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt");
-    if(address_bits(file.data)==0u64){fail_tool_allocation(tools);return;}
-    if(tool_path_has_nul(file)){
-        release_tool_path(file);tools.failure=MsvcDiscovery::InvalidPath;return;
-    }
-    HostFileRead input=read_host_file(file.data,file.length);
-    release_tool_path(file);
-    if(input.open_status!=0){tools.failure=MsvcDiscovery::System;tools.status=input.open_status;return;}
-    HostBytes bytes=input.bytes;
-    if(bytes.error.kind!=0){
-        tools.output.stdout=bytes;tools.failure=MsvcDiscovery::FileRead;return;
-    }
-    if(bytes.length>2147483647u64){
-        release_tool_bytes(bytes);tools.failure=MsvcDiscovery::TextLength;return;
-    }
-    HostWide version=HostWide(address(),0,0,i32(0));
-    if(bytes.length!=0u64){version=decode_host_text(bytes.data,i32(bytes.length),HostText::ToolVersion);}
-    release_tool_bytes(bytes);
-    if(version.status!=i32(0)){
-        tools.failure=MsvcDiscovery::VersionText;tools.status=u32(version.status);return;
-    }
-    UnitSpan root=join_tool_literal(installation,"VC/Tools/MSVC");
-    UnitSpan vc=empty_tool_path();
-    if(address_bits(root.data)!=0u64){vc=join_tool_path(root,decoded_units(version));release_tool_path(root);}
-    if(address_bits(version.data)!=0u64){release_host_wide(version.data);}
-    if(address_bits(vc.data)==0u64){fail_tool_allocation(tools);return;}
-    tools.paths[0]=join_tool_literal(vc,"bin/Hostx64/x64/link.exe");
-    tools.paths[1]=join_tool_literal(vc,"lib/x64");
-    release_tool_path(vc);
-    if(address_bits(tools.paths[0].data)==0u64 || address_bits(tools.paths[1].data)==0u64){
-        fail_tool_allocation(tools);
-    }
-}
-
-void locate_sdk_libraries(inout MsvcTools tools) on cpu {
-    HostWide installed=read_sdk_root();
-    if(installed.status!=i32(0)){
-        tools.failure=MsvcDiscovery::SdkRoot;tools.status=u32(installed.status);return;
-    }
-    UnitSpan lib=join_tool_literal(decoded_units(installed),"Lib");
-    release_host_wide(installed.data);
-    if(address_bits(lib.data)==0u64){fail_tool_allocation(tools);return;}
-    UnitSpan pattern=join_tool_literal(lib,"*");
-    if(address_bits(pattern.data)==0u64){release_tool_path(lib);fail_tool_allocation(tools);return;}
-    if(tool_path_has_nul(pattern)){
-        release_tool_path(pattern);release_tool_path(lib);tools.failure=MsvcDiscovery::InvalidPath;return;
-    }
-    array<u16,260> version=array<u16,260>(u16(0));
-    SdkVersionResult selected=find_sdk_version(pattern.data,pattern.length,address_of(version[0]));
-    release_tool_path(pattern);
-    if(selected.status!=0 || selected.units==0){
-        release_tool_path(lib);
-        tools.failure=selected.status!=0 ? MsvcDiscovery::System : MsvcDiscovery::MissingSdk;
-        tools.status=selected.status;
-        return;
-    }
-    UnitSpan sdk=join_tool_path(lib,UnitSpan(address_of(version[0]),u64(selected.units)));
-    release_tool_path(lib);
-    if(address_bits(sdk.data)==0u64){fail_tool_allocation(tools);return;}
-    tools.paths[2]=join_tool_literal(sdk,"um/x64");
-    tools.paths[3]=join_tool_literal(sdk,"ucrt/x64");
-    release_tool_path(sdk);
-    if(address_bits(tools.paths[2].data)==0u64 || address_bits(tools.paths[3].data)==0u64){
-        fail_tool_allocation(tools);
-    }
-}
-
-extern "C" MsvcTools discover_msvc_tools(UnitSpan program_files) on cpu {
-    HostBytes empty=HostBytes(address(),0u64,HostReadError(0,0));
-    MsvcTools tools=MsvcTools(array<UnitSpan,4>(empty_tool_path()),HostProcessOutput(empty,empty,0,0),MsvcDiscovery::Found,0);
-    UnitSpan installer=join_tool_literal(program_files,"Microsoft Visual Studio/Installer/vswhere.exe");
-    if(address_bits(installer.data)==0u64){fail_tool_allocation(tools);return tools;}
-    HostProcessOutput process=run_vswhere(installer,
-        "-utf8|-latest|-products|*|-requires|Microsoft.VisualStudio.Component.VC.Tools.x86.x64|-property|installationPath|");
-    release_tool_path(installer);
-    if(process.status!=0 || process.exit_code!=0 || process.stdout.error.kind!=0 || process.stderr.error.kind!=0){
-        tools.failure=MsvcDiscovery::Locator;tools.output=process;return tools;
-    }
-    if(process.stdout.length>2147483647u64){
-        release_tool_bytes(process.stdout);release_tool_bytes(process.stderr);
-        tools.failure=MsvcDiscovery::TextLength;return tools;
-    }
-    if(process.stdout.length==0u64){
-        release_tool_bytes(process.stdout);release_tool_bytes(process.stderr);
-        tools.failure=MsvcDiscovery::MissingTools;return tools;
-    }
-    HostWide installation=decode_host_text(process.stdout.data,i32(process.stdout.length),HostText::InstallationPath);
-    release_tool_bytes(process.stdout);release_tool_bytes(process.stderr);
-    if(installation.status!=i32(0)){
-        tools.failure=MsvcDiscovery::System;tools.status=u32(installation.status);return tools;
-    }
-    if(installation.units==0){
-        release_host_wide(installation.data);tools.failure=MsvcDiscovery::MissingTools;return tools;
-    }
-    locate_vc_tools(decoded_units(installation),tools);
-    release_host_wide(installation.data);
-    if(tools.failure==MsvcDiscovery::Found){locate_sdk_libraries(tools);}
-    return tools;
 }

@@ -1,7 +1,7 @@
 module blink.windows.path_core;
 import blink.windows.memory;
 import blink.windows.error;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.system;
 
 u16 unit(UnitSpan path,u64 index) on cpu {
@@ -763,42 +763,16 @@ extern "C" u32 create_output_directories(address path,usize units) on cpu {
     }
 }
 
-result<void,FileChangeError> change_file(address path,i32 information_class,
-    address information,u32 bytes,u32 flags) on cpu {
-    handle file=CreateFileW(path,65536,7,address(),3,flags,handle());
-    if (file == INVALID_HANDLE_VALUE) {
-        return Err(FileChangeError::Open(GetLastError()));
-    }
-    i32 applied=SetFileInformationByHandle(file,information_class,information,bytes);
-    u32 apply_error=0;
-    if (applied == 0) { apply_error=GetLastError(); }
-    i32 closed=CloseHandle(file);
-    u32 close_error=0;
-    if (closed == 0) { close_error=GetLastError(); }
-    if (applied == 0) {
-        if (closed == 0) {
-            return Err(FileChangeError::ApplyAndClose(FileApplyCloseError(
-                apply_error,CloseError(file,close_error))));
-        }
-        return Err(FileChangeError::Apply(apply_error));
-    }
-    if (closed == 0) { return Err(FileChangeError::Close(CloseError(file,close_error))); }
-    return Ok();
-}
-
-
-struct RenameInformation { address data; u32 bytes; };
-
-result<RenameInformation,RenameError> rename_information(UnitSpan target,bool replace_existing) on cpu {
+result<RenameInformation,RenameInformationError> rename_information(UnitSpan target,bool replace_existing) on cpu {
     // FILE_RENAME_INFO has a 20-byte name offset on Windows x64.
     u64 name_bytes=target.length*2u64;
     u64 bytes=(name_bytes+29u64)&(0u64-8u64);
-    if (bytes>4294967295u64) { return Err(RenameError::LengthOverflow()); }
+    if (bytes>4294967295u64) { return Err(RenameInformationError::LengthOverflow()); }
 
     handle heap=GetProcessHeap();
     address information=HeapAlloc(heap,8,bytes);
     if (address_bits(information)==0u64) {
-        return Err(RenameError::Change(FileChangeError::Apply(ERROR_NOT_ENOUGH_MEMORY)));
+        return Err(RenameInformationError::Allocation());
     }
     // An existing output can use POSIX replacement of its directory entry.
     unsafe_position<u32>(information)=replace_existing ? 3 : 0;
@@ -809,7 +783,7 @@ result<RenameInformation,RenameError> rename_information(UnitSpan target,bool re
         u16 current=unit(target,index);
         if (current==u16(0)) {
             HeapFree(heap,0,information);
-            return Err(RenameError::Nul(u32(index)));
+            return Err(RenameInformationError::Nul(u32(index)));
         }
         put(name,index,current);
         index+=1u64;
@@ -817,21 +791,22 @@ result<RenameInformation,RenameError> rename_information(UnitSpan target,bool re
     return Ok(RenameInformation(information,u32(bytes)));
 }
 
-result<void,RenameError> rename_open_file(handle file,UnitSpan target,bool replace_existing) on cpu {
-    let information=try(rename_information(target,replace_existing));
-    i32 applied=SetFileInformationByHandle(file,i32(22),information.data,information.bytes);
-    u32 status=applied==i32(0) ? GetLastError() : 0;
-    HeapFree(GetProcessHeap(),0,information.data);
-    if (applied==i32(0)) { return Err(RenameError::Change(FileChangeError::Apply(status))); }
-    return Ok();
-}
+const u32 ERROR_INVALID_NAME=123;
 
-result<void,RenameError> rename_path(address source,UnitSpan target,bool replace_existing) on cpu {
-    let information=try(rename_information(target,replace_existing));
-    result<void,FileChangeError> outcome=change_file(source,i32(22),information.data,information.bytes,35651584);
-    HeapFree(GetProcessHeap(),0,information.data);
-    match (outcome) {
-        Ok() { return Ok(); }
-        Err(error) { return Err(RenameError::Change(error)); }
+u32 rename_open_file(handle file,UnitSpan target,bool replace_existing) on cpu {
+    match (rename_information(target,replace_existing)) {
+        Ok(information) {
+            i32 applied=SetFileInformationByHandle(file,i32(22),information.data,information.bytes);
+            u32 status=applied==i32(0) ? GetLastError() : 0;
+            HeapFree(GetProcessHeap(),0,information.data);
+            return status;
+        }
+        Err(error) {
+            match (error) {
+                LengthOverflow() { return ERROR_FILENAME_EXCED_RANGE; }
+                Allocation() { return ERROR_NOT_ENOUGH_MEMORY; }
+                Nul(index) { return ERROR_INVALID_NAME; }
+            }
+        }
     }
 }

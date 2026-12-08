@@ -1,6 +1,5 @@
 module blink.windows.path_core;
 import blink.windows.path;
-import blink.windows.file;
 
 // Synchronous borrowed UTF16. The caller keeps all input, scratch and output
 // storage alive through preparation and encoding; no address is retained.
@@ -65,7 +64,11 @@ extern "C" i32 output_name_order(UnitSpan left,UnitSpan right,u32 case_sensitive
 result<void,DirectoryError> directory_tree(address path,usize units,bool prefer_verbatim) on cpu;
 extern "C" u32 create_output_directories(address path,usize units) on cpu;
 
-result<void,FileChangeError> change_file(address path,i32 information_class,
-    address information,u32 bytes,u32 flags) on cpu;
-result<void,RenameError> rename_path(address source,UnitSpan target,bool replace_existing) on cpu;
-result<void,RenameError> rename_open_file(handle file,UnitSpan target,bool replace_existing) on cpu;
+struct RenameInformation { address data; u32 bytes; };
+enum RenameInformationError : u32 {
+    LengthOverflow = 1;
+    Allocation = 2;
+    Nul(u32) = 3;
+};
+result<RenameInformation,RenameInformationError> rename_information(UnitSpan target,bool replace_existing) on cpu;
+u32 rename_open_file(handle file,UnitSpan target,bool replace_existing) on cpu;

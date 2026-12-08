@@ -1,6 +1,6 @@
 # C、C++ 与 Rust 集成
 
-正式发行工具与源码SDK由GitHub Releases的Windows x64原生自解压EXE交付，双击或运维--quiet安装到%ProgramFiles%/Blink，并自动配置系统PATH；安装版读取该SDK，编译临时单元及框架输出写当前工程target。普通源码SDK构建仍沿原源码根与原target，BLEngine现有相邻源码依赖不变。安装步骤见[快速入门](GettingStarted.md)。当前框架静态目标编译仍使用Rust MSVC／Windows构建工具；源码SDK不是运行生成应用的前置。
+正式发行工具与源码SDK由GitHub Releases的Windows x64原生自解压EXE交付，双击或运维--quiet安装到%ProgramFiles%/Blink，并自动配置系统PATH；安装版附带编译器、独立链接器、运行插件与源码 SDK。普通源码SDK构建仍沿原源码根与原target，BLEngine现有相邻源码依赖不变。安装步骤见[快速入门](GettingStarted.md)。研发构建工具和运行插件时使用 Rust MSVC 与 Windows 构建工具。
 
 C++ 与 Rust 都是 Blink 的正式宿主。C/C++ 可直接链接 blink 生成的 DLL；Rust 可使用同一 DLL 的安全包装器，也可继续使用 blanguage、blcompute 原生 crate。原生 Rust 的编译、CPU 执行、GPU 驻留、异步提交和所有权接口不经过 C ABI，继续作为正式 SDK 提供。
 
@@ -83,16 +83,15 @@ CPU并行范围、延续及集合内核的已知局部帧尚未进入本报告�
 
 原生重定位的完整补丁字节必须落在它原所属节的实际载荷内；导入对象时即按原机器种类交接这份范围，多个节合并后的较大缓冲不能使原越界偏移变成合法。最终PE和原始CPU映像继续按同一种类与字节规则应用重定位，真实外部对象、原范围与最终存储各自保持；这不改变合法obj／lib、系统ABI或既有输出格式。
 
-当前目标为 Windows x64。使用源码 SDK，在 Visual Studio x64 Developer PowerShell 中构建 Blink，再执行：
+在仓库根目录打开 Windows x64 Developer PowerShell，使用同一套安装版工具编译并链接样例。
 
 ```powershell
-cargo build --workspace --release
-.\target\release\bc.exe -c `
+bc -c `
     sample\lessons\map.b `
     -o target\interop\map.obj `
     -I sample `
     --program scale
-.\target\release\blink.exe `
+blink `
     target\interop\map.obj `
     -o target\interop\map.dll
 ```
@@ -110,13 +109,11 @@ B 的源码接口 map.h 和生成的 C 头文件 map.abi.h 是不同文件。导
 
 固定长度的 `COUNT` 常量与 C 头文件保护宏保留名称的原大小写身份：小写 `a` 至 `y` 写成对应大写，数字保持；小写 `z`、原大写字母及下划线写成 `Z` 加原 ASCII 字节的两位大写十六进制。`a`／`A` 因而分别编码为 `A`／`Z41`，`z41`／`Z41` 为 `Z7A41`／`Z5A41`，`input_data` 为 `INPUTZ5FDATA`。Rust 使用 `<编码参数名>_COUNT`，C 使用 `<编码导出前缀>_<编码参数名>_COUNT`；保护宏使用同一前缀编码。按实际生成接口读取常量，不将不同参数或库的大小写折叠；原 `fractal`／`pixels` 仍生成 `FRACTAL_PIXELS_COUNT` 和 `PIXELS_COUNT`。C 导出符号、类型及参数名称保留原规则，实际数据布局与调用协议保持。
 
-bc 在构建时完成 B 的模块、类型、访问权限、阶段及入口检查，并用自研后端生成全部 CPU 机器码与 SPIR-V，包括集合尾部、扫描传播、排序和间接启动入口。DLL携带最终代码、重定位和执行布局，与应用包装共用resource编译映像编码；生成Rust包装只嵌入同一入口的映像字节，不重建类型／阶段对象源码。恢复映像保持原ProgramImage<P>入口类别及实际ABI，解码错误交回原FFI错误结果，不改变执行或资源所有者；不内嵌值IR。create 只装载 CPU 代码或 Vulkan pipeline；CPU 的机器码生成已移到构建时，GPU 驱动仍负责接收 SPIR-V 并建立实际管线。声明 on cpu／on gpu 的入口只生成对应后端，on compute 生成两端，无法编译的目标明确失败。
+bc 在构建时完成 B 的模块、类型、访问权限、阶段及入口检查，并用自研后端生成全部 CPU 机器码与 SPIR-V，包括集合尾部、扫描传播、排序和间接启动入口。DLL携带最终代码、重定位和执行布局，与应用包装共用resource编译映像编码；生成的 C++ 和 Rust 宿主绑定使用 DLL 的同一份公开 ABI。恢复映像保持原ProgramImage<P>入口类别及实际ABI，解码错误交回原FFI错误结果，不改变执行或资源所有者；不内嵌值IR。create 只装载 CPU 代码或 Vulkan pipeline；CPU 的机器码生成已移到构建时，GPU 驱动仍负责接收 SPIR-V 并建立实际管线。声明 on cpu／on gpu 的入口只生成对应后端，on compute 生成两端，无法编译的目标明确失败。
 
-编译阶段由bc的原模块唯一持有类型／program资源目录，统一收敛后按值移交原应用／模块产物；普通函数Context只持有自身Frame参数寄存器，不跨声明或域构建搬运目录。bc生成B算法原生代码，并使用Rust工具链把既有执行框架和C ABI编译成静态目标库，随COFF目标文件保存。 COFF写出从原对象节及元数据、可选构建记录、运行库归档的借用描述直接形成最终C ABI节视图，按既有顺序交给同一B布局／编码器；载荷和辅助表仍由原对象／本次编码调用持有到同步写完，不另复制附加节或完整节描述列表。单独原生COFF共用同一写出入口而无这些附加节，真实符号、重定位、展开及元数据协议保持。链接阶段由 blink 读取目标文件，调用 MSVC 本机链接器生成 DLL，不调用 bc、Cargo 或 rustc，也不需要 B 源码。编译使用源码 SDK 与 Rust 工具链，链接使用 Visual Studio C++ 工具和 Windows SDK；消费已生成 DLL 的 C/C++ 项目无需安装 Rust、Blink 编译器或 Blink 源码。C 导出及生成的 C++／Rust 调用签名保持。Rust SDK 提供整程序编译映像与装载入口，数据创建接口消费只读的 ProgramInterface；已装载程序的 program() 返回不含 IR 的 ExecutionPlan，数据布局消费者使用该接口。
+编译器从实际程序声明、合同和目标生成机器码、资源布局和 Windows x64 调用入口。位于原生 COFF 中间目标中的代码、符号、重定位、展开信息和接口材料由编译器交付。独立链接器消费这些中间目标以及声明的库，调用 Windows 原生链接工具生成 DLL，并写出与 DLL 对应的宿主接口。C/C++ 与 Rust 宿主共享生成的调用签名。Rust SDK 的数据创建仍消费只读的 ProgramInterface，已装载程序的 program() 返回 ExecutionPlan。
 
-编译期根包装通过Cargo清单直接引用原SDK中实际需要的blanguage／blcompute包，关闭默认compiler功能；这条运行依赖不装入源码前端和对象／链接工具。运行库与包装在一次Cargo依赖图中编译，使用原target/dll及既有Release包装配置（优化级别3、lto=false、单代码生成单元、panic=abort），不单独先构建完整SDK或手工选择顶层rlib。完整源码SDK和工具的默认compiler功能、正式thin LTO配置及公开Rust编译接口保持。实际依赖由Cargo管理，首次运行角色的真实输入变化会编译必要SDK，后续新包装复用同一运行依赖产物；生成单元清理不删除这些共享产物。
-
-公开 ABI 前缀只决定外部接口，不再作为编译暂存静态库的身份。同一 SDK 中两个相同前缀的编译各自消费本编译单元的私有库，目标文件归档后清除该单元的生成源码与 Cargo package 产物，共享框架依赖缓存保留。应用编译同样沿此路径，不再为私有 Cargo 库单独计算源码散列前缀；应用执行 DLL 的既有内容身份继续由链接器使用。编译失败如实返回并结束暂存生命周期，链接和最终 DLL 无需保留这些临时产物。
+工具链发行在插件目录交付预编译的 BRuntime 及其功能宿主归档。算法和应用中间目标携带实际根运行库引用。链接器从同一次 SDK 安装的 `Plugins/runtime/BRuntime/plugin.blplugin` 解析运行归档、功能依赖和系统链接输入。已生成的 DLL 按本节部署条件运行。
 
 需要从原生入口构建缓存单独交付计算映像时，可用`blink --image <entry.blbi> -o <deployment.blri>`或Rust `build::execution_image`取得原BLRI image字节，原BLBI构建记录与缓存保持。原运行SDK关闭compiler功能后，通过resource::from_compiler_output及原CpuTemplate／GpuTemplate装入，CPU／GPU代码、展开、布局与真实条件合同不变；不把原构建身份作为运行前置，也不把移除身份解释为取消prefix等前提。这是原执行映像交接，区别于COFF链接生成EXE／算法DLL及其C ABI工厂。compiler SDK可在原生成结果显式导出独立CPU范围材料，装入后按同代码恢复到原映像；bc code可在无源码时查询，运行角色不消费材料，详见[保存／恢复范围](BLanguage.md#保存和恢复可选cpu范围材料)。符号裁剪和正式安装仍沿原职责。完整接口与输出所有权见[部署执行映像](BLanguage.md#构建记录与可部署执行映像)。 原COFF可由`bc code --object`或`object::code_facts`直接查询物理节、符号／辅助记录、重定位及.pdata已有代码范围，不读源码或装入代码；原Object可显式捕获独立COFF范围材料，`--observations <ranges.blcf>`及object::code_facts_with_observations匹配后查询完整生成分区；无材料仍明确未分类，最终PE／内嵌归档分别交付，见[COFF查询](BLanguage.md#已保存coff的物理结构与代码查询)。 加--source-range start:end或用object::source_facts，可按原物理节的字节半开范围反查全部相交来源，直接借用既有材料，不反汇编；null与已采集无命中的空列表分开，无命中不推断已消除。原BLBI／BLRI的code入口也接受--source-range start:end，SDK使用build::source_facts／image_source_facts或NativeCode／ProgramImage::source_json；沿原阶段、延续、函数及资源结构保留每个代码映像的字节零，缺少CPU材料为null，ModuleCode来源未采集与GPU来源不支持分别标明。源码正查仍待实现，详见[CPU映像来源查询](BLanguage.md#cpu映像机器区间反查原来源)及[COFF区间查询](BLanguage.md#coff机器区间反查原来源)。
 
@@ -446,24 +443,24 @@ CPU范围中的普通B调用及范围局部值共同使用本次RangeEntry的私
 根运行库唯一创建、解释和销毁Frame；外部C／C++／Rust及非根模块只交接不透明指针。以下是BLRI51的实际Windows x64资源入口，区别于生成算法DLL自身的create／run／destroy接口。该ABI身份同时涵盖执行映像中CPU主函数末端与展开字节的编码；共同Frame入口使用下列C签名。CPU算法范围另沿原RangeEntry统一交接五参数及同一运行库的拥有错误指针，算法输出（包括计数）写第五参数；完整签名和完成语义见语言规范同节。类型与程序编号来自本次已编译模块工厂及实际绑定，不能按另一映像猜测；Binding和Value完整标签／布局见[已编译模块的资源ABI](BLanguage.md#已编译模块的资源abi)。
 
 ```c
-typedef struct BlinkFrame Frame;
-typedef struct BlinkError BlinkError;
-typedef void (*BlinkErrorReceiver)(void *context,const uint8_t *data,size_t bytes);
-typedef struct {uint32_t handle;uint32_t offset;} BlinkDatasetBinding;
-typedef struct {uint32_t kind;uint64_t bits;} BlinkValue;
-typedef struct {uint32_t *address;size_t stride;} BlinkBufferAddress;
-Frame *blink_create(BlinkErrorReceiver on_error,void *context);
-BlinkError *blink_allocate(uint32_t *output,Frame *frame,uint32_t ty,uint32_t count);
-BlinkError *blink_resize(uint32_t *output,Frame *frame,uint32_t handle,uint32_t count,const uint32_t *fill);
-BlinkError *blink_run(Frame *frame,uint32_t program,const BlinkDatasetBinding *data,
-                      const BlinkValue *values,const BlinkBufferAddress *const *textures);
-BlinkError *blink_upload(Frame *frame,uint32_t handle);
-BlinkError *blink_download(Frame *frame,uint32_t handle);
+typedef struct BFrame Frame;
+typedef struct BError BError;
+typedef void (*BErrorReceiver)(void *context,const uint8_t *data,size_t bytes);
+typedef struct {uint32_t handle;uint32_t offset;} BDatasetBinding;
+typedef struct {uint32_t kind;uint64_t bits;} BValue;
+typedef struct {uint32_t *address;size_t stride;} BBufferAddress;
+Frame *blink_create(BErrorReceiver on_error,void *context);
+BError *blink_allocate(uint32_t *output,Frame *frame,uint32_t ty,uint32_t count);
+BError *blink_resize(uint32_t *output,Frame *frame,uint32_t handle,uint32_t count,const uint32_t *fill);
+BError *blink_run(Frame *frame,uint32_t program,const BDatasetBinding *data,
+                      const BValue *values,const BBufferAddress *const *textures);
+BError *blink_upload(Frame *frame,uint32_t handle);
+BError *blink_download(Frame *frame,uint32_t handle);
 uint32_t *blink_address(Frame *frame,uint32_t handle,uint64_t byte_offset,
                         uint32_t write_bytes,uint64_t stride,uint32_t count);
-const uint8_t *blink_error_message(const BlinkError *error,size_t *bytes);
-void blink_error_destroy(BlinkError *error);
-BlinkError *blink_error_join(BlinkError *primary,BlinkError *secondary);
+const uint8_t *blink_error_message(const BError *error,size_t *bytes);
+void blink_error_destroy(BError *error);
+BError *blink_error_join(BError *primary,BError *secondary);
 uint64_t blink_storage_address(Frame *frame,uint32_t handle);
 void blink_release(Frame *frame,uint32_t handle);
 void blink_destroy(Frame *frame);
@@ -483,7 +480,7 @@ blink_storage_address在调用期间借用原Frame，直接返回当前有效槽
 
 ## CPU拥有dataset的显式变长
 
-源语言语义以[语言规范同名章节](BLanguage.md#cpu拥有dataset的显式变长)为准。资源C入口为`BlinkError *blink_resize(uint32_t *output,Frame *frame,uint32_t handle,uint32_t count,const uint32_t *fill)`；成功返回NULL并写入同一Frame的实际句柄，错误返回唯一拥有错误且不写output。文本借用与销毁见[共同Frame C ABI](#共同frame-c-abi的错误与所有权)。fill在本次同步调用内按Ty实际声明布局借用完整普通值，不含拥有资源或view；运行库只读取声明分量，不读取填充。调用者拥有可调整的CPU存储，先结束真实地址／view／位置消费者；原生可信入口不替调用者验证任意外部指针。
+源语言语义以[语言规范同名章节](BLanguage.md#cpu拥有dataset的显式变长)为准。资源C入口为`BError *blink_resize(uint32_t *output,Frame *frame,uint32_t handle,uint32_t count,const uint32_t *fill)`；成功返回NULL并写入同一Frame的实际句柄，错误返回唯一拥有错误且不写output。文本借用与销毁见[共同Frame C ABI](#共同frame-c-abi的错误与所有权)。fill在本次同步调用内按Ty实际声明布局借用完整普通值，不含拥有资源或view；运行库只读取声明分量，不读取填充。调用者拥有可调整的CPU存储，先结束真实地址／view／位置消费者；原生可信入口不替调用者验证任意外部指针。
 
 非根模块通过同一不透明Frame调用共同入口，不移动Rust私有容器或解释Frame。B模块的动态拥有元素及set实例沿已编译合同、实际资源和共同Frame入口交接；普通C值接口不因此接收B拥有dataset，address值不代替指向位置访问。一般多元素分析、异步和完整版本迁移的剩余范围继续按Issues记录。
 

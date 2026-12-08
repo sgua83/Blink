@@ -23,5 +23,6 @@ PluginArtifact next_artifact<const K:u32,const T:u32>(JsonText text,JsonValue ar
     read array<u8,K> kind,read array<u8,T> target) on cpu;
 result<PluginArtifact,ManifestError> select_artifact<const K:u32,const T:u32>(JsonText text,PluginDescription package,
     read array<u8,K> kind,read array<u8,T> target) on cpu;
+result<PluginArtifact,ManifestError> select_native_host_archive(JsonText text,PluginDescription package) on cpu;
 bool valid_name(UnitSpan units) on cpu;
 bool valid_version(UnitSpan units) on cpu;

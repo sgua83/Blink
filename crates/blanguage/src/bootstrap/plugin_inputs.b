@@ -23,7 +23,6 @@ struct ModulePackageRow {
 };
 
 const array<u16,3> ARCHIVE_EXTENSION=array<u16,3>(u16(108),u16(105),u16(98));
-const array<u16,3> REPORT_EXTENSION=array<u16,3>(u16(116),u16(120),u16(116));
 
 extern "C" i32 order_package_path(address key,address value) on cpu {
     let wanted=unsafe_position<UnitSpan>(key);
@@ -159,50 +158,4 @@ extern "C" void close_module_inputs(address packages) on cpu {
         release_native_path(unsafe_position<ModulePackage>(row).package.directory);
     }
     fact_tree_clear(packages);
-}
-
-result<NativePath,PluginError> bind_runtime_file(read OpenPlugin package,PluginArtifact artifact,
-    read array<u16,3> extension) on cpu {
-    try(bind_plugin_artifact(package,artifact));
-    return plugin_artifact_path(package,artifact,extension);
-}
-
-result<void,PluginError> visit_runtime_inputs(read OpenPlugin package,address context,
-    cfn<void,address,UnitSpan,UnitSpan> inputs) on cpu requires nonzero(inputs) {
-    let archive_declaration=try(runtime_declaration(select_artifact(package.text,package.description,"native-runtime","windows-x64")));
-    let report_declaration=try(runtime_declaration(select_artifact(package.text,package.description,"system-link-inputs","windows-x64")));
-    let archive=try(bind_runtime_file(package,archive_declaration,ARCHIVE_EXTENSION));
-    match (bind_runtime_file(package,report_declaration,REPORT_EXTENSION)) {
-        Err(error) { release_native_path(archive); return Err(error); }
-        Ok(report) {
-            inputs(context,native_span(archive),native_span(report));
-            release_native_path(report);
-            release_native_path(archive);
-            return Ok();
-        }
-    }
-}
-
-result<PluginArtifact,PluginError> runtime_declaration(result<PluginArtifact,ManifestError> selected) on cpu {
-    match (selected) {
-        Ok(artifact) { return Ok(artifact); }
-        Err(error) { return Err(PluginError::Description(error)); }
-    }
-}
-
-extern "C" PluginInputIssue resolve_runtime_inputs(UnitSpan root,address context,
-    cfn<void,address,UnitSpan,UnitSpan> inputs) on cpu requires nonzero(inputs) {
-    let manifest=join_ascii(root,"Plugins\\runtime\\BRuntime\\plugin.blplugin");
-    if (manifest.status!=0) { return PluginInputIssue(1,manifest.status); }
-    match (open_plugin_file(manifest)) {
-        Err(error) { return describe_plugin_error(error); }
-        Ok(package) {
-            let result=visit_runtime_inputs(package,context,inputs);
-            close_plugin(package);
-            match (result) {
-                Err(error) { return describe_plugin_error(error); }
-                Ok() { return PluginInputIssue(0,0); }
-            }
-        }
-    }
 }

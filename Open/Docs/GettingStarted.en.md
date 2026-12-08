@@ -18,7 +18,7 @@ blink --version
 
 Commands below use the installed tool names directly. An existing terminal may retain its old environment; close it and open a new one.
 
-The parallel programs and compute DLLs below also need [Rust stable MSVC](https://rust-lang.org/tools/install) and [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the x64 C++ tools and Windows SDK. Run those commands in **x64 Developer PowerShell**. These are build dependencies of the current runtime framework; you do not need to write Rust. Running a built application does not require these build tools.
+The parallel programs and compute DLLs below use the x64 C++ tools and Windows SDK from [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/). Build in **x64 Developer PowerShell**. Install [Rust stable MSVC](https://rust-lang.org/tools/install) when building a Rust host or building Blink from source.
 
 ### Write a program
 
@@ -194,7 +194,7 @@ Set-Location Blink-main
 cargo build --workspace --release
 ```
 
-Use `target/release/bc.exe` and `target/release/blink.exe` explicitly when working on development binaries. Source builds use the installed seed by default; `BLINK_BOOTSTRAP_SDK` selects an independent previous SDK. Keep that seed available until compilation completes. `main` may be ahead of the installed release; check [VERSION](../../VERSION) and use sources matching your tools.
+Cargo builds the development compiler at `target/release/bc.exe` and runner at `target/release/brun.exe`. The complete SDK release assembles the linker launcher, BLinker.dll, and the runtime plugins. The examples above use bc and blink from the same installed SDK. Source builds use the installed seed by default; `BLINK_BOOTSTRAP_SDK` selects an independent previous SDK. Keep that seed available until compilation completes. `main` may be ahead of the installed release; check [VERSION](../../VERSION) and use sources matching your tools.
 
 ## Capabilities and direction
 

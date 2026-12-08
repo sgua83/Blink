@@ -6,7 +6,7 @@ license = "MIT"
 
 [lib]
 name = "blinklinker"
-crate-type = ["cdylib"]
+crate-type = ["staticlib"]
 
 [dependencies]
 blanguage = { path = "../blanguage", default-features = false, features = ["linker"] }

@@ -1,7 +1,7 @@
 module installer_files;
 import blink.windows.directory;
 import blink.windows.error;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.system;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";

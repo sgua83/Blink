@@ -35,6 +35,10 @@
           "version": "1.0"
         },
         {
+          "name": "BVulkanPresentation",
+          "version": "1.0"
+        },
+        {
           "name": "BTime",
           "version": "1.0"
         },
@@ -53,6 +57,9 @@
         {
           "name": "BFileIO",
           "version": "1.0"
+        },
+        {
+          "name": "BFileSystem"
         },
         {
           "name": "BText",
@@ -108,6 +115,14 @@
         },
         {
           "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        },
+        {
+          "name": "BVulkanAcceleration",
           "version": "1.0"
         }
       ]

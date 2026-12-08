@@ -1,0 +1,75 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BVulkanSubmission",
+  "author": "Blink",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BVulkanSubmission.lib",
+      "requires": [
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
+          "name": "BVulkanPipeline",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "blink/windows/vulkan_commands.b",
+          "object": "blink_compiler_vulkan_commands.obj"
+        },
+        {
+          "source": "blink/windows/vulkan_fence.b",
+          "object": "blink_compiler_vulkan_fence.obj"
+        },
+        {
+          "source": "blink/windows/vulkan_query.b",
+          "object": "blink_compiler_vulkan_query.obj"
+        },
+        {
+          "source": "blink/windows/gpu_dependencies.b",
+          "object": "blink_compiler_gpu_dependencies.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BVulkanSubmission-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BVulkanSubmission.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/vulkan_commands.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/vulkan_fence.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/vulkan_query.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/gpu_dependencies.h",
+      "requires": []
+    }
+  ]
+}

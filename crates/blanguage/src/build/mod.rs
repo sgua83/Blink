@@ -2065,7 +2065,7 @@ fn entry_backend(target: Target) -> Result<&'static str> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.build_digest::entry_image_name"]
+    #[link_name = "bootstrap.object_read::entry_image_name"]
     fn entry_image_name(source: ByteField, root: ByteField, entry: ByteField, target: ByteField,
         output: *mut u8);
 }

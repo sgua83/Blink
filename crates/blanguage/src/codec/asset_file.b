@@ -1,5 +1,5 @@
 module codec.asset_file;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.path_core;
 import blink.windows.system;
 import blink.windows.error;

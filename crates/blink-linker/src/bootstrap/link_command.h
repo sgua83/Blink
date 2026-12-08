@@ -3,6 +3,17 @@ import bootstrap.export_output;
 import bootstrap.artifact_encoding;
 import bootstrap.plugin_paths;
 
+struct ImageExportPath { OutputDirectory native_path; EncodedBytes name; bool text; };
+struct ImageExportResult {
+    u32 open_status;
+    u32 read_kind;
+    u32 read_code;
+    u32 envelope_status;
+    OutputIo write;
+    u32 assembly_status;
+};
+struct AssembledImage { EncodedBytes image; u32 status; };
+
 // The command owns the path encodings through every synchronous host call.
 struct LinkCommandHost {
     address context;

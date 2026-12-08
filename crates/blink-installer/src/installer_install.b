@@ -1,6 +1,6 @@
 module installer_install;
 import blink.windows.error;
-import blink.windows.file;
+import blink.windows.file_native;
 import blink.windows.process;
 import blink.windows.system;
 import bootstrap.host_file;

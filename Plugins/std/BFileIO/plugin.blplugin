@@ -11,6 +11,9 @@
       "path": "Binaries/windows-x64/BFileIO.lib",
       "requires": [
         {
+          "name": "BFileSystem"
+        },
+        {
           "name": "BMemory"
         },
         {
@@ -22,30 +25,17 @@
         {
           "name": "BSystem",
           "version": "1.0"
-        },
-        {
-          "name": "BTime",
-          "version": "1.0"
         }
       ],
       "inputs": [
         {
-          "source": "blink/windows/path_core.b",
-          "object": "blink_compiler_path_core.obj"
-        },
-        {
-          "source": "blink/windows/file.b"
-        },
-        {
-          "source": "blink/windows/path.b"
+          "source": "blink/windows/file.b",
+          "sourceRoot": "Plugins/std/BFileIO/SDK"
         },
         {
           "source": "codec/asset_file.b",
           "sourceRoot": "crates/blanguage/src",
           "object": "blink_compiler_asset_file.obj"
-        },
-        {
-          "source": "blink/windows/directory.h"
         },
         {
           "source": "bootstrap/host_file.b",
@@ -67,20 +57,11 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/blink/windows/file.h",
+      "sourceRoot": "Plugins/std/BFileIO/SDK",
       "requires": [
         {
-          "name": "BSequence"
+          "name": "BFileSystem"
         },
-        {
-          "name": "BUnicode"
-        }
-      ]
-    },
-    {
-      "kind": "b-header",
-      "target": "portable",
-      "path": "SDK/blink/windows/path.h",
-      "requires": [
         {
           "name": "BSequence"
         },
@@ -99,26 +80,36 @@
     {
       "kind": "b-header",
       "target": "portable",
-      "path": "SDK/blink/windows/directory.h",
+      "path": "SDK/bootstrap/host_file.h",
       "requires": [
         {
-          "name": "BTime",
-          "version": "1.0"
+          "name": "BFileSystem"
         }
-      ]
-    },
-    {
-      "kind": "b-header",
-      "target": "portable",
-      "path": "SDK/blink/windows/path_core.h",
-      "requires": []
-    },
-    {
-      "kind": "b-header",
-      "target": "portable",
-      "path": "SDK/bootstrap/host_file.h",
-      "requires": [],
+      ],
       "sourceRoot": "crates/blanguage/src"
+    },
+    {
+      "kind": "b-source",
+      "target": "portable",
+      "path": "SDK/blink/windows/file.b",
+      "requires": [
+        {
+          "name": "BFileSystem"
+        },
+        {
+          "name": "BMemory"
+        },
+        {
+          "name": "BSequence"
+        },
+        {
+          "name": "BSystem"
+        },
+        {
+          "name": "BUnicode"
+        }
+      ],
+      "sourceRoot": "Plugins/std/BFileIO/SDK"
     }
   ]
 }

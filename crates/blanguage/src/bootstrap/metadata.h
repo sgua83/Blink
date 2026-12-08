@@ -56,9 +56,8 @@ extern "C" void encode(read MetadataInput input,address output,MetadataObjectHos
 extern "C" u64 rust_link_binding(MetadataBytes binding,MetadataBytes prefix,
     MetadataBytes library,address output) on cpu;
 
-// BLBI version 1, encoded as a little-endian word.
+// Build record and entry envelope identifiers, encoded as little-endian words.
 const u64 BUILD_MANIFEST_MAGIC = 0x0000000d4f424c42u64;
-const u64 PREVIOUS_MANIFEST_MAGIC = 0x0000000c4f424c42u64;
 const u64 BUILD_IMAGE_MAGIC = 0x0000000149424c42u64;
 const u64 CPU_ENTRY_OBJECT_MAGIC = 0x0000000249424c42u64;
 

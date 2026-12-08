@@ -538,24 +538,20 @@ mod windows_output {
         struct ReportPart { data: *const u8, length: usize }
         unsafe extern "C" {
             #[link_name = "bootstrap.runtime_report::visit_runtime_libraries"]
-            fn visit_runtime_libraries(report: ReportPart, context: *mut c_void,
-                library: unsafe extern "C" fn(*mut c_void, ReportPart));
+            fn visit_runtime_libraries(root: UnitSpan, context: *mut c_void,
+                library: unsafe extern "C" fn(*mut c_void, ReportPart)) -> crate::file_bytes::PluginInputIssue;
         }
         unsafe extern "C" fn library(context: *mut c_void, word: ReportPart) {
             let names = unsafe { &mut *context.cast::<Vec<String>>() };
-            // B splits within the valid UTF-8 report only at ASCII whitespace.
+            // B lends each validated UTF-8 link input to this callback.
             let word = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(word.data, word.length)) };
             names.push(word.to_owned());
         }
 
-        let (archive, report) = crate::file_bytes::runtime_plugin_inputs(sdk.root())?;
-        let path = archive.to_str().ok_or("The BRuntime archive path cannot be encoded as UTF-8")?;
-        let report_bytes = crate::file_bytes::FileBytes::read_path(&report)?;
-        let report = str::from_utf8(&report_bytes)?;
-        let mut names = vec![path.to_owned()];
-        let bytes = ReportPart { data: report.as_ptr(), length: report.len() };
-        // The B tokenizer lends each word synchronously while the report remains owned here.
-        unsafe { visit_runtime_libraries(bytes, ptr::from_mut(&mut names).cast(), library) };
+        let root = UnitSpan::of(sdk.root());
+        let path = unsafe { root.to_path() }.join("Plugins/runtime/BRuntime/plugin.blplugin");
+        let mut names = Vec::new();
+        unsafe { visit_runtime_libraries(root, ptr::from_mut(&mut names).cast(), library) }.into_result(&path)?;
         Ok(names)
     }
 

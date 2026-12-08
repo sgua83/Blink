@@ -4,6 +4,7 @@
     "name":  "BSequence",
     "author":  "BLEngine contributors",
     "version":  "1.0",
+    "sourceRoot": "Plugins/std/BSequence/SDK",
     "artifacts":  [
                       {
                           "kind":  "module-library",

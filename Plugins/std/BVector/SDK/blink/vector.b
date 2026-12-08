@@ -19,3 +19,9 @@ void dot3_many(read dataset<float3> left, read dataset<float3> right, write data
         value = dot3(left[index()], right[index()]);
     }
 }
+
+void dot3_batch(inout dataset<BVectorDot> items) on compute {
+    parallel (item in items) {
+        item.dot = dot3(item.left, item.right);
+    }
+}

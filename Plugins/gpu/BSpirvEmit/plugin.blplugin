@@ -1,0 +1,137 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BSpirvEmit",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BSpirvEmit.lib",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRAnalysis",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRTransform",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BParallel",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/shader_requirements.b",
+          "object": "blink_compiler_shader_requirements.obj"
+        },
+        {
+          "source": "bootstrap/spirv_envelope.b",
+          "object": "blink_compiler_spirv_envelope.obj"
+        },
+        {
+          "source": "bootstrap/spirv_stage.b",
+          "object": "blink_compiler_spirv_stage.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BSpirvEmit-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BSpirvEmit.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/shader_requirements.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/spirv_envelope.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRAnalysis",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRTransform",
+          "version": "1.0"
+        },
+        {
+          "name": "BParallel",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/spirv_stage.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BParallel",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}
