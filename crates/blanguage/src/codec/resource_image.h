@@ -103,14 +103,16 @@ struct ResourceGpuImageWriter {
  cfn<void,address,address> plan;
  cfn<void,address,address> stages;
  cfn<u32,address> writable_textures;
- cfn<void,address,address> texture_slots;
+    cfn<usize,address> stage_count;
+ cfn<void,address,usize,address> texture_slots;
 };
 
 struct ResourceGpuImageReader {
  cfn<ReadStatus,address,address> plan;
  cfn<ReadStatus,address,address> stages;
  cfn<u32,address> writable_textures;
- cfn<ReadStatus,address,address> texture_slots;
+    cfn<usize,address> stage_count;
+ cfn<ReadStatus,address,address,usize> texture_slots;
 };
 
 extern "C" void resource_write_external_name(address output,ResourceExternalNameFields fields,ResourceExternalNameWriter host) on cpu requires nonzero(host.library) requires nonzero(host.symbol);
@@ -218,10 +220,10 @@ extern "C" void resource_write_native_image(address output,ResourceNativeImageFi
 extern "C" ReadStatus resource_read_native_image(address context,ResourceNativeImageFields fields,ResourceNativeImageReader host) on cpu requires nonzero(host.plan) requires nonzero(host.stages) requires nonzero(host.functions) requires nonzero(host.resources) requires nonzero(host.module_code);
 
 extern "C" void resource_write_gpu_image(address output,ResourceGpuImageFields fields,ResourceGpuImageWriter host) on cpu requires nonzero(host.plan) requires nonzero(host.stages)
- requires nonzero(host.writable_textures) requires nonzero(host.texture_slots);
+ requires nonzero(host.writable_textures) requires nonzero(host.stage_count) requires nonzero(host.texture_slots);
 
 extern "C" ReadStatus resource_read_gpu_image(address context,ResourceGpuImageFields fields,ResourceGpuImageReader host) on cpu requires nonzero(host.plan) requires nonzero(host.stages)
- requires nonzero(host.writable_textures) requires nonzero(host.texture_slots);
+ requires nonzero(host.writable_textures) requires nonzero(host.stage_count) requires nonzero(host.texture_slots);
 
 // The public SDK types supply their parameterized C payload offsets.
 enum CpuStageKind:u32 {

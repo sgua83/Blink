@@ -17,25 +17,17 @@ struct StageEntryInput {
     StageTextureBindings textures;
 };
 struct StageEntryRequest { ShaderPass pass; u32 flags; };
-struct StageWordBuffer { address data; usize count; usize capacity; };
-struct StageShaderResult { StageWordBuffer words; u64 shared_bytes; u32 emitted; };
-enum StageFinish:u32 { Absent=0; Scatter=1; Segmented=2; RootAdd=3; };
-struct AdditionalStageShader { StageWordBuffer words; u32 ranks; };
-struct ShaderStageProduct {
-    StageWordBuffer main; StageWordBuffer tail; StageWordBuffer scan_add; StageWordBuffer finish;
-    StageWordBuffer dispatch; StageWordBuffer selector;
-    address additional; usize additional_count;
-    u64 shared_bytes; StageFinish finish_role;
-};
+struct StageShaderResult { u64 shared_bytes; u32 emitted; };
 enum StageKernelSlot:u32 { Main=0; Tail=1; Add=2; Temporary=3; Original=4; };
+enum StageSlot:u32 { Main=0; Tail=1; ScanAdd=2; Finish=3; Dispatch=4; Selector=5; Additional=6; };
 struct StageFinishName { address data; usize length; };
+struct StageDestination { StageSlot slot; StageFinishName name; u32 ranks; };
 struct StageEntrySink {
     address context;
     cfn<ShaderPass,EntryPass,usize,u32> pass;
     cfn<void,address,ShaderPass,StageKernelSlot> prepare;
-    cfn<StageShaderResult,address,StageEntryRequest,StageKernelSlot,TextureSampling> emit;
+    cfn<StageShaderResult,address,StageEntryRequest,StageKernelSlot,TextureSampling,StageDestination> emit;
     cfn<void,address,usize> texture;
-    cfn<void,address,address,u32,StageFinishName> complete;
 };
 
 // Compile-time facts shared by stage products and single-stage emission.
@@ -60,9 +52,9 @@ struct StageDescriptor {
     u32 workgroup_width;
     StageTextureBindings textures;
 };
-extern "C" void emit_stage_product(StageDescriptor stage, StageEntrySink sink) on cpu
+extern "C" u64 emit_stage_product(StageDescriptor stage, StageEntrySink sink) on cpu
     requires nonzero(sink.pass) requires nonzero(sink.prepare) requires nonzero(sink.emit)
-    requires nonzero(sink.texture) requires nonzero(sink.complete)
+    requires nonzero(sink.texture)
     requires nonzero(stage.textures.declaration);
 
 struct StageFeatures {
