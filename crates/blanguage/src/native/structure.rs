@@ -355,8 +355,38 @@ fn emit_value(
     emit_value_source(source, FunctionParameters::Checked(parameters), result, fallible, definition, instance)
 }
 
+#[repr(C)]
+struct TaskEntryProduct {
+    code: Span,
+    registers: Span,
+    inputs: Span,
+    parameter: Node,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_lower::view_entry"]
+    fn view_task_entry(owner: usize) -> TaskEntryProduct;
+    #[link_name = "bootstrap.task_lower::release_entry"]
+    fn release_task_entry(owner: usize);
+}
+
+pub(crate) struct TaskEntry(pub(crate) usize);
+
+impl TaskEntry {
+    pub(crate) fn emit(&self, name: &str) -> Result<NativeCode, &'static str> {
+        let product = unsafe { view_task_entry(self.0) };
+        unsafe { emit_task_entry(name, product.code, product.registers, product.inputs, product.parameter) }
+    }
+}
+
+impl Drop for TaskEntry {
+    fn drop(&mut self) {
+        unsafe { release_task_entry(self.0) };
+    }
+}
+
 // These spans borrow the live B entry product until emission returns.
-pub(crate) unsafe fn emit_task_entry(name: &str, code: Span, registers: Span, inputs: Span,
+unsafe fn emit_task_entry(name: &str, code: Span, registers: Span, inputs: Span,
     parameter: Node) -> Result<NativeCode, &'static str> {
     let locals = std::collections::BTreeMap::new();
     let source = ValueSource { code, registers, locals: &locals, inputs, outputs: Span::EMPTY,

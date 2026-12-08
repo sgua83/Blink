@@ -19,7 +19,7 @@ struct TaskKey { TaskText worker; address input; address result; TaskText select
 enum StartError:u32 { Input=0; Worker=1; Address=2; Result=3; };
 struct CreatedTask { usize entry; usize type_index; u32 status; };
 struct StartRewrite {
- TaskText entry; TaskText symbol; usize type_index; usize entry_reg; usize type_reg;
+ TaskText symbol; usize entry_reg; usize type_reg;
  usize worker_argument; usize retained_arguments; u8 entry_scalar; u8 type_scalar;
 };
 struct RewriteHost {
@@ -32,8 +32,11 @@ struct RewriteHost {
     cfn<u32,address,address> same_type;
     cfn<CreatedTask,address,TaskKey> create;
     cfn<void,address,StartError> error;
-    cfn<usize,address> registers;
-    cfn<void,address,address,address,StartRewrite> start;
+    cfn<usize,address,u8> reg;
+    cfn<void,address,usize,TaskText> entry_address;
+    cfn<void,address,address> emit;
+    address instruction;
+    cfn<void,address,address,StartRewrite> start;
 };
 
 extern "C" u32 bind(address context,u32 root,usize functions,TaskText prefix,BindHost host) on cpu
@@ -43,7 +46,8 @@ extern "C" u32 rewrite_block(address block,Span original,address context,Address
     requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage)
     requires nonzero(host.detach) requires nonzero(host.keep) requires nonzero(host.release)
     requires nonzero(host.same_type) requires nonzero(host.create)
-    requires nonzero(host.error) requires nonzero(host.registers) requires nonzero(host.start);
+    requires nonzero(host.error) requires nonzero(host.reg) requires nonzero(host.entry_address)
+    requires nonzero(host.emit) requires nonzero(host.start);
 struct EntrySpec {
  usize parameters;
  usize inputs;

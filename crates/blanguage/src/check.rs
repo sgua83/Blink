@@ -2098,6 +2098,21 @@ struct Builder<'a> {
     appends: BTreeMap<usize, PrefixCount>,
     prefix: Option<PrefixCount>,
 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeEmitter {
+    context: *mut std::ffi::c_void,
+    output: *mut InstKind,
+    reg: unsafe extern "C" fn(*mut std::ffi::c_void, Scalar) -> Reg,
+    emit: unsafe extern "C" fn(*mut std::ffi::c_void, *mut InstKind),
+}
+
+impl NativeEmitter {
+    fn new(builder: *mut Builder<'_>, output: *mut InstKind) -> Self {
+        Self { context: builder.cast(), output, reg: Builder::native_register, emit: Builder::native_emit }
+    }
+}
+
 impl<'a> Builder<'a> {
     fn task_completion(&self, source:TaskCompletionSource, result:&Ty) -> Option<[Reg;2]> {
         self.task_completions.get(&source)?.iter().find(|(ty,_)|ty==result).map(|(_,address)|*address)
@@ -2345,6 +2360,12 @@ impl<'a> Builder<'a> {
     }
     fn fail<T>(&self, span: Span, code: &'static str, message: impl Into<String>) -> Result<T> {
         self.scope.source().fail(span, code, message)
+    }
+    unsafe extern "C" fn native_register(context: *mut std::ffi::c_void, scalar: Scalar) -> Reg {
+        unsafe { &mut *context.cast::<Self>() }.reg(scalar)
+    }
+    unsafe extern "C" fn native_emit(context: *mut std::ffi::c_void, output: *mut InstKind) {
+        unsafe { (&mut *context.cast::<Self>()).emit(output.read()) };
     }
     fn reg(&mut self, ty: Scalar) -> Reg {
         let r = self.registers.len();

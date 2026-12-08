@@ -248,22 +248,35 @@ extern "C" usize completion_return_index(usize result_count,address components,
     return index==count ? 0xffffffffffffffffu64 : COMPLETION_HEADER_WORDS+result_count+index;
 }
 
-extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,address context,
-    cfn<void,address,usize,u32> store) on cpu requires nonzero(store) {
-    store(context,unsafe_position<usize>(component_slot(slots,0u64)),status);
-    store(context,unsafe_position<usize>(component_slot(slots,1u64)),header.size);
-    store(context,unsafe_position<usize>(component_slot(slots,2u64)),header.payload);
+void store_completion_word(address slots,usize index,u32 value,NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    let reg=emit_constant(code,NATIVE_U32,u64(value));
+    write_local(code.output,OP_STORE_LOCAL,unsafe_position<usize>(component_slot(slots,index)),reg);
+    code.emit(code.context,code.output);
+}
+
+extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    store_completion_word(slots,0u64,status,code);
+    store_completion_word(slots,1u64,header.size,code);
+    store_completion_word(slots,2u64,header.payload,code);
 }
 
 extern "C" void read_completion(Node layout,usize count,address slots,address registers,address context,
-    CompletionReadHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.local) requires nonzero(host.indexed) {
+    CompletionReadHost host,NativeEmitter code) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.indexed)
+    requires nonzero(code.reg) requires nonzero(code.emit) {
     let fields=host.ir.inspect(layout).second;
     usize index=0u64;
     while(index<count) {
         let word=wait_word(fields,index,host.ir);
-        let reg=slots==address()
-            ? host.indexed(context,word.scalar,word.offset)
-            : host.local(context,word.scalar,unsafe_position<usize>(component_slot(slots,COMPLETION_HEADER_WORDS+index)));
+        usize reg=0u64;
+        if(slots==address()){
+            reg=host.indexed(context,word.scalar,word.offset);
+        }else{
+            reg=code.reg(code.context,word.scalar);
+            write_local(code.output,OP_LOAD_LOCAL,reg,unsafe_position<usize>(component_slot(slots,COMPLETION_HEADER_WORDS+index)));
+            code.emit(code.context,code.output);
+        }
         unsafe_position<usize>(component_slot(registers,index))=reg;
         index+=1u64;
     }
@@ -639,14 +652,15 @@ extern "C" i32 compare_completion_keys(address left,address right) on cpu {
     return i32(0);
 }
 
-extern "C" CompletionDestination choose_task_completion(address context,CompletionDestinationHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.select) {
+extern "C" CompletionDestination choose_task_completion(address context,usize task,NativeEmitter code,
+    cfn<DestinationCandidate,address> next) on cpu
+    requires nonzero(next) requires nonzero(code.reg) requires nonzero(code.emit) {
     OrderedTree destinations=OrderedTree(address(),0u64,0u64,0u64);
     let tree=address_of(destinations);
     let stride=size_of<DestinationRow>();
     let missing=CompletionDestination(CompletionAddress(0u64,0u64),DestinationKind::Missing);
     while(true) {
-        let candidate=host.next(context);
+        let candidate=next(context);
         if(candidate.kind==DestinationCandidateKind::End) { break; }
         if(candidate.kind==DestinationCandidateKind::Unavailable) {
             fact_tree_clear(tree);
@@ -674,7 +688,10 @@ extern "C" CompletionDestination choose_task_completion(address context,Completi
     let row=ordered_tree_step(tree,stride,address_of(cursor),0);
     while(row!=address()) {
         let candidate=unsafe_position<DestinationCandidate>(row);
-        result=host.select(context,candidate.source.input,candidate.location,result);
+        let condition=emit_comparison(code,u8(u32(ComparisonKind::Equal)),task,candidate.source.input);
+        let low=emit_select_word(code,condition,candidate.location.low,result.low);
+        let high=emit_select_word(code,condition,candidate.location.high,result.high);
+        result=CompletionAddress(low,high);
         row=ordered_tree_step(tree,stride,address_of(cursor),0);
     }
     fact_tree_clear(tree);

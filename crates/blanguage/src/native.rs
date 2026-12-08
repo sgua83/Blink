@@ -8,7 +8,7 @@ mod codegen;
 #[cfg(feature="compiler")]
 pub use codegen::*;
 #[cfg(feature="compiler")]
-pub(crate) use codegen::{emit_application,emit_function,emit_task_entry,program};
+pub(crate) use codegen::{emit_application,emit_function,TaskEntry,program};
 
 #[cfg(feature = "compiler")]
 #[path = "native/instruction_json.rs"]

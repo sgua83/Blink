@@ -189,6 +189,29 @@ struct NativeLocal { u32 tag; usize first; usize second; };
 struct NativeConstant { u32 tag; usize dst; u8 scalar; u64 bits; };
 struct NativeBinary { u32 tag; usize dst; u32 operation; u8 comparison; usize left; usize right; };
 struct NativeBranch { u32 tag; usize test; };
+struct NativeSelect { u32 tag; usize dst; usize condition; usize yes; usize no; };
+
+usize emit_constant(NativeEmitter code,u8 scalar,u64 bits) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    let dst=code.reg(code.context,scalar);
+    write_constant(code.output,dst,scalar,bits);
+    code.emit(code.context,code.output);
+    return dst;
+}
+usize emit_comparison(NativeEmitter code,u8 comparison,usize left,usize right) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    let dst=code.reg(code.context,NATIVE_BOOL);
+    write_binary(code.output,dst,NATIVE_COMPARE,comparison,left,right);
+    code.emit(code.context,code.output);
+    return dst;
+}
+usize emit_select_word(NativeEmitter code,usize condition,usize yes,usize no) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    let dst=code.reg(code.context,NATIVE_U32);
+    unsafe_position<NativeSelect>(code.output)=NativeSelect(OP_SELECT_VALUE,dst,condition,yes,no);
+    code.emit(code.context,code.output);
+    return dst;
+}
 
 void write_raise(address output,usize error) on cpu {
     unsafe_position<NativeRaise>(output)=NativeRaise(OP_RAISE,error);

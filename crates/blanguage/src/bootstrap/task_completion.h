@@ -15,16 +15,13 @@ struct TaskOutputLocation {
  Node type; Node layout; address guard; u32 packet; u32 writes; u32 base; Span owner_offsets; Span owner_types;
 };
 struct Code {
- address builder;
- address output;
+ NativeEmitter ir;
  address completed;
  address owner;
  address empty;
  usize bytes;
  cfn<void,address,address> take;
  cfn<usize,address,address> swap;
- cfn<usize,address,u8> register;
- cfn<void,address,address> emit;
 };
 struct ReleaseHost {
  Host ir;
@@ -36,5 +33,5 @@ enum Need:u32 { Value=0; Dataset=1; Complete=2; };
 struct Release { address type; u32 offset; Need need; };
 extern "C" Release resume_release(inout Cursor cursor,Completion completion,address context,ReleaseHost host,Code code) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(code.swap) requires nonzero(code.take)
- requires nonzero(code.register) requires nonzero(code.emit)
+ requires nonzero(code.ir.reg) requires nonzero(code.ir.emit)
  requires nonzero(host.load) requires nonzero(host.initialize_guards) requires nonzero(host.guard);

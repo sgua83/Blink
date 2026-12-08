@@ -231,7 +231,8 @@ extern "C" u32 rewrite_block(address block,Span original,address context,Address
     requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage)
     requires nonzero(host.detach) requires nonzero(host.keep) requires nonzero(host.release)
     requires nonzero(host.same_type) requires nonzero(host.create)
-    requires nonzero(host.error) requires nonzero(host.registers) requires nonzero(host.start) {
+    requires nonzero(host.error) requires nonzero(host.reg) requires nonzero(host.entry_address)
+    requires nonzero(host.emit) requires nonzero(host.start) {
     SelectionTail tail=SelectionTail(host.block(block),0u64);
     bool detached=false;
     usize index=0u64;
@@ -250,10 +251,14 @@ extern "C" u32 rewrite_block(address block,Span original,address context,Address
                         tail=host.detach(block,index);
                         detached=true;
                     }
-                    let entry=host.registers(context);
-                    let patch=StartRewrite(destination.name,symbol,destination.type_index,entry,entry+1u64,
-                        WORKER_ARGUMENT,RETAINED_ARGUMENTS,u8(u32(BuiltinScalar::U64)),u8(u32(BuiltinScalar::U32)));
-                    host.start(context,block,node_at(tail.code,index,N_INSTRUCTION).data,patch);
+                    let entry_scalar=u8(u32(BuiltinScalar::U64));
+                    let entry=host.reg(context,entry_scalar);
+                    host.entry_address(block,entry,destination.name);
+                    let type_register=host.reg(context,NATIVE_U32);
+                    write_constant(host.instruction,type_register,NATIVE_U32,destination.type_index);
+                    host.emit(block,host.instruction);
+                    let patch=StartRewrite(symbol,entry,type_register,WORKER_ARGUMENT,RETAINED_ARGUMENTS,entry_scalar,NATIVE_U32);
+                    host.start(block,node_at(tail.code,index,N_INSTRUCTION).data,patch);
                     index+=1u64;
                     continue;
                 }

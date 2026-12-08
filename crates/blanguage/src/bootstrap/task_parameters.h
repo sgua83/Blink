@@ -56,15 +56,15 @@ extern "C" usize project_completion_slots(Node containing,address slots,Node nes
 extern "C" usize completion_return_index(usize result_count,address components,
     usize count,usize component) on cpu;
 struct CompletionHeader { u32 size; u32 payload; };
-extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,address context,
-    cfn<void,address,usize,u32> store) on cpu requires nonzero(store);
+extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit);
 struct CompletionReadHost {
     Host ir;
-    cfn<usize,address,u8,usize> local;
     cfn<usize,address,u8,u32> indexed;
 };
 extern "C" void read_completion(Node layout,usize count,address slots,address registers,address context,
-    CompletionReadHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.local) requires nonzero(host.indexed);
+    CompletionReadHost host,NativeEmitter code) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.indexed)
+    requires nonzero(code.reg) requires nonzero(code.emit);
 
 enum PacketFieldMode:u32 { Value=0; Read=1; OwnedPosition=2; ReadDataset=3; WriteDataset=4; InOutDataset=5; };
 struct PacketArgument {
@@ -168,9 +168,6 @@ enum DestinationCandidateKind:u32 { End=0; Ready=1; Unavailable=2; };
 enum DestinationKind:u32 { Missing=0; Single=1; Selected=2; };
 struct DestinationCandidate { ReplaySource source; CompletionAddress location; DestinationCandidateKind kind; };
 struct CompletionDestination { CompletionAddress location; DestinationKind kind; };
-struct CompletionDestinationHost {
-    cfn<DestinationCandidate,address> next;
-    cfn<CompletionAddress,address,usize,CompletionAddress,CompletionAddress> select;
-};
-extern "C" CompletionDestination choose_task_completion(address context,CompletionDestinationHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.select);
+extern "C" CompletionDestination choose_task_completion(address context,usize task,NativeEmitter code,
+    cfn<DestinationCandidate,address> next) on cpu
+    requires nonzero(next) requires nonzero(code.reg) requires nonzero(code.emit);

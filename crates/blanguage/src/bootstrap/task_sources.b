@@ -202,24 +202,38 @@ void emit_task_return_cases(address groups,usize stride,usize index,RangeRecords
     }
 }
 
-usize compare_task_return_range(address context,BitRange range,TaskReturnHost host) on cpu
-    requires nonzero(host.compare) requires nonzero(host.combine) {
-    if(range.lower==range.upper) {
-        return host.compare(context,u8(u32(ComparisonKind::Equal)),range.lower);
-    }
-    if(range.lower==0u64) {
-        return host.compare(context,u8(u32(ComparisonKind::LessEqual)),range.upper);
-    }
-    if(range.upper==0xffffffffu64) {
-        return host.compare(context,u8(u32(ComparisonKind::GreaterEqual)),range.lower);
-    }
-    let left=host.compare(context,u8(u32(ComparisonKind::GreaterEqual)),range.lower);
-    let right=host.compare(context,u8(u32(ComparisonKind::LessEqual)),range.upper);
-    return host.combine(context,0,left,right);
+usize compare_task_return_word(NativeEmitter code,usize origin,u8 comparison,u64 boundary) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    let word=emit_constant(code,NATIVE_U32,u64(u32(boundary)));
+    return emit_comparison(code,comparison,origin,word);
 }
 
-extern "C" u32 select_task_return_groups(usize count,address context,TaskReturnHost host) on cpu
-    requires nonzero(host.ranges) requires nonzero(host.active) requires nonzero(host.compare) requires nonzero(host.combine)
+usize task_return_logic(NativeEmitter code,u32 operation,usize left,usize right) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    let output=code.reg(code.context,NATIVE_BOOL);
+    write_binary(code.output,output,operation,u8(0),left,right);
+    code.emit(code.context,code.output);
+    return output;
+}
+
+usize compare_task_return_range(NativeEmitter code,usize origin,BitRange range) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    if(range.lower==range.upper) {
+        return compare_task_return_word(code,origin,u8(u32(ComparisonKind::Equal)),range.lower);
+    }
+    if(range.lower==0u64) {
+        return compare_task_return_word(code,origin,u8(u32(ComparisonKind::LessEqual)),range.upper);
+    }
+    if(range.upper==0xffffffffu64) {
+        return compare_task_return_word(code,origin,u8(u32(ComparisonKind::GreaterEqual)),range.lower);
+    }
+    let left=compare_task_return_word(code,origin,u8(u32(ComparisonKind::GreaterEqual)),range.lower);
+    let right=compare_task_return_word(code,origin,u8(u32(ComparisonKind::LessEqual)),range.upper);
+    return task_return_logic(code,NATIVE_AND,left,right);
+}
+
+extern "C" u32 select_task_return_groups(usize count,address context,usize origin,TaskReturnHost host,NativeEmitter code) on cpu
+    requires nonzero(host.ranges) requires nonzero(host.active) requires nonzero(code.reg) requires nonzero(code.emit)
     requires nonzero(host.begin) requires nonzero(host.restrict) requires nonzero(host.publish) {
     OrderedTree groups=OrderedTree(address(),0u64,0u64,0u64);
     let owner=address_of(groups);
@@ -252,11 +266,11 @@ extern "C" u32 select_task_return_groups(usize count,address context,TaskReturnH
     }
     while(comparisons!=0u64) {
         let values=unsafe_position<TaskReturnGroup>(entry).values;
-        usize control=compare_task_return_range(context,proof_range_record(values.records,0u64),host);
+        usize control=compare_task_return_range(code,origin,proof_range_record(values.records,0u64));
         usize range=1u64;
         while(range<values.count) {
-            let right=compare_task_return_range(context,proof_range_record(values.records,range),host);
-            control=host.combine(context,1,control,right);
+            let right=compare_task_return_range(code,origin,proof_range_record(values.records,range));
+            control=task_return_logic(code,NATIVE_OR,control,right);
             range+=1u64;
         }
         unsafe_position<TaskReturnGroup>(entry).control=control;

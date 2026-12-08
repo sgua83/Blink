@@ -1008,7 +1008,7 @@ pub enum InstKind {
         condition: Reg,
         a: Reg,
         b: Reg,
-    },
+    } = 40,
     If {
         condition: Reg,
         yes: Vec<Inst>,

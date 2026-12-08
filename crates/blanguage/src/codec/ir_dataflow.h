@@ -80,6 +80,21 @@ const u8 NATIVE_U32=u8(1);
 const u8 NATIVE_BOOL=u8(3);
 const u32 NATIVE_SUBTRACT=5;
 const u32 NATIVE_COMPARE=7;
+const u32 NATIVE_AND=8;
+const u32 NATIVE_OR=9;
+
+struct NativeEmitter {
+    address context;
+    address output;
+    cfn<usize,address,u8> reg;
+    cfn<void,address,address> emit;
+};
+usize emit_constant(NativeEmitter code,u8 scalar,u64 bits) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit);
+usize emit_comparison(NativeEmitter code,u8 comparison,usize left,usize right) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit);
+usize emit_select_word(NativeEmitter code,usize condition,usize yes,usize no) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit);
 struct NativeBlocks {
     address first;
     address second;

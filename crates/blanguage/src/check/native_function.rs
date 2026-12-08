@@ -159,11 +159,11 @@ async fn element_drop_declaration(
     finish_declaration(world, lexical, false, checked)
 }
 
-mod task_completion;
 mod task_callbacks {
     //! B generates callback inputs and selection writes through the native Builder.
     use super::*;
-    use super::task_parameters::TaskOutput;
+    use application::{TaskOutput, WaitWord};
+    use view::TaskInputCompletion;
     use std::{ffi::c_void, ptr};
 
     #[repr(C)]
@@ -435,6 +435,247 @@ mod task_callbacks {
                     },
                 )).await
             }
+        }
+    }
+
+    #[repr(C)]
+    struct CompletionHeader {
+        size: u32,
+        payload: u32,
+    }
+
+    #[repr(C)]
+    struct CompletionReadHost {
+        ir: dataflow::Host,
+        indexed: unsafe extern "C" fn(*mut c_void, Scalar, u32) -> Reg,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.task_parameters::completion_word"]
+        fn completion_word(layout: dataflow::Node, word: WaitWord, ir: dataflow::Host) -> usize;
+        #[link_name = "bootstrap.task_parameters::project_completion_slots"]
+        fn project_completion_slots(output: dataflow::Node, slots: *const usize, input: dataflow::Node,
+            base: u32, projected: *mut usize, ir: dataflow::Host) -> usize;
+        #[link_name = "bootstrap.task_parameters::completion_return_index"]
+        fn completion_return_index(result_count: usize, components: *const usize,
+            count: usize, component: usize) -> usize;
+        #[link_name = "bootstrap.task_parameters::initialize_completion"]
+        fn initialize_completion(slots: *const usize, status: u32, header: CompletionHeader,
+            code: NativeEmitter);
+        #[link_name = "bootstrap.task_parameters::read_completion"]
+        fn read_completion(layout: dataflow::Node, count: usize, slots: *const usize, registers: *mut Reg,
+            context: *mut c_void, host: CompletionReadHost, code: NativeEmitter);
+    }
+
+    pub(in crate::check) fn task_input_slots(layout: &Ty, slots: &[usize], input: &TaskInputCompletion,
+        payload: u32) -> Vec<usize> {
+        let count = input.layout.components.len();
+        let mut projected = Vec::with_capacity(count);
+        let mapped = unsafe {
+            project_completion_slots(
+                dataflow::Node::ty(layout), slots.as_ptr(),
+                dataflow::Node::ty(&input.layout), payload + input.offset, projected.as_mut_ptr(), dataflow::HOST,
+            )
+        };
+        assert_eq!(mapped, count, "completion input field is missing from its containing layout");
+        unsafe { projected.set_len(mapped) };
+        projected
+    }
+
+    pub(super) fn completion_payload_slot(layout: &Ty, slots: &[usize], word: u32) -> usize {
+        let (payload, _) = layout.task_completion_payload();
+        let word = WaitWord { offset: payload + word, scalar: Scalar::U32 };
+        slots[unsafe { completion_word(dataflow::Node::ty(layout), word, dataflow::HOST) }]
+    }
+
+    pub(super) fn completion_return_slot(slots: &[usize], result: &Ty, components: &[usize],
+        component: usize) -> usize {
+        let index = unsafe { completion_return_index(result.components.len(), components.as_ptr(), components.len(), component) };
+        slots[index]
+    }
+
+    pub(in crate::check) fn initialize_task_completion(builder: &mut Builder<'_>, layout: &Ty, slots: &[usize]) {
+        let mut output = std::mem::MaybeUninit::uninit();
+        let code = NativeEmitter::new(builder, output.as_mut_ptr());
+        let (payload, work) = layout.task_completion_payload();
+        let header = CompletionHeader { size: work.size, payload };
+        unsafe { initialize_completion(slots.as_ptr(), Ty::TASK_COMPLETION_PENDING, header, code) };
+    }
+
+    pub(in crate::check) fn read_task_completion(builder: &mut Builder<'_>, layout: &Ty, count: usize,
+        slots: &[usize], forwarded: Option<([Reg; 2], Reg)>) -> Vec<Reg> {
+        struct Reader<'b> {
+            builder: *mut Builder<'b>,
+            indexed: Option<([Reg; 2], Reg)>,
+        }
+        unsafe extern "C" fn indexed(context: *mut c_void, scalar: Scalar, word: u32) -> Reg {
+            let reader = unsafe { &mut *context.cast::<Reader<'_>>() };
+            let (address, index) = reader.indexed.unwrap();
+            let builder = unsafe { &mut *reader.builder };
+            let dst = builder.reg(scalar);
+            builder.emit(InstKind::ViewLoad { dst, address, index, stride: ElementStride::Constant(1), word });
+            dst
+        }
+        let mut reader = Reader { builder, indexed: forwarded };
+        let mut registers = Vec::with_capacity(count);
+        let host = CompletionReadHost { ir: dataflow::HOST, indexed };
+        let mut output = std::mem::MaybeUninit::uninit();
+        let code = NativeEmitter::new(reader.builder, output.as_mut_ptr());
+        let slots = forwarded.map_or(slots.as_ptr(), |_| ptr::null());
+        unsafe {
+            read_completion(dataflow::Node::ty(layout), count, slots, registers.as_mut_ptr(), ptr::from_mut(&mut reader).cast(), host, code);
+            registers.set_len(count);
+        }
+        registers
+    }
+
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct Cursor {
+        phase: u32,
+        index: usize,
+        owner: usize,
+        owner_test: Reg,
+        words: [Reg; 4],
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Completion {
+        result: *const Ty,
+        result_owns: u32,
+        outputs: ir::dataflow::Span,
+        output: [Reg; 2],
+        completed: Reg,
+        error_slot: usize,
+    }
+
+    #[repr(C)]
+    struct Host {
+        ir: ir::dataflow::Host,
+        load: unsafe extern "C" fn(*mut c_void, u32, Scalar, u32) -> Reg,
+        initialize_guards: unsafe extern "C" fn(*mut c_void, usize),
+        guard: unsafe extern "C" fn(*mut c_void, usize, Reg),
+    }
+
+    #[repr(C)]
+    struct Code {
+        ir: NativeEmitter,
+        completed: *mut Vec<Inst>,
+        owner: *mut Vec<Inst>,
+        empty: *mut Vec<Inst>,
+        bytes: usize,
+        take: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>) -> usize,
+    }
+
+    #[repr(u32)]
+    enum Need { Value, Dataset, Complete }
+
+    #[repr(C)]
+    struct Release { ty: *const Ty, offset: u32, need: Need }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.task_completion::resume_release"]
+        fn resume_release(cursor: &mut Cursor, completion: Completion, context: *mut c_void, host: Host, code: Code) -> Release;
+    }
+
+    struct CompletionCode<'w> {
+        builder: *mut Builder<'w>,
+        packets: [[Reg; 2]; 2],
+        zero: Reg,
+        guards: Vec<owned_presence::Presence>,
+    }
+
+    unsafe extern "C" fn swap_group(builder: *mut c_void, block: *mut Vec<Inst>) -> usize {
+        unsafe { application::swap_drop_code(builder, block) };
+        unsafe { (*block).len() }
+    }
+
+    unsafe extern "C" fn load_word(context: *mut c_void, packet: u32, scalar: Scalar, word: u32) -> Reg {
+        let code = unsafe { &mut *context.cast::<CompletionCode<'_>>() };
+        let builder = unsafe { &mut *code.builder };
+        let dst = builder.reg(scalar);
+        let source = IndexedSource::Pointer {
+            address: code.packets[packet as usize], index: code.zero, stride: 1, aliases: Vec::new(),
+        };
+        builder.emit(InstKind::LoadIndexed { dst, source, offset: code.zero, word });
+        dst
+    }
+
+    unsafe extern "C" fn initialize_guards(context: *mut c_void, count: usize) {
+        let code = unsafe { &mut *context.cast::<CompletionCode<'_>>() };
+        code.guards = vec![owned_presence::Presence::All; count];
+    }
+
+    unsafe extern "C" fn guard(context: *mut c_void, component: usize, reg: Reg) {
+        let code = unsafe { &mut *context.cast::<CompletionCode<'_>>() };
+        code.guards[component] = owned_presence::Presence::input(&Value {
+            ty: Ty::scalar(Scalar::Bool), regs: vec![reg],
+            proof: bounds::Proof::default().with_identity(ValueIdentity::Register(reg)),
+            uniform: false, literal: false, constant: None,
+        });
+    }
+
+    const HOST: Host = Host {
+        ir: ir::dataflow::HOST, load: load_word, initialize_guards, guard,
+    };
+
+    impl Builder<'_> {
+        pub(in crate::check) async fn task_completion_cleanup(
+            &mut self, outputs: &[TaskOutput<'_>], result: &Ty, span: Span,
+        ) -> Result<String> {
+            let name = format!("{}::@task_completion_cleanup{}", self.scope.module(), self.functions.units.len());
+            let pointer = Ty::vector(Scalar::U32, 2);
+            let inputs = [
+                ("output", pointer.clone()), ("input", pointer),
+                ("status", Ty::scalar(Scalar::U64)), ("completed", Ty::scalar(Scalar::Bool)),
+            ];
+            unsafe { self.world.call(self.task_callback(name, &inputs, true, span, async |builder, registers| {
+                let [out_low, out_high, in_low, in_high, status, completed] = *registers else { unreachable!() };
+                let slot = builder.local_slots(&Ty::scalar(Scalar::U64)).0[0];
+                builder.emit(InstKind::StoreLocal(slot, status));
+                builder.pending_error = Some(PendingError::Exit(slot));
+                let zero = builder.constant(Scalar::U32, 0).regs[0];
+                let mut code = CompletionCode {
+                    builder, packets: [[in_low, in_high], [out_low, out_high]],
+                    zero, guards: Vec::new(),
+                };
+                let completion = Completion {
+                    result, result_owns: u32::from(result.owns_resources()),
+                    outputs: ir::dataflow::Span::field(outputs, |output| &output.location),
+                    output: [out_low, out_high], completed, error_slot: slot,
+                };
+                let mut cursor = Cursor::default();
+                let mut groups: [Vec<Inst>; 2] = Default::default();
+                let mut empty = Vec::<Inst>::new();
+                let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
+                loop {
+                    let ir = Code {
+                        ir: NativeEmitter::new(code.builder, output.as_mut_ptr()),
+                        completed: &raw mut groups[0], owner: &raw mut groups[1],
+                        empty: &raw mut empty, bytes: std::mem::size_of::<Vec<Inst>>(),
+                        take: ir::dataflow::take_block, swap: swap_group,
+                    };
+                    let next = unsafe { resume_release(&mut cursor, completion, (&raw mut code).cast(), HOST, ir) };
+                    let builder = unsafe { &mut *code.builder };
+                    let world = builder.world;
+                    match next.need {
+                        Need::Value => unsafe {
+                            let [low, high, ..] = cursor.words;
+                            world.call(builder.drop_task_completion_value(
+                                &*next.ty, [low, high], next.offset, span,
+                            )).await
+                        }?,
+                        Need::Dataset => unsafe {
+                            world.call(builder.drop_task_completion_dataset(
+                                &*next.ty, &cursor.words, &code.guards, span,
+                            )).await
+                        }?,
+                        Need::Complete => return Ok(()),
+                    }
+                }
+            })).await }
         }
     }
 }
@@ -886,7 +1127,7 @@ pub(super) struct TaskCompletionOutput {
 }
 impl TaskCompletionOutput {
     pub(super) fn payload_source(&self,builder:&mut Builder<'_>,word:u32)->Reg {
-        let slot=task_parameters::completion_payload_slot(&self.layout,&self.slots,word);
+        let slot=task_callbacks::completion_payload_slot(&self.layout,&self.slots,word);
         let reg=builder.reg(Scalar::U32);
         builder.emit(InstKind::LoadLocal(reg,slot));
         reg
@@ -894,14 +1135,14 @@ impl TaskCompletionOutput {
 
     fn return_source(&self,builder:&mut Builder<'_>,component:usize)->Reg {
         let components=self.task_components.get_or_init(||self.result.task_components());
-        let slot=task_parameters::completion_return_slot(&self.slots,&self.result,components,component);
+        let slot=task_callbacks::completion_return_slot(&self.slots,&self.result,components,component);
         let reg=builder.reg(Scalar::U32);
         builder.emit(InstKind::LoadLocal(reg,slot));
         reg
     }
 
     fn selected_task(&self,builder:&mut Builder<'_>)->view::Borrow {
-        task_completion::select_nested_task(builder,self)
+        completion_sources::select_nested_task(builder,self)
     }
 
     fn value(&self,builder:&mut Builder<'_>)->Value {
@@ -934,11 +1175,297 @@ impl TaskCompletionOutput {
         },async |_|Ok(()),self.span)).await }
     }
 }
-mod task_parameters;
-pub(in crate::check) use task_parameters::{
-    initialize_task_completion, merge_task_wait_outputs, read_task_completion, task_argument_slots,
-    task_argument_packet, task_completion_parameters, task_input_slots, task_output_layout, task_return_index,
-};
+use application::{task_argument_slots, task_completion_parameters};
+pub(in crate::check) use task_callbacks::{initialize_task_completion, read_task_completion, task_input_slots};
+
+mod completion_sources {
+    use super::*;
+    use crate::ir::scalar_ranges::BitRange;
+
+    #[repr(C)]
+    struct SourceRanges {
+        records: *const BitRange,
+        count: usize,
+    }
+    #[repr(C)]
+    struct ReturnHost {
+        ranges: unsafe extern "C" fn(*const c_void, usize) -> SourceRanges,
+        active: unsafe extern "C" fn(*const c_void, usize) -> u32,
+        begin: unsafe extern "C" fn(*mut c_void, usize),
+        restrict: unsafe extern "C" fn(*mut c_void, Reg, u32),
+        publish: unsafe extern "C" fn(*mut c_void),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.task_sources::select_task_return_groups"]
+        fn b_select_task_return_groups(count: usize, context: *mut c_void, origin: Reg, host: ReturnHost, code: NativeEmitter) -> u32;
+    }
+
+    pub(super) fn select_task_return_groups(builder: &mut Builder<'_>, origin: Reg,
+        alternatives: Vec<(view::Borrow, bounds::ScalarRanges)>) -> Option<view::Borrow> {
+        struct Selection<'a> {
+            alternatives: &'a [(view::Borrow, bounds::ScalarRanges)],
+            candidate: view::Borrow,
+            selected: view::Borrow,
+        }
+        unsafe extern "C" fn ranges(context: *const c_void, index: usize) -> SourceRanges {
+            let state = unsafe { &*context.cast::<Selection<'_>>() };
+            let values = state.alternatives[index].1.records();
+            SourceRanges { records: values.as_ptr(), count: values.len() }
+        }
+        unsafe extern "C" fn active(context: *const c_void, index: usize) -> u32 {
+            let state = unsafe { &*context.cast::<Selection<'_>>() };
+            u32::from(state.alternatives[index].0.active())
+        }
+        unsafe extern "C" fn begin(context: *mut c_void, index: usize) {
+            let state = unsafe { &mut *context.cast::<Selection<'_>>() };
+            state.candidate = state.alternatives[index].0.clone();
+        }
+        unsafe extern "C" fn restrict(context: *mut c_void, control: Reg, present: u32) {
+            let state = unsafe { &mut *context.cast::<Selection<'_>>() };
+            state.candidate = std::mem::take(&mut state.candidate).restricted_by(&bounds::Clause::task_control(control, present != 0));
+        }
+        unsafe extern "C" fn publish(context: *mut c_void) {
+            let state = unsafe { &mut *context.cast::<Selection<'_>>() };
+            let candidate = std::mem::take(&mut state.candidate);
+            state.selected.merge_paths(std::borrow::Cow::Owned(candidate), None, None, &mut None);
+        }
+        let mut state = Selection { alternatives: &alternatives,
+            candidate: view::Borrow::default(), selected: view::Borrow::default() };
+        let mut output = std::mem::MaybeUninit::uninit();
+        let code = NativeEmitter::new(builder, output.as_mut_ptr());
+        let host = ReturnHost { ranges, active, begin, restrict, publish };
+        let selected = unsafe {
+            b_select_task_return_groups(alternatives.len(), ptr::from_mut(&mut state).cast(), origin, host, code)
+        };
+        (selected != 0).then_some(state.selected)
+    }
+
+    #[repr(C)]
+    struct CompletionParent {
+        output: *const TaskCompletionOutput,
+        component: usize,
+    }
+
+    #[repr(C)]
+    struct NestedTaskHost {
+        parent: unsafe extern "C" fn(*const TaskCompletionOutput) -> CompletionParent,
+        root: unsafe extern "C" fn(*mut c_void, *const TaskCompletionOutput),
+        project: unsafe extern "C" fn(*mut c_void, CompletionParent),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.task_sources::replay_nested_task"]
+        fn replay_nested_task(output: *const TaskCompletionOutput, context: *mut c_void, host: NestedTaskHost);
+    }
+
+    pub(super) fn select_nested_task(builder: &mut Builder<'_>, output: &TaskCompletionOutput) -> view::Borrow {
+        struct Selection<'a, 'b> {
+            builder: &'a mut Builder<'b>,
+            task: view::Borrow,
+        }
+
+        unsafe extern "C" fn parent(output: *const TaskCompletionOutput) -> CompletionParent {
+            match &unsafe { &*output }.parent {
+                Some((parent, component)) => CompletionParent { output: Arc::as_ptr(parent), component: *component },
+                None => CompletionParent { output: ptr::null(), component: 0 },
+            }
+        }
+
+        unsafe extern "C" fn root(context: *mut c_void, output: *const TaskCompletionOutput) {
+            let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+            state.task = unsafe { &*output }.task.clone();
+        }
+
+        unsafe extern "C" fn project(context: *mut c_void, parent: CompletionParent) {
+            let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+            let output = unsafe { &*parent.output };
+            let part = parent.component;
+            let task = state.task.task_projection(view::TaskProjection::Returned(part, None));
+            let origin = output.return_source(state.builder, part);
+            state.task = state.builder.bind_work_task_return_sources(&task, part, origin, 0,
+                &|builder, word| output.payload_source(builder, word));
+        }
+
+        let mut state = Selection { builder, task: view::Borrow::default() };
+        let host = NestedTaskHost { parent, root, project };
+        unsafe { replay_nested_task(output, ptr::from_mut(&mut state).cast(), host) };
+        state.task
+    }
+
+    pub(super) fn formal_completion_source(task: &view::Borrow) -> Option<TaskCompletionSource> {
+        if !task.inputs.is_empty() || !task.calls.is_empty() || !task.reads.is_empty() { return None; }
+        let mut sources = task.sources.iter();
+        let source = sources.next()?;
+        if sources.next().is_some() { return None; }
+        completion_source(source)
+    }
+
+    fn completion_source(source: &view::Source) -> Option<TaskCompletionSource> {
+        match source {
+            view::Source::Parameter(ValueIdentity::Register(input), _) => Some(TaskCompletionSource::Input(*input)),
+            view::Source::TaskOutput { projection: view::TaskProjection::Returned(component,
+                Some(ValueIdentity::TaskCompletion(parent, _))), .. } => Some(TaskCompletionSource::Returned(*parent, *component)),
+            _ => None,
+        }
+    }
+
+    #[repr(u32)]
+    enum ReplaySourceKind { Unknown, Input, Returned }
+
+    #[repr(C)]
+    struct ReplaySource { input: usize, component: usize, kind: ReplaySourceKind }
+
+    impl From<Option<TaskCompletionSource>> for ReplaySource {
+        fn from(source: Option<TaskCompletionSource>) -> Self {
+            match source {
+                Some(TaskCompletionSource::Input(input)) => Self { input, component: 0, kind: ReplaySourceKind::Input },
+                Some(TaskCompletionSource::Returned(input, component)) => Self { input, component, kind: ReplaySourceKind::Returned },
+                None => Self { input: 0, component: 0, kind: ReplaySourceKind::Unknown },
+            }
+        }
+    }
+
+    #[repr(C)]
+    pub(super) struct ReplaySlot {
+        source: ReplaySource,
+        pub(super) input: usize,
+        pub(super) read: u32,
+        pub(super) covered: u32,
+    }
+
+    #[repr(C)]
+    struct ReplayGuard { source: ReplaySource, words: *const c_void, count: usize }
+
+    #[repr(C)]
+    struct ReplayWord { input: usize, local: u32 }
+
+    pub(super) struct CallReplays {
+        pub(super) slots: Vec<ReplaySlot>,
+        pub(super) guards: Vec<usize>,
+    }
+
+    #[repr(C)]
+    struct ReplayHost {
+        next: unsafe extern "C" fn(*mut c_void) -> ReplayGuard,
+        word: unsafe extern "C" fn(*const c_void, usize) -> ReplayWord,
+        select: unsafe extern "C" fn(*mut c_void, usize),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.task_parameters::plan_call_replays"]
+        fn b_plan_call_replays(slots: *mut ReplaySlot, slot_count: usize, context: *mut c_void, host: ReplayHost);
+    }
+
+    pub(super) fn plan_call_replays<'a, I>(
+        slots: &BTreeMap<usize,(Arc<TaskCompletionOutput>,TaskCompletionSource)>, guards: I,
+    ) -> CallReplays
+    where I: Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)> {
+        struct Guards<I> { iter: I, selected: Vec<usize> }
+        unsafe extern "C" fn next<'a, I>(context: *mut c_void) -> ReplayGuard
+        where I: Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)> {
+            let state = unsafe { &mut *context.cast::<Guards<I>>() };
+            match state.iter.next() {
+                Some((words, source)) => ReplayGuard { source: source.into(), words: words.as_ptr().cast(), count: words.len() },
+                None => ReplayGuard { source: None.into(), words: ptr::null(), count: 0 },
+            }
+        }
+        unsafe extern "C" fn word(words: *const c_void, index: usize) -> ReplayWord {
+            match unsafe { *words.cast::<Option<ValueIdentity>>().add(index) } {
+                Some(ValueIdentity::TaskCompletion(input, _)) => ReplayWord { input, local: 1 },
+                _ => ReplayWord { input: 0, local: 0 },
+            }
+        }
+        unsafe extern "C" fn select<I>(context: *mut c_void, slot: usize) {
+            unsafe { &mut *context.cast::<Guards<I>>() }.selected.push(slot);
+        }
+        let mut slots: Vec<_> = slots.iter().map(|(&input, (_, source))| ReplaySlot {
+            source: Some(*source).into(), input, read: 0, covered: 0,
+        }).collect();
+        let mut guards = Guards { iter: guards, selected: Vec::new() };
+        unsafe {
+            b_plan_call_replays(slots.as_mut_ptr(), slots.len(), ptr::from_mut(&mut guards).cast(),
+                ReplayHost { next: next::<I>, word, select: select::<I> });
+        }
+        CallReplays { slots, guards: guards.selected }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CompletionAddress { low: Reg, high: Reg }
+
+    impl CompletionAddress {
+        const EMPTY: Self = Self { low: 0, high: 0 };
+
+        fn words(self) -> [Reg; 2] { [self.low, self.high] }
+    }
+
+    #[repr(u32)]
+    enum DestinationCandidateKind { End, Ready, Unavailable }
+
+    #[repr(u32)]
+    enum DestinationKind { Missing, Single, Selected }
+
+    #[repr(C)]
+    struct DestinationCandidate { source: ReplaySource, location: CompletionAddress, kind: DestinationCandidateKind }
+
+    #[repr(C)]
+    struct CompletionDestination { location: CompletionAddress, kind: DestinationKind }
+
+
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.task_parameters::choose_task_completion"]
+        fn choose_task_completion(context: *mut c_void, task: Reg, code: NativeEmitter,
+            next: unsafe extern "C" fn(*mut c_void) -> DestinationCandidate) -> CompletionDestination;
+    }
+
+    impl Builder<'_> {
+        pub(in crate::check) fn task_completion_destination(&mut self, task: Reg, result: &Ty,
+            sources: &view::Borrow) -> Option<([Reg; 2], Option<Reg>)> {
+            if sources.inputs.entries().any(|(_, when)| self.path.overlaps(&when))
+                || sources.calls.entries().any(|(_, when)| self.path.overlaps(&when))
+                || sources.reads.entries().any(|(_, when)| self.path.overlaps(&when)) {
+                return None;
+            }
+
+            struct Selection<'a, 'b, I> { builder: *mut Builder<'b>, result: &'a Ty, sources: I }
+
+            unsafe extern "C" fn next<'a, I>(context: *mut c_void) -> DestinationCandidate
+            where I: Iterator<Item=(&'a view::Source, bounds::Clause)> {
+                let state = unsafe { &mut *context.cast::<Selection<'_, '_, I>>() };
+                let builder = unsafe { &mut *state.builder };
+                let mut candidate = DestinationCandidate { source: None.into(), location: CompletionAddress::EMPTY,
+                    kind: DestinationCandidateKind::End };
+                let Some((source, _)) = state.sources.find(|(_, when)| builder.path.overlaps(when)) else {
+                    return candidate;
+                };
+                candidate.kind = DestinationCandidateKind::Unavailable;
+                if let Some(identity) = completion_source(source)
+                    && let Some([low, high]) = builder.task_completion(identity, state.result) {
+                    candidate.source = Some(identity).into();
+                    candidate.location = CompletionAddress { low, high };
+                    candidate.kind = DestinationCandidateKind::Ready;
+                }
+                candidate
+            }
+
+            fn select_destination<'a, I>(mut state: Selection<'_, '_, I>, task: Reg) -> CompletionDestination
+            where I: Iterator<Item=(&'a view::Source, bounds::Clause)> {
+                let mut instruction = std::mem::MaybeUninit::uninit();
+                let code = NativeEmitter::new(state.builder, instruction.as_mut_ptr());
+                unsafe { choose_task_completion(ptr::from_mut(&mut state).cast(), task, code, next::<I>) }
+            }
+
+            let output = select_destination(Selection { builder: self, result, sources: sources.sources.entries() }, task);
+            match output.kind {
+                DestinationKind::Missing => None,
+                DestinationKind::Single => Some((output.location.words(), Some(output.location.low))),
+                DestinationKind::Selected => Some((output.location.words(), None)),
+            }
+        }
+    }
+}
 
 pub(super) async fn check(world: &World, instance: &crate::generics::Instance) -> Result<()> {
     let mut functions = unsafe { world.call(declaration(world, instance, Module::default(), ViewDemand::Caller)).await }?;
@@ -1859,14 +2386,14 @@ impl Builder<'_> {
             for (source,when) in borrow.sources.entries() {
                 if let view::Source::TaskOutput{task,projection:view::TaskProjection::Initialized(returned)}=source
                     && bounds::Condition::guard(when).guaranteed_at_call(&bindings).truth_in(&self.path)==Some(true) {
-                    let identity=task_completion::formal_completion_source(task);
+                    let identity=completion_sources::formal_completion_source(task);
                     guarded.entry((task.at_call(&bindings),returned.clone()))
                         .and_modify(|previous| { if *previous!=identity { *previous=None; } })
                         .or_insert(identity);
                 }
             }
         }
-        let replays=task_completion::plan_call_replays(&completion_slots,
+        let replays=completion_sources::plan_call_replays(&completion_slots,
             guarded.iter().map(|((_,returned),source)| (returned.as_slice(),*source)));
         for slot in replays.slots.iter().filter(|slot|slot.read!=0) {
             let task=slot.input;
@@ -2119,7 +2646,7 @@ impl Builder<'_> {
             let origins=when.canonical().task_return_sources(component)?;
             Some((translate(source,&when),origins))
         }).collect::<Option<Vec<_>>>()?;
-        task_completion::select_task_return_groups(self,origin,alternatives)
+        completion_sources::select_task_return_groups(self,origin,alternatives)
     }
 }
 fn append_actual(actual: &mut Vec<Option<bounds::Proof>>, value: &Value) {

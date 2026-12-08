@@ -867,7 +867,7 @@ fn completion_inputs(
     b: &mut Builder<'_>, span: Span, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
 ) -> Result<()> {
     let first = inputs.len() as u64;
-    let (_, completions) = native_function::task_completion_parameters(parameters.iter().map(|parameter| match &parameter.kind {
+    let (_, completions) = application::task_completion_parameters(parameters.iter().map(|parameter| match &parameter.kind {
         CallParameterKind::Value(ty) => (ty.components.len(), Some(ty)),
         CallParameterKind::Reference { .. } => (2, None),
     }), 0);

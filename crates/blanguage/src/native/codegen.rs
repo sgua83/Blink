@@ -8,7 +8,7 @@ pub use program::{compile_program, emit};
 mod structure;
 use structure::{ScalarBodyStatus, ScalarHost};
 use crate::ir::dataflow::{self, Node, Span};
-pub(crate) use structure::{emit_application, emit_function, emit_task_entry};
+pub(crate) use structure::{emit_application, emit_function, TaskEntry};
 pub use structure::{
     emit_custom_reduce_tail, emit_custom_scan_add, emit_custom_scan_prefix,
     emit_custom_segmented_finish, emit_custom_segmented_prefix,
