@@ -1704,15 +1704,35 @@ extern "C" TextureArgumentStep texture_argument_step(Cursor cursor,SignatureNode
  if(c.phase==6&&facts.bounded==0){result.need=TextureArgumentNeed::BadBounds;return result;}
  result.need=TextureArgumentNeed::Select;return result;
 }
-extern "C" TextureAdmission texture_source_use(TextureUse use_kind,bool gpu,bool in_function,usize count) on cpu {
-    if (use_kind==TextureUse::Store && (!gpu || in_function)) { return TextureAdmission::Context; }
-    let arguments=use_kind==TextureUse::Store ? 2u64 : 3u64;
-    return count==arguments ? TextureAdmission::Ready : TextureAdmission::Count;
-}
-
-extern "C" TextureSamplePlan texture_sample_plan(u32 kind,bool texture_uniform,bool coordinate_uniform,bool lod_uniform) on cpu {
-    let dimensions=kind==4 ? 0 : kind;
-    return TextureSamplePlan(dimensions,u32(texture_uniform && coordinate_uniform && lod_uniform));
+extern "C" TextureUseStep texture_use_step(inout u32 phase,TextureUse use_kind,u32 gpu,u32 in_function,
+    usize count,TextureUseFacts facts) on cpu {
+    let store = use_kind == TextureUse::Store;
+    if (phase == 0) {
+        if (store && (gpu == 0 || in_function != 0)) {
+            return TextureUseStep(TextureUseNeed::Context,0,0);
+        }
+        if (count != (store ? 2u64 : 3u64)) {
+            return TextureUseStep(TextureUseNeed::Count,0,0);
+        }
+        phase = 1;
+        return TextureUseStep(TextureUseNeed::Resource,0,0);
+    }
+    if (facts.present == 0) { return TextureUseStep(TextureUseNeed::Empty,0,0); }
+    if (phase == 1) {
+        phase = 2;
+        if (store) {
+            return TextureUseStep(facts.kind == 4 ? TextureUseNeed::StoreValue : TextureUseNeed::BadStore,0,0);
+        }
+        return TextureUseStep(facts.array == 0 ? TextureUseNeed::Coordinate : TextureUseNeed::Array,0,0);
+    }
+    if (phase == 2) {
+        if (store) { return TextureUseStep(TextureUseNeed::Store,0,0); }
+        phase = 3;
+        return TextureUseStep(TextureUseNeed::Lod,0,0);
+    }
+    if (facts.kind == 4) { return TextureUseStep(TextureUseNeed::BadSample,0,0); }
+    let uniform = u32(facts.uniform_resource != 0 && facts.uniform_coordinate != 0 && facts.uniform_lod != 0);
+    return TextureUseStep(TextureUseNeed::Sample,facts.kind,uniform);
 }
 
 extern "C" u32 texture_store_row(u32 first,usize binding,address context,

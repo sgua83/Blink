@@ -105,20 +105,30 @@ extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 texture_row
     return DomainBytes(bytes, bytes > limit);
 }
 
-extern "C" Parameter parameter_form(Facts facts) on cpu {
-    if (facts.acceleration != 0) { return Parameter::Acceleration; }
-    if (facts.texture != 0) { return Parameter::Texture; }
-    if (facts.dataset != 0) { return Parameter::Dataset; }
-    if (facts.tile != 0) { return Parameter::Tile; }
-    return Parameter::Ordinary;
+extern "C" Parameter parameter_form_with_texture(address source,codec.value_format::Host types,u32 texture) on cpu
+    requires nonzero(types.type_name) {
+    if (codec.value_format::source_basic_kind(source,types) == codec.value_format::SourceBasicKind::Acceleration) {
+        return Parameter::Acceleration;
+    }
+    if (texture != 0) { return Parameter::Texture; }
+    let value = types.type_name(source);
+    if (value.dataset != 0) { return Parameter::Dataset; }
+    return value.tile != 0 ? Parameter::Tile : Parameter::Ordinary;
+}
+
+extern "C" Parameter parameter_form(address source,codec.value_format::Host types) on cpu
+    requires nonzero(types.type_name) requires nonzero(types.argument) {
+    let texture = codec.value_format::source_texture(source,1,types);
+    return parameter_form_with_texture(source,types,u32(texture.kind != codec.value_format::SourceTextureKind::Missing));
 }
 
 extern "C" bool domain_result(u32 unit, usize arguments, u32 dataset, u32 tile, u32 view) on cpu {
     return unit != 0 && arguments == 0u64 && (dataset | tile | view) == 0;
 }
 
-extern "C" DomainParameter domain_parameter(Facts facts, CallAccess access) on cpu {
-    Parameter form = parameter_form(facts);
+extern "C" DomainParameter domain_parameter(address source,codec.value_format::Host types,CallAccess access) on cpu
+    requires nonzero(types.type_name) requires nonzero(types.argument) {
+    Parameter form = parameter_form(source,types);
     if (form == Parameter::Dataset) {
         return DomainParameter(form, access != CallAccess::Value ? DomainLayout::Accept : DomainLayout::Reject);
     }
@@ -160,8 +170,9 @@ DomainWorkKind domain_storage_error(DomainWork work, DomainParameterHost host, u
     return DomainWorkKind::Done;
 }
 
-extern "C" DomainWork domain_parameters(DomainWork previous, usize count, u32 gpu, DomainParameterHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.query) requires nonzero(host.place) {
+extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,DomainParameterHost host,
+    codec.value_format::Host types) on cpu requires nonzero(host.inspect) requires nonzero(host.query) requires nonzero(host.place)
+    requires nonzero(types.type_name) requires nonzero(types.argument) {
     DomainWork work = previous;
     usize index = work.index;
     u32 resolved = work.kind == DomainWorkKind::Resolve ? 1 : 0;
@@ -169,7 +180,7 @@ extern "C" DomainWork domain_parameters(DomainWork previous, usize count, u32 gp
     while (index < count) {
         if (resolved == 0) {
             DomainInputFields input = host.inspect(host.context, index);
-            Parameter form = input.bound != 0 ? input.form : parameter_form(input.shape);
+            Parameter form = input.bound != 0 ? input.form : parameter_form(input.source,types);
             DomainBinding binding = domain_binding(form, input.access, gpu, input.bound);
             work = DomainWork(index, DomainWorkKind::Resolve, binding, form, 0);
             if (form == Parameter::Texture || form == Parameter::Acceleration) {
@@ -272,22 +283,26 @@ extern "C" ReferenceLayout reference_layout(ReferenceFacts facts,usize component
     return ReferenceLayout(ReferenceForm::Whole,1u64);
 }
 
-extern "C" ProgramNeed prepare_program_input(inout u32 phase,Facts shape,address context,cfn<void,address> acceleration) on cpu
-    requires nonzero(acceleration) {
+extern "C" ProgramNeed prepare_program_input(inout u32 phase,address source,codec.value_format::Host types,
+    u32 texture,address context,cfn<void,address> acceleration) on cpu
+    requires nonzero(acceleration) requires nonzero(types.type_name) {
     if(phase==0) {
         phase=1;
-        if(shape.dataset!=0) { return ProgramNeed::Buffer; }
+        if(types.type_name(source).dataset!=0) { return ProgramNeed::Buffer; }
     }
     if(phase==1) {
         phase=2;
-        if(shape.acceleration!=0) { acceleration(context); }
-        if(shape.texture!=0) { return ProgramNeed::Texture; }
+        if (codec.value_format::source_basic_kind(source,types) == codec.value_format::SourceBasicKind::Acceleration) {
+            acceleration(context);
+        }
+        if(texture!=0) { return ProgramNeed::Texture; }
     }
     return ProgramNeed::Done;
 }
 
-extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,address context,BindingHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.apply) {
+extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,address context,BindingHost host,
+    codec.value_format::Host types) on cpu requires nonzero(host.parameter) requires nonzero(host.apply)
+    requires nonzero(types.type_name) requires nonzero(types.argument) {
     if(cursor.phase==0) {
         if(mode.application!=0&&host.apply(context,BindingAction::Frame,cursor)==0) { return BindingNeed::Failed; }
         host.apply(context,BindingAction::Calls,cursor);
@@ -315,13 +330,8 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,add
         cursor.phase=1;
     }
     if(cursor.phase==1) {
-        while(true) {
-            let actual=host.next(context);
-            if(actual.present==0) {
-                cursor.phase=5;
-                return BindingNeed::Elements;
-            }
-            cursor.form=parameter_form(actual.shape);
+        while(cursor.index<count) {
+            cursor.form=parameter_form(host.parameter(context,cursor.index),types);
             if(cursor.form==Parameter::Acceleration) {
                 host.apply(context,BindingAction::Acceleration,cursor);
                 host.apply(context,BindingAction::Bind,cursor);
@@ -339,6 +349,8 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,add
             }
             cursor.index+=1u64;
         }
+        cursor.phase=5;
+        return BindingNeed::Elements;
     }
     if(cursor.phase==5) {
         host.apply(context,BindingAction::BindElements,cursor);
@@ -361,11 +373,12 @@ extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,add
     return BindingNeed::Done;
 }
 
-extern "C" void resource_parameters(u64 count,address context,cfn<u32,address,u64> inspect,cfn<void,address,u64> publish) on cpu
-    requires nonzero(inspect) requires nonzero(publish) {
+extern "C" void resource_parameters(u64 count,address context,cfn<address,address,u64> ensures memory(read) inspect,
+    cfn<void,address,u64,address> publish) on cpu requires nonzero(inspect) requires nonzero(publish) {
     u64 index=0u64;
     while(index<count) {
-        if(inspect(context,index)!=0) { publish(context,index); }
+        let resource=inspect(context,index);
+        if(resource!=address()) { publish(context,index,resource); }
         index+=1u64;
     }
 }

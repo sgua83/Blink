@@ -43,14 +43,6 @@ NameBytes text_bytes(StorageView store, Text value) on cpu {
     return NameBytes(unsafe_address(address_bits(bytes) + value.range.start), value.range.end - value.range.start);
 }
 
-extern "C" Optional<ParamRef> concrete_call_parameter(SignatureNode declaration,u64 index) on cpu {
-    let function=read_node<FunctionNode>(declaration.storage,declaration.offset);
-    if(function.types.count!=0u64 || function.values.count!=0u64){
-        return Optional<ParamRef>(0,ParamRef(0u64));
-    }
-    return Optional<ParamRef>(1,ParamRef(child_at(declaration.storage,function.params,index)));
-}
-
 extern "C" CallbackSyntax callback_syntax(StorageView store,Slice arguments) on cpu {
     let empty=Text(0,Span(0u64,0u64));
     let no_types=Slice(0u64,0u64);
@@ -697,6 +689,16 @@ DeclaredArgumentForm declared_form(StorageView store, TypeNode ty) on cpu {
 
 extern "C" DeclaredArgumentForm declared_argument_form(SignatureNode type) on cpu {
     return declared_form(type.storage, read_node<TypeNode>(type.storage, type.offset));
+}
+
+extern "C" CallParameterSource call_parameter_source(SignatureNode declaration,u64 index) on cpu {
+    let store = declaration.storage;
+    let function = read_node<FunctionNode>(store,declaration.offset);
+    let offset = child_at(store,function.params,index);
+    let parameter = read_node<ParamNode>(store,offset);
+    let shape = declared_form(store,read_node<TypeNode>(store,parameter.ty.offset));
+    let concrete = u32(function.types.count == 0u64 && function.values.count == 0u64);
+    return CallParameterSource(parameter.access,shape,Optional<ParamRef>(concrete,ParamRef(offset)));
 }
 
 bool has_tile_parameter(StorageView store, Slice parameters) on cpu {

@@ -332,10 +332,21 @@ enum TextureArgumentNeed:u32 {Binding=0;Resource=1;Base=2;Shape=3;BadShape=4;Ind
 struct TextureArgumentStep {Cursor cursor;TextureArgumentNeed need;Text name;};
 extern "C" TextureArgumentStep texture_argument_step(Cursor cursor,SignatureNode source,TextureArgumentFacts facts) on cpu;
 enum TextureUse:u32 { Sample=0; Store=1; };
-enum TextureAdmission:u32 { Ready=0; Context=1; Count=2; };
-struct TextureSamplePlan {u32 dimensions;u32 uniform;};
-extern "C" TextureAdmission texture_source_use(TextureUse use_kind,bool gpu,bool in_function,usize count) on cpu;
-extern "C" TextureSamplePlan texture_sample_plan(u32 kind,bool texture_uniform,bool coordinate_uniform,bool lod_uniform) on cpu;
+enum TextureUseNeed:u32 {
+    Context=0; Count=1; Resource=2; StoreValue=3; Coordinate=4; Lod=5;
+    BadStore=6; Array=7; BadSample=8; Store=9; Sample=10; Empty=11;
+};
+struct TextureUseFacts {
+    u32 present;
+    u32 kind;
+    u32 array;
+    u32 uniform_resource;
+    u32 uniform_coordinate;
+    u32 uniform_lod;
+};
+struct TextureUseStep { TextureUseNeed need; u32 dimensions; u32 uniform; };
+extern "C" TextureUseStep texture_use_step(inout u32 phase,TextureUse use_kind,u32 gpu,u32 in_function,
+    usize count,TextureUseFacts facts) on cpu;
 extern "C" u32 texture_store_row(u32 first,usize binding,address context,
     cfn<u32,address,usize> ensures memory(read) storage) on cpu requires nonzero(storage);
 

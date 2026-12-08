@@ -12,7 +12,6 @@ pub(crate) use view_contracts::PreparedViewEffects;
 use external::callback;
 #[path = "check/constant/model.rs"]
 mod constant;
-mod call_arguments;
 pub(crate) use constant::evaluate as evaluate_constant;
 pub(crate) use constant::{ActiveDependencies, borrowed_shape, variant_discriminant};
 mod application;
@@ -5109,7 +5108,6 @@ struct CheckedFunction {
     initialization:Option<Vec<address::Initialization>>,
     functions: native_function::Module,
 }
-mod function_inputs;
 use function_inputs::{function_parameters, function_program};
 
 #[allow(dead_code)]
@@ -8217,6 +8215,2394 @@ mod invocation {
                 DomainExecutionNeed::Complete => return Ok(()),
                 DomainExecutionNeed::Failed => unsafe { std::hint::unreachable_unchecked() },
             }
+        }
+    }
+}
+
+mod call_arguments {
+    //! Typed storage and World requests for the shared B argument preparation.
+    use super::*;
+    use crate::syntax::wire::{Optional, ParamRef, SignatureNode, Text};
+    use returns::Returned;
+    use std::{borrow::Cow, collections::btree_map, ffi::c_void};
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(super) struct Parameter {
+        pub(super) access: Access,
+        pub(super) form: DeclaredArgumentForm,
+        concrete: Optional<ParamRef>,
+    }
+    impl Parameter {
+        const ORDINARY: Self = Self {
+            access: Access::Value,
+            form: DeclaredArgumentForm::Ordinary,
+            concrete: Optional { present: 0, value: ParamRef { offset: 0 } },
+        };
+
+        fn read(parameters: CallParameters<'_>, index: usize) -> Self {
+            match parameters {
+                CallParameters::Declaration(definition) => unsafe {
+                    call_parameter_source(definition.function.signature_node(), index as u64)
+                },
+                CallParameters::CFunction(..) => Self { access: parameters.access(index), ..Self::ORDINARY },
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    enum Kind {
+        BorrowedData, Acceleration, Texture, Value, Dataset, Data, Scoped,
+        OwnedValue, OwnedReference, Tile, Atomic, Reference,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct ArgumentFacts {
+        kind: Kind,
+        owner: u32,
+        scoped_dataset: u32,
+        application_element: u32,
+        sources: u64,
+    }
+    impl ArgumentFacts {
+        fn of(argument: &Argument) -> Self {
+            let kind = match argument {
+                Argument::BorrowedData(_) => Kind::BorrowedData,
+                Argument::Acceleration(_) => Kind::Acceleration,
+                Argument::Texture(_) => Kind::Texture,
+                Argument::Value(_) => Kind::Value,
+                Argument::Dataset(_) => Kind::Dataset,
+                Argument::ApplicationData(_) => Kind::Data,
+                Argument::Scoped { .. } => Kind::Scoped,
+                Argument::OwnedValue(_) => Kind::OwnedValue,
+                Argument::OwnedReference { .. } => Kind::OwnedReference,
+                Argument::Tile(_) => Kind::Tile,
+                Argument::Atomic(_) => Kind::Atomic,
+                Argument::Reference(_) => Kind::Reference,
+            };
+            let (application_element, sources) = match argument {
+                Argument::BorrowedData(reference) => (0, reference.sources.len() as u64),
+                Argument::Reference(OwnedBinding { place, .. }) | Argument::Atomic(place) => match place.storage() {
+                    Place::ApplicationElement { sources, .. } => (1, sources.len() as u64),
+                    _ => (0, 0),
+                },
+                _ => (0, 0),
+            };
+            Self {
+                kind, application_element, sources,
+                owner: u32::from(matches!(argument, Argument::OwnedReference { owner: Some(_), .. })),
+                scoped_dataset: u32::from(matches!(argument, Argument::Scoped { value: Returned::Dataset(_), .. })),
+            }
+        }
+        const EMPTY: Self = Self { kind: Kind::Value, owner: 0, scoped_dataset: 0, application_element: 0, sources: 0 };
+    }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum SourcePhase { Start, Dataset, Reference, Read, Value }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum SourceNeed { Texture, Dataset, ApplicationReference, Scoped, Atomic, Mutable, Read, Value, Done }
+    #[allow(dead_code)]
+    #[repr(C, u32)]
+    enum SourceAction { Acceleration(Optional<Text>), Tile, DatasetReference, ReturnDataset, ReturnValue, ReturnRead, MissingDataset, MissingValue }
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct SourceFacts { present: u32, continuing: u32 }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.call_arguments::lower_source"]
+        fn lower_source(phase: &mut SourcePhase, parameter: Parameter, source: SignatureNode, facts: SourceFacts, context: *mut c_void,
+            apply: unsafe extern "C" fn(*mut c_void, SourceAction) -> u32) -> SourceNeed;
+    }
+    struct SourceArgument<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        arg: &'a Expr,
+        read: &'a mut Option<Argument>,
+        returned: &'a mut Option<Returned>,
+        result: &'a mut Result<Option<Argument>>,
+    }
+    unsafe extern "C" fn source_action(context: *mut c_void, action: SourceAction) -> u32 {
+        let SourceArgument { builder, arg, read, returned, result } = unsafe { &mut *context.cast::<SourceArgument<'_, '_>>() };
+        **result = match action {
+            SourceAction::Acceleration(name) => {
+                let binding = (name.present != 0).then(|| arg.source_view().text(name.value))
+                    .and_then(|name| builder.env.get(name));
+                match binding {
+                    Some(Binding::Acceleration(index)) => Ok(Some(Argument::Acceleration(*index))),
+                    _ => builder.fail(arg.span(), "B183", "acceleration 借用需要已有资源名称"),
+                }
+            }
+            SourceAction::Tile => builder.tile_view(arg).map(|value| Some(Argument::Tile(value))),
+            SourceAction::DatasetReference => builder.dataset_reference(arg).map(|value| value.map(Argument::Dataset)),
+            SourceAction::ReturnDataset => {
+                let Some(Returned::Dataset(data)) = returned.take() else { unsafe { std::hint::unreachable_unchecked() } };
+                Ok(Some(Argument::ApplicationData(data)))
+            }
+            SourceAction::ReturnValue => Ok(returned.take().map(Argument::resource)),
+            SourceAction::ReturnRead => Ok(read.take()),
+            SourceAction::MissingDataset => builder.fail(arg.span(), "B224", "dataset 值参数需要拥有的数据集"),
+            SourceAction::MissingValue => builder.fail(arg.span(), "B228", "函数实参需要值或拥有资源"),
+        };
+        u32::from(!matches!(result, Ok(None)))
+    }
+
+    pub(super) async fn source(builder: &mut Builder<'_>, parameters: CallParameters<'_>, index: usize,
+        parameter: Parameter, arg: &Expr) -> Result<Option<Argument>> {
+        let world = builder.world;
+        let mut phase = SourcePhase::Start;
+        let mut facts = SourceFacts::default();
+        let mut read = None;
+        let mut returned = None;
+        let mut result = Ok(None);
+        loop {
+            let need = {
+                let mut context = SourceArgument { builder, arg, read: &mut read, returned: &mut returned, result: &mut result };
+                unsafe { lower_source(&mut phase, parameter, arg.signature_node(), facts, (&mut context as *mut SourceArgument<'_, '_>).cast(), source_action) }
+            };
+            match need {
+                SourceNeed::Done => return result,
+                SourceNeed::Texture => return unsafe { world.call(builder.texture_argument(arg)).await }.map(|v| v.map(Argument::Texture)),
+                SourceNeed::Atomic => return unsafe { world.call(builder.atomic_place(arg)).await }.map(|v| v.map(Argument::Atomic)),
+                SourceNeed::Mutable => return unsafe { world.call(builder.mutable_argument(arg, parameter.access)).await },
+                SourceNeed::Scoped => return unsafe { world.call(builder.scoped_argument(arg)).await },
+                SourceNeed::Dataset => {
+                    returned = unsafe { world.call(builder.evaluate_returned(arg, None)).await }?;
+                    facts = SourceFacts { present: u32::from(matches!(returned, Some(Returned::Dataset(_)))),
+                        continuing: u32::from(builder.flow.continues()) };
+                }
+                SourceNeed::ApplicationReference => {
+                    let data = unsafe { world.call(builder.application_reference(arg)).await }?;
+                    facts.present = u32::from(data.is_some());
+                    result = Ok(data.map(Argument::BorrowedData));
+                }
+                SourceNeed::Read | SourceNeed::Value => {
+                    let expected = unsafe { world.call(parameters.expected(world, &builder.scope, index, parameter)).await }?;
+                    let present = if matches!(need, SourceNeed::Read) {
+                        read = unsafe { world.call(builder.read_argument(arg, expected.as_deref())).await }?;
+                        read.is_some()
+                    } else {
+                        returned = unsafe { world.call(builder.evaluate_returned(arg, expected.as_deref())).await }?;
+                        returned.as_ref().is_some_and(|value| !matches!(value, Returned::Unit))
+                    };
+                    facts = SourceFacts { present: u32::from(present), continuing: u32::from(builder.flow.continues()) };
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct HeldArgument { argument: ArgumentFacts, value_borrows: u32 }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum BuildPhase { Start, Lowered, Output, Reference }
+    #[repr(C)]
+    struct BuildCursor { index: u64, phase: BuildPhase, retains: u32, parameter: Parameter, argument: HeldArgument }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum BuildNeed { CountMismatch, Lower, PrepareOutput, ReadReference, Empty, Ready, Retained }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum BuildAction {
+        Abandon, HoldDataReference, HoldReference, HoldAtomic, HoldValue, HoldOwnedValue, HoldOwnedReference,
+        HoldOwnedBorrow, HoldData, Existing, ClearReference, Discard, Restore, After,
+    }
+    #[repr(C)]
+    struct BuildHost {
+        before: unsafe extern "C" fn(*mut c_void, u64) -> Parameter,
+        append: unsafe extern "C" fn(*mut c_void) -> HeldArgument,
+        declares_output: unsafe extern "C" fn(*mut c_void, u64) -> u32,
+        apply: unsafe extern "C" fn(*mut c_void, BuildAction, u64),
+        held_count: unsafe extern "C" fn(*mut c_void) -> u64,
+        held: unsafe extern "C" fn(*mut c_void, u64) -> ArgumentFacts,
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.call_arguments::build_arguments"]
+        fn build_arguments(cursor: &mut BuildCursor, count: u64, parameters: u64, lowered: u32,
+            context: *mut c_void, host: BuildHost) -> BuildNeed;
+    }
+
+    struct Arguments {
+        values: Vec<Argument>,
+        held: Vec<(usize, String)>,
+        lowered: Option<Argument>,
+        argument_span: Span,
+    }
+    struct BuildArguments<'a, 'w, 'p, F> {
+        builder: &'a mut Builder<'w>,
+        parameters: CallParameters<'p>,
+        arguments: &'a mut Arguments,
+        argument_span: &'a F,
+        span: Span,
+    }
+    impl<F: Fn(usize) -> Span> BuildArguments<'_, '_, '_, F> {
+        const HOST: BuildHost = BuildHost {
+            before: Self::before, append: Self::append, declares_output: Self::declares_output,
+            apply: Self::apply, held_count: Self::held_count, held: Self::held,
+        };
+        unsafe extern "C" fn before(context: *mut c_void, index: u64) -> Parameter {
+            let host = unsafe { &mut *context.cast::<Self>() };
+            let index = index as usize;
+            let parameter = Parameter::read(host.parameters, index);
+            host.arguments.argument_span = (host.argument_span)(index);
+            host.builder.view_uses.before(host.arguments.argument_span);
+            parameter
+        }
+        unsafe extern "C" fn append(context: *mut c_void) -> HeldArgument {
+            let host = unsafe { &mut *context.cast::<Self>() };
+            let argument = host.arguments.lowered.take().unwrap();
+            let facts = HeldArgument {
+                argument: ArgumentFacts::of(&argument),
+                value_borrows: u32::from(matches!(&argument, Argument::Value(value) if value.ty.contains_borrows())),
+            };
+            host.arguments.values.push(argument);
+            facts
+        }
+        unsafe extern "C" fn declares_output(context: *mut c_void, index: u64) -> u32 {
+            let host = unsafe { &*context.cast::<Self>() };
+            u32::from(host.parameters.declares_output(index as usize))
+        }
+        unsafe extern "C" fn held_count(context: *mut c_void) -> u64 {
+            let host = unsafe { &*context.cast::<Self>() };
+            host.arguments.held.len() as u64
+        }
+        unsafe extern "C" fn held(context: *mut c_void, slot: u64) -> ArgumentFacts {
+            let host = unsafe { &*context.cast::<Self>() };
+            ArgumentFacts::of(&host.arguments.values[host.arguments.held[slot as usize].0])
+        }
+        unsafe extern "C" fn apply(context: *mut c_void, action: BuildAction, index: u64) {
+            let host = unsafe { &mut *context.cast::<Self>() };
+            let builder = &mut *host.builder;
+            let index = index as usize;
+            let arguments = &mut *host.arguments;
+            let binding = match action {
+                BuildAction::Abandon => return builder.abandon_arguments(&arguments.held),
+                BuildAction::After => return builder.view_uses.after(host.span),
+                BuildAction::Discard | BuildAction::Restore => {
+                    let (argument, name) = &arguments.held[index];
+                    let binding = builder.env.remove(name).unwrap();
+                    if matches!(action, BuildAction::Restore) {
+                        arguments.values[*argument] = match binding {
+                            Binding::Owned(value) => Argument::Reference(value),
+                            Binding::ApplicationData(value) => Argument::ApplicationData(value),
+                            Binding::OwnedValue(value) => Argument::OwnedValue(value),
+                            Binding::Value(value) => Argument::Value(value),
+                            Binding::DataReference(_) | Binding::AtomicBorrow(_) => return,
+                            _ => unsafe { std::hint::unreachable_unchecked() },
+                        };
+                    }
+                    return;
+                }
+                BuildAction::ClearReference => {
+                    let Argument::Reference(owner) = &mut arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    owner.proof = bounds::Proof::default();
+                    return;
+                }
+                BuildAction::Existing => {
+                    let name = match &arguments.values[index] {
+                        Argument::Scoped { owner, .. } | Argument::OwnedReference { owner: Some(owner), .. } => owner,
+                        _ => unsafe { std::hint::unreachable_unchecked() },
+                    };
+                    arguments.held.push((index, name.clone()));
+                    return;
+                }
+                BuildAction::HoldDataReference => {
+                    let Argument::BorrowedData(value) = &arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    Binding::DataReference(value.clone())
+                }
+                BuildAction::HoldReference => {
+                    let Argument::Reference(value) = &arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    Binding::Owned(value.clone())
+                }
+                BuildAction::HoldAtomic => {
+                    let Argument::Atomic(value) = &arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    Binding::AtomicBorrow(value.clone())
+                }
+                BuildAction::HoldValue => {
+                    let Argument::Value(value) = &arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    Binding::Value(value.clone())
+                }
+                BuildAction::HoldOwnedValue => {
+                    let Argument::OwnedValue(value) = &arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    Binding::OwnedValue(value.clone())
+                }
+                BuildAction::HoldOwnedReference => {
+                    let Argument::OwnedReference { place, .. } = &arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    Binding::Owned(builder.borrow_owned(place.clone()))
+                }
+                BuildAction::HoldOwnedBorrow => {
+                    let Argument::OwnedReference { value, .. } = &arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    let mut value = value.clone();
+                    value.borrow();
+                    Binding::OwnedValue(value)
+                }
+                BuildAction::HoldData => {
+                    let Argument::ApplicationData(value) = &arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    Binding::ApplicationData(value.clone())
+                }
+            };
+            arguments.held.push((index, builder.hold_binding(binding)));
+        }
+    }
+
+    pub(super) async fn build<'w, F: Fn(usize) -> Span>(
+        builder: &mut Builder<'w>, parameters: CallParameters<'_>, count: usize, span: Span, argument_span: F,
+        mut lower: impl std::ops::AsyncFnMut(&mut Builder<'w>, usize, Parameter) -> Result<Option<Argument>>,
+    ) -> Result<Option<Vec<Argument>>> {
+        let world = builder.world;
+        let mut cursor = BuildCursor {
+            index: 0, phase: BuildPhase::Start, retains: 0,
+            parameter: Parameter::ORDINARY,
+            argument: HeldArgument { argument: ArgumentFacts::EMPTY, value_borrows: 0 },
+        };
+        let mut arguments = Arguments { values: Vec::new(), held: Vec::new(), lowered: None, argument_span: span };
+        let retain = loop {
+            let lowered = u32::from(arguments.lowered.is_some() && builder.flow.continues());
+            let next = {
+                let mut host = BuildArguments { builder, parameters, arguments: &mut arguments, argument_span: &argument_span, span };
+                unsafe {
+                    build_arguments(&mut cursor, count as u64, parameters.len() as u64, lowered,
+                        (&mut host as *mut BuildArguments<'_, '_, '_, F>).cast(), BuildArguments::<F>::HOST)
+                }
+            };
+            let index = cursor.index as usize;
+            match next {
+                BuildNeed::CountMismatch => return builder.fail(span, "B162", "函数参数数量不匹配"),
+                BuildNeed::Empty => return Ok(None),
+                BuildNeed::Lower => arguments.lowered = lower(builder, index, cursor.parameter).await?,
+                BuildNeed::PrepareOutput => {
+                    let Argument::BorrowedData(data) = &mut arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    unsafe { world.call(builder.prepare_data_output(&mut data.data, arguments.argument_span)).await }?;
+                }
+                BuildNeed::ReadReference => {
+                    let Argument::Reference(owner) = &mut arguments.values[index] else { unsafe { std::hint::unreachable_unchecked() } };
+                    let regs = owner.place.ty().components.iter().map(|(scalar, _)| builder.reg(*scalar)).collect::<Vec<_>>();
+                    let (proof, uniform, _) = unsafe { world.call(builder.read_owned_proof(&owner.place, &regs, &[])).await }?;
+                    owner.proof = proof;
+                    owner.uniform = uniform;
+                }
+                BuildNeed::Ready => break false,
+                BuildNeed::Retained => break true,
+            }
+        };
+        let values = arguments.values;
+        let retained = if retain { Some(unsafe { world.call(retained(builder, parameters, &values)).await }?) } else { None };
+        unsafe { world.call(checks(builder, parameters, &values, retained.as_ref(), span, &argument_span)).await }?;
+        Ok(Some(values))
+    }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum RetainAction { Scoped, TransferOwned, TransferData, Reference }
+    #[repr(u32)]
+    enum RetainEnvironment { End, Scoped, Read }
+    #[repr(C)]
+    struct RetainHost {
+        inspect: unsafe extern "C" fn(*mut c_void, u64) -> ArgumentFacts,
+        access: unsafe extern "C" fn(*mut c_void, u64) -> Access,
+        apply: unsafe extern "C" fn(*mut c_void, RetainAction, u64),
+        next: unsafe extern "C" fn(*mut c_void) -> RetainEnvironment,
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.call_arguments::retain_arguments"]
+        fn retain_arguments(collected: &mut u32, count: u64, context: *mut c_void, host: RetainHost) -> u32;
+    }
+    struct Retained<'a, 'p> {
+        parameters: CallParameters<'p>,
+        arguments: &'a [Argument],
+        scoped: BTreeSet<&'a str>,
+        transferred: Vec<view_liveness::Transfer<'a>>,
+        environment: btree_map::Iter<'a, String, Binding>,
+        current: Option<(&'a String, &'a Binding)>,
+        borrow: view::Borrow,
+    }
+    impl Retained<'_, '_> {
+        const HOST: RetainHost = RetainHost { inspect: Self::inspect, access: Self::access, apply: Self::apply, next: Self::next };
+        unsafe extern "C" fn inspect(context: *mut c_void, index: u64) -> ArgumentFacts {
+            let host = unsafe { &*context.cast::<Self>() };
+            ArgumentFacts::of(&host.arguments[index as usize])
+        }
+        unsafe extern "C" fn access(context: *mut c_void, index: u64) -> Access {
+            let host = unsafe { &*context.cast::<Self>() };
+            host.parameters.access(index as usize)
+        }
+        unsafe extern "C" fn apply(context: *mut c_void, action: RetainAction, index: u64) {
+            let host = unsafe { &mut *context.cast::<Self>() };
+            let argument = &host.arguments[index as usize];
+            match action {
+                RetainAction::Scoped => {
+                    let name = match argument {
+                        Argument::Scoped { owner, .. } | Argument::OwnedReference { owner: Some(owner), .. } => owner,
+                        _ => unsafe { std::hint::unreachable_unchecked() },
+                    };
+                    host.scoped.insert(name.as_str());
+                }
+                RetainAction::TransferOwned => {
+                    let Argument::OwnedReference { value, place, .. } = argument else { unsafe { std::hint::unreachable_unchecked() } };
+                    host.transferred.push(view_liveness::Transfer::Owned { value, place: Some(place) });
+                }
+                RetainAction::TransferData => {
+                    let Argument::BorrowedData(reference) = argument else { unsafe { std::hint::unreachable_unchecked() } };
+                    host.transferred.push(view_liveness::Transfer::BorrowedData(reference));
+                }
+                RetainAction::Reference => {
+                    let Argument::Reference(owner) = argument else { unsafe { std::hint::unreachable_unchecked() } };
+                    host.borrow.union(&owner.proof.typed_view_borrow(owner.place.ty()));
+                }
+            }
+        }
+        unsafe extern "C" fn next(context: *mut c_void) -> RetainEnvironment {
+            let host = unsafe { &mut *context.cast::<Self>() };
+            host.current = host.environment.next();
+            match host.current {
+                None => RetainEnvironment::End,
+                Some((name, _)) if host.scoped.contains(name.as_str()) => RetainEnvironment::Scoped,
+                Some(_) => RetainEnvironment::Read,
+            }
+        }
+    }
+    async fn retained(builder: &Builder<'_>, parameters: CallParameters<'_>, arguments: &[Argument]) -> Result<view::Borrow> {
+        let mut host = Retained {
+            parameters, arguments, scoped: BTreeSet::new(), transferred: Vec::new(),
+            environment: builder.env.iter(), current: None, borrow: view::Borrow::default(),
+        };
+        let mut collected = 0;
+        while unsafe {
+            retain_arguments(&mut collected, arguments.len() as u64, (&mut host as *mut Retained<'_, '_>).cast(), Retained::HOST)
+        } != 0 {
+            let (name, binding) = unsafe { host.current.unwrap_unchecked() };
+            host.borrow.union(&unsafe {
+                builder.world.call(builder.view_uses.borrow(builder, name, binding, &host.transferred)).await
+            }?);
+        }
+        Ok(host.borrow)
+    }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum CheckPhase { Start, Arguments, Place }
+    #[repr(C)]
+    struct CheckCursor { index: u64, phase: CheckPhase, input: CheckInput }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum CheckNeed { Done, Failed, Place }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum CheckAction {
+        OwnedData, OwnedResources, OwnedResource, Invocation, MutableResources, MutableResource,
+        Tasks, TaskPosition, DataSources, ResourcePaths, FieldResource, ReferenceSource, PlaceIdentity,
+        PlaceSource, HandleExclusion, HandleAvailable, Aliases,
+    }
+    #[repr(C)]
+    struct CheckInput { argument: ArgumentFacts, access: Access }
+    #[repr(C)]
+    struct CheckResult { count: u64, ok: u32 }
+    #[repr(C)]
+    struct CheckHost {
+        inspect: unsafe extern "C" fn(*mut c_void, u64) -> CheckInput,
+        apply: unsafe extern "C" fn(*mut c_void, CheckAction, u64, u64, Access) -> CheckResult,
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.call_arguments::check_arguments"]
+        fn check_arguments(cursor: &mut CheckCursor, count: u64, context: *mut c_void, host: CheckHost) -> CheckNeed;
+    }
+
+    fn place(argument: &Argument) -> &Place {
+        match argument {
+            Argument::Reference(owner) => &owner.place,
+            Argument::Atomic(place) => place,
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        }
+    }
+    fn data_handle(argument: &Argument) -> ValueIdentity {
+        match argument {
+            Argument::ApplicationData(data) | Argument::Scoped { value: Returned::Dataset(data), .. } => data.root.identity(),
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        }
+    }
+    fn borrowed_data(argument: &Argument) -> &application::DataReference {
+        let Argument::BorrowedData(reference) = argument else { unsafe { std::hint::unreachable_unchecked() } };
+        reference
+    }
+    struct Checks<'a, 'w, 'p, F> {
+        builder: &'a mut Builder<'w>,
+        parameters: CallParameters<'p>,
+        arguments: &'a [Argument],
+        retained: Option<&'a view::Borrow>,
+        span: Span,
+        argument_span: &'a F,
+        resources: Vec<&'a application::Data>,
+        paths: Vec<Vec<usize>>,
+        tasks: view::Borrow,
+        error: Option<Diagnostic>,
+    }
+    impl<F: Fn(usize) -> Span> Checks<'_, '_, '_, F> {
+        const HOST: CheckHost = CheckHost { inspect: Self::inspect, apply: Self::apply };
+        unsafe extern "C" fn inspect(context: *mut c_void, index: u64) -> CheckInput {
+            let host = unsafe { &*context.cast::<Self>() };
+            let index = index as usize;
+            CheckInput { argument: ArgumentFacts::of(&host.arguments[index]), access: host.parameters.access(index) }
+        }
+        unsafe extern "C" fn apply(context: *mut c_void, action: CheckAction, index: u64, part: u64, access: Access) -> CheckResult {
+            let host = unsafe { &mut *context.cast::<Self>() };
+            match host.action(action, index as usize, part as usize, access) {
+                Ok(count) => CheckResult { count, ok: 1 },
+                Err(error) => {
+                    host.error = Some(error);
+                    CheckResult { count: 0, ok: 0 }
+                }
+            }
+        }
+        fn action(&mut self, action: CheckAction, index: usize, part: usize, access: Access) -> Result<u64> {
+            let builder = &mut *self.builder;
+            let span = self.span;
+            match action {
+                CheckAction::Invocation => {
+                    builder.view_uses.invocation(span);
+                    return Ok(0);
+                }
+                CheckAction::Aliases => {
+                    builder.check_argument_aliases(|i| {
+                        let parameter = Parameter::read(self.parameters, i);
+                        (parameter.access, parameter.form == DeclaredArgumentForm::Dataset)
+                    }, self.arguments, self.argument_span)?;
+                    return Ok(0);
+                }
+                _ => {}
+            }
+
+            let argument = &self.arguments[index];
+            let retained = || unsafe { self.retained.unwrap_unchecked() }.clone();
+            match action {
+                CheckAction::OwnedData => {
+                    let Argument::ApplicationData(data) = argument else { unsafe { std::hint::unreachable_unchecked() } };
+                    builder.check_view_requirement(view::Requirement::Unborrowed {
+                        resource: builder.owned_resource_borrow(data), borrow: retained(), kind: view::Exclusion::Ownership, span,
+                    })?;
+                }
+                CheckAction::OwnedResources | CheckAction::MutableResources => {
+                    let value = match argument {
+                        Argument::OwnedValue(value) | Argument::OwnedReference { value, .. } => value,
+                        _ => unsafe { std::hint::unreachable_unchecked() },
+                    };
+                    self.resources = value.resources();
+                    return Ok(self.resources.len() as u64);
+                }
+                CheckAction::OwnedResource | CheckAction::MutableResource => {
+                    let data = self.resources[part];
+                    let resource = if matches!(action, CheckAction::OwnedResource) { builder.owned_resource_borrow(data) }
+                        else { builder.data_value_borrow(data) };
+                    builder.check_view_requirement(view::Requirement::Unborrowed {
+                        resource, borrow: retained(), kind: view::Exclusion::Ownership, span,
+                    })?;
+                }
+                CheckAction::Tasks => {
+                    self.tasks = builder.task_places();
+                    return Ok(u64::from(!self.tasks.empty()));
+                }
+                CheckAction::TaskPosition => {
+                    let reference = borrowed_data(argument);
+                    let (offset, ty) = reference.element_layout();
+                    let resource = application::dataset_origin(&reference.data, offset, ty, access.reads()).normalize();
+                    builder.check_view_requirement(view::Requirement::Unborrowed {
+                        resource, borrow: std::mem::take(&mut self.tasks), kind: view::Exclusion::Position(access), span,
+                    })?;
+                }
+                CheckAction::DataSources => {
+                    let reference = borrowed_data(argument);
+                    builder.check_view_requirement(view::Requirement::Unborrowed {
+                        resource: builder.data_borrow(&reference.sources), borrow: retained(), kind: view::Exclusion::View, span,
+                    })?;
+                }
+                CheckAction::ResourcePaths => {
+                    self.paths = view::resource_paths(borrowed_data(argument).element_layout().1);
+                    return Ok(self.paths.len() as u64);
+                }
+                CheckAction::FieldResource => {
+                    let reference = borrowed_data(argument);
+                    let mut fields = std::mem::take(&mut self.paths[part]);
+                    drop(fields.splice(0..0, reference.projection.iter().copied()));
+                    let resource = view::Borrow::element(builder.data_value_borrow(&reference.data), fields, None);
+                    builder.check_view_requirement(view::Requirement::Unborrowed {
+                        resource, borrow: retained(), kind: view::Exclusion::Ownership, span,
+                    })?;
+                }
+                CheckAction::ReferenceSource => {
+                    builder.application_handle_available(borrowed_data(argument).sources[part], span, &[], &builder.path)?;
+                }
+                CheckAction::PlaceIdentity | CheckAction::PlaceSource => {
+                    let Place::ApplicationElement { identity, sources, .. } = place(argument).storage() else {
+                        unsafe { std::hint::unreachable_unchecked() }
+                    };
+                    let handle = if matches!(action, CheckAction::PlaceIdentity) { *identity } else { sources[part] };
+                    builder.application_handle_available(handle, span, &[], &builder.path)?;
+                }
+                CheckAction::HandleExclusion => {
+                    builder.check_view_requirement(view::Requirement::Unborrowed {
+                        resource: builder.data_borrow(&[data_handle(argument)]), borrow: retained(), kind: view::Exclusion::Resource, span,
+                    })?;
+                }
+                CheckAction::HandleAvailable => builder.application_handle_available(data_handle(argument), span, &[], &builder.path)?,
+                CheckAction::Aliases | CheckAction::Invocation => unsafe { std::hint::unreachable_unchecked() },
+            }
+            Ok(0)
+        }
+    }
+    async fn checks<F: Fn(usize) -> Span>(builder: &mut Builder<'_>, parameters: CallParameters<'_>, arguments: &[Argument],
+        retained: Option<&view::Borrow>, span: Span, argument_span: &F) -> Result<()> {
+        let world = builder.world;
+        let mut cursor = CheckCursor {
+            index: 0, phase: CheckPhase::Start,
+            input: CheckInput { argument: ArgumentFacts::EMPTY, access: Access::Value },
+        };
+        loop {
+            let mut context = Checks { builder, parameters, arguments, retained, span, argument_span,
+                resources: Vec::new(), paths: Vec::new(), tasks: view::Borrow::default(), error: None };
+            let need = unsafe {
+                check_arguments(&mut cursor, arguments.len() as u64, (&mut context as *mut Checks<'_, '_, '_, F>).cast(), Checks::<F>::HOST)
+            };
+            match need {
+                CheckNeed::Done => return Ok(()),
+                CheckNeed::Failed => return Err(context.error.unwrap()),
+                CheckNeed::Place => {
+                    let index = cursor.index as usize;
+                    unsafe { world.call(builder.require_place_access(place(&arguments[index]), cursor.input.access, span)).await }?;
+                }
+            }
+        }
+    }
+
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.signatures::call_parameter_source"]
+        fn call_parameter_source(declaration: SignatureNode, index: u64) -> Parameter;
+        #[link_name="bootstrap.signatures::declares_initialized_parameter"]
+        fn declares_initialized_parameter(declaration:crate::syntax::wire::SignatureNode,index:u64)->bool;
+    }
+
+    pub(super) enum Argument {
+        BorrowedData(application::DataReference),
+        Acceleration(usize),
+        Texture(texture::TextureReference),
+        Value(Value),
+        Dataset(DatasetView),
+        ApplicationData(application::Data),
+        Scoped { value: returns::Returned, owner: String },
+        OwnedValue(owned_values::OwnedValue),
+        OwnedReference{value:owned_values::OwnedValue,place:Place,owner:Option<String>},
+        Tile(TileView),
+        Atomic(Place),
+        Reference(OwnedBinding),
+    }
+    impl Argument {
+        pub(super) fn resource(value:returns::Returned)->Self {
+            match value {returns::Returned::Dataset(data)=>Self::ApplicationData(data),returns::Returned::OwnedValue(value)=>Self::OwnedValue(value),returns::Returned::Value(value)=>Self::Value(*value),returns::Returned::Unit=>unreachable!()}
+        }
+
+    }
+    pub(super) async fn parameter_type(world: &World, param: &Param, context: (&Source,&str,&crate::names::Imports,FunctionKind), target: Target) -> Result<Ty> {
+        let(source,module,imports,kind)=context;
+        let declared=&param.ty;
+        let mut name = declared.clone();
+        name.tile = false;
+        let ty = unsafe { world.call(world.ty(
+            &name,
+            source,
+            param.span,
+            module,
+            imports,
+        )).await }?;
+        match invocation::parameter_error(param,&ty,kind,target){
+            invocation::ParameterError::None=>{},
+            invocation::ParameterError::Owned=>return source.fail(param.span,"B224","拥有聚合通过普通CPU函数按值交接或read／write／inout借用；其他访问与执行目标尚未实现"),
+            invocation::ParameterError::Tile=>return source.fail(param.span,"B207","tile 借用只能包含普通值，不能包含资源 view"),
+            invocation::ParameterError::Atomic=>return source.fail(param.span,"B223","原子借用参数不能包含资源 view"),
+        }
+        Ok(ty)
+    }
+    #[derive(Clone,Copy)]
+    pub(super) enum CallParameters<'a>{
+        Declaration(&'a Definition),
+        CFunction(&'a [CallParameter], Span),
+    }
+    impl<'a> CallParameters<'a>{
+        pub(super) fn len(self)->usize{match self{
+            Self::Declaration(definition)=>definition.function.params().len(),
+            Self::CFunction(parameters,..)=>parameters.len(),
+        }}
+        pub(super) fn access(self,index:usize)->Access{match self{
+            Self::Declaration(definition)=>definition.function.params().at(index).access(),
+            Self::CFunction(parameters,..)=>match &parameters[index].kind {
+                CallParameterKind::Value(_) => Access::Value,
+                CallParameterKind::Reference {access,..} => *access,
+            },
+        }}
+        pub(super) async fn expected(self, world: &World, caller: &LexicalScope, index: usize,
+            parameter: Parameter) -> Result<Option<Cow<'a, Ty>>> {
+            match self{
+                Self::Declaration(definition)=>{
+                    let formal = parameter.concrete;
+                    if formal.present == 0 { return Ok(None); }
+                    let parameter:crate::syntax::Param=definition.function.child(formal.value.offset);
+                    // This declaration has no generic formals; its lexical names
+                    // resolve in its own module, never through the caller's bindings.
+                    let bindings=Arc::new(crate::generics::Bindings::default());
+                    let syntax=unsafe { world.call(bindings.type_name(world,&parameter.ty(),
+                        (&definition.source,&definition.module,&definition.imports),parameter.span())).await }?;
+                    unsafe { world.call(world.ty(&syntax,&definition.source,parameter.span(),&definition.module,&definition.imports)).await }
+                        .map(|ty|Some(Cow::Owned(ty)))
+                }
+                Self::CFunction(parameters,span)=>{
+                    let ty=match &parameters[index].kind {
+                        CallParameterKind::Value(ty) | CallParameterKind::Reference {ty,..} => ty,
+                    };
+                    unsafe { world.call(world.validate_type_references(ty,caller.source(),span,
+                        caller.module(),caller.imports(),&mut crate::frontend::ActiveTypes::default())).await }?;
+                    Ok(Some(Cow::Borrowed(ty)))
+                }
+            }
+        }
+        pub(super) fn declares_output(self,index:usize)->bool{
+            match self{
+                Self::Declaration(definition)=>unsafe{
+                    declares_initialized_parameter(definition.function.signature_node(),index as u64)
+                }
+                Self::CFunction(..)=>false,
+            }
+        }
+    }
+
+    impl<'a> Builder<'a> {
+        #[inline(never)]
+        pub(super) async fn function_arguments(&mut self, key: &str, args: &Expressions, span: Span) -> Result<Option<Vec<Argument>>> {
+            let callee = self.world.functions[key].clone();
+            unsafe { self.world.call(self.call_arguments(CallParameters::Declaration(&callee), args, span)).await }
+        }
+        pub(super) async fn call_arguments(&mut self,parameters:CallParameters<'_>,args:&Expressions,span:Span)->Result<Option<Vec<Argument>>> {
+            unsafe{self.world.call(build(self,parameters,args.len(),span,|index|args.at(index).span(),
+                async |builder,index,parameter|unsafe{builder.world.call(source(builder,parameters,index,parameter,&args.at(index))).await})).await}
+        }
+        pub(super) fn check_argument_aliases(&self, parameter: impl Fn(usize)->(Access,bool), arguments: &[Argument], span: impl Fn(usize) -> Span) -> Result<()> {
+            if let Some(index)=aliases::conflict(self,parameter,arguments){
+                return self.fail(span(index),"B227","同一次调用的独占借用不能重叠，也不能与同一存储的只读或原子借用重叠");
+            }
+            Ok(())
+        }
+        pub(super) async fn invoke_instance(
+            &mut self,
+            instance: crate::generics::Instance,
+            args: Vec<Argument>,
+            span: Span,
+            syntax: Option<&Expressions>,
+        ) -> Result<Option<Value>> {
+            let result = unsafe { self.world.call(self.invoke_returned(instance, args, span, None, syntax)).await }?;
+            self.ordinary_return(result, span)
+        }
+    }
+     
+    mod aliases {
+        use super::*;
+        type Address=*const c_void;
+        #[repr(C)]
+        struct ArgumentInfo {
+            access: Access,
+            declared_dataset: u32,
+            stage_dataset: u32,
+            reference: u32,
+            owned_value: u32,
+        }
+
+        #[derive(Default)]
+        #[repr(C)]
+        struct FieldSpan {
+            layout: *const Ty,
+            stored: *const u32,
+            count: u64,
+            offset: u32,
+        }
+
+        impl FieldSpan {
+            fn from_layout(offset: u32, ty: &Ty) -> Self {
+                Self { layout: ty, count: ty.components.len() as u64, offset, ..Self::default() }
+            }
+
+            fn stored(words: &[u32], ty: Option<&Ty>) -> Self {
+                let count = ty.map_or(words.len(), |layout| words.len().min(layout.components.len()));
+                Self {
+                    layout: ty.map_or(std::ptr::null(), std::ptr::from_ref),
+                    stored: words.as_ptr(),
+                    count: count as u64,
+                    offset: 0,
+                }
+            }
+        }
+
+        #[derive(Default)]
+        #[repr(C)]
+        struct StageInfo {
+            present: u32,
+            binding: u64,
+            fields: FieldSpan,
+        }
+
+        #[repr(C)]
+        struct FieldWord {
+            offset: u32,
+            bytes: u32,
+        }
+        #[repr(C)]
+        struct IdentitySpan { values: *const ValueIdentity, count: u64 }
+        impl IdentitySpan {
+         fn borrowed(values: &[ValueIdentity]) -> Self {
+          Self { values: values.as_ptr(), count: values.len() as u64 }
+         }
+        }
+        #[repr(C)]
+        struct RegionInfo {
+            present: u32,
+            sources: IdentitySpan,
+            fields: FieldSpan,
+        }
+        type HandleQuery=unsafe extern "C" fn(IdentitySpan,IdentitySpan)->u32;
+        #[repr(C)]
+        struct AliasHost{
+         argument:unsafe extern "C" fn(Address,u64)->ArgumentInfo,
+         stage:unsafe extern "C" fn(Address,u64)->StageInfo,
+         component:unsafe extern "C" fn(*const Ty,u64)->FieldWord,
+         place_overlap:unsafe extern "C" fn(Address,u64,u64)->u32,
+         region:unsafe extern "C" fn(Address,u64)->RegionInfo,
+         with_handles:unsafe extern "C" fn(Address,u64,u64,HandleQuery)->u32,
+        }
+        unsafe extern "C"{
+         #[link_name="bootstrap.call_aliases::first_conflict"]
+         fn first_conflict(context:Address,count:u64,host:AliasHost)->u64;
+        }
+        struct Context<'a,'b,P>{
+         builder:&'a Builder<'b>,
+         arguments:&'a[Argument],
+         parameter:P,
+        }
+        pub(super) fn conflict<P:Fn(usize)->(Access,bool)>(builder:&Builder<'_>,parameter:P,arguments:&[Argument])->Option<usize>{
+         let context=Context{builder,arguments,parameter};
+         let index=unsafe{first_conflict((&context as *const Context<'_,'_,P>).cast(),arguments.len()as u64,AliasHost{
+          argument:argument::<P>,stage:stage_info::<P>,component,place_overlap:place_overlap::<P>,
+          region:region_info::<P>,with_handles:with_handles::<P>,
+         })}as usize;
+         (index<arguments.len()).then_some(index)
+        }
+        unsafe fn context<'a,'b,P>(value:Address)->&'a Context<'a,'b,P>{unsafe{&*value.cast::<Context<'a,'b,P>>()}}
+        unsafe extern "C" fn argument<P:Fn(usize)->(Access,bool)>(value:Address,index:u64)->ArgumentInfo{
+         let cx=unsafe{context::<P>(value)};let argument=&cx.arguments[index as usize];let(access,dataset)=(cx.parameter)(index as usize);
+         ArgumentInfo{access,declared_dataset:u32::from(dataset),stage_dataset:u32::from(matches!(argument,Argument::Dataset(_))),
+          reference:u32::from(matches!(argument,Argument::Reference(_)|Argument::Atomic(_)|Argument::OwnedReference{..})),
+          owned_value:u32::from(matches!(argument,Argument::OwnedValue(_)))}
+        }
+        unsafe extern "C" fn stage_info<P>(value: Address, index: u64) -> StageInfo {
+            let context = unsafe { context::<P>(value) };
+            let (binding, fields) = match &context.arguments[index as usize] {
+                Argument::Dataset(view) => {
+                    let (offset, ty) = context.builder.dataset_layout(view);
+                    (view.binding, FieldSpan::from_layout(offset, ty))
+                }
+                Argument::Reference(OwnedBinding { place, .. })
+                | Argument::Atomic(place)
+                | Argument::OwnedReference { place, .. } => {
+                    let Place::Element { binding, ty, words, .. } = place.storage() else {
+                        return StageInfo::default();
+                    };
+                    (*binding, FieldSpan::stored(words, Some(ty)))
+                }
+                _ => return StageInfo::default(),
+            };
+            StageInfo { present: 1, binding: binding as u64, fields }
+        }
+
+        unsafe extern "C" fn component(layout: *const Ty, index: u64) -> FieldWord {
+            let (scalar, offset) = unsafe { &*layout }.components[index as usize];
+            FieldWord { offset, bytes: scalar.size() }
+        }
+
+        fn place<'a>(builder:&'a Builder<'_>,argument:&'a Argument)->Option<&'a Place>{
+         match argument{
+          Argument::Reference(owner)=>Some(&owner.place),Argument::Atomic(place)=>Some(place),
+          Argument::OwnedReference{place,..}=>Some(place),Argument::OwnedValue(value)=>value.place.as_ref(),
+          Argument::Scoped{owner,..}=>match builder.env.get(owner){
+           Some(Binding::OwnedValue(value))=>value.place.as_ref(),Some(Binding::Owned(value))=>Some(&value.place),_=>None,
+          },
+          _=>None,
+         }
+        }
+        unsafe extern "C" fn place_overlap<P>(value:Address,first:u64,second:u64)->u32{
+         let cx=unsafe{context::<P>(value)};
+         u32::from(place(cx.builder,&cx.arguments[first as usize]).zip(place(cx.builder,&cx.arguments[second as usize]))
+          .is_some_and(|(a,b)|a.overlaps(b)))
+        }
+        unsafe extern "C" fn region_info<P>(value: Address, index: u64) -> RegionInfo {
+            let context = unsafe { context::<P>(value) };
+            let (sources, fields) = match &context.arguments[index as usize] {
+                Argument::BorrowedData(data) => {
+                    let (offset, ty) = data.element_layout();
+                    (data.sources.as_slice(), FieldSpan::from_layout(offset, ty))
+                }
+                Argument::Reference(OwnedBinding { place, .. })
+                | Argument::Atomic(place)
+                | Argument::OwnedReference { place, .. } => {
+                    let Place::ApplicationElement { sources, words, .. } = place.storage() else {
+                        return RegionInfo { present: 0, sources: IdentitySpan::borrowed(&[]), fields: FieldSpan::default() };
+                    };
+                    (sources.as_slice(), FieldSpan::stored(words, None))
+                }
+                _ => return RegionInfo { present: 0, sources: IdentitySpan::borrowed(&[]), fields: FieldSpan::default() },
+            };
+            RegionInfo { present: 1, sources: IdentitySpan::borrowed(sources), fields }
+        }
+        // These are the original semantic owner-query products, not a second argument
+        // or resource state. B only borrows their identities during the final comparison.
+        fn owners(borrow:view::Borrow)->Vec<ValueIdentity>{
+         borrow.owners().sources.into_iter().filter_map(|source|if let view::Source::Data(id)=source{Some(id)}else{None}).collect()
+        }
+        fn handles(argument:&Argument)->Vec<ValueIdentity>{
+         match argument{
+          Argument::BorrowedData(reference)=>{
+           let mut handles=reference.sources.clone();handles.extend(owners(view::resource_borrow(&reference.data)));handles
+          },
+          Argument::ApplicationData(data)=>vec![data.root.identity()],
+          Argument::Scoped{value,..}=>match value{
+           returns::Returned::Dataset(data)=>vec![data.root.identity()],returns::Returned::OwnedValue(value)=>value.handles(),
+           returns::Returned::Value(value)=>owners(value.proof.typed_view_borrow(&value.ty)),_=>Vec::new(),
+          },
+          Argument::OwnedValue(value)=>value.handles(),
+          Argument::OwnedReference{value,place,..}=>{
+           let mut handles=value.handles();if let Place::ApplicationElement{sources,resource,..}=place.storage(){
+            handles.extend(sources);handles.extend(owners(resource.clone()));
+           }handles
+          },
+          Argument::Value(value)=>owners(value.proof.typed_view_borrow(&value.ty)),
+          Argument::Reference(owner)=>{
+           let mut handles=owners(owner.proof.typed_view_borrow(owner.place.ty()));
+           if let Place::ApplicationElement{sources,resource,..}=owner.place.storage(){handles.extend(sources);handles.extend(owners(resource.clone()));}
+           handles
+          },
+          Argument::Atomic(place)=>match place.storage(){
+           Place::ApplicationElement{sources,resource,..}=>{let mut handles=sources.clone();handles.extend(owners(resource.clone()));handles},
+           _=>Vec::new(),
+          },
+          _=>Vec::new(),
+         }
+        }
+        unsafe extern "C" fn with_handles<P>(value:Address,a:u64,b:u64,query:HandleQuery)->u32{
+         let cx=unsafe{context::<P>(value)};
+         let first=handles(&cx.arguments[a as usize]);let second=handles(&cx.arguments[b as usize]);
+         unsafe{query(IdentitySpan::borrowed(&first),IdentitySpan::borrowed(&second))}
+        }
+    }
+}
+
+mod function_inputs {
+    use super::*;
+    use crate::codec::types::{Host as SourceTypeHost, HOST as SOURCE_TYPES};
+    use std::{ffi::c_void, ptr};
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(u32)]
+    pub(super) enum Parameter { Acceleration, Texture, Dataset, Tile, Ordinary }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    pub(super) enum DomainLayout {
+        Accept,
+        Reject,
+        PlainLayout,
+    }
+
+    #[repr(C)]
+    pub(super) struct DomainParameter {
+        pub form: Parameter,
+        pub layout: DomainLayout,
+    }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum DomainAccessError {
+        None,
+        Acceleration,
+        Dataset,
+        Uniform,
+    }
+
+    #[repr(C)]
+    pub(super) struct DomainBinding {
+        access_error: DomainAccessError,
+        pub view_check: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Mode { application: u32, c_abi: u32, cooperative: u32 }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum ProgramNeed { Done, Buffer, Texture }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BindingCursor { index: u64, data: u64, texture: u64, acceleration: u64, phase: u32, form: Parameter }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum BindingAction { Frame, Calls, Cooperative, Acceleration, Texture, Bind, Tile, BindElements, Resources, Arrays, Completions }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum BindingNeed { Failed, Dataset, Type, Ordinary, Elements, Resolve, Assume, Outputs, Done }
+    #[repr(C)]
+    struct BindingHost {
+        parameter: unsafe extern "C" fn(*const c_void, u64) -> *const TypeName,
+        apply: unsafe extern "C" fn(*mut c_void, BindingAction, BindingCursor) -> u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DatasetFacts { ordinary_cpu: u32, by_value: u32, inout: u32 }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum DatasetAction { Access, Components, Initialize, Device, OwnedAbi, Rebound, Owned, Layout, BorrowedAbi, Borrowed }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct OrdinaryFacts { owned: u32, components: u64, reference: ReferenceFacts }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum OrdinaryAction {
+        Register, ValueAbi, Value, Borrow, Residency, OwnedValue, PlainValue, AtomicParameter,
+        Origin, LocalRead, LocalWrite, ReferenceWhole, ReferenceSplit, ReferenceWord, ReferencePlace,
+        Initialize, AtomicReference, ReferenceType, ContentProof, EmptyProof, TemplateValue, OwnedReference, Reference,
+    }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum OrdinaryNeed { Incoming = 1, Template, Done }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CompletionFacts { present: u32, nested: u32, parent: u64, component: u64, input: u64 }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum CompletionSource { Input, Returned }
+    #[repr(C)]
+    struct CompletionHost {
+        next: unsafe extern "C" fn(*mut c_void) -> CompletionFacts,
+        publish: unsafe extern "C" fn(*mut c_void, CompletionSource, u64, u64) -> u32,
+    }
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum ReturnAction { Inspect, Publish }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_inputs::prepare_program_input"]
+        fn prepare_program_input(phase: &mut u32, source: &TypeName, types: SourceTypeHost,
+            texture: u32, context: *mut c_void, acceleration: unsafe extern "C" fn(*mut c_void)) -> ProgramNeed;
+        #[link_name = "bootstrap.function_inputs::uniform_bytes"]
+        fn program_uniform_bytes(buffers: u32) -> u32;
+        #[link_name = "bootstrap.function_inputs::prepare_bindings"]
+        fn prepare_bindings(cursor: &mut BindingCursor, mode: Mode, count: u64, context: *mut c_void,
+            host: BindingHost, types: SourceTypeHost) -> BindingNeed;
+        #[link_name = "bootstrap.function_inputs::prepare_dataset"]
+        fn prepare_dataset(facts: DatasetFacts, resumed: u32, context: *mut c_void,
+            apply: unsafe extern "C" fn(*mut c_void, DatasetAction, u64) -> u64) -> u32;
+        #[link_name = "bootstrap.function_inputs::prepare_ordinary"]
+        fn prepare_ordinary(previous: u32, mode: Mode, access: Access, facts: OrdinaryFacts, context: *mut c_void,
+            apply: unsafe extern "C" fn(*mut c_void, OrdinaryAction, u64, ReferenceForm)) -> OrdinaryNeed;
+        #[link_name = "bootstrap.function_inputs::prepare_completions"]
+        fn prepare_completions(first: u64, context: *mut c_void, host: CompletionHost) -> u32;
+        #[link_name = "bootstrap.function_inputs::prepare_return"]
+        fn prepare_return(application: u32, c_abi: u32, result: u32, context: *mut c_void,
+            apply: unsafe extern "C" fn(*mut c_void, ReturnAction) -> u32);
+    }
+
+    #[repr(C)]
+    struct UniformField {
+        size: u32,
+        alignment: u32,
+    }
+
+    #[repr(C)]
+    pub(super) struct DomainBytes {
+        pub bytes: u32,
+        pub exceeded: bool,
+    }
+
+    #[repr(C)]
+    struct DomainInputFields {
+        source: *const TypeName,
+        form: Parameter,
+        access: Access,
+        bound: u32,
+        layout: u32,
+    }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum DomainPlace { Texture, Acceleration, Uniform }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum DomainQuery { Owns, Views, Size, Alignment }
+
+    #[allow(dead_code)]
+    #[derive(PartialEq, Eq)]
+    #[repr(u32)]
+    enum DomainWorkKind {
+        Start, Resolve, Texture, Dataset, Done, Owned, Views,
+        AccelerationAccess, DatasetAccess, UniformAccess,
+    }
+
+    #[repr(C)]
+    struct DomainWork {
+        index: usize,
+        kind: DomainWorkKind,
+        binding: DomainBinding,
+        form: Parameter,
+        stride: u32,
+    }
+
+    #[repr(C)]
+    struct DomainParameterHost {
+        context: *mut std::ffi::c_void,
+        inspect: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> DomainInputFields,
+        query: unsafe extern "C" fn(*const std::ffi::c_void, DomainQuery) -> u32,
+        place: unsafe extern "C" fn(*mut std::ffi::c_void, usize, DomainPlace),
+    }
+
+    struct DomainParameters<'a, 'b> {
+        parameters: &'a [Param],
+        bindings: DomainBindings<'a>,
+        layout: Option<Ty>,
+        program: &'b mut Program,
+        roots: &'b mut BTreeMap<String, Root>,
+        entry: Option<&'b mut native_function::DomainEntry>,
+    }
+
+    struct UniformLayout<'a> {
+        uniforms: &'a mut [Uniform],
+        roots: &'a mut BTreeMap<String, Root>,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_inputs::layout_uniforms"]
+        fn native_layout_uniforms(
+            buffers: u32,
+            count: usize,
+            texture_row_widths: u32,
+            limit: u32,
+            context: *mut std::ffi::c_void,
+            field: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> UniformField,
+            place: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32),
+        ) -> DomainBytes;
+        #[link_name = "bootstrap.function_inputs::domain_parameters"]
+        fn native_domain_parameters(work: DomainWork, count: usize, gpu: u32, host: DomainParameterHost,
+            types: SourceTypeHost) -> DomainWork;
+        #[link_name = "bootstrap.function_inputs::parameter_form"]
+        fn native_parameter_form(source: &TypeName, types: SourceTypeHost) -> Parameter;
+        #[link_name = "bootstrap.function_inputs::parameter_form_with_texture"]
+        fn native_parameter_form_with_texture(source: &TypeName, types: SourceTypeHost, texture: u32) -> Parameter;
+        #[link_name = "bootstrap.function_inputs::domain_result"]
+        fn native_domain_result(unit: u32, arguments: usize, dataset: u32, tile: u32, view: u32) -> bool;
+        #[link_name = "bootstrap.function_inputs::domain_parameter"]
+        fn native_domain_parameter(source: &TypeName, types: SourceTypeHost, access: Access) -> DomainParameter;
+        #[link_name = "bootstrap.function_inputs::resource_parameters"]
+        fn resource_parameters(count: u64, context: *mut c_void,
+            inspect: unsafe extern "C" fn(*const c_void, u64) -> *const application::Data,
+            publish: unsafe extern "C" fn(*mut c_void, u64, *const application::Data));
+    }
+
+    unsafe extern "C" fn uniform_field(context: *const std::ffi::c_void, index: usize) -> UniformField {
+        let layout = unsafe { &*context.cast::<UniformLayout<'_>>() };
+        let ty = &layout.uniforms[index].ty;
+        UniformField { size: ty.size, alignment: ty.align }
+    }
+
+    unsafe extern "C" fn place_uniform(context: *mut std::ffi::c_void, index: usize, offset: u32) {
+        let layout = unsafe { &mut *context.cast::<UniformLayout<'_>>() };
+        let uniform = &mut layout.uniforms[index];
+        uniform.offset = offset;
+        layout.roots.insert(uniform.name.clone(), Root::Uniform(index));
+    }
+
+    pub(super) fn layout_uniforms(
+        buffers: u32,
+        texture_row_widths: u32,
+        uniforms: &mut [Uniform],
+        roots: &mut BTreeMap<String, Root>,
+        limit: u32,
+    ) -> DomainBytes {
+        let count = uniforms.len();
+        let mut layout = UniformLayout { uniforms, roots };
+        unsafe {
+            native_layout_uniforms(buffers, count, texture_row_widths, limit, std::ptr::from_mut(&mut layout).cast(), uniform_field, place_uniform)
+        }
+    }
+
+    pub(super) fn domain_result(ty: &TypeName) -> bool {
+        unsafe {
+            native_domain_result(
+                u32::from(ty.name == "void"), ty.arguments.len(), u32::from(ty.dataset),
+                u32::from(ty.tile), u32::from(ty.view),
+            )
+        }
+    }
+
+    pub(super) fn parameter_form(param: &Param) -> Parameter {
+        unsafe { native_parameter_form(&param.ty, SOURCE_TYPES) }
+    }
+
+    pub(super) fn parameter_form_with_texture(param: &Param, texture: bool) -> Parameter {
+        unsafe { native_parameter_form_with_texture(&param.ty, SOURCE_TYPES, u32::from(texture)) }
+    }
+
+    pub(super) fn domain_parameter(param: &Param) -> DomainParameter {
+        unsafe { native_domain_parameter(&param.ty, SOURCE_TYPES, param.access) }
+    }
+
+    unsafe extern "C" fn inspect_domain_parameter(context: *mut std::ffi::c_void, index: usize) -> DomainInputFields {
+        let inputs = unsafe { &mut *context.cast::<DomainParameters<'_, '_>>() };
+        let parameter = &inputs.parameters[index];
+        match inputs.bindings.next().flatten() {
+            Some(binding) => {
+                inputs.layout = binding.layout;
+                DomainInputFields {
+                    source: ptr::null(), form: binding.form, access: parameter.access,
+                    bound: 1, layout: u32::from(inputs.layout.is_some()),
+                }
+            }
+            None => DomainInputFields {
+                source: ptr::from_ref(&parameter.ty), form: Parameter::Ordinary, access: parameter.access,
+                bound: 0, layout: 0,
+            },
+        }
+    }
+
+    unsafe extern "C" fn query_domain_layout(context: *const std::ffi::c_void, query: DomainQuery) -> u32 {
+        let inputs = unsafe { &*context.cast::<DomainParameters<'_, '_>>() };
+        let ty = inputs.layout.as_ref().unwrap();
+        match query {
+            DomainQuery::Owns => u32::from(ty.owns_resources()),
+            DomainQuery::Views => u32::from(ty.contains_views()),
+            DomainQuery::Size => ty.size,
+            DomainQuery::Alignment => ty.align,
+        }
+    }
+
+    unsafe extern "C" fn place_domain_parameter(context: *mut std::ffi::c_void, index: usize, place: DomainPlace) {
+        let inputs = unsafe { &mut *context.cast::<DomainParameters<'_, '_>>() };
+        let parameter = &inputs.parameters[index];
+        match place {
+            DomainPlace::Texture => {
+                inputs.roots.insert(parameter.name.clone(), Root::Texture(inputs.program.textures.len()));
+            }
+            DomainPlace::Acceleration => {
+                inputs.roots.insert(parameter.name.clone(), Root::Acceleration(inputs.program.accelerations.len()));
+                inputs.program.accelerations.push(parameter.name.clone());
+            }
+            DomainPlace::Uniform => {
+                let ty = inputs.layout.take().unwrap();
+                if let Some(entry) = inputs.entry.as_deref_mut() { entry.uniform(&ty); }
+                inputs.program.uniforms.push(Uniform { name: parameter.name.clone(), ty, offset: 0, ranges: Vec::new() });
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(super) async fn domain_parameters(
+        world: &World,
+        definition: &Definition,
+        parameters: &[Param],
+        bindings: DomainBindings<'_>,
+        program: &mut Program,
+        roots: &mut BTreeMap<String, Root>,
+        entry: Option<&mut native_function::DomainEntry>,
+    ) -> Result<()> {
+        let count = match &bindings {
+            DomainBindings::Owned(bindings) => parameters.len().min(bindings.len()),
+            DomainBindings::Shared(bindings) => parameters.len().min(bindings.len()),
+            DomainBindings::Unqualified => parameters.len(),
+        };
+        let target = program.target;
+        let gpu = u32::from(target == Target::Gpu);
+        let mut inputs = DomainParameters { parameters, bindings, layout: None, program, roots, entry };
+        let mut work = DomainWork {
+            index: 0, kind: DomainWorkKind::Start, form: Parameter::Ordinary, stride: 0,
+            binding: DomainBinding { access_error: DomainAccessError::None, view_check: 0 },
+        };
+        let (source, module, imports) = (&definition.source, &definition.module, &definition.imports);
+        loop {
+            let host = DomainParameterHost {
+                context: std::ptr::from_mut(&mut inputs).cast(),
+                inspect: inspect_domain_parameter, query: query_domain_layout, place: place_domain_parameter,
+            };
+            work = unsafe { native_domain_parameters(work, count, gpu, host, SOURCE_TYPES) };
+            let (code, message) = match work.kind {
+                DomainWorkKind::Resolve => {
+                    let parameter = &parameters[work.index];
+                    inputs.layout = Some(unsafe {
+                        world.call(world.ty(&parameter.ty, source, parameter.span, module, imports)).await
+                    }?);
+                    continue;
+                }
+                DomainWorkKind::Texture => {
+                    let parameter = &parameters[work.index];
+                    inputs.program.textures.push(unsafe {
+                        world.call(texture::binding(world, parameter, parameter.ty.texture_type().unwrap(), target, (source, module, imports))).await
+                    }?);
+                    if let Some(entry) = inputs.entry.as_deref_mut() { entry.texture(); }
+                    continue;
+                }
+                DomainWorkKind::Dataset => {
+                    let parameter = &parameters[work.index];
+                    let binding = inputs.program.buffers.len();
+                    let ty = inputs.layout.take().unwrap();
+                    let count = unsafe { world.call(world.shape(&parameter.ty.count, source, parameter.span, module, imports)).await }?;
+                    inputs.program.buffers.push(Buffer {
+                        name: parameter.name.clone(), access: parameter.access, ty, stride: work.stride, count,
+                    });
+                    inputs.roots.insert(parameter.name.clone(), Root::Data(binding, parameter.access));
+                    if let Some(entry) = inputs.entry.as_deref_mut() { entry.dataset(); }
+                    continue;
+                }
+                DomainWorkKind::Owned => ("B224", "拥有结果属于CPU资源组织，不能成为program的普通存储或uniform"),
+                DomainWorkKind::Views => ("B185", "含view的整域根需要read／inout dataset；write／atomic或uniform不能构造引用图"),
+                DomainWorkKind::AccelerationAccess => ("B182", "acceleration 必须是 GPU program 的 read 资源"),
+                DomainWorkKind::DatasetAccess => ("B101", "dataset 必须声明 read、write、inout 或 atomic"),
+                DomainWorkKind::UniformAccess => ("B102", "标量参数按值传递；访问权限只用于 dataset"),
+                DomainWorkKind::Done => return Ok(()),
+                DomainWorkKind::Start => unsafe { std::hint::unreachable_unchecked() },
+            };
+            return source.fail(parameters[work.index].span, code, message);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) async fn function_program<P: std::borrow::Borrow<Param>>(
+        world: &World,
+        name: &str,
+        parameters: impl Iterator<Item = impl std::future::Future<Output = Result<P>>>,
+        context: (&Source, &str, &crate::names::Imports, FunctionKind),
+        target: Target,
+        source_origin: Option<SourceOrigin>,
+        mut retain: impl FnMut(P),
+    ) -> Result<Program> {
+        let (source, module, imports, _) = context;
+        let mut buffers = Vec::new();
+        let mut accelerations = Vec::new();
+        let mut textures = Vec::new();
+        struct AccelerationInput<'a> { name: &'a str, output: &'a mut Vec<String> }
+        unsafe extern "C" fn add_acceleration(context: *mut c_void) {
+            let input = unsafe { &mut *context.cast::<AccelerationInput<'_>>() };
+            input.output.push(input.name.to_owned());
+        }
+
+        for next in parameters {
+            let value = unsafe { world.call(next).await }?;
+            let p = value.borrow();
+            let mut texture = p.ty.texture_type();
+            let mut acceleration = AccelerationInput { name: &p.name, output: &mut accelerations };
+            let mut phase = 0;
+            loop {
+                let need = unsafe { prepare_program_input(&mut phase, &p.ty, SOURCE_TYPES,
+                    u32::from(texture.is_some()), ptr::from_mut(&mut acceleration).cast(), add_acceleration) };
+                match need {
+                    ProgramNeed::Buffer => {
+                        let ty = unsafe { world.call(cooperative::parameter_type(world, p, context, target)).await }?;
+                        let count = unsafe { world.call(world.shape(&p.ty.count, source, p.span, module, imports)).await }?;
+                        buffers.push(Buffer { name: p.name.clone(), access: p.access, stride: ir::align_up(ty.size, ty.align), ty, count });
+                    }
+                    ProgramNeed::Texture => {
+                        textures.push(unsafe { world.call(texture::binding(world, p, texture.take().unwrap(), target, (source, module, imports))).await }?);
+                    }
+                    ProgramNeed::Done => break,
+                }
+            }
+            retain(value);
+        }
+        let uniform_bytes = unsafe { program_uniform_bytes(buffers.len() as u32) };
+        Ok(Program {
+            name: name.to_owned(),
+            source_origin,
+            generated_origin: None,
+            target,
+            uniform_bytes,
+            buffers,
+            accelerations,
+            textures,
+            uniforms: Vec::new(),
+            native_frame: None,
+            resources: None,
+            source_stages: 0,
+            stages: Vec::new(),
+            functions: Arc::from([]),
+            prefix_requirements: Vec::new(),
+            prefix_guarantees: Vec::new(),
+            element_requirements: Vec::new(),
+            element_guarantees: Vec::new(),
+            length_requirements: Vec::new(),
+            imports: BTreeMap::new(),
+        })
+    }
+
+    fn origin(
+        b: &Builder<'_>,
+        definition: &Definition,
+        name: &str,
+        index: usize,
+        p: &Param,
+    ) -> Option<Arc<ParameterOrigin>> {
+        match definition.syntax_origin {
+            crate::frontend::DefinitionSyntax::Source => Some(Arc::new(ParameterOrigin::Parameter {
+                index,
+                name: p.name.clone(),
+                instance: Arc::from(name),
+                generated: false,
+                site: b.source_at(p.span, SourceSyntax::Parameter),
+            })),
+            crate::frontend::DefinitionSyntax::CompiledInterface => None,
+        }
+    }
+
+    fn parameter_value(ty: Ty, regs: Vec<Reg>) -> Value {
+        let proof = bounds::Proof::default().view_parameters(&ty, &[], |i| ValueIdentity::Register(regs[i]));
+        Value { ty, regs, proof, uniform: false, literal: false, constant: None }
+    }
+
+    fn content_proof(ty: &Ty, index: usize) -> bounds::Proof {
+        bounds::Proof::parameter_content(index, ty.components.len())
+            .view_parameters(ty, &[], |i| ValueIdentity::ParameterContent(index, i))
+    }
+
+    #[allow(dead_code)] // Values are returned by bootstrap.function_inputs.
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    pub(super) enum ReferenceForm { Empty, Whole, Split }
+
+    #[repr(C)]
+    pub(super) struct ReferenceLayout {
+        pub(super) form: ReferenceForm,
+        pub(super) count: usize,
+    }
+
+    #[derive(Clone,Copy,Default)]
+    #[repr(C)]
+    struct ReferenceFacts {
+        array: u32,
+        record: u32,
+        view: u32,
+        dataset: u32,
+        variant: u32,
+        enumeration: u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_inputs::reference_layout"]
+        fn b_reference_layout(facts: ReferenceFacts, components: usize, c_abi: u32) -> ReferenceLayout;
+    }
+
+    fn reference_facts(ty: &Ty) -> ReferenceFacts {
+        ReferenceFacts {
+            array: u32::from(ty.array.is_some()),
+            record: u32::from(!ty.fields.is_empty()),
+            view: u32::from(ty.view.is_some()),
+            dataset: u32::from(ty.dataset.is_some()),
+            variant: u32::from(ty.has_variants()),
+            enumeration: u32::from(ty.enumeration),
+        }
+    }
+
+    pub(super) fn reference_layout(ty: &Ty, c_abi: bool) -> ReferenceLayout {
+        unsafe { b_reference_layout(reference_facts(ty), ty.components.len(), u32::from(c_abi)) }
+    }
+
+    fn ordinary_actions<F: FnMut(OrdinaryAction, usize, ReferenceForm)>(
+        previous: u32, mode: Mode, access: Access, facts: OrdinaryFacts, mut apply: F,
+    ) -> OrdinaryNeed {
+        unsafe extern "C" fn apply_action<F: FnMut(OrdinaryAction, usize, ReferenceForm)>(
+            context: *mut c_void, action: OrdinaryAction, component: u64, form: ReferenceForm,
+        ) {
+            unsafe { (&mut *context.cast::<F>())(action, component as usize, form) };
+        }
+        unsafe { prepare_ordinary(previous, mode, access, facts, ptr::from_mut(&mut apply).cast(), apply_action::<F>) }
+    }
+
+    async fn ordinary_parameter(
+        b: &mut Builder<'_>, definition: &Definition, name: &str, mode: Mode, index: usize, p: &Param, ty: Ty,
+        parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
+    ) -> Result<()> {
+        let facts = OrdinaryFacts { owned: u32::from(ty.owns_resources()), components: ty.components.len() as u64, reference: reference_facts(&ty) };
+        let access = p.access;
+        let mut ty = Some(ty);
+        let mut regs = Vec::new();
+        let mut value = None;
+        let mut owned: Option<owned_values::OwnedValue> = None;
+        let mut place: Option<Place> = None;
+        let mut proof = None;
+        let mut parameter_origin = None;
+        let mut address = None;
+        let mut component_addresses = BTreeMap::new();
+        let mut words = Vec::new();
+        let mut error = None;
+        let mut previous = 0;
+        loop {
+            let need = ordinary_actions(previous, mode, access, facts, |action, component, form| match action {
+                OrdinaryAction::Register => regs.push(b.reg(ty.as_ref().unwrap().components[component].0)),
+                OrdinaryAction::ValueAbi => {
+                    inputs.extend(&regs);
+                    parameters.push(CallParameter::value(ty.as_ref().unwrap().clone()).with_origin(origin(b, definition, name, index, p)));
+                }
+                OrdinaryAction::Value => value = Some(parameter_value(ty.take().unwrap(), std::mem::take(&mut regs))),
+                OrdinaryAction::Borrow => owned.as_mut().unwrap().borrow(),
+                OrdinaryAction::Residency => residency::parameter(owned.as_mut().unwrap(), index),
+                OrdinaryAction::OwnedValue => {
+                    error = b.bind_owned_value(&p.name, owned.take().unwrap(), p.span).err();
+                }
+                OrdinaryAction::PlainValue => { b.env.insert(p.name.clone(), Binding::Value(value.take().unwrap())); }
+                OrdinaryAction::AtomicParameter => {
+                    b.env.insert(p.name.clone(), Binding::AtomicBorrow(Place::AtomicParameter(ty.take().unwrap())));
+                }
+                OrdinaryAction::Origin => parameter_origin = origin(b, definition, name, index, p),
+                OrdinaryAction::LocalRead => {
+                    let ty = ty.take().unwrap();
+                    let (slots, storage) = b.local_slots(&ty);
+                    place = Some(Place::ReadOnlyLocal(ty, slots, storage, LocalRead::Borrow));
+                }
+                OrdinaryAction::LocalWrite => {
+                    let ty = ty.take().unwrap();
+                    let (slots, storage) = b.local_slots(&ty);
+                    place = Some(Place::Local(ty, slots, storage));
+                }
+                OrdinaryAction::ReferenceWhole => {
+                    let at = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+                    inputs.extend(at);
+                    parameters.push(CallParameter::reference(ty.as_ref().unwrap().clone(), access).with_origin(parameter_origin.take()));
+                    address = Some(at);
+                }
+                OrdinaryAction::ReferenceSplit => {
+                    let (scalar, word) = ty.as_ref().unwrap().components[component];
+                    let at = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+                    inputs.extend(at);
+                    parameters.push(CallParameter::reference(Ty::scalar(scalar), access).with_origin(parameter_origin.clone()));
+                    component_addresses.insert(word, at);
+                    words.push(word);
+                }
+                OrdinaryAction::ReferenceWord => words.push(ty.as_ref().unwrap().components[component].1),
+                OrdinaryAction::ReferencePlace => {
+                    let address = match form {
+                        ReferenceForm::Whole => ReferenceAddress::Contiguous(address.take().unwrap()),
+                        ReferenceForm::Empty | ReferenceForm::Split => ReferenceAddress::Components(std::mem::take(&mut component_addresses)),
+                    };
+                    place = Some(Place::Reference {
+                        words: std::mem::take(&mut words), ty: ty.take().unwrap(), address, scope: Some(index), access,
+                    });
+                }
+                OrdinaryAction::Initialize => b.initialize(place.as_ref().unwrap()),
+                OrdinaryAction::AtomicReference => { b.env.insert(p.name.clone(), Binding::AtomicBorrow(place.take().unwrap())); }
+                OrdinaryAction::ReferenceType => ty = Some(place.as_ref().unwrap().ty().clone()),
+                OrdinaryAction::ContentProof => proof = Some(content_proof(place.as_ref().unwrap().ty(), index)),
+                OrdinaryAction::EmptyProof => proof = Some(bounds::Proof::default()),
+                OrdinaryAction::TemplateValue => {
+                    value = Some(Value {
+                        ty: ty.take().unwrap(), regs: std::mem::take(&mut regs), proof: proof.take().unwrap(),
+                        uniform: false, literal: false, constant: None,
+                    });
+                }
+                OrdinaryAction::OwnedReference => {
+                    let mut value = owned.take().unwrap();
+                    value.place = Some(place.take().unwrap());
+                    b.env.insert(p.name.clone(), Binding::OwnedValue(value));
+                }
+                OrdinaryAction::Reference => {
+                    b.env.insert(p.name.clone(), Binding::Owned(OwnedBinding {
+                        proof: proof.take().unwrap(), place: place.take().unwrap(), uniform: false, initialization: None,
+                    }));
+                }
+            });
+            previous = match need {
+                OrdinaryNeed::Incoming => {
+                    owned = Some(unsafe { b.world.call(b.incoming_owned_value(value.take().unwrap())).await }?);
+                    1
+                }
+                OrdinaryNeed::Template => {
+                    let returned = unsafe { b.world.call(b.template_returned(value.take().unwrap(), access == Access::InOut)).await }?;
+                    let returns::Returned::OwnedValue(result) = returned else { unsafe { std::hint::unreachable_unchecked() } };
+                    owned = Some(result);
+                    2
+                }
+                OrdinaryNeed::Done => return error.map_or(Ok(()), Err),
+            };
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    enum DatasetParameterWord { Root, Length, Stride, Offset }
+
+    #[repr(C)]
+    pub(super) struct ApplicationParameterInput {
+        pub(super) root: Reg,
+        pub(super) length: Reg,
+        pub(super) scope: usize,
+        pub(super) access: Access,
+        pub(super) owned: u32,
+        pub(super) output: u32,
+    }
+
+    #[repr(C)]
+    struct ApplicationParameterHost {
+        context: *mut std::ffi::c_void,
+        frame: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
+        register: unsafe extern "C" fn(*mut std::ffi::c_void, DatasetParameterWord) -> Reg,
+        scope: unsafe extern "C" fn(*mut std::ffi::c_void) -> usize,
+    }
+
+    #[repr(C)]
+    struct DatasetParameterRegisters {
+        registers: [Reg; 4],
+        count: u32,
+        stride: DatasetParameterWord,
+        offset: DatasetParameterWord,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_inputs::prepare_application_dataset"]
+        fn prepare_application_dataset(access: Access, host: ApplicationParameterHost) -> ApplicationParameterInput;
+
+        #[link_name = "bootstrap.function_inputs::dataset_parameter_registers"]
+        fn dataset_parameter_registers(root: Reg, length: Reg, borrowed: u32, context: *mut std::ffi::c_void,
+            register: unsafe extern "C" fn(*mut std::ffi::c_void, DatasetParameterWord) -> Reg) -> DatasetParameterRegisters;
+    }
+
+    struct ApplicationParameterEmission<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        root: Scalar,
+        status: Result<()>,
+    }
+
+    impl ApplicationParameterEmission<'_, '_> {
+        unsafe extern "C" fn frame(context: *mut std::ffi::c_void) -> u32 {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            state.status = state.builder.application_frame(state.builder.scope.span()).map(drop);
+            u32::from(state.status.is_ok())
+        }
+
+        unsafe extern "C" fn register(context: *mut std::ffi::c_void, word: DatasetParameterWord) -> Reg {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            let scalar = if matches!(word, DatasetParameterWord::Root) { state.root } else { Scalar::U32 };
+            state.builder.reg(scalar)
+        }
+
+        unsafe extern "C" fn scope(context: *mut std::ffi::c_void) -> usize {
+            unsafe { &mut *context.cast::<Self>() }.builder.application_output_scope()
+        }
+    }
+
+    pub(super) fn application_parameter_input(builder: &mut Builder<'_>, scalar: Scalar, access: Access) -> Result<ApplicationParameterInput> {
+        let mut state = ApplicationParameterEmission { builder, root: scalar, status: Ok(()) };
+        let host = ApplicationParameterHost {
+            context: std::ptr::from_mut(&mut state).cast(),
+            frame: ApplicationParameterEmission::frame,
+            register: ApplicationParameterEmission::register,
+            scope: ApplicationParameterEmission::scope,
+        };
+        let input = unsafe { prepare_application_dataset(access, host) };
+        state.status?;
+        Ok(input)
+    }
+
+    struct DatasetRegisterEmission<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        descriptor: &'a Ty,
+    }
+
+    impl DatasetRegisterEmission<'_, '_> {
+        unsafe extern "C" fn register(context: *mut std::ffi::c_void, word: DatasetParameterWord) -> Reg {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            state.builder.reg(state.descriptor.components[word as usize].0)
+        }
+    }
+
+    fn dataset_registers(builder: &mut Builder<'_>, data: &application::Data, ty: &Ty, borrowed: bool) -> DatasetParameterRegisters {
+        let mut state = DatasetRegisterEmission { builder, descriptor: ty };
+        unsafe { dataset_parameter_registers(data.root.regs[0], data.length.regs[0], u32::from(borrowed),
+            std::ptr::from_mut(&mut state).cast(), DatasetRegisterEmission::register) }
+    }
+
+    pub(in crate::check) fn publish_owned_dataset_parameter(builder: &mut Builder<'_>, data: &application::Data,
+        origin: Option<Arc<ParameterOrigin>>, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>) {
+        let ty = Ty::owned_dataset(data.ty.syntax(), data.count);
+        let words = dataset_registers(builder, data, &ty, false);
+        parameters.push(CallParameter::value(ty).with_origin(origin));
+        inputs.extend(&words.registers[..words.count as usize]);
+    }
+
+    impl DatasetParameterRegisters {
+        fn input_value(&self, ty: &Ty, word: DatasetParameterWord) -> Value {
+            let word = word as usize;
+            Value { ty: Ty::scalar(ty.components[word].0), regs: vec![self.registers[word]],
+                proof: bounds::Proof::default(), literal: false, uniform: false, constant: None }
+        }
+    }
+
+    fn dataset_actions<F: FnMut(DatasetAction, usize) -> u64>(facts: DatasetFacts, resumed: u32, mut apply: F) -> bool {
+        unsafe extern "C" fn apply_action<F: FnMut(DatasetAction, usize) -> u64>(
+            context: *mut c_void, action: DatasetAction, component: u64,
+        ) -> u64 {
+            unsafe { (&mut *context.cast::<F>())(action, component as usize) }
+        }
+        unsafe { prepare_dataset(facts, resumed, ptr::from_mut(&mut apply).cast(), apply_action::<F>) != 0 }
+    }
+
+    async fn dataset_parameter(
+        b: &mut Builder<'_>, definition: &Definition, name: &str, index: usize, data_index: usize, p: &Param,
+        parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
+    ) -> Result<Binding> {
+        let facts = DatasetFacts {
+            ordinary_cpu: u32::from(definition.function.kind() == FunctionKind::Value && b.program.target == Target::Cpu),
+            by_value: u32::from(p.access == Access::Value),
+            inout: u32::from(p.access == Access::InOut),
+        };
+        let mut data: Option<application::Data> = None;
+        let mut ty = None;
+        let mut root_scalar = Scalar::U32;
+        let mut rebound = false;
+        let mut binding = None;
+        let mut resumed = 0;
+        loop {
+            let ready = dataset_actions(facts, resumed, |action, component| {
+                match action {
+                    DatasetAction::Access => { b.view_access.insert(data_index, p.access); }
+                    DatasetAction::Components => return b.program.buffers[data_index].ty.components.len() as u64,
+                    DatasetAction::Initialize => {
+                        let word = b.program.buffers[data_index].ty.components[component].1;
+                        b.initialized.insert(Position::Element(data_index, word));
+                    }
+                    DatasetAction::Device => binding = Some(Binding::Data(b.dataset_view(data_index, p.access, true))),
+                    DatasetAction::OwnedAbi => {
+                        let source = origin(b, definition, name, index, p);
+                        publish_owned_dataset_parameter(b, data.as_ref().unwrap(), source, parameters, inputs);
+                    }
+                    DatasetAction::Rebound => rebound = application::rebound(definition.function.body().as_ref().unwrap(), &p.name),
+                    DatasetAction::Owned => binding = Some(Binding::ApplicationData(b.application_bind(data.take().unwrap(), rebound))),
+                    DatasetAction::Layout => {
+                        let layout = Builder::borrowed_dataset_parameter_type(p.access, definition.execution);
+                        root_scalar = layout.components[0].0;
+                        ty = Some(layout);
+                    }
+                    DatasetAction::BorrowedAbi => {
+                        let data = data.as_mut().unwrap();
+                        let ty = ty.take().unwrap();
+                        let words = dataset_registers(b, data, &ty, true);
+                        data.layout = application::DataLayout::Parameter {
+                            parameter: index, stride: words.input_value(&ty, words.stride), offset: words.input_value(&ty, words.offset),
+                        };
+                        parameters.push(CallParameter::value(ty).with_origin(origin(b, definition, name, index, p)));
+                        inputs.extend(&words.registers[..words.count as usize]);
+                    }
+                    DatasetAction::Borrowed => binding = Some(Binding::ApplicationData(data.take().unwrap())),
+                }
+                0
+            });
+            if ready { return Ok(binding.take().unwrap()); }
+            data = Some(unsafe { b.world.call(b.application_parameter(data_index, index, p.access, root_scalar)).await }?);
+            resumed = 1;
+        }
+    }
+
+    struct CompletionRows<'a, 'w, I> {
+        builder: &'a mut Builder<'w>,
+        parameters: &'a mut Vec<CallParameter>,
+        inputs: &'a mut Vec<Reg>,
+        span: Span,
+        producer: I,
+        result: Option<Ty>,
+        error: Option<Diagnostic>,
+    }
+    impl<I: Iterator<Item = (CompletionFacts, Ty)>> CompletionRows<'_, '_, I> {
+        unsafe extern "C" fn next(context: *mut c_void) -> CompletionFacts {
+            let rows = unsafe { &mut *context.cast::<Self>() };
+            let Some((facts, result)) = rows.producer.next() else { return CompletionFacts::default(); };
+            rows.result = Some(result);
+            facts
+        }
+
+        unsafe extern "C" fn publish(context: *mut c_void, source: CompletionSource, input: u64, component: u64) -> u32 {
+            let rows = unsafe { &mut *context.cast::<Self>() };
+            let b = &mut *rows.builder;
+            let result = rows.result.take().unwrap();
+            let source = match source {
+                CompletionSource::Input => TaskCompletionSource::Input(rows.inputs[input as usize]),
+                CompletionSource::Returned => TaskCompletionSource::Returned(rows.inputs[input as usize], component as usize),
+            };
+            let address = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+            match b.task_completion_layout(&result, rows.span) {
+                Ok(layout) => {
+                    b.task_completions.entry(source).or_default().push((result, address));
+                    rows.parameters.push(CallParameter::reference(layout, Access::InOut));
+                    rows.inputs.extend(address);
+                    1
+                }
+                Err(error) => { rows.error = Some(error); 0 }
+            }
+        }
+
+        fn prepare(mut self, first: u64) -> Result<()> {
+            let host = CompletionHost { next: Self::next, publish: Self::publish };
+            unsafe { prepare_completions(first, ptr::from_mut(&mut self).cast(), host); }
+            self.error.map_or(Ok(()), Err)
+        }
+    }
+
+    fn completion_inputs(
+        b: &mut Builder<'_>, span: Span, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
+    ) -> Result<()> {
+        let first = inputs.len() as u64;
+        let (_, completions) = application::task_completion_parameters(parameters.iter().map(|parameter| match &parameter.kind {
+            CallParameterKind::Value(ty) => (ty.components.len(), Some(ty)),
+            CallParameterKind::Reference { .. } => (2, None),
+        }), 0);
+        let producer = completions.into_iter().map(|value| {
+            let facts = match value.parent() {
+                Some((parent, component)) => CompletionFacts {
+                    present: 1, nested: 1, parent: parent as u64, component: component as u64, input: 0,
+                },
+                None => CompletionFacts { present: 1, input: value.input() as u64, ..CompletionFacts::default() },
+            };
+            (facts, value.result)
+        });
+        CompletionRows { builder: b, parameters, inputs, span, producer, result: None, error: None }.prepare(first)
+    }
+
+    pub(super) fn return_inputs(
+        b: &mut Builder<'_>, c_abi: bool, result: Option<&Ty>, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
+    ) {
+        fn prepare<F: FnMut(ReturnAction) -> u32>(application: u32, c_abi: u32, result: u32, mut apply: F) {
+            unsafe extern "C" fn apply_action<F: FnMut(ReturnAction) -> u32>(context: *mut c_void, action: ReturnAction) -> u32 {
+                unsafe { (&mut *context.cast::<F>())(action) }
+            }
+            unsafe { prepare_return(application, c_abi, result, ptr::from_mut(&mut apply).cast(), apply_action::<F>); }
+        }
+
+        let mut task_results = None;
+        prepare(u32::from(b.application_entry()), u32::from(c_abi), u32::from(result.is_some()), |action| {
+            match action {
+                ReturnAction::Inspect => {
+                    let values = result.unwrap().task_components();
+                    let present = !values.is_empty();
+                    task_results = Some(values);
+                    u32::from(present)
+                }
+                ReturnAction::Publish => {
+                    let address = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+                    b.task_return_source = Some(address);
+                    parameters.push(CallParameter::reference(Ty::task_return_layout(&task_results.take().unwrap()), Access::Write));
+                    inputs.extend(address);
+                    0
+                }
+            }
+        });
+    }
+
+    struct ResourceInputs<'a> {
+        bound: &'a [Param],
+        env: &'a BTreeMap<String, Binding>,
+        resources: BTreeMap<ValueIdentity, bounds::Proof>,
+    }
+    unsafe extern "C" fn inspect_resource(context: *const c_void, index: u64) -> *const application::Data {
+        let context = unsafe { &*context.cast::<ResourceInputs<'_>>() };
+        match context.env.get(&context.bound[index as usize].name) {
+            Some(Binding::ApplicationData(data)) => ptr::from_ref(data),
+            _ => ptr::null(),
+        }
+    }
+    unsafe extern "C" fn publish_resource(context: *mut c_void, index: u64, resource: *const application::Data) {
+        let context = unsafe { &mut *context.cast::<ResourceInputs<'_>>() };
+        let mut proof = bounds::Proof::default();
+        proof.set_view_borrow(0, view::resource_borrow(unsafe { &*resource }));
+        context.resources.insert(ValueIdentity::ResourceParameter(index as usize, 0), proof);
+    }
+    struct BindingSetup<'a, 'w, 's> {
+        b: &'a mut Builder<'w>,
+        instance: &'s crate::generics::Instance,
+        name: &'s str,
+        bound: &'s [Param],
+        binding: Option<Binding>,
+        ty: Option<Ty>,
+        paths: BTreeSet<residency::Input>,
+        resources: BTreeMap<ValueIdentity, bounds::Proof>,
+        requirements: Vec<contracts::Requirement>,
+        parameters: Vec<CallParameter>,
+        inputs: Vec<Reg>,
+        error: Option<Diagnostic>,
+    }
+
+    impl BindingSetup<'_, '_, '_> {
+        const HOST: BindingHost = BindingHost { parameter: Self::parameter, apply: Self::apply };
+
+        unsafe extern "C" fn parameter(context: *const c_void, index: u64) -> *const TypeName {
+            let setup = unsafe { &*context.cast::<Self>() };
+            ptr::from_ref(&setup.bound[index as usize].ty)
+        }
+
+        unsafe extern "C" fn apply(context: *mut c_void, action: BindingAction, cursor: BindingCursor) -> u32 {
+            let setup = unsafe { &mut *context.cast::<Self>() };
+            let b = &mut *setup.b;
+            let d = &setup.instance.definition;
+            match action {
+                BindingAction::Frame => match b.application_frame(d.function.span()) {
+                    Ok(frame) => {
+                        setup.parameters.push(CallParameter::value(frame.ty).with_origin(Some(Arc::new(ParameterOrigin::Frame))));
+                        setup.inputs.extend(frame.regs);
+                    }
+                    Err(error) => { setup.error = Some(error); return 0; }
+                }
+                BindingAction::Calls => b.calls.push(setup.name.into()),
+                BindingAction::Cooperative => b.cooperative_root = Some(0),
+                BindingAction::Acceleration => setup.binding = Some(Binding::Acceleration(cursor.acceleration as usize)),
+                BindingAction::Texture => {
+                    let p = &setup.bound[cursor.index as usize];
+                    let address = b.reg(Scalar::U64);
+                    let source = origin(b, d, setup.name, cursor.index as usize, p);
+                    setup.parameters.push(CallParameter::value(Ty::scalar(Scalar::U64)).with_origin(source));
+                    setup.inputs.push(address);
+                    let mut resource = texture::TextureReference::binding(cursor.texture as usize);
+                    resource.source.parameter = Some(address);
+                    setup.binding = Some(Binding::Texture(resource));
+                }
+                BindingAction::Bind => {
+                    b.env.insert(setup.bound[cursor.index as usize].name.clone(), setup.binding.take().unwrap());
+                }
+                BindingAction::Tile => {
+                    let p = &setup.bound[cursor.index as usize];
+                    let tile = b.tiles.len();
+                    b.tiles.push(CheckedTile { source: TileOrigin::Parameter(setup.ty.take().unwrap()), width: TileWidth::Parameter, access: p.access });
+                    b.bind_tile(&p.name, tile);
+                }
+                BindingAction::BindElements => application::bind_parameter_elements(b, setup.instance.into(), &std::mem::take(&mut setup.paths)),
+                BindingAction::Resources => {
+                    let mut context = ResourceInputs { bound: setup.bound, env: &b.env, resources: BTreeMap::new() };
+                    unsafe { resource_parameters(setup.bound.len() as u64, ptr::from_mut(&mut context).cast(), inspect_resource, publish_resource) };
+                    setup.resources = context.resources;
+                }
+                BindingAction::Arrays => b.materialize_input_bindings(),
+                BindingAction::Completions => {
+                    if let Err(error) = completion_inputs(b, d.function.span(), &mut setup.parameters, &mut setup.inputs) {
+                        setup.error = Some(error);
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+    }
+
+    #[inline(never)]
+    pub(super) async fn function_parameters(
+        b: &mut Builder<'_>, instance: &crate::generics::Instance, name: &str, bound_parameters: &[Param],
+    ) -> Result<(Vec<CallParameter>, Vec<Reg>, BTreeSet<(ContractKind, ContractPredicate)>)> {
+        let world = b.world;
+        let d = &instance.definition;
+        let mode = Mode {
+            application: u32::from(b.application.is_some()),
+            c_abi: u32::from(d.function.c_abi()),
+            cooperative: u32::from(d.function.kind() == FunctionKind::Cooperative),
+        };
+        let context: (&Source, &str, &crate::names::Imports, FunctionKind) = (&d.source, &d.module, &d.imports, d.function.kind());
+        let mut cursor = BindingCursor { index: 0, data: 0, texture: 0, acceleration: 0, phase: 0, form: Parameter::Ordinary };
+        let mut setup = BindingSetup {
+            b, instance, name, bound: bound_parameters, binding: None, ty: None,
+            paths: BTreeSet::new(), resources: BTreeMap::new(), requirements: Vec::new(), parameters: Vec::new(),
+            inputs: Vec::new(), error: None,
+        };
+        let mut output_contracts = BTreeSet::new();
+        loop {
+            let need = unsafe { prepare_bindings(&mut cursor, mode, bound_parameters.len() as u64,
+                ptr::from_mut(&mut setup).cast(), BindingSetup::HOST, SOURCE_TYPES) };
+            let index = cursor.index as usize;
+            let b = &mut *setup.b;
+            match need {
+                BindingNeed::Failed => return Err(setup.error.take().unwrap()),
+                BindingNeed::Dataset => {
+                    setup.binding = Some(unsafe { world.call(dataset_parameter(b, d, name, index,
+                        cursor.data as usize, &bound_parameters[index], &mut setup.parameters, &mut setup.inputs)).await }?);
+                }
+                BindingNeed::Type => setup.ty = Some(unsafe {
+                    world.call(cooperative::parameter_type(world, &bound_parameters[index], context, b.program.target)).await
+                }?),
+                BindingNeed::Ordinary => unsafe { world.call(ordinary_parameter(b, d, name, mode, index,
+                    &bound_parameters[index], setup.ty.take().unwrap(), &mut setup.parameters, &mut setup.inputs)).await }?,
+                BindingNeed::Elements => {
+                    let mut env = std::mem::take(&mut b.env);
+                    setup.paths = unsafe { world.call(contracts::element_input_paths(b, instance.into(), &mut env, None)).await }?;
+                    b.env = env;
+                }
+                BindingNeed::Resolve => {
+                    let env = std::mem::take(&mut b.env);
+                    let resolved = unsafe { world.call(contracts::resolve(b, instance.into(),
+                        &LexicalScope::Function(instance.clone()), &env, &setup.resources)).await };
+                    b.env = env;
+                    setup.requirements = resolved?;
+                }
+                BindingNeed::Assume => {
+                    let mut env = std::mem::take(&mut b.env);
+                    unsafe { world.call(contracts::assume(b, instance.into(), &mut env, &std::mem::take(&mut setup.requirements))).await }?;
+                    b.env = env;
+                }
+                BindingNeed::Outputs => output_contracts = unsafe { world.call(outputs::contract_predicates(b, instance)).await }?,
+                BindingNeed::Done => return Ok((setup.parameters, setup.inputs, output_contracts)),
+            }
+        }
+    }
+
+    pub(super) mod texture {
+        use super::*;
+        use crate::ast::TextureType;
+        #[derive(Clone)]
+        pub(in crate::check) struct TextureReference {
+            pub source: TextureSource,
+            pub uniform: bool,
+        }
+        impl TextureReference {
+            pub fn binding(binding: usize) -> Self {
+                Self {
+                    source: TextureSource {
+                        binding,
+                        element: None,
+                        parameter: None,
+                    },
+                    uniform: true,
+                }
+            }
+            pub fn shape(&self, program: &Program) -> Option<u32> {
+                if self.source.element.is_some() {
+                    None
+                } else {
+                    program.textures[self.source.binding].count
+                }
+            }
+        }
+        #[derive(Default)]
+        #[repr(C)]
+        struct TextureParameterType { dimensions: u32, format: u32, array: u32 }
+
+        impl From<TextureType<'_>> for TextureParameterType {
+            fn from(texture: TextureType<'_>) -> Self {
+                Self {
+                    dimensions: texture.dimension.components() as u32,
+                    format: wire_format(texture.format),
+                    array: u32::from(texture.length.is_some()),
+                }
+            }
+        }
+
+        #[repr(C)]
+        struct TextureResourceType { dimensions: u32, format: u32, count: u32, access: Access }
+
+        #[allow(dead_code)] // Produced by B.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[repr(u32)]
+        enum TextureBorrow { Access, Mismatch, Match, Length }
+
+        #[allow(dead_code)] // Produced by B.
+        #[repr(u32)]
+        enum TextureLength { Empty, Match, Mismatch }
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.function_inputs::texture_borrow"]
+            fn texture_borrow(access: Access, parameter: TextureParameterType, resource: TextureResourceType) -> TextureBorrow;
+
+            #[link_name = "bootstrap.function_inputs::texture_length"]
+            fn texture_length(declared: u32, actual: u32, compare: u32) -> TextureLength;
+        }
+
+        // Zero means an unspecified format. Actual encoded formats start at zero.
+        fn wire_format(format: Option<TextureFormat>) -> u32 {
+            format.map_or(0, |format| format as u32 + 1)
+        }
+
+        async fn array_length(
+            world: &World,
+            length: crate::ast::BorrowedShape<'_>,
+            context: (&Source, &str, &crate::names::Imports),
+            span: Span,
+            actual: Option<u32>,
+        ) -> Result<Option<u32>> {
+            let (source, module, imports) = context;
+            let count = unsafe {
+                world.call(constant::borrowed_shape(world, Some(length), source, span, module, imports)).await
+            }?.unwrap();
+            match unsafe { texture_length(count, actual.unwrap_or(0), u32::from(actual.is_some())) } {
+                TextureLength::Empty => source.fail(span, "B239", "纹理资源数组长度必须为正"),
+                TextureLength::Match => Ok(Some(count)),
+                TextureLength::Mismatch => Ok(None),
+            }
+        }
+
+        pub(in crate::check) async fn shape(
+            world: &World,
+            texture: TextureType<'_>,
+            context: (&Source,&str,&crate::names::Imports),
+            span: Span,
+        ) -> Result<Option<u32>> {
+            let Some(length) = texture.length else { return Ok(None); };
+            unsafe { world.call(array_length(world, length, context, span, None)).await }
+        }
+
+        pub(in crate::check) async fn binding(
+            world: &World,
+            param: &Param,
+            texture: TextureType<'_>,
+            target: Target,
+            context: (&Source, &str, &crate::names::Imports),
+        ) -> Result<TextureBinding> {
+            let kind = match unsafe { texture_binding(param.access, texture.into(), u32::from(target == Target::Gpu)) } {
+                TextureBindingChoice::Sampled2D => TextureBindingKind::Sampled2D,
+                TextureBindingChoice::Sampled3D => TextureBindingKind::Sampled3D,
+                TextureBindingChoice::Storage2D => TextureBindingKind::Storage2D,
+                TextureBindingChoice::Invalid => return context.0.fail(param.span, "B239",
+                    "纹理需要 read 权限，GPU 的 write 纹理需要明确格式的单张 texture2d"),
+            };
+            Ok(TextureBinding {
+                name: param.name.clone(),
+                count: unsafe { world.call(shape(world, texture, context, param.span)).await }?,
+                kind,
+                format: texture.format,
+            })
+        }
+
+        async fn borrow_match(
+            world: &World,
+            param: &Param,
+            binding: &TextureBinding,
+            count: Option<u32>,
+            context: (&Source, &str, &crate::names::Imports),
+        ) -> Result<TextureBorrow> {
+            let texture = param.ty.texture_type();
+            let parameter = texture.map(TextureParameterType::from).unwrap_or_default();
+            let resource = TextureResourceType {
+                dimensions: binding.dimension().components() as u32,
+                format: wire_format(binding.format),
+                count: count.unwrap_or(0),
+                access: match binding.kind {
+                    TextureBindingKind::Sampled2D | TextureBindingKind::Sampled3D => Access::Read,
+                    TextureBindingKind::Storage2D => Access::Write,
+                },
+            };
+            match unsafe { texture_borrow(param.access, parameter, resource) } {
+                TextureBorrow::Length => {
+                    let length = texture.unwrap().length.unwrap();
+                    let matched = unsafe { world.call(array_length(world, length, context, param.span, Some(count.unwrap_or(0)))).await }?;
+                    Ok(if matched.is_some() { TextureBorrow::Match } else { TextureBorrow::Mismatch })
+                }
+                result => Ok(result),
+            }
+        }
+
+        pub(in crate::check) async fn compatible(
+            world: &World,
+            param: &Param,
+            binding: &TextureBinding,
+            count: Option<u32>,
+            context: (&Source, &str, &crate::names::Imports),
+        ) -> Result<bool> {
+            Ok(unsafe { world.call(borrow_match(world, param, binding, count, context)).await }? == TextureBorrow::Match)
+        }
+
+        impl Builder<'_> {
+            pub(in crate::check) async fn texture_parameter(&self, param: &Param, resource: &TextureReference, context:(&Source,&str,&crate::names::Imports), span: Span) -> Result<()> {
+                let binding = &self.program.textures[resource.source.binding];
+                match unsafe { self.world.call(borrow_match(self.world, param, binding, resource.shape(self.program), context)).await }? {
+                    TextureBorrow::Match => Ok(()),
+                    TextureBorrow::Access => self.fail(span, "B239", "纹理借用必须使用实际资源的访问权限"),
+                    TextureBorrow::Mismatch => self.fail(span, "B239", "纹理维度、格式或资源数组形状与借用参数不一致"),
+                    TextureBorrow::Length => unreachable!(),
+                }
+            }
+            pub(in crate::check) async fn texture_argument(&mut self, expr: &Expr) -> Result<Option<TextureReference>> {
+                let source=expr.source_view();let signature=expr.signature_node();
+                let mut cursor=LexicalCursor{phase:0,flags:0,index:0,part:0};let mut facts=TextureArgumentFacts{present:0,array:0,bounded:0};
+                let mut resource=None;let mut count=None;let mut value=None;
+                loop{let step=unsafe{texture_argument_step(cursor,signature,TextureArgumentFacts{..facts})};cursor=step.cursor;match step.need{
+                    TextureArgumentNeed::Binding=>{resource=match self.env.get(source.text(step.name)){Some(Binding::Texture(resource))=>Some(resource.clone()),_=>None};facts.present=u32::from(resource.is_some());},
+                    TextureArgumentNeed::Resource=>return Ok(resource.take()),
+                    TextureArgumentNeed::Base=>{let base=expr.child(cursor.part);resource=unsafe{self.world.call(self.texture_argument(&base)).await}?;facts.present=u32::from(resource.is_some());},
+                    TextureArgumentNeed::Shape=>{count=resource.as_ref().unwrap().shape(self.program);facts.array=u32::from(count.is_some());},
+                    TextureArgumentNeed::BadShape=>return self.fail(expr.child::<crate::syntax::wire::ExprNode>(cursor.part).span(),"B239","纹理下标需要资源数组"),
+                    TextureArgumentNeed::Index=>{let index=expr.child(cursor.index);value=unsafe{self.world.call(self.expr(&index)).await}?;facts.present=u32::from(value.is_some());},
+                    TextureArgumentNeed::IndexType=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,expr.child::<crate::syntax::wire::ExprNode>(cursor.index).span())?,
+                    TextureArgumentNeed::Bounds=>facts.bounded=u32::from(self.index_in(value.as_ref().unwrap(),IndexDomain::Fixed(count.unwrap()),count.unwrap(),None)),
+                    TextureArgumentNeed::BadBounds=>return self.fail(expr.child::<crate::syntax::wire::ExprNode>(cursor.index).span(),"B137","纹理下标有效性无法静态证明；使用数组 length 或有界条件"),
+                    TextureArgumentNeed::Select=>{let mut resource=resource.take().unwrap();let value=value.take().unwrap();resource.source.element=Some(value.regs[0]);resource.uniform=value.uniform;return Ok(Some(resource));},
+                    TextureArgumentNeed::Empty=>return Ok(None),
+                    TextureArgumentNeed::BadArguments=>return self.fail(expr.span(),"B239","unsafe_read(纹理数组, u32 下标) 需要两个参数"),
+                    TextureArgumentNeed::BadSource=>return self.fail(expr.span(),"B239","需要已有的 texture2d／texture3d 资源名称"),
+                }}
+            }
+            pub(in crate::check) async fn texture_store(&mut self, args: &Expressions, span: Span) -> Result<()> {
+                self.texture_use(args, span, TextureUse::Store).await.map(|_| ())
+            }
+
+            pub(in crate::check) async fn texture_sample(&mut self, args: &Expressions, span: Span) -> Result<Option<Value>> {
+                self.texture_use(args, span, TextureUse::Sample).await
+            }
+
+            async fn texture_use(&mut self, args: &Expressions, span: Span, use_kind: TextureUse) -> Result<Option<Value>> {
+                let mut phase = 0;
+                let mut facts = TextureUseFacts::default();
+                let mut resource = None;
+                let mut operand = None;
+                let mut level = None;
+                loop {
+                    let step = unsafe { texture_use_step(&mut phase, use_kind, u32::from(self.program.target == Target::Gpu),
+                        u32::from(self.in_function), args.len(), facts) };
+                    match step.need {
+                        TextureUseNeed::Context => {
+                            return self.fail(span, "B239", "texture_store 只能在 GPU program 的 parallel 内使用");
+                        }
+                        TextureUseNeed::Count => {
+                            let message = match use_kind {
+                                TextureUse::Store => "texture_store(write texture2d, float4) 需要两个参数",
+                                TextureUse::Sample => "texture_sample(texture, float2／float3 坐标, f32 lod) 需要三个参数",
+                            };
+                            return self.fail(span, "B239", message);
+                        }
+                        TextureUseNeed::Resource => {
+                            let expr = args.at(0);
+                            resource = unsafe { self.world.call(self.texture_argument(&expr)).await }?;
+                            if let Some(resource) = &resource {
+                                facts.present = 1;
+                                facts.kind = self.program.textures[resource.source.binding].kind as u32;
+                                facts.array = u32::from(resource.shape(self.program).is_some());
+                                facts.uniform_resource = u32::from(resource.uniform);
+                            }
+                        }
+                        TextureUseNeed::BadStore => {
+                            return self.fail(args.at(0).span(), "B239", "texture_store 需要 write texture2d");
+                        }
+                        TextureUseNeed::Array => {
+                            return self.fail(args.at(0).span(), "B239", "采样需要单张纹理；用下标选择资源数组元素");
+                        }
+                        TextureUseNeed::BadSample => {
+                            return self.fail(args.at(0).span(), "B239", "texture_sample 需要 read 纹理");
+                        }
+                        TextureUseNeed::StoreValue => {
+                            let expr = args.at(1);
+                            operand = unsafe { self.world.call(self.expr_expected(&expr, Some(&Ty::vector(Scalar::F32, 4)))).await }?;
+                            facts.present = u32::from(operand.is_some());
+                        }
+                        TextureUseNeed::Coordinate => {
+                            let expr = args.at(1);
+                            operand = unsafe { self.world.call(self.expr(&expr)).await }?;
+                            facts.present = u32::from(operand.is_some());
+                            facts.uniform_coordinate = u32::from(operand.as_ref().is_some_and(|value| value.uniform));
+                        }
+                        TextureUseNeed::Lod => {
+                            let expr = args.at(2);
+                            level = unsafe { self.world.call(self.expr(&expr)).await }?;
+                            facts.present = u32::from(level.is_some());
+                            facts.uniform_lod = u32::from(level.as_ref().is_some_and(|value| value.uniform));
+                        }
+                        TextureUseNeed::Store => {
+                            let texture = unsafe { resource.unwrap_unchecked() };
+                            let value = unsafe { operand.unwrap_unchecked() };
+                            self.require_same(&Ty::vector(Scalar::F32, 4), &value.ty, args.at(1).span())?;
+                            let offset = unsafe {
+                                texture_store_row(self.program.texture_row_width_start(), texture.source.binding,
+                                    self.program, storage_binding)
+                            };
+                            let row_width = self.reg(Scalar::U32);
+                            self.emit(InstKind::Uniform(row_width, offset));
+                            let x = self.reg(Scalar::U32);
+                            let y = self.reg(Scalar::U32);
+                            self.emit(InstKind::IntegerDivide {
+                                result: IntegerDivisionResult::Both { quotient: y, remainder: x },
+                                src: self.global_index,
+                                divisor: IntegerDivisor::Value(row_width),
+                            });
+                            self.emit(InstKind::TextureStore {
+                                texture: texture.source,
+                                coordinate: [x, y],
+                                value: std::array::from_fn(|component| value.regs[component]),
+                            });
+                            return Ok(None);
+                        }
+                        TextureUseNeed::Sample => {
+                            let texture = unsafe { resource.unwrap_unchecked() };
+                            let coordinate = unsafe { operand.unwrap_unchecked() };
+                            let lod = unsafe { level.unwrap_unchecked() };
+                            self.require_same(&Ty::vector(Scalar::F32, step.dimensions as usize), &coordinate.ty, args.at(1).span())?;
+                            self.require_same(&Ty::scalar(Scalar::F32), &lod.ty, args.at(2).span())?;
+                            let format = self.program.textures[texture.source.binding].format;
+                            let proof = bounds::Proof::texture_sample(format, &coordinate, &lod);
+                            let result = std::array::from_fn(|_| self.reg(Scalar::F32));
+                            self.emit(InstKind::TextureSample {
+                                result, texture: texture.source, coordinate: coordinate.regs, lod: lod.regs[0],
+                            });
+                            return Ok(Some(Value {
+                                proof, literal: false, ty: Ty::vector(Scalar::F32, 4), regs: result.to_vec(),
+                                uniform: step.uniform != 0, constant: None,
+                            }));
+                        }
+                        TextureUseNeed::Empty => return Ok(None),
+                    }
+                }
+            }
+        }
+
+        #[repr(C)]struct TextureArgumentFacts{present:u32,array:u32,bounded:u32}
+        #[repr(u32)]enum TextureArgumentNeed{Binding,Resource,Base,Shape,BadShape,Index,IndexType,Bounds,BadBounds,Select,Empty,BadArguments,BadSource}
+        #[repr(C)]struct TextureArgumentStep{cursor:LexicalCursor,need:TextureArgumentNeed,name:crate::syntax::wire::Text}
+        unsafe extern "C" {
+            #[link_name = "bootstrap.function_body::texture_argument_step"]
+            fn texture_argument_step(cursor: LexicalCursor, source: crate::syntax::wire::SignatureNode,
+                facts: TextureArgumentFacts) -> TextureArgumentStep;
+        }
+
+        #[allow(dead_code)] // Produced by bootstrap.function_inputs.
+        #[repr(u32)]
+        enum TextureBindingChoice { Invalid = 0, Sampled2D = 2, Sampled3D = 3, Storage2D = 4 }
+
+        #[derive(Clone, Copy)]
+        #[repr(u32)]
+        enum TextureUse { Sample, Store }
+
+        #[allow(dead_code)]
+        #[repr(u32)]
+        enum TextureUseNeed { Context, Count, Resource, StoreValue, Coordinate, Lod, BadStore, Array, BadSample, Store, Sample, Empty }
+
+        #[derive(Clone, Copy, Default)]
+        #[repr(C)]
+        struct TextureUseFacts {
+            present: u32,
+            kind: u32,
+            array: u32,
+            uniform_resource: u32,
+            uniform_coordinate: u32,
+            uniform_lod: u32,
+        }
+
+        #[repr(C)]
+        struct TextureUseStep { need: TextureUseNeed, dimensions: u32, uniform: u32 }
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.function_inputs::texture_binding"]
+            fn texture_binding(access: Access, parameter: TextureParameterType, gpu: u32) -> TextureBindingChoice;
+            #[link_name = "bootstrap.function_body::texture_use_step"]
+            fn texture_use_step(phase: &mut u32, use_kind: TextureUse, gpu: u32, in_function: u32,
+                count: usize, facts: TextureUseFacts) -> TextureUseStep;
+            #[link_name = "bootstrap.function_body::texture_store_row"]
+            fn texture_store_row(first: u32, binding: usize, program: *const Program,
+                storage: unsafe extern "C" fn(*const Program, usize) -> u32) -> u32;
+        }
+
+        unsafe extern "C" fn storage_binding(program: *const Program, index: usize) -> u32 {
+            u32::from(unsafe { &*program }.textures[index].writable())
         }
     }
 }

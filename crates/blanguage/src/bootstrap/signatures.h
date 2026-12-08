@@ -14,7 +14,6 @@ extern "C" u32 function_writes_memory(SignatureNode declaration) on cpu;
 struct MemoryPermission { u32 present; u32 access; };
 extern "C" u32 contract_memory_access(address context,cfn<MemoryPermission,address> next) on cpu
     requires nonzero(next);
-extern "C" Optional<ParamRef> concrete_call_parameter(SignatureNode declaration,u64 index) on cpu;
 extern "C" bool declares_initialized_parameter(SignatureNode declaration,u64 index) on cpu;
 enum CallbackSyntaxKind:u32 { Name=0; Explicit=1; Count=2; Invalid=3; };
 struct CallbackSyntax { CallbackSyntaxKind kind; Text name; Slice types; };
@@ -55,6 +54,8 @@ extern "C" ParameterError record_parameter_error(SignatureNode declaration) on c
 
 enum DeclaredArgumentForm:u32 { Ordinary=0; Dataset=1; Tile=2; Acceleration=3; Texture=4; };
 extern "C" DeclaredArgumentForm declared_argument_form(SignatureNode type) on cpu;
+struct CallParameterSource { u32 access; DeclaredArgumentForm form; Optional<ParamRef> concrete; };
+extern "C" CallParameterSource call_parameter_source(SignatureNode declaration,u64 index) on cpu;
 
 enum SignatureErrorKind:u32 {
     Valid=0;

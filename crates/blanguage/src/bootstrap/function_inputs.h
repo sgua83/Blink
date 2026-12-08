@@ -1,5 +1,6 @@
 module bootstrap.function_inputs;
 import bootstrap.call_execution;
+import codec.value_format;
 enum Parameter:u32 {Acceleration=0;Texture=1;Dataset=2;Tile=3;Ordinary=4;};
 enum DomainLayout:u32 {Accept=0;Reject=1;PlainLayout=2;};
 struct DomainParameter { Parameter form; DomainLayout layout; };
@@ -9,7 +10,6 @@ enum Dataset:u32 {Device=0;Owned=1;Borrowed=2;};
 enum ValueForm:u32 {OwnedRead=0;AtomicParameter=1;Reference=2;Value=3;};
 enum PlaceForm:u32 {CAbi=0;Native=1;LocalRead=2;LocalWrite=3;};
 enum RefBody:u32 {Atomic=0;OwnedInOut=1;OwnedOutput=2;ReadContent=3;Empty=4;};
-struct Facts {u32 dataset;u32 acceleration;u32 texture;u32 tile;};
 struct Mode {u32 application;u32 c_abi;u32 cooperative;};
 struct Reference {u32 initialize;RefBody body;};
 enum ApplicationDatasetCheck:u32 { Complete=0; Access=1; Residency=2; Initialization=3; };
@@ -74,11 +74,15 @@ extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 texture_row
     cfn<void,address,usize,u32> place) on cpu
     requires nonzero(field) requires nonzero(place);
 
-extern "C" Parameter parameter_form(Facts facts) on cpu;
+extern "C" Parameter parameter_form(address source,codec.value_format::Host types) on cpu
+    requires nonzero(types.type_name) requires nonzero(types.argument);
+extern "C" Parameter parameter_form_with_texture(address source,codec.value_format::Host types,u32 texture) on cpu
+    requires nonzero(types.type_name);
 extern "C" bool domain_result(u32 unit, usize arguments, u32 dataset, u32 tile, u32 view) on cpu;
-extern "C" DomainParameter domain_parameter(Facts facts, CallAccess access) on cpu;
+extern "C" DomainParameter domain_parameter(address source,codec.value_format::Host types,CallAccess access) on cpu
+    requires nonzero(types.type_name) requires nonzero(types.argument);
 
-struct DomainInputFields { Facts shape; Parameter form; CallAccess access; u32 bound; u32 layout; };
+struct DomainInputFields { address source; Parameter form; CallAccess access; u32 bound; u32 layout; };
 enum DomainPlace:u32 { Texture=0; Acceleration=1; Uniform=2; };
 enum DomainQuery:u32 { Owns=0; Views=1; Size=2; Alignment=3; };
 enum DomainWorkKind:u32 {
@@ -92,8 +96,9 @@ struct DomainParameterHost {
     cfn<u32,address,DomainQuery> ensures memory(read) query;
     cfn<void,address,usize,DomainPlace> place;
 };
-extern "C" DomainWork domain_parameters(DomainWork previous, usize count, u32 gpu, DomainParameterHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.query) requires nonzero(host.place);
+extern "C" DomainWork domain_parameters(DomainWork previous,usize count,u32 gpu,DomainParameterHost host,
+    codec.value_format::Host types) on cpu requires nonzero(host.inspect) requires nonzero(host.query) requires nonzero(host.place)
+    requires nonzero(types.type_name) requires nonzero(types.argument);
 
 enum DomainStage:u32 { Declaration=0; Parallel=1; };
 extern "C" DomainStage domain_contracts(u32 parallel, address context,
@@ -113,21 +118,22 @@ struct ReferenceFacts { u32 array; u32 record; u32 view; u32 dataset; u32 varian
 extern "C" ReferenceLayout reference_layout(ReferenceFacts facts,usize components,u32 c_abi) on cpu;
 
 enum ProgramNeed:u32 { Done=0; Buffer=1; Texture=2; };
-extern "C" ProgramNeed prepare_program_input(inout u32 phase,Facts shape,address context,cfn<void,address> acceleration) on cpu
-    requires nonzero(acceleration);
+extern "C" ProgramNeed prepare_program_input(inout u32 phase,address source,codec.value_format::Host types,
+    u32 texture,address context,cfn<void,address> acceleration) on cpu
+    requires nonzero(acceleration) requires nonzero(types.type_name);
 
 struct BindingCursor { u64 index; u64 data; u64 texture; u64 acceleration; u32 phase; Parameter form; };
-struct BindingFacts { u32 present; Facts shape; };
 enum BindingAction:u32 { Frame=0; Calls=1; Cooperative=2; Acceleration=3; Texture=4; Bind=5; Tile=6; BindElements=7; Resources=8; Arrays=9; Completions=10; };
 enum BindingNeed:u32 { Failed=0; Dataset=1; Type=2; Ordinary=3; Elements=4; Resolve=5; Assume=6; Outputs=7; Done=8; };
 struct BindingHost {
-    cfn<BindingFacts,address> next;
+    cfn<address,address,u64> ensures memory(read) parameter;
     cfn<u32,address,BindingAction,BindingCursor> apply;
 };
-extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,address context,BindingHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.apply);
-extern "C" void resource_parameters(u64 count,address context,cfn<u32,address,u64> inspect,cfn<void,address,u64> publish) on cpu
-    requires nonzero(inspect) requires nonzero(publish);
+extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,u64 count,address context,BindingHost host,
+    codec.value_format::Host types) on cpu requires nonzero(host.parameter) requires nonzero(host.apply)
+    requires nonzero(types.type_name) requires nonzero(types.argument);
+extern "C" void resource_parameters(u64 count,address context,cfn<address,address,u64> ensures memory(read) inspect,
+    cfn<void,address,u64,address> publish) on cpu requires nonzero(inspect) requires nonzero(publish);
 
 struct DatasetFacts { u32 ordinary_cpu; u32 by_value; u32 inout; };
 enum DatasetAction:u32 { Access=0; Components=1; Initialize=2; Device=3; OwnedAbi=4; Rebound=5; Owned=6; Layout=7; BorrowedAbi=8; Borrowed=9; };

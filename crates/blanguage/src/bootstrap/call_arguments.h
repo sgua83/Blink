@@ -5,15 +5,17 @@ import bootstrap.signatures;
 import codec.ir_dataflow;
 import bootstrap.ordered_tree;
 enum CallAccess:u32 {Value=0;Read=1;Write=2;InOut=3;Atomic=4;};
-enum ParameterForm:u32 {Ordinary=0;Dataset=1;Tile=2;Acceleration=3;Texture=4;};
 enum ArgumentKind:u32 {BorrowedData=0;Acceleration=1;Texture=2;Value=3;Dataset=4;Data=5;Scoped=6;OwnedValue=7;OwnedReference=8;Tile=9;Atomic=10;Reference=11;};
-struct Parameter {CallAccess access;ParameterForm form;};
+struct Parameter {CallAccess access;DeclaredArgumentForm form;Optional<ParamRef> concrete;};
 struct Phase {u32 phase;};
 enum SourcePhase:u32 { Start=0; Dataset=1; Reference=2; Read=3; Value=4; };
 enum SourceNeed:u32 { Texture=0; Dataset=1; ApplicationReference=2; Scoped=3; Atomic=4; Mutable=5; Read=6; Value=7; Done=8; };
-enum SourceAction:u32 { Acceleration=0; Tile=1; DatasetReference=2; ReturnDataset=3; ReturnValue=4; ReturnRead=5; MissingDataset=6; MissingValue=7; };
+enum SourceAction:u32 {
+    Acceleration(Optional<Text>)=0; Tile()=1; DatasetReference()=2; ReturnDataset()=3;
+    ReturnValue()=4; ReturnRead()=5; MissingDataset()=6; MissingValue()=7;
+};
 struct SourceFacts { u32 present; u32 continuing; };
-extern "C" SourceNeed lower_source(inout SourcePhase phase, Parameter parameter, SourceFacts facts, address context,
+extern "C" SourceNeed lower_source(inout SourcePhase phase, Parameter parameter,SignatureNode source,SourceFacts facts,address context,
     cfn<u32,address,SourceAction> apply) on cpu
     requires nonzero(apply);
 

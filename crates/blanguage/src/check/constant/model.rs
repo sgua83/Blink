@@ -322,7 +322,7 @@ impl Builder<'_> {
     }
     async fn reference_call_arguments(&mut self,parameters:cooperative::CallParameters<'_>,args:&[crate::ast::Expr],span:Span)->Result<Option<Vec<cooperative::Argument>>> {
         unsafe{self.world.call(call_arguments::build(self,parameters,args.len(),span,|index|args[index].span,
-            async |builder,index,_parameter|builder.reference_argument(parameters,&args[index],index).await)).await}
+            async |builder,index,parameter|builder.reference_argument(parameters,&args[index],index,parameter).await)).await}
     }
 }
 
@@ -723,9 +723,9 @@ impl Builder<'_> {
    }
   }
  }
- pub(super) async fn reference_argument(&mut self,parameters:cooperative::CallParameters<'_>,
-  expression:&crate::ast::Expr,index:usize)->Result<Option<cooperative::Argument>>{
-  let access=parameters.access(index);
+ async fn reference_argument(&mut self,parameters:cooperative::CallParameters<'_>,
+  expression:&crate::ast::Expr,index:usize,parameter:cooperative::Parameter)->Result<Option<cooperative::Argument>>{
+  let access=parameter.access;
   let code=match access{Access::InOut=>1,Access::Write=>2,Access::Atomic=>3,_=>0};
   let mut cursor=unsafe{b_argument_start(code)};let mut facts=0;
   let mut place:Option<Place>=None;let mut expected=None;let mut value:Option<Value>=None;
@@ -742,7 +742,7 @@ impl Builder<'_> {
      let place=unsafe{self.world.call(self.mutable_place_value(place.take().unwrap_unchecked(),access,expression.span)).await}?;
      return Ok(Some(cooperative::Argument::Reference(self.borrow_owned(place))));
     }
-    ArgumentNeed::Expected=>{expected=unsafe{self.world.call(parameters.expected(self.world,&self.scope,index)).await}?;}
+    ArgumentNeed::Expected=>{expected=unsafe{self.world.call(parameters.expected(self.world,&self.scope,index,parameter)).await}?;}
     ArgumentNeed::Read=>{value=unsafe{self.world.call(self.reference_expr(expression,expected.as_deref())).await}?;}
     ArgumentNeed::Flow=>{facts=u32::from(self.flow.continues())<<2;}
     ArgumentNeed::MutableReturned=>return unsafe{self.world.call(self.mutable_returned_argument(

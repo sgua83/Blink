@@ -22,35 +22,35 @@ bool retained_consumer(CallAccess access,ArgumentKind kind,u32 scoped_dataset) o
  return writes(access)&&(kind==ArgumentKind::OwnedReference||kind==ArgumentKind::BorrowedData
   ||kind==ArgumentKind::Data||scoped_dataset!=0);
 }
-extern "C" SourceNeed lower_source(inout SourcePhase phase, Parameter parameter, SourceFacts facts, address context,
+extern "C" SourceNeed lower_source(inout SourcePhase phase, Parameter parameter,SignatureNode source,SourceFacts facts,address context,
     cfn<u32,address,SourceAction> apply) on cpu
     requires nonzero(apply) {
     if (phase == SourcePhase::Dataset) {
         if (facts.continuing != 0) {
-            apply(context, facts.present != 0 ? SourceAction::ReturnDataset : SourceAction::MissingDataset);
+            apply(context, facts.present != 0 ? SourceAction::ReturnDataset() : SourceAction::MissingDataset());
         }
         return SourceNeed::Done;
     }
     if (phase == SourcePhase::Reference) {
-        if (facts.present != 0 || apply(context, SourceAction::DatasetReference) != 0) {
+        if (facts.present != 0 || apply(context, SourceAction::DatasetReference()) != 0) {
             return SourceNeed::Done;
         }
         return SourceNeed::Scoped;
     }
     if (phase == SourcePhase::Read || phase == SourcePhase::Value) {
         if (facts.continuing != 0) {
-            if (facts.present == 0) { apply(context, SourceAction::MissingValue); }
-            else { apply(context, phase == SourcePhase::Value ? SourceAction::ReturnValue : SourceAction::ReturnRead); }
+            if (facts.present == 0) { apply(context, SourceAction::MissingValue()); }
+            else { apply(context, phase == SourcePhase::Value ? SourceAction::ReturnValue() : SourceAction::ReturnRead()); }
         }
         return SourceNeed::Done;
     }
 
-    if (parameter.form == ParameterForm::Acceleration) {
-        apply(context, SourceAction::Acceleration);
+    if (parameter.form == DeclaredArgumentForm::Acceleration) {
+        apply(context, SourceAction::Acceleration(source_argument_name(source,false)));
         return SourceNeed::Done;
     }
-    if (parameter.form == ParameterForm::Texture) { return SourceNeed::Texture; }
-    if (parameter.form == ParameterForm::Dataset) {
+    if (parameter.form == DeclaredArgumentForm::Texture) { return SourceNeed::Texture; }
+    if (parameter.form == DeclaredArgumentForm::Dataset) {
         if (parameter.access == CallAccess::Value) {
             phase = SourcePhase::Dataset;
             return SourceNeed::Dataset;
@@ -58,8 +58,8 @@ extern "C" SourceNeed lower_source(inout SourcePhase phase, Parameter parameter,
         phase = SourcePhase::Reference;
         return SourceNeed::ApplicationReference;
     }
-    if (parameter.form == ParameterForm::Tile) {
-        apply(context, SourceAction::Tile);
+    if (parameter.form == DeclaredArgumentForm::Tile) {
+        apply(context, SourceAction::Tile());
         return SourceNeed::Done;
     }
     if (parameter.access == CallAccess::Atomic) { return SourceNeed::Atomic; }
@@ -113,7 +113,7 @@ extern "C" BuildNeed build_arguments(inout BuildCursor cursor, u64 count, u64 pa
         ArgumentFacts argument = cursor.argument.argument;
         Parameter formal = cursor.parameter;
         if (retained_consumer(formal.access, argument.kind, argument.scoped_dataset)) { cursor.retains = 1; }
-        if (formal.form == ParameterForm::Dataset && argument.kind == ArgumentKind::BorrowedData) {
+        if (formal.form == DeclaredArgumentForm::Dataset && argument.kind == ArgumentKind::BorrowedData) {
             if (formal.access == CallAccess::Write ||
                 (formal.access == CallAccess::InOut && host.declares_output(context, cursor.index) != 0)) {
                 cursor.phase = BuildPhase::Output;
@@ -269,19 +269,24 @@ extern "C" CheckNeed check_arguments(inout CheckCursor cursor, u64 count, addres
     return host.apply(context, CheckAction::Aliases, 0u64, 0u64, CallAccess::Value).ok != 0 ? CheckNeed::Done : CheckNeed::Failed;
 }
 
-extern "C" Optional<Text> read_input_root(SignatureNode source) on cpu {
+Optional<Text> source_argument_name(SignatureNode source,bool projection) on cpu {
  u64 offset=source.offset;
  while(true){
   ExprNode expression=unsafe_position<ExprNode>(unsafe_address(address_bits(source.storage.nodes)+offset));
   match(expression.kind){
    ExprKind::Name(name){return Optional<Text>(1,name);}
-   ExprKind::Member(value){offset=value.base.offset;}
-   ExprKind::Index(value){offset=value.base.offset;}
+   ExprKind::Member(value){if(!projection){break;}offset=value.base.offset;}
+   ExprKind::Index(value){if(!projection){break;}offset=value.base.offset;}
    ExprKind::Number(unused){break;} ExprKind::StaticU32(unused){break;} ExprKind::Bool(unused){break;} ExprKind::Call(unused){break;} ExprKind::Invoke(unused){break;} ExprKind::Construct(unused){break;} ExprKind::Specialize(unused){break;} ExprKind::FunctionRef(unused){break;} ExprKind::Cooperate(unused){break;} ExprKind::Target(unused){break;} ExprKind::Unary(unused){break;} ExprKind::Binary(unused){break;} ExprKind::Select(unused){break;}
   }
  }
  return Optional<Text>(0,Text(0,bootstrap.ast_storage::Span(0u64,0u64)));
 }
+
+extern "C" Optional<Text> read_input_root(SignatureNode source) on cpu {
+    return source_argument_name(source,true);
+}
+
 extern "C" ReadInputStep read_input_step(Phase cursor,ReadInputFacts facts) on cpu {
  Phase c=cursor;
  if(c.phase==0){c.phase=1;return ReadInputStep(c,ReadInputNeed::Reference);}

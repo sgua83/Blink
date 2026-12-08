@@ -57,7 +57,7 @@ pod!(Interval { lower:Address,upper:Address });
 pub(crate) struct Condition { pub(crate) kind:u32,pub(crate) literal:u32,pub(crate) name:Bytes,pub(crate) a:Address,pub(crate) b:Address,pub(crate) constant:Address }
 pod!(Constant { ty:Address,bits:Span });
 #[repr(C)]
-struct Host {
+pub(crate) struct Host {
     append:unsafe extern "C" fn(*mut c_void,*const u8,usize),
     ty:unsafe extern "C" fn(Address)->Type,
     component:unsafe extern "C" fn(Address)->Component,
@@ -224,7 +224,7 @@ unsafe extern "C" fn constant(source:Address)->Constant {
     let value=unsafe { &*source.cast::<ast::OutputConstant>() };
     Constant { ty:address(&value.ty),bits:Span::of(&value.bits) }
 }
-const HOST:Host=Host { append,ty,component,field,variant,function,parameter,type_name,argument,shape,expression,predicate,interval,condition,constant };
+pub(crate) const HOST:Host=Host { append,ty,component,field,variant,function,parameter,type_name,argument,shape,expression,predicate,interval,condition,constant };
 
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
