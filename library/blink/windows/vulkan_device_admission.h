@@ -1,10 +1,12 @@
 module blink.windows.vulkan_device_admission;
 
 struct ProgramShape {
-    u64 stages; u64 buffers; u64 auxiliary; u64 sampled_images; u64 storage_images; u64 accelerations;
-    u32 uniforms; u32 present;
+    u64 stages; u64 buffers; u64 auxiliary; address source; u64 textures; u64 accelerations;
+    u32 uniforms;
 };
 struct StageShape { u32 width; u64 shared_bytes; };
+enum TextureKind:u32 { Sampled2D=2; Sampled3D=3; Storage2D=4; };
+struct TextureShape { u32 elements; TextureKind kind; };
 struct DeviceDemand {
     u64 sampled_images; u64 storage_images; u64 storage; u64 resources; u64 accelerations; u64 shared_bytes;
     u32 uniforms; u32 workgroup_width;
@@ -43,8 +45,12 @@ struct PropertyAdmission { u32 subgroup; u32 preserve32; u32 preserve64; Rejecti
 struct QueueFamily { u32 index; u32 timestamp_bits; u32 found; u32 allocation_failed; };
 
 extern "C" DeviceDemand program_demand(address context,cfn<ProgramShape,address> next,
-    cfn<StageShape,address,u64> stage) on cpu requires nonzero(next) requires nonzero(stage);
+    cfn<StageShape,address,u64> stage,cfn<TextureShape,address,u64> texture) on cpu
+    requires nonzero(next) requires nonzero(stage) requires nonzero(texture);
 extern "C" Rejection reject_limits(DeviceDemand demand,Limits limits) on cpu;
+extern "C" void write_rejection(Rejection rejection, DeviceDemand demand, Limits limits,
+    u32 requested_subgroup, u32 actual_subgroup, u32 stage_accelerations, u32 set_accelerations,
+    address context, cfn<void,address,address,u64> emit) on cpu requires nonzero(emit);
 extern "C" Rejection reject_features(RequiredFeatures need,DriverFeatures actual) on cpu;
 extern "C" PropertyAdmission device_properties(RequiredFeatures need,DriverProperties actual,u64 accelerations) on cpu;
 extern "C" QueueFamily compute_queue(address physical,cfn<void,address,address,address> enumerate) on cpu

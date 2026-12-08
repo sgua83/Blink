@@ -49,6 +49,7 @@ extern "C" DeviceStart prepare_device(DeviceCandidate candidate,cfn<address,addr
     let properties=unsafe_function<cfn<void,address,address>>(properties_entry);
     result.properties=query_properties(physical,properties,need,probe,candidate.demand.accelerations,ray);
     if (result.properties.rejection != Rejection::Ready) {
+        result.rejection=result.properties.rejection;
         result.step=DeviceStep::Properties;
         return result;
     }

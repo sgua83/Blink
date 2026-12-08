@@ -1,5 +1,4 @@
 //! Vulkan 执行后端。每个逻辑设备拥有队列，执行资源在原生完成后释放。
-mod admission;
 mod commands;
 mod execution;
 mod present;
@@ -406,12 +405,107 @@ impl Inner {
     }
 }
 #[repr(C)]
+#[derive(Default)]
+struct ProgramShape {
+    stages: u64, buffers: u64, auxiliary: u64, program: *const Program, textures: u64, accelerations: u64,
+    uniforms: u32,
+}
+#[repr(C)]
+struct StageShape { width: u32, shared_bytes: u64 }
+#[repr(C)]
+struct TextureShape { elements: u32, kind: u32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeviceDemand {
+    sampled_images: u64, storage_images: u64, storage: u64, resources: u64, accelerations: u64,
+    shared_bytes: u64, uniforms: u32, workgroup_width: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Limits {
+    api_version: u32, push_constants: u32, stage_samplers: u32, stage_sampled_images: u32,
+    set_samplers: u32, set_sampled_images: u32, stage_storage_images: u32, set_storage_images: u32,
+    stage_storage: u32, set_storage: u32,
+    stage_resources: u32, invocations: u32, workgroup_width: u32, shared_bytes: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RequiredFeatures {
+    atomic64: u32, shared_atomic64: u32, integer8: u32, integer16: u32,
+    subgroup_extended: u32, texture_indexing: u32, reconvergence: u32,
+    preserve32: u32, preserve64: u32, subgroup_operations: u32, sorting: u32, ray_query: u32,
+    position_fetch: u32, float64: u32,
+}
+impl RequiredFeatures {
+    fn new(need: &DeviceRequirements, subgroup_operations: u32) -> Self {
+        Self { atomic64: need.atomic64.into(), shared_atomic64: need.shared_atomic64.into(),
+            integer8: need.integer8.into(), integer16: need.integer16.into(),
+            subgroup_extended: need.subgroup.extended_types.into(), texture_indexing: need.texture_indexing.into(),
+            reconvergence: need.maximal_reconvergence.into(), preserve32: need.float32_preserve.into(),
+            preserve64: need.float64_preserve.into(), subgroup_operations, sorting: need.sorting.into(),
+            ray_query: need.ray_query.into(), position_fetch: need.position_fetch.into(), float64: need.float64.into() }
+    }
+}
+#[repr(C)]
+struct PropertyAdmission {
+    subgroup: u32, preserve32: u32, preserve64: u32, _rejection: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_device_admission::program_demand"]
+    fn program_demand(context: *mut c_void, next: unsafe extern "C" fn(*mut c_void) -> ProgramShape,
+        stage: unsafe extern "C" fn(*const Program, u64) -> StageShape,
+        texture: unsafe extern "C" fn(*const Program, u64) -> TextureShape) -> DeviceDemand;
+    #[link_name = "blink.windows.vulkan_device_admission::reject_limits"]
+    fn reject_limits(demand: DeviceDemand, limits: Limits) -> u32;
+    #[link_name = "blink.windows.vulkan_device_admission::write_rejection"]
+    fn write_rejection(rejection: u32, demand: DeviceDemand, limits: Limits, requested_subgroup: u32,
+        actual_subgroup: u32, stage_accelerations: u32, set_accelerations: u32,
+        context: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, *const u8, usize));
+}
+
+fn device_demand<'a, I: Iterator<Item = (&'a Program, usize)>>(programs: I) -> (DeviceDemand, DeviceRequirements) {
+    struct Programs<I> { input: I, requirements: DeviceRequirements }
+
+    unsafe extern "C" fn next<'a, I: Iterator<Item = (&'a Program, usize)>>(context: *mut c_void) -> ProgramShape {
+        let state = unsafe { &mut *context.cast::<Programs<I>>() };
+        let Some((program, auxiliary)) = state.input.next() else { return ProgramShape::default() };
+        state.requirements.include(program.requirements());
+        ProgramShape { stages: program.stages().len() as u64, buffers: program.buffers().len() as u64,
+            auxiliary: auxiliary as u64, program, textures: program.textures().len() as u64,
+            accelerations: program.accelerations().len() as u64, uniforms: program.uniform_bytes() }
+    }
+    unsafe extern "C" fn stage(program: *const Program, index: u64) -> StageShape {
+        let stage = &unsafe { &*program }.stages()[index as usize];
+        StageShape { width: stage.workgroup_width(), shared_bytes: stage.shared_bytes() }
+    }
+    unsafe extern "C" fn texture(program: *const Program, index: u64) -> TextureShape {
+        let binding = &unsafe { &*program }.textures()[index as usize];
+        TextureShape { elements: binding.elements(), kind: binding.kind as u32 }
+    }
+    let mut state = Programs { input: programs, requirements: DeviceRequirements::default() };
+    let demand = unsafe { program_demand(std::ptr::from_mut(&mut state).cast(), next::<I>, stage, texture) };
+    (demand, state.requirements)
+}
+
+fn device_limits(properties: &VkPhysicalDeviceProperties) -> Limits {
+    let limits = &properties.limits;
+    Limits { api_version: properties.apiVersion, push_constants: limits.maxPushConstantsSize,
+        stage_samplers: limits.maxPerStageDescriptorSamplers, stage_sampled_images: limits.maxPerStageDescriptorSampledImages,
+        set_samplers: limits.maxDescriptorSetSamplers, set_sampled_images: limits.maxDescriptorSetSampledImages,
+        stage_storage_images: limits.maxPerStageDescriptorStorageImages, set_storage_images: limits.maxDescriptorSetStorageImages,
+        stage_storage: limits.maxPerStageDescriptorStorageBuffers, set_storage: limits.maxDescriptorSetStorageBuffers,
+        stage_resources: limits.maxPerStageResources, invocations: limits.maxComputeWorkGroupInvocations,
+        workgroup_width: limits.maxComputeWorkGroupSize[0], shared_bytes: limits.maxComputeSharedMemorySize }
+}
+
+#[repr(C)]
 struct DeviceCandidate {
     instance: VkInstance,
     physical: VkPhysicalDevice,
-    limits: admission::Limits,
-    need: admission::RequiredFeatures,
-    demand: admission::DeviceDemand,
+    limits: Limits,
+    need: RequiredFeatures,
+    demand: DeviceDemand,
     presentation: u32,
     maintenance: u32,
 }
@@ -435,8 +529,8 @@ struct DeviceStart {
     family: u32,
     timestamp_bits: u32,
     present_fences: u32,
-    properties: admission::PropertyAdmission,
-    rejection: admission::Rejection,
+    properties: PropertyAdmission,
+    rejection: u32,
     step: DeviceStep,
     status: i32,
 }
@@ -458,14 +552,14 @@ unsafe extern "C" {
 unsafe extern "C" fn device_label(context: *mut c_void, bytes: *const u8, count: usize) {
     let output = unsafe { &mut *context.cast::<String>() };
     let bytes = unsafe { std::slice::from_raw_parts(bytes, count) };
-    // Blink supplies names from its Vulkan entry and extension declarations.
+    // B supplies borrowed UTF-8 names and diagnostics from the device admission.
     output.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
 }
 
 struct DeviceSelection<'a> {
     candidates: &'a [PhysicalDevice],
-    demand: admission::DeviceDemand,
-    required: admission::RequiredFeatures,
+    demand: DeviceDemand,
+    required: RequiredFeatures,
     requirements: DeviceRequirements,
     unavailable: Vec<String>,
     selected: Option<Result<Device>>,
@@ -534,8 +628,8 @@ impl Device {
         programs: impl IntoIterator<Item = &'a Program>,
     ) -> Result<Self> {
         let layouts = programs.into_iter().map(|program| (program, program.auxiliary_buffers()));
-        let (demand, requirements) = admission::demand(layouts);
-        let required = admission::RequiredFeatures::new(&requirements, subgroup_operation_mask(requirements.subgroup));
+        let (demand, requirements) = device_demand(layouts);
+        let required = RequiredFeatures::new(&requirements, subgroup_operation_mask(requirements.subgroup));
         let candidates: Vec<_> = candidates.into_iter().collect();
         let mut selection = DeviceSelection {
             candidates: &candidates, demand, required, requirements, unavailable: Vec::new(), selected: None,
@@ -550,14 +644,15 @@ impl Device {
     }
 
     fn open_candidate(
-        candidate: &PhysicalDevice, demand: admission::DeviceDemand, need: admission::RequiredFeatures,
+        candidate: &PhysicalDevice, demand: DeviceDemand, need: RequiredFeatures,
         requirements: &DeviceRequirements, unavailable: &mut Vec<String>,
     ) -> Result<Option<Self>> {
         let owner = &candidate.owner;
         let physical = candidate.physical;
         let properties = candidate.properties;
+        let limits = device_limits(&properties);
         let request = DeviceCandidate {
-            instance: owner.instance, physical, limits: admission::device_limits(&properties), need, demand,
+            instance: owner.instance, physical, limits, need, demand,
             presentation: owner.presentation.into(), maintenance: owner.present_maintenance,
         };
         let mut label = String::new();
@@ -617,10 +712,13 @@ impl Device {
                 }));
             }
             DeviceStep::Entry => return Err(error(format!("Vulkan 缺少入口 {label}"))),
-            DeviceStep::Limits => admission::limit_failure(demand, &properties, started.rejection),
-            DeviceStep::Features => admission::feature_failure(started.rejection).unwrap().into(),
-            DeviceStep::Properties => admission::property_failure(need, &started.properties,
-                demand.accelerations, &ray_properties).unwrap(),
+            DeviceStep::Limits | DeviceStep::Features | DeviceStep::Properties => {
+                unsafe {
+                    write_rejection(started.rejection, demand, limits, need.subgroup_operations, started.properties.subgroup,
+                        ray_properties.per_stage, ray_properties.per_set, std::ptr::from_mut(&mut label).cast(), device_label);
+                }
+                label
+            }
             DeviceStep::QueueMemory => return Err(error("分配 Vulkan 队列族属性失败")),
             DeviceStep::NoQueue => "缺少计算队列".into(),
             DeviceStep::RequiredExtension => format!("需要设备扩展{label}"),
@@ -1894,8 +1992,15 @@ impl GpuProgram {
         }
         let auxiliary = program.auxiliary_buffers();
         if has_pipeline {
-            let (demand, _) = admission::demand(std::iter::once((program, auxiliary)));
-            if let Some(reason) = admission::limits(demand, &inner.properties) {
+            let (demand, _) = device_demand(std::iter::once((program, auxiliary)));
+            let limits = device_limits(&inner.properties);
+            let rejected = unsafe { reject_limits(demand, limits) };
+            if rejected != 0 {
+                let mut reason = String::new();
+                unsafe {
+                    write_rejection(rejected, demand, limits, 0, 0, 0, 0,
+                        std::ptr::from_mut(&mut reason).cast(), device_label);
+                }
                 return Err(error(reason));
             }
         }
