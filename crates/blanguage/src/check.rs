@@ -714,9 +714,9 @@ pub(crate) mod external {
         use super::super::*;
 
         use std::{ffi::c_void,ptr};
-        #[repr(C)]#[derive(Clone,Copy)]struct NamedCursor{index:u64,phase:u32}
-        #[repr(C)]struct NamedFacts{present:u32,c_abi:u32,parameters:u64}
-        #[repr(u32)]enum NamedNeed{Resolve,Unknown,CAbi,InvalidAbi,Arguments,Instance,Contracts,Result,Parameter,Bind,Complete}
+        #[repr(C)]#[derive(Clone,Copy)]struct NamedCursor{phase:u32}
+        #[repr(C)]struct NamedFacts{present:u32,c_abi:u32}
+        #[repr(u32)]enum NamedNeed{Resolve,Unknown,CAbi,InvalidAbi,Arguments,Instance,Bind,Complete}
         #[repr(C)]struct NamedStep{cursor:NamedCursor,need:NamedNeed}
         #[repr(C)]#[derive(Clone,Copy)]struct Text{bytes:*const u8,length:u64}
         impl Text{fn of(value:&str)->Self{Self{bytes:value.as_ptr(),length:value.len()as u64}}}
@@ -804,20 +804,21 @@ pub(crate) mod external {
         }
         pub(in crate::check) async fn signature_named<'a>(world:&World,caller:&LexicalScope,name:&str,span:Span,reference_span:Span,
          arguments:impl std::ops::AsyncFnOnce()->Result<Option<std::borrow::Cow<'a,[GenericArgument]>>>)->Result<(crate::generics::Instance,Ty)>{
-         let mut cursor=NamedCursor{index:0,phase:0};let mut facts=NamedFacts{present:0,c_abi:0,parameters:0};
+         let mut cursor=NamedCursor{phase:0};let mut facts=NamedFacts{present:0,c_abi:0};
          let mut key=None;let mut arguments=Some(arguments);let mut explicit=None;let mut instance:Option<crate::generics::Instance>=None;
-         let mut contracts=None;let mut result=None;let mut parameters=Vec::new();let mut ty=None;
+         let mut ty=None;
          loop{let step=unsafe{named_reference_step(cursor,NamedFacts{..facts})};cursor=step.cursor;match step.need{
           NamedNeed::Resolve=>{key=world.resolve(name,caller.module(),caller.imports(),true).unique();facts.present=u32::from(key.is_some());},
           NamedNeed::Unknown=>return caller.source().fail(span,"B158",format!("未知函数 {name}")),
           NamedNeed::CAbi=>facts.c_abi=u32::from(world.functions[key.as_ref().unwrap()].function.c_abi()),
           NamedNeed::InvalidAbi=>return caller.source().fail(span,"B263","c_function需要明确的extern C声明或定义，不自动改变普通B函数ABI"),
           NamedNeed::Arguments=>explicit=arguments.take().unwrap()().await?,
-          NamedNeed::Instance=>{instance=Some(unsafe{world.call(generics::specialize(world,key.as_ref().unwrap(),&[],explicit.as_deref(),(caller.source(),caller.module(),caller.imports()),reference_span)).await}?);explicit.take();facts.parameters=instance.as_ref().unwrap().definition.function.params().len()as u64;},
-          NamedNeed::Contracts=>{let value=instance.as_ref().unwrap();contracts=Some(reference_contracts(value.contracts(),value.definition.function.params()));},
-          NamedNeed::Result=>{let value=instance.as_ref().unwrap();let d=&value.definition;result=Some(unsafe{world.call(value.bindings.type_name(world,&d.function.result(),(&d.source,&d.module,&d.imports),d.function.span())).await}?);},
-          NamedNeed::Parameter=>{let value=instance.as_ref().unwrap();let d=&value.definition;let parameter=d.function.params().at(cursor.index as usize);let ty=unsafe{world.call(value.bindings.type_name(world,&parameter.ty(),(&d.source,&d.module,&d.imports),parameter.span())).await}?;parameters.push((parameter.access(),ty));},
-          NamedNeed::Bind=>{let d=&instance.as_ref().unwrap().definition;ty=Some(unsafe{world.call(crate::c_function::declaration(world,result.take().unwrap(),std::mem::take(&mut parameters),contracts.as_ref().unwrap(),(&d.source,d.function.span(),&d.module,&d.imports))).await}?.into_ty());},
+          NamedNeed::Instance=>{instance=Some(unsafe{world.call(generics::specialize(world,key.as_ref().unwrap(),&[],explicit.as_deref(),(caller.source(),caller.module(),caller.imports()),reference_span)).await}?);explicit.take();},
+          NamedNeed::Bind=>{
+              let value=instance.as_ref().unwrap();
+              let contracts=reference_contracts(value.contracts(),value.definition.function.params());
+              ty=Some(unsafe{world.call(crate::c_function::declaration(world,value,&contracts)).await}?.into_ty());
+          }
           NamedNeed::Complete=>return Ok((instance.take().unwrap(),ty.take().unwrap())),
          }}
         }

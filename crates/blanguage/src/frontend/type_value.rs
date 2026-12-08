@@ -1,7 +1,7 @@
 //! B controls ordinary type expansion. This file lends the original World,
 //! declared source and single semantic containers to that query. B returns real
 //! semantic child requests; those World queries run after native stepping returns.
-use super::{ActiveTypes, OrderedStorage};
+use super::{ActiveTypes};
 use crate::names::Bytes;
 use crate::{
     Diagnostic, Result, Source, World,
@@ -93,12 +93,24 @@ struct Count {
     value: u32,
 }
 #[repr(C)]
-struct CleanupInfo {
-    ready: u32,
-    ordinary: u32,
-    cpu: u32,
-    parameters: u64,
-    value_parameter: u32,
+struct Extent {
+    size: u32,
+    alignment: u32,
+}
+#[repr(C)]
+struct PhysicalShape {
+    size: u32,
+    alignment_order: u32,
+}
+impl PhysicalShape {
+    fn of(value: &Ty) -> Self {
+        Self { size: value.size, alignment_order: value.align.trailing_zeros() }
+    }
+}
+#[repr(C)]
+struct TypeSource {
+    node: syntax::wire::TypeRef,
+    span: Span,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -112,11 +124,8 @@ enum Site {
 #[repr(u32)]
 #[derive(Clone, Copy)]
 enum Binding {
-    Representation,
-    Field,
-    Variant,
-    CleanupResult,
-    CleanupParameter,
+    Record,
+    Cleanup,
 }
 #[repr(u32)]
 enum Problem {
@@ -231,16 +240,15 @@ impl Frame<'_> {
         self.referenced || self.input.view
     }
 }
-// Only this active native call borrows data mutably. Moving the active-frame Vec
-// cannot move the source tree or a shared bound input referenced by a cursor.
-struct ActiveFrame<'a> {state:TypeState,data:Frame<'a>}
-impl<'a> ActiveFrame<'a> {
+impl<'a> Frame<'a> {
     fn new(context:Context<'a>,input:TypeInput<'a>,stack:*mut ActiveTypes,referenced:bool)->Self {
-        let descriptor=TypeInfo::of(&input);
         let builtin=Builtin::recognize(&input.name);
-        let state=unsafe{type_start(descriptor,builtin.kind)};
-        Self{state,data:Frame{context,input,builtin,referenced,stack,current:None,record:None,release:None,
-            payloads:Vec::new(),bound:None,field_count:None,reference:None,error:None}}
+        Self{context,input,builtin,referenced,stack,current:None,record:None,release:None,
+            payloads:Vec::new(),bound:None,field_count:None,reference:None,error:None}
+    }
+
+    fn start(&self) -> FrameInput {
+        FrameInput {value:TypeInfo::of(&self.input),kind:self.builtin.kind}
     }
 }
 
@@ -469,7 +477,7 @@ async fn dataset(f:&mut Frame<'_>,value:TypeInfo,site:Site,index:u64)->Result<()
     f.current=Some(Ty::owned_dataset(syntax,count));Ok(())
 }
 
-unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo) -> CleanupInfo {
+unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo, declaration: *mut syntax::wire::SignatureNode) -> u32 {
     let f = unsafe { frame(raw) };
     let name = unsafe { input(value) };
     let c = f.context;
@@ -480,32 +488,16 @@ unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo) -> CleanupInfo {
             code: "B158",
             message: format!("未知或未导出的释放函数 {}", name.name),
         });
-        return CleanupInfo {
-            ready: 0,
-            ordinary: 0,
-            cpu: 0,
-            parameters: 0,
-            value_parameter: 0,
-        };
+        return 0;
     };
-    let function = &definition.function;
-    let parameters = function.params();
-    let info = CleanupInfo {
-        ready: 1,
-        ordinary: u32::from(function.kind() == FunctionKind::Value),
-        cpu: u32::from(function.target() == Target::Cpu),
-        parameters: parameters.len() as u64,
-        value_parameter: u32::from(
-            parameters.len() != 0 && parameters.at(0).access() == Access::Value,
-        ),
-    };
+    unsafe { declaration.write(definition.function.signature_node()) };
     f.release = Some(ReleaseState {
         name: key,
         declaration: definition,
         owner: None,
         instance: None,
     });
-    info
+    1
 }
 unsafe extern "C" fn owner(raw: *mut c_void) {
     let f = unsafe { frame(raw) };
@@ -532,31 +524,23 @@ async fn specialize_cleanup(f:&mut Frame<'_>)->Result<()> {
     r.instance=Some(instance);Ok(())
 }
 
-async fn bind(f:&mut Frame<'_>,which:Binding,index:u64)->Result<TypeInfo> {
-    let value=match which {
-        Binding::Representation|Binding::Field|Binding::Variant=>{
-            let r=f.record.as_ref().unwrap();
-            let(node,span)=match which {
-                Binding::Representation=>(r.source.enumeration().unwrap(),r.source.span()),
-                Binding::Field=>{let field=r.source.fields().at(index as usize);(field.ty(),field.span())},
-                _=>{let variant=r.source.variants().at(index as usize);(variant.payload(),variant.span())},
-            };
-            unsafe { f.context.world.call(r.bindings.type_name(f.context.world,&node,
-                (r.context.source,r.context.module,r.context.imports),span)).await }?
+async fn bind(f: &mut Frame<'_>, binding: Binding, source: TypeSource) -> Result<TypeInfo> {
+    let (node, scope, bindings) = match binding {
+        Binding::Record => {
+            let record = f.record.as_ref().unwrap();
+            let c = record.context;
+            (record.source.child(source.node.offset), (c.source, c.module, c.imports), &record.bindings)
         }
-        Binding::CleanupResult=>{
-            let i=f.release.as_ref().unwrap().instance.as_ref().unwrap();let d=&i.definition;
-            unsafe { f.context.world.call(i.bindings.type_name(f.context.world,&d.function.result(),
-                (&d.source,&d.module,&d.imports),d.function.span())).await }?
-        }
-        Binding::CleanupParameter=>{
-            let i=f.release.as_ref().unwrap().instance.as_ref().unwrap();let d=&i.definition;
-            let parameter=d.function.params().at(0);
-            unsafe { f.context.world.call(i.bindings.type_name(f.context.world,&parameter.ty(),
-                (&d.source,&d.module,&d.imports),parameter.span())).await }?
+        Binding::Cleanup => {
+            let instance = f.release.as_ref().unwrap().instance.as_ref().unwrap();
+            let d = &instance.definition;
+            (d.function.child(source.node.offset), (&d.source, d.module.as_str(), &d.imports), &instance.bindings)
         }
     };
-    f.bound=Some(Arc::new(value));Ok(TypeInfo::of(f.bound.as_ref().unwrap()))
+    let world = f.context.world;
+    let value = unsafe { world.call(bindings.type_name(world, &node, scope, source.span)).await }?;
+    f.bound = Some(Arc::new(value));
+    Ok(TypeInfo::of(f.bound.as_ref().unwrap()))
 }
 
 unsafe extern "C" fn owner_matches(raw: *mut c_void) -> u32 {
@@ -580,36 +564,40 @@ unsafe extern "C" fn use_owner(raw: *mut c_void) {
     let f = unsafe { frame(raw) };
     f.current = f.release.as_mut().unwrap().owner.take();
 }
-unsafe extern "C" fn save_payload(raw: *mut c_void) {
+unsafe extern "C" fn save_payload(raw: *mut c_void) -> Extent {
     let f = unsafe { frame(raw) };
-    f.payloads.push(f.current.take().unwrap());
+    let payload = f.current.take().unwrap();
+    let extent = Extent { size: payload.size, alignment: payload.align };
+    f.payloads.push(payload);
+    extent
 }
-unsafe extern "C" fn result(raw: *mut c_void) -> u32 {
+unsafe extern "C" fn result(raw: *mut c_void, extent: Extent) {
     let f = unsafe { frame(raw) };
     let error = f.payloads.pop().unwrap();
     let ok = f.payloads.pop().unwrap();
-    f.current = if f.referenced_layout() { Ty::result_layout(ok, error) } else { Ty::result(ok, error) };
-    u32::from(f.current.is_some())
+    let mut ty = Ty::result_with_extent(ok, error, extent.size, extent.alignment);
+    if !f.referenced_layout() {
+        ty.fill_components();
+    }
+    f.current = Some(ty);
 }
 async fn shape_argument(f:&mut Frame<'_>,index:u64)->Result<u32> {
     let c=f.context;let shape=f.input.arguments[index as usize].borrowed_shape().unwrap();
     Ok(unsafe { c.world.call(crate::check::borrowed_shape(c.world,Some(shape),c.source,c.span,c.module,c.imports)).await }?.unwrap())
 }
 
-unsafe extern "C" fn array_size(raw: *mut c_void, count: u32) -> u64 {
-    let f = unsafe { frame(raw) };
-    let element = f.current.as_ref().unwrap();
-    unsafe { ir::fixed_array_layout(element.size, element.align, count) }.size
+unsafe extern "C" fn current_shape(raw: *mut c_void) -> PhysicalShape {
+    PhysicalShape::of(unsafe { frame(raw) }.current.as_ref().unwrap())
 }
-unsafe extern "C" fn array(raw: *mut c_void, count: u32, size: u32) {
+unsafe extern "C" fn array(raw: *mut c_void, count: u32, extent: Extent) {
     let f = unsafe { frame(raw) };
     let element = f.current.take().unwrap();
     let mut ty = Ty {
         name: format!("array<{},{}>", element.name, count),
         arguments: Vec::new(),
         values: vec![count],
-        size,
-        align: element.align,
+        size: extent.size,
+        align: extent.alignment,
         components: Vec::new(),
         fields: Vec::new(),
         view: None,
@@ -626,26 +614,12 @@ unsafe extern "C" fn array(raw: *mut c_void, count: u32, size: u32) {
     }
     f.current = Some(ty);
 }
-#[repr(C)]
-struct Cursor {
-    value:TypeInfo,kind:Kind,stage:u32,wrap:u32,index:u64,
-    temporary:TypeInfo,record:syntax::wire::SignatureNode,scalar:u32,count:Count,
-}
-#[repr(C)]
-struct TypeState {
-    cursor: Cursor,
-    members: OrderedStorage,
-}
-impl Drop for TypeState {
-    fn drop(&mut self) {
-        unsafe { type_release(self); }
-    }
-}
-
 #[repr(u32)]
 enum Query {Function=1,Dataset=3,SpecializeCleanup,Bind,ShapeArgument,Family,VariantTag,Reference,FieldCount,RecordStride}
 #[repr(C)]
-struct Request {kind:Query,site:Site,binding:Binding,index:u64,temporary:TypeInfo}
+struct Request {
+    kind:Query,site:Site,binding:Binding,index:u64,temporary:TypeInfo,source:TypeSource,context:*mut c_void,
+}
 
 #[repr(C,u32)]
 enum TypeReply { Unit, Bound(TypeInfo), Scalar(u32), Extent(Count) }
@@ -657,15 +631,15 @@ struct Host {
     unit: unsafe extern "C" fn(*mut c_void) -> (),
     view: unsafe extern "C" fn(*mut c_void) -> (),
     argument: unsafe extern "C" fn(*mut c_void, u64) -> TypeInfo,
-    cleanup: unsafe extern "C" fn(*mut c_void, TypeInfo) -> CleanupInfo,
+    cleanup: unsafe extern "C" fn(*mut c_void, TypeInfo, *mut syntax::wire::SignatureNode) -> u32,
     owner: unsafe extern "C" fn(*mut c_void) -> (),
     cleanup_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
     owner_matches: unsafe extern "C" fn(*mut c_void) -> u32,
     use_owner: unsafe extern "C" fn(*mut c_void) -> (),
-    save_payload: unsafe extern "C" fn(*mut c_void) -> (),
-    result: unsafe extern "C" fn(*mut c_void) -> u32,
-    array_size: unsafe extern "C" fn(*mut c_void, u32) -> u64,
-    array: unsafe extern "C" fn(*mut c_void, u32, u32) -> (),
+    save_payload: unsafe extern "C" fn(*mut c_void) -> Extent,
+    result: unsafe extern "C" fn(*mut c_void, Extent) -> (),
+    current_shape: unsafe extern "C" fn(*mut c_void) -> PhysicalShape,
+    array: unsafe extern "C" fn(*mut c_void, u32, Extent) -> (),
     record: unsafe extern "C" fn(*mut c_void, *mut syntax::wire::SignatureNode) -> u32,
     type_argument: unsafe extern "C" fn(*mut c_void, Bytes) -> (),
     const_argument: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> (),
@@ -673,27 +647,26 @@ struct Host {
     record_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
     simple_enum: unsafe extern "C" fn(*mut c_void) -> (),
     begin_variants: unsafe extern "C" fn(*mut c_void) -> (),
-    variant: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> (),
-    variants_done: unsafe extern "C" fn(*mut c_void) -> u32,
+    variant: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> Extent,
+    variants_done: unsafe extern "C" fn(*mut c_void, Extent) -> (),
     begin_record: unsafe extern "C" fn(*mut c_void) -> (),
     dataset_field: unsafe extern "C" fn(*mut c_void) -> TypeInfo,
     reference_dataset: unsafe extern "C" fn(*mut c_void, Count) -> (),
-    field: unsafe extern "C" fn(*mut c_void, Bytes) -> u32,
-    record_done: unsafe extern "C" fn(*mut c_void) -> u32,
-    stride_accepts: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    set_stride: unsafe extern "C" fn(*mut c_void, u32) -> (),
+    field: unsafe extern "C" fn(*mut c_void, Bytes, u32, Extent) -> (),
+    record_shape: unsafe extern "C" fn(*mut c_void) -> PhysicalShape,
+    record_extent: unsafe extern "C" fn(*mut c_void, Extent) -> (),
     use_record: unsafe extern "C" fn(*mut c_void) -> (),
     facts: unsafe extern "C" fn(*mut c_void) -> Facts,
     views: unsafe extern "C" fn(*mut c_void) -> u32,
     task: unsafe extern "C" fn(*mut c_void, u32) -> u32,
 }
 unsafe extern "C" {
-    #[link_name="bootstrap.type_value::type_start"]
-    fn type_start(value:TypeInfo,kind:Kind)->TypeState;
-    #[link_name="bootstrap.type_value::type_release"]
-    fn type_release(state:*mut TypeState);
+    #[link_name="bootstrap.type_value::type_frame_root"]
+    fn type_frame_root(frames: &mut NativeFrames, shape:FrameShape, input:FrameInput) -> RootFrame;
+    #[link_name="bootstrap.type_value::type_frames_drop"]
+    fn type_frames_drop(frames: &mut NativeFrames, layout:FrameLayout, release: unsafe extern "C" fn(*mut c_void));
     #[link_name="bootstrap.type_value::type_advance"]
-    fn type_advance(frames:FramesHost,host:Host,reply:TypeReply,pending:*mut Request)->bool;
+    fn type_advance(frames:&mut NativeFrames,frame_host:FrameHost,host:Host,reply:TypeReply,pending:*mut Request)->bool;
 }
 fn host() -> Host {
     Host {
@@ -709,7 +682,7 @@ fn host() -> Host {
         use_owner,
         save_payload,
         result,
-        array_size,
+        current_shape,
         array,
         record,
         type_argument,
@@ -724,9 +697,8 @@ fn host() -> Host {
         dataset_field,
         reference_dataset,
         field,
-        record_done,
-        stride_accepts,
-        set_stride,
+        record_shape,
+        record_extent,
         use_record,
         facts,
         views,
@@ -823,28 +795,31 @@ async fn variant_tag(f:&mut Frame<'_>,index:u64)->Result<u32> {
         c.source,c.module,c.imports,r.representation.as_ref().unwrap(),&expression,&r.bindings)).await }
 }
 
-unsafe extern "C" fn variant(raw: *mut c_void, name: Bytes, tag: u32) {
+unsafe extern "C" fn variant(raw: *mut c_void, name: Bytes, tag: u32) -> Extent {
     let f = unsafe { frame(raw) };
-    let r = f.record.as_mut().unwrap();
-    r.variants.push(ir::Variant {
+    let payload = f.current.take().unwrap();
+    let extent = Extent { size: payload.size, alignment: payload.align };
+    f.record.as_mut().unwrap().variants.push(ir::Variant {
         name: unsafe { name.text() }.to_owned(),
         discriminant: tag,
-        ty: Box::new(f.current.take().unwrap()),
+        ty: Box::new(payload),
     });
+    extent
 }
-unsafe extern "C" fn variants_done(raw: *mut c_void) -> u32 {
+unsafe extern "C" fn variants_done(raw: *mut c_void, extent: Extent) {
     let f = unsafe { frame(raw) };
-    let make = if f.referenced_layout() { Ty::variant_layout } else { Ty::variant };
     let r = f.record.as_mut().unwrap();
     let tag = r.representation.as_ref().unwrap().components[0].0;
-    r.ty = make(
+    let ty = Ty::variant_with_extent(
         r.key.clone(),
         mem::take(&mut r.arguments),
         mem::take(&mut r.values),
         tag,
         mem::take(&mut r.variants),
+        extent.size,
+        extent.alignment,
     );
-    u32::from(r.ty.is_some())
+    r.ty = Some(ty);
 }
 unsafe extern "C" fn begin_record(raw: *mut c_void) {
     let r = unsafe { frame(raw) }.record.as_mut().unwrap();
@@ -892,35 +867,21 @@ unsafe extern "C" fn reference_dataset(raw: *mut c_void, count: Count) {
         (count.present != 0).then_some(count.value),
     ));
 }
-unsafe extern "C" fn field(raw: *mut c_void, name: Bytes) -> u32 {
+unsafe extern "C" fn field(raw: *mut c_void, name: Bytes, offset: u32, extent: Extent) {
     let f = unsafe { frame(raw) };
     let field = f.current.take().unwrap();
-    let referenced = f.referenced_layout();
-    let r = f.record.as_mut().unwrap();
-    let ty = r.ty.as_mut().unwrap();
-    let offset = if referenced { ty.place_field_layout(&field) } else { ty.append_field_layout(&field) };
-    match offset {
-        Some(offset) => {
-            ty.fields.push((
-                unsafe { name.text() }.to_owned(),
-                offset,
-                Box::new(field),
-            ));
-            1
-        }
-        None => 0,
-    }
+    let ty = f.record.as_mut().unwrap().ty.as_mut().unwrap();
+    ty.size = extent.size;
+    ty.align = extent.alignment;
+    ty.fields.push((unsafe { name.text() }.to_owned(), offset, Box::new(field)));
 }
-unsafe extern "C" fn record_done(raw: *mut c_void) -> u32 {
-    u32::from(unsafe { frame(raw) }
-        .record
-        .as_mut()
-        .unwrap()
-        .ty
-        .as_mut()
-        .unwrap()
-        .finish_record_layout()
-        .is_some())
+unsafe extern "C" fn record_shape(raw: *mut c_void) -> PhysicalShape {
+    PhysicalShape::of(unsafe { frame(raw) }.record.as_ref().unwrap().ty.as_ref().unwrap())
+}
+unsafe extern "C" fn record_extent(raw: *mut c_void, extent: Extent) {
+    let ty = unsafe { frame(raw) }.record.as_mut().unwrap().ty.as_mut().unwrap();
+    ty.size = extent.size;
+    ty.align = extent.alignment;
 }
 async fn record_stride(f:&mut Frame<'_>)->Result<u32> {
     let r=f.record.as_ref().unwrap();let c=r.context;
@@ -928,29 +889,13 @@ async fn record_stride(f:&mut Frame<'_>)->Result<u32> {
         c.source,c.span,c.module,c.imports)).await }
 }
 
-unsafe extern "C" fn stride_accepts(raw: *mut c_void, stride: u32) -> u32 {
-    let ty = unsafe { frame(raw) }
-        .record
-        .as_ref()
-        .unwrap()
-        .ty
-        .as_ref()
-        .unwrap();
-    u32::from(unsafe { super::accepts_record_stride(ty.size, ty.align, stride) })
-}
-unsafe extern "C" fn set_stride(raw: *mut c_void, stride: u32) {
-    unsafe { frame(raw) }
-        .record
-        .as_mut()
-        .unwrap()
-        .ty
-        .as_mut()
-        .unwrap()
-        .size = stride;
-}
 unsafe extern "C" fn use_record(raw: *mut c_void) {
     let f = unsafe { frame(raw) };
-    f.current = f.record.as_mut().unwrap().ty.take();
+    let mut ty = f.record.as_mut().unwrap().ty.take().unwrap();
+    if !f.referenced_layout() {
+        ty.fill_components();
+    }
+    f.current = Some(ty);
 }
 unsafe extern "C" fn facts(raw: *mut c_void) -> Facts {
     Facts::of(unsafe { frame(raw) }.current.as_ref().unwrap())
@@ -974,49 +919,66 @@ unsafe extern "C" fn task(raw: *mut c_void, error: u32) -> u32 {
 }
 
 #[repr(C)]
-struct FrameView {
-    state: *mut TypeState,
-    context: *mut c_void,
-    active: *mut ActiveTypes,
+struct NativeFrames {
+    records: *mut c_void,
+    length: usize,
+    capacity: usize,
 }
 #[repr(C)]
-struct FramesHost {
-    context: *mut c_void,
-    top: unsafe extern "C" fn(*mut c_void) -> FrameView,
-    child: unsafe extern "C" fn(*mut c_void, FrameView, TypeInfo, Site, u64),
-    finish: unsafe extern "C" fn(*mut c_void) -> u32,
+#[derive(Clone,Copy)]
+struct FrameLayout {
+    stride: usize,
+    data: usize,
+}
+#[repr(C)]
+struct FrameShape {bytes:u32,alignment:u32}
+#[repr(C)]
+struct RootFrame {context:*mut c_void,layout:FrameLayout}
+#[repr(C)]
+struct FrameInput {value:TypeInfo,kind:Kind}
+#[repr(C)]
+struct FrameHost {
+    layout: FrameLayout,
+    active: *mut ActiveTypes,
+    result: *mut c_void,
+    child: unsafe extern "C" fn(*const c_void, *mut c_void, TypeInfo, Site, u64) -> FrameInput,
+    finish: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u32,
 }
 struct TypeFrames<'a> {
-    frames: Vec<ActiveFrame<'a>>,
+    frames: NativeFrames,
+    layout: FrameLayout,
     result: mem::MaybeUninit<Result<Ty>>,
+    values: std::marker::PhantomData<Frame<'a>>,
 }
-unsafe extern "C" fn top_frame(context: *mut c_void) -> FrameView {
-    let walk = unsafe { &mut *context.cast::<TypeFrames<'_>>() };
-    let active = walk.frames.last_mut().unwrap();
-    let stack = active.data.stack;
-    FrameView { state: &mut active.state, context: ptr::from_mut(&mut active.data).cast(), active: stack }
+impl Drop for TypeFrames<'_> {
+    fn drop(&mut self) {
+        unsafe { type_frames_drop(&mut self.frames, self.layout, drop_frame); }
+    }
 }
-unsafe extern "C" fn push_child(context: *mut c_void, frame: FrameView, value: TypeInfo, site: Site, index: u64) {
-    let walk = unsafe { &mut *context.cast::<TypeFrames<'_>>() };
-    let parent = unsafe { &*frame.context.cast::<Frame<'_>>() };
+unsafe extern "C" fn drop_frame(value: *mut c_void) {
+    unsafe { value.cast::<Frame<'_>>().drop_in_place(); }
+}
+unsafe extern "C" fn push_child(parent: *const c_void, output: *mut c_void, value: TypeInfo, site: Site, index: u64) -> FrameInput {
+    let parent = unsafe { &*parent.cast::<Frame<'_>>() };
     let scope = scope(parent.context, &parent.record, &parent.release, site, index);
     let input = match site {
         Site::Root => parent.input.child(value),
         _ => TypeInput::shared(parent.bound.as_ref().unwrap()),
     };
-    let child = ActiveFrame::new(scope, input, frame.active, parent.referenced_layout());
-    walk.frames.push(child);
+    let child = Frame::new(scope, input, parent.stack, parent.referenced_layout());
+    let start=child.start();
+    unsafe { output.cast::<Frame<'_>>().write(child); }
+    start
 }
-unsafe extern "C" fn finish_frame(context: *mut c_void) -> u32 {
-    let walk = unsafe { &mut *context.cast::<TypeFrames<'_>>() };
-    let finished = walk.frames.pop().unwrap();
-    let result = match finished.data.error {
+unsafe extern "C" fn finish_frame(value: *mut c_void, parent: *mut c_void, output: *mut c_void) -> u32 {
+    let finished = unsafe { value.cast::<Frame<'_>>().read() };
+    let result = match finished.error {
         Some(error) => Err(error),
-        None => Ok(finished.data.current.unwrap()),
+        None => Ok(finished.current.unwrap()),
     };
-    match (result, walk.frames.last_mut()) {
-        (Ok(ty), Some(parent)) => { parent.data.current=Some(ty); 1 }
-        (result, _) => { walk.result.write(result); 0 }
+    match (result, unsafe { parent.cast::<Frame<'_>>().as_mut() }) {
+        (Ok(ty), Some(parent)) => { parent.current=Some(ty); 1 }
+        (result, _) => { unsafe { output.cast::<Result<Ty>>().write(result); } 0 }
     }
 }
 
@@ -1025,20 +987,28 @@ pub(super) async fn resolve(
     stack:&mut ActiveTypes,
 )->Result<Ty> {
     let context=Context{world,source,span,module,imports};
-    let root=ActiveFrame::new(context,TypeInput::borrowed(value),stack,false);
-    let mut walk=TypeFrames{frames:vec![root],result:mem::MaybeUninit::uninit()};
+    let root=Frame::new(context,TypeInput::borrowed(value),stack,false);
+    let mut frames=NativeFrames {records:ptr::null_mut(),length:0,capacity:0};
+    let shape=FrameShape {bytes:mem::size_of::<Frame<'_>>() as u32,alignment:mem::align_of::<Frame<'_>>() as u32};
+    let location=unsafe { type_frame_root(&mut frames, shape, root.start()) };
+    unsafe { location.context.cast::<Frame<'_>>().write(root); }
+    let mut walk=TypeFrames{
+        frames,layout:location.layout,result:mem::MaybeUninit::uninit(),values:std::marker::PhantomData,
+    };
     let mut pending=mem::MaybeUninit::uninit();
     let mut reply=TypeReply::Unit;
-    while unsafe { type_advance(FramesHost {
-        context:ptr::from_mut(&mut walk).cast(),top:top_frame,child:push_child,finish:finish_frame,
+    while unsafe { type_advance(&mut walk.frames,FrameHost {
+        layout:walk.layout,
+        active:stack,
+        result:walk.result.as_mut_ptr().cast(),child:push_child,finish:finish_frame,
     },host(),reply,pending.as_mut_ptr()) } {
         let request=unsafe { pending.assume_init_read() };
-        let active=&mut walk.frames.last_mut().unwrap().data;
+        let active=unsafe { frame(request.context) };
         reply=match request.kind {
             Query::Function=>{unsafe { world.call(function(active)).await }?;TypeReply::Unit}
             Query::Dataset=>{unsafe { world.call(dataset(active,request.temporary,request.site,request.index)).await }?;TypeReply::Unit}
             Query::SpecializeCleanup=>{unsafe { world.call(specialize_cleanup(active)).await }?;TypeReply::Unit}
-            Query::Bind=>TypeReply::Bound(unsafe { world.call(bind(active,request.binding,request.index)).await }?),
+            Query::Bind=>TypeReply::Bound(unsafe { world.call(bind(active,request.binding,request.source)).await }?),
             Query::ShapeArgument=>TypeReply::Scalar(unsafe { world.call(shape_argument(active,request.index)).await }?),
             Query::Family=>TypeReply::Scalar(u32::from(unsafe { world.call(family(active,request.index)).await }?)),
             Query::VariantTag=>TypeReply::Scalar(unsafe { world.call(variant_tag(active,request.index)).await }?),
@@ -1047,7 +1017,7 @@ pub(super) async fn resolve(
             Query::RecordStride=>TypeReply::Scalar(unsafe { world.call(record_stride(active)).await }?),
         };
     }
-    unsafe { walk.result.assume_init() }
+    unsafe { walk.result.assume_init_read() }
 }
 
 pub(super) mod reference {

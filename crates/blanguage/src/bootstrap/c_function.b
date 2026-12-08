@@ -7,46 +7,61 @@ bool word<const N:u32 in {4,5,6}>(Text text,read array<u8,N> name) on cpu {
     }
     return true;
 }
-BindingCursor binding_start(address source,u64 count,u32 mode) on cpu {
+FunctionSource function_source(SignatureNode source) on cpu {
+    return FunctionSource(source.storage.nodes,unsafe_address(address_bits(source.storage.nodes)+source.offset));
+}
+
+SelectedType declared_result(FunctionSource source) on cpu {
+    return SelectedType(unsafe_position<FunctionNode>(source.declaration).result,
+        unsafe_position<FunctionNode>(source.declaration).span);
+}
+
+address declared_parameter(FunctionSource source,u64 index) on cpu {
+    let rows=unsafe_position<FunctionNode>(source.declaration).params;
+    let nodes=address_bits(source.nodes);
+    let offset=unsafe_position<u64>(unsafe_address(nodes+rows.offset+index*size_of<u64>()));
+    return unsafe_address(nodes+offset);
+}
+
+BindingCursor binding_start(address source,u64 count,u32 mode,FunctionSource declaration) on cpu {
     BindingCursor cursor;
     cursor.source=source;cursor.current=source;cursor.count=count;cursor.index=0u64;
-    cursor.access=Access::Value;cursor.mode=mode;cursor.stage=0;
+    cursor.access=0;cursor.mode=mode;cursor.stage=0;
+    cursor.declaration=declaration;
+    cursor.selected=SelectedType(TypeRef(0u64),bootstrap.ast_storage::Span(0u64,0u64));
     return cursor;
 }
 extern "C" BindingCursor reference_start(address source,u64 count) on cpu {
-    return binding_start(source,count,0);
+    return binding_start(source,count,0,FunctionSource(address(),address()));
 }
-extern "C" BindingCursor declaration_start(address result,u64 count) on cpu {
-    return binding_start(result,count,1);
+extern "C" BindingCursor declaration_start(SignatureNode source) on cpu {
+    let declaration=function_source(source);
+    return binding_start(address(),unsafe_position<FunctionNode>(declaration.declaration).params.count,1,declaration);
 }
-BindingNeed give_binding(address state,BindingCursor cursor,BindingNeed need) on cpu {
-    unsafe_position<BindingCursor>(state)=cursor;return need;
-}
-extern "C" BindingNeed binding_step(address state,address context,BindingHost host) on cpu
-    requires nonzero(host.argument) requires nonzero(host.reserve)
-    requires nonzero(host.parameter) requires nonzero(host.fail) {
-    BindingCursor cursor=unsafe_position<BindingCursor>(state);
+extern "C" BindingNeed binding_step(inout BindingCursor cursor,cfn<Type,address,u64> argument) on cpu
+    requires nonzero(argument) {
     if(cursor.stage==0){
         if(cursor.mode==0){
-            if(cursor.count==0u64){host.fail(context,Problem::MissingResult);return give_binding(state,cursor,BindingNeed::Done);}
-            Type result=host.argument(cursor.source,0u64);
+            if(cursor.count==0u64){return BindingNeed::Failed(Problem::MissingResult);}
+            Type result=argument(cursor.source,0u64);
             cursor.current=result.reference;
-            if(address_bits(cursor.current)==0u64){host.fail(context,Problem::TypeArgument);return give_binding(state,cursor,BindingNeed::Done);}
+            if(address_bits(cursor.current)==0u64){return BindingNeed::Failed(Problem::TypeArgument);}
+        }else{
+            cursor.selected=declared_result(cursor.declaration);
         }
         cursor.stage=1;
-        return give_binding(state,cursor,BindingNeed::Result);
+        return BindingNeed::Result();
     }
     if(cursor.stage==1){
-        if(cursor.mode==0){host.reserve(context,cursor.count-1u64);cursor.index=1u64;}
+        if(cursor.mode==0){cursor.index=1u64;}
         cursor.stage=2;
     }
     if(cursor.stage==3){cursor.index+=1u64;cursor.stage=2;}
     if(cursor.index<cursor.count){
-        Type value;
-        Access access=Access::Value;
         if(cursor.mode==0){
-            value=host.argument(cursor.source,cursor.index);
-            if(address_bits(value.reference)==0u64){host.fail(context,Problem::TypeArgument);return give_binding(state,cursor,BindingNeed::Done);}
+            Type value=argument(cursor.source,cursor.index);
+            Access access=Access::Value;
+            if(address_bits(value.reference)==0u64){return BindingNeed::Failed(Problem::TypeArgument);}
             if(value.wrappers==0){
                 if(word(value.name,"read")){access=Access::Read;}
                 else if(word(value.name,"write")){access=Access::Write;}
@@ -54,61 +69,76 @@ extern "C" BindingNeed binding_step(address state,address context,BindingHost ho
                 else if(word(value.name,"atomic")){access=Access::Atomic;}
             }
             if(access!=Access::Value){
-                if(value.arguments!=1u64){host.fail(context,Problem::Position);return give_binding(state,cursor,BindingNeed::Done);}
-                value=host.argument(value.reference,0u64);
-                if(address_bits(value.reference)==0u64){host.fail(context,Problem::Position);return give_binding(state,cursor,BindingNeed::Done);}
+                if(value.arguments!=1u64){return BindingNeed::Failed(Problem::Position);}
+                value=argument(value.reference,0u64);
+                if(address_bits(value.reference)==0u64){return BindingNeed::Failed(Problem::Position);}
             }
+            cursor.current=value.reference;
+            cursor.access=u32(access);
         }else{
-            Parameter parameter=host.parameter(context,cursor.index);
-            value=parameter.value;access=parameter.access;
+            let parameter=declared_parameter(cursor.declaration,cursor.index);
+            cursor.selected=SelectedType(unsafe_position<ParamNode>(parameter).ty,unsafe_position<ParamNode>(parameter).span);
+            cursor.access=unsafe_position<ParamNode>(parameter).access;
         }
-        cursor.current=value.reference;cursor.access=access;cursor.stage=3;
-        return give_binding(state,cursor,cursor.mode==0?BindingNeed::AppendParameter:BindingNeed::ReplaceParameter);
+        cursor.stage=3;
+        return BindingNeed::Parameter();
     }
-    return give_binding(state,cursor,BindingNeed::Done);
+    return BindingNeed::Done();
 }
-bool ordinary(Layout value,address context,cfn<void,address,Problem> fail) on cpu requires nonzero(fail) {
-    if(value.dataset!=0||value.owned!=0){fail(context,Problem::Resource);return false;}
-    if(value.views!=0||value.empty!=0){fail(context,Problem::EmptyOrView);return false;}
-    return true;
+extern "C" bool ordinary_declaration_source(Type source,codec.value_format::Host types) on cpu
+    requires nonzero(types.type_name) requires nonzero(types.argument) {
+    return (source.wrappers&5)==0
+        && source_basic_kind(source.reference,types)!=SourceBasicKind::Acceleration
+        && source_texture(source.reference,1,types).kind==SourceTextureKind::Missing;
 }
-extern "C" SignatureCursor signature_start(u64 count) on cpu {
+
+extern "C" SignatureCursor signature_start(u64 count,address source) on cpu {
     SignatureCursor cursor;
-    cursor.count=count;cursor.index=0u64;
+    cursor.declaration=FunctionSource(address(),address());
+    cursor.count=count;
+    if(source!=address()){
+        cursor.declaration=function_source(unsafe_position<SignatureNode>(source));
+        cursor.count=unsafe_position<FunctionNode>(cursor.declaration.declaration).params.count;
+    }
+    cursor.index=0u64;
     cursor.layout.dataset=0;cursor.layout.owned=0;cursor.layout.views=0;cursor.layout.empty=0;
-    cursor.access=Access::Value;cursor.stage=0;cursor.never=0;
+    cursor.access=0;cursor.stage=0;cursor.never=0;
+    cursor.selected=SelectedType(TypeRef(0u64),bootstrap.ast_storage::Span(0u64,0u64));
     return cursor;
 }
-SignatureNeed give_signature(address state,SignatureCursor cursor,SignatureNeed need) on cpu {
-    unsafe_position<SignatureCursor>(state)=cursor;return need;
-}
-extern "C" SignatureNeed signature_step(address state,ResultShape result,address context,SignatureHost host) on cpu
+extern "C" SignatureNeed signature_step(inout SignatureCursor cursor,ResultShape result,address context,SignatureHost host) on cpu
     requires nonzero(host.append_value) requires nonzero(host.append_reference)
-    requires nonzero(host.use_result) requires nonzero(host.fail) {
-    SignatureCursor cursor=unsafe_position<SignatureCursor>(state);
-    if(cursor.stage==1){
-        if(!ordinary(cursor.layout,context,host.fail)){return give_signature(state,cursor,SignatureNeed::Done);}
-        if(cursor.access==Access::Value){host.append_value(context);}
+    requires nonzero(host.use_result) {
+    if(cursor.stage==1||cursor.stage==3){
+        let value=cursor.layout;
+        if(value.dataset!=0||value.owned!=0){return SignatureNeed::Failed(Problem::Resource);}
+        if(value.views!=0||value.empty!=0){return SignatureNeed::Failed(Problem::EmptyOrView);}
+        if(cursor.stage==3){
+            host.use_result(context);
+            return SignatureNeed::Done();
+        }
+        if(cursor.access==0){host.append_value(context);}
         else{host.append_reference(context,cursor.access);}
         cursor.index+=1u64;cursor.stage=0;
     }
-    if(cursor.stage==3){
-        if(!ordinary(cursor.layout,context,host.fail)){return give_signature(state,cursor,SignatureNeed::Done);}
-        host.use_result(context);
-        return give_signature(state,cursor,SignatureNeed::Done);
-    }
     if(cursor.stage==0){
         if(cursor.index<cursor.count){
-            cursor.stage=1;return give_signature(state,cursor,SignatureNeed::Parameter);
+            if(cursor.declaration.nodes!=address()){
+            let parameter=declared_parameter(cursor.declaration,cursor.index);
+            cursor.selected=SelectedType(unsafe_position<ParamNode>(parameter).ty,unsafe_position<ParamNode>(parameter).span);
+            cursor.access=unsafe_position<ParamNode>(parameter).access;
         }
-        cursor.stage=2;return give_signature(state,cursor,SignatureNeed::ResultName);
+        cursor.stage=1;return SignatureNeed::Parameter();
+        }
+        if(cursor.declaration.nodes!=address()){cursor.selected=declared_result(cursor.declaration);}
+        cursor.stage=2;return SignatureNeed::ResultName();
     }
     bool plain=result.arguments==0u64&&result.wrappers==0;
     bool never=plain&&(result.decorations&3)==0&&word(result.name,"never");
     bool empty=(result.declaration!=0||(plain&&result.decorations==0))&&word(result.name,"void");
     cursor.never=never?1:0;
-    if(!never&&!empty){cursor.stage=3;return give_signature(state,cursor,SignatureNeed::Result);}
-    return give_signature(state,cursor,SignatureNeed::Done);
+    if(!never&&!empty){cursor.stage=3;return SignatureNeed::Result();}
+    return SignatureNeed::Done();
 }
 
 extern "C" NamedStep named_reference_step(NamedCursor cursor,NamedFacts facts) on cpu {
@@ -117,10 +147,7 @@ extern "C" NamedStep named_reference_step(NamedCursor cursor,NamedFacts facts) o
  if(c.phase==1){if(facts.present==0){return NamedStep(c,NamedNeed::Unknown);}c.phase=2;return NamedStep(c,NamedNeed::CAbi);}
  if(c.phase==2){if(facts.c_abi==0){return NamedStep(c,NamedNeed::InvalidAbi);}c.phase=3;return NamedStep(c,NamedNeed::Arguments);}
  if(c.phase==3){c.phase=4;return NamedStep(c,NamedNeed::Instance);}
- if(c.phase==4){c.phase=5;return NamedStep(c,NamedNeed::Contracts);}
- if(c.phase==5){c.phase=6;return NamedStep(c,NamedNeed::Result);}
- if(c.phase==7){c.index+=1u64;c.phase=6;}
- if(c.phase==6){if(c.index<facts.parameters){c.phase=7;return NamedStep(c,NamedNeed::Parameter);}c.phase=8;return NamedStep(c,NamedNeed::Bind);}
+ if(c.phase==4){c.phase=5;return NamedStep(c,NamedNeed::Bind);}
  return NamedStep(c,NamedNeed::Complete);
 }
 bool reference_same_text(Text left,Text right) on cpu {

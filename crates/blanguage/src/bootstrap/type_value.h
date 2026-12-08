@@ -3,6 +3,7 @@ import codec.builtin_type;
 import bootstrap.names;
 import bootstrap.ordered_tree;
 import bootstrap.signatures;
+import bootstrap.clause_storage;
 
 // Descriptors borrow the actual semantic input. Host owns bound temporaries
 // and the final Ty containers.
@@ -10,9 +11,11 @@ struct Text { address bytes; u64 length; };
 struct Type { address value; Text name; u64 arguments; u32 flags; u32 canonical; };
 struct Facts { u32 numeric; u32 integer; u64 components; Text name; };
 struct Count { u32 present; u32 value; };
-struct Cleanup { u32 ready; u32 ordinary; u32 cpu; u64 parameters; u32 value_parameter; };
+struct Extent { u32 size; u32 alignment; };
+struct PhysicalShape { u32 size; u32 alignment_order; };
+struct TypeSource { TypeRef node; Span span; };
 enum Site:u32 { Root=0; Record=1; Field=2; Variant=3; CleanupParameter=4; };
-enum Binding:u32 { Representation=0; Field=1; Variant=2; CleanupResult=3; CleanupParameter=4; };
+enum Binding:u32 { Record=0; Cleanup=1; };
 enum Problem:u32 {
     Contracts=0; Texture=1; Void=2; Never=3; Tile=4; TaskArguments=5; TaskOverflow=6;
     OwnedArguments=7; ReleaseForm=8; ReleaseShape=9; DatasetView=10; OwnedCycle=11;
@@ -44,17 +47,24 @@ enum Stage:u32 {
 // native containers remain in its original Frame; descriptors only borrow them.
 struct Cursor {
     Type value; BuiltinKind kind; Stage stage; u32 wrap; u64 index;
-    Type temporary; SignatureNode record; u32 scalar; Count count;
+    Type temporary; SignatureNode declaration; u32 scalar; Count count; Extent payload;
 };
 struct TypeState { Cursor cursor; OrderedTree members; };
-struct TypeFrame { address state; address context; address active; };
-struct TypeFrames {
-    address context;
-    cfn<TypeFrame,address> top;
-    cfn<void,address,TypeFrame,Type,Site,u64> child;
-    cfn<u32,address> finish;
+struct FrameShape { u32 bytes; u32 alignment; };
+struct FrameLayout { u64 stride; u64 data; };
+struct RootFrame { address context; FrameLayout layout; };
+struct FrameInput { Type value; BuiltinKind kind; };
+struct FrameHost {
+    FrameLayout layout;
+    address active;
+    address result;
+    cfn<FrameInput,address,address,Type,Site,u64> child;
+    cfn<u32,address,address,address> finish;
 };
-struct Request { Query kind; Site site; Binding binding; u64 index; Type temporary; };
+struct Request {
+    Query kind; Site site; Binding binding; u64 index; Type temporary; TypeSource source;
+    address context;
+};
 enum TypeReply:u32 { Unit()=0; Bound(Type)=1; Scalar(u32)=2; Extent(Count)=3; };
 
 struct Host {
@@ -63,15 +73,15 @@ struct Host {
     cfn<void,address> unit;
     cfn<void,address> view;
     cfn<Type,address,u64> argument;
-    cfn<Cleanup,address,Type> cleanup;
+    cfn<u32,address,Type,address> cleanup;
     cfn<void,address> owner;
     cfn<NameBytes,address> cleanup_identity;
     cfn<bool,address> owner_matches;
     cfn<void,address> use_owner;
-    cfn<void,address> save_payload;
-    cfn<bool,address> result;
-    cfn<u64,address,u32> array_size;
-    cfn<void,address,u32,u32> array;
+    cfn<Extent,address> save_payload;
+    cfn<void,address,Extent> result;
+    cfn<PhysicalShape,address> current_shape;
+    cfn<void,address,u32,Extent> array;
     cfn<u32,address,address> record;
     cfn<void,address,NameBytes> type_argument;
     cfn<void,address,NameBytes,u32> const_argument;
@@ -79,15 +89,14 @@ struct Host {
     cfn<NameBytes,address> record_identity;
     cfn<void,address> simple_enum;
     cfn<void,address> begin_variants;
-    cfn<void,address,NameBytes,u32> variant;
-    cfn<bool,address> variants_done;
+    cfn<Extent,address,NameBytes,u32> variant;
+    cfn<void,address,Extent> variants_done;
     cfn<void,address> begin_record;
     cfn<Type,address> dataset_field;
     cfn<void,address,Count> reference_dataset;
-    cfn<u32,address,NameBytes> field;
-    cfn<bool,address> record_done;
-    cfn<bool,address,u32> stride_accepts;
-    cfn<void,address,u32> set_stride;
+    cfn<void,address,NameBytes,u32,Extent> field;
+    cfn<PhysicalShape,address> record_shape;
+    cfn<void,address,Extent> record_extent;
     cfn<void,address> use_record;
     cfn<Facts,address> facts;
     cfn<bool,address> views;
@@ -95,19 +104,21 @@ struct Host {
 };
 
 
-extern "C" TypeState type_start(Type value,BuiltinKind kind) on cpu;
-extern "C" void type_release(address state) on cpu;
-extern "C" bool type_advance(TypeFrames frames,Host host,TypeReply reply,address pending) on cpu
-    requires nonzero(frames.top) requires nonzero(frames.child) requires nonzero(frames.finish)
+extern "C" RootFrame type_frame_root(inout TraversalStack frames,FrameShape shape,FrameInput input) on cpu
+    requires nonzero(shape.alignment);
+extern "C" void type_frames_drop(inout TraversalStack frames,FrameLayout layout,cfn<void,address> release) on cpu
+    requires nonzero(release);
+extern "C" bool type_advance(inout TraversalStack frames,FrameHost frame_host,Host host,TypeReply reply,address pending) on cpu
+    requires nonzero(frame_host.layout.stride) requires nonzero(frame_host.child) requires nonzero(frame_host.finish)
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
     requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
-    requires nonzero(host.use_owner) requires nonzero(host.save_payload) requires nonzero(host.result) requires nonzero(host.array_size) requires nonzero(host.array)
+    requires nonzero(host.use_owner) requires nonzero(host.save_payload) requires nonzero(host.result) requires nonzero(host.current_shape) requires nonzero(host.array)
     requires nonzero(host.record) requires nonzero(host.type_argument)
     requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
     requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
     requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
     requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
-    requires nonzero(host.record_done) requires nonzero(host.stride_accepts)
-    requires nonzero(host.set_stride) requires nonzero(host.use_record) requires nonzero(host.facts)
+    requires nonzero(host.record_shape) requires nonzero(host.record_extent)
+    requires nonzero(host.use_record) requires nonzero(host.facts)
     requires nonzero(host.task) requires nonzero(host.views);

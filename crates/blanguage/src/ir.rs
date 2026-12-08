@@ -3326,13 +3326,20 @@ impl Ty {
     }
     #[cfg(feature = "compiler")]
     pub(crate) fn result_layout(ok: Self, error: Self) -> Option<Self> {
+        let layout = unsafe { tagged_variant_layout(ok.size.max(error.size), ok.align.max(error.align)) };
+        Some(Self::result_with_extent(ok, error, u32::try_from(layout.size).ok()?, layout.alignment))
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn result_with_extent(ok: Self, error: Self, size: u32, align: u32) -> Self {
         let name = format!("result<{},{}>", ok.name, error.name);
         let arguments = vec![ok.clone(), error.clone()];
         let variants = vec![
             Variant { name: "Ok".into(), discriminant: 0, ty: Box::new(ok) },
             Variant { name: "Err".into(), discriminant: 1, ty: Box::new(error) },
         ];
-        Self::variant_layout(name, arguments, Vec::new(), Scalar::Bool, variants).map(|mut ty| { ty.result = true; ty })
+        let mut ty = Self::variant_with_extent(name, arguments, Vec::new(), Scalar::Bool, variants, size, align);
+        ty.result = true;
+        ty
     }
     #[cfg(feature = "compiler")]
     pub fn variant(name: String, arguments: Vec<Self>, values: Vec<u32>, tag: Scalar, variants: Vec<Variant>) -> Option<Self> {
@@ -3346,14 +3353,18 @@ impl Ty {
             (size.max(variant.ty.size), align.max(variant.ty.align))
         });
         let layout = unsafe { tagged_variant_layout(payload_size, payload_alignment) };
-        let size = u32::try_from(layout.size).ok()?;
-        let align = layout.alignment;
-        Some(Self {
+        Some(Self::variant_with_extent(name, arguments, values, tag, variants,
+            u32::try_from(layout.size).ok()?, layout.alignment))
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn variant_with_extent(name: String, arguments: Vec<Self>, values: Vec<u32>,
+        tag: Scalar, variants: Vec<Variant>, size: u32, align: u32) -> Self {
+        Self {
             name, arguments, values, size, align,
             components: vec![(tag, 0)],
             fields: Vec::new(), view: None, array: None, enumeration: false, result: false,
             variants, dataset: None, cleanup: None, function: None,
-        })
+        }
     }
     /// Materialize the scalar value slots along inline storage. A view already
     /// has its own slots, and its referenced storage stays in layout form.

@@ -19,8 +19,6 @@ use std::{
 };
 
 unsafe extern "C" {
-    #[link_name = "codec.type_layout::accepts_stride"]
-    fn accepts_record_stride(size: u32, alignment: u32, stride: u32) -> bool;
     #[link_name = "bootstrap.signatures::function_has_requires"]
     fn function_has_requires(declaration: wire::SignatureNode) -> u32;
 }
