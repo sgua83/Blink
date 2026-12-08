@@ -18,6 +18,16 @@ struct PositionNode { u32 kind; u64 owner; u64 member; u64 word; PositionIndex i
 extern "C" PositionNode inspect_position(address value, PositionView view) on cpu;
 extern "C" address position_child(address value, u64 at, PositionView view) on cpu;
 
+enum PositionTransfer:u32 { Allocate=0; MoveBox=1; ShareVector=2; SharePresence=3; };
+struct PlacePosition {
+    u32 kind; u64 owner; u64 member; u32 word; address identities; address stride;
+};
+struct PlacePositionLayout {
+    PositionView position;
+    usize source_bytes; usize index_offset; usize stride_offset; usize word_offset; usize stride_bytes;
+};
+extern "C" void write_place_position(address output,PlacePosition value,PlacePositionLayout layout) on cpu;
+
 struct PositionItem { address node; u32 present; };
 struct LoopFieldState { address known; address path; address effects; };
 // Every address is borrowed for this synchronous model operation or belongs to
@@ -39,7 +49,7 @@ struct Host {
     cfn<void,address,address> push_vector;
     cfn<u64,address> vector_count;
     cfn<address,address,u64> vector_at;
-    cfn<address,PositionNode,address,address,address> make_position;
+    cfn<address,PositionTransfer,address,address> transfer;
     cfn<address,address> clone_position;
     cfn<address> fresh_set;
     cfn<void,address,address> insert_set;
@@ -54,14 +64,14 @@ extern "C" address index(address values,PositionIndex selected,u64 width,Host ho
     requires nonzero(host.push_vector)
     requires nonzero(host.vector_count)
     requires nonzero(host.vector_at)
-    requires nonzero(host.make_position)
+    requires nonzero(host.transfer)
     requires nonzero(host.clone_position);
 extern "C" address word(address value,PositionIndex selected,u32 field,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.fresh_vector)
     requires nonzero(host.push_vector)
-    requires nonzero(host.make_position)
+    requires nonzero(host.transfer)
     requires nonzero(host.clone_position);
 struct SharedPositionSpan { address positions; usize count; };
 struct OutputWritePresence {
@@ -91,7 +101,7 @@ struct OutputInitializationHost {
 extern "C" void forget_output_initialization(address previous, SharedPositionSpan writes, OutputInitializationHost host) on cpu
     requires nonzero(host.positions.equal) requires nonzero(host.positions.iterate)
     requires nonzero(host.positions.next) requires nonzero(host.positions.drop_iterator)
-    requires nonzero(host.positions.make_position) requires nonzero(host.positions.clone_position)
+    requires nonzero(host.positions.transfer) requires nonzero(host.positions.clone_position)
     requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
     requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
     requires nonzero(host.presence.negate) requires nonzero(host.presence.release)
@@ -154,7 +164,7 @@ extern "C" address dataset_position(address value, PositionIndex selected, Host 
     DatasetPositionCleanup cleanup) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
-    requires nonzero(host.make_position) requires nonzero(host.clone_position)
+    requires nonzero(host.transfer) requires nonzero(host.clone_position)
     requires nonzero(cleanup.position) requires nonzero(cleanup.vector);
 enum DatasetLeafAction:u32 { Unchanged=0; Rejected=1; Rewrite=2; Materialized=3; };
 struct DatasetMappedLeaf { PositionNode shape; address position; DatasetLeafAction action; };
@@ -167,7 +177,7 @@ extern "C" address dataset_output_position(address value, DatasetOutputMapping o
     DatasetPositionCleanup cleanup) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
-    requires nonzero(host.make_position) requires nonzero(host.clone_position)
+    requires nonzero(host.transfer) requires nonzero(host.clone_position)
     requires nonzero(cleanup.position) requires nonzero(cleanup.vector)
     requires nonzero(output.field);
 
@@ -267,7 +277,7 @@ extern "C" void loop_field_initialization(address context, address output, usize
     requires nonzero(host.drop_iterator)
     requires nonzero(host.fresh_vector)
     requires nonzero(host.push_vector)
-    requires nonzero(host.make_position)
+    requires nonzero(host.transfer)
     requires nonzero(host.clone_position)
     requires nonzero(exit.row)
     requires nonzero(exit.edge)

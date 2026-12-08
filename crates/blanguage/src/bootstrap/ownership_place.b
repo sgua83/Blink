@@ -3,21 +3,31 @@ struct ComponentContext { address owner; address output; };
 struct PositionMap { address selected; address output; };
 struct BorrowedOutput { Node node; address output; };
 
+u64 place_word(address values,u64 index,u32 wide) on cpu {
+    usize data=address_bits(values);
+    if(wide!=0){return unsafe_position<u64>(unsafe_address(data+index*8u64));}
+    return u64(unsafe_position<u32>(unsafe_address(data+index*4u64)));
+}
+
+void push_place_position(address output,PlacePosition value,Host host) on cpu
+    requires nonzero(host.push_position) {
+    write_place_position(host.scratch,value,host.position_layout);
+    host.push_position(output,host.scratch);
+}
+
 extern "C" u32 has_owned(address place,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)
@@ -28,19 +38,17 @@ return host.inspect(place).kind==2 ? 0 : 1;
 }
 extern "C" u32 fill_borrowed(address borrow,address data,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)
@@ -48,24 +56,22 @@ extern "C" u32 fill_borrowed(address borrow,address data,Host host) on cpu
     requires nonzero(host.position_count)
     requires nonzero(host.position_equal) {
 BorrowedOutput context=unsafe_position<BorrowedOutput>(data);u64 at=0u64;
- while(at<context.node.words){host.append_borrowed(context.output,borrow,context.node.layout,u32(host.word(context.node.word_values,at,0)));at+=1u64;}
+ while(at<context.node.words){host.append_borrowed(context.output,borrow,context.node.layout,u32(place_word(context.node.word_values,at,0)));at+=1u64;}
  return 1;
 }
 extern "C" u32 positions(address output,address place,u32 owned,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)
@@ -89,15 +95,15 @@ Node node=host.inspect(place);
  if(owned==0&&node.kind==1){BorrowedOutput context=BorrowedOutput(node,output);return host.borrow_scope(node.primary,address_of(context),host,c_function(fill_borrowed));}
  u64 at=0u64;
  while(at<count){
-  if(node.kind==5||node.kind==6){host.append_local(output,host.word(node.word_values,at,1));}
+  if(node.kind==5||node.kind==6){push_place_position(output,PlacePosition(1,place_word(node.word_values,at,1),0u64,0,address(),address()),host);}
   else if(node.kind==7){host.append_existing(output,owned!=0 ? node.owned_values : node.data_values,at);}
   else{
-   u32 value=u32(host.word(node.word_values,at,0));
-   if(node.kind==0){host.append_parameter(output,node.first,value);}
+   u32 value=u32(place_word(node.word_values,at,0));
+   if(node.kind==0){push_place_position(output,PlacePosition(7,node.first,0u64,value,address(),address()),host);}
    else if(node.kind==1){host.append_application(output,node.secondary,value);}
-   else if(node.kind==3){host.append_view(output,node.primary,node.first,node.secondary,value);}
-   else if(node.kind==4){host.append_tile(output,node.first,node.second,value);}
-   else{host.append_element(output,node.first,value);}
+   else if(node.kind==3){push_place_position(output,PlacePosition(5,node.first,0u64,value,node.primary,node.secondary),host);}
+   else if(node.kind==4){push_place_position(output,PlacePosition(6,node.first,node.second,value,address(),address()),host);}
+   else{push_place_position(output,PlacePosition(4,node.first,0u64,value,address(),address()),host);}
   }
   at+=1u64;
  }
@@ -105,19 +111,17 @@ Node node=host.inspect(place);
 }
 u32 map_words(address output,Node selected,Node root,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)
@@ -126,10 +130,10 @@ u32 map_words(address output,Node selected,Node root,Host host) on cpu
     requires nonzero(host.position_equal) {
 u64 at=0u64;
  while(at<selected.words){
-  u64 value=host.word(selected.word_values,at,(selected.flags&8)!=0 ? 1 : 0);
+  u64 value=place_word(selected.word_values,at,(selected.flags&8)!=0 ? 1 : 0);
   u64 found=0u64;
   while(found<root.words){
-   if(value==host.word(root.word_values,found,(root.flags&8)!=0 ? 1 : 0)){break;}
+   if(value==place_word(root.word_values,found,(root.flags&8)!=0 ? 1 : 0)){break;}
    found+=1u64;
   }
   if(found==root.words){return 0;}
@@ -139,19 +143,17 @@ u64 at=0u64;
 }
 extern "C" u32 map_positions(address root,address data,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)
@@ -170,19 +172,17 @@ PositionMap context=unsafe_position<PositionMap>(data);
 }
 extern "C" u32 selected_positions(address selected,address data,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)
@@ -195,19 +195,17 @@ ComponentContext context=unsafe_position<ComponentContext>(data);
 }
 extern "C" u32 components(address output,address place,address owner,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)
@@ -233,19 +231,17 @@ Node selected=host.inspect(place);Node root=host.inspect(owner);
 }
 u32 common_words(Node a,Node b,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)
@@ -254,8 +250,8 @@ u32 common_words(Node a,Node b,Host host) on cpu
     requires nonzero(host.position_equal) {
 u64 i=0u64;
  while(i<a.words){
-  u64 value=host.word(a.word_values,i,(a.flags&8)!=0 ? 1 : 0);u64 j=0u64;
-  while(j<b.words){if(value==host.word(b.word_values,j,(b.flags&8)!=0 ? 1 : 0)){return 1;}j+=1u64;}
+  u64 value=place_word(a.word_values,i,(a.flags&8)!=0 ? 1 : 0);u64 j=0u64;
+  while(j<b.words){if(value==place_word(b.word_values,j,(b.flags&8)!=0 ? 1 : 0)){return 1;}j+=1u64;}
   i+=1u64;
  }
  return 0;
@@ -319,19 +315,17 @@ u32 reference_overlap(Node a, Node b, Host host) on cpu
 
 extern "C" u32 overlaps(address a,address b,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
     requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
-    requires nonzero(host.append_element)
-    requires nonzero(host.append_view)
-    requires nonzero(host.append_tile)
+    requires nonzero(host.push_position)
+
+
     requires nonzero(host.append_existing)
     requires nonzero(host.append_application)
-    requires nonzero(host.append_parameter)
-    requires nonzero(host.append_local)
+
     requires nonzero(host.borrow_scope)
     requires nonzero(host.append_borrowed)
     requires nonzero(host.reference_positions)

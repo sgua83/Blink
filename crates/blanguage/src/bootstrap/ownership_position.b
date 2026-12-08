@@ -214,22 +214,88 @@ bool initialized(Projection value,LoopFieldState edge,Host host) on cpu
     return address_bits(edge.path)!=0u64 && (shape.kind==7 || shape.kind==8 || shape.kind==9)
         && host.field_coverage(edge,shape)!=0;
 }
+SharedPositionSpan move_position_child(address value,Host host) on cpu
+    requires nonzero(host.transfer) {
+    address storage=allocate_shared_positions(host.positions.stride);
+    host.transfer(PositionTransfer::MoveBox,value,storage);
+    return SharedPositionSpan(storage,1u64);
+}
+
+address make_position(PositionNode value,address first,address second,address choices,Host host) on cpu
+    requires nonzero(host.transfer) {
+    address output=host.transfer(PositionTransfer::Allocate,address(),address());
+    PositionView view=host.positions;
+    address payload=position_payload(output,view);
+    unsafe_position<u32>(output)=value.kind;
+    if(value.kind==0){return output;}
+    if(value.kind==7){
+        unsafe_position<PositionParameter>(payload)=PositionParameter(value.owner,value.word);
+    }else if(value.kind==8){
+        unsafe_position<u64>(payload)=value.owner;
+        usize selected=address_bits(payload)+size_of<u64>();
+        write_index(unsafe_address(selected),value.index,view);
+        unsafe_position<u32>(unsafe_address(selected+view.index_width))=u32(value.word);
+    }else if(value.kind==9){
+        unsafe_position<LoopPositionInput>(payload)=LoopPositionInput(value.owner,value.member);
+        usize selected=address_bits(payload)+size_of<LoopPositionInput>();
+        unsafe_position<u32>(unsafe_address(selected))=u32(value.index.kind!=0);
+        if(value.index.kind!=0){
+            write_index(unsafe_address(selected+view.selection_payload_offset),value.index,view);
+        }
+        unsafe_position<u32>(unsafe_address(selected+view.selection_width))=u32(value.word);
+    }else if(value.kind==10){
+        host.transfer(PositionTransfer::ShareVector,choices,payload);
+        write_index(unsafe_address(address_bits(payload)+size_of<SharedPositionSpan>()),value.index,view);
+    }else if(value.kind==11||value.kind==12){
+        usize branches=address_bits(payload);
+        if(value.kind==11){
+            host.transfer(PositionTransfer::SharePresence,value.condition,payload);
+            branches+=size_of<address>();
+        }
+        unsafe_position<PositionPairFields>(unsafe_address(branches))=
+            PositionPairFields(move_position_child(first,host),move_position_child(second,host));
+    }else{abort();}
+    return output;
+}
+
+extern "C" void write_place_position(address output,PlacePosition value,PlacePositionLayout layout) on cpu {
+    unsafe_position<u32>(output)=value.kind;
+    address fields=position_payload(output,layout.position);
+    usize payload=address_bits(fields);
+    if(value.kind==5){
+        RtlMoveMemory(fields,value.identities,layout.source_bytes);
+        unsafe_position<usize>(unsafe_address(payload+layout.index_offset))=value.owner;
+        RtlMoveMemory(unsafe_address(payload+layout.stride_offset),value.stride,layout.stride_bytes);
+        unsafe_position<u32>(unsafe_address(payload+layout.word_offset))=value.word;
+        return;
+    }
+    unsafe_position<u64>(fields)=value.owner;
+    if(value.kind==4){
+        unsafe_position<u32>(unsafe_address(payload+8u64))=value.word;
+    }else if(value.kind==6){
+        unsafe_position<u64>(unsafe_address(payload+8u64))=value.member;
+        unsafe_position<u32>(unsafe_address(payload+16u64))=value.word;
+    }else if(value.kind==7){
+        unsafe_position<u64>(unsafe_address(payload+8u64))=u64(value.word);
+    }
+}
+
 address materialize(Projection value,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.fresh_vector)
     requires nonzero(host.push_vector)
-    requires nonzero(host.make_position)
+    requires nonzero(host.transfer)
     requires nonzero(host.clone_position) { 
     Projection actual=value;actual.node=normalized(value,host);PositionNode shape=node(actual,host);
     if(actual.mode==0){return host.clone_position(actual.node);}
     if(shape.kind==10){
         address choices=host.fresh_vector();
         u64 i=0u64;while(i<shape.count){host.push_vector(choices,materialize(child(actual,i,host),host));i+=1u64;}
-        return host.make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices);
+        return make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices,host);
     }
-    if(shape.kind==11||shape.kind==12){return host.make_position(shape,materialize(child(actual,0u64,host),host),materialize(child(actual,1u64,host),host),unsafe_address(0u64));}
-    return host.make_position(shape,unsafe_address(0u64),unsafe_address(0u64),unsafe_address(0u64));
+    if(shape.kind==11||shape.kind==12){return make_position(shape,materialize(child(actual,0u64,host),host),materialize(child(actual,1u64,host),host),unsafe_address(0u64),host);}
+    return make_position(shape,unsafe_address(0u64),unsafe_address(0u64),unsafe_address(0u64),host);
 }
 PositionIndex element_index(address value,Host host) on cpu
     { 
@@ -301,7 +367,7 @@ extern "C" address index(address values,PositionIndex selected,u64 width,Host ho
     requires nonzero(host.push_vector)
     requires nonzero(host.vector_count)
     requires nonzero(host.vector_at)
-    requires nonzero(host.make_position)
+    requires nonzero(host.transfer)
     requires nonzero(host.clone_position) { 
     address result=host.fresh_vector();u64 count=host.vector_count(values);if(count==0u64){return result;}
     u64 component=0u64;while(component<width){
@@ -309,7 +375,7 @@ extern "C" address index(address values,PositionIndex selected,u64 width,Host ho
         else{
             address choices=host.fresh_vector();u64 i=0u64;while(i<count/width){host.push_vector(choices,host.clone_position(host.vector_at(values,i*width+component)));i+=1u64;}
             PositionNode shape=PositionNode(10,0u64,0u64,0u64,selected,unsafe_address(0u64),count/width);
-            host.push_vector(result,host.make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices));
+            host.push_vector(result,make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices,host));
         }
     component+=1u64;}
     return result;
@@ -319,7 +385,7 @@ extern "C" address word(address value,PositionIndex selected,u32 field,Host host
     requires nonzero(host.presence_equal)
     requires nonzero(host.fresh_vector)
     requires nonzero(host.push_vector)
-    requires nonzero(host.make_position)
+    requires nonzero(host.transfer)
     requires nonzero(host.clone_position) { return materialize(Projection(value,2,selected,field),host);}
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
@@ -693,7 +759,7 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
     DatasetPositionCleanup cleanup) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
-    requires nonzero(host.make_position) requires nonzero(host.clone_position)
+    requires nonzero(host.transfer) requires nonzero(host.clone_position)
     requires nonzero(cleanup.position) requires nonzero(cleanup.vector)
     requires nonzero(mapping.terminal) {
     let absent = address();
@@ -706,7 +772,7 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
         if (mapping.descend && (shape.kind == 10 || shape.kind == 11 || shape.kind == 12)) {
             address partial = shape.kind == 10 ? host.fresh_vector() : absent;
             if (shape.kind == 10 && shape.count == 0u64) {
-                result = host.make_position(shape, absent, absent, partial);
+                result = make_position(shape, absent, absent, partial,host);
             } else {
                 push_dataset_frame(frames, depth, DatasetFrame(current, shape, 0u64, partial));
                 depth += 1u64;
@@ -723,7 +789,7 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
                 if (mapping.scoped && depth == 0u64) { return absent; }
                 result = host.clone_position(current);
             } else if (leaf.action == DatasetLeafAction::Rewrite) {
-                result = host.make_position(leaf.shape, absent, absent, absent);
+                result = make_position(leaf.shape, absent, absent, absent,host);
             } else {
                 result = leaf.position;
             }
@@ -744,7 +810,7 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
                     current = position_child(frame.source, next,host.positions);
                     break;
                 }
-                result = host.make_position(frame.shape, absent, absent, frame.partial);
+                result = make_position(frame.shape, absent, absent, frame.partial,host);
             } else if (frame.child == 0u64) {
                 unsafe_position<DatasetFrame>(top).partial = result;
                 unsafe_position<DatasetFrame>(top).child = 1u64;
@@ -762,7 +828,7 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
                 } else if (choice == 1) {
                     cleanup.position(left);
                 } else {
-                    result = host.make_position(frame.shape, left, right, absent);
+                    result = make_position(frame.shape, left, right, absent,host);
                 }
             }
             depth -= 1u64;
@@ -777,7 +843,7 @@ extern "C" address dataset_position(address value, PositionIndex selected, Host 
     DatasetPositionCleanup cleanup) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
-    requires nonzero(host.make_position) requires nonzero(host.clone_position)
+    requires nonzero(host.transfer) requires nonzero(host.clone_position)
     requires nonzero(cleanup.position) requires nonzero(cleanup.vector) {
     let mapping = DatasetPositionMapping(address_of(selected), 0u64, false, selected.kind != 0,
         c_function(dataset_element_leaf));
@@ -788,7 +854,7 @@ extern "C" address dataset_output_position(address value, DatasetOutputMapping o
     DatasetPositionCleanup cleanup) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
-    requires nonzero(host.make_position) requires nonzero(host.clone_position)
+    requires nonzero(host.transfer) requires nonzero(host.clone_position)
     requires nonzero(cleanup.position) requires nonzero(cleanup.vector)
     requires nonzero(output.field) {
     let mapping = DatasetPositionMapping(output.context, output.scope, true, true, output.field);
@@ -970,7 +1036,7 @@ extern "C" void loop_field_initialization(address context, address output, usize
     requires nonzero(host.drop_iterator)
     requires nonzero(host.fresh_vector)
     requires nonzero(host.push_vector)
-    requires nonzero(host.make_position)
+    requires nonzero(host.transfer)
     requires nonzero(host.clone_position)
     requires nonzero(exit.row)
     requires nonzero(exit.edge)
@@ -1129,14 +1195,14 @@ address output_position_writes(address value, SharedPositionSpan writes, OutputI
     return covered;
 }
 
-address initialized_output(Host host) on cpu requires nonzero(host.make_position) {
+address initialized_output(Host host) on cpu requires nonzero(host.transfer) {
     let shape = PositionNode(0,0u64,0u64,0u64,absent_index(),address(),0u64);
-    return host.make_position(shape,address(),address(),address());
+    return make_position(shape,address(),address(),address(),host);
 }
 
 address revoke_output_position(address value, SharedPositionSpan writes, OutputInitializationHost host) on cpu
     requires nonzero(host.positions.equal)
-    requires nonzero(host.positions.make_position) requires nonzero(host.positions.clone_position)
+    requires nonzero(host.positions.transfer) requires nonzero(host.positions.clone_position)
     requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
     requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
     requires nonzero(host.presence.negate) requires nonzero(host.presence.release)
@@ -1191,7 +1257,7 @@ address revoke_output_position(address value, SharedPositionSpan writes, OutputI
 extern "C" void forget_output_initialization(address previous, SharedPositionSpan writes, OutputInitializationHost host) on cpu
     requires nonzero(host.positions.equal) requires nonzero(host.positions.iterate)
     requires nonzero(host.positions.next) requires nonzero(host.positions.drop_iterator)
-    requires nonzero(host.positions.make_position) requires nonzero(host.positions.clone_position)
+    requires nonzero(host.positions.transfer) requires nonzero(host.positions.clone_position)
     requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
     requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
     requires nonzero(host.presence.negate) requires nonzero(host.presence.release)
