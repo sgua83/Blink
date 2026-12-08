@@ -3,6 +3,7 @@ extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
+extern "C" i32 memcmp(address left,address right,u64 bytes) on cpu from "ucrtbase.dll";
 extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
 address name_allocation(address rows) on cpu {
@@ -63,7 +64,8 @@ u8 byte_at(NameBytes value,u64 at) on cpu {return unsafe_position<u8>(unsafe_add
 extern "C" NameBytes name_at(address rows,u64 index) on cpu {return unsafe_position<NameBytes>(row_at<NameBytes>(rows,index));}
 bool equal(NameBytes a,NameBytes b) on cpu {
     if(a.length!=b.length){return false;}
-    u64 at=0u64;while(at<a.length){if(byte_at(a,at)!=byte_at(b,at)){return false;}at+=1u64;}return true;
+    if(a.bytes==b.bytes||a.length==0u64){return true;}
+    return memcmp(a.bytes,b.bytes,a.length)==i32(0);
 }
 u64 qualification_separator(NameBytes name) on cpu {
     u64 at=1u64;
@@ -96,6 +98,23 @@ void sift_rows<T>(address rows, u64 start, u64 count, address context,
 
 void sort_rows<T>(address rows, u64 count, address context,
     cfn<bool,address,address,address> less) on cpu requires nonzero(less) {
+    if (count <= 1u64) { return; }
+    if (count <= 24u64) {
+        u64 i = 1u64;
+        while (i < count) {
+            T value = unsafe_position<T>(row_at<T>(rows, i));
+            u64 j = i;
+            while (j > 0u64) {
+                address prev = row_at<T>(rows, j - 1u64);
+                if (!less(address_of(value), prev, context)) { break; }
+                unsafe_position<T>(row_at<T>(rows, j)) = unsafe_position<T>(prev);
+                j -= 1u64;
+            }
+            unsafe_position<T>(row_at<T>(rows, j)) = value;
+            i += 1u64;
+        }
+        return;
+    }
     u64 root = count / 2u64;
     while (root != 0u64) {
         root -= 1u64;
@@ -113,13 +132,10 @@ void sort_rows<T>(address rows, u64 count, address context,
 }
 
 i32 compare_name(NameBytes left, NameBytes right) on cpu {
-    u64 at = 0u64;
-    while (at < left.length && at < right.length) {
-        u8 a = byte_at(left, at);
-        u8 b = byte_at(right, at);
-        if (a < b) { return i32(-1); }
-        if (a > b) { return i32(1); }
-        at += 1u64;
+    u64 common = min(left.length, right.length);
+    if (common != 0u64 && left.bytes != right.bytes) {
+        i32 order = memcmp(left.bytes, right.bytes, common);
+        if (order != i32(0)) { return order < i32(0) ? i32(-1) : i32(1); }
     }
     if (left.length < right.length) { return i32(-1); }
     if (left.length > right.length) { return i32(1); }

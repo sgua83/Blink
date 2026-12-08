@@ -220,11 +220,20 @@ bool relevant_pair(Fact a, Fact b) on compute {
 
 struct Scan { bool present; bool conflict; };
 
+u32 fact_name_at(read dataset<Fact> atoms, atomic dataset<Fact> arena, Bag facts, u32 index) on compute {
+    u32 at=facts.start+index;
+    if(facts.raw!=0) { return at<atoms.length ? unsafe_read(atoms,at).name : NONE; }
+    if(at>=arena.length) { return NONE; }
+    return atomic_load(arena[at].name,relaxed);
+}
+
 Scan scan_fact(read dataset<Code> codes, read dataset<Fact> atoms, atomic dataset<Fact> arena,
                Bag existing, Fact candidate) on compute {
     Code x=code_at(codes,candidate.code);
     bool conflict=false;
     for(i in 0..existing.count) {
+        u32 y_name=fact_name_at(atoms,arena,existing,i);
+        if(y_name!=candidate.name && y_name!=candidate.another) { continue; }
         Fact y=fact_at(atoms,arena,existing,i);
         if(fact_equal(candidate,y)) { return Scan(true,false); }
         if(!conflict && relevant_pair(candidate,y)) {
@@ -329,21 +338,61 @@ bool unequal_conflict(read dataset<Code> codes, read dataset<u32> roots,
     if (a==b) { return true; }
     u32 left=0;
     u32 right=0;
+    array<u64,4> a_lo=array<u64,4>(0u64,0u64,0u64,0u64);
+    array<u64,4> a_hi=array<u64,4>(u64(4294967295),u64(4294967295),18446744073709551615u64,18446744073709551615u64);
+    array<u64,4> b_lo=array<u64,4>(0u64,0u64,0u64,0u64);
+    array<u64,4> b_hi=array<u64,4>(u64(4294967295),u64(4294967295),18446744073709551615u64,18446744073709551615u64);
     for(i in 0..facts.count) {
         Fact fact=fact_at(atoms,arena,facts,i);
         Code code=code_at(codes,fact.code);
-        if(code.kind!=5 && code.kind!=8) { continue; }
+        if(code.kind!=2 && code.kind!=3 && code.kind!=4 && code.kind!=5 && code.kind!=8) { continue; }
         u32 name=representative(roots,work,c,fact.name);
-        u32 flag=code.kind==8 ? 4 : 1<<code.flag;
-        if(name==a) { left|=flag; }
-        if(name==b) { right|=flag; }
+        if(name!=a && name!=b) { continue; }
+        if(code.kind==5 || code.kind==8) {
+            u32 flag=code.kind==8 ? 4 : 1<<code.flag;
+            if(name==a) { left|=flag; }
+            if(name==b) { right|=flag; }
+        }
+        if(code.kind==8) {
+            if(name==a) {
+                a_lo[0]=max(a_lo[0],0u64); a_hi[0]=min(a_hi[0],0u64);
+                a_lo[1]=max(a_lo[1],2147483648u64); a_hi[1]=min(a_hi[1],2147483648u64);
+                a_lo[2]=max(a_lo[2],0u64); a_hi[2]=min(a_hi[2],0u64);
+                a_lo[3]=max(a_lo[3],9223372036854775808u64); a_hi[3]=min(a_hi[3],9223372036854775808u64);
+            } else {
+                b_lo[0]=max(b_lo[0],0u64); b_hi[0]=min(b_hi[0],0u64);
+                b_lo[1]=max(b_lo[1],2147483648u64); b_hi[1]=min(b_hi[1],2147483648u64);
+                b_lo[2]=max(b_lo[2],0u64); b_hi[2]=min(b_hi[2],0u64);
+                b_lo[3]=max(b_lo[3],9223372036854775808u64); b_hi[3]=min(b_hi[3],9223372036854775808u64);
+            }
+        } else if(code.kind==4) {
+            if(name==a) {
+                a_lo[0]=max(a_lo[0],1u64);
+                a_lo[2]=max(a_lo[2],1u64);
+            } else {
+                b_lo[0]=max(b_lo[0],1u64);
+                b_lo[2]=max(b_lo[2],1u64);
+            }
+        } else if(code.kind==2 || code.kind==3) {
+            u64 v=bits(code);
+            if(code.scalar==1) {
+                if(name==a) { if(code.kind==2) { a_lo[0]=max(a_lo[0],v); } else { a_hi[0]=min(a_hi[0],v); } }
+                else { if(code.kind==2) { b_lo[0]=max(b_lo[0],v); } else { b_hi[0]=min(b_hi[0],v); } }
+            } else if(code.scalar==2) {
+                if(name==a) { if(code.kind==2) { a_lo[1]=max(a_lo[1],v); } else { a_hi[1]=min(a_hi[1],v); } }
+                else { if(code.kind==2) { b_lo[1]=max(b_lo[1],v); } else { b_hi[1]=min(b_hi[1],v); } }
+            } else if(code.scalar==4) {
+                if(name==a) { if(code.kind==2) { a_lo[2]=max(a_lo[2],v); } else { a_hi[2]=min(a_hi[2],v); } }
+                else { if(code.kind==2) { b_lo[2]=max(b_lo[2],v); } else { b_hi[2]=min(b_hi[2],v); } }
+            } else if(code.scalar==5) {
+                if(name==a) { if(code.kind==2) { a_lo[3]=max(a_lo[3],v); } else { a_hi[3]=min(a_hi[3],v); } }
+                else { if(code.kind==2) { b_lo[3]=max(b_lo[3],v); } else { b_hi[3]=min(b_hi[3],v); } }
+            }
+        }
     }
     if((left&right)!=0) { return true; }
     for(p in 0..4) {
-        u32 type_index=p<2 ? p+1 : p+2;
-        Limits x=internal_bounds(codes,roots,work,atoms,arena,c,facts,a,type_index);
-        Limits y=internal_bounds(codes,roots,work,atoms,arena,c,facts,b,type_index);
-        if(x.low==x.high && y.low==y.high && x.low==y.low) { return true; }
+        if(a_lo[p]==a_hi[p] && b_lo[p]==b_hi[p] && a_lo[p]==b_lo[p]) { return true; }
     }
     return false;
 }
@@ -356,6 +405,7 @@ bool internally_inconsistent(read dataset<Code> codes, read dataset<u32> roots,
         Code code=code_at(codes,original.code);
         if(code.kind==1 || code.kind==0) { continue; }
         Fact a=canonical(roots,work,c,original,code);
+        bool bound_zero=false;
         if(code.kind==6) {
             if(code.flag!=0 && a.name==a.another) { return true; }
             Limits lhs=internal_bounds(codes,roots,work,atoms,arena,c,facts,a.name,code.scalar);
@@ -366,18 +416,25 @@ bool internally_inconsistent(read dataset<Code> codes, read dataset<u32> roots,
         } else if(code.kind==2 || code.kind==3) {
             Limits bound=internal_bounds(codes,roots,work,atoms,arena,c,facts,a.name,code.scalar);
             if(bound.low>bound.high) { return true; }
+            bound_zero=bound.low==bound.high && bound.low==bias(code.scalar);
         }
+        u32 checked_scalars=0;
         for(j in 0..i) {
             Fact item=fact_at(atoms,arena,facts,j);
             Code y=code_at(codes,item.code);
             if(y.kind==1 || y.kind==0) { continue; }
-            if(pair_conflict(a,code,canonical(roots,work,c,item,y),y)) { return true; }
-            if((code.kind==4 && (y.kind==2 || y.kind==3)) || (y.kind==4 && (code.kind==2 || code.kind==3))) {
-                Fact b=canonical(roots,work,c,item,y);
-                if(a.name==b.name) {
-                    u32 scalar=code.kind==4 ? y.scalar : code.scalar;
-                    Limits bound=internal_bounds(codes,roots,work,atoms,arena,c,facts,a.name,scalar);
-                    if(bound.low==bound.high && bound.low==bias(scalar)) { return true; }
+            Fact b=canonical(roots,work,c,item,y);
+            if(pair_conflict(a,code,b,y)) { return true; }
+            if(a.name==b.name) {
+                if(y.kind==4 && (code.kind==2 || code.kind==3)) {
+                    if(bound_zero) { return true; }
+                } else if(code.kind==4 && (y.kind==2 || y.kind==3)) {
+                    u32 bit=y.scalar<32 ? (1<<y.scalar) : 0;
+                    if(bit==0 || (checked_scalars&bit)==0) {
+                        checked_scalars|=bit;
+                        Limits bound=internal_bounds(codes,roots,work,atoms,arena,c,facts,a.name,y.scalar);
+                        if(bound.low==bound.high && bound.low==bias(y.scalar)) { return true; }
+                    }
                 }
             }
         }
