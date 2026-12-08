@@ -11,6 +11,8 @@ struct DeviceReadback {
  u32 count;
  u32 levels;
  u32 rows;
+ u32 combined;
+ u32 last_level;
 };
 struct DeviceReadbackValue { address rows; u32 count; u32 status; };
 extern "C" DeviceReadback plan_device_readback(DevicePackedBatch batch) on cpu;

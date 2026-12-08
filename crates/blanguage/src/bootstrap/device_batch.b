@@ -4,6 +4,7 @@ import bootstrap.names;
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address storage) on cpu from "KERNEL32.dll";
+extern "C" void RtlMoveMemory(address destination,address source,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct DeviceRepresentatives { u64 topology; u64 codes; u64 roots; u64 query; };
@@ -19,13 +20,25 @@ i32 compare_device_words(DeviceWords a,DeviceWords b) on cpu {
  if(a.words<b.words){return i32(-1);}
  if(a.words>b.words){return i32(1);}
  if(a.data==b.data){return i32(0);}
- u64 index_next_21=0u64;
- let index_end_21=a.words;
- while(index_next_21<index_end_21){
-  let index=index_next_21;
-  index_next_21+=1u64;
-  u32 left=device_table_row<u32>(a.data,index);
-  u32 right=device_table_row<u32>(b.data,index);
+ u64 pairs=a.words/2u64;
+ u64 pair=0u64;
+ while(pair<pairs){
+  u64 lw=device_table_row<u64>(a.data,pair);
+  u64 rw=device_table_row<u64>(b.data,pair);
+  if(lw!=rw){
+   u32 l0=u32(lw);
+   u32 r0=u32(rw);
+   if(l0!=r0){return l0<r0 ? i32(-1) : i32(1);}
+   u32 l1=u32(lw>>32u64);
+   u32 r1=u32(rw>>32u64);
+   return l1<r1 ? i32(-1) : i32(1);
+  }
+  pair+=1u64;
+ }
+ if((a.words&1u64)!=0u64){
+  u64 last=pairs*2u64;
+  u32 left=device_table_row<u32>(a.data,last);
+  u32 right=device_table_row<u32>(b.data,last);
   if(left<right){return i32(-1);}
   if(left>right){return i32(1);}
  }
@@ -98,6 +111,12 @@ void order_device_requests(DeviceIdentityOrder order,address scratch,u64 count) 
  }
 }
 void identify_device_queries(address requests,address representatives,u64 count,address scratch) on cpu {
+ if(count<=1u64){
+  if(count==1u64){
+   unsafe_position<DeviceRepresentatives>(representatives)=DeviceRepresentatives(0u64,0u64,0u64,0u64);
+  }
+  return;
+ }
  order_device_requests(DeviceIdentityOrder(requests,representatives,1),scratch,count);
  order_device_requests(DeviceIdentityOrder(requests,representatives,2),scratch,count);
  order_device_requests(DeviceIdentityOrder(requests,representatives,0),scratch,count);
@@ -283,12 +302,8 @@ address device_batch_address(address allocation,u64 bytes) on cpu {
  return unsafe_address(address_bits(allocation)+bytes);
 }
 void write_device_words(address output,u64 begin,DeviceWords source) on cpu {
- u64 index_next_249=0u64;
- let index_end_249=source.words;
- while(index_next_249<index_end_249){
-  let index=index_next_249;
-  index_next_249+=1u64;
-  unsafe_position<u32>(device_table_entry<u32>(output,begin+index))=device_table_row<u32>(source.data,index);
+ if(source.words!=0u64){
+  RtlMoveMemory(device_table_entry<u32>(output,begin),source.data,source.words*4u64);
  }
 }
 DevicePackedBatch allocate_device_batch(DeviceBatchSize size) on cpu {

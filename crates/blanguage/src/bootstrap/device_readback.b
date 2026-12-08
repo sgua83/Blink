@@ -38,11 +38,13 @@ extern "C" DeviceReadback plan_device_readback(DevicePackedBatch batch) on cpu {
  u64 order_bytes=batch.outputs*size_of<u32>();
  u64 plans=batch.input[5].words/7u64;
  u64 slots_bytes=plans*size_of<u32>();
- address allocation=HeapAlloc(GetProcessHeap(),8,outputs_bytes+layers_bytes+order_bytes+slots_bytes);
+ u64 offsets_bytes=(u64(levels)+1u64)*size_of<u32>();
+ address allocation=HeapAlloc(GetProcessHeap(),8,outputs_bytes+layers_bytes+order_bytes+slots_bytes+offsets_bytes);
  if(allocation==address()){abort();}
  address layers=unsafe_address(address_bits(allocation)+outputs_bytes);
  address order=unsafe_address(address_bits(layers)+layers_bytes);
  address slots=unsafe_address(address_bits(order)+order_bytes);
+ address offsets=unsafe_address(address_bits(slots)+slots_bytes);
  u64 cursor46=0u64;
  let limit46=plans;
  while(cursor46<limit46){
@@ -59,6 +61,41 @@ extern "C" DeviceReadback plan_device_readback(DevicePackedBatch batch) on cpu {
   unsafe_position<DeviceOutput>(readback_entry<DeviceOutput>(allocation,index))=output;
   unsafe_position<DeviceReadbackLayer>(readback_entry<DeviceReadbackLayer>(layers,u64(output.level))).count+=1;
  }
+ u64 total_rows=0u64;
+ u32 max_rows=0;
+ u32 last_level=0;
+ u64 level_cursor=1u64;
+ while(level_cursor<=u64(levels)){
+  let slot=readback_entry<DeviceReadbackLayer>(layers,level_cursor);
+  u32 rows=unsafe_position<DeviceReadbackLayer>(slot).rows;
+  total_rows+=u64(rows);
+  max_rows=max(max_rows,rows);
+  if(unsafe_position<DeviceReadbackLayer>(slot).count!=0){last_level=u32(level_cursor);}
+  level_cursor+=1u64;
+ }
+ u32 combined=u32(total_rows<=4294967295u64);
+ u32 bound=max_rows;
+ if(combined!=0){
+  u32 running=0;
+  level_cursor=1u64;
+  while(level_cursor<=u64(levels)){
+   unsafe_position<u32>(readback_entry<u32>(offsets,level_cursor))=running;
+   running+=unsafe_position<DeviceReadbackLayer>(readback_entry<DeviceReadbackLayer>(layers,level_cursor)).rows;
+   level_cursor+=1u64;
+  }
+  u64 out_cursor=0u64;
+  while(out_cursor<batch.outputs){
+   let entry=readback_entry<DeviceOutput>(allocation,out_cursor);
+   u32 level=unsafe_position<DeviceOutput>(entry).level;
+   if(level!=0){
+    u32 shift=unsafe_position<u32>(readback_entry<u32>(offsets,u64(level)));
+    unsafe_position<DeviceOutput>(entry).begin+=shift;
+    unsafe_position<DeviceOutput>(entry).end+=shift;
+   }
+   out_cursor+=1u64;
+  }
+  bound=u32(total_rows);
+ }
  u64 cursor54=0u64;
  let limit54=plans;
  while(cursor54<limit54){
@@ -70,7 +107,6 @@ extern "C" DeviceReadback plan_device_readback(DevicePackedBatch batch) on cpu {
    unsafe_position<DeviceOutput>(readback_entry<DeviceOutput>(allocation,u64(output))).begin;
  }
  u32 next=0;
- u32 bound=0;
  u64 cursor62=0u64;
  let limit62=u64(levels)+1u64;
  while(cursor62<limit62){
@@ -80,7 +116,6 @@ extern "C" DeviceReadback plan_device_readback(DevicePackedBatch batch) on cpu {
   unsafe_position<DeviceReadbackLayer>(slot).begin=next;
   next+=unsafe_position<DeviceReadbackLayer>(slot).count;
   unsafe_position<DeviceReadbackLayer>(slot).count=0;
-  bound=max(bound,unsafe_position<DeviceReadbackLayer>(slot).rows);
  }
  u64 cursor69=0u64;
  let limit69=batch.outputs;
@@ -94,7 +129,7 @@ extern "C" DeviceReadback plan_device_readback(DevicePackedBatch batch) on cpu {
   unsafe_position<u32>(readback_entry<u32>(order,place))=u32(index);
   unsafe_position<DeviceReadbackLayer>(layer).count+=1;
  }
- return DeviceReadback(allocation,allocation,layers,order,u32(batch.outputs),levels,bound);
+ return DeviceReadback(allocation,allocation,layers,order,u32(batch.outputs),levels,bound,combined,last_level);
 }
 extern "C" void release_device_readback(DeviceReadback layout) on cpu {
  HeapFree(GetProcessHeap(),0,layout.allocation);

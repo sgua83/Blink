@@ -35,7 +35,7 @@ u32 execute_device_layers(DevicePackedBatch batch,DeviceDispatchSettings setting
  requires nonzero(host.prepare) requires nonzero(host.submit)
  requires nonzero(host.download) requires nonzero(host.publish) {
  let immediate=dispatch_value<DeviceReadbackLayer>(layout.layers,0u64);
- if(layout.levels==0){
+ if(layout.levels==0 || layout.last_level==0){
   return publish_device_layer(layout,immediate,address(),context,host.publish);
  }
  let side=device_layer_sides(batch,settings.lanes);
@@ -45,9 +45,29 @@ u32 execute_device_layers(DevicePackedBatch batch,DeviceDispatchSettings setting
  status=publish_device_layer(layout,immediate,address(),context,host.publish);
  if(status!=0){return status;}
 
- u32 level=1;
  u32 finished=0;
- while(level<=layout.levels){
+ if(layout.combined!=0){
+  while(finished<layout.last_level){
+   let steps=min(layout.last_level-finished,settings.steps);
+   status=host.submit(context,steps);
+   if(status!=0){return status;}
+   finished+=steps;
+  }
+  let data=host.download(context,layout.rows);
+  if(data.failed!=0){return data.failed;}
+  u32 level=1;
+  while(level<=layout.last_level){
+   let layer=dispatch_value<DeviceReadbackLayer>(layout.layers,u64(level));
+   if(layer.count!=0){
+    status=publish_device_layer(layout,layer,data.words,context,host.publish);
+    if(status!=0){return status;}
+   }
+   level+=1;
+  }
+  return 0;
+ }
+ u32 level=1;
+ while(level<=layout.last_level){
   let layer=dispatch_value<DeviceReadbackLayer>(layout.layers,u64(level));
   if(layer.count!=0){
    while(finished<level){

@@ -75,7 +75,16 @@ u32 parse_device_grant(address text,GrantField specification,inout DeviceGrant g
  }
  return 0;
 }
+bool is_none_grant(address text,u64 length) on cpu {
+ return length==4u64 && grant_character(text,0u64)==110 && grant_character(text,1u64)==111
+  && grant_character(text,2u64)==110 && grant_character(text,3u64)==101;
+}
 extern "C" DeviceGrantList parse_device_grants(address text,u64 length) on cpu {
+ if(is_none_grant(text,length)){
+  address empty=HeapAlloc(GetProcessHeap(),8,1u64);
+  if(empty==address()){abort();}
+  return DeviceGrantList(empty,0u64,0);
+ }
  u64 count=1u64;
  u64 cursor=0u64;
  while(cursor<length){
@@ -90,7 +99,7 @@ extern "C" DeviceGrantList parse_device_grants(address text,u64 length) on cpu {
   u64 start=cursor;
   while(cursor<length&&grant_character(text,cursor)!=44){cursor+=1u64;}
   address placed=unsafe_address(address_bits(grants)+index*size_of<DeviceGrant>());
-  unsafe_position<DeviceGrant>(placed).lanes=1;
+  unsafe_position<DeviceGrant>(placed).lanes=16;
   u32 error=parse_device_grant(text,GrantField(start,cursor),unsafe_position<DeviceGrant>(placed));
   if(error!=0){
    HeapFree(GetProcessHeap(),0,grants);

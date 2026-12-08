@@ -191,31 +191,41 @@ array<bool,2> shared_device_graph_tables(address selected,u64 count,DeviceReadyG
 // Peer capacity and measured availability are captured once by the original device owner.
 DeviceSelection select_ready_device_work(inout DevicePending pending,DeviceCapacity capacity,
  DeviceService service,address peers,address timing,u64 peer_count,address selected) on cpu {
- DeviceLoad backlog=ready_device_work(pending,capacity);
- u64 share=device_work_share(backlog,service,timing,peer_count);
+ u64 share=0u64;
+ if(peer_count!=0u64){
+  DeviceLoad backlog=ready_device_work(pending,capacity);
+  share=device_work_share(backlog,service,timing,peer_count);
+ }
  let tables=array<u64,5>(0u64,0u64,0u64,0u64,0u64);
  let memory=array<u64,4>(0u64,0u64,0u64,0u64);
  DeviceWorkExtent extent=DeviceWorkExtent(tables,memory,0u64,0u64,0u64,0u64,0u64);
  DeviceLoad assigned=DeviceLoad(0u64,0u64);
  u64 bytes=0u64;
  u64 chosen=0u64;
- for(pass in 0..2){
-  bool exclusive=pass==0;
+ u64 passes=peer_count==0u64 ? 1u64 : 2u64;
+ u64 pass=0u64;
+ while(pass<passes){
+  bool exclusive=pass==0u64;
+  pass+=1u64;
   u64 available=pending.count;
   u64 cursor181=0u64;
- let limit181=available;
- while(cursor181<limit181){
-  let at=cursor181;
-  cursor181+=1u64;
+  while(cursor181<available){
+   cursor181+=1u64;
    if(!exclusive&&assigned.jobs>=share){break;}
    let graph=take_ready_device_graph(pending);
-   bool elsewhere=peer_admits_device_graph(peers,peer_count,graph);
+   if(peer_count!=0u64){
+    bool elsewhere=peer_admits_device_graph(peers,peer_count,graph);
+    if(elsewhere==exclusive){
+     return_ready_device_graph(pending,graph);
+     continue;
+    }
+   }
    let shared=shared_device_graph_tables(selected,chosen,graph);
    u64 reuse=0u64;
    if(shared[0]){reuse+=64u64*graph.extent.tables[3];}
    if(shared[1]){reuse+=8u64*graph.extent.tables[4];}
    u64 estimate=device_dispatch_bytes(graph.extent,device_input_strides(),capacity.lanes)-reuse;
-   if(elsewhere!=exclusive && estimate<=capacity.bytes-bytes &&
+   if(estimate<=capacity.bytes-bytes &&
        include_device_work(extent,graph.extent,shared[0],shared[1],capacity.lanes)){
     unsafe_position<DeviceReadyGraph>(device_table_entry<DeviceReadyGraph>(selected,chosen))=graph;
     chosen+=1u64;
@@ -240,6 +250,8 @@ struct DevicePhase {
  DeviceService service;
  DeviceLoad work;
  u64 start;
+ address timings;
+ address peers;
  u32 phase;
 };
 struct DevicePool {
@@ -301,12 +313,19 @@ extern "C" address create_device_pool(address ceilings,u64 count) on cpu {
  unsafe_position<DevicePool>(pool).devices=devices;
  unsafe_position<DevicePool>(pool).count=count;
  unsafe_position<DevicePool>(pool).frequency=frequency;
+ u64 peer_stride=count*(size_of<DevicePeer>()+size_of<DeviceCapacity>());
+ address scratch=peer_stride!=0u64 ? device_heap(count*peer_stride,0) : address();
  u64 index=0u64;
  while(index<count){
   let capacity=device_table_row<DeviceCapacity>(ceilings,index);
   let cell=pool_device(pool,index);
   unsafe_position<DevicePhase>(cell).ceiling=capacity;
   unsafe_position<DevicePhase>(cell).capacity=capacity;
+  if(scratch!=address()){
+   address base=unsafe_address(address_bits(scratch)+index*peer_stride);
+   unsafe_position<DevicePhase>(cell).timings=base;
+   unsafe_position<DevicePhase>(cell).peers=unsafe_address(address_bits(base)+count*size_of<DevicePeer>());
+  }
   index+=1u64;
  }
  return pool;
@@ -419,11 +438,10 @@ void finish_unadmitted_work(address pool,address pending,cfn<void,address,u32,ad
  }
 }
 extern "C" DeviceClaim claim_device_work(address pool,u64 index,u64 bytes,cfn<void,address,u32,address> finish) on cpu requires nonzero(finish) {
- let device_count=unsafe_position<DevicePool>(pool).count;
- let timings=device_heap(device_count*(size_of<DevicePeer>()+size_of<DeviceCapacity>()),0);
- let peers=unsafe_address(address_bits(timings)+device_count*size_of<DevicePeer>());
  let lock=device_pool_lock(pool);
  let cell=pool_device(pool,index);
+ let timings=unsafe_position<DevicePhase>(cell).timings;
+ let peers=unsafe_position<DevicePhase>(cell).peers;
  let pending=address_of(unsafe_position<DevicePool>(pool).pending);
  AcquireSRWLockExclusive(lock);
  let ceiling=unsafe_position<DevicePhase>(cell).ceiling;
@@ -455,7 +473,6 @@ extern "C" DeviceClaim claim_device_work(address pool,u64 index,u64 bytes,cfn<vo
   wait_device_pool(pool);
  }
  ReleaseSRWLockExclusive(lock);
- HeapFree(GetProcessHeap(),0,timings);
  return claim;
 }
 extern "C" void complete_device_work(address pool,u64 index,DeviceLoad load,f64 elapsed) on cpu {
@@ -494,6 +511,10 @@ extern "C" void release_device_pool(address pool,cfn<void,address> release) on c
  let state=unsafe_position<DevicePool>(pool);
  if(state.error!=address()){release(state.error);}
  if(state.pending.rows!=address()){HeapFree(GetProcessHeap(),0,state.pending.rows);}
+ if(state.count!=0u64){
+  address scratch=unsafe_position<DevicePhase>(pool_device(pool,0u64)).timings;
+  if(scratch!=address()){HeapFree(GetProcessHeap(),0,scratch);}
+ }
  HeapFree(GetProcessHeap(),0,state.devices);
  HeapFree(GetProcessHeap(),0,pool);
 }
