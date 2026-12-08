@@ -41,11 +41,35 @@ extern "C" BindingCursor arguments_start(Slice arguments) on cpu {
     return BindingCursor(0u64,arguments,0u64,1,1);
 }
 
+void append_literal(address context,u32 value,BindingHost host) on cpu
+    requires nonzero(host.append_argument) {
+    address shape=at(host.argument,host.layout.argument_payload);
+    unsafe_position<u32>(host.argument)=1;
+    unsafe_position<u32>(shape)=0;
+    unsafe_position<u32>(at(shape,host.layout.shape_payload))=value;
+    host.append_argument(context,host.argument);
+}
+
+void append_bound_type(address context,BindingHost host) on cpu
+    requires nonzero(host.take_child) requires nonzero(host.append_argument) {
+    unsafe_position<u32>(host.argument)=0;
+    host.take_child(context,at(host.argument,host.layout.argument_payload));
+    host.append_argument(context,host.argument);
+}
+
+void write_type_shape(address result,TypeNode ty,Optional<u32> shape,BindingHost host) on cpu
+    requires nonzero(host.put_count) {
+    unsafe_position<u8>(at(result,host.layout.dataset))=u8(ty.dataset!=0);
+    unsafe_position<u8>(at(result,host.layout.view))=u8(ty.view!=0);
+    unsafe_position<u8>(at(result,host.layout.tile))=u8(ty.tile!=0);
+    host.put_count(at(result,host.layout.count),shape);
+}
+
 extern "C" BindingRequest bind_source(address context,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.check) requires nonzero(host.append_value)
-    requires nonzero(host.begin_contracts) requires nonzero(host.append_predicate) requires nonzero(host.construct)
-    requires nonzero(host.clone_actual) requires nonzero(host.wrap)
-    requires nonzero(host.current) requires nonzero(host.descend) requires nonzero(host.append_child) {
+    requires nonzero(host.reserve) requires nonzero(host.check) requires nonzero(host.append_argument)
+    requires nonzero(host.begin_contracts) requires nonzero(host.append_predicate) requires nonzero(host.construct_fields)
+    requires nonzero(host.clone_actual) requires nonzero(host.put_count)
+    requires nonzero(host.current) requires nonzero(host.descend) requires nonzero(host.take_child) {
     while(true) {
         BindingSlot frame=host.current(context);
         BindingCursor cursor=unsafe_position<BindingCursor>(frame.cursor);
@@ -54,7 +78,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
             cursor.stage=1;
         }
         if(cursor.stage==2) {
-            host.append_value(context,resolved);
+            append_literal(context,resolved,host);
             cursor.index+=1u64;
             cursor.stage=1;
         }
@@ -68,7 +92,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
                     if(ty.arguments.count==0u64&&ty.dataset==0&&ty.view==0&&ty.tile==0) {
                         Optional<u32> bound=bound_value(bindings,binding_text(storage,ty.name));
                         if(bound.present!=0) {
-                            host.append_value(context,bound.value);
+                            append_literal(context,bound.value,host);
                             cursor.index+=1u64;
                             continue;
                         }
@@ -89,7 +113,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
                         unsafe_position<BindingCursor>(frame.cursor)=cursor;
                         return BindingRequest(1,reference.offset);
                     }
-                    host.append_value(context,literal.value);
+                    append_literal(context,literal.value,host);
                     cursor.index+=1u64;
                 }
             }
@@ -112,8 +136,11 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
         }
 
         address bound=bound_type(bindings,binding_text(storage,ty.name));
-        if(address_bits(bound)!=0u64) {
-            host.clone_actual(context,bound);
+        if(bound!=address()) {
+            host.clone_actual(frame.result,bound);
+            if(ty.dataset!=0||ty.view!=0||ty.tile!=0) {
+                write_type_shape(frame.result,ty,shape,host);
+            }
         } else {
             if(ty.contracts.present!=0) {
                 host.begin_contracts(context,ty.contracts.value.count);
@@ -125,13 +152,12 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
                     index+=1u64;
                 }
             }
-            host.construct(context,ty.name,ty.canonical,shape,ty.contracts.present);
-        }
-        if(ty.dataset!=0||ty.view!=0||ty.tile!=0) {
-            host.wrap(context,ty.dataset,ty.view,ty.tile,shape);
+            host.construct_fields(context,frame.result,ty.name,ty.contracts.present);
+            unsafe_position<u8>(at(frame.result,host.layout.canonical))=u8(ty.canonical!=0);
+            write_type_shape(frame.result,ty,shape,host);
         }
         if(frame.depth==1u64) { return BindingRequest(0,0u64); }
-        host.append_child(context);
+        append_bound_type(context,host);
     }
 }
 

@@ -1,4 +1,6 @@
 module bootstrap.generic_instance;
+import bootstrap.generic_bindings;
+extern "C" never abort() on cpu from "ucrtbase.dll";
 
 address at(address data,u64 offset) on cpu { return unsafe_address(address_bits(data)+offset); }
 T row<T>(StorageView storage,u64 offset) on cpu { return unsafe_position<T>(at(storage.nodes,offset)); }
@@ -369,28 +371,36 @@ extern "C" Need walk_specialization(inout SpecializeCursor root,Host host,addres
     }
 }
 
-extern "C" InstanceChecks bind_instance(SignatureNode function,u32 tracking,u64 type_count,u64 value_count,
+extern "C" InstanceChecks bind_instance(SignatureNode function,u32 tracking,InstanceProduct product,
     InstanceHost host,address context) on cpu
     requires nonzero(host.implementation) requires nonzero(host.external)
-    requires nonzero(host.name) requires nonzero(host.type_argument) requires nonzero(host.value_argument)
-    requires nonzero(host.constant) requires nonzero(host.nonzero_error) requires nonzero(host.uses) {
+    requires nonzero(product.key.type_name) requires nonzero(host.append)
+    requires nonzero(host.take_type) requires nonzero(host.release_type)
+    requires nonzero(host.nonzero_error) requires nonzero(host.uses) {
     FunctionNode declaration=row<FunctionNode>(function.storage,function.offset);
     if(tracking!=0){
         if(declaration.kind!=2&&declaration.body.present!=0){host.implementation(context);}
         if(declaration.external.present!=0){host.external(context);}
     }
-    if(declaration.types.count==0u64&&declaration.values.count==0u64){return InstanceChecks::None;}
+    if(declaration.types.count==0u64&&declaration.values.count==0u64){
+        host.append(product.name,product.key.base);
+        return InstanceChecks::None;
+    }
 
-    host.name(context);
+    emit_key(product.key,product.name,host.append);
     u64 index=0u64;
-    while(index<smaller(declaration.types.count,type_count)){
+    while(index<smaller(declaration.types.count,product.key.type_count)){
         TypeParameterNode parameter=row<TypeParameterNode>(function.storage,item(function.storage,declaration.types,index));
-        host.type_argument(context,text(function.storage,parameter.name));index+=1u64;
+        BoundArgument actual=host.take_type(context);
+        if(!bind_type(product.bindings,text(function.storage,parameter.name),actual.value,actual.wrapped,host.release_type)){abort();}
+        index+=1u64;
     }
     index=0u64;
-    while(index<smaller(declaration.values.count,value_count)){
+    while(index<smaller(declaration.values.count,product.key.value_count)){
         ValueParameterNode parameter=row<ValueParameterNode>(function.storage,item(function.storage,declaration.values,index));
-        host.value_argument(context,text(function.storage,parameter.name),index);index+=1u64;
+        u32 value=unsafe_position<u32>(at(product.key.values,index*4u64));
+        if(!bind_value(product.bindings,text(function.storage,parameter.name),value)){abort();}
+        index+=1u64;
     }
     index=0u64;
     while(index<declaration.contracts.count){
@@ -399,7 +409,7 @@ extern "C" InstanceChecks bind_instance(SignatureNode function,u32 tracking,u64 
             PredicateNode predicate=row<PredicateNode>(function.storage,contract.predicate.offset);
             match(predicate){
                 PredicateNode::Nonzero(value){
-                    NameBytes name=text(function.storage,value);Optional<u32> bound=host.constant(context,name);
+                    NameBytes name=text(function.storage,value);Optional<u32> bound=bound_value(unsafe_position<BindingView>(product.bindings),name);
                     if(bound.present!=0&&bound.value==0){host.nonzero_error(context,index,name);return InstanceChecks::None;}
                 }
                 PredicateNode::Prefix(value){}

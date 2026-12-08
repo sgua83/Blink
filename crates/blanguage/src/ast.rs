@@ -178,6 +178,7 @@ pub struct TypeName {
     pub contracts: Option<Box<Vec<ContractPredicate>>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C, u32)]
 pub enum Shape {
     Literal(u32),
     Constant(String),
@@ -393,6 +394,7 @@ pub struct ValueParameter {
     pub choices: Option<Vec<u32>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C, u32)]
 pub enum GenericArgument {
     Type(TypeName),
     Value(Shape),

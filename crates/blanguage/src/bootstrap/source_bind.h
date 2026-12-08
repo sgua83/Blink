@@ -15,27 +15,33 @@ struct BindingCursor {
     u32 stage;
 };
 struct BindingRequest { u32 kind; u64 reference; };
-struct BindingSlot { address cursor; u64 depth; };
+struct BindingSlot { address cursor; u64 depth; address result; };
+struct BoundTypeLayout {
+    usize canonical; usize dataset; usize view; usize tile; usize count;
+    usize argument_payload; usize shape_payload;
+};
 struct BindingHost {
+    address argument;
+    BoundTypeLayout layout;
     cfn<void,address,u64> reserve;
     cfn<u32,address,TypeRef> check;
-    cfn<void,address,u32> append_value;
+    cfn<void,address,address> append_argument;
     cfn<void,address,u64> begin_contracts;
     cfn<void,address,PredicateRef,u64> append_predicate;
-    cfn<void,address,Text,u32,Optional<u32>,u32> construct;
+    cfn<void,address,address,Text,u32> construct_fields;
     cfn<void,address,address> clone_actual;
-    cfn<void,address,u32,u32,u32,Optional<u32>> wrap;
+    cfn<void,address,Optional<u32>> put_count;
     cfn<BindingSlot,address> current;
     cfn<address,address> descend;
-    cfn<void,address> append_child;
+    cfn<void,address,address> take_child;
 };
 extern "C" BindingCursor type_start(StorageView storage,u64 offset) on cpu;
 extern "C" BindingCursor arguments_start(Slice arguments) on cpu;
 extern "C" BindingRequest bind_source(address context,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.check) requires nonzero(host.append_value)
-    requires nonzero(host.begin_contracts) requires nonzero(host.append_predicate) requires nonzero(host.construct)
-    requires nonzero(host.clone_actual) requires nonzero(host.wrap)
-    requires nonzero(host.current) requires nonzero(host.descend) requires nonzero(host.append_child);
+    requires nonzero(host.reserve) requires nonzero(host.check) requires nonzero(host.append_argument)
+    requires nonzero(host.begin_contracts) requires nonzero(host.append_predicate) requires nonzero(host.construct_fields)
+    requires nonzero(host.clone_actual) requires nonzero(host.put_count)
+    requires nonzero(host.current) requires nonzero(host.descend) requires nonzero(host.take_child);
 
 // parameters is present only for a cfn signature. returned remains a runtime
 // output name only in initialized/cleanup conditions, as in the source contract.

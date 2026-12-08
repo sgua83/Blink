@@ -51,13 +51,14 @@ struct Host {
     cfn<void,address,NameBytes> track_record_name;
 };
 enum InstanceChecks:u32 { None=0; Interface=1; CAbiAndInterface=2; };
+struct BoundArgument { address value; u32 wrapped; };
+struct InstanceProduct { InstanceName key; address name; address bindings; };
 struct InstanceHost {
     cfn<void,address> implementation;
     cfn<void,address> external;
-    cfn<void,address> name;
-    cfn<void,address,NameBytes> type_argument;
-    cfn<void,address,NameBytes,u64> value_argument;
-    cfn<Optional<u32>,address,NameBytes> constant;
+    cfn<BoundArgument,address> take_type;
+    cfn<void,address> release_type;
+    cfn<bool,address,NameBytes> append;
     cfn<void,address,u64,NameBytes> nonzero_error;
     cfn<bool,address> uses;
 };
@@ -95,9 +96,10 @@ extern "C" Need walk_specialization(inout SpecializeCursor root,Host host,addres
     requires nonzero(host.cfn_slot) requires nonzero(host.type_name) requires nonzero(host.track_record_name)
     requires nonzero(stack.current) requires nonzero(stack.push) requires nonzero(stack.pop)
     requires nonzero(names.directory.visible);
-extern "C" InstanceChecks bind_instance(SignatureNode function,u32 tracking,u64 type_count,u64 value_count,
+extern "C" InstanceChecks bind_instance(SignatureNode function,u32 tracking,InstanceProduct product,
     InstanceHost host,address context) on cpu
     requires nonzero(host.implementation) requires nonzero(host.external)
-    requires nonzero(host.name) requires nonzero(host.type_argument) requires nonzero(host.value_argument)
-    requires nonzero(host.constant) requires nonzero(host.nonzero_error) requires nonzero(host.uses);
+    requires nonzero(product.key.type_name) requires nonzero(host.append)
+    requires nonzero(host.take_type) requires nonzero(host.release_type)
+    requires nonzero(host.nonzero_error) requires nonzero(host.uses);
 extern "C" bool is_open(StorageView type_storage,Slice types,StorageView value_storage,Slice values) on cpu;
