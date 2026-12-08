@@ -81,22 +81,20 @@ extern "C" GeometryOutcome geometry_value(GeometryBuiltin builtin,usize count,Ge
     requires nonzero(host.emitter.project_component) requires nonzero(host.emitter.release_value)
     requires nonzero(host.uniform) requires nonzero(host.inputs) requires nonzero(host.cross);
 
-enum FixedIndexScope:u32 { Start=0; Hold=1; Evaluate=2; Release=3; Complete=4; };
-extern "C" FixedIndexScope fixed_index_scope(FixedIndexScope previous, u32 value_borrows, u32 application_element) on cpu;
+extern "C" u32 fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu;
 
 enum FixedProjectionKind:u32 { Components=0; Vector=1; Array=2; };
 struct FixedIndexShape { usize width; u32 place; u32 array; u32 value_uniform; u32 index_uniform; };
 struct FixedProjection { usize first; usize end; FixedProjectionKind kind; u32 valid; u32 uniform; };
+struct FixedIndexValue { u32 present; u32 value; };
 struct FixedIndexHost {
     address context;
-    cfn<u32,address> check_type;
     cfn<u32,address> ensures memory(read) in_bounds;
     cfn<void,address> observe;
-    cfn<usize,address> ensures memory(read) constant;
+    cfn<FixedIndexValue,address> ensures memory(read) constant;
 };
 extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, FixedIndexHost host) on cpu
-    requires nonzero(host.check_type) requires nonzero(host.in_bounds)
-    requires nonzero(host.observe) requires nonzero(host.constant);
+    requires nonzero(host.in_bounds) requires nonzero(host.observe) requires nonzero(host.constant);
 
 struct FixedArrayAddress {
     u32 element_size;
@@ -121,13 +119,8 @@ extern "C" void local_vector_words(address slots, usize count, usize start, addr
     address context, cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word);
 
-struct IndexedOffsetEmitter {
-    address context;
-    cfn<usize,address,u32> constant_word;
-    cfn<usize,address,usize,usize> add;
-};
-extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative, IndexedOffsetEmitter emitter)
-    on cpu requires nonzero(emitter.add);
+extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative,
+    address context,cfn<usize,address,usize,usize> add) on cpu requires nonzero(add);
 
 // The caller keeps the actual component sources alive until this synchronous lowering returns.
 struct ComponentChoice { u32 key; array<usize,2> registers; };
@@ -141,38 +134,24 @@ struct ComponentEmitter {
 extern "C" SelectedComponents select_indexed_components(usize index, usize count, u32 paired, ComponentEmitter emitter) on cpu
     requires nonzero(emitter.choice) requires nonzero(emitter.equal) requires nonzero(emitter.select);
 
-enum IndexedMemoryBase:u32 { Dataset=0; Tile=1; View=2; Application=3; Contiguous=4; External=5; Borrowed=6; Components=7; };
-enum IndexedMemorySource:u32 { Dataset=0; Tile=1; View=2; Application=3; ReferenceView=4; Pointer=5; BorrowedPointer=6; SelectedView=7; };
-struct IndexedMemoryPlan { usize offset; usize reference_index; array<usize,2> registers; u32 byte; IndexedMemorySource source; };
-struct IndexedMemoryEmitter {
-    IndexedOffsetEmitter offset_emitter;
-    cfn<SelectedComponents,address,usize> select;
+struct IndexedReference { array<usize,2> registers; usize zero; };
+struct IndexedReferenceEmitter {
+    ComponentEmitter components;
+    cfn<usize,address,u32> constant_word;
+    cfn<usize,address,usize,usize> add;
 };
-extern "C" IndexedMemoryPlan plan_indexed_memory(IndexedMemoryBase base, usize offset, u32 byte, IndexedMemoryEmitter emitter) on cpu
-    requires nonzero(emitter.offset_emitter.add) requires nonzero(emitter.offset_emitter.constant_word)
-    requires nonzero(emitter.select);
+extern "C" IndexedReference select_indexed_reference(usize index, u32 byte, usize count,
+    IndexedReferenceEmitter emitter) on cpu
+    requires nonzero(emitter.constant_word) requires nonzero(emitter.add)
+    requires nonzero(emitter.components.choice) requires nonzero(emitter.components.equal)
+    requires nonzero(emitter.components.select);
 extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
     cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word);
 
 struct PlaceComponents { address indices; usize count; };
-struct PlaceWordInput { address words; usize count; };
-enum ProjectedPosition:u32 { Location=0; Initialization=1; };
-struct PlacePositionProjection {
-    address context; usize locations; usize initialization;
-    cfn<void,address,usize,ProjectedPosition> emit;
-};
-extern "C" u32 project_place_words(PlaceComponents components, PlaceWordInput input, address output) on cpu;
-extern "C" u32 project_place_slots(PlaceComponents components, PlaceWordInput input, address output) on cpu;
-extern "C" u32 project_indexed_place(PlaceComponents components, PlaceWordInput input, address output,
-    PlacePositionProjection positions) on cpu requires nonzero(positions.emit);
-struct ValueComponentOutput { PlaceWordInput source; address output; };
-struct ValueComponentColumns {
-    ValueComponentOutput registers;
-    ValueComponentOutput constants;
-    ValueComponentOutput root;
-};
-extern "C" u32 project_value_components(PlaceComponents components, ValueComponentColumns columns) on cpu;
+extern "C" void project_component_selection(PlaceComponents components,address context,cfn<void,address,usize> emit) on cpu
+    requires nonzero(emit);
 
 enum DatasetAddressOrigin:u32 { Root=0; Offset=1; Layout=2; Write=3; Field=4; BorrowStride=5; };
 enum DatasetAddressOp:u32 { Constant32=0; Constant64=1; Cast32=2; Cast64=3; ShiftLeft=4; ShiftRight=5; Or=6; Multiply=7; Add=8; Add32=9; };

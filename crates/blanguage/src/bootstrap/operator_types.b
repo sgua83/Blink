@@ -325,24 +325,19 @@ extern "C" Plan unary(address bytes,u64 length,Operand value,Queries queries) on
 }
 
 
-extern "C" FixedIndexScope fixed_index_scope(FixedIndexScope previous, u32 value_borrows, u32 application_element) on cpu {
-    bool held = value_borrows != 0 || application_element != 0;
-    if (previous == FixedIndexScope::Start && held) { return FixedIndexScope::Hold; }
-    if (previous == FixedIndexScope::Start || previous == FixedIndexScope::Hold) { return FixedIndexScope::Evaluate; }
-    if (previous == FixedIndexScope::Evaluate && held) { return FixedIndexScope::Release; }
-    return FixedIndexScope::Complete;
+extern "C" u32 fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu {
+    return u32(value_borrows != 0 || application_element != 0);
 }
 
 extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, FixedIndexHost host) on cpu
-    requires nonzero(host.check_type) requires nonzero(host.in_bounds)
-    requires nonzero(host.observe) requires nonzero(host.constant) {
-    if (host.check_type(host.context) == 0 || host.in_bounds(host.context) == 0) {
+    requires nonzero(host.in_bounds) requires nonzero(host.observe) requires nonzero(host.constant) {
+    if (host.in_bounds(host.context) == 0) {
         return FixedProjection(0u64, 0u64, FixedProjectionKind::Components, 0, 0);
     }
     if (shape.place != 0) { host.observe(host.context); }
-    usize constant = host.constant(host.context);
-    if (constant != 0xffffffffffffffffu64) {
-        usize first = constant * shape.width;
+    let constant = host.constant(host.context);
+    if (constant.present != 0) {
+        usize first = u64(constant.value) * shape.width;
         return FixedProjection(first, first + shape.width, FixedProjectionKind::Components, 1, shape.value_uniform);
     }
     FixedProjectionKind kind = shape.array != 0 ? FixedProjectionKind::Array : FixedProjectionKind::Vector;
@@ -405,11 +400,10 @@ extern "C" void local_vector_words(address slots, usize count, usize start, addr
     }
 }
 
-extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative, IndexedOffsetEmitter emitter)
-    on cpu requires nonzero(emitter.add) {
-    return nested == 0 ? relative : emitter.add(emitter.context, parent, relative);
+extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative,
+    address context,cfn<usize,address,usize,usize> add) on cpu requires nonzero(add) {
+    return nested == 0 ? relative : add(context, parent, relative);
 }
-
 
 extern "C" SelectedComponents select_indexed_components(
     usize index, usize count, u32 paired, ComponentEmitter emitter
@@ -429,39 +423,18 @@ extern "C" SelectedComponents select_indexed_components(
     return selected;
 }
 
-extern "C" IndexedMemoryPlan plan_indexed_memory(IndexedMemoryBase base, usize offset, u32 byte, IndexedMemoryEmitter emitter) on cpu
-    requires nonzero(emitter.offset_emitter.add) requires nonzero(emitter.offset_emitter.constant_word)
-    requires nonzero(emitter.select) {
-    IndexedOffsetEmitter host = emitter.offset_emitter;
-    IndexedMemoryPlan plan = IndexedMemoryPlan(offset, 0u64, array<usize,2>(0u64, 0u64), byte, IndexedMemorySource::Dataset);
-    if (base == IndexedMemoryBase::Dataset) { return plan; }
-    if (base == IndexedMemoryBase::Tile) {
-        plan.source = IndexedMemorySource::Tile;
-    } else if (base == IndexedMemoryBase::View) {
-        plan.source = IndexedMemorySource::View;
-    } else if (base == IndexedMemoryBase::Application) {
-        plan.source = IndexedMemorySource::Application;
-    } else if (base == IndexedMemoryBase::Components) {
-        usize key = offset;
-        if (byte != 0) {
-            key = host.add(host.context, offset, host.constant_word(host.context, byte));
-        }
-        plan.registers = emitter.select(host.context, key).registers;
-        plan.reference_index = host.constant_word(host.context, 0);
-        plan.offset = plan.reference_index;
-        plan.byte = 0;
-        plan.source = IndexedMemorySource::SelectedView;
-    } else {
-        plan.reference_index = host.constant_word(host.context, 0);
-        if (base == IndexedMemoryBase::Contiguous) {
-            plan.source = IndexedMemorySource::ReferenceView;
-        } else if (base == IndexedMemoryBase::External) {
-            plan.source = IndexedMemorySource::Pointer;
-        } else {
-            plan.source = IndexedMemorySource::BorrowedPointer;
-        }
+extern "C" IndexedReference select_indexed_reference(usize index, u32 byte, usize count,
+    IndexedReferenceEmitter emitter) on cpu
+    requires nonzero(emitter.constant_word) requires nonzero(emitter.add)
+    requires nonzero(emitter.components.choice) requires nonzero(emitter.components.equal)
+    requires nonzero(emitter.components.select) {
+    address context = emitter.components.context;
+    usize key = index;
+    if (byte != 0) {
+        key = emitter.add(context, index, emitter.constant_word(context, byte));
     }
-    return plan;
+    SelectedComponents selected = select_indexed_components(key, count, 1, emitter.components);
+    return IndexedReference(selected.registers, emitter.constant_word(context, 0));
 }
 
 extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
@@ -1842,67 +1815,11 @@ usize place_component(PlaceComponents components, usize ordinal) on cpu {
     return unsafe_position<usize>(data);
 }
 
-void copy_place_component<T>(address output, usize ordinal, address input, usize component) on cpu {
-    let target = unsafe_address(address_bits(output)+ordinal*size_of<T>());
-    let original = unsafe_address(address_bits(input)+component*size_of<T>());
-    unsafe_position<T>(target) = unsafe_position<T>(original);
-}
-
-u32 project_place_components<T>(PlaceComponents components, PlaceWordInput input, address output) on cpu {
+extern "C" void project_component_selection(PlaceComponents components,address context,cfn<void,address,usize> emit) on cpu
+    requires nonzero(emit) {
     usize ordinal = 0u64;
     while (ordinal < components.count) {
-        let component = place_component(components,ordinal);
-        if (component >= input.count) { return 0; }
-        copy_place_component<T>(output,ordinal,input.words,component);
+        emit(context,place_component(components,ordinal));
         ordinal += 1u64;
     }
-    return 1;
-}
-
-extern "C" u32 project_place_words(PlaceComponents components, PlaceWordInput input, address output) on cpu {
-    return project_place_components<u32>(components,input,output);
-}
-
-extern "C" u32 project_place_slots(PlaceComponents components, PlaceWordInput input, address output) on cpu {
-    return project_place_components<usize>(components,input,output);
-}
-
-extern "C" u32 project_indexed_place(PlaceComponents components, PlaceWordInput input, address output,
-    PlacePositionProjection positions) on cpu requires nonzero(positions.emit) {
-    let location_limit = positions.locations == 0u64 ? input.count : positions.locations;
-    let initialization_limit = positions.initialization == 0u64 ? input.count : positions.initialization;
-    let limit = min(input.count,min(location_limit,initialization_limit));
-    usize ordinal = 0u64;
-    while (ordinal < components.count) {
-        let component = place_component(components,ordinal);
-        if (component >= limit) { return 0; }
-        copy_place_component<u32>(output,ordinal,input.words,component);
-        if (positions.locations != 0u64) { positions.emit(positions.context,component,ProjectedPosition::Location); }
-        if (positions.initialization != 0u64) { positions.emit(positions.context,component,ProjectedPosition::Initialization); }
-        ordinal += 1u64;
-    }
-    return 1;
-}
-
-extern "C" u32 project_value_components(PlaceComponents components, ValueComponentColumns columns) on cpu {
-    let constants = columns.constants.source.words != address();
-    let root = columns.root.source.words != address();
-    let capacity = columns.registers.source.count;
-    let constant_count = constants ? columns.constants.source.count : capacity;
-    let root_count = root ? columns.root.source.count : capacity;
-    let limit = min(capacity,min(constant_count,root_count));
-    usize ordinal = 0u64;
-    while (ordinal < components.count) {
-        let component = place_component(components,ordinal);
-        if (component >= limit) { return 0; }
-        copy_place_component<usize>(columns.registers.output,ordinal,columns.registers.source.words,component);
-        if (constants) {
-            copy_place_component<u64>(columns.constants.output,ordinal,columns.constants.source.words,component);
-        }
-        if (root) {
-            copy_place_component<usize>(columns.root.output,ordinal,columns.root.source.words,component);
-        }
-        ordinal += 1u64;
-    }
-    return 1;
 }

@@ -5,13 +5,10 @@ use crate::{
     ir::{self, *},
 };
 mod address;
-mod array;
 mod bounds;
 pub(crate) use bounds::{Proof, RequiredCache, clear_ordered_tree};
 pub(crate) use view_contracts::PreparedViewEffects;
 use external::callback;
-#[path = "check/constant/model.rs"]
-mod constant;
 pub(crate) use constant::evaluate as evaluate_constant;
 pub(crate) use constant::{ActiveDependencies, borrowed_shape, variant_discriminant};
 mod application;
@@ -10603,6 +10600,1916 @@ mod function_inputs {
 
         unsafe extern "C" fn storage_binding(program: *const Program, index: usize) -> u32 {
             u32::from(unsafe { &*program }.textures[index].writable())
+        }
+    }
+}
+
+mod constant {
+    //! 常量及引用求值借用原 World、语法和作用域，续接 B 所选的类型化操作。
+    use super::*;
+    use crate::{
+        generics::{BindingView, Bindings},
+        names::Bytes,
+    };
+    use std::{cell::UnsafeCell, ffi::c_void, ptr};
+
+    #[repr(C)]
+    struct ShapeDependency<'a> {
+        path: Bytes,
+        offset: u64,
+        bindings: BindingView<'a>,
+    }
+
+    impl<'a> ShapeDependency<'a> {
+        fn new(source: &'a Source, expression: &Expr, bindings: &'a Bindings) -> Self {
+            Self {
+                path: Bytes::slice(source.path.as_os_str().as_encoded_bytes()),
+                offset: expression.signature_node().offset,
+                bindings: bindings.view(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct DependencyKey<'a> {
+        name: Bytes,
+        shape: Option<&'a ShapeDependency<'a>>,
+    }
+
+    impl<'a> DependencyKey<'a> {
+        fn named(name: &'a str) -> Self { Self { name: Bytes::new(name), shape: None } }
+        fn shape(module: &'a str, shape: &'a ShapeDependency<'a>) -> Self {
+            Self { name: Bytes::new(module), shape: Some(shape) }
+        }
+        fn name(self) -> &'a str { unsafe { self.name.text() } }
+    }
+
+    impl std::fmt::Display for DependencyKey<'_> {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.shape.is_some() { out.write_str("<shape>:")?; }
+            out.write_str(self.name())
+        }
+    }
+
+    unsafe extern "C" fn equal_dependency_type(left: *const c_void, right: *const c_void) -> u32 {
+        u32::from(unsafe { *left.cast::<TypeName>() == *right.cast::<TypeName>() })
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.constant_evaluation::enter_dependency"]
+        fn enter_dependency(path: *mut DependencyPath, key: DependencyKey<'_>,
+            equal_type: unsafe extern "C" fn(*const c_void, *const c_void) -> u32) -> DependencyEntry;
+        #[link_name = "bootstrap.constant_evaluation::leave_dependency"]
+        fn leave_dependency(path: *mut DependencyPath);
+        #[link_name = "bootstrap.constant_evaluation::release_dependencies"]
+        fn release_dependencies(path: *mut DependencyPath);
+    }
+
+    #[repr(C)]
+    struct DependencyPath {
+        rows: *mut c_void,
+        count: u64,
+        capacity: u64,
+    }
+
+    #[allow(dead_code)] // Produced by the B stack.
+    #[repr(u32)]
+    enum DependencyStatus { Entered, Recursive, Allocation, Overflow }
+
+    #[repr(C)]
+    struct DependencyEntry { status: DependencyStatus, bytes: u64 }
+
+    pub(crate) struct ActiveDependencies {
+        path: UnsafeCell<DependencyPath>,
+    }
+
+    impl Default for ActiveDependencies {
+        fn default() -> Self {
+            Self { path: UnsafeCell::new(DependencyPath { rows: std::ptr::null_mut(), count: 0, capacity: 0 }) }
+        }
+    }
+
+    impl Drop for ActiveDependencies {
+        fn drop(&mut self) {
+            unsafe { release_dependencies(self.path.get_mut()); }
+        }
+    }
+
+    struct DependencyScope<'a>(&'a ActiveDependencies);
+
+    impl Drop for DependencyScope<'_> {
+        fn drop(&mut self) {
+            unsafe { leave_dependency(self.0.path.get()); }
+        }
+    }
+
+    impl ActiveDependencies {
+        async fn evaluate<T>(&self, key: DependencyKey<'_>, evaluate: impl std::ops::AsyncFnOnce() -> T) -> Option<T> {
+            let entered = unsafe { enter_dependency(self.path.get(), key, equal_dependency_type) };
+            match entered.status {
+                DependencyStatus::Entered => {}
+                DependencyStatus::Recursive => return None,
+                DependencyStatus::Allocation => std::alloc::handle_alloc_error(
+                    std::alloc::Layout::from_size_align(entered.bytes as usize, std::mem::align_of::<DependencyKey<'_>>()).unwrap(),
+                ),
+                DependencyStatus::Overflow => panic!("capacity overflow"),
+            }
+            // The source and bindings remain borrowed through the active B frame.
+            let _scope = DependencyScope(self);
+            Some(evaluate().await)
+        }
+    }
+
+    impl Builder<'_> {
+        pub(super) async fn module_constant(&mut self, key: String) -> Result<Value> {
+            let world = self.world;
+            let constant = unsafe { world.call(evaluate(world, &key, &self.calls)) .await }?;
+            let (ty, words, origin) = constant.value.clone();
+            Ok(self.evaluated_constant(ty, words, origin))
+        }
+        pub(super) fn evaluated_constant(&mut self, ty: Ty, bits: Vec<Bits>, origin: Option<Arc<GeneratedOrigin>>) -> Value {
+            self.emit_constant_value(ty, bits, origin, self.source_site.clone())
+        }
+
+        pub(super) fn literal(&mut self, scalar: Scalar, bits: Bits) -> Value {
+            let mut value = self.constant(scalar, bits);
+            value.literal = true;
+            value
+        }
+
+        pub(crate) fn constant_value(&mut self, ty: Ty, bits: Vec<Bits>, origin: Option<Arc<GeneratedOrigin>>) -> Value {
+            let source = if origin.is_some() { None } else { self.source_site.clone() };
+            self.emit_constant_value(ty, bits, origin, source)
+        }
+
+        fn emit_constant_value(
+            &mut self, ty: Ty, bits: Vec<Bits>, origin: Option<Arc<GeneratedOrigin>>,
+            source: Option<Arc<SourceSite>>,
+        ) -> Value {
+            use crate::ir::dataflow::{self, Node, Span};
+            let mut output = ConstantEmission {
+                builder: self, origin, source, registers: Vec::with_capacity(ty.components.len().min(bits.len())),
+            };
+            unsafe {
+                emit_constant_components(Node::ty(&ty), Span::slice(&bits), ptr::from_mut(&mut output).cast(),
+                    emit_constant_component, dataflow::HOST);
+            }
+            Value {
+                proof: bounds::Proof::default().with_constant_address_borrows(&ty, &bits),
+                literal: false,
+                ty,
+                regs: output.registers,
+                uniform: true,
+                constant: Some(bits),
+            }
+        }
+    }
+
+    struct ConstantEmission<'a, 'world> {
+        builder: &'a mut Builder<'world>,
+        origin: Option<Arc<GeneratedOrigin>>,
+        source: Option<Arc<SourceSite>>,
+        registers: Vec<Reg>,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.constant_evaluation::emit_constant_components"]
+        fn emit_constant_components(
+            ty: crate::ir::dataflow::Node, bits: crate::ir::dataflow::Span,
+            output: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, u32, Bits),
+            ir: crate::ir::dataflow::Host,
+        );
+    }
+
+    unsafe extern "C" fn emit_constant_component(output: *mut c_void, scalar: u32, bits: Bits) {
+        let output = unsafe { &mut *output.cast::<ConstantEmission<'_, '_>>() };
+        let scalar = operators::SCALARS[scalar as usize];
+        let reg = output.builder.reg(scalar);
+        output.builder.code.push(Inst {
+            source_site: output.source.clone(),
+            generated_origin: output.origin.clone(),
+            ..Inst::new(InstKind::Constant(reg, scalar, scalar.truncate(bits)))
+        });
+        output.registers.push(reg);
+    }
+
+    /// 阶段派生参数复用已有表达式及常量语义；没有宿主求值器或新增运行阶段。
+    pub(super) async fn stage_expression(
+        world: &World,
+        instance: &crate::generics::Instance,
+        roots: &BTreeMap<String, Root>,
+        program: &Program,
+        expression: &Expr,
+        annotation: Option<&TypeName>,
+        domain_path: &Arc<[DomainSite]>,
+    ) -> Result<Root> {
+        let definition = &instance.definition;
+        let mut builder = unsafe { world.call(Builder::new(world, instance, program, 0, Some(&instance.name))).await }?;
+        builder.source_context = Arc::new(SourceContext { domain_path: domain_path.clone(), ..(*builder.source_context).clone() });
+        builder.in_function = true;
+        builder.roots(roots);
+        // roots中的无关uniform装载不是当前表达式的计算，不要求它们为常量。
+        let first = builder.code.len();
+        let mut cursor=ValueCursor::start(annotation.is_some(),true,matches!(expression.kind(),ExprKind::Name(_)));
+        let mut expected:Option<Ty>=None;
+        let mut value:Option<Value>=None;
+        let mut operations=Vec::new();
+        let mut facts=0;
+        loop {
+            match cursor.step(facts,&builder.code[first..]) {
+                ValueNeed::Expected=>{
+                    expected=Some(unsafe{world.call(builder.expected_storage(annotation.unwrap_unchecked(),expression.span())).await}?);
+                }
+                ValueNeed::Read=>{
+                    let result=unsafe{world.call(builder.expr_expected(expression,expected.as_ref())).await}?;
+                    value=Some(builder.value_result(result,expression.span())?);
+                }
+                ValueNeed::Validate=>{
+                    let value=unsafe{value.as_ref().unwrap_unchecked()};
+                    if let Some(expected)=&expected {
+                        builder.require_same(expected,&value.ty,expression.span())?;
+                    }
+                    facts=u32::from(value.ty.contains_views())|(u32::from(value.constant.is_some())<<1);
+                }
+                ValueNeed::Reject=>return definition.source.fail(expression.span(),"B114",
+                    "阶段派生参数必须可完全编译期求值；运行期或逐元素表达式放在 parallel 中"),
+                ValueNeed::Sources=>{
+                    let value=unsafe{value.as_mut().unwrap_unchecked()};
+                    value.regs.sort_unstable();
+                    operations=source_operations(&builder.code,first,&value.regs);
+                }
+                need @ (ValueNeed::Literal|ValueNeed::Reference)=>{
+                    let value=unsafe{value.take().unwrap_unchecked()};
+                    let origin=(!operations.is_empty()).then(||Arc::new(GeneratedOrigin {
+                        reason:GenerationReason::StageConstantEvaluation,
+                        trigger:Some(GenerationAnchor::StageConstantEvaluation {
+                            expression:builder.source_at(expression.span(),SourceSyntax::Expression),operations,
+                        }),
+                    }));
+                    let root=Root::Literal(value.ty,value.constant.unwrap(),origin);
+                    return Ok(if matches!(need,ValueNeed::Reference){
+                        root.reference_literal(||builder.source_at(expression.span(),SourceSyntax::Expression))
+                    }else{root});
+                }
+            }
+        }
+    }
+
+    pub(super) fn constant_context(name:&str)->Program {
+    Program {
+                name: name.into(),
+                source_origin: None,
+                generated_origin: None,
+                target: Target::Compute,
+                buffers: Vec::new(),
+                accelerations: Vec::new(),
+                textures: Vec::new(),
+                uniforms: Vec::new(),
+                uniform_bytes: 0,
+                native_frame: None,
+                resources: None,
+                source_stages: 0,
+                stages: Vec::new(),
+            functions: std::sync::Arc::from([]),
+                prefix_requirements: Vec::new(),
+                prefix_guarantees: Vec::new(), element_requirements: Vec::new(), element_guarantees: Vec::new(), length_requirements: Vec::new(), imports: BTreeMap::new(),
+            }
+    }
+    pub(crate) use self::shape as borrowed_shape;
+
+    impl World {
+        pub(crate) async fn source_shape(
+            &self,shape:&crate::syntax::Shape,bindings:&Arc<crate::generics::Bindings>,
+            source:&Source,span:Span,module:&str,imports:&crate::names::Imports,
+        )->Result<u32>{
+            source_shape(self,shape,bindings,source,span,module,imports).await
+        }
+        pub(crate) async fn shape(
+            &self,shape:&Option<Shape>,source:&Source,span:Span,module:&str,imports:&crate::names::Imports,
+        )->Result<Option<u32>>{
+            borrowed_shape(self,shape.as_ref().map(Shape::borrowed),source,span,module,imports).await
+        }
+    }
+
+    // 编号与形状共享原整数表达式、类型及常量求值所有者。
+    pub(crate) async fn variant_discriminant(world:&World,identity:&str,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>)->Result<u32> {
+        unsafe { world.call(integer_expression(world,DependencyKey::named(&format!("<variant-tag>:{identity}")),source,module,imports,representation,expression,bindings,
+            ("B268","变体编号必须是可完全编译期求值的底层整数"))).await }
+    }
+    async fn integer_expression(world:&World,key:DependencyKey<'_>,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str))->Result<u32> {
+        bindings.check_expression(expression,source)?;
+        unsafe { world.call(integer_value(world,key,source,module,imports,representation,expression.span(),bindings,diagnostic,
+            async |builder| unsafe { world.call(builder.expr(expression)) .await })) .await }
+    }
+    async fn integer_value(world:&World,key:DependencyKey<'_>,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,
+        span:Span,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str),
+        read:impl std::ops::AsyncFnOnce(&mut Builder<'_>)->Result<Option<Value>>)->Result<u32> {
+        unsafe { world.call(world.evaluating_constants.evaluate(key, async || {
+            let context = constant_context(key.name());
+            let mut builder = Builder::expression(world, &context, source, module, imports, bindings.clone(), span);
+            builder.in_function = true;
+            let returned = read(&mut builder).await?;
+            let value = builder.value_result(returned, span)?;
+            builder.require_same(representation, &value.ty, span)?;
+            let words = value.constant.as_deref().map_or(crate::ir::dataflow::Span::EMPTY, crate::ir::dataflow::Span::slice);
+            let result = unsafe { integer_result(words, crate::ir::dataflow::Span::slice(&builder.code), crate::ir::dataflow::HOST) };
+            if result.present != 0 { Ok(result.value) } else { source.fail(span, diagnostic.0, diagnostic.1) }
+        })).await }.unwrap_or_else(|| source.fail(span, "B160", format!("编译期表达式与类型递归依赖 {key}")))
+    }
+
+    // The runtime/SDK schema is kept as data. This reader borrows its actual nodes;
+    // all typing, numeric operations, construction and emitted code stay in Builder.
+    impl Builder<'_> {
+        async fn reference_expr(&mut self,expression:&crate::ast::Expr,expected:Option<&Ty>)->Result<Option<Value>> {
+            let mut value=unsafe { self.world.call(self.at_source(expression.span,SourceSyntax::Expression,async |builder|
+                unsafe { builder.world.call(builder.reference_syntax(expression,expected)).await })).await }?;
+            if let Some(value)=&mut value{self.bound_value(value);}
+            Ok(value)
+        }
+        async fn reference_call_arguments(&mut self,parameters:cooperative::CallParameters<'_>,args:&[crate::ast::Expr],span:Span)->Result<Option<Vec<cooperative::Argument>>> {
+            unsafe{self.world.call(call_arguments::build(self,parameters,args.len(),span,|index|args[index].span,
+                async |builder,index,parameter|builder.reference_argument(parameters,&args[index],index,parameter).await)).await}
+        }
+    }
+
+    #[derive(Clone,Copy)]
+    #[repr(C)]
+    struct Name {data:*const u8,count:usize}
+    #[derive(Clone,Copy)]
+    #[repr(C)]
+    struct Origin {present:u32,source:*const c_void,generated:*const c_void}
+    #[repr(C)]
+    struct OriginHost {
+        inspect:unsafe extern "C" fn(*const Inst)->Origin,
+        append:unsafe extern "C" fn(*mut c_void,*const Inst),
+    }
+    unsafe extern "C" {
+        #[link_name="bootstrap.constant_evaluation::constant_result"]
+        fn b_constant_result(facts:u32,code:crate::ir::dataflow::Span,ir:crate::ir::dataflow::Host)->u32;
+        #[link_name="bootstrap.constant_evaluation::source_operations"]
+        fn b_source_operations(code:crate::ir::dataflow::Span,first:usize,used:crate::ir::dataflow::Span,
+            output:*mut c_void,origin:OriginHost,ir:crate::ir::dataflow::Host);
+    }
+    pub(super) fn constant_result(views:bool,constant:bool,code:&[Inst])->bool {
+        unsafe{b_constant_result(u32::from(views)|(u32::from(constant)<<1),
+            crate::ir::dataflow::Span::slice(code),crate::ir::dataflow::HOST)!=0}
+    }
+    unsafe extern "C" fn inspect_origin(value:*const Inst)->Origin {
+        let value=unsafe{&*value};
+        Origin{present:u32::from(value.generated_origin.is_some()),
+            source:value.source_site.as_ref().map_or(ptr::null(),|value|Arc::as_ptr(value).cast()),
+            generated:value.generated_origin.as_ref().map_or(ptr::null(),|value|Arc::as_ptr(value).cast())}
+    }
+    unsafe extern "C" fn append_operation(output:*mut c_void,value:*const Inst) {
+        unsafe{&mut *output.cast::<Vec<OperationOrigin>>()}.push(OperationOrigin::from_instruction(unsafe{&*value}));
+    }
+    pub(super) fn source_operations(code:&[Inst],first:usize,used:&[Reg])->Vec<OperationOrigin> {
+        let mut output=Vec::new();
+        unsafe{b_source_operations(crate::ir::dataflow::Span::slice(code),first,
+            crate::ir::dataflow::Span::slice(used),ptr::from_mut(&mut output).cast(),
+            OriginHost{inspect:inspect_origin,append:append_operation},crate::ir::dataflow::HOST);}
+        output
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.constant_evaluation::module_initializer"]
+        fn module_initializer(source: crate::syntax::wire::SignatureNode, name: Name, wrappers: u32)
+            -> crate::syntax::wire::Optional<u64>;
+    }
+
+    type ConstantValue = (Ty, Vec<Bits>, Option<Arc<GeneratedOrigin>>);
+
+    async fn module_value(
+        world: &World, key: &str, calls: &[String], definition: &Arc<crate::frontend::Definition>,
+    ) -> Result<ConstantValue> {
+        let instance = unsafe {
+            world.call(crate::generics::instantiate(world, key, definition, Vec::new(), &[])).await
+        }?;
+        let result = unsafe { world.call(instance.bindings.type_name(
+            world, &definition.function.result(), (&definition.source, &definition.module, &definition.imports),
+            definition.function.span())).await }?;
+        let wrappers = u32::from(result.dataset) | (u32::from(result.view) << 1) | (u32::from(result.tile) << 2);
+        let initializer = unsafe {
+            module_initializer(definition.function.signature_node(), Name::of(&result.name), wrappers)
+        };
+        if initializer.present == 0 {
+            return definition.source.fail(definition.function.span(), "B234", "const 需要普通值类型，不能持有资源或 void");
+        }
+        let expression = definition.function.source_view().node(initializer.value);
+        module_expression(world, key, calls, definition, instance, &result, &expression).await
+    }
+
+    async fn module_expression(
+        world:&World,key:&str,calls:&[String],definition:&Arc<crate::frontend::Definition>,
+        instance:crate::generics::Instance,result_name:&TypeName,expression:&Expr,
+    )->Result<ConstantValue> {
+        let context=constant_context(key);
+        let mut builder = unsafe { world.call(Builder::new(world, &instance, &context, 0, Some(key))).await }?;
+        builder.in_function=true;
+        builder.calls.extend_from_slice(calls);
+        builder.calls.push(key.into());
+        let span = definition.function.span();
+        let expected = unsafe { world.call(world.ty(result_name, &definition.source, span,
+            &definition.module, &definition.imports)).await }?;
+        if expected.owns_resources() {
+            return definition.source.fail(span, "B224",
+                "拥有结果由普通CPU函数返回；并行元素与通用拥有聚合尚未实现");
+        }
+        let returned = unsafe { world.call(builder.evaluate_returned(expression, Some(&expected))).await }?;
+        let mut returned = returned.ok_or_else(|| Diagnostic {
+            source: definition.source.clone(), span: expression.span(), code: "B228",
+            message: "返回需要值或拥有资源".into(),
+        })?;
+        unsafe { world.call(builder.check_returned_type(&mut returned, &expected, expression.span())).await }?;
+        let value = builder.ordinary_return(Some(returned), span)?.unwrap();
+        if !constant_result(value.ty.contains_views(),value.constant.is_some(),&builder.code) {
+            return definition.source.fail(span,"B234",
+                "const 初始化尚不能完全在编译期求值；不允许资源、运行期运算或控制流");
+        }
+        let operations=source_operations(&builder.code,0,&[]);
+        let origin=(!operations.is_empty()).then(||Arc::new(GeneratedOrigin {
+            reason:GenerationReason::ModuleConstantEvaluation,
+            trigger:Some(GenerationAnchor::ModuleConstantEvaluation {
+                definition:definition.source_origin().map(Arc::new),constant:Arc::from(key),operations,
+            }),
+        }));
+        Ok((value.ty,value.constant.unwrap(),origin))
+    }
+
+    pub(crate) fn evaluate<'w>(world: &'w World, key: &str, calls: &[String])
+        -> impl Future<Output = Result<&'w crate::frontend::EvaluatedConstant>>
+    {
+        evaluate_value(world, key, calls, true)
+    }
+
+    impl World {
+        pub(crate) fn prepare_constant(&self, key: &str)
+            -> impl Future<Output = Result<&crate::frontend::EvaluatedConstant>>
+        {
+            evaluate_value(self, key, &[], false)
+        }
+    }
+
+    async fn evaluate_value<'w>(world: &'w World, key: &str, calls: &[String], record_use: bool)
+        -> Result<&'w crate::frontend::EvaluatedConstant>
+    {
+        let definition = &world.functions[key];
+        let constant = match definition.constant.get() {
+            Some(cached) => cached.as_ref(),
+            None => unsafe { world.call(world.evaluating_constants.evaluate(DependencyKey::named(key), async || {
+                let parent_inputs = world.build_declarations.as_ref().map(|inputs| inputs.take());
+                let result = module_value(world, key, calls, definition).await;
+                let mut used = Default::default();
+                if let (Some(inputs), Some(parent)) = (&world.build_declarations, parent_inputs) {
+                    used = inputs.replace(parent);
+                }
+                let value = result?;
+                let constant = definition.constant.get_or_init(|| Arc::new(crate::frontend::EvaluatedConstant {
+                    value, inputs: used,
+                }));
+                Ok(constant.as_ref())
+            })).await }.unwrap_or_else(|| definition.source.fail(
+                definition.function.span(), "B160", format!("编译期值与类型递归依赖 {key}"),
+            ))?,
+        };
+        if record_use && let Some(inputs) = &world.build_declarations {
+            inputs.borrow_mut().insert(crate::build::Declaration::Constant(key.into()));
+        }
+        Ok(constant)
+    }
+
+    #[derive(Clone,Copy,PartialEq,Eq)]
+    #[repr(u32)]
+    enum ExpressionKind {Number,StaticU32,Bool,Name,Member,Index,Call,Invoke,Construct,Specialize,FunctionRef,Cooperate,Target,Unary,Binary,Select}
+    #[derive(Clone,Copy)]
+    #[repr(C)]
+    struct ExpressionView {
+     kind:ExpressionKind,text:Name,first:*const crate::ast::Expr,second:*const crate::ast::Expr,
+     third:*const crate::ast::Expr,ty:*const TypeName,types:*const GenericArgument,type_count:usize,
+     args:*const crate::ast::Expr,arg_count:usize,bits:u64,
+    }
+    #[repr(C)]
+    struct ExpressionHost {inspect:unsafe extern "C" fn(*const crate::ast::Expr)->ExpressionView}
+    impl Name {
+     fn of(value:&str)->Self{Self{data:value.as_ptr(),count:value.len()}}
+     unsafe fn text<'a>(self)->&'a str{
+      unsafe{std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data,self.count))}
+     }
+    }
+    // This is one synchronous field projection of the actual SDK expression. The
+    // owning schema and all child storage outlive this reader; nothing is retained.
+    fn expression_view(expression:&crate::ast::Expr)->ExpressionView {
+     use crate::ast::ExprKind as K;
+     let mut view=ExpressionView{kind:ExpressionKind::Number,text:Name::of(""),
+      first:ptr::null(),second:ptr::null(),third:ptr::null(),ty:ptr::null(),
+      types:[].as_ptr(),type_count:0,args:[].as_ptr(),arg_count:0,bits:0};
+     match &expression.kind{
+      K::Number(text)=>{view.kind=ExpressionKind::Number;view.text=Name::of(text);}
+      K::StaticU32(value)=>{view.kind=ExpressionKind::StaticU32;view.bits=(*value).into();}
+      K::Bool(value)=>{view.kind=ExpressionKind::Bool;view.bits=u64::from(*value);}
+      K::Name(name)=>{view.kind=ExpressionKind::Name;view.text=Name::of(name);}
+      K::Member(base,name)=>{view.kind=ExpressionKind::Member;view.first=&**base;view.text=Name::of(name);}
+      K::Index(base,index)=>{view.kind=ExpressionKind::Index;view.first=&**base;view.second=&**index;}
+      K::Call(name,args)=>{view.kind=ExpressionKind::Call;view.text=Name::of(name);view.args=args.as_ptr();view.arg_count=args.len();}
+      K::Invoke(callee,args)=>{view.kind=ExpressionKind::Invoke;view.first=&**callee;view.args=args.as_ptr();view.arg_count=args.len();}
+      K::Construct(ty,args)=>{view.kind=ExpressionKind::Construct;view.ty=ty;view.args=args.as_ptr();view.arg_count=args.len();}
+      K::Specialize(name,types,args)=>{view.kind=ExpressionKind::Specialize;view.text=Name::of(name);view.types=types.as_ptr();view.type_count=types.len();view.args=args.as_ptr();view.arg_count=args.len();}
+      K::FunctionRef(name,types)=>{view.kind=ExpressionKind::FunctionRef;view.text=Name::of(name);view.types=types.as_ptr();view.type_count=types.len();}
+      K::Cooperate(name,types,args)=>{view.kind=ExpressionKind::Cooperate;view.text=Name::of(name);view.args=args.as_ptr();view.arg_count=args.len();if let Some(types)=types{view.types=types.as_ptr();view.type_count=types.len();}}
+      K::Target(_,expression)=>{view.kind=ExpressionKind::Target;view.first=&**expression;}
+      K::Unary(op,value)=>{view.kind=ExpressionKind::Unary;view.text=Name::of(op);view.first=&**value;}
+      K::Binary(op,left,right)=>{view.kind=ExpressionKind::Binary;view.text=Name::of(op);view.first=&**left;view.second=&**right;}
+      K::Select(condition,yes,no)=>{view.kind=ExpressionKind::Select;view.first=&**condition;view.second=&**yes;view.third=&**no;}
+     }
+     view
+    }
+    unsafe extern "C" fn inspect_expression(expression:*const crate::ast::Expr)->ExpressionView {
+     expression_view(unsafe{&*expression})
+    }
+    #[repr(u32)]
+    enum SyntaxNeed {Number,StaticU32,Bool,Name,First,Second,Member,Index=8,InvalidIndex,Negative,Unary,Binary,ShortCircuit,Select,Type,Construct,Call,FunctionRef,Cooperate,Target,Invoke,Empty}
+    #[repr(C)]
+    struct SyntaxCursor {phase:u32}
+    #[repr(u32)]
+    pub(super) enum ValueNeed {Expected,Read,Validate,Reject,Sources,Literal,Reference}
+    #[repr(C)]
+    pub(super) struct ValueCursor {phase:u32,flags:u32}
+    unsafe extern "C" {
+     #[link_name="bootstrap.constant_evaluation::syntax_start"]
+     fn b_syntax_start()->SyntaxCursor;
+     #[link_name="bootstrap.constant_evaluation::syntax_step"]
+     fn b_syntax_step(cursor:*mut SyntaxCursor,expression:ExpressionView,present:u32,first_type:*const Ty,
+      host:ExpressionHost,types:ir::properties::NumericHost)->SyntaxNeed;
+     #[link_name="bootstrap.constant_evaluation::value_start"]
+     fn b_value_start(flags:u32)->ValueCursor;
+     #[link_name="bootstrap.constant_evaluation::value_step"]
+     fn b_value_step(cursor:*mut ValueCursor,facts:u32,code:crate::ir::dataflow::Span,ir:crate::ir::dataflow::Host)->ValueNeed;
+    }
+    impl ValueCursor {
+     pub(super) fn start(annotation:bool,sources:bool,name:bool)->Self{
+      unsafe{b_value_start(u32::from(annotation)|(u32::from(sources)<<1)|(u32::from(name)<<2))}
+     }
+     pub(super) fn step(&mut self,facts:u32,code:&[Inst])->ValueNeed{
+      unsafe{b_value_step(self,facts,crate::ir::dataflow::Span::slice(code),crate::ir::dataflow::HOST)}
+     }
+    }
+
+    impl Builder<'_> {
+     pub(super) async fn reference_syntax(&mut self,expression:&crate::ast::Expr,expected:Option<&Ty>)->Result<Option<Value>> {
+      let view=expression_view(expression);let span=expression.span;
+      let mut cursor=unsafe{b_syntax_start()};let mut facts=0;
+      let mut first:Option<Value>=None;let mut second:Option<Value>=None;let mut ty:Option<Ty>=None;
+      loop {
+       let first_type=first.as_ref().map_or(ptr::null(),|value| &raw const value.ty);
+       match unsafe{b_syntax_step(&mut cursor,view,facts,first_type,
+        ExpressionHost{inspect:inspect_expression},ir::properties::NUMERIC_HOST)} {
+        SyntaxNeed::Number=>return self.number_expression(unsafe{view.text.text()},span),
+        SyntaxNeed::StaticU32=>return self.constant_expression(Scalar::U32,view.bits),
+        SyntaxNeed::Bool=>return self.constant_expression(Scalar::Bool,view.bits),
+        SyntaxNeed::Name=>return unsafe{self.world.call(self.name_expr(view.text.text(),span)).await}.map(Some),
+        SyntaxNeed::First=>{
+         first=unsafe{self.world.call(self.reference_expr(&*view.first,None)).await}?;
+         facts=u32::from(first.is_some());
+        }
+        SyntaxNeed::Second=>{
+         second=unsafe{self.world.call(self.reference_expr(&*view.second,None)).await}?;
+         facts=u32::from(second.is_some());
+        }
+        SyntaxNeed::Member=>return self.member_value(unsafe{first.take().unwrap_unchecked()},unsafe{view.text.text()},span).map(Some),
+        SyntaxNeed::InvalidIndex=>return self.fail(span,"B136","此类型不能按固定值下标读取"),
+        SyntaxNeed::Index=>{
+         let value=unsafe{first.take().unwrap_unchecked()};let index=unsafe{&*view.second};
+         return unsafe{self.world.call(self.array_value_at(value,index.span,async |builder|
+          unsafe{builder.world.call(builder.reference_expr(index,None)).await})).await};
+        }
+        SyntaxNeed::Negative=>return self.negative_number(unsafe{expression_view(&*view.first).text.text()},span).map(Some),
+        SyntaxNeed::Unary=>return self.unary_value(unsafe{view.text.text()},unsafe{first.take().unwrap_unchecked()},span).map(Some),
+        SyntaxNeed::Binary=>return self.binary(unsafe{view.text.text()},unsafe{first.take().unwrap_unchecked()},
+         unsafe{second.take().unwrap_unchecked()},span,None).map(Some),
+        SyntaxNeed::ShortCircuit=>{
+         let left=unsafe{first.take().unwrap_unchecked()};let right=unsafe{&*view.second};
+         return unsafe{self.world.call(self.short_circuit_value(view.text.text(),left,right.span,async |builder|
+          Ok(unsafe{builder.world.call(builder.reference_expr(right,None)).await}?.map(returns::Returned::value)),
+          async |_,_|Ok(()),span)).await};
+        }
+        SyntaxNeed::Select=>{
+         let condition=unsafe{first.take().unwrap_unchecked()};
+         self.require_bool(&condition,span)?;
+         let yes=unsafe{&*view.second};let no=unsafe{&*view.third};
+         let returned=unsafe{self.world.call(self.selection_after_condition(condition,
+          (yes.span,async |builder|Ok(unsafe{builder.world.call(builder.reference_expr(yes,expected)).await}?.map(returns::Returned::value))),
+          (no.span,async |builder|Ok(unsafe{builder.world.call(builder.reference_expr(no,expected)).await}?.map(returns::Returned::value))),
+          async |_,_|Ok(()),span)).await}?;
+         return self.ordinary_return(returned,span);
+        }
+        SyntaxNeed::Type=>{
+         ty=Some(unsafe{self.world.call(self.world.ty(&*view.ty,self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?);
+        }
+        SyntaxNeed::Construct=>{
+         let args=unsafe{std::slice::from_raw_parts(view.args,view.arg_count)};
+         return unsafe{self.world.call(self.record_values(ty.take().unwrap_unchecked(),args.len(),span,
+          async |builder,index,expected|unsafe{builder.world.call(builder.reference_expr(&args[index],expected)).await})).await};
+        }
+        SyntaxNeed::Call=>{
+         let args=unsafe{std::slice::from_raw_parts(view.args,view.arg_count)};
+         let explicit=(view.kind==ExpressionKind::Specialize).then(||unsafe{std::slice::from_raw_parts(view.types,view.type_count)});
+         return unsafe{self.world.call(self.reference_call(view.text.text(),explicit,args,expected,span)).await};
+        }
+        SyntaxNeed::FunctionRef=>return self.fail(span,"B236","静态函数引用只能作为集合算法参数或 bind 的首参数，不能作为普通值"),
+        SyntaxNeed::Cooperate=>return self.fail(span,"B208","cooperate 调用只能作为协作根块的局部声明"),
+        SyntaxNeed::Target=>return self.fail(span,"B266","target 调用由 CPU 主流程发起，元素实例与协作成员不能选择发起位置"),
+        SyntaxNeed::Invoke=>{
+         let callee=unsafe{&*view.first};let args=unsafe{std::slice::from_raw_parts(view.args,view.arg_count)};
+         let result=unsafe{self.world.call(self.function_value_arguments(callee.span,span,
+          async |builder|unsafe{builder.world.call(builder.reference_expr(callee,None)).await},
+          async |builder,parameters|unsafe{builder.world.call(builder.reference_call_arguments(cooperative::CallParameters::CFunction(parameters,span),args,span)).await})).await}?;
+         return self.ordinary_return(result,span);
+        }
+        SyntaxNeed::Empty=>return Ok(None),
+       }
+      }
+     }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct PlaceHost {
+     inspect:unsafe extern "C" fn(*const crate::ast::Expr)->ExpressionView,
+     binding:unsafe extern "C" fn(*const Builder<'_>,Name)->u32,
+    }
+    unsafe extern "C" fn place_binding(builder:*const Builder<'_>,name:Name)->u32{
+     let builder=unsafe{&*builder};
+     u32::from(matches!(builder.env.get(unsafe{name.text()}),
+      Some(Binding::AtomicBorrow(_)|Binding::ViewElement{..}|Binding::Owned(_)|Binding::OwnedValue(_))))
+    }
+    #[repr(u32)]
+    enum PlaceNeed {Name,External,Parent,Member,BaseValue=5,Materialize=8,ArrayIndex=10,ReadPlace,ViewAt,Empty,Invalid}
+    #[repr(C)]
+    struct PlaceCursor {phase:u32}
+    #[repr(u32)]
+    enum ArgumentNeed {Place=1,AtomicPlace,MutablePlace,Expected,Read,MutableReturned=7,AtomicError,Resource,Empty}
+    #[repr(C)]
+    struct ArgumentCursor {phase:u32,access:Access}
+    unsafe extern "C" {
+     #[link_name="bootstrap.constant_evaluation::is_place"]
+     fn b_is_place(expression:*const crate::ast::Expr,context:*const Builder<'_>,host:PlaceHost)->u32;
+     #[link_name="bootstrap.constant_evaluation::place_start"]
+     fn b_place_start()->PlaceCursor;
+     #[link_name="bootstrap.constant_evaluation::place_step"]
+     fn b_place_step(cursor:*mut PlaceCursor,expression:ExpressionView,base_type:*const Ty,
+      context:*const Builder<'_>,host:PlaceHost,types:ir::properties::NumericHost)->PlaceNeed;
+     #[link_name="bootstrap.constant_evaluation::argument_step"]
+     fn b_argument_step(cursor:*mut ArgumentCursor,expression:*const crate::ast::Expr,context:*const Builder<'_>,
+      host:PlaceHost,present:u32)->ArgumentNeed;
+     #[link_name="bootstrap.constant_evaluation::next_argument"]
+     fn b_next_argument(index:&mut usize,count:usize)->crate::syntax::wire::Optional<usize>;
+    }
+    impl Builder<'_> {
+     pub(super) fn reference_is_place(&self,expression:&crate::ast::Expr)->bool{
+      unsafe{b_is_place(expression,self,PlaceHost{inspect:inspect_expression,binding:place_binding})!=0}
+     }
+     pub(super) async fn reference_place(&mut self,expression:&crate::ast::Expr)->Result<Option<Place>>{
+      unsafe{self.world.call(self.at_source(expression.span,SourceSyntax::Place,
+       async |builder|builder.reference_place_body(expression).await)).await}
+     }
+     async fn reference_place_body(&mut self,expression:&crate::ast::Expr)->Result<Option<Place>>{
+      let span=expression.span;self.view_uses.before(span);
+      let view=expression_view(expression);let mut cursor=unsafe{b_place_start()};
+      let mut place:Option<Place>=None;let mut value:Option<Value>=None;
+      let host=PlaceHost{inspect:inspect_expression,binding:place_binding};
+      loop {
+       let base_type=place.as_ref().map(Place::ty).or_else(||value.as_ref().map(|value|&value.ty));
+       match unsafe{b_place_step(&mut cursor,view,base_type.map_or(ptr::null(),ptr::from_ref),
+        self,host,ir::properties::NUMERIC_HOST)}{
+        PlaceNeed::Name=>return self.name_place(unsafe{view.text.text()},span).map(Some),
+        PlaceNeed::External=>{
+         let args=unsafe{std::slice::from_raw_parts(view.args,view.arg_count)};
+         let types=unsafe{std::slice::from_raw_parts(view.types,view.type_count)};
+         return unsafe{self.world.call(self.external_position_value(types,args.len(),span,args.first().map(|a|a.span).unwrap_or(span),
+          async |builder|unsafe{builder.world.call(builder.reference_expr(&args[0],None)).await})).await};
+        }
+        PlaceNeed::Parent=>{
+         place=unsafe{self.world.call(self.reference_place(&*view.first)).await}?;
+        }
+        PlaceNeed::Member=>return self.member_position(unsafe{place.take().unwrap_unchecked()},unsafe{view.text.text()},span),
+        PlaceNeed::BaseValue=>{
+         value=unsafe{self.world.call(self.reference_expr(&*view.first,None)).await}?;
+        }
+        PlaceNeed::Materialize=>{place=Some(self.materialize_array(unsafe{value.take().unwrap_unchecked()},None).place);}
+        PlaceNeed::ArrayIndex=>{
+         let base=unsafe{place.take().unwrap_unchecked()};let index=unsafe{&*view.second};
+         return unsafe{self.world.call(self.array_place_at(base,index.span,
+          async |builder|unsafe{builder.world.call(builder.reference_expr(index,None)).await})).await};
+        }
+        PlaceNeed::ReadPlace=>{
+         value=Some(unsafe{self.world.call(self.read_place(place.as_ref().unwrap_unchecked(),(&*view.first).span,None)).await}?);
+        }
+        PlaceNeed::ViewAt=>{
+         let index=unsafe{&*view.second};
+         return unsafe{self.world.call(self.view_value_at(value.take().unwrap_unchecked(),index.span,
+          async |builder|unsafe{builder.world.call(builder.reference_expr(index,None)).await})).await};
+        }
+        PlaceNeed::Empty=>return Ok(None),
+        PlaceNeed::Invalid=>return self.fail(span,"B138","表达式不是可赋值位置"),
+       }
+      }
+     }
+     async fn reference_argument(&mut self,parameters:cooperative::CallParameters<'_>,
+      expression:&crate::ast::Expr,index:usize,parameter:cooperative::Parameter)->Result<Option<cooperative::Argument>>{
+      let access=parameter.access;
+      let mut cursor=ArgumentCursor{phase:0,access};let mut present=0;
+      let mut place:Option<Place>=None;let mut expected=None;let mut value:Option<Value>=None;
+      let host=PlaceHost{inspect:inspect_expression,binding:place_binding};
+      loop{
+       match unsafe{b_argument_step(&mut cursor,expression,self,host,present)}{
+        ArgumentNeed::Place=>{
+         place=unsafe{self.world.call(self.reference_place(expression)).await}?;
+         present=u32::from(place.is_some());
+        }
+        ArgumentNeed::AtomicPlace=>return self.atomic_place_value(unsafe{place.take().unwrap_unchecked()},expression.span)
+         .map(|place|place.map(cooperative::Argument::Atomic)),
+        ArgumentNeed::MutablePlace=>{
+         let place=unsafe{self.world.call(self.mutable_place_value(place.take().unwrap_unchecked(),access,expression.span)).await}?;
+         return Ok(Some(cooperative::Argument::Reference(self.borrow_owned(place))));
+        }
+        ArgumentNeed::Expected=>{expected=unsafe{self.world.call(parameters.expected(self.world,&self.scope,index,parameter)).await}?;}
+        ArgumentNeed::Read=>{
+         value=unsafe{self.world.call(self.reference_expr(expression,expected.as_deref())).await}?;
+         present=u32::from(self.flow.continues());
+        }
+        ArgumentNeed::MutableReturned=>return unsafe{self.world.call(self.mutable_returned_argument(
+         value.take().map(returns::Returned::value),access,expression.span)).await},
+        ArgumentNeed::AtomicError=>return self.fail(expression.span,"B138","表达式不是可赋值位置"),
+        ArgumentNeed::Resource=>return Ok(value.take().map(returns::Returned::value).map(cooperative::Argument::resource)),
+        ArgumentNeed::Empty=>return Ok(None),
+       }
+      }
+     }
+     pub(super) async fn reference_arguments(&mut self,args:&[crate::ast::Expr])->Result<Option<Vec<Value>>>{
+      let mut cursor=0;
+      let mut values=Vec::new();
+      loop{
+       let next=unsafe{b_next_argument(&mut cursor,args.len())};
+       if next.present==0{return Ok(Some(values));}
+       let value=unsafe{self.world.call(self.reference_expr(&args[next.value],None)).await}?;
+       let Some(value)=value else{return Ok(None);};
+       values.push(value);
+      }
+     }
+    }
+
+    #[repr(u32)]
+    enum ShapeNeed { Value, Name, Expression }
+
+    #[repr(C)]
+    struct ShapeRequest {
+        need: ShapeNeed,
+        value: u32,
+        name: Bytes,
+        expression: u64,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.constant_evaluation::source_shape"]
+        fn b_source_shape(source: crate::syntax::wire::SignatureNode, bindings: BindingView<'_>) -> ShapeRequest;
+        #[link_name = "bootstrap.constant_evaluation::integer_result"]
+        fn integer_result(words: crate::ir::dataflow::Span, code: crate::ir::dataflow::Span, ir: crate::ir::dataflow::Host)
+            -> crate::syntax::wire::Optional<u32>;
+    }
+
+    const SHAPE_EXPRESSION_ERROR: (&str, &str) = (
+        "B234", "形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用",
+    );
+
+    async fn shape_constant(world: &World, name: &str, source: &Source, span: Span, module: &str,
+        imports: &crate::names::Imports) -> Result<u32> {
+        let key = world.resolve(name, module, imports, true).unique();
+        let Some(key) = key.filter(|key| world.functions[key].function.kind() == FunctionKind::Constant) else {
+            return source.fail(span, "B015", format!("未知或不明确的编译期 const {name}"));
+        };
+        let constant = unsafe { world.call(evaluate(world, &key, &[])).await }?;
+        if constant.value.0 != Ty::scalar(Scalar::U32) {
+            return source.fail(span, "B015", "形状或 const 实参必须为 u32 标量");
+        }
+        Ok(constant.value.1[0] as u32)
+    }
+
+    pub(super) async fn source_shape(
+        world: &World, shape: &crate::syntax::Shape, bindings: &Arc<crate::generics::Bindings>,
+        source: &Source, span: Span, module: &str, imports: &crate::names::Imports,
+    ) -> Result<u32> {
+        let request = unsafe { b_source_shape(shape.signature_node(), bindings.view()) };
+        match request.need {
+            ShapeNeed::Value => Ok(request.value),
+            ShapeNeed::Name => unsafe { world.call(shape_constant(world, request.name.text(), source, span, module, imports)).await },
+            ShapeNeed::Expression => {
+                let expression = shape.child(request.expression);
+                let dependency = ShapeDependency::new(source, &expression, bindings);
+                unsafe { world.call(integer_expression(world, DependencyKey::shape(module, &dependency), source,
+                    module, imports, &Ty::scalar(Scalar::U32), &expression, bindings, SHAPE_EXPRESSION_ERROR)).await }
+            }
+        }
+    }
+
+    pub(crate) async fn shape(world: &World, shape: Option<crate::ast::BorrowedShape<'_>>, source: &Source,
+        span: Span, module: &str, imports: &crate::names::Imports) -> Result<Option<u32>> {
+        use crate::ast::BorrowedShape;
+        match shape {
+            None => Ok(None),
+            Some(BorrowedShape::Literal(value)) => Ok(Some(value)),
+            Some(BorrowedShape::Constant(name)) => {
+                unsafe { world.call(shape_constant(world, name, source, span, module, imports)).await }.map(Some)
+            }
+            Some(BorrowedShape::Expression(expression)) => {
+                let key = format!("<shape>:{}:{module}:{}", source.path.display(), crate::ast::expression_name(expression));
+                let bindings = Arc::new(crate::generics::Bindings::default());
+                unsafe { world.call(integer_value(world, DependencyKey::named(&key), source, module, imports,
+                    &Ty::scalar(Scalar::U32), expression.span, &bindings, SHAPE_EXPRESSION_ERROR,
+                    async |builder| unsafe { builder.world.call(builder.reference_expr(expression, None)).await })).await }.map(Some)
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct CallInput {name:Name,explicit:u32,types:*const GenericArgument,type_count:usize,arg_count:usize,expected_result:u32}
+    #[repr(C)]
+    struct CallFacts {present:u32,owns:u32}
+    #[repr(C, u32)]
+    enum CallResolution { Missing, Unique(crate::syntax::wire::SignatureNode), Ambiguous }
+
+    #[repr(C)]
+    struct CallHost {
+     context:*mut c_void,
+     type_argument:unsafe extern "C" fn(*const GenericArgument,usize)->u32,
+     declared_type:unsafe extern "C" fn(*const c_void,Name)->u32,
+     function:unsafe extern "C" fn(*mut c_void,Name)->CallResolution,
+    }
+
+    struct ReferenceLookup<'a> {
+     world:&'a World,
+     scope:&'a LexicalScope,
+     resolved:&'a mut Option<(String,Arc<Definition>)>,
+    }
+    impl ReferenceLookup<'_> {
+     unsafe extern "C" fn declared_type(context:*const c_void,name:Name)->u32 {
+      let lookup=unsafe{&*context.cast::<Self>()};
+      u32::from(!lookup.world.resolve(unsafe{name.text()},lookup.scope.module(),lookup.scope.imports(),false).is_missing())
+     }
+
+     unsafe extern "C" fn function(context:*mut c_void,name:Name)->CallResolution {
+      let lookup=unsafe{&mut *context.cast::<Self>()};
+      match lookup.world.resolve(unsafe{name.text()},lookup.scope.module(),lookup.scope.imports(),true) {
+       crate::frontend::NameResolution::Missing=>CallResolution::Missing,
+       crate::frontend::NameResolution::Ambiguous=>CallResolution::Ambiguous,
+       crate::frontend::NameResolution::Unique(key)=>{
+        let definition=lookup.world.functions[&key].clone();
+        let source=definition.function.signature_node();
+        *lookup.resolved=Some((key,definition));
+        CallResolution::Unique(source)
+       }
+      }
+     }
+    }
+    #[repr(u32)]
+    enum CallNeed {VariantLookup,Owns,Variant,ResourceError,ResultType,ExpectedResult,InvalidResultTypes,MissingResultContext,FunctionFrom,PositionFrom,ReadPosition,Empty,InvalidConst,ExplicitType=14,CheckType,Arguments=18,Instance,Invoke,Ambiguous,InvalidArgumentCount,LayoutType,LayoutSize,LayoutAlign,InvalidLayoutArguments,UnknownGeneric,CFunction,Println,Subgroup,SubgroupValue,ReadView,UnsafeRead,InvalidReadArguments,FinalType,Construct,IndexContext,OrdinalContext,Builtin,CheckOwns}
+    #[repr(C)]
+    struct CallCursor {phase:u32,type_known:u32,type_visible:u32,variant:usize}
+    #[repr(u32)]
+    enum CReferenceNeed {Count,Name,FunctionRef,Invalid}
+    unsafe extern "C"{
+     #[link_name="bootstrap.constant_evaluation::call_start"]
+     fn b_call_start()->CallCursor;
+     #[link_name="bootstrap.constant_evaluation::call_step"]
+     fn b_call_step(cursor:*mut CallCursor,input:CallInput,facts:CallFacts,host:CallHost)->CallNeed;
+     #[link_name="bootstrap.constant_evaluation::c_reference"]
+     fn b_c_reference(args:crate::ir::dataflow::Span,host:ExpressionHost)->CReferenceNeed;
+    }
+    unsafe extern "C" fn generic_type_argument(arguments:*const GenericArgument,index:usize)->u32{
+     u32::from(matches!(unsafe{&*arguments.add(index)},GenericArgument::Type(_)))
+    }
+    unsafe fn generic_type(argument:&GenericArgument)->&TypeName{
+     match argument{GenericArgument::Type(ty)=>ty,_=>unsafe{std::hint::unreachable_unchecked()}}
+    }
+    impl Builder<'_>{
+     pub(super) async fn reference_call(&mut self,name:&str,explicit:Option<&[GenericArgument]>,args:&[crate::ast::Expr],expected:Option<&Ty>,span:Span)->Result<Option<Value>>{
+      let input=CallInput{name:Name::of(name),explicit:u32::from(explicit.is_some()),
+       types:explicit.map_or([].as_ptr(),|types|types.as_ptr()),type_count:explicit.map_or(0,|types|types.len()),
+       arg_count:args.len(),expected_result:u32::from(expected.is_some_and(|ty|ty.result))};
+      let mut cursor=unsafe{b_call_start()};
+      let mut facts=CallFacts{present:0,owns:0};
+      let mut ty:Option<Ty>=None;let mut variant=0;
+      let mut resolved=None;
+      let mut arguments:Option<Vec<cooperative::Argument>>=None;let mut instance=None;
+      let mut place:Option<Place>=None;let mut view:Option<Value>=None;let mut subgroup=None;
+      loop{
+       let need={
+        let mut lookup=ReferenceLookup{world:self.world,scope:&self.scope,resolved:&mut resolved};
+        let host=CallHost{context:ptr::from_mut(&mut lookup).cast(),type_argument:generic_type_argument,
+         declared_type:ReferenceLookup::declared_type,function:ReferenceLookup::function};
+        unsafe{b_call_step(&mut cursor,CallInput{..input},CallFacts{..facts},host)}
+       };
+       match need{
+        CallNeed::VariantLookup=>{
+         let result=unsafe{self.world.call(self.variant_constructor_type(name,explicit,expected,span)).await}?;
+         facts.present=u32::from(result.is_some());
+         if let Some((value,index))=result{ty=Some(value);variant=index;}
+        }
+        CallNeed::Owns=>{facts.owns=u32::from(unsafe{ty.as_ref().unwrap_unchecked()}.owns_resources());}
+        CallNeed::CheckOwns=>{facts.owns=u32::from(unsafe{ty.take().unwrap_unchecked()}.owns_resources());}
+        CallNeed::Variant=>return unsafe{self.world.call(self.variant_values(ty.take().unwrap_unchecked(),variant,args.len(),span,
+         async |builder,payload|unsafe{builder.world.call(builder.reference_expr(&args[0],Some(payload))).await})).await},
+        CallNeed::ResourceError=>return self.fail(span,"B224","拥有资源的记录由普通CPU应用函数组织"),
+        CallNeed::ResultType=>{
+         let mut name=TypeName::named("result");name.arguments=unsafe{explicit.unwrap_unchecked()}.to_vec();
+         ty=Some(unsafe{self.world.call(self.expected_storage(&name,span)).await}?);variant=cursor.variant;
+        }
+        CallNeed::ExpectedResult=>{ty=Some(unsafe{expected.unwrap_unchecked()}.clone());variant=cursor.variant;}
+        CallNeed::InvalidResultTypes=>return self.fail(span,"B269","Ok／Err需要两个明确类型实参"),
+        CallNeed::MissingResultContext=>return self.fail(span,"B269","Ok／Err需要已声明的result上下文或两个明确类型实参"),
+        CallNeed::FunctionFrom=>{
+         let types=unsafe{explicit.unwrap_unchecked()};
+         return unsafe{self.world.call(self.function_from_address(types,args.len(),span,args.first().map(|arg|arg.span).unwrap_or(span),
+          async |builder|unsafe{builder.world.call(builder.reference_expr(&args[0],None)).await})).await};
+        }
+        CallNeed::PositionFrom=>{
+         let types=unsafe{explicit.unwrap_unchecked()};
+         place=unsafe{self.world.call(self.external_position_value(types,args.len(),span,args.first().map(|arg|arg.span).unwrap_or(span),
+          async |builder|unsafe{builder.world.call(builder.reference_expr(&args[0],None)).await})).await}?;
+         facts.present=u32::from(place.is_some());
+        }
+        CallNeed::ReadPosition=>return unsafe{self.world.call(self.read_place(place.as_ref().unwrap_unchecked(),span,None)).await}.map(Some),
+        CallNeed::Empty=>return Ok(None),
+        CallNeed::InvalidConst=>return self.fail(span,"B234","形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用"),
+        CallNeed::ExplicitType=>{
+         let mut name=TypeName::named(name);name.arguments=unsafe{explicit.unwrap_unchecked()}.to_vec();
+         ty=Some(unsafe{self.world.call(self.world.ty(&name,self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?);
+        }
+        CallNeed::CheckType=>{ty=Some(unsafe{self.world.call(self.expected_storage(&TypeName::named(name),span)).await}?);}
+        CallNeed::Arguments=>{
+         let (_,declaration)=unsafe{resolved.as_ref().unwrap_unchecked()};
+         arguments=unsafe{self.world.call(self.reference_call_arguments(
+          cooperative::CallParameters::Declaration(declaration),args,span)).await}?;
+         facts.present=u32::from(arguments.is_some());
+        }
+        CallNeed::Instance=>{
+         let (key,_)=unsafe{resolved.take().unwrap_unchecked()};
+         instance=Some(unsafe{self.world.call(self.specialized_arguments(
+          key,arguments.as_ref().unwrap_unchecked(),explicit,span)).await}?);
+        }
+        CallNeed::Invoke=>{
+         let returned=unsafe{self.world.call(self.invoke_returned(instance.take().unwrap_unchecked(),
+          arguments.take().unwrap_unchecked(),span,None,None)).await}?;
+         return self.ordinary_return(returned,span);
+        }
+        CallNeed::Ambiguous=>return self.fail(span,"B158",format!("函数名称{name}有多个可见声明，须使用模块限定名")),
+        CallNeed::InvalidArgumentCount=>return self.fail(span,"B111","函数实参数量与声明不匹配"),
+        CallNeed::LayoutType=>{
+         let name=unsafe{generic_type(explicit.unwrap_unchecked().first().unwrap_unchecked())};
+         ty=Some(unsafe{self.world.call(self.expected_storage(name,span)).await}?);
+        }
+        CallNeed::LayoutSize=>return self.constant_expression(Scalar::U64,Bits::from(unsafe{ty.as_ref().unwrap_unchecked()}.size)),
+        CallNeed::LayoutAlign=>return self.constant_expression(Scalar::U64,Bits::from(unsafe{ty.as_ref().unwrap_unchecked()}.align)),
+        CallNeed::InvalidLayoutArguments=>return self.fail(span,"B153",format!("{name}<T>()需要一个明确类型且不接收值实参")),
+        CallNeed::UnknownGeneric=>return self.fail(span,"B158",format!("未知或未导出的泛型函数{name}")),
+        CallNeed::CFunction=>return unsafe{self.world.call(self.c_function_from(span,async |builder|{
+         let need=unsafe{b_c_reference(crate::ir::dataflow::Span::slice(args),ExpressionHost{inspect:inspect_expression})};
+         match need{
+          CReferenceNeed::Count=>builder.fail(span,"B153","c_function需要一个明确的C ABI函数引用"),
+          CReferenceNeed::Invalid=>builder.fail(args[0].span,"B153","c_function需要C ABI函数名及具体类型／const实参"),
+          need @ (CReferenceNeed::Name|CReferenceNeed::FunctionRef)=>{
+           let view=expression_view(&args[0]);
+           let types=matches!(need,CReferenceNeed::FunctionRef).then(||unsafe{std::slice::from_raw_parts(view.types,view.type_count)});
+           unsafe{builder.world.call(callback::signature_named(builder.world,&builder.scope,view.text.text(),span,args[0].span,
+            async ||Ok(types.map(std::borrow::Cow::Borrowed)))).await}
+          }
+         }
+        })).await}.map(Some),
+        CallNeed::Println=>return unsafe{self.world.call(self.println_value(args.len(),span,args.first().map(|a|a.span).unwrap_or(span),
+         async |builder|unsafe{builder.world.call(builder.reference_expr(&args[0],None)).await})).await},
+        CallNeed::Subgroup=>{
+         subgroup=unsafe{self.world.call(self.subgroup(name,args.len(),span,
+          async |builder,index|unsafe{builder.world.call(builder.reference_expr(&args[index],None)).await},|index|args[index].span)).await};
+         facts.present=u32::from(subgroup.is_some());
+        }
+        CallNeed::SubgroupValue=>return unsafe{subgroup.take().unwrap_unchecked()},
+        CallNeed::ReadView=>{
+         view=unsafe{self.world.call(self.reference_expr(&args[0],None)).await}?;
+         facts.present=u32::from(view.is_some());
+        }
+        CallNeed::UnsafeRead=>return unsafe{self.world.call(self.unsafe_read_view(view.take().unwrap_unchecked(),span,args[1].span,
+         async |builder|unsafe{builder.world.call(builder.reference_expr(&args[1],None)).await})).await},
+        CallNeed::InvalidReadArguments=>return self.fail(span,"B181","unsafe_read 需要 read 数据集与 u32 索引；调用者负责外部索引有效性"),
+        CallNeed::FinalType=>{ty=Some(unsafe{self.world.call(self.world.ty(&TypeName::named(name),self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?);}
+        CallNeed::Construct=>return unsafe{self.world.call(self.record_values(ty.take().unwrap_unchecked(),args.len(),span,
+         async |builder,index,expected|unsafe{builder.world.call(builder.reference_expr(&args[index],expected)).await})).await},
+        CallNeed::IndexContext=>return self.fail(span,"B155","index() 只能在当前 program 的 parallel 域中使用"),
+        CallNeed::OrdinalContext=>return self.fail(span,"B168","ordinal只能用于元素游标"),
+        CallNeed::Builtin=>return unsafe{self.world.call(self.builtin_values(name,span,
+         async |builder|unsafe{builder.world.call(builder.reference_arguments(args)).await})).await},
+       }
+      }
+     }
+    }
+}
+
+mod array {
+    //! 固定投影的类型化位置、值、证明和 IR 由原类型检查器持有。
+    use super::*;
+    use std::{borrow::Cow, ffi::c_void};
+
+    #[repr(C)]
+    struct PlaceComponents { indices: *const usize, count: usize }
+
+    impl PlaceComponents {
+        fn new(indices: &[usize]) -> Self { Self { indices: indices.as_ptr(), count: indices.len() } }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.operator_types::project_component_selection"]
+        fn project_component_selection(components: PlaceComponents, context: *mut c_void,
+            emit: unsafe extern "C" fn(*mut c_void, usize));
+    }
+
+    fn project_words<T: Copy>(words: &[T], components: &[usize]) -> Vec<T> {
+        struct Projection<'a, T> { words: &'a [T], output: Vec<T> }
+        unsafe extern "C" fn append<T: Copy>(context: *mut c_void, component: usize) {
+            let projection = unsafe { &mut *context.cast::<Projection<'_, T>>() };
+            projection.output.push(projection.words[component]);
+        }
+        let mut projection = Projection { words, output: Vec::with_capacity(components.len()) };
+        unsafe {
+            project_component_selection(PlaceComponents::new(components), std::ptr::from_mut(&mut projection).cast(), append::<T>);
+        }
+        projection.output
+    }
+
+    pub(super) fn project_slots(slots: &[usize], components: &[usize]) -> Vec<usize> {
+        project_words(slots, components)
+    }
+
+    fn project_indexed(
+        words: &[u32], locations: &[Position], initialization: &[Position], components: &[usize],
+    ) -> (Vec<u32>, Vec<Position>, Vec<Position>) {
+        struct Projection<'a> {
+            words: &'a [u32],
+            locations: &'a [Position],
+            initialization: &'a [Position],
+            output: (Vec<u32>, Vec<Position>, Vec<Position>),
+        }
+        unsafe extern "C" fn append(context: *mut c_void, component: usize) {
+            let projection = unsafe { &mut *context.cast::<Projection<'_>>() };
+            projection.output.0.push(projection.words[component]);
+            if !projection.locations.is_empty() {
+                projection.output.1.push(projection.locations[component].clone());
+            }
+            if !projection.initialization.is_empty() {
+                projection.output.2.push(projection.initialization[component].clone());
+            }
+        }
+        let count = components.len();
+        let mut projection = Projection {
+            words,
+            locations,
+            initialization,
+            output: (
+                Vec::with_capacity(count),
+                Vec::with_capacity(if locations.is_empty() { 0 } else { count }),
+                Vec::with_capacity(if initialization.is_empty() { 0 } else { count }),
+            ),
+        };
+        unsafe {
+            project_component_selection(PlaceComponents::new(components), std::ptr::from_mut(&mut projection).cast(), append);
+        }
+        projection.output
+    }
+
+    impl Value {
+        pub(super) fn project_components(
+            &self, ty: Ty, components: &[usize], root: Option<&[usize]>,
+        ) -> (Value, Option<Vec<usize>>) {
+            struct Projection<'a> {
+                value: &'a Value,
+                source_root: Option<&'a [usize]>,
+                regs: Vec<Reg>,
+                constant: Option<Vec<u64>>,
+                root: Option<Vec<usize>>,
+            }
+            unsafe extern "C" fn append(context: *mut c_void, component: usize) {
+                let projection = unsafe { &mut *context.cast::<Projection<'_>>() };
+                projection.regs.push(projection.value.regs[component]);
+                if let Some((source, output)) = projection.value.constant.as_ref().zip(projection.constant.as_mut()) {
+                    output.push(source[component]);
+                }
+                if let Some((source, output)) = projection.source_root.zip(projection.root.as_mut()) {
+                    output.push(source[component]);
+                }
+            }
+            let count = components.len();
+            let mut projection = Projection {
+                value: self,
+                source_root: root,
+                regs: Vec::with_capacity(count),
+                constant: self.constant.as_ref().map(|_| Vec::with_capacity(count)),
+                root: root.map(|_| Vec::with_capacity(count)),
+            };
+            unsafe {
+                project_component_selection(PlaceComponents::new(components), std::ptr::from_mut(&mut projection).cast(), append);
+            }
+            let value = Value { ty, regs: projection.regs, proof: self.projected_proof(components),
+                uniform: self.uniform, literal: false, constant: projection.constant };
+            (value, projection.root)
+        }
+    }
+
+    impl Place {
+        pub(super) fn read_only(self, local: LocalRead) -> Self {
+            match self {
+                Self::Local(ty, slots, storage) => Self::ReadOnlyLocal(ty, slots, storage, local),
+                Self::Indexed { ty, initialization, locations, base, offset, words } => Self::Indexed {
+                    ty, initialization, locations, base: Box::new((*base).read_only(local)), offset, words,
+                },
+                mut place => {
+                    match &mut place {
+                        Self::Reference { access, .. } | Self::ApplicationElement { access, .. } => {
+                            if *access != Access::Atomic { *access = Access::Read; }
+                        }
+                        Self::Element { writable, .. } => *writable = false,
+                        _ => {}
+                    }
+                    place
+                }
+            }
+        }
+        pub(super) fn immutable_local(&self) -> bool {
+            matches!(self.storage(), Self::ReadOnlyLocal(.., LocalRead::Value))
+        }
+
+        pub(super) fn project(self, ty: Ty, components: &[usize]) -> Self {
+            match self {
+                Self::Reference {
+                    address,
+                    scope,
+                    words,
+                    access,
+                    ..
+                } => Self::Reference {
+                    ty,
+                    address,
+                    scope,
+                    access,
+                    words: project_words(&words,components),
+                },
+                Self::ApplicationElement {
+                    handle,
+                    identity,
+                    sources,
+                    resource,
+                    initialization,
+                    index,
+                    index_value,
+                    index_expression,
+                    parent,
+                    element_layout,
+                    index_range,
+                    stride,
+                    words,
+                    access,
+                    ..
+                } => Self::ApplicationElement {
+                    ty,
+                    handle,
+                    identity,
+                    sources,
+                    resource,
+                    initialization,
+                    index,
+                    index_value,
+                    index_expression,
+                    parent,
+                    element_layout,
+                    index_range,
+                    stride,
+                    access,
+                    words: project_words(&words,components),
+                },
+                Self::AtomicParameter(_) => Self::AtomicParameter(ty),
+                Self::Local(_, slots, storage) => {
+                    Self::Local(ty,project_slots(&slots,components),storage)
+                }
+                Self::ReadOnlyLocal(_, slots, storage, local) => {
+                    Self::ReadOnlyLocal(ty,project_slots(&slots,components),storage,local)
+                }
+                Self::Indexed {
+                    base,
+                    offset,
+                    words,
+                    initialization,
+                    locations,
+                    ..
+                } => {
+                    let (words,locations,initialization) = project_indexed(&words,&locations,&initialization,components);
+                    Self::Indexed { ty,base,offset,words,locations,initialization }
+                }
+                Self::Element {
+                    binding,
+                    index,
+                    words,
+                    writable,
+                    ..
+                } => Self::Element {
+                    ty,
+                    binding,
+                    index,
+                    words: project_words(&words,components),
+                    writable,
+                },
+                Self::ViewElement {
+                    source,
+                    resource,
+                    element_layout,
+                    address,
+                    index,
+                    stride,
+                    words,
+                    ..
+                } => Self::ViewElement {
+                    ty,
+                    source,
+                    resource,
+                    element_layout,
+                    address,
+                    index,
+                    stride,
+                    words: project_words(&words,components),
+                },
+                Self::TileElement {
+                    tile, index, words, ..
+                } => Self::TileElement {
+                    ty,
+                    tile,
+                    index,
+                    words: project_words(&words,components),
+                },
+            }
+        }
+        pub(super) fn storage(&self) -> &Place {
+            if let Self::Indexed { base, .. } = self {
+                base
+            } else {
+                self
+            }
+        }
+
+        pub(super) fn indexed_parts(&self) -> (&Place, Reg, &[u32]) {
+            let Self::Indexed { base, offset, words, .. } = self else { unreachable!() };
+            (base, *offset, words)
+        }
+    }
+    #[allow(dead_code)]
+    enum FixedIndexBase<'a> {
+        Value(&'a Value),
+        Place(&'a Place),
+    }
+
+    impl FixedIndexBase<'_> {
+        fn facts(&self) -> (bool, bool) {
+            match self {
+                Self::Value(value) => (value.ty.contains_borrows(), false),
+                Self::Place(place) => (false, matches!(place.storage(), Place::ApplicationElement { .. })),
+            }
+        }
+
+        fn binding(&self) -> Binding {
+            match self {
+                Self::Value(value) => Binding::Value((*value).clone()),
+                Self::Place(place) => Binding::AtomicBorrow((*place).clone()),
+            }
+        }
+    }
+
+    #[repr(u32)]
+    enum FixedProjectionKind { Components, Vector, Array }
+
+    #[repr(C)]
+    struct FixedIndexShape {
+        width: usize,
+        place: u32,
+        array: u32,
+        value_uniform: u32,
+        index_uniform: u32,
+    }
+
+    #[repr(C)]
+    struct FixedProjection {
+        first: usize,
+        end: usize,
+        kind: FixedProjectionKind,
+        valid: u32,
+        uniform: u32,
+    }
+
+    #[repr(C)]
+    struct FixedIndexValue { present: u32, value: u32 }
+
+    #[repr(C)]
+    struct FixedIndexHost {
+        context: *mut c_void,
+        in_bounds: unsafe extern "C" fn(*const c_void) -> u32,
+        observe: unsafe extern "C" fn(*mut c_void),
+        constant: unsafe extern "C" fn(*const c_void) -> FixedIndexValue,
+    }
+
+    struct FixedIndexCheck<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        index: &'a Value,
+        count: u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.operator_types::fixed_index_holds_base"]
+        fn fixed_index_holds_base(value_borrows: u32, application_element: u32) -> u32;
+
+        #[link_name = "bootstrap.operator_types::plan_fixed_index"]
+        fn plan_fixed_index(shape: FixedIndexShape, host: FixedIndexHost) -> FixedProjection;
+    }
+
+    unsafe extern "C" fn fixed_index_bounds(context: *const c_void) -> u32 {
+        let state = unsafe { &*context.cast::<FixedIndexCheck<'_, '_>>() };
+        u32::from(state.builder.index_in(state.index, IndexDomain::Fixed(state.count), state.count, None))
+    }
+
+    unsafe extern "C" fn fixed_index_observe(context: *mut c_void) {
+        let state = unsafe { &mut *context.cast::<FixedIndexCheck<'_, '_>>() };
+        state.builder.observe_bounds(state.index);
+    }
+
+    unsafe extern "C" fn fixed_index_constant(context: *const c_void) -> FixedIndexValue {
+        let state = unsafe { &*context.cast::<FixedIndexCheck<'_, '_>>() };
+        match &state.index.constant {
+            Some(bits) => FixedIndexValue { present: 1, value: bits[0] as u32 },
+            None => FixedIndexValue { present: 0, value: 0 },
+        }
+    }
+
+    #[repr(C)]
+    struct FixedArrayAddress {
+        element_size: u32,
+        alignment: u32,
+        first_word: u32,
+        nested: u32,
+        parent_offset: Reg,
+        component_count: usize,
+    }
+
+    #[repr(C)]
+    struct FixedArrayEmitter {
+        context: *mut c_void,
+        scale_index: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
+        add_offset: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
+        component_offset: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+        append_word: unsafe extern "C" fn(*mut c_void, u32),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.operator_types::fixed_array_address"]
+        fn fixed_array_address(layout: FixedArrayAddress, emitter: FixedArrayEmitter) -> Reg;
+    }
+
+    struct FixedArrayEmission<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        index: &'a Value,
+        components: &'a [(Scalar, u32)],
+        words: Vec<u32>,
+    }
+
+    unsafe extern "C" fn array_scale_index(context: *mut c_void, stride: u32) -> Reg {
+        let state = unsafe { &mut *context.cast::<FixedArrayEmission<'_, '_>>() };
+        let factor = state.builder.constant(Scalar::U32, Bits::from(stride));
+        state.builder.lower_numeric_binary(
+            "*", Ty::scalar(Scalar::U32), state.index, &factor, Scalar::U32,
+            false, Some(BinaryOp::IMul), false, None, None,
+        ).regs[0]
+    }
+
+    unsafe extern "C" fn array_add_offset(context: *mut c_void, parent: Reg, relative: Reg) -> Reg {
+        let state = unsafe { &mut *context.cast::<FixedArrayEmission<'_, '_>>() };
+        emit_index_add(state.builder, parent, relative)
+    }
+
+    unsafe extern "C" fn array_component_offset(context: *mut c_void, component: usize) -> u32 {
+        let state = unsafe { &*context.cast::<FixedArrayEmission<'_, '_>>() };
+        state.components[component].1
+    }
+
+    unsafe extern "C" fn array_append_word(context: *mut c_void, word: u32) {
+        let state = unsafe { &mut *context.cast::<FixedArrayEmission<'_, '_>>() };
+        state.words.push(word);
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.operator_types::local_vector_words"]
+        fn local_vector_words(slots: *mut usize, count: usize, start: usize, words: *mut u32,
+            context: *const c_void, component_word: unsafe extern "C" fn(*const c_void, usize) -> u32);
+
+        #[link_name = "bootstrap.operator_types::join_vector_offset"]
+        fn join_vector_offset(nested: u32, parent: Reg, relative: Reg, context: *mut c_void,
+            add: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg) -> Reg;
+    }
+
+    unsafe extern "C" fn local_component_word(context: *const c_void, component: usize) -> u32 {
+        unsafe { (&*context.cast::<Ty>()).components[component].1 }
+    }
+
+    fn emit_index_add(builder: &mut Builder<'_>, base: Reg, relative: Reg) -> Reg {
+        let dst = builder.reg(Scalar::U32);
+        builder.emit(InstKind::Binary { dst, op: BinaryOp::IAdd, a: base, b: relative });
+        dst
+    }
+
+    unsafe extern "C" fn indexed_add(context: *mut c_void, base: Reg, relative: Reg) -> Reg {
+        emit_index_add(unsafe { &mut *context.cast::<Builder<'_>>() }, base, relative)
+    }
+
+    #[repr(C)]
+    struct ComponentChoice { key: u32, registers: [Reg; 2] }
+
+    #[repr(C)]
+    struct SelectedComponents { registers: [Reg; 2] }
+
+    #[repr(C)]
+    struct ComponentEmitter {
+        context: *mut c_void,
+        choice: unsafe extern "C" fn(*mut c_void, usize) -> ComponentChoice,
+        equal: unsafe extern "C" fn(*mut c_void, Reg, u32) -> Reg,
+        select: unsafe extern "C" fn(*mut c_void, Reg, Reg, Reg) -> Reg,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.operator_types::select_indexed_components"]
+        fn select_indexed_components(index: Reg, count: usize, paired: u32, emitter: ComponentEmitter) -> SelectedComponents;
+    }
+
+    enum ComponentChoices<'a> {
+        Values(Scalar, &'a [Reg]),
+        Offsets(&'a [u32]),
+        Addresses(&'a [u32], &'a BTreeMap<u32, [Reg; 2]>),
+    }
+
+    struct ComponentSelection<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        choices: ComponentChoices<'a>,
+        scalar: Scalar,
+    }
+
+    impl ComponentChoices<'_> {
+        fn select(self, builder: &mut Builder<'_>, index: Reg) -> [Reg; 2] {
+            let (scalar, count, paired) = match self {
+                Self::Values(scalar, values) => (scalar, values.len(), 0),
+                Self::Offsets(words) => (Scalar::U32, words.len(), 0),
+                Self::Addresses(words, _) => (Scalar::U32, words.len(), 1),
+            };
+            let mut state = ComponentSelection { builder, choices: self, scalar };
+            unsafe { select_indexed_components(index, count, paired, state.emitter()) }.registers
+        }
+    }
+
+    impl ComponentSelection<'_, '_> {
+        fn emitter(&mut self) -> ComponentEmitter {
+            ComponentEmitter {
+                context: std::ptr::from_mut(self).cast(),
+                choice: component_choice, equal: component_equal, select: component_select,
+            }
+        }
+    }
+
+    unsafe extern "C" fn component_choice(context: *mut c_void, ordinal: usize) -> ComponentChoice {
+        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
+        match state.choices {
+            ComponentChoices::Values(_, values) => ComponentChoice { key: ordinal as u32, registers: [values[ordinal], 0] },
+            ComponentChoices::Offsets(words) => {
+                let word = state.builder.constant(Scalar::U32, Bits::from(words[ordinal])).regs[0];
+                ComponentChoice { key: ordinal as u32, registers: [word, 0] }
+            }
+            ComponentChoices::Addresses(words, addresses) => {
+                let key = words[ordinal];
+                ComponentChoice { key, registers: addresses[&key] }
+            }
+        }
+    }
+
+    unsafe extern "C" fn component_equal(context: *mut c_void, index: Reg, key: u32) -> Reg {
+        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
+        let b = &mut *state.builder;
+        let number = b.constant(Scalar::U32, Bits::from(key)).regs[0];
+        let dst = b.reg(Scalar::Bool);
+        b.emit(InstKind::Binary {
+            dst, op: BinaryOp::Compare(ir::Comparison::Equal), a: index, b: number,
+        });
+        dst
+    }
+
+    unsafe extern "C" fn component_select(context: *mut c_void, condition: Reg, a: Reg, b: Reg) -> Reg {
+        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
+        let dst = state.builder.reg(state.scalar);
+        state.builder.emit(InstKind::Select { dst, condition, a, b });
+        dst
+    }
+
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum InputValueKind { End, Other, Value, Array }
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    enum InputStorage { Parameter, ArrayParameter }
+
+    struct InputStorageSelection<'a> {
+        bindings: std::collections::btree_map::Iter<'a, String, Binding>,
+        uses: &'a BindingUses,
+        name: &'a str,
+        selected: Vec<(String, InputStorage)>,
+    }
+
+    struct LocalValueStorage<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        place: &'a Place,
+        source_site: Option<Arc<SourceSite>>,
+        generated_origin: Option<Arc<GeneratedOrigin>>,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_inputs::select_input_storage"]
+        fn select_input_storage(context: *mut c_void,
+            next: unsafe extern "C" fn(*mut c_void) -> InputValueKind,
+            needs_place: unsafe extern "C" fn(*const c_void) -> bool,
+            select: unsafe extern "C" fn(*mut c_void, InputStorage));
+
+        #[link_name = "bootstrap.function_inputs::materialize_local_value"]
+        fn emit_local_value(first_slot: usize, slots: usize, registers: *const Reg, register_count: usize,
+            context: *mut c_void, store: unsafe extern "C" fn(*mut c_void, usize, Reg),
+            initialize: unsafe extern "C" fn(*mut c_void));
+    }
+
+    unsafe extern "C" fn input_value_kind(context: *mut c_void) -> InputValueKind {
+        let selection = unsafe { &mut *context.cast::<InputStorageSelection<'_>>() };
+        let Some((name, binding)) = selection.bindings.next() else {
+            return InputValueKind::End;
+        };
+        selection.name = name;
+        match binding {
+            Binding::Value(value) if value.ty.contains_arrays() => InputValueKind::Array,
+            Binding::Value(_) => InputValueKind::Value,
+            _ => InputValueKind::Other,
+        }
+    }
+
+    unsafe extern "C" fn input_value_needs_place(context: *const c_void) -> bool {
+        let selection = unsafe { &*context.cast::<InputStorageSelection<'_>>() };
+        selection.uses.needs_place(selection.name)
+    }
+
+    unsafe extern "C" fn select_input_value(context: *mut c_void, kind: InputStorage) {
+        let selection = unsafe { &mut *context.cast::<InputStorageSelection<'_>>() };
+        selection.selected.push((selection.name.to_owned(), kind));
+    }
+
+    unsafe extern "C" fn store_local_value(context: *mut c_void, slot: usize, register: Reg) {
+        let state = unsafe { &mut *context.cast::<LocalValueStorage<'_, '_>>() };
+        state.builder.code.push(Inst {
+            source_site: state.source_site.clone(),
+            generated_origin: state.generated_origin.clone(),
+            ..Inst::new(InstKind::StoreLocal(slot, register))
+        });
+    }
+
+    unsafe extern "C" fn initialize_local_value(context: *mut c_void) {
+        let state = unsafe { &mut *context.cast::<LocalValueStorage<'_, '_>>() };
+        state.builder.initialize(state.place);
+    }
+
+
+    #[repr(C)]
+    struct IndexedReference { registers: [Reg; 2], zero: Reg }
+
+    #[repr(C)]
+    struct IndexedReferenceEmitter {
+        components: ComponentEmitter,
+        constant_word: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
+        add: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.operator_types::select_indexed_reference"]
+        fn select_indexed_reference(index: Reg, byte: u32, count: usize,
+            emitter: IndexedReferenceEmitter) -> IndexedReference;
+
+        #[link_name = "bootstrap.operator_types::indexed_local_byte"]
+        fn local_byte(first_slot: usize, storage_start: usize, byte: u32,
+            layout: *const c_void, component_word: unsafe extern "C" fn(*const c_void, usize) -> u32) -> u32;
+    }
+
+    unsafe extern "C" fn indexed_reference_add(context: *mut c_void, base: Reg, relative: Reg) -> Reg {
+        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
+        emit_index_add(state.builder, base, relative)
+    }
+
+    unsafe extern "C" fn indexed_reference_constant(context: *mut c_void, word: u32) -> Reg {
+        let state = unsafe { &mut *context.cast::<ComponentSelection<'_, '_>>() };
+        state.builder.constant(Scalar::U32, Bits::from(word)).regs[0]
+    }
+
+    pub(super) fn indexed_local_byte(base: &Place, locals: &BTreeMap<usize, Ty>, byte: u32) -> u32 {
+        let (Place::Local(_, slots, storage) | Place::ReadOnlyLocal(_, slots, storage, _)) = base else { unreachable!() };
+        unsafe { local_byte(slots[0], storage.start, byte, std::ptr::from_ref(&locals[&storage.end]).cast(), local_component_word) }
+    }
+
+    impl Builder<'_> {
+        pub(super) fn local_slots(&mut self, ty: &Ty) -> (Vec<usize>, std::ops::Range<usize>) {
+            let base = self.locals.last_key_value().map_or(0, |(end, _)| *end);
+            let end = base + ty.components.len();
+            if end != base { self.locals.insert(end, ty.clone()); }
+            ((base..end).collect(), base..end)
+        }
+        pub(super) fn materialize_input_bindings(&mut self) {
+            let mut selection = InputStorageSelection {
+                bindings: self.env.iter(),
+                uses: &self.binding_uses,
+                name: "",
+                selected: Vec::new(),
+            };
+            unsafe {
+                select_input_storage(std::ptr::from_mut(&mut selection).cast(),
+                    input_value_kind, input_value_needs_place, select_input_value);
+            }
+            for (name, kind) in selection.selected {
+                let Some(Binding::Value(value)) = self.env.remove(&name) else { unreachable!() };
+                let site = match &self.scope {
+                    LexicalScope::Parallel { site, .. } => site.clone(),
+                    _ => match self.scope.function().map(|instance| &instance.definition.syntax_origin) {
+                        Some(crate::frontend::DefinitionSyntax::Source) => self.scope.parameters()
+                            .find(|parameter| parameter.name() == name)
+                            .and_then(|parameter| self.source_at(parameter.span(), SourceSyntax::Parameter)),
+                        Some(crate::frontend::DefinitionSyntax::CompiledInterface) | None => None,
+                    },
+                };
+                let (site, origin) = match kind {
+                    InputStorage::Parameter => (site, None),
+                    InputStorage::ArrayParameter => (None, Some(Arc::new(GeneratedOrigin {
+                        reason: GenerationReason::ArrayParameterStore,
+                        trigger: site.map(GenerationAnchor::Syntax),
+                    }))),
+                };
+                let mut owner = self.materialize_local_value(value, site, origin);
+                owner.place = owner.place.read_only(LocalRead::Value);
+                self.env.insert(name, Binding::Owned(owner));
+            }
+        }
+
+        pub(super) fn materialize_array(&mut self, value: Value, generated_origin: Option<Arc<GeneratedOrigin>>) -> OwnedBinding {
+            let source_site = if generated_origin.is_none() { self.source_site.clone() } else { None };
+            self.materialize_local_value(value, source_site, generated_origin)
+        }
+
+        fn materialize_local_value(&mut self, value: Value, source_site: Option<Arc<SourceSite>>,
+            generated_origin: Option<Arc<GeneratedOrigin>>) -> OwnedBinding {
+            let proof = bounds::Proof::capture(&value);
+            let uniform = value.uniform;
+            let (slots, storage) = self.local_slots(&value.ty);
+            let (first_slot, count) = (storage.start, slots.len());
+            let place = Place::Local(value.ty, slots, storage);
+            let mut state = LocalValueStorage { builder: self, place: &place, source_site, generated_origin };
+            unsafe {
+                emit_local_value(first_slot, count, value.regs.as_ptr(), value.regs.len(),
+                    std::ptr::from_mut(&mut state).cast(), store_local_value, initialize_local_value);
+            }
+            OwnedBinding { place, proof, uniform, initialization: None }
+        }
+        async fn evaluate_fixed_index(&mut self, base: FixedIndexBase<'_>,
+            evaluate: impl std::ops::AsyncFnOnce(&mut Self) -> Result<Option<Value>>) -> Result<Option<Value>> {
+            let (value_borrows, application_element) = base.facts();
+            let hold = unsafe { fixed_index_holds_base(u32::from(value_borrows), u32::from(application_element)) };
+            let held = (hold != 0).then(|| self.hold_binding(base.binding()));
+            let result = evaluate(self).await;
+            if let Some(held) = held { self.env.remove(&held); }
+            result
+        }
+
+        pub(super) async fn array_place(&mut self, place: Place, expr: &Expr) -> Result<Option<Place>> {
+            unsafe { self.world.call(self.array_place_at(place, expr.span(),
+                async |builder| unsafe { builder.world.call(builder.expr(expr)).await })).await }
+        }
+
+        pub(super) async fn array_place_at(&mut self, place: Place, span: Span,
+            evaluate: impl std::ops::AsyncFnOnce(&mut Self) -> Result<Option<Value>>) -> Result<Option<Place>> {
+            let index = unsafe { self.world.call(self.evaluate_fixed_index(FixedIndexBase::Place(&place), evaluate)).await }?;
+            index.map(|index| self.array_index(place, index, span)).transpose()
+        }
+
+        pub(super) async fn array_value_index(&mut self,value:Value,expr:&Expr)->Result<Option<Value>> {
+            unsafe { self.world.call(self.array_value_at(value,expr.span(),async |builder|unsafe { builder.world.call(builder.expr(expr)).await })).await }
+        }
+        pub(super) async fn array_value_at(&mut self,value:Value,span:Span,index:impl std::ops::AsyncFnOnce(&mut Self)->Result<Option<Value>>)->Result<Option<Value>> {
+            let selected = unsafe { self.world.call(self.evaluate_fixed_index(FixedIndexBase::Value(&value), index)).await }?;
+            let Some(index) = selected else { return Ok(None); };
+            let (ty, count, projection) = self.prepare_fixed_index(FixedIndexBase::Value(&value), &index, span)?;
+            match projection.kind {
+                FixedProjectionKind::Components => {
+                    let components: Vec<_> = (projection.first..projection.end).collect();
+                    let (mut projected,_) = value.project_components(ty,&components,None);
+                    projected.uniform = projection.uniform != 0;
+                    Ok(Some(projected))
+                }
+                FixedProjectionKind::Vector => {
+                    let proof = bounds::Proof::capture(&value);
+                    let [reg, _] = ComponentChoices::Values(ty.components[0].0, &value.regs)
+                        .select(self, index.regs[0]);
+                    let selected = ownership::ApplicationIndex::of(&index);
+                    let proof = self.array_value_proof(&proof, &value.ty, &ty, count, selected, &[reg]);
+                    let constant = proof.known_value(&ty);
+                    let uniform = projection.uniform != 0;
+                    Ok(Some(Value { ty, regs: vec![reg], proof, uniform, constant, literal: false }))
+                }
+                FixedProjectionKind::Array => {
+                    let array = value.ty.clone();
+                    let selected = ownership::ApplicationIndex::of(&index);
+                    let OwnedBinding { place, proof, .. } = self.materialize_array(value, None);
+                    self.observe_bounds(&index);
+                    let place = self.lower_array_storage(place, &index, ty);
+                    let mut result = unsafe { self.world.call(self.read_place(&place, span, None)).await }?;
+                    result.proof = self.array_value_proof(&proof, &array, &result.ty, count, selected, &result.regs);
+                    result.uniform = projection.uniform != 0;
+                    result.constant = result.proof.known_value(&result.ty);
+                    Ok(Some(result))
+                }
+            }
+        }
+
+        fn prepare_fixed_index(&mut self, base: FixedIndexBase<'_>, index: &Value, span: Span) -> Result<(Ty, u32, FixedProjection)> {
+            let (ty, place, uniform) = match base {
+                FixedIndexBase::Value(value) => (&value.ty, false, value.uniform),
+                FixedIndexBase::Place(place) => (place.ty(), true, false),
+            };
+            let (element, count) = ty.indexed_element().unwrap();
+            let shape = FixedIndexShape {
+                width: element.components.len(), place: u32::from(place), array: u32::from(ty.array.is_some()),
+                value_uniform: u32::from(uniform), index_uniform: u32::from(index.uniform),
+            };
+            self.require_same(&Ty::scalar(Scalar::U32), &index.ty, span)?;
+            let mut state = FixedIndexCheck { builder: self, index, count };
+            let host = FixedIndexHost {
+                context: std::ptr::from_mut(&mut state).cast(),
+                in_bounds: fixed_index_bounds, observe: fixed_index_observe, constant: fixed_index_constant,
+            };
+            let diagnostic = if place {
+                "固定值下标有效性无法静态证明；使用常量下标、有界循环或实际长度条件"
+            } else {
+                "固定值下标有效性无法静态证明"
+            };
+            let projection = unsafe { plan_fixed_index(shape, host) };
+            if projection.valid != 0 { Ok((element, count, projection)) } else { self.fail(span, "B137", diagnostic) }
+        }
+
+        pub(super) fn array_index(&mut self, place: Place, index: Value, span: Span) -> Result<Place> {
+            let (element, _, projection) = self.prepare_fixed_index(FixedIndexBase::Place(&place), &index, span)?;
+            match projection.kind {
+                FixedProjectionKind::Components => {
+                    let components: Vec<_> = (projection.first..projection.end).collect();
+                    Ok(place.project(element, &components))
+                }
+                FixedProjectionKind::Vector => Ok(self.vector_index(place, index, element)),
+                FixedProjectionKind::Array => Ok(self.lower_array_storage(place, &index, element)),
+            }
+        }
+
+        fn lower_array_storage(&mut self, place: Place, index: &Value, element: Ty) -> Place {
+            if element.components.is_empty() {
+                return place.project(element, &[]);
+            }
+            let component_count = element.components.len();
+            let initialization = self.indexed_positions(&place, index, component_count);
+            let locations = Position::index(place.data_positions(), ownership::ApplicationIndex::of(index), component_count);
+            let (base, parent, first_word) = match place {
+                Place::Indexed { base, offset, words, .. } => (base, Some(offset), words[0]),
+                base => {
+                    let first = match &base {
+                        Place::Reference { words, .. }
+                        | Place::Element { words, .. }
+                        | Place::ApplicationElement { words, .. }
+                        | Place::ViewElement { words, .. }
+                        | Place::TileElement { words, .. } => words[0],
+                        _ => 0,
+                    };
+                    (Box::new(base), None, first)
+                }
+            };
+            let layout = FixedArrayAddress {
+                element_size: element.size,
+                alignment: element.align,
+                first_word,
+                nested: u32::from(parent.is_some()),
+                parent_offset: parent.unwrap_or(0),
+                component_count,
+            };
+            let mut state = FixedArrayEmission {
+                builder: self, index, components: &element.components,
+                words: Vec::with_capacity(component_count),
+            };
+            let emitter = FixedArrayEmitter {
+                context: std::ptr::from_mut(&mut state).cast(),
+                scale_index: array_scale_index,
+                add_offset: array_add_offset,
+                component_offset: array_component_offset,
+                append_word: array_append_word,
+            };
+            let offset = unsafe { fixed_array_address(layout, emitter) };
+            let words = state.words;
+            Place::Indexed {
+                ty: element,
+                initialization,
+                locations,
+                base,
+                offset,
+                words,
+            }
+        }
+        fn vector_index(&mut self, mut place: Place, index: Value, ty: Ty) -> Place {
+            let initialization = self.indexed_positions(&place, &index, 1);
+            let locations = Position::index(place.data_positions(), ownership::ApplicationIndex::of(&index), 1);
+            let [relative, _] = {
+                let offsets: Cow<'_, [u32]> = match &mut place {
+                    Place::Local(_, slots, storage) | Place::ReadOnlyLocal(_, slots, storage, _) => {
+                        let layout = &self.locals[&storage.end];
+                        let count = slots.len();
+                        let mut offsets = Vec::with_capacity(count);
+                        // The B pass fills each logical word and reorders the original physical slots.
+                        unsafe {
+                            local_vector_words(slots.as_mut_ptr(), count, storage.start, offsets.as_mut_ptr(),
+                                std::ptr::from_ref(layout).cast(), local_component_word);
+                            offsets.set_len(count);
+                        }
+                        Cow::Owned(offsets)
+                    }
+                    Place::Reference { words, .. } | Place::ApplicationElement { words, .. }
+                    | Place::Element { words, .. } | Place::ViewElement { words, .. }
+                    | Place::TileElement { words, .. } | Place::Indexed { words, .. } => Cow::Borrowed(words),
+                    Place::AtomicParameter(ty) => Cow::Owned(ty.components.iter().map(|(_, offset)| *offset).collect()),
+                };
+                ComponentChoices::Offsets(&offsets).select(self, index.regs[0])
+            };
+            let (base, parent) = match place {
+                Place::Indexed { base, offset, .. } => (base, Some(offset)),
+                base => (Box::new(base), None),
+            };
+            let offset = unsafe {
+                join_vector_offset(u32::from(parent.is_some()), parent.unwrap_or(0), relative,
+                    std::ptr::from_mut(self).cast(), indexed_add)
+            };
+            Place::Indexed { ty, initialization, locations, base, offset, words: vec![0] }
+        }
+        pub(super) fn array_memory(&mut self, base: &Place, offset: Reg, word: u32, scalar: Scalar, write: bool, span: Span) -> Result<(IndexedSource, Reg, u32)> {
+            let source = match base {
+                Place::Element { binding, index, .. } => IndexedSource::Data { binding: *binding, index: *index },
+                Place::TileElement { tile, index, .. } => IndexedSource::Tile { tile: *tile, index: *index },
+                Place::ViewElement { address, index, stride, .. } => {
+                    IndexedSource::View { address: *address, index: *index, stride: *stride }
+                }
+                Place::ApplicationElement { handle, identity, index, stride, .. } => {
+                    let (address, index, stride) = self.application_memory(
+                        *handle, *identity, *index, *stride, write, Some(offset), [(scalar, word)], span,
+                    )?;
+                    IndexedSource::View { address, index, stride: ElementStride::Constant(u64::from(stride)) }
+                }
+                Place::Reference { address, words, .. } => match address {
+                    ReferenceAddress::Contiguous(address) => IndexedSource::View {
+                        address: *address, index: self.constant(Scalar::U32, 0).regs[0],
+                        stride: ElementStride::Constant(0),
+                    },
+                    ReferenceAddress::External { address, .. } => IndexedSource::Pointer {
+                        address: *address, index: self.constant(Scalar::U32, 0).regs[0], stride: 0, aliases: Vec::new(),
+                    },
+                    ReferenceAddress::Borrowed { address, borrow, .. } => IndexedSource::Pointer {
+                        address: *address, index: self.constant(Scalar::U32, 0).regs[0], stride: 0, aliases: borrow.aliases(&|_| true),
+                    },
+                    ReferenceAddress::Components(addresses) => {
+                        let mut state = ComponentSelection { builder: self,
+                            choices: ComponentChoices::Addresses(words, addresses), scalar: Scalar::U32 };
+                        let emitter = IndexedReferenceEmitter { components: state.emitter(),
+                            constant_word: indexed_reference_constant, add: indexed_reference_add };
+                        let selected = unsafe { select_indexed_reference(offset, word, words.len(), emitter) };
+                        return Ok((IndexedSource::View { address: selected.registers,
+                            index: selected.zero, stride: ElementStride::Constant(0) }, selected.zero, 0));
+                    }
+                },
+                _ => unreachable!(),
+            };
+            Ok((source, offset, word))
+        }
+
+        pub(super) fn indexed_local_word(&self, base: &Place, word: u32) -> (std::ops::Range<usize>, u32) {
+            let (Place::Local(_, _, storage) | Place::ReadOnlyLocal(_, _, storage, _)) = base else { unreachable!() };
+            (storage.clone(), indexed_local_byte(base, &self.locals, word))
         }
     }
 }

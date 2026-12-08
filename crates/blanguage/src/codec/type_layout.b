@@ -200,10 +200,9 @@ extern "C" u32 contains(address value, Property property, TypeHost host) on cpu
     return 0;
 }
 
-extern "C" u32 numeric(address value,NumericHost host) on cpu
+u32 numeric_node(address value,NumericNode node,NumericHost host) on cpu
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.inspect) requires nonzero(host.scalar) {
-    NumericNode node=host.inspect(value);
     if(node.function!=0){return 0;}
     BuiltinType name=recognize(node.name,u64(node.length));
     if(name.kind==BuiltinKind::Handle||name.kind==BuiltinKind::Address){return 0;}
@@ -215,6 +214,26 @@ extern "C" u32 numeric(address value,NumericHost host) on cpu
         index+=1u64;
     }
     return contains(value,Property::Resources,host.types)==0 ? 1 : 0;
+}
+
+extern "C" u32 numeric(address value,NumericHost host) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.inspect) requires nonzero(host.scalar) {
+    return numeric_node(value,host.inspect(value),host);
+}
+
+extern "C" IndexedType indexed_type(address value,NumericHost host) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.inspect) requires nonzero(host.scalar) {
+    NumericNode node=host.inspect(value);
+    if(node.array!=0){
+        TypeNode array=host.types.inspect(value);
+        return IndexedType(host.types.child(value,Child::Array,0u64),array.count,IndexedKind::Array);
+    }
+    if(node.components>1u64 && numeric_node(value,node,host)!=0){
+        return IndexedType(address(),u32(node.components),IndexedKind::Vector);
+    }
+    return IndexedType(address(),0,IndexedKind::None);
 }
 
 struct TaskOwnerFlags { Text markers; usize stride; };

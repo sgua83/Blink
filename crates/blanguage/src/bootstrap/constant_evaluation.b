@@ -1,6 +1,8 @@
 module bootstrap.constant_evaluation;
 import codec.ir_dataflow;
+import codec.type_layout;
 import bootstrap.ast_storage;
+import bootstrap.c_function;
 import bootstrap.signatures;
 import bootstrap.names;
 import bootstrap.generic_bindings;
@@ -145,9 +147,6 @@ extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec
  }
 }
 
-extern "C" ModuleEntry module_entry(u32 cached) on cpu {
- return cached!=0 ? ModuleEntry::Cached : ModuleEntry::Evaluate;
-}
 extern "C" Optional<u64> module_initializer(SignatureNode source, Name result, u32 wrappers) on cpu {
  if(declaration_type(result,wrappers)==0){return Optional<u64>(0,0u64);}
  let nodes=address_bits(source.storage.nodes);
@@ -165,8 +164,10 @@ extern "C" Optional<u64> module_initializer(SignatureNode source, Name result, u
 }
 
 extern "C" SyntaxCursor syntax_start() on cpu {return SyntaxCursor(0);}
-extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expression,u32 facts,ExpressionHost host) on cpu
- requires nonzero(host.inspect) {
+extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expression,u32 present,
+ address first_type,ExpressionHost host,NumericHost types) on cpu
+ requires nonzero(host.inspect) requires nonzero(types.types.inspect) requires nonzero(types.types.child)
+ requires nonzero(types.inspect) requires nonzero(types.scalar) {
  if(cursor.phase==0){
   cursor.phase=1;
   if(expression.kind==ExpressionKind::Number){return SyntaxNeed::Number;}
@@ -186,11 +187,12 @@ extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expre
   return SyntaxNeed::First;
  }
  if(cursor.phase==3){return SyntaxNeed::Construct;}
- if((facts&1)==0){return SyntaxNeed::Empty;}
- if(cursor.phase==4){return (facts&2)!=0 ? SyntaxNeed::Index : SyntaxNeed::InvalidIndex;}
+ if(present==0){return SyntaxNeed::Empty;}
  if(cursor.phase==2){return SyntaxNeed::Binary;}
  if(expression.kind==ExpressionKind::Member){return SyntaxNeed::Member;}
- if(expression.kind==ExpressionKind::Index){cursor.phase=4;return SyntaxNeed::IndexType;}
+ if(expression.kind==ExpressionKind::Index){
+  return indexed_type(first_type,types).kind==IndexedKind::None ? SyntaxNeed::InvalidIndex : SyntaxNeed::Index;
+ }
  if(expression.kind==ExpressionKind::Unary){return SyntaxNeed::Unary;}
  if(expression.kind==ExpressionKind::Select){return SyntaxNeed::Select;}
  if(name_is(expression.text,9766u64,2u64)||name_is(expression.text,31868u64,2u64)){return SyntaxNeed::ShortCircuit;}
@@ -237,68 +239,52 @@ extern "C" u32 is_place(address expression,address context,PlaceHost host) on cp
  }
 }
 extern "C" PlaceCursor place_start() on cpu {return PlaceCursor(0);}
-extern "C" PlaceNeed place_step(inout PlaceCursor cursor,ExpressionView expression,u32 facts) on cpu {
+extern "C" PlaceNeed place_step(inout PlaceCursor cursor,ExpressionView expression,address base_type,
+ address context,PlaceHost host,NumericHost types) on cpu
+ requires nonzero(host.inspect) requires nonzero(host.binding) requires nonzero(types.types.inspect) requires nonzero(types.types.child)
+ requires nonzero(types.inspect) requires nonzero(types.scalar) {
  if(cursor.phase==0){
   if(expression.kind==ExpressionKind::Name){return PlaceNeed::Name;}
   if(expression.kind==ExpressionKind::Specialize&&unsafe_position_name(expression.text)){return PlaceNeed::External;}
   if(expression.kind==ExpressionKind::Member){cursor.phase=1;return PlaceNeed::Parent;}
-  if(expression.kind==ExpressionKind::Index){cursor.phase=2;return PlaceNeed::BaseIsPlace;}
-  return PlaceNeed::Invalid;
+  if(expression.kind!=ExpressionKind::Index){return PlaceNeed::Invalid;}
+  if(is_place(expression.first,context,host)!=0){cursor.phase=2;return PlaceNeed::Parent;}
+  cursor.phase=3;return PlaceNeed::BaseValue;
  }
- if(cursor.phase==1){return (facts&1)!=0 ? PlaceNeed::Member : PlaceNeed::Empty;}
+ if(cursor.phase==1){return base_type!=address() ? PlaceNeed::Member : PlaceNeed::Empty;}
  if(cursor.phase==2){
-  if((facts&2)!=0){cursor.phase=3;return PlaceNeed::Parent;}
-  cursor.phase=6;return PlaceNeed::BaseValue;
+  if(base_type==address()){return PlaceNeed::Empty;}
+  if(indexed_type(base_type,types).kind!=IndexedKind::None){return PlaceNeed::ArrayIndex;}
+  cursor.phase=5;return PlaceNeed::ReadPlace;
  }
  if(cursor.phase==3){
-  if((facts&1)==0){return PlaceNeed::Empty;}
-  cursor.phase=4;return PlaceNeed::IndexedType;
+  if(base_type==address()){return PlaceNeed::Empty;}
+  if(types.inspect(base_type).array!=0){cursor.phase=4;return PlaceNeed::Materialize;}
  }
- if(cursor.phase==4){
-  if((facts&4)!=0){cursor.phase=5;return PlaceNeed::IndexValue;}
-  cursor.phase=9;return PlaceNeed::ReadPlace;
- }
- if(cursor.phase==5){return (facts&1)!=0 ? PlaceNeed::ArrayIndex : PlaceNeed::Empty;}
- if(cursor.phase==6){
-  if((facts&1)==0){return PlaceNeed::Empty;}
-  cursor.phase=7;return PlaceNeed::ArrayType;
- }
- if(cursor.phase==7){
-  if((facts&4)!=0){cursor.phase=8;return PlaceNeed::Materialize;}
-  return PlaceNeed::ViewAt;
- }
- if(cursor.phase==8){cursor.phase=5;return PlaceNeed::IndexValue;}
- return PlaceNeed::ViewAt;
+ return cursor.phase==4 ? PlaceNeed::ArrayIndex : PlaceNeed::ViewAt;
 }
-extern "C" ArgumentCursor argument_start(u32 access) on cpu {return ArgumentCursor(0,access);}
-extern "C" ArgumentNeed argument_step(inout ArgumentCursor cursor,u32 facts) on cpu {
+extern "C" ArgumentNeed argument_step(inout ArgumentCursor cursor,address expression,address context,
+ PlaceHost host,u32 present) on cpu requires nonzero(host.inspect) requires nonzero(host.binding) {
+ bool mutable=cursor.access==Access::Write||cursor.access==Access::InOut;
  if(cursor.phase==0){
-  if(cursor.access!=0){cursor.phase=1;return ArgumentNeed::PlaceTest;}
-  cursor.phase=3;return ArgumentNeed::Expected;
+  if((mutable||cursor.access==Access::Atomic)&&is_place(expression,context,host)!=0){
+   cursor.phase=1;return ArgumentNeed::Place;
+  }
+  cursor.phase=2;return ArgumentNeed::Expected;
  }
  if(cursor.phase==1){
-  if((facts&1)!=0){cursor.phase=2;return ArgumentNeed::Place;}
-  cursor.phase=3;return ArgumentNeed::Expected;
+  if(present==0){return ArgumentNeed::Empty;}
+  return cursor.access==Access::Atomic ? ArgumentNeed::AtomicPlace : ArgumentNeed::MutablePlace;
  }
- if(cursor.phase==2){
-  if((facts&2)==0){return ArgumentNeed::Empty;}
-  return cursor.access==3 ? ArgumentNeed::AtomicPlace : ArgumentNeed::MutablePlace;
- }
- if(cursor.phase==3){cursor.phase=4;return ArgumentNeed::Read;}
- if(cursor.phase==4){cursor.phase=5;return ArgumentNeed::Flow;}
- if((facts&4)==0){return ArgumentNeed::Empty;}
- if(cursor.access==1||cursor.access==2){return ArgumentNeed::MutableReturned;}
- return cursor.access==3 ? ArgumentNeed::AtomicError : ArgumentNeed::Resource;
+ if(cursor.phase==2){cursor.phase=3;return ArgumentNeed::Read;}
+ if(present==0){return ArgumentNeed::Empty;}
+ if(mutable){return ArgumentNeed::MutableReturned;}
+ return cursor.access==Access::Atomic ? ArgumentNeed::AtomicError : ArgumentNeed::Resource;
 }
-extern "C" ArgumentsCursor arguments_start(usize count) on cpu {return ArgumentsCursor(0u64,count,0);}
-extern "C" ArgumentsNeed arguments_step(inout ArgumentsCursor cursor,u32 present) on cpu {
- if(cursor.phase==1){
-  if(present==0){return ArgumentsNeed::Empty;}
-  cursor.phase=2;return ArgumentsNeed::Append;
- }
- if(cursor.phase==2){cursor.index+=1u64;}
- if(cursor.index==cursor.count){return ArgumentsNeed::Finish;}
- cursor.phase=1;return ArgumentsNeed::Read;
+extern "C" Optional<usize> next_argument(inout usize index,usize count) on cpu {
+ if(index==count){return Optional<usize>(0,0u64);}
+ let current=index;index+=1u64;
+ return Optional<usize>(1,current);
 }
 
 extern "C" ShapeRequest source_shape(SignatureNode source, BindingView bindings) on cpu {
@@ -340,7 +326,7 @@ bool called_ordinal(Name name) on cpu {return name_pair(name,30506424327238255u6
 
 extern "C" CallCursor call_start() on cpu {return CallCursor(0,0,0,0u64);}
 extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts facts,CallHost host) on cpu
- requires nonzero(host.type_argument) {
+ requires nonzero(host.type_argument) requires nonzero(host.declared_type) requires nonzero(host.function) {
  while(true){
   if(cursor.phase==0){cursor.phase=1;return CallNeed::VariantLookup;}
   if(cursor.phase==1){
@@ -367,11 +353,9 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
    }else{
     if(called_array(input.name)||called_owned(input.name)){cursor.phase=6;return CallNeed::CheckType;}
    }
-   cursor.phase=5;return CallNeed::ResolveType;
-  }
-  if(cursor.phase==5){
-   cursor.type_known=1;cursor.type_visible=facts.present;
-   if(facts.present!=0){
+   cursor.type_known=1;
+   cursor.type_visible=host.declared_type(host.context,input.name);
+   if(cursor.type_visible!=0){
     if(input.explicit!=0){cursor.phase=15;return CallNeed::ExplicitType;}
     cursor.phase=6;return CallNeed::CheckType;
    }
@@ -382,15 +366,16 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
    if(facts.owns!=0){return CallNeed::ResourceError;}
    cursor.phase=18;continue;
   }
-  if(cursor.phase==18){cursor.phase=8;return CallNeed::ResolveFunction;}
-  if(cursor.phase==8){
-   if(facts.resolution==1){cursor.phase=9;return CallNeed::ParameterCount;}
-   if(facts.resolution==2){return CallNeed::Ambiguous;}
-   cursor.phase=12;continue;
-  }
-  if(cursor.phase==9){
-   if(facts.parameters!=input.arg_count){return CallNeed::InvalidArgumentCount;}
-   cursor.phase=10;return CallNeed::Arguments;
+  if(cursor.phase==18){
+   match (host.function(host.context,input.name)) {
+    CallResolution::Unique(declaration) {
+     let function=unsafe_position<FunctionNode>(unsafe_address(address_bits(declaration.storage.nodes)+declaration.offset));
+     if(function.params.count!=input.arg_count){return CallNeed::InvalidArgumentCount;}
+     cursor.phase=10;return CallNeed::Arguments;
+    }
+    CallResolution::Ambiguous() {return CallNeed::Ambiguous;}
+    CallResolution::Missing() {cursor.phase=12;continue;}
+   }
   }
   if(cursor.phase==10){
    if(facts.present==0){return CallNeed::Empty;}
@@ -418,14 +403,15 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
     if(input.arg_count!=2u64){return CallNeed::InvalidReadArguments;}
     cursor.phase=14;return CallNeed::ReadView;
    }
-   if(cursor.type_known==0){cursor.phase=20;return CallNeed::ResolveType;}
+   if(cursor.type_known==0){
+    cursor.type_known=1;cursor.type_visible=host.declared_type(host.context,input.name);
+   }
    cursor.phase=21;continue;
   }
   if(cursor.phase==14){return facts.present!=0 ? CallNeed::UnsafeRead : CallNeed::Empty;}
   if(cursor.phase==15){return CallNeed::Construct;}
   if(cursor.phase==16){return facts.present!=0 ? CallNeed::ReadPosition : CallNeed::Empty;}
   if(cursor.phase==17){return called_size_of(input.name) ? CallNeed::LayoutSize : CallNeed::LayoutAlign;}
-  if(cursor.phase==20){cursor.type_known=1;cursor.type_visible=facts.present;cursor.phase=21;continue;}
   if(cursor.type_visible!=0){cursor.phase=15;return CallNeed::FinalType;}
   if(called_index(input.name)){return CallNeed::IndexContext;}
   if(called_ordinal(input.name)){return CallNeed::OrdinalContext;}

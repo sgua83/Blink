@@ -816,10 +816,23 @@ pub(crate) mod properties {
         view:u32,array:u32,fields:usize,components:usize,
     }
     #[repr(C)]
-    struct NumericHost {
+    pub(crate) struct NumericHost {
         types:Host,
         inspect:unsafe extern "C" fn(*const c_void)->NumericNode,
         scalar:unsafe extern "C" fn(*const c_void,usize)->u32,
+    }
+    pub(crate) const NUMERIC_HOST: NumericHost =
+        NumericHost { types: Host { inspect, child }, inspect: numeric_node, scalar: numeric_scalar };
+
+    #[allow(dead_code)]
+    #[repr(u32)]
+    pub(super) enum IndexedKind { None, Array, Vector }
+
+    #[repr(C)]
+    pub(super) struct IndexedType {
+        pub(super) element: *const c_void,
+        pub(super) count: u32,
+        pub(super) kind: IndexedKind,
     }
     #[repr(C)]
     struct Part { value: *const c_void, offset: u32 }
@@ -1011,6 +1024,8 @@ pub(crate) mod properties {
     unsafe extern "C" {
         #[link_name = "codec.type_layout::numeric"]
         fn b_numeric(value:*const c_void,host:NumericHost)->u32;
+        #[link_name = "codec.type_layout::indexed_type"]
+        fn b_indexed_type(value: *const c_void, host: NumericHost) -> IndexedType;
         #[cfg(feature = "compiler")]
         #[link_name = "bootstrap.type_layout::reference_step"]
         fn b_reference_step(cursor: &mut ReferenceCursor, shape: &ReferenceShape,
@@ -1095,7 +1110,10 @@ pub(crate) mod properties {
         unsafe { b_contains(address(value), query, Host { inspect, child }) != 0 }
     }
     pub(super) fn numeric(value:&Ty)->bool {
-        unsafe { b_numeric(address(value),NumericHost {types:Host {inspect,child},inspect:numeric_node,scalar:numeric_scalar})!=0 }
+        unsafe { b_numeric(address(value), NUMERIC_HOST) != 0 }
+    }
+    pub(super) fn indexed_type(value: &Ty) -> IndexedType {
+        unsafe { b_indexed_type(address(value), NUMERIC_HOST) }
     }
     unsafe extern "C" fn numeric_node(value:*const c_void)->NumericNode {
         let ty=unsafe { &*value.cast::<Ty>() };
@@ -4906,20 +4924,18 @@ impl Ty {
     }
 
     pub(crate) fn indexed_count(&self) -> Option<u32> {
-        if self.array.is_some() {
-            Some(self.values[0])
-        } else if self.is_numeric() && self.components.len() > 1 {
-            Some(self.components.len() as u32)
-        } else {
-            None
-        }
+        let indexed = properties::indexed_type(self);
+        (!matches!(indexed.kind, properties::IndexedKind::None)).then_some(indexed.count)
     }
 
     pub(crate) fn indexed_element(&self) -> Option<(Self, u32)> {
-        let count = self.indexed_count()?;
-        let element = self.array.as_deref().cloned()
-            .unwrap_or_else(|| Self::scalar(self.components[0].0));
-        Some((element, count))
+        let indexed = properties::indexed_type(self);
+        let element = match indexed.kind {
+            properties::IndexedKind::None => return None,
+            properties::IndexedKind::Array => unsafe { (&*indexed.element.cast::<Ty>()).clone() },
+            properties::IndexedKind::Vector => Self::scalar(self.components[0].0),
+        };
+        Some((element, indexed.count))
     }
 }
 

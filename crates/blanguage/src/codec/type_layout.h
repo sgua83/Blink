@@ -109,6 +109,12 @@ extern "C" u32 numeric(address value,NumericHost host) on cpu
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.inspect) requires nonzero(host.scalar);
 
+enum IndexedKind:u32 { None=0; Array=1; Vector=2; };
+struct IndexedType { address element; u32 count; IndexedKind kind; };
+extern "C" IndexedType indexed_type(address value,NumericHost host) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.inspect) requires nonzero(host.scalar);
+
 struct TypePart { address value; u32 offset; };
 struct FieldHost {
     TypeHost types;
