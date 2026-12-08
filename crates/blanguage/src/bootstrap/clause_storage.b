@@ -693,17 +693,22 @@ u32 conjunction_possible(address cache,address left_slot,address right_slot,
     let right_facts_only=rn.kind==1;
     if (left_facts_only && right_facts_only) { return 2; }
 
-    address l_facts=left_facts_only ? ln.left : address();
     if (!left_facts_only) {
         let l_res=ensure_cached_empty(cache,left_slot,evaluate);
         if (l_res==address()) { return 0; }
-        l_facts=address_of(unsafe_position<RequiredResult>(l_res).facts);
     }
     address r_facts=right_facts_only ? rn.left : address();
     if (!right_facts_only) {
         let r_res=ensure_cached_empty(cache,right_slot,evaluate);
         if (r_res==address()) { return 0; }
         r_facts=address_of(unsafe_position<RequiredResult>(r_res).facts);
+    }
+    // Re-resolve left_slot after right_slot evaluation in case cache.records reallocated.
+    address l_facts=left_facts_only ? ln.left : address();
+    if (!left_facts_only) {
+        let l_hit=required_cache_peek_empty(cache,unsafe_position<address>(left_slot));
+        if (l_hit.hit!=RequiredCacheHit::Possible) { return 0; }
+        l_facts=address_of(unsafe_position<RequiredResult>(l_hit.result).facts);
     }
 
     u64 l_count=unsafe_position<OrderedTree>(l_facts).count;

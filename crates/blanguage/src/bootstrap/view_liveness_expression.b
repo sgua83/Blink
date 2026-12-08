@@ -51,16 +51,17 @@ bool never(StorageView storage,FunctionNode declaration) on cpu {
     return word(text(storage,result.name),"never") && result.arguments.count==0u64 && result.dataset==0 && result.tile==0 && result.view==0 && result.count.present==0 && result.contracts.present==0;
 }
 struct ExpressionInput { Host host; Analysis context; StorageView storage; address outputs; };
-struct ExpressionPoint { Span span; address after; };
-struct CallArguments { Slice actual; StorageView storage; Slice formal; bool ordinal; };
-struct SelectOther { ExprRef no; ExprRef condition; address after; };
-struct SelectJoin { ExprRef condition; address yes; };
+struct ExpressionPoint { Span span; u64 after; };
+struct BytesBits { u64 data; u64 length; };
+struct CallArguments { Slice actual; u64 nodes; Slice formal; bool ordinal; };
+struct SelectOther { ExprRef no; ExprRef condition; u64 after; };
+struct SelectJoin { ExprRef condition; u64 yes; };
 enum ExpressionWork:u32 {
     Value(ExprRef)=0; Place(ExprRef)=1; Args(Slice)=2; CallArgs(CallArguments)=3;
-    Point(ExpressionPoint)=4; Merge(address)=5; ReadName(Bytes)=6;
+    Point(ExpressionPoint)=4; Merge(u64)=5; ReadName(BytesBits)=6;
     Other(SelectOther)=7; Join(SelectJoin)=8;
 };
-struct ExpressionWalk { address rows; u64 count; u64 capacity; address live; };
+struct ExpressionWalk { address rows; u64 count; u64 capacity; };
 
 void push_expression(inout ExpressionWalk walk,ExpressionWork item) on cpu {
     if(walk.count==walk.capacity){
@@ -83,16 +84,16 @@ address push_place(StorageView storage,ExprRef expr,address after,inout Expressi
     ExprNode value=node<ExprNode>(storage,expr.offset);
     match(value.kind){
         ExprKind::Name(unused) {
-            push_expression(walk,ExpressionWork::Point(ExpressionPoint(value.span,after)));
+            push_expression(walk,ExpressionWork::Point(ExpressionPoint(value.span,address_bits(after))));
             return copy(after);
         }
         ExprKind::Member(v) {
-            push_expression(walk,ExpressionWork::Point(ExpressionPoint(value.span,after)));
+            push_expression(walk,ExpressionWork::Point(ExpressionPoint(value.span,address_bits(after))));
             push_expression(walk,ExpressionWork::Place(v.base));
             return copy(after);
         }
         ExprKind::Index(v) {
-            push_expression(walk,ExpressionWork::Point(ExpressionPoint(value.span,after)));
+            push_expression(walk,ExpressionWork::Point(ExpressionPoint(value.span,address_bits(after))));
             push_expression(walk,ExpressionWork::Place(v.base));
             push_expression(walk,ExpressionWork::Value(v.index));
             return copy(after);
@@ -116,8 +117,10 @@ address push_place(StorageView storage,ExprRef expr,address after,inout Expressi
 }
 
 u32 call_access(CallArguments args,u64 index) on cpu {
-    ParamNode param=node<ParamNode>(args.storage,item(args.storage,args.formal,index));
-    TypeNode ty=node<TypeNode>(args.storage,param.ty.offset);
+    address nodes=unsafe_address(args.nodes);
+    u64 param_off=unsafe_position<u64>(at(nodes,args.formal.offset+index*8u64));
+    ParamNode param=unsafe_position<ParamNode>(at(nodes,param_off));
+    TypeNode ty=unsafe_position<TypeNode>(at(nodes,param.ty.offset));
     return ty.dataset==0 ? param.access : 0;
 }
 
@@ -143,15 +146,16 @@ address push_call(ExpressionInput input,Text name,Slice args,Span span,address a
     requires nonzero(input.host.literal) {
     Bytes called=text(input.storage,name);
     Optional<SignatureNode> function=input.host.resolve(input.context.query,called);
-    CallArguments call=CallArguments(args,input.storage,Slice(0u64,0u64),word(called,"ordinal"));
+    CallArguments call=CallArguments(args,address_bits(input.storage.nodes),Slice(0u64,0u64),word(called,"ordinal"));
     bool terminator=false;
     if(function.present!=0){
-        call.storage=function.value.storage;
-        FunctionNode declaration=node<FunctionNode>(call.storage,function.value.offset);
+        StorageView fs=function.value.storage;
+        call.nodes=address_bits(fs.nodes);
+        FunctionNode declaration=node<FunctionNode>(fs,function.value.offset);
         call.formal=declaration.params;
-        terminator=never(call.storage,declaration);
+        terminator=never(fs,declaration);
     }else{
-        push_expression(walk,ExpressionWork::ReadName(called));
+        push_expression(walk,ExpressionWork::ReadName(BytesBits(address_bits(called.data),called.length)));
     }
     address invocation=terminator ? fresh() : copy(after);
     call_output(input,call,invocation,2);
@@ -165,7 +169,7 @@ address push_call(ExpressionInput input,Text name,Slice args,Span span,address a
 void push_short_circuit(StorageView storage,BinaryExpr value,address after,inout ExpressionWalk walk) on cpu {
     push_expression(walk,ExpressionWork::Value(value.left));
     Bytes op=text(storage,value.operation);
-    if(word(op,"&&")||word(op,"||")){push_expression(walk,ExpressionWork::Merge(after));}
+    if(word(op,"&&")||word(op,"||")){push_expression(walk,ExpressionWork::Merge(address_bits(after)));}
     push_expression(walk,ExpressionWork::Value(value.right));
 }
 
@@ -173,7 +177,7 @@ address push_value(ExpressionInput input,ExprRef expr,address after,inout Expres
     requires nonzero(input.host.resolve)
     requires nonzero(input.host.literal) {
     ExprNode value=node<ExprNode>(input.storage,expr.offset);
-    push_expression(walk,ExpressionWork::Point(ExpressionPoint(value.span,after)));
+    push_expression(walk,ExpressionWork::Point(ExpressionPoint(value.span,address_bits(after))));
     address place=location(input.host.literal,input.context.query,input.storage,expr);
     if(place!=address()){
         address live=copy(after);
@@ -210,7 +214,7 @@ address push_value(ExpressionInput input,ExprRef expr,address after,inout Expres
             push_short_circuit(input.storage,v,after,walk);
         }
         ExprKind::Select(v) {
-            push_expression(walk,ExpressionWork::Other(SelectOther(v.no,v.condition,after)));
+            push_expression(walk,ExpressionWork::Other(SelectOther(v.no,v.condition,address_bits(after))));
             push_expression(walk,ExpressionWork::Value(v.yes));
         }
         ExprKind::Number(unused) { }
@@ -228,7 +232,7 @@ void next_argument(StorageView storage,CallArguments args,inout ExpressionWalk w
     bool place=args.ordinal||(index<args.formal.count&&call_access(args,index)==2);
     if(index!=0u64){
         Slice remaining=Slice(args.actual.offset,index);
-        push_expression(walk,ExpressionWork::CallArgs(CallArguments(remaining,args.storage,args.formal,args.ordinal)));
+        push_expression(walk,ExpressionWork::CallArgs(CallArguments(remaining,args.nodes,args.formal,args.ordinal)));
     }
     push_expression(walk,place ? ExpressionWork::Place(expr) : ExpressionWork::Value(expr));
 }
@@ -246,52 +250,42 @@ address apply_expression(ExpressionInput input,ExpressionWork op,address live,in
             push_expression(walk,ExpressionWork::Value(expr));
         }
         ExpressionWork::CallArgs(args) { next_argument(input.storage,args,walk); }
-        ExpressionWork::Point(p) { point(input.context,p.span,live,p.after); }
-        ExpressionWork::Merge(other) { unite(live,other); }
-        ExpressionWork::ReadName(name) { read_place(live,make_location(name)); }
+        ExpressionWork::Point(p) { point(input.context,p.span,live,unsafe_address(p.after)); }
+        ExpressionWork::Merge(other) { unite(live,unsafe_address(other)); }
+        ExpressionWork::ReadName(name) { read_place(live,make_location(Bytes(unsafe_address(name.data),name.length))); }
         ExpressionWork::Other(branch) {
-            push_expression(walk,ExpressionWork::Join(SelectJoin(branch.condition,live)));
+            push_expression(walk,ExpressionWork::Join(SelectJoin(branch.condition,address_bits(live))));
             push_expression(walk,ExpressionWork::Value(branch.no));
-            return copy(branch.after);
+            return copy(unsafe_address(branch.after));
         }
         ExpressionWork::Join(branch) {
-            unite(branch.yes,live);
+            address yes=unsafe_address(branch.yes);
+            unite(yes,live);
             release_live_set(live);
             push_expression(walk,ExpressionWork::Value(branch.condition));
-            return branch.yes;
+            return yes;
         }
     }
     return live;
 }
 
-void advance_expression(ExpressionInput input,inout ExpressionWalk walk) on cpu
-    requires nonzero(input.host.resolve)
-    requires nonzero(input.host.literal) {
-    ExpressionWork op=pop_expression(walk);
-    address live=walk.live;
-    address before=apply_expression(input,op,live,walk);
-    walk.live=before;
-}
-
 address walk_expression(ExpressionInput input,ExpressionWork root,address after) on cpu
     requires nonzero(input.host.resolve)
     requires nonzero(input.host.literal) {
-    ExpressionWalk walk=ExpressionWalk(address(),0u64,0u64,after);
+    ExpressionWalk walk=ExpressionWalk(address(),0u64,0u64);
+    address live=after;
     push_expression(walk,root);
     while(walk.count!=0u64){
-        advance_expression(input,walk);
+        ExpressionWork op=pop_expression(walk);
+        live=apply_expression(input,op,live,walk);
     }
     HeapFree(GetProcessHeap(),0,walk.rows);
-    return walk.live;
+    return live;
 }
 
-address expression(Host host,Analysis context,StorageView storage,ExprRef expr,address after,address outputs) on cpu
+address walk_expr(Host host,Analysis context,StorageView storage,ExprRef expr,address after,address outputs,u32 place) on cpu
     requires nonzero(host.resolve) requires nonzero(host.literal) {
-    return walk_expression(ExpressionInput(host,context,storage,outputs),ExpressionWork::Value(expr),after);
-}
-
-address address_use(Host host,Analysis context,StorageView storage,ExprRef expr,address after,address outputs) on cpu
-    requires nonzero(host.resolve) requires nonzero(host.literal) {
-    return walk_expression(ExpressionInput(host,context,storage,outputs),ExpressionWork::Place(expr),after);
+    ExpressionWork root=place!=0 ? ExpressionWork::Place(expr) : ExpressionWork::Value(expr);
+    return walk_expression(ExpressionInput(host,context,storage,outputs),root,after);
 }
 

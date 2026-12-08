@@ -704,98 +704,41 @@ unsafe extern "C" {
 }
 
 impl Function {
-    pub(super) fn visit_carried_writes<F>(&self, memory: usize, mut consumer: F) -> bool
-    where
-        F: FnMut(usize, usize, bounds::Clause) -> bool,
-    {
+    pub(super) fn visit_carried_writes<F: FnMut(usize, usize, bounds::Clause) -> bool>(&self, memory: usize, mut consumer: F) -> bool {
         let mut scopes = self.uses[memory].active_loops.iter().copied();
-        let host = CarriedWriteHost {
-            next_scope: next_relation_root::<ActiveScopes<'_>>,
-            history: Self::carried_scope,
-            memory_facts: Self::carried_memory_facts,
-            consider: Self::consider_carried_write::<F>,
-        };
-        unsafe {
-            visit_carried_writes(
-                ptr::from_ref(self).cast(), ptr::from_mut(&mut scopes).cast(),
-                ptr::from_mut(&mut consumer).cast(), host,
-            ) != 0
-        }
+        let host = CarriedWriteHost { next_scope: next_relation_root::<ActiveScopes<'_>>, history: Self::carried_scope, memory_facts: Self::carried_memory_facts, consider: Self::consider_carried_write::<F> };
+        unsafe { visit_carried_writes(ptr::from_ref(self).cast(), ptr::from_mut(&mut scopes).cast(), ptr::from_mut(&mut consumer).cast(), host) != 0 }
     }
-
     unsafe extern "C" fn carried_scope(function: Borrowed, scope: usize) -> CarriedScope {
-        let function = unsafe { &*function.cast::<Self>() };
-        function.history.get(&scope)
-            .and_then(|history| history.backedge.as_ref().map(|backedge| CarriedScope {
-                first: history.uses.start, end: history.uses.end, backedge: ptr::from_ref(backedge).cast(),
-            }))
+        unsafe { &*function.cast::<Self>() }.history.get(&scope)
+            .and_then(|h| h.backedge.as_ref().map(|b| CarriedScope { first: h.uses.start, end: h.uses.end, backedge: ptr::from_ref(b).cast() }))
             .unwrap_or(CarriedScope { first: 0, end: 0, backedge: ptr::null() })
     }
-
     unsafe extern "C" fn carried_memory_facts(function: Borrowed, at: usize) -> u32 {
-        let function = unsafe { &*function.cast::<Self>() };
-        let Requirement::Memory { access, written, address_fields, .. } = &function.uses[at].requirement else {
-            return 0;
-        };
-        u32::from(access.is_some_and(super::super::Access::writes))
-            | (u32::from(written.is_some()) << 1)
-            | (u32::from(!address_fields.is_empty()) << 2)
+        let Requirement::Memory { access, written, address_fields, .. } = &unsafe { &*function.cast::<Self>() }.uses[at].requirement else { return 0; };
+        u32::from(access.is_some_and(super::super::Access::writes)) | (u32::from(written.is_some()) << 1) | (u32::from(!address_fields.is_empty()) << 2)
     }
-
-    unsafe extern "C" fn consider_carried_write<F>(
-        function: Borrowed, consumer: Slot, scope: usize, at: usize, backedge: Borrowed,
-    ) -> u32
-    where
-        F: FnMut(usize, usize, bounds::Clause) -> bool,
-    {
-        let function = unsafe { &*function.cast::<Self>() };
-        let backedge = unsafe { &*backedge.cast::<bounds::Clause>() };
-        let prior = bounds::Clause::both(&function.uses[at].path, backedge);
-        if !prior.possible() {
-            return 0;
-        }
-        let consumer = unsafe { &mut *consumer.cast::<F>() };
-        1 + u32::from(consumer(scope, at, prior))
+    unsafe extern "C" fn consider_carried_write<F: FnMut(usize, usize, bounds::Clause) -> bool>(function: Borrowed, consumer: Slot, scope: usize, at: usize, backedge: Borrowed) -> u32 {
+        let prior = bounds::Clause::both(&unsafe { &*function.cast::<Self>() }.uses[at].path, unsafe { &*backedge.cast::<bounds::Clause>() });
+        if !prior.possible() { return 0; }
+        1 + u32::from((unsafe { &mut *consumer.cast::<F>() })(scope, at, prior))
     }
-    pub(super) fn history_names(&self, at: usize, memory: usize, prior: Option<usize>)
-        -> bounds::OutputBindings
-    {
-        let mut source = self.uses[at].active_loops.iter().copied();
-        let mut active = self.uses[memory].active_loops.iter().copied();
-        let mut names = bounds::OutputBindings::new();
-        let host = HistoryBindingsHost {
-            next_scope: next_relation_root::<ActiveScopes<'_>>,
-            registers: Self::history_registers,
-            insert: Self::insert_history_name,
-        };
-        unsafe {
-            write_history_bindings(
-                ptr::from_ref(self).cast(), ptr::from_mut(&mut names).cast(),
-                ptr::from_mut(&mut source).cast(), ptr::from_mut(&mut active).cast(),
-                prior.unwrap_or(usize::MAX), host,
-            );
-        }
+    pub(super) fn history_names(&self, at: usize, memory: usize, prior: Option<usize>) -> bounds::OutputBindings {
+        let (mut source, mut active, mut names) = (self.uses[at].active_loops.iter().copied(), self.uses[memory].active_loops.iter().copied(), bounds::OutputBindings::new());
+        let host = HistoryBindingsHost { next_scope: next_relation_root::<ActiveScopes<'_>>, registers: Self::history_registers, insert: Self::insert_history_name };
+        unsafe { write_history_bindings(ptr::from_ref(self).cast(), ptr::from_mut(&mut names).cast(), ptr::from_mut(&mut source).cast(), ptr::from_mut(&mut active).cast(), prior.unwrap_or(usize::MAX), host) };
         names
     }
-
     unsafe extern "C" fn history_registers(function: Borrowed, scope: usize) -> HistoryRegisters {
-        let function = unsafe { &*function.cast::<Self>() };
-        function.history.get(&scope).map_or(HistoryRegisters { first: 0, end: 0 }, |history| {
-            HistoryRegisters { first: history.registers.start, end: history.registers.end }
-        })
+        unsafe { &*function.cast::<Self>() }.history.get(&scope).map_or(HistoryRegisters { first: 0, end: 0 }, |h| HistoryRegisters { first: h.registers.start, end: h.registers.end })
     }
-
     unsafe extern "C" fn insert_history_name(output: Slot, source: usize, destination: usize) {
-        let names = unsafe { &mut *output.cast::<bounds::OutputBindings>() };
-        names.insert(ValueIdentity::Register(source), ValueIdentity::Register(destination));
+        unsafe { &mut *output.cast::<bounds::OutputBindings>() }.insert(ValueIdentity::Register(source), ValueIdentity::Register(destination));
     }
     pub(in crate::check) fn call_at_memory(&self, memory: usize, immediate: bool) -> Option<(usize, &Call)> {
-        let index = unsafe {
-            find_memory_call(WalkSlice::of(&self.calls), memory, u32::from(immediate), Self::memory_call_facts)
-        };
+        let index = unsafe { find_memory_call(WalkSlice::of(&self.calls), memory, u32::from(immediate), Self::memory_call_facts) };
         self.calls.get(index).map(|call| (index, call))
     }
-
     unsafe extern "C" fn memory_call_facts(calls: Borrowed, index: usize) -> MemoryCallFacts {
         let call = unsafe { &*calls.cast::<Call>().add(index) };
         MemoryCallFacts { memory: call.memory, deferred: u32::from(call.deferred) }
@@ -1234,11 +1177,29 @@ impl BorrowEvaluation<'_> {
     }
 }
 
-struct Builder<'a> { function:&'a Function,state:LoopScope<'a>,known:&'a States,keys:BTreeMap<Key,usize>,prefix:FramePrefix,graph:Graph,parameters:BTreeMap<ValueIdentity,usize> }
+struct Builder<'a> {
+    function:&'a Function,state:LoopScope<'a>,known:&'a States,keys:BTreeMap<Key,usize>,prefix:FramePrefix,graph:Graph,parameters:BTreeMap<ValueIdentity,usize>,
+    call_writes:BTreeMap<usize,Vec<(Borrow,u32,Borrow,bounds::Condition)>>,
+    bound_writes:BTreeMap<(usize,Option<usize>,BTreeSet<usize>),Vec<Write>>,
+    imports:BTreeMap<(usize,usize),usize>,
+    imported_graphs:Vec<Arc<Graph>>,
+}
 impl Builder<'_> {
     fn empty(&mut self)->usize{let id=self.graph.nodes.len();self.graph.nodes.push(Node::default());id}
     fn edge(&mut self,to:usize,from:usize,op:Op,when:bounds::Clause){self.graph.nodes[to].edges.push(Edge{from,op,when:RelationPath::Guard(when)})}
     fn borrow(&mut self,value:&Borrow,epoch:&Epoch)->usize{let id=self.empty();self.fill(id,value,epoch);id}
+    fn push_frame(&mut self,frame:Frame)->usize{
+        self.graph.frames.iter().position(|f|*f==frame).unwrap_or_else(||{let id=self.graph.frames.len();self.graph.frames.push(frame);id})
+    }
+    fn import_input(&mut self,graph:&Arc<Graph>,root:usize)->usize{
+        if !self.parameters.is_empty(){return self.import(graph,root,None,&Epoch::Input);}
+        let key=(Arc::as_ptr(graph) as usize,root);
+        if let Some(&id)=self.imports.get(&key){return id;}
+        self.imported_graphs.push(Arc::clone(graph));
+        let id=self.import(graph,root,None,&Epoch::Input);
+        self.imports.insert(key,id);
+        id
+    }
     fn read(&mut self, to: usize, from: usize, word: u32, mut epoch: Epoch, when: RelationPath) -> bool {
         let (frame, carried) = self.read_frame(&mut epoch);
         self.graph.nodes[to].edges.push(Edge { from, op: Op::Read { word, epoch, frame }, when });
@@ -1260,14 +1221,10 @@ impl Builder<'_> {
                 Origin::Contents{origin,word}=>{let from=self.position(origin,epoch);let n=self.empty();self.read(n,from,*word,epoch.clone(),RelationPath::Guard(bounds::Clause::default()));Some(n)},
                 Origin::Element{parent,fields,index}=>{let from=self.borrow(parent,epoch);let n=self.empty();self.edge(n,from,Op::Element{fields:fields.clone(),index:*index},bounds::Clause::default());Some(n)},
                 Origin::Projection{parent,fields}=>{let from=self.borrow(parent,epoch);let n=self.empty();self.edge(n,from,Op::Projection(fields.clone()),bounds::Clause::default());Some(n)},
-                Origin::Relation(graph,root)=>Some(self.import(graph,*root,None,&Epoch::Input)),
+                Origin::Relation(graph,root)=>Some(self.import_input(graph,*root)),
                 _=>None,
             };
-            if let Some(from) = target {
-                self.edge(id, from, Op::Identity, when);
-            } else {
-                add_seed(&mut self.graph.nodes[id].seeds, source, when);
-            }
+            if let Some(from) = target { self.edge(id, from, Op::Identity, when); } else { add_seed(&mut self.graph.nodes[id].seeds, source, when); }
         }
         for(input,when)in value.inputs.entries(){let from=self.key(Key::Loop(*input));self.edge(id,from,Op::Identity,when);}
         for(read,when)in value.reads.entries(){let from=self.key(Key::Read(read.clone()));self.edge(id,from,Op::Identity,when);}
@@ -1283,40 +1240,38 @@ impl Builder<'_> {
         else{self.graph.nodes[id].seeds.sources.insert(Origin::Position(Arc::new(value.clone())));}
         id
     }
+    fn cached_writes(&mut self,at:usize,prior:Option<usize>,memory:usize,names:&bounds::OutputBindings)->Vec<Write>{
+        let key=(at,prior,self.function.uses[memory].active_loops.clone());
+        if let Some(writes)=self.bound_writes.get(&key){return writes.clone();}
+        let writes=self.writes(at,names);
+        self.bound_writes.insert(key,writes.clone());
+        writes
+    }
     fn writes(&mut self, memory: usize, names: &bounds::OutputBindings) -> Vec<Write> {
         let usage = &self.function.uses[memory];
-        let Requirement::Memory { borrow, access, written, address_fields, .. } = &usage.requirement else {
-            return Vec::new();
-        };
+        let Requirement::Memory { borrow, access, written, address_fields, .. } = &usage.requirement else { return Vec::new(); };
         let mut writes = Vec::new();
-        let bind = |value: Borrow| {
-            if names.is_empty() { value } else { value.output_bound(names) }
-        };
+        let bind = |value: Borrow| if names.is_empty() { value } else { value.output_bound(names) };
         if let Some((_, call)) = self.function.call_at_memory(memory, false) {
-            for access in &self.known[&call.function].interface.access {
-                if let Access::Stored { borrows, word, value, when } = access {
-                    let target = self.borrow(&bind(call_content_sources(borrows, call, &call.arguments)
-                        .at_call(&call.arguments)), &Epoch::Input);
-                    let value = self.borrow(&bind(call_content_sources(value, call, &call.arguments)
-                        .at_call(&call.arguments)), &Epoch::Input);
-                    writes.push(Write {
-                        target,
-                        fields: Some(vec![(*word, value)]),
-                        when: when.at_call(&call.arguments).output_bound(names),
-                    });
-                }
+            let entries = self.call_writes.entry(memory).or_insert_with(|| {
+                self.known[&call.function].interface.access.iter().filter_map(|access| match access {
+                    Access::Stored { borrows, word, value, when } => Some((
+                        call_content_sources(borrows, call, &call.arguments).at_call(&call.arguments),
+                        *word,
+                        call_content_sources(value, call, &call.arguments).at_call(&call.arguments),
+                        when.at_call(&call.arguments),
+                    )),
+                    _ => None,
+                }).collect()
+            }).clone();
+            for (borrows, word, value, when) in entries {
+                let target = self.borrow(&bind(borrows), &Epoch::Input);
+                let value = self.borrow(&bind(value), &Epoch::Input);
+                writes.push(Write { target, fields: Some(vec![(word, value)]), when: when.output_bound(names) });
             }
         } else if access.is_some_and(super::super::Access::writes) {
-            let target = if names.is_empty() {
-                self.borrow(borrow, &Epoch::Input)
-            } else {
-                self.borrow(&borrow.output_bound(names), &Epoch::Input)
-            };
-            let fields = written.as_ref().map(|value| {
-                address_fields.iter().map(|&(word, component)| {
-                    (word, self.borrow(&bind(value.view_borrow(component)), &Epoch::Input))
-                }).collect()
-            });
+            let target = if names.is_empty() { self.borrow(borrow, &Epoch::Input) } else { self.borrow(&borrow.output_bound(names), &Epoch::Input) };
+            let fields = written.as_ref().map(|value| address_fields.iter().map(|&(word, component)| (word, self.borrow(&bind(value.view_borrow(component)), &Epoch::Input))).collect());
             writes.push(Write { target, fields, when: bounds::Condition::constant(true) });
         }
         writes
@@ -1388,19 +1343,11 @@ impl Builder<'_> {
         let carried = function.visit_carried_writes(memory, |scope, at, prior| {
             let names = function.history_names(at, memory, Some(scope));
             let prior = prior.output_bound(&names);
-            let mut writes = self.writes(at, &names);
+            let mut writes = self.cached_writes(at, Some(scope), memory, &names);
             for write in &mut writes {
-                // An earlier iteration may contribute this write. The current
-                // read can still be reached without that iteration's write.
-                write.when = bounds::Condition::paths(
-                    write.when.assume(&prior, true), bounds::Clause::default(),
-                );
+                write.when = bounds::Condition::paths(write.when.assume(&prior, true), bounds::Clause::default());
             }
-            if !writes.is_empty() {
-                let id = self.graph.frames.len();
-                self.graph.frames.push(Frame { parent, writes });
-                parent = Some(id);
-            }
+            if !writes.is_empty() { parent = Some(self.push_frame(Frame { parent, writes })); }
             false
         });
         for PrefixBoundary { memory: at, frame: id } in frames.into_iter().rev() {
@@ -1409,21 +1356,15 @@ impl Builder<'_> {
                 self.graph.frames[id].writes.clone()
             } else {
                 let execution = bounds::Condition::execution(&function.uses[at].path).output_bound(&names);
-                let mut writes = self.writes(at, &names);
-                for write in &mut writes {
-                    write.when = write.when.clone().logical(execution.clone(), false);
-                }
+                let mut writes = self.cached_writes(at, None, memory, &names);
+                for write in &mut writes { write.when = write.when.clone().logical(execution.clone(), false); }
                 writes
             };
             for write in &mut writes {
-                write.when = normal.condition(&bounds::Condition::paths(
-                    write.when.assume(path, true), write.when.assume(path, false),
-                ));
+                write.when = normal.condition(&bounds::Condition::paths(write.when.assume(path, true), write.when.assume(path, false)));
             }
-            if snapshots.is_some() && !writes.is_empty() {
-                replayed_events.push(at);
-            }
-            let frame=Frame{parent,writes};let id=match self.graph.frames.iter().position(|f|*f==frame){Some(id)=>id,None=>{let id=self.graph.frames.len();self.graph.frames.push(frame);id}};parent=Some(id);
+            if snapshots.is_some() && !writes.is_empty() { replayed_events.push(at); }
+            parent = Some(self.push_frame(Frame { parent, writes }));
         }
         if let Some(observe) = &self.known.observe {
             observe(self.state.name, crate::compiler::BorrowSolveStorage::ReadFrame {
@@ -1733,7 +1674,7 @@ impl SelfCallInputs<'_, '_> {
 }
 
 impl Graph {
-    fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),prefix:FramePrefix::default(),graph:Self::default(),parameters:BTreeMap::new()}}
+    fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),prefix:FramePrefix::default(),graph:Self::default(),parameters:BTreeMap::new(),call_writes:BTreeMap::new(),bound_writes:BTreeMap::new(),imports:BTreeMap::new(),imported_graphs:Vec::new()}}
     pub(super) fn recursive_inputs(
         name: &str, function: &Function, state: LoopScope<'_>, known: &States,
     ) -> Option<SelfRecursiveInputs> {

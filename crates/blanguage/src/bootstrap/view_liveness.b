@@ -4,7 +4,7 @@ T statement_node<T>(StorageView storage,u64 offset) on cpu {
     return unsafe_position<T>(unsafe_address(address_bits(storage.nodes)+offset));
 }
 
-address edge(address live) on cpu {return address_bits(live)==0u64 ? fresh() : copy(live);}
+address edge(u64 live) on cpu {return live==0u64 ? fresh() : copy(unsafe_address(live));}
 u32 boolean(StorageView storage,ExprRef expr) on cpu {
     ExprNode value=statement_node<ExprNode>(storage,expr.offset);match(value.kind){
         ExprKind::Bool(v) {return v==0 ? 1 : 2;}
@@ -31,17 +31,19 @@ extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 size) on c
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 
 struct StatementInput { Host host; Analysis context; StorageView storage; address outputs; };
-struct ControlEdges { address broken; address continued; };
+struct ControlEdges { u64 broken; u64 continued; };
 struct BodyWork { Slice body; ControlEdges edges; };
 struct StatementWork { StmtRef statement; ControlEdges edges; };
-struct StatementPoint { Span span; address after; };
-struct FollowingIf { Slice no; ControlEdges edges; ExprRef condition; u32 known; address after; };
-struct CompletedIf { ExprRef condition; u32 known; address yes; };
-struct MatchWork { Slice arms; u64 index; ControlEdges edges; ExprRef value; address after; address accumulated; };
+struct StatementPoint { Span span; u64 after; };
+struct FollowingIf { Slice no; ControlEdges edges; ExprRef condition; u32 known; u64 after; };
+struct CompletedIf { ExprRef condition; u32 known; u64 yes; };
+struct MatchWork { Slice arms; u64 index; ControlEdges edges; ExprRef value; u64 after; u64 accumulated; };
 struct MatchArm { MatchWork match_work; Optional<Text> binding; };
-struct WhileWork { Slice body; ExprRef condition; u32 known; address after; address head; };
-struct ForWork { Slice body; Text name; ExprRef start; Optional<ExprRef> end; address after; address head; };
+struct WhileWork { Slice body; ExprRef condition; u32 known; u64 after; u64 head; };
+struct ForWork { Slice body; Text name; ExprRef start; Optional<ExprRef> end; u64 after; u64 head; };
 struct ParallelWork { Text name; u64 domain; };
+struct EvalExprWork { ExprRef expr; u32 place; };
+struct FinishAssignWork { u64 place; u32 is_eq; };
 
 enum StatementStep:u32 {
     Body(BodyWork)=0;
@@ -53,8 +55,12 @@ enum StatementStep:u32 {
     FinishWhile(WhileWork)=6;
     FinishFor(ForWork)=7;
     FinishParallel(ParallelWork)=8;
+    EvalExpr(EvalExprWork)=9;
+    FinishAssign(FinishAssignWork)=10;
+    FinishWhileCheck(WhileWork)=11;
+    FinishParallelRead(Text)=12;
 };
-struct StatementWalk { address pending; u64 count; u64 capacity; address live; };
+struct StatementWalk { address pending; u64 count; u64 capacity; };
 
 address statement_step_at(address rows,u64 index) on cpu {
     return unsafe_address(address_bits(rows)+index*size_of<StatementStep>());
@@ -74,91 +80,86 @@ StatementStep take_statement(inout StatementWalk walk) on cpu {
     walk.count-=1u64;
     return unsafe_position<StatementStep>(statement_step_at(walk.pending,walk.count));
 }
-void schedule_body(inout StatementWalk walk,Slice body,ControlEdges edges,address live) on cpu {
-    walk.live=live;
-    schedule_statement(walk,StatementStep::Body(BodyWork(body,edges)));
+void schedule_expr(inout StatementWalk walk,ExprRef expr,u32 place) on cpu {
+    schedule_statement(walk,StatementStep::EvalExpr(EvalExprWork(expr,place)));
 }
-void update_expression(StatementInput input,ExprRef expr,inout StatementWalk walk) on cpu
-    requires nonzero(input.host.resolve) requires nonzero(input.host.literal) {
-    address after=walk.live;
-    walk.live=expression(input.host,input.context,input.storage,expr,after,input.outputs);
-}
-void start_match_arm(StatementInput input,MatchWork work,inout StatementWalk walk) on cpu {
+address start_match_arm(StatementInput input,MatchWork work,inout StatementWalk walk) on cpu {
     ArmNode arm=statement_node<ArmNode>(input.storage,item(input.storage,work.arms,work.index));
     schedule_statement(walk,StatementStep::NextMatch(MatchArm(work,arm.binding)));
-    schedule_body(walk,arm.body,work.edges,copy(work.after));
+    schedule_statement(walk,StatementStep::Body(BodyWork(arm.body,work.edges)));
+    return copy(unsafe_address(work.after));
 }
 
-void visit_statement(StatementInput input,StatementWork work,inout StatementWalk walk) on cpu
-    requires nonzero(input.host.resolve) requires nonzero(input.host.literal) {
+address visit_statement(StatementInput input,StatementWork work,address after,inout StatementWalk walk) on cpu
+    requires nonzero(input.host.literal) {
     StorageView storage=input.storage;
     StmtNode value=statement_node<StmtNode>(storage,work.statement.offset);
-    address after=walk.live;
-    schedule_statement(walk,StatementStep::Point(StatementPoint(value.span,after)));
+    u64 after_bits=address_bits(after);
+    schedule_statement(walk,StatementStep::Point(StatementPoint(value.span,after_bits)));
     match(value.kind){
         StmtKind::Declare(c) {
-            walk.live=copy(after);
-            kill_name(walk.live,bootstrap.view_liveness_expression::text(storage,c.name));
+            address live=copy(after);
+            kill_name(live,bootstrap.view_liveness_expression::text(storage,c.name));
+            return live;
         }
         StmtKind::Let(c) {
-            walk.live=copy(after);
-            kill_name(walk.live,bootstrap.view_liveness_expression::text(storage,c.name));
-            update_expression(input,c.value,walk);
+            address live=copy(after);
+            kill_name(live,bootstrap.view_liveness_expression::text(storage,c.name));
+            schedule_expr(walk,c.value,0);
+            return live;
         }
         StmtKind::Assign(c) {
-            walk.live=copy(after);
+            address live=copy(after);
             address place=location(input.host.literal,input.context.query,storage,c.target);
-            if(place!=address()){kill(walk.live,place);}
-            update_expression(input,c.value,walk);
+            if(place!=address()){kill(live,place);}
+            schedule_expr(walk,c.target,1);
             if(place!=address()){
                 let operation=bootstrap.view_liveness_expression::text(storage,c.operation);
-                if(operation.length==1u64 && unsafe_position<u8>(operation.data)==u8(61)){
-                    drop_location(place);
-                }else{
-                    read_place(walk.live,place);
-                }
+                u32 is_eq=u32(operation.length==1u64 && unsafe_position<u8>(operation.data)==u8(61));
+                schedule_statement(walk,StatementStep::FinishAssign(FinishAssignWork(address_bits(place),is_eq)));
             }
-            address live=walk.live;
-            walk.live=address_use(input.host,input.context,storage,c.target,live,input.outputs);
+            schedule_expr(walk,c.value,0);
+            return live;
         }
         StmtKind::Expr(c) {
-            walk.live=copy(after);
-            update_expression(input,c,walk);
+            schedule_expr(walk,c,0);
+            return copy(after);
         }
         StmtKind::Return(c) {
-            walk.live=copy(input.outputs);
-            if(c.present!=0){update_expression(input,c.value,walk);}
+            if(c.present!=0){schedule_expr(walk,c.value,0);}
+            return copy(input.outputs);
         }
-        StmtKind::Break() {walk.live=edge(work.edges.broken);}
-        StmtKind::Continue() {walk.live=edge(work.edges.continued);}
+        StmtKind::Break() {return edge(work.edges.broken);}
+        StmtKind::Continue() {return edge(work.edges.continued);}
         StmtKind::Seek(c) {
-            walk.live=edge(work.edges.continued);
-            update_expression(input,c.value,walk);
+            schedule_expr(walk,c.value,0);
+            return edge(work.edges.continued);
         }
         StmtKind::If(c) {
             u32 known=boolean(storage,c.condition);
-            schedule_statement(walk,StatementStep::NextIf(FollowingIf(c.no,work.edges,c.condition,known,after)));
-            schedule_body(walk,c.yes,work.edges,copy(after));
+            schedule_statement(walk,StatementStep::NextIf(FollowingIf(c.no,work.edges,c.condition,known,after_bits)));
+            schedule_statement(walk,StatementStep::Body(BodyWork(c.yes,work.edges)));
+            return copy(after);
         }
         StmtKind::Match(c) {
             address accumulated=fresh();
             if(c.arms.count==0u64){
-                walk.live=accumulated;
-                update_expression(input,c.value,walk);
-            }else{
-                start_match_arm(input,MatchWork(c.arms,0u64,work.edges,c.value,after,accumulated),walk);
+                schedule_expr(walk,c.value,0);
+                return accumulated;
             }
+            return start_match_arm(input,MatchWork(c.arms,0u64,work.edges,c.value,after_bits,address_bits(accumulated)),walk);
         }
         StmtKind::While(c) {
             u32 known=boolean(storage,c.condition);
             if(known==1){
-                walk.live=copy(after);
-                update_expression(input,c.condition,walk);
-            }else{
-                address head=copy(after);
-                schedule_statement(walk,StatementStep::FinishWhile(WhileWork(c.body,c.condition,known,after,head)));
-                schedule_body(walk,c.body,ControlEdges(after,head),copy(head));
+                schedule_expr(walk,c.condition,0);
+                return copy(after);
             }
+            address head=copy(after);
+            u64 head_bits=address_bits(head);
+            schedule_statement(walk,StatementStep::FinishWhile(WhileWork(c.body,c.condition,known,after_bits,head_bits)));
+            schedule_statement(walk,StatementStep::Body(BodyWork(c.body,ControlEdges(after_bits,head_bits))));
+            return copy(head);
         }
         StmtKind::For(c) {
             bool empty=false;
@@ -168,23 +169,25 @@ void visit_statement(StatementInput input,StatementWork work,inout StatementWalk
                 empty=begin.present!=0 && end.present!=0 && begin.value>=end.value;
             }
             if(empty){
-                walk.live=copy(after);
-                update_expression(input,c.end.value,walk);
-                update_expression(input,c.start,walk);
-            }else{
-                address head=copy(after);
-                schedule_statement(walk,StatementStep::FinishFor(ForWork(c.body,c.name,c.start,c.end,after,head)));
-                schedule_body(walk,c.body,ControlEdges(after,head),copy(head));
+                schedule_expr(walk,c.start,0);
+                schedule_expr(walk,c.end.value,0);
+                return copy(after);
             }
+            address head=copy(after);
+            u64 head_bits=address_bits(head);
+            schedule_statement(walk,StatementStep::FinishFor(ForWork(c.body,c.name,c.start,c.end,after_bits,head_bits)));
+            schedule_statement(walk,StatementStep::Body(BodyWork(c.body,ControlEdges(after_bits,head_bits))));
+            return copy(head);
         }
         StmtKind::Parallel(c) {
             schedule_statement(walk,StatementStep::FinishParallel(ParallelWork(c.name,c.domain.offset)));
-            schedule_body(walk,c.body,ControlEdges(address(),address()),copy(after));
+            schedule_statement(walk,StatementStep::Body(BodyWork(c.body,ControlEdges(0u64,0u64))));
+            return copy(after);
         }
-        StmtKind::Phase() {walk.live=copy(after);}
+        StmtKind::Phase() {return copy(after);}
     }
 }
-void advance_statement(StatementInput input,inout StatementWalk walk) on cpu
+address advance_statement(StatementInput input,address live,inout StatementWalk walk) on cpu
     requires nonzero(input.host.resolve) requires nonzero(input.host.literal) {
     StatementStep step=take_statement(walk);
     match(step){
@@ -198,85 +201,107 @@ void advance_statement(StatementInput input,inout StatementWalk walk) on cpu
                 schedule_statement(walk,StatementStep::Statement(next));
             }
         }
-        StatementStep::Statement(work) {visit_statement(input,work,walk);}
-        StatementStep::Point(work) {point(input.context,work.span,walk.live,work.after);}
+        StatementStep::Statement(work) {return visit_statement(input,work,live,walk);}
+        StatementStep::Point(work) {point(input.context,work.span,live,unsafe_address(work.after));}
         StatementStep::NextIf(work) {
-            let join=CompletedIf(work.condition,work.known,walk.live);
-            schedule_statement(walk,StatementStep::JoinIf(join));
-            schedule_body(walk,work.no,work.edges,copy(work.after));
+            schedule_statement(walk,StatementStep::JoinIf(CompletedIf(work.condition,work.known,address_bits(live))));
+            schedule_statement(walk,StatementStep::Body(BodyWork(work.no,work.edges)));
+            return copy(unsafe_address(work.after));
         }
         StatementStep::JoinIf(work) {
+            address yes=unsafe_address(work.yes);
+            address out=live;
             if(work.known==2){
-                release_live_set(walk.live);
-                walk.live=work.yes;
+                release_live_set(live);
+                out=yes;
             }else if(work.known==1){
-                release_live_set(work.yes);
+                release_live_set(yes);
             }else{
-                unite(work.yes,walk.live);
-                release_live_set(walk.live);
-                walk.live=work.yes;
+                unite(yes,live);
+                release_live_set(live);
+                out=yes;
             }
-            update_expression(input,work.condition,walk);
+            schedule_expr(walk,work.condition,0);
+            return out;
         }
         StatementStep::NextMatch(completed) {
             MatchWork work=completed.match_work;
             if(completed.binding.present!=0){
-                kill_name(walk.live,bootstrap.view_liveness_expression::text(input.storage,completed.binding.value));
+                kill_name(live,bootstrap.view_liveness_expression::text(input.storage,completed.binding.value));
             }
-            unite(work.accumulated,walk.live);
-            release_live_set(walk.live);
+            address acc=unsafe_address(work.accumulated);
+            unite(acc,live);
+            release_live_set(live);
             u64 next=work.index+1u64;
             if(next==work.arms.count){
-                walk.live=work.accumulated;
-                update_expression(input,work.value,walk);
-            }else{
-                start_match_arm(input,MatchWork(work.arms,next,work.edges,work.value,work.after,work.accumulated),walk);
+                schedule_expr(walk,work.value,0);
+                return acc;
             }
+            return start_match_arm(input,MatchWork(work.arms,next,work.edges,work.value,work.after,work.accumulated),walk);
         }
         StatementStep::FinishWhile(work) {
-            if(work.known!=2){unite(walk.live,work.after);}
-            update_expression(input,work.condition,walk);
-            bool done=equal(walk.live,work.head);
-            release_live_set(work.head);
+            if(work.known!=2){unite(live,unsafe_address(work.after));}
+            schedule_statement(walk,StatementStep::FinishWhileCheck(work));
+            schedule_expr(walk,work.condition,0);
+        }
+        StatementStep::FinishWhileCheck(work) {
+            address old_head=unsafe_address(work.head);
+            bool done=equal(live,old_head);
+            release_live_set(old_head);
             if(!done){
-                address head=walk.live;
-                schedule_statement(walk,StatementStep::FinishWhile(WhileWork(work.body,work.condition,work.known,work.after,head)));
-                schedule_body(walk,work.body,ControlEdges(work.after,head),copy(head));
+                u64 head_bits=address_bits(live);
+                schedule_statement(walk,StatementStep::FinishWhile(WhileWork(work.body,work.condition,work.known,work.after,head_bits)));
+                schedule_statement(walk,StatementStep::Body(BodyWork(work.body,ControlEdges(work.after,head_bits))));
+                return copy(live);
             }
         }
         StatementStep::FinishFor(work) {
-            unite(walk.live,work.after);
-            if(equal(walk.live,work.head)){
-                release_live_set(walk.live);
-                walk.live=work.head;
-                kill_name(walk.live,bootstrap.view_liveness_expression::text(input.storage,work.name));
-                if(work.end.present!=0){update_expression(input,work.end.value,walk);}
-                update_expression(input,work.start,walk);
-            }else{
-                release_live_set(work.head);
-                address head=walk.live;
-                schedule_statement(walk,StatementStep::FinishFor(ForWork(work.body,work.name,work.start,work.end,work.after,head)));
-                schedule_body(walk,work.body,ControlEdges(work.after,head),copy(head));
+            unite(live,unsafe_address(work.after));
+            address old_head=unsafe_address(work.head);
+            if(equal(live,old_head)){
+                release_live_set(live);
+                kill_name(old_head,bootstrap.view_liveness_expression::text(input.storage,work.name));
+                schedule_expr(walk,work.start,0);
+                if(work.end.present!=0){schedule_expr(walk,work.end.value,0);}
+                return old_head;
             }
+            release_live_set(old_head);
+            u64 head_bits=address_bits(live);
+            schedule_statement(walk,StatementStep::FinishFor(ForWork(work.body,work.name,work.start,work.end,work.after,head_bits)));
+            schedule_statement(walk,StatementStep::Body(BodyWork(work.body,ControlEdges(work.after,head_bits))));
+            return copy(live);
         }
         StatementStep::FinishParallel(work) {
-            kill_name(walk.live,bootstrap.view_liveness_expression::text(input.storage,work.name));
+            kill_name(live,bootstrap.view_liveness_expression::text(input.storage,work.name));
             ParallelNode domain=statement_node<ParallelNode>(input.storage,work.domain);
-            if(domain.selection.present!=0){update_expression(input,domain.selection.value,walk);}
-            if(domain.count.present!=0){update_expression(input,domain.count.value,walk);}
-            read_place(walk.live,make_location(bootstrap.view_liveness_expression::text(input.storage,domain.dataset)));
+            schedule_statement(walk,StatementStep::FinishParallelRead(domain.dataset));
+            if(domain.count.present!=0){schedule_expr(walk,domain.count.value,0);}
+            if(domain.selection.present!=0){schedule_expr(walk,domain.selection.value,0);}
+        }
+        StatementStep::EvalExpr(work) {
+            return walk_expr(input.host,input.context,input.storage,work.expr,live,input.outputs,work.place);
+        }
+        StatementStep::FinishAssign(work) {
+            address place=unsafe_address(work.place);
+            if(work.is_eq!=0){drop_location(place);}
+            else{read_place(live,place);}
+        }
+        StatementStep::FinishParallelRead(dataset) {
+            read_place(live,make_location(bootstrap.view_liveness_expression::text(input.storage,dataset)));
         }
     }
+    return live;
 }
 address walk_body(StatementInput input,Slice body,address live) on cpu
     requires nonzero(input.host.resolve) requires nonzero(input.host.literal) {
-    StatementWalk walk=StatementWalk(address(),0u64,0u64,live);
-    schedule_body(walk,body,ControlEdges(address(),address()),live);
-    while(walk.count!=0u64){advance_statement(input,walk);}
+    StatementWalk walk=StatementWalk(address(),0u64,0u64);
+    schedule_statement(walk,StatementStep::Body(BodyWork(body,ControlEdges(0u64,0u64))));
+    address current=live;
+    while(walk.count!=0u64){current=advance_statement(input,current,walk);}
     HeapFree(GetProcessHeap(),0,walk.pending);
-    return walk.live;
+    return current;
 }
-extern "C" address run(SignatureNode function,Host host,address query) on cpu 
+extern "C" address run(SignatureNode function,Host host,address query) on cpu
     requires nonzero(host.resolve)
     requires nonzero(host.literal)
 {

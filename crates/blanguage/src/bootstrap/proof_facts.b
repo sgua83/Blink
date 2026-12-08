@@ -37,11 +37,64 @@ address payload<const DOMAIN:u32 in {0,1,2}>(address records, u64 index) on cpu 
 }
 
 u64 extreme<const DOMAIN:u32 in {0,1,2}>(address records,u64 start,bool reverse) on cpu {
-    return ordered_tree_extremum(records,tree_stride<DOMAIN>(),start,reverse);
+    u64 current = start;
+    if (current == 0u64) { return 0u64; }
+    u64 base = address_bits(records);
+    u64 stride = tree_stride<DOMAIN>();
+    if (reverse) {
+        while (true) {
+            u64 next = unsafe_position<OrderedNode>(unsafe_address(base + (current - 1u64) * stride)).right;
+            if (next == 0u64) { return current; }
+            current = next;
+        }
+    }
+    while (true) {
+        u64 next = unsafe_position<OrderedNode>(unsafe_address(base + (current - 1u64) * stride)).left;
+        if (next == 0u64) { return current; }
+        current = next;
+    }
 }
 
 u64 neighbor<const DOMAIN:u32 in {0,1,2}>(address records,u64 start,bool reverse) on cpu {
-    return ordered_tree_neighbor(records,tree_stride<DOMAIN>(),start,reverse);
+    u64 base = address_bits(records);
+    u64 stride = tree_stride<DOMAIN>();
+    OrderedNode first = unsafe_position<OrderedNode>(unsafe_address(base + (start - 1u64) * stride));
+    if (reverse) {
+        u64 current = first.left;
+        if (current != 0u64) {
+            while (true) {
+                u64 next = unsafe_position<OrderedNode>(unsafe_address(base + (current - 1u64) * stride)).right;
+                if (next == 0u64) { return current; }
+                current = next;
+            }
+        }
+        u64 child = start;
+        u64 parent = first.parent;
+        while (parent != 0u64) {
+            OrderedNode row = unsafe_position<OrderedNode>(unsafe_address(base + (parent - 1u64) * stride));
+            if (row.right == child) { return parent; }
+            child = parent;
+            parent = row.parent;
+        }
+        return 0u64;
+    }
+    u64 current = first.right;
+    if (current != 0u64) {
+        while (true) {
+            u64 next = unsafe_position<OrderedNode>(unsafe_address(base + (current - 1u64) * stride)).left;
+            if (next == 0u64) { return current; }
+            current = next;
+        }
+    }
+    u64 child = start;
+    u64 parent = first.parent;
+    while (parent != 0u64) {
+        OrderedNode row = unsafe_position<OrderedNode>(unsafe_address(base + (parent - 1u64) * stride));
+        if (row.left == child) { return parent; }
+        child = parent;
+        parent = row.parent;
+    }
+    return 0u64;
 }
 
 struct Search { u64 exact; u64 parent; i32 order; };

@@ -181,10 +181,33 @@ bool shape_equal(NodeFields left,NodeFields right) on cpu {
     if (left.kind == NodeKind::Impossible) { return true; }
     if (left.kind == NodeKind::Facts) {
         if (left.facts == right.facts) { return true; }
-        if (unsafe_position<OrderedTree>(left.facts).count != unsafe_position<OrderedTree>(right.facts).count) {
-            return false;
+        OrderedTree a = unsafe_position<OrderedTree>(left.facts);
+        OrderedTree b = unsafe_position<OrderedTree>(right.facts);
+        if (a.count != b.count) { return false; }
+        if (a.count == 0u64) { return true; }
+        if (a.records == b.records && a.root == b.root) { return true; }
+        u64 stride = size_of<OrderedNode>() + size_of<FactKey>();
+        u64 ab = address_bits(a.records) + size_of<OrderedNode>();
+        u64 bb = address_bits(b.records) + size_of<OrderedNode>();
+        if (a.count == 1u64) {
+            return order_fact<0>(unsafe_address(ab), unsafe_address(bb)) == i32(0);
         }
-        return fact_tree_compare(left.facts, right.facts) == i32(0);
+        if (a.count == 2u64) {
+            address a0 = unsafe_address(ab);
+            address a1 = unsafe_address(ab + stride);
+            address b0 = unsafe_address(bb);
+            address b1 = unsafe_address(bb + stride);
+            if (order_fact<0>(a0, b0) == i32(0)) { return order_fact<0>(a1, b1) == i32(0); }
+            return order_fact<0>(a0, b1) == i32(0) && order_fact<0>(a1, b0) == i32(0);
+        }
+        u64 i = 0u64;
+        while (i < a.count) {
+            if (order_fact<0>(unsafe_address(ab + i * stride), unsafe_address(bb + i * stride)) != i32(0)) {
+                return fact_tree_compare(left.facts, right.facts) == i32(0);
+            }
+            i += 1u64;
+        }
+        return true;
     }
     return left.first == right.first && left.second == right.second;
 }
@@ -192,7 +215,7 @@ bool shape_equal(NodeFields left,NodeFields right) on cpu {
 void grow_shape_table(inout ShapeTable table) on cpu {
     u64 limit = 9223372036854775807u64 / size_of<ShapeSlot>();
     if (table.capacity > limit / 2u64) { abort(); return; }
-    u64 capacity = table.capacity == 0u64 ? 16u64 : table.capacity * 2u64;
+    u64 capacity = table.capacity == 0u64 ? 64u64 : table.capacity * 2u64;
     handle heap = GetProcessHeap();
     address entries = HeapAlloc(heap, 8, capacity * size_of<ShapeSlot>());
     if (entries == address()) { abort(); return; }
@@ -260,7 +283,7 @@ address identity_slot(IdentityTable table,u64 key) on cpu {
 void grow_identity(inout IdentityTable table) on cpu {
     u64 limit=9223372036854775807u64/size_of<IdentitySlot>();
     if(table.capacity>limit/2u64){abort();return;}
-    u64 capacity=table.capacity==0u64?8u64:table.capacity*2u64;
+    u64 capacity=table.capacity==0u64?32u64:table.capacity*2u64;
     handle heap=GetProcessHeap();
     address entries=HeapAlloc(heap,8,capacity*size_of<IdentitySlot>());
     if(entries==address()){abort();return;}
