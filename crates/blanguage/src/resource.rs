@@ -101,7 +101,6 @@ mod build_artifact {
     }
 }
 
-mod execution_plan;
 mod image_codec;
 mod module_image;
 mod library_buffer;

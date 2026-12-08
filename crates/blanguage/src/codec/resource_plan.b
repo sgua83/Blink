@@ -219,70 +219,106 @@ extern "C" ReadStatus resource_read_execution_plan(address context,ResourceExecu
  return ReadStatus::Success;
 }
 
-extern "C" void resource_write_sort_order_ascending(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(0,output,append);}
-
-extern "C" void resource_write_sort_order_descending(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(1,output,append);}
-
-extern "C" ReadStatus resource_read_sort_order(Bytes input,inout u64 position,address output,ResourceSortOrderReader host) on cpu requires nonzero(host.ascending) requires nonzero(host.descending) {
- ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}
- if(tag.value==0u64){host.ascending(output);return ReadStatus::Success;}
- if(tag.value==1u64){host.descending(output);return ReadStatus::Success;}
- return ReadStatus::ResourceSortOrder;
+address plan_slot(address value,usize offset) on cpu {
+    return unsafe_address(address_bits(value)+offset);
 }
 
-extern "C" void resource_write_collective_operator_sum(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(0,output,append);}
-
-extern "C" void resource_write_collective_operator_min(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(1,output,append);}
-
-extern "C" void resource_write_collective_operator_max(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(2,output,append);}
-
-extern "C" void resource_write_collective_operator_bit_and(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(3,output,append);}
-
-extern "C" void resource_write_collective_operator_bit_or(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(4,output,append);}
-
-extern "C" void resource_write_collective_operator_bit_xor(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(5,output,append);}
-
-extern "C" ReadStatus resource_read_collective_operator(Bytes input,inout u64 position,address output,ResourceCollectiveOperatorReader host) on cpu requires nonzero(host.sum) requires nonzero(host.min) requires nonzero(host.max) requires nonzero(host.bit_and) requires nonzero(host.bit_or) requires nonzero(host.bit_xor) {
- ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}
- if(tag.value==0u64){host.sum(output);return ReadStatus::Success;}
- if(tag.value==1u64){host.min(output);return ReadStatus::Success;}
- if(tag.value==2u64){host.max(output);return ReadStatus::Success;}
- if(tag.value==3u64){host.bit_and(output);return ReadStatus::Success;}
- if(tag.value==4u64){host.bit_or(output);return ReadStatus::Success;}
- if(tag.value==5u64){host.bit_xor(output);return ReadStatus::Success;}
- return ReadStatus::ResourceCollectiveOperator;
+extern "C" void resource_write_plan_tag(address output,u32 tag,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    word(tag,output,append);
 }
 
-extern "C" void resource_write_operation_map(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {word(0,output,append);}
+ReadStatus read_plan_tag(Bytes input,inout u64 position,address output,u64 maximum,ReadStatus unknown) on cpu {
+    ReadValue tag=fixed_value(input,position,4);
+    if(tag.status!=ReadStatus::Success){return tag.status;}
+    if(tag.value>maximum){return unknown;}
+    unsafe_position<u32>(output)=u32(tag.value);
+    return ReadStatus::Success;
+}
 
-extern "C" void resource_write_operation_reduce(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append) {word(1,output,append);payload(source,output);}
+extern "C" ReadStatus resource_read_sort_order(Bytes input,inout u64 position,address output) on cpu {
+    return read_plan_tag(input,position,output,1u64,ReadStatus::ResourceSortOrder);
+}
 
-extern "C" void resource_write_operation_custom_reduce(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append) {word(2,output,append);payload(source,output);}
+extern "C" ReadStatus resource_read_collective_operator(Bytes input,inout u64 position,address output) on cpu {
+    return read_plan_tag(input,position,output,5u64,ReadStatus::ResourceCollectiveOperator);
+}
 
-extern "C" void resource_write_operation_custom_scan(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append) {word(3,output,append);payload(source,output);}
+extern "C" void resource_write_operation(address source,usize payload_offset,address output,
+    ResourceOperationWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(append)
+    requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan)
+    requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
+    requires nonzero(host.compact) requires nonzero(host.stable_sort) {
+    ExecutionOperationTag tag=unsafe_position<ExecutionOperationTag>(source);
+    word(u32(tag),output,append);
+    address payload=plan_slot(source,payload_offset);
+    if(tag==ExecutionOperationTag::Reduce){ host.reduce(payload,output); }
+    else if(tag==ExecutionOperationTag::CustomReduce){ host.custom_reduce(payload,output); }
+    else if(tag==ExecutionOperationTag::CustomScan){ host.custom_scan(payload,output); }
+    else if(tag==ExecutionOperationTag::CustomSegmentedReduce){ host.custom_segmented_reduce(payload,output); }
+    else if(tag==ExecutionOperationTag::SegmentedReduce){ host.segmented_reduce(payload,output); }
+    else if(tag==ExecutionOperationTag::ScanExclusive){ host.scan_exclusive(payload,output); }
+    else if(tag==ExecutionOperationTag::Compact){ host.compact(payload,output); }
+    else if(tag==ExecutionOperationTag::StableSort){ host.stable_sort(payload,output); }
+}
 
-extern "C" void resource_write_operation_custom_segmented_reduce(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append) {word(4,output,append);payload(source,output);}
+extern "C" ReadStatus resource_read_operation(Bytes input,inout u64 position,address context,address output,
+    usize payload_offset,ResourceOperationReader host) on cpu
+    requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan)
+    requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
+    requires nonzero(host.compact) requires nonzero(host.stable_sort) {
+    ReadValue raw=fixed_value(input,position,4);
+    if(raw.status!=ReadStatus::Success){return raw.status;}
+    if(raw.value>u64(u32(ExecutionOperationTag::StableSort))){return ReadStatus::ResourceOperation;}
+    ExecutionOperationTag tag=ExecutionOperationTag(u32(raw.value));
+    address payload=plan_slot(output,payload_offset);
+    ReadStatus status=ReadStatus::Success;
+    if(tag==ExecutionOperationTag::Reduce){ status=host.reduce(context,payload); }
+    else if(tag==ExecutionOperationTag::CustomReduce){ status=host.custom_reduce(context,payload); }
+    else if(tag==ExecutionOperationTag::CustomScan){ status=host.custom_scan(context,payload); }
+    else if(tag==ExecutionOperationTag::CustomSegmentedReduce){ status=host.custom_segmented_reduce(context,payload); }
+    else if(tag==ExecutionOperationTag::SegmentedReduce){ status=host.segmented_reduce(context,payload); }
+    else if(tag==ExecutionOperationTag::ScanExclusive){ status=host.scan_exclusive(context,payload); }
+    else if(tag==ExecutionOperationTag::Compact){ status=host.compact(context,payload); }
+    else if(tag==ExecutionOperationTag::StableSort){ status=host.stable_sort(context,payload); }
+    if(status==ReadStatus::Success){unsafe_position<ExecutionOperationTag>(output)=tag;}
+    return status;
+}
 
-extern "C" void resource_write_operation_segmented_reduce(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append) {word(5,output,append);payload(source,output);}
+struct PlanReductionFields { usize source; u32 source_word; usize target; u32 target_word; };
+struct PlanCountField { usize binding; u32 word; };
+struct PlanSegmentTail { u32 head_word; PlanCountField count; };
 
-extern "C" void resource_write_operation_scan_exclusive(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append) {word(6,output,append);payload(source,output);}
+void project_reduction_layout(address target,address source,ExecutionProjection layout,ExecutionOperationCopies host) on cpu
+    requires nonzero(host.ty) {
+    unsafe_position<PlanReductionFields>(target)=unsafe_position<PlanReductionFields>(source);
+    host.ty(plan_slot(source,layout.source_ty),plan_slot(target,layout.target_ty));
+}
 
-extern "C" void resource_write_operation_compact(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append) {word(7,output,append);payload(source,output);}
-
-extern "C" void resource_write_operation_stable_sort(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append) {word(8,output,append);payload(source,output);}
-
-extern "C" ReadStatus resource_read_operation(Bytes input,inout u64 position,address context,address output,ResourceOperationReader host) on cpu requires nonzero(host.map) requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan) requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive) requires nonzero(host.compact) requires nonzero(host.stable_sort) {
- ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}
- if(tag.value==0u64){return host.map(context,output);}
- if(tag.value==1u64){return host.reduce(context,output);}
- if(tag.value==2u64){return host.custom_reduce(context,output);}
- if(tag.value==3u64){return host.custom_scan(context,output);}
- if(tag.value==4u64){return host.custom_segmented_reduce(context,output);}
- if(tag.value==5u64){return host.segmented_reduce(context,output);}
- if(tag.value==6u64){return host.scan_exclusive(context,output);}
- if(tag.value==7u64){return host.compact(context,output);}
- if(tag.value==8u64){return host.stable_sort(context,output);}
- return ReadStatus::ResourceOperation;
+extern "C" void project_execution_operation(address output,address source,ExecutionProjection layout,
+    ExecutionOperationCopies host) on cpu
+    requires nonzero(host.reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
+    requires nonzero(host.compact) requires nonzero(host.stable_sort) requires nonzero(host.ty)
+    requires nonzero(host.optional_word) {
+    ExecutionOperationTag tag=unsafe_position<ExecutionOperationTag>(source);
+    address input=plan_slot(source,layout.source_payload);
+    address result=plan_slot(output,layout.target_payload);
+    unsafe_position<ExecutionOperationTag>(output)=tag;
+    if(tag==ExecutionOperationTag::Reduce){host.reduce(input,result);}
+    else if(tag==ExecutionOperationTag::CustomReduce){project_reduction_layout(result,input,layout,host);}
+    else if(tag==ExecutionOperationTag::CustomScan){
+        project_reduction_layout(result,input,layout,host);
+        host.optional_word(plan_slot(input,layout.source_scan_head),plan_slot(result,layout.target_scan_head));
+    }
+    else if(tag==ExecutionOperationTag::CustomSegmentedReduce){
+        project_reduction_layout(result,input,layout,host);
+        unsafe_position<PlanSegmentTail>(plan_slot(result,layout.target_segment_tail))=
+            unsafe_position<PlanSegmentTail>(plan_slot(input,layout.source_segment_tail));
+    }
+    else if(tag==ExecutionOperationTag::SegmentedReduce){host.segmented_reduce(input,result);}
+    else if(tag==ExecutionOperationTag::ScanExclusive){host.scan_exclusive(input,result);}
+    else if(tag==ExecutionOperationTag::Compact){host.compact(input,result);}
+    else if(tag==ExecutionOperationTag::StableSort){host.stable_sort(input,result);}
 }
 
 extern "C" usize collective_summary_words(u32 value_bytes,u32 extra) on cpu {

@@ -310,11 +310,49 @@ struct ResourceExecutionPlanReader {
  cfn<ReadStatus,address,address> native_frame;
 };
 
-struct ResourceSortOrderReader {cfn<void,address> ascending;cfn<void,address> descending;};
-
-struct ResourceCollectiveOperatorReader {cfn<void,address> sum;cfn<void,address> min;cfn<void,address> max;cfn<void,address> bit_and;cfn<void,address> bit_or;cfn<void,address> bit_xor;};
-
-struct ResourceOperationReader {cfn<ReadStatus,address,address> map;cfn<ReadStatus,address,address> reduce;cfn<ReadStatus,address,address> custom_reduce;cfn<ReadStatus,address,address> custom_scan;cfn<ReadStatus,address,address> custom_segmented_reduce;cfn<ReadStatus,address,address> segmented_reduce;cfn<ReadStatus,address,address> scan_exclusive;cfn<ReadStatus,address,address> compact;cfn<ReadStatus,address,address> stable_sort;};
+enum ExecutionOperationTag:u32 {
+    Map=0; Reduce=1; CustomReduce=2; CustomScan=3; CustomSegmentedReduce=4;
+    SegmentedReduce=5; ScanExclusive=6; Compact=7; StableSort=8;
+};
+struct ExecutionProjection {
+    usize source_payload;
+    usize target_payload;
+    usize source_ty;
+    usize target_ty;
+    usize source_scan_head;
+    usize target_scan_head;
+    usize source_segment_tail;
+    usize target_segment_tail;
+};
+struct ResourceOperationWriter {
+    cfn<void,address,address> reduce;
+    cfn<void,address,address> custom_reduce;
+    cfn<void,address,address> custom_scan;
+    cfn<void,address,address> custom_segmented_reduce;
+    cfn<void,address,address> segmented_reduce;
+    cfn<void,address,address> scan_exclusive;
+    cfn<void,address,address> compact;
+    cfn<void,address,address> stable_sort;
+};
+struct ResourceOperationReader {
+    cfn<ReadStatus,address,address> reduce;
+    cfn<ReadStatus,address,address> custom_reduce;
+    cfn<ReadStatus,address,address> custom_scan;
+    cfn<ReadStatus,address,address> custom_segmented_reduce;
+    cfn<ReadStatus,address,address> segmented_reduce;
+    cfn<ReadStatus,address,address> scan_exclusive;
+    cfn<ReadStatus,address,address> compact;
+    cfn<ReadStatus,address,address> stable_sort;
+};
+struct ExecutionOperationCopies {
+    cfn<void,address,address> reduce;
+    cfn<void,address,address> segmented_reduce;
+    cfn<void,address,address> scan_exclusive;
+    cfn<void,address,address> compact;
+    cfn<void,address,address> stable_sort;
+    cfn<void,address,address> ty;
+    cfn<void,address,address> optional_word;
+};
 
 extern "C" void resource_write_program_layout(address output,ResourceProgramLayoutFields fields,ResourceProgramLayoutWriter host) on cpu requires nonzero(host.write_regions) requires nonzero(host.name) requires nonzero(host.target) requires nonzero(host.buffers) requires nonzero(host.accelerations) requires nonzero(host.textures) requires nonzero(host.uniforms) requires nonzero(host.uniform_bytes) requires nonzero(host.prefix_requirements) requires nonzero(host.prefix_guarantees) requires nonzero(host.element_requirements) requires nonzero(host.element_guarantees) requires nonzero(host.length_requirements) requires nonzero(host.requirements);
 
@@ -368,45 +406,25 @@ extern "C" void resource_write_execution_plan(address output,ResourceExecutionPl
 
 extern "C" ReadStatus resource_read_execution_plan(address context,ResourceExecutionPlanFields fields,ResourceExecutionPlanReader host) on cpu requires nonzero(host.interface) requires nonzero(host.stages) requires nonzero(host.indirect_buffer) requires nonzero(host.auxiliary_buffers) requires nonzero(host.native_frame);
 
-extern "C" void resource_write_sort_order_ascending(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+extern "C" void resource_write_plan_tag(address output,u32 tag,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+extern "C" ReadStatus resource_read_sort_order(Bytes input,inout u64 position,address output) on cpu;
+extern "C" ReadStatus resource_read_collective_operator(Bytes input,inout u64 position,address output) on cpu;
 
-extern "C" void resource_write_sort_order_descending(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" ReadStatus resource_read_sort_order(Bytes input,inout u64 position,address output,ResourceSortOrderReader host) on cpu requires nonzero(host.ascending) requires nonzero(host.descending);
-
-extern "C" void resource_write_collective_operator_sum(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void resource_write_collective_operator_min(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void resource_write_collective_operator_max(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void resource_write_collective_operator_bit_and(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void resource_write_collective_operator_bit_or(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void resource_write_collective_operator_bit_xor(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" ReadStatus resource_read_collective_operator(Bytes input,inout u64 position,address output,ResourceCollectiveOperatorReader host) on cpu requires nonzero(host.sum) requires nonzero(host.min) requires nonzero(host.max) requires nonzero(host.bit_and) requires nonzero(host.bit_or) requires nonzero(host.bit_xor);
-
-extern "C" void resource_write_operation_map(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-
-extern "C" void resource_write_operation_reduce(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
-
-extern "C" void resource_write_operation_custom_reduce(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
-
-extern "C" void resource_write_operation_custom_scan(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
-
-extern "C" void resource_write_operation_custom_segmented_reduce(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
-
-extern "C" void resource_write_operation_segmented_reduce(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
-
-extern "C" void resource_write_operation_scan_exclusive(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
-
-extern "C" void resource_write_operation_compact(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
-
-extern "C" void resource_write_operation_stable_sort(address source,address output,cfn<void,address,address> payload,cfn<void,address,address,u64> append) on cpu requires nonzero(payload) requires nonzero(append);
-
-extern "C" ReadStatus resource_read_operation(Bytes input,inout u64 position,address context,address output,ResourceOperationReader host) on cpu requires nonzero(host.map) requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan) requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive) requires nonzero(host.compact) requires nonzero(host.stable_sort);
+extern "C" void resource_write_operation(address source,usize payload_offset,address output,
+    ResourceOperationWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(append)
+    requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan)
+    requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
+    requires nonzero(host.compact) requires nonzero(host.stable_sort);
+extern "C" ReadStatus resource_read_operation(Bytes input,inout u64 position,address context,address output,
+    usize payload_offset,ResourceOperationReader host) on cpu
+    requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan)
+    requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
+    requires nonzero(host.compact) requires nonzero(host.stable_sort);
+extern "C" void project_execution_operation(address output,address source,ExecutionProjection layout,
+    ExecutionOperationCopies host) on cpu
+    requires nonzero(host.reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
+    requires nonzero(host.compact) requires nonzero(host.stable_sort) requires nonzero(host.ty)
+    requires nonzero(host.optional_word);
 
 extern "C" usize collective_summary_words(u32 value_bytes,u32 extra) on cpu;
 extern "C" u32 custom_scan_root(u32 count,u32 known) on cpu;
