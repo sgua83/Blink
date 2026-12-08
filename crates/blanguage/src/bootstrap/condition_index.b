@@ -47,6 +47,77 @@ u64 hash_identity_key(address id) on cpu {
     return h;
 }
 
+u64 hash_operand_key(address op) on cpu {
+    u32 kind = unsafe_position<u32>(op);
+    u64 b = address_bits(op);
+    if (kind == 0) {
+        return mix_word(hash_identity_key(unsafe_address(b + 8u64)));
+    }
+    u64 sc = u64(unsafe_position<u8>(unsafe_address(b + 4u64)));
+    u64 bits = unsafe_position<u64>(unsafe_address(b + 8u64));
+    return mix_word(1u64 ^ (sc << 8u64) ^ mix_word(bits));
+}
+
+u64 hash_domain_key(address dom) on cpu {
+    u32 a = unsafe_position<u32>(dom);
+    u64 b = address_bits(dom);
+    address first = unsafe_address(b + 8u64);
+    if (a == u32(DomainKind::Data) || a == u32(DomainKind::DataLength)) {
+        return mix_word(u64(a) ^ unsafe_position<u64>(first));
+    }
+    if (a == u32(DomainKind::Fixed)) {
+        return mix_word(u64(a) ^ (u64(unsafe_position<u32>(unsafe_address(b + 4u64))) << 16u64));
+    }
+    if (a == u32(DomainKind::Tile) || a == u32(DomainKind::TileLength)) {
+        return mix_word(u64(a));
+    }
+    if (a == u32(DomainKind::KnownBits)) {
+        u64 sc = u64(unsafe_position<u8>(unsafe_address(b + 4u64)));
+        u64 m = unsafe_position<u64>(first);
+        u64 v = unsafe_position<u64>(unsafe_address(b + 16u64));
+        return mix_word(u64(a) ^ (sc << 8u64) ^ mix_word(m) ^ mix_word(v ^ 0x9e3779b97f4a7c15u64));
+    }
+    if (a == u32(DomainKind::Computed)) {
+        u32 ek = unsafe_position<u32>(first);
+        if (ek == 0) {
+            u64 op = u64(unsafe_position<u8>(unsafe_address(b + 12u64)));
+            u64 sc = u64(unsafe_position<u8>(unsafe_address(b + 13u64)));
+            u64 l = hash_operand_key(unsafe_address(b + 16u64));
+            u64 r = hash_operand_key(unsafe_address(b + 56u64));
+            return mix_word(u64(a) ^ (op << 8u64) ^ (sc << 16u64) ^ l ^ mix_word(r ^ 0x517cc1b727220a95u64));
+        }
+        u32 sk = unsafe_position<u32>(unsafe_address(b + 16u64));
+        if (sk != 1) {
+            return mix_word(u64(a) ^ (u64(ek) << 8u64) ^ (u64(sk) << 16u64) ^ hash_operand_key(unsafe_address(b + 24u64)));
+        }
+        u64 h = mix_word(u64(a) ^ (u64(ek) << 8u64) ^ hash_identity_key(unsafe_address(b + 24u64)));
+        return mix_word(h ^ unsafe_position<u64>(unsafe_address(b + 64u64)) ^ mix_word(unsafe_position<u64>(unsafe_address(b + 80u64))));
+    }
+    if (a == u32(DomainKind::Floating)) {
+        u64 h = mix_word(u64(a) ^ hash_identity_key(first));
+        h = mix_word(h ^ unsafe_position<u64>(unsafe_address(b + 40u64)) ^ unsafe_position<u64>(unsafe_address(b + 48u64)));
+        return mix_word(h ^ unsafe_position<u64>(unsafe_address(b + 56u64)) ^ unsafe_position<u64>(unsafe_address(b + 64u64)));
+    }
+    if (a == u32(DomainKind::View) || a == u32(DomainKind::ViewLength)) {
+        u64 h = mix_word(u64(a) ^ hash_identity_key(first));
+        h = mix_word(h ^ hash_identity_key(unsafe_address(b + 40u64)));
+        return mix_word(h ^ hash_identity_key(unsafe_address(b + 72u64)));
+    }
+    if (a == u32(DomainKind::Sum) || a == u32(DomainKind::Shifted)) {
+        u64 h = mix_word(u64(a) ^ hash_identity_key(first));
+        h = mix_word(h ^ hash_identity_key(unsafe_address(b + 40u64)));
+        if (a == u32(DomainKind::Shifted)) {
+            h = mix_word(h ^ u64(unsafe_position<u32>(unsafe_address(b + 72u64))));
+        }
+        return h;
+    }
+    u64 h = mix_word(u64(a) ^ hash_identity_key(first));
+    if (a == u32(DomainKind::Upper) || a == u32(DomainKind::Lower) || a == u32(DomainKind::Offset) || a == u32(DomainKind::CommonRange)) {
+        h = mix_word(h ^ u64(unsafe_position<u32>(unsafe_address(b + 40u64))));
+    }
+    return h;
+}
+
 u64 hash_fact_key(address key) on cpu {
     u32 kind = unsafe_position<u32>(key);
     u64 b = address_bits(key);
@@ -54,7 +125,9 @@ u64 hash_fact_key(address key) on cpu {
         u64 op = u64(unsafe_position<u8>(unsafe_address(b + 8u64)));
         u64 sc = u64(unsafe_position<u8>(unsafe_address(b + 9u64)));
         u64 fl = u64(unsafe_position<u8>(unsafe_address(b + 96u64)));
-        return mix_word(u64(kind) ^ (op << 8u64) ^ (sc << 16u64) ^ (fl << 24u64));
+        u64 l = hash_operand_key(unsafe_address(b + 16u64));
+        u64 r = hash_operand_key(unsafe_address(b + 56u64));
+        return mix_word(u64(kind) ^ (op << 8u64) ^ (sc << 16u64) ^ (fl << 24u64) ^ l ^ mix_word(r ^ 0x517cc1b727220a95u64));
     }
     u64 h = mix_word(u64(kind) ^ hash_identity_key(unsafe_address(b + 8u64)));
     if (kind == u32(FactKind::Minimum) || kind == u32(FactKind::Maximum)) {
@@ -63,10 +136,16 @@ u64 hash_fact_key(address key) on cpu {
         return mix_word(h ^ (sc << 56u64) ^ val);
     }
     if (kind == u32(FactKind::Equal) || kind == u32(FactKind::NotEqual) || kind == u32(FactKind::Below)) {
-        return mix_word(h ^ hash_identity_key(unsafe_address(b + 40u64)));
+        h = mix_word(h ^ hash_identity_key(unsafe_address(b + 40u64)));
+        if (kind == u32(FactKind::Below)) {
+            u64 fl = u64(unsafe_position<u8>(unsafe_address(b + 72u64)));
+            u64 sc = u64(unsafe_position<u8>(unsafe_address(b + 73u64)));
+            h = mix_word(h ^ fl ^ (sc << 8u64));
+        }
+        return h;
     }
     if (kind == u32(FactKind::Index) || kind == u32(FactKind::Outside)) {
-        return mix_word(h ^ u64(unsafe_position<u32>(unsafe_address(b + 40u64))));
+        return mix_word(h ^ hash_domain_key(unsafe_address(b + 40u64)));
     }
     if (kind == u32(FactKind::Boolean)) {
         return mix_word(h ^ u64(unsafe_position<u8>(unsafe_address(b + 40u64))));
@@ -77,18 +156,21 @@ u64 hash_fact_key(address key) on cpu {
 u64 hash_condition_shape(NodeFields shape) on cpu {
     if (shape.kind == NodeKind::Impossible) { return 0x9e3779b97f4a7c15u64; }
     if (shape.kind == NodeKind::Facts) {
-        u64 count = unsafe_position<OrderedTree>(shape.facts).count;
-        u64 h = mix_word(0x517cc1b727220a95u64 ^ count);
-        if (count != 0u64) {
-            FactCursor cur = fact_tree_cursor(shape.facts);
-            address first = fact_tree_next(shape.facts, address_of(cur), 0);
-            if (first != address()) { h = mix_word(h ^ hash_fact_key(first)); }
-            if (count > 1u64) {
-                address last = fact_tree_next(shape.facts, address_of(cur), 1);
-                if (last != address()) { h = mix_word(h ^ hash_fact_key(last)); }
-            }
+        OrderedTree tree = unsafe_position<OrderedTree>(shape.facts);
+        u64 count = tree.count;
+        if (count == 0u64) { return mix_word(0x517cc1b727220a95u64); }
+        u64 stride = size_of<OrderedNode>() + size_of<FactKey>();
+        u64 base = address_bits(tree.records) + size_of<OrderedNode>();
+        u64 sum = 0u64;
+        u64 x = 0u64;
+        u64 i = 0u64;
+        while (i < count) {
+            u64 kh = hash_fact_key(unsafe_address(base + i * stride));
+            sum += kh;
+            x ^= kh;
+            i += 1u64;
         }
-        return h;
+        return mix_word(0x517cc1b727220a95u64 ^ count ^ sum) ^ mix_word(x ^ 0x9e3779b97f4a7c15u64);
     }
     u64 h = mix_word(u64(u32(shape.kind)) ^ mix_word(shape.first));
     return mix_word(h ^ shape.second);

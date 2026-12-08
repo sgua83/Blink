@@ -1,0 +1,151 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BGenerics",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BGenerics.lib",
+      "requires": [
+        {
+          "name": "BModuleInterface",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        },
+        {
+          "name": "BText",
+          "version": "1.0"
+        },
+        {
+          "name": "BValueCodec",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/generic_bindings.b",
+          "object": "blink_compiler_generic_bindings.obj"
+        },
+        {
+          "source": "bootstrap/instance_domain.b",
+          "object": "blink_compiler_instance_domain.obj"
+        },
+        {
+          "source": "bootstrap/generic_instance.b",
+          "object": "blink_compiler_generic_instance.obj"
+        },
+        {
+          "source": "bootstrap/source_bind.b",
+          "object": "blink_compiler_source_bind.obj"
+        },
+        {
+          "source": "bootstrap/static_uses.b",
+          "object": "blink_compiler_static_uses.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BGenerics-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BGenerics.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/generic_bindings.h",
+      "requires": [
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/instance_domain.h",
+      "requires": [
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/generic_instance.h",
+      "requires": [
+        {
+          "name": "BModuleInterface",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/source_bind.h",
+      "requires": [
+        {
+          "name": "BModuleInterface",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        },
+        {
+          "name": "BText",
+          "version": "1.0"
+        },
+        {
+          "name": "BValueCodec",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/static_uses.h",
+      "requires": [
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}

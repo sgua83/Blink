@@ -1,0 +1,36 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BVulkanPresentation",
+  "author": "Blink",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BVulkanPresentation.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/windows/vulkan_present.b",
+          "object": "blink_compiler_vulkan_present.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BVulkanPresentation-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BVulkanPresentation.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/vulkan_present.h",
+      "requires": []
+    }
+  ]
+}
