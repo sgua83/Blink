@@ -20,7 +20,6 @@ const u32 SHARE_ALL = 7;
 const u32 FILE_ATTRIBUTE_NORMAL = 128;
 
 extern "C" u32 UuidCreate(address identity) on cpu from "RPCRT4.dll";
-extern "C" i32 memcmp(address first,address second,usize bytes) on cpu from "ucrtbase.dll";
 
 TemporaryIdentity temporary_identity() on cpu {
     array<u32,4> token=array<u32,4>(0);
@@ -137,74 +136,13 @@ extern "C" HostWriteResult write_host_input(address path, usize units, address d
     return written;
 }
 
-struct FileStandardInfo {
-    i64 allocation_size;
-    i64 end_of_file;
-    u32 number_of_links;
-    u8 delete_pending;
-    u8 directory;
-    u16 padding;
-};
-
-const u32 FILE_STANDARD_INFO = 1;
-const u32 FILE_BEGIN = 0;
-
-result<bool,u32> existing_file_matches(handle file, address data, usize bytes) on cpu {
-    FileStandardInfo info = FileStandardInfo(i64(0), i64(0), 0, u8(0), u8(0), u16(0));
-    if (GetFileInformationByHandleEx(file, FILE_STANDARD_INFO, address_of(info),
-            u32(size_of<FileStandardInfo>())) == i32(0)) {
-        return Err(GetLastError());
-    }
-    if (info.end_of_file < i64(0) || usize(info.end_of_file) != bytes) { return Ok(false); }
-
-    array<u8, 4096> buffer = array<u8, 4096>(u8(0));
-    usize compared = 0u64;
-    while (compared < bytes) {
-        usize remaining = bytes - compared;
-        u32 request = remaining > 4096u64 ? 4096 : u32(remaining);
-        u32 received = 0;
-        if (ReadFile(file, address_of(buffer[0]), request, received, address()) == i32(0)) {
-            let status = GetLastError();
-            if (status == ERROR_HANDLE_EOF) { return Ok(false); }
-            return Err(status);
-        }
-        if (received == 0) { return Ok(false); }
-        let expected = unsafe_address(address_bits(data) + compared);
-        if (memcmp(address_of(buffer[0]), expected, u64(received)) != i32(0)) { return Ok(false); }
-        compared += usize(received);
-    }
-    u8 extra = u8(0);
-    u32 trailing = 0;
-    if (ReadFile(file, address_of(extra), 1, trailing, address()) == i32(0)) {
-        let status = GetLastError();
-        if (status == ERROR_HANDLE_EOF) { return Ok(true); }
-        return Err(status);
-    }
-    return Ok(trailing == 0);
-}
-
 extern "C" HostWriteResult write_host_output(address path, usize units, address data, usize bytes) on cpu {
-    let opened = open_host_file(path, units, GENERIC_READ_WRITE, SHARE_ALL, OPEN_ALWAYS, 0);
+    let opened = open_host_file(path, units, GENERIC_WRITE, SHARE_ALL, OPEN_ALWAYS, 0);
     if (opened.file == INVALID_HANDLE_VALUE) {
         return HostWriteResult(HostWriteKind::OpenError, opened.status);
     }
 
     if (opened.status == ERROR_ALREADY_EXISTS) {
-        match (existing_file_matches(opened.file, data, bytes)) {
-            Err(status) { CloseHandle(opened.file); return HostWriteResult(HostWriteKind::WriteError, status); }
-            Ok(equal) {
-                if (equal) {
-                    let closed = CloseHandle(opened.file);
-                    if (closed == i32(0)) { return HostWriteResult(HostWriteKind::CloseError, GetLastError()); }
-                    return HostWriteResult(HostWriteKind::Written, 0);
-                }
-            }
-        }
-        if (SetFilePointerEx(opened.file, i64(0), address(), FILE_BEGIN) == i32(0)) {
-            u32 status = GetLastError();
-            CloseHandle(opened.file);
-            return HostWriteResult(HostWriteKind::WriteError, status);
-        }
         i64 length = i64(0);
         if (SetFileInformationByHandle(opened.file, FILE_END_OF_FILE_INFO, address_of(length),
                 u32(size_of<i64>())) == i32(0)) {
@@ -335,7 +273,6 @@ extern "C" i32 NtOpenFile(inout handle file,u32 access,address object,address st
     on cpu from "NTDLL.dll";
 extern "C" u32 RtlNtStatusToDosError(i32 status) on cpu from "NTDLL.dll";
 extern "C" i32 GetFileInformationByHandleEx(handle file,u32 kind,address buffer,u32 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 SetFilePointerEx(handle file,i64 distance,address new_pointer,u32 method) on cpu from "KERNEL32.dll";
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
