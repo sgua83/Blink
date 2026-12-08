@@ -464,7 +464,7 @@ struct ContractAddressIdentityVariants{cfn<ReadStatus,address,address> constant;
 
 struct DecodedContractRelation { ReadStatus status; address graph; };
 
-struct ContractBorrowSourceVariants{cfn<ReadStatus,address,address> data;cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> unresolved;cfn<ReadStatus,address,address> inactive;cfn<ReadStatus,address,address> external;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> element;cfn<ReadStatus,address,address> projection;cfn<ReadStatus,address,address> contents;cfn<DecodedContractRelation,address,address> relation;cfn<ReadStatus,address,address> task;cfn<ReadStatus,address,address> task_output;cfn<ReadStatus,address,address> relation_reference;};
+struct ContractBorrowSourceVariants{cfn<ReadStatus,address,address> data;cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> unresolved;cfn<ReadStatus,address,address> inactive;cfn<ReadStatus,address,address> external;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> element;cfn<ReadStatus,address,address> projection;cfn<ReadStatus,address,address> contents;cfn<DecodedContractRelation,address> relation;cfn<ReadStatus,address,address> task;cfn<ReadStatus,address,address> task_output;cfn<ReadStatus,address,address,u64> relation_reference;};
 
 extern "C" void numeric_write_identity_key(address source,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 extern "C" ReadStatus numeric_read_identity_key(Bytes input,inout u64 position,address output) on cpu;
@@ -767,7 +767,7 @@ extern "C" ReadStatus contract_read_borrow_source_contents(address context,Contr
 
 // The writer transfers one retained graph. The ordered key is a graph address,
 // and the first member of a stored entry is its retained graph address.
-extern "C" void contract_write_borrow_source_relation(address output,address relations,address graph,
+extern "C" void contract_write_borrow_source_relation(address output,address relations,address graph,u64 root,
     cfn<i32,address,address> compare,cfn<void,address,address> write,
     cfn<void,address> release,cfn<void,address,address,u64> append) on cpu
     requires nonzero(compare) requires nonzero(write) requires nonzero(release) requires nonzero(append);

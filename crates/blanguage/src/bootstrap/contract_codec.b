@@ -1062,22 +1062,24 @@ extern "C" ReadStatus contract_read_borrow_source_contents(address context,Contr
 struct ContractRelationEntry { address graph; u64 reference; };
 struct ContractRelationRow { OrderedNode links; ContractRelationEntry relation; };
 
-extern "C" void contract_write_borrow_source_relation(address output,address relations,address graph,
+extern "C" void contract_write_borrow_source_relation(address output,address relations,address graph,u64 root,
     cfn<i32,address,address> compare,cfn<void,address,address> write,
     cfn<void,address> release,cfn<void,address,address,u64> append) on cpu
     requires nonzero(compare) requires nonzero(write) requires nonzero(release) requires nonzero(append) {
     let stride = size_of<ContractRelationRow>();
     let found = ordered_tree_seek(relations,stride,graph,compare);
     if (found.entry != address()) {
-        word(12,output,append);
+        word(root == 0u64 ? 12 : 14,output,append);
         wide(unsafe_position<ContractRelationEntry>(found.entry).reference,output,append);
+        if (root != 0u64) { wide(root,output,append); }
         release(graph);
         return;
     }
 
     // Nested definitions take their numbers before the graph that owns them.
-    word(9,output,append);
+    word(root == 0u64 ? 9 : 13,output,append);
     write(graph,output);
+    if (root != 0u64) { wide(root,output,append); }
     let reference = unsafe_position<OrderedTree>(relations).count;
     let placement = ordered_tree_seek(relations,stride,graph,compare);
     if (placement.entry != address()) {
@@ -1359,20 +1361,33 @@ extern "C" ReadStatus contract_read_borrow_source(Bytes input,inout u64 position
     if (tag.value == 6u64) { return host.element(context,output); }
     if (tag.value == 7u64) { return host.projection(context,output); }
     if (tag.value == 8u64) { return host.contents(context,output); }
-    if (tag.value == 9u64) {
-        let definition = host.relation(context,output);
-        if (definition.status == ReadStatus::Success) { save_decoded_relation(relations,definition.graph); }
-        return definition.status;
+    if (tag.value == 9u64 || tag.value == 13u64) {
+        let definition = host.relation(context);
+        if (definition.status != ReadStatus::Success) { return definition.status; }
+        save_decoded_relation(relations,definition.graph);
+        u64 root = 0u64;
+        if (tag.value == 13u64) {
+            let decoded_root = fixed_value(input,position,8);
+            if (decoded_root.status != ReadStatus::Success) { return decoded_root.status; }
+            root = decoded_root.value;
+        }
+        return host.relation_reference(output,definition.graph,root);
     }
     if (tag.value == 10u64) { return host.task(context,output); }
     if (tag.value == 11u64) { return host.task_output(context,output); }
-    if (tag.value == 12u64) {
+    if (tag.value == 12u64 || tag.value == 14u64) {
         let reference = fixed_value(input,position,8);
         if (reference.status != ReadStatus::Success) { return reference.status; }
         let tree = unsafe_position<OrderedTree>(relations);
         if (reference.value >= tree.count) { return ReadStatus::ContractBorrowSource; }
+        u64 root = 0u64;
+        if (tag.value == 14u64) {
+            let decoded_root = fixed_value(input,position,8);
+            if (decoded_root.status != ReadStatus::Success) { return decoded_root.status; }
+            root = decoded_root.value;
+        }
         let row = ordered_tree_row(tree.records,size_of<address>(),reference.value+1u64);
-        return host.relation_reference(output,unsafe_position<address>(row));
+        return host.relation_reference(output,unsafe_position<address>(row),root);
     }
     return ReadStatus::ContractBorrowSource;
 }

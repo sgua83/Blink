@@ -989,7 +989,7 @@ fn used_loop_inputs(function: &Function, needs_arguments: impl Fn(&str) -> bool)
 
 fn call_content_sources(borrow:&Borrow,call:&Call,arguments:&BTreeMap<ValueIdentity,bounds::Proof>)->Borrow {
     borrow.map_sources(|source|match source {
-        Origin::Relation(graph,root)=>Borrow{reads:view::Edges::from([ContentRead::Relation{memory:call.memory,graph:Arc::new(graph.at_call(root,arguments)),root:0,snapshots:call.snapshots.clone()}]),..Borrow::default()},
+        Origin::Relation(graph,root)=>{let(graph,root)=graph.at_call(root,arguments);Borrow{reads:view::Edges::from([ContentRead::Relation{memory:call.memory,graph:Arc::new(graph),root,snapshots:call.snapshots.clone()}]),..Borrow::default()}},
         Origin::Contents{origin,word}=>{
             let origin=origin.map_borrows(|parent|call_content_sources(parent,call,arguments)).bound_at_call(arguments);
             Borrow{reads:view::Edges::from([ContentRead::Call{memory:call.memory,origin:Arc::new(origin),word,snapshots:call.snapshots.clone()}]),..Borrow::default()}
@@ -1714,7 +1714,7 @@ fn canonical_with_guards(
         Origin::TaskOutput{task,projection}=>canonical_with_guards(*task,function,None,exposed,guards,BorrowProjection::Input).task_projection(projection.map_result(|id|function.parameters.get(&id).copied())),
         Origin::Position(origin)=>Borrow::source(Origin::Position(Arc::new(canonical_address(&origin,function,exposed,guards)))),
         Origin::Contents{origin,word}=>Borrow::source(Origin::Contents{origin:Arc::new(canonical_address(&origin,function,exposed,guards)),word}),
-        Origin::Relation(graph,root)=>Borrow::source(Origin::Relation(Arc::new(graph.canonical(root,function,exposed,guards)),0)),
+        Origin::Relation(graph,root)=>{let(graph,root)=graph.canonical(root,function,exposed,guards);Borrow::source(Origin::Relation(Arc::new(graph),root))},
         Origin::Unresolved|Origin::Inactive|Origin::External=>Borrow::source(source),
     }};
     if matches!(projection, BorrowProjection::Initialization) {

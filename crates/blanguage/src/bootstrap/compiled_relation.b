@@ -200,7 +200,7 @@ void free_reach_work(ReachWork work) on cpu {
     free(work.nodes.data);
 }
 
-WalkSlice reachable_ids(ReachMarks marks, usize root, address indices) on cpu {
+WalkSlice reachable_ids(ReachMarks marks, address indices) on cpu {
     address data = plan_cells(marks.count,size_of<usize>());
     usize id = 0u64;
     usize count = 0u64;
@@ -208,9 +208,8 @@ WalkSlice reachable_ids(ReachMarks marks, usize root, address indices) on cpu {
         if (unsafe_position<u8>(relation_cell(marks.data,id,1u64)) != u8(0)) {
             unsafe_position<usize>(relation_cell(data,count,size_of<usize>())) = id;
             if (indices != address()) {
-                // Zero marks an absent ID. A selected root precedes the original order.
-                let index = id == root ? 0u64 : count + usize(id < root && root != WALK_END);
-                unsafe_position<usize>(relation_cell(indices,id,size_of<usize>())) = index + 1u64;
+                // Zero marks an absent ID; reachable IDs keep original order.
+                unsafe_position<usize>(relation_cell(indices,id,size_of<usize>())) = count + 1u64;
             }
             count += 1u64;
         }
@@ -232,8 +231,7 @@ extern "C" u32 match_relation(address graph,address context,WalkLimits limits,us
     return found;
 }
 
-RelationSelection select_reachable(address graph,WalkLimits limits,usize root,RelationSource source,u32 with_frames,
-    usize first_id) on cpu
+RelationSelection select_reachable(address graph,WalkLimits limits,usize root,RelationSource source,u32 with_frames) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
     requires nonzero(source.write) requires nonzero(source.field)
 {
@@ -241,8 +239,8 @@ RelationSelection select_reachable(address graph,WalkLimits limits,usize root,Re
     traverse_reachable(graph,address(),work,root,0,source,c_function(ignore_reachable));
     let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();
     let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
-    let nodes = reachable_ids(work.nodes,first_id,node_indices);
-    let frames = with_frames != 0 ? reachable_ids(work.frames,WALK_END,frame_indices) : WalkSlice(address(),0u64);
+    let nodes = reachable_ids(work.nodes,node_indices);
+    let frames = with_frames != 0 ? reachable_ids(work.frames,frame_indices) : WalkSlice(address(),0u64);
     free_reach_work(work);
     return RelationSelection(nodes,frames,root,WalkSlice(node_indices,limits.nodes),frame_indices);
 }
@@ -251,7 +249,7 @@ extern "C" RelationSelection reachable_relation(address graph,WalkLimits limits,
     requires nonzero(source.edges) requires nonzero(source.edge)
     requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
 {
-    return select_reachable(graph,limits,root,source,with_frames,root);
+    return select_reachable(graph,limits,root,source,with_frames);
 }
 
 extern "C" void release_reachable(RelationSelection selection) on cpu {
@@ -934,11 +932,9 @@ extern "C" void compact(address graph, address destination, RelationSelection se
 {
     RelationIndices map = RelationIndices(selection.node_indices.data,selection.frame_indices,
         RelationOffsets(0u64,0u64,WALK_END));
-    transfer_node(graph,destination,map,selection.root,bindings,source,output);
     usize index = 0u64;
     while (index < selection.nodes.count) {
-        usize id = old_id(selection.nodes,index);
-        if (id != selection.root) { transfer_node(graph,destination,map,id,bindings,source,output); }
+        transfer_node(graph,destination,map,old_id(selection.nodes,index),bindings,source,output);
         index += 1u64;
     }
 
@@ -957,7 +953,7 @@ extern "C" usize import_relation(address graph, address destination, usize root,
     requires nonzero(output.relation.frame) requires nonzero(output.relation.write) requires nonzero(output.relation.field)
     requires nonzero(output.reserve) requires nonzero(output.bind_inputs)
 {
-    let selection = select_reachable(graph,limits,root,source,1,WALK_END);
+    let selection = select_reachable(graph,limits,root,source,1);
     let map = RelationIndices(selection.node_indices.data,selection.frame_indices,offsets);
     output.reserve(destination,selection.nodes.count);
     usize index = 0u64;

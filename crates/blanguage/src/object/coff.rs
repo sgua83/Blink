@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, ffi::c_void, sync::Arc
 const META: &str = ".blmeta";
 const ARCHIVE: &str = ".blrt";
 const BUILD: &str = ".blbuild";
-const FORMAT: u32 = 94;
+const FORMAT: u32 = 95;
 
 #[repr(u64)]
 #[derive(Clone, Copy)]

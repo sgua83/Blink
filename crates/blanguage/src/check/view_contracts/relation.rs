@@ -194,14 +194,14 @@ impl<'g> RelationView<'g> {
         }
     }
 
-    fn selected(self, root: usize, values: RelationValues<'_>) -> Graph {
+    fn selected(self, root: usize, values: RelationValues<'_>) -> (Graph, usize) {
         let reachable = Reachable(unsafe {
             reachable_relation(ptr::from_ref(&self).cast(), self.limits(), root, values.source(), 1)
         });
         self.compact(&reachable, values)
     }
 
-    fn compact(self, reachable: &Reachable, values: RelationValues<'_>) -> Graph {
+    fn compact(self, reachable: &Reachable, values: RelationValues<'_>) -> (Graph, usize) {
         let selection = reachable.0;
         let source = values.source();
         let mut selected = SelectedRelation {
@@ -225,7 +225,7 @@ impl<'g> RelationView<'g> {
                 (id != usize::MAX).then_some((input, id))
             }));
         }
-        selected.result
+        (selected.result, unsafe { compact_relation_index(selection, selection.root) })
     }
 }
 
@@ -1902,14 +1902,14 @@ impl Graph {
                 size_of::<Borrow>(), RelationSource::GRAPH, plan_variable)
         })
     }
-    pub(in crate::check) fn published(self: &Arc<Self>, root: usize) -> Arc<Self> {
+    pub(in crate::check) fn published(self: &Arc<Self>, root: usize) -> (Arc<Self>, usize) {
         let view = RelationView { base: self, tail: &[], residual: None };
         let reached = view.reachable(root, true);
-        // Compact order puts root first and keeps the original order of other nodes and frames.
-        if root == 0 && reached.0.nodes.count == self.nodes.len() && reached.0.frames.count == self.frames.len() {
-            return Arc::clone(self);
+        if reached.0.nodes.count == self.nodes.len() && reached.0.frames.count == self.frames.len() {
+            return (Arc::clone(self), root);
         }
-        Arc::new(view.compact(&reached, RelationValues::Unchanged))
+        let (graph, root) = view.compact(&reached, RelationValues::Unchanged);
+        (Arc::new(graph), root)
     }
     pub(in crate::check) fn has_local(&self, root: usize) -> bool {
         self.any_reachable(root, |node| node.seeds.has_local())
@@ -1960,9 +1960,9 @@ impl Graph {
             return Borrow::source(Origin::Relation(Arc::clone(self), id));
         }
 
-        let graph = RelationView { base: self, tail: std::slice::from_ref(&selected), residual: None }
+        let (graph, root) = RelationView { base: self, tail: std::slice::from_ref(&selected), residual: None }
             .selected(self.nodes.len(), RelationValues::Unchanged);
-        Borrow::source(Origin::Relation(Arc::new(graph), 0))
+        Borrow::source(Origin::Relation(Arc::new(graph), root))
     }
     pub(in crate::check) fn resources(self: &Arc<Self>, root: usize) -> Borrow {
         self.project(root, Op::Resources)
@@ -1976,22 +1976,22 @@ impl Graph {
     pub(in crate::check) fn seed_borrows(&self, root: usize) -> Vec<&Borrow> {
         self.reachable(root).nodes().iter().map(|&id| &self.nodes[id].seeds).collect()
     }
-    pub(in crate::check) fn at_call(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> Self {
+    pub(in crate::check) fn at_call(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> (Self, usize) {
         RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Arguments(values))
     }
 
-    pub(in crate::check) fn substitute_values(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> Self {
+    pub(in crate::check) fn substitute_values(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> (Self, usize) {
         RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Substitution(values))
     }
 
-    pub(in crate::check) fn output_bound(&self, root: usize, values: &bounds::OutputBindings) -> Self {
+    pub(in crate::check) fn output_bound(&self, root: usize, values: &bounds::OutputBindings) -> (Self, usize) {
         RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Outputs(values))
     }
 
     pub(super) fn canonical(
         &self, root: usize, function: &Function, exposed: &BTreeMap<Origin, Borrow>,
         guards: &bounds::PublicGuards<'_>,
-    ) -> Self {
+    ) -> (Self, usize) {
         let input_parameters = || residency::input_parameters(&function.parameters, function.input_width);
         let relation = guards.relation(input_parameters);
         let local;
@@ -2024,9 +2024,9 @@ impl Graph {
         value.map_sources(|source|match source{
             Origin::Relation(graph, root) if self.extension(&graph) => {
                 let tail = &graph.nodes[self.nodes.len()..];
-                let selected = RelationView { base: self, tail, residual: Some(residual()) }
+                let (selected, root) = RelationView { base: self, tail, residual: Some(residual()) }
                     .selected(root, RelationValues::Unchanged);
-                Borrow::source(Origin::Relation(Arc::new(selected), 0))
+                Borrow::source(Origin::Relation(Arc::new(selected), root))
             },
             Origin::Element{parent,fields,index}=>Borrow::selected_element(self.rebind(&parent,residual),fields,index),
             Origin::Projection{parent,fields}=>Borrow::projection(self.rebind(&parent,residual),fields),

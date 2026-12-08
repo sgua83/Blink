@@ -2053,7 +2053,8 @@ pub(crate) mod borrow {
     }
 
     pub(crate) trait PublishedRelation: Native + Ord {
-        fn publish_from(graph: &Arc<Self>, root: usize) -> Arc<Self>;
+        fn publish_from(graph: &Arc<Self>, root: usize) -> (Arc<Self>, usize);
+        fn has_root(&self, root: usize) -> bool;
     }
 
     #[derive(Clone,PartialEq,Eq)]
@@ -2222,10 +2223,10 @@ pub(crate) mod borrow {
             element: ReadCallback,
             projection: ReadCallback,
             contents: ReadCallback,
-            relation: unsafe extern "C" fn(Slot, Slot) -> DecodedRelation,
+            relation: unsafe extern "C" fn(Slot) -> DecodedRelation,
             task: ReadCallback,
             task_output: ReadCallback,
-            relation_reference: unsafe extern "C" fn(Slot, contracts::Address) -> ReadStatus,
+            relation_reference: unsafe extern "C" fn(Slot, contracts::Address, usize) -> ReadStatus,
         }
         unsafe extern "C" fn build_data<Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native>(context: Slot, destination: Slot) -> ReadStatus {
             let mut id = <ValueIdentity as Native>::empty();
@@ -2478,24 +2479,19 @@ pub(crate) mod borrow {
             graph: contracts::Address,
         }
 
-        unsafe extern "C" fn build_relation<Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native>(context: Slot, destination: Slot) -> DecodedRelation {
+        unsafe extern "C" fn build_relation<Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native>(context: Slot) -> DecodedRelation {
             let mut graph = <Relation as Native>::empty();
             let status = unsafe { <Relation as Native>::read(context, &mut graph) };
-            if status != ReadStatus::Success {
-                return DecodedRelation { status, graph: std::ptr::null() };
-            }
-            let graph = Arc::new(graph);
-            let retained = Arc::into_raw(Arc::clone(&graph));
-            unsafe { *destination.cast::<Source<Borrow, Origin, Relation, Guard, Completion>>() = Source::Relation(graph, 0) };
-            DecodedRelation { status, graph: retained.cast() }
+            if status != ReadStatus::Success { return DecodedRelation { status, graph: std::ptr::null() }; }
+            DecodedRelation { status, graph: Arc::into_raw(Arc::new(graph)).cast() }
         }
 
-        unsafe extern "C" fn build_relation_reference<Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native>(destination: Slot, graph: contracts::Address) -> ReadStatus {
-            // The B decoder retains each definition through all its references.
+        unsafe extern "C" fn build_relation_reference<Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native>(destination: Slot, graph: contracts::Address, root: usize) -> ReadStatus {
             let graph = graph.cast::<Relation>();
+            if !unsafe { (&*graph).has_root(root) } { return ReadStatus::ContractBorrowSource; }
             unsafe {
                 Arc::increment_strong_count(graph);
-                *destination.cast::<Source<Borrow, Origin, Relation, Guard, Completion>>() = Source::Relation(Arc::from_raw(graph), 0);
+                *destination.cast::<Source<Borrow, Origin, Relation, Guard, Completion>>() = Source::Relation(Arc::from_raw(graph), root);
             }
             ReadStatus::Success
         }
@@ -2865,13 +2861,15 @@ pub(crate) mod borrow {
                         }
                     }
                     Self::Relation(graph, root) => {
-                        let selected = Arc::into_raw(Relation::publish_from(graph, *root));
+                        let (selected, root) = Relation::publish_from(graph, *root);
+                        let selected = Arc::into_raw(selected);
                         unsafe extern "C" {
                             #[link_name = "bootstrap.contract_codec::contract_write_borrow_source_relation"]
                             fn write(
                                 output: Slot,
                                 relations: Slot,
                                 graph: contracts::Address,
+                                root: usize,
                                 compare: unsafe extern "C" fn(contracts::Address, contracts::Address) -> i32,
                                 write: WriteCallback,
                                 release: contracts::ReleaseRelation,
@@ -2883,6 +2881,7 @@ pub(crate) mod borrow {
                                 destination,
                                 contracts::encoded_relations(destination, release_relation::<Relation>),
                                 selected.cast(),
+                                root,
                                 compare_relation::<Relation>,
                                 contracts::write_value::<Relation>,
                                 release_relation::<Relation>,
@@ -6212,9 +6211,8 @@ pub(crate) mod compiled_function {
     }
 
     impl PublishedRelation for Relation {
-        fn publish_from(graph: &Arc<Self>, _root: usize) -> Arc<Self> {
-            Arc::clone(graph)
-        }
+        fn publish_from(graph: &Arc<Self>, root: usize) -> (Arc<Self>, usize) { (Arc::clone(graph), root) }
+        fn has_root(&self, root: usize) -> bool { root < self.nodes.len() }
     }
 }
 

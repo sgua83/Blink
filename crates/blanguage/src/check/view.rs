@@ -1104,7 +1104,7 @@ impl Borrow{
         for(source,when)in self.sources.entries(){
             let next=match source {
                 Source::Position(origin)=>origin.substitute_values(values).normalize(),
-                Source::Relation(graph,root)=>Self::source(Source::Relation(Arc::new(graph.substitute_values(*root,values)),0)),
+                Source::Relation(graph,root)=>{let(graph,root)=graph.substitute_values(*root,values);Self::source(Source::Relation(Arc::new(graph),root))},
                 Source::Contents{origin,word}=>Self::source(Source::Contents{origin:Arc::new(origin.substitute_values(values)),word:*word}),
                 Source::Element{parent,fields,index}=>Self::selected_element(parent.substitute_values(values),fields.clone(),Source::index_substitute(*index,values)),
                 Source::Projection{parent,fields}=>Self::projection(parent.substitute_values(values),fields.clone()),
@@ -1785,7 +1785,8 @@ impl Requirement {
 pub(super) type Source = CompiledSource<Borrow, address::Origin, view_contracts::relation::Graph, outputs::TaskGuard, TaskInputCompletion>;
 
 impl PublishedRelation for view_contracts::relation::Graph {
-    fn publish_from(graph: &Arc<Self>, root: usize) -> Arc<Self> { graph.published(root) }
+    fn publish_from(graph: &Arc<Self>, root: usize) -> (Arc<Self>, usize) { graph.published(root) }
+    fn has_root(&self, root: usize) -> bool { root < self.nodes.len() }
 }
 
 #[repr(u32)]
@@ -1920,8 +1921,7 @@ impl<'a> CallSource<'a> {
             (CallSourceKind::Missing, _) => Borrow::source(Source::Unresolved),
             (CallSourceKind::Parameter, Source::Parameter(_, indices)) => input.result.select_elements(&indices),
             (CallSourceKind::Position, Source::Position(origin)) => origin.at_call(bindings),
-            (CallSourceKind::Relation, Source::Relation(graph, root)) =>
-                Borrow::source(Source::Relation(Arc::new(graph.at_call(root, bindings)), 0)),
+            (CallSourceKind::Relation, Source::Relation(graph, root)) => { let (graph, root) = graph.at_call(root, bindings); Borrow::source(Source::Relation(Arc::new(graph), root)) },
             (CallSourceKind::Contents, Source::Contents { origin, word }) =>
                 Borrow::source(Source::Contents { origin: Arc::new(origin.bound_at_call(bindings)), word }),
             (CallSourceKind::Element, Source::Element { parent, fields, index }) =>
@@ -2029,8 +2029,8 @@ impl<'a> OutputSource<'a> {
             (CallSourceKind::Contents, Source::Contents { origin, .. }) =>
                 *origin = Arc::new(origin.bind_outputs(bindings)),
             (CallSourceKind::Relation, Source::Relation(graph, root)) => {
-                *graph = Arc::new(graph.output_bound(*root, bindings));
-                *root = 0;
+                let (next, next_root) = graph.output_bound(*root, bindings);
+                *graph = Arc::new(next); *root = next_root;
             },
             (CallSourceKind::Element, Source::Element { parent, .. }) |
             (CallSourceKind::Projection, Source::Projection { parent, .. }) =>
