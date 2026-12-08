@@ -13,7 +13,7 @@ struct TypeInfo {
 struct SemanticInfo {
     address value; NameBytes name; u64 arguments; u32 flags; u32 never;
 };
-struct ActualArgument { TypeInfo ty; Optional<u32> count; };
+struct ActualArgument { TypeInfo ty; Optional<u32> count; u32 ready; };
 struct CfnSlot { SemanticInfo ty; u32 access; };
 enum Problem:u32 {
     GenericArguments=0; TypePosition=1; TypeWrapped=2; ExplicitFamily=3;
@@ -29,7 +29,7 @@ enum MatchMode:u32 { Type=0; Value=1; };
 enum Need:u32 {
     Done=0; TypeChild=1; ValueChild=2; ExplicitType=3; ExplicitDataset=4;
     FamilyCurrent=5; FamilyActual=6; ExplicitValue=7; ActualType=8;
-    ChildType=9; Instantiate=11; Failed=12;
+    ChildType=9; Instantiate=11; Failed=12; SourceArgument=13;
 };
 // Native operations only borrow original metadata or mutate the original result
 // containers. World queries return through Need after this B call has ended.

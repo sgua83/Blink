@@ -1242,14 +1242,14 @@ fn scalar_comparison_compatible(a: &Value, b: &Value) -> bool {
 }
 
 #[repr(C)]
-struct IndexConditionInput {
+pub(super) struct IndexConditionInput {
     operand: *const Operand,
     domains: *const Domains,
     ranges: range_sets::RangeRecords,
     nonzero: u32,
 }
 impl IndexConditionInput {
-    fn borrow(operand: Option<&Operand>, proof: &Proof) -> Self {
+    pub(super) fn borrow(operand: Option<&Operand>, proof: &Proof) -> Self {
         use std::ptr::{from_ref, null};
         Self {
             operand: operand.map_or(null(), from_ref),

@@ -3084,7 +3084,6 @@ enum DomainInput<'a> {
         element_requirements: &'a [ElementFact],
         uniform_ranges: &'a [(usize, Vec<(usize, Vec<(Bits, Bits)>)>)],
         statement: &'a Stmt,
-        element: &'a str,
         domain: &'a ParallelDomain,
         body: &'a Block,
         site: &'a Option<Arc<SourceSite>>,
@@ -5575,10 +5574,10 @@ impl<'a> Builder<'a> {
     async fn domain(world:&'a World,input:DomainInput<'_>,program:&'a Program,domain_index:usize)->Result<Self> {
         match input {
             DomainInput::Declaration { instance, .. }=>unsafe { world.call(Self::new(world,instance,program,domain_index,Some(&instance.name))).await },
-            DomainInput::Parallel{owner,parameters,statement,element,domain,body,site,..}=>{
+            DomainInput::Parallel{owner,parameters,statement,domain,body,site,..}=>{
                 let scope=LexicalScope::Parallel{owner:owner.clone(),parameters:(*parameters).clone(),statement:statement.clone(),site:(*site).clone()};
                 let binding_uses = unsafe { world.call(effects::collect_parallel_binding_uses(
-                    world, &scope, element, domain, body,
+                    world, &scope, statement, domain, body,
                 )).await }?;
                 let(origin,context)=input.syntax_context();
                 Ok(Self::from_checked(world,&scope,program,domain_index,origin,context,binding_uses))

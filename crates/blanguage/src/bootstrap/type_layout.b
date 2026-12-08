@@ -380,10 +380,9 @@ extern "C" MemberSelection source_member(address value, Text name, MemberHost ho
     return selected;
 }
 
-extern "C" VariantMember declared_variant(address value, Text name, usize count,
+extern "C" PathEntry declared_variant(address value, Text name, usize count,
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu requires nonzero(entry) {
-    PathEntry selected=named_entry(value,name,Child::Variant,count,entry);
-    return VariantMember(u32(address_bits(selected.part.value)!=0u64),selected.discriminant);
+    return named_entry(value,name,Child::Variant,count,entry);
 }
 
 void dll_text<const N:u32>(DllText out, array<u8,N> bytes) on cpu requires nonzero(out.append) {

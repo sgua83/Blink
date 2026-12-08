@@ -1802,26 +1802,28 @@ pub(crate) mod properties {
         }
     }
 
-    #[repr(C)]
-    #[cfg(feature = "compiler")]
-    struct VariantMember {
-        present: u32,
-        discriminant: u32,
-    }
     #[cfg(feature = "compiler")]
     unsafe extern "C" {
         #[link_name = "bootstrap.type_layout::declared_variant"]
         fn b_declared_variant(value: *const c_void, name: Text, count: usize,
-            entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry) -> VariantMember;
+            entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry) -> PathEntry;
     }
     #[cfg(feature = "compiler")]
     impl Ty {
-        pub(crate) fn declared_variant(&self, name: &str) -> Option<u32> {
-            let selected = unsafe {
+        fn variant_entry(&self, name: &str) -> PathEntry {
+            unsafe {
                 b_declared_variant(address(self), Text { bytes: name.as_ptr(), length: name.len() },
                     self.variants.len(), entry)
-            };
-            (selected.present != 0).then_some(selected.discriminant)
+            }
+        }
+
+        pub(crate) fn declared_variant(&self, name: &str) -> Option<u32> {
+            let selected = self.variant_entry(name);
+            (!selected.part.value.is_null()).then_some(selected.discriminant)
+        }
+
+        pub(crate) fn declared_variant_payload(&self, name: &str) -> Option<&Ty> {
+            unsafe { self.variant_entry(name).part.value.cast::<Ty>().as_ref() }
         }
     }
 }

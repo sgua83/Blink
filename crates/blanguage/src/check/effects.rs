@@ -1,42 +1,104 @@
 //! 从已声明的 write／inout 参数追踪调用方位置写入，覆盖表达式与各控制流入口。
 use std::borrow::Cow;
+use crate::ir::layout::{Builtin, Kind};
+use crate::names::Bytes;
 use super::*;
 use super::owned_records::{PlaceRoot, ProjectionBytes, ProjectionSource, place_root, projection_source, root_name};
 use crate::syntax::wire::{ExprRef, Optional, SignatureNode, Slice, StmtRef, StorageView, Text, TypeRef};
 use std::ops::ControlFlow;
-mod collection;
 mod loop_projection;
-mod sources;
-use sources::{Local, Scope};
-#[repr(u32)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EffectExprKind { Missing, Name, Number, U32, Bool, Member, Element, Call, Invoke, Construct, Selected, Binary }
-#[repr(u32)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EffectOperator { Other, And, Or, Below, AtMost, Above, AtLeast, Equal, Distinct }
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EffectCallKind { Ordinary, Dataset, View, Address, Callback, Position, Layout, Try, Construct, Own, Resize, Function }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
-struct EffectExpr {
-    kind: EffectExprKind,
-    operation: EffectOperator,
-    call: EffectCallKind,
+struct ExpressionBindings {
+    uses: *const BindingUses,
+    mutable_name: unsafe extern "C" fn(*const BindingUses, crate::names::Bytes) -> u32,
+}
+
+impl ExpressionBindings {
+    fn new(builder: Option<&Builder<'_>>) -> Self {
+        unsafe extern "C" fn mutable_name(uses: *const BindingUses, name: crate::names::Bytes) -> u32 {
+            u32::from(unsafe { &*uses }.mutable(unsafe { name.text() }))
+        }
+
+        Self {
+            uses: builder.map_or(std::ptr::null(), |builder| std::ptr::from_ref(&builder.binding_uses)),
+            mutable_name,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum SnapshotNeed {
+    Place, Value, Ordinal, Initializer, DatasetLength, AddressOf, Position,
+    AddressMember, AddressElement, Number, Boolean, Comparison, Literal, Missing,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum WriteComparisonKind { Ordered, Equality }
+
+#[repr(C)]
+struct WriteComparison {
+    kind: WriteComparisonKind,
+    reverse: u32,
+    strict: u32,
+    negate: u32,
+}
+
+impl WriteComparison {
+    fn condition(self, left: (Option<bounds::Operand>, &bounds::Proof),
+        right: (Option<bounds::Operand>, &bounds::Proof)) -> bounds::Condition {
+        let left = bounds::IndexConditionInput::borrow(left.0.as_ref(), left.1);
+        let right = bounds::IndexConditionInput::borrow(right.0.as_ref(), right.1);
+        unsafe { apply_index_comparison(self.kind as u32, self.reverse, self.strict, self.negate, &left, &right) }
+    }
+}
+
+fn u32_operand(proof: &bounds::Proof) -> Option<bounds::Operand> {
+    proof.known_component_bits(Scalar::U32, 0).map(|bits| bounds::Operand::Constant(Scalar::U32, bits))
+        .or_else(|| proof.known_identity(0).map(bounds::Operand::Value))
+}
+
+#[repr(C)]
+struct SnapshotSource {
+    need: SnapshotNeed,
     value: u32,
-    left: crate::syntax::wire::ExprRef,
-    right: crate::syntax::wire::ExprRef,
-    selected: crate::syntax::wire::ExprRef,
-    text: crate::syntax::wire::Text,
-    types: crate::syntax::wire::Optional<crate::syntax::wire::Slice>,
-    arguments: crate::syntax::wire::Slice,
+    limit: usize,
+    query: ExprRef,
+    peer: ExprRef,
+    text: Text,
+    types: Slice,
+    comparison: WriteComparison,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum SnapshotRootKind { Missing, Current, Element }
+
+#[repr(C)]
+struct SnapshotRoot {
+    kind: SnapshotRootKind,
+    name: crate::names::Bytes,
+    element: crate::names::Bytes,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_call::effect_expression"]
-    fn effect_expression(source: crate::syntax::wire::SignatureNode) -> EffectExpr;
+    #[link_name = "bootstrap.predicate_cases::apply_index_comparison"]
+    fn apply_index_comparison(equality: u32, reverse: u32, strict: u32, negate: u32,
+        left: &bounds::IndexConditionInput, right: &bounds::IndexConditionInput) -> bounds::Condition;
+    #[link_name = "bootstrap.source_writes::snapshot_source"]
+    fn snapshot_source(source: SignatureNode, locals: EffectBindingTable, bindings: crate::generics::BindingView<'_>,
+        ordinal: crate::names::Bytes, uses: ExpressionBindings) -> SnapshotSource;
+    #[link_name = "bootstrap.source_writes::snapshot_root"]
+    fn snapshot_root(source: ProjectionSource, locals: EffectBindingTable) -> SnapshotRoot;
+    #[link_name = "bootstrap.source_writes::write_boolean"]
+    fn write_boolean(left: Option<&bounds::Condition>, right: Option<&bounds::Condition>, any: u32) -> WriteCondition;
 }
-
 
 type ComponentProjection = (Ty, Vec<Vec<usize>>);
 
@@ -51,6 +113,60 @@ pub(super) struct DataProjection<'a> {
 }
 
 
+// The native write record owns both clause roots or has no condition.
+#[derive(Default)]
+#[repr(C)]
+struct WriteCondition { no: *mut std::ffi::c_void, yes: *mut std::ffi::c_void }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::release_write_condition"]
+    fn release_write_condition(value: &WriteCondition);
+}
+
+impl WriteCondition {
+    fn as_ref(&self) -> Option<&bounds::Condition> {
+        (!self.no.is_null()).then(|| unsafe { &*std::ptr::from_ref(self).cast() })
+    }
+
+    fn into_condition(self) -> Option<bounds::Condition> {
+        let value = std::mem::ManuallyDrop::new(self);
+        std::ptr::NonNull::new(value.no).map(|no| unsafe {
+            bounds::Condition::paths(
+                bounds::Clause::from_raw(std::ptr::NonNull::new_unchecked(value.yes)),
+                bounds::Clause::from_raw(no),
+            )
+        })
+    }
+}
+
+impl From<bounds::Condition> for WriteCondition {
+    fn from(value: bounds::Condition) -> Self {
+        let [no, yes] = value.cases;
+        Self { no: no.into_raw(), yes: yes.into_raw() }
+    }
+}
+
+impl Drop for WriteCondition {
+    fn drop(&mut self) {
+        unsafe { release_write_condition(self) };
+    }
+}
+
+struct FactoryWrite {
+    source: Expr,
+    resolved: Option<FactoryInstance>,
+}
+
+struct FactoryInstance {
+    instance: crate::generics::Instance,
+    owns: bool,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::can_close_factory_effect"]
+    fn can_close_factory_effect(declaration: SignatureNode) -> u32;
+}
+
 enum Write {
     Move { place: Expr, when: bounds::Condition },
     Position {
@@ -58,7 +174,7 @@ enum Write {
         call: Option<Expr>,
         contents: bool,
         iterator: Option<(String, Expr)>,
-        when: Option<bounds::Condition>,
+        when: WriteCondition,
         local_value: bool,
     },
     External { call:Expr, instance:Option<crate::generics::Instance>, arguments:BTreeMap<ValueIdentity,bounds::Proof>, syntax:Expressions },
@@ -67,7 +183,7 @@ enum Write {
         borrow: view::Borrow,
         effect: std::cell::OnceCell<Option<address::MemoryEffect>>,
     },
-    Generator(Expr),
+    Generator(FactoryWrite),
 }
 
 #[repr(u32)]
@@ -130,7 +246,7 @@ impl LoopIndexQuery<'_, '_> {
         let query = unsafe { &*context.cast::<Self>() };
         let write = &query.writes[index as usize];
         match write {
-            Write::External { .. } | Write::Generator(_) => LoopIndexWrite::External,
+            Write::External { .. } | Write::Generator(..) => LoopIndexWrite::External,
             Write::Memory { .. } => {
                 let changed = query.binding.and_then(Binding::stored_place).is_some_and(|owner|
                     !query.builder.memory_effect_components(write.memory_effect(), &owner, false).is_empty());
@@ -227,10 +343,6 @@ impl Write {
         let Self::Memory { borrow, effect, .. } = self else { return None; };
         effect.get_or_init(|| Builder::address_write_effect(borrow)).as_ref()
     }
-
-    fn restrict_move(&mut self,condition:&bounds::Condition) {
-        if let Self::Move{when,..}=self{*when=when.clone().logical(condition.clone(),false);}
-    }
 }
 
 #[repr(u32)]
@@ -260,28 +372,33 @@ impl StorageWrite {
 // B appends and frees the initialized prefix. Borrowing the slice excludes
 // mutation and keeps the B buffer alive for the original consumers.
 #[repr(C)]
-#[derive(Default)]
-pub(super) struct LoopStorage {
-    data: *mut StorageWrite,
+pub(super) struct LoopStorage<T: Copy = StorageWrite> {
+    data: *mut T,
     count: usize,
     capacity: usize,
 }
 
-unsafe impl Send for LoopStorage {}
-unsafe impl Sync for LoopStorage {}
+impl<T: Copy> Default for LoopStorage<T> {
+    fn default() -> Self {
+        Self { data: std::ptr::null_mut(), count: 0, capacity: 0 }
+    }
+}
 
-impl std::ops::Deref for LoopStorage {
-    type Target = [StorageWrite];
+unsafe impl<T: Copy + Send> Send for LoopStorage<T> {}
+unsafe impl<T: Copy + Sync> Sync for LoopStorage<T> {}
 
-    fn deref(&self) -> &[StorageWrite] {
+impl<T: Copy> std::ops::Deref for LoopStorage<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
         if self.count == 0 { return &[]; }
         unsafe { std::slice::from_raw_parts(self.data, self.count) }
     }
 }
 
-impl Drop for LoopStorage {
+impl<T: Copy> Drop for LoopStorage<T> {
     fn drop(&mut self) {
-        unsafe { drop_loop_storage(self) };
+        unsafe { drop_loop_storage(std::ptr::from_mut(self).cast()) };
     }
 }
 
@@ -325,7 +442,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::insert_loop_slot"]
     fn insert_loop_slot(slots: &mut LoopSlots, slot: usize);
     #[link_name = "bootstrap.source_writes::drop_loop_storage"]
-    fn drop_loop_storage(storage: &mut LoopStorage);
+    fn drop_loop_storage(storage: *mut std::ffi::c_void);
 }
 // Immutable output of the existing loop write preanalysis, not memory state.
 #[derive(Default)]
@@ -646,26 +763,20 @@ impl Builder<'_> {
         for write in writes {
             let write=match write {
                 Write::Position{place,call:None,contents:false,when,..}if place_root(&place).is_address()=>{
-                    let scope=Scope::current(self);
+                    let scope=Scope::current(self,place.source_view());
                     let mut borrow=match unsafe { self.world.call(scope.input_snapshot(&place,scope.bindings.len(),Access::Write,None,None)).await }? {
                         Some((_,_,borrow))=>borrow,
                         None=>view::Borrow::source(view::Source::Unresolved),
                     };
-                    if let Some(when)=when {borrow=borrow.restricted(&when.assume(&self.path,true));}
+                    if let Some(when)=when.as_ref() {borrow=borrow.restricted(&when.assume(&self.path,true));}
                     Write::memory(place,borrow)
                 },
-                Write::Generator(factory)=>{
-                    if let Some(instance)=unsafe { self.world.call(Scope::current(self).factory_instance(&factory)).await }? {
-                        let function=&instance.definition.function;
-                        if !function.c_abi()&&function.kind()==FunctionKind::Value&&function.target()==Target::Cpu
-                            &&function.params().len()==1&&function.params().at(0).access()==Access::Value {
-                            unsafe { self.world.call(self.native_declaration(&instance)).await }?;
-                            let definition=&instance.definition;
-                            let result_name=unsafe { self.world.call(instance.bindings.type_name(self.world,&definition.function.result(),
-                                (&definition.source,&definition.module,&definition.imports),definition.function.span())).await }?;
-                            let result=unsafe { self.world.call(self.world.ty(&result_name,&definition.source,definition.function.span(),&definition.module,&definition.imports)).await }?;
-                            if !result.owns_resources()&&self.functions.writes_only_references(&instance.name){continue;}
-                        }
+                Write::Generator(mut factory) => {
+                    if let Some(FactoryInstance { instance, owns }) = factory.resolved.take()
+                        && unsafe { can_close_factory_effect(instance.definition.function.signature_node()) } != 0
+                    {
+                        unsafe { self.world.call(self.native_declaration(&instance)).await }?;
+                        if !owns && self.functions.writes_only_references(&instance.name) { continue; }
                     }
                     Write::Generator(factory)
                 },
@@ -730,9 +841,9 @@ impl Builder<'_> {
         let writes=if !effect.external && self.env.values().any(|binding|matches!(binding,Binding::Owned(owner) if *owner.place.ty()==Ty::scalar(Scalar::Bool) || condition.is_some() && *owner.place.ty()==Ty::scalar(Scalar::U32))) {
             let mut selected=Vec::new();
             {
-                let mut scope=Scope::current(self);scope.writes=Some(&effect);
-                unsafe { self.world.call(scope.writes_statements(body,body,&mut async |write: Write|{selected.push(write);Ok(())})).await }?;
-                if let Some(condition)=condition {unsafe { self.world.call(scope.writes_expression(condition,&mut async |write: Write|{selected.push(write);Ok(())},None,Access::Value)).await }?;}
+                let mut scope=Scope::current(self,body.source_view());scope.writes=Some(&effect);
+                unsafe { self.world.call(scope.writes_statements(body,body,&mut async |write: Write|{selected.push(write);Ok(())},None)).await }?;
+                if let Some(condition)=condition {unsafe { self.world.call(scope.writes_expression(condition,&mut async |write: Write|{selected.push(write);Ok(())},None,Access::Value,None)).await }?;}
             }
             let writes=unsafe { self.world.call(self.normalize_writes(selected)).await }?;
             effect=unsafe { self.world.call(self.project_loop_writes(&writes)).await }?;
@@ -746,45 +857,1411 @@ impl Builder<'_> {
     }
 }
 
+// B selects source types. The World supplies the selected typed values.
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_call::effect_binding"]
+    fn effect_binding(table: EffectBindingTable, name: Bytes) -> usize;
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum EffectActuals { Implicit, OneType, Explicit }
+
+#[repr(u32)]
+enum EffectResolution { Missing, Unique, Ambiguous }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EffectDeclarationHost {
+    declared_type: unsafe extern "C" fn(*const std::ffi::c_void, Bytes) -> u32,
+    function: unsafe extern "C" fn(*mut std::ffi::c_void, Bytes, *mut SignatureNode) -> EffectResolution,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_call::advance_effect_call"]
+    fn advance_effect_call(state: &mut EffectValueSource, actuals: EffectActuals, name: Bytes,
+        bindings: crate::generics::BindingView<'_>, context: *mut std::ffi::c_void, host: EffectDeclarationHost);
+}
+
+struct DeclarationQuery<'a> {
+    world: &'a World,
+    lexical: &'a LexicalScope,
+    function: crate::frontend::NameResolution,
+}
+
+impl<'a> DeclarationQuery<'a> {
+    const HOST: EffectDeclarationHost = EffectDeclarationHost {
+        declared_type: Self::declared_type,
+        function: Self::function,
+    };
+
+    fn new(world: &'a World, lexical: &'a LexicalScope) -> Self {
+        Self { world, lexical, function: crate::frontend::NameResolution::Missing }
+    }
+
+    unsafe fn take_function(&mut self) -> String {
+        let selected = std::mem::replace(&mut self.function, crate::frontend::NameResolution::Missing);
+        unsafe { selected.unique().unwrap_unchecked() }
+    }
+
+    unsafe extern "C" fn declared_type(context: *const std::ffi::c_void, name: Bytes) -> u32 {
+        let query = unsafe { &*context.cast::<Self>() };
+        u32::from(!query.world.resolve(unsafe { name.text() }, query.lexical.module(), query.lexical.imports(), false).is_missing())
+    }
+
+    unsafe extern "C" fn function(context: *mut std::ffi::c_void, name: Bytes,
+        declaration: *mut SignatureNode) -> EffectResolution {
+        let query = unsafe { &mut *context.cast::<Self>() };
+        query.function = query.world.resolve(unsafe { name.text() }, query.lexical.module(), query.lexical.imports(), true);
+        match &query.function {
+            crate::frontend::NameResolution::Unique(key) => {
+                if !declaration.is_null() {
+                    unsafe { declaration.write(query.world.functions[key].function.signature_node()); }
+                }
+                EffectResolution::Unique
+            }
+            crate::frontend::NameResolution::Ambiguous => EffectResolution::Ambiguous,
+            crate::frontend::NameResolution::Missing => EffectResolution::Missing,
+        }
+    }
+}
+
+#[repr(u32)]
+#[allow(dead_code)]
+enum EffectNameSource { GenericValue, Current, SourceParameter, BoundParameter, Constant, Missing }
+
+#[repr(C)]
+struct EffectTypedName {
+    kind: EffectNameSource,
+    index: usize,
+    value: *const std::ffi::c_void,
+}
+
+#[repr(C, u32)]
+enum EffectParameterTable {
+    Function(SignatureNode),
+    Bound { records: *const Param, count: usize },
+}
+
+#[repr(C)]
+struct EffectParameterBorrow {
+    name: Bytes,
+    parameter: *const Param,
+}
+
+unsafe extern "C" fn effect_bound_parameter(parameters: *const Param, index: usize) -> EffectParameterBorrow {
+    let parameter = unsafe { &*parameters.add(index) };
+    EffectParameterBorrow { name: Bytes::new(&parameter.name), parameter }
+}
+
+#[repr(C)]
+struct EffectSourceHost {
+    current: unsafe extern "C" fn(*const std::ffi::c_void, Bytes) -> *const std::ffi::c_void,
+    parameters: unsafe extern "C" fn(*const std::ffi::c_void) -> EffectParameterTable,
+    bound_parameter: unsafe extern "C" fn(*const Param, usize) -> EffectParameterBorrow,
+    constant: unsafe extern "C" fn(*const std::ffi::c_void, Bytes, *mut SignatureNode) -> *const std::ffi::c_void,
+}
+
+impl Scope<'_, '_> {
+    const NAME_HOST: EffectSourceHost = EffectSourceHost {
+        current: Self::current_name, parameters: Self::parameters,
+        bound_parameter: effect_bound_parameter, constant: Self::constant,
+    };
+
+    unsafe extern "C" fn current_name(context: *const std::ffi::c_void, name: Bytes) -> *const std::ffi::c_void {
+        let scope = unsafe { &*context.cast::<Self>() };
+        scope.builder.and_then(|builder| builder.env.get(unsafe { name.text() }))
+            .map_or(std::ptr::null(), |value| std::ptr::from_ref(value).cast())
+    }
+
+    unsafe extern "C" fn parameters(context: *const std::ffi::c_void) -> EffectParameterTable {
+        let scope = unsafe { &*context.cast::<Self>() };
+        match scope.lexical {
+            LexicalScope::Function(instance) => EffectParameterTable::Function(instance.definition.function.signature_node()),
+            LexicalScope::Parallel { parameters, .. } | LexicalScope::Values { parameters, .. } => {
+                EffectParameterTable::Bound { records: parameters.as_ptr(), count: parameters.len() }
+            }
+        }
+    }
+
+    unsafe extern "C" fn constant(context: *const std::ffi::c_void, name: Bytes, signature: *mut SignatureNode) -> *const std::ffi::c_void {
+        let scope = unsafe { &*context.cast::<Self>() };
+        scope.world.resolve(unsafe { name.text() }, scope.lexical.module(), scope.lexical.imports(), true).unique()
+            .map_or(std::ptr::null(), |key| {
+                let definition = scope.world.functions[&key].as_ref();
+                unsafe { signature.write(definition.function.signature_node()) };
+                std::ptr::from_ref(definition).cast()
+            })
+    }
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum EffectValueNeed {
+    Missing, Name, Number, U32, Bool, Call, Declaration, Local, Alias, Dataset, View,
+    Address, Callback, Parameter, TryValue, Construct, FunctionResult, Layout, Own, Resize,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum EffectProjectionNeed { Missing, Field, U32, Element, Invoke, Value, Payload }
+
+#[repr(u32)]
+enum EffectProjectionBase { Value, Tile, Texture, CountedTexture }
+
+#[repr(C)]
+struct EffectProjection {
+    need: EffectProjectionNeed,
+    span: crate::syntax::wire::Span,
+    member: Bytes,
+}
+
+#[repr(C)]
+struct EffectTypeScope<'a> {
+    locals: EffectBindingTable,
+    generics: crate::generics::BindingView<'a>,
+    context: *const std::ffi::c_void,
+}
+
+#[repr(C, u32)]
+enum EffectTypeRoot {
+    Expression(SignatureNode),
+    Name { name: Bytes, span: crate::syntax::wire::Span, constants: u32 },
+    Local { read: EffectLocalRead, span: crate::syntax::wire::Span },
+}
+
+#[repr(C)]
+struct EffectValueSource {
+    need: EffectValueNeed,
+    call: EffectCallKind,
+    span: crate::syntax::wire::Span,
+    text: Text,
+    types: Optional<Slice>,
+    arguments: Slice,
+    declaration: TypeRef,
+    named: EffectTypedName,
+    alias: *const TypeName,
+    limit: usize,
+    lexical: u32,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum EffectElementNeed { Missing, Dataset, View, Array, Scalar }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_call::effect_value_source"]
+    fn effect_value_source(source: &EffectTypeRoot, scope: &EffectTypeScope<'_>, host: EffectSourceHost,
+        projections: &mut crate::compiled_facts::conditions::TraversalStack) -> EffectValueSource;
+    #[link_name = "bootstrap.source_call::effect_next_projection"]
+    fn effect_next_projection(projections: &mut crate::compiled_facts::conditions::TraversalStack,
+        base: EffectProjectionBase) -> Optional<EffectProjection>;
+    #[link_name = "bootstrap.source_call::effect_element"]
+    fn effect_element(dataset: u32, view: u32, array: u32, component: u32) -> EffectElementNeed;
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct StatementBinding {
+    kind: u32,
+    name: Text,
+    label: Text,
+    annotation: Optional<TypeRef>,
+    value: ExprRef,
+    after: Slice,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EffectBindingTable {
+    storage: StorageView,
+    rows: *const StatementBinding,
+    count: usize,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum EffectLocalNeed { Declaration, Initializer, Range, Element, NamedElement, Payload }
+
+#[repr(C)]
+struct EffectLocalRead { need: EffectLocalNeed, offset: u64, label: Bytes }
+
+#[repr(C)]
+struct EffectLocalSlot { index: usize, direct: u32, name: Bytes, read: EffectLocalRead }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_call::effect_local_write"]
+    fn effect_local_write(table: EffectBindingTable, place: ProjectionSource,
+        bindings: crate::generics::BindingView<'_>) -> Optional<EffectLocalSlot>;
+    #[link_name = "bootstrap.source_writes::parallel_effect_binding"]
+    fn parallel_effect_binding(rows: &mut LoopStorage<StatementBinding>, domain: SignatureNode, name: Text);
+    #[link_name = "bootstrap.source_writes::copy_effect_bindings"]
+    fn copy_effect_bindings(table: EffectBindingTable) -> LoopStorage<StatementBinding>;
+}
+
+// A tile binding supplies an element type, never a movable storage value.
+enum ExpressionType {
+    Value(Ty),
+    Tile(Ty),
+    Texture(Option<u32>),
+}
+impl ExpressionType {
+    fn value(self) -> Option<Ty> {
+        match self {
+            Self::Value(ty) => Some(ty),
+            Self::Tile(_) | Self::Texture(_) => None,
+        }
+    }
+}
+
+struct Scope<'b, 'w> {
+    world: &'b World,
+    lexical: &'b LexicalScope,
+    builder: Option<&'b Builder<'w>>,
+    binding_uses: Option<&'b std::cell::RefCell<BindingUses>>,
+    pub bindings: LoopStorage<StatementBinding>,
+    source: crate::syntax::SourceView<'b>,
+    writes: Option<&'b LoopWrites>,
+}
+
 impl<'b, 'w> Scope<'b, 'w> {
+    fn fork_bindings(&self, limit: usize) -> Self {
+        Self {
+            world: self.world, lexical: self.lexical, builder: self.builder, binding_uses: self.binding_uses,
+            bindings: unsafe { copy_effect_bindings(self.binding_table(limit)) }, source: self.source, writes: self.writes,
+        }
+    }
+
+    fn binding_table(&self, limit: usize) -> EffectBindingTable {
+        EffectBindingTable {
+            storage: self.source.storage(),
+            rows: self.bindings.as_ptr(),
+            count: limit,
+        }
+    }
+
+    fn has_binding(&self, name: &str, limit: usize) -> bool {
+        unsafe { effect_binding(self.binding_table(limit), Bytes::new(name)) != limit }
+    }
+
+    fn declared(world: &'b World, lexical: &'b LexicalScope, uses: &'b std::cell::RefCell<BindingUses>, code: &'b Block) -> Self {
+        Self { world, lexical, builder: None, binding_uses: Some(uses), bindings: LoopStorage::default(), source: code.source_view(), writes: None }
+    }
+    fn current(builder: &'b Builder<'w>, source: crate::syntax::SourceView<'b>) -> Self {
+        Self { world: builder.world, lexical: &builder.scope, builder: Some(builder), binding_uses: None,
+            bindings: LoopStorage::default(), source, writes: None }
+    }
+    async fn element(&self, ty: ExpressionType, span: Span) -> Result<Option<Ty>> {
+        let ty = match ty {
+            ExpressionType::Value(ty) => ty,
+            ExpressionType::Tile(element) => return Ok(Some(element)),
+            ExpressionType::Texture(_) => return Ok(None),
+        };
+        let need = unsafe { effect_element(u32::from(ty.dataset.is_some()), u32::from(ty.view.is_some()),
+            u32::from(ty.array.is_some()), u32::from(!ty.components.is_empty())) };
+        match need {
+            EffectElementNeed::Dataset => {
+                let reference = unsafe { ty.dataset.unwrap_unchecked() };
+                unsafe { self.world.call(self.world.ty(&reference, self.lexical.source(), span,
+                    self.lexical.module(), self.lexical.imports())).await }.map(Some)
+            }
+            EffectElementNeed::View => {
+                let mut element = unsafe { ty.view.unwrap_unchecked() };
+                element.complete_value_layout();
+                Ok(Some(*element))
+            }
+            EffectElementNeed::Array => Ok(Some(*unsafe { ty.array.unwrap_unchecked() })),
+            EffectElementNeed::Scalar => Ok(Some(Ty::scalar(unsafe { ty.components.get_unchecked(0) }.0))),
+            EffectElementNeed::Missing => Ok(None),
+        }
+    }
+
+    async fn name(&self, name: &str, span: Span, limit: usize, constants: bool) -> Result<Option<ExpressionType>> {
+        self.read_type(EffectTypeRoot::Name {
+            name: Bytes::new(name),
+            span: crate::syntax::wire::Span { start: span.start as u64, end: span.end as u64 },
+            constants: u32::from(constants),
+        }, self.source, limit).await
+    }
+
+    async fn read_name(&self, source: EffectTypedName, span: Span) -> Result<Option<ExpressionType>> {
+        let context = (self.lexical.source(), self.lexical.module(), self.lexical.imports());
+        match source.kind {
+            EffectNameSource::GenericValue => Ok(Some(ExpressionType::Value(Ty::scalar(Scalar::U32)))),
+            EffectNameSource::Current => {
+                let binding = unsafe { &*source.value.cast::<Binding>() };
+                let builder = unsafe { self.builder.unwrap_unchecked() };
+                let ty = match binding {
+                    Binding::Value(value) => Some(value.ty.clone()),
+                    Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => Some(owner.place.ty().clone()),
+                    Binding::OwnedValue(owner) => owner.place.as_ref().map(|place| place.ty().clone()),
+                    Binding::ApplicationData(data) => Some(Ty::owned_dataset(data.ty.syntax(), data.count)),
+                    Binding::DataReference(data) => Some(Ty::owned_dataset(data.element_layout().1.syntax(), data.count)),
+                    Binding::Data(view) => Some(Ty::owned_dataset(builder.dataset_layout(view).1.syntax(), builder.program.buffers[view.binding].count)),
+                    Binding::Tile(view) => return Ok(Some(ExpressionType::Tile(view.ty.clone()))),
+                    Binding::Texture(resource) => return Ok(Some(ExpressionType::Texture(resource.shape(builder.program)))),
+                    Binding::AtomicBorrow(_) | Binding::Acceleration(_) => None,
+                };
+                Ok(ty.map(ExpressionType::Value))
+            }
+            EffectNameSource::SourceParameter | EffectNameSource::BoundParameter => {
+                let param = if matches!(source.kind, EffectNameSource::SourceParameter) {
+                    let instance = unsafe { self.lexical.function().unwrap_unchecked() };
+                    ScopeParameter::Declaration(instance, instance.definition.function.source_view().node(source.index as u64))
+                } else {
+                    ScopeParameter::Bound(unsafe { &*source.value.cast::<Param>() })
+                };
+                let bound = unsafe { self.world.call(param.bound(self.world)).await }?;
+                let texture = bound.ty.texture_type();
+                match function_inputs::parameter_form_with_texture(&bound, texture.is_some()) {
+                    function_inputs::Parameter::Acceleration => Ok(None),
+                    function_inputs::Parameter::Texture => {
+                        let texture = unsafe { texture.unwrap_unchecked() };
+                        unsafe { self.world.call(texture::shape(self.world, texture, context, param.span())).await }
+                            .map(|count| Some(ExpressionType::Texture(count)))
+                    }
+                    function_inputs::Parameter::Tile => {
+                        let mut ty = bound.ty;
+                        ty.tile = false;
+                        let (source, module, imports) = context;
+                        unsafe { self.world.call(self.world.ty(&ty, source, param.span(), module, imports)).await }
+                            .map(|element| Some(ExpressionType::Tile(element)))
+                    }
+                    function_inputs::Parameter::Dataset | function_inputs::Parameter::Ordinary => {
+                        unsafe { self.world.call(self.world.declared_value(&bound.ty, context, param.span())).await }
+                            .map(|ty| Some(ExpressionType::Value(ty)))
+                    }
+                }
+            }
+            EffectNameSource::Constant => {
+                let definition = unsafe { &*source.value.cast::<crate::frontend::Definition>() };
+                let context = (&definition.source, definition.module.as_str(), &definition.imports);
+                let span = definition.function.span();
+                let bindings = Arc::new(crate::generics::Bindings::default());
+                let ty = unsafe { self.world.call(bindings.type_name(self.world, &definition.function.result(), context, span)).await }?;
+                unsafe { self.world.call(self.world.declared_value(&ty, context, span)).await }
+                    .map(|ty| Some(ExpressionType::Value(ty)))
+            }
+            EffectNameSource::Missing => Ok(None),
+        }
+    }
+    async fn local_value_write(&self,place:&Expr)->Result<Option<bool>> {
+        let table = self.binding_table(self.bindings.len());
+        let selected = unsafe { effect_local_write(table, projection_source(place), self.lexical.bindings().view()) };
+        if selected.present == 0 { return Ok(None); }
+        let slot = selected.value;
+        let name = unsafe { slot.name.text() };
+        let span = place.span();
+        let root = EffectTypeRoot::Local {
+            read: slot.read,
+            span: crate::syntax::wire::Span { start: span.start as u64, end: span.end as u64 },
+        };
+        let ty = unsafe { self.world.call(self.read_type(root, self.source, slot.index)).await }?
+            .and_then(ExpressionType::value);
+        let Some(ty) = ty else { return Ok(Some(false)); };
+        Ok(Some(slot.direct != 0 && !ty.owns_resources()
+            && unsafe { self.world.call(self.builder.unwrap().component_projection(place, name, &ty, None, None, &|_| Ok(None))).await }?.is_some()))
+    }
+    async fn named(&self, name: &str, span: Span) -> Result<Option<Ty>> {
+        self.name(name, span, self.bindings.len(), false).await
+            .map(|ty| ty.and_then(ExpressionType::value))
+    }
+    async fn returned(&self, ty: Ty, span: Span) -> Result<Option<Ty>> {
+        let Some(function) = ty.function else { return Ok(None); };
+        if matches!(Builtin::recognize(&function.result.name).kind, Kind::Void | Kind::Never) { return Ok(None); }
+        unsafe { self.world.call(self.world.declared_value(&function.result,(self.lexical.source(),self.lexical.module(),self.lexical.imports()),span)).await }.map(Some)
+    }
+    async fn ty(&self, expr: &Expr, limit: usize) -> Result<Option<ExpressionType>> {
+        self.read_type(EffectTypeRoot::Expression(expr.signature_node()), expr.source_view(), limit).await
+    }
+
+    async fn read_type(&self, root: EffectTypeRoot, view: crate::syntax::SourceView<'_>, limit: usize) -> Result<Option<ExpressionType>> {
+        let mut projections = crate::compiled_facts::conditions::TraversalStack::default();
+        let scope = EffectTypeScope {
+            locals: self.binding_table(limit), generics: self.lexical.bindings().view(),
+            context: std::ptr::from_ref(self).cast(),
+        };
+        let mut source = unsafe { effect_value_source(&root, &scope, Self::NAME_HOST, &mut projections) };
+        let span = Span { start: source.span.start as usize, end: source.span.end as usize };
+        let view = if source.lexical != 0 { self.source } else { view };
+        let name = view.text(source.text);
+        let context = (self.lexical.source(), self.lexical.module(), self.lexical.imports());
+        let bindings = self.lexical.bindings();
+        let explicit = if source.types.present != 0 {
+            let syntax = view.list(source.types.value);
+            Some(unsafe { self.world.call(bindings.arguments(self.world, &syntax, context, span)).await }?)
+        } else {
+            None
+        };
+        let (actuals, parameter) = match explicit.as_deref() {
+            None => (EffectActuals::Implicit, None),
+            Some([GenericArgument::Type(ty)]) => (EffectActuals::OneType, Some(ty)),
+            Some(_) => (EffectActuals::Explicit, None),
+        };
+        let mut query = DeclarationQuery::new(self.world, self.lexical);
+        let mut ty = loop {
+            let value: Result<Option<Ty>> = match source.need {
+                EffectValueNeed::Name => break self.read_name(source.named, span).await?,
+                EffectValueNeed::Number => break Some(ExpressionType::Value(number(self.lexical.source(), span, name)?.0)),
+                EffectValueNeed::U32 => break Some(ExpressionType::Value(Ty::scalar(Scalar::U32))),
+                EffectValueNeed::Bool => break Some(ExpressionType::Value(Ty::scalar(Scalar::Bool))),
+                EffectValueNeed::Declaration => {
+                    let syntax = view.node(source.declaration.offset);
+                    let ty = unsafe { self.world.call(bindings.type_name(self.world, &syntax, context, span)).await }?;
+                    unsafe { self.world.call(self.world.declared_value(&ty, context, span)).await }.map(Some)
+                }
+                EffectValueNeed::Missing => break None,
+                EffectValueNeed::Call => {
+                    unsafe { advance_effect_call(&mut source, actuals, Bytes::new(name), bindings.view(),
+                        (&raw mut query).cast(), DeclarationQuery::HOST) };
+                    continue;
+                }
+                EffectValueNeed::Local => {
+                    if let Some(ty) = unsafe { self.world.call(self.name(name, span, source.limit, false)).await }? {
+                        match ty.value() {
+                            Some(ty) => unsafe { self.world.call(self.returned(ty, span)).await },
+                            None => Ok(None),
+                        }
+                    } else {
+                        unsafe { advance_effect_call(&mut source, actuals, Bytes::new(name), bindings.view(),
+                            (&raw mut query).cast(), DeclarationQuery::HOST) };
+                        continue;
+                    }
+                }
+                EffectValueNeed::Alias => {
+                    let ty = match crate::generics::TypeCall::from_bound(unsafe { &*source.alias }) {
+                        crate::generics::TypeCall::Builtin(name) => Cow::Owned(TypeName::named(name)),
+                        crate::generics::TypeCall::Construct(ty) => Cow::Borrowed(ty),
+                    };
+                    unsafe { self.world.call(self.world.declared_value(&ty, context, span)).await }.map(Some)
+                }
+                EffectValueNeed::Dataset => {
+                    let types = unsafe { explicit.as_deref().unwrap_unchecked() };
+                    unsafe { self.world.call(Builder::dataset_constructor_type(self.world, self.lexical, types, source.arguments.count as usize, span)).await }
+                        .map(|(ty, count)| Some(Ty::owned_dataset(ty.syntax(), count)))
+                }
+                EffectValueNeed::View => {
+                    let mut syntax = unsafe { parameter.unwrap_unchecked() }.clone();
+                    syntax.view = true;
+                    unsafe { self.world.call(self.world.declared_value(&syntax, context, span)).await }.map(Some)
+                }
+                EffectValueNeed::Parameter => {
+                    let syntax = unsafe { parameter.unwrap_unchecked() };
+                    unsafe { self.world.call(self.world.declared_value(syntax, context, span)).await }.map(Some)
+                }
+                EffectValueNeed::Address => Ok(Ty::builtin("address")),
+                EffectValueNeed::Callback => {
+                    let args: Expressions = view.list(source.arguments);
+                    unsafe { self.world.call(callback::signature(self.world, self.lexical, &args, span)).await }
+                        .map(|(_, ty)| Some(ty))
+                }
+                EffectValueNeed::TryValue => {
+                    let args: Expressions = view.list(source.arguments);
+                    let value = &args.at(0);
+                    Ok(unsafe { self.world.call(self.value_type(value, source.limit)).await }?
+                        .and_then(|ty| ty.variants.first().map(|variant| *variant.ty.clone())))
+                }
+                EffectValueNeed::Construct => {
+                    let mut syntax = TypeName::named(name);
+                    syntax.arguments = explicit.unwrap_or_default();
+                    unsafe { self.world.call(self.world.declared_value(&syntax, context, span)).await }.map(Some)
+                }
+                EffectValueNeed::FunctionResult => {
+                    let args: Expressions = view.list(source.arguments);
+                    let key = unsafe { query.take_function() };
+                    let instance = unsafe { self.world.call(self.source_instance(&key, &args, explicit.as_deref(), span, source.limit)).await }?;
+                    let definition = &instance.definition;
+                    let context = (&definition.source, definition.module.as_str(), &definition.imports);
+                    let result = unsafe { self.world.call(instance.bindings.type_name(self.world, &definition.function.result(), context, span)).await }?;
+                    if Builtin::recognize(&result.name).kind == Kind::Void || result.is_never() { return Ok(None); }
+                    unsafe { self.world.call(self.world.declared_value(&result, context, span)).await }.map(Some)
+                }
+                EffectValueNeed::Layout => Ok(Some(Ty::scalar(Scalar::U64))),
+                EffectValueNeed::Own => {
+                    let args: Expressions = view.list(source.arguments);
+                    let value = &args.at(0);
+                    let function = &args.at(1);
+                    let function = Builder::user_owned_function(self.lexical.source(), function)?;
+                    match unsafe { self.world.call(self.value_type(value, source.limit)).await }? {
+                        Some(ty) => unsafe { self.world.call(Builder::user_owned_type(self.world, self.lexical, &ty, function, span)).await }.map(Some),
+                        None => Ok(None),
+                    }
+                }
+                EffectValueNeed::Resize => {
+                    let args: Expressions = view.list(source.arguments);
+                    let data = &args.at(0);
+                    Ok(unsafe { self.world.call(self.value_type(data, source.limit)).await }?
+                        .and_then(|ty| ty.dataset.map(|element| Ty::owned_dataset(*element, None))))
+                }
+            };
+            break value?.map(ExpressionType::Value);
+        };
+        while let Some(base) = ty {
+            let shape = match &base {
+                ExpressionType::Value(_) => EffectProjectionBase::Value,
+                ExpressionType::Tile(_) => EffectProjectionBase::Tile,
+                ExpressionType::Texture(None) => EffectProjectionBase::Texture,
+                ExpressionType::Texture(Some(_)) => EffectProjectionBase::CountedTexture,
+            };
+            let selected = unsafe { effect_next_projection(&mut projections, shape) };
+            if selected.present == 0 { return Ok(Some(base)); }
+            let projection = selected.value;
+            let span = Span { start: projection.span.start as usize, end: projection.span.end as usize };
+            ty = match projection.need {
+                EffectProjectionNeed::Missing => None,
+                EffectProjectionNeed::Field => unsafe { base.value().unwrap_unchecked() }
+                    .field(unsafe { projection.member.text() }).map(|(_, field)| field.clone()),
+                EffectProjectionNeed::U32 => Some(Ty::scalar(Scalar::U32)),
+                EffectProjectionNeed::Value => base.value(),
+                EffectProjectionNeed::Payload => unsafe { base.value().unwrap_unchecked() }
+                    .declared_variant_payload(unsafe { projection.member.text() }).cloned(),
+                EffectProjectionNeed::Element => unsafe { self.world.call(self.element(base, span)).await }?,
+                EffectProjectionNeed::Invoke => unsafe {
+                    self.world.call(self.returned(base.value().unwrap_unchecked(), span)).await
+                }?,
+            }.map(ExpressionType::Value);
+        }
+        Ok(None)
+    }
+    async fn source_instance(&self, key: &str, args: &Expressions,
+        explicit: Option<&[GenericArgument]>, span: Span, limit: usize) -> Result<generics::Instance> {
+        let world = self.world;
+        let read = |index| {
+            let actual = async move {
+                let arg = args.at(index);
+                let (ty, count) = match unsafe { world.call(self.ty(&arg, limit)).await }? {
+                    Some(ExpressionType::Value(ty)) => {
+                        let count = ty.dataset.as_ref().and(ty.values.first().copied());
+                        (Some(ty), count)
+                    }
+                    Some(ExpressionType::Tile(element)) => (Some(element), None),
+                    Some(ExpressionType::Texture(count)) => (None, count),
+                    None => (None, None),
+                };
+                Ok(generics::Actual { ty: ty.map(std::borrow::Cow::Owned), count })
+            };
+            unsafe { world.call(actual) }
+        };
+        let context = (self.lexical.source(), self.lexical.module(), self.lexical.imports());
+        generics::specialize_source(world, key, args.len(), &read, explicit, context, span).await
+    }
+    async fn value_type(&self, expr: &Expr, limit: usize) -> Result<Option<Ty>> {
+        self.ty(expr, limit).await.map(|ty| ty.and_then(ExpressionType::value))
+    }
+    async fn expression(&self, expr: &Expr) -> Result<Option<Ty>> {
+        self.value_type(expr, self.bindings.len()).await
+    }
+}
+
+// B owns write traversal and routes. The World materializes writes through the original sink.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum WritePath { Direct, WhenTrue, WhenFalse, Unknown, TrueMoves, FalseMoves, Range, Elements, Loop }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum ExpressionAction { Finish, Visit, Name, Comparison, Call, Resource, Move }
+
+#[derive(Default)]
+#[repr(C)]
+struct ExpressionCursor {
+    phase: u32,
+    argument: u64,
+    capture: u32,
+    control: WriteCondition,
+    right: WriteCondition,
+}
+
+#[repr(C)]
+struct ExpressionStep {
+    action: ExpressionAction,
+    child: ExprRef,
+    access: Access,
+    path: WritePath,
+    condition: WriteCondition,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StatementAction { Finish, Expression, Block, MemoryQuery, Memory, Position, WhileBounds, Drain, Range }
+
+#[derive(Default)]
+#[repr(C)]
+struct StatementCursor {
+    index: u64,
+    arm: u64,
+    phase: u32,
+    feedback: u32,
+    condition: WriteCondition,
+    range: WriteCondition,
+}
+
+#[repr(C)]
+struct StatementStep {
+    action: StatementAction,
+    path: WritePath,
+    access: Access,
+    value: ExprRef,
+    body: Slice,
+    name: Text,
+    local: u32,
+    comparison: WriteComparison,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum CallAction {
+    Finish, Local, Target, BadSignature, Instance,
+    ReadOnly, Contents, Position, External, Visit, LengthProblem,
+    Factory, FactoryEffects, Generator, ReadPlace,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct IndirectSignature {
+    function: *const std::ffi::c_void,
+    parameters: u64,
+    typed: u32,
+    writes_memory: u32,
+}
+
+struct IndirectCallee {
+    function: Option<Box<crate::ir::CFunctionType>>,
+    writes_memory: u32,
+}
+
+impl IndirectCallee {
+    fn new(ty: Ty) -> Self {
+        let function = ty.function;
+        let writes_memory = u32::from(function.as_ref().is_some_and(|function| {
+            outputs::external_memory(function.contracts.iter()).is_some_and(|access| access.writes())
+        }));
+        Self { function, writes_memory }
+    }
+
+    fn signature(&self) -> IndirectSignature {
+        self.function.as_deref().map_or(
+            IndirectSignature { typed: 1, ..IndirectSignature::default() },
+            |function| IndirectSignature {
+                function: std::ptr::from_ref(function).cast(),
+                parameters: function.parameters.len() as u64,
+                typed: 1,
+                writes_memory: self.writes_memory,
+            },
+        )
+    }
+}
+
+#[repr(C)]
+struct EffectCallHost<'a> {
+    context: *mut std::ffi::c_void,
+    names: EffectDeclarationHost,
+    bindings: crate::generics::BindingView<'a>,
+    parameter: unsafe extern "C" fn(*const std::ffi::c_void, u64) -> Access,
+    locals: EffectBindingTable,
+    uses: ExpressionBindings,
+    current: *const std::ffi::c_void,
+    empty_extent: unsafe extern "C" fn(*const std::ffi::c_void, crate::names::Bytes) -> u32,
+}
+
+unsafe extern "C" fn empty_extent(current: *const std::ffi::c_void, name: crate::names::Bytes) -> u32 {
+    let builder = unsafe { &*current.cast::<Builder<'_>>() };
+    u32::from(matches!(
+        builder.env.get(unsafe { name.text() }), Some(Binding::Value(value))
+        if value.ty == Ty::scalar(Scalar::U32) && value.constant.as_ref().is_some_and(|bits| bits.first() == Some(&0))
+    ))
+}
+
+unsafe extern "C" fn indirect_parameter(function: *const std::ffi::c_void, index: u64) -> Access {
+    unsafe { &*function.cast::<crate::ir::CFunctionType>() }.parameters[index as usize].0
+}
+
+#[repr(C)]
+struct WriteCallSource {
+    form: u32,
+    text: Text,
+    types: Optional<Slice>,
+    arguments: Slice,
+    callee: ExprRef,
+}
+
+#[repr(C)]
+struct CallCursor {
+    index: u64, parameter: u64, phase: u32, signature: u32, default_access: Access,
+    declaration: SignatureNode,
+    syntax: WriteCallSource,
+    instantiated: u32,
+    read_only: u32,
+}
+
+#[repr(C)]
+struct CallStep {
+    action: CallAction,
+    value: ExprRef,
+    name: crate::names::Bytes,
+    span: crate::syntax::wire::Span,
+    literal: SourceLiteral,
+    types: Optional<Slice>,
+    arguments: Slice,
+    access: Access,
+    contents: u32,
+    local: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::expression_step"]
+    fn expression_step(source: SignatureNode, cursor: &mut ExpressionCursor, access: Access,
+        bindings: ExpressionBindings, loop_scope: u32, previous: WriteCondition, fact: u32) -> ExpressionStep;
+    #[link_name = "bootstrap.source_writes::restrict_write_position"]
+    fn restrict_write_position(previous: &mut WriteCondition, condition: WriteCondition);
+    #[link_name = "bootstrap.source_writes::restrict_write_path"]
+    fn restrict_write_path(path: WritePath, previous: &mut bounds::Condition, predicate: Option<&bounds::Condition>);
+    #[link_name = "bootstrap.source_writes::statement_step"]
+    fn statement_step(storage: StorageView, body: Slice, cursor: &mut StatementCursor,
+        current: u32, previous: WriteCondition, present: u32,
+        locals: &mut LoopStorage<StatementBinding>, outer: usize) -> StatementStep;
+    #[link_name = "bootstrap.source_writes::start_call"]
+    fn start_call(source: SignatureNode) -> CallCursor;
+    #[link_name = "bootstrap.source_writes::call_step"]
+    fn call_step(source: SignatureNode, cursor: &mut CallCursor, previous: u32,
+        signature: IndirectSignature, host: EffectCallHost<'_>) -> CallStep;
+}
+
+#[repr(C)]
+struct WriteRoute<'a> {
+    parent: Option<&'a WriteRoute<'a>>,
+    path: WritePath,
+    predicate: Option<&'a bounds::Condition>,
+    range: Option<&'a bounds::Condition>,
+    name: crate::names::Bytes,
+    operand: ExprRef,
+    source: &'a crate::syntax::SourceView<'a>,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum RouteAction { Done, Range, Element }
+
+#[repr(C)]
+struct RoutePosition<'a> { action: RouteAction, route: Option<&'a WriteRoute<'a>> }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::route_move"]
+    fn route_move(when: &mut bounds::Condition, next: Option<&WriteRoute<'_>>);
+    #[link_name = "bootstrap.source_writes::route_position"]
+    fn route_position<'a>(next: &mut Option<&'a WriteRoute<'a>>, condition: Option<&mut WriteCondition>,
+        source: ProjectionSource) -> RoutePosition<'a>;
+    #[link_name = "bootstrap.source_writes::dataset_write_index"]
+    fn dataset_write_index(expression: SignatureNode, dataset: u32, selected: crate::names::Bytes) -> Optional<crate::names::Bytes>;
+}
+
+impl Scope<'_, '_> {
+    async fn deliver_write(&self, writes: &mut dyn WriteSink, mut write: Write,
+        mut pending: Option<&WriteRoute<'_>>) -> Result<()> {
+        match &mut write {
+            Write::Move { when, .. } => unsafe { route_move(when, pending) },
+            Write::Position { place, when, call, iterator, .. } => loop {
+                let selected = unsafe { route_position(&mut pending, call.is_none().then_some(&mut *when),
+                    projection_source(place)) };
+                match selected.action {
+                    RouteAction::Done => break,
+                    RouteAction::Range => {
+                        let route = unsafe { selected.route.unwrap_unchecked() };
+                        let builder = unsafe { self.builder.unwrap_unchecked() };
+                        let range = unsafe { route.range.unwrap_unchecked() };
+                        let selected = unsafe { self.world.call(builder.loop_write_projection(place, &async |index, dataset| {
+                            let selected = dataset_write_index(index.signature_node(), u32::from(dataset), route.name);
+                            Ok((None, (selected.present != 0).then(|| range.clone())))
+                        })).await }?;
+                        if let Some((_, _, Some(selection))) = selected {
+                            unsafe { restrict_write_position(when, selection.into()) };
+                        }
+                    }
+                    RouteAction::Element => {
+                        let route = unsafe { selected.route.unwrap_unchecked() };
+                        *iterator = Some((unsafe { route.name.text() }.to_owned(), route.source.node(route.operand.offset)));
+                    }
+                }
+            },
+            _ => {}
+        }
+        writes.accept(self.world, write).await
+    }
+}
+
+// B owns the pending slots. Rust initializes and consumes each typed write.
+#[derive(Default)]
+#[repr(C)]
+struct DeferredWrites {
+    data: *mut std::ffi::c_void,
+    count: usize,
+    capacity: usize,
+    next: usize,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::append_deferred_write"]
+    fn append_deferred_write(writes: &mut DeferredWrites, width: usize) -> *mut std::ffi::c_void;
+    #[link_name = "bootstrap.source_writes::take_deferred_write"]
+    fn take_deferred_write(writes: &mut DeferredWrites, width: usize) -> *mut std::ffi::c_void;
+    #[link_name = "bootstrap.source_writes::drop_deferred_writes"]
+    fn drop_deferred_writes(writes: &mut DeferredWrites, width: usize, release: unsafe extern "C" fn(*mut std::ffi::c_void));
+}
+
+impl DeferredWrites {
+    fn pending(&mut self) -> &mut [Write] {
+        let Some(data) = std::ptr::NonNull::new(self.data) else { return &mut [] };
+        unsafe { std::slice::from_raw_parts_mut(data.cast::<Write>().as_ptr().add(self.next), self.count - self.next) }
+    }
+}
+
+impl WriteSink for DeferredWrites {
+    fn accept<'a>(&'a mut self, world: &'a World, value: Write) -> crate::frontend::Call<'a, Result<()>> {
+        unsafe { world.call(async move {
+            append_deferred_write(self, std::mem::size_of::<Write>()).cast::<Write>().write(value);
+            Ok(())
+        }) }
+    }
+}
+
+impl Iterator for DeferredWrites {
+    type Item = Write;
+
+    fn next(&mut self) -> Option<Write> {
+        std::ptr::NonNull::new(unsafe { take_deferred_write(self, std::mem::size_of::<Write>()) })
+            .map(|item| unsafe { item.cast::<Write>().as_ptr().read() })
+    }
+}
+
+impl Drop for DeferredWrites {
+    fn drop(&mut self) {
+        unsafe extern "C" fn release(value: *mut std::ffi::c_void) {
+            unsafe { value.cast::<Write>().drop_in_place() };
+        }
+        unsafe { drop_deferred_writes(self, std::mem::size_of::<Write>(), release) };
+    }
+}
+
+fn position(place: Expr, call: Option<Expr>, contents: bool, local_value: bool) -> Write {
+    Write::Position { place, call, contents, local_value, iterator: None, when: WriteCondition::default() }
+}
+
+impl Scope<'_, '_> {
+    async fn writes_expression(&self, expr: &Expr, writes: &mut dyn WriteSink,
+        element: Option<(&DataProjection<'_>, &bounds::Clause)>, access: Access, routes: Option<&WriteRoute<'_>>
+    ) -> Result<WriteCondition> {
+        let world = self.world;
+        let view = expr.source_view();
+        let source = expr.signature_node();
+        let bindings = ExpressionBindings::new(self.builder);
+        let loop_scope = u32::from(self.writes.is_some());
+        let mut cursor = ExpressionCursor::default();
+        let mut fact = 0;
+        let mut previous = WriteCondition::default();
+        loop {
+            let step = unsafe { expression_step(source, &mut cursor, access, bindings, loop_scope, previous, fact) };
+            previous = WriteCondition::default();
+            match step.action {
+                ExpressionAction::Finish => {
+                    return Ok(step.condition);
+                }
+                ExpressionAction::Visit => {
+                    let child = view.node(step.child.offset);
+                    let route = WriteRoute { parent: routes, path: step.path, predicate: cursor.control.as_ref(),
+                        range: None, name: crate::names::Bytes::absent(), source: &view, operand: step.child };
+                    let path = if matches!(step.path, WritePath::Direct) { routes } else { Some(&route) };
+                    previous = unsafe { world.call(self.writes_expression(&child, writes, element, step.access, path)).await }?;
+                }
+                ExpressionAction::Name | ExpressionAction::Comparison => {
+                    if let Some((ty, proof, _)) = unsafe { world.call(self.input_snapshot(
+                        expr, self.bindings.len(), Access::Value, element, None
+                    )).await }? && ty == Ty::scalar(Scalar::Bool) {
+                        let condition = proof.component_condition(0).cloned().or_else(|| {
+                            if matches!(step.action, ExpressionAction::Name) {
+                                proof.known_value(&ty).map(|bits| bounds::Condition::constant(bits[0] != 0))
+                            } else {
+                                None
+                            }
+                        });
+                        previous = condition.map(WriteCondition::from).unwrap_or_default();
+                    }
+                }
+                ExpressionAction::Call => unsafe { world.call(self.call_writes(expr, writes, element, routes)).await }?,
+                ExpressionAction::Resource => fact = u32::from(unsafe { world.call(self.expression(expr)).await }?
+                    .is_some_and(|ty| ty.owns_resources())),
+                ExpressionAction::Move => self.deliver_write(writes, Write::Move {
+                    place: expr.clone(), when: bounds::Condition::constant(true),
+                }, routes).await?,
+            }
+        }
+    }
+
+    async fn writes_statements(&mut self, code: &Block, root: &Block, writes: &mut dyn WriteSink,
+        routes: Option<&WriteRoute<'_>>) -> Result<()> {
+        let view = code.source_view();
+        let storage = view.storage();
+        let source = code.source_slice();
+        let world = self.world;
+        let outer = self.bindings.len();
+        let builder = self.builder;
+        let current = u32::from(builder.is_some());
+        let mut cursor = StatementCursor::default();
+        let mut previous = WriteCondition::default();
+        let mut borrow = None;
+        let mut present = 0;
+        let mut future = DeferredWrites::default();
+        loop {
+            let step = unsafe { statement_step(storage, source, &mut cursor, current, previous, present,
+                &mut self.bindings, outer) };
+            previous = WriteCondition::default();
+            match step.action {
+                StatementAction::Finish => return Ok(()),
+                StatementAction::Expression => {
+                    let value = view.node(step.value.offset);
+                    previous = if matches!(step.path, WritePath::Loop) {
+                        unsafe { world.call(self.writes_expression(&value, &mut future, None, step.access, None)).await }?
+                    } else {
+                        unsafe { world.call(self.writes_expression(&value, writes, None, step.access, routes)).await }?
+                    };
+                }
+                StatementAction::Block => {
+                    let body = view.list(step.body);
+                    if matches!(step.path, WritePath::Loop) {
+                        unsafe { world.call(self.writes_statements(&body, root, &mut future, None)).await }?;
+                    } else {
+                        let route = WriteRoute { parent: routes, path: step.path, predicate: cursor.condition.as_ref(),
+                            range: cursor.range.as_ref(), name: crate::names::Bytes::new(view.text(step.name)),
+                            source: &view, operand: step.value };
+                        let path = if matches!(step.path, WritePath::Direct) { routes } else { Some(&route) };
+                        unsafe { world.call(self.writes_statements(&body, root, writes, path)).await }?;
+                    }
+                }
+                StatementAction::MemoryQuery => {
+                    let value = view.node(step.value.offset);
+                    borrow = unsafe { world.call(self.input_snapshot(&value, self.bindings.len(), Access::Write, None, None)).await }?
+                        .map(|(_, _, borrow)| borrow);
+                    present = u32::from(borrow.is_some());
+                }
+                StatementAction::Memory => self.deliver_write(writes,
+                    Write::memory(view.node(step.value.offset), borrow.take().unwrap()), routes).await?,
+                StatementAction::Position => {
+                    let place = view.node(step.value.offset);
+                    let local = step.local != 0 && unsafe { world.call(self.local_value_write(&place)).await }? == Some(true);
+                    self.deliver_write(writes, position(place, None, false, local), routes).await?;
+                }
+                StatementAction::WhileBounds => {
+                    let value = view.node(step.value.offset);
+                    let body = view.list(step.body);
+                    unsafe { world.call(self.while_write_bounds(&value, &body, root, future.pending())).await }?;
+                }
+                StatementAction::Drain => {
+                    for mut write in &mut future {
+                        if let Write::Move { when, .. } = &mut write {
+                            unsafe { restrict_write_path(WritePath::Loop, when, None) };
+                        }
+                        self.deliver_write(writes, write, routes).await?;
+                    }
+                }
+                StatementAction::Range => {
+                    let value = view.node(step.value.offset);
+                    previous = unsafe { world.call(self.range_write_bound(&value, step.comparison)).await }?;
+                }
+            }
+        }
+    }
+
+    async fn call_writes(&self, expr: &Expr, writes: &mut dyn WriteSink,
+        element: Option<(&DataProjection<'_>, &bounds::Clause)>, routes: Option<&WriteRoute<'_>>
+    ) -> Result<()> {
+        let world = self.world;
+        let lexical = self.lexical;
+        let view = expr.source_view();
+        let source = expr.signature_node();
+        let mut names = DeclarationQuery::new(world, lexical);
+        let mut cursor = unsafe { start_call(source) };
+        let mut previous = 0;
+        let mut typed = None::<IndirectCallee>;
+        let mut instance = None;
+        loop {
+            let host = EffectCallHost {
+                context: (&raw mut names).cast(),
+                names: DeclarationQuery::HOST,
+                bindings: lexical.bindings().view(),
+                parameter: indirect_parameter,
+                locals: self.binding_table(self.bindings.len()),
+                uses: ExpressionBindings::new(self.builder),
+                current: self.builder.map_or(std::ptr::null(), |builder| std::ptr::from_ref(builder).cast()),
+                empty_extent,
+            };
+            let signature = typed.as_ref().map_or_else(IndirectSignature::default, IndirectCallee::signature);
+            let step = unsafe { call_step(source, &mut cursor, previous, signature, host) };
+            match step.action {
+                CallAction::Finish => return Ok(()),
+                CallAction::Local => {
+                    let name = unsafe { step.name.text() };
+                    typed = unsafe { world.call(self.named(name, expr.span())).await }?.map(IndirectCallee::new);
+                }
+                CallAction::Target => {
+                    let callee = view.node(step.value.offset);
+                    let ty = unsafe { world.call(self.expression(&callee)).await }?.ok_or_else(|| Diagnostic {
+                        source: lexical.source().clone(), span: callee.span(), code: "B263",
+                        message: "不能从原声明与词法来源取得间接调用签名".into(),
+                    })?;
+                    typed = Some(IndirectCallee::new(ty));
+                }
+                CallAction::BadSignature => return lexical.source().fail(expr.span(), "B263", "间接调用目标需要cfn原生C签名值"),
+                CallAction::Instance => {
+                    let context = (lexical.source(), lexical.module(), lexical.imports());
+                    let explicit = if step.types.present != 0 {
+                        let syntax = view.list(step.types.value);
+                        Some(unsafe { world.call(lexical.bindings().arguments(world, &syntax, context, expr.span())).await }?)
+                    } else {
+                        None
+                    };
+                    let declaration = unsafe { names.take_function() };
+                    let args = view.list(step.arguments);
+                    instance = Some(unsafe { world.call(self.source_instance(
+                        &declaration, &args, explicit.as_deref(), expr.span(), self.bindings.len(),
+                    )).await }?);
+                }
+                CallAction::ReadOnly => previous = u32::from(self.builder.unwrap().functions
+                    .effect_read_only(world, &instance.as_ref().unwrap().name)?),
+                CallAction::Contents => {
+                    let place = view.node(step.value.offset);
+                    previous = u32::from(unsafe { world.call(self.expression(&place)).await }?
+                        .and_then(|ty| ty.dataset).is_some());
+                }
+                CallAction::Position => {
+                    let place = view.node(step.value.offset);
+                    let local = step.local != 0 && unsafe { world.call(self.local_value_write(&place)).await }? == Some(true);
+                    self.deliver_write(writes, position(place, Some(expr.clone()), step.contents != 0, local), routes).await?;
+                }
+                CallAction::ReadPlace => {
+                    if let Some(name) = root_name(&view.node(step.value.offset)) {
+                        self.binding_uses.unwrap().borrow_mut().read_place(name.to_owned());
+                    }
+                }
+                CallAction::External => {
+                    let args = view.list(step.arguments);
+                    let arguments = match &instance {
+                        Some(instance) => unsafe { world.call(self.call_inputs(instance, &args)).await }?,
+                        None => BTreeMap::new(),
+                    };
+                    self.deliver_write(writes, Write::External {
+                        call: expr.clone(), instance: instance.take(), arguments, syntax: args,
+                    }, routes).await?;
+                }
+                CallAction::Visit => {
+                    let value = view.node(step.value.offset);
+                    unsafe { world.call(self.writes_expression(&value, writes, element, step.access, routes)).await }?;
+                }
+                CallAction::LengthProblem => {
+                    let span = Span { start: step.span.start as usize, end: step.span.end as usize };
+                    return finish_literal(lexical.source(), span, unsafe { step.name.text() }, step.literal).map(|_| ());
+                }
+                CallAction::Factory => {
+                    let span = Span { start: step.span.start as usize, end: step.span.end as usize };
+                    let context = (lexical.source(), lexical.module(), lexical.imports());
+                    let explicit = if step.types.present != 0 {
+                        let syntax = view.list(step.types.value);
+                        Some(unsafe { world.call(lexical.bindings().arguments(world, &syntax, context, span)).await }?)
+                    } else {
+                        None
+                    };
+                    let key = unsafe { names.take_function() };
+                    let index = Ty::scalar(Scalar::U32);
+                    let selected = unsafe { world.call(generics::specialize(world, &key,
+                        &[generics::Actual::value(&index)], explicit.as_deref(), context, span)).await }?;
+                    let definition = &selected.definition;
+                    let context = (&definition.source, definition.module.as_str(), &definition.imports);
+                    let span = definition.function.span();
+                    let result = unsafe { world.call(selected.bindings.type_name(world, &definition.function.result(), context, span)).await }?;
+                    let ty = unsafe { world.call(world.ty(&result, context.0, span, context.1, context.2)).await }?;
+                    previous = u32::from(ty.owns_resources());
+                    instance = Some(selected);
+                }
+                CallAction::FactoryEffects => previous = u32::from(self.builder.unwrap().functions
+                    .effect_writes_only_references(world, &instance.as_ref().unwrap().name)?),
+                CallAction::Generator => {
+                    let resolved = instance.take().map(|instance| FactoryInstance { instance, owns: step.contents != 0 });
+                    let source = view.node(step.value.offset);
+                    self.deliver_write(writes, Write::Generator(FactoryWrite { source, resolved }), routes).await?;
+                }
+            }
+        }
+    }
+
+}
+
+#[repr(C)]
+struct NumericCandidate {
+    kind: u32,
+    index: usize,
+    name: crate::names::Bytes,
+    owner: *const OwnedBinding,
+    initializer: ExprRef,
+    prefix: Slice,
+}
+
+#[repr(C)]
+struct NumericAmbient {
+    present: u32,
+    name: crate::names::Bytes,
+    owner: *const OwnedBinding,
+    ordinal: u32,
+    located: u32,
+}
+
+type AmbientBindings<'a> = std::collections::btree_map::Iter<'a, String, Binding>;
+
+unsafe extern "C" fn numeric_ambient(context: *mut std::ffi::c_void) -> NumericAmbient {
+    let bindings = unsafe { &mut *context.cast::<AmbientBindings<'_>>() };
+    let mut row = NumericAmbient {
+        present: 0,
+        name: crate::names::Bytes::absent(),
+        owner: std::ptr::null(),
+        ordinal: 0,
+        located: 0,
+    };
+    if let Some((name, binding)) = bindings.next() {
+        row.present = 1;
+        if let Binding::Owned(owner) = binding {
+            row.name = crate::names::Bytes::new(name);
+            row.owner = std::ptr::from_ref(owner);
+            row.ordinal = u32::from(owner.place.ty() == &Ty::scalar(Scalar::U32));
+            row.located = u32::from(matches!(owner.place.storage(), Place::Local(..) | Place::Reference { .. }));
+        }
+    }
+    row
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct NumericCandidateHost {
+    locals: EffectBindingTable,
+    environment: *mut std::ffi::c_void,
+    ambient: unsafe extern "C" fn(*mut std::ffi::c_void) -> NumericAmbient,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct NumericWriteBound {
+    name: crate::names::Bytes,
+    transfer: NumericTransfer,
+    input: NumericRange,
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct NumericWriteSet {
+    rows: LoopStorage<NumericWriteBound>,
+    limit: NumericIterations,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum NumericWriteSelectionKind { None, Never, Guard, Range }
+
+#[repr(C)]
+struct NumericWriteSelection { kind: NumericWriteSelectionKind, range: NumericRange }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum NumericPreparationNeed { Type = 1, Initializer, Entry, Before, Guard, Body, Complete }
+
+#[repr(C)]
+struct NumericPreparation {
+    next: usize,
+    need: u32,
+    candidate: NumericCandidate,
+    input: NumericRange,
+    guard: NumericRange,
+}
+
+#[repr(C)]
+struct NumericPreparationResult { present: u32, transfer: NumericTransfer, range: NumericRange }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::prepare_numeric_write"]
+    fn prepare_numeric_write(cursor: &mut NumericPreparation, writes: &mut NumericWriteSet, result: &NumericPreparationResult,
+        ambient_live: u32, host: NumericCandidateHost) -> NumericPreparationNeed;
+    #[link_name = "bootstrap.source_writes::numeric_write_selection"]
+    fn numeric_write_selection(writes: &NumericWriteSet, name: crate::names::Bytes,
+        guard: Option<&bounds::Condition>) -> NumericWriteSelection;
+    #[link_name = "bootstrap.source_writes::numeric_write_condition"]
+    fn numeric_write_condition(selection: NumericWriteSelection, guard: Option<&bounds::Condition>,
+        observed: NumericTransfer) -> WriteCondition;
+}
+
+impl Scope<'_, '_> {
+    async fn while_write_bounds(&self, expr: &Expr, body: &Block, root: &Block, future: &mut [Write]) -> Result<()> {
+        let builder = self.builder.unwrap();
+        let scope = self;
+        let mut retained = NumericWriteSet::default();
+        let mut environment = builder.env.iter();
+        let host = NumericCandidateHost {
+            locals: scope.binding_table(scope.bindings.len()),
+            environment: (&raw mut environment).cast(),
+            ambient: numeric_ambient,
+        };
+        let ambient_live = scope.writes.is_some()
+            && builder.loop_contexts.last().is_some_and(|context| context.control_source.cursor.is_none());
+        let mut cursor = NumericPreparation {
+            next: 0, need: 0, candidate: NumericCandidate { kind: 0, index: 0, name: crate::names::Bytes::absent(),
+                owner: std::ptr::null(), initializer: ExprRef { offset: 0 }, prefix: Slice { offset: 0, count: 0 } },
+            input: NumericRange::default(), guard: NumericRange::default(),
+        };
+        let mut result = NumericPreparationResult {
+            present: 0, transfer: transfer_path(None), range: NumericRange::default(),
+        };
+        let mut input = None;
+        let mut target = LoopPlace::Local;
+        let mut before = None;
+        let clause = bounds::Clause::default();
+        loop {
+            let need = unsafe { prepare_numeric_write(&mut cursor, &mut retained, &result, u32::from(ambient_live), host) };
+            let candidate = &cursor.candidate;
+            match need {
+                NumericPreparationNeed::Complete => break,
+                NumericPreparationNeed::Type => {
+                    let name = unsafe { candidate.name.text() };
+                    let ty = unsafe { self.world.call(scope.named(name, expr.span())).await }?;
+                    result.present = u32::from(ty == Some(Ty::scalar(Scalar::U32)));
+                }
+                NumericPreparationNeed::Initializer => {
+                    let initial = scope.source.node(candidate.initializer.offset);
+                    input = unsafe { self.world.call(scope.input_snapshot(
+                        &initial, candidate.index, Access::Value, None, None,
+                    )).await }?.and_then(|(ty, proof, _)| (ty == Ty::scalar(Scalar::U32)).then_some(proof));
+                    result.present = u32::from(input.is_some());
+                }
+                NumericPreparationNeed::Entry => {
+                    let name = unsafe { candidate.name.text() };
+                    let local;
+                    let (prefix, limit, proof) = if let Some(owner) = unsafe { candidate.owner.as_ref() } {
+                        target = LoopPlace::Stored(owner.place.clone(), 0);
+                        (root, 0, owner.proof.clone())
+                    } else {
+                        local = scope.source.list(candidate.prefix);
+                        target = builder.env.get(name).and_then(Binding::stored_place)
+                            .map_or(LoopPlace::Local, |place| LoopPlace::Stored(place, 0));
+                        (&local, candidate.index + 1, unsafe { input.take().unwrap_unchecked() })
+                    };
+                    let mut entry = None;
+                    let mut prefix_scope = scope.fork_bindings(limit);
+                    unsafe { builder.world.call(builder.numeric_loop_paths(prefix, Some(NumericEffect::Assign(proof)),
+                        &mut None, name, &target, future, false, &mut prefix_scope, &clause,
+                        Some(expr), &mut entry)).await }?;
+                    result.transfer = transfer_path(entry.as_ref());
+                    if let Some(NumericEffect::Assign(proof)) = entry { result.range = (&proof).into(); }
+                }
+                NumericPreparationNeed::Before => {
+                    let name = unsafe { candidate.name.text() };
+                    let value = unsafe { builder.world.call(builder.numeric_expression_effect(expr, name, &target, future)).await }?;
+                    result.transfer = value.transfer();
+                    before = Some(value);
+                }
+                NumericPreparationNeed::Guard => {
+                    let name = unsafe { candidate.name.text() };
+                    result.range = unsafe { self.world.call(scope.ordinal_range(expr, scope.bindings.len(), name)).await }?;
+                }
+                NumericPreparationNeed::Body => {
+                    let name = unsafe { candidate.name.text() };
+                    let mut numeric_scope = scope.fork_bindings(scope.bindings.len());
+                    let mut continues = None;
+                    let next = unsafe { builder.world.call(builder.numeric_loop_paths(body, before.take(), &mut continues,
+                        name, &target, future, false, &mut numeric_scope, &clause, None, &mut None)).await }?;
+                    result.transfer = transfer_path(join_numeric_paths(next, continues).as_ref());
+                }
+            }
+        }
+        for at in 0..future.len(){
+            let selection=if let Write::Position{place,call:None,..}=&future[at]{
+                unsafe { builder.world.call(builder.loop_write_projection(place,&async |index,dataset|{
+                    let operand=builder.loop_index_operand(index,&future)?;
+                    let selected = unsafe { dataset_write_index(index.signature_node(), u32::from(dataset), crate::names::Bytes::absent()) };
+                    if selected.present == 0 { return Ok((operand, None)); }
+                    let name = unsafe { selected.value.text() };
+                    if unsafe { self.world.call(scope.named(name, index.span())).await }? != Some(Ty::scalar(Scalar::U32)) {
+                        return Ok((operand, None));
+                    }
+                    let snapshot = unsafe { self.world.call(scope.input_snapshot(
+                        expr, scope.bindings.len(), Access::Value, None, Some(name),
+                    )).await }?;
+                    let guard = snapshot.as_ref().and_then(|(_, proof, _)| proof.component_condition(0));
+                    let selection = unsafe { numeric_write_selection(&retained, crate::names::Bytes::new(name), guard) };
+                    let mut observed = None;
+                    if matches!(selection.kind, NumericWriteSelectionKind::Guard | NumericWriteSelectionKind::Range) {
+                        let target = builder.env.get(name).and_then(Binding::stored_place)
+                            .map_or(LoopPlace::Local, |place| LoopPlace::Stored(place, 0));
+                        let mut numeric_scope = scope.fork_bindings(scope.bindings.len());
+                        let before = unsafe { builder.world.call(builder.numeric_expression_effect(expr, name, &target, future)).await }?;
+                        unsafe { builder.world.call(builder.numeric_loop_paths(body, Some(before), &mut None, name,
+                            &target, future, false, &mut numeric_scope, &bounds::Clause::default(), Some(place), &mut observed)).await }?;
+                    }
+                    let condition = unsafe { numeric_write_condition(selection, guard, transfer_path(observed.as_ref())) };
+                    Ok((operand, condition.into_condition()))
+                })).await }?.and_then(|(_,_,selection)|selection)
+            }else{None};
+            if let(Some(selection),Write::Position{when,..})=(selection,&mut future[at]){
+                unsafe { restrict_write_position(when, selection.into()) };
+            }
+        }
+        Ok(())
+    }
+
+    async fn range_write_bound(&self, expr: &Expr, comparison: WriteComparison) -> Result<WriteCondition> {
+        let Some((ty, bound, _)) = (unsafe {
+            self.world.call(self.input_snapshot(expr, self.bindings.len(), Access::Value, None, None)).await
+        })? else { return Ok(WriteCondition::default()); };
+        if ty != Ty::scalar(Scalar::U32) { return Ok(WriteCondition::default()); }
+        let Some(operand) = u32_operand(&bound) else { return Ok(WriteCondition::default()); };
+        let ordinal = bounds::Operand::Value(ValueIdentity::ElementIndex(0));
+        let proof = bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0));
+        Ok(comparison.condition((Some(operand), &bound), (Some(ordinal), &proof)).into())
+    }
+}
+
+impl<'b, 'w> Scope<'b, 'w> {
+
+    async fn ordinal_range(&self, expr: &Expr, limit: usize, name: &str) -> Result<NumericRange> {
+        let snapshot = unsafe { self.world.call(self.input_snapshot(expr, limit, Access::Value, None, Some(name))).await }?;
+        let condition = snapshot.as_ref().and_then(|(_, proof, _)| proof.component_condition(0));
+        Ok(condition.map_or(NumericRange::FULL, |condition| {
+            let ordinal = bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0));
+            let path = condition.assume(&bounds::Clause::default(), true);
+            let proof = bounds::scoped_proof(&Ty::scalar(Scalar::U32), ordinal, &path, &BTreeMap::new());
+            NumericRange::from(&proof)
+        }))
+    }
 
     async fn input_snapshot(&self,expr:&Expr,limit:usize,access:Access,element:Option<(&DataProjection<'_>,&bounds::Clause)>,ordinal:Option<&str>)->Result<Option<(Ty,bounds::Proof,view::Borrow)>> {
         let view = expr.source_view();
-        let item = unsafe { effect_expression(expr.signature_node()) };
-        if item.kind == EffectExprKind::Name {
-            let name = view.text(item.text);
-            if let Some(value) = self.lexical.bindings().value(name) {
-                return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::unsigned(value, value), view::Borrow::default())));
-            }
-            if ordinal == Some(name) {
-                return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)), view::Borrow::default())));
-            }
-            if let Some(index) = self.bindings[..limit].iter().rposition(|(bound, _)| *bound == name)
-                && let Local::Initialized(None, value, _) = &self.bindings[index].1
-                && !self.builder.unwrap().binding_uses.mutable(name)
-            {
-                return unsafe { self.world.call(self.input_snapshot(value, index, access, element, ordinal)).await };
-            }
-        }
+        let source = unsafe { snapshot_source(expr.signature_node(), self.binding_table(limit), self.lexical.bindings().view(),
+            ordinal.map_or_else(crate::names::Bytes::absent, crate::names::Bytes::new), ExpressionBindings::new(self.builder)) };
         let builder = self.builder.unwrap();
-        match item.kind {
-            EffectExprKind::Member if item.value == 1 => {
-                let base = view.node(item.left.offset);
+        match source.need {
+            SnapshotNeed::Value => return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::unsigned(source.value, source.value), view::Borrow::default()))),
+            SnapshotNeed::Ordinal => return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)), view::Borrow::default()))),
+            SnapshotNeed::Initializer => {
+                let value = self.source.node(source.query.offset);
+                return unsafe { self.world.call(self.input_snapshot(&value, source.limit, access, element, ordinal)).await };
+            }
+            SnapshotNeed::DatasetLength => {
+                let base = view.node(source.query.offset);
                 if let Some((ty,proof,_))=unsafe { self.world.call(self.input_snapshot(&base,limit,Access::Value,element,ordinal)).await }? && ty.dataset.is_some() {
                     return Ok(Some((Ty::scalar(Scalar::U32),proof.project(&[1],ty.components.len()),view::Borrow::default())));
                 }
             },
-            EffectExprKind::Call if item.value == 0 && item.call == EffectCallKind::Address => {
-                let args: Expressions = view.list(item.arguments);
-                let (1,Some(place))=(args.len(),args.first())else{return Ok(None);};
+            SnapshotNeed::AddressOf => {
+                let place = view.node(source.query.offset);
                 let Some((_,_,borrow))=unsafe { self.world.call(self.input_snapshot(&place,limit,Access::Read,element,ordinal)).await }?else{return Ok(None);};
                 if !borrow.active(){return Ok(None);}
                 return Ok(Some((Ty::builtin("address").unwrap(),{let mut component_proof=bounds::Proof::default();component_proof.set_view_borrow(0,borrow);component_proof},view::Borrow::default())));
             },
-            EffectExprKind::Call if item.value == 1 && item.call == EffectCallKind::Position => {
-                let args: Expressions = view.list(item.arguments);
-                let explicit = view.list(item.types.value);
-                let (1,Some(address))=(args.len(),args.first())else{return Ok(None);};
+            SnapshotNeed::Position => {
+                let address = view.node(source.query.offset);
+                let explicit = view.list(source.types);
                 let explicit=unsafe { self.world.call(self.lexical.bindings().arguments(self.world,&explicit,
                     (self.lexical.source(),self.lexical.module(),self.lexical.imports()),expr.span())).await }?;
                 let [GenericArgument::Type(syntax)]=explicit.as_slice()else{return Ok(None);};
@@ -795,17 +2272,17 @@ impl<'b, 'w> Scope<'b, 'w> {
                 let origin=address::Origin{root:address::Root::Derived(proof.view_borrow(0)),base:layout.clone(),layout,words:ty.components.iter().map(|(_,word)|*word).collect(),positions:Default::default(),writable:true,initialized:vec![false;ty.components.len()].into()};
                 return Ok(Some((ty.clone(),bounds::Proof::default().with_external_borrows(&ty),origin.normalize())));
             },
-            EffectExprKind::Member if place_root(&view.node(item.left.offset)).is_address() => {
-                let base = view.node(item.left.offset);
-                let field = view.text(item.text);
+            SnapshotNeed::AddressMember => {
+                let base = view.node(source.query.offset);
+                let field = view.text(source.text);
                 let Some((ty,proof,borrow))=unsafe { self.world.call(self.input_snapshot(&base,limit,access,element,ordinal)).await }?else{return Ok(None);};
                 let(selected,parts)=member_type(&ty,field,builder.scope.source(),expr.span())?;
                 let origin=address::Origin{root:address::Root::Derived(borrow),base:address::Layout::of(&ty),layout:address::Layout::of(&selected),words:parts.iter().map(|part|ty.components[*part].1).collect(),positions:Default::default(),writable:true,initialized:vec![false;selected.components.len()].into()};
                 return Ok(Some((selected,proof.project(&parts,ty.components.len()),origin.normalize())));
             },
-            EffectExprKind::Element if place_root(&view.node(item.left.offset)).is_address() => {
-                let base = view.node(item.left.offset);
-                let index = view.node(item.right.offset);
+            SnapshotNeed::AddressElement => {
+                let base = view.node(source.query.offset);
+                let index = view.node(source.peer.offset);
                 let Some((ty,_,borrow))=unsafe { self.world.call(self.input_snapshot(&base,limit,access,element,ordinal)).await }?else{return Ok(None);};
                 let Some(selected)=ty.array.as_deref()else{return Ok(None);};
                 let known=unsafe { self.world.call(self.input_snapshot(&index,limit,Access::Value,element,ordinal)).await }?.and_then(|(ty,proof,_)|(ty==Ty::scalar(Scalar::U32)).then(||proof.known_value(&ty)).flatten()).map(|bits|bits[0]);
@@ -816,49 +2293,43 @@ impl<'b, 'w> Scope<'b, 'w> {
                 }
                 return Ok(Some((selected.clone(),bounds::Proof::default().with_external_borrows(selected),locations)));
             },
-            EffectExprKind::U32 => return Ok(Some((Ty::scalar(Scalar::U32), bounds::Proof::unsigned(item.value, item.value), view::Borrow::default()))),
-            EffectExprKind::Number => {
-                let(ty,value)=super::number(self.lexical.source(),expr.span(),view.text(item.text))?;
+            SnapshotNeed::Number => {
+                let(ty,value)=super::number(self.lexical.source(),expr.span(),view.text(source.text))?;
                 return Ok((ty==Ty::scalar(Scalar::U32)).then(||(ty,bounds::Proof::unsigned(value as u32,value as u32),view::Borrow::default())));
             },
-            EffectExprKind::Binary if matches!(item.operation, EffectOperator::And | EffectOperator::Or) => {
-                let a = view.node(item.left.offset);
-                let b = view.node(item.right.offset);
-                let condition=|value:Option<(Ty,bounds::Proof,view::Borrow)>|value.and_then(|(ty,proof,_)|(ty==Ty::scalar(Scalar::Bool)).then(||proof.component_condition(0).cloned()).flatten()).unwrap_or_default();
-                let left=condition(unsafe { self.world.call(self.input_snapshot(&a,limit,Access::Value,element,ordinal)).await }?);
-                let right=condition(unsafe { self.world.call(self.input_snapshot(&b,limit,Access::Value,element,ordinal)).await }?);
-                let condition=left.logical(right, item.operation == EffectOperator::Or);
-                return Ok((!condition.unconstrained()).then(||(Ty::scalar(Scalar::Bool),bounds::Proof::condition(condition),view::Borrow::default())));
+            SnapshotNeed::Boolean => {
+                fn predicate((ty,proof,_): &(Ty,bounds::Proof,view::Borrow)) -> Option<&bounds::Condition> {
+                    if *ty==Ty::scalar(Scalar::Bool) { proof.component_condition(0) } else { None }
+                }
+
+                let a = view.node(source.query.offset);
+                let b = view.node(source.peer.offset);
+                let left=unsafe { self.world.call(self.input_snapshot(&a,limit,Access::Value,element,ordinal)).await }?;
+                let right=unsafe { self.world.call(self.input_snapshot(&b,limit,Access::Value,element,ordinal)).await }?;
+                let condition=unsafe { write_boolean(left.as_ref().and_then(predicate),right.as_ref().and_then(predicate),source.value) };
+                return Ok(condition.into_condition().map(|condition|
+                    (Ty::scalar(Scalar::Bool),bounds::Proof::condition(condition),view::Borrow::default())));
             },
-            EffectExprKind::Binary if item.operation != EffectOperator::Other => {
-                let a = view.node(item.left.offset);
-                let b = view.node(item.right.offset);
+            SnapshotNeed::Comparison => {
+                let a = view.node(source.query.offset);
+                let b = view.node(source.peer.offset);
                 let(Some((left,a,_)),Some((right,b,_)))=(unsafe { self.world.call(self.input_snapshot(&a,limit,Access::Value,element,ordinal)).await }?,unsafe { self.world.call(self.input_snapshot(&b,limit,Access::Value,element,ordinal)).await }?)else{return Ok(None);};
                 if left!=Ty::scalar(Scalar::U32)||right!=left{return Ok(None);}
-                let operand=|proof:&bounds::Proof|proof.known_value(&left).map(|bits|bounds::Operand::Constant(Scalar::U32,bits[0])).or_else(||proof.known_identity(0).map(bounds::Operand::Value));
-                let(left,right)=(operand(&a),operand(&b));
-                let condition=match(item.operation,left,right){
-                    (EffectOperator::Below,left,right)=>bounds::Condition::index_below((left,&a),(right,&b),true),
-                    (EffectOperator::AtMost,left,right)=>bounds::Condition::index_below((left,&a),(right,&b),false),
-                    (EffectOperator::Above,left,right)=>bounds::Condition::index_below((right,&b),(left,&a),true),
-                    (EffectOperator::AtLeast,left,right)=>bounds::Condition::index_below((right,&b),(left,&a),false),
-                    (EffectOperator::Distinct,Some(left),Some(right))=>bounds::Condition::index_equal(left,right).negate(),
-                    (EffectOperator::Equal,Some(left),Some(right))=>bounds::Condition::index_equal(left,right),
-                    _=>bounds::Condition::default(),
-                };
+                let condition=source.comparison.condition((u32_operand(&a),&a),(u32_operand(&b),&b));
                 return Ok(Some((Ty::scalar(Scalar::Bool),bounds::Proof::condition(condition),view::Borrow::default())));
             },
-            _=>{},
+            SnapshotNeed::Literal => return Ok(Some((Ty::scalar(Scalar::Bool),
+                bounds::Proof::condition(bounds::Condition::constant(source.value != 0)), view::Borrow::default()))),
+            SnapshotNeed::Missing => return Ok(None),
+            SnapshotNeed::Place => {},
         }
-        let Some(name)=root_name(expr)else{
-            if item.kind == EffectExprKind::Bool {
-                return Ok(Some((Ty::scalar(Scalar::Bool), bounds::Proof::condition(bounds::Condition::constant(item.value != 0)), view::Borrow::default())));
-            }
-            return Ok(None);
+        let root = unsafe { snapshot_root(projection_source(expr), self.binding_table(limit)) };
+        let name = match root.kind {
+            SnapshotRootKind::Missing => return Ok(None),
+            SnapshotRootKind::Current | SnapshotRootKind::Element => unsafe { root.name.text() },
         };
-        if let Some(index)=self.bindings[..limit].iter().rposition(|(bound,_)|*bound==name) {
-            let Local::NamedElement(source)=&self.bindings[index].1 else{return Ok(None);};
-            if self.bindings[..index].iter().any(|(bound,_)|bound==source){return Ok(None);}
+        if matches!(root.kind, SnapshotRootKind::Element) {
+            let source = unsafe { root.element.text() };
             let Some((data,offset,element))=(match builder.env.get(source) {
                 Some(Binding::ApplicationData(data))=>Some((data,0,&data.ty)),
                 Some(Binding::DataReference(data))=>{let(offset,ty)=data.element_layout();Some((&data.data,offset,ty))},
@@ -878,7 +2349,7 @@ impl<'b, 'w> Scope<'b, 'w> {
         let Some(binding)=builder.env.get(name)else{return Ok(None);};
         let known_index=|index:&Expr| {
             if let ExprKind::Name(name)=index.kind()
-                &&(self.bindings[..limit].iter().any(|(bound,_)|*bound==name)||!matches!(builder.env.get(name),Some(Binding::Value(_)))) {return Ok(None);}
+                &&(self.has_binding(name,limit)||!matches!(builder.env.get(name),Some(Binding::Value(_)))) {return Ok(None);}
             if let Some(index)=builder.constant_index(index,&[])?{return Ok(Some(bounds::Operand::Constant(Scalar::U32,Bits::from(index))));}
             Ok(match index.kind(){ExprKind::Name(name)=>match builder.env.get(name){Some(Binding::Value(value))if value.ty==Ty::scalar(Scalar::U32)=>Some(bounds::Operand::of(value,0)),_=>None},_=>None})
         };
@@ -936,7 +2407,7 @@ impl<'b, 'w> Scope<'b, 'w> {
             let ty=unsafe { self.world.call(cooperative::parameter_type(self.world,&parameter,(&definition.source,&definition.module,&definition.imports,definition.function.kind()),builder.program.target)).await }?;
             if parameter.ty.dataset {
                 let descriptor=Builder::borrowed_dataset_parameter_type(parameter.access,definition.execution);
-                if let Some(name)=root_name(&arg) &&!self.bindings.iter().any(|(bound,_)|*bound==name) {
+                if let Some(name)=root_name(&arg) &&!self.has_binding(name,self.bindings.len()) {
                     if let Some((data,field,ty))=builder.written_application_data(&arg) {
                         let origin=application::dataset_origin(data,field,ty,false);
                         inputs.insert(ValueIdentity::Register(offset),{let mut component_proof=data.root.proof.clone();component_proof.set_view_borrow(0,origin.normalize());component_proof});
@@ -959,55 +2430,12 @@ impl<'b, 'w> Scope<'b, 'w> {
         Ok(inputs)
     }
 
-    async fn call_instance(&self,call:&Expr)->Result<Option<crate::generics::Instance>> {
-        let view = call.source_view();
-        let syntax = unsafe { effect_expression(call.signature_node()) };
-        if syntax.kind != EffectExprKind::Call || syntax.value == 2 {
-            return Ok(None);
-        }
-        let name = view.text(syntax.text);
-        let explicit = (syntax.types.present != 0).then(|| view.list(syntax.types.value));
-        if explicit.is_none() && (self.lexical.bindings().type_call(name).is_some()
-            || unsafe { self.world.call(self.named(name,call.span())).await }?.is_some())
-        {
-            return Ok(None);
-        }
-        let args = view.list(syntax.arguments);
-        let Some(key)=self.world.resolve(name,self.lexical.module(),self.lexical.imports(),true).unique()else{return Ok(None);};
-        let function=&self.world.functions[&key].function;
-        if function.c_abi()||function.kind()!=FunctionKind::Value||function.target()==Target::Gpu{return Ok(None);}
-        let actuals = unsafe { self.world.call(self.call_actuals(&args, self.bindings.len())).await }?;
-        let explicit=match explicit.as_ref() {
-            Some(arguments)=>Some(unsafe { self.world.call(self.lexical.bindings().arguments(self.world,arguments,
-                (self.lexical.source(),self.lexical.module(),self.lexical.imports()),call.span())).await }?),
-            None=>None,
-        };
-        unsafe { self.world.call(generics::specialize(self.world,&key,&actuals,explicit.as_deref(),
-            (self.lexical.source(),self.lexical.module(),self.lexical.imports()),call.span())).await }.map(Some)
-    }
-    async fn factory_instance(&self,factory:&Expr)->Result<Option<crate::generics::Instance>> {
-        let(name,explicit)=match factory.kind() {
-            ExprKind::Name(name)=>(name,None),
-            ExprKind::FunctionRef(name,types)=>(name,Some(types)),
-            _=>return Ok(None),
-        };
-        let Some(key)=self.world.resolve(name,self.lexical.module(),self.lexical.imports(),true).unique()else{return Ok(None);};
-        let actual=generics::Actual{ty:Some(std::borrow::Cow::Owned(Ty::scalar(Scalar::U32))),count:None};
-        let explicit=match explicit.as_ref() {
-            Some(arguments)=>Some(unsafe { self.world.call(self.lexical.bindings().arguments(self.world,arguments,
-                (self.lexical.source(),self.lexical.module(),self.lexical.imports()),factory.span())).await }?),
-            None=>None,
-        };
-        unsafe { self.world.call(generics::specialize(self.world,&key,&[actual],explicit.as_deref(),
-            (self.lexical.source(),self.lexical.module(),self.lexical.imports()),factory.span())).await }.map(Some)
-    }
-
 }
 async fn expression_writes(builder: &Builder<'_>, expr: &Expr, writes: &mut dyn WriteSink) -> Result<()> {
-    unsafe { builder.world.call(Scope::current(builder).writes_expression(expr,writes,None,Access::Value)).await }.map(|_| ())
+    unsafe { builder.world.call(Scope::current(builder,expr.source_view()).writes_expression(expr,writes,None,Access::Value,None)).await }.map(|_| ())
 }
 async fn statement_writes(builder: &Builder<'_>, code: &Block, writes: &mut dyn WriteSink) -> Result<()> {
-    unsafe { builder.world.call(Scope::current(builder).writes_statements(code, code, writes)).await }
+    unsafe { builder.world.call(Scope::current(builder,code.source_view()).writes_statements(code, code, writes, None)).await }
 }
 pub(super) async fn value_writes(builder: &Builder<'_>, body: &Block) -> Result<Vec<Expr>> {
     let mut values = Vec::new();
@@ -1056,30 +2484,32 @@ impl BindingUses {
 
 pub(super) async fn collect_binding_uses(world: &World, lexical: &LexicalScope, code: &Block) -> Result<BindingUses> {
     let uses = std::cell::RefCell::new(BindingUses::default());
-    unsafe { world.call(Scope::declared(world, lexical, &uses).writes_statements(code, code, &mut async |usage: Write| {
+    unsafe { world.call(Scope::declared(world, lexical, &uses, code).writes_statements(code, code, &mut async |usage: Write| {
         uses.borrow_mut().record(usage);
         Ok(())
-    })).await }?;
+    }, None)).await }?;
     Ok(uses.into_inner())
 }
 
 pub(super) async fn collect_parallel_binding_uses(
-    world: &World, lexical: &LexicalScope, name: &str, domain: &ParallelDomain, body: &Block,
+    world: &World, lexical: &LexicalScope, statement: &Stmt, domain: &ParallelDomain, body: &Block,
 ) -> Result<BindingUses> {
     let uses = std::cell::RefCell::new(BindingUses::default());
-    let mut scope = Scope::declared(world, lexical, &uses);
+    let mut scope = Scope::declared(world, lexical, &uses, body);
     let mut collect = async |usage: Write| {
         uses.borrow_mut().record(usage);
         Ok(())
     };
     if let Some(count) = domain.count() {
-        unsafe { world.call(scope.writes_expression(&count, &mut collect, None, Access::Value)).await }?;
+        unsafe { world.call(scope.writes_expression(&count, &mut collect, None, Access::Value, None)).await }?;
     }
     if let Some(selection) = domain.selection() {
-        unsafe { world.call(scope.writes_expression(&selection, &mut collect, None, Access::Value)).await }?;
+        unsafe { world.call(scope.writes_expression(&selection, &mut collect, None, Access::Value, None)).await }?;
     }
-    scope.bindings.push((name.into(), Local::NamedElement(domain.dataset().into())));
-    unsafe { world.call(scope.writes_statements(body, body, &mut collect)).await }?;
+    let source = unsafe { source_statement_step(SourceValueCursor { phase: 0 }, statement.signature_node(),
+        SourceStatementFacts { present: 0, entry: 0 }) };
+    unsafe { parallel_effect_binding(&mut scope.bindings, domain.signature_node(), source.name) };
+    unsafe { world.call(scope.writes_statements(body, body, &mut collect, None)).await }?;
     Ok(uses.into_inner())
 }
 
@@ -1156,9 +2586,13 @@ enum NumericProofAction { None, Left, Right, Join, Retain, Shift, Reflect }
 #[repr(C)]
 struct NumericCombination { effect: NumericTransfer, proof: NumericProofAction }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct NumericRange { lower: u32, upper: u32 }
+
+impl NumericRange {
+    const FULL: Self = Self { lower: 0, upper: u32::MAX };
+}
 
 impl From<&bounds::Proof> for NumericRange {
     fn from(proof: &bounds::Proof) -> Self {
@@ -1181,10 +2615,7 @@ struct NumericRetention { flags: u32, proof: NumericProofAction }
 struct NumericBounds { ranges: NumericRanges, retention: NumericRetention }
 
 #[repr(u32)]
-enum NumericLimitUse { Repeat, Write }
-
-#[repr(C)]
-struct NumericWriteRange { present: u32, body: NumericRange }
+enum NumericLimitUse { Repeat }
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
@@ -1193,12 +2624,12 @@ enum NumericTruth { Absent, Conditional, False, True }
 
 #[derive(Default)]
 #[repr(C)]
-struct NumericPathCursor { index: u64, arm: u64, phase: u32 }
+struct NumericPathCursor { index: u64, arm: u64, phase: u32, child_binding: u32 }
 
 #[allow(dead_code)]
 #[repr(u32)]
 enum NumericPathAction {
-    Next, Stop, Expression, Target, Assignment, Declare, Let, Condition,
+    Next, Stop, Expression, Target, Assignment, Condition,
     Yes, No, Arm, Reenter, Nested, NestedPoint, ObserveLoop, Finish,
 }
 
@@ -1209,10 +2640,7 @@ struct NumericPathStep {
     statement: StmtRef,
     value: ExprRef,
     body: Slice,
-    binding: Optional<Text>,
-    variant: Text,
-    annotation: Optional<TypeRef>,
-    local: u32,
+    observe: u32,
 }
 
 #[allow(dead_code)]
@@ -1239,8 +2667,6 @@ unsafe extern "C" {
     fn numeric_loop_limit(limit: NumericIterations, effect: NumericTransfer, input: NumericRange, guard: NumericRange, consumer: NumericLimitUse) -> NumericIterations;
     #[link_name = "bootstrap.source_writes::numeric_loop_bounds"]
     fn numeric_loop_bounds(effect: NumericTransfer, input: NumericRange, guard: NumericRange, limit: NumericIterations) -> NumericBounds;
-    #[link_name = "bootstrap.source_writes::numeric_write_range"]
-    fn numeric_write_range(effect: NumericTransfer, input: NumericRange, limit: NumericIterations) -> NumericWriteRange;
     #[link_name = "bootstrap.source_writes::numeric_contains_expression"]
     fn numeric_contains_expression(root: SignatureNode, selected: SignatureNode) -> bool;
     #[link_name = "bootstrap.source_writes::numeric_contains_statement"]
@@ -1249,7 +2675,8 @@ unsafe extern "C" {
     fn numeric_loop_control(storage: StorageView, body: Slice, seek: u32) -> bool;
     #[link_name = "bootstrap.source_writes::numeric_path_step"]
     fn numeric_path_step(storage: StorageView, block: Slice, cursor: NumericPathCursor, truth: NumericTruth,
-        reaches: u32, point: Optional<SignatureNode>) -> NumericPathStep;
+        reaches: u32, point: Optional<SignatureNode>, locals: &mut LoopStorage<StatementBinding>,
+        outer: usize) -> NumericPathStep;
     #[link_name = "bootstrap.source_writes::numeric_rhs_step"]
     fn numeric_rhs_step(source: SignatureNode, phase: u32, accepted: u32, length: u32, same_name: u32) -> NumericRhsStep;
 }
@@ -1320,36 +2747,31 @@ impl NumericEffect {
         Self::combine(Some(self), Some(other), combined).unwrap()
     }
 
-    fn nested_order(effect: Option<&Self>, guard: &bounds::Proof) -> Self {
+    fn nested_order(effect: Option<&Self>, guard: NumericRange) -> Self {
         let transfer = transfer_path(effect);
         let assigned = match effect { Some(Self::Assign(proof)) => proof.into(), _ => NumericRange::default() };
-        Self::Transfer(unsafe { numeric_nested_order(transfer, guard.into(), assigned) })
+        Self::Transfer(unsafe { numeric_nested_order(transfer, guard, assigned) })
     }
 }
 
 impl NumericIterations {
-    fn include(&mut self, effect: Option<&NumericEffect>, input: &bounds::Proof, guard: &bounds::Proof, consumer: NumericLimitUse) {
-        *self = unsafe { numeric_loop_limit(*self, transfer_path(effect), input.into(), guard.into(), consumer) };
+    fn include(&mut self, effect: Option<&NumericEffect>, input: &bounds::Proof, guard: NumericRange, consumer: NumericLimitUse) {
+        *self = unsafe { numeric_loop_limit(*self, transfer_path(effect), input.into(), guard, consumer) };
     }
 
     fn is_zero(self) -> bool {
         self.present != 0 && self.count == 0
-    }
-
-    fn write_range(self, effect: Option<&NumericEffect>, input: &bounds::Proof) -> Option<(u32, u32)> {
-        let result = unsafe { numeric_write_range(transfer_path(effect), input.into(), self) };
-        (result.present != 0).then_some((result.body.lower, result.body.upper))
     }
 }
 
 fn retain_numeric_bounds(
     effect: Option<&NumericEffect>,
     proof: &mut bounds::Proof,
-    guard: &bounds::Proof,
+    guard: NumericRange,
     iterations: NumericIterations,
 ) -> (Option<((u32, u32), (u32, u32))>, bool, bool) {
     let transfer = transfer_path(effect);
-    let result = unsafe { numeric_loop_bounds(transfer, (&*proof).into(), guard.into(), iterations) };
+    let result = unsafe { numeric_loop_bounds(transfer, (&*proof).into(), guard, iterations) };
     match result.retention.proof {
         NumericProofAction::Join => proof.join(match effect {
             Some(NumericEffect::Assign(assigned)) => assigned,
@@ -1554,7 +2976,7 @@ impl Builder<'_> {
     }
     async fn numeric_expression_effect(&self, expr: &Expr, name: &str, target: &LoopPlace, writes: &[Write]) -> Result<NumericEffect> {
         for write in writes.iter().filter(|write|match write {
-            Write::External{call,..}|Write::Memory{call,..}|Write::Generator(call)=>contains_expression(expr,call),
+            Write::External{call,..}|Write::Memory{call,..}|Write::Generator(FactoryWrite { source: call, .. })=>contains_expression(expr,call),
             Write::Position{call,..}=>call.as_ref().is_some_and(|call|contains_expression(expr,call)),
             Write::Move{..}=>false,
         }) {
@@ -1599,7 +3021,7 @@ impl Builder<'_> {
         let projection = match target {
             LoopPlace::Length => {
                 if !matches!(lhs.kind(), ExprKind::Name(bound) if bound == name)
-                    || scope.bindings.iter().any(|(bound, _)| bound == name) {
+                    || scope.has_binding(name,scope.bindings.len()) {
                     return Ok(NumericEffect::preserve());
                 }
                 None
@@ -1623,7 +3045,7 @@ impl Builder<'_> {
             }
             LoopPlace::Element(expected, component) => {
                 let written = Write::Position { place: lhs.clone(), call: None, contents: false,
-                    iterator: None, when: None, local_value: false };
+                    iterator: None, when: WriteCondition::default(), local_value: false };
                 if !unsafe { self.world.call(self.numeric_write(&written, name, target, writes)).await }? {
                     return Ok(NumericEffect::preserve());
                 }
@@ -1687,7 +3109,7 @@ impl Builder<'_> {
                         && scope.world.resolve("resize", scope.lexical.module(), scope.lexical.imports(), true).is_missing();
                 }
                 NumericRhsAction::Length => {
-                    if matches!(value.kind(), ExprKind::Name(source) if scope.bindings.iter().any(|(bound, _)| bound == source)) {
+                    if matches!(value.kind(), ExprKind::Name(source) if scope.has_binding(source,scope.bindings.len())) {
                         return Ok(NumericEffect::unknown());
                     }
                     return unsafe { self.world.call(self.numeric_assigned_value(&value, writes, absolute)).await };
@@ -1716,12 +3138,11 @@ impl Builder<'_> {
         let mut nested = None;
         loop {
             let step = unsafe { numeric_path_step(storage, body.source_slice(), cursor, truth,
-                u32::from(next.is_some()), selected) };
+                u32::from(next.is_some()), selected, &mut scope.bindings, outer) };
             cursor = step.cursor;
             let statement = || -> Stmt { view.node(step.statement.offset) };
             let child = || view.node(step.value.offset);
             let block = || view.list(step.body);
-            let text = |value| view.text(value).to_owned();
             match step.action {
                 NumericPathAction::Next => {
                     if let Some(joined) = branches.take() {
@@ -1749,28 +3170,23 @@ impl Builder<'_> {
                             *observed = join_numeric_paths(observed.take(), next.clone());
                         }
                     } else {
-                        if step.local == 1 && effect.zero_delta()
+                        if step.observe == 1 && effect.zero_delta()
                             && point.is_some_and(|point|contains_expression(&expr, point)) {
                             *observed = join_numeric_paths(observed.take(), next.clone());
                         }
                         next = next.map(|next| next.then(effect));
-                        if step.local == 2 { branches = Some(None); }
+                        if step.observe == 2 { branches = Some(None); }
                     }
                 }
                 NumericPathAction::Assignment => {
                     let effect = unsafe { self.world.call(self.numeric_assignment_effect(&statement(), name, target, writes, absolute, scope)).await }?;
                     next = next.map(|next| next.then(effect));
                 }
-                NumericPathAction::Declare => scope.bindings.push((text(step.binding.value),
-                    Local::Typed(view.node(step.annotation.value.offset)))),
-                NumericPathAction::Let => scope.bindings.push((text(step.binding.value), Local::Initialized(
-                    (step.annotation.present != 0).then(|| view.node(step.annotation.value.offset)),
-                    child(), body.slice(cursor.index as usize + 1..)))),
                 NumericPathAction::Condition => {
                     condition = unsafe { self.world.call(scope.writes_expression(&child(),
                         &mut async |_: Write| Ok(()), match target {
                             LoopPlace::Element(target, _) => Some((target, path)), _ => None,
-                        }, Access::Value)).await }?.unwrap_or_default();
+                        }, Access::Value, None)).await }?.into_condition().unwrap_or_default();
                     truth = match condition.truth_in(path) {
                         Some(false) => NumericTruth::False,
                         Some(true) => NumericTruth::True,
@@ -1779,9 +3195,6 @@ impl Builder<'_> {
                     branches = Some(None);
                 }
                 NumericPathAction::Yes | NumericPathAction::No | NumericPathAction::Arm => {
-                    if step.binding.present != 0 {
-                        scope.bindings.push((text(step.binding.value), Local::Payload(child(), text(step.variant))));
-                    }
                     let branch_path;
                     let path = match step.action {
                         NumericPathAction::Yes | NumericPathAction::No => {
@@ -1792,7 +3205,6 @@ impl Builder<'_> {
                     };
                     let branch = unsafe { self.world.call(self.numeric_loop_paths(&block(), next.clone(),
                         continues, name, target, writes, absolute, scope, path, point, observed)).await }?;
-                    if step.binding.present != 0 { scope.bindings.pop(); }
                     branches = Some(join_numeric_paths(branches.take().unwrap(), branch));
                 }
                 NumericPathAction::Reenter => {
@@ -1803,7 +3215,7 @@ impl Builder<'_> {
                     let statement = statement();
                     let mut changed = false;
                     for write in writes.iter().filter(|write| contains_statement(&statement, match write {
-                        Write::External { call, .. } | Write::Memory { call, .. } | Write::Generator(call) => call,
+                        Write::External { call, .. } | Write::Memory { call, .. } | Write::Generator(FactoryWrite { source: call, .. }) => call,
                         Write::Position { call, place, .. } => call.as_ref().unwrap_or(place),
                         Write::Move { place, .. } => place,
                     })) {
@@ -1814,48 +3226,32 @@ impl Builder<'_> {
                     }
                     if !changed {
                         nested = Some(NumericEffect::preserve());
-                    } else if step.local != 0 {
+                    } else if step.observe != 0 {
                         let condition = child();
                         let body = block();
                         nested = Some(NumericEffect::unknown());
                         if unsafe { self.world.call(scope.named(name, condition.span())).await }? == Some(Ty::scalar(Scalar::U32))
                             && !has_numeric_loop_control(&body, false) && !has_numeric_loop_control(&body, true)
                             && unsafe { self.world.call(self.numeric_expression_effect(&condition, name, target, writes)).await }?.is_identity() {
-                            let guard = unsafe { self.world.call(scope.input_snapshot(&condition, scope.bindings.len(),
-                                Access::Value, None, Some(name))).await }?
-                                .and_then(|(_, proof, _)| proof.component_condition(0).cloned())
-                                .map(|condition| bounds::scoped_proof(&Ty::scalar(Scalar::U32),
-                                    bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)),
-                                    &condition.assume(&bounds::Clause::default(), true), &BTreeMap::new())).unwrap_or_default();
-                            let mut nested_scope = Scope { bindings: scope.bindings.clone(), writes: scope.writes, ..Scope::current(self) };
+                            let guard = unsafe { self.world.call(scope.ordinal_range(&condition, scope.bindings.len(), name)).await }?;
+                            let mut nested_scope = scope.fork_bindings(scope.bindings.len());
                             let mut reentries = None;
                             let effect = unsafe { self.world.call(self.numeric_loop_paths(&body, Some(NumericEffect::preserve()),
                                 &mut reentries, name, target, writes, absolute, &mut nested_scope, path, None,
                                 &mut None)).await }?;
                             let joined = join_numeric_paths(effect, reentries);
-                            nested = Some(NumericEffect::nested_order(joined.as_ref(), &guard));
+                            nested = Some(NumericEffect::nested_order(joined.as_ref(), guard));
                         }
                     } else {
                         nested = Some(NumericEffect::unknown());
                     }
                 }
                 NumericPathAction::NestedPoint => {
-                    if step.binding.present != 0 {
-                        let local = match step.local {
-                            1 => Local::Range,
-                            2 => Local::Element(child()),
-                            3 => Local::NamedElement(text(step.variant)),
-                            _ => unreachable!(),
-                        };
-                        scope.bindings.push((text(step.binding.value), local));
-                    }
                     unsafe { self.world.call(self.numeric_loop_paths(&block(), next.clone().map(|next| next.then(nested.clone().unwrap())),
                         &mut None, name, target, writes, absolute, scope, path, point, observed)).await }?;
-                    if step.binding.present != 0 { scope.bindings.pop(); }
                 }
             }
         }
-        scope.bindings.truncate(outer);
         Ok(next)
     }
     async fn prepare_loop_scalar_headers(&mut self,condition:&Expr,body:&Block,writes:&[Write],effect:&LoopWrites)->Result<Vec<(String,(u32,u32))>> {
@@ -1870,21 +3266,23 @@ impl Builder<'_> {
             let target=LoopPlace::Stored(owner,0);let mut changed=false;
             for write in writes{if unsafe { self.world.call(self.numeric_write(write,&name,&target,writes)).await }?{changed=true;break;}}
             if !changed{continue;}
-            let mut scope=Scope::current(self);scope.writes=Some(effect);
+            let mut scope=Scope::current(self,body.source_view());scope.writes=Some(effect);
             let pure=unsafe { self.world.call(self.numeric_expression_effect(condition,&name,&target,writes)).await }?.is_identity();
-            let guard=if pure {unsafe { self.world.call(scope.input_snapshot(condition,0,Access::Value,None,Some(&name))).await }?
-                .and_then(|(_,proof,_)|proof.component_condition(0).cloned())
-                .map(|condition|bounds::scoped_proof(&Ty::scalar(Scalar::U32),bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)),&condition.assume(&bounds::Clause::default(),true),&BTreeMap::new())).unwrap_or_default()}else{bounds::Proof::default()};
+            let guard=if pure {
+                unsafe { self.world.call(scope.ordinal_range(condition, 0, &name)).await }?
+            } else {
+                NumericRange::FULL
+            };
             let mut continues=None;
             let next=if pure{unsafe { self.world.call(self.numeric_loop_paths(body,Some(NumericEffect::preserve()),&mut continues,&name,&target,writes,!has_numeric_loop_control(body,true),&mut scope,&bounds::Clause::default(),None,&mut None)).await }?}else{Some(NumericEffect::unknown())};
             let transfer = join_numeric_paths(next, continues);
-            iterations.include(transfer.as_ref(), &input, &guard, NumericLimitUse::Repeat);
+            iterations.include(transfer.as_ref(), &input, guard, NumericLimitUse::Repeat);
             retained.push((name, input, guard, transfer));
         }
         let mut body_bounds=Vec::new();
         for(name,mut input,guard,transfer)in retained {
             let identity=transfer.as_ref().is_none_or(NumericEffect::is_identity);
-            let (bounded, lower, upper) = retain_numeric_bounds(transfer.as_ref(), &mut input, &guard, iterations);
+            let (bounded, lower, upper) = retain_numeric_bounds(transfer.as_ref(), &mut input, guard, iterations);
             if let Some(Binding::Owned(owner))=self.env.get_mut(&name) {
             owner.uniform=false;
             if !identity {
@@ -1956,14 +3354,15 @@ impl Builder<'_> {
             }
             let Some(guard)=guard else{continue;};
             if let Some(identity)=input.known_identity(0){let mut domains=input.domains(0).into_owned();domains.insert(IndexDomain::Upper(identity,0));input=input.with_domains(domains);}
-            let mut scope=Scope::current(self);scope.writes=Some(&self.loop_contexts.last().unwrap().writes);
+            let mut scope=Scope::current(self,body.source_view());scope.writes=Some(&self.loop_contexts.last().unwrap().writes);
             let mut continues=None;let next=unsafe { self.world.call(self.numeric_loop_paths(body,Some(NumericEffect::preserve()),&mut continues,&name,&target,&writes,!has_numeric_loop_control(body,true),&mut scope,&bounds::Clause::default(),None,&mut None)).await }?;
             let transfer = join_numeric_paths(next, continues);
-            iterations.include(transfer.as_ref(), &input, &guard, NumericLimitUse::Repeat);
+            let guard = NumericRange::from(&guard);
+            iterations.include(transfer.as_ref(), &input, guard, NumericLimitUse::Repeat);
             retained.push((name, target, input, guard, transfer));
         }
         for(name,target,mut proof,guard,effect)in retained {
-            let (bounded, lower, upper) = retain_numeric_bounds(effect.as_ref(), &mut proof, &guard, iterations);
+            let (bounded, lower, upper) = retain_numeric_bounds(effect.as_ref(), &mut proof, guard, iterations);
             if !lower&&!upper&&bounded.is_none(){continue;}
             if let LoopPlace::Element(target,component)=target {
                 if target.index.is_none(){continue;}
@@ -2019,7 +3418,7 @@ impl Builder<'_> {
                 if !unsafe { self.world.call(self.numeric_expression_effect(condition,name,&target,writes)).await }?.zero_delta(){continue;}
             }
             let point=point.take();let point=point.as_ref().unwrap_or(place);
-            let mut scope=Scope::current(self);scope.writes=Some(&context.writes);let mut observed=None;
+            let mut scope=Scope::current(self,body.source_view());scope.writes=Some(&context.writes);let mut observed=None;
             let point_writes=if context.control_source.cursor.is_some(){&[][..]}else{writes};
             unsafe { self.world.call(self.numeric_loop_paths(body,Some(NumericEffect::preserve()),&mut None,name,&target,point_writes,false,&mut scope,&bounds::Clause::default(),Some(point),&mut observed)).await }?;
             if !observed.as_ref().is_some_and(NumericEffect::is_identity){continue;}

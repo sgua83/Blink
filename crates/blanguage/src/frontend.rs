@@ -805,11 +805,7 @@ impl Compiler {
             let imports = &Imports::syntax(&world.modules[&module].interface, None, false);
             let bindings=Arc::new(generics::Bindings::default());
             let name=unsafe { world.run(bindings.type_name(&world,&name,(&source,&module,imports),span)) }?;
-            let value = unsafe { world.run(world.ty(&name, &source, span, &module, imports)) }?;
-            if name.dataset {
-                let count = unsafe { world.run(world.shape(&name.count, &source, span, &module, imports)) }?;
-                Ok(ir::Ty::owned_dataset((value).syntax(), count))
-            } else { Ok(value) }
+            unsafe { world.run(world.declared_value(&name, (&source, &module, imports), span)) }
         })
     }
     /// Returns the root name, selected byte offset and layout JSON while the source World is alive.
@@ -822,10 +818,7 @@ impl Compiler {
             let imports = &Imports::syntax(&world.modules[&module].interface, None, false);
             let bindings=Arc::new(generics::Bindings::default());
             let name=unsafe { world.run(bindings.type_name(&world,&name,(&source,&module,imports),span)) }?;
-            let value = unsafe { world.run(world.ty(&name, &source, span, &module, imports)) }?;
-            let value = if name.dataset {
-                ir::Ty::owned_dataset(value.syntax(), unsafe { world.run(world.shape(&name.count, &source, span, &module, imports)) }?)
-            } else { value };
+            let value = unsafe { world.run(world.declared_value(&name, (&source, &module, imports), span)) }?;
             let (offset, selected) = if let Some(field) = field {
                 value.field(field).ok_or_else(|| Diagnostic { source: source.clone(), span, code: "B141",
                     message: format!("类型 {} 没有可定位的静态字段路径 {field}", value.name) })?
@@ -1768,6 +1761,17 @@ impl World {
         let ty = unsafe { self.call(self.ty_inner(name, source, span, module, imports, &mut ActiveTypes::default())) .await }?;
         unsafe { self.call(self.validate_type_references(&ty, source, span, module, imports, &mut ActiveTypes::default())).await }?;
         Ok(ty)
+    }
+    pub(crate) async fn declared_value(
+        &self, name: &TypeName, (source, module, imports): (&Source, &str, &Imports), span: Span,
+    ) -> Result<ir::Ty> {
+        let value = unsafe { self.call(self.ty(name, source, span, module, imports)).await }?;
+        if name.dataset {
+            let count = unsafe { self.call(self.shape(&name.count, source, span, module, imports)).await }?;
+            Ok(ir::Ty::owned_dataset(value.syntax(), count))
+        } else {
+            Ok(value)
+        }
     }
     pub(crate) async fn ty_inner(
         &self,

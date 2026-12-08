@@ -3,85 +3,135 @@ import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.c_function;
 import bootstrap.integer_ranges;
+import bootstrap.names;
 import bootstrap.ordered_tree;
+import bootstrap.ownership_projection;
+import bootstrap.condition_evaluation;
+import bootstrap.source_call;
+import bootstrap.generic_bindings;
+import bootstrap.numeric_literal;
 
 enum WritePath:u32 { Direct=0; WhenTrue=1; WhenFalse=2; Unknown=3; TrueMoves=4; FalseMoves=5; Range=6; Elements=7; Loop=8; };
 enum Truth:u32 { Absent=0; Conditional=1; False=2; True=3; };
 enum Capture:u32 { Discard=0; Control=1; Right=2; };
-enum ExpressionAction:u32 { Finish=0; Visit=1; Bool=2; NameEligible=3; Name=4; Comparison=5; Negate=6; And=7; Or=8; Call=9; Resource=10; Move=11; };
+enum ExpressionAction:u32 { Finish=0; Visit=1; Name=2; Comparison=3; Call=4; Resource=5; Move=6; };
+struct ExpressionCursor {
+    u32 phase; u64 argument; Capture capture;
+    EvaluatedCondition control; EvaluatedCondition right;
+};
 struct ExpressionStep {
-    u32 phase;
     ExpressionAction action;
-    u64 next_argument;
     ExprRef child;
     Access access;
     WritePath path;
-    Capture capture;
-    bootstrap.ast_storage::Text name;
+    EvaluatedCondition condition;
 };
-extern "C" ExpressionStep expression_step(SignatureNode source, u32 phase, u64 argument,
-    Access access, u32 current, u32 loop_scope, Truth truth, u32 fact) on cpu;
+struct ExpressionBindings { address uses; cfn<u32,address,NameBytes> ensures memory(read) mutable_name; };
+enum SnapshotNeed:u32 {
+    Place=0; Value=1; Ordinal=2; Initializer=3; DatasetLength=4; AddressOf=5; Position=6;
+    AddressMember=7; AddressElement=8; Number=9; Boolean=10; Comparison=11; Literal=12; Missing=13;
+};
+enum WriteComparisonKind:u32 { Ordered=0; Equality=1; };
+struct WriteComparison { WriteComparisonKind kind; u32 reverse; u32 strict; u32 negate; };
+struct SnapshotSource {
+    SnapshotNeed need;
+    u32 value;
+    usize limit;
+    ExprRef query;
+    ExprRef peer;
+    bootstrap.ast_storage::Text text;
+    Slice types;
+    WriteComparison comparison;
+};
+extern "C" SnapshotSource snapshot_source(SignatureNode source,EffectBindingTable locals,BindingView bindings,
+    NameBytes ordinal,ExpressionBindings uses) on cpu requires nonzero(uses.mutable_name);
+enum SnapshotRootKind:u32 { Missing=0; Current=1; Element=2; };
+struct SnapshotRoot { SnapshotRootKind kind; NameBytes name; NameBytes element; };
+extern "C" SnapshotRoot snapshot_root(bootstrap.ownership_projection::Source source,EffectBindingTable locals) on cpu;
+extern "C" EvaluatedCondition write_boolean(address left,address right,u32 any) on cpu;
+extern "C" ExpressionStep expression_step(SignatureNode source,inout ExpressionCursor cursor,
+    Access access,ExpressionBindings bindings,u32 loop_scope,EvaluatedCondition previous,u32 fact)
+    on cpu requires nonzero(bindings.mutable_name);
+extern "C" void release_write_condition(read EvaluatedCondition value) on cpu;
+extern "C" void restrict_write_position(inout EvaluatedCondition previous,EvaluatedCondition condition) on cpu;
+extern "C" void restrict_write_path(WritePath path,inout EvaluatedCondition previous,address predicate) on cpu;
 
-enum StatementAction:u32 { Finish=0; Expression=1; Block=2; Declare=3; Let=4; Element=5; MemoryQuery=6; Memory=7; Position=8; WhileBounds=9; Drain=10; RangeBounds=11; BindRange=12; BindElement=13; BindParallel=14; BindArm=15; Unbind=16; };
-struct StatementCursor { u64 index; u64 arm; u32 phase; };
+enum StatementAction:u32 { Finish=0; Expression=1; Block=2; MemoryQuery=3; Memory=4; Position=5; WhileBounds=6; Drain=7; Range=8; };
+enum StatementFeedback:u32 { Discard=0; Branch=1; Range=2; Routed=3; };
+struct StatementCursor {
+    u64 index; u64 arm; u32 phase; StatementFeedback feedback;
+    EvaluatedCondition condition; EvaluatedCondition range;
+};
 struct StatementStep {
-    StatementCursor cursor;
     StatementAction action;
     WritePath path;
     Access access;
     ExprRef value;
-    Optional<ExprRef> end;
     Slice body;
     bootstrap.ast_storage::Text name;
-    bootstrap.ast_storage::Text variant;
-    Optional<TypeRef> annotation;
     u32 local;
+    WriteComparison comparison;
 };
-extern "C" StatementStep statement_step(StorageView storage, Slice body, StatementCursor cursor,
-    u32 current, Truth truth, u32 present) on cpu;
+struct LoopStorage { address data; usize count; usize capacity; };
+struct DeferredWrites { LoopStorage storage; usize next; };
+extern "C" address append_deferred_write(inout DeferredWrites writes,usize width) on cpu requires nonzero(width);
+extern "C" address take_deferred_write(inout DeferredWrites writes,usize width) on cpu;
+extern "C" void drop_deferred_writes(inout DeferredWrites writes,usize width,cfn<void,address> release) on cpu
+    requires nonzero(release);
+extern "C" void parallel_effect_binding(inout LoopStorage rows,SignatureNode domain,bootstrap.ast_storage::Text name) on cpu;
+extern "C" LoopStorage copy_effect_bindings(EffectBindingTable table) on cpu;
+extern "C" StatementStep statement_step(StorageView storage,Slice body,inout StatementCursor cursor,
+    u32 current,EvaluatedCondition previous,u32 present,inout LoopStorage locals,usize outer) on cpu;
 
-enum CallForm:u32 { Named=0; Specialized=1; Cooperative=2; Indirect=3; };
-struct CallSyntax { CallForm form; bootstrap.ast_storage::Text name; Slice arguments; ExprRef callee; };
-extern "C" CallSyntax call_syntax(SignatureNode source) on cpu;
-enum CallResolution:u32 { Missing=0; Unique=1; Ambiguous=2; };
 enum CallAction:u32 {
-    Finish=0; BoundType=1; Local=2; Target=3; Function=4; BadSignature=5; Declared=6; Instance=7;
-    MemoryContract=8; ReadOnly=9; Parameter=10; Contents=11; Position=12; External=13; Visit=14;
-    Worker=15; LengthNumber=16; LengthName=17; Factory=18; FactoryEffects=19; Generator=20;
-    BuiltinType=21; RecordType=22; ReadPlace=23;
+    Finish=0; Local=1; Target=2; BadSignature=3; Instance=4;
+    ReadOnly=5; Contents=6; Position=7; External=8; Visit=9;
+    LengthProblem=10; Factory=11; FactoryEffects=12; Generator=13; ReadPlace=14;
 };
-struct CallCursor { u64 index; u64 parameter; u32 phase; u32 signature; Access default_access; };
-struct CallFacts {
-    u32 current;
-    u32 bound_type;
-    u32 builtin_type;
-    u32 record;
-    u32 typed;
-    u32 function;
-    u64 parameter_count;
-    Access parameter_access;
-    CallResolution resolution;
+struct IndirectSignature { address function; u64 parameters; u32 typed; u32 writes_memory; };
+struct EffectCallHost {
+    address context;
+    EffectDeclarationHost names;
+    BindingView bindings;
+    cfn<Access,address,u64> ensures memory(read) parameter;
+    EffectBindingTable locals;
+    ExpressionBindings uses;
+    address current;
+    cfn<u32,address,NameBytes> ensures memory(read) empty_extent;
+};
+enum WriteCallForm:u32 { Named=0; Specialized=1; Cooperative=2; Indirect=3; };
+struct WriteCallSource {
+    WriteCallForm form;
+    bootstrap.ast_storage::Text text;
+    Optional<Slice> types;
+    Slice arguments;
+    ExprRef callee;
+};
+struct CallCursor {
+    u64 index; u64 parameter; u32 phase; u32 signature; Access default_access;
     SignatureNode declaration;
-    u32 known_memory_write;
+    WriteCallSource syntax;
     u32 instantiated;
     u32 read_only;
-    u32 contents;
-    u32 empty;
-    u32 initialized_length;
-    SignatureNode length;
-    u32 factory_owns;
 };
 struct CallStep {
-    CallCursor cursor;
     CallAction action;
     ExprRef value;
-    bootstrap.ast_storage::Text worker;
+    NameBytes name;
+    Span span;
+    Literal literal;
+    Optional<Slice> types;
+    Slice arguments;
     Access access;
-    u64 parameter;
     u32 contents;
     u32 local;
 };
-extern "C" CallStep call_step(SignatureNode source, CallSyntax call, CallCursor cursor, CallFacts facts) on cpu;
+extern "C" u32 can_close_factory_effect(SignatureNode declaration) on cpu;
+extern "C" CallCursor start_call(SignatureNode source) on cpu;
+extern "C" CallStep call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
+    IndirectSignature signature, EffectCallHost host) on cpu
+    requires nonzero(host.names.declared_type) requires nonzero(host.names.function)
+    requires nonzero(host.parameter) requires nonzero(host.uses.mutable_name) requires nonzero(host.empty_extent);
 
 enum NumericKind:u32 { Missing=0; Unknown=1; Ordered=2; Assign=3; Reflect=4; Shift=5; };
 struct NumericTransfer {
@@ -100,7 +150,37 @@ struct NumericRanges { u32 present; NumericRange body; NumericRange header; };
 struct NumericRetention { u32 flags; NumericProofAction proof; };
 struct NumericBounds { NumericRanges ranges; NumericRetention retention; };
 enum NumericLimitUse:u32 { Repeat=0; Write=1; };
-struct NumericWriteRange { u32 present; NumericRange body; };
+enum NumericCandidateKind:u32 { Finish=0; Local=1; Ambient=2; };
+struct NumericCandidate {
+    NumericCandidateKind kind;
+    usize index;
+    NameBytes name;
+    address owner;
+    ExprRef initializer;
+    Slice prefix;
+};
+struct NumericAmbient { u32 present; NameBytes name; address owner; u32 ordinal; u32 located; };
+struct NumericCandidateHost {
+    EffectBindingTable locals;
+    address environment;
+    cfn<NumericAmbient,address> ambient;
+};
+struct NumericWriteBound { NameBytes name; NumericTransfer transfer; NumericRange input; };
+struct NumericWriteSet { LoopStorage rows; NumericIterations limit; };
+enum NumericPreparationNeed:u32 { Next=0; Type=1; Initializer=2; Entry=3; Before=4; Guard=5; Body=6; Complete=7; };
+struct NumericPreparation {
+    usize next;
+    NumericPreparationNeed need;
+    NumericCandidate candidate;
+    NumericRange input;
+    NumericRange guard;
+};
+struct NumericPreparationResult { u32 present; NumericTransfer transfer; NumericRange range; };
+extern "C" NumericPreparationNeed prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
+    read NumericPreparationResult result,u32 ambient_live,NumericCandidateHost host) on cpu
+    requires nonzero(host.ambient);
+enum NumericWriteSelectionKind:u32 { None=0; Never=1; Guard=2; Range=3; };
+struct NumericWriteSelection { NumericWriteSelectionKind kind; NumericRange range; };
 extern "C" NumericTransfer numeric_shift(u32 amount, u32 subtract) on cpu;
 extern "C" bool numeric_identity(NumericTransfer effect) on cpu;
 extern "C" bool numeric_zero_delta(NumericTransfer effect) on cpu;
@@ -111,8 +191,10 @@ extern "C" NumericIterations numeric_loop_limit(NumericIterations limit, Numeric
     NumericRange input, NumericRange guard, NumericLimitUse consumer) on cpu;
 extern "C" NumericBounds numeric_loop_bounds(NumericTransfer effect, NumericRange input,
     NumericRange guard, NumericIterations limit) on cpu;
-extern "C" NumericWriteRange numeric_write_range(NumericTransfer effect, NumericRange input,
-    NumericIterations limit) on cpu;
+extern "C" NumericWriteSelection numeric_write_selection(read NumericWriteSet writes,
+    bootstrap.c_function::Text name, address guard) on cpu;
+extern "C" EvaluatedCondition numeric_write_condition(NumericWriteSelection selection, address guard,
+    NumericTransfer observed) on cpu;
 
 // Local slot records reuse the compiler's ordered tree storage.
 extern "C" u32 has_loop_slot(address slots, usize slot) on cpu;
@@ -122,7 +204,6 @@ enum LoopWriteKind:u32 { Move=0; Position=1; Contents=2; Memory=3; External=4; }
 enum StorageWriteKind:u32 { Descendants=0; Frame=1; Bytes=2; };
 struct LoopBytes { u64 begin; u64 end; };
 struct StorageWrite { usize root; LoopBytes range; StorageWriteKind kind; };
-struct LoopStorage { address data; usize count; usize capacity; };
 extern "C" void drop_loop_storage(inout LoopStorage storage) on cpu;
 struct ApplicationWriteSpan { address items; usize count; };
 
@@ -287,22 +368,19 @@ extern "C" bool numeric_contains_expression(SignatureNode root, SignatureNode se
 extern "C" bool numeric_contains_statement(SignatureNode root, SignatureNode selected) on cpu;
 extern "C" bool numeric_loop_control(StorageView storage, Slice body, u32 seek) on cpu;
 
-enum NumericPathAction:u32 { Next=0; Stop=1; Expression=2; Target=3; Assignment=4; Declare=5; Let=6;
-    Condition=7; Yes=8; No=9; Arm=10; Reenter=11; Nested=12; NestedPoint=13; ObserveLoop=14; Finish=15; };
-struct NumericPathCursor { u64 index; u64 arm; u32 phase; };
+enum NumericPathAction:u32 { Next=0; Stop=1; Expression=2; Target=3; Assignment=4; Condition=5;
+    Yes=6; No=7; Arm=8; Reenter=9; Nested=10; NestedPoint=11; ObserveLoop=12; Finish=13; };
+struct NumericPathCursor { u64 index; u64 arm; u32 phase; u32 child_binding; };
 struct NumericPathStep {
     NumericPathCursor cursor;
     NumericPathAction action;
     StmtRef statement;
     ExprRef value;
     Slice body;
-    Optional<bootstrap.ast_storage::Text> binding;
-    bootstrap.ast_storage::Text variant;
-    Optional<TypeRef> annotation;
-    u32 local;
+    u32 observe;
 };
 extern "C" NumericPathStep numeric_path_step(StorageView storage, Slice block, NumericPathCursor cursor,
-    Truth truth, u32 reaches, Optional<SignatureNode> point) on cpu;
+    Truth truth, u32 reaches, Optional<SignatureNode> point,inout LoopStorage locals,usize outer) on cpu;
 
 enum NumericRhsAction:u32 { Unknown=0; Preserve=1; Relative=2; Shift=3; Subtract=4; Reflect=5; Value=6; Resize=7; Length=8; };
 struct NumericRhsStep { u32 phase; NumericRhsAction action; ExprRef value; };
@@ -349,3 +427,19 @@ struct DatasetWriteFacts {
 
 extern "C" DatasetWriteCursor application_dataset_write_step(DatasetWriteCursor previous,
     DatasetWriteFacts facts) on cpu;
+
+struct WriteRoute {
+    address parent;
+    WritePath path;
+    address predicate;
+    address range;
+    NameBytes name;
+    ExprRef operand;
+    address source;
+};
+enum RouteAction:u32 { Done=0; Range=1; Element=2; };
+struct RoutePosition { RouteAction action; address route; };
+extern "C" void route_move(inout EvaluatedCondition when,address next) on cpu;
+extern "C" RoutePosition route_position(inout address next,address condition,
+    bootstrap.ownership_projection::Source source) on cpu;
+extern "C" Optional<NameBytes> dataset_write_index(SignatureNode expression,u32 dataset,NameBytes selected) on cpu;

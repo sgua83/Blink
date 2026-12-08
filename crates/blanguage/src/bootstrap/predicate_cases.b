@@ -673,6 +673,16 @@ extern "C" ComparisonCases compare_index_equal(address left,address right) on cp
     return ComparisonCases(no_root,yes_root);
 }
 
+extern "C" ComparisonCases apply_index_comparison(u32 equality,u32 reverse,u32 strict,u32 negate,
+    read IndexConditionInput left,read IndexConditionInput right) on cpu {
+    if (equality == 0) {
+        return reverse == 0 ? compare_index_below(left,right,strict) : compare_index_below(right,left,strict);
+    }
+    if (left.operand == address() || right.operand == address()) { return empty_comparison_cases(); }
+    let cases = compare_index_equal(left.operand,right.operand);
+    return negate == 0 ? cases : ComparisonCases(cases.yes,cases.no);
+}
+
 extern "C" ComparisonCases compare_index_below(IndexConditionInput left,IndexConditionInput right,u32 original_strict) on cpu {
     IndexOperand original_left=index_operand(left.operand);
     IndexOperand original_right=index_operand(right.operand);

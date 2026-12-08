@@ -578,6 +578,21 @@ extern "C" u32 function_has_requires(SignatureNode declaration) on cpu {
     return 0;
 }
 
+u32 memory_permission(u32 access) on cpu {
+    return access==ACCESS_ATOMIC ? ACCESS_INOUT : access;
+}
+
+extern "C" u32 contract_memory_access(address context,cfn<MemoryPermission,address> next) on cpu
+    requires nonzero(next) {
+    u32 permissions=ACCESS_INOUT;
+    MemoryPermission row=next(context);
+    while(row.present!=0) {
+        permissions=permissions & memory_permission(row.access);
+        row=next(context);
+    }
+    return permissions;
+}
+
 extern "C" u32 function_writes_memory(SignatureNode declaration) on cpu {
     let store=declaration.storage;
     let function=read_node<FunctionNode>(store,declaration.offset);
@@ -587,7 +602,7 @@ extern "C" u32 function_writes_memory(SignatureNode declaration) on cpu {
         if (contract.kind==CONTRACT_ENSURES) {
             match (read_node<PredicateNode>(store,contract.predicate.offset)) {
                 PredicateNode::Memory(access) {
-                    if (access.present==0||access.value<ACCESS_WRITE) { return 0; }
+                    if (access.present==0 || (memory_permission(access.value) & ACCESS_WRITE)==0) { return 0; }
                 }
                 PredicateNode::Prefix(unused) {}
                 PredicateNode::Nonzero(unused) {}

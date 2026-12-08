@@ -86,14 +86,16 @@ Need specialize_step(inout SpecializeCursor cursor,Host host,address context) on
             }
             ParamNode formal=row<ParamNode>(cursor.function.storage,item(cursor.function.storage,declaration.params,cursor.position));
             SignatureNode source=child(cursor.function,formal.ty.offset);
-            cursor.position+=1u64;
-            if(type_mentions(source,cursor.name.bytes,cursor.name.length)){
-                ActualArgument actual=host.actual(context,cursor.position-1u64);
-                if(address_bits(actual.ty.value)==0u64){host.fail(context,Problem::Resource,cursor.name,address(),0,0);return Need::Failed;}
-                cursor.next=source.offset;cursor.next_actual=actual.ty;
-                return Need::TypeChild;
+            if(!type_mentions(source,cursor.name.bytes,cursor.name.length)){
+                cursor.position+=1u64;
+                continue;
             }
-            continue;
+            ActualArgument actual=host.actual(context,cursor.position);
+            if(actual.ready==0){return Need::SourceArgument;}
+            cursor.position+=1u64;
+            if(address_bits(actual.ty.value)==0u64){host.fail(context,Problem::Resource,cursor.name,address(),0,0);return Need::Failed;}
+            cursor.next=source.offset;cursor.next_actual=actual.ty;
+            return Need::TypeChild;
         }
         if(cursor.phase==6){
             if(cursor.index==declaration.values.count){return Need::Instantiate;}
@@ -114,7 +116,9 @@ Need specialize_step(inout SpecializeCursor cursor,Host host,address context) on
             }
             ParamNode formal=row<ParamNode>(cursor.function.storage,item(cursor.function.storage,declaration.params,cursor.position));
             SignatureNode source=child(cursor.function,formal.ty.offset);
-            ActualArgument actual=host.actual(context,cursor.position);cursor.position+=1u64;
+            ActualArgument actual=host.actual(context,cursor.position);
+            if(actual.ready==0){return Need::SourceArgument;}
+            cursor.position+=1u64;
             if(actual.count.present!=0&&!infer_const_count(source,cursor.name.bytes,cursor.name.length,actual.count.value,cursor.inferred)){
                 host.fail(context,Problem::RepeatCount,cursor.name,address(),0,0);return Need::Failed;
             }

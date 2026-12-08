@@ -248,7 +248,11 @@ pub(super) fn domain_result(ty: &TypeName) -> bool {
 }
 
 pub(super) fn parameter_form(param: &Param) -> Parameter {
-    unsafe { native_parameter_form(facts(param)) }
+    parameter_form_with_texture(param, param.ty.is_texture_resource())
+}
+
+pub(super) fn parameter_form_with_texture(param: &Param, texture: bool) -> Parameter {
+    unsafe { native_parameter_form(facts_with_texture(param, texture)) }
 }
 
 pub(super) fn domain_parameter(param: &Param) -> DomainParameter {

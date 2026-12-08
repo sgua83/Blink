@@ -1,6 +1,9 @@
 module bootstrap.source_writes;
 import bootstrap.integer_ranges;
 import bootstrap.fact_key;
+import bootstrap.clause_storage;
+import bootstrap.proof_facts;
+import codec.builtin_type;
 
 struct LoopSlotCell { OrderedNode node; usize slot; };
 struct LoopSlotSearch { usize parent; i32 order; };
@@ -37,25 +40,172 @@ extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll"
 extern "C" void free(address data) on cpu from "ucrtbase.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
 
-void push_loop_storage(inout LoopStorage storage, StorageWrite written) on cpu {
-    if (storage.count == storage.capacity) {
-        // The same initialized bytes can be borrowed as a Rust slice.
-        let limit = 9223372036854775807u64 / size_of<StorageWrite>();
-        if (storage.count == limit) { abort(); }
-        let next = min(limit, max(8u64, storage.capacity * 2u64));
-        let data = realloc(storage.data, next * size_of<StorageWrite>());
-        if (data == address()) { abort(); }
-        storage.data = data;
-        storage.capacity = next;
-    }
-    let byte = address_bits(storage.data) + storage.count * size_of<StorageWrite>();
-    unsafe_position<StorageWrite>(unsafe_address(byte)) = written;
+void reserve_loop_rows(inout LoopStorage storage, usize count, usize width) on cpu requires nonzero(width) {
+    if (count<=storage.capacity) { return; }
+    let limit = 9223372036854775807u64 / width;
+    if (count>limit) { abort(); }
+    let next = min(limit,max(count,max(8u64,storage.capacity*2u64)));
+    let data = realloc(storage.data,next*width);
+    if (data==address()) { abort(); }
+    storage.data = data;
+    storage.capacity = next;
+}
+
+address append_loop_row(inout LoopStorage storage, usize width) on cpu requires nonzero(width) {
+    let next = storage.count+1u64;
+    reserve_loop_rows(storage,next,width);
+    let row = unsafe_address(address_bits(storage.data)+storage.count*width);
     storage.count += 1u64;
+    return row;
+}
+
+void push_loop_storage(inout LoopStorage storage, StorageWrite written) on cpu {
+    unsafe_position<StorageWrite>(append_loop_row(storage,size_of<StorageWrite>())) = written;
+}
+
+void push_effect_binding(inout LoopStorage rows,StatementBinding row) on cpu {
+    unsafe_position<StatementBinding>(append_loop_row(rows,size_of<StatementBinding>())) = row;
+}
+
+extern "C" LoopStorage copy_effect_bindings(EffectBindingTable table) on cpu {
+    LoopStorage rows = LoopStorage(address(),0u64,0u64);
+    reserve_loop_rows(rows,table.count,size_of<StatementBinding>());
+    usize index = 0u64;
+    while (index<table.count) {
+        let source = effect_binding_source(table,index);
+        let destination = unsafe_address(address_bits(rows.data)+index*size_of<StatementBinding>());
+        unsafe_position<StatementBinding>(destination) = unsafe_position<StatementBinding>(source.row);
+        index += 1u64;
+    }
+    rows.count = table.count;
+    return rows;
+}
+
+Optional<ExprRef> immutable_effect_initializer(EffectBindingTable locals,usize index,NameBytes name,
+    ExpressionBindings uses) on cpu requires nonzero(uses.mutable_name) {
+    if (uses.uses==address()) { return Optional<ExprRef>(0,ExprRef(0u64)); }
+    let initial=effect_inferred_initializer(effect_binding_source(locals,index));
+    if (initial.present!=0 && uses.mutable_name(uses.uses,name)!=0) {
+        return Optional<ExprRef>(0,initial.value);
+    }
+    return initial;
+}
+
+WriteComparison ordered_write_comparison(u32 reverse,u32 strict) on cpu {
+    return WriteComparison(WriteComparisonKind::Ordered,reverse,strict,0);
+}
+
+WriteComparison snapshot_comparison(EffectOperator operation) on cpu {
+    if (operation==EffectOperator::Equal || operation==EffectOperator::Distinct) {
+        return WriteComparison(WriteComparisonKind::Equality,0,0,u32(operation==EffectOperator::Distinct));
+    }
+    return ordered_write_comparison(u32(operation==EffectOperator::Above || operation==EffectOperator::AtLeast),
+        u32(operation==EffectOperator::Below || operation==EffectOperator::Above));
+}
+
+extern "C" SnapshotSource snapshot_source(SignatureNode source,EffectBindingTable locals,BindingView bindings,
+    NameBytes ordinal,ExpressionBindings uses) on cpu requires nonzero(uses.mutable_name) {
+    let syntax=effect_expression(source);
+    SnapshotSource result=SnapshotSource(SnapshotNeed::Place,0,locals.count,syntax.left,syntax.right,
+        syntax.text,syntax.types.value,ordered_write_comparison(0,0));
+    if (syntax.kind==EffectExprKind::Name) {
+        let name=source_text(source.storage,syntax.text);
+        let value=bound_value(bindings,name);
+        if (value.present!=0) {
+            result.need=SnapshotNeed::Value;
+            result.value=value.value;
+        } else if (ordinal.bytes!=address() && compare_name(name,ordinal)==0) {
+            result.need=SnapshotNeed::Ordinal;
+        } else {
+            let index=effect_binding(locals,name);
+            if (index!=locals.count) {
+                let initial=immutable_effect_initializer(locals,index,name,uses);
+                if (initial.present!=0) {
+                    result.need=SnapshotNeed::Initializer;
+                    result.limit=index;
+                    result.query=initial.value;
+                }
+            }
+        }
+    } else if (syntax.kind==EffectExprKind::Member && syntax.value==1) {
+        result.need=SnapshotNeed::DatasetLength;
+    } else if (syntax.kind==EffectExprKind::Call &&
+        ((syntax.value==0 && syntax.call==EffectCallKind::Address) ||
+            (syntax.value==1 && syntax.call==EffectCallKind::Position))) {
+        if (syntax.arguments.count!=1u64) {
+            result.need=SnapshotNeed::Missing;
+        } else {
+            result.need=syntax.call==EffectCallKind::Address ? SnapshotNeed::AddressOf : SnapshotNeed::Position;
+            result.query=ExprRef(member(source.storage,syntax.arguments,0u64));
+        }
+    } else if (syntax.kind==EffectExprKind::Member || syntax.kind==EffectExprKind::Element) {
+        let base=bootstrap.ownership_projection::Source(source.storage.nodes,source.storage.source,source.storage.text,syntax.left);
+        if (bootstrap.ownership_projection::place_root(base).kind==PlaceRootKind::Address) {
+            result.need=syntax.kind==EffectExprKind::Member ? SnapshotNeed::AddressMember : SnapshotNeed::AddressElement;
+        }
+    } else if (syntax.kind==EffectExprKind::U32) {
+        result.need=SnapshotNeed::Value;
+        result.value=syntax.value;
+    } else if (syntax.kind==EffectExprKind::Number) {
+        result.need=SnapshotNeed::Number;
+    } else if (syntax.kind==EffectExprKind::Binary) {
+        if (syntax.operation==EffectOperator::And || syntax.operation==EffectOperator::Or) {
+            result.need=SnapshotNeed::Boolean;
+            result.value=u32(syntax.operation==EffectOperator::Or);
+        } else if (syntax.operation!=EffectOperator::Other) {
+            result.need=SnapshotNeed::Comparison;
+            result.comparison=snapshot_comparison(syntax.operation);
+        }
+    } else if (syntax.kind==EffectExprKind::Bool) {
+        result.need=SnapshotNeed::Literal;
+        result.value=syntax.value;
+    }
+    return result;
+}
+
+extern "C" SnapshotRoot snapshot_root(bootstrap.ownership_projection::Source source,EffectBindingTable locals) on cpu {
+    let root=bootstrap.ownership_projection::place_root(source);
+    let name=NameBytes(root.name.data,root.name.count);
+    let absent=NameBytes(address(),0u64);
+    if (root.kind!=PlaceRootKind::Named) { return SnapshotRoot(SnapshotRootKind::Missing,name,absent); }
+    let index=effect_binding(locals,name);
+    if (index==locals.count) { return SnapshotRoot(SnapshotRootKind::Current,name,absent); }
+    let element=effect_named_element(effect_binding_source(locals,index));
+    let prefix=EffectBindingTable(locals.storage,locals.rows,index);
+    if (element.present!=0 && effect_binding(prefix,element.value)==index) {
+        return SnapshotRoot(SnapshotRootKind::Element,name,element.value);
+    }
+    return SnapshotRoot(SnapshotRootKind::Missing,name,absent);
 }
 
 extern "C" void drop_loop_storage(inout LoopStorage storage) on cpu {
     free(storage.data);
     storage = LoopStorage(address(), 0u64, 0u64);
+}
+
+extern "C" address append_deferred_write(inout DeferredWrites writes,usize width) on cpu requires nonzero(width) {
+    return append_loop_row(writes.storage,width);
+}
+
+extern "C" address take_deferred_write(inout DeferredWrites writes,usize width) on cpu {
+    if (writes.next==writes.storage.count) { return address(); }
+    let row=unsafe_address(address_bits(writes.storage.data)+writes.next*width);
+    writes.next+=1u64;
+    if (writes.next==writes.storage.count) {
+        writes.next=0u64;
+        writes.storage.count=0u64;
+    }
+    return row;
+}
+
+extern "C" void drop_deferred_writes(inout DeferredWrites writes,usize width,cfn<void,address> release) on cpu
+    requires nonzero(release) {
+    address item=take_deferred_write(writes,width);
+    while(item!=address()) {
+        release(item);
+        item=take_deferred_write(writes,width);
+    }
+    drop_loop_storage(writes.storage);
 }
 
 extern "C" void project_loop_storage(inout LoopStorage output, LoopStorageHost host, usize count, u32 constant_index, u32 index) on cpu
@@ -570,146 +720,298 @@ T node<T>(StorageView storage, u64 offset) on cpu {
 u64 member(StorageView storage, Slice list, u64 index) on cpu {
     return node<u64>(storage, list.offset + index * 8u64);
 }
-bool spelling<const N:u32>(StorageView storage, bootstrap.ast_storage::Text text, read array<u8,N> expected) on cpu {
-    if (text.range.end - text.range.start != u64(N)) { return false; }
+NameBytes source_text(StorageView storage, bootstrap.ast_storage::Text text) on cpu {
     address base = text.kind == 0 ? storage.source : storage.text;
+    return NameBytes(at(base, text.range.start), text.range.end - text.range.start);
+}
+PlaceRoot write_root(StorageView storage, ExprRef target) on cpu {
+    return bootstrap.ownership_projection::place_root(
+        bootstrap.ownership_projection::Source(storage.nodes, storage.source, storage.text, target));
+}
+bool spelling<const N:u32>(StorageView storage, bootstrap.ast_storage::Text text, read array<u8,N> expected) on cpu {
+    let token = source_text(storage, text);
+    if (token.length != u64(N)) { return false; }
     for (i in 0..N) {
-        if (unsafe_position<u8>(at(base, text.range.start + u64(i))) != expected[i]) { return false; }
+        if (unsafe_position<u8>(at(token.bytes, u64(i))) != expected[i]) { return false; }
     }
     return true;
 }
-ExpressionStep action(u32 phase, ExpressionAction kind) on cpu {
-    return ExpressionStep(phase, kind, 0u64, ExprRef(0u64), Access::Value, WritePath::Direct,
-        Capture::Discard, bootstrap.ast_storage::Text(0, Span(0u64, 0u64)));
+ExpressionStep expression_result(ExpressionAction kind) on cpu {
+    return ExpressionStep(kind,ExprRef(0u64),Access::Value,WritePath::Direct,
+        EvaluatedCondition(address(),address()));
 }
-ExpressionStep visit(u32 phase, ExprRef child, Access access, WritePath path) on cpu {
-    ExpressionStep step = action(phase, ExpressionAction::Visit);
+ExpressionStep action(inout ExpressionCursor cursor,u32 phase,ExpressionAction kind) on cpu {
+    cursor.phase = phase;
+    cursor.argument = 0u64;
+    return expression_result(kind);
+}
+ExpressionStep visit(inout ExpressionCursor cursor,u32 phase,ExprRef child,Access access,WritePath path) on cpu {
+    ExpressionStep step=action(cursor,phase,ExpressionAction::Visit);
     step.child = child; step.access = access; step.path = path;
     return step;
 }
-ExpressionStep control(ExprRef child) on cpu {
-    ExpressionStep step = visit(1, child, Access::Value, WritePath::Direct);
-    step.capture = Capture::Control;
+ExpressionStep control(inout ExpressionCursor cursor,ExprRef child) on cpu {
+    ExpressionStep step=visit(cursor,1,child,Access::Value,WritePath::Direct);
+    cursor.capture = Capture::Control;
     return step;
 }
-ExpressionStep resource_step(u32 phase, Access access, u32 resource) on cpu {
-    if (access == Access::Value) {
-        if (phase == 4) { return action(5, ExpressionAction::Resource); }
-        if (phase == 5 && resource != 0) { return action(6, ExpressionAction::Move); }
+ExpressionStep resource_step(inout ExpressionCursor cursor,u32 phase,Access access,u32 resource) on cpu {
+    if (access==Access::Value) {
+        if (phase==4) { return action(cursor,5,ExpressionAction::Resource); }
+        if (phase==5 && resource!=0) { return action(cursor,6,ExpressionAction::Move); }
     }
-    return action(6, ExpressionAction::Finish);
+    return expression_result(ExpressionAction::Finish);
 }
-extern "C" ExpressionStep expression_step(SignatureNode source, u32 phase, u64 argument,
-    Access access, u32 current, u32 loop_scope, Truth truth, u32 fact) on cpu {
+Truth write_truth(address condition) on cpu {
+    if (condition == address()) { return Truth::Absent; }
+    let value = unsafe_position<EvaluatedCondition>(condition);
+    let no = unsafe_position<StoredClause>(value.no).kind == StoredClauseKind::Impossible;
+    let yes = unsafe_position<StoredClause>(value.yes).kind == StoredClauseKind::Impossible;
+    if (no == yes) { return Truth::Conditional; }
+    return no ? Truth::True : Truth::False;
+}
+
+address empty_write_clause() on cpu {
+    OrderedTree facts = OrderedTree(address(), 0u64, 0u64, 0u64);
+    return clause_facts(address_of(facts));
+}
+
+EvaluatedCondition literal_write_condition(bool truth) on cpu {
+    return truth ? EvaluatedCondition(clause_impossible(), empty_write_clause())
+        : EvaluatedCondition(empty_write_clause(), clause_impossible());
+}
+
+EvaluatedCondition retained_write_condition(address predicate) on cpu {
+    if (predicate == address()) { return EvaluatedCondition(address(), address()); }
+    let condition = unsafe_position<EvaluatedCondition>(predicate);
+    clause_retain(condition.no);
+    clause_retain(condition.yes);
+    return condition;
+}
+
+EvaluatedCondition write_path_condition(WritePath path,address predicate) on cpu {
+    bool positive=path==WritePath::WhenTrue || path==WritePath::TrueMoves;
+    bool negative=path==WritePath::WhenFalse || path==WritePath::FalseMoves;
+    if ((!positive && !negative) || predicate==address()) {
+        return EvaluatedCondition(empty_write_clause(),empty_write_clause());
+    }
+    let condition = retained_write_condition(predicate);
+    return negative ? EvaluatedCondition(condition.yes,condition.no) : condition;
+}
+
+EvaluatedCondition combine_write_conditions(EvaluatedCondition a, EvaluatedCondition b, bool any) on cpu {
+    return any
+        ? EvaluatedCondition(combine_clause_both(a.no, b.no), combine_clause_either(a.yes, b.yes))
+        : EvaluatedCondition(combine_clause_either(a.no, b.no), combine_clause_both(a.yes, b.yes));
+}
+
+extern "C" void release_write_condition(read EvaluatedCondition value) on cpu {
+    clause_release(value.no);
+    clause_release(value.yes);
+}
+
+extern "C" void restrict_write_position(inout EvaluatedCondition previous,EvaluatedCondition condition) on cpu {
+    if (previous.no == address()) {
+        previous = condition;
+        return;
+    }
+    let restricted = combine_write_conditions(previous,condition,false);
+    release_write_condition(previous);
+    release_write_condition(condition);
+    previous = restricted;
+}
+
+extern "C" void restrict_write_path(WritePath path,inout EvaluatedCondition previous,address predicate) on cpu {
+    restrict_write_position(previous,write_path_condition(path,predicate));
+}
+
+extern "C" EvaluatedCondition write_boolean(address left,address right,u32 any) on cpu {
+    let absent = EvaluatedCondition(address(), address());
+    if (left == address() && right == address()) { return absent; }
+    let empty=left==address() || right==address() ? empty_write_clause() : address();
+    let unknown = EvaluatedCondition(empty, empty);
+    let a = left == address() ? unknown : unsafe_position<EvaluatedCondition>(left);
+    let b = right == address() ? unknown : unsafe_position<EvaluatedCondition>(right);
+    let combined = combine_write_conditions(a, b, any!=0);
+    if (empty != address()) { clause_release(empty); }
+    if (clause_source(address_of(combined.no)).empty != 0
+        && clause_source(address_of(combined.yes)).empty != 0) {
+        release_write_condition(combined);
+        return absent;
+    }
+    return combined;
+}
+
+extern "C" ExpressionStep expression_step(SignatureNode source,inout ExpressionCursor cursor,
+    Access access,ExpressionBindings bindings,u32 loop_scope,EvaluatedCondition previous,u32 fact)
+    on cpu requires nonzero(bindings.mutable_name) {
+    if (cursor.capture == Capture::Control) {
+        cursor.control = previous;
+    } else if (cursor.capture == Capture::Right) {
+        cursor.right = previous;
+    } else {
+        release_write_condition(previous);
+    }
+    cursor.capture = Capture::Discard;
+    let branch_condition = cursor.control.no == address() ? address() :
+        unsafe_address(address_bits(address_of(cursor.control)));
+    let right_condition = cursor.right.no == address() ? address() :
+        unsafe_address(address_bits(address_of(cursor.right)));
+    let current = u32(bindings.uses!=address());
+    let truth = write_truth(branch_condition);
     StorageView storage = source.storage;
     ExprNode expression = node<ExprNode>(storage, source.offset);
+    let phase=cursor.phase;
+    let argument=cursor.argument;
+    ExpressionStep finished=expression_result(ExpressionAction::Finish);
     match (expression.kind) {
         ExprKind::Bool(value) {
-            if (phase == 0) {
-                ExpressionStep result = action(1, ExpressionAction::Bool);
-                result.child.offset = u64(value);
-                return result;
-            }
+            finished.condition = literal_write_condition(value != 0);
         }
         ExprKind::Name(name) {
-            if (phase == 0 && loop_scope != 0) { return action(4, ExpressionAction::Name); }
-            if (phase == 0 && current != 0) {
-                ExpressionStep result = action(1, ExpressionAction::NameEligible);
-                result.name = name;
-                return result;
+            if (phase == 0 && (loop_scope != 0 ||
+                (current != 0 && bindings.mutable_name(bindings.uses,source_text(storage,name))==0))) {
+                cursor.capture = Capture::Right;
+                return action(cursor,4, ExpressionAction::Name);
             }
-            if (phase == 1 && fact != 0) { return action(4, ExpressionAction::Name); }
-            return resource_step(phase < 4 ? 4 : phase, access, fact);
+            ExpressionStep step = resource_step(cursor,phase < 4 ? 4 : phase, access, fact);
+            if (step.action==ExpressionAction::Finish) { step.condition = retained_write_condition(right_condition); }
+            return step;
         }
         ExprKind::Member(value) {
-            if (phase == 0) { return visit(4, value.base, Access::Read, WritePath::Direct); }
-            return resource_step(phase, access, fact);
+            if (phase == 0) { return visit(cursor,4, value.base, Access::Read, WritePath::Direct); }
+            return resource_step(cursor,phase, access, fact);
         }
         ExprKind::Index(value) {
-            if (phase == 0) { return visit(1, value.base, Access::Read, WritePath::Direct); }
-            if (phase == 1) { return visit(4, value.index, Access::Value, WritePath::Direct); }
-            return resource_step(phase, access, fact);
+            if (phase == 0) { return visit(cursor,1, value.base, Access::Read, WritePath::Direct); }
+            if (phase == 1) { return visit(cursor,4, value.index, Access::Value, WritePath::Direct); }
+            return resource_step(cursor,phase, access, fact);
         }
         ExprKind::Target(value) {
-            if (phase == 0) { return visit(1, value.value, access, WritePath::Direct); }
+            if (phase == 0) { return visit(cursor,1, value.value, access, WritePath::Direct); }
         }
         ExprKind::Unary(value) {
-            if (phase == 0) { return control(value.value); }
-            if (phase == 1 && spelling(storage, value.operation, "!")) { return action(2, ExpressionAction::Negate); }
+            if (phase == 0) { return control(cursor,value.value); }
+            if (truth != Truth::Absent && spelling(storage, value.operation, "!")) {
+                finished.condition = write_path_condition(WritePath::WhenFalse, branch_condition);
+            }
         }
         ExprKind::Binary(value) {
-            if (phase == 0) { return control(value.left); }
+            if (phase == 0) { return control(cursor,value.left); }
             bool and = spelling(storage, value.operation, "&&");
             bool or = spelling(storage, value.operation, "||");
             if (phase == 1 && (current == 0 || !((and && truth == Truth::False) || (or && truth == Truth::True)))) {
-                ExpressionStep step = visit(2, value.right, Access::Value, and ? WritePath::TrueMoves : or ? WritePath::FalseMoves : WritePath::Direct);
-                if (and || or) { step.capture = Capture::Right; }
+                ExpressionStep step = visit(cursor,2, value.right, Access::Value, and ? WritePath::TrueMoves : or ? WritePath::FalseMoves : WritePath::Direct);
+                if (and || or) { cursor.capture = Capture::Right; }
                 return step;
             }
-            if (phase < 3) {
-                if (and || or) { return action(3, and ? ExpressionAction::And : ExpressionAction::Or); }
-                if (current != 0 && (spelling(storage, value.operation, "==") || spelling(storage, value.operation, "!=")
+            if (and || or) {
+                finished.condition = write_boolean(branch_condition,right_condition,u32(or));
+            } else {
+                if (phase < 3 && current != 0 && (spelling(storage, value.operation, "==") || spelling(storage, value.operation, "!=")
                     || spelling(storage, value.operation, "<") || spelling(storage, value.operation, "<=")
                     || spelling(storage, value.operation, ">") || spelling(storage, value.operation, ">="))) {
-                    return action(3, ExpressionAction::Comparison);
+                    cursor.capture = Capture::Right;
+                    return action(cursor,3, ExpressionAction::Comparison);
                 }
+                finished.condition = retained_write_condition(right_condition);
             }
         }
         ExprKind::Select(value) {
-            if (phase == 0) { return control(value.condition); }
-            if (phase == 1 && (current == 0 || truth != Truth::False)) { return visit(2, value.yes, access, WritePath::TrueMoves); }
-            if (phase < 3 && (current == 0 || truth != Truth::True)) { return visit(3, value.no, access, WritePath::FalseMoves); }
+            if (phase == 0) { return control(cursor,value.condition); }
+            if (phase == 1 && (current == 0 || truth != Truth::False)) { return visit(cursor,2, value.yes, access, WritePath::TrueMoves); }
+            if (phase < 3 && (current == 0 || truth != Truth::True)) { return visit(cursor,3, value.no, access, WritePath::FalseMoves); }
         }
         ExprKind::Construct(value) {
             if (argument < value.arguments.count) {
-                ExpressionStep result = visit(1, ExprRef(member(storage, value.arguments, argument)), Access::Value, WritePath::Direct);
-                result.next_argument = argument + 1u64;
+                ExpressionStep result = visit(cursor,1, ExprRef(member(storage, value.arguments, argument)), Access::Value, WritePath::Direct);
+                cursor.argument=argument+1u64;
                 return result;
             }
         }
-        ExprKind::Invoke(unused) { if (phase == 0) { return action(1, ExpressionAction::Call); } }
-        ExprKind::Call(unused) { if (phase == 0) { return action(1, ExpressionAction::Call); } }
-        ExprKind::Specialize(unused) { if (phase == 0) { return action(1, ExpressionAction::Call); } }
-        ExprKind::Cooperate(unused) { if (phase == 0) { return action(1, ExpressionAction::Call); } }
+        ExprKind::Invoke(unused) { if (phase == 0) { return action(cursor,1, ExpressionAction::Call); } }
+        ExprKind::Call(unused) { if (phase == 0) { return action(cursor,1, ExpressionAction::Call); } }
+        ExprKind::Specialize(unused) { if (phase == 0) { return action(cursor,1, ExpressionAction::Call); } }
+        ExprKind::Cooperate(unused) { if (phase == 0) { return action(cursor,1, ExpressionAction::Call); } }
         ExprKind::Number(unused) {}
         ExprKind::StaticU32(unused) {}
         ExprKind::FunctionRef(unused) {}
     }
-    return action(0, ExpressionAction::Finish);
+    return finished;
 }
 
-extern "C" StatementStep statement_step(StorageView storage, Slice body, StatementCursor cursor,
-    u32 current, Truth truth, u32 present) on cpu {
-    StatementCursor next = cursor;
-    while (next.index < body.count) {
-        StatementStep step = StatementStep(next, StatementAction::Finish, WritePath::Direct, Access::Value,
-            ExprRef(0u64), Optional<ExprRef>(0, ExprRef(0u64)), Slice(0u64, 0u64),
-            bootstrap.ast_storage::Text(0, Span(0u64, 0u64)), bootstrap.ast_storage::Text(0, Span(0u64, 0u64)), Optional<TypeRef>(0, TypeRef(0u64)), current);
-        StmtNode statement = node<StmtNode>(storage, member(storage, body, step.cursor.index));
-        u32 phase = next.phase;
-        step.cursor.phase += 1;
+StatementBinding parallel_scope_binding(bootstrap.ast_storage::Text name, bootstrap.ast_storage::Text dataset) on cpu {
+    return StatementBinding(EffectLocalKind::NamedElement, name, dataset,
+        Optional<TypeRef>(0, TypeRef(0u64)), ExprRef(0u64), Slice(0u64, 0u64));
+}
+
+extern "C" void parallel_effect_binding(inout LoopStorage rows,SignatureNode domain,bootstrap.ast_storage::Text name) on cpu {
+    let dataset = node<ParallelNode>(domain.storage, domain.offset).dataset;
+    push_effect_binding(rows,parallel_scope_binding(name,dataset));
+}
+
+extern "C" StatementStep statement_step(StorageView storage,Slice body,inout StatementCursor cursor,
+    u32 current,EvaluatedCondition previous,u32 present,inout LoopStorage locals,usize outer) on cpu {
+    if (cursor.feedback == StatementFeedback::Branch) {
+        release_write_condition(cursor.condition);
+        cursor.condition = previous;
+    } else if (cursor.feedback == StatementFeedback::Range) {
+        if (previous.no != address()) { restrict_write_position(cursor.range,previous); }
+    } else if (cursor.feedback == StatementFeedback::Routed) {
+        release_write_condition(cursor.range);
+        cursor.range = EvaluatedCondition(address(),address());
+    }
+    let step = next_statement_write(storage,body,cursor,current,present,locals,outer);
+    cursor.feedback = step.action == StatementAction::Expression ? StatementFeedback::Branch :
+        step.action == StatementAction::Range ? StatementFeedback::Range :
+        step.action == StatementAction::Block && step.path != WritePath::Direct && step.path != WritePath::Loop ?
+            StatementFeedback::Routed : StatementFeedback::Discard;
+    return step;
+}
+
+StatementStep next_statement_write(StorageView storage,Slice body,inout StatementCursor cursor,
+    u32 current,u32 present,inout LoopStorage locals,usize outer) on cpu {
+    let condition = cursor.condition.no == address() ? address() :
+        unsafe_address(address_bits(address_of(cursor.condition)));
+    let truth = write_truth(condition);
+    let empty = bootstrap.ast_storage::Text(0, Span(0u64, 0u64));
+    let none = ExprRef(0u64);
+    let untyped = Optional<TypeRef>(0, TypeRef(0u64));
+    let no_body = Slice(0u64, 0u64);
+    while (cursor.index < body.count) {
+        StatementStep step = StatementStep(StatementAction::Finish, WritePath::Direct, Access::Value,
+            none, no_body, empty, current,ordered_write_comparison(0,0));
+        StmtNode statement = node<StmtNode>(storage, member(storage, body, cursor.index));
+        u32 phase = cursor.phase;
+        cursor.phase += 1;
         match (statement.kind) {
             StmtKind::Declare(value) {
-                if (phase == 0) {
-                    step.action = StatementAction::Declare; step.name = value.name;
-                    step.annotation = Optional<TypeRef>(1, value.ty);
-                    return step;
-                }
+                push_effect_binding(locals, StatementBinding(EffectLocalKind::Typed, value.name, empty,
+                    Optional<TypeRef>(1, value.ty), none, no_body));
             }
             StmtKind::Let(value) {
                 step.value = value.value;
                 if (phase == 0) { step.action = StatementAction::Expression; return step; }
-                if (phase == 1) {
-                    step.action = StatementAction::Let; step.name = value.name; step.annotation = value.annotation;
-                    return step;
-                }
+                let after = cursor.index+1u64;
+                push_effect_binding(locals, StatementBinding(EffectLocalKind::Initialized, value.name, empty,
+                    value.annotation, value.value, Slice(body.offset + after*size_of<u64>(), body.count-after)));
             }
             StmtKind::Assign(value) {
                 step.value = value.target;
-                if (phase == 0 && current != 0) { step.action = StatementAction::Element; return step; }
-                if (phase == 1 && present != 0) { step.action = StatementAction::MemoryQuery; return step; }
+                if (phase == 0 && current != 0) {
+                    let root = write_root(storage, value.target);
+                    if (root.kind == PlaceRootKind::Named) {
+                        let table = EffectBindingTable(storage,locals.data,locals.count);
+                        let index = effect_binding(table,NameBytes(root.name.data,root.name.count));
+                        if (index!=table.count && effect_named_element(effect_binding_source(table,index)).present != 0) {
+                            step.action = StatementAction::MemoryQuery;
+                            cursor.phase = 2;
+                            return step;
+                        }
+                    }
+                }
                 if (phase < 3) {
-                    step.cursor.phase = 3;
+                    cursor.phase = 3;
                     step.action = phase == 2 && present != 0 ? StatementAction::Memory : StatementAction::Position;
                     return step;
                 }
@@ -727,28 +1029,25 @@ extern "C" StatementStep statement_step(StorageView storage, Slice body, Stateme
                     return step;
                 }
                 if (phase < 3 && truth != Truth::True) {
-                    step.cursor.phase = 3; step.action = StatementAction::Block; step.body = value.no;
+                    cursor.phase = 3; step.action = StatementAction::Block; step.body = value.no;
                     step.path = truth == Truth::False ? WritePath::Direct : truth == Truth::Absent ? WritePath::Unknown : WritePath::WhenFalse;
                     return step;
                 }
             }
             StmtKind::Match(value) {
                 if (phase == 0) { step.action = StatementAction::Expression; step.value = value.value; return step; }
-                if (phase >= 4 && next.arm < value.arms.count) {
-                    ArmNode finished = node<ArmNode>(storage, member(storage, value.arms, next.arm));
-                    step.cursor.arm += 1u64;
-                    step.cursor.phase = 1;
-                    if (finished.binding.present != 0) { step.action = StatementAction::Unbind; return step; }
-                    step.cursor.phase = 2;
+                if (phase == 4) {
+                    ArmNode finished = node<ArmNode>(storage, member(storage, value.arms, cursor.arm));
+                    if (finished.binding.present != 0) { locals.count -= 1u64; }
+                    cursor.arm += 1u64;
                 }
-                if (step.cursor.arm < value.arms.count) {
-                    ArmNode arm = node<ArmNode>(storage, member(storage, value.arms, step.cursor.arm));
-                    if (step.cursor.phase == 2 && arm.binding.present != 0) {
-                        step.cursor.phase = 3; step.action = StatementAction::BindArm;
-                        step.name = arm.binding.value; step.variant = arm.variant; step.value = value.value;
-                        return step;
+                if (cursor.arm < value.arms.count) {
+                    ArmNode arm = node<ArmNode>(storage, member(storage, value.arms, cursor.arm));
+                    if (arm.binding.present != 0) {
+                        push_effect_binding(locals, StatementBinding(EffectLocalKind::Payload, arm.binding.value, arm.variant,
+                            untyped, value.value, no_body));
                     }
-                    step.cursor.phase = 4; step.action = StatementAction::Block; step.body = arm.body;
+                    cursor.phase = 4; step.action = StatementAction::Block; step.body = arm.body;
                     step.path = WritePath::Unknown;
                     return step;
                 }
@@ -758,26 +1057,36 @@ extern "C" StatementStep statement_step(StorageView storage, Slice body, Stateme
                 if (phase == 0) { step.action = StatementAction::Expression; step.path = WritePath::Loop; return step; }
                 if (phase == 1) { step.action = StatementAction::Block; step.path = WritePath::Loop; return step; }
                 if (phase == 2 && current != 0) { step.action = StatementAction::WhileBounds; return step; }
-                if (phase < 4) { step.cursor.phase = 4; step.action = StatementAction::Drain; return step; }
+                if (phase < 4) { cursor.phase = 4; step.action = StatementAction::Drain; return step; }
             }
             StmtKind::For(value) {
-                step.value = value.start; step.end = value.end; step.body = value.body; step.name = value.name;
+                step.value = value.start; step.body = value.body; step.name = value.name;
                 if (phase == 0) { step.action = StatementAction::Expression; return step; }
                 if (phase == 1 && value.end.present != 0) {
                     step.action = StatementAction::Expression; step.value = value.end.value; return step;
                 }
-                if (phase == 2 && current != 0 && value.end.present != 0) { step.action = StatementAction::RangeBounds; return step; }
-                if (phase < 4) {
-                    step.cursor.phase = 4;
-                    step.action = value.end.present != 0 ? StatementAction::BindRange : StatementAction::BindElement;
+                if (phase == 2 && current != 0 && value.end.present != 0
+                    && !numeric_loop_control(storage, value.body, 1)) {
+                    step.action=StatementAction::Range;
+                    step.comparison=ordered_write_comparison(0,0);
                     return step;
                 }
-                if (phase == 4) {
+                if (phase <= 3 && current != 0 && value.end.present != 0) {
+                    cursor.phase = 4;
+                    step.action=StatementAction::Range;
+                    step.comparison=ordered_write_comparison(1,1);
+                    step.value = value.end.value;
+                    return step;
+                }
+                if (phase <= 4) {
+                    let kind = value.end.present != 0 ? EffectLocalKind::Range : EffectLocalKind::Element;
+                    push_effect_binding(locals, StatementBinding(kind, value.name, empty, untyped, value.start, no_body));
+                    cursor.phase = 5;
                     step.action = StatementAction::Block;
                     step.path = value.end.present != 0 ? WritePath::Range : WritePath::Elements;
                     return step;
                 }
-                if (phase == 5) { step.action = StatementAction::Unbind; return step; }
+                if (phase == 5) { locals.count -= 1u64; }
             }
             StmtKind::Parallel(value) {
                 ParallelNode domain = node<ParallelNode>(storage, value.domain.offset);
@@ -785,54 +1094,27 @@ extern "C" StatementStep statement_step(StorageView storage, Slice body, Stateme
                     step.action = StatementAction::Expression; step.value = domain.count.value; return step;
                 }
                 if (phase <= 1 && domain.selection.present != 0) {
-                    step.cursor.phase = 2; step.action = StatementAction::Expression; step.value = domain.selection.value; return step;
+                    cursor.phase = 2; step.action = StatementAction::Expression; step.value = domain.selection.value; return step;
                 }
                 if (phase <= 2) {
-                    step.cursor.phase = 3; step.action = StatementAction::BindParallel; step.name = value.name;
-                    step.variant = domain.dataset;
+                    push_effect_binding(locals, parallel_scope_binding(value.name, domain.dataset));
+                    cursor.phase = 4; step.action = StatementAction::Block;
+                    step.body = value.body; step.path = WritePath::Unknown;
                     return step;
                 }
-                if (phase == 3) {
-                    step.action = StatementAction::Block; step.body = value.body; step.path = WritePath::Unknown; return step;
-                }
-                if (phase == 4) { step.action = StatementAction::Unbind; return step; }
+                if (phase == 4) { locals.count -= 1u64; }
             }
             StmtKind::Break() {}
             StmtKind::Continue() {}
             StmtKind::Phase() {}
         }
-        next.index += 1u64;
-        next.arm = 0u64;
-        next.phase = 0;
+        cursor.index += 1u64;
+        cursor.arm = 0u64;
+        cursor.phase = 0;
     }
-    StatementStep step = StatementStep(next, StatementAction::Finish, WritePath::Direct, Access::Value,
-        ExprRef(0u64), Optional<ExprRef>(0, ExprRef(0u64)), Slice(0u64, 0u64),
-        bootstrap.ast_storage::Text(0, Span(0u64, 0u64)), bootstrap.ast_storage::Text(0, Span(0u64, 0u64)), Optional<TypeRef>(0, TypeRef(0u64)), current);
-    return step;
-}
-
-extern "C" CallSyntax call_syntax(SignatureNode source) on cpu {
-    bootstrap.ast_storage::Text empty = bootstrap.ast_storage::Text(0, Span(0u64, 0u64));
-    ExprRef none = ExprRef(0u64);
-    match (node<ExprNode>(source.storage, source.offset).kind) {
-        ExprKind::Call(value) { return CallSyntax(CallForm::Named, value.name, value.arguments, none); }
-        ExprKind::Specialize(value) { return CallSyntax(CallForm::Specialized, value.name, value.arguments, none); }
-        ExprKind::Cooperate(value) { return CallSyntax(CallForm::Cooperative, value.name, value.arguments, none); }
-        ExprKind::Invoke(value) { return CallSyntax(CallForm::Indirect, empty, value.arguments, value.callee); }
-        ExprKind::Number(unused) {}
-        ExprKind::StaticU32(unused) {}
-        ExprKind::Bool(unused) {}
-        ExprKind::Name(unused) {}
-        ExprKind::Member(unused) {}
-        ExprKind::Index(unused) {}
-        ExprKind::Construct(unused) {}
-        ExprKind::FunctionRef(unused) {}
-        ExprKind::Target(unused) {}
-        ExprKind::Unary(unused) {}
-        ExprKind::Binary(unused) {}
-        ExprKind::Select(unused) {}
-    }
-    return CallSyntax(CallForm::Named, empty, Slice(0u64, 0u64), none);
+    locals.count = outer;
+    return StatementStep(StatementAction::Finish, WritePath::Direct, Access::Value,
+        none, no_body, empty, current,ordered_write_comparison(0,0));
 }
 
 bool position_access(Access access) on cpu {
@@ -848,295 +1130,321 @@ Access declared_access(ParamNode value) on cpu {
     if (value.access == 3) { return Access::InOut; }
     return Access::Atomic;
 }
-extern "C" CallStep call_step(SignatureNode source, CallSyntax call, CallCursor cursor, CallFacts facts) on cpu {
-    CallStep step = CallStep(cursor, CallAction::Finish, ExprRef(0u64), call.name, Access::Value, 0u64, 0, 0);
-    StorageView storage = source.storage;
-    Slice args = call.arguments;
-    bool indirect = call.form == CallForm::Indirect;
 
-    if (step.cursor.phase == 0) {
-        step.cursor.phase = 1;
-        if (indirect) { step.action = CallAction::Target; step.value = call.callee; step.cursor.phase = 4; return step; }
-        if (facts.current == 0 && args.count == 1u64 && spelling(storage, call.name, "address_of")) {
+struct IndirectArgument { u64 index; Access access; };
+
+IndirectArgument next_indirect_effect(u64 first, u64 end, address function, bool declared,
+    cfn<Access,address,u64> ensures memory(read) parameter_access) on cpu
+    requires nonzero(parameter_access) {
+    u64 index = first;
+    while (index < end) {
+        let access = parameter_access(function, index);
+        if (position_access(access) || (declared && access == Access::Read)) {
+            return IndirectArgument(index, access);
+        }
+        index += 1u64;
+    }
+    return IndirectArgument(end, Access::Value);
+}
+
+struct EffectFunctionReference { NameBytes name; Optional<Slice> types; };
+
+EffectFunctionReference effect_function_reference(StorageView storage,ExprRef source) on cpu {
+    let absent=Optional<Slice>(0,Slice(0u64,0u64));
+    let expression=node<ExprNode>(storage,source.offset);
+    match (expression.kind) {
+        ExprKind::Name(name) { return EffectFunctionReference(source_text(storage,name),absent); }
+        ExprKind::FunctionRef(value) {
+            return EffectFunctionReference(source_text(storage,value.name),Optional<Slice>(1,value.types));
+        }
+        ExprKind::Number(unused) {}
+        ExprKind::StaticU32(unused) {}
+        ExprKind::Bool(unused) {}
+        ExprKind::Member(unused) {}
+        ExprKind::Index(unused) {}
+        ExprKind::Call(unused) {}
+        ExprKind::Invoke(unused) {}
+        ExprKind::Construct(unused) {}
+        ExprKind::Specialize(unused) {}
+        ExprKind::Cooperate(unused) {}
+        ExprKind::Target(unused) {}
+        ExprKind::Unary(unused) {}
+        ExprKind::Binary(unused) {}
+        ExprKind::Select(unused) {}
+    }
+    return EffectFunctionReference(NameBytes(address(),0u64),absent);
+}
+
+extern "C" u32 can_close_factory_effect(SignatureNode declaration) on cpu {
+    let function=node<FunctionNode>(declaration.storage,declaration.offset);
+    return u32(function.c_abi==0 && function.kind==0 && function.target==1 && function.params.count==1u64
+        && declared_access(parameter(declaration,function.params,0u64))==Access::Value);
+}
+
+extern "C" CallCursor start_call(SignatureNode source) on cpu {
+    let expression=effect_expression(source);
+    let form=expression.kind==EffectExprKind::Invoke ? WriteCallForm::Indirect :
+        expression.value==2 ? WriteCallForm::Cooperative :
+        expression.value==1 ? WriteCallForm::Specialized : WriteCallForm::Named;
+    let syntax=WriteCallSource(form,expression.text,expression.types,expression.arguments,expression.left);
+    return CallCursor(0u64,0u64,0,0,Access::Value,source,syntax,0,0);
+}
+
+extern "C" CallStep call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
+    IndirectSignature signature, EffectCallHost host) on cpu
+    requires nonzero(host.names.declared_type) requires nonzero(host.names.function)
+    requires nonzero(host.parameter) requires nonzero(host.uses.mutable_name) requires nonzero(host.empty_extent) {
+    let current = u32(host.current != address());
+    let call=cursor.syntax;
+    let args=call.arguments;
+    CallStep step = CallStep(CallAction::Finish, ExprRef(0u64), NameBytes(address(), 0u64),
+        Span(0u64, 0u64), Literal(0u64, BuiltinScalar::U32, LiteralError::None),
+        Optional<Slice>(0,Slice(0u64,0u64)),args,Access::Value,0,0);
+    StorageView storage = source.storage;
+    bool indirect=call.form==WriteCallForm::Indirect;
+    bool named=call.form==WriteCallForm::Named;
+    bool specialized=call.form==WriteCallForm::Specialized;
+    bool cooperative=call.form==WriteCallForm::Cooperative;
+
+    if (cursor.phase == 0) {
+        cursor.phase = 1;
+        if (indirect) { step.action = CallAction::Target; step.value = call.callee; cursor.phase = 4; return step; }
+        if (current == 0 && args.count == 1u64 && spelling(storage, call.text, "address_of")) {
             step.action = CallAction::Position; step.value = ExprRef(member(storage, args, 0u64)); return step;
         }
     }
-    if (step.cursor.phase == 1) {
-        step.cursor.phase = 2;
-        if (call.form == CallForm::Named) { step.action = CallAction::BoundType; return step; }
-    }
-    if (step.cursor.phase == 2) {
-        bool value = facts.bound_type != 0 || spelling(storage, call.name, "own") || spelling(storage, call.name, "into_inner")
-            || spelling(storage, call.name, "try") || spelling(storage, call.name, "Ok")
-            || spelling(storage, call.name, "Err") || spelling(storage, call.name, "array");
-        if (value) {
-            step.cursor.default_access = Access::Value;
-            step.cursor.phase = 32;
-        } else {
-            step.cursor.phase = 31; step.action = CallAction::BuiltinType; return step;
-        }
-    }
-    if (step.cursor.phase == 31) {
-        step.cursor.default_access = facts.builtin_type != 0 ? Access::Value : Access::Read;
-        step.cursor.phase = 32;
-    }
-    if (step.cursor.phase == 32) {
-        step.cursor.phase = 33;
+    if (cursor.phase == 1) {
+        let name = source_text(storage, call.text);
+        bool bound_type = named && bootstrap.generic_bindings::bound_type(host.bindings, name) != address();
+        bool value = bound_type || spelling(storage, call.text, "own") || spelling(storage, call.text, "into_inner")
+            || spelling(storage, call.text, "try") || spelling(storage, call.text, "Ok")
+            || spelling(storage, call.text, "Err") || spelling(storage, call.text, "array");
+        cursor.default_access = value || intrinsic_effect_type(name)
+            ? Access::Value : Access::Read;
         // Record resolution registers the actual source dependency.
-        if (step.cursor.default_access == Access::Read || call.form == CallForm::Specialized) {
-            step.action = CallAction::RecordType; return step;
-        }
+        bool record = (cursor.default_access == Access::Read || specialized)
+            && host.names.declared_type(host.context,name) != 0;
+        if (record) { cursor.default_access = Access::Value; }
+        cursor.phase = bound_type || (specialized && record) ? 18 : 3;
+        if (!bound_type && named) { step.action=CallAction::Local; step.name=name; return step; }
     }
-    if (step.cursor.phase == 33) {
-        step.cursor.phase = 3;
-        if (facts.record != 0) { step.cursor.default_access = Access::Value; }
-        if (facts.bound_type == 0 && call.form == CallForm::Named) { step.action = CallAction::Local; return step; }
-    }
-    if (step.cursor.phase == 3) {
-        step.cursor.phase = 4;
-        if (facts.typed == 0) {
-            if (facts.bound_type != 0 || (call.form == CallForm::Specialized && facts.record != 0)) {
-                step.cursor.phase = 18;
+    if (cursor.phase == 3) {
+        cursor.phase = 4;
+        if (signature.typed == 0) {
+            let resolution = host.names.function(host.context, source_text(storage, call.text), address_of(cursor.declaration));
+            if (resolution == EffectResolution::Unique) {
+                cursor.phase = 8; cursor.signature = 2;
+                if (current != 0 && !cooperative) {
+                    let declared = cursor.declaration;
+                    let declaration = node<FunctionNode>(declared.storage, declared.offset);
+                    // The sealed declaration encodes ordinary value as kind 0 and GPU as target 2.
+                    if (declaration.c_abi == 0 && declaration.kind == 0 && declaration.target != 2) {
+                        cursor.instantiated = 1;
+                        step.action = CallAction::Instance;
+                        step.types = call.types;
+                        return step;
+                    }
+                }
             } else {
-                step.cursor.phase = 6; step.action = CallAction::Declared; return step;
+                cursor.phase = resolution == EffectResolution::Missing ? 14 : 18;
             }
         }
     }
-    if (step.cursor.phase == 4) {
-        step.cursor.phase = 5; step.cursor.signature = 1; step.action = CallAction::Function; return step;
-    }
-    if (step.cursor.phase == 5) {
-        step.cursor.phase = 6;
-        if (facts.function == 0) { step.action = CallAction::BadSignature; return step; }
-        step.cursor.phase = 10;
-        if (facts.known_memory_write != 0) { step.action = CallAction::External; return step; }
-    }
-    if (step.cursor.phase == 6) {
-        if (facts.resolution == CallResolution::Unique) {
-            step.cursor.phase = 7; step.cursor.signature = 2;
-            if (facts.current != 0) { step.action = CallAction::Instance; return step; }
-        } else {
-            step.cursor.phase = facts.resolution == CallResolution::Missing ? 14 : 18;
-        }
+    if (cursor.phase == 4) {
+        if (signature.function == address()) { step.action = CallAction::BadSignature; return step; }
+        cursor.signature = 1;
+        cursor.phase = 10;
+        if (current != 0 && signature.writes_memory != 0) { step.action = CallAction::External; return step; }
     }
 
+    let declared = cursor.declaration;
     Slice parameters = Slice(0u64, 0u64);
     bool external = false;
-    if (step.cursor.signature == 2 || (step.cursor.phase == 15 && facts.resolution == CallResolution::Unique)) {
-        FunctionNode declaration = node<FunctionNode>(facts.declaration.storage, facts.declaration.offset);
+    if (cursor.signature == 2) {
+        FunctionNode declaration = node<FunctionNode>(declared.storage, declared.offset);
         parameters = declaration.params;
         external = declaration.external.present != 0;
     }
-    if (step.cursor.phase == 7) {
-        step.cursor.phase = 8;
-        if (external) { step.action = CallAction::MemoryContract; return step; }
-    }
-    if (step.cursor.phase == 8) {
-        step.cursor.phase = 11;
-        if (facts.instantiated != 0) {
+    if (cursor.phase == 8) {
+        cursor.phase = 11;
+        if (cursor.instantiated != 0) {
             u64 i = 0u64;
             while (i < parameters.count && i < args.count) {
-                ParamNode param = parameter(facts.declaration, parameters, i);
-                if (position_access(declared_access(param)) && node<TypeNode>(facts.declaration.storage, param.ty.offset).tile == 0) {
+                ParamNode param = parameter(declared, parameters, i);
+                if (position_access(declared_access(param)) && node<TypeNode>(declared.storage, param.ty.offset).tile == 0) {
+                    cursor.phase = 9;
                     step.action = CallAction::ReadOnly; return step;
                 }
                 i += 1u64;
             }
         }
     }
-    if (step.cursor.phase == 12) {
-        u64 index = step.cursor.index;
-        step.cursor.index += 1u64; step.cursor.phase = 11;
-        if (facts.read_only == 0) {
+    if (cursor.phase == 9) {
+        cursor.read_only = previous;
+        cursor.phase = 11;
+    }
+    if (cursor.phase == 12) {
+        u64 index = cursor.index;
+        cursor.index += 1u64; cursor.phase = 11;
+        if (cursor.read_only == 0 && (current != 0 || previous == 0)) {
             step.action = CallAction::Position; step.value = ExprRef(member(storage, args, index));
-            step.contents = facts.contents; step.local = facts.current; return step;
+            step.contents = previous; step.local = current; return step;
         }
     }
-    if (step.cursor.phase == 11 && step.cursor.signature == 1) {
-        u64 index = step.cursor.index;
-        step.cursor.index += 1u64; step.cursor.phase = 10;
-        if (position_access(facts.parameter_access)) {
-            step.action = CallAction::Position; step.value = ExprRef(member(storage, args, index));
-            step.local = facts.current; return step;
+    if (cursor.phase == 10) {
+        let end = min(args.count, signature.parameters);
+        let next = next_indirect_effect(cursor.index, end, signature.function, current == 0, host.parameter);
+        if (next.index != end) {
+            cursor.index = next.index + 1u64;
+            step.action = next.access == Access::Read ? CallAction::ReadPlace : CallAction::Position;
+            step.value = ExprRef(member(storage, args, next.index));
+            step.local = current;
+            return step;
         }
-        if (facts.current == 0 && facts.parameter_access == Access::Read) {
-            step.action = CallAction::ReadPlace; step.value = ExprRef(member(storage, args, index)); return step;
-        }
+        cursor.index = 0u64;
+        cursor.phase = indirect ? 22 : 18;
     }
-    if (step.cursor.phase == 10) {
-        if (step.cursor.index < args.count && step.cursor.index < facts.parameter_count) {
-            step.cursor.phase = 11; step.action = CallAction::Parameter; step.parameter = step.cursor.index; return step;
-        }
-        step.cursor.index = 0u64;
-        step.cursor.phase = indirect ? 22 : 18;
-    }
-    if (step.cursor.phase == 11) {
-        while (step.cursor.index < args.count && step.cursor.index < parameters.count) {
-            u64 index = step.cursor.index;
-            ParamNode param = parameter(facts.declaration, parameters, index);
-            TypeNode ty = node<TypeNode>(facts.declaration.storage, param.ty.offset);
+    if (cursor.phase == 11) {
+        while (cursor.index < args.count && cursor.index < parameters.count) {
+            u64 index = cursor.index;
+            ParamNode param = parameter(declared, parameters, index);
+            TypeNode ty = node<TypeNode>(declared.storage, param.ty.offset);
             if (position_access(declared_access(param)) && ty.tile == 0) {
                 if (ty.dataset == 0) {
-                    step.cursor.phase = 12; step.action = CallAction::Contents;
+                    cursor.phase = 12; step.action = CallAction::Contents;
                     step.value = ExprRef(member(storage, args, index)); return step;
                 }
-                step.cursor.index += 1u64;
-                if (facts.read_only == 0) {
+                cursor.index += 1u64;
+                if (current != 0 && cursor.read_only == 0) {
                     step.action = CallAction::Position; step.value = ExprRef(member(storage, args, index));
-                    step.contents = 1; step.local = facts.current; return step;
+                    step.contents = 1; step.local = current; return step;
                 }
             } else {
-                step.cursor.index += 1u64;
-                if (facts.current == 0 && declared_access(param) == Access::Read && ty.tile == 0) {
-                    step.action = CallAction::ReadPlace; step.value = ExprRef(member(storage, args, index)); return step;
+                cursor.index += 1u64;
+                if (current == 0 && declared_access(param) == Access::Read && ty.tile == 0) {
+                    step.action = CallAction::ReadPlace;
+                    step.value = ExprRef(member(storage, args, index));
+                    return step;
                 }
             }
         }
-        step.cursor.index = 0u64; step.cursor.phase = 18;
-        if (!external || facts.known_memory_write != 0) { step.action = CallAction::External; return step; }
-    }
-    if (step.cursor.phase == 14) {
-        step.cursor.phase = 16;
-        if (facts.current == 0 && args.count >= 2u64 && spelling(storage, call.name, "start_task")) {
-            ExprNode worker = node<ExprNode>(storage, member(storage, args, 0u64));
-            match (worker.kind) {
-                ExprKind::Name(name) { step.worker = name; step.cursor.phase = 15; }
-                ExprKind::FunctionRef(value) { if (value.types.count == 0u64) { step.worker = value.name; step.cursor.phase = 15; } }
-                ExprKind::Number(unused) {}
-                ExprKind::StaticU32(unused) {}
-                ExprKind::Bool(unused) {}
-                ExprKind::Member(unused) {}
-                ExprKind::Index(unused) {}
-                ExprKind::Call(unused) {}
-                ExprKind::Invoke(unused) {}
-                ExprKind::Construct(unused) {}
-                ExprKind::Specialize(unused) {}
-                ExprKind::Cooperate(unused) {}
-                ExprKind::Target(unused) {}
-                ExprKind::Unary(unused) {}
-                ExprKind::Binary(unused) {}
-                ExprKind::Select(unused) {}
-            }
-            if (step.cursor.phase == 15) { step.action = CallAction::Worker; return step; }
+        cursor.index = 0u64; cursor.phase = 18;
+        if (current != 0 && (!external || function_writes_memory(declared) != 0)) {
+            step.action = CallAction::External;
+            return step;
         }
     }
-    if (step.cursor.phase == 15) {
-        if (facts.resolution == CallResolution::Unique) {
-            while (step.cursor.parameter < parameters.count && step.cursor.index < args.count - 2u64) {
-                ParamNode param = parameter(facts.declaration, parameters, step.cursor.parameter);
-                step.cursor.parameter += 1u64;
-                if (declared_access(param) != Access::Value) {
-                    step.action = CallAction::Position;
-                    step.value = ExprRef(member(storage, args, step.cursor.index + 2u64));
-                    step.cursor.index += 1u64; return step;
-                }
+    if (cursor.phase == 14) {
+        cursor.phase = 16;
+        if (current == 0 && args.count >= 2u64 && spelling(storage, call.text, "start_task")) {
+            let worker=effect_function_reference(storage,ExprRef(member(storage,args,0u64)));
+            if (worker.name.bytes!=address() && worker.types.value.count==0u64
+                && host.names.function(host.context,worker.name,address_of(cursor.declaration))==EffectResolution::Unique) {
+                cursor.phase=15;
             }
         }
-        step.cursor.index = 0u64; step.cursor.phase = 16;
     }
-    if (step.cursor.phase == 16) {
-        step.cursor.phase = 18;
-        if (args.count == 2u64 && spelling(storage, call.name, "take_last")) {
+    if (cursor.phase == 15) {
+        let worker = cursor.declaration;
+        let params = node<FunctionNode>(worker.storage, worker.offset).params;
+        while (cursor.parameter < params.count && cursor.index < args.count - 2u64) {
+            ParamNode param = parameter(worker, params, cursor.parameter);
+            cursor.parameter += 1u64;
+            if (declared_access(param) != Access::Value) {
+                step.action = CallAction::Position;
+                step.value = ExprRef(member(storage, args, cursor.index + 2u64));
+                cursor.index += 1u64; return step;
+            }
+        }
+        cursor.index = 0u64; cursor.phase = 16;
+    }
+    if (cursor.phase == 16) {
+        cursor.phase = 18;
+        if (args.count == 2u64 && spelling(storage, call.text, "take_last")) {
             step.action = CallAction::Position; step.value = ExprRef(member(storage, args, 1u64)); return step;
         }
     }
-    if (step.cursor.phase == 18) {
-        step.cursor.phase = 19;
-        if (call.form == CallForm::Specialized && args.count == 2u64 && spelling(storage, call.name, "dataset")) {
-            u64 length = member(storage, args, 0u64);
-            match (node<ExprNode>(storage, length).kind) {
-                ExprKind::StaticU32(value) { if (value == 0) { step.cursor.phase = 23; } }
-                ExprKind::Number(value) { step.action = CallAction::LengthNumber; step.worker = value; step.value = ExprRef(length); return step; }
-                ExprKind::Name(value) { step.action = CallAction::LengthName; step.worker = value; step.cursor.phase = 30; return step; }
-                ExprKind::Bool(unused) {}
-                ExprKind::Member(unused) {}
-                ExprKind::Index(unused) {}
-                ExprKind::Call(unused) {}
-                ExprKind::Invoke(unused) {}
-                ExprKind::Construct(unused) {}
-                ExprKind::Specialize(unused) {}
-                ExprKind::FunctionRef(unused) {}
-                ExprKind::Cooperate(unused) {}
-                ExprKind::Target(unused) {}
-                ExprKind::Unary(unused) {}
-                ExprKind::Binary(unused) {}
-                ExprKind::Select(unused) {}
+    if (cursor.phase == 18) {
+        cursor.phase = 19;
+        if (specialized && args.count == 2u64 && spelling(storage, call.text, "dataset")) {
+            SignatureNode length = SignatureNode(storage, member(storage, args, 0u64));
+            EffectExpr extent = effect_expression(length);
+            if (extent.kind == EffectExprKind::Name) {
+                let name = source_text(storage, extent.text);
+                let index = effect_binding(host.locals, name);
+                if (index != host.locals.count) {
+                    let initial = immutable_effect_initializer(host.locals,index,name,host.uses);
+                    if (initial.present != 0) {
+                        length = SignatureNode(host.locals.storage, initial.value.offset);
+                        extent = effect_expression(length);
+                    }
+                } else if (current != 0 && host.empty_extent(host.current, name) != 0) {
+                    cursor.phase = 23;
+                }
+            }
+            if (extent.kind == EffectExprKind::U32 && extent.value == 0) { cursor.phase = 23; }
+            if (extent.kind == EffectExprKind::Number) {
+                let text = source_text(length.storage, extent.text);
+                let literal = bootstrap.numeric_literal::decode(text.bytes, text.length, false);
+                if (literal.error != LiteralError::None) {
+                    step.action = CallAction::LengthProblem;
+                    step.name = text;
+                    step.span = node<ExprNode>(length.storage, length.offset).span;
+                    step.literal = literal;
+                    return step;
+                }
+                if (literal.bits == 0u64) { cursor.phase = 23; }
             }
         } else {
-            step.cursor.phase = 23;
+            cursor.phase = 23;
         }
     }
-    if (step.cursor.phase == 30) {
-        step.cursor.phase = 19;
-        if (facts.initialized_length != 0) {
-            match (node<ExprNode>(facts.length.storage, facts.length.offset).kind) {
-                ExprKind::StaticU32(value) { if (value == 0) { step.cursor.phase = 23; } }
-                ExprKind::Number(value) { step.action = CallAction::LengthNumber; step.worker = value; return step; }
-                ExprKind::Bool(unused) {}
-                ExprKind::Name(unused) {}
-                ExprKind::Member(unused) {}
-                ExprKind::Index(unused) {}
-                ExprKind::Call(unused) {}
-                ExprKind::Invoke(unused) {}
-                ExprKind::Construct(unused) {}
-                ExprKind::Specialize(unused) {}
-                ExprKind::FunctionRef(unused) {}
-                ExprKind::Cooperate(unused) {}
-                ExprKind::Target(unused) {}
-                ExprKind::Unary(unused) {}
-                ExprKind::Binary(unused) {}
-                ExprKind::Select(unused) {}
+    if (cursor.phase == 19) {
+        cursor.phase = 23;
+        if (current != 0) {
+            step.value=ExprRef(member(storage,args,1u64));
+            let factory=effect_function_reference(storage,step.value);
+            if (factory.name.bytes!=address()
+                && host.names.function(host.context,factory.name,address())==EffectResolution::Unique) {
+                cursor.phase=20;
+                step.action=CallAction::Factory;
+                step.types=factory.types;
+                step.span=node<ExprNode>(storage,step.value.offset).span;
+            } else {
+                step.action=CallAction::Generator;
             }
+            return step;
         }
     }
-    if (step.cursor.phase == 19) {
-        step.cursor.phase = 20;
-        if (facts.empty != 0) { step.cursor.phase = 23; }
-        else if (facts.current != 0) {
-            step.action = CallAction::Factory; step.value = ExprRef(member(storage, args, 1u64)); return step;
-        } else {
-            step.cursor.phase = 23; step.action = CallAction::Generator;
-            step.value = ExprRef(member(storage, args, 1u64)); return step;
-        }
-    }
-    if (step.cursor.phase == 20) {
-        step.cursor.phase = 21;
-        if (facts.instantiated != 0 && facts.factory_owns == 0) {
+    if (cursor.phase == 20) {
+        cursor.phase = 21;
+        if (previous == 0) {
             step.action = CallAction::FactoryEffects; return step;
         }
-        step.cursor.phase = 23; step.action = CallAction::Generator;
-        step.value = ExprRef(member(storage, args, 1u64)); return step;
+        cursor.phase = 23; step.action = CallAction::Generator;
+        step.value = ExprRef(member(storage, args, 1u64)); step.contents = previous; return step;
     }
-    if (step.cursor.phase == 21) {
-        step.cursor.phase = 23;
-        if (facts.read_only == 0) {
+    if (cursor.phase == 21) {
+        cursor.phase = 23;
+        if (previous == 0) {
             step.action = CallAction::Generator; step.value = ExprRef(member(storage, args, 1u64)); return step;
         }
     }
-    if (step.cursor.phase == 22) {
-        step.cursor.phase = 23;
+    if (cursor.phase == 22) {
+        cursor.phase = 23;
         step.action = CallAction::Visit; step.value = call.callee; step.access = Access::Read; return step;
     }
-    if (step.cursor.phase == 24) {
-        step.action = CallAction::Visit;
-        step.value = ExprRef(member(storage, args, step.cursor.index));
-        step.access = facts.parameter_access; step.cursor.index += 1u64; step.cursor.phase = 23;
-        return step;
-    }
-    if (step.cursor.phase == 23) {
-        step.cursor.phase = 24;
-        u64 index = step.cursor.index;
-        if (index >= args.count || (indirect && index >= facts.parameter_count)) {
-            step.action = CallAction::Finish;
-            return step;
-        }
-        if (step.cursor.signature == 1 && index < facts.parameter_count) {
-            step.action = CallAction::Parameter; step.parameter = index; return step;
-        }
-        step.cursor.index += 1u64; step.cursor.phase = 23;
+    if (cursor.phase == 23) {
+        u64 index = cursor.index;
+        if (index >= args.count || (indirect && index >= signature.parameters)) { return step; }
+        cursor.index += 1u64;
         step.action = CallAction::Visit; step.value = ExprRef(member(storage, args, index));
-        step.access = step.cursor.signature == 2 && index < parameters.count
-            ? declared_access(parameter(facts.declaration, parameters, index)) : step.cursor.default_access;
+        if (cursor.signature == 1 && index < signature.parameters) {
+            step.access = host.parameter(signature.function, index);
+        } else {
+            step.access = cursor.signature == 2 && index < parameters.count
+                ? declared_access(parameter(declared, parameters, index)) : cursor.default_access;
+        }
         return step;
     }
     return step;
@@ -1342,13 +1650,136 @@ extern "C" NumericBounds numeric_loop_bounds(NumericTransfer effect, NumericRang
     return NumericBounds(ranges, numeric_retention(effect, input, guard, ranges.present));
 }
 
-extern "C" NumericWriteRange numeric_write_range(NumericTransfer effect, NumericRange input,
-    NumericIterations limit) on cpu {
-    if (limit.present != 0 && effect.kind == NumericKind::Missing) {
-        return NumericWriteRange(1, input);
+address write_ordinal_bound(address ordinal, u32 value, u32 minimum) on cpu {
+    OrderedTree facts = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let owner = address_of(facts);
+    u8 scalar = u8(u32(BuiltinScalar::U32));
+    let key = fact_tree_prepare_key(owner);
+    materialize_fact(fact_bound(ordinal, address_of(scalar), u64(value), minimum), key);
+    fact_tree_insert(owner, key);
+    return checked_clause_facts(owner);
+}
+
+EvaluatedCondition write_range_endpoint(address ordinal, u32 value, bool lower) on cpu {
+    let yes = write_ordinal_bound(ordinal, value, u32(lower));
+    if (lower) {
+        let no = value == 0 ? clause_impossible() : write_ordinal_bound(ordinal, value - 1, 0);
+        return EvaluatedCondition(no, yes);
     }
-    NumericRanges ranges = numeric_ranges(effect, input, limit);
-    return NumericWriteRange(ranges.present, ranges.body);
+    let no = value == u32(4294967295u64) ? clause_impossible() : write_ordinal_bound(ordinal, value + 1, 1);
+    return EvaluatedCondition(no, yes);
+}
+
+EvaluatedCondition write_range_condition(NumericRange range, address guard) on cpu {
+    let key = make_key_identity(NumericIdentity(IdentityKind::ElementIndex, 0u64, 0u64, 0u64));
+    let ordinal = address_of(key);
+    EvaluatedCondition first = write_range_endpoint(ordinal, range.lower, true);
+    if (guard != address()) {
+        let combined = combine_write_conditions(unsafe_position<EvaluatedCondition>(guard), first, false);
+        release_write_condition(first);
+        first = combined;
+    }
+    let last = write_range_endpoint(ordinal, range.upper, false);
+    let condition = combine_write_conditions(first, last, false);
+    release_write_condition(first);
+    release_write_condition(last);
+    return condition;
+}
+
+NumericCandidate numeric_write_candidate(inout usize index,u32 ambient_live,NumericCandidateHost host) on cpu
+    requires nonzero(host.ambient) {
+    while(index<host.locals.count) {
+        let at=index;
+        index+=1u64;
+        let source=effect_binding_source(host.locals,at);
+        let local=unsafe_position<StatementBinding>(source.row);
+        if(local.kind==EffectLocalKind::Initialized) {
+            return NumericCandidate(NumericCandidateKind::Local,at,source_text(source.storage,local.name),
+                address(),local.value,local.after);
+        }
+    }
+    if(ambient_live!=0) {
+        while(true) {
+            let item=host.ambient(host.environment);
+            if(item.present==0) { break; }
+            if(item.ordinal!=0 && item.located!=0
+                && effect_binding(host.locals,item.name)==host.locals.count) {
+                return NumericCandidate(NumericCandidateKind::Ambient,index,item.name,item.owner,ExprRef(0u64),Slice(0u64,0u64));
+            }
+        }
+    }
+    return NumericCandidate(NumericCandidateKind::Finish,index,NameBytes(address(),0u64),address(),ExprRef(0u64),Slice(0u64,0u64));
+}
+
+extern "C" NumericPreparationNeed prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
+    read NumericPreparationResult result,u32 ambient_live,NumericCandidateHost host) on cpu
+    requires nonzero(host.ambient) {
+    let previous = cursor.need;
+    cursor.need = NumericPreparationNeed::Next;
+    if (previous == NumericPreparationNeed::Type && result.present != 0) {
+        cursor.need = NumericPreparationNeed::Initializer;
+    } else if (previous == NumericPreparationNeed::Initializer && result.present != 0) {
+        cursor.need = NumericPreparationNeed::Entry;
+    } else if (previous == NumericPreparationNeed::Entry && result.transfer.kind == NumericKind::Assign) {
+        cursor.input = result.range;
+        cursor.need = NumericPreparationNeed::Before;
+    } else if (previous == NumericPreparationNeed::Before && numeric_zero_delta(result.transfer)) {
+        cursor.need = NumericPreparationNeed::Guard;
+    } else if (previous == NumericPreparationNeed::Guard) {
+        cursor.guard = result.range;
+        cursor.need = NumericPreparationNeed::Body;
+    } else if (previous == NumericPreparationNeed::Body) {
+        record_numeric_write(writes,cursor,result.transfer);
+    }
+    if (cursor.need == NumericPreparationNeed::Next) {
+        cursor.candidate = numeric_write_candidate(cursor.next,ambient_live,host);
+        cursor.need = cursor.candidate.kind == NumericCandidateKind::Finish ? NumericPreparationNeed::Complete :
+            cursor.candidate.kind == NumericCandidateKind::Local ? NumericPreparationNeed::Type : NumericPreparationNeed::Entry;
+    }
+    return cursor.need;
+}
+
+void record_numeric_write(inout NumericWriteSet writes,read NumericPreparation cursor,
+    NumericTransfer effect) on cpu {
+    let limit = numeric_loop_limit(writes.limit,effect,cursor.input,cursor.guard,NumericLimitUse::Write);
+    unsafe_position<NumericWriteBound>(append_loop_row(writes.rows,size_of<NumericWriteBound>())) =
+        NumericWriteBound(cursor.candidate.name,effect,cursor.input);
+    writes.limit = limit;
+}
+
+extern "C" NumericWriteSelection numeric_write_selection(read NumericWriteSet writes,
+    bootstrap.c_function::Text name, address guard) on cpu {
+    let limit = writes.limit;
+    let guard_only = NumericWriteSelection(guard == address()
+        ? NumericWriteSelectionKind::None : NumericWriteSelectionKind::Guard, NumericRange(0, 0));
+    if (limit.present == 0) { return guard_only; }
+    if (limit.count == 0u64) { return NumericWriteSelection(NumericWriteSelectionKind::Never, NumericRange(0, 0)); }
+    usize index = 0u64;
+    while (index < writes.rows.count) {
+        let entry = unsafe_position<NumericWriteBound>(unsafe_address(
+            address_bits(writes.rows.data) + index * size_of<NumericWriteBound>()));
+        if (compare_name(NameBytes(name.bytes,name.length),entry.name) == 0) {
+            if (entry.transfer.kind == NumericKind::Missing) {
+                return NumericWriteSelection(NumericWriteSelectionKind::Range, entry.input);
+            }
+            let ranges = numeric_ranges(entry.transfer, entry.input, limit);
+            if (ranges.present != 0) { return NumericWriteSelection(NumericWriteSelectionKind::Range, ranges.body); }
+            break;
+        }
+        index += 1u64;
+    }
+    return guard_only;
+}
+
+extern "C" EvaluatedCondition numeric_write_condition(NumericWriteSelection selection, address guard,
+    NumericTransfer observed) on cpu {
+    if (selection.kind == NumericWriteSelectionKind::None) { return EvaluatedCondition(address(), address()); }
+    if (selection.kind == NumericWriteSelectionKind::Never || observed.kind == NumericKind::Missing) {
+        return literal_write_condition(false);
+    }
+    if (!numeric_zero_delta(observed)) { return EvaluatedCondition(address(), address()); }
+    return selection.kind == NumericWriteSelectionKind::Range
+        ? write_range_condition(selection.range, guard) : retained_write_condition(guard);
 }
 
 bool numeric_arguments_contain(StorageView storage, Slice arguments, ExprRef selected) on cpu {
@@ -1475,35 +1906,41 @@ NumericPathStep numeric_value(NumericPathStep step, NumericPathAction action, Ex
     NumericPathStep updated = step;
     updated.action = action;
     updated.value = value;
-    updated.local = observe;
+    updated.observe = observe;
     return updated;
 }
 
 extern "C" NumericPathStep numeric_path_step(StorageView storage, Slice block, NumericPathCursor cursor,
-    Truth truth, u32 reaches, Optional<SignatureNode> point) on cpu {
+    Truth truth, u32 reaches, Optional<SignatureNode> point,inout LoopStorage locals,usize outer) on cpu {
     bootstrap.ast_storage::Text empty = bootstrap.ast_storage::Text(0, Span(0u64, 0u64));
-    NumericPathStep step = NumericPathStep(cursor, NumericPathAction::Next, StmtRef(0u64), ExprRef(0u64), Slice(0u64, 0u64),
-        Optional<bootstrap.ast_storage::Text>(0, empty), empty, Optional<TypeRef>(0, TypeRef(0u64)), 0);
-    if (reaches == 0 || cursor.index >= block.count) { step.action = NumericPathAction::Finish; return step; }
+    let none = ExprRef(0u64);
+    let untyped = Optional<TypeRef>(0, TypeRef(0u64));
+    let no_body = Slice(0u64, 0u64);
+    NumericPathStep step = NumericPathStep(cursor, NumericPathAction::Next, StmtRef(0u64), none, no_body, 0);
+    if (cursor.child_binding!=0) {
+        locals.count -= 1u64;
+        step.cursor.child_binding = 0;
+    }
+    if (reaches == 0 || cursor.index >= block.count) {
+        locals.count = outer;
+        step.action = NumericPathAction::Finish;
+        return step;
+    }
     step.cursor.phase += 1;
     step.statement = StmtRef(member(storage, block, cursor.index));
     SignatureNode source = SignatureNode(storage, step.statement.offset);
     u32 phase = cursor.phase;
     match (node<StmtNode>(storage, source.offset).kind) {
         StmtKind::Declare(value) {
-            if (phase == 0) {
-                step.action = NumericPathAction::Declare;
-                step.binding = Optional<bootstrap.ast_storage::Text>(1, value.name);
-                step.annotation = Optional<TypeRef>(1, value.ty);
-            }
+            push_effect_binding(locals,StatementBinding(EffectLocalKind::Typed,value.name,empty,
+                Optional<TypeRef>(1,value.ty),none,no_body));
         }
         StmtKind::Let(value) {
             if (phase == 0) { return numeric_value(step, NumericPathAction::Expression, value.value, 1); }
             if (phase == 1) {
-                step.action = NumericPathAction::Let;
-                step.binding = Optional<bootstrap.ast_storage::Text>(1, value.name);
-                step.annotation = value.annotation;
-                step.value = value.value;
+                let after = cursor.index + 1u64;
+                push_effect_binding(locals,StatementBinding(EffectLocalKind::Initialized,value.name,empty,
+                    value.annotation,value.value,Slice(block.offset+after*size_of<u64>(),block.count-after)));
             }
         }
         StmtKind::Assign(value) {
@@ -1535,9 +1972,11 @@ extern "C" NumericPathStep numeric_path_step(StorageView storage, Slice block, N
                 step.action = NumericPathAction::Arm;
                 step.cursor.arm += 1u64;
                 step.body = arm.body;
-                step.binding = arm.binding;
-                step.variant = arm.variant;
-                step.value = value.value;
+                if (arm.binding.present!=0) {
+                    push_effect_binding(locals,StatementBinding(EffectLocalKind::Payload,arm.binding.value,
+                        arm.variant,untyped,value.value,no_body));
+                    step.cursor.child_binding = 1;
+                }
             }
         }
         StmtKind::Seek(value) {
@@ -1551,13 +1990,14 @@ extern "C" NumericPathStep numeric_path_step(StorageView storage, Slice block, N
             if (phase == 0) {
                 if (point.present != 0 && address_bits(storage.nodes) == address_bits(point.value.storage.nodes)
                     && value.condition.offset == point.value.offset) {
+                    locals.count = outer;
                     step.action = NumericPathAction::ObserveLoop;
                     return step;
                 }
                 step.action = NumericPathAction::Nested;
                 step.value = value.condition;
                 step.body = value.body;
-                step.local = 1;
+                step.observe = 1;
             } else if (phase == 1 && point.present != 0 && numeric_contains_statement(source, point.value)) {
                 step.action = NumericPathAction::NestedPoint;
                 step.body = value.body;
@@ -1568,9 +2008,9 @@ extern "C" NumericPathStep numeric_path_step(StorageView storage, Slice block, N
             if (phase == 1 && point.present != 0 && numeric_contains_statement(source, point.value)) {
                 step.action = NumericPathAction::NestedPoint;
                 step.body = value.body;
-                step.binding = Optional<bootstrap.ast_storage::Text>(1, value.name);
-                step.value = value.start;
-                step.local = value.end.present != 0 ? 1 : 2;
+                let kind = value.end.present != 0 ? EffectLocalKind::Range : EffectLocalKind::Element;
+                push_effect_binding(locals,StatementBinding(kind,value.name,empty,untyped,value.start,no_body));
+                step.cursor.child_binding = 1;
             }
         }
         StmtKind::Parallel(value) {
@@ -1578,15 +2018,18 @@ extern "C" NumericPathStep numeric_path_step(StorageView storage, Slice block, N
             if (phase == 1 && point.present != 0 && numeric_contains_statement(source, point.value)) {
                 step.action = NumericPathAction::NestedPoint;
                 step.body = value.body;
-                step.binding = Optional<bootstrap.ast_storage::Text>(1, value.name);
-                step.variant = node<ParallelNode>(storage, value.domain.offset).dataset;
-                step.local = 3;
+                let dataset = node<ParallelNode>(storage, value.domain.offset).dataset;
+                push_effect_binding(locals,parallel_scope_binding(value.name,dataset));
+                step.cursor.child_binding = 1;
             }
         }
         StmtKind::Phase() {}
     }
     if (step.action == NumericPathAction::Next) {
-        step.cursor = NumericPathCursor(cursor.index + 1u64, 0u64, 0);
+        step.cursor = NumericPathCursor(cursor.index + 1u64, 0u64, 0, 0);
+    }
+    if (step.action == NumericPathAction::Stop || step.action == NumericPathAction::Reenter) {
+        locals.count = outer;
     }
     return step;
 }
@@ -1757,4 +2200,47 @@ extern "C" DatasetWriteCursor application_dataset_write_step(DatasetWriteCursor 
     }
     cursor.need = cursor.parent < facts.parents ? DatasetWriteNeed::Descend : DatasetWriteNeed::Publish;
     return cursor;
+}
+
+extern "C" Optional<NameBytes> dataset_write_index(SignatureNode expression,u32 dataset,NameBytes selected) on cpu {
+    if (dataset!=0) {
+        let index = effect_expression(expression);
+        if (index.kind == EffectExprKind::Name) {
+            let name = source_text(expression.storage,index.text);
+            if (selected.bytes==address() || compare_name(name,selected)==0) {
+                return Optional<NameBytes>(1,name);
+            }
+        }
+    }
+    return Optional<NameBytes>(0,NameBytes(address(),0u64));
+}
+
+extern "C" void route_move(inout EvaluatedCondition when,address next) on cpu {
+    address pending = next;
+    while (pending != address()) {
+        let route = unsafe_position<WriteRoute>(pending);
+        restrict_write_path(route.path,when,route.predicate);
+        pending = route.parent;
+    }
+}
+
+extern "C" RoutePosition route_position(inout address next,address condition,
+    bootstrap.ownership_projection::Source source) on cpu {
+    while (next != address()) {
+        let current = next;
+        let route = unsafe_position<WriteRoute>(current);
+        next = route.parent;
+        if ((route.path == WritePath::WhenTrue || route.path == WritePath::WhenFalse) && condition != address()) {
+            restrict_write_path(route.path,unsafe_position<EvaluatedCondition>(condition),route.predicate);
+        } else if (route.path == WritePath::Range && condition != address() && route.range != address()) {
+            return RoutePosition(RouteAction::Range,current);
+        } else if (route.path == WritePath::Elements) {
+            let root = bootstrap.ownership_projection::place_root(source);
+            if (root.kind == PlaceRootKind::Named &&
+                compare_name(route.name,NameBytes(root.name.data,root.name.count)) == 0) {
+                return RoutePosition(RouteAction::Element,current);
+            }
+        }
+    }
+    return RoutePosition(RouteAction::Done,address());
 }

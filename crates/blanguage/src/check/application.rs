@@ -5243,7 +5243,7 @@ impl Builder<'_> {
             DomainInput::Parallel{owner:&owner,name:&name,parameters:&parameters,
                 length_requirements:&length_requirements,prefix_requirements:&prefix_requirements,
                 element_requirements:&element_inputs,uniform_ranges:&uniform_ranges,
-                statement,element,domain,body,site:&site},
+                statement,domain,body,site:&site},
             args,Target::Cpu,statement.span(),
         )).await }?;
         Ok(())

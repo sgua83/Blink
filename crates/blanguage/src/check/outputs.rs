@@ -345,13 +345,35 @@ impl<'a> ConditionScope<'a> {
     }
 }
 
-pub(super) fn external_memory<P:std::borrow::Borrow<ContractPredicate>>(predicates:impl IntoIterator<Item=P>)->Option<Access> {
-    let(mut reads,mut writes)=(true,true);
-    for predicate in predicates {if let ContractPredicate::Memory(access)=predicate.borrow() {
-        reads&=access.is_some_and(|access|access.reads());
-        writes&=access.is_some_and(|access|access.writes());
-    }}
-    match(reads,writes){(true,true)=>Some(Access::InOut),(true,false)=>Some(Access::Read),(false,true)=>Some(Access::Write),(false,false)=>None}
+pub(super) fn external_memory<P: std::borrow::Borrow<ContractPredicate>>(
+    predicates: impl IntoIterator<Item = P>,
+) -> Option<Access> {
+    #[repr(C)]
+    struct MemoryPermission { present: u32, access: Access }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.signatures::contract_memory_access"]
+        fn contract_memory_access(context: *mut std::ffi::c_void,
+            next: unsafe extern "C" fn(*mut std::ffi::c_void) -> MemoryPermission) -> Access;
+    }
+
+    unsafe extern "C" fn next<I: Iterator<Item = Access>>(context: *mut std::ffi::c_void) -> MemoryPermission {
+        let permissions = unsafe { &mut *context.cast::<I>() };
+        match permissions.next() {
+            Some(access) => MemoryPermission { present: 1, access },
+            None => MemoryPermission { present: 0, access: Access::Value },
+        }
+    }
+
+    fn reduce<I: Iterator<Item = Access>>(mut permissions: I) -> Access {
+        unsafe { contract_memory_access((&raw mut permissions).cast(), next::<I>) }
+    }
+
+    let access = reduce(predicates.into_iter().filter_map(|predicate| match predicate.borrow() {
+        ContractPredicate::Memory(access) => Some(access.unwrap_or(Access::Value)),
+        _ => None,
+    }));
+    (access != Access::Value).then_some(access)
 }
 
 pub(super) async fn validate(world: &World, instance: &crate::generics::Instance) -> Result<()> {

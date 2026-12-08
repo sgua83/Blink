@@ -27,6 +27,8 @@ extern "C" ComparisonCases compare_scalar_proof(u32 operation,bool compatible,
 extern "C" void compare_lane_proof(address output,u32 operation,bool scalar_compatible,
     ComparisonLaneSource left,ComparisonLaneSource right) on cpu
     requires nonzero(left.input) requires nonzero(right.input);
+extern "C" ComparisonCases apply_index_comparison(u32 equality,u32 reverse,u32 strict,u32 negate,
+    read IndexConditionInput left,read IndexConditionInput right) on cpu;
 extern "C" ComparisonCases compare_index_equal(address left,address right) on cpu;
 struct IndexConditionInput { address operand; address domains; RangeRecords ranges; u32 nonzero; };
 extern "C" ComparisonCases compare_index_below(IndexConditionInput left,IndexConditionInput right,u32 original_strict) on cpu;

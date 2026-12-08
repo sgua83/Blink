@@ -565,6 +565,7 @@ mod instance {
     struct ActualArgument {
         ty: TypeInfo,
         count: wire::Optional<u32>,
+        ready: u32,
     }
     #[repr(C)]
     struct CfnSlot {
@@ -584,6 +585,7 @@ mod instance {
         ChildType = 9,
         Instantiate = 11,
         Failed = 12,
+        SourceArgument = 13,
     }
     #[derive(Clone, Copy)]
     #[repr(u32)]
@@ -793,9 +795,12 @@ mod instance {
         imports: &'a crate::names::Imports,
         span: Span,
     }
+    type ReadSourceArgument<'a> = dyn Fn(usize) -> crate::frontend::Call<'a, Result<Actual<'static>>> + 'a;
+
     enum Actuals<'a, 'b> {
         Prepared(&'a [Actual<'b>]),
         Projected { count: usize, read: &'a dyn Fn(usize) -> Actual<'b> },
+        Source { values: Vec<Option<Actual<'b>>>, read: &'a ReadSourceArgument<'a> },
     }
 
     struct Frame<'a, 'b> {
@@ -935,15 +940,17 @@ mod instance {
     }
     unsafe extern "C" fn actual(raw: *mut c_void, index: u64) -> ActualArgument {
         let f = unsafe { frame(raw) };
-        let selected: &Actual<'_> = match &f.actuals {
-            Actuals::Prepared(actuals) => &actuals[index as usize],
+        let selected: Option<&Actual<'_>> = match &f.actuals {
+            Actuals::Prepared(actuals) => Some(&actuals[index as usize]),
             // The B specialization cursor requests another actual only after the
             // current match is done. Until then the frame owns this projected Ty.
-            Actuals::Projected { read, .. } => f.projected.insert(read(index as usize)),
+            Actuals::Projected { read, .. } => Some(f.projected.insert(read(index as usize))),
+            Actuals::Source { values, .. } => values[index as usize].as_ref(),
         };
         ActualArgument {
-            ty: selected.ty.as_deref().map_or_else(TypeInfo::absent, TypeInfo::of),
-            count: optional(selected.count),
+            ty: selected.and_then(|actual| actual.ty.as_deref()).map_or_else(TypeInfo::absent, TypeInfo::of),
+            count: optional(selected.and_then(|actual| actual.count)),
+            ready: u32::from(selected.is_some()),
         }
     }
     unsafe extern "C" fn explicit_argument(raw: *mut c_void, index: u64) -> SemanticInfo {
@@ -1134,6 +1141,7 @@ mod instance {
             let count = match &actuals {
                 Actuals::Prepared(values) => values.len(),
                 Actuals::Projected { count, .. } => *count,
+                Actuals::Source { values, .. } => values.len(),
             };
             let cursor = unsafe {
                 specialize_start(
@@ -1201,6 +1209,20 @@ mod instance {
         specialize_actuals(world, key, Actuals::Projected { count, read }, explicit, context, span).await
     }
 
+    pub(crate) async fn specialize_source<'a>(
+        world: &'a World,
+        key: &'a str,
+        count: usize,
+        read: &'a ReadSourceArgument<'a>,
+        explicit: Option<&'a [GenericArgument]>,
+        context: (&'a Source, &'a str, &'a crate::names::Imports),
+        span: Span,
+    ) -> Result<Instance> {
+        let mut values = Vec::with_capacity(count);
+        values.resize_with(count, || None);
+        specialize_actuals(world, key, Actuals::Source { values, read }, explicit, context, span).await
+    }
+
     async fn specialize_actuals<'a, 'b>(
         world: &'a World,
         key: &'a str,
@@ -1215,6 +1237,13 @@ mod instance {
             let need = query.advance();
             match need {
                 SpecializationNeed::Failed => return Err(query.data.error.take().unwrap()),
+                SpecializationNeed::SourceArgument => {
+                    let index = query.cursor.position as usize;
+                    let Actuals::Source { values, read } = &mut query.data.actuals else {
+                        unsafe { std::hint::unreachable_unchecked() }
+                    };
+                    values[index] = Some(read(index).await?);
+                }
                 SpecializationNeed::Instantiate => {
                     let data = query.data;
                     return unsafe {
@@ -1398,7 +1427,7 @@ mod instance {
         }
     }
 }
-pub(crate) use instance::{specialize, specialize_projected};
+pub(crate) use instance::{specialize, specialize_projected, specialize_source};
 
 pub(crate) struct Actual<'a> {
     pub ty: Option<std::borrow::Cow<'a, Ty>>,
@@ -1530,6 +1559,17 @@ impl Drop for Bindings {
 
 // A bound call reads the original instance; it does not rewrite its source node.
 pub(crate) enum TypeCall<'a> { Builtin(&'a str), Construct(&'a TypeName) }
+
+impl<'a> TypeCall<'a> {
+    pub(crate) fn from_bound(actual: &'a TypeName) -> Self {
+        if actual.arguments.is_empty() && crate::ir::layout::Builtin::recognize(&actual.name).is_scalar() {
+            Self::Builtin(&actual.name)
+        } else {
+            Self::Construct(actual)
+        }
+    }
+}
+
 impl Bindings {
     pub(crate) fn view(&self) -> BindingView<'_> { self.0.view }
     pub(crate) fn add_type(&mut self, name: &str, value: TypeName) {
@@ -1550,9 +1590,7 @@ impl Bindings {
     }
     pub(crate) fn type_call(&self,name:&str)->Option<TypeCall<'_>> {
         let actual = unsafe { bound_type(self.view(), NameBytes::new(name)).cast::<TypeName>().as_ref()? };
-        Some(if actual.arguments.is_empty()&&crate::ir::layout::Builtin::recognize(&actual.name).is_scalar() {
-            TypeCall::Builtin(&actual.name)
-        }else{TypeCall::Construct(actual)})
+        Some(TypeCall::from_bound(actual))
     }
     fn check_uses(
         &self, source: &Source,
