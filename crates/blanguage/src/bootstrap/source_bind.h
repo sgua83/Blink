@@ -35,6 +35,8 @@ struct BindingHost {
     cfn<address,address> descend;
     cfn<void,address,address> take_child;
 };
+extern "C" void write_bound_shape(address result,BoundTypeLayout layout,u32 wrappers,
+    Optional<u32> shape,cfn<void,address,Optional<u32>> put_count) on cpu requires nonzero(put_count);
 extern "C" BindingCursor type_start(StorageView storage,u64 offset) on cpu;
 extern "C" BindingCursor arguments_start(Slice arguments) on cpu;
 extern "C" BindingRequest bind_source(address context,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu

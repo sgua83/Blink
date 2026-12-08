@@ -8,70 +8,81 @@ extern "C" Cursor start(Reference source) on cpu {
     cursor.reference=unsafe_address(0u64);
     return cursor;
 }
-Need give(address state,Cursor cursor,Need need) on cpu {
-    unsafe_position<Cursor>(state)=cursor;
-    return need;
+void reference_canonical(address output,BoundTypeLayout layout,u32 canonical) on cpu {
+    unsafe_position<u8>(unsafe_address(address_bits(output)+layout.canonical))=u8(canonical!=0);
 }
-extern "C" Need step(address state,address context,Host host) on cpu
-    requires nonzero(host.resource) requires nonzero(host.record) requires nonzero(host.reserve)
+
+void complete_reference(read Cursor cursor,address context,Optional<u32> count,Host host) on cpu
+    requires nonzero(host.finish) requires nonzero(host.put_count) {
+    let output=host.finish(context,cursor.source.name);
+    reference_canonical(output,host.layout,cursor.canonical);
+    write_bound_shape(output,host.layout,cursor.source.wrappers,count,host.put_count);
+}
+
+extern "C" Need step(address state,address context,Optional<u32> resolved,Host host) on cpu
+    requires nonzero(host.put_count) requires nonzero(host.resource) requires nonzero(host.record) requires nonzero(host.reserve)
     requires nonzero(host.argument) requires nonzero(host.append_value) requires nonzero(host.append_release)
     requires nonzero(host.fail) requires nonzero(host.finish) {
-    Cursor cursor=unsafe_position<Cursor>(state);
-    if(cursor.stage==0){
-        Reference source=cursor.source;
-        if(source.kind==BuiltinKind::CFunction&&source.wrappers==0){return give(state,cursor,Need::Function);}
-        if(source.resource!=0){host.resource(context);return give(state,cursor,Need::Done);}
-        if(source.kind==BuiltinKind::Array){cursor.types=1u64;cursor.count=2u64;cursor.code=Code::Array;}
-        else if(source.kind==BuiltinKind::Result){cursor.types=2u64;cursor.count=2u64;cursor.code=Code::Result;}
-        else if(source.kind==BuiltinKind::Owned){cursor.types=1u64;cursor.count=2u64;cursor.code=Code::Owned;}
-        else if(source.kind==BuiltinKind::Task||source.kind==BuiltinKind::TaskStartError){cursor.types=1u64;cursor.count=1u64;cursor.code=Code::Owned;}
-        else if(source.kind==BuiltinKind::Void||source.kind==BuiltinKind::Never){cursor.code=Code::Void;}
+    if(unsafe_position<Cursor>(state).stage==0){
+        Reference source=unsafe_position<Cursor>(state).source;
+        if(source.kind==BuiltinKind::CFunction&&source.wrappers==0){return Need::Function;}
+        if(source.resource!=0){reference_canonical(host.resource(context),host.layout,0);return Need::Done;}
+        if(source.kind==BuiltinKind::Array){unsafe_position<Cursor>(state).types=1u64;unsafe_position<Cursor>(state).count=2u64;unsafe_position<Cursor>(state).code=Code::Array;}
+        else if(source.kind==BuiltinKind::Result){unsafe_position<Cursor>(state).types=2u64;unsafe_position<Cursor>(state).count=2u64;unsafe_position<Cursor>(state).code=Code::Result;}
+        else if(source.kind==BuiltinKind::Owned){unsafe_position<Cursor>(state).types=1u64;unsafe_position<Cursor>(state).count=2u64;unsafe_position<Cursor>(state).code=Code::Owned;}
+        else if(source.kind==BuiltinKind::Task||source.kind==BuiltinKind::TaskStartError){unsafe_position<Cursor>(state).types=1u64;unsafe_position<Cursor>(state).count=1u64;unsafe_position<Cursor>(state).code=Code::Owned;}
+        else if(source.kind==BuiltinKind::Void||source.kind==BuiltinKind::Never){unsafe_position<Cursor>(state).code=Code::Void;}
         else if(source.kind==BuiltinKind::Missing||source.kind==BuiltinKind::CFunction){
-            SignatureNode declaration=SignatureNode(StorageView(address(),0u64,address(),0u64,address(),0u64),0u64);
-            if(host.record(context,address_of(declaration))==0){return give(state,cursor,Need::Done);}
-            let record=unsafe_position<RecordNode>(unsafe_address(address_bits(declaration.storage.nodes)+declaration.offset));
-            cursor.types=record.types.count;cursor.count=cursor.types+record.values.count;cursor.canonical=1;
+            match(host.record(context)) {
+                RecordSelection::Missing() { return Need::Done; }
+                RecordSelection::Selected(selected) {
+                    let declaration=selected.node;
+                    let record=unsafe_position<RecordNode>(unsafe_address(address_bits(declaration.storage.nodes)+declaration.offset));
+                    unsafe_position<Cursor>(state).source.name=selected.name;
+                    unsafe_position<Cursor>(state).types=record.types.count;unsafe_position<Cursor>(state).count=unsafe_position<Cursor>(state).types+record.values.count;unsafe_position<Cursor>(state).canonical=1;
+                }
+            }
         }
-        if(source.arguments!=cursor.count){
-            host.fail(context,cursor.code,Problem::Arity,cursor.count);
-            return give(state,cursor,Need::Done);
+        if(source.arguments!=unsafe_position<Cursor>(state).count){
+            host.fail(context,unsafe_position<Cursor>(state).code,Problem::Arity,unsafe_position<Cursor>(state).count,unsafe_position<Cursor>(state).source.name);
+            return Need::Done;
         }
-        host.reserve(context,cursor.count);
-        cursor.stage=1;
+        host.reserve(context,unsafe_position<Cursor>(state).count);
+        unsafe_position<Cursor>(state).stage=1;
     }
-    if(cursor.stage==3){cursor.index+=1u64;cursor.stage=1;}
-    if(cursor.stage==2){
-        host.finish(context,cursor.canonical,cursor.source.name);
-        return give(state,cursor,Need::Done);
+    if(unsafe_position<Cursor>(state).stage==3){unsafe_position<Cursor>(state).index+=1u64;unsafe_position<Cursor>(state).stage=1;}
+    if(unsafe_position<Cursor>(state).stage==2){
+        complete_reference(unsafe_position<Cursor>(state),context,resolved,host);
+        return Need::Done;
     }
-    while(cursor.index<cursor.count){
-        if(cursor.source.kind==BuiltinKind::Owned&&cursor.index==1u64){
-            Argument release=host.argument(context,cursor.index);
-            if(address_bits(release.reference)==0u64){host.fail(context,Code::Owned,Problem::ReleaseType,0u64);return give(state,cursor,Need::Done);}
-            if(release.wrappers!=0||release.arguments!=0u64){host.fail(context,Code::Owned,Problem::ReleaseForm,0u64);return give(state,cursor,Need::Done);}
-            if(!host.append_release(context,release.reference)){return give(state,cursor,Need::Done);}
-            cursor.index+=1u64;
-        }else if(cursor.index<cursor.types){
-            Argument value=host.argument(context,cursor.index);
-            if(address_bits(value.reference)==0u64){host.fail(context,cursor.code,Problem::Type,0u64);return give(state,cursor,Need::Done);}
-            cursor.reference=value.reference;cursor.stage=3;
-            return give(state,cursor,Need::Type);
+    while(unsafe_position<Cursor>(state).index<unsafe_position<Cursor>(state).count){
+        if(unsafe_position<Cursor>(state).source.kind==BuiltinKind::Owned&&unsafe_position<Cursor>(state).index==1u64){
+            Argument release=host.argument(context,unsafe_position<Cursor>(state).index);
+            if(address_bits(release.reference)==0u64){host.fail(context,Code::Owned,Problem::ReleaseType,0u64,unsafe_position<Cursor>(state).source.name);return Need::Done;}
+            if(release.wrappers!=0||release.arguments!=0u64){host.fail(context,Code::Owned,Problem::ReleaseForm,0u64,unsafe_position<Cursor>(state).source.name);return Need::Done;}
+            if(!host.append_release(context,release.reference)){return Need::Done;}
+            unsafe_position<Cursor>(state).index+=1u64;
+        }else if(unsafe_position<Cursor>(state).index<unsafe_position<Cursor>(state).types){
+            Argument value=host.argument(context,unsafe_position<Cursor>(state).index);
+            if(address_bits(value.reference)==0u64){host.fail(context,unsafe_position<Cursor>(state).code,Problem::Type,0u64,unsafe_position<Cursor>(state).source.name);return Need::Done;}
+            unsafe_position<Cursor>(state).reference=value.reference;unsafe_position<Cursor>(state).stage=3;
+            return Need::Type;
         }else{
-            Argument value=host.argument(context,cursor.index);
+            Argument value=host.argument(context,unsafe_position<Cursor>(state).index);
             if(value.literal.present==0){
-                cursor.stage=3;
-                return give(state,cursor,Need::Value);
+                unsafe_position<Cursor>(state).stage=3;
+                return Need::Value;
             }
             host.append_value(context,value.literal.value);
-            cursor.index+=1u64;
+            unsafe_position<Cursor>(state).index+=1u64;
         }
     }
-    cursor.stage=2;
+    unsafe_position<Cursor>(state).stage=2;
     // An unresolved count is evaluated after the actual type and const arguments.
     // An already known count is held by the same result owner.
-    if(cursor.source.pending_count!=0){return give(state,cursor,Need::Count);}
-    host.finish(context,cursor.canonical,cursor.source.name);
-    return give(state,cursor,Need::Done);
+    if(unsafe_position<Cursor>(state).source.pending_count!=0){return Need::Count;}
+    complete_reference(unsafe_position<Cursor>(state),context,unsafe_position<Cursor>(state).source.known_count,host);
+    return Need::Done;
 }
 
 bool member_is<const N:u32 in {2,3,6}>(Name name,read array<u8,N> expected) on cpu {

@@ -2,7 +2,7 @@
 use crate::{World, ast::*, ir::Ty};
 use std::{ffi::c_void, marker::PhantomData};
 
-mod source_bind {
+pub(crate) mod source_bind {
     //! B reads the one sealed syntax store and selects the instance's binding.
     //! These adapters construct the existing semantic values in their native owner.
     use super::*;
@@ -39,7 +39,7 @@ mod source_bind {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct BoundTypeLayout {
+    pub(crate) struct BoundTypeLayout {
         canonical: usize,
         dataset: usize,
         view: usize,
@@ -49,7 +49,7 @@ mod source_bind {
         shape_payload: usize,
     }
 
-    const BOUND_TYPE_LAYOUT: BoundTypeLayout = BoundTypeLayout {
+    pub(crate) const BOUND_TYPE_LAYOUT: BoundTypeLayout = BoundTypeLayout {
         canonical: mem::offset_of!(TypeName, canonical),
         dataset: mem::offset_of!(TypeName, dataset),
         view: mem::offset_of!(TypeName, view),
@@ -92,8 +92,8 @@ mod source_bind {
         fn runtime_contract_b(source:wire::SignatureNode,bindings:BindingView<'_>)->bool;
     }
 
-    fn count(value: wire::Optional<u32>) -> Option<Shape> {
-        (value.present != 0).then_some(Shape::Literal(value.value))
+    pub(crate) unsafe extern "C" fn put_bound_count(result: *mut c_void, value: wire::Optional<u32>) {
+        unsafe { *result.cast::<Option<Shape>>() = (value.present != 0).then_some(Shape::Literal(value.value)); }
     }
 
     struct BindingFrame {
@@ -185,10 +185,6 @@ mod source_bind {
             unsafe { result.cast::<TypeName>().write((&*actual.cast::<TypeName>()).clone()); }
         }
 
-        unsafe extern "C" fn put_count(result: *mut c_void, size: wire::Optional<u32>) {
-            unsafe { *result.cast::<Option<Shape>>() = count(size); }
-        }
-
         unsafe extern "C" fn current(raw: *mut c_void) -> BindingSlot {
             let state = unsafe { Self::state(raw) };
             let depth = state.frames.len();
@@ -218,7 +214,7 @@ mod source_bind {
             argument: ptr::null_mut(), layout: BOUND_TYPE_LAYOUT,
             reserve: Self::reserve_arguments, check: Self::check_type, append_argument: Self::append_argument,
             begin_contracts: Self::begin_contracts, append_predicate: Self::append_predicate,
-            construct_fields: Self::construct_type_fields, clone_actual: Self::clone_actual, put_count: Self::put_count,
+            construct_fields: Self::construct_type_fields, clone_actual: Self::clone_actual, put_count: put_bound_count,
             current: Self::current, descend: Self::descend, take_child: Self::take_child,
         };
 

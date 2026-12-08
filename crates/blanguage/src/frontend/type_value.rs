@@ -1035,7 +1035,11 @@ pub(super) mod reference {
     }
     #[repr(C)]
     #[derive(Clone,Copy)]
-    struct Reference {kind:Kind,wrappers:u32,resource:u32,pending_count:u32,arguments:u64,name:Name}
+    struct Reference {kind:Kind,wrappers:u32,resource:u32,pending_count:u32,arguments:u64,name:Name,known_count:Optional<u32>}
+    #[repr(C)]
+    struct SelectedRecord { node:syntax::wire::SignatureNode,name:Name }
+    #[repr(C,u32)]
+    enum RecordSelection {Missing,Selected(SelectedRecord)}
     #[repr(C)]
     struct Argument {reference:*const c_void,wrappers:u32,arguments:u64,literal:Optional<u32>}
     #[repr(u32)]
@@ -1051,42 +1055,45 @@ pub(super) mod reference {
     #[repr(C)]
     struct Cursor {source:Reference,types:u64,count:u64,index:u64,code:Code,canonical:u32,stage:u32,reference:*const c_void}
     #[repr(C)]
+    #[derive(Clone,Copy)]
     struct Host {
-        resource:unsafe extern "C" fn(*mut c_void),
-        record:unsafe extern "C" fn(*mut c_void,*mut syntax::wire::SignatureNode)->u32,
+        layout:generics::source_bind::BoundTypeLayout,
+        put_count:unsafe extern "C" fn(*mut c_void,Optional<u32>),
+        resource:unsafe extern "C" fn(*mut c_void)->*mut c_void,
+        record:unsafe extern "C" fn(*mut c_void)->RecordSelection,
         reserve:unsafe extern "C" fn(*mut c_void,u64),
         argument:unsafe extern "C" fn(*mut c_void,u64)->Argument,
         append_value:unsafe extern "C" fn(*mut c_void,u32),
         append_release:unsafe extern "C" fn(*mut c_void,*const c_void)->u32,
-        fail:unsafe extern "C" fn(*mut c_void,Code,Problem,u64),
-        finish:unsafe extern "C" fn(*mut c_void,u32,Name),
+        fail:unsafe extern "C" fn(*mut c_void,Code,Problem,u64,Name),
+        finish:unsafe extern "C" fn(*mut c_void,Name)->*mut c_void,
     }
     unsafe extern "C" {
         #[link_name="bootstrap.type_reference::start"]
         fn start(source:Reference)->Cursor;
         #[link_name="bootstrap.type_reference::step"]
-        fn step(state:*mut Cursor,context:*mut c_void,host:Host)->Need;
+        fn step(state:*mut Cursor,context:*mut c_void,resolved:Optional<u32>,host:Host)->Need;
     }
     struct Frame<'world, 'a> {
         world:&'world World,input:&'a TypeName,source:&'a Source,span:Span,module:&'a str,imports:&'a crate::names::Imports,
-        name:&'a str,resolved:Option<String>,record:Option<&'world RecordDeclaration>,
-        arguments:Vec<GenericArgument>,count:Option<u32>,
+        record:Option<&'world RecordDeclaration>,
+        arguments:Vec<GenericArgument>,
         result:MaybeUninit<TypeName>,error:Option<Diagnostic>,
     }
     unsafe fn frame<'world, 'a>(raw:*mut c_void)->&'a mut Frame<'world, 'a> {unsafe{&mut *raw.cast()}}
     fn wrappers(value:&TypeName)->u32 {u32::from(value.dataset)|(u32::from(value.view)<<1)|(u32::from(value.tile)<<2)}
-    unsafe extern "C" fn resource(raw:*mut c_void) {
-        let f=unsafe{frame(raw)};let mut value=f.input.clone();value.canonical=false;f.result.write(value);
+    unsafe extern "C" fn resource(raw:*mut c_void)->*mut c_void {
+        let f=unsafe{frame(raw)};
+        ptr::from_mut(f.result.write(f.input.clone())).cast()
     }
-    unsafe extern "C" fn record(raw:*mut c_void, source:*mut syntax::wire::SignatureNode)->u32 {
+    unsafe extern "C" fn record(raw:*mut c_void)->RecordSelection {
         let f=unsafe{frame(raw)};
         let Some((key,declaration))=f.world.resolved_record(&f.input.name,f.module,f.imports,f.input.canonical) else {
             f.error=Some(Diagnostic{source:f.source.clone(),span:f.span,code:"B031",message:format!("未知或不明确的类型 {}",f.input.name)});
-            return 0;
+            return RecordSelection::Missing;
         };
-        unsafe { source.write(declaration.0.signature_node()) };
-        f.record=Some(declaration);f.resolved=Some(key.to_owned());
-        1
+        f.record=Some(declaration);
+        RecordSelection::Selected(SelectedRecord {node:declaration.0.signature_node(),name:Name::new(key)})
     }
     unsafe extern "C" fn reserve(raw:*mut c_void,count:u64) {unsafe{frame(raw)}.arguments.reserve(count as usize);}
     unsafe extern "C" fn argument(raw:*mut c_void,index:u64)->Argument {
@@ -1113,21 +1120,26 @@ pub(super) mod reference {
             None=>{f.error=Some(Diagnostic{source:f.source.clone(),span:f.span,code:"B158",message:format!("未知或未导出的释放函数 {}",value.name)});0},
         }
     }
-    unsafe extern "C" fn fail(raw:*mut c_void,code:Code,problem:Problem,expected:u64) {
+    unsafe extern "C" fn fail(raw:*mut c_void,code:Code,problem:Problem,expected:u64,name:Name) {
         let f=unsafe{frame(raw)};
         let message=match problem {
-            Problem::Arity=>format!("类型 {} 需要 {expected} 个类型及const实参，实际为 {}",f.resolved.as_deref().unwrap_or(f.name),f.input.arguments.len()),
+            Problem::Arity=>format!("类型 {} 需要 {expected} 个类型及const实参，实际为 {}",unsafe{name.text()},f.input.arguments.len()),
             Problem::Type=>"此位置需要类型实参".into(),
             Problem::ReleaseType=>"owned<T,F>需要载荷类型与静态释放函数".into(),
             Problem::ReleaseForm=>"释放函数由载荷推导泛型，声明处使用函数名称".into(),
         };
         f.error=Some(Diagnostic{source:f.source.clone(),span:f.span,code:code.text(),message});
     }
-    unsafe extern "C" fn finish(raw:*mut c_void,canonical:u32,name:Name) {
+    unsafe extern "C" fn finish(raw:*mut c_void,name:Name)->*mut c_void {
         let f=unsafe{frame(raw)};
-        f.result.write(TypeName{name:f.resolved.take().unwrap_or_else(||unsafe{name.text()}.into()),canonical:canonical!=0,
-            arguments:mem::take(&mut f.arguments),dataset:f.input.dataset,view:f.input.view,tile:f.input.tile,
-            count:f.count.map(Shape::Literal),contracts:f.input.contracts.clone()});
+        let result=f.result.as_mut_ptr();
+        unsafe{
+            (&raw mut (*result).name).write(name.text().into());
+            (&raw mut (*result).arguments).write(mem::take(&mut f.arguments));
+            (&raw mut (*result).count).write(None);
+            (&raw mut (*result).contracts).write(f.input.contracts.clone());
+        }
+        result.cast()
     }
     pub(in crate::frontend) struct BoundReference<'a> {
         pub(in crate::frontend) name: TypeName,
@@ -1137,17 +1149,20 @@ pub(super) mod reference {
     pub(in crate::frontend) async fn bind<'world>(world:&'world World,input:&TypeName,source:&Source,span:Span,
         module:&str,imports:&crate::names::Imports,builtin:Builtin)->Result<BoundReference<'world>> {
         let name=builtin.canonical(&input.name).unwrap_or(&input.name);
-        let (count,pending_count)=match input.count.as_ref() {
-            None => (None,0),
-            Some(Shape::Literal(value)) => (Some(*value),0),
-            Some(_) => (None,1),
+        let (known_count,pending_count)=match input.count.as_ref() {
+            None => (Optional::none(),0),
+            Some(Shape::Literal(value)) => (Optional::some(*value),0),
+            Some(_) => (Optional::none(),1),
         };
         let descriptor=Reference{kind:builtin.kind,wrappers:wrappers(input),resource:u32::from(input.is_texture()||input.is_acceleration()),
-            pending_count,arguments:input.arguments.len() as u64,name:Name::new(name)};
-        let mut f=Frame{world,input,source,span,module,imports,name,resolved:None,record:None,arguments:Vec::new(),count,result:MaybeUninit::uninit(),error:None};
+            pending_count,arguments:input.arguments.len() as u64,name:Name::new(name),known_count};
+        let mut f=Frame{world,input,source,span,module,imports,record:None,arguments:Vec::new(),result:MaybeUninit::uninit(),error:None};
         let mut cursor=unsafe{start(descriptor)};
+        let mut resolved=Optional::none();
+        let host=Host{layout:generics::source_bind::BOUND_TYPE_LAYOUT,put_count:generics::source_bind::put_bound_count,
+            resource,record,reserve,argument,append_value,append_release,fail,finish};
         loop {
-            let need=unsafe{step(&mut cursor,(&mut f as *mut Frame<'_, '_>).cast(),Host{resource,record,reserve,argument,append_value,append_release,fail,finish})};
+            let need=unsafe{step(&mut cursor,(&mut f as *mut Frame<'_, '_>).cast(),resolved,host)};
             if let Some(error)=f.error.take(){return Err(error);}
             match need {
                 Need::Done=>return Ok(BoundReference{name:unsafe{f.result.assume_init()},record:f.record}),
@@ -1165,7 +1180,10 @@ pub(super) mod reference {
                     let value=unsafe{world.call(crate::check::borrowed_shape(world,Some(value),source,span,module,imports)).await}?;
                     f.arguments.push(GenericArgument::Value(Shape::Literal(value.unwrap())));
                 }
-                Need::Count=>f.count=unsafe{world.call(world.shape(&input.count,source,span,module,imports)).await}?,
+                Need::Count=>resolved=match unsafe{world.call(world.shape(&input.count,source,span,module,imports)).await}? {
+                    Some(value)=>Optional::some(value),
+                    None=>Optional::none(),
+                },
             }
         }
     }

@@ -57,12 +57,12 @@ void append_bound_type(address context,BindingHost host) on cpu
     host.append_argument(context,host.argument);
 }
 
-void write_type_shape(address result,TypeNode ty,Optional<u32> shape,BindingHost host) on cpu
-    requires nonzero(host.put_count) {
-    unsafe_position<u8>(at(result,host.layout.dataset))=u8(ty.dataset!=0);
-    unsafe_position<u8>(at(result,host.layout.view))=u8(ty.view!=0);
-    unsafe_position<u8>(at(result,host.layout.tile))=u8(ty.tile!=0);
-    host.put_count(at(result,host.layout.count),shape);
+extern "C" void write_bound_shape(address result,BoundTypeLayout layout,u32 wrappers,
+    Optional<u32> shape,cfn<void,address,Optional<u32>> put_count) on cpu requires nonzero(put_count) {
+    unsafe_position<u8>(at(result,layout.dataset))=u8(wrappers&1);
+    unsafe_position<u8>(at(result,layout.view))=u8((wrappers>>1)&1);
+    unsafe_position<u8>(at(result,layout.tile))=u8((wrappers>>2)&1);
+    put_count(at(result,layout.count),shape);
 }
 
 extern "C" BindingRequest bind_source(address context,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
@@ -135,11 +135,12 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
             }
         }
 
+        let wrappers=(ty.dataset!=0?1:0)|(ty.view!=0?2:0)|(ty.tile!=0?4:0);
         address bound=bound_type(bindings,binding_text(storage,ty.name));
         if(bound!=address()) {
             host.clone_actual(frame.result,bound);
-            if(ty.dataset!=0||ty.view!=0||ty.tile!=0) {
-                write_type_shape(frame.result,ty,shape,host);
+            if(wrappers!=0) {
+                write_bound_shape(frame.result,host.layout,wrappers,shape,host.put_count);
             }
         } else {
             if(ty.contracts.present!=0) {
@@ -154,7 +155,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
             }
             host.construct_fields(context,frame.result,ty.name,ty.contracts.present);
             unsafe_position<u8>(at(frame.result,host.layout.canonical))=u8(ty.canonical!=0);
-            write_type_shape(frame.result,ty,shape,host);
+            write_bound_shape(frame.result,host.layout,wrappers,shape,host.put_count);
         }
         if(frame.depth==1u64) { return BindingRequest(0,0u64); }
         append_bound_type(context,host);
