@@ -1,6 +1,8 @@
 module bootstrap.ownership_payload;
+import bootstrap.contract_codec;
 struct Info {u64 count;u32 flags;};
 struct Item {address node;u32 kind;};
+extern "C" Item returned_item(address value) on cpu;
 struct Field {address ty;u32 offset;u32 owns;};
 struct Indices {address values;u64 count;};
 struct Count {u32 known;u32 value;};
@@ -10,7 +12,7 @@ struct Host {
     cfn<Info,address> inspect;
     cfn<address,address> value;
     cfn<address,address> ownership;
-    cfn<Item,address,u64> child;
+    cfn<address,address,u64> child;
     cfn<Field,address,u64> field;
     cfn<u32,address,u64> field_owned;
     cfn<u64,address> aggregate_count;
@@ -164,7 +166,7 @@ extern "C" void handles(address value,address context,cfn<u32,address,address> v
     requires nonzero(visit);
 struct DataPathHost {
     cfn<u64,Indices,u64> index_at;
-    cfn<Item,address,u64> child;
+    cfn<address,address,u64> child;
     cfn<u32,Item> moved;
 };
 extern "C" address data_at(address value, Indices path, u32 live, DataPathHost host) on cpu
@@ -191,13 +193,13 @@ struct SelectionHost {
     cfn<void,address,Alternative> push_proof;
     cfn<void,Item,address> finish_proofs;
     cfn<Info,address> inspect;
-    cfn<Item,address,u64> mutable_child;
+    cfn<address,address,u64> mutable_child;
     cfn<void,Item,address,u64> select_child;
 };
 
 struct LivePathHost {
     cfn<Info,address> inspect;
-    cfn<Item,address,u64> child;
+    cfn<address,address,u64> child;
     cfn<u32,Item> moved;
     cfn<void,address,u64> push;
     cfn<void,address> pop;
@@ -279,7 +281,7 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
     requires nonzero(host.elements) requires nonzero(host.prefixes);
 struct RetainedHost {
     cfn<Info,address> inspect;
-    cfn<Item,address,u64> child;
+    cfn<address,address,u64> child;
     cfn<void,PayloadPair,address,u32> ownership;
     cfn<PayloadPair,PayloadPair> dataset;
     DataPresenceHost data;

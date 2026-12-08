@@ -893,14 +893,15 @@ pub(crate) mod results {
 
     // Element facts describe the dataset's values. Storage and lifetime stay with Data.
     #[derive(Clone, Default)]
+    #[repr(C, u32)]
     pub(crate) enum ElementFacts<Result> {
         #[default]
-        Unknown,
-        Input(Condition),
-        Known(Box<Result>),
-        Cleanup(Condition),
-        Common(Box<ElementFacts<Result>>, Box<ElementFacts<Result>>),
-        Selected(Box<Condition>, Box<ElementFacts<Result>>, Box<ElementFacts<Result>>),
+        Unknown = 0,
+        Input(Condition) = 5,
+        Known(Box<Result>) = 1,
+        Cleanup(Condition) = 2,
+        Common(Box<ElementFacts<Result>>, Box<ElementFacts<Result>>) = 3,
+        Selected(Box<Condition>, Box<ElementFacts<Result>>, Box<ElementFacts<Result>>) = 4,
     }
 
     #[repr(u32)]

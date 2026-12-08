@@ -146,16 +146,8 @@ impl Builder<'_> {
     }
 
     async fn drop_dataset_element(&mut self, data: &DataReference, place: Place, retained: &view::Borrow, span: Span) -> Result<()> {
-        use super::dataset_drop::{self as drop_plan, ElementRelease, Model};
-        let model = match &data.elements {
-            ElementFacts::Known(_) => Model::Known,
-            ElementFacts::Common(..) => Model::Common,
-            ElementFacts::Selected(..) => Model::Selected,
-            ElementFacts::Unknown => Model::Unknown,
-            ElementFacts::Input(_) => Model::Input,
-            ElementFacts::Cleanup(_) => Model::Cleanup,
-        };
-        match unsafe { drop_plan::element_release(model) } {
+        use super::dataset_drop::{self as drop_plan, ElementRelease};
+        match unsafe { drop_plan::element_release(&data.elements) } {
             ElementRelease::Native => {
                 let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
                 let origin = dataset_drop_origin(GenerationReason::DatasetDropElementRead, &trigger);
@@ -185,11 +177,10 @@ impl Builder<'_> {
             builder: self, length: data.length.regs[0], trigger, condition_origin,
             outer: Vec::new(), condition: Vec::new(),
         };
-        let plan = unsafe { drop_plan::begin_drop_loop(ptr::from_mut(&mut code).cast(), DatasetLoopCode::HOST) };
-        let maximum = unsafe { drop_plan::index_maximum(data.length.maximum()) };
+        let plan = unsafe { drop_plan::begin_drop_loop(ptr::from_mut(&mut code).cast(), data.length.maximum(), DatasetLoopCode::HOST) };
         let index = Value {
             ty: Ty::scalar(Scalar::U32), regs: vec![plan.index],
-            proof: bounds::Proof::unsigned(0, maximum).with_domains(Domains::from([IndexDomain::Upper(data.length.identity(), 1)])),
+            proof: bounds::Proof::unsigned(0, plan.index_maximum).with_domains(Domains::from([IndexDomain::Upper(data.length.identity(), 1)])),
             uniform: false, literal: false, constant: None,
         };
         let place = data.element(&index, (index.minimum(), index.maximum()));

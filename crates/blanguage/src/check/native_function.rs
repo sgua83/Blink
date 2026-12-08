@@ -42,21 +42,12 @@ impl Builder<'_> {
             Returned::Unit => Cow::Owned(Ty::unit()),
             Returned::Value(value) => Cow::Borrowed(&value.ty),
             Returned::OwnedValue(value) => {
-                struct Moves<'a, 'w> {
-                    builder: &'a mut Builder<'w>,
-                    resources: Vec<&'a application::Data>,
-                    retained: &'a view::Borrow,
-                    span: Span,
-                    result: Result<()>,
-                }
-                unsafe extern "C" fn movable(context: *mut c_void, at: usize) -> u32 {
-                    let moves = unsafe { &mut *context.cast::<Moves<'_, '_>>() };
-                    moves.result = moves.builder.application_movable(moves.resources[at], moves.retained, moves.span);
-                    u32::from(moves.result.is_ok())
-                }
-                let mut moves = Moves { builder: self, resources: value.resources(), retained, span, result: Ok(()) };
-                unsafe { super::dataset_drop::check_cleanup_resources(ptr::from_mut(&mut moves).cast(), moves.resources.len(), movable) };
-                moves.result?;
+                let mut failure = None;
+                value.any_resource(&mut |data| {
+                    failure = self.application_movable(data, retained, span).err();
+                    failure.is_some()
+                });
+                if let Some(failure) = failure { return Err(failure); }
                 Cow::Borrowed(&value.value.ty)
             }
             Returned::Dataset(data) => {

@@ -51,38 +51,28 @@ unsafe extern "C" fn value(owner:Address)->Address{pointer(&unsafe{&*owner.cast:
 unsafe extern "C" fn ownership(owner:Address)->Address{pointer(&unsafe{&*owner.cast::<OwnedValuePayload>()}.ownership)}
 unsafe extern "C" fn value_mut(owner:Address)->Address{pointer_mut(&mut unsafe{&mut *owner.cast::<OwnedValuePayload>()}.value)}
 unsafe extern "C" fn ownership_mut(owner:Address)->Address{pointer_mut(&mut unsafe{&mut *owner.cast::<OwnedValuePayload>()}.ownership)}
-unsafe extern "C" fn child(owner:Address,at:u64)->Item{
-    returned_item(unsafe { &*owner.cast::<OwnedValuePayload>() }.payloads[at as usize].as_deref())
+unsafe extern "C" fn child(owner: Address, at: u64) -> Address {
+    unsafe { &*owner.cast::<OwnedValuePayload>() }.payloads[at as usize].as_deref()
+        .map_or(std::ptr::null_mut(), pointer)
 }
 fn returned_item(value: Option<&Returned>) -> Item {
-    match value {
-        None=>Item{node:std::ptr::null_mut(),kind:0},
-        Some(Returned::Unit)=>Item{node:std::ptr::null_mut(),kind:1},
-        Some(Returned::Value(value))=>Item{node:pointer(value.as_ref()),kind:2},
-        Some(Returned::Dataset(data))=>Item{node:pointer(data),kind:3},
-        Some(Returned::OwnedValue(value))=>Item{node:pointer(value.as_ref()),kind:4},
-    }
+    unsafe { project_returned(value.map_or(std::ptr::null_mut(), pointer)) }
 }
-unsafe extern "C" fn child_mut(owner:Address,at:u64)->Item{
-    mutable_item(unsafe { &mut *owner.cast::<OwnedValuePayload>() }.payloads[at as usize].as_deref_mut())
+unsafe extern "C" fn child_mut(owner: Address, at: u64) -> Address {
+    unsafe { &mut *owner.cast::<OwnedValuePayload>() }.payloads[at as usize].as_deref_mut()
+        .map_or(std::ptr::null_mut(), pointer_mut)
 }
 fn mutable_item(value: Option<&mut Returned>) -> Item {
-    match value {
-        None=>Item{node:std::ptr::null_mut(),kind:0},
-        Some(Returned::Unit)=>Item{node:std::ptr::null_mut(),kind:1},
-        Some(Returned::Value(value))=>Item{node:pointer_mut(value.as_mut()),kind:2},
-        Some(Returned::Dataset(data))=>Item{node:pointer_mut(data),kind:3},
-        Some(Returned::OwnedValue(value))=>Item{node:pointer_mut(value.as_mut()),kind:4},
-    }
+    unsafe { project_returned(value.map_or(std::ptr::null_mut(), pointer_mut)) }
 }
-unsafe extern "C" fn path_child(owner: Address, at: u64) -> Item {
+unsafe extern "C" fn path_child(owner: Address, at: u64) -> Address {
     let owner = unsafe { &*owner.cast::<OwnedValuePayload>() };
-    returned_item(owner.payloads.get(at as usize).and_then(Option::as_deref))
+    owner.payloads.get(at as usize).and_then(Option::as_deref).map_or(std::ptr::null_mut(), pointer)
 }
 
-unsafe extern "C" fn path_child_mut(owner: Address, at: u64) -> Item {
+unsafe extern "C" fn path_child_mut(owner: Address, at: u64) -> Address {
     let owner = unsafe { &mut *owner.cast::<OwnedValuePayload>() };
-    mutable_item(owner.payloads.get_mut(at as usize).and_then(Option::as_deref_mut))
+    owner.payloads.get_mut(at as usize).and_then(Option::as_deref_mut).map_or(std::ptr::null_mut(), pointer_mut)
 }
 
 unsafe extern "C" fn path_moved(item: Item) -> u32 {
@@ -190,7 +180,7 @@ struct Host{
     inspect:unsafe extern "C" fn(Address)->Info,
     value:unsafe extern "C" fn(Address)->Address,
     ownership:unsafe extern "C" fn(Address)->Address,
-    child:unsafe extern "C" fn(Address,u64)->Item,
+    child:unsafe extern "C" fn(Address,u64)->Address,
     field:unsafe extern "C" fn(Address,u64)->Field,
     field_owned:unsafe extern "C" fn(Address,u64)->u32,
     aggregate_count:unsafe extern "C" fn(Address)->u64,
@@ -237,14 +227,14 @@ const MUT_HOST:Host=Host{value:value_mut,ownership:ownership_mut,child:child_mut
 #[repr(C)]
 struct DataPathHost {
     index_at: unsafe extern "C" fn(Indices, u64) -> u64,
-    child: unsafe extern "C" fn(Address, u64) -> Item,
+    child: unsafe extern "C" fn(Address, u64) -> Address,
     moved: unsafe extern "C" fn(Item) -> u32,
 }
 
 #[repr(C)]
 struct LivePathHost {
     inspect: unsafe extern "C" fn(Address) -> Info,
-    child: unsafe extern "C" fn(Address, u64) -> Item,
+    child: unsafe extern "C" fn(Address, u64) -> Address,
     moved: unsafe extern "C" fn(Item) -> u32,
     push: unsafe extern "C" fn(Address, u64),
     pop: unsafe extern "C" fn(Address),
@@ -252,6 +242,8 @@ struct LivePathHost {
 }
 
 unsafe extern "C" {
+    #[link_name="bootstrap.ownership_payload::returned_item"]
+    fn project_returned(value: Address) -> Item;
     #[link_name="bootstrap.ownership_payload::initial_write"]
     fn source_initial_write(value: Item, shape: u32, host: Host) -> InitialWrite;
     #[link_name="bootstrap.ownership_payload::initial_root_incomplete"]
@@ -528,7 +520,7 @@ struct SelectionHost {
     push_proof: unsafe extern "C" fn(Address, Alternative),
     finish_proofs: unsafe extern "C" fn(Item, Address),
     inspect: unsafe extern "C" fn(Address) -> Info,
-    mutable_child: unsafe extern "C" fn(Address, u64) -> Item,
+    mutable_child: unsafe extern "C" fn(Address, u64) -> Address,
     select_child: unsafe extern "C" fn(Item, Address, usize),
 }
 
@@ -676,7 +668,7 @@ unsafe extern "C" fn select_child(target: Item, selection: Address, index: usize
     let selection = unsafe { &*selection.cast::<Selection<'_, '_>>() };
     let inputs = selection.choices.iter().map(|choice| {
         let mut input = choice.input;
-        input.item = unsafe { child(input.item.node, index as u64) };
+        input.item = unsafe { project_returned(child(input.item.node, index as u64)) };
         input
     });
     select_model(target, inputs);
@@ -1032,7 +1024,7 @@ impl Returned {
 #[repr(C)]
 struct RetainedHost {
     inspect: unsafe extern "C" fn(Address) -> Info,
-    child: unsafe extern "C" fn(Address, u64) -> Item,
+    child: unsafe extern "C" fn(Address, u64) -> Address,
     ownership: unsafe extern "C" fn(PayloadPair, Address, u32),
     dataset: unsafe extern "C" fn(PayloadPair) -> PayloadPair,
     data:DataPresenceHost,

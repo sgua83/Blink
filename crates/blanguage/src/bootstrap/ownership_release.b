@@ -1,37 +1,55 @@
 module bootstrap.ownership_release;
+
+Kind value_kind(address value) on cpu {
+    u32 kind=returned_item(value).kind;
+    if(kind==4){return Kind::Owned;}
+    if(kind==3){return Kind::Data;}
+    return Kind::Other;
+}
+State ownership(address value) on cpu {
+    u32 state=unsafe_position<u32>(value);
+    if(state==1){return State::Owned;}
+    if(state==3){return State::Conditional;}
+    return State::Inactive;
+}
 extern "C" Cursor start() on cpu {return Cursor(0,0u64);}
 extern "C" Entry entry(u32 may_own,u32 pending,u32 stored_words) on cpu {
     if(may_own!=0&&pending!=0&&stored_words!=0){return Entry::ErrorPosition;}
     return Entry::Present;
 }
-extern "C" Step<Need> step(Cursor state,Facts facts) on cpu {
+extern "C" Step<Need> step(Cursor state,address value,address owner,address ty,u32 placed,FieldHost fields) on cpu
+    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
     Cursor cursor=state;
     if(cursor.phase==0){
-        if(facts.ownership==State::Conditional){return Step<Need>(cursor,Need::Conditional);}
-        if(facts.ownership!=State::Owned){return Step<Need>(cursor,Need::Complete);}
-        if(facts.kind==Kind::Data){cursor.phase=1;return Step<Need>(cursor,Need::Frame);}
-        if(facts.kind!=Kind::Owned){return Step<Need>(cursor,Need::Complete);}
-        cursor.phase=2;return Step<Need>(cursor,Need::Inspect);
+        Kind kind=value_kind(value);
+        if(kind==Kind::Other){return Step<Need>(cursor,Need::Complete);}
+        State ownership_state=ownership(owner);
+        if(ownership_state==State::Conditional){return Step<Need>(cursor,Need::Conditional);}
+        if(ownership_state!=State::Owned){return Step<Need>(cursor,Need::Complete);}
+        if(kind==Kind::Data){cursor.phase=1;return Step<Need>(cursor,Need::Frame);}
+        cursor.phase=2;
     }
     if(cursor.phase==1){return Step<Need>(cursor,Need::Data);}
-    if(cursor.phase==2){
+    if(cursor.phase==2||cursor.phase==3){
+        TypeNode shape=fields.types.inspect(ty);
+        bool load=cursor.phase==2&&placed!=0&&(shape.task!=0||shape.cleanup!=0||shape.variants!=0u64);
         cursor.phase=3;
-        if(facts.presence!=0&&facts.placed!=0){return Step<Need>(cursor,Need::Load);}
-    }
-    if(cursor.phase==3){
-        if(facts.task!=0){return Step<Need>(cursor,Need::Task);}
-        if(facts.cleanup!=0){return Step<Need>(cursor,Need::User);}
-        if(facts.variants!=0){cursor.phase=20;return Step<Need>(cursor,Need::ClearPlace);}
-        cursor.index=facts.fields;
-        cursor.phase=10;
-    }
-    if(cursor.phase==11){
-        if(facts.field_owns!=0){cursor.phase=12;return Step<Need>(cursor,Need::Unpack);}
+        if(load){return Step<Need>(cursor,Need::Load);}
+        if(shape.task!=0){return Step<Need>(cursor,Need::Task);}
+        if(shape.cleanup!=0){return Step<Need>(cursor,Need::User);}
+        if(shape.variants!=0u64){cursor.phase=20;return Step<Need>(cursor,Need::ClearPlace);}
+        cursor.index=shape.array!=0?u64(shape.count):shape.fields;
         cursor.phase=10;
     }
     if(cursor.phase==10){
-        if(cursor.index==0u64){return Step<Need>(cursor,Need::Complete);}
-        cursor.index-=1u64;cursor.phase=11;return Step<Need>(cursor,Need::InspectField);
+        while(cursor.index!=0u64){
+            cursor.index-=1u64;
+            if(contains(fields.part(ty,cursor.index).value,Property::Resources,fields.types)!=0){
+                cursor.phase=12;
+                return Step<Need>(cursor,Need::Unpack);
+            }
+        }
+        return Step<Need>(cursor,Need::Complete);
     }
     if(cursor.phase==12){cursor.phase=13;return Step<Need>(cursor,Need::Forget);}
     if(cursor.phase==13){cursor.phase=14;return Step<Need>(cursor,Need::Borrow);}
@@ -57,13 +75,14 @@ extern "C" Step<VariantNeed> variant_step(Cursor state,VariantFacts facts) on cp
     if(cursor.phase==20){cursor.phase=30;return Step<VariantNeed>(cursor,VariantNeed::Drop);}
     return Step<VariantNeed>(cursor,VariantNeed::Complete);
 }
-extern "C" Step<UserNeed> user_step(Cursor state,Kind payload) on cpu {
+extern "C" Step<UserNeed> user_step(Cursor state,address payload) on cpu {
     Cursor cursor=state;
     if(cursor.phase==0){cursor.phase=1;return Step<UserNeed>(cursor,UserNeed::Payload);}
     if(cursor.phase==1){
         cursor.phase=2;
-        if(payload==Kind::Data){return Step<UserNeed>(cursor,UserNeed::MovableData);}
-        if(payload==Kind::Owned){return Step<UserNeed>(cursor,UserNeed::MovableTree);}
+        Kind kind=value_kind(payload);
+        if(kind==Kind::Data){return Step<UserNeed>(cursor,UserNeed::MovableData);}
+        if(kind==Kind::Owned){return Step<UserNeed>(cursor,UserNeed::MovableTree);}
     }
     if(cursor.phase==2){cursor.phase=3;return Step<UserNeed>(cursor,UserNeed::Argument);}
     if(cursor.phase==3){cursor.phase=4;return Step<UserNeed>(cursor,UserNeed::Instance);}

@@ -1,5 +1,15 @@
 module bootstrap.ownership_payload;
 
+extern "C" Item returned_item(address value) on cpu {
+    if(address_bits(value)==0u64){return Item(address(),0);}
+    u32 tag=unsafe_position<u32>(value);
+    if(tag==0){return Item(address(),1);}
+    // Dataset operations borrow the original Box slot. Other payloads borrow the pointee.
+    let slot=address_of(unsafe_position<ContractReturned>(value).payload);
+    if(tag==2){return Item(slot,3);}
+    return Item(unsafe_position<address>(slot),tag+1);
+}
+
 extern "C" void visit_values(Item item,address context,cfn<void,address,address> visit,Host host) on cpu
  requires nonzero(host.inspect) requires nonzero(host.value) requires nonzero(host.child)
  requires nonzero(host.data_length) requires nonzero(visit) {
@@ -8,7 +18,7 @@ extern "C" void visit_values(Item item,address context,cfn<void,address,address>
  else if(item.kind==4){
   visit(host.value(item.node),context);
   u64 count=host.inspect(item.node).count;u64 at=0u64;
-  while(at<count){visit_values(host.child(item.node,at),context,visit,host);at+=1u64;}
+  while(at<count){visit_values(returned_item(host.child(item.node,at)),context,visit,host);at+=1u64;}
  }
 }
 // Info flags: variants=1, own-presence=2. Item tags: absent=0, Unit=1,
@@ -41,8 +51,8 @@ void join(address left,address right,JoinStorage stored,address choice,address p
     u64 count=host.inspect(left).count;u64 other=host.inspect(right).count;
     if(other<count){count=other;}u64 i=0u64;
     while(i<count){
-        Item source=host.child(right,i);
-        if(source.kind!=0){if(host.child(left,i).kind==0){host.move_child(left,right,i);}else{host.join_child(left,right,i,stored,choice,presence,merge_metadata);}}
+        Item source=returned_item(host.child(right,i));
+        if(source.kind!=0){if(returned_item(host.child(left,i)).kind==0){host.move_child(left,right,i);}else{host.join_child(left,right,i,stored,choice,presence,merge_metadata);}}
         i+=1u64;
     }
 }
@@ -127,7 +137,7 @@ u32 available_children(address value,Info shape,Host host) on cpu
     u64 i=0u64;
     while(i<shape.count){
         if((shape.flags&1)==0&&host.field_owned(value,i)==0){i+=1u64;continue;}
-        Item item=host.child(value,i);
+        Item item=returned_item(host.child(value,i));
         if(item.kind==0){if((shape.flags&1)==0){return 0;}}
         else if(item.kind==3){if(!usable(host.state(host.state_context,host.data_ownership(item.node)))){return 0;}}
         else if(item.kind==4){if(available(item.node,host)==0){return 0;}}
@@ -163,7 +173,7 @@ extern "C" void borrow(address value,Host host) on cpu
     requires nonzero(host.data_read) { 
     host.state_set_borrowed(host.ownership(value));Info shape=host.inspect(value);u64 i=0u64;
     while(i<shape.count){
-        Item item=host.child(value,i);
+        Item item=returned_item(host.child(value,i));
         if(item.kind==3){
             host.state_set_borrowed(host.data_ownership(item.node));host.data_read(item.node);
             address root=host.data_root(item.node);if(host.view_empty(root)!=0){host.install_source(root);}
@@ -180,7 +190,7 @@ extern "C" u32 incomplete(address value,Host host) on cpu
     Info shape=host.inspect(value);u64 i=0u64;
     while(i<shape.count){
         if((shape.flags&1)==0&&host.field_owned(value,i)==0){i+=1u64;continue;}
-        Item item=host.child(value,i);
+        Item item=returned_item(host.child(value,i));
         if(item.kind==0){return 1;}
         if(item.kind==4&&incomplete(item.node,host)!=0){return 1;}
         if(item.kind==3&&host.state(host.state_context,host.data_ownership(item.node))==PayloadState::Moved){return 1;}
@@ -220,7 +230,7 @@ LoopNeed loop_next(address state,LoopCursor original,Host host) on cpu
     requires nonzero(host.child) {
     LoopCursor cursor=original;
     while(cursor.index<cursor.count){
-        Item a=host.child(cursor.before,cursor.index);Item b=host.child(cursor.after,cursor.index);
+        Item a=returned_item(host.child(cursor.before,cursor.index));Item b=returned_item(host.child(cursor.after,cursor.index));
         cursor.index+=1u64;
         u32 kind=loop_child_kind(a,b);
         if(kind!=0){
@@ -302,7 +312,7 @@ extern "C" void invalidate(address value,Host host) on cpu
     requires nonzero(host.data_count) { 
     clear_value(host.value(value),1,host);u64 count=host.inspect(value).count;u64 i=0u64;
     while(i<count){
-        Item item=host.child(value,i);
+        Item item=returned_item(host.child(value,i));
         if(item.kind==3){reset_data(item.node,host);}
         else if(item.kind==4){invalidate(item.node,host);}
         else if(item.kind==2){clear_value(item.node,0,host);}
@@ -368,7 +378,7 @@ extern "C" void invalidate_components(address value,Indices components,address b
     while(i<count){
         Field field=host.field(value,i);if(field.owns==0){i+=1u64;continue;}
         if(!overlaps(scalar,field,components,host)){i+=1u64;continue;}
-        Item item=host.child(value,i);if(item.kind==0){i+=1u64;continue;}
+        Item item=returned_item(host.child(value,i));if(item.kind==0){i+=1u64;continue;}
         if(item.kind==3){
             if(address_bits(borrowed)==0u64||host.data_identity(item.node,borrowed)==0){reset_data(item.node,host);}
         }else if(item.kind==4){
@@ -389,7 +399,7 @@ extern "C" void mark_moved(address value,Host host) on cpu
     if((host.inspect(value).flags&2)!=0){host.state_set_moved(host.ownership(value));return;}
     host.state_set_owned(host.ownership(value));u64 count=host.inspect(value).count;u64 i=0u64;
     while(i<count){
-        Item item=host.child(value,i);
+        Item item=returned_item(host.child(value,i));
         if(item.kind==3){host.state_set_moved(host.data_ownership(item.node));host.data_clear_residency(item.node);}
         else if(item.kind==4){mark_moved(item.node,host);}
         i+=1u64;
@@ -406,7 +416,7 @@ extern "C" address data_at(address value, Indices path, u32 live, DataPathHost h
         if (item.kind != 4 || (live != 0 && host.moved(item) != 0)) {
             return absent;
         }
-        item = host.child(item.node, host.index_at(path, at));
+        item = returned_item(host.child(item.node, host.index_at(path, at)));
         at += 1u64;
     }
     if (item.kind != 3 || (live != 0 && host.moved(item) != 0)) {
@@ -425,7 +435,7 @@ u32 walk(address value,u32 retain_moved,address context,cfn<u32,address,address>
     u64 count=host.inspect(value).count;
     u64 i=0u64;
     while(i<count){
-        Item item=host.child(value,i);
+        Item item=returned_item(host.child(value,i));
         u32 stop=0;
         if(item.kind==3){stop=visit(item.node,context);}
         else if(item.kind==4){stop=walk(item.node,retain_moved,context,visit,host);}
@@ -463,7 +473,7 @@ extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address cont
     u32 separate=independent!=0&&(info.flags&1)==0 ? 1 : 0;
     u64 index=0u64;
     while(index<info.count){
-        Item child=host.child(item.node,index);
+        Item child=returned_item(host.child(item.node,index));
         if(child.kind==3||child.kind==4){
             host.push(context,index);
             u32 stop=resource_paths(child,live,separate,context,host);
@@ -526,7 +536,7 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
         u64 fields=host.inspect(target.node).count;
         at=0u64;
         while(at<fields){
-            Item child=host.mutable_child(target.node,at);
+            Item child=returned_item(host.mutable_child(target.node,at));
             if(child.kind==3||child.kind==4){host.select_child(child,inputs,at);}
             at+=1u64;
         }
@@ -588,7 +598,7 @@ extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right
         u64 count=host.inspect(retained).count;
         u64 i=0u64;
         while(i<count){
-            PayloadPair child=PayloadPair(host.child(pair.left.node,i),host.child(pair.right.node,i));
+            PayloadPair child=PayloadPair(returned_item(host.child(pair.left.node,i)),returned_item(host.child(pair.right.node,i)));
             retain_presence(child,presence,take_right,host);
             i+=1u64;
         }
