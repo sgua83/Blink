@@ -61,19 +61,39 @@ u64 identity_words(u32 tag) on cpu {
 }
 
 extern "C" i32 order_identity(address left, address right) on cpu {
+    if (left == right) { return i32(0); }
     u32 a = unsafe_position<u32>(left);
     u32 b = unsafe_position<u32>(right);
-    if (a != b) { return tag_order(a,b); }
+    if (a != b) { return a < b ? -i32(1) : i32(1); }
+    u64 lb = address_bits(left);
+    u64 rb = address_bits(right);
+    if (a == u32(IdentityKind::Register)) {
+        u64 x = unsafe_position<u64>(unsafe_address(lb + 8u64));
+        u64 y = unsafe_position<u64>(unsafe_address(rb + 8u64));
+        return x == y ? i32(0) : (x < y ? -i32(1) : i32(1));
+    }
     if (a == u32(IdentityKind::TileLength)) { return i32(0); }
     if (a == u32(IdentityKind::TaskWorkCompletion)) {
-        i32 first = word32(left,right,4u64);
-        return first != 0 ? first : word32(left,right,8u64);
+        u32 x0 = unsafe_position<u32>(unsafe_address(lb + 4u64));
+        u32 y0 = unsafe_position<u32>(unsafe_address(rb + 4u64));
+        if (x0 != y0) { return x0 < y0 ? -i32(1) : i32(1); }
+        u32 x1 = unsafe_position<u32>(unsafe_address(lb + 8u64));
+        u32 y1 = unsafe_position<u32>(unsafe_address(rb + 8u64));
+        return x1 == y1 ? i32(0) : (x1 < y1 ? -i32(1) : i32(1));
     }
-    i32 first = unsigned_order(unsafe_position<u64>(field(left,8u64)),
-        unsafe_position<u64>(field(right,8u64)));
-    if (first != 0) { return first; }
-    u64 tail = identity_words(a) - 1u64;
-    return tail == 0u64 ? i32(0) : words(field(left,16u64),field(right,16u64),tail);
+    u64 x1 = unsafe_position<u64>(unsafe_address(lb + 8u64));
+    u64 y1 = unsafe_position<u64>(unsafe_address(rb + 8u64));
+    if (x1 != y1) { return x1 < y1 ? -i32(1) : i32(1); }
+    // Tags with >= 2 payload words: ParameterContent(3), ResourceParameter(4),
+    // ElementParent(7), DatasetContent(9), MemoryValue(10), LoopValue(11), TaskCompletion(13).
+    if (a >= 16 || ((11928 >> a) & 1) == 0) { return i32(0); }
+    u64 x2 = unsafe_position<u64>(unsafe_address(lb + 16u64));
+    u64 y2 = unsafe_position<u64>(unsafe_address(rb + 16u64));
+    if (x2 != y2) { return x2 < y2 ? -i32(1) : i32(1); }
+    if (a != u32(IdentityKind::DatasetContent)) { return i32(0); }
+    u64 x3 = unsafe_position<u64>(unsafe_address(lb + 24u64));
+    u64 y3 = unsafe_position<u64>(unsafe_address(rb + 24u64));
+    return x3 == y3 ? i32(0) : (x3 < y3 ? -i32(1) : i32(1));
 }
 
 i32 identities(address left, address right, u64 count) on cpu {
@@ -173,20 +193,36 @@ extern "C" void write_known_bits_cast(address domain, u8 target, u64 mask, u64 v
 }
 
 extern "C" i32 order_domain(address left, address right) on cpu {
+    if (left == right) { return i32(0); }
     u32 a = unsafe_position<u32>(left);
     u32 b = unsafe_position<u32>(right);
-    if (a != b) { return tag_order(a,b); }
-    address first = field(left,8u64);
-    address second = field(right,8u64);
+    if (a != b) { return a < b ? -i32(1) : i32(1); }
+    u64 lb = address_bits(left);
+    u64 rb = address_bits(right);
+    address first = unsafe_address(lb + 8u64);
+    address second = unsafe_address(rb + 8u64);
     if (a == u32(DomainKind::Data) || a == u32(DomainKind::DataLength)) {
-        return words(first,second,1u64);
+        u64 x = unsafe_position<u64>(first);
+        u64 y = unsafe_position<u64>(second);
+        return x == y ? i32(0) : (x < y ? -i32(1) : i32(1));
     }
-    if (a == u32(DomainKind::Fixed)) { return word32(left,right,4u64); }
+    if (a == u32(DomainKind::Fixed)) {
+        u32 x = unsafe_position<u32>(unsafe_address(lb + 4u64));
+        u32 y = unsafe_position<u32>(unsafe_address(rb + 4u64));
+        return x == y ? i32(0) : (x < y ? -i32(1) : i32(1));
+    }
     if (a == u32(DomainKind::Tile) || a == u32(DomainKind::TileLength)) { return i32(0); }
     if (a == u32(DomainKind::Computed)) { return order_expression(first,second); }
     if (a == u32(DomainKind::KnownBits)) {
-        i32 kind = bytes(field(left,4u64),field(right,4u64),1u64);
-        return kind != 0 ? kind : words(first,second,2u64);
+        u8 ka = unsafe_position<u8>(unsafe_address(lb + 4u64));
+        u8 kb = unsafe_position<u8>(unsafe_address(rb + 4u64));
+        if (ka != kb) { return ka < kb ? -i32(1) : i32(1); }
+        u64 x0 = unsafe_position<u64>(first);
+        u64 y0 = unsafe_position<u64>(second);
+        if (x0 != y0) { return x0 < y0 ? -i32(1) : i32(1); }
+        u64 x1 = unsafe_position<u64>(unsafe_address(lb + 16u64));
+        u64 y1 = unsafe_position<u64>(unsafe_address(rb + 16u64));
+        return x1 == y1 ? i32(0) : (x1 < y1 ? -i32(1) : i32(1));
     }
     if (a == u32(DomainKind::Floating)) { return order_floating(first,second); }
     if (a == u32(DomainKind::View) || a == u32(DomainKind::ViewLength)) {
@@ -200,51 +236,64 @@ extern "C" i32 order_domain(address left, address right) on cpu {
     i32 key = order_identity(first,second);
     if (key != 0) { return key; }
     if (a == u32(DomainKind::Upper) || a == u32(DomainKind::Lower) || a == u32(DomainKind::Offset)) {
-        return word32(left,right,40u64);
+        u32 x = unsafe_position<u32>(unsafe_address(lb + 40u64));
+        u32 y = unsafe_position<u32>(unsafe_address(rb + 40u64));
+        return x == y ? i32(0) : (x < y ? -i32(1) : i32(1));
     }
     if (a == u32(DomainKind::CommonRange)) {
-        return bytes(field(left,40u64),field(right,40u64),4u64);
+        return bytes(unsafe_address(lb + 40u64),unsafe_address(rb + 40u64),4u64);
     }
     return i32(0);
 }
 
 extern "C" i32 order_fact<const VIEW:u32>(address left,address right) on cpu {
+    if (VIEW == 0 && left == right) { return i32(0); }
     u32 a = VIEW == 0 ? unsafe_position<u32>(left) : u32(unsafe_position<FactView>(left).kind);
     u32 b = unsafe_position<u32>(right);
-    if (a != b) { return tag_order(a,b); }
-    address other = field(right,8u64);
+    if (a != b) { return a < b ? -i32(1) : i32(1); }
+    u64 rb = address_bits(right);
+    address other = unsafe_address(rb + 8u64);
     if (a == u32(FactKind::Predicate)) {
-        address first = VIEW == 0 ? field(left,8u64) : unsafe_position<FactView>(left).payload;
+        address first = VIEW == 0 ? unsafe_address(address_bits(left) + 8u64) : unsafe_position<FactView>(left).payload;
         i32 predicate = order_predicate(first,other);
-        u32 flag = VIEW == 0 ? u32(unsafe_position<u8>(field(left,96u64))) : unsafe_position<FactView>(left).flag;
-        return predicate != 0 ? predicate : tag_order(flag,u32(unsafe_position<u8>(field(right,96u64))));
+        if (predicate != 0) { return predicate; }
+        u32 fl = VIEW == 0 ? u32(unsafe_position<u8>(unsafe_address(address_bits(left) + 96u64))) : unsafe_position<FactView>(left).flag;
+        u32 fr = u32(unsafe_position<u8>(unsafe_address(rb + 96u64)));
+        return fl == fr ? i32(0) : (fl < fr ? -i32(1) : i32(1));
     }
-    address first = VIEW == 0 ? field(left,8u64) : unsafe_position<FactView>(left).first;
+    address first = VIEW == 0 ? unsafe_address(address_bits(left) + 8u64) : unsafe_position<FactView>(left).first;
     i32 identity = order_identity(first,other);
     if (identity != 0) { return identity; }
     if (a == u32(FactKind::NonZero) || a == u32(FactKind::Zero)) { return i32(0); }
-    address payload_other = field(right,40u64);
+    address payload_other = unsafe_address(rb + 40u64);
     if (a == u32(FactKind::Index) || a == u32(FactKind::Outside)) {
-        address payload = VIEW == 0 ? field(left,40u64) : unsafe_position<FactView>(left).payload;
+        address payload = VIEW == 0 ? unsafe_address(address_bits(left) + 40u64) : unsafe_position<FactView>(left).payload;
         return order_domain(payload,payload_other);
     }
     if (a == u32(FactKind::Minimum) || a == u32(FactKind::Maximum)) {
-        address scalar_key = VIEW == 0 ? field(left,40u64) : unsafe_position<FactView>(left).scalar;
-        i32 scalar = bytes(scalar_key,payload_other,1u64);
-        u64 value = VIEW == 0 ? unsafe_position<u64>(field(left,48u64)) : unsafe_position<FactView>(left).value;
-        return scalar != 0 ? scalar : unsigned_order(value,unsafe_position<u64>(field(right,48u64)));
+        address scalar_key = VIEW == 0 ? unsafe_address(address_bits(left) + 40u64) : unsafe_position<FactView>(left).scalar;
+        u8 sa = unsafe_position<u8>(scalar_key);
+        u8 sb = unsafe_position<u8>(payload_other);
+        if (sa != sb) { return sa < sb ? -i32(1) : i32(1); }
+        u64 va = VIEW == 0 ? unsafe_position<u64>(unsafe_address(address_bits(left) + 48u64)) : unsafe_position<FactView>(left).value;
+        u64 vb = unsafe_position<u64>(unsafe_address(rb + 48u64));
+        return va == vb ? i32(0) : (va < vb ? -i32(1) : i32(1));
     }
     if (a == u32(FactKind::Boolean)) {
-        u32 flag = VIEW == 0 ? u32(unsafe_position<u8>(field(left,40u64))) : unsafe_position<FactView>(left).flag;
-        return tag_order(flag,u32(unsafe_position<u8>(payload_other)));
+        u32 fl = VIEW == 0 ? u32(unsafe_position<u8>(unsafe_address(address_bits(left) + 40u64))) : unsafe_position<FactView>(left).flag;
+        u32 fr = u32(unsafe_position<u8>(payload_other));
+        return fl == fr ? i32(0) : (fl < fr ? -i32(1) : i32(1));
     }
-    address payload = VIEW == 0 ? field(left,40u64) : unsafe_position<FactView>(left).second;
+    address payload = VIEW == 0 ? unsafe_address(address_bits(left) + 40u64) : unsafe_position<FactView>(left).second;
     i32 value = order_identity(payload,payload_other);
     if (value != 0 || a != u32(FactKind::Below)) { return value; }
-    u32 flag = VIEW == 0 ? u32(unsafe_position<u8>(field(left,72u64))) : unsafe_position<FactView>(left).flag;
-    i32 direction = tag_order(flag,u32(unsafe_position<u8>(field(right,72u64))));
-    address scalar = VIEW == 0 ? field(left,73u64) : unsafe_position<FactView>(left).scalar;
-    return direction != 0 ? direction : bytes(scalar,field(right,73u64),1u64);
+    u32 fl = VIEW == 0 ? u32(unsafe_position<u8>(unsafe_address(address_bits(left) + 72u64))) : unsafe_position<FactView>(left).flag;
+    u32 fr = u32(unsafe_position<u8>(unsafe_address(rb + 72u64)));
+    if (fl != fr) { return fl < fr ? -i32(1) : i32(1); }
+    address scalar = VIEW == 0 ? unsafe_address(address_bits(left) + 73u64) : unsafe_position<FactView>(left).scalar;
+    u8 sa = unsafe_position<u8>(scalar);
+    u8 sb = unsafe_position<u8>(unsafe_address(rb + 73u64));
+    return sa == sb ? i32(0) : (sa < sb ? -i32(1) : i32(1));
 }
 
 extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";

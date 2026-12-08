@@ -44,13 +44,22 @@ void replace_child(TreeRows tree,u64 parent,u64 old,u64 fresh) on cpu {
 }
 
 u64 rotate(TreeRows tree,u64 low,bool left) on cpu {
-    address low_slot=ordered_tree_row(tree.records,tree.stride,low);
+    u64 base=address_bits(tree.records);
+    u64 stride=tree.stride;
+    address low_slot=unsafe_address(base+(low-1u64)*stride);
     OrderedNode old=unsafe_position<OrderedNode>(low_slot);
     u64 high=left?old.right:old.left;
-    address high_slot=ordered_tree_row(tree.records,tree.stride,high);
+    address high_slot=unsafe_address(base+(high-1u64)*stride);
     OrderedNode elevated=unsafe_position<OrderedNode>(high_slot);
     u64 middle=left?elevated.left:elevated.right;
-    replace_child(tree,old.parent,low,high);
+    if(old.parent==0u64){
+        unsafe_position<OrderedTree>(tree.owner).root=high;
+    }else{
+        address pslot=unsafe_address(base+(old.parent-1u64)*stride);
+        if(unsafe_position<OrderedNode>(pslot).left==low){unsafe_position<OrderedNode>(pslot).left=high;}
+        else{unsafe_position<OrderedNode>(pslot).right=high;}
+    }
+    unsafe_position<OrderedNode>(high_slot).parent=old.parent;
     u64 low_outer=left?old.left:old.right;
     u64 high_outer=left?elevated.right:elevated.left;
     if(left){
@@ -60,29 +69,38 @@ u64 rotate(TreeRows tree,u64 low,bool left) on cpu {
         unsafe_position<OrderedNode>(low_slot).left=middle;
         unsafe_position<OrderedNode>(high_slot).right=low;
     }
-    set_parent(tree,middle,low);
+    if(middle!=0u64){unsafe_position<OrderedNode>(unsafe_address(base+(middle-1u64)*stride)).parent=low;}
     unsafe_position<OrderedNode>(low_slot).parent=high;
-    u64 low_h=1u64+max(height(tree,low_outer),height(tree,middle));
+    u64 lo_h=low_outer==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(low_outer-1u64)*stride)).height;
+    u64 mid_h=middle==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(middle-1u64)*stride)).height;
+    u64 low_h=1u64+max(lo_h,mid_h);
     unsafe_position<OrderedNode>(low_slot).height=low_h;
-    unsafe_position<OrderedNode>(high_slot).height=1u64+max(low_h,height(tree,high_outer));
+    u64 hi_h=high_outer==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(high_outer-1u64)*stride)).height;
+    unsafe_position<OrderedNode>(high_slot).height=1u64+max(low_h,hi_h);
     return high;
 }
 
 void rebalance(TreeRows tree,u64 start) on cpu {
+    u64 base=address_bits(tree.records);
+    u64 stride=tree.stride;
     u64 current=start;
     while(current!=0u64){
-        address slot=ordered_tree_row(tree.records,tree.stride,current);
+        address slot=unsafe_address(base+(current-1u64)*stride);
         OrderedNode value=unsafe_position<OrderedNode>(slot);
-        u64 left=height(tree,value.left);
-        u64 right=height(tree,value.right);
+        u64 left=value.left==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(value.left-1u64)*stride)).height;
+        u64 right=value.right==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(value.right-1u64)*stride)).height;
         u64 top=current;
         if(left>right+1u64){
-            OrderedNode child=unsafe_position<OrderedNode>(ordered_tree_row(tree.records,tree.stride,value.left));
-            if(height(tree,child.right)>height(tree,child.left)){rotate(tree,value.left,true);}
+            OrderedNode child=unsafe_position<OrderedNode>(unsafe_address(base+(value.left-1u64)*stride));
+            u64 cl=child.left==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(child.left-1u64)*stride)).height;
+            u64 cr=child.right==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(child.right-1u64)*stride)).height;
+            if(cr>cl){rotate(tree,value.left,true);}
             top=rotate(tree,current,false);
         }else if(right>left+1u64){
-            OrderedNode child=unsafe_position<OrderedNode>(ordered_tree_row(tree.records,tree.stride,value.right));
-            if(height(tree,child.left)>height(tree,child.right)){rotate(tree,value.right,false);}
+            OrderedNode child=unsafe_position<OrderedNode>(unsafe_address(base+(value.right-1u64)*stride));
+            u64 cl=child.left==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(child.left-1u64)*stride)).height;
+            u64 cr=child.right==0u64 ? 0u64 : unsafe_position<OrderedNode>(unsafe_address(base+(child.right-1u64)*stride)).height;
+            if(cl>cr){rotate(tree,value.right,false);}
             top=rotate(tree,current,true);
         }else{
             u64 updated=1u64+max(left,right);
@@ -91,36 +109,69 @@ void rebalance(TreeRows tree,u64 start) on cpu {
             current=value.parent;
             continue;
         }
-        if(height(tree,top)==value.height){return;}
+        u64 top_h=unsafe_position<OrderedNode>(unsafe_address(base+(top-1u64)*stride)).height;
+        if(top_h==value.height){return;}
         current=value.parent;
     }
 }
 
 u64 ordered_tree_extremum(address records,u64 stride,u64 start,bool reverse) on cpu {
     u64 current=start;
-    while(current!=0u64){
-        let row=ordered_tree_row(records,stride,current);
-        let next=reverse ? unsafe_position<OrderedNode>(row).right : unsafe_position<OrderedNode>(row).left;
-        if(next==0u64){break;}
+    if(current==0u64){return 0u64;}
+    u64 base=address_bits(records);
+    if(reverse){
+        while(true){
+            u64 next=unsafe_position<OrderedNode>(unsafe_address(base+(current-1u64)*stride)).right;
+            if(next==0u64){return current;}
+            current=next;
+        }
+    }
+    while(true){
+        u64 next=unsafe_position<OrderedNode>(unsafe_address(base+(current-1u64)*stride)).left;
+        if(next==0u64){return current;}
         current=next;
     }
-    return current;
 }
 
 u64 ordered_tree_neighbor(address records,u64 stride,u64 start,bool reverse) on cpu {
-    let first=ordered_tree_row(records,stride,start);
-    let next=reverse ? unsafe_position<OrderedNode>(first).left : unsafe_position<OrderedNode>(first).right;
-    if(next!=0u64){return ordered_tree_extremum(records,stride,next,reverse);}
-    u64 child=start;
-    u64 parent=unsafe_position<OrderedNode>(first).parent;
-    while(parent!=0u64){
-        let row=ordered_tree_row(records,stride,parent);
-        let branch=reverse ? unsafe_position<OrderedNode>(row).right : unsafe_position<OrderedNode>(row).left;
-        if(branch==child){break;}
-        child=parent;
-        parent=unsafe_position<OrderedNode>(row).parent;
+    u64 base=address_bits(records);
+    OrderedNode first=unsafe_position<OrderedNode>(unsafe_address(base+(start-1u64)*stride));
+    if(reverse){
+        u64 current=first.left;
+        if(current!=0u64){
+            while(true){
+                u64 next=unsafe_position<OrderedNode>(unsafe_address(base+(current-1u64)*stride)).right;
+                if(next==0u64){return current;}
+                current=next;
+            }
+        }
+        u64 child=start;
+        u64 parent=first.parent;
+        while(parent!=0u64){
+            OrderedNode row=unsafe_position<OrderedNode>(unsafe_address(base+(parent-1u64)*stride));
+            if(row.right==child){return parent;}
+            child=parent;
+            parent=row.parent;
+        }
+        return 0u64;
     }
-    return parent;
+    u64 current=first.right;
+    if(current!=0u64){
+        while(true){
+            u64 next=unsafe_position<OrderedNode>(unsafe_address(base+(current-1u64)*stride)).left;
+            if(next==0u64){return current;}
+            current=next;
+        }
+    }
+    u64 child=start;
+    u64 parent=first.parent;
+    while(parent!=0u64){
+        OrderedNode row=unsafe_position<OrderedNode>(unsafe_address(base+(parent-1u64)*stride));
+        if(row.left==child){return parent;}
+        child=parent;
+        parent=row.parent;
+    }
+    return 0u64;
 }
 
 u64 ordered_tree_first(OrderedTree tree,u64 stride) on cpu {
@@ -253,15 +304,18 @@ OrderedPlace find_ordered_place(address records,u64 stride,address key,
     u64 last_parent = parent;
     i32 order = side;
     u64 current = start;
+    u64 base = address_bits(records);
+    u64 hdr = size_of<OrderedNode>();
     while (current != 0u64) {
-        let cell = ordered_tree_row(records,stride,current);
-        let entry = offset(cell,size_of<OrderedNode>());
+        u64 cell_addr = base + (current - 1u64) * stride;
+        let entry = unsafe_address(cell_addr + hdr);
         order = compare(key,entry);
         if (order == 0) {
             return OrderedPlace(entry,last_parent,i32(0));
         }
         last_parent = current;
-        current = order < 0 ? unsafe_position<OrderedNode>(cell).left : unsafe_position<OrderedNode>(cell).right;
+        OrderedNode links = unsafe_position<OrderedNode>(unsafe_address(cell_addr));
+        current = order < 0 ? links.left : links.right;
     }
     return OrderedPlace(address(),last_parent,order);
 }
@@ -403,19 +457,66 @@ extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,
     let right_count=second_tree.count;
     u64 remaining=min(left_count,right_count);
     if(remaining!=0u64){
-        let first_rows=first_tree.records;
-        let second_rows=second_tree.records;
-        u64 first=ordered_tree_extremum(first_rows,stride,first_tree.root,false);
-        u64 second=ordered_tree_extremum(second_rows,stride,second_tree.root,false);
+        u64 first_base=address_bits(first_tree.records);
+        u64 second_base=address_bits(second_tree.records);
+        u64 hdr=size_of<OrderedNode>();
+        u64 first=first_tree.root;
         while(true){
-            let a=offset(ordered_tree_row(first_rows,stride,first),size_of<OrderedNode>());
-            let b=offset(ordered_tree_row(second_rows,stride,second),size_of<OrderedNode>());
-            let order=compare(a,b);
+            u64 next=unsafe_position<OrderedNode>(unsafe_address(first_base+(first-1u64)*stride)).left;
+            if(next==0u64){break;}
+            first=next;
+        }
+        u64 second=second_tree.root;
+        while(true){
+            u64 next=unsafe_position<OrderedNode>(unsafe_address(second_base+(second-1u64)*stride)).left;
+            if(next==0u64){break;}
+            second=next;
+        }
+        while(true){
+            u64 a_cell=first_base+(first-1u64)*stride;
+            u64 b_cell=second_base+(second-1u64)*stride;
+            let order=compare(unsafe_address(a_cell+hdr),unsafe_address(b_cell+hdr));
             if(order!=i32(0)){return order;}
             remaining-=1u64;
             if(remaining==0u64){break;}
-            first=ordered_tree_neighbor(first_rows,stride,first,false);
-            second=ordered_tree_neighbor(second_rows,stride,second,false);
+            OrderedNode fa=unsafe_position<OrderedNode>(unsafe_address(a_cell));
+            if(fa.right!=0u64){
+                first=fa.right;
+                while(true){
+                    u64 next=unsafe_position<OrderedNode>(unsafe_address(first_base+(first-1u64)*stride)).left;
+                    if(next==0u64){break;}
+                    first=next;
+                }
+            }else{
+                u64 child=first;
+                u64 parent=fa.parent;
+                while(parent!=0u64){
+                    OrderedNode p=unsafe_position<OrderedNode>(unsafe_address(first_base+(parent-1u64)*stride));
+                    if(p.left==child){break;}
+                    child=parent;
+                    parent=p.parent;
+                }
+                first=parent;
+            }
+            OrderedNode fb=unsafe_position<OrderedNode>(unsafe_address(b_cell));
+            if(fb.right!=0u64){
+                second=fb.right;
+                while(true){
+                    u64 next=unsafe_position<OrderedNode>(unsafe_address(second_base+(second-1u64)*stride)).left;
+                    if(next==0u64){break;}
+                    second=next;
+                }
+            }else{
+                u64 child=second;
+                u64 parent=fb.parent;
+                while(parent!=0u64){
+                    OrderedNode p=unsafe_position<OrderedNode>(unsafe_address(second_base+(parent-1u64)*stride));
+                    if(p.left==child){break;}
+                    child=parent;
+                    parent=p.parent;
+                }
+                second=parent;
+            }
         }
     }
     return left_count<right_count ? -i32(1) : i32(left_count>right_count);

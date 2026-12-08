@@ -47,19 +47,23 @@ u64 neighbor<const DOMAIN:u32 in {0,1,2}>(address records,u64 start,bool reverse
 struct Search { u64 exact; u64 parent; i32 order; };
 
 Search locate<const VIEW:u32,const DOMAIN:u32 in {0,1,2}>(address records, u64 root, address key) on cpu {
-    Search result = Search(0u64,0u64,i32(0));
+    u64 parent = 0u64;
+    i32 order = i32(0);
     u64 current = root;
+    u64 base = address_bits(records);
+    u64 stride = tree_stride<DOMAIN>();
+    u64 hdr = size_of<OrderedNode>();
     while (current != 0u64) {
-        result.order = order_tree_key<VIEW,DOMAIN>(key,payload<DOMAIN>(records,current));
-        if (result.order == 0) {
-            result.exact = current;
-            break;
+        u64 cell_addr = base + (current - 1u64) * stride;
+        order = order_tree_key<VIEW,DOMAIN>(key,unsafe_address(cell_addr + hdr));
+        if (order == 0) {
+            return Search(current,parent,i32(0));
         }
-        result.parent = current;
-        OrderedNode value = unsafe_position<OrderedNode>(node<DOMAIN>(records,current));
-        current = result.order < 0 ? value.left : value.right;
+        parent = current;
+        OrderedNode value = unsafe_position<OrderedNode>(unsafe_address(cell_addr));
+        current = order < 0 ? value.left : value.right;
     }
-    return result;
+    return Search(0u64,parent,order);
 }
 
 extern "C" void fact_tree_reserve(address owner,u64 count) on cpu {
@@ -421,20 +425,104 @@ void fact_tree_finish_sorted(address output) on cpu {
     unsafe_position<OrderedTree>(output).root = linked.root;
 }
 
-extern "C" void fact_tree_collect_merge(address left,address right,address cursors,u32 operation,address output) on cpu {
-    if (operation == 0 && unsafe_position<OrderedTree>(output).capacity == 0u64) {
-        fact_tree_reserve(output,fact_tree_union_count(left,right));
+void fact_tree_append_reserved(address output,address key) on cpu {
+    OrderedTree tree = unsafe_position<OrderedTree>(output);
+    u64 next = tree.count + 1u64;
+    if (tree.count == tree.capacity) {
+        ordered_tree_grow(output,tree,size_of<FactCell>(),next);
+        tree = unsafe_position<OrderedTree>(output);
     }
-    address key = fact_tree_merge(left,right,cursors,operation);
-    while (key != address()) {
-        fact_tree_append_sorted(output,key);
-        key = fact_tree_merge(left,right,cursors,operation);
+    RtlMoveMemory(payload<0>(tree.records,next),key,size_of<FactKey>());
+    unsafe_position<OrderedTree>(output).count = next;
+}
+
+void collect_drain_cursor(OrderedTree src,FactCursor cur,address output) on cpu {
+    FactCursor x = cur;
+    while (x.front != 0u64) {
+        fact_tree_append_reserved(output,payload<0>(src.records,x.front));
+        x = advance<0>(src.records,x,false);
+    }
+}
+
+void collect_sparse_probe(OrderedTree small,FactCursor cur,OrderedTree big,FactCursor big_cur,bool keep_match,address output) on cpu {
+    fact_tree_reserve(output,unsafe_position<OrderedTree>(output).count + small.count);
+    bool has_big = big_cur.front != 0u64 && big.root != 0u64;
+    address lo = has_big ? payload<0>(big.records,big_cur.front) : address();
+    address hi = has_big ? payload<0>(big.records,big_cur.back) : address();
+    FactCursor x = cur;
+    while (x.front != 0u64) {
+        address k = payload<0>(small.records,x.front);
+        bool found = has_big
+            && order_fact<0>(k,lo) >= 0
+            && order_fact<0>(k,hi) <= 0
+            && locate<0,0>(big.records,big.root,k).exact != 0u64;
+        if (found == keep_match) { fact_tree_append_reserved(output,k); }
+        x = advance<0>(small.records,x,false);
+    }
+}
+
+void collect_merge_linear(OrderedTree a,OrderedTree b,FactCursor left_cur,FactCursor right_cur,u32 operation,address output) on cpu {
+    FactCursor x = left_cur;
+    FactCursor y = right_cur;
+    while (x.front != 0u64 && y.front != 0u64) {
+        address first = payload<0>(a.records,x.front);
+        address second = payload<0>(b.records,y.front);
+        i32 order = order_fact<0>(first,second);
+        if (order <= 0) { x = advance<0>(a.records,x,false); }
+        if (order >= 0) { y = advance<0>(b.records,y,false); }
+        if (order == 0 ? operation != 2 : order < 0 ? operation != 1 : operation == 0) {
+            fact_tree_append_reserved(output,order <= 0 ? first : second);
+        }
+    }
+    if (operation != 1) { collect_drain_cursor(a,x,output); }
+    if (operation == 0) { collect_drain_cursor(b,y,output); }
+}
+
+extern "C" void fact_tree_collect_merge(address left,address right,address cursors,u32 operation,address output) on cpu {
+    OrderedTree a = unsafe_position<OrderedTree>(left);
+    OrderedTree b = unsafe_position<OrderedTree>(right);
+    address right_cursor = offset(cursors,size_of<FactCursor>());
+    FactCursor x = unsafe_position<FactCursor>(cursors);
+    FactCursor y = unsafe_position<FactCursor>(right_cursor);
+    unsafe_position<FactCursor>(cursors) = FactCursor(0u64,0u64);
+    unsafe_position<FactCursor>(right_cursor) = FactCursor(0u64,0u64);
+    bool sparse_ab = operation != 0 && a.count <= (b.count >> 3u64);
+    bool sparse_ba = operation == 1 && !sparse_ab && b.count <= (a.count >> 3u64);
+    if (sparse_ab || sparse_ba) {
+        OrderedTree small = sparse_ba ? b : a;
+        OrderedTree big = sparse_ba ? a : b;
+        FactCursor sc = sparse_ba ? y : x;
+        FactCursor bc = sparse_ba ? x : y;
+        collect_sparse_probe(small,sc,big,bc,operation == 1,output);
+    } else {
+        collect_merge_linear(a,b,x,y,operation,output);
     }
     fact_tree_finish_sorted(output);
 }
 
+i32 compare_trees<const DOMAIN:u32 in {0,1}>(address left,address right) on cpu {
+    if (left == right) { return i32(0); }
+    OrderedTree a = unsafe_position<OrderedTree>(left);
+    OrderedTree b = unsafe_position<OrderedTree>(right);
+    if (a.records == b.records && a.root == b.root && a.count == b.count) { return i32(0); }
+    u64 remaining = min(a.count,b.count);
+    if (remaining != 0u64) {
+        u64 first = extreme<DOMAIN>(a.records,a.root,false);
+        u64 second = extreme<DOMAIN>(b.records,b.root,false);
+        while (true) {
+            i32 order = order_tree_key<0,DOMAIN>(payload<DOMAIN>(a.records,first),payload<DOMAIN>(b.records,second));
+            if (order != i32(0)) { return order; }
+            remaining -= 1u64;
+            if (remaining == 0u64) { break; }
+            first = neighbor<DOMAIN>(a.records,first,false);
+            second = neighbor<DOMAIN>(b.records,second,false);
+        }
+    }
+    return a.count < b.count ? -i32(1) : i32(a.count > b.count);
+}
+
 extern "C" i32 fact_tree_compare(address left,address right) on cpu {
-    return ordered_tree_compare(left,right,tree_stride<0>(),c_function(order_fact<0>));
+    return compare_trees<0>(left,right);
 }
 
 extern "C" u64 fact_tree_union_count(address left,address right) on cpu {
@@ -468,21 +556,49 @@ extern "C" u64 fact_tree_union_count(address left,address right) on cpu {
     return count;
 }
 
+u64 fact_extend_one(address output,address key,u64 lower) on cpu {
+    OrderedTree dst = unsafe_position<OrderedTree>(output);
+    u64 start = dst.root;
+    u64 anchor = lower;
+    i32 side = i32(0);
+    if (anchor != 0u64) {
+        u64 child = anchor;
+        u64 above = unsafe_position<OrderedNode>(node<0>(dst.records,child)).parent;
+        while (above != 0u64) {
+            OrderedNode links = unsafe_position<OrderedNode>(node<0>(dst.records,above));
+            if (links.left == child) {
+                i32 order = order_fact<0>(key,payload<0>(dst.records,above));
+                if (order < 0) { break; }
+                if (order == 0) { return above; }
+                anchor = above;
+            }
+            child = above;
+            above = links.parent;
+        }
+        start = unsafe_position<OrderedNode>(node<0>(dst.records,anchor)).right;
+        side = i32(1);
+    }
+    Search place = locate<0,0>(dst.records,start,key);
+    if (place.exact != 0u64) { return place.exact; }
+    u64 parent = place.parent != 0u64 ? place.parent : anchor;
+    i32 order = place.parent != 0u64 ? place.order : side;
+    let slot = ordered_tree_insert_slot(output,size_of<FactCell>(),parent,order);
+    RtlMoveMemory(slot,key,size_of<FactKey>());
+    return dst.count + 1u64;
+}
+
 extern "C" void fact_tree_extend_ordered(address output,address source,u64 count) on cpu {
     let tree = unsafe_position<OrderedTree>(output);
     if (count > tree.capacity) {
         ordered_tree_grow(output,tree,size_of<FactCell>(),count);
     }
-    FactCursor cursor = fact_tree_cursor(source);
+    OrderedTree src = unsafe_position<OrderedTree>(source);
+    if (src.count == 0u64) { return; }
+    u64 cur = extreme<0>(src.records,src.root,false);
     u64 position = 0u64;
-    address key = fact_tree_next(source,address_of(cursor),0);
-    while (key != address()) {
-        let place=ordered_tree_seek_next(output,size_of<FactCell>(),key,position,c_function(order_fact<0>));
-        if (place.entry == address()) {
-            let slot=ordered_tree_insert_slot(output,size_of<FactCell>(),place.parent,place.order);
-            RtlMoveMemory(slot,key,size_of<FactKey>());
-        }
-        key=fact_tree_next(source,address_of(cursor),0);
+    while (cur != 0u64) {
+        position = fact_extend_one(output,payload<0>(src.records,cur),position);
+        cur = neighbor<0>(src.records,cur,false);
     }
 }
 
@@ -572,5 +688,5 @@ extern "C" address domain_tree_merge(address left,address right,address left_cur
 }
 
 extern "C" i32 domain_tree_compare(address left,address right) on cpu {
-    return ordered_tree_compare(left,right,tree_stride<1>(),c_function(order_domain));
+    return compare_trees<1>(left,right);
 }
