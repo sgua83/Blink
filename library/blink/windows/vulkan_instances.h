@@ -7,10 +7,15 @@ enum InstanceStep:u32 {
 struct InstanceStatus { InstanceStep step; i32 code; };
 struct InstanceStart { address instance; address destroy; u32 maintenance; InstanceStatus status; };
 
-// The loader is borrowed until the last instance consumer releases its dispatch table.
-extern "C" InstanceStart create_instance(cfn<address,address,address> resolve,u32 presentation) on cpu
-    requires nonzero(resolve);
-extern "C" void destroy_instance(address instance,cfn<void,address,address> destroy) on cpu
+struct InstanceLoader { handle library; address resolve; };
+
+// Windows loading errors use os_code. A loaded driver returns the Vulkan instance status.
+extern "C" u32 create_instance(u32 presentation,write InstanceLoader loader,write InstanceStart started,write i32 os_code) on cpu
+    ensures initialized(loader, returned != 0)
+    ensures initialized(started, returned != 0)
+    ensures initialized(os_code, returned == 0);
+// The last instance consumer releases the instance before unloading its driver.
+extern "C" void destroy_instance(address instance,cfn<void,address,address> destroy,handle library) on cpu
     requires nonzero(destroy);
 
 // Each slot lends the final typed property record for the synchronous driver write.

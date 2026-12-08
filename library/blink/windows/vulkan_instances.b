@@ -2,6 +2,10 @@ module blink.windows.vulkan_instances;
 import blink.windows.native_rows;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" u32 GetLastError() on cpu from "KERNEL32.dll";
+extern "C" handle LoadLibraryW(address name) on cpu from "KERNEL32.dll";
+extern "C" address GetProcAddress(handle library,address name) on cpu from "KERNEL32.dll";
+extern "C" i32 FreeLibrary(handle library) on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
 
 struct VkApplicationInfo {
@@ -77,14 +81,14 @@ Maintenance maintenance_extensions(cfn<address,address,address> resolve) on cpu 
         InstanceStatus(InstanceStep::Ready,i32(0)));
 }
 
-extern "C" InstanceStart create_instance(cfn<address,address,address> resolve,u32 presentation) on cpu
+InstanceStart create(cfn<address,address,address> resolve,address destroy,u32 presentation) on cpu
     requires nonzero(resolve)
 {
     let create_entry=entry(resolve,address(),"vkCreateInstance\0");
     if (create_entry == address()) {
         return InstanceStart(address(),address(),0,InstanceStatus(InstanceStep::CreateEntry,i32(0)));
     }
-    let create=unsafe_function<cfn<i32,address,address,address>>(create_entry);
+    let vulkan_create=unsafe_function<cfn<i32,address,address,address>>(create_entry);
     let application_name="BLCompute\0";
     VkApplicationInfo application=VkApplicationInfo(0,address(),address_of(application_name[0]),0,
         address_of(application_name[0]),0,CORE_API_VERSION);
@@ -121,19 +125,53 @@ extern "C" InstanceStart create_instance(cfn<address,address,address> resolve,u3
     VkInstanceCreateInfo request=VkInstanceCreateInfo(1,address(),0,address_of(application),
         0,address(),count,extension_pointer);
     address instance=address();
-    let status=create(address_of(request),address(),address_of(instance));
+    let status=vulkan_create(address_of(request),address(),address_of(instance));
     if (status != 0) { return InstanceStart(address(),address(),0,InstanceStatus(InstanceStep::Create,status)); }
-    let destroy=entry(resolve,instance,"vkDestroyInstance\0");
-    if (destroy == address()) {
-        return InstanceStart(address(),address(),0,InstanceStatus(InstanceStep::DestroyEntry,i32(0)));
-    }
     return InstanceStart(instance,destroy,maintenance,InstanceStatus(InstanceStep::Ready,i32(0)));
 }
 
-extern "C" void destroy_instance(address instance,cfn<void,address,address> destroy) on cpu
+extern "C" u32 create_instance(u32 presentation,write InstanceLoader loader,write InstanceStart started,write i32 os_code) on cpu
+    ensures initialized(loader, returned != 0)
+    ensures initialized(started, returned != 0)
+    ensures initialized(os_code, returned == 0)
+{
+    let name="vulkan-1.dll\0";
+    array<u16,13> wide;
+    for (index in 0..13) { wide[index]=u16(name[index]); }
+    let library=LoadLibraryW(address_of(wide));
+    if (library == handle()) {
+        os_code=i32(GetLastError());
+        return 0;
+    }
+
+    let resolve_name="vkGetInstanceProcAddr\0";
+    let resolve=GetProcAddress(library,address_of(resolve_name));
+    if (resolve == address()) {
+        os_code=i32(GetLastError());
+        FreeLibrary(library);
+        return 0;
+    }
+
+    let destroy_name="vkDestroyInstance\0";
+    let destroy=GetProcAddress(library,address_of(destroy_name));
+    loader=InstanceLoader(library,resolve);
+    if (destroy == address()) {
+        started=InstanceStart(address(),address(),0,InstanceStatus(InstanceStep::DestroyEntry,i32(0)));
+        FreeLibrary(library);
+        return 1;
+    }
+
+    let created=create(unsafe_function<cfn<address,address,address>>(resolve),destroy,presentation);
+    started=created;
+    if (created.status.step != InstanceStep::Ready) { FreeLibrary(library); }
+    return 1;
+}
+
+extern "C" void destroy_instance(address instance,cfn<void,address,address> destroy,handle library) on cpu
     requires nonzero(destroy)
 {
     destroy(instance,address());
+    FreeLibrary(library);
 }
 
 extern "C" InstanceStatus physical_devices(cfn<address,address,address> resolve,address instance,

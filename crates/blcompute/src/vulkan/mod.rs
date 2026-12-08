@@ -32,7 +32,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, c_char, c_void},
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     ptr::{NonNull, null, null_mut},
     rc::Rc,
 };
@@ -67,16 +67,12 @@ unsafe fn function<F: Copy>(address: *const c_void, name: &CStr) -> Result<F> {
     }
     Ok(unsafe { std::mem::transmute_copy(&address) })
 }
+#[repr(C)]
 struct Library {
-    _library: crate::library::Library,
+    _library: *mut c_void,
     gipa: Gipa,
 }
 impl Library {
-    fn new() -> Result<Self> {
-        let library = crate::library::Library::load("vulkan-1.dll")?;
-        let gipa: Gipa = unsafe { std::mem::transmute(library.symbol(c"vkGetInstanceProcAddr")?) };
-        Ok(Self { _library: library, gipa })
-    }
     unsafe fn get<F: Copy>(&self, instance: VkInstance, name: &CStr) -> Result<F> {
         unsafe { function((self.gipa)(instance, name.as_ptr()), name) }
     }
@@ -120,9 +116,9 @@ struct InstanceStart {
 
 unsafe extern "C" {
     #[link_name = "blink.windows.vulkan_instances::create_instance"]
-    fn create_instance(resolve: Gipa, presentation: u32) -> InstanceStart;
+    fn create_instance(presentation: u32, loader: *mut Library, started: *mut InstanceStart, os_code: *mut i32) -> u32;
     #[link_name = "blink.windows.vulkan_instances::destroy_instance"]
-    fn destroy_instance(instance: VkInstance, destroy: DestroyInstance);
+    fn destroy_instance(instance: VkInstance, destroy: DestroyInstance, library: *mut c_void);
     #[link_name = "blink.windows.vulkan_instances::physical_devices"]
     fn physical_devices(resolve: Gipa, instance: VkInstance, context: *mut c_void,
         slot: unsafe extern "C" fn(*mut c_void, VkPhysicalDevice) -> *mut VkPhysicalDeviceProperties) -> InstanceStatus;
@@ -141,7 +137,7 @@ struct InstanceOwner {
 }
 impl Drop for InstanceOwner {
     fn drop(&mut self) {
-        unsafe { destroy_instance(self.instance, self.destroy) };
+        unsafe { destroy_instance(self.instance, self.destroy, self.library._library) };
     }
 }
 /// Vulkan 实例；物理设备与逻辑设备共同持有其实际生命周期。
@@ -158,9 +154,18 @@ impl Instance {
         Self::create(true)
     }
     fn create(presentation: bool) -> Result<Self> {
-        let library = Library::new()?;
-        let started = unsafe { create_instance(library.gipa, u32::from(presentation)) };
+        let mut library = MaybeUninit::<Library>::uninit();
+        let mut started = MaybeUninit::<InstanceStart>::uninit();
+        let mut os_code = MaybeUninit::<i32>::uninit();
+        let loaded = unsafe {
+            create_instance(u32::from(presentation), library.as_mut_ptr(), started.as_mut_ptr(), os_code.as_mut_ptr())
+        };
+        if loaded == 0 {
+            return Err(std::io::Error::from_raw_os_error(unsafe { os_code.assume_init() }).into());
+        }
+        let started = unsafe { started.assume_init() };
         started.status.result()?;
+        let library = unsafe { library.assume_init() };
         let destroy = unsafe { std::mem::transmute::<*const c_void, DestroyInstance>(started.destroy) };
         Ok(Self { owner: Rc::new(InstanceOwner {
             instance: started.instance, destroy, library, presentation, present_maintenance: started.maintenance,
