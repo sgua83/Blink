@@ -773,7 +773,7 @@ pub(crate) mod layout {
     }
 
     crate::codec::contracts::projected_record!(AddressLayout,
-        "bootstrap.contract_codec::contract_write_address_layout", "bootstrap.contract_codec::contract_read_address_layout", {
+        "codec.value_format::contract_write_address_layout", "codec.value_format::contract_read_address_layout", {
             size: u32,
             align: u32,
             parts: std::sync::Arc<[(Scalar, u32)]>,
