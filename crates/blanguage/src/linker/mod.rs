@@ -1105,3 +1105,154 @@ impl ImageExportResult {
         Ok(())
     }
 }
+
+// Native product interface consumed by the B command in blink.exe.
+mod command_abi {
+    use super::{ImageExportResult, Result, cpu_image, gpu_library, host_archive, link_inputs, write_stack_report};
+    use crate::{PluginInputIssue, file_bytes::HostWriteResult, object::archive};
+    use std::{borrow::Cow, ffi::{OsString, c_void}, os::windows::ffi::OsStringExt, path::Path, slice, str};
+
+    type Diagnostic = unsafe extern "C" fn(*const u8, usize);
+    type Append = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+    type Consume = unsafe extern "C" fn(*mut c_void, ImageBytes);
+    type PathProduct = unsafe extern "C" fn(*const CommandPath, usize, CommandPath, Diagnostic) -> u32;
+
+    #[repr(C)]
+    struct ImageBytes { data: *const u8, length: usize }
+
+    impl ImageBytes {
+        fn borrowed(bytes: &[u8]) -> Self {
+            Self { data: bytes.as_ptr(), length: bytes.len() }
+        }
+
+        unsafe fn as_slice(&self) -> &[u8] {
+            unsafe { slice::from_raw_parts(self.data, self.length) }
+        }
+    }
+
+    #[repr(C)]
+    struct WidePath { data: *const u16, length: usize }
+
+    #[repr(C)]
+    struct CommandPath { wide: WidePath, encoded: ImageBytes, text: bool }
+
+    impl CommandPath {
+        unsafe fn path(&self) -> Cow<'_, Path> {
+            if self.text {
+                let name = unsafe { str::from_utf8_unchecked(self.encoded.as_slice()) };
+                return Cow::Borrowed(Path::new(name));
+            }
+            let wide = unsafe { slice::from_raw_parts(self.wide.data, self.wide.length) };
+            Cow::Owned(OsString::from_wide(wide).into())
+        }
+    }
+
+    #[repr(C)]
+    struct LinkCommandHost {
+        plugin_failure: unsafe extern "C" fn(CommandPath, PluginInputIssue, Diagnostic) -> u32,
+        version: extern "C" fn() -> ImageBytes,
+        link: PathProduct,
+        archive: PathProduct,
+        host_archive: PathProduct,
+        stack_report: unsafe extern "C" fn(*const CommandPath, usize, CommandPath, u64, u64, Diagnostic) -> u32,
+        gpu_image: unsafe extern "C" fn(ImageBytes, *mut c_void, Consume, Diagnostic) -> u32,
+        cpu_image: unsafe extern "C" fn(*const CommandPath, usize, ImageBytes, ImageBytes, *mut c_void, Consume, Diagnostic) -> u32,
+        display_path: unsafe extern "C" fn(CommandPath, *mut c_void, Append),
+        image_result: unsafe extern "C" fn(ImageExportResult, Diagnostic) -> u32,
+        output_result: unsafe extern "C" fn(HostWriteResult, Diagnostic) -> u32,
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn blink_linker_invoke(command: unsafe extern "C" fn(LinkCommandHost) -> u32) -> u32 {
+        unsafe {
+            command(LinkCommandHost {
+                plugin_failure, version, link, archive: module_archive, host_archive: native_archive,
+                stack_report, gpu_image: assemble_gpu, cpu_image: assemble_cpu, display_path,
+                image_result, output_result,
+            })
+        }
+    }
+
+    fn report(result: Result<()>, emit: Diagnostic) -> u32 {
+        match result {
+            Ok(()) => 0,
+            Err(error) => {
+                let text = error.to_string();
+                unsafe { emit(text.as_ptr(), text.len()); }
+                1
+            }
+        }
+    }
+
+    unsafe fn paths<'a>(pointer: *const CommandPath, count: usize) -> Vec<Cow<'a, Path>> {
+        unsafe { slice::from_raw_parts(pointer, count) }.iter().map(|input| unsafe { input.path() }).collect()
+    }
+
+    unsafe fn produce(
+        inputs: *const CommandPath, count: usize, output: CommandPath,
+        diagnostic: Diagnostic, product: impl FnOnce(&[Cow<'_, Path>], &Path) -> Result<()>,
+    ) -> u32 {
+        let inputs = unsafe { paths(inputs, count) };
+        report(product(&inputs, &unsafe { output.path() }), diagnostic)
+    }
+
+    unsafe extern "C" fn plugin_failure(path: CommandPath, issue: PluginInputIssue, diagnostic: Diagnostic) -> u32 {
+        report(issue.into_result(&unsafe { path.path() }).map_err(Into::into), diagnostic)
+    }
+
+    extern "C" fn version() -> ImageBytes {
+        ImageBytes::borrowed(include_str!("../../../../VERSION").trim().as_bytes())
+    }
+
+    unsafe extern "C" fn link(inputs: *const CommandPath, count: usize, output: CommandPath, diagnostic: Diagnostic) -> u32 {
+        unsafe { produce(inputs, count, output, diagnostic, |inputs, path| link_inputs(inputs, path)) }
+    }
+
+    unsafe extern "C" fn module_archive(inputs: *const CommandPath, count: usize, output: CommandPath, diagnostic: Diagnostic) -> u32 {
+        unsafe { produce(inputs, count, output, diagnostic, |inputs, path| archive(inputs, path)) }
+    }
+
+    unsafe extern "C" fn native_archive(inputs: *const CommandPath, count: usize, output: CommandPath, diagnostic: Diagnostic) -> u32 {
+        unsafe { produce(inputs, count, output, diagnostic, |inputs, path| host_archive(inputs, path)) }
+    }
+
+    unsafe extern "C" fn stack_report(
+        inputs: *const CommandPath, count: usize, output: CommandPath, budget: u64, has_budget: u64,
+        diagnostic: Diagnostic,
+    ) -> u32 {
+        let budget = (has_budget != 0).then_some(budget);
+        unsafe { produce(inputs, count, output, diagnostic, |inputs, path| write_stack_report(inputs, path, budget)) }
+    }
+
+    fn consume_image(
+        image: Result<Vec<u8>>, context: *mut c_void, consume: Consume, diagnostic: Diagnostic,
+    ) -> u32 {
+        report(image.map(|bytes| unsafe { consume(context, ImageBytes::borrowed(&bytes)) }), diagnostic)
+    }
+
+    unsafe extern "C" fn assemble_gpu(image: ImageBytes, context: *mut c_void, consume: Consume, diagnostic: Diagnostic) -> u32 {
+        consume_image(gpu_library(unsafe { image.as_slice() }), context, consume, diagnostic)
+    }
+
+    unsafe extern "C" fn assemble_cpu(
+        inputs: *const CommandPath, count: usize, image: ImageBytes, contracts: ImageBytes,
+        context: *mut c_void, consume: Consume, diagnostic: Diagnostic,
+    ) -> u32 {
+        let inputs = unsafe { paths(inputs, count) };
+        consume_image(cpu_image(unsafe { image.as_slice() }, unsafe { contracts.as_slice() }, &inputs),
+            context, consume, diagnostic)
+    }
+
+    unsafe extern "C" fn display_path(path: CommandPath, context: *mut c_void, append: Append) {
+        let text = unsafe { path.path() }.display().to_string();
+        unsafe { append(context, text.as_ptr(), text.len()); }
+    }
+
+    unsafe extern "C" fn image_result(result: ImageExportResult, diagnostic: Diagnostic) -> u32 {
+        report(result.into_result(), diagnostic)
+    }
+
+    unsafe extern "C" fn output_result(result: HostWriteResult, diagnostic: Diagnostic) -> u32 {
+        report(result.into_result().map_err(Into::into), diagnostic)
+    }
+}
