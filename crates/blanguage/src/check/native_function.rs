@@ -163,7 +163,7 @@ mod task_completion;
 mod task_callbacks {
     //! B generates callback inputs and selection writes through the native Builder.
     use super::*;
-    use crate::check::application::TaskOutputSelection;
+    use super::task_parameters::TaskOutput;
     use std::{ffi::c_void, ptr};
 
     #[repr(C)]
@@ -174,7 +174,7 @@ mod task_callbacks {
 
     #[repr(C)]
     struct SelectionInputs {
-        packet: crate::ir::dataflow::Node,
+        components: crate::ir::dataflow::Span,
         registers: crate::ir::dataflow::Span,
         result: crate::ir::dataflow::Node,
         input_words: [Reg; 2],
@@ -273,7 +273,8 @@ mod task_callbacks {
 
     struct ReadyOutput<'a, 'b, 'c> {
         builder: &'a mut Builder<'b>,
-        item: &'a TaskOutputSelection<'c>,
+        owners: &'a [(u32, &'c Ty)],
+        guard: &'a outputs::TaskGuard,
         selected: &'a [owned_presence::Presence],
         output: [Reg; 2],
         zero: Reg,
@@ -281,8 +282,8 @@ mod task_callbacks {
 
     unsafe extern "C" fn ready_output(context: *mut c_void, owner: usize, word: u32) {
         let context = unsafe { &mut *context.cast::<ReadyOutput<'_, '_, '_>>() };
-        let offset = context.item.owners[owner].0;
-        let ready = outputs::resource_guard(&context.item.guard.ty, offset, context.selected);
+        let offset = context.owners[owner].0;
+        let ready = outputs::resource_guard(&context.guard.ty, offset, context.selected);
         let value = context.builder.presence_register(&ready, None);
         context.builder.emit(InstKind::StoreIndexed {
             source: IndexedSource::Pointer {
@@ -378,9 +379,10 @@ mod task_callbacks {
 
         pub(in crate::check) async fn task_selection(
             &mut self,
-            packet: &Value,
+            components: &[(Scalar, u32)],
+            registers: &[Reg],
             result: &Ty,
-            outputs: &[TaskOutputSelection<'_>],
+            outputs: &[TaskOutput<'_>],
             span: Span,
         ) -> Result<String> {
             let name = format!("{}::@task_selection{}", self.scope.module(), self.functions.units.len());
@@ -388,13 +390,13 @@ mod task_callbacks {
             unsafe {
                 self.world.call(self.task_callback(
                     name, &[("input", pointer.clone()), ("output", pointer)], false, span,
-                    async |builder, registers| {
-                        let [a, b, c, d] = *registers else { unreachable!() };
+                    async |builder, callback_registers| {
+                        let [a, b, c, d] = *callback_registers else { unreachable!() };
                         let (input, output) = ([a, b], [c, d]);
                         let zero = builder.constant(Scalar::U32, 0).regs[0];
                         let inputs = SelectionInputs {
-                            packet: crate::ir::dataflow::Node::ty(&packet.ty),
-                            registers: crate::ir::dataflow::Span::slice(&packet.regs),
+                            components: crate::ir::dataflow::Span::slice(components),
+                            registers: crate::ir::dataflow::Span::slice(registers),
                             result: crate::ir::dataflow::Node::ty(result),
                             input_words: input,
                             output_words: output,
@@ -414,16 +416,18 @@ mod task_callbacks {
                             constant: None,
                         };
                         for item in outputs {
-                            let selected = builder.world.call(item.guard.guards(
+                            let Some(guard) = item.location.guard else { continue };
+                            let selected = builder.world.call(guard.guards(
                                 builder, Some(&returned), span, |operand| match operand {
                                     bounds::Operand::Value(ValueIdentity::Register(reg)) => snapshot.get(&reg)
                                         .map(|reg| bounds::Operand::Value(ValueIdentity::Register(*reg))),
                                     _ => Some(operand),
                                 },
                             )).await?;
-                            let mut context = ReadyOutput { builder, item, selected: &selected, output, zero };
+                            let mut context = ReadyOutput { builder, owners: &item.owners, guard,
+                                selected: &selected, output, zero };
                             selection_ready(
-                                item.owners.len(), item.base, Scalar::Bool.size(),
+                                item.owners.len(), item.location.base, Scalar::Bool.size(),
                                 ptr::from_mut(&mut context).cast(), ready_output,
                             );
                         }
@@ -933,7 +937,7 @@ impl TaskCompletionOutput {
 mod task_parameters;
 pub(in crate::check) use task_parameters::{
     initialize_task_completion, merge_task_wait_outputs, read_task_completion, task_argument_slots,
-    task_argument_packet, task_completion_parameters, task_input_slots, task_output_layout, task_output_places, task_return_index,
+    task_argument_packet, task_completion_parameters, task_input_slots, task_output_layout, task_return_index,
 };
 
 pub(super) async fn check(world: &World, instance: &crate::generics::Instance) -> Result<()> {

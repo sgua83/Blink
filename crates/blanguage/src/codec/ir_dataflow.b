@@ -184,11 +184,15 @@ extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fi
     visit_calls(code,fields,context,visit,0);
 }
 
+struct NativeRaise { u32 tag; usize error; };
 struct NativeLocal { u32 tag; usize first; usize second; };
 struct NativeConstant { u32 tag; usize dst; u8 scalar; u64 bits; };
 struct NativeBinary { u32 tag; usize dst; u32 operation; u8 comparison; usize left; usize right; };
 struct NativeBranch { u32 tag; usize test; };
 
+void write_raise(address output,usize error) on cpu {
+    unsafe_position<NativeRaise>(output)=NativeRaise(OP_RAISE,error);
+}
 void write_local(address output,u32 operation,usize first,usize second) on cpu {
     unsafe_position<NativeLocal>(output)=NativeLocal(operation,first,second);
 }

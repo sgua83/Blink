@@ -1,6 +1,6 @@
-//! B emits synchronous completion control up to each actual asynchronous release.
+//! B resumes task completion on the original World stack.
 use super::*;
-use crate::check::application::TaskOutputSelection;
+use super::task_parameters::TaskOutput;
 use std::{ffi::c_void, ptr};
 
 #[derive(Clone, Copy, Default)]
@@ -9,133 +9,87 @@ struct Cursor {
     phase: u32,
     index: usize,
     owner: usize,
+    owner_test: Reg,
+    words: [Reg; 4],
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Completion {
+    result: *const Ty,
     result_owns: u32,
-    positions: usize,
-    datasets: usize,
+    outputs: ir::dataflow::Span,
+    output: [Reg; 2],
+    completed: Reg,
+    error_slot: usize,
 }
-
-#[repr(C)]
-struct Ready { present: u32, owners: usize }
-
-#[repr(C)]
-struct Dataset { writes: u32, owners: usize }
-
-#[allow(dead_code)] // Produced by bootstrap.task_completion.
-#[repr(u32)]
-enum Need { Result, Position, Owner, Dataset, Complete }
-
-#[repr(C)]
-struct Release { cursor: Cursor, need: Need }
 
 #[repr(C)]
 struct Host {
-    begin_scope: unsafe extern "C" fn(*mut c_void),
-    end_scope: unsafe extern "C" fn(*mut c_void, u32),
-    position: unsafe extern "C" fn(*mut c_void, usize) -> Ready,
-    begin_owner: unsafe extern "C" fn(*mut c_void, usize),
-    end_owner: unsafe extern "C" fn(*mut c_void),
-    dataset: unsafe extern "C" fn(*mut c_void, usize) -> Dataset,
-    descriptor: unsafe extern "C" fn(*mut c_void, usize),
-    guard: unsafe extern "C" fn(*mut c_void, usize, usize),
+    ir: ir::dataflow::Host,
+    load: unsafe extern "C" fn(*mut c_void, u32, Scalar, u32) -> Reg,
+    initialize_guards: unsafe extern "C" fn(*mut c_void, usize),
+    guard: unsafe extern "C" fn(*mut c_void, usize, Reg),
 }
+
+#[repr(C)]
+struct Code {
+    builder: *mut c_void,
+    output: *mut InstKind,
+    completed: *mut Vec<Inst>,
+    owner: *mut Vec<Inst>,
+    empty: *mut Vec<Inst>,
+    bytes: usize,
+    take: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    swap: unsafe extern "C" fn(*mut c_void, *mut Vec<Inst>) -> usize,
+    register: unsafe extern "C" fn(*mut c_void, Scalar) -> Reg,
+    emit: unsafe extern "C" fn(*mut c_void, *mut InstKind),
+}
+
+#[repr(u32)]
+enum Need { Value, Dataset, Complete }
+
+#[repr(C)]
+struct Release { ty: *const Ty, offset: u32, need: Need }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.task_completion::next_release"]
-    fn next_release(cursor: Cursor, completion: Completion, context: *mut c_void, host: Host) -> Release;
+    #[link_name = "bootstrap.task_completion::resume_release"]
+    fn resume_release(cursor: &mut Cursor, completion: Completion, context: *mut c_void, host: Host, code: Code) -> Release;
 }
 
-type Position<'a> = (u32, &'a Ty, Option<usize>);
-type DatasetLoan<'a> = (u32, &'a Ty, &'a Ty, Access, Option<usize>);
-
-struct CompletionCode<'b, 'w, 'a> {
+struct CompletionCode<'b, 'w> {
     builder: &'b mut Builder<'w>,
-    positions: &'a [Position<'a>],
-    datasets: &'a [DatasetLoan<'a>],
-    selection: &'a [TaskOutputSelection<'a>],
-    output: [Reg; 2],
-    input: [Reg; 2],
+    packets: [[Reg; 2]; 2],
     zero: Reg,
-    completed: Reg,
-
-    address: [Reg; 2],
-    ready: Option<&'a TaskOutputSelection<'a>>,
-    outer: Vec<Inst>,
-    owner_parent: Vec<Inst>,
-    owner_condition: Reg,
-    descriptor: Vec<Reg>,
     guards: Vec<owned_presence::Presence>,
 }
 
-impl CompletionCode<'_, '_, '_> {
-    fn load(&mut self, address: [Reg; 2], scalar: Scalar, word: u32) -> Reg {
-        let zero = self.zero;
-        let dst = self.builder.reg(scalar);
-        let source = IndexedSource::Pointer { address, index: zero, stride: 1, aliases: Vec::new() };
-        self.builder.emit(InstKind::LoadIndexed { dst, source, offset: zero, word });
-        dst
-    }
+unsafe extern "C" fn swap_group(builder: *mut c_void, block: *mut Vec<Inst>) -> usize {
+    unsafe { application::swap_drop_code(builder, block) };
+    unsafe { (*block).len() }
 }
 
-unsafe extern "C" fn begin_scope(context: *mut c_void) {
-    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_, '_>>() };
-    code.outer = std::mem::take(&mut code.builder.code);
+unsafe extern "C" fn emit(builder: *mut c_void, output: *mut InstKind) {
+    unsafe { (&mut *builder.cast::<Builder<'_>>()).emit(output.read()) };
 }
 
-unsafe extern "C" fn end_scope(context: *mut c_void, skip_empty: u32) {
-    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_, '_>>() };
-    let yes = std::mem::replace(&mut code.builder.code, std::mem::take(&mut code.outer));
-    if skip_empty == 0 || !yes.is_empty() {
-        code.builder.emit(InstKind::If { condition: code.completed, yes, no: Vec::new() });
-    }
+unsafe extern "C" fn load_word(context: *mut c_void, packet: u32, scalar: Scalar, word: u32) -> Reg {
+    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_>>() };
+    let dst = code.builder.reg(scalar);
+    let source = IndexedSource::Pointer {
+        address: code.packets[packet as usize], index: code.zero, stride: 1, aliases: Vec::new(),
+    };
+    code.builder.emit(InstKind::LoadIndexed { dst, source, offset: code.zero, word });
+    dst
 }
 
-unsafe extern "C" fn position(context: *mut c_void, index: usize) -> Ready {
-    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_, '_>>() };
-    let (packet, _, selected) = code.positions[index];
-    code.ready = selected.map(|index| &code.selection[index]);
-    code.address = std::array::from_fn(|part| code.load(code.input, Scalar::U32, packet + part as u32 * 4));
-    Ready { present: u32::from(code.ready.is_some()), owners: code.ready.map_or(0, |item| item.owners.len()) }
+unsafe extern "C" fn initialize_guards(context: *mut c_void, count: usize) {
+    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_>>() };
+    code.guards = vec![owned_presence::Presence::All; count];
 }
 
-unsafe extern "C" fn begin_owner(context: *mut c_void, owner: usize) {
-    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_, '_>>() };
-    let base = unsafe { code.ready.unwrap_unchecked() }.base;
-    code.owner_condition = code.load(code.output, Scalar::Bool, base + owner as u32 * Scalar::Bool.size());
-    code.owner_parent = std::mem::take(&mut code.builder.code);
-}
-
-unsafe extern "C" fn end_owner(context: *mut c_void) {
-    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_, '_>>() };
-    let yes = std::mem::replace(&mut code.builder.code, std::mem::take(&mut code.owner_parent));
-    code.builder.emit(InstKind::If { condition: code.owner_condition, yes, no: Vec::new() });
-}
-
-unsafe extern "C" fn dataset(context: *mut c_void, index: usize) -> Dataset {
-    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_, '_>>() };
-    let (_, _, _, access, selected) = code.datasets[index];
-    code.ready = selected.map(|index| &code.selection[index]);
-    Dataset { writes: u32::from(access == Access::Write), owners: code.ready.map_or(0, |item| item.owners.len()) }
-}
-
-unsafe extern "C" fn descriptor(context: *mut c_void, index: usize) {
-    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_, '_>>() };
-    let (packet, layout, element, ..) = code.datasets[index];
-    code.descriptor = layout.components.iter().map(|&(scalar, offset)| code.load(code.input, scalar, packet + offset)).collect();
-    code.guards = vec![owned_presence::Presence::All; element.components.len()];
-}
-
-unsafe extern "C" fn guard(context: *mut c_void, index: usize, owner: usize) {
-    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_, '_>>() };
-    let element = code.datasets[index].2;
-    let item = unsafe { code.ready.unwrap_unchecked() };
-    let offset = item.owners[owner].0;
-    let reg = code.load(code.output, Scalar::Bool, item.base + owner as u32 * Scalar::Bool.size());
-    let component = element.components.iter().position(|&(_, at)| at == offset).unwrap();
+unsafe extern "C" fn guard(context: *mut c_void, component: usize, reg: Reg) {
+    let code = unsafe { &mut *context.cast::<CompletionCode<'_, '_>>() };
     code.guards[component] = owned_presence::Presence::input(&Value {
         ty: Ty::scalar(Scalar::Bool), regs: vec![reg],
         proof: bounds::Proof::default().with_identity(ValueIdentity::Register(reg)),
@@ -143,12 +97,13 @@ unsafe extern "C" fn guard(context: *mut c_void, index: usize, owner: usize) {
     });
 }
 
-const HOST: Host = Host { begin_scope, end_scope, position, begin_owner, end_owner, dataset, descriptor, guard };
+const HOST: Host = Host {
+    ir: ir::dataflow::HOST, load: load_word, initialize_guards, guard,
+};
 
 impl Builder<'_> {
     pub(in crate::check) async fn task_completion_cleanup(
-        &mut self, positions: &[Position<'_>], datasets: &[DatasetLoan<'_>],
-        selection: &[TaskOutputSelection<'_>], result: &Ty, span: Span,
+        &mut self, outputs: &[TaskOutput<'_>], result: &Ty, span: Span,
     ) -> Result<String> {
         let name = format!("{}::@task_completion_cleanup{}", self.scope.module(), self.functions.units.len());
         let pointer = Ty::vector(Scalar::U32, 2);
@@ -163,38 +118,41 @@ impl Builder<'_> {
             builder.pending_error = Some(PendingError::Exit(slot));
             let zero = builder.constant(Scalar::U32, 0).regs[0];
             let mut code = CompletionCode {
-                builder, positions, datasets, selection, output: [out_low, out_high], input: [in_low, in_high],
-                zero, completed, address: [0; 2], ready: None, outer: Vec::new(), owner_parent: Vec::new(),
-                owner_condition: 0, descriptor: Vec::new(), guards: Vec::new(),
+                builder, packets: [[in_low, in_high], [out_low, out_high]],
+                zero, guards: Vec::new(),
             };
             let completion = Completion {
-                result_owns: u32::from(result.owns_resources()), positions: positions.len(), datasets: datasets.len(),
+                result, result_owns: u32::from(result.owns_resources()),
+                outputs: ir::dataflow::Span::field(outputs, |output| &output.location),
+                output: [out_low, out_high], completed, error_slot: slot,
             };
             let mut cursor = Cursor::default();
+            let mut groups: [Vec<Inst>; 2] = Default::default();
+            let mut empty = Vec::<Inst>::new();
+            let mut output = std::mem::MaybeUninit::<InstKind>::uninit();
             loop {
-                let release = unsafe { next_release(cursor, completion, ptr::from_mut(&mut code).cast(), HOST) };
-                cursor = release.cursor;
-                let builder = &mut *code.builder;
-                match release.need {
-                    Need::Result => unsafe {
-                        builder.world.call(builder.drop_task_completion_value(result, code.output, 0, span)).await?;
-                    }
-                    Need::Position => unsafe {
-                        builder.world.call(builder.drop_task_completion_value(positions[cursor.index].1, code.address, 0, span)).await?;
-                    }
-                    Need::Owner => {
-                        let (offset, ty) = unsafe { code.ready.unwrap_unchecked() }.owners[cursor.owner];
-                        unsafe { builder.world.call(builder.drop_task_completion_value(ty, code.address, offset, span)).await?; }
-                    }
+                let ir = Code {
+                    builder: ptr::from_mut(&mut *code.builder).cast(),
+                    output: output.as_mut_ptr(), completed: &raw mut groups[0], owner: &raw mut groups[1],
+                    empty: &raw mut empty, bytes: std::mem::size_of::<Vec<Inst>>(),
+                    take: ir::dataflow::take_block, swap: swap_group,
+                    register: application::drop_register, emit,
+                };
+                let next = unsafe { resume_release(&mut cursor, completion, (&raw mut code).cast(), HOST, ir) };
+                let world = code.builder.world;
+                match next.need {
+                    Need::Value => unsafe {
+                        let [low, high, ..] = cursor.words;
+                        world.call(code.builder.drop_task_completion_value(
+                            &*next.ty, [low, high], next.offset, span,
+                        )).await
+                    }?,
                     Need::Dataset => unsafe {
-                        builder.world.call(builder.drop_task_completion_dataset(datasets[cursor.index].2, &code.descriptor, &code.guards, span)).await?;
-                    }
-                    Need::Complete => {
-                        let error = builder.reg(Scalar::U64);
-                        builder.emit(InstKind::LoadLocal(error, slot));
-                        builder.emit(InstKind::Raise(error));
-                        return Ok(());
-                    }
+                        world.call(code.builder.drop_task_completion_dataset(
+                            &*next.ty, &cursor.words, &code.guards, span,
+                        )).await
+                    }?,
+                    Need::Complete => return Ok(()),
                 }
             }
         })).await }
@@ -209,15 +167,11 @@ struct SourceRanges {
     count: usize,
 }
 #[repr(C)]
-struct ReturnOrigin {
-    ranges: SourceRanges,
-    active: u32,
-}
-#[repr(C)]
 struct ReturnHost {
-    alternative: unsafe extern "C" fn(*const c_void, usize) -> ReturnOrigin,
-    compare: unsafe extern "C" fn(*mut c_void, BitRange) -> Reg,
-    either: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
+    ranges: unsafe extern "C" fn(*const c_void, usize) -> SourceRanges,
+    active: unsafe extern "C" fn(*const c_void, usize) -> u32,
+    compare: unsafe extern "C" fn(*mut c_void, Comparison, u64) -> Reg,
+    combine: unsafe extern "C" fn(*mut c_void, u32, Reg, Reg) -> Reg,
     begin: unsafe extern "C" fn(*mut c_void, usize),
     restrict: unsafe extern "C" fn(*mut c_void, Reg, u32),
     publish: unsafe extern "C" fn(*mut c_void),
@@ -230,65 +184,52 @@ unsafe extern "C" {
 
 pub(super) fn select_task_return_groups(builder: &mut Builder<'_>, origin: Reg,
     alternatives: Vec<(view::Borrow, bounds::ScalarRanges)>) -> Option<view::Borrow> {
-    struct Alternative { borrow: view::Borrow, ranges: bounds::ScalarRanges, active: bool }
     struct Selection<'a, 'b> {
         builder: &'a mut Builder<'b>,
         origin: Reg,
-        alternatives: Vec<Alternative>,
+        alternatives: &'a [(view::Borrow, bounds::ScalarRanges)],
         candidate: view::Borrow,
         selected: view::Borrow,
     }
-    impl Selection<'_, '_> {
-        fn compare(&mut self, op: Comparison, value: u64) -> Reg {
-            let b = self.builder.constant(Scalar::U32, value).regs[0];
-            let dst = self.builder.reg(Scalar::Bool);
-            self.builder.emit(InstKind::Binary { dst, op: BinaryOp::Compare(op), a: self.origin, b });
-            dst
-        }
-    }
-    unsafe extern "C" fn alternative(context: *const c_void, index: usize) -> ReturnOrigin {
+    unsafe extern "C" fn ranges(context: *const c_void, index: usize) -> SourceRanges {
         let state = unsafe { &*context.cast::<Selection<'_, '_>>() };
-        let alt = &state.alternatives[index];
-        let values = alt.ranges.records();
-        ReturnOrigin { ranges: SourceRanges { records: values.as_ptr(), count: values.len() },
-            active: u32::from(alt.active) }
+        let values = state.alternatives[index].1.records();
+        SourceRanges { records: values.as_ptr(), count: values.len() }
     }
-    unsafe extern "C" fn compare(context: *mut c_void, range: BitRange) -> Reg {
+    unsafe extern "C" fn active(context: *const c_void, index: usize) -> u32 {
+        let state = unsafe { &*context.cast::<Selection<'_, '_>>() };
+        u32::from(state.alternatives[index].0.active())
+    }
+    unsafe extern "C" fn compare(context: *mut c_void, op: Comparison, value: u64) -> Reg {
         let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
-        if range.lower == range.upper { return state.compare(Comparison::Equal, range.lower); }
-        if range.lower == 0 { return state.compare(Comparison::LessEqual, range.upper); }
-        if range.upper == u64::from(u32::MAX) { return state.compare(Comparison::GreaterEqual, range.lower); }
-        let left = state.compare(Comparison::GreaterEqual, range.lower);
-        let right = state.compare(Comparison::LessEqual, range.upper);
+        let b = state.builder.constant(Scalar::U32, value).regs[0];
         let dst = state.builder.reg(Scalar::Bool);
-        state.builder.emit(InstKind::Binary { dst, op: BinaryOp::And, a: left, b: right });
+        state.builder.emit(InstKind::Binary { dst, op: BinaryOp::Compare(op), a: state.origin, b });
         dst
     }
-    unsafe extern "C" fn either(context: *mut c_void, a: Reg, b: Reg) -> Reg {
+    unsafe extern "C" fn combine(context: *mut c_void, either: u32, a: Reg, b: Reg) -> Reg {
         let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
         let dst = state.builder.reg(Scalar::Bool);
-        state.builder.emit(InstKind::Binary { dst, op: BinaryOp::Or, a, b });
+        let op = if either != 0 { BinaryOp::Or } else { BinaryOp::And };
+        state.builder.emit(InstKind::Binary { dst, op, a, b });
         dst
     }
     unsafe extern "C" fn begin(context: *mut c_void, index: usize) {
         let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
-        state.candidate = state.alternatives[index].borrow.clone();
+        state.candidate = state.alternatives[index].0.clone();
     }
     unsafe extern "C" fn restrict(context: *mut c_void, control: Reg, present: u32) {
         let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
-        state.candidate = state.candidate.restricted(&bounds::Clause::task_control(control, present != 0));
+        state.candidate = std::mem::take(&mut state.candidate).restricted_by(&bounds::Clause::task_control(control, present != 0));
     }
     unsafe extern "C" fn publish(context: *mut c_void) {
         let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
-        state.selected.union(&state.candidate);
+        let candidate = std::mem::take(&mut state.candidate);
+        state.selected.merge_paths(std::borrow::Cow::Owned(candidate), None, None, &mut None);
     }
-    let alternatives = alternatives.into_iter().map(|(borrow, ranges)| {
-        let active = !ranges.records().is_empty() && borrow.active();
-        Alternative { borrow, ranges, active }
-    }).collect::<Vec<_>>();
-    let mut state = Selection { builder, origin, alternatives,
+    let mut state = Selection { builder, origin, alternatives: &alternatives,
         candidate: view::Borrow::default(), selected: view::Borrow::default() };
-    let host = ReturnHost { alternative, compare, either, begin, restrict, publish };
+    let host = ReturnHost { ranges, active, compare, combine, begin, restrict, publish };
     let selected = unsafe { b_select_task_return_groups(state.alternatives.len(), ptr::from_mut(&mut state).cast(), host) };
     (selected != 0).then_some(state.selected)
 }
@@ -397,33 +338,49 @@ pub(super) struct CallReplays {
     pub(super) guards: Vec<usize>,
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.task_parameters::plan_call_replays"]
-    fn b_plan_call_replays(slots: *mut ReplaySlot, slot_count: usize, guards: *const ReplayGuard,
-        guard_count: usize, selected: *mut usize, word: unsafe extern "C" fn(*const c_void, usize) -> ReplayWord);
+#[repr(C)]
+struct ReplayHost {
+    next: unsafe extern "C" fn(*mut c_void) -> ReplayGuard,
+    word: unsafe extern "C" fn(*const c_void, usize) -> ReplayWord,
+    select: unsafe extern "C" fn(*mut c_void, usize),
 }
 
-pub(super) fn plan_call_replays<'a>(
-    slots: &BTreeMap<usize,(Arc<TaskCompletionOutput>,TaskCompletionSource)>,
-    guards: impl Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)>,
-) -> CallReplays {
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::plan_call_replays"]
+    fn b_plan_call_replays(slots: *mut ReplaySlot, slot_count: usize, context: *mut c_void, host: ReplayHost);
+}
+
+pub(super) fn plan_call_replays<'a, I>(
+    slots: &BTreeMap<usize,(Arc<TaskCompletionOutput>,TaskCompletionSource)>, guards: I,
+) -> CallReplays
+where I: Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)> {
+    struct Guards<I> { iter: I, selected: Vec<usize> }
+    unsafe extern "C" fn next<'a, I>(context: *mut c_void) -> ReplayGuard
+    where I: Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)> {
+        let state = unsafe { &mut *context.cast::<Guards<I>>() };
+        match state.iter.next() {
+            Some((words, source)) => ReplayGuard { source: source.into(), words: words.as_ptr().cast(), count: words.len() },
+            None => ReplayGuard { source: None.into(), words: ptr::null(), count: 0 },
+        }
+    }
     unsafe extern "C" fn word(words: *const c_void, index: usize) -> ReplayWord {
         match unsafe { *words.cast::<Option<ValueIdentity>>().add(index) } {
             Some(ValueIdentity::TaskCompletion(input, _)) => ReplayWord { input, local: 1 },
             _ => ReplayWord { input: 0, local: 0 },
         }
     }
+    unsafe extern "C" fn select<I>(context: *mut c_void, slot: usize) {
+        unsafe { &mut *context.cast::<Guards<I>>() }.selected.push(slot);
+    }
     let mut slots: Vec<_> = slots.iter().map(|(&input, (_, source))| ReplaySlot {
         source: Some(*source).into(), input, read: 0, covered: 0,
     }).collect();
-    let guards: Vec<_> = guards.map(|(words, source)| ReplayGuard {
-        source: source.into(), words: words.as_ptr().cast(), count: words.len(),
-    }).collect();
-    let mut selected = vec![usize::MAX; guards.len()];
+    let mut guards = Guards { iter: guards, selected: Vec::new() };
     unsafe {
-        b_plan_call_replays(slots.as_mut_ptr(), slots.len(), guards.as_ptr(), guards.len(), selected.as_mut_ptr(), word);
+        b_plan_call_replays(slots.as_mut_ptr(), slots.len(), ptr::from_mut(&mut guards).cast(),
+            ReplayHost { next: next::<I>, word, select: select::<I> });
     }
-    CallReplays { slots, guards: selected }
+    CallReplays { slots, guards: guards.selected }
 }
 
 #[repr(C)]

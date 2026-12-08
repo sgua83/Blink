@@ -4,17 +4,17 @@ import codec.scalar_ranges;
 
 extern "C" u32 task_return_sources(address root,address identity,address output) on cpu;
 
-struct TaskReturnOrigin { RangeRecords values; u32 active; };
 struct TaskReturnHost {
-    cfn<TaskReturnOrigin,address,usize> alternative;
-    cfn<usize,address,BitRange> compare;
-    cfn<usize,address,usize,usize> either;
+    cfn<RangeRecords,address,usize> ranges;
+    cfn<u32,address,usize> active;
+    cfn<usize,address,u8,u64> compare;
+    cfn<usize,address,u32,usize,usize> combine;
     cfn<void,address,usize> begin;
     cfn<void,address,usize,u32> restrict;
     cfn<void,address> publish;
 };
 extern "C" u32 select_task_return_groups(usize count,address context,TaskReturnHost host) on cpu
-    requires nonzero(host.alternative) requires nonzero(host.compare) requires nonzero(host.either)
+    requires nonzero(host.ranges) requires nonzero(host.active) requires nonzero(host.compare) requires nonzero(host.combine)
     requires nonzero(host.begin) requires nonzero(host.restrict) requires nonzero(host.publish);
 
 struct TaskCompletionParent { address output; usize component; };

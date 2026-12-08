@@ -1,5 +1,7 @@
 module bootstrap.task_parameters;
 import codec.type_layout;
+import codec.ir_dataflow;
+import bootstrap.call_execution;
 import bootstrap.type_layout;
 import bootstrap.names;
 import bootstrap.fact_key;
@@ -13,16 +15,16 @@ struct PlanLayout { usize stride; usize result; };
 struct PlanCounts { usize input; usize rows; };
 struct PlanHost {
     FieldHost fields;
-    cfn<Input,address> next;
     cfn<TaskSlots,address,usize> grow;
     cfn<u32,address,address> same_type;
     cfn<void,address,address> initialize_type;
     cfn<u32,address,usize> word;
     cfn<address,address> result;
 };
-extern "C" PlanCounts plan_parameters(address output,address arguments,usize start,PlanLayout layout,PlanHost host) on cpu
+extern "C" PlanCounts plan_parameters(address output,address arguments,usize start,PlanLayout layout,PlanHost host,
+    cfn<Input,address> next) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
-    requires nonzero(host.fields.part) requires nonzero(host.next) requires nonzero(host.grow)
+    requires nonzero(host.fields.part) requires nonzero(next) requires nonzero(host.grow)
     requires nonzero(host.same_type) requires nonzero(host.initialize_type)
     requires nonzero(host.word) requires nonzero(host.result);
 
@@ -36,73 +38,67 @@ extern "C" usize task_components(address root,address output,ComponentHost host)
     requires nonzero(host.fields.part) requires nonzero(host.word) requires nonzero(host.grow);
 
 struct WaitExtent { u32 size; u32 alignment; };
-struct WaitInput { address type; usize components; u32 offset; WaitExtent extent; };
+struct WaitInput { Node type; u32 offset; };
 struct WaitWord { u32 offset; u8 scalar; };
 struct WaitHost {
+    Host ir;
     cfn<WaitInput,address> next;
-    cfn<WaitWord,address,usize> word;
     cfn<void,address,WaitWord> append;
 };
 extern "C" WaitExtent merge_wait_layout(address inputs,address output,WaitExtent original,WaitHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.append);
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append);
 extern "C" usize task_return_index(address components,usize count,usize component) on cpu;
 
-struct CompletionFields { address type; usize count; };
-extern "C" usize completion_word(CompletionFields fields,WaitWord word,cfn<WaitWord,address,usize> inspect) on cpu
-    requires nonzero(inspect);
-extern "C" usize project_completion_slots(CompletionFields output,address slots,CompletionFields input,
-    u32 base,address projected,cfn<WaitWord,address,usize> inspect) on cpu requires nonzero(inspect);
+extern "C" usize completion_word(Node layout,WaitWord word,Host ir) on cpu
+    requires nonzero(ir.inspect);
+extern "C" usize project_completion_slots(Node containing,address slots,Node nested,
+    u32 base,address projected,Host ir) on cpu requires nonzero(ir.inspect);
 extern "C" usize completion_return_index(usize result_count,address components,
     usize count,usize component) on cpu;
 struct CompletionHeader { u32 size; u32 payload; };
 extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,address context,
     cfn<void,address,usize,u32> store) on cpu requires nonzero(store);
 struct CompletionReadHost {
-    cfn<WaitWord,address,usize> inspect;
+    Host ir;
     cfn<usize,address,u8,usize> local;
     cfn<usize,address,u8,u32> indexed;
 };
-extern "C" void read_completion(CompletionFields fields,address slots,address registers,address context,
-    CompletionReadHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.local) requires nonzero(host.indexed);
+extern "C" void read_completion(Node layout,usize count,address slots,address registers,address context,
+    CompletionReadHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.local) requires nonzero(host.indexed);
 
-enum PacketArgumentKind:u32 { End=0; Frame=1; Value=2; Position=3; };
 enum PacketFieldMode:u32 { Value=0; Read=1; OwnedPosition=2; ReadDataset=3; WriteDataset=4; InOutDataset=5; };
-
 struct PacketArgument {
-    WaitExtent extent;
-    PacketArgumentKind kind;
-    PacketFieldMode mode;
-    u32 owns_position;
+    Node value;
+    address element;
+    CallAccess dataset_access;
+    u32 borrowed;
+    usize parameter;
 };
-struct PacketField { u32 offset; PacketFieldMode mode; usize ordinal; };
+struct PacketNames {
+    NameBytes read; NameBytes owned_position; NameBytes dataset; NameBytes frame;
+    Node reference;
+};
+struct PacketPlacement { u32 offset; u32 cleanup; usize field; usize guard; };
+struct PacketField { PacketPlacement placement; u32 dataset; NameBytes prefix; NameBytes access; NameBytes ordinal; };
+struct LaunchGuard { usize parameter; u32 applicable; };
 struct PacketHost {
+    Host ir;
     cfn<PacketArgument,address> next;
+    cfn<LaunchGuard,address,usize> guard;
     cfn<void,address,PacketField> append;
 };
-extern "C" WaitExtent pack_task_arguments(address context,PacketHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.append);
-
-enum LaunchArgumentKind:u32 { Frame=0; Other=1; Position=2; Dataset=3; };
-struct LaunchArgument {
-    usize parameter;
-    LaunchArgumentKind kind;
-    u32 writes;
-    u32 replaces;
-    u32 cleanup;
-};
-struct LaunchGuard { usize parameter; u32 applicable; };
-struct LaunchOutput { usize argument; usize field; usize guard; };
-struct LaunchOutputHost {
-    cfn<LaunchArgument,address,usize> argument;
-    cfn<LaunchGuard,address,usize> guard;
-    cfn<void,address,LaunchOutput> append;
-};
-extern "C" void collect_launch_outputs(usize arguments,usize guards,address context,LaunchOutputHost host) on cpu
-    requires nonzero(host.argument) requires nonzero(host.guard) requires nonzero(host.append);
+struct PackedArguments { WaitExtent extent; PlanCounts completions; };
+extern "C" PackedArguments pack_task_arguments(address context,usize guards,PacketNames names,PacketHost host,
+    address output,PlanLayout layout,PlanHost planning) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.guard) requires nonzero(host.append)
+    requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
+    requires nonzero(planning.fields.part) requires nonzero(planning.grow)
+    requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
+    requires nonzero(planning.word) requires nonzero(planning.result);
 
 struct LaunchReady { usize owners; u32 present; };
 struct LaunchOutputSpace { u32 tail; u32 alignment; u32 width; };
-struct LaunchOutputPlace { usize index; usize marker; u32 base; u32 guarded; };
+struct LaunchOutputPlace { usize index; u32 base; u32 guarded; };
 struct LaunchOutputLayoutHost {
     cfn<LaunchReady,address,usize> inspect;
     cfn<void,address,LaunchOutputPlace> append;
@@ -159,8 +155,13 @@ struct ReplaySource { usize input; usize component; ReplaySourceKind kind; };
 struct ReplaySlot { ReplaySource source; usize input; u32 read; u32 covered; };
 struct ReplayGuard { ReplaySource source; address words; usize count; };
 struct ReplayWord { usize input; u32 local; };
-extern "C" void plan_call_replays(address slots,usize slot_count,address guards,usize guard_count,
-    address selected,cfn<ReplayWord,address,usize> word) on cpu requires nonzero(word);
+struct ReplayHost {
+    cfn<ReplayGuard,address> next;
+    cfn<ReplayWord,address,usize> word;
+    cfn<void,address,usize> select;
+};
+extern "C" void plan_call_replays(address slots,usize slot_count,address context,ReplayHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.select);
 
 struct CompletionAddress { usize low; usize high; };
 enum DestinationCandidateKind:u32 { End=0; Ready=1; Unavailable=2; };

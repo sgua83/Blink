@@ -83,13 +83,13 @@ impl Unit<'_> {
     pub(crate) fn compile(
         self, worker: &crate::compiler::Worker,
     ) -> object::Result<Object> {
-        let mut body = match &self.kind {
-            UnitKind::Application(body) => Some(Cow::Borrowed(*body)),
+        let root = match &self.kind {
+            UnitKind::Application(body) => Some(*body),
             UnitKind::Module { .. } => None,
         };
         let prefix = resource_prefix(self.name);
-        let (ordinary, task_types) = prepare_functions(
-            &prefix, body.as_mut(), self.functions, &self.imports, self.resources,
+        let (body, ordinary, task_types) = prepare_functions(
+            &prefix, root, self.functions, &self.imports, self.resources,
         ).map_err(std::io::Error::other)?;
         let mut resource_code = Vec::new();
         let crate::resource::UnitCode { root: main, mut functions, resources } = crate::resource::compile_unit(

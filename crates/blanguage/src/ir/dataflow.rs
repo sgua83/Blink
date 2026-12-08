@@ -23,6 +23,8 @@ impl Node {
     pub(crate) fn value_code(value: &ValueCode) -> Self { Self::of(value, Kind::ValueCode) }
     pub(crate) fn indexed(value: &IndexedSource) -> Self { Self::of(value, Kind::Indexed) }
     fn of<T>(value: &T, kind: Kind) -> Self { Self { data: ptr::from_ref(value).cast(), kind } }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn argument(value: &CallArgument) -> Self { Self::of(value, Kind::Argument) }
     pub(crate) fn call(value: &Call) -> Self { Self::of(value, Kind::Call) }
     pub(crate) fn ty(value: &Ty) -> Self { Self::of(value, Kind::Type) }
     pub(crate) fn runtime_operation(value: &Operation<ReductionLayout>) -> Self {
@@ -84,6 +86,15 @@ impl View {
 #[repr(C)]
 pub(crate) struct Host { inspect: unsafe extern "C" fn(Node) -> View }
 pub(crate) const HOST: Host = Host { inspect };
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_lower::inspect_entry"]
+    fn inspect_b_entry(node: Node) -> View;
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) const ENTRY_HOST: Host = Host { inspect: inspect_b_entry };
 #[repr(C)]
 struct LengthQuery {
     buffers: Span,
@@ -197,6 +208,7 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             }
             CallArgument::Reference { address, access, ty, .. } => {
                 let mut view = View::tag(1); view.a = *access as usize;
+                view.first = Span::slice(std::slice::from_ref(ty));
                 view.second = Span::slice(&ty.components);
                 view.left = Node::of(address, Kind::Reference); view
             }

@@ -8,7 +8,7 @@ pub use program::{compile_program, emit};
 mod structure;
 use structure::{ScalarBodyStatus, ScalarHost};
 use crate::ir::dataflow::{self, Node, Span};
-pub(crate) use structure::{emit_application, emit_function};
+pub(crate) use structure::{emit_application, emit_function, emit_task_entry};
 pub use structure::{
     emit_custom_reduce_tail, emit_custom_scan_add, emit_custom_scan_prefix,
     emit_custom_segmented_finish, emit_custom_segmented_prefix,
@@ -763,20 +763,20 @@ struct NativeFrame<'a> {
 
 impl<'a> NativeFrame<'a> {
     fn prepare(
-        code: &[Inst], registers: &'a [Scalar], locals: &std::collections::BTreeMap<usize, Ty>,
+        code: Span, registers: Span, ir: dataflow::Host, locals: &std::collections::BTreeMap<usize, Ty>,
         live: &mut PrivateSlots, tiles: &'a [Tile], workgroup: u32, mut shared: dataflow::TileLayout,
         produce: impl FnOnce(EntryFrameSource) -> EntryFrame,
     ) -> Self {
         let mut types = locals.values();
         let empty = PrivateSlots::default();
         let request = GraphRequest {
-            code: Span::slice(code), registers: Span::slice(registers),
+            code, registers,
             local_slots: locals.last_key_value().map_or(0, |(&end, _)| end),
             locals: std::ptr::from_mut(&mut types).cast(), live, empty: &empty,
         };
         let source = EntryFrameSource {
             request: &request,
-            graph: GraphHost { ir: dataflow::HOST, next_local: next_graph_local },
+            graph: GraphHost { ir, next_local: next_graph_local },
             locals: std::ptr::from_ref(locals).cast(), local_layout,
             tiles: Span::slice(tiles), shared: Span::mutable(&mut shared), workgroup,
             buffer_bytes: BUFFER_BYTES, stride_field: BUFFER_STRIDE,
@@ -786,11 +786,11 @@ impl<'a> NativeFrame<'a> {
     }
 
     fn scalar(
-        code: &[Inst], registers: &'a [Scalar], locals: &std::collections::BTreeMap<usize, Ty>,
-        mut live: PrivateSlots, inputs: &[Reg], outputs: &[Reg],
+        code: Span, registers: Span, ir: dataflow::Host, locals: &std::collections::BTreeMap<usize, Ty>,
+        mut live: PrivateSlots, inputs: Span, outputs: Span,
     ) -> Self {
-        Self::prepare(code, registers, locals, &mut live, &[], Stage::DEFAULT_WORKGROUP_WIDTH, Vec::new(),
-            |source| unsafe { prepare_scalar_frame(source, Span::slice(inputs), Span::slice(outputs)) })
+        Self::prepare(code, registers, ir, locals, &mut live, &[], Stage::DEFAULT_WORKGROUP_WIDTH, Vec::new(),
+            |source| unsafe { prepare_scalar_frame(source, inputs, outputs) })
     }
 
     fn take_graph(&mut self) -> *mut std::ffi::c_void {
@@ -986,7 +986,8 @@ fn emit_map(
     let phases = if tile_scope { TilePhase::from_code(&code) } else { Vec::new() };
     let mut live = PrivateSlots::default();
     let facts = TileFacts { registers: &registers, locals: &stage.locals, phases: &phases };
-    let frame = NativeFrame::prepare(&code, &registers, &stage.locals, &mut live, &stage.tiles, workgroup, layout,
+    let frame = NativeFrame::prepare(Span::slice(&code), Span::slice(&registers), dataflow::HOST,
+        &stage.locals, &mut live, &stage.tiles, workgroup, layout,
         |source| unsafe {
             prepare_map_frame(source, u32::from(tile_scope), TileEntryPhases {
                 count: phases.len(), context: std::ptr::from_ref(&facts).cast(),

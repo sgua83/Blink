@@ -1025,7 +1025,7 @@ pub enum InstKind {
     Scope(Vec<Inst>),
     Exit,
     /// 将唯一拥有错误交回本普通函数的真实调用者，不退出最近的Scope。
-    Raise(Reg),
+    Raise(Reg) = 47,
     #[cfg(feature = "compiler")]
     Cleanup { slot:usize, body:Vec<Inst>, failure:Option<Box<crate::check::FailureScope>> },
     TextureStore {

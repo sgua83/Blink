@@ -41,7 +41,7 @@ struct Span { address data; usize count; usize stride; };
 // ViewLoad.c is the original byte offset. Indexed pointer.b and constant stride.a are byte strides.
 // Atomic.a/b/c are byte offset, width in bytes, and signedness.
 // RayQuery.right borrows the single optional cull register, or its data is null.
-// Reference argument.second borrows the type's original scalar components.
+// Reference argument.first borrows the type; second borrows its scalar components.
 // Reference.a is the byte offset, first is the optional offset register, and left is the actual storage.
 // Append.first and second borrow the registers and u32 field offsets of the same records; d is the counter byte offset.
 struct View {
@@ -86,6 +86,7 @@ struct NativeBlocks {
     usize bytes;
     cfn<void,address,address> take;
 };
+void write_raise(address output,usize error) on cpu;
 void write_local(address output,u32 operation,usize first,usize second) on cpu;
 void write_constant(address output,usize dst,u8 scalar,u64 bits) on cpu;
 void write_binary(address output,usize dst,u32 operation,u8 comparison,usize left,usize right) on cpu;

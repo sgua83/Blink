@@ -169,11 +169,18 @@ unsafe extern "C" fn scalar_position(slot: Slot) -> usize {
     unsafe { &*slot.cast::<Emitter<'_>>() }.code.len()
 }
 
-unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, range: NativeOperationRange) {
-    let origin = OperationOrigin::from_instruction(unsafe { &*inst });
+fn publish_operation(slot: Slot, range: NativeOperationRange, origin: OperationOrigin) {
     unsafe { emitter(slot) }.operation_ranges.push(crate::native::OperationRange {
         start: range.start, end: range.end, includes_nested_operations: range.nested != 0, origin,
     });
+}
+
+unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, range: NativeOperationRange) {
+    publish_operation(slot, range, OperationOrigin::from_instruction(unsafe { &*inst }));
+}
+
+unsafe extern "C" fn publish_entry(slot: Slot, _: *const Inst, range: NativeOperationRange) {
+    publish_operation(slot, range, OperationOrigin::default());
 }
 
 impl ScalarHost {
@@ -271,16 +278,31 @@ unsafe extern "C" {
     ) -> FunctionCode;
 }
 
+#[derive(Clone, Copy)]
+enum FunctionParameters<'a> {
+    Checked(&'a [CallParameter]),
+    Task(Node),
+}
+
+impl FunctionParameters<'_> {
+    fn len(&self) -> usize {
+        match self { Self::Checked(parameters) => parameters.len(), Self::Task(_) => 3 }
+    }
+}
+
 struct FunctionEmission<'a, 'ir> {
     emitter: *mut Emitter<'ir>,
-    parameters: &'a [CallParameter],
+    parameters: FunctionParameters<'a>,
 }
 
 unsafe extern "C" fn function_parameter(context: *const c_void, index: usize) -> Node {
     let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
-    match &state.parameters[index].kind {
-        CallParameterKind::Value(ty) => Node::ty(ty),
-        CallParameterKind::Reference { .. } => Node::EMPTY,
+    match state.parameters {
+        FunctionParameters::Checked(parameters) => match &parameters[index].kind {
+            CallParameterKind::Value(ty) => Node::ty(ty),
+            CallParameterKind::Reference { .. } => Node::EMPTY,
+        },
+        FunctionParameters::Task(parameter) => parameter,
     }
 }
 
@@ -289,13 +311,17 @@ unsafe extern "C" fn publish_function(context: *mut c_void, range: FunctionRange
     let e = unsafe { &mut *state.emitter };
     let slot = range.position;
     let parameter_index = range.index;
+    let origin = || match state.parameters {
+        FunctionParameters::Checked(parameters) => parameters[parameter_index].origin.clone(),
+        FunctionParameters::Task(_) => None,
+    };
     let kind = match range.kind {
         FunctionRangeKind::HiddenHome => AbiRangeKind::HiddenResultHome { slot },
         FunctionRangeKind::Home => AbiRangeKind::ParameterHome {
-            slot, parameter_index, origin: state.parameters[parameter_index].origin.clone(),
+            slot, parameter_index, origin: origin(),
         },
         FunctionRangeKind::Input => AbiRangeKind::ParameterInput {
-            slot, parameter_index, origin: state.parameters[parameter_index].origin.clone(),
+            slot, parameter_index, origin: origin(),
         },
         FunctionRangeKind::ResultAddress => AbiRangeKind::ResultAddressSave { stack_offset: slot as u32 },
         FunctionRangeKind::ScratchSave => AbiRangeKind::ScratchSave,
@@ -322,7 +348,39 @@ fn emit_value(
     instance: Option<&str>,
 ) -> Result<NativeCode, &'static str> {
     let (code, registers) = reads::place(&body.code, &body.registers, &[]);
-    let frame = NativeFrame::scalar(&code, &registers, &body.locals, PrivateSlots::default(), &body.inputs, &body.outputs);
+    let source = ValueSource { code: Span::slice(&code), registers: Span::slice(&registers),
+        locals: &body.locals, inputs: Span::slice(&body.inputs), outputs: Span::slice(&body.outputs),
+        ir: dataflow::HOST, publish: publish_scalar,
+        component_offsets: (std::mem::offset_of!((Scalar, u32), 0) as u32, std::mem::offset_of!((Scalar, u32), 1) as u32) };
+    emit_value_source(source, FunctionParameters::Checked(parameters), result, fallible, definition, instance)
+}
+
+// These spans borrow the live B entry product until emission returns.
+pub(crate) unsafe fn emit_task_entry(name: &str, code: Span, registers: Span, inputs: Span,
+    parameter: Node) -> Result<NativeCode, &'static str> {
+    let locals = std::collections::BTreeMap::new();
+    let source = ValueSource { code, registers, locals: &locals, inputs, outputs: Span::EMPTY,
+        ir: dataflow::ENTRY_HOST, publish: publish_entry, component_offsets: (4, 0) };
+    emit_value_source(source, FunctionParameters::Task(parameter), None, true, None, Some(name))
+}
+
+struct ValueSource<'a> {
+    code: Span,
+    registers: Span,
+    locals: &'a std::collections::BTreeMap<usize, Ty>,
+    inputs: Span,
+    outputs: Span,
+    ir: dataflow::Host,
+    publish: unsafe extern "C" fn(Slot, *const Inst, NativeOperationRange),
+    component_offsets: (u32, u32),
+}
+
+fn emit_value_source(
+    source: ValueSource<'_>, parameters: FunctionParameters<'_>, result: Option<&Ty>, fallible: bool,
+    definition: Option<&SourceOrigin>, instance: Option<&str>,
+) -> Result<NativeCode, &'static str> {
+    let frame = NativeFrame::scalar(source.code, source.registers, source.ir, source.locals,
+        PrivateSlots::default(), source.inputs, source.outputs);
     let flags = u32::from(fallible) | (frame.result.uses_r15 << 1);
     let abi = FunctionAbi { definition: definition.cloned(), instance: instance.map(str::to_owned), ranges: Vec::new() };
     let mut e = Emitter::entry(frame, Some(abi), &[], 0);
@@ -330,19 +388,22 @@ fn emit_value(
     let emitter = std::ptr::from_mut(&mut e);
     let input = FunctionCodeInput {
         storage: e.frame.result.storage,
-        code: dataflow::Span::slice(&code),
+        code: source.code,
         emitter: emitter.cast(),
         result: result.map_or(Node::EMPTY, Node::ty),
         flags,
         parameters: parameters.len(),
-        inputs: dataflow::Span::slice(&body.inputs),
-        outputs: dataflow::Span::slice(&body.outputs),
+        inputs: source.inputs,
+        outputs: source.outputs,
     };
     let mut emission = FunctionEmission { emitter, parameters };
+    let function = FunctionHost { ir: source.ir, ..FUNCTION_HOST };
+    let mut scalar = unsafe { ScalarHost::new(emitter.cast()) };
+    scalar.publish = source.publish;
+    (scalar.abi_scalar_offset, scalar.abi_field_offset) = source.component_offsets;
     let compiled = unsafe {
         emit_function_code(
-            std::ptr::from_mut(&mut emission).cast(), input, FUNCTION_HOST, RANGE_FRAME_HOST,
-            ScalarHost::new(emitter.cast()),
+            std::ptr::from_mut(&mut emission).cast(), input, function, RANGE_FRAME_HOST, scalar,
         )
     };
     if compiled.oversized != 0 {
@@ -613,7 +674,7 @@ pub(super) fn emit_custom(
     let body = unsafe {
         prepare_collective_body(input, plan, std::ptr::from_mut(&mut writer).cast(), RANGE_HOST, placement)
     };
-    let frame = NativeFrame::scalar(&lowered.code, &lowered.registers, &lowered.locals, live, &[], &[]);
+    let frame = NativeFrame::scalar(Span::slice(&lowered.code), Span::slice(&lowered.registers), dataflow::HOST, &lowered.locals, live, Span::EMPTY, Span::EMPTY);
     let mut e = Emitter::entry(frame, None, &program.textures, plan.buffer_count);
     let emitter = std::ptr::from_mut(&mut e);
     let input = CustomRangeInput {

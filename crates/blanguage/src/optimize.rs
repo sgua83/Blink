@@ -7,9 +7,9 @@ pub(crate) use value_flow::{ReductionInput, prepare as prepare_reduction,
     prepare_cpu as prepare_cpu_reduction, prepare_shader as prepare_shader_reduction};
 
 #[repr(C)]
-struct BlockSpan { data: *mut c_void, count: usize, stride: usize }
+pub(crate) struct BlockSpan { data: *mut c_void, count: usize, stride: usize }
 
-unsafe extern "C" fn instruction_span(code: *mut Vec<Inst>) -> BlockSpan {
+pub(crate) unsafe extern "C" fn instruction_span(code: *mut Vec<Inst>) -> BlockSpan {
     let code = unsafe { &mut *code };
     BlockSpan { data: code.as_mut_ptr().cast(), count: code.len(), stride: std::mem::size_of::<Inst>() }
 }
@@ -20,7 +20,7 @@ pub(crate) unsafe extern "C" fn move_code(body: *mut Vec<Inst>, source: *mut Vec
 }
 
 #[repr(C)]
-struct InstructionStorage {
+pub(crate) struct InstructionStorage {
     first_code: *mut Vec<Inst>,
     second_code: *mut Vec<Inst>,
     payload: *mut c_void,
@@ -28,7 +28,7 @@ struct InstructionStorage {
 }
 // Only exclusive addresses of original owning fields. B has already consumed
 // the immutable scalar/tag projection before requesting these physical owners.
-unsafe extern "C" fn instruction_storage(instruction: *mut Inst) -> InstructionStorage {
+pub(crate) unsafe extern "C" fn instruction_storage(instruction: *mut Inst) -> InstructionStorage {
     let kind = unsafe { &mut (*instruction).kind };
     let mut fields = InstructionStorage {
         first_code: ptr::null_mut(), second_code: ptr::null_mut(),
@@ -265,7 +265,7 @@ struct SelectionInput { registers: Span, local_count: usize, domain: usize }
 #[repr(C)]
 struct StageCode { code: *mut c_void, input: SelectionInput, tiles: Span }
 #[repr(C)]
-struct SelectionTail { code: Span, capacity: usize }
+pub(crate) struct SelectionTail { code: Span, capacity: usize }
 #[repr(C)]
 struct SelectionValue { slot: usize, destination: Reg, yes: Reg, no: Reg }
 #[repr(C)]
@@ -607,7 +607,7 @@ unsafe extern "C" fn selection_source(context: *mut c_void) -> StageCode {
     }
 }
 
-unsafe extern "C" fn selection_start(owner: *mut c_void, prefix: usize) -> SelectionTail {
+pub(crate) unsafe extern "C" fn selection_start(owner: *mut c_void, prefix: usize) -> SelectionTail {
     let output = unsafe { &mut *owner.cast::<Vec<Inst>>() };
     let mut original = std::mem::ManuallyDrop::new(std::mem::take(output));
     let code = Span { data: original.as_mut_ptr().cast(), count: original.len(), stride: size_of::<Inst>() };
@@ -620,7 +620,7 @@ unsafe extern "C" fn selection_start(owner: *mut c_void, prefix: usize) -> Selec
     SelectionTail { code, capacity: original.capacity() }
 }
 
-unsafe extern "C" fn selection_keep(owner: *mut c_void, instruction: *mut Inst) {
+pub(crate) unsafe extern "C" fn selection_keep(owner: *mut c_void, instruction: *mut Inst) {
     unsafe { (&mut *owner.cast::<Vec<Inst>>()).push(instruction.read()); }
 }
 
@@ -644,7 +644,7 @@ unsafe extern "C" fn empty_arm(arm: *mut Vec<Inst>) {
     unsafe { (&mut *arm).set_len(0); }
 }
 
-unsafe extern "C" fn selection_release(tail: SelectionTail) {
+pub(crate) unsafe extern "C" fn selection_release(tail: SelectionTail) {
     unsafe { drop(Vec::from_raw_parts(tail.code.data.cast_mut().cast::<Inst>(), 0, tail.capacity)); }
 }
 

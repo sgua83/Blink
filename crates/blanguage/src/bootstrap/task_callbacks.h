@@ -7,7 +7,7 @@ struct InputHost {
 };
 struct SelectionAddress { array<usize,2> words; };
 struct SelectionInputs {
- Node packet;
+ Span components;
  Span registers;
  Node result;
  SelectionAddress input_words;

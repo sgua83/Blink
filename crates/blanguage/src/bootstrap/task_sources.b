@@ -202,17 +202,33 @@ void emit_task_return_cases(address groups,usize stride,usize index,RangeRecords
     }
 }
 
+usize compare_task_return_range(address context,BitRange range,TaskReturnHost host) on cpu
+    requires nonzero(host.compare) requires nonzero(host.combine) {
+    if(range.lower==range.upper) {
+        return host.compare(context,u8(u32(ComparisonKind::Equal)),range.lower);
+    }
+    if(range.lower==0u64) {
+        return host.compare(context,u8(u32(ComparisonKind::LessEqual)),range.upper);
+    }
+    if(range.upper==0xffffffffu64) {
+        return host.compare(context,u8(u32(ComparisonKind::GreaterEqual)),range.lower);
+    }
+    let left=host.compare(context,u8(u32(ComparisonKind::GreaterEqual)),range.lower);
+    let right=host.compare(context,u8(u32(ComparisonKind::LessEqual)),range.upper);
+    return host.combine(context,0,left,right);
+}
+
 extern "C" u32 select_task_return_groups(usize count,address context,TaskReturnHost host) on cpu
-    requires nonzero(host.alternative) requires nonzero(host.compare) requires nonzero(host.either)
+    requires nonzero(host.ranges) requires nonzero(host.active) requires nonzero(host.compare) requires nonzero(host.combine)
     requires nonzero(host.begin) requires nonzero(host.restrict) requires nonzero(host.publish) {
     OrderedTree groups=OrderedTree(address(),0u64,0u64,0u64);
     let owner=address_of(groups);
     let stride=size_of<TaskReturnGroupCell>();
     usize index=0u64;
     while(index<count) {
-        let alternative=host.alternative(context,index);
-        if(alternative.active!=0 && alternative.values.count!=0u64) {
-            let group=TaskReturnGroup(alternative.values,0u64,0);
+        let ranges=host.ranges(context,index);
+        if(ranges.count!=0u64 && host.active(context,index)!=0) {
+            let group=TaskReturnGroup(ranges,0u64,0);
             let found=ordered_tree_seek(owner,stride,address_of(group),c_function(order_task_return_groups));
             if(found.entry==address()) {
                 let slot=ordered_tree_insert_slot(owner,stride,found.parent,found.order);
@@ -236,11 +252,11 @@ extern "C" u32 select_task_return_groups(usize count,address context,TaskReturnH
     }
     while(comparisons!=0u64) {
         let values=unsafe_position<TaskReturnGroup>(entry).values;
-        usize control=host.compare(context,proof_range_record(values.records,0u64));
+        usize control=compare_task_return_range(context,proof_range_record(values.records,0u64),host);
         usize range=1u64;
         while(range<values.count) {
-            let right=host.compare(context,proof_range_record(values.records,range));
-            control=host.either(context,control,right);
+            let right=compare_task_return_range(context,proof_range_record(values.records,range),host);
+            control=host.combine(context,1,control,right);
             range+=1u64;
         }
         unsafe_position<TaskReturnGroup>(entry).control=control;
@@ -250,8 +266,7 @@ extern "C" u32 select_task_return_groups(usize count,address context,TaskReturnH
     }
     index=0u64;
     while(index<count) {
-        let alternative=host.alternative(context,index);
-        emit_task_return_cases(owner,stride,index,alternative.values,context,host);
+        emit_task_return_cases(owner,stride,index,host.ranges(context,index),context,host);
         index+=1u64;
     }
     fact_tree_clear(owner);

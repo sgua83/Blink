@@ -4,7 +4,10 @@ import bootstrap.ordered_tree;
 import bootstrap.compiled_task_inputs;
 import bootstrap.output_bindings;
 import bootstrap.integer_ranges;
+import bootstrap.call_execution;
 import codec.builtin_type;
+import codec.ir_dataflow;
+import codec.type_layout;
 import codec.scalar_ranges;
 
 struct Walk {
@@ -64,23 +67,33 @@ void walk_fields(address ty,u32 offset,read Walk walk,address output,inout TaskP
     }
 }
 
-extern "C" PlanCounts plan_parameters(address output,address arguments,usize start,PlanLayout layout,PlanHost host) on cpu
+struct PlanInput { usize input; usize argument; };
+
+void plan_argument(Input source,inout PlanInput cursor,address output,inout TaskPlan plan,PlanHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
-    requires nonzero(host.fields.part) requires nonzero(host.next) requires nonzero(host.grow)
+    requires nonzero(host.fields.part) requires nonzero(host.grow)
+    requires nonzero(host.same_type) requires nonzero(host.initialize_type)
+    requires nonzero(host.word) requires nonzero(host.result) {
+    if(source.type!=address()){
+        let walk=Walk(source.type,cursor.input,cursor.argument,0u64,plan.count,0);
+        walk_fields(source.type,0,walk,output,plan,host);
+    }
+    cursor.input+=source.width;
+    cursor.argument+=1u64;
+}
+
+extern "C" PlanCounts plan_parameters(address output,address arguments,usize start,PlanLayout layout,PlanHost host,
+    cfn<Input,address> next) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(next) requires nonzero(host.grow)
     requires nonzero(host.same_type) requires nonzero(host.initialize_type)
     requires nonzero(host.word) requires nonzero(host.result) {
     TaskPlan plan=TaskPlan(TaskSlots(address(),0u64),layout,0u64);
-    usize input=start;
-    usize argument=0u64;
+    PlanInput cursor=PlanInput(start,0u64);
     while(true){
-        let source=host.next(arguments);
-        if(address_bits(source.type)==0u64 && source.width==0u64){return PlanCounts(input,plan.count);}
-        if(address_bits(source.type)!=0u64){
-            let walk=Walk(source.type,input,argument,0u64,plan.count,0);
-            walk_fields(source.type,0,walk,output,plan,host);
-        }
-        input+=source.width;
-        argument+=1u64;
+        let source=next(arguments);
+        if(address_bits(source.type)==0u64 && source.width==0u64){return PlanCounts(cursor.input,plan.count);}
+        plan_argument(source,cursor,output,plan,host);
     }
 }
 
@@ -146,20 +159,26 @@ extern "C" i32 compare_wait_words(address left,address right) on cpu {
     return i32(a.scalar)-i32(b.scalar);
 }
 
+WaitWord wait_word(Span components,usize index,Host ir) on cpu requires nonzero(ir.inspect) {
+    let word=ir.inspect(node_at(components,index,N_COMPONENT));
+    return WaitWord(u32(word.a),u8(word.c));
+}
+
 extern "C" WaitExtent merge_wait_layout(address inputs,address output,WaitExtent original,WaitHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.append) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append) {
     WaitExtent extent=original;
     OrderedTree words=OrderedTree(address(),0u64,0u64,0u64);
     let tree=address_of(words);
     let stride=size_of<WaitWordCell>();
     while (true) {
         let input=host.next(inputs);
-        if (input.type==address()) { break; }
-        extent.size=max(extent.size,input.offset+input.extent.size);
-        extent.alignment=max(extent.alignment,input.extent.alignment);
+        if (input.type.data==address()) { break; }
+        let layout=host.ir.inspect(input.type);
+        extent.size=max(extent.size,input.offset+u32(layout.a));
+        extent.alignment=max(extent.alignment,u32(layout.b));
         usize component=0u64;
-        while (component<input.components) {
-            let relative=host.word(input.type,component);
+        while (component<layout.second.count) {
+            let relative=wait_word(layout.second,component,host.ir);
             let word=WaitWord(input.offset+relative.offset,relative.scalar);
             let found=ordered_tree_seek(tree,stride,address_of(word),c_function(compare_wait_words));
             if (found.entry==address()) {
@@ -194,23 +213,28 @@ extern "C" usize task_return_index(address components,usize count,usize componen
 
 const usize COMPLETION_HEADER_WORDS=3u64;
 
-extern "C" usize completion_word(CompletionFields fields,WaitWord word,cfn<WaitWord,address,usize> inspect) on cpu
-    requires nonzero(inspect) {
+usize component_word(Span fields,WaitWord word,Host ir) on cpu requires nonzero(ir.inspect) {
     usize index=0u64;
     while(index<fields.count) {
-        let current=inspect(fields.type,index);
+        let current=wait_word(fields,index,ir);
         if(current.offset==word.offset && current.scalar==word.scalar) { return index; }
         index+=1u64;
     }
     return fields.count;
 }
 
-extern "C" usize project_completion_slots(CompletionFields output,address slots,CompletionFields input,
-    u32 base,address projected,cfn<WaitWord,address,usize> inspect) on cpu requires nonzero(inspect) {
+extern "C" usize completion_word(Node layout,WaitWord word,Host ir) on cpu requires nonzero(ir.inspect) {
+    return component_word(ir.inspect(layout).second,word,ir);
+}
+
+extern "C" usize project_completion_slots(Node containing,address slots,Node nested,
+    u32 base,address projected,Host ir) on cpu requires nonzero(ir.inspect) {
+    let output=ir.inspect(containing).second;
+    let input=ir.inspect(nested).second;
     usize index=0u64;
     while(index<input.count) {
-        let word=inspect(input.type,index);
-        let entry=completion_word(output,WaitWord(base+word.offset,word.scalar),inspect);
+        let word=wait_word(input,index,ir);
+        let entry=component_word(output,WaitWord(base+word.offset,word.scalar),ir);
         if(entry==output.count) { return index; }
         unsafe_position<usize>(component_slot(projected,index))=unsafe_position<usize>(component_slot(slots,entry));
         index+=1u64;
@@ -231,11 +255,12 @@ extern "C" void initialize_completion(address slots,u32 status,CompletionHeader 
     store(context,unsafe_position<usize>(component_slot(slots,2u64)),header.payload);
 }
 
-extern "C" void read_completion(CompletionFields fields,address slots,address registers,address context,
-    CompletionReadHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.local) requires nonzero(host.indexed) {
+extern "C" void read_completion(Node layout,usize count,address slots,address registers,address context,
+    CompletionReadHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.local) requires nonzero(host.indexed) {
+    let fields=host.ir.inspect(layout).second;
     usize index=0u64;
-    while(index<fields.count) {
-        let word=host.inspect(fields.type,index);
+    while(index<count) {
+        let word=wait_word(fields,index,host.ir);
         let reg=slots==address()
             ? host.indexed(context,word.scalar,word.offset)
             : host.local(context,word.scalar,unsafe_position<usize>(component_slot(slots,COMPLETION_HEADER_WORDS+index)));
@@ -244,32 +269,34 @@ extern "C" void read_completion(CompletionFields fields,address slots,address re
     }
 }
 
-extern "C" WaitExtent pack_task_arguments(address context,PacketHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.append) {
-    WaitExtent extent=WaitExtent(0,1);
-    usize field=0u64;
-    usize dataset=0u64;
-    while(true) {
-        let argument=host.next(context);
-        if(argument.kind==PacketArgumentKind::End) { break; }
-        if(argument.kind==PacketArgumentKind::Frame) { continue; }
-        let alignment=argument.extent.alignment;
-        if(alignment==0) { return WaitExtent(0,0); }
-        let placement=place(extent.size,extent.alignment,argument.extent.size,alignment);
-        if(placement.end>0xffffffffu64) { return WaitExtent(0,0); }
-        extent=WaitExtent(u32(placement.end),placement.alignment);
-        let mode=argument.kind==PacketArgumentKind::Position && argument.owns_position!=0
-            ? PacketFieldMode::OwnedPosition : argument.mode;
-        let borrowed=mode==PacketFieldMode::ReadDataset || mode==PacketFieldMode::WriteDataset || mode==PacketFieldMode::InOutDataset;
-        let ordinal=borrowed ? dataset : field;
-        host.append(context,PacketField(u32(placement.offset),mode,ordinal));
-        field+=1u64;
-        if(borrowed) { dataset+=1u64; }
+void append_packet_field(address context,PacketHost host,PacketNames names,PacketPlacement placement,
+    PacketFieldMode mode,bool dataset,usize ordinal) on cpu requires nonzero(host.append) {
+    array<u8,20> digits=array<u8,20>(u8(0));
+    usize value=ordinal;
+    u32 start=19;
+    for(index in 0..20){
+        start=19-index;
+        digits[start]=u8(48u64+value%10u64);
+        value/=10u64;
+        if(value==0u64){break;}
     }
-    let alignment=extent.alignment;
-    if(alignment==0) { return WaitExtent(0,0); }
-    let size=natural_size(extent.size,alignment);
-    return size>0xffffffffu64 ? WaitExtent(0,0) : WaitExtent(u32(size),extent.alignment);
+    let bytes=address_of(digits[0]);
+    let number=NameBytes(unsafe_address(address_bits(bytes)+u64(start)),20u64-u64(start));
+    let empty=NameBytes(bytes,0u64);
+    NameBytes prefix=empty;
+    NameBytes access=empty;
+    array<u8,5> read="read:";
+    array<u8,6> write="write:";
+    array<u8,6> inout="inout:";
+    if(mode==PacketFieldMode::Read){prefix=names.read;}
+    else if(mode==PacketFieldMode::OwnedPosition){prefix=names.owned_position;}
+    else if(dataset){
+        prefix=names.dataset;
+        if(mode==PacketFieldMode::ReadDataset){access=NameBytes(address_of(read[0]),5u64);}
+        else if(mode==PacketFieldMode::WriteDataset){access=NameBytes(address_of(write[0]),6u64);}
+        else{access=NameBytes(address_of(inout[0]),6u64);}
+    }
+    host.append(context,PacketField(placement,u32(dataset),prefix,access,number));
 }
 
 const usize NO_LAUNCH_GUARD=0xffffffffffffffffu64;
@@ -282,8 +309,78 @@ extern "C" i32 compare_launch_guards(address left,address right) on cpu {
     return a==b ? i32(0) : a<b ? i32(-1) : i32(1);
 }
 
-extern "C" void collect_launch_outputs(usize arguments,usize guards,address context,LaunchOutputHost host) on cpu
-    requires nonzero(host.argument) requires nonzero(host.guard) requires nonzero(host.append) {
+PacketFieldMode packet_field_mode(PacketArgument argument,bool owns_position) on cpu {
+    if(owns_position){return PacketFieldMode::OwnedPosition;}
+    if(argument.element!=address()){
+        if(argument.dataset_access==CallAccess::Read){return PacketFieldMode::ReadDataset;}
+        if(argument.dataset_access==CallAccess::Write){return PacketFieldMode::WriteDataset;}
+        return PacketFieldMode::InOutDataset;
+    }
+    return argument.borrowed!=0 ? PacketFieldMode::Read : PacketFieldMode::Value;
+}
+
+WaitExtent pack_arguments(address context,PacketNames names,PacketHost host,address ranks,
+    address output,inout PlanInput cursor,inout TaskPlan plan,PlanHost planning) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append)
+    requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
+    requires nonzero(planning.fields.part) requires nonzero(planning.grow)
+    requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
+    requires nonzero(planning.word) requires nonzero(planning.result) {
+    WaitExtent extent=WaitExtent(0,1);
+    usize field=0u64;
+    usize dataset=0u64;
+    while(true) {
+        let argument=host.next(context);
+        if(argument.value.data==address()) { break; }
+        let value=host.ir.inspect(argument.value);
+        let position=value.tag==1;
+        let ty=host.ir.inspect(position ? names.reference : value.right);
+        let frame=!position && compare_name(NameBytes(ty.first.data,ty.first.count),names.frame)==i32(0);
+        if(frame && cursor.argument==0u64){cursor.input=0u64;}
+        let source=position ? Input(address(),2u64) : Input(value.right.data,ty.second.count);
+        plan_argument(source,cursor,output,plan,planning);
+        if(frame){continue;}
+        let alignment=u32(ty.b);
+        if(alignment==0) { return WaitExtent(0,0); }
+        let placement=place(extent.size,extent.alignment,u32(ty.a),alignment);
+        if(placement.end>0xffffffffu64) { return WaitExtent(0,0); }
+        extent=WaitExtent(u32(placement.end),placement.alignment);
+        let resource=position?value.first.data:argument.element;
+        let access=position?u32(value.a):u32(argument.dataset_access);
+        let write=access==u32(CallAccess::Write);
+        let writable=write || access==u32(CallAccess::InOut) || access==u32(CallAccess::Atomic);
+        let owns_position=position && writable
+            && contains(resource,Property::Resources,planning.fields.types)!=0;
+        let mode=packet_field_mode(argument,owns_position);
+        let borrowed=mode==PacketFieldMode::ReadDataset || mode==PacketFieldMode::WriteDataset || mode==PacketFieldMode::InOutDataset;
+        let ordinal=borrowed ? dataset : field;
+        let cleanup=writable && argument.parameter!=NO_LAUNCH_GUARD && (position
+            ? contains(resource,Property::Dataset,planning.fields.types)!=0
+            : borrowed && contains(resource,Property::Resources,planning.fields.types)!=0);
+        usize guard=NO_LAUNCH_GUARD;
+        if(cleanup && (position || write)) {
+            let key=LaunchGuardRow(argument.parameter,0u64);
+            let found=ordered_tree_seek(ranks,size_of<LaunchGuardCell>(),address_of(key),c_function(compare_launch_guards));
+            if(found.entry!=address()) { guard=unsafe_position<LaunchGuardRow>(found.entry).index; }
+        }
+        append_packet_field(context,host,names,PacketPlacement(u32(placement.offset),u32(cleanup),field,guard),
+                            mode,borrowed,ordinal);
+        field+=1u64;
+        if(borrowed) { dataset+=1u64; }
+    }
+    let alignment=extent.alignment;
+    if(alignment==0) { return WaitExtent(0,0); }
+    let size=natural_size(extent.size,alignment);
+    return size>0xffffffffu64 ? WaitExtent(0,0) : WaitExtent(u32(size),extent.alignment);
+}
+
+extern "C" PackedArguments pack_task_arguments(address context,usize guards,PacketNames names,PacketHost host,
+    address output,PlanLayout layout,PlanHost planning) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.guard) requires nonzero(host.append)
+    requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
+    requires nonzero(planning.fields.part) requires nonzero(planning.grow)
+    requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
+    requires nonzero(planning.word) requires nonzero(planning.result) {
     OrderedTree ranks=OrderedTree(address(),0u64,0u64,0u64);
     let tree=address_of(ranks);
     let stride=size_of<LaunchGuardCell>();
@@ -299,32 +396,17 @@ extern "C" void collect_launch_outputs(usize arguments,usize guards,address cont
         }
         index+=1u64;
     }
-    index=0u64;
-    usize field=0u64;
-    while(index<arguments) {
-        let arg=host.argument(context,index);
-        if(arg.kind!=LaunchArgumentKind::Frame) {
-            if(arg.writes!=0 && arg.cleanup!=0 && arg.parameter!=NO_LAUNCH_GUARD) {
-                usize guard=NO_LAUNCH_GUARD;
-                if(arg.kind==LaunchArgumentKind::Position || arg.replaces!=0) {
-                    let key=LaunchGuardRow(arg.parameter,0u64);
-                    let found=ordered_tree_seek(tree,stride,address_of(key),c_function(compare_launch_guards));
-                    if(found.entry!=address()) { guard=unsafe_position<LaunchGuardRow>(found.entry).index; }
-                }
-                host.append(context,LaunchOutput(index,field,guard));
-            }
-            field+=1u64;
-        }
-        index+=1u64;
-    }
+    TaskPlan plan=TaskPlan(TaskSlots(address(),0u64),layout,0u64);
+    PlanInput cursor=PlanInput(2u64,0u64);
+    let extent=pack_arguments(context,names,host,tree,output,cursor,plan,planning);
     fact_tree_clear(tree);
+    return PackedArguments(extent,PlanCounts(cursor.input,plan.count));
 }
 
 extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,LaunchOutputLayoutHost host) on cpu
     requires nonzero(space.alignment) requires nonzero(host.inspect) requires nonzero(host.append) {
     u32 tail=space.tail;
     usize index=0u64;
-    usize marker=0u64;
     while(index<count) {
         let ready=host.inspect(context,index);
         if(ready.present!=0) {
@@ -333,10 +415,9 @@ extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address
             let width=u64(space.width)*ready.owners;
             if(width>0xffffffffu64-begin) { return 0x100000000u64; }
             tail=u32(begin+width);
-            host.append(context,LaunchOutputPlace(index,marker,u32(begin),1));
-            marker+=1u64;
+            host.append(context,LaunchOutputPlace(index,u32(begin),1));
         } else {
-            host.append(context,LaunchOutputPlace(index,0u64,0,0));
+            host.append(context,LaunchOutputPlace(index,0,0));
         }
         index+=1u64;
     }
@@ -519,15 +600,14 @@ usize find_replay_source(address slots,usize count,ReplaySource source) on cpu {
     return found;
 }
 
-extern "C" void plan_call_replays(address slots,usize slot_count,address guards,usize guard_count,
-    address selected,cfn<ReplayWord,address,usize> word) on cpu requires nonzero(word) {
-    usize guard_index=0u64;
-    while(guard_index<guard_count) {
-        let guard=unsafe_position<ReplayGuard>(unsafe_address(address_bits(guards)+guard_index*size_of<ReplayGuard>()));
+extern "C" void plan_call_replays(address slots,usize slot_count,address context,ReplayHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.select) {
+    ReplayGuard guard=host.next(context);
+    while(guard.words!=address()) {
         usize completion=find_replay_source(slots,slot_count,guard.source);
         usize index=0u64;
         while(index<guard.count) {
-            let result=word(guard.words,index);
+            let result=host.word(guard.words,index);
             if(result.local!=0) {
                 let slot=find_replay_slot(slots,slot_count,result.input);
                 if(slot!=slot_count) {
@@ -543,8 +623,8 @@ extern "C" void plan_call_replays(address slots,usize slot_count,address guards,
             unsafe_position<ReplaySlot>(slot).covered=1;
             input=unsafe_position<ReplaySlot>(slot).input;
         }
-        unsafe_position<usize>(unsafe_address(address_bits(selected)+guard_index*size_of<usize>()))=input;
-        guard_index+=1u64;
+        host.select(context,input);
+        guard=host.next(context);
     }
 }
 

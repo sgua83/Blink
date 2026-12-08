@@ -28,8 +28,7 @@ void selection_load(Span fields, Span registers, SelectionAddress address_words,
 
 extern "C" void selection_inputs(SelectionInputs inputs,address context,SelectionHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.load) {
-    let packet=host.ir.inspect(inputs.packet);
-    selection_load(packet.second,inputs.registers,inputs.input_words,context,host);
+    selection_load(inputs.components,inputs.registers,inputs.input_words,context,host);
     let result=host.ir.inspect(inputs.result);
     usize index=0u64;
     while(index<result.second.count) {

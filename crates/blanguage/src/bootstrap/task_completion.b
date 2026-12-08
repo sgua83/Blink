@@ -1,60 +1,131 @@
 module bootstrap.task_completion;
+import codec.ir_dataflow;
+import codec.builtin_type;
 
-extern "C" Release next_release(Cursor state,Completion completion,address context,Host host) on cpu
- requires nonzero(host.begin_scope) requires nonzero(host.end_scope) requires nonzero(host.position)
- requires nonzero(host.begin_owner) requires nonzero(host.end_owner) requires nonzero(host.dataset)
- requires nonzero(host.descriptor) requires nonzero(host.guard) {
- Cursor cursor=state;
+u32 marker_word(u32 base,usize owner) on cpu {
+ return base+u32(owner)*u32(size_of<bool>());
+}
+
+usize ownership_component(Span components,u32 offset,Host ir) on cpu requires nonzero(ir.inspect) {
+ usize component=0u64;
+ while(component<components.count){
+  if(ir.inspect(node_at(components,component,N_COMPONENT)).a==u64(offset)){break;}
+  component+=1u64;
+ }
+ return component;
+}
+
+TaskOutputLocation output_at(Span outputs,usize index) on cpu {
+ return unsafe_position<TaskOutputLocation>(node_at(outputs,index,0).data);
+}
+
+usize next_output(Span outputs,usize start,bool dataset) on cpu {
+ usize index=start;
+ while(index<outputs.count && (output_at(outputs,index).layout.data!=address())!=dataset){
+  index+=1u64;
+ }
+ return index;
+}
+
+void close_group(Group group,usize condition,u32 skip_empty,Code code) on cpu
+ requires nonzero(code.swap) requires nonzero(code.take) requires nonzero(code.emit) {
+ let block=(group==Group::Completed ? code.completed : code.owner);
+ let size=code.swap(code.builder,block);
+ if(skip_empty==0||size!=0u64){
+  write_branch(code.output,condition,NativeBlocks(block,code.empty,code.bytes,code.take));
+  code.emit(code.builder,code.output);
+ }
+}
+
+extern "C" Release resume_release(inout Cursor cursor,Completion completion,address context,ReleaseHost host,Code code) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(code.swap) requires nonzero(code.take)
+ requires nonzero(code.register) requires nonzero(code.emit)
+ requires nonzero(host.load) requires nonzero(host.initialize_guards) requires nonzero(host.guard) {
+ let outputs=completion.outputs;
+ let boolean=u8(u32(BuiltinScalar::Bool));
  while(true){
   if(cursor.phase==Phase::Begin){
-   if(completion.result_owns!=0 || completion.positions!=0u64){
-    host.begin_scope(context);
+   cursor.index=next_output(outputs,0u64,false);
+   if(completion.result_owns!=0 || cursor.index<outputs.count){
+    code.swap(code.builder,code.completed);
     cursor.phase=Phase::Position;
-    if(completion.result_owns!=0){return Release(cursor,Need::Result);}
-   }else{cursor.phase=Phase::Dataset;}
+    if(completion.result_owns!=0){
+     cursor.words[0]=completion.output[0];
+     cursor.words[1]=completion.output[1];
+     return Release(completion.result,0,Need::Value);
+    }
+   }else{
+    cursor.index=0u64;
+    cursor.phase=Phase::Dataset;
+   }
   }else if(cursor.phase==Phase::Position){
-   if(cursor.index==completion.positions){
-    host.end_scope(context,1);
+   if(cursor.index==outputs.count){
+    close_group(Group::Completed,completion.completed,1,code);
     cursor.index=0u64;
     cursor.phase=Phase::Dataset;
    }else{
-    Ready ready=host.position(context,cursor.index);
-    if(ready.present==0){
+    let position=output_at(outputs,cursor.index);
+    let scalar=u8(u32(BuiltinScalar::U32));
+    cursor.words[0]=host.load(context,Packet::Input,scalar,position.packet);
+    cursor.words[1]=host.load(context,Packet::Input,scalar,position.packet+u32(size_of<u32>()));
+    if(position.guard==address()){
      cursor.phase=Phase::AfterPosition;
-     return Release(cursor,Need::Position);
+     return Release(position.type.data,0,Need::Value);
     }
-    cursor.owner=ready.owners;
+    cursor.owner=position.owner_offsets.count;
     cursor.phase=Phase::Owner;
    }
   }else if(cursor.phase==Phase::AfterPosition){
-   cursor.index+=1u64;
+   cursor.index=next_output(outputs,cursor.index+1u64,false);
    cursor.phase=Phase::Position;
   }else if(cursor.phase==Phase::Owner){
    if(cursor.owner==0u64){
     cursor.phase=Phase::AfterPosition;
    }else{
     cursor.owner-=1u64;
-    host.begin_owner(context,cursor.owner);
+    let output=output_at(outputs,cursor.index);
+    let ty=unsafe_position<address>(node_at(output.owner_types,cursor.owner,0).data);
+    let offset=unsafe_position<u32>(node_at(output.owner_offsets,cursor.owner,0).data);
+    cursor.owner_test=host.load(context,Packet::Output,boolean,marker_word(output.base,cursor.owner));
+    code.swap(code.builder,code.owner);
     cursor.phase=Phase::AfterOwner;
-    return Release(cursor,Need::Owner);
+    return Release(ty,offset,Need::Value);
    }
   }else if(cursor.phase==Phase::AfterOwner){
-   host.end_owner(context);
+   close_group(Group::Owner,cursor.owner_test,0,code);
    cursor.phase=Phase::Owner;
   }else if(cursor.phase==Phase::Dataset){
-   if(cursor.index==completion.datasets){return Release(cursor,Need::Complete);}
-   Dataset dataset=host.dataset(context,cursor.index);
-   if(dataset.writes!=0){host.begin_scope(context);}
-   host.descriptor(context,cursor.index);
-   usize owner=0u64;
-   while(owner<dataset.owners){
-    host.guard(context,cursor.index,owner);
-    owner+=1u64;
+   cursor.index=next_output(outputs,cursor.index,true);
+   if(cursor.index==outputs.count){
+    let error=code.register(code.builder,u8(u32(BuiltinScalar::U64)));
+    write_local(code.output,OP_LOAD_LOCAL,error,completion.error_slot);
+    code.emit(code.builder,code.output);
+    write_raise(code.output,error);
+    code.emit(code.builder,code.output);
+    return Release(address(),0,Need::Complete);
+   }
+   let dataset=output_at(outputs,cursor.index);
+   if(dataset.writes!=0){code.swap(code.builder,code.completed);}
+   let layout=host.ir.inspect(dataset.layout);
+   u32 part=0;
+   while(part<4){
+    let component=host.ir.inspect(node_at(layout.second,u64(part),N_COMPONENT));
+    cursor.words[part]=host.load(context,Packet::Input,u8(component.c),dataset.packet+u32(component.a));
+    part+=1;
+   }
+   let fields=host.ir.inspect(dataset.type).second;
+   host.initialize_guards(context,fields.count);
+   usize index=0u64;
+   while(index<dataset.owner_offsets.count){
+    let offset=unsafe_position<u32>(node_at(dataset.owner_offsets,index,0).data);
+    let reg=host.load(context,Packet::Output,boolean,marker_word(dataset.base,index));
+    host.guard(context,ownership_component(fields,offset,host.ir),reg);
+    index+=1u64;
    }
    cursor.phase=dataset.writes!=0 ? Phase::CloseDataset : Phase::AfterDataset;
-   return Release(cursor,Need::Dataset);
+   return Release(dataset.type.data,0,Need::Dataset);
   }else{
-   if(cursor.phase==Phase::CloseDataset){host.end_scope(context,0);}
+   if(cursor.phase==Phase::CloseDataset){close_group(Group::Completed,completion.completed,0,code);}
    cursor.index+=1u64;
    cursor.phase=Phase::Dataset;
   }

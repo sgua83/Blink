@@ -42,7 +42,7 @@ unsafe extern "C" fn drop_slot(builder: *mut c_void) -> usize {
     unsafe { &mut *builder.cast::<Builder<'_>>() }.local_slots(&Ty::scalar(Scalar::U32)).0[0]
 }
 
-unsafe extern "C" fn drop_register(builder: *mut c_void, scalar: Scalar) -> Reg {
+pub(super) unsafe extern "C" fn drop_register(builder: *mut c_void, scalar: Scalar) -> Reg {
     unsafe { &mut *builder.cast::<Builder<'_>>() }.reg(scalar)
 }
 
@@ -786,11 +786,6 @@ impl DatasetDescriptorEmission<'_, '_> {
     }
 }
 
-pub(super) struct TaskOutputSelection<'a> {
-    pub(super) base: u32,
-    pub(super) guard: &'a outputs::TaskGuard,
-    pub(super) owners: Vec<(u32, &'a Ty)>,
-}
 #[derive(Default)]
 pub(super) struct Context {
     pub frame: Option<Vec<Reg>>,
@@ -2925,25 +2920,18 @@ impl Builder<'_> {
         borrowed_arguments:BTreeMap<usize,Option<(Ty,Access)>>,dataset_writes:Vec<(Access, DataReference)>,
         retired_outputs:Vec<(Place,returns::Returned)>,memory:usize,call:usize,span:Span)
         -> Result<Option<returns::Returned>> {
-        let output_places=native_function::task_output_places(&arguments,&borrowed_arguments,&guards);
-        let formal_frame=usize::from(!matches!(arguments.first(),
-            Some(CallArgument::Value{ty,..}) if ty.name=="__blink_frame"))*2;
-        let (input_width, completed_inputs) = native_function::task_completion_parameters(
-            arguments.iter().map(native_function::task_argument_slots), 0,
-        );
-        let first_completion = formal_frame + input_width;
-        let mut packed=native_function::task_argument_packet(self,arguments,&borrowed_arguments).ok_or_else(||Diagnostic{
-            source:self.scope.source().clone(),span,code:"B224",message:"任务参数布局过大".into(),
-        })?;
+        let (mut packed,output_places,(first_completion,completed_inputs))=
+            native_function::task_argument_packet(self,arguments,borrowed_arguments,&guards).ok_or_else(||Diagnostic{
+                source:self.scope.source().clone(),span,code:"B224",message:"任务参数布局过大".into(),
+            })?;
         let overflow = || Diagnostic {
             source: self.scope.source().clone(), span, code: "B224", message: "任务完成布局过大".into(),
         };
         let tail=result.task_wait_layout().ok_or_else(&overflow)?.size;
-        let output_layout=native_function::task_output_layout(&output_places,&mut packed.ty,tail).ok_or_else(&overflow)?;
+        let packet_components=&packed.ty.components;
+        let output_layout=native_function::task_output_layout(&output_places,&mut packed.ty.fields,&packed.ty.arguments,tail).ok_or_else(&overflow)?;
         let tail=output_layout.tail;
-        let drop_positions=output_layout.positions;
-        let drop_datasets=output_layout.datasets;
-        let selection=output_layout.selection;
+        let task_outputs=output_layout.outputs;
         let mut work_output=Ty::unit();
         work_output.name="@task_output".into();
         work_output.size=tail;
@@ -2952,7 +2940,7 @@ impl Builder<'_> {
             let parent = completion.parent();
             let task=match parent {
                 Some((parent,component))=>completions[parent].task.task_projection(view::TaskProjection::Returned(component,None)),
-                None=>self.view_model.calls[call].arguments[&ValueIdentity::Register(completion.input()+formal_frame)].view_borrow(0),
+                None=>self.view_model.calls[call].arguments[&ValueIdentity::Register(completion.input())].view_borrow(0),
             };
             let result = completion.result;
             let (layout,task_components)=self.task_wait_output_layout(&result,&task,span)?;
@@ -2977,17 +2965,17 @@ impl Builder<'_> {
                 actual
             };
         }
+        let cleanup = if task_outputs.is_empty() && !result.owns_resources() {
+            None
+        } else {
+            Some(unsafe { self.world.call(self.task_completion_cleanup(&task_outputs, &result, span)).await }?)
+        };
+        let selector = if !task_outputs.iter().any(|output| output.location.guard.is_some()) {
+            None
+        } else {
+            Some(unsafe { self.world.call(self.task_selection(packet_components, &packed.regs, &result, &task_outputs, span)).await }?)
+        };
         packed.ty.arguments.push(work_output);
-        let cleanup = if drop_positions.is_empty() && drop_datasets.is_empty() && !result.owns_resources() {
-            None
-        } else {
-            Some(unsafe { self.world.call(self.task_completion_cleanup(&drop_positions, &drop_datasets, &selection, &result, span)).await }?)
-        };
-        let selector = if selection.is_empty() {
-            None
-        } else {
-            Some(unsafe { self.world.call(self.task_selection(&packed, &result, &selection, span)).await }?)
-        };
         let error_ty=Ty::task_start_error(source.ty.clone()).ok_or_else(||Diagnostic{
             source:self.scope.source().clone(),span,code:"B224",message:"任务错误载荷布局过大".into(),
         })?;
