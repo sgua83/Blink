@@ -1,9 +1,8 @@
 module bootstrap.tile_liveness;
 import codec.ir_dataflow;
 
-struct TilePhaseRow { usize begin; usize end; Span live_in; Span saved; };
+struct TilePhaseRow { Span code; Node step; Span live_in; Span saved; };
 
-// Rows are returned in instruction order. Each snapshot is transferred to its
-// phase consumer independently of the temporary table.
+// The phase table owns its snapshots and borrows the original code.
 extern "C" Span build_tile_phases(Span code, Host ir) on cpu requires nonzero(ir.inspect);
 extern "C" void release_tile_phase_rows(Span rows) on cpu;

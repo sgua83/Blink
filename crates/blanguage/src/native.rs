@@ -1044,12 +1044,12 @@ mod x64 {
     struct TileFacts<'a, 'code> {
         registers: &'a [Scalar],
         locals: &'a std::collections::BTreeMap<usize, Ty>,
-        phases: &'a [TilePhase<'code>],
+        phases: &'a TilePhases<'code>,
     }
 
     unsafe extern "C" fn tile_frame_live(context: *const std::ffi::c_void, phase: usize) -> Span {
         let facts = unsafe { &*context.cast::<TileFacts<'_, '_>>() };
-        Span::slice(&facts.phases[phase].live_in)
+        facts.phases.phase(phase).live_in
     }
 
     unsafe extern "C" fn tile_frame_scalar(context: *const std::ffi::c_void, key: PrivateSlot) -> Scalar {
@@ -1195,7 +1195,7 @@ mod x64 {
 
     #[repr(C)]
     struct MapEntrySource {
-        graph: MapRangeSlot,
+        graph: Slot,
         scalar: ColorLayout,
         strides: Span,
         written: Span,
@@ -1210,11 +1210,6 @@ mod x64 {
             Self { image: code.as_mut_ptr(), end: code.len() }
         }
     }
-
-    #[repr(C)]
-    struct TilePhaseView { code: Span, step: Node, live_in: Span, saved: Span }
-
-    type MapRangeSlot = *mut std::ffi::c_void;
 
     #[repr(C)]
     struct RangeBodyProduct {
@@ -1235,11 +1230,11 @@ mod x64 {
 
     #[repr(C)]
     struct MapRangeHost {
-        emitter: MapRangeSlot,
+        emitter: Slot,
         plan: *const std::ffi::c_void,
         frame: RangeFrameHost,
         scalar: ScalarHost,
-        phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhaseView,
+        phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhase,
     }
 
     const RANGE_FRAME_HOST: RangeFrameHost = RangeFrameHost {
@@ -1247,11 +1242,11 @@ mod x64 {
         publish: publish_range_frame,
     };
 
-    unsafe extern "C" fn reserve_range_frame(slot: MapRangeSlot, code_bytes: usize, operations: usize) -> FrameOutput {
+    unsafe extern "C" fn reserve_range_frame(slot: Slot, code_bytes: usize, operations: usize) -> FrameOutput {
         unsafe { &mut *slot.cast::<Emitter<'_>>() }.reserve_frame(code_bytes, operations)
     }
 
-    unsafe extern "C" fn publish_range_frame(slot: MapRangeSlot, entry: FrameEntry) {
+    unsafe extern "C" fn publish_range_frame(slot: Slot, entry: FrameEntry) {
         unsafe { (&mut *slot.cast::<Emitter<'_>>()).publish_frame(entry) };
     }
 
@@ -1265,15 +1260,8 @@ mod x64 {
         }
     }
 
-    unsafe extern "C" fn map_range_phase(plan: *const std::ffi::c_void, index: usize) -> TilePhaseView {
-        let phases = unsafe { &*plan.cast::<Vec<TilePhase<'_>>>() };
-        let phase = &phases[index];
-        TilePhaseView {
-            code: Span::slice(phase.code),
-            step: phase.step.map_or(Node::EMPTY, Node::instruction),
-            live_in: Span::slice(&phase.live_in),
-            saved: Span::slice(&phase.saved),
-        }
+    unsafe extern "C" fn map_range_phase(plan: *const c_void, index: usize) -> TilePhase {
+        unsafe { &*plan.cast::<TilePhases<'_>>() }.phase(index)
     }
 
     fn emit_map(
@@ -1285,7 +1273,7 @@ mod x64 {
         let tile_width = stage.tile_workgroup_width_for(&code);
         let tile_scope = tile_width.is_some();
         let workgroup = tile_width.unwrap_or(Stage::DEFAULT_WORKGROUP_WIDTH);
-        let phases = if tile_scope { TilePhase::from_code(&code) } else { Vec::new() };
+        let phases = if tile_scope { TilePhases::from_code(&code) } else { TilePhases::empty() };
         let mut live = PrivateSlots::default();
         let facts = TileFacts { registers: &registers, locals: &stage.locals, phases: &phases };
         let frame = NativeFrame::prepare(Span::slice(&code), Span::slice(&registers), dataflow::HOST,

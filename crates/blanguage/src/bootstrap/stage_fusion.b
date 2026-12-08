@@ -49,10 +49,9 @@ extern "C" u64 merge_bindings(address output, u64 left_count, BindingSpan right)
 }
 
 struct TilePlacement { i64 begin; i64 end; u64 first; u64 count; u64 width; u32 bytes; };
-struct TileBuffer { address data; u64 count; u64 capacity; };
 struct TileCell { u32 byte; u32 bytes; };
 struct TileCellRow { TileKey key; TileCell cell; u64 ordinal; };
-struct TilePlan { TileBuffer rows; TileBuffer members; Span cells; Span publication_phases; };
+struct TilePlan { ReadList rows; ReadList members; Span cells; Span publication_phases; };
 
 address tile_piece<T>(address data, u64 index) on cpu {
     return unsafe_address(address_bits(data) + index * size_of<T>());
@@ -108,15 +107,8 @@ extern "C" TileUsageResult collect_tile_usage(TileUsageInput input, TileUsageOut
     return TileUsageResult(storage, index);
 }
 
-void tile_push<T>(inout TileBuffer buffer, TileScratch bank, T value, TileLayoutHost host) on cpu
-    requires nonzero(host.reserve) {
-    if (buffer.count == buffer.capacity) {
-        u64 capacity = max(8u64, buffer.capacity * 2u64);
-        buffer.data = host.reserve(host.context, bank, capacity * (size_of<T>() / 8u64));
-        buffer.capacity = capacity;
-    }
-    unsafe_position<T>(tile_piece<T>(buffer.data, buffer.count)) = value;
-    buffer.count += 1u64;
+void tile_push<T>(inout ReadList rows, T value) on cpu {
+    unsafe_position<T>(append_read(rows,size_of<T>())) = value;
 }
 
 extern "C" bool tile_cell_before(address left, address right, address context) on cpu {
@@ -127,9 +119,9 @@ extern "C" bool tile_cell_before(address left, address right, address context) o
     return a.ordinal < b.ordinal;
 }
 
-Span tile_describe_cells(Span tiles, TileLayoutHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.reserve) {
-    TileBuffer cells = TileBuffer(address(), 0u64, 0u64);
+ReadList tile_describe_cells(Span tiles, TileLayoutHost host) on cpu
+    requires nonzero(host.ir.inspect) {
+    ReadList cells = ReadList(ReadStorage(address(),0u64),0u64);
     u64 index = 0u64;
     while (index < tiles.count) {
         View tile = host.ir.inspect(Node(span_item_at(tiles, index), N_TILE));
@@ -141,31 +133,32 @@ Span tile_describe_cells(Span tiles, TileLayoutHost host) on cpu
             u32 bytes = field.b == 8u64 ? 8 : 4;
             TileCellRow row = TileCellRow(
                 TileKey(origin.storage, origin.owner, low), TileCell(low, bytes), cells.count);
-            tile_push<TileCellRow>(cells, TileScratch::Cells, row, host);
+            tile_push<TileCellRow>(cells, row);
             if (bytes == 8) {
                 row.key.byte += 4;
                 row.ordinal = cells.count;
-                tile_push<TileCellRow>(cells, TileScratch::Cells, row, host);
+                tile_push<TileCellRow>(cells, row);
             }
             component += 1u64;
         }
         index += 1u64;
     }
     // Move the complete five-word record. The comparison reads the original key and ordinal.
-    sort_rows<array<u64,5>>(cells.data, cells.count, address(), c_function(tile_cell_before));
+    sort_rows<array<u64,5>>(cells.storage.data, cells.count, address(), c_function(tile_cell_before));
     // Overlapping tile views retain the latest description of the same key.
     u64 kept = 0u64;
     index = 0u64;
     while (index < cells.count) {
-        TileCellRow row = unsafe_position<TileCellRow>(tile_piece<TileCellRow>(cells.data, index));
+        TileCellRow row = unsafe_position<TileCellRow>(tile_piece<TileCellRow>(cells.storage.data, index));
         if (kept == 0u64 || tile_key_less(
-                unsafe_position<TileCellRow>(tile_piece<TileCellRow>(cells.data, kept - 1u64)).key, row.key)) {
+                unsafe_position<TileCellRow>(tile_piece<TileCellRow>(cells.storage.data, kept - 1u64)).key, row.key)) {
             kept += 1u64;
         }
-        unsafe_position<TileCellRow>(tile_piece<TileCellRow>(cells.data, kept - 1u64)) = row;
+        unsafe_position<TileCellRow>(tile_piece<TileCellRow>(cells.storage.data, kept - 1u64)) = row;
         index += 1u64;
     }
-    return Span(cells.data, kept, size_of<TileCellRow>());
+    cells.count=kept;
+    return cells;
 }
 
 TileCell tile_cell(Span cells, TileKey key) on cpu {
@@ -212,20 +205,18 @@ i64 tile_begin(TileKey key, Span publication_phases) on cpu {
     return phase;
 }
 
-void tile_make_row(inout TilePlan plan, u64 first, i64 end, bool wide, TileLayoutHost host) on cpu
-    requires nonzero(host.reserve) {
-    TileKey low = unsafe_position<TileKey>(tile_piece<TileKey>(plan.members.data, first));
-    TileKey high = unsafe_position<TileKey>(tile_piece<TileKey>(plan.members.data, plan.members.count - 1u64));
+void tile_make_row(inout TilePlan plan, u64 first, i64 end, bool wide) on cpu {
+    TileKey low = unsafe_position<TileKey>(tile_piece<TileKey>(plan.members.storage.data, first));
+    TileKey high = unsafe_position<TileKey>(tile_piece<TileKey>(plan.members.storage.data, plan.members.count - 1u64));
     u32 bytes = wide ? tile_cell(plan.cells, low).bytes : 4;
     u32 shift = bytes == 4 ? 2 : 3;
     u64 width = u64((high.byte - low.byte) >> shift) + 1u64;
     TilePlacement row = TilePlacement(tile_begin(low, plan.publication_phases), end, first, plan.members.count - first, width, bytes);
-    tile_push<TilePlacement>(plan.rows, TileScratch::Rows, row, host);
+    tile_push<TilePlacement>(plan.rows, row);
 }
 
 void tile_collect_group(inout TilePlan plan, TileGroup group, u32 bytes, address uses, u64 count,
-    bool wide, TileLayoutHost host) on cpu
-    requires nonzero(host.reserve) {
+    bool wide) on cpu {
     u64 first = plan.members.count;
     i64 end = -i64(1);
     u32 word = group.first;
@@ -236,23 +227,23 @@ void tile_collect_group(inout TilePlan plan, TileGroup group, u32 bytes, address
             key.byte = cell.byte;
             // A high word can only repeat the immediately preceding low word.
             if (plan.members.count == first || unsafe_position<TileKey>(
-                    tile_piece<TileKey>(plan.members.data, plan.members.count - 1u64)).byte != key.byte) {
-                tile_push<TileKey>(plan.members, TileScratch::Members, key, host);
+                    tile_piece<TileKey>(plan.members.storage.data, plan.members.count - 1u64)).byte != key.byte) {
+                tile_push<TileKey>(plan.members, key);
                 end = max(end, tile_take_use(uses, count, key));
             }
         }
         word += 1;
     }
-    if (plan.members.count != first) { tile_make_row(plan, first, end, wide, host); }
+    if (plan.members.count != first) { tile_make_row(plan, first, end, wide); }
 }
 
 extern "C" bool tile_row_before(address left, address right, address context) on cpu {
     TilePlan plan = unsafe_position<TilePlan>(context);
     TilePlacement a = unsafe_position<TilePlacement>(
-        tile_piece<TilePlacement>(plan.rows.data, unsafe_position<u64>(left)));
+        tile_piece<TilePlacement>(plan.rows.storage.data, unsafe_position<u64>(left)));
     TilePlacement b = unsafe_position<TilePlacement>(
-        tile_piece<TilePlacement>(plan.rows.data, unsafe_position<u64>(right)));
-    address members = plan.members.data;
+        tile_piece<TilePlacement>(plan.rows.storage.data, unsafe_position<u64>(right)));
+    address members = plan.members.storage.data;
     if (a.begin != b.begin) { return a.begin < b.begin; }
     u64 index = 0u64;
     while (index < min(a.count, b.count)) {
@@ -338,20 +329,24 @@ u64 tile_order_output(Span output, address order) on cpu {
 }
 
 TileLayoutResult tile_place_rows(TilePlan plan, bool wide, bool publish, TileLayoutHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.words) {
+    requires nonzero(host.words) {
     TileExtents capacity = TileExtents(0u64, 0u64);
     u64 index = 0u64;
     while (index < plan.rows.count) {
-        TilePlacement row = unsafe_position<TilePlacement>(tile_piece<TilePlacement>(plan.rows.data, index));
+        TilePlacement row = unsafe_position<TilePlacement>(tile_piece<TilePlacement>(plan.rows.storage.data, index));
         if (row.bytes == 4) { capacity.narrow += row.width; }
         else { capacity.wide += row.width; }
         index += 1u64;
     }
     u64 word_capacity = publish ? plan.members.count * (wide ? 2u64 : 1u64) : 0u64;
     // The order and narrow plane storage are dead before the final output permutation.
-    address order = host.reserve(host.context, TileScratch::Narrow, max(plan.rows.count + capacity.narrow, word_capacity));
+    ReadStorage narrow_order = ReadStorage(address(), 0u64);
+    reserve_reads(narrow_order, max(plan.rows.count + capacity.narrow, word_capacity), size_of<i64>(), 0);
+    address order = narrow_order.data;
     address narrow = tile_piece<i64>(order, plan.rows.count);
-    address large = host.reserve(host.context, TileScratch::Wide, capacity.wide);
+    ReadStorage wide_plane = ReadStorage(address(), 0u64);
+    reserve_reads(wide_plane, capacity.wide, size_of<i64>(), 0);
+    address large = wide_plane.data;
     Span output = Span(publish ? host.words(host.context, word_capacity) : address(), 0u64, size_of<TilePlacedWord>());
     index = 0u64;
     while (index < plan.rows.count) {
@@ -363,7 +358,7 @@ TileLayoutResult tile_place_rows(TilePlan plan, bool wide, bool publish, TileLay
     index = 0u64;
     while (index < plan.rows.count) {
         u64 ordinal = unsafe_position<u64>(tile_piece<u64>(order, index));
-        TilePlacement row = unsafe_position<TilePlacement>(tile_piece<TilePlacement>(plan.rows.data, ordinal));
+        TilePlacement row = unsafe_position<TilePlacement>(tile_piece<TilePlacement>(plan.rows.storage.data, ordinal));
         address plane = row.bytes == 4 ? narrow : large;
         u64 used = row.bytes == 4 ? placed.narrow : placed.wide;
         u64 slot = 0u64;
@@ -380,38 +375,38 @@ TileLayoutResult tile_place_rows(TilePlan plan, bool wide, bool publish, TileLay
         if (row.bytes == 4) { placed.narrow = max(used, next); }
         else { placed.wide = max(used, next); }
         if (publish) {
-            TileKey first = unsafe_position<TileKey>(tile_piece<TileKey>(plan.members.data, row.first));
+            TileKey first = unsafe_position<TileKey>(tile_piece<TileKey>(plan.members.storage.data, row.first));
             u32 shift = row.bytes == 4 ? 2 : 3;
             BuiltinScalar unit = row.bytes == 8 ? BuiltinScalar::U64 : BuiltinScalar::U32;
             u64 member = 0u64;
             while (member < row.count) {
-                TileKey key = unsafe_position<TileKey>(tile_piece<TileKey>(plan.members.data, row.first + member));
+                TileKey key = unsafe_position<TileKey>(tile_piece<TileKey>(plan.members.storage.data, row.first + member));
                 tile_publish_word(output, key, unit, slot + u64((key.byte - first.byte) >> shift), wide, plan.cells);
                 member += 1u64;
             }
         }
         index += 1u64;
     }
-    return TileLayoutResult(placed, publish ? tile_order_output(output, order) : 0u64);
+    u64 count = publish ? tile_order_output(output, order) : 0u64;
+    release_reads(wide_plane);
+    release_reads(narrow_order);
+    return TileLayoutResult(placed, count);
 }
 
 extern "C" TileLayoutResult place_tile(TileLayoutInput input, TileLayoutHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.reserve)
-    requires nonzero(host.words) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.words) {
     bool wide = input.wide != 0;
     u64 count = input.use_count;
-    Span cells = Span(address(), 0u64, 0u64);
-    if (wide) {
-        cells = tile_describe_cells(input.tiles, host);
-        count = tile_join_uses(input.uses, count, cells);
-    }
-    TileBuffer empty = TileBuffer(address(), 0u64, 0u64);
+    ReadList empty = ReadList(ReadStorage(address(),0u64),0u64);
+    ReadList cell_rows = wide ? tile_describe_cells(input.tiles,host) : empty;
+    Span cells = Span(cell_rows.storage.data,cell_rows.count,size_of<TileCellRow>());
+    if (wide) { count = tile_join_uses(input.uses,count,cells); }
     TilePlan plan = TilePlan(empty, empty, cells, input.publication_phases);
     u64 index = 0u64;
     while (index < input.groups.count) {
         TileGroup group = unsafe_position<TileGroup>(span_item_at(input.groups, index));
-        tile_collect_group(plan, group, 4, input.uses, count, wide, host);
-        if (wide) { tile_collect_group(plan, group, 8, input.uses, count, true, host); }
+        tile_collect_group(plan, group, 4, input.uses, count, wide);
+        if (wide) { tile_collect_group(plan, group, 8, input.uses, count, true); }
         index += 1u64;
     }
     index = 0u64;
@@ -419,12 +414,16 @@ extern "C" TileLayoutResult place_tile(TileLayoutInput input, TileLayoutHost hos
         TileUse item = unsafe_position<TileUse>(tile_piece<TileUse>(input.uses, index));
         if (item.end >= i64(0)) {
             u64 first = plan.members.count;
-            tile_push<TileKey>(plan.members, TileScratch::Members, item.key, host);
-            tile_make_row(plan, first, item.end, wide, host);
+            tile_push<TileKey>(plan.members, item.key);
+            tile_make_row(plan, first, item.end, wide);
         }
         index += 1u64;
     }
-    return tile_place_rows(plan, wide, input.publish != 0, host);
+    TileLayoutResult result = tile_place_rows(plan, wide, input.publish != 0, host);
+    release_reads(plan.rows.storage);
+    release_reads(plan.members.storage);
+    release_reads(cell_rows.storage);
+    return result;
 }
 
 

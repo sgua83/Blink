@@ -42,6 +42,12 @@ void order_phases(Span phases) on cpu {
     }
 }
 
+TilePhaseRow tile_phase_row(Span code,usize begin,usize end,Span live,Span saved) on cpu {
+    Span body=Span(node_at(code,begin,N_INSTRUCTION).data,end-begin,code.stride);
+    Node step=end<code.count ? node_at(code,end,N_INSTRUCTION) : Node(address(),0);
+    return TilePhaseRow(body,step,live,saved);
+}
+
 extern "C" Span build_tile_phases(Span code, Host ir) on cpu requires nonzero(ir.inspect) {
     PhaseRows phases = PhaseRows(Span(address(), 0u64, size_of<TilePhaseRow>()), 0u64);
     Span saved = Span(address(), 0u64, 0u64);
@@ -60,7 +66,7 @@ extern "C" Span build_tile_phases(Span code, Host ir) on cpu requires nonzero(ir
                 Span tail = Span(node_at(code,begin,N_INSTRUCTION).data, code.count - begin, code.stride);
                 private_before(tail,live,empty,empty,empty,empty,ir);
             }
-            push_phase(phases, TilePhaseRow(begin, end, private_snapshot(live), saved));
+            push_phase(phases, tile_phase_row(code,begin,end,private_snapshot(live),saved));
             // The step produces its own results after saving the other live slots.
             private_kill(value,live,ir);
             saved = private_snapshot(live);
@@ -71,7 +77,7 @@ extern "C" Span build_tile_phases(Span code, Host ir) on cpu requires nonzero(ir
         }
     }
     if (end != code.count) {
-        push_phase(phases, TilePhaseRow(0u64, end, private_snapshot(live), saved));
+        push_phase(phases, tile_phase_row(code,0u64,end,private_snapshot(live),saved));
     }
     private_slots_clear(live);
     order_phases(phases.rows);
@@ -79,5 +85,12 @@ extern "C" Span build_tile_phases(Span code, Host ir) on cpu requires nonzero(ir
 }
 
 extern "C" void release_tile_phase_rows(Span rows) on cpu {
+    usize index=0u64;
+    while(index<rows.count){
+        TilePhaseRow row=unsafe_position<TilePhaseRow>(node_at(rows,index,0).data);
+        release_private_snapshot(row.live_in);
+        release_private_snapshot(row.saved);
+        index+=1u64;
+    }
     if (rows.data != address()) { HeapFree(GetProcessHeap(), 0, rows.data); }
 }

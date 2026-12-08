@@ -3005,15 +3005,6 @@ extern "C" u32 tile_project(SignatureNode source,address context,TileProjectionH
  }
  return host.invalid(context,source.offset);
 }
-extern "C" void tile_words(u64 count,address context,cfn<u32,address,u64> get,cfn<void,address,u32> push) on cpu requires nonzero(get) requires nonzero(push) {
- u64 i=0u64;while(i<count){push(context,get(context,i));i+=1u64;}
-}
-extern "C" void tile_publication(u64 count,address context,cfn<TilePair,address,u64> get,cfn<void,address,TilePair> push) on cpu requires nonzero(get) requires nonzero(push) {
- u64 i=0u64;while(i<count){push(context,get(context,i));i+=1u64;}
-}
-extern "C" void tile_results(u64 count,address context,TileResultHost host) on cpu requires nonzero(host.get) requires nonzero(host.allocate) requires nonzero(host.push) {
- u64 i=0u64;while(i<count){TileComponent field=host.get(context,i);u64 reg=host.allocate(context,field.scalar);host.push(context,TilePair(field.word,reg));i+=1u64;}
-}
 extern "C" u32 tile_root(u32 function,u32 cooperative,u64 root,u64 depth) on cpu {return (function!=0?(cooperative!=0&&root==depth):depth==1u64)?1:0;}
 extern "C" u32 tile_barrier_allowed(u64 arguments,u32 root,u64 tiles) on cpu {return arguments==0u64&&root!=0&&tiles!=0u64?1:0;}
 extern "C" TileLowerStep tile_lower_step(LocalCursor cursor,TileLowerFacts facts) on cpu {

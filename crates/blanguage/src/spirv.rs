@@ -667,19 +667,18 @@ pub(crate) mod program {
 
     struct ShaderTilePhases<'stage> {
         stage: &'stage Stage,
-        phases: Vec<TilePhase<'stage>>,
+        phases: TilePhases<'stage>,
     }
 
     unsafe extern "C" fn load_tile_phases(context: *mut std::ffi::c_void) -> Span {
         let source = unsafe { &mut *context.cast::<ShaderTilePhases<'_>>() };
         source.phases = source.stage.tile_phases();
-        Span::slice(&source.phases)
+        source.phases.rows
     }
 
     unsafe extern "C" fn tile_phase(phases: *const std::ffi::c_void, index: usize) -> TilePhaseView {
-        let phase = unsafe { &*phases.cast::<TilePhase<'_>>().add(index) };
-        let step = phase.step.map_or(Node::EMPTY, Node::instruction);
-        TilePhaseView { code: Span::slice(phase.code), step, saved: Span::slice(&phase.saved) }
+        let phase = unsafe { &*phases.cast::<TilePhase>().add(index) };
+        TilePhaseView { code: phase.code, step: phase.step, saved: phase.saved }
     }
 
     #[repr(C)]
@@ -871,7 +870,7 @@ pub(crate) mod program {
             position_fetch: facts.ray_queries.position_fetch,
         };
         let mut declarations = FunctionStorage { declarations: locals, locals: locals.iter() };
-        let mut phases = ShaderTilePhases { stage, phases: Vec::new() };
+        let mut phases = ShaderTilePhases { stage, phases: TilePhases::empty() };
         let source = ShaderAssemblySource {
             locals: FunctionStorageHost {
                 context: std::ptr::from_mut(&mut declarations).cast(),
