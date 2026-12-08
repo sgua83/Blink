@@ -217,22 +217,9 @@ impl CompileCommandLine {
 }
 mod worker_protocol;
 fn attach_compiler_devices(compiler: blanguage::Compiler) -> std::io::Result<blanguage::Compiler> {
-    use blcompute::compiler_devices::{attach, configured_grants};
-    use std::io;
-
-    let Some(selection) = std::env::var_os("BLINK_BOOTSTRAP_GPUS") else {
-        return Ok(compiler);
-    };
-    let selection = selection.to_str().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Vulkan adapter list is not UTF-8")
-    })?;
-    let grants = configured_grants(selection)?;
-    let executable = std::env::current_exe()?;
-    let root = executable.parent().and_then(Path::parent)
-        .ok_or_else(|| io::Error::other("Blink 工具缺少安装根"))?;
-    let descriptor = root.join("Plugins/compiler/BConditionEval/plugin.blplugin");
-    let image = unsafe { blcompute::gpu_plugin::load(&descriptor, "raw_required::evaluate") }?;
-    unsafe { attach(compiler, grants, image) }
+    let root = std::env::current_exe()?.parent().and_then(Path::parent)
+        .ok_or_else(|| std::io::Error::other("Blink 工具缺少安装根"))?.to_path_buf();
+    unsafe { blcompute::compiler_devices::attach_default(compiler, &root.join("Plugins/compiler/BConditionEval/plugin.blplugin")) }
 }
 
 fn main() -> ExitCode {

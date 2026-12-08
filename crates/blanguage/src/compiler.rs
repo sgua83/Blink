@@ -211,28 +211,6 @@ mod graph_replies {
         pub outputs: Vec<u32>,
     }
 
-    impl GraphWork {
-        #[doc(hidden)]
-        pub fn reserved_bytes(&self) -> u64 {
-            let input_words = self
-                .inputs
-                .iter()
-                .map(|(_, words)| words.len() as u64)
-                .sum::<u64>();
-            let layout_words =
-                7 * self.plans.len() as u64 + 2 * (self.layers.len() + self.jobs.len()) as u64;
-            let [_, work, arena, readback] = self.capacity.map(u64::from);
-            // Device results and their transfer storage belong to the current layer.
-            let export_rows = readback + self.outputs.len() as u64;
-            8 * (input_words + layout_words)
-                + 4 * work
-                + 32 * arena
-                + 56 * export_rows
-                + 44 * u64::from(self.widest)
-                + 24
-        }
-    }
-
     #[doc(hidden)]
     #[derive(Clone)]
     pub enum GraphAnswer {

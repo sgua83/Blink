@@ -4,7 +4,7 @@ use crate::{
 };
 use blanguage::{ExecutableProgram, spirv::ProgramImage};
 use blanguage::compiler::{GraphAnswer, GraphReply, GraphResult, GraphWork};
-use std::{ffi::c_void, io, num::NonZeroU32, ptr::NonNull, slice, sync::Arc, thread, time::Instant};
+use std::{ffi::c_void, io, num::NonZeroU32, path::Path, ptr::NonNull, slice, sync::Arc, thread, time::Instant};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -365,54 +365,55 @@ struct RawGrants {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.device_grants::parse_device_grants"]
-    fn parse_device_grants(text: *const u8, length: usize) -> RawGrants;
+    #[link_name = "bootstrap.device_grants::device_grant_mode"]
+    fn device_grant_mode() -> u32;
+    #[link_name = "bootstrap.device_grants::resolve_device_grants"]
+    fn resolve_device_grants(text: *const u8, length: usize, explicit: u32, uuids: *const [u8; 16], uuid_count: u64) -> RawGrants;
     #[link_name = "bootstrap.device_grants::release_device_grants"]
     fn release_device_grants(grants: *mut RawGrant);
 }
 
 impl Drop for RawGrants {
     fn drop(&mut self) {
-        if !self.grants.is_null() {
-            unsafe { release_device_grants(self.grants) };
-        }
+        if !self.grants.is_null() { unsafe { release_device_grants(self.grants) }; }
     }
+}
+
+fn local_uuids() -> io::Result<Vec<[u8; 16]>> {
+    Instance::new().map_err(io::Error::other)?.physical_devices().map_err(io::Error::other)?
+        .iter().map(crate::vulkan::PhysicalDevice::device_uuid).collect::<Result<Vec<_>>>().map_err(io::Error::other)
+}
+
+fn decode_grants(text: Option<&str>, devices: &[[u8; 16]]) -> io::Result<Vec<Grant>> {
+    let (ptr, len, explicit) = text.map_or((std::ptr::null(), 0, 0), |s| (s.as_ptr(), s.len(), 1));
+    let raw = unsafe { resolve_device_grants(ptr, len, explicit, devices.as_ptr(), devices.len() as u64) };
+    let (kind, msg) = match raw.error {
+        0 => return Ok(unsafe { slice::from_raw_parts(raw.grants, raw.count) }.iter().map(|g| Grant {
+            adapter: g.uuid, steps: NonZeroU32::new(g.steps),
+            bytes: (g.byte_limit != 0).then_some(g.bytes), lanes: NonZeroU32::new(g.lanes).unwrap(),
+        }).collect()),
+        1 => (io::ErrorKind::InvalidInput, "GPU grant requires adapter[:steps[:bytes[:lanes]]]"),
+        3 => (io::ErrorKind::InvalidInput, "Vulkan adapter list is not UTF-8"),
+        4 => (io::ErrorKind::Other, "requested Vulkan adapter is absent"),
+        5 => (io::ErrorKind::InvalidInput, "同一物理设备只能授权一次"),
+        _ => (io::ErrorKind::InvalidInput, "Vulkan adapter needs a local index or a 32-digit UUID"),
+    };
+    Err(io::Error::new(kind, msg))
 }
 
 #[doc(hidden)]
 pub fn configured_grants(selection: &str) -> io::Result<Vec<Grant>> {
-    let raw = unsafe { parse_device_grants(selection.as_ptr(), selection.len()) };
-    let message = match raw.error {
-        0 => None,
-        1 => Some("GPU grant requires adapter[:steps[:bytes[:lanes]]]"),
-        _ => Some("Vulkan adapter needs a local index or a 32-digit UUID"),
-    };
-    if let Some(message) = message {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
-    }
-    let grants = unsafe { slice::from_raw_parts(raw.grants, raw.count) };
-    let inventory = if grants.iter().any(|grant| grant.by_index != 0) {
-        Some(crate::vulkan::Instance::new().map_err(io::Error::other)?
-            .physical_devices().map_err(io::Error::other)?
-            .iter().map(|adapter| adapter.device_uuid())
-            .collect::<Result<Vec<_>>>().map_err(io::Error::other)?)
-    } else {
-        None
-    };
-    grants.iter().map(|grant| {
-        let adapter = if grant.by_index == 0 {
-            grant.uuid
-        } else {
-            *inventory.as_ref().and_then(|devices| devices.get(grant.index as usize))
-                .ok_or_else(|| io::Error::other("requested Vulkan adapter is absent"))?
-        };
-        Ok(Grant {
-            adapter,
-            steps: NonZeroU32::new(grant.steps),
-            bytes: (grant.byte_limit != 0).then_some(grant.bytes),
-            lanes: NonZeroU32::new(grant.lanes).unwrap(),
-        })
-    }).collect()
+    decode_grants(Some(selection), &local_uuids().unwrap_or_default())
+}
+
+#[doc(hidden)]
+pub unsafe fn attach_default(compiler: blanguage::Compiler, descriptor: &Path) -> io::Result<blanguage::Compiler> {
+    let mode = unsafe { device_grant_mode() };
+    if mode == 1 || (mode == 0 && !descriptor.is_file()) { return Ok(compiler); }
+    let devices = match local_uuids() { Ok(d) => d, Err(_) if mode == 0 => return Ok(compiler), Err(e) => return Err(e) };
+    let grants = decode_grants(None, &devices)?;
+    if grants.is_empty() { return Ok(compiler); }
+    unsafe { attach(compiler, grants, crate::gpu_plugin::load(descriptor, "raw_required::evaluate")?) }
 }
 
 #[derive(Clone, Copy)]
@@ -626,17 +627,8 @@ pub unsafe fn attach(
     mut grants: Vec<Grant>,
     image: Image,
 ) -> io::Result<blanguage::Compiler> {
-    let mut devices = std::collections::BTreeSet::new();
-    if grants.iter().any(|grant| !devices.insert(grant.adapter)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "同一物理设备只能授权一次",
-        ));
-    }
     grants.retain(|grant| grant.bytes != Some(0));
-    if grants.is_empty() {
-        return Ok(compiler);
-    }
+    if grants.is_empty() { return Ok(compiler); }
 
     let solver = Arc::new(image);
     let pool = Arc::new(Pool::new(&grants));
