@@ -65,14 +65,9 @@ extern "C" i32 order_identity(address left, address right) on cpu {
     u32 a = unsafe_position<u32>(left);
     u32 b = unsafe_position<u32>(right);
     if (a != b) { return a < b ? -i32(1) : i32(1); }
+    if (a == u32(IdentityKind::TileLength)) { return i32(0); }
     u64 lb = address_bits(left);
     u64 rb = address_bits(right);
-    if (a == u32(IdentityKind::Register)) {
-        u64 x = unsafe_position<u64>(unsafe_address(lb + 8u64));
-        u64 y = unsafe_position<u64>(unsafe_address(rb + 8u64));
-        return x == y ? i32(0) : (x < y ? -i32(1) : i32(1));
-    }
-    if (a == u32(IdentityKind::TileLength)) { return i32(0); }
     if (a == u32(IdentityKind::TaskWorkCompletion)) {
         u32 x0 = unsafe_position<u32>(unsafe_address(lb + 4u64));
         u32 y0 = unsafe_position<u32>(unsafe_address(rb + 4u64));
@@ -81,16 +76,15 @@ extern "C" i32 order_identity(address left, address right) on cpu {
         u32 y1 = unsafe_position<u32>(unsafe_address(rb + 8u64));
         return x1 == y1 ? i32(0) : (x1 < y1 ? -i32(1) : i32(1));
     }
+    u64 count = identity_words(a);
     u64 x1 = unsafe_position<u64>(unsafe_address(lb + 8u64));
     u64 y1 = unsafe_position<u64>(unsafe_address(rb + 8u64));
     if (x1 != y1) { return x1 < y1 ? -i32(1) : i32(1); }
-    // Tags with >= 2 payload words: ParameterContent(3), ResourceParameter(4),
-    // ElementParent(7), DatasetContent(9), MemoryValue(10), LoopValue(11), TaskCompletion(13).
-    if (a >= 16 || ((11928 >> a) & 1) == 0) { return i32(0); }
+    if (count < 2u64) { return i32(0); }
     u64 x2 = unsafe_position<u64>(unsafe_address(lb + 16u64));
     u64 y2 = unsafe_position<u64>(unsafe_address(rb + 16u64));
     if (x2 != y2) { return x2 < y2 ? -i32(1) : i32(1); }
-    if (a != u32(IdentityKind::DatasetContent)) { return i32(0); }
+    if (count < 3u64) { return i32(0); }
     u64 x3 = unsafe_position<u64>(unsafe_address(lb + 24u64));
     u64 y3 = unsafe_position<u64>(unsafe_address(rb + 24u64));
     return x3 == y3 ? i32(0) : (x3 < y3 ? -i32(1) : i32(1));

@@ -41,3 +41,10 @@ void ordered_tree_grow(address owner,OrderedTree tree,u64 bytes,u64 required) on
 u64 ordered_tree_erase_index(address owner,u64 stride,u64 erased) on cpu;
 struct LinkedTree { u64 root; u64 height; };
 LinkedTree ordered_tree_link_sorted(address records,u64 stride,u64 first,u64 count,u64 parent) on cpu;
+
+struct HashSlot { u64 key; u64 value; };
+struct HashTable { address entries; u64 count; u64 capacity; };
+void hash_table_grow(address owner,bool hashed) on cpu;
+u64 hash_table_find(address owner,u64 key) on cpu;
+u64 hash_table_bind(address owner,u64 key,u64 value) on cpu;
+void hash_table_drop(address owner) on cpu;

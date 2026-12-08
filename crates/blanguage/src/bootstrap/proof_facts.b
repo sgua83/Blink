@@ -37,64 +37,11 @@ address payload<const DOMAIN:u32 in {0,1,2}>(address records, u64 index) on cpu 
 }
 
 u64 extreme<const DOMAIN:u32 in {0,1,2}>(address records,u64 start,bool reverse) on cpu {
-    u64 current = start;
-    if (current == 0u64) { return 0u64; }
-    u64 base = address_bits(records);
-    u64 stride = tree_stride<DOMAIN>();
-    if (reverse) {
-        while (true) {
-            u64 next = unsafe_position<OrderedNode>(unsafe_address(base + (current - 1u64) * stride)).right;
-            if (next == 0u64) { return current; }
-            current = next;
-        }
-    }
-    while (true) {
-        u64 next = unsafe_position<OrderedNode>(unsafe_address(base + (current - 1u64) * stride)).left;
-        if (next == 0u64) { return current; }
-        current = next;
-    }
+    return ordered_tree_extremum(records,tree_stride<DOMAIN>(),start,reverse);
 }
 
 u64 neighbor<const DOMAIN:u32 in {0,1,2}>(address records,u64 start,bool reverse) on cpu {
-    u64 base = address_bits(records);
-    u64 stride = tree_stride<DOMAIN>();
-    OrderedNode first = unsafe_position<OrderedNode>(unsafe_address(base + (start - 1u64) * stride));
-    if (reverse) {
-        u64 current = first.left;
-        if (current != 0u64) {
-            while (true) {
-                u64 next = unsafe_position<OrderedNode>(unsafe_address(base + (current - 1u64) * stride)).right;
-                if (next == 0u64) { return current; }
-                current = next;
-            }
-        }
-        u64 child = start;
-        u64 parent = first.parent;
-        while (parent != 0u64) {
-            OrderedNode row = unsafe_position<OrderedNode>(unsafe_address(base + (parent - 1u64) * stride));
-            if (row.right == child) { return parent; }
-            child = parent;
-            parent = row.parent;
-        }
-        return 0u64;
-    }
-    u64 current = first.right;
-    if (current != 0u64) {
-        while (true) {
-            u64 next = unsafe_position<OrderedNode>(unsafe_address(base + (current - 1u64) * stride)).left;
-            if (next == 0u64) { return current; }
-            current = next;
-        }
-    }
-    u64 child = start;
-    u64 parent = first.parent;
-    while (parent != 0u64) {
-        OrderedNode row = unsafe_position<OrderedNode>(unsafe_address(base + (parent - 1u64) * stride));
-        if (row.left == child) { return parent; }
-        child = parent;
-        parent = row.parent;
-    }
-    return 0u64;
+    return ordered_tree_neighbor(records,tree_stride<DOMAIN>(),start,reverse);
 }
 
 struct Search { u64 exact; u64 parent; i32 order; };
@@ -497,23 +444,6 @@ void collect_drain_cursor(OrderedTree src,FactCursor cur,address output) on cpu 
     }
 }
 
-void collect_sparse_probe(OrderedTree small,FactCursor cur,OrderedTree big,FactCursor big_cur,bool keep_match,address output) on cpu {
-    fact_tree_reserve(output,unsafe_position<OrderedTree>(output).count + small.count);
-    bool has_big = big_cur.front != 0u64 && big.root != 0u64;
-    address lo = has_big ? payload<0>(big.records,big_cur.front) : address();
-    address hi = has_big ? payload<0>(big.records,big_cur.back) : address();
-    FactCursor x = cur;
-    while (x.front != 0u64) {
-        address k = payload<0>(small.records,x.front);
-        bool found = has_big
-            && order_fact<0>(k,lo) >= 0
-            && order_fact<0>(k,hi) <= 0
-            && locate<0,0>(big.records,big.root,k).exact != 0u64;
-        if (found == keep_match) { fact_tree_append_reserved(output,k); }
-        x = advance<0>(small.records,x,false);
-    }
-}
-
 void collect_merge_linear(OrderedTree a,OrderedTree b,FactCursor left_cur,FactCursor right_cur,u32 operation,address output) on cpu {
     FactCursor x = left_cur;
     FactCursor y = right_cur;
@@ -539,17 +469,7 @@ extern "C" void fact_tree_collect_merge(address left,address right,address curso
     FactCursor y = unsafe_position<FactCursor>(right_cursor);
     unsafe_position<FactCursor>(cursors) = FactCursor(0u64,0u64);
     unsafe_position<FactCursor>(right_cursor) = FactCursor(0u64,0u64);
-    bool sparse_ab = operation != 0 && a.count <= (b.count >> 3u64);
-    bool sparse_ba = operation == 1 && !sparse_ab && b.count <= (a.count >> 3u64);
-    if (sparse_ab || sparse_ba) {
-        OrderedTree small = sparse_ba ? b : a;
-        OrderedTree big = sparse_ba ? a : b;
-        FactCursor sc = sparse_ba ? y : x;
-        FactCursor bc = sparse_ba ? x : y;
-        collect_sparse_probe(small,sc,big,bc,operation == 1,output);
-    } else {
-        collect_merge_linear(a,b,x,y,operation,output);
-    }
+    collect_merge_linear(a,b,x,y,operation,output);
     fact_tree_finish_sorted(output);
 }
 

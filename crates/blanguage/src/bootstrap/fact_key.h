@@ -19,6 +19,7 @@ struct FactView { u32 present; FactKind kind; address first; address second; add
 struct FactKey { array<u64,18> words; };
 struct IndexDomainKey { array<u64,13> words; };
 
+u64 identity_words(u32 tag) on cpu;
 extern "C" i32 order_identity(address left, address right) on cpu;
 extern "C" i32 order_domain(address left, address right) on cpu;
 extern "C" address rename_index_domain(address source,address output,address context,cfn<address,address,address> lookup) on cpu

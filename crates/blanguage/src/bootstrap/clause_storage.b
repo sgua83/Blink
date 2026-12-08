@@ -86,10 +86,6 @@ extern "C" void clause_retain(address payload) on cpu {
     retain_count(strong_at(payload));
 }
 
-u64 clause_strong_count(address payload) on cpu {
-    return atomic_load(unsafe_position<atomic<u64>>(strong_at(payload)), acquire);
-}
-
 extern "C" void clause_retain_identity(address payload) on cpu {
     retain_count(identities_at(payload));
 }
@@ -360,8 +356,6 @@ struct RequiredCacheRoot {
     RequiredResult empty_result;
     OrderedTree environments;
 };
-struct RequiredRootSlot { u64 key; u64 index_plus_one; };
-struct RequiredRootHash { address entries; u64 capacity; };
 struct RequiredCacheEntry {
     OrderedTree environment;
     u64 possible;
@@ -399,39 +393,6 @@ void clear_empty_required_result(address root) on cpu {
     }
 }
 
-address required_root_hash_slot(RequiredRootHash table,u64 key) on cpu {
-    u64 hash = key ^ (key >> 33u64);
-    hash = hash * 0xff51afd7ed558ccdu64;
-    hash = hash ^ (hash >> 33u64);
-    u64 mask = table.capacity - 1u64;
-    u64 at = hash & mask;
-    while (true) {
-        address slot = unsafe_address(address_bits(table.entries) + at * size_of<RequiredRootSlot>());
-        RequiredRootSlot val = unsafe_position<RequiredRootSlot>(slot);
-        if (val.index_plus_one == 0u64 || val.key == key) { return slot; }
-        at = (at + 1u64) & mask;
-    }
-}
-
-void grow_required_root_hash(address hash_owner) on cpu {
-    RequiredRootHash table = unsafe_position<RequiredRootHash>(hash_owner);
-    u64 capacity = table.capacity == 0u64 ? 32u64 : table.capacity * 2u64;
-    handle heap = GetProcessHeap();
-    address entries = HeapAlloc(heap, 8, capacity * size_of<RequiredRootSlot>());
-    if (entries == address()) { abort(); }
-    RequiredRootHash grown = RequiredRootHash(entries, capacity);
-    u64 i = 0u64;
-    while (i < table.capacity) {
-        RequiredRootSlot item = unsafe_position<RequiredRootSlot>(unsafe_address(address_bits(table.entries) + i * size_of<RequiredRootSlot>()));
-        if (item.index_plus_one != 0u64) {
-            unsafe_position<RequiredRootSlot>(required_root_hash_slot(grown, item.key)) = item;
-        }
-        i += 1u64;
-    }
-    if (table.entries != address()) { HeapFree(heap, 0, table.entries); }
-    unsafe_position<RequiredRootHash>(hash_owner) = grown;
-}
-
 address required_root_row(address records,u64 zero_based) on cpu {
     return unsafe_address(address_bits(records) + zero_based * size_of<RequiredCacheRoot>());
 }
@@ -441,25 +402,15 @@ address required_cache_root(address cache,address source,bool insert) on cpu {
     u64 key = address_bits(source);
     if (state.root == 0u64) {
         if (!insert) { return address(); }
-        address h = HeapAlloc(GetProcessHeap(), 8, size_of<RequiredRootHash>());
+        address h = HeapAlloc(GetProcessHeap(), 8, size_of<HashTable>());
         if (h == address()) { abort(); }
         state.root = address_bits(h);
         unsafe_position<OrderedTree>(cache).root = state.root;
     }
     address hash_owner = unsafe_address(state.root);
-    RequiredRootHash table = unsafe_position<RequiredRootHash>(hash_owner);
-    if (!insert) {
-        if (table.capacity == 0u64) { return address(); }
-        u64 idx = unsafe_position<RequiredRootSlot>(required_root_hash_slot(table, key)).index_plus_one;
-        return idx == 0u64 ? address() : required_root_row(state.records, idx - 1u64);
-    }
-    if (state.count * 2u64 >= table.capacity) {
-        grow_required_root_hash(hash_owner);
-        table = unsafe_position<RequiredRootHash>(hash_owner);
-    }
-    address slot = required_root_hash_slot(table, key);
-    u64 existing = unsafe_position<RequiredRootSlot>(slot).index_plus_one;
+    u64 existing = hash_table_find(hash_owner, key);
     if (existing != 0u64) { return required_root_row(state.records, existing - 1u64); }
+    if (!insert) { return address(); }
 
     if (state.count == state.capacity) {
         u64 new_cap = state.capacity == 0u64 ? 16u64 : state.capacity * 2u64;
@@ -479,29 +430,8 @@ address required_cache_root(address cache,address source,bool insert) on cpu {
     unsafe_position<RequiredCacheRoot>(root) = RequiredCacheRoot(source, 0u64, empty_required_result(),
         OrderedTree(address(), 0u64, 0u64, 0u64));
     unsafe_position<OrderedTree>(cache).count = state.count + 1u64;
-    unsafe_position<RequiredRootSlot>(slot) = RequiredRootSlot(key, state.count + 1u64);
+    hash_table_bind(hash_owner, key, state.count + 1u64);
     return root;
-}
-
-RequiredCachePeek required_cache_peek_empty(address cache,address source) on cpu {
-    let root = required_cache_root(cache, source, false);
-    if (root == address()) { return RequiredCachePeek(RequiredCacheHit::Miss, address()); }
-    u64 state = unsafe_position<RequiredCacheRoot>(root).empty_state;
-    if (state == 0u64) { return RequiredCachePeek(RequiredCacheHit::Miss, address()); }
-    if (state == 3u64) {
-        unsafe_position<RequiredCacheRoot>(root).empty_state = 0u64;
-        return RequiredCachePeek(RequiredCacheHit::Miss, address());
-    }
-    if (state == 1u64) { return RequiredCachePeek(RequiredCacheHit::Impossible, address()); }
-    return RequiredCachePeek(RequiredCacheHit::Possible,
-        address_of(unsafe_position<RequiredCacheRoot>(root).empty_result));
-}
-
-void required_cache_mark_possible_empty(address cache,address source) on cpu {
-    let root = required_cache_root(cache, source, true);
-    if (unsafe_position<RequiredCacheRoot>(root).empty_state == 0u64) {
-        unsafe_position<RequiredCacheRoot>(root).empty_state = 3u64;
-    }
 }
 
 extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,address environment,address output) on cpu {
@@ -511,9 +441,6 @@ extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,a
         u64 state = unsafe_position<RequiredCacheRoot>(root).empty_state;
         if (state == 0u64) { return RequiredCacheHit::Miss; }
         if (state == 1u64) { return RequiredCacheHit::Impossible; }
-        if (state == 3u64) {
-            return output == address() ? RequiredCacheHit::Possible : RequiredCacheHit::Miss;
-        }
         if (output != address()) {
             copy_required_result(address_of(unsafe_position<RequiredCacheRoot>(root).empty_result), output);
         }
@@ -596,178 +523,10 @@ extern "C" void required_cache_clear(address cache) on cpu {
     if (state.records != address()) { HeapFree(heap, 0, state.records); }
     if (state.root != 0u64) {
         address hash_owner = unsafe_address(state.root);
-        address entries = unsafe_position<RequiredRootHash>(hash_owner).entries;
-        if (entries != address()) { HeapFree(heap, 0, entries); }
+        hash_table_drop(hash_owner);
         HeapFree(heap, 0, hash_owner);
     }
     unsafe_position<OrderedTree>(cache) = OrderedTree(address(), 0u64, 0u64, 0u64);
-}
-
-struct ConjunctionStep { u32 status; OrderedTree facts; };
-
-// Ensure (slot, empty_env) is cached in `cache`, returning its cached RequiredResult pointer or address() if impossible.
-address ensure_cached_empty(address cache,address slot,cfn<u32,address,address,address,address> evaluate) on cpu
-    requires nonzero(evaluate) {
-    let payload=unsafe_position<address>(slot);
-    let hit=required_cache_peek_empty(cache,payload);
-    if (hit.hit==RequiredCacheHit::Impossible) { return address(); }
-    if (hit.hit==RequiredCacheHit::Possible) { return hit.result; }
-    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
-    let ok=evaluate(cache,slot,address_of(empty),address());
-    if (ok==0) { return address(); }
-    let after=required_cache_peek_empty(cache,payload);
-    return after.hit==RequiredCacheHit::Possible ? after.result : address();
-}
-
-// Merge two fact trees into a new OrderedTree and return Impossible if directly contradictory.
-ConjunctionStep merge_conjunction_env(address left,address right) on cpu {
-    OrderedTree env=OrderedTree(address(),0u64,0u64,0u64);
-    array<FactCursor,2> cursors=array<FactCursor,2>(fact_tree_cursor(left),fact_tree_cursor(right));
-    fact_tree_collect_merge(left,right,address_of(cursors[0]),0,address_of(env));
-    if (contradictory_facts(address_of(env))!=0) {
-        fact_tree_clear(address_of(env));
-        return ConjunctionStep(0,OrderedTree(address(),0u64,0u64,0u64));
-    }
-    return ConjunctionStep(1,env);
-}
-
-// Single-shot possibility check for a non-Facts side under a merged environment.
-u32 check_side_under_env(address cache,address slot,OrderedTree env,cfn<u32,address,address,address,address> evaluate) on cpu
-    requires nonzero(evaluate) {
-    OrderedTree local_env=env;
-    u32 ok=evaluate(cache,slot,address_of(local_env),address());
-    fact_tree_clear(address_of(local_env));
-    return ok;
-}
-
-// Refine a non-Facts side under a merged environment.
-// Returns status: 0=impossible, 1=unchanged (fixed point reached for this side), 2=grew.
-ConjunctionStep refine_conjunction_side(address cache,address slot,OrderedTree env,
-    cfn<u32,address,address,address,address> evaluate) on cpu requires nonzero(evaluate) {
-    OrderedTree local_env=env;
-    u64 prev_count=local_env.count;
-    RequiredResult out=empty_required_result();
-    u32 ok=evaluate(cache,slot,address_of(local_env),address_of(out));
-    fact_tree_clear(address_of(local_env));
-    fact_tree_clear(address_of(out.roots));
-    if (ok==0) {
-        fact_tree_clear(address_of(out.facts));
-        return ConjunctionStep(0,OrderedTree(address(),0u64,0u64,0u64));
-    }
-    u32 status=out.facts.count>prev_count ? 2 : 1;
-    return ConjunctionStep(status,out.facts);
-}
-
-// Alternating fixed-point loop for Both(left, right) when neither side is Facts-only.
-// By Bekic's / Tarski's theorem, lfp(X -> close(X U eval(L,X) U eval(R,X))) equals
-// alternating lfp(L, X) and lfp(R, X) starting from lfp(L, {}) U lfp(R, {}).
-u32 conjunction_refine_loop(address cache,address left_slot,address right_slot,OrderedTree env,bool start_right,
-    cfn<u32,address,address,address,address> evaluate) on cpu requires nonzero(evaluate) {
-    OrderedTree current=env;
-    bool next_right=start_right;
-    bool other_fixed=start_right;
-    while (true) {
-        address target=next_right ? right_slot : left_slot;
-        ConjunctionStep step=refine_conjunction_side(cache,target,current,evaluate);
-        if (step.status==0) { return 0; }
-        current=step.facts;
-        if (step.status==1 && other_fixed) {
-            fact_tree_clear(address_of(current));
-            return 1;
-        }
-        other_fixed=true;
-        next_right=!next_right;
-    }
-}
-
-// Exact pure-B conjunction decomposition for Both/Branch clauses under empty environment.
-// Evaluates and caches children independently under empty env, then resolves their conjunction
-// without numbering the full combined Both DAG unless both sides are Facts.
-// Returns 0=impossible, 1=possible, 2=fallback to full evaluate.
-u32 conjunction_possible(address cache,address left_slot,address right_slot,
-    cfn<u32,address,address,address,address> evaluate) on cpu requires nonzero(evaluate) {
-    SourceNode ln=clause_source(left_slot);
-    SourceNode rn=clause_source(right_slot);
-    if (ln.kind==0 || rn.kind==0) { return 0; }
-    let left_facts_only=ln.kind==1;
-    let right_facts_only=rn.kind==1;
-    if (left_facts_only && right_facts_only) { return 2; }
-
-    if (!left_facts_only) {
-        let l_res=ensure_cached_empty(cache,left_slot,evaluate);
-        if (l_res==address()) { return 0; }
-    }
-    address r_facts=right_facts_only ? rn.left : address();
-    if (!right_facts_only) {
-        let r_res=ensure_cached_empty(cache,right_slot,evaluate);
-        if (r_res==address()) { return 0; }
-        r_facts=address_of(unsafe_position<RequiredResult>(r_res).facts);
-    }
-    // Re-resolve left_slot after right_slot evaluation in case cache.records reallocated.
-    address l_facts=left_facts_only ? ln.left : address();
-    if (!left_facts_only) {
-        let l_hit=required_cache_peek_empty(cache,unsafe_position<address>(left_slot));
-        if (l_hit.hit!=RequiredCacheHit::Possible) { return 0; }
-        l_facts=address_of(unsafe_position<RequiredResult>(l_hit.result).facts);
-    }
-
-    u64 l_count=unsafe_position<OrderedTree>(l_facts).count;
-    u64 r_count=unsafe_position<OrderedTree>(r_facts).count;
-    if (left_facts_only && l_count==0u64) { return 1; }
-    if (right_facts_only && r_count==0u64) { return 1; }
-    if (!left_facts_only && right_facts_only && fact_tree_relation(r_facts,l_facts,1)!=0) { return 1; }
-    if (!right_facts_only && left_facts_only && fact_tree_relation(l_facts,r_facts,1)!=0) { return 1; }
-    if (!left_facts_only && !right_facts_only && l_count==r_count && fact_tree_relation(l_facts,r_facts,1)!=0) {
-        return 1;
-    }
-
-    ConjunctionStep merged=merge_conjunction_env(l_facts,r_facts);
-    if (merged.status==0) { return 0; }
-
-    // If one side is Facts-only, one single closure of the non-Facts side under (l_facts U r_facts) is exact.
-    if (left_facts_only) {
-        return check_side_under_env(cache,right_slot,merged.facts,evaluate);
-    }
-    if (right_facts_only) {
-        return check_side_under_env(cache,left_slot,merged.facts,evaluate);
-    }
-
-    // Both sides are non-Facts: if merged.count == l_count, merged == l_facts is already a fixed point of left!
-    bool start_right=merged.facts.count==l_count;
-    return conjunction_refine_loop(cache,left_slot,right_slot,merged.facts,start_right,evaluate);
-}
-
-extern "C" u32 clause_possible_conjunction(address cache,address source_slot,address environment,u32 shared,
-    cfn<u32,address,address,address,address> evaluate) on cpu requires nonzero(evaluate) {
-    if (cache==address()) {
-        return evaluate(address(),source_slot,environment,address());
-    }
-    let payload=unsafe_position<address>(source_slot);
-    let cache_self=shared!=0;
-    if (cache_self) {
-        let hit=required_cache_lookup(cache,payload,environment,address());
-        if (hit!=RequiredCacheHit::Miss) {
-            return hit==RequiredCacheHit::Possible ? 1 : 0;
-        }
-    }
-    if (unsafe_position<OrderedTree>(environment).count==0u64) {
-        SourceNode node=clause_source(source_slot);
-        if (node.kind==2 || node.kind==4) {
-            address right_slot=node.kind==4 && node.truth==0 ? node.no : node.right;
-            let quick=conjunction_possible(cache,node.left,right_slot,evaluate);
-            if (quick!=2) {
-                if (cache_self) {
-                    if (quick==0) {
-                        required_cache_store(cache,payload,environment,address(),0);
-                    } else {
-                        required_cache_mark_possible_empty(cache,payload);
-                    }
-                }
-                return quick;
-            }
-        }
-    }
-    return evaluate(cache_self ? cache : address(),source_slot,environment,address());
 }
 
 extern "C" address combine_clause_branch(address parent,address condition,u32 truth) on cpu {

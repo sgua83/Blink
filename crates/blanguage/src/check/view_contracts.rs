@@ -2258,21 +2258,23 @@ fn converge_initializations(
             let tasks: Vec<_> = ready.into_iter()
                 .filter(|name| candidates || !known[*name].interface.initialization.is_empty())
                 .collect();
-            let changed = crate::parallel::try_map(worker, tasks, Clone::clone, |worker, name| {
-                let _required_scope = bounds::RequiredCache::scope_on(worker);
+            let changed = crate::parallel::try_map(worker, tasks, |_| (), |_, name| {
+                let _required_scope = bounds::required_scope();
                 let function = functions[name];
                 let state = &known[name];
                 let old = &state.interface.initialization;
                 let paths = exit_paths.get(name);
                 let facts = initializations(function, state, known, paths);
                 let facts = if paths.is_some() {
-                    let guarantees: BTreeMap<_, _> = facts.into_iter().map(|fact| (fact.source, fact.when)).collect();
+                    let guarantees: BTreeMap<_, _> = facts.into_iter()
+                        .map(|fact| (fact.source, fact.when)).collect();
                     old.iter().filter_map(|old| {
                         let when = normalized_condition(old.when.clone().logical(guarantees.get(&old.source)?.clone(), false));
                         when.active().then(|| address::Initialization { source: old.source.clone(), when })
                     }).collect()
-                } else { facts };
-                if let Some(e) = bounds::RequiredCache::take_device_error() { return Err(borrow_worker_error(std::iter::once(function), crate::parallel::Error::Resource(e))); }
+                } else {
+                    facts
+                };
                 Ok((facts != state.interface.initialization).then_some((name, facts)))
             }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
             ready = BTreeSet::new();
@@ -2302,8 +2304,8 @@ fn converge_access(
 
     // Borrow sources, stored writes and initialization are fixed before this stage.
     // Only the access requirements propagated through calls change between rounds.
-    let direct = crate::parallel::try_map(worker, functions, Clone::clone, |worker, (name, function)| {
-        let _required_scope = bounds::RequiredCache::scope_on(worker);
+    let direct = crate::parallel::try_map(worker, functions, |_| (), |_, (name, function)| {
+        let _required_scope = bounds::required_scope();
         let state = &known[name];
         let parameters = residency::input_parameters(&function.parameters, function.input_width);
         let mut access=BTreeMap::new();
@@ -2342,9 +2344,9 @@ fn converge_access(
             };
             if let Some(value)=value{insert(&mut access,value);}
         }
-        if let Some(e) = bounds::RequiredCache::take_device_error() { return Err(borrow_worker_error(std::iter::once(*function), crate::parallel::Error::Resource(e))); }
         Ok((name.as_str(), (parameters, access)))
-    }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?.into_iter().collect::<BTreeMap<_, _>>();
+    }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?
+        .into_iter().collect::<BTreeMap<_, _>>();
 
     // Sources, stored writes and initialization are fixed; a call's projection
     // changes only with its callee's access contract.
@@ -2416,7 +2418,7 @@ fn converge_access(
         }).collect();
         let bases = crate::parallel::try_map(worker, tasks, Clone::clone, |worker, (name, mut projections)| {
             // This function reads one immutable round of call contracts.
-            let _required_scope = bounds::RequiredCache::scope_on(worker);
+            let _required_scope = bounds::required_scope();
             let (name, function) = functions.get_key_value(name).unwrap();
             let state=&known[name];
             let (parameters, local_access)=&direct[name.as_str()];
@@ -2499,10 +2501,9 @@ fn converge_access(
             };
             crate::parallel::try_map(
                 worker, pending,
-                |worker| (bounds::RequiredCache::scope_on(worker), evaluation()),
+                |_| (bounds::required_scope(), evaluation()),
                 |(_, evaluation), call| {
                     project_call(evaluation, call);
-                    if let Some(e) = bounds::RequiredCache::take_device_error() { return Err(borrow_worker_error(std::iter::once(*function), crate::parallel::Error::Resource(e))); }
                     Ok::<(), crate::ast::Diagnostic>(())
                 },
             ).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
@@ -2521,7 +2522,6 @@ fn converge_access(
                     insert(&mut access, value);
                 }
             }
-            if let Some(e) = bounds::RequiredCache::take_device_error() { return Err(borrow_worker_error(std::iter::once(*function), crate::parallel::Error::Resource(e))); }
             Ok((name, access, projections))
         }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
         let bases: Vec<_> = bases.into_iter().map(|(name, access, projections)| {
@@ -2663,7 +2663,7 @@ fn converge(
     let mut ready: BTreeSet<_> = functions.keys().collect();
     while !ready.is_empty() {
         let changed = crate::parallel::try_map(worker, ready, Clone::clone, |worker, name| {
-            let _required_scope = bounds::RequiredCache::scope_on(worker);
+            let _required_scope = bounds::required_scope();
             let function = functions[name];
             let state = &known[name];
             let loops = relation::Graph::loops(&loop_inputs[name], function, state.loop_scope(), known);
@@ -2705,8 +2705,9 @@ fn converge(
             }) || !relation::equivalent_output_paths(worker, &state.interface.outputs, &outputs)
                 .map_err(|error| borrow_worker_error(functions.values().copied(), crate::parallel::Error::Resource(error)))?;
             let entries = recursive.map(|inputs| inputs.entries);
-            if let Some(e) = bounds::RequiredCache::take_device_error() { return Err(borrow_worker_error(std::iter::once(function), crate::parallel::Error::Resource(e))); }
-            Ok((interface_changed || loops != state.loops || entries != state.entries).then_some(ConvergenceUpdate { name, loops, entries, outputs, stored: access, interface_changed }))
+            Ok((interface_changed || loops != state.loops || entries != state.entries)
+                .then_some(ConvergenceUpdate { name, loops, entries, outputs, stored: access, interface_changed }))
+
         }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
         ready = BTreeSet::new();
         for update in changed.into_iter().flatten() {
@@ -3238,7 +3239,7 @@ fn finish_function(
     worker: &crate::compiler::Worker, function: &Function, state: &State, known: &States,
 ) -> Result<(MemoryEffects, Option<ScalarValues>)> {
     use std::{future::Future, task::{Context, Poll, Waker}};
-    let _required_scope = bounds::RequiredCache::scope_on(worker);
+    let _required_scope = bounds::required_scope();
     let device = worker.compiler().graph_device();
     let memory = finish_memory_effects(function, state, known, device.as_deref());
     let effects = if device.is_some() {
@@ -3249,7 +3250,6 @@ fn finish_function(
         let Poll::Ready(effects) = memory.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { unreachable!() };
         effects?
     };
-    if let Some(e) = bounds::RequiredCache::take_device_error() { return Err(borrow_worker_error(std::iter::once(function), crate::parallel::Error::Resource(e))); }
     finish_function_uses(worker, function, state, known, effects)
 }
 
@@ -3261,17 +3261,23 @@ fn finish_function_uses(
     let paths = CallWritePaths::default();
     let symbolic_paths = CallWritePaths::default();
     let history = prepare_returned_writes(worker, function, state, known, &paths)?;
-    crate::parallel::try_map(worker, &function.uses, |worker| {
-        let evaluation = BorrowEvaluation {
-            function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
-            values: BTreeMap::new(), stored: None, exit_writes: history.as_ref(), stored_paths: StoredPaths::Borrowed(&paths),
-        };
-        let symbolic = BorrowEvaluation {
-            function, state: state.loop_scope(), known, expand_loops: false, deferred_reads: false,
-            values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: StoredPaths::Borrowed(&symbolic_paths),
-        };
-        (bounds::RequiredCache::scope_on(worker), evaluation, symbolic)
-    }, |(_, evaluation, symbolic), usage| {
+    crate::parallel::try_map(
+        worker,
+        &function.uses,
+        |_| {
+            let evaluation = BorrowEvaluation {
+                function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
+                values: BTreeMap::new(), stored: None, exit_writes: history.as_ref(),
+                stored_paths: StoredPaths::Borrowed(&paths),
+            };
+            let symbolic = BorrowEvaluation {
+                function, state: state.loop_scope(), known, expand_loops: false, deferred_reads: false,
+                values: BTreeMap::new(), stored: None, exit_writes: None,
+                stored_paths: StoredPaths::Borrowed(&symbolic_paths),
+            };
+            (bounds::required_scope(), evaluation, symbolic)
+        },
+        |(_, evaluation, symbolic), usage| {
             let path=bounds::Clause::both(&usage.path,&context);
             if let Requirement::Nonzero{value,path,span}=&usage.requirement {
                 let values = resolved.as_ref().unwrap();
@@ -3302,13 +3308,13 @@ fn finish_function_uses(
                     return Ok(());
                 }
             }
-            let res = usage.requirement.mapped(|borrow| evaluation.evaluate(borrow)).under_path(&path).check(&usage.source, None);
-            if let Some(e) = bounds::RequiredCache::take_device_error() { return Err(borrow_worker_error(std::iter::once(function), crate::parallel::Error::Resource(e))); }
-            res
+            usage.requirement.mapped(|borrow| evaluation.evaluate(borrow))
+                .under_path(&path).check(&usage.source, None)
         },
     ).map_err(|error| match error {
         crate::parallel::Error::Work(error) => error,
-        crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(&function.uses[0].source.path, error),
+        crate::parallel::Error::Resource(error) =>
+            crate::compiler::diagnostic(&function.uses[0].source.path, error),
     })?;
     let mut evaluation = BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,

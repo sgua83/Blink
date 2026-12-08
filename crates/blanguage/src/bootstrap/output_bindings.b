@@ -432,52 +432,25 @@ extern "C" u32 close_computed_facts(address roots,address environment,address ad
     return changed;
 }
 
-// 0 = no equality/computed additions, 1 = new Equal fact, 2 = only Computed facts.
-u32 classify_equality_additions(address original,address additions) on cpu {
-    u32 mode = 0;
+bool adds_equality_roots(address original,address additions) on cpu {
     FactCursor cursor = fact_tree_cursor(additions);
     while (true) {
         let key = fact_tree_next(additions, address_of(cursor), 0);
-        if (key == address()) { return mode; }
+        if (key == address()) { return false; }
         let kind = unsafe_position<FactKind>(key);
         if (kind == FactKind::Equal) {
             let fact = read_fact_fields(key);
             let left = find_output_binding(original, fact.first);
             let right = find_output_binding(original, fact.second);
-            if (left == address() || right == address() || order_identity(left, right) != 0) { return 1; }
+            if (left == address() || right == address() || order_identity(left, right) != 0) { return true; }
         } else if (kind == FactKind::Index) {
-            if (mode == 0 && is_computed_fact(read_fact_fields(key))) { mode = 2; }
-        } else { return mode; }
+            if (is_computed_fact(read_fact_fields(key))) { return true; }
+        } else { return false; }
     }
-}
-
-bool computed_has_equality(address environment,address original,address additions) on cpu {
-    ComputedSources sources = ComputedSources(address(), 0u64, 0u64);
-    collect_computed_sources(sources, environment);
-    collect_computed_sources(sources, additions);
-    if (sources.count < 2u64) {
-        if (sources.records != address()) { HeapFree(GetProcessHeap(), 0, sources.records); }
-        return false;
-    }
-    OrderedTree produced = OrderedTree(address(), 0u64, 0u64, 0u64);
-    OrderedTree equalities = OrderedTree(address(), 0u64, 0u64, 0u64);
-    usize index = 0u64;
-    while (index < sources.count) {
-        let slot = computed_field(sources.records, index * size_of<address>());
-        remember_expression(original, address_of(produced), address_of(equalities), unsafe_position<address>(slot));
-        index += 1u64;
-    }
-    let found = equalities.count != 0u64;
-    fact_tree_clear(address_of(produced));
-    fact_tree_clear(address_of(equalities));
-    HeapFree(GetProcessHeap(), 0, sources.records);
-    return found;
 }
 
 extern "C" u32 additional_equality_roots(address environment,address original,address additions,address output) on cpu {
-    let mode = classify_equality_additions(original, additions);
-    if (mode == 0) { return 0; }
-    if (mode == 2 && !computed_has_equality(environment, original, additions)) { return 0; }
+    if (!adds_equality_roots(original, additions)) { return 0; }
     copy_output_bindings(original, output);
     u32 changed = extend_equality_roots(output, additions);
     changed |= close_computed_facts(output, environment, additions);
@@ -522,22 +495,6 @@ void sift_members(EqualityMembers members,usize start,usize end) on cpu {
 }
 
 void order_members(EqualityMembers members) on cpu {
-    if (members.count <= 24u64) {
-        usize i = 1u64;
-        while (i < members.count) {
-            let entry = read_member(members, i);
-            usize j = i;
-            while (j > 0u64) {
-                let prev = read_member(members, j - 1u64);
-                if (order_identity(prev.target, entry.target) <= 0) { break; }
-                write_member(members, j, prev);
-                j -= 1u64;
-            }
-            write_member(members, j, entry);
-            i += 1u64;
-        }
-        return;
-    }
     usize root = members.count / 2u64;
     while (root > 0u64) {
         root -= 1u64;

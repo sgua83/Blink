@@ -9,8 +9,6 @@ extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL3
 extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
-struct IdentitySlot { u64 key; u64 index_plus_one; };
-
 address graph_slot(address records,u64 stride,u64 index) on cpu {
     return unsafe_address(address_bits(records)+(index-1u64)*stride);
 }
@@ -18,9 +16,6 @@ address graph_slot(address records,u64 stride,u64 index) on cpu {
 i32 ordered_word(u64 left,u64 right) on cpu {
     return left==right?i32(0):(left<right?-i32(1):i32(1));
 }
-
-struct ShapeSlot { u64 hash; u64 index_plus_one; };
-struct ShapeTable { address entries; u64 count; u64 capacity; };
 
 u64 mix_word(u64 x) on cpu {
     u64 h = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64;
@@ -37,10 +32,11 @@ u64 hash_identity_key(address id) on cpu {
         u64 w1 = u64(unsafe_position<u32>(unsafe_address(b + 8u64)));
         return mix_word(u64(tag) ^ (w0 << 16u64) ^ (w1 << 40u64));
     }
+    u64 count = identity_words(tag);
     u64 h = mix_word(u64(tag) ^ unsafe_position<u64>(unsafe_address(b + 8u64)));
-    if (tag < 16 && ((11928 >> tag) & 1) != 0) {
+    if (count >= 2u64) {
         h = mix_word(h ^ unsafe_position<u64>(unsafe_address(b + 16u64)));
-        if (tag == u32(IdentityKind::DatasetContent)) {
+        if (count >= 3u64) {
             h = mix_word(h ^ unsafe_position<u64>(unsafe_address(b + 24u64)));
         }
     }
@@ -181,136 +177,50 @@ bool shape_equal(NodeFields left,NodeFields right) on cpu {
     if (left.kind == NodeKind::Impossible) { return true; }
     if (left.kind == NodeKind::Facts) {
         if (left.facts == right.facts) { return true; }
-        OrderedTree a = unsafe_position<OrderedTree>(left.facts);
-        OrderedTree b = unsafe_position<OrderedTree>(right.facts);
-        if (a.count != b.count) { return false; }
-        if (a.count == 0u64) { return true; }
-        if (a.records == b.records && a.root == b.root) { return true; }
-        u64 stride = size_of<OrderedNode>() + size_of<FactKey>();
-        u64 ab = address_bits(a.records) + size_of<OrderedNode>();
-        u64 bb = address_bits(b.records) + size_of<OrderedNode>();
-        if (a.count == 1u64) {
-            return order_fact<0>(unsafe_address(ab), unsafe_address(bb)) == i32(0);
+        if (unsafe_position<OrderedTree>(left.facts).count != unsafe_position<OrderedTree>(right.facts).count) {
+            return false;
         }
-        if (a.count == 2u64) {
-            address a0 = unsafe_address(ab);
-            address a1 = unsafe_address(ab + stride);
-            address b0 = unsafe_address(bb);
-            address b1 = unsafe_address(bb + stride);
-            if (order_fact<0>(a0, b0) == i32(0)) { return order_fact<0>(a1, b1) == i32(0); }
-            return order_fact<0>(a0, b1) == i32(0) && order_fact<0>(a1, b0) == i32(0);
-        }
-        u64 i = 0u64;
-        while (i < a.count) {
-            if (order_fact<0>(unsafe_address(ab + i * stride), unsafe_address(bb + i * stride)) != i32(0)) {
-                return fact_tree_compare(left.facts, right.facts) == i32(0);
-            }
-            i += 1u64;
-        }
-        return true;
+        return fact_tree_compare(left.facts, right.facts) == i32(0);
     }
     return left.first == right.first && left.second == right.second;
 }
 
-void grow_shape_table(inout ShapeTable table) on cpu {
-    u64 limit = 9223372036854775807u64 / size_of<ShapeSlot>();
-    if (table.capacity > limit / 2u64) { abort(); return; }
-    u64 capacity = table.capacity == 0u64 ? 64u64 : table.capacity * 2u64;
-    handle heap = GetProcessHeap();
-    address entries = HeapAlloc(heap, 8, capacity * size_of<ShapeSlot>());
-    if (entries == address()) { abort(); return; }
-    u64 mask = capacity - 1u64;
-    u64 i = 0u64;
-    while (i < table.capacity) {
-        ShapeSlot item = unsafe_position<ShapeSlot>(unsafe_address(address_bits(table.entries) + i * size_of<ShapeSlot>()));
-        if (item.index_plus_one != 0u64) {
-            u64 at = item.hash & mask;
-            while (unsafe_position<ShapeSlot>(unsafe_address(address_bits(entries) + at * size_of<ShapeSlot>())).index_plus_one != 0u64) {
-                at = (at + 1u64) & mask;
-            }
-            unsafe_position<ShapeSlot>(unsafe_address(address_bits(entries) + at * size_of<ShapeSlot>())) = item;
-        }
-        i += 1u64;
-    }
-    if (table.entries != address()) { HeapFree(heap, 0, table.entries); }
-    table = ShapeTable(entries, table.count, capacity);
-}
-
 u64 intern_condition_shape(address nodes_address,address order_address,NodeFields shape) on cpu {
-    ShapeTable table = unsafe_position<ShapeTable>(order_address);
+    HashTable table = unsafe_position<HashTable>(order_address);
     if (table.count * 2u64 >= table.capacity) {
-        grow_shape_table(unsafe_position<ShapeTable>(order_address));
-        table = unsafe_position<ShapeTable>(order_address);
+        hash_table_grow(order_address, true);
+        table = unsafe_position<HashTable>(order_address);
     }
     address nodes = unsafe_position<OrderedTree>(nodes_address).records;
     u64 h = hash_condition_shape(shape);
     u64 mask = table.capacity - 1u64;
     u64 at = h & mask;
     while (true) {
-        address slot_addr = unsafe_address(address_bits(table.entries) + at * size_of<ShapeSlot>());
-        ShapeSlot slot = unsafe_position<ShapeSlot>(slot_addr);
-        if (slot.index_plus_one == 0u64) {
+        address slot_addr = unsafe_address(address_bits(table.entries) + at * size_of<HashSlot>());
+        HashSlot slot = unsafe_position<HashSlot>(slot_addr);
+        if (slot.value == 0u64) {
             u64 next_idx = unsafe_position<OrderedTree>(nodes_address).count;
             address fresh = ordered_tree_prepare(nodes_address, size_of<NodeFields>());
             unsafe_position<NodeFields>(fresh) = shape;
             unsafe_position<OrderedTree>(nodes_address).count = next_idx + 1u64;
-            unsafe_position<ShapeSlot>(slot_addr) = ShapeSlot(h, next_idx + 1u64);
-            unsafe_position<ShapeTable>(order_address).count = table.count + 1u64;
+            unsafe_position<HashSlot>(slot_addr) = HashSlot(h, next_idx + 1u64);
+            unsafe_position<HashTable>(order_address).count = table.count + 1u64;
             return next_idx;
         }
-        if (slot.hash == h) {
-            NodeFields existing = unsafe_position<NodeFields>(graph_slot(nodes, size_of<NodeFields>(), slot.index_plus_one));
-            if (shape_equal(shape, existing)) { return slot.index_plus_one - 1u64; }
+        if (slot.key == h) {
+            NodeFields existing = unsafe_position<NodeFields>(graph_slot(nodes, size_of<NodeFields>(), slot.value));
+            if (shape_equal(shape, existing)) { return slot.value - 1u64; }
         }
         at = (at + 1u64) & mask;
     }
 }
 
-address identity_slot(IdentityTable table,u64 key) on cpu {
-    u64 hash=key^(key>>33u64);
-    hash=hash*0xff51afd7ed558ccdu64;
-    hash=hash^(hash>>33u64);
-    u64 mask=table.capacity-1u64;
-    u64 at=hash&mask;
-    while(true){
-        address slot=unsafe_address(address_bits(table.entries)+at*size_of<IdentitySlot>());
-        IdentitySlot value=unsafe_position<IdentitySlot>(slot);
-        if(value.index_plus_one==0u64||value.key==key){return slot;}
-        at=(at+1u64)&mask;
-    }
-}
-
-void grow_identity(inout IdentityTable table) on cpu {
-    u64 limit=9223372036854775807u64/size_of<IdentitySlot>();
-    if(table.capacity>limit/2u64){abort();return;}
-    u64 capacity=table.capacity==0u64?32u64:table.capacity*2u64;
-    handle heap=GetProcessHeap();
-    address entries=HeapAlloc(heap,8,capacity*size_of<IdentitySlot>());
-    if(entries==address()){abort();return;}
-    IdentityTable grown=IdentityTable(entries,table.count,capacity);
-    u64 index=0u64;
-    while(index<table.capacity){
-        address slot=unsafe_address(address_bits(table.entries)+index*size_of<IdentitySlot>());
-        IdentitySlot value=unsafe_position<IdentitySlot>(slot);
-        if(value.index_plus_one!=0u64){unsafe_position<IdentitySlot>(identity_slot(grown,value.key))=value;}
-        index+=1u64;
-    }
-    if(table.entries!=address()){HeapFree(heap,0,table.entries);}
-    table=grown;
-}
-
 u64 bind_condition_identity(inout IdentityTable table,u64 key,u64 result) on cpu {
-    if(table.count==table.capacity/2u64){grow_identity(table);}
-    address slot=identity_slot(table,key);
-    let previous=unsafe_position<IdentitySlot>(slot).index_plus_one;
-    if(previous==0u64){table.count+=1u64;}
-    unsafe_position<IdentitySlot>(slot)=IdentitySlot(key,result+1u64);
-    return previous-1u64;
+    return hash_table_bind(address_of(table),key,result+1u64)-1u64;
 }
 
 u64 identity_value(IdentityTable table,u64 key) on cpu {
-    if(table.capacity==0u64){return 18446744073709551615u64;}
-    return unsafe_position<IdentitySlot>(identity_slot(table,key)).index_plus_one-1u64;
+    return hash_table_find(address_of(table),key)-1u64;
 }
 
 extern "C" u64 condition_node_index(address graph,u64 key) on cpu {
@@ -318,8 +228,7 @@ extern "C" u64 condition_node_index(address graph,u64 key) on cpu {
 }
 
 void drop_identity(inout IdentityTable table) on cpu {
-    if(table.entries!=address()){HeapFree(GetProcessHeap(),0,table.entries);}
-    table=IdentityTable(address(),0u64,0u64);
+    hash_table_drop(address_of(table));
 }
 
 extern "C" u64 contract_memo_imported(address memo,address clause) on cpu {
@@ -364,10 +273,10 @@ extern "C" void start_contract_clause_memo(address memo) on cpu {
 void drop_contract_clauses(inout IdentityTable table,bool keys_are_clauses) on cpu {
     u64 index=0u64;
     while(index<table.capacity){
-        address slot=unsafe_address(address_bits(table.entries)+index*size_of<IdentitySlot>());
-        let value=unsafe_position<IdentitySlot>(slot);
-        if(value.index_plus_one!=0u64){
-            u64 bits=keys_are_clauses?value.key:value.index_plus_one-1u64;
+        address slot=unsafe_address(address_bits(table.entries)+index*size_of<HashSlot>());
+        let value=unsafe_position<HashSlot>(slot);
+        if(value.value!=0u64){
+            u64 bits=keys_are_clauses?value.key:value.value-1u64;
             clause_release(unsafe_address(bits));
         }
         index+=1u64;
@@ -450,8 +359,6 @@ extern "C" i32 decision_compare(address key,address entry) on cpu {
     return ordered_word(left.count,right.count);
 }
 
-struct DecisionHash { address entries; u64 capacity; };
-
 u64 hash_contract_decision(ContractDecision value) on cpu {
     let kind = unsafe_position<ContractVariableKind>(value.variable);
     address payload = unsafe_address(address_bits(value.variable) + size_of<u64>());
@@ -480,31 +387,6 @@ bool decision_equal(ContractDecision left,ContractDecision right) on cpu {
     return order_contract_variable(left.variable, right.variable) == i32(0);
 }
 
-void grow_decision_hash(address hash_owner) on cpu {
-    DecisionHash table = unsafe_position<DecisionHash>(hash_owner);
-    u64 limit = 9223372036854775807u64 / size_of<ShapeSlot>();
-    if (table.capacity > limit / 2u64) { abort(); return; }
-    u64 capacity = table.capacity == 0u64 ? 32u64 : table.capacity * 2u64;
-    handle heap = GetProcessHeap();
-    address entries = HeapAlloc(heap, 8, capacity * size_of<ShapeSlot>());
-    if (entries == address()) { abort(); return; }
-    u64 mask = capacity - 1u64;
-    u64 i = 0u64;
-    while (i < table.capacity) {
-        ShapeSlot item = unsafe_position<ShapeSlot>(unsafe_address(address_bits(table.entries) + i * size_of<ShapeSlot>()));
-        if (item.index_plus_one != 0u64) {
-            u64 at = item.hash & mask;
-            while (unsafe_position<ShapeSlot>(unsafe_address(address_bits(entries) + at * size_of<ShapeSlot>())).index_plus_one != 0u64) {
-                at = (at + 1u64) & mask;
-            }
-            unsafe_position<ShapeSlot>(unsafe_address(address_bits(entries) + at * size_of<ShapeSlot>())) = item;
-        }
-        i += 1u64;
-    }
-    if (table.entries != address()) { HeapFree(heap, 0, table.entries); }
-    unsafe_position<DecisionHash>(hash_owner) = DecisionHash(entries, capacity);
-}
-
 address decision_record_at(address records,usize zero_based) on cpu {
     return unsafe_position<address>(unsafe_address(address_bits(records) + zero_based * size_of<address>()));
 }
@@ -514,22 +396,22 @@ extern "C" usize intern_contract_decision(address tree,ContractDecision value) o
     handle heap = GetProcessHeap();
     address hash_owner = rows.root == 0u64 ? address() : unsafe_address(rows.root);
     if (hash_owner == address()) {
-        hash_owner = HeapAlloc(heap, 8, size_of<DecisionHash>());
+        hash_owner = HeapAlloc(heap, 8, size_of<HashTable>());
         if (hash_owner == address()) { abort(); return 0u64; }
         unsafe_position<OrderedTree>(tree).root = address_bits(hash_owner);
     }
-    DecisionHash table = unsafe_position<DecisionHash>(hash_owner);
+    HashTable table = unsafe_position<HashTable>(hash_owner);
     if (rows.count * 2u64 >= table.capacity) {
-        grow_decision_hash(hash_owner);
-        table = unsafe_position<DecisionHash>(hash_owner);
+        hash_table_grow(hash_owner, true);
+        table = unsafe_position<HashTable>(hash_owner);
     }
     u64 h = hash_contract_decision(value);
     u64 mask = table.capacity - 1u64;
     u64 at = h & mask;
     while (true) {
-        address slot_addr = unsafe_address(address_bits(table.entries) + at * size_of<ShapeSlot>());
-        ShapeSlot slot = unsafe_position<ShapeSlot>(slot_addr);
-        if (slot.index_plus_one == 0u64) {
+        address slot_addr = unsafe_address(address_bits(table.entries) + at * size_of<HashSlot>());
+        HashSlot slot = unsafe_position<HashSlot>(slot_addr);
+        if (slot.value == 0u64) {
             let cells_bytes = value.count * size_of<ContractDecisionCell>();
             address saved = HeapAlloc(heap, 0, size_of<OwnedContractDecision>() + cells_bytes);
             if (saved == address()) { abort(); return 0u64; }
@@ -554,13 +436,14 @@ extern "C" usize intern_contract_decision(address tree,ContractDecision value) o
             }
             unsafe_position<address>(unsafe_address(address_bits(rows.records) + rows.count * size_of<address>())) = saved;
             unsafe_position<OrderedTree>(tree).count = rows.count + 1u64;
-            unsafe_position<ShapeSlot>(slot_addr) = ShapeSlot(h, rows.count + 1u64);
+            unsafe_position<HashTable>(hash_owner).count = rows.count + 1u64;
+            unsafe_position<HashSlot>(slot_addr) = HashSlot(h, rows.count + 1u64);
             return rows.count + 2u64;
         }
-        if (slot.hash == h) {
-            address existing = decision_record_at(rows.records, slot.index_plus_one - 1u64);
+        if (slot.key == h) {
+            address existing = decision_record_at(rows.records, slot.value - 1u64);
             if (decision_equal(value, unsafe_position<ContractDecision>(existing))) {
-                return slot.index_plus_one + 1u64;
+                return slot.value + 1u64;
             }
         }
         at = (at + 1u64) & mask;
@@ -584,8 +467,7 @@ extern "C" void drop_contract_decisions(address tree) on cpu {
     if (rows.records != address()) { HeapFree(heap, 0, rows.records); }
     if (rows.root != 0u64) {
         address hash_owner = unsafe_address(rows.root);
-        address entries = unsafe_position<DecisionHash>(hash_owner).entries;
-        if (entries != address()) { HeapFree(heap, 0, entries); }
+        hash_table_drop(hash_owner);
         HeapFree(heap, 0, hash_owner);
     }
     unsafe_position<OrderedTree>(tree) = OrderedTree(address(), 0u64, 0u64, 0u64);
@@ -610,14 +492,14 @@ NodeFields numbered_clause_shape(address graph,SourceNode source) on cpu {
 }
 
 extern "C" void condition_node_ids(address storage,address graph,u32 keep_pairs) on cpu {
-    ShapeTable order = ShapeTable(address(), 0u64, 0u64);
+    HashTable order = HashTable(address(), 0u64, 0u64);
     address source = clause_postorder_next(unsafe_position<TraversalStack>(storage), graph, c_function(numbered_clause_completed));
     while (source != address()) {
         NodeFields shape = numbered_clause_shape(graph, clause_source(source));
         condition_index_insert(graph, address_of(order), numbered_clause_key(source), shape, keep_pairs);
         source = clause_postorder_next(unsafe_position<TraversalStack>(storage), graph, c_function(numbered_clause_completed));
     }
-    if (order.entries != address()) { HeapFree(GetProcessHeap(), 0, order.entries); }
+    hash_table_drop(address_of(order));
 }
 
 NodeFields condition_fields(ConditionNodes nodes,usize index) on compute {

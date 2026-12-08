@@ -99,22 +99,6 @@ void sift_rows<T>(address rows, u64 start, u64 count, address context,
 void sort_rows<T>(address rows, u64 count, address context,
     cfn<bool,address,address,address> less) on cpu requires nonzero(less) {
     if (count <= 1u64) { return; }
-    if (count <= 24u64) {
-        u64 i = 1u64;
-        while (i < count) {
-            T value = unsafe_position<T>(row_at<T>(rows, i));
-            u64 j = i;
-            while (j > 0u64) {
-                address prev = row_at<T>(rows, j - 1u64);
-                if (!less(address_of(value), prev, context)) { break; }
-                unsafe_position<T>(row_at<T>(rows, j)) = unsafe_position<T>(prev);
-                j -= 1u64;
-            }
-            unsafe_position<T>(row_at<T>(rows, j)) = value;
-            i += 1u64;
-        }
-        return;
-    }
     u64 root = count / 2u64;
     while (root != 0u64) {
         root -= 1u64;

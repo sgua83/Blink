@@ -521,3 +521,74 @@ extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,
     }
     return left_count<right_count ? -i32(1) : i32(left_count>right_count);
 }
+
+address hash_slot_at(address entries,u64 index) on cpu {
+    return offset(entries,index*size_of<HashSlot>());
+}
+
+address hash_table_probe(HashTable table,u64 key) on cpu {
+    u64 hash=key^(key>>33u64);
+    hash=hash*0xff51afd7ed558ccdu64;
+    hash=hash^(hash>>33u64);
+    u64 mask=table.capacity-1u64;
+    u64 at=hash&mask;
+    while(true){
+        address slot=hash_slot_at(table.entries,at);
+        HashSlot value=unsafe_position<HashSlot>(slot);
+        if(value.value==0u64||value.key==key){return slot;}
+        at=(at+1u64)&mask;
+    }
+}
+
+void hash_table_grow(address owner,bool hashed) on cpu {
+    HashTable table=unsafe_position<HashTable>(owner);
+    u64 limit=9223372036854775807u64/size_of<HashSlot>();
+    if(table.capacity>limit/2u64){abort();return;}
+    u64 capacity=table.capacity==0u64 ? 16u64 : table.capacity*2u64;
+    handle heap=GetProcessHeap();
+    address entries=HeapAlloc(heap,8,capacity*size_of<HashSlot>());
+    if(entries==address()){abort();return;}
+    HashTable grown=HashTable(entries,table.count,capacity);
+    u64 mask=capacity-1u64;
+    u64 i=0u64;
+    while(i<table.capacity){
+        HashSlot item=unsafe_position<HashSlot>(hash_slot_at(table.entries,i));
+        if(item.value!=0u64){
+            if(hashed){
+                u64 at=item.key&mask;
+                while(unsafe_position<HashSlot>(hash_slot_at(entries,at)).value!=0u64){at=(at+1u64)&mask;}
+                unsafe_position<HashSlot>(hash_slot_at(entries,at))=item;
+            }else{
+                unsafe_position<HashSlot>(hash_table_probe(grown,item.key))=item;
+            }
+        }
+        i+=1u64;
+    }
+    if(table.entries!=address()){HeapFree(heap,0,table.entries);}
+    unsafe_position<HashTable>(owner)=grown;
+}
+
+u64 hash_table_find(address owner,u64 key) on cpu {
+    HashTable table=unsafe_position<HashTable>(owner);
+    if(table.capacity==0u64){return 0u64;}
+    return unsafe_position<HashSlot>(hash_table_probe(table,key)).value;
+}
+
+u64 hash_table_bind(address owner,u64 key,u64 value) on cpu {
+    HashTable table=unsafe_position<HashTable>(owner);
+    if(table.count*2u64>=table.capacity){
+        hash_table_grow(owner,false);
+        table=unsafe_position<HashTable>(owner);
+    }
+    address slot=hash_table_probe(table,key);
+    u64 previous=unsafe_position<HashSlot>(slot).value;
+    if(previous==0u64){unsafe_position<HashTable>(owner).count=table.count+1u64;}
+    unsafe_position<HashSlot>(slot)=HashSlot(key,value);
+    return previous;
+}
+
+void hash_table_drop(address owner) on cpu {
+    address entries=unsafe_position<HashTable>(owner).entries;
+    if(entries!=address()){HeapFree(GetProcessHeap(),0,entries);}
+    unsafe_position<HashTable>(owner)=HashTable(address(),0u64,0u64);
+}

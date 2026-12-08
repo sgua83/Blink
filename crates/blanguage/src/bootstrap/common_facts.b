@@ -378,14 +378,6 @@ extern "C" CommonResult fold_disjunction(DisjunctionInput input,address output) 
         if (input.cached != address()) {
             return CommonResult(CommonResultKind::Shared, 0);
         }
-        if (input.new_cache != address()) {
-            OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
-            let empty_tree = physical_key(address_of(empty));
-            let empty_side = FactSources(empty_tree, empty_tree);
-            common_equalities(CommonFactInputs(input.environment, array<FactSources,2>(empty_side, empty_side),
-                array<address,2>(input.roots, input.roots)), input.new_cache);
-            return CommonResult(CommonResultKind::Shared, 1);
-        }
     }
     OrderedTree left_roots = OrderedTree(address(), 0u64, 0u64, 0u64);
     OrderedTree right_roots = OrderedTree(address(), 0u64, 0u64, 0u64);

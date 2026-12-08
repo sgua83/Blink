@@ -24,7 +24,6 @@ extern "C" void clause_retain(address payload) on cpu;
 extern "C" void clause_retain_identity(address payload) on cpu;
 extern "C" void clause_release_identity(address payload) on cpu;
 extern "C" void clause_release(address payload) on cpu;
-u64 clause_strong_count(address payload) on cpu;
 
 extern "C" address query_facts_read(address owner) on cpu;
 extern "C" address query_facts_unique(address owner) on cpu;
@@ -42,13 +41,9 @@ extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,addre
 
 struct RequiredResult { OrderedTree facts; OrderedTree roots; };
 enum RequiredCacheHit : u32 { Miss=0; Impossible=1; Possible=2; };
-struct RequiredCachePeek { RequiredCacheHit hit; address result; };
-RequiredCachePeek required_cache_peek_empty(address cache,address source) on cpu;
 extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,address environment,address output) on cpu;
 extern "C" void required_cache_store(address cache,address source,address environment,address value,u32 keep) on cpu;
 extern "C" void required_cache_clear(address cache) on cpu;
-extern "C" u32 clause_possible_conjunction(address cache,address source_slot,address environment,u32 shared,
-    cfn<u32,address,address,address,address> evaluate) on cpu requires nonzero(evaluate);
 
 extern "C" address combine_clause_branch(address parent,address condition,u32 truth) on cpu;
 
