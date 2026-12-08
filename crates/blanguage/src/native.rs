@@ -1,5 +1,666 @@
 //! CPU代码映像由编译器与执行器共用；x64发射只属于compiler角色。
-mod image;
+mod image {
+    //! 已编译CPU映像与范围ABI；编译器和执行器共享同一份代码及布局。
+    use crate::ir::{ExecutionPlan,Scalar};
+    use crate::codec::contracts::Bytes;
+    use std::{ffi::c_void, marker::PhantomData};
+
+    /// CPU范围入口的同一绑定表：原地址和实际记录步长。纹理槽只消费地址。
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct BufferAddress {
+        pub address: *mut u32,
+        pub stride: usize,
+    }
+    /// 同一CPU范围入口：空指针成功，非空是调用者唯一拥有的原资源错误；算法结果仅写入output。
+    /// buffers、uniforms及output由本次调用保持到入口完成；无算法结果时output不解引用。
+    pub type RangeEntry = unsafe extern "C" fn(
+        *const BufferAddress, *const u32, u32, u32, *mut u32,
+    ) -> *mut std::ffi::c_void;
+    #[derive(Clone, Debug)]
+    pub struct Relocation {
+        pub offset: usize,
+        pub target: NativeSymbol,
+    }
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum NativeSymbol {
+        Print(Scalar),
+        External(crate::ast::ExternalName),
+        Function(String),
+    }
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    pub(super) struct BorrowedBytes {
+        data: *const std::ffi::c_void,
+        length: usize,
+    }
+
+    #[cfg(feature = "compiler")]
+    impl BorrowedBytes {
+        pub(super) fn new<T>(items: &[T]) -> Self {
+            Self { data: items.as_ptr().cast(), length: items.len() }
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[repr(u32)]
+    enum RelocationKind {
+        Print,
+        External,
+        Function,
+    }
+
+    #[cfg(feature = "compiler")]
+    #[repr(C)]
+    #[doc(hidden)]
+    pub struct RelocationRow {
+        first: BorrowedBytes,
+        second: BorrowedBytes,
+        offset: usize,
+        kind: RelocationKind,
+        scalar: u32,
+    }
+
+    #[cfg(feature = "compiler")]
+    impl Relocation {
+        /// # Safety
+        /// The caller lends a live array of relocations with a valid index.
+        #[doc(hidden)]
+        pub unsafe extern "C" fn encoded(rows: *const Self, index: usize) -> RelocationRow {
+            let row = unsafe { &*rows.add(index) };
+            let (kind, scalar, first, second) = match &row.target {
+                NativeSymbol::Print(scalar) => (RelocationKind::Print, *scalar as u32, "", ""),
+                NativeSymbol::External(name) => (RelocationKind::External, 0, name.library.as_str(), name.symbol.as_str()),
+                NativeSymbol::Function(name) => (RelocationKind::Function, 0, name.as_str(), ""),
+            };
+            RelocationRow {
+                first: BorrowedBytes::new(first.as_bytes()),
+                second: BorrowedBytes::new(second.as_bytes()),
+                offset: row.offset,
+                kind,
+                scalar,
+            }
+        }
+    }
+
+    impl std::fmt::Debug for NativeSymbol {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Print(v) => f.debug_tuple("Print").field(v).finish(),
+                Self::Function(v) => f.debug_tuple("Function").field(v).finish(),
+                Self::External(v) => f
+                    .debug_struct("External")
+                    .field("library", &v.library)
+                    .field("symbol", &v.symbol)
+                    .finish(),
+            }
+        }
+    }
+    #[derive(Clone, Debug)]
+    pub struct NativeCode {
+        pub bytes: Vec<u8>,
+        pub relocations: Vec<Relocation>,
+        pub stack_bytes: u32,
+        pub calls: Vec<Option<usize>>,
+        /// 主函数末端；不包括同映像的无帧探栈叶辅助与常量。
+        pub function_end: usize,
+        /// 发射器产生的Windows x64展开字节，与本映像一起交接。
+        pub unwind: Vec<u8>,
+        /// 仅compiler持有的尾部分区；执行编码不保留，主函数仍沿function_end。
+        #[cfg(feature = "compiler")]
+        pub tail_regions: Option<Vec<Region>>,
+        /// 原尾部目标与实际rel32字段；执行编码不保留。
+        #[cfg(feature = "compiler")]
+        pub tail_references: Option<Vec<TailReference>>,
+        /// The same owner holds emitted facts or source-free restored facts, never both.
+        /// Execution encoding does not retain either representation.
+        #[cfg(feature = "compiler")]
+        pub sources: CodeSources,
+    }
+    /// Compiler-only source representations at the real persistence boundary.
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Debug)]
+    pub enum CodeSources {
+        Unavailable,
+        Emitted {
+            operation_ranges: Option<Vec<OperationRange>>,
+            function_abi: Option<FunctionAbi>,
+        },
+        Restored(Box<super::SavedSources>),
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Debug)]
+    pub struct TailReference {
+        pub target: usize,
+        pub rel32_fields: Vec<usize>,
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Debug)]
+    pub struct OperationRange {
+        pub start: usize,
+        pub end: usize,
+        pub includes_nested_operations: bool,
+        pub origin: crate::ir::OperationOrigin,
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Debug)]
+    pub struct FunctionAbi {
+        pub definition: Option<crate::ir::SourceOrigin>,
+        pub instance: Option<String>,
+        pub ranges: Vec<AbiRange>,
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Debug)]
+    pub struct AbiRange {
+        pub start: usize,
+        pub end: usize,
+        pub kind: AbiRangeKind,
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Debug)]
+    #[repr(C, u32)]
+    pub enum AbiRangeKind {
+        HiddenResultHome { slot: usize },
+        ParameterHome { slot: usize, parameter_index: usize, origin: Option<std::sync::Arc<crate::ir::ParameterOrigin>> },
+        ParameterInput { slot: usize, parameter_index: usize, origin: Option<std::sync::Arc<crate::ir::ParameterOrigin>> },
+        ScratchSave,
+        ScratchRestore,
+        FrameAllocate { bytes: u32 },
+        FrameRelease { bytes: u32 },
+        NonvolatileSave,
+        NonvolatileRestore,
+        ResultAddressSave { stack_offset: u32 },
+        IndirectResult { stack_offset: u32 },
+        FloatResult,
+        IntegerResult,
+        FallibleSuccessStatus,
+        FunctionReturn,
+        ParallelRange { part: ParallelRangePart, origin: crate::ir::OperationOrigin },
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Copy, Debug)]
+    #[repr(C, u32)]
+    pub enum ParallelRangePart {
+        Enter { frame_bytes: u32 },
+        ScalarBounds,
+        ScalarSelection { binding: usize, offset: u32 },
+        ScalarAdvance,
+        ScalarBackEdge,
+        Exit { frame_bytes: u32 },
+        PacketBounds,
+        PacketCollect { binding: usize, offset: u32 },
+        PacketAdvance,
+        PacketBackEdge,
+        PacketTail,
+        TileInputBoundary { width: u32 },
+        TileInputCopy { binding: usize, source_offset: u32, storage_offset: u32, unit_bytes: u32 },
+        TileBase { storage_offset: u32 },
+        TilePhaseEnter { phase: usize },
+        TilePhaseAdvance { phase: usize },
+        TilePrivatePointer { phase: usize, restore: bool },
+        TilePrivate { phase: usize, restore: bool, local: bool, slot: usize, storage_offset: u32, scalar: crate::ir::Scalar },
+        TilePublishPointer { tile: usize },
+        TilePublishLoad { tile: usize, word: u32, value: usize, scalar: crate::ir::Scalar },
+        TilePublishShift { tile: usize, word: u32, value: usize, scalar: crate::ir::Scalar, part: u32 },
+        TilePublishStore { tile: usize, word: u32, value: usize, scalar: crate::ir::Scalar, part: u32, storage_offset: u32, unit_bytes: u32 },
+        TileCollective { tile: usize, word: u32, result: usize, scalar: crate::ir::Scalar, operation: crate::ir::TileOp, part: TileCollectivePart },
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Copy, Debug)]
+    #[repr(C, u32)]
+    pub enum TileCollectivePart {
+        Setup { input_offset: u32, output_offset: u32, length_offset: u32, plane_stride: u32 },
+        Identity { bits: crate::ir::Bits },
+        ScanOutput,
+        Accumulate { input_high_delta: u32, loop_start: usize },
+        Fill { length_offset: u32, loop_start: usize },
+    }
+    #[derive(Clone, Copy, Debug)]
+    #[repr(C, u32)]
+    pub enum RangeResult {
+        None,
+        Values(usize),
+    }
+    impl RangeResult {
+        pub fn words(self) -> usize {
+            match self {
+                Self::None => 0,
+                Self::Values(n) => n,
+            }
+        }
+    }
+    #[derive(Clone, Debug)]
+    #[repr(C, u32)]
+    pub enum ContinuationCode<C = NativeCode> {
+        ReductionTail(C),
+        ScanAdd(C),
+        CompactScatter(C),
+        SegmentedFinish(C),
+        Scan {
+            prefix: C,
+            apply: C,
+            source: usize,
+            target: usize,
+        },
+    }
+    #[derive(Clone, Debug)]
+    #[repr(C)]
+    pub struct SortCode<C = NativeCode> {
+        pub source: usize,
+        pub target: usize,
+        pub initialize: Vec<C>,
+        pub histogram: C,
+        pub scatter: C,
+        pub gather: C,
+    }
+    #[derive(Clone, Debug)]
+    #[repr(C, u32)]
+    pub enum StageCode<C = NativeCode> {
+        Element {
+            main: C,
+            continuation: Option<ContinuationCode<C>>,
+            result: RangeResult,
+        },
+        Sort(SortCode<C>),
+    }
+    #[derive(Clone, Debug)]
+    pub struct ProgramImage<P, C = NativeCode> {
+        program: ExecutionPlan,
+        marker: std::marker::PhantomData<fn() -> P>,
+        stages: Vec<StageCode<C>>,
+        functions: Vec<(String, C)>,
+        pub(crate) resources: Option<crate::resource::Module<C>>,
+        pub(crate) module_code: Option<super::ModuleCode>,
+    }
+
+    #[repr(C)]
+    struct ElementFields<C> {
+        main: C,
+        continuation: Option<ContinuationCode<C>>,
+        result: RangeResult,
+    }
+
+    #[repr(C)]
+    struct ScanFields<C> {
+        prefix: C,
+        apply: C,
+        source: usize,
+        target: usize,
+    }
+
+    #[repr(C)]
+    struct CpuStageLayout {
+        payload: usize,
+        element_continuation: usize,
+        element_result: usize,
+        sort_initialize: usize,
+        sort_entries: usize,
+        continuation_payload: usize,
+        scan_source: usize,
+        code_bytes: usize,
+    }
+
+    impl CpuStageLayout {
+        // StageCode and ContinuationCode are C tagged unions. Rust supplies the
+        // offsets of the actual monomorphized payloads lent to the B image owner.
+        const fn of<C>() -> Self {
+            use std::mem::{align_of, offset_of, size_of};
+            Self {
+                payload: align_of::<StageCode<C>>(),
+                element_continuation: offset_of!(ElementFields<C>, continuation),
+                element_result: offset_of!(ElementFields<C>, result),
+                sort_initialize: offset_of!(SortCode<C>, initialize),
+                sort_entries: offset_of!(SortCode<C>, histogram),
+                continuation_payload: align_of::<ContinuationCode<C>>(),
+                scan_source: offset_of!(ScanFields<C>, source),
+                code_bytes: size_of::<C>(),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct CpuCodeSlots {
+        first: *mut c_void,
+        second: *mut c_void,
+        third: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub(super) struct CpuCodeParts {
+        entries: CpuCodeSlots,
+        pub(super) initialize: *mut c_void,
+    }
+
+    impl CpuCodeParts {
+        pub(super) fn new<C>(
+            initialize: &mut Vec<C>, [first, second, third]: &mut [Option<C>; 3],
+        ) -> Self {
+            Self {
+                entries: CpuCodeSlots {
+                    first: std::ptr::from_mut(first).cast(),
+                    second: std::ptr::from_mut(second).cast(),
+                    third: std::ptr::from_mut(third).cast(),
+                },
+                initialize: std::ptr::from_mut(initialize).cast(),
+            }
+        }
+
+        pub(super) fn entries(self) -> [*mut c_void; 3] {
+            [self.entries.first, self.entries.second, self.entries.third]
+        }
+    }
+
+    #[repr(C)]
+    pub(super) struct CpuStageFields {
+        pub(super) kind: u32,
+        pub(super) result: u32,
+        pub(super) words: usize,
+        pub(super) source: usize,
+        pub(super) target: usize,
+        pub(super) code: CpuCodeParts,
+    }
+
+    type SlotMove = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type SlotView = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+
+    #[repr(C)]
+    pub(super) struct CpuStageWrite {
+        output: *mut c_void,
+        continuation: *mut c_void,
+        layout: CpuStageLayout,
+        move_code: SlotMove,
+        move_initializers: SlotMove,
+        put_continuation: SlotMove,
+    }
+
+    impl CpuStageWrite {
+        pub(super) fn new<C>(
+            output: *mut StageCode<C>,
+            continuation: &mut std::mem::MaybeUninit<ContinuationCode<C>>,
+        ) -> Self {
+            Self {
+                output: output.cast(),
+                continuation: continuation.as_mut_ptr().cast(),
+                layout: CpuStageLayout::of::<C>(),
+                move_code: move_cpu_code::<C>,
+                move_initializers: move_cpu_initializers::<C>,
+                put_continuation: put_cpu_continuation::<C>,
+            }
+        }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.resource_image::write_cpu_stage"]
+        fn write_cpu_stage(fields: CpuStageFields, out: CpuStageWrite);
+        #[link_name = "codec.resource_image::cpu_stage_code"]
+        fn cpu_stage_code(stage: *mut c_void, layout: CpuStageLayout, view_continuation: SlotView) -> CpuStageFields;
+    }
+
+    unsafe extern "C" fn move_cpu_code<C>(source: *mut c_void, dest: *mut c_void) {
+        // B only consumes entries whose emission completed.
+        let code = unsafe { (&mut *source.cast::<Option<C>>()).take().unwrap_unchecked() };
+        unsafe { dest.cast::<C>().write(code) };
+    }
+
+    unsafe extern "C" fn move_cpu_initializers<C>(source: *mut c_void, dest: *mut c_void) {
+        unsafe { dest.cast::<Vec<C>>().write(std::mem::take(&mut *source.cast::<Vec<C>>())) };
+    }
+
+    unsafe extern "C" fn put_cpu_continuation<C>(dest: *mut c_void, code: *mut c_void) {
+        let continuation = if code.is_null() { None } else { Some(unsafe { code.cast::<ContinuationCode<C>>().read() }) };
+        unsafe { dest.cast::<Option<ContinuationCode<C>>>().write(continuation) };
+    }
+
+    unsafe extern "C" fn view_cpu_continuation<C>(slot: *mut c_void) -> *mut c_void {
+        let value = unsafe { &*slot.cast::<Option<ContinuationCode<C>>>() };
+        value.as_ref().map_or(std::ptr::null_mut(), |value| std::ptr::from_ref(value).cast_mut().cast())
+    }
+
+    unsafe extern "C" fn view_cpu_continuation_mut<C>(slot: *mut c_void) -> *mut c_void {
+        let value = unsafe { &mut *slot.cast::<Option<ContinuationCode<C>>>() };
+        value.as_mut().map_or(std::ptr::null_mut(), |value| std::ptr::from_mut(value).cast())
+    }
+
+    impl<C> StageCode<C> {
+        pub(super) fn fields(&self) -> CpuStageFields {
+            unsafe {
+                cpu_stage_code(std::ptr::from_ref(self).cast_mut().cast(), CpuStageLayout::of::<C>(), view_cpu_continuation::<C>)
+            }
+        }
+
+        fn entries(&self) -> impl Iterator<Item = &C> {
+            let code = self.fields().code;
+            let initialize = unsafe { code.initialize.cast::<Vec<C>>().as_ref() };
+            initialize.into_iter().flatten().chain(code.entries().into_iter()
+                .filter_map(|entry| unsafe { entry.cast::<C>().as_ref() }))
+        }
+
+        #[cfg(feature = "compiler")]
+        fn entries_mut(&mut self) -> impl Iterator<Item = &mut C> {
+            let code = unsafe {
+                cpu_stage_code(std::ptr::from_mut(self).cast(), CpuStageLayout::of::<C>(), view_cpu_continuation_mut::<C>)
+            }.code;
+            let initialize = unsafe { code.initialize.cast::<Vec<C>>().as_mut() };
+            initialize.into_iter().flatten().chain(code.entries().into_iter()
+                .filter_map(|entry| unsafe { entry.cast::<C>().as_mut() }))
+        }
+
+        pub(crate) fn map_code<D>(self, mut code: impl FnMut(C) -> D) -> StageCode<D> {
+            let mut stage = std::mem::ManuallyDrop::new(self);
+            let mut fields = unsafe {
+                cpu_stage_code(std::ptr::from_mut(&mut *stage).cast(), CpuStageLayout::of::<C>(), view_cpu_continuation_mut::<C>)
+            };
+            // Move every owned payload into typed slots before invoking the mapping.
+            // The stage and its optional continuation hold only these values and copy fields.
+            let initialize = if fields.code.initialize.is_null() { Vec::new() }
+                else { unsafe { fields.code.initialize.cast::<Vec<C>>().read() } };
+            let entries = fields.code.entries().map(|entry| {
+                if entry.is_null() { None } else { Some(unsafe { entry.cast::<C>().read() }) }
+            });
+            let mut initialize = initialize.into_iter().map(&mut code).collect();
+            let mut entries = entries.map(|entry| entry.map(&mut code));
+            fields.code = CpuCodeParts::new(&mut initialize, &mut entries);
+            let mut output = std::mem::MaybeUninit::uninit();
+            let mut continuation = std::mem::MaybeUninit::uninit();
+            unsafe {
+                write_cpu_stage(fields, CpuStageWrite::new(output.as_mut_ptr(), &mut continuation));
+                output.assume_init()
+            }
+        }
+    }
+
+    impl<P, C> ProgramImage<P, C> {
+        /// # Safety
+        /// The original image must satisfy the entry requirements of `Q`.
+        #[cfg(feature = "compiler")]
+        pub(crate) unsafe fn with_entry_type<Q>(self) -> ProgramImage<Q, C> {
+            let Self { program, marker: _, stages, functions, resources, module_code } = self;
+            ProgramImage { program, marker: std::marker::PhantomData, stages, functions, resources, module_code }
+        }
+
+        /// 恢复本版本编译器输出的原生代码与执行布局。
+        ///
+        /// # Safety
+        /// 必须来自本版本编译器的同一个P入口，携带完整机器码／重定位或同源原生代码绑定、
+        /// 入口 ABI、调度及前缀关系；不得由宿主输入构造或伪造条件模板的证明。
+        #[doc(hidden)]
+        pub unsafe fn from_compiler_output(program: ExecutionPlan, stages: Vec<StageCode<C>>, functions: Vec<(String, C)>, resources: Option<crate::resource::Module<C>>) -> Self {
+            Self {
+                program,
+                stages,
+                functions,
+                resources,
+                module_code: None,
+                marker: std::marker::PhantomData,
+            }
+        }
+        pub fn program(&self) -> &ExecutionPlan {
+            &self.program
+        }
+        pub fn stages(&self) -> &[StageCode<C>] {
+            &self.stages
+        }
+        pub fn functions(&self) -> &[(String, C)] { &self.functions }
+        pub fn module_code(&self) -> Option<&super::ModuleCode> { self.module_code.as_ref() }
+        fn stage_code(stages: &[StageCode<C>]) -> impl Iterator<Item = &C> {
+            stages.iter().flat_map(StageCode::entries)
+        }
+        fn own_code<'a>(stages: &'a [StageCode<C>], functions: &'a [(String, C)]) -> impl Iterator<Item = &'a C> {
+            Self::stage_code(stages).chain(functions.iter().map(|(_, code)| code))
+        }
+        /// Number of code entries in this image's stages, before its ordinary functions.
+        #[doc(hidden)]
+        pub fn stage_code_count(&self) -> usize {
+            Self::stage_code(&self.stages).count()
+        }
+        fn cpu_resources(resources: Option<&crate::resource::Module<C>>) -> impl Iterator<Item = &ProgramImage<crate::TemplateProgram, C>> {
+            resources.into_iter().flat_map(|module| &module.images)
+                .filter_map(|image| match image { crate::resource::Image::Cpu(image) => Some(image), _ => None })
+        }
+        fn image_code<'a>(
+            stages: &'a [StageCode<C>], functions: &'a [(String, C)], resources: Option<&'a crate::resource::Module<C>>,
+        ) -> impl Iterator<Item = &'a C> {
+            Self::own_code(stages, functions).chain(Self::cpu_resources(resources)
+                .flat_map(|image| Self::own_code(&image.stages, &image.functions)))
+        }
+        pub fn code(&self) -> impl Iterator<Item = &C> {
+            Self::image_code(&self.stages, &self.functions, self.resources.as_ref())
+        }
+        pub fn into_parts(self) -> (ExecutionPlan, Vec<StageCode<C>>, Vec<(String, C)>, Option<crate::resource::Module<C>>) {
+            (self.program, self.stages, self.functions, self.resources)
+        }
+
+        /// 同一编译映像只改变代码引用的表示；执行布局及入口类别保持。
+        pub(crate) fn map_code<D, F: FnMut(C) -> D>(self, code: &mut F) -> ProgramImage<P, D> {
+            let stages = self.stages.into_iter()
+                .map(|stage| stage.map_code(&mut *code))
+                .collect();
+            let functions = self.functions.into_iter().map(|(name, value)| (name, code(value))).collect();
+            let resources=self.resources.map(|module|crate::resource::Module{
+                types:module.types,
+                images:module.images.into_iter().map(|image|match image{
+                    crate::resource::Image::Cpu(image)=>crate::resource::Image::Cpu(image.map_code(code)),
+                    crate::resource::Image::Gpu(image)=>crate::resource::Image::Gpu(image),
+                }).collect(),
+            });
+            ProgramImage { program: self.program, marker: std::marker::PhantomData, stages, functions, resources, module_code: self.module_code }
+        }
+
+    }
+
+    /// 原发射者写入的尾部分区；end是同一bytes中的排他末端。
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(C)]
+    pub struct Region {
+        pub end: usize,
+        pub kind: RegionKind,
+    }
+    #[cfg(feature = "compiler")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum RegionKind {
+        StackProbe,
+        Alignment,
+        Literal,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub(crate) struct ModuleName<'a>(Bytes, PhantomData<&'a str>);
+
+    impl<'a> ModuleName<'a> {
+        fn new(value: &'a str) -> Self {
+            Self(Bytes::of(value), PhantomData)
+        }
+
+        pub(crate) fn as_str(&self) -> &'a str {
+            // The original image owns the UTF-8, and B only reorders these views.
+            unsafe { self.0.as_str() }
+        }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.names::collect_external_module_names"]
+        fn collect_external_module_names(
+            local: *const ModuleName<'_>, local_count: usize,
+            references: *mut c_void, next: unsafe extern "C" fn(*mut c_void) -> Bytes,
+            external: *mut c_void, push: unsafe extern "C" fn(*mut c_void, Bytes),
+        );
+        #[link_name = "bootstrap.names::order_imports"]
+        fn order_imports(names: *mut Bytes, count: u64) -> u64;
+    }
+
+    unsafe extern "C" fn next_module_reference<'a, I: Iterator<Item = &'a str>>(source: *mut c_void) -> Bytes {
+        let references = unsafe { &mut *source.cast::<I>() };
+        references.next().map_or_else(Bytes::default, Bytes::of)
+    }
+
+    unsafe extern "C" fn push_module_reference(output: *mut c_void, name: Bytes) {
+        let external = unsafe { &mut *output.cast::<Vec<ModuleName<'_>>>() };
+        external.push(ModuleName(name, PhantomData));
+    }
+
+    fn module_names<'a, R: IntoIterator<Item = &'a str>>(
+        local: impl IntoIterator<Item = &'a str>, references: R,
+    ) -> (Vec<ModuleName<'a>>, Vec<ModuleName<'a>>) {
+        let mut local: Vec<_> = local.into_iter().map(ModuleName::new).collect();
+        let defined = unsafe { order_imports(local.as_mut_ptr().cast(), local.len() as u64) };
+        local.truncate(defined as usize);
+
+        let mut references = references.into_iter();
+        let mut external: Vec<ModuleName<'a>> = Vec::new();
+        // B borrows source names for this call; the original image outlives both outputs.
+        unsafe {
+            collect_external_module_names(local.as_ptr(), local.len(),
+                std::ptr::from_mut(&mut references).cast(), next_module_reference::<R::IntoIter>,
+                std::ptr::from_mut(&mut external).cast(), push_module_reference);
+        }
+        let used = unsafe { order_imports(external.as_mut_ptr().cast(), external.len() as u64) };
+        external.truncate(used as usize);
+        (local, external)
+    }
+
+    /// The names borrow existing code. The linker may replace only the assembled module.
+    pub(crate) struct ModuleLink<'a> {
+        pub(crate) local: Vec<ModuleName<'a>>,
+        pub(crate) external: Vec<ModuleName<'a>>,
+        pub(crate) types: usize,
+        pub(crate) programs: usize,
+        pub(crate) output: &'a mut Option<super::ModuleCode>,
+    }
+
+    impl<P> ProgramImage<P> {
+        pub(crate) fn module_link(&mut self) -> ModuleLink<'_> {
+            let resources = self.resources.as_ref();
+            let local = self.functions.iter().chain(Self::cpu_resources(resources)
+                .flat_map(|image| &image.functions)).map(|(name, _)| name.as_str());
+            let references = Self::image_code(&self.stages, &self.functions, resources)
+                .flat_map(|code| &code.relocations).filter_map(|relocation| {
+                    match &relocation.target {
+                        NativeSymbol::Function(name) => Some(name.as_str()),
+                        _ => None,
+                    }
+                });
+            let (local, external) = module_names(local, references);
+            let (types, programs) = resources.map_or((0, 0), |module| (module.types.len(), module.images.len()));
+            ModuleLink { local, external, types, programs, output: &mut self.module_code }
+        }
+
+        #[cfg(feature = "compiler")]
+        fn own_code_mut<'a>(stages: &'a mut [StageCode], functions: &'a mut [(String, NativeCode)]) -> impl Iterator<Item = &'a mut NativeCode> {
+            stages.iter_mut().flat_map(StageCode::entries_mut).chain(functions.iter_mut().map(|(_, code)| code))
+        }
+
+        #[cfg(feature = "compiler")]
+        pub(crate) fn code_mut(&mut self) -> impl Iterator<Item = &mut NativeCode> {
+            Self::own_code_mut(&mut self.stages, &mut self.functions).chain(self.resources.iter_mut()
+                .flat_map(|module| &mut module.images)
+                .filter_map(|image| match image { crate::resource::Image::Cpu(image) => Some(image), _ => None })
+                .flat_map(|image| Self::own_code_mut(&mut image.stages, &mut image.functions)))
+        }
+    }
+}
 pub use image::*;
 mod module;
 pub use module::*;
@@ -264,23 +925,15 @@ mod report {
 
         #[doc(hidden)]
         pub fn image_stage(&self) -> ImageStage {
-            match self {
-                Self::Element { main, continuation, result } => {
-                    let (tag, second, third, source, target) = match continuation {
-                        None => (0, ptr::null(), ptr::null(), 0, 0),
-                        Some(ContinuationCode::ReductionTail(code)) => (1, addr(code), ptr::null(), 0, 0),
-                        Some(ContinuationCode::ScanAdd(code)) => (2, addr(code), ptr::null(), 0, 0),
-                        Some(ContinuationCode::CompactScatter(code)) => (3, addr(code), ptr::null(), 0, 0),
-                        Some(ContinuationCode::SegmentedFinish(code)) => (4, addr(code), ptr::null(), 0, 0),
-                        Some(ContinuationCode::Scan { prefix, apply, source, target }) =>
-                            (5, addr(prefix), addr(apply), *source, *target),
-                    };
-                    ImageStage { kind: 0, continuation: tag, values: matches!(result, RangeResult::Values(_)).into(),
-                        words: result.words(), source, target, first: addr(main), second, third, initialize: Bytes::new::<NativeCode>(&[]), stride: 0 }
-                }
-                Self::Sort(code) => ImageStage { kind: 1, continuation: 0, values: 0, words: 0, source: code.source,
-                    target: code.target, first: addr(&code.histogram), second: addr(&code.scatter), third: addr(&code.gather),
-                    initialize: Bytes::new(&code.initialize), stride: std::mem::size_of::<NativeCode>() },
+            let fields = self.fields();
+            let initialize = unsafe { fields.code.initialize.cast::<Vec<NativeCode>>().as_ref() };
+            let [first, second, third] = fields.code.entries().map(|entry| entry.cast_const());
+            let kind = u32::from(initialize.is_some());
+            ImageStage {
+                kind, continuation: if kind == 0 { fields.kind } else { 0 },
+                values: fields.result, words: fields.words, source: fields.source, target: fields.target,
+                first, second, third, initialize: Bytes::new(initialize.map_or(&[], Vec::as_slice)),
+                stride: initialize.map_or(0, |_| std::mem::size_of::<NativeCode>()),
             }
         }
     }
@@ -385,8 +1038,296 @@ mod report {
 mod x64 {
     use crate::ir::*;
     use super::{BufferAddress,NativeCode,NativeSymbol,Relocation,ContinuationCode,ProgramImage,RangeResult,SortCode,StageCode};
-    #[path="program.rs"]
-    pub(crate) mod program;
+    pub(crate) mod program {
+        //! 完整程序的机器码编译由编译器拥有；执行器只装载已生成的范围与集合入口。
+        use super::*;
+        use super::super::image::{CpuCodeParts, CpuStageWrite};
+        use std::{ffi::c_void, ops::Deref};
+
+        pub fn compile_program<P: Deref<Target = Program>>(program: P) -> Result<ProgramImage<P>, String> {
+            crate::Compiler::available().map_err(|error| error.to_string())?.native(program)
+        }
+        fn compile_stages(
+            worker: &crate::compiler::Worker, program: &Program,
+        ) -> Result<Vec<(ExecutionStage, StageCode)>, String> {
+            if program.target() == crate::ast::Target::Gpu {
+                return Err("GPU 专属程序不能提交给 CPU".into());
+            }
+            crate::parallel::try_map(worker, 0..program.stages().len(), |_| (),
+                |_, index| compile_stage(program, index)).map_err(|error| error.to_string())
+        }
+        fn compile_functions(worker: &crate::compiler::Worker, program: &Program) -> Result<Vec<(String, NativeCode)>, String> {
+            crate::parallel::try_map(worker, program.functions.iter(), |_| (), |_, function| {
+                super::emit_function(function).map(|code| (function.name.clone(), code))
+            }).map_err(|error| error.to_string())
+        }
+        /// The object's code entries are assigned as the root image is assembled.
+        pub(crate) fn compile_linked(
+            worker: &crate::compiler::Worker,
+            program: &crate::ExecutableProgram,
+            mut entry: impl FnMut(Option<&str>, NativeCode) -> usize,
+        ) -> Result<ProgramImage<crate::ExecutableProgram, usize>, String> {
+            let (layout, stages) = compile_stages(worker, program)?.into_iter()
+                .map(|(layout, stage)| (layout, stage.map_code(|code| entry(None, code))))
+                .unzip();
+            let functions = compile_functions(worker, program)?.into_iter().map(|(name, code)| {
+                let index = entry(Some(&name), code);
+                (name, index)
+            }).collect();
+            let (requirements, buffers) = dataflow::image_requirements(program);
+            let plan = ExecutionPlan::from_program(program, layout, requirements, buffers);
+            Ok(unsafe { ProgramImage::from_compiler_output(plan, stages, functions, None) })
+        }
+
+        pub(crate) fn compile_in<P: Deref<Target = Program>>(
+            worker: &crate::compiler::Worker, program: P,
+        ) -> Result<ProgramImage<P>, String> {
+            let (layout, stages) = compile_stages(worker, &program)?.into_iter().unzip();
+            let functions = compile_functions(worker, &program)?;
+            let resources=program.resources.as_ref().map(|resources|
+                crate::resource::compile_image(resources,worker).map_err(|error|error.to_string())).transpose()?;
+            let (requirements, buffers) = dataflow::image_requirements(&program);
+            let plan = ExecutionPlan::from_program(&program, layout, requirements, buffers);
+            Ok(unsafe { ProgramImage::from_compiler_output(plan, stages, functions,resources) })
+        }
+        impl crate::Compiler {
+            /// Generates CPU code for inspection or for a later link step.
+            #[doc(hidden)]
+            pub fn compile_native<'source>(&self, program: &'source Program) -> Result<ProgramImage<&'source Program>, String> {
+                self.execute(|worker| compile_in(worker, program)).map_err(|error| error.to_string())
+            }
+
+            pub fn native<P: Deref<Target = Program>>(&self, program: P) -> Result<ProgramImage<P>, String> {
+                self.native_with_inputs(program, Vec::new())
+            }
+            /// 根代码生成后，由原链接器消费实际对象／静态库；提供者源实现不参与本阶段。
+            pub fn native_with_inputs<P: Deref<Target = Program>>(
+                &self, program: P, inputs: Vec<crate::object::Input>,
+            ) -> Result<ProgramImage<P>, String> {
+                let source = &*program;
+                let mut image = self.compile_native(source)?;
+                let root = image.module_link();
+                let contracts = crate::linker::bind_root_contracts(&root.external, |name| source.imports.get(name).map(Vec::as_slice))?;
+                crate::linker::link_module(root, inputs, std::iter::empty(), contracts)?;
+                // The worker compiled the original program borrowed from P.
+                Ok(unsafe { image.with_entry_type() })
+            }
+        }
+
+        // The standalone exports use the same range emission as a complete CPU stage.
+        #[repr(u32)]
+        #[derive(Clone, Copy)]
+        enum LeafEntry {
+            SegmentedFinish = 14,
+            ScanAdd = 15,
+            CompactScatter = 16,
+            SortKey = 17,
+            SortHistogram = 18,
+            SortScatter = 19,
+            SortGather = 20,
+        }
+
+        #[repr(C)]
+        struct RangeSource {
+            operation: Node,
+            buffers: Span,
+            buffer_bytes: u32,
+            stride_field: u32,
+            ir: dataflow::Host,
+        }
+
+        impl RangeSource {
+            fn new(program: &Program, operation: Node) -> Self {
+                Self {
+                    operation,
+                    buffers: Span::slice(&program.buffers),
+                    buffer_bytes: BUFFER_BYTES,
+                    stride_field: BUFFER_STRIDE,
+                    ir: dataflow::HOST,
+                }
+            }
+        }
+
+        #[repr(C)]
+        struct CustomSource {
+            values: *const CustomReduction,
+            head: *const u32,
+            count_binding: usize,
+            count_word: u32,
+            counted: u32,
+        }
+
+        #[repr(C)]
+        struct RangeSink {
+            context: *mut c_void,
+            leaf: LeafStorage,
+            code: CpuCodeParts,
+            publish: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>, CodeTail),
+            initialize: unsafe extern "C" fn(*mut c_void, *mut c_void, CodeTail),
+            map: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>) -> u32,
+            custom: unsafe extern "C" fn(*mut c_void, CustomSource, structure::Pass, *mut Option<NativeCode>) -> u32,
+            stage: CpuStageWrite,
+        }
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.x64_instruction::emit_ranges"]
+            fn emit_ranges(source: RangeSource, sink: RangeSink);
+            #[link_name = "bootstrap.x64_instruction::resolve_custom_range"]
+            fn resolve_custom_range(source: RangeSource, pass: structure::Pass) -> CustomSource;
+            #[link_name = "bootstrap.x64_instruction::emit_builtin_range"]
+            fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, storage: LeafStorage) -> CodeTail;
+        }
+
+        struct RangeEmission<'a> {
+            program: &'a Program,
+            index: usize,
+            inputs: crate::ir::dataflow::InputFragments,
+            reads: Vec<crate::ir::dataflow::TileUse>,
+            tile_layout: crate::ir::dataflow::TileLayout,
+            leaf: NativeLeaf,
+            error: Option<&'static str>,
+        }
+
+        impl<'a> RangeEmission<'a> {
+            fn new(program: &'a Program, index: usize) -> Self {
+                let (layout, inputs, reads) = program.stages()[index].tile_layout(false);
+                Self {
+                    program, index, inputs, reads, tile_layout: layout.words, leaf: NativeLeaf::new(),
+                    error: None,
+                }
+            }
+
+            fn generated(&mut self, destination: &mut Option<NativeCode>, result: Result<NativeCode, &'static str>) -> u32 {
+                match result {
+                    Ok(code) => { *destination = Some(code); 1 }
+                    Err(error) => { self.error = Some(error); 0 }
+                }
+            }
+
+            fn generate(&mut self, output: *mut StageCode, code: &mut [Option<NativeCode>; 3]) -> Result<(), &'static str> {
+                let source = RangeSource::new(self.program, Node::operation(&self.program.stages()[self.index].operation));
+                let mut initializers = Vec::new();
+                let mut continuation = std::mem::MaybeUninit::uninit();
+                let context = std::ptr::from_mut(self);
+                let sink = RangeSink {
+                    context: context.cast(),
+                    leaf: LeafStorage::new(unsafe { &raw mut (*context).leaf }),
+                    code: CpuCodeParts::new(&mut initializers, code),
+                    publish: publish_range_leaf,
+                    initialize: initialize_range_leaf,
+                    map: emit_range_map,
+                    custom: emit_range_custom,
+                    stage: CpuStageWrite::new(output, &mut continuation),
+                };
+                unsafe { emit_ranges(source, sink) };
+                self.error.map_or(Ok(()), Err)
+            }
+
+            fn layout(&self) -> ExecutionStage {
+                let stage = &self.program.stages()[self.index];
+                ExecutionStage::from_stage(stage, dataflow::input_snapshot_words(&self.inputs))
+            }
+        }
+
+        unsafe extern "C" fn publish_range_leaf(context: *mut c_void, destination: *mut Option<NativeCode>, facts: CodeTail) {
+            let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
+            let code = unsafe { emission.leaf.finish(facts) };
+            unsafe { *destination = Some(code) };
+        }
+
+        unsafe extern "C" fn initialize_range_leaf(context: *mut c_void, output: *mut c_void, facts: CodeTail) {
+            let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
+            let code = unsafe { emission.leaf.finish(facts) };
+            unsafe { (&mut *output.cast::<Vec<NativeCode>>()).push(code) };
+        }
+
+        unsafe extern "C" fn emit_range_map(context: *mut c_void, destination: *mut Option<NativeCode>) -> u32 {
+            let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
+            let code = emit_map(emission.program, emission.index, &emission.inputs, &emission.reads,
+                std::mem::take(&mut emission.tile_layout));
+            emission.generated(unsafe { &mut *destination }, code)
+        }
+
+        impl CustomSource {
+            // B selects the actual stage-owned values and optional head field for this synchronous emission.
+            unsafe fn emit(self, program: &Program, index: usize, pass: structure::Pass) -> Result<NativeCode, &'static str> {
+                let values = unsafe { &*self.values };
+                let head = unsafe { self.head.as_ref().copied() };
+                let count = (self.counted != 0).then_some(PrefixCount { binding: self.count_binding, word: self.count_word });
+                structure::emit_custom(program, index, values, pass, head, count)
+            }
+        }
+
+        unsafe extern "C" fn emit_range_custom(
+            context: *mut c_void, source: CustomSource, pass: structure::Pass, destination: *mut Option<NativeCode>,
+        ) -> u32 {
+            let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
+            let code = unsafe { source.emit(emission.program, emission.index, pass) };
+            emission.generated(unsafe { &mut *destination }, code)
+        }
+
+        pub(super) fn emit_custom_entry(
+            program: &Program, index: usize, pass: structure::Pass, wrong_operation: &'static str,
+        ) -> Result<NativeCode, &'static str> {
+            let stage = &program.stages()[index];
+            let source = RangeSource::new(program, Node::operation(&stage.operation));
+            let custom = unsafe { resolve_custom_range(source, pass) };
+            if custom.values.is_null() {
+                return Err(wrong_operation);
+            }
+            unsafe { custom.emit(program, index, pass) }
+        }
+
+        fn standalone_leaf(program: &Program, operation: Node, entry: LeafEntry, key: usize) -> NativeCode {
+            let mut leaf = NativeLeaf::new();
+            let facts = unsafe { emit_builtin_range(RangeSource::new(program, operation), entry, key, leaf.storage()) };
+            unsafe { leaf.finish(facts) }
+        }
+
+        pub fn emit_compact_scatter(program: &Program, value: &Compaction) -> NativeCode {
+            standalone_leaf(program, Node::compaction(value), LeafEntry::CompactScatter, 0)
+        }
+
+        pub fn emit_scan_add(program: &Program, value: &Scan) -> NativeCode {
+            standalone_leaf(program, Node::scan(value), LeafEntry::ScanAdd, 0)
+        }
+
+        pub fn emit_segmented_reduce_finish(program: &Program, value: &SegmentedReduction) -> NativeCode {
+            standalone_leaf(program, Node::segmented(value), LeafEntry::SegmentedFinish, 0)
+        }
+
+        pub fn emit_sort_key(program: &Program, value: &Sorting, key: usize) -> NativeCode {
+            standalone_leaf(program, Node::sorting(value), LeafEntry::SortKey, key)
+        }
+
+        pub fn emit_sort_histogram(program: &Program) -> NativeCode {
+            standalone_leaf(program, Node::EMPTY, LeafEntry::SortHistogram, 0)
+        }
+
+        pub fn emit_sort_scatter(program: &Program) -> NativeCode {
+            standalone_leaf(program, Node::EMPTY, LeafEntry::SortScatter, 0)
+        }
+
+        pub fn emit_sort_gather(program: &Program, value: &Sorting) -> NativeCode {
+            standalone_leaf(program, Node::sorting(value), LeafEntry::SortGather, 0)
+        }
+
+        pub fn emit(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+            let mut emission = RangeEmission::new(program, index);
+            let mut code = Default::default();
+            emission.generate(std::ptr::null_mut(), &mut code)?;
+            let [main, _, _] = code;
+            Ok(main.unwrap())
+        }
+
+        pub(crate) fn compile_stage(program: &Program, index: usize) -> Result<(ExecutionStage, StageCode), &'static str> {
+            let mut emission = RangeEmission::new(program, index);
+            let mut code = Default::default();
+            let mut stage = std::mem::MaybeUninit::uninit();
+            emission.generate(stage.as_mut_ptr(), &mut code)?;
+            Ok((emission.layout(), unsafe { stage.assume_init() }))
+        }
+    }
     pub use program::{compile_program, emit};
     use crate::ir::dataflow::{self, Node, Span};
     use crate::native::{AbiRangeKind, FunctionAbi, ParallelRangePart};

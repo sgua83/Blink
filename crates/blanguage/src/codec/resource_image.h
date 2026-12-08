@@ -222,3 +222,26 @@ extern "C" void resource_write_gpu_image(address output,ResourceGpuImageFields f
 
 extern "C" ReadStatus resource_read_gpu_image(address context,ResourceGpuImageFields fields,ResourceGpuImageReader host) on cpu requires nonzero(host.plan) requires nonzero(host.stages)
  requires nonzero(host.writable_textures) requires nonzero(host.texture_slots);
+
+// The public SDK types supply their parameterized C payload offsets.
+enum CpuStageKind:u32 {
+    Element=0; ReductionTail=1; ScanAdd=2; CompactScatter=3; SegmentedFinish=4; Scan=5; Sort=6;
+};
+struct CpuStageLayout {
+    usize payload; usize element_continuation; usize element_result;
+    usize sort_initialize; usize sort_entries; usize continuation_payload; usize scan_source;
+    usize code_bytes;
+};
+struct CpuCodeSlots { address first; address second; address third; };
+struct CpuCodeParts { CpuCodeSlots entries; address initialize; };
+struct CpuStageFields { CpuStageKind kind; u32 result; usize words; usize source; usize target; CpuCodeParts code; };
+struct CpuStageWrite {
+    address output; address continuation; CpuStageLayout layout;
+    cfn<void,address,address> move_code;
+    cfn<void,address,address> move_initializers;
+    cfn<void,address,address> put_continuation;
+};
+extern "C" void write_cpu_stage(CpuStageFields fields,CpuStageWrite out) on cpu
+    requires nonzero(out.move_code) requires nonzero(out.move_initializers) requires nonzero(out.put_continuation);
+extern "C" CpuStageFields cpu_stage_code(address stage,CpuStageLayout layout,cfn<address,address> view_continuation) on cpu
+    requires nonzero(view_continuation);

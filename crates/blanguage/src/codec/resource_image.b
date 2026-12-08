@@ -298,3 +298,78 @@ extern "C" ReadStatus resource_read_gpu_image(address context,ResourceGpuImageFi
  ReadStatus s1=host.stages(context,fields.stages);if(s1!=ReadStatus::Success){return s1;}
  return host.writable_textures(fields.plan)==0 ? ReadStatus::Success : host.texture_slots(context,fields.plan);
 }
+
+struct CpuResultField { u32 tag; usize words; };
+struct CpuDatasetPair { usize source; usize target; };
+
+address cpu_stage_member(address base,usize offset) on cpu {
+    return unsafe_address(address_bits(base)+offset);
+}
+
+extern "C" void write_cpu_stage(CpuStageFields fields,CpuStageWrite out) on cpu
+    requires nonzero(out.move_code) requires nonzero(out.move_initializers) requires nonzero(out.put_continuation) {
+    CpuStageLayout layout=out.layout;
+    address payload=cpu_stage_member(out.output,layout.payload);
+    CpuCodeSlots code=fields.code.entries;
+    if (fields.kind==CpuStageKind::Sort) {
+        unsafe_position<u32>(out.output)=1;
+        unsafe_position<CpuDatasetPair>(payload)=CpuDatasetPair(fields.source,fields.target);
+        out.move_initializers(fields.code.initialize,cpu_stage_member(payload,layout.sort_initialize));
+        address entries=cpu_stage_member(payload,layout.sort_entries);
+        out.move_code(code.first,entries);
+        out.move_code(code.second,cpu_stage_member(entries,layout.code_bytes));
+        out.move_code(code.third,cpu_stage_member(entries,layout.code_bytes*2u64));
+        return;
+    }
+
+    unsafe_position<u32>(out.output)=0;
+    out.move_code(code.first,payload);
+    unsafe_position<CpuResultField>(cpu_stage_member(payload,layout.element_result))=
+        CpuResultField(fields.result,fields.words);
+    address option_slot=cpu_stage_member(payload,layout.element_continuation);
+    if (u32(fields.kind)<u32(CpuStageKind::ReductionTail)) {
+        out.put_continuation(option_slot,address());
+        return;
+    }
+    unsafe_position<u32>(out.continuation)=u32(fields.kind)-u32(CpuStageKind::ReductionTail);
+    address continuation=cpu_stage_member(out.continuation,layout.continuation_payload);
+    out.move_code(code.second,continuation);
+    if (fields.kind==CpuStageKind::Scan) {
+        out.move_code(code.third,cpu_stage_member(continuation,layout.code_bytes));
+        unsafe_position<CpuDatasetPair>(cpu_stage_member(continuation,layout.scan_source))=
+            CpuDatasetPair(fields.source,fields.target);
+    }
+    out.put_continuation(option_slot,out.continuation);
+}
+
+extern "C" CpuStageFields cpu_stage_code(address stage,CpuStageLayout layout,cfn<address,address> view_continuation) on cpu
+    requires nonzero(view_continuation) {
+    address payload=cpu_stage_member(stage,layout.payload);
+    if (unsafe_position<u32>(stage)==1) {
+        address first=cpu_stage_member(payload,layout.sort_entries);
+        address second=cpu_stage_member(first,layout.code_bytes);
+        address third=cpu_stage_member(second,layout.code_bytes);
+        CpuDatasetPair pair=unsafe_position<CpuDatasetPair>(payload);
+        return CpuStageFields(CpuStageKind::Sort,0,0u64,pair.source,pair.target,
+            CpuCodeParts(CpuCodeSlots(first,second,third),cpu_stage_member(payload,layout.sort_initialize)));
+    }
+
+    address result_slot=cpu_stage_member(payload,layout.element_result);
+    u32 result=unsafe_position<u32>(result_slot);
+    usize words=result==0 ? 0u64 : unsafe_position<usize>(cpu_stage_member(result_slot,8u64));
+    address continuation=view_continuation(cpu_stage_member(payload,layout.element_continuation));
+    if (continuation==address()) {
+        return CpuStageFields(CpuStageKind::Element,result,words,0u64,0u64,
+            CpuCodeParts(CpuCodeSlots(payload,address(),address()),address()));
+    }
+
+    CpuStageKind kind=CpuStageKind(unsafe_position<u32>(continuation)+u32(CpuStageKind::ReductionTail));
+    address second=cpu_stage_member(continuation,layout.continuation_payload);
+    if (kind==CpuStageKind::Scan) {
+        address third=cpu_stage_member(second,layout.code_bytes);
+        CpuDatasetPair pair=unsafe_position<CpuDatasetPair>(cpu_stage_member(second,layout.scan_source));
+        return CpuStageFields(kind,result,words,pair.source,pair.target,
+            CpuCodeParts(CpuCodeSlots(payload,second,third),address()));
+    }
+    return CpuStageFields(kind,result,words,0u64,0u64,CpuCodeParts(CpuCodeSlots(payload,second,address()),address()));
+}

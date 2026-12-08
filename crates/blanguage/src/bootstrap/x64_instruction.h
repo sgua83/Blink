@@ -3,6 +3,7 @@ import bootstrap.scalar_values;
 import bootstrap.ir_dataflow;
 import bootstrap.cpu_range;
 import codec.ir_dataflow;
+import codec.resource_image;
 import bootstrap.stage_fusion;
 import bootstrap.frame_layout;
 
@@ -577,19 +578,6 @@ enum RangeEntry:u32 {
     SegmentPrefix=12; SegmentApply=13; SegmentedFinish=14; ScanAdd=15; CompactScatter=16;
     SortKey=17; SortHistogram=18; SortScatter=19; SortGather=20;
 };
-// The host lends three distinct NativeCode slots. B chooses their product roles.
-struct RangeSlots { address first; address second; address third; };
-// Each publication takes the slots generated for that completed stage.
-struct RangeStageSink {
-    cfn<void,address,RangeSlots> map;
-    cfn<void,address,RangeSlots,usize> values;
-    cfn<void,address,RangeSlots,usize> reduction;
-    cfn<void,address,RangeSlots,usize,usize,usize> scan;
-    cfn<void,address,RangeSlots,usize> segmented;
-    cfn<void,address,RangeSlots,usize> scan_add;
-    cfn<void,address,RangeSlots,usize> compact;
-    cfn<void,address,RangeSlots,usize,usize> sort;
-};
 struct RangeSource { Node operation; Span buffers; u32 buffer_bytes; u32 stride_field; Host ir; };
 struct RangeLeafStorage {
     address context;
@@ -606,24 +594,22 @@ struct CustomSource {
 struct RangeSink {
     address context;
     RangeLeafStorage leaf;
-    RangeSlots slots;
+    CpuCodeParts code;
     cfn<void,address,address,CodeTail> publish;
-    cfn<void,address,CodeTail> initialize;
+    cfn<void,address,address,CodeTail> initialize;
     cfn<u32,address,address> map;
     cfn<u32,address,CustomSource,CpuRangePass,address> custom;
-    RangeStageSink stage;
+    CpuStageWrite stage;
 };
 extern "C" CodeTail emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
     on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve)
     requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish);
-extern "C" void emit_ranges(RangeSource source, u32 complete, RangeSink sink)
+extern "C" void emit_ranges(RangeSource source, RangeSink sink)
     on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
     requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish)
     requires nonzero(sink.publish) requires nonzero(sink.initialize) requires nonzero(sink.map)
-    requires nonzero(sink.custom) requires nonzero(sink.stage.map) requires nonzero(sink.stage.values)
-    requires nonzero(sink.stage.reduction) requires nonzero(sink.stage.scan)
-    requires nonzero(sink.stage.segmented) requires nonzero(sink.stage.scan_add)
-    requires nonzero(sink.stage.compact) requires nonzero(sink.stage.sort);
+    requires nonzero(sink.custom) requires nonzero(sink.stage.move_code)
+    requires nonzero(sink.stage.move_initializers) requires nonzero(sink.stage.put_continuation);
 extern "C" CustomSource resolve_custom_range(RangeSource source,CpuRangePass pass) on cpu
     requires nonzero(source.ir.inspect);
 
