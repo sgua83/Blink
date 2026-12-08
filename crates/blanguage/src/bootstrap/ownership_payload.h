@@ -228,14 +228,31 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
     requires nonzero(host.mutable_child)
     requires nonzero(host.select_child);
 
-struct LookupNode { Item item; address place; address payload; address ty; u32 projected; };
+struct PayloadLeaf {
+    address ty;
+    address payload;
+    usize depth;
+    u32 offset;
+    u32 available;
+};
+struct PayloadPathHost {
+    cfn<Info,address> inspect;
+    cfn<Field,address,u64> field;
+    cfn<address,address,u64> child;
+    cfn<u32,address,address,address,u32,usize> enter;
+};
+extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address context,PayloadPathHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.field) requires nonzero(host.child)
+    requires nonzero(host.enter);
+
+struct LookupNode { Item item; address place; address payload; address ty; u32 offset; u32 projected; };
 enum LookupMode:u32 { Collect=0; TaskWrite=1; };
 struct LookupHost {
     cfn<u32,address,address> matches_place;
     cfn<void,address,LookupNode> capture;
     cfn<Info,address> inspect;
     cfn<Field,address,u64> field;
-    cfn<u32,address,LookupNode,u64,Field,LookupMode> visit_child;
+    cfn<u32,address,LookupNode,u64,Field,u32,LookupMode> visit_child;
 };
 
 extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,LookupHost host) on cpu

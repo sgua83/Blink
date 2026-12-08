@@ -547,6 +547,29 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
     }
 }
 
+extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address context,PayloadPathHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.field) requires nonzero(host.child)
+    requires nonzero(host.enter) {
+    PayloadLeaf leaf=PayloadLeaf(ty,address(),0u64,0,1);
+    Item item=Item(root,4);
+    while(leaf.depth<path.count&&item.kind==4){
+        if((host.inspect(leaf.ty).flags&4)!=0
+            && host.enter(context,item.node,leaf.ty,leaf.offset,leaf.depth)==0){
+            leaf.available=0;
+            return leaf;
+        }
+        let index=unsafe_position<u64>(unsafe_address(address_bits(path.values)+leaf.depth*size_of<u64>()));
+        let field=host.field(leaf.ty,index);
+        leaf.depth+=1u64;
+        leaf.ty=field.ty;
+        leaf.offset+=field.offset;
+        if(field.owns==0){leaf.payload=address();return leaf;}
+        leaf.payload=host.child(item.node,index);
+        item=returned_item(leaf.payload);
+    }
+    return leaf;
+}
+
 extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,LookupHost host) on cpu
     requires nonzero(host.matches_place)
     requires nonzero(host.capture)
@@ -566,7 +589,7 @@ extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode m
     u64 i=0u64;
     while(i<shape.count){
         Field field=host.field(node.ty,i);
-        if(field.owns!=0&&host.visit_child(context,node,i,field,mode)!=0){return 1;}
+        if(field.owns!=0&&host.visit_child(context,node,i,field,node.offset+field.offset,mode)!=0){return 1;}
         i+=1u64;
     }
     return 0;

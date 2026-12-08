@@ -1170,10 +1170,17 @@ extern "C" MemberStep member_step(LocalCursor cursor,MemberFacts facts) on cpu {
  }
  if(c.phase==28){return MemberStep(c,facts.present!=0 ? MemberNeed::OrdinaryMemberValue : MemberNeed::Complete);}
  if(c.phase==10){if(facts.continuing==0){return MemberStep(c,MemberNeed::Complete);}if(facts.kind==3){c.phase=11;return MemberStep(c,MemberNeed::Find);}if(facts.kind==2){if(!local_spelling(facts.name.data,facts.name.length,"length")){return MemberStep(c,MemberNeed::BadField);}c.phase=18;return MemberStep(c,MemberNeed::Length);}if(facts.kind==1){return MemberStep(c,MemberNeed::Value);}return MemberStep(c,MemberNeed::Missing);}
- if(c.phase==11){if(facts.found==0){return MemberStep(c,MemberNeed::MissingField);}c.phase=12;return MemberStep(c,MemberNeed::Unpack);}
- if(c.phase==12){c.phase=13;return MemberStep(c,MemberNeed::FieldType);}
- if(c.phase==13){if(facts.field_owns!=0){c.phase=14;return MemberStep(c,MemberNeed::ItemKind);}c.phase=16;return MemberStep(c,MemberNeed::Retained);}
- if(c.phase==14){c.phase=15;return MemberStep(c,facts.item_kind==2 ? MemberNeed::MoveData : MemberNeed::MoveOwner);}
+ if(c.phase==11){
+  if(facts.found==0){return MemberStep(c,MemberNeed::MissingField);}
+  if(facts.field_owns!=0&&facts.protected_field!=0){
+   return MemberStep(c,facts.retain_owner!=0 ? MemberNeed::BorrowedField : MemberNeed::PartialMove);
+  }
+  c.phase=12;return MemberStep(c,MemberNeed::Unpack);
+ }
+ if(c.phase==12){
+  if(facts.field_owns!=0){c.phase=15;return MemberStep(c,facts.item_kind==2 ? MemberNeed::MoveData : MemberNeed::MoveOwner);}
+  c.phase=16;return MemberStep(c,MemberNeed::Retained);
+ }
  if(c.phase==15){c.phase=16;return MemberStep(c,MemberNeed::Retained);}
  if(c.phase==16){c.phase=17;return MemberStep(c,facts.empty!=0 ? MemberNeed::DropOwner : MemberNeed::HoldOwner);}
  if(c.phase==18){c.phase=17;return MemberStep(c,MemberNeed::DropData);}

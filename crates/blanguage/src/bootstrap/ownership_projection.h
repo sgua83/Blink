@@ -72,5 +72,3 @@ extern "C" void path_components(address root,address fields,u64 count,address ou
     requires nonzero(host.element) requires nonzero(host.ty) requires nonzero(host.word)
     requires nonzero(host.push);
 
-extern "C" void visit_path(address fields,u64 count,address context,cfn<bool,address,u64> select) on cpu
-    requires nonzero(select);

@@ -374,12 +374,3 @@ extern "C" Bytes static_function(Source source) on cpu {
     return Bytes(address(),0u64);
 }
 
-extern "C" void visit_path(address fields,u64 count,address context,cfn<bool,address,u64> select) on cpu
-    requires nonzero(select) {
-    u64 index=0u64;
-    while(index<count){
-        u64 field=unsafe_position<u64>(at(fields,index*8u64));
-        if(!select(context,field)){return;}
-        index+=1u64;
-    }
-}
