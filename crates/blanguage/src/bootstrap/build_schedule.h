@@ -30,6 +30,7 @@ struct WorkState {
  handle done;
  address contracts;
  u64 in_flight;
+ u64 waiters;
 };
 enum WorkCompletion : u64 { Failed=0u64; Complete=1u64; BindModule=2u64; PublishDeclarations=3u64; PublishInstanceInputs=4u64; PrepareEmission=5u64; PrepareViews=6u64; Resume=7u64; PrepareViewFunctions=8u64; };
 struct WorkDependency { u64 producer; u64 consumer; };
