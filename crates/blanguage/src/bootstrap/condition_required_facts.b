@@ -158,12 +158,27 @@ bool cross_zero_excluded(address tree,FactView zero,FactKind kind,u32 reverse) o
   if(integer_limit_excludes_zero(read_fact_fields(row))){return true;}
  }
 }
+bool equal_has_below_conflict(address other,FactView fact) on cpu {
+ if(order_identity(fact.first,fact.second)>i32(0)){return false;}
+ if(fact_tree_kind_range(other,u32(FactKind::Below),u32(FactKind::Below)).front==0u64){return false;}
+ array<u8,4> integers=array<u8,4>(u8(u32(BuiltinScalar::U32)),u8(u32(BuiltinScalar::I32)),u8(u32(BuiltinScalar::U64)),u8(u32(BuiltinScalar::I64)));
+ for(i in 0..4){
+  FactView key=fact;key.kind=FactKind::Below;key.flag=1;key.scalar=address_of(integers[i]);
+  if(cross_contains(other,key)!=0){return true;}
+  key.first=fact.second;key.second=fact.first;
+  if(cross_contains(other,key)!=0){return true;}
+ }
+ return false;
+}
+
 u32 cross_conflict(address left,address right,u32 may_share) on cpu {
- bool left_smaller=unsafe_position<OrderedTree>(left).count<unsafe_position<OrderedTree>(right).count;
+ u64 lc=unsafe_position<OrderedTree>(left).count;
+ u64 rc=unsafe_position<OrderedTree>(right).count;
+ if(lc==0u64||rc==0u64){return 0;}
+ bool left_smaller=lc<rc;
  address side=left_smaller ? left : right;
  address other=left_smaller ? right : left;
  FactCursor cursor=fact_tree_cursor(side);
- array<u8,4> integers=array<u8,4>(u8(u32(BuiltinScalar::U32)),u8(u32(BuiltinScalar::I32)),u8(u32(BuiltinScalar::U64)),u8(u32(BuiltinScalar::I64)));
  while(true){
   address original=fact_tree_next(side,address_of(cursor),0);
   if(original==address()){return 0;}
@@ -189,14 +204,7 @@ u32 cross_conflict(address left,address right,u32 may_share) on cpu {
    }
   }else if(fact.kind==FactKind::Equal){
    key.kind=FactKind::NotEqual;if(cross_contains(other,key)!=0){return 1;}
-   if(order_identity(fact.first,fact.second)<=i32(0)){
-    for(i in 0..4){
-     key=fact;key.kind=FactKind::Below;key.flag=1;key.scalar=address_of(integers[i]);
-     if(cross_contains(other,key)!=0){return 1;}
-     key.first=fact.second;key.second=fact.first;
-     if(cross_contains(other,key)!=0){return 1;}
-    }
-   }
+   if(equal_has_below_conflict(other,fact)){return 1;}
   }else if(fact.kind==FactKind::NotEqual){
    if(cross_contains(other,ordered_fact_equal(fact,order_identity(fact.first,fact.second)))!=0){return 1;}
   }else if(fact.kind==FactKind::Minimum){

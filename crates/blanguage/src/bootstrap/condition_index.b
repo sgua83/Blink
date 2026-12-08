@@ -19,34 +19,146 @@ i32 ordered_word(u64 left,u64 right) on cpu {
     return left==right?i32(0):(left<right?-i32(1):i32(1));
 }
 
-i32 shape_order(NodeFields left,NodeFields right) on cpu {
-    i32 order=ordered_word(u64(u32(left.kind)),u64(u32(right.kind)));
-    if(order!=i32(0)){return order;}
-    if(left.kind==NodeKind::Facts){return fact_tree_compare(left.facts,right.facts);}
-    order=ordered_word(left.first,right.first);
-    return order!=i32(0)?order:ordered_word(left.second,right.second);
+struct ShapeSlot { u64 hash; u64 index_plus_one; };
+struct ShapeTable { address entries; u64 count; u64 capacity; };
+
+u64 mix_word(u64 x) on cpu {
+    u64 h = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64;
+    h = (h ^ (h >> 27u64)) * 0x94d049bb133111ebu64;
+    return h ^ (h >> 31u64);
+}
+
+u64 hash_identity_key(address id) on cpu {
+    u32 tag = unsafe_position<u32>(id);
+    if (tag == u32(IdentityKind::TileLength)) { return mix_word(u64(tag)); }
+    u64 b = address_bits(id);
+    if (tag == u32(IdentityKind::TaskWorkCompletion)) {
+        u64 w0 = u64(unsafe_position<u32>(unsafe_address(b + 4u64)));
+        u64 w1 = u64(unsafe_position<u32>(unsafe_address(b + 8u64)));
+        return mix_word(u64(tag) ^ (w0 << 16u64) ^ (w1 << 40u64));
+    }
+    u64 h = mix_word(u64(tag) ^ unsafe_position<u64>(unsafe_address(b + 8u64)));
+    if (tag < 16 && ((11928 >> tag) & 1) != 0) {
+        h = mix_word(h ^ unsafe_position<u64>(unsafe_address(b + 16u64)));
+        if (tag == u32(IdentityKind::DatasetContent)) {
+            h = mix_word(h ^ unsafe_position<u64>(unsafe_address(b + 24u64)));
+        }
+    }
+    return h;
+}
+
+u64 hash_fact_key(address key) on cpu {
+    u32 kind = unsafe_position<u32>(key);
+    u64 b = address_bits(key);
+    if (kind == u32(FactKind::Predicate)) {
+        u64 op = u64(unsafe_position<u8>(unsafe_address(b + 8u64)));
+        u64 sc = u64(unsafe_position<u8>(unsafe_address(b + 9u64)));
+        u64 fl = u64(unsafe_position<u8>(unsafe_address(b + 96u64)));
+        return mix_word(u64(kind) ^ (op << 8u64) ^ (sc << 16u64) ^ (fl << 24u64));
+    }
+    u64 h = mix_word(u64(kind) ^ hash_identity_key(unsafe_address(b + 8u64)));
+    if (kind == u32(FactKind::Minimum) || kind == u32(FactKind::Maximum)) {
+        u64 sc = u64(unsafe_position<u8>(unsafe_address(b + 40u64)));
+        u64 val = unsafe_position<u64>(unsafe_address(b + 48u64));
+        return mix_word(h ^ (sc << 56u64) ^ val);
+    }
+    if (kind == u32(FactKind::Equal) || kind == u32(FactKind::NotEqual) || kind == u32(FactKind::Below)) {
+        return mix_word(h ^ hash_identity_key(unsafe_address(b + 40u64)));
+    }
+    if (kind == u32(FactKind::Index) || kind == u32(FactKind::Outside)) {
+        return mix_word(h ^ u64(unsafe_position<u32>(unsafe_address(b + 40u64))));
+    }
+    if (kind == u32(FactKind::Boolean)) {
+        return mix_word(h ^ u64(unsafe_position<u8>(unsafe_address(b + 40u64))));
+    }
+    return h;
+}
+
+u64 hash_condition_shape(NodeFields shape) on cpu {
+    if (shape.kind == NodeKind::Impossible) { return 0x9e3779b97f4a7c15u64; }
+    if (shape.kind == NodeKind::Facts) {
+        u64 count = unsafe_position<OrderedTree>(shape.facts).count;
+        u64 h = mix_word(0x517cc1b727220a95u64 ^ count);
+        if (count != 0u64) {
+            FactCursor cur = fact_tree_cursor(shape.facts);
+            address first = fact_tree_next(shape.facts, address_of(cur), 0);
+            if (first != address()) { h = mix_word(h ^ hash_fact_key(first)); }
+            if (count > 1u64) {
+                address last = fact_tree_next(shape.facts, address_of(cur), 1);
+                if (last != address()) { h = mix_word(h ^ hash_fact_key(last)); }
+            }
+        }
+        return h;
+    }
+    u64 h = mix_word(u64(u32(shape.kind)) ^ mix_word(shape.first));
+    return mix_word(h ^ shape.second);
+}
+
+bool shape_equal(NodeFields left,NodeFields right) on cpu {
+    if (left.kind != right.kind) { return false; }
+    if (left.kind == NodeKind::Impossible) { return true; }
+    if (left.kind == NodeKind::Facts) {
+        if (left.facts == right.facts) { return true; }
+        if (unsafe_position<OrderedTree>(left.facts).count != unsafe_position<OrderedTree>(right.facts).count) {
+            return false;
+        }
+        return fact_tree_compare(left.facts, right.facts) == i32(0);
+    }
+    return left.first == right.first && left.second == right.second;
+}
+
+void grow_shape_table(inout ShapeTable table) on cpu {
+    u64 limit = 9223372036854775807u64 / size_of<ShapeSlot>();
+    if (table.capacity > limit / 2u64) { abort(); return; }
+    u64 capacity = table.capacity == 0u64 ? 16u64 : table.capacity * 2u64;
+    handle heap = GetProcessHeap();
+    address entries = HeapAlloc(heap, 8, capacity * size_of<ShapeSlot>());
+    if (entries == address()) { abort(); return; }
+    u64 mask = capacity - 1u64;
+    u64 i = 0u64;
+    while (i < table.capacity) {
+        ShapeSlot item = unsafe_position<ShapeSlot>(unsafe_address(address_bits(table.entries) + i * size_of<ShapeSlot>()));
+        if (item.index_plus_one != 0u64) {
+            u64 at = item.hash & mask;
+            while (unsafe_position<ShapeSlot>(unsafe_address(address_bits(entries) + at * size_of<ShapeSlot>())).index_plus_one != 0u64) {
+                at = (at + 1u64) & mask;
+            }
+            unsafe_position<ShapeSlot>(unsafe_address(address_bits(entries) + at * size_of<ShapeSlot>())) = item;
+        }
+        i += 1u64;
+    }
+    if (table.entries != address()) { HeapFree(heap, 0, table.entries); }
+    table = ShapeTable(entries, table.count, capacity);
 }
 
 u64 intern_condition_shape(address nodes_address,address order_address,NodeFields shape) on cpu {
-    OrderedTree tree=unsafe_position<OrderedTree>(order_address);
-    address nodes=unsafe_position<OrderedTree>(nodes_address).records;
-    u64 index=tree.root;
-    u64 parent=0u64;
-    i32 order=i32(0);
-    while(index!=0u64){
-        NodeFields value=unsafe_position<NodeFields>(graph_slot(nodes,size_of<NodeFields>(),index));
-        order=shape_order(shape,value);
-        if(order==i32(0)){return index-1u64;}
-        parent=index;
-        OrderedNode link=unsafe_position<OrderedNode>(graph_slot(tree.records,size_of<OrderedNode>(),index));
-        index=order<i32(0)?link.left:link.right;
+    ShapeTable table = unsafe_position<ShapeTable>(order_address);
+    if (table.count * 2u64 >= table.capacity) {
+        grow_shape_table(unsafe_position<ShapeTable>(order_address));
+        table = unsafe_position<ShapeTable>(order_address);
     }
-    address fresh=ordered_tree_prepare(nodes_address,size_of<NodeFields>());
-    unsafe_position<NodeFields>(fresh)=shape;
-    unsafe_position<OrderedTree>(nodes_address).count+=1u64;
-    address link=ordered_tree_prepare(order_address,size_of<OrderedNode>());
-    ordered_tree_publish(order_address,size_of<OrderedNode>(),parent,order);
-    return tree.count;
+    address nodes = unsafe_position<OrderedTree>(nodes_address).records;
+    u64 h = hash_condition_shape(shape);
+    u64 mask = table.capacity - 1u64;
+    u64 at = h & mask;
+    while (true) {
+        address slot_addr = unsafe_address(address_bits(table.entries) + at * size_of<ShapeSlot>());
+        ShapeSlot slot = unsafe_position<ShapeSlot>(slot_addr);
+        if (slot.index_plus_one == 0u64) {
+            u64 next_idx = unsafe_position<OrderedTree>(nodes_address).count;
+            address fresh = ordered_tree_prepare(nodes_address, size_of<NodeFields>());
+            unsafe_position<NodeFields>(fresh) = shape;
+            unsafe_position<OrderedTree>(nodes_address).count = next_idx + 1u64;
+            unsafe_position<ShapeSlot>(slot_addr) = ShapeSlot(h, next_idx + 1u64);
+            unsafe_position<ShapeTable>(order_address).count = table.count + 1u64;
+            return next_idx;
+        }
+        if (slot.hash == h) {
+            NodeFields existing = unsafe_position<NodeFields>(graph_slot(nodes, size_of<NodeFields>(), slot.index_plus_one));
+            if (shape_equal(shape, existing)) { return slot.index_plus_one - 1u64; }
+        }
+        at = (at + 1u64) & mask;
+    }
 }
 
 address identity_slot(IdentityTable table,u64 key) on cpu {
@@ -233,45 +345,145 @@ extern "C" i32 decision_compare(address key,address entry) on cpu {
     return ordered_word(left.count,right.count);
 }
 
-extern "C" usize intern_contract_decision(address tree,ContractDecision value) on cpu {
-    let stride=size_of<ContractDecisionRow>();
-    let place=ordered_tree_seek(tree,stride,address_of(value),c_function(decision_compare));
-    let rows=unsafe_position<OrderedTree>(tree);
-    if(place.entry!=address()){
-        return (address_bits(place.entry)-address_bits(rows.records)-size_of<OrderedNode>())/stride+2u64;
+struct DecisionHash { address entries; u64 capacity; };
+
+u64 hash_contract_decision(ContractDecision value) on cpu {
+    let kind = unsafe_position<ContractVariableKind>(value.variable);
+    address payload = unsafe_address(address_bits(value.variable) + size_of<u64>());
+    u64 h = kind == ContractVariableKind::Atom
+        ? mix_word(1u64 ^ hash_fact_key(payload))
+        : mix_word(hash_identity_key(payload) ^ (u64(unsafe_position<ContractRangeKey>(payload).scalar) << 56u64));
+    h = mix_word(h ^ value.count);
+    usize index = 0u64;
+    while (index < value.count) {
+        let cell = decision_cell(value, index);
+        h = mix_word(h ^ cell.low ^ mix_word(cell.high ^ (cell.child * 0x9e3779b97f4a7c15u64)));
+        index += 1u64;
     }
+    return h;
+}
 
-    let cells_bytes=value.count*size_of<ContractDecisionCell>();
-    address saved=HeapAlloc(GetProcessHeap(),0,size_of<OwnedContractDecision>()+cells_bytes);
-    if(saved==address()){abort();return 0u64;}
-    address variable=address_of(unsafe_position<OwnedContractDecision>(saved).variable);
-    address cells=unsafe_address(address_bits(saved)+size_of<OwnedContractDecision>());
-    RtlMoveMemory(variable,value.variable,size_of<ContractVariableKey>());
-    RtlMoveMemory(cells,value.cells,cells_bytes);
-    unsafe_position<OwnedContractDecision>(saved).decision=ContractDecision(variable,cells,value.count);
+bool decision_equal(ContractDecision left,ContractDecision right) on cpu {
+    if (left.count != right.count) { return false; }
+    usize index = 0u64;
+    while (index < left.count) {
+        let a = decision_cell(left, index);
+        let b = decision_cell(right, index);
+        if (a.high != b.high || a.low != b.low || a.child != b.child) { return false; }
+        index += 1u64;
+    }
+    return order_contract_variable(left.variable, right.variable) == i32(0);
+}
 
-    // The tree may grow. Its numbered rows point to fixed decision allocations.
-    address entry=ordered_tree_insert_slot(tree,stride,place.parent,place.order);
-    unsafe_position<address>(entry)=saved;
-    return rows.count+2u64;
+void grow_decision_hash(address hash_owner) on cpu {
+    DecisionHash table = unsafe_position<DecisionHash>(hash_owner);
+    u64 limit = 9223372036854775807u64 / size_of<ShapeSlot>();
+    if (table.capacity > limit / 2u64) { abort(); return; }
+    u64 capacity = table.capacity == 0u64 ? 32u64 : table.capacity * 2u64;
+    handle heap = GetProcessHeap();
+    address entries = HeapAlloc(heap, 8, capacity * size_of<ShapeSlot>());
+    if (entries == address()) { abort(); return; }
+    u64 mask = capacity - 1u64;
+    u64 i = 0u64;
+    while (i < table.capacity) {
+        ShapeSlot item = unsafe_position<ShapeSlot>(unsafe_address(address_bits(table.entries) + i * size_of<ShapeSlot>()));
+        if (item.index_plus_one != 0u64) {
+            u64 at = item.hash & mask;
+            while (unsafe_position<ShapeSlot>(unsafe_address(address_bits(entries) + at * size_of<ShapeSlot>())).index_plus_one != 0u64) {
+                at = (at + 1u64) & mask;
+            }
+            unsafe_position<ShapeSlot>(unsafe_address(address_bits(entries) + at * size_of<ShapeSlot>())) = item;
+        }
+        i += 1u64;
+    }
+    if (table.entries != address()) { HeapFree(heap, 0, table.entries); }
+    unsafe_position<DecisionHash>(hash_owner) = DecisionHash(entries, capacity);
+}
+
+address decision_record_at(address records,usize zero_based) on cpu {
+    return unsafe_position<address>(unsafe_address(address_bits(records) + zero_based * size_of<address>()));
+}
+
+extern "C" usize intern_contract_decision(address tree,ContractDecision value) on cpu {
+    OrderedTree rows = unsafe_position<OrderedTree>(tree);
+    handle heap = GetProcessHeap();
+    address hash_owner = rows.root == 0u64 ? address() : unsafe_address(rows.root);
+    if (hash_owner == address()) {
+        hash_owner = HeapAlloc(heap, 8, size_of<DecisionHash>());
+        if (hash_owner == address()) { abort(); return 0u64; }
+        unsafe_position<OrderedTree>(tree).root = address_bits(hash_owner);
+    }
+    DecisionHash table = unsafe_position<DecisionHash>(hash_owner);
+    if (rows.count * 2u64 >= table.capacity) {
+        grow_decision_hash(hash_owner);
+        table = unsafe_position<DecisionHash>(hash_owner);
+    }
+    u64 h = hash_contract_decision(value);
+    u64 mask = table.capacity - 1u64;
+    u64 at = h & mask;
+    while (true) {
+        address slot_addr = unsafe_address(address_bits(table.entries) + at * size_of<ShapeSlot>());
+        ShapeSlot slot = unsafe_position<ShapeSlot>(slot_addr);
+        if (slot.index_plus_one == 0u64) {
+            let cells_bytes = value.count * size_of<ContractDecisionCell>();
+            address saved = HeapAlloc(heap, 0, size_of<OwnedContractDecision>() + cells_bytes);
+            if (saved == address()) { abort(); return 0u64; }
+            address variable = address_of(unsafe_position<OwnedContractDecision>(saved).variable);
+            address cells = unsafe_address(address_bits(saved) + size_of<OwnedContractDecision>());
+            RtlMoveMemory(variable, value.variable, size_of<ContractVariableKey>());
+            RtlMoveMemory(cells, value.cells, cells_bytes);
+            unsafe_position<OwnedContractDecision>(saved).decision = ContractDecision(variable, cells, value.count);
+
+            if (rows.count == rows.capacity) {
+                u64 new_cap = rows.capacity == 0u64 ? 16u64 : rows.capacity * 2u64;
+                address grown = HeapAlloc(heap, 0, new_cap * size_of<address>());
+                if (grown == address()) { abort(); return 0u64; }
+                if (rows.records != address()) {
+                    RtlMoveMemory(grown, rows.records, rows.count * size_of<address>());
+                    HeapFree(heap, 0, rows.records);
+                }
+                rows.records = grown;
+                rows.capacity = new_cap;
+                unsafe_position<OrderedTree>(tree).records = grown;
+                unsafe_position<OrderedTree>(tree).capacity = new_cap;
+            }
+            unsafe_position<address>(unsafe_address(address_bits(rows.records) + rows.count * size_of<address>())) = saved;
+            unsafe_position<OrderedTree>(tree).count = rows.count + 1u64;
+            unsafe_position<ShapeSlot>(slot_addr) = ShapeSlot(h, rows.count + 1u64);
+            return rows.count + 2u64;
+        }
+        if (slot.hash == h) {
+            address existing = decision_record_at(rows.records, slot.index_plus_one - 1u64);
+            if (decision_equal(value, unsafe_position<ContractDecision>(existing))) {
+                return slot.index_plus_one + 1u64;
+            }
+        }
+        at = (at + 1u64) & mask;
+    }
 }
 
 extern "C" ContractDecision contract_decision_at(address tree,usize node) on cpu {
-    let rows=unsafe_position<OrderedTree>(tree);
-    let row=unsafe_position<ContractDecisionRow>(graph_slot(rows.records,size_of<ContractDecisionRow>(),node-1u64));
-    return unsafe_position<ContractDecision>(row.decision);
+    let rows = unsafe_position<OrderedTree>(tree);
+    let saved = decision_record_at(rows.records, node - 2u64);
+    return unsafe_position<ContractDecision>(saved);
 }
 
 extern "C" void drop_contract_decisions(address tree) on cpu {
-    let rows=unsafe_position<OrderedTree>(tree);
-    let heap=GetProcessHeap();
-    usize index=1u64;
-    while(index<=rows.count){
-        let row=unsafe_position<ContractDecisionRow>(graph_slot(rows.records,size_of<ContractDecisionRow>(),index));
-        HeapFree(heap,0,row.decision);
-        index+=1u64;
+    let rows = unsafe_position<OrderedTree>(tree);
+    let heap = GetProcessHeap();
+    usize index = 0u64;
+    while (index < rows.count) {
+        HeapFree(heap, 0, decision_record_at(rows.records, index));
+        index += 1u64;
     }
-    fact_tree_clear(tree);
+    if (rows.records != address()) { HeapFree(heap, 0, rows.records); }
+    if (rows.root != 0u64) {
+        address hash_owner = unsafe_address(rows.root);
+        address entries = unsafe_position<DecisionHash>(hash_owner).entries;
+        if (entries != address()) { HeapFree(heap, 0, entries); }
+        HeapFree(heap, 0, hash_owner);
+    }
+    unsafe_position<OrderedTree>(tree) = OrderedTree(address(), 0u64, 0u64, 0u64);
 }
 
 u64 numbered_clause_key(address clause) on cpu {
@@ -293,14 +505,14 @@ NodeFields numbered_clause_shape(address graph,SourceNode source) on cpu {
 }
 
 extern "C" void condition_node_ids(address storage,address graph,u32 keep_pairs) on cpu {
-    OrderedTree order=OrderedTree(address(),0u64,0u64,0u64);
-    address source=clause_postorder_next(unsafe_position<TraversalStack>(storage),graph,c_function(numbered_clause_completed));
-    while(source!=address()){
-        NodeFields shape=numbered_clause_shape(graph,clause_source(source));
-        condition_index_insert(graph,address_of(order),numbered_clause_key(source),shape,keep_pairs);
-        source=clause_postorder_next(unsafe_position<TraversalStack>(storage),graph,c_function(numbered_clause_completed));
+    ShapeTable order = ShapeTable(address(), 0u64, 0u64);
+    address source = clause_postorder_next(unsafe_position<TraversalStack>(storage), graph, c_function(numbered_clause_completed));
+    while (source != address()) {
+        NodeFields shape = numbered_clause_shape(graph, clause_source(source));
+        condition_index_insert(graph, address_of(order), numbered_clause_key(source), shape, keep_pairs);
+        source = clause_postorder_next(unsafe_position<TraversalStack>(storage), graph, c_function(numbered_clause_completed));
     }
-    fact_tree_clear(address_of(order));
+    if (order.entries != address()) { HeapFree(GetProcessHeap(), 0, order.entries); }
 }
 
 NodeFields condition_fields(ConditionNodes nodes,usize index) on compute {

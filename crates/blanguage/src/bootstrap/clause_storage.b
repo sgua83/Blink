@@ -350,7 +350,14 @@ extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,addre
     return PathTruth::Unknown;
 }
 
-struct RequiredCacheRoot { address source; OrderedTree environments; };
+struct RequiredCacheRoot {
+    address source;
+    u64 empty_state;
+    RequiredResult empty_result;
+    OrderedTree environments;
+};
+struct RequiredRootSlot { u64 key; u64 index_plus_one; };
+struct RequiredRootHash { address entries; u64 capacity; };
 struct RequiredCacheEntry {
     OrderedTree environment;
     u64 possible;
@@ -381,28 +388,111 @@ void clear_required_result(address entry) on cpu {
     }
 }
 
-extern "C" i32 order_required_root(address key,address entry) on cpu {
-    let source = address_bits(unsafe_position<address>(key));
-    let stored = address_bits(unsafe_position<RequiredCacheRoot>(entry).source);
-    if (source == stored) { return i32(0); }
-    return source < stored ? i32(-1) : i32(1);
+void clear_empty_required_result(address root) on cpu {
+    if (unsafe_position<RequiredCacheRoot>(root).empty_state == 2u64) {
+        fact_tree_clear(address_of(unsafe_position<RequiredCacheRoot>(root).empty_result.facts));
+        fact_tree_clear(address_of(unsafe_position<RequiredCacheRoot>(root).empty_result.roots));
+    }
+}
+
+address required_root_hash_slot(RequiredRootHash table,u64 key) on cpu {
+    u64 hash = key ^ (key >> 33u64);
+    hash = hash * 0xff51afd7ed558ccdu64;
+    hash = hash ^ (hash >> 33u64);
+    u64 mask = table.capacity - 1u64;
+    u64 at = hash & mask;
+    while (true) {
+        address slot = unsafe_address(address_bits(table.entries) + at * size_of<RequiredRootSlot>());
+        RequiredRootSlot val = unsafe_position<RequiredRootSlot>(slot);
+        if (val.index_plus_one == 0u64 || val.key == key) { return slot; }
+        at = (at + 1u64) & mask;
+    }
+}
+
+void grow_required_root_hash(address hash_owner) on cpu {
+    RequiredRootHash table = unsafe_position<RequiredRootHash>(hash_owner);
+    u64 capacity = table.capacity == 0u64 ? 32u64 : table.capacity * 2u64;
+    handle heap = GetProcessHeap();
+    address entries = HeapAlloc(heap, 8, capacity * size_of<RequiredRootSlot>());
+    if (entries == address()) { abort(); }
+    RequiredRootHash grown = RequiredRootHash(entries, capacity);
+    u64 i = 0u64;
+    while (i < table.capacity) {
+        RequiredRootSlot item = unsafe_position<RequiredRootSlot>(unsafe_address(address_bits(table.entries) + i * size_of<RequiredRootSlot>()));
+        if (item.index_plus_one != 0u64) {
+            unsafe_position<RequiredRootSlot>(required_root_hash_slot(grown, item.key)) = item;
+        }
+        i += 1u64;
+    }
+    if (table.entries != address()) { HeapFree(heap, 0, table.entries); }
+    unsafe_position<RequiredRootHash>(hash_owner) = grown;
+}
+
+address required_root_row(address records,u64 zero_based) on cpu {
+    return unsafe_address(address_bits(records) + zero_based * size_of<RequiredCacheRoot>());
 }
 
 address required_cache_root(address cache,address source,bool insert) on cpu {
-    let stride = size_of<OrderedNode>() + size_of<RequiredCacheRoot>();
-    let found = ordered_tree_seek(cache, stride, address_of(source), c_function(order_required_root));
-    if (found.entry != address() || !insert) { return found.entry; }
-    let root = ordered_tree_insert_slot(cache, stride, found.parent, found.order);
+    OrderedTree state = unsafe_position<OrderedTree>(cache);
+    u64 key = address_bits(source);
+    if (state.root == 0u64) {
+        if (!insert) { return address(); }
+        address h = HeapAlloc(GetProcessHeap(), 8, size_of<RequiredRootHash>());
+        if (h == address()) { abort(); }
+        state.root = address_bits(h);
+        unsafe_position<OrderedTree>(cache).root = state.root;
+    }
+    address hash_owner = unsafe_address(state.root);
+    RequiredRootHash table = unsafe_position<RequiredRootHash>(hash_owner);
+    if (!insert) {
+        if (table.capacity == 0u64) { return address(); }
+        u64 idx = unsafe_position<RequiredRootSlot>(required_root_hash_slot(table, key)).index_plus_one;
+        return idx == 0u64 ? address() : required_root_row(state.records, idx - 1u64);
+    }
+    if (state.count * 2u64 >= table.capacity) {
+        grow_required_root_hash(hash_owner);
+        table = unsafe_position<RequiredRootHash>(hash_owner);
+    }
+    address slot = required_root_hash_slot(table, key);
+    u64 existing = unsafe_position<RequiredRootSlot>(slot).index_plus_one;
+    if (existing != 0u64) { return required_root_row(state.records, existing - 1u64); }
+
+    if (state.count == state.capacity) {
+        u64 new_cap = state.capacity == 0u64 ? 16u64 : state.capacity * 2u64;
+        handle heap = GetProcessHeap();
+        address grown = state.records == address()
+            ? HeapAlloc(heap, 0, new_cap * size_of<RequiredCacheRoot>())
+            : HeapReAlloc(heap, 0, state.records, new_cap * size_of<RequiredCacheRoot>());
+        if (grown == address()) { abort(); }
+        state.records = grown;
+        state.capacity = new_cap;
+        unsafe_position<OrderedTree>(cache).records = grown;
+        unsafe_position<OrderedTree>(cache).capacity = new_cap;
+    }
+    address root = required_root_row(state.records, state.count);
     // The weak reference reserves the identity while the cache owns the entry.
     clause_retain_identity(source);
-    unsafe_position<RequiredCacheRoot>(root) = RequiredCacheRoot(source, OrderedTree(address(), 0u64, 0u64, 0u64));
+    unsafe_position<RequiredCacheRoot>(root) = RequiredCacheRoot(source, 0u64, empty_required_result(),
+        OrderedTree(address(), 0u64, 0u64, 0u64));
+    unsafe_position<OrderedTree>(cache).count = state.count + 1u64;
+    unsafe_position<RequiredRootSlot>(slot) = RequiredRootSlot(key, state.count + 1u64);
     return root;
 }
 
 extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,address environment,address output) on cpu {
     let root = required_cache_root(cache, source, false);
     if (root == address()) { return RequiredCacheHit::Miss; }
+    if (unsafe_position<OrderedTree>(environment).count == 0u64) {
+        u64 state = unsafe_position<RequiredCacheRoot>(root).empty_state;
+        if (state == 0u64) { return RequiredCacheHit::Miss; }
+        if (state == 1u64) { return RequiredCacheHit::Impossible; }
+        if (output != address()) {
+            copy_required_result(address_of(unsafe_position<RequiredCacheRoot>(root).empty_result), output);
+        }
+        return RequiredCacheHit::Possible;
+    }
     let environments = address_of(unsafe_position<RequiredCacheRoot>(root).environments);
+    if (unsafe_position<OrderedTree>(environments).count == 0u64) { return RequiredCacheHit::Miss; }
     let entry = ordered_tree_seek(environments, required_entry_stride(), environment, c_function(fact_tree_compare)).entry;
     if (entry == address()) { return RequiredCacheHit::Miss; }
     if (unsafe_position<RequiredCacheEntry>(entry).possible == 0u64) { return RequiredCacheHit::Impossible; }
@@ -414,6 +504,20 @@ extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,a
 
 extern "C" void required_cache_store(address cache,address source,address environment,address value,u32 keep) on cpu {
     let root = required_cache_root(cache, source, true);
+    if (unsafe_position<OrderedTree>(environment).count == 0u64) {
+        clear_empty_required_result(root);
+        unsafe_position<RequiredCacheRoot>(root).empty_state = value == address() ? 1u64 : 2u64;
+        if (value != address()) {
+            let result = address_of(unsafe_position<RequiredCacheRoot>(root).empty_result);
+            if (keep != 0) {
+                copy_required_result(value, result);
+            } else {
+                unsafe_position<RequiredResult>(result) = unsafe_position<RequiredResult>(value);
+                unsafe_position<RequiredResult>(value) = empty_required_result();
+            }
+        }
+        return;
+    }
     let environments = address_of(unsafe_position<RequiredCacheRoot>(root).environments);
     let stride = required_entry_stride();
     let found = ordered_tree_seek(environments, stride, environment, c_function(fact_tree_compare));
@@ -440,24 +544,35 @@ extern "C" void required_cache_store(address cache,address source,address enviro
 }
 
 extern "C" void required_cache_clear(address cache) on cpu {
-    let root_stride = size_of<OrderedNode>() + size_of<RequiredCacheRoot>();
+    OrderedTree state = unsafe_position<OrderedTree>(cache);
     let entry_stride = required_entry_stride();
-    FactCursor roots = ordered_tree_cursor(cache, root_stride);
-    while (true) {
-        let root = ordered_tree_step(cache, root_stride, address_of(roots), 0);
-        if (root == address()) { break; }
+    u64 idx = 0u64;
+    while (idx < state.count) {
+        let root = required_root_row(state.records, idx);
+        clear_empty_required_result(root);
         let environments = address_of(unsafe_position<RequiredCacheRoot>(root).environments);
-        FactCursor entries = ordered_tree_cursor(environments, entry_stride);
-        while (true) {
-            let entry = ordered_tree_step(environments, entry_stride, address_of(entries), 0);
-            if (entry == address()) { break; }
-            fact_tree_clear(address_of(unsafe_position<RequiredCacheEntry>(entry).environment));
-            clear_required_result(entry);
+        if (unsafe_position<OrderedTree>(environments).count != 0u64) {
+            FactCursor entries = ordered_tree_cursor(environments, entry_stride);
+            while (true) {
+                let entry = ordered_tree_step(environments, entry_stride, address_of(entries), 0);
+                if (entry == address()) { break; }
+                fact_tree_clear(address_of(unsafe_position<RequiredCacheEntry>(entry).environment));
+                clear_required_result(entry);
+            }
         }
         fact_tree_clear(environments);
         clause_release_identity(unsafe_position<RequiredCacheRoot>(root).source);
+        idx += 1u64;
     }
-    fact_tree_clear(cache);
+    handle heap = GetProcessHeap();
+    if (state.records != address()) { HeapFree(heap, 0, state.records); }
+    if (state.root != 0u64) {
+        address hash_owner = unsafe_address(state.root);
+        address entries = unsafe_position<RequiredRootHash>(hash_owner).entries;
+        if (entries != address()) { HeapFree(heap, 0, entries); }
+        HeapFree(heap, 0, hash_owner);
+    }
+    unsafe_position<OrderedTree>(cache) = OrderedTree(address(), 0u64, 0u64, 0u64);
 }
 
 extern "C" address combine_clause_branch(address parent,address condition,u32 truth) on cpu {
