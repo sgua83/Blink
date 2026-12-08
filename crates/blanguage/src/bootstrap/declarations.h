@@ -4,7 +4,7 @@ import bootstrap.names;
 struct Catalog { address slots; u64 capacity; u64 count; address ordered; };
 struct Entry { NameBytes name; address value; };
 struct Insertion { address replaced; u32 success; };
-struct Resolution { NameBytes name; u64 count; };
+struct Resolution { NameBytes name; u64 count; address declaration; };
 
 extern "C" Insertion insert(address catalog, NameBytes name, address value) on cpu;
 address find_qualified(address catalog,NameBytes prefix,NameBytes name) on cpu;

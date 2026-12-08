@@ -187,24 +187,31 @@ extern "C" Resolution resolve(address catalog, NameBytes name, NameBytes module,
             Entry hit = entry(qualified);
             if (compare_name(owner, module) == i32(0)
                 || (visible(hit.value) != 0 && directly_imported(owner, imports, count, import_name))) {
-                return Resolution(hit.name, 1u64);
+                return Resolution(hit.name, 1u64, hit.value);
             }
         }
     }
     address local = find_qualified(catalog, module, name);
-    if (present(local)) { return Resolution(entry(local).name, 1u64); }
+    if (present(local)) {
+        let hit = entry(local);
+        return Resolution(hit.name, 1u64, hit.value);
+    }
 
     address found = address();
     u64 i = 0u64;
     while (i < count) {
         address current = find_qualified(catalog, import_name(imports, i), name);
         if (present(current) && visible(entry(current).value) != 0) {
-            if (present(found) && address_bits(found) != address_bits(current)) { return Resolution(empty(), 2u64); }
+            if (present(found) && address_bits(found) != address_bits(current)) { return Resolution(empty(), 2u64, address()); }
             found = current;
         }
         i += 1u64;
     }
-    return present(found) ? Resolution(entry(found).name, 1u64) : Resolution(empty(), 0u64);
+    if (present(found)) {
+        let hit = entry(found);
+        return Resolution(hit.name, 1u64, hit.value);
+    }
+    return Resolution(empty(), 0u64, address());
 }
 extern "C" Resolution resolve_imports(address catalog,NameBytes name,NameBytes module,NameRows imports,
     cfn<u32,address> visible) on cpu requires nonzero(visible) {

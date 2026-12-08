@@ -658,6 +658,11 @@ impl World {
         unsafe { self.calls.run(future) }
     }
     pub(crate) fn resolve(&self, name: &str, module: &str, imports: &crate::names::Imports, functions: bool) -> NameResolution {
+        self.observe_name(name, module, imports, functions);
+        self.declarations.resolve(name, module, imports, functions)
+    }
+
+    fn observe_name(&self, name: &str, module: &str, imports: &crate::names::Imports, functions: bool) {
         if let Some(inputs) = &self.build_declarations {
             let query = if functions {
                 build::Declaration::ValueName { name: name.into(), module: module.into(), imports: imports.iter().map(str::to_owned).collect() }
@@ -666,13 +671,40 @@ impl World {
             };
             inputs.borrow_mut().insert(query);
         }
-        self.declarations.resolve(name, module, imports, functions)
     }
-    pub(crate) fn record(&self, key: &str) -> &RecordDeclaration {
+
+    fn observe_record(&self, key: &str) {
         if let Some(inputs) = &self.build_declarations {
             inputs.borrow_mut().insert(build::Declaration::Record(key.into()));
         }
+    }
+
+    pub(crate) fn record(&self, key: &str) -> &RecordDeclaration {
+        self.observe_record(key);
         &self.records[key]
+    }
+
+    fn resolved_function(&self, name: &TypeName, module: &str, imports: &Imports)
+        -> Option<(&str, &Arc<Definition>)>
+    {
+        if name.canonical && let Some(found) = self.functions.get_key_value(&name.name) {
+            return Some(found);
+        }
+        self.observe_name(&name.name, module, imports, true);
+        self.functions.resolve_entry(&name.name, module, imports)
+    }
+
+    fn resolved_record(&self, name: &str, module: &str, imports: &crate::names::Imports, canonical: bool)
+        -> Option<(&str, &RecordDeclaration)>
+    {
+        let (key, declaration) = if canonical {
+            self.records.get_key_value(name)
+        } else {
+            self.observe_name(name, module, imports, false);
+            self.records.resolve_entry(name, module, imports)
+        }?;
+        self.observe_record(key);
+        Some((key, declaration))
     }
 }
 fn source_error(path: &Path, error: impl std::fmt::Display) -> Diagnostic {
@@ -1801,4 +1833,3 @@ impl NameResolution {
     }
     pub(crate) fn is_missing(&self) -> bool { matches!(self, Self::Missing) }
 }
-

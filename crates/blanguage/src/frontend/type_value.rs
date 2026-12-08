@@ -93,16 +93,6 @@ struct Count {
     value: u32,
 }
 #[repr(C)]
-struct RecordInfo {
-    ready: u32,
-    types: u64,
-    values: u64,
-    fields: u64,
-    variants: u64,
-    enumeration: u32,
-    stride: u32,
-}
-#[repr(C)]
 struct CleanupInfo {
     ready: u32,
     ordinary: u32,
@@ -193,8 +183,9 @@ struct RecordState<'a> {
     representation: Option<Ty>,
     variants: Vec<ir::Variant>,
 }
-struct ReleaseState {
-    name: String,
+struct ReleaseState<'a> {
+    name: &'a str,
+    declaration: &'a super::Definition,
     owner: Option<Ty>,
     instance: Option<generics::Instance>,
 }
@@ -226,7 +217,7 @@ struct Frame<'a> {
     stack: *mut ActiveTypes,
     current: Option<Ty>,
     record: Option<RecordState<'a>>,
-    release: Option<ReleaseState>,
+    release: Option<ReleaseState<'a>>,
     payloads: Vec<Ty>,
     // One actual bound temporary, kept at a stable address for B's borrow.
     // It is moved here, not cloned into a source/type mirror.
@@ -262,7 +253,7 @@ unsafe fn input<'a>(value: TypeInfo) -> &'a TypeName {
 fn scope<'a>(
     context: Context<'a>,
     record: &Option<RecordState<'a>>,
-    release: &Option<ReleaseState>,
+    release: &Option<ReleaseState<'a>>,
     site: Site,
     index: u64,
 ) -> Context<'a> {
@@ -285,7 +276,7 @@ fn scope<'a>(
         }
         Site::CleanupParameter => {
             // Instance formation shares this World declaration's Definition Arc.
-            let d=&context.world.functions[&release.as_ref().unwrap().name];
+            let d=release.as_ref().unwrap().declaration;
             Context {
                 world: context.world,
                 source: &d.source,
@@ -482,14 +473,7 @@ unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo) -> CleanupInfo {
     let f = unsafe { frame(raw) };
     let name = unsafe { input(value) };
     let c = f.context;
-    let key = if name.canonical && c.world.functions.contains_key(&name.name) {
-        Some(name.name.clone())
-    } else {
-        c.world
-            .resolve(&name.name, c.module, c.imports, true)
-            .unique()
-    };
-    let Some(key) = key else {
+    let Some((key, definition)) = c.world.resolved_function(name, c.module, c.imports) else {
         f.error = Some(Diagnostic {
             source: c.source.clone(),
             span: c.span,
@@ -504,7 +488,7 @@ unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo) -> CleanupInfo {
             value_parameter: 0,
         };
     };
-    let function = &c.world.functions[&key].function;
+    let function = &definition.function;
     let parameters = function.params();
     let info = CleanupInfo {
         ready: 1,
@@ -517,6 +501,7 @@ unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo) -> CleanupInfo {
     };
     f.release = Some(ReleaseState {
         name: key,
+        declaration: definition,
         owner: None,
         instance: None,
     });
@@ -526,7 +511,7 @@ unsafe extern "C" fn owner(raw: *mut c_void) {
     let f = unsafe { frame(raw) };
     let referenced = f.referenced_layout();
     let r = f.release.as_mut().unwrap();
-    let mut ty = Ty::owned(f.current.take().unwrap(), r.name.clone());
+    let mut ty = Ty::owned(f.current.take().unwrap(), r.name.to_owned());
     if referenced {
         ty.components.clear();
     }
@@ -538,8 +523,8 @@ unsafe extern "C" fn cleanup_identity(raw: *mut c_void) -> Bytes {
 }
 async fn specialize_cleanup(f:&mut Frame<'_>)->Result<()> {
     let r=f.release.as_mut().unwrap();
-    let definition=&f.context.world.functions[&r.name];
-    let instance=unsafe { f.context.world.call(crate::generics::specialize(f.context.world,&r.name,
+    let definition=r.declaration;
+    let instance=unsafe { f.context.world.call(crate::generics::specialize(f.context.world,r.name,
         &[crate::generics::Actual::value(&r.owner.as_ref().unwrap().arguments[0])],None,
         (&definition.source,&definition.module,&definition.imports),definition.function.span())).await }
         .map_err(|error|Diagnostic{source:f.context.source.clone(),span:f.context.span,code:error.code,
@@ -644,7 +629,7 @@ unsafe extern "C" fn array(raw: *mut c_void, count: u32, size: u32) {
 #[repr(C)]
 struct Cursor {
     value:TypeInfo,kind:Kind,stage:u32,wrap:u32,index:u64,
-    temporary:TypeInfo,record:RecordInfo,scalar:u32,count:Count,
+    temporary:TypeInfo,record:syntax::wire::SignatureNode,scalar:u32,count:Count,
 }
 #[repr(C)]
 struct TypeState {
@@ -681,21 +666,19 @@ struct Host {
     result: unsafe extern "C" fn(*mut c_void) -> u32,
     array_size: unsafe extern "C" fn(*mut c_void, u32) -> u64,
     array: unsafe extern "C" fn(*mut c_void, u32, u32) -> (),
-    record: unsafe extern "C" fn(*mut c_void) -> RecordInfo,
-    type_argument: unsafe extern "C" fn(*mut c_void, u64) -> (),
-    const_domain: unsafe extern "C" fn(*mut c_void, u64, u32) -> u32,
-    const_argument: unsafe extern "C" fn(*mut c_void, u64, u32) -> (),
+    record: unsafe extern "C" fn(*mut c_void, *mut syntax::wire::SignatureNode) -> u32,
+    type_argument: unsafe extern "C" fn(*mut c_void, Bytes) -> (),
+    const_argument: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> (),
     arguments_done: unsafe extern "C" fn(*mut c_void) -> (),
     record_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
     simple_enum: unsafe extern "C" fn(*mut c_void) -> (),
     begin_variants: unsafe extern "C" fn(*mut c_void) -> (),
-    member_name: unsafe extern "C" fn(*mut c_void, u32, u64) -> Bytes,
-    variant: unsafe extern "C" fn(*mut c_void, u64, u32) -> (),
+    variant: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> (),
     variants_done: unsafe extern "C" fn(*mut c_void) -> u32,
     begin_record: unsafe extern "C" fn(*mut c_void) -> (),
     dataset_field: unsafe extern "C" fn(*mut c_void) -> TypeInfo,
     reference_dataset: unsafe extern "C" fn(*mut c_void, Count) -> (),
-    field: unsafe extern "C" fn(*mut c_void, u64) -> u32,
+    field: unsafe extern "C" fn(*mut c_void, Bytes) -> u32,
     record_done: unsafe extern "C" fn(*mut c_void) -> u32,
     stride_accepts: unsafe extern "C" fn(*mut c_void, u32) -> u32,
     set_stride: unsafe extern "C" fn(*mut c_void, u32) -> (),
@@ -730,13 +713,11 @@ fn host() -> Host {
         array,
         record,
         type_argument,
-        const_domain,
         const_argument,
         arguments_done,
         record_identity,
         simple_enum,
         begin_variants,
-        member_name,
         variant,
         variants_done,
         begin_record,
@@ -754,46 +735,21 @@ fn host() -> Host {
 }
 
 
-unsafe extern "C" fn record(raw: *mut c_void) -> RecordInfo {
+unsafe extern "C" fn record(raw: *mut c_void, declaration: *mut syntax::wire::SignatureNode) -> u32 {
     let f = unsafe { frame(raw) };
     let c = f.context;
-    let key = if f.input.canonical {
-        c.world
-            .records
-            .get_key_value(&f.input.name)
-            .map(|(key, _)| key.to_owned())
-    } else {
-        c.world
-            .resolve(&f.input.name, c.module, c.imports, false)
-            .unique()
-    };
-    let Some(key) = key else {
+    let Some((key, (source, s, m, i))) = c.world.resolved_record(
+        &f.input.name, c.module, c.imports, f.input.canonical,
+    ) else {
         f.error = Some(Diagnostic {
             source: c.source.clone(),
             span: c.span,
             code: "B031",
             message: format!("未知或不明确的类型 {}", f.input.name),
         });
-        return RecordInfo {
-            ready: 0,
-            types: 0,
-            values: 0,
-            fields: 0,
-            variants: 0,
-            enumeration: 0,
-            stride: 0,
-        };
+        return 0;
     };
-    let (source, s, m, i) = c.world.record(&key);
-    let info = RecordInfo {
-        ready: 1,
-        types: source.types().len() as u64,
-        values: source.values().len() as u64,
-        fields: source.fields().len() as u64,
-        variants: source.variants().len() as u64,
-        enumeration: u32::from(source.enumeration().is_some()),
-        stride: u32::from(source.stride().is_some()),
-    };
+    unsafe { declaration.write(source.signature_node()) };
     f.record = Some(RecordState {
         source,
         context: Context {
@@ -803,7 +759,7 @@ unsafe extern "C" fn record(raw: *mut c_void) -> RecordInfo {
             module: m,
             imports: i,
         },
-        key,
+        key: key.to_owned(),
         arguments: Vec::new(),
         values: Vec::new(),
         bindings: Arc::new(generics::Bindings::default()),
@@ -811,7 +767,7 @@ unsafe extern "C" fn record(raw: *mut c_void) -> RecordInfo {
         representation: None,
         variants: Vec::new(),
     });
-    info
+    1
 }
 async fn family(f:&mut Frame<'_>,index:u64)->Result<bool> {
     let r=f.record.as_ref().unwrap();let parameter=r.source.types().at(index as usize);let c=r.context;
@@ -819,31 +775,21 @@ async fn family(f:&mut Frame<'_>,index:u64)->Result<bool> {
         c.source,c.span,c.module,c.imports,&mut *f.stack)).await }
 }
 
-unsafe extern "C" fn type_argument(raw: *mut c_void, index: u64) {
+unsafe extern "C" fn type_argument(raw: *mut c_void, name: Bytes) {
     let f = unsafe { frame(raw) };
     let r = f.record.as_mut().unwrap();
     let actual = f.current.take().unwrap();
     Arc::get_mut(&mut r.bindings).unwrap().add_type(
-        r.source.types().at(index as usize).name(),
+        unsafe { name.text() },
         actual.syntax(),
     );
     r.arguments.push(actual);
 }
-unsafe extern "C" fn const_domain(raw: *mut c_void, index: u64, value: u32) -> u32 {
-    u32::from(unsafe { frame(raw) }
-        .record
-        .as_ref()
-        .unwrap()
-        .source
-        .values()
-        .at(index as usize)
-        .accepts_const(value))
-}
-unsafe extern "C" fn const_argument(raw: *mut c_void, index: u64, value: u32) {
+unsafe extern "C" fn const_argument(raw: *mut c_void, name: Bytes, value: u32) {
     let r = unsafe { frame(raw) }.record.as_mut().unwrap();
     r.values.push(value);
     Arc::get_mut(&mut r.bindings).unwrap().add_value(
-        r.source.values().at(index as usize).name(),
+        unsafe { name.text() },
         value,
     );
 }
@@ -870,14 +816,6 @@ unsafe extern "C" fn begin_variants(raw: *mut c_void) {
     let f = unsafe { frame(raw) };
     f.record.as_mut().unwrap().representation = f.current.take();
 }
-unsafe extern "C" fn member_name(raw: *mut c_void, variant: u32, index: u64) -> Bytes {
-    let source = unsafe { frame(raw) }.record.as_ref().unwrap().source;
-    if variant != 0 {
-        Bytes::new(source.variants().at(index as usize).name())
-    } else {
-        Bytes::new(source.fields().at(index as usize).name())
-    }
-}
 async fn variant_tag(f:&mut Frame<'_>,index:u64)->Result<u32> {
     let r=f.record.as_ref().unwrap();let variant=r.source.variants().at(index as usize);
     let expression=variant.discriminant();let c=r.context;
@@ -885,11 +823,11 @@ async fn variant_tag(f:&mut Frame<'_>,index:u64)->Result<u32> {
         c.source,c.module,c.imports,r.representation.as_ref().unwrap(),&expression,&r.bindings)).await }
 }
 
-unsafe extern "C" fn variant(raw: *mut c_void, index: u64, tag: u32) {
+unsafe extern "C" fn variant(raw: *mut c_void, name: Bytes, tag: u32) {
     let f = unsafe { frame(raw) };
     let r = f.record.as_mut().unwrap();
     r.variants.push(ir::Variant {
-        name: r.source.variants().at(index as usize).name().to_owned(),
+        name: unsafe { name.text() }.to_owned(),
         discriminant: tag,
         ty: Box::new(f.current.take().unwrap()),
     });
@@ -954,7 +892,7 @@ unsafe extern "C" fn reference_dataset(raw: *mut c_void, count: Count) {
         (count.present != 0).then_some(count.value),
     ));
 }
-unsafe extern "C" fn field(raw: *mut c_void, index: u64) -> u32 {
+unsafe extern "C" fn field(raw: *mut c_void, name: Bytes) -> u32 {
     let f = unsafe { frame(raw) };
     let field = f.current.take().unwrap();
     let referenced = f.referenced_layout();
@@ -964,7 +902,7 @@ unsafe extern "C" fn field(raw: *mut c_void, index: u64) -> u32 {
     match offset {
         Some(offset) => {
             ty.fields.push((
-                r.source.fields().at(index as usize).name().to_owned(),
+                unsafe { name.text() }.to_owned(),
                 offset,
                 Box::new(field),
             ));
@@ -1046,7 +984,7 @@ struct FramesHost {
     context: *mut c_void,
     top: unsafe extern "C" fn(*mut c_void) -> FrameView,
     child: unsafe extern "C" fn(*mut c_void, FrameView, TypeInfo, Site, u64),
-    finish: unsafe extern "C" fn(*mut c_void) -> bool,
+    finish: unsafe extern "C" fn(*mut c_void) -> u32,
 }
 struct TypeFrames<'a> {
     frames: Vec<ActiveFrame<'a>>,
@@ -1069,7 +1007,7 @@ unsafe extern "C" fn push_child(context: *mut c_void, frame: FrameView, value: T
     let child = ActiveFrame::new(scope, input, frame.active, parent.referenced_layout());
     walk.frames.push(child);
 }
-unsafe extern "C" fn finish_frame(context: *mut c_void) -> bool {
+unsafe extern "C" fn finish_frame(context: *mut c_void) -> u32 {
     let walk = unsafe { &mut *context.cast::<TypeFrames<'_>>() };
     let finished = walk.frames.pop().unwrap();
     let result = match finished.data.error {
@@ -1077,8 +1015,8 @@ unsafe extern "C" fn finish_frame(context: *mut c_void) -> bool {
         None => Ok(finished.data.current.unwrap()),
     };
     match (result, walk.frames.last_mut()) {
-        (Ok(ty), Some(parent)) => { parent.data.current=Some(ty); true }
-        (result, _) => { walk.result.write(result); false }
+        (Ok(ty), Some(parent)) => { parent.data.current=Some(ty); 1 }
+        (result, _) => { walk.result.write(result); 0 }
     }
 }
 
@@ -1130,8 +1068,6 @@ pub(super) mod reference {
     struct Reference {kind:Kind,wrappers:u32,resource:u32,pending_count:u32,arguments:u64,name:Name}
     #[repr(C)]
     struct Argument {reference:*const c_void,wrappers:u32,arguments:u64,literal:Optional<u32>}
-    #[repr(C)]
-    struct Parameters {present:u32,types:u64,count:u64}
     #[repr(u32)]
     #[derive(Clone,Copy)]
     enum Code {Owned=224,Void=228,Ordinary=232,Array=238,Result=269}
@@ -1147,7 +1083,7 @@ pub(super) mod reference {
     #[repr(C)]
     struct Host {
         resource:unsafe extern "C" fn(*mut c_void),
-        record:unsafe extern "C" fn(*mut c_void)->Parameters,
+        record:unsafe extern "C" fn(*mut c_void,*mut syntax::wire::SignatureNode)->u32,
         reserve:unsafe extern "C" fn(*mut c_void,u64),
         argument:unsafe extern "C" fn(*mut c_void,u64)->Argument,
         append_value:unsafe extern "C" fn(*mut c_void,u32),
@@ -1172,19 +1108,15 @@ pub(super) mod reference {
     unsafe extern "C" fn resource(raw:*mut c_void) {
         let f=unsafe{frame(raw)};let mut value=f.input.clone();value.canonical=false;f.result.write(value);
     }
-    unsafe extern "C" fn record(raw:*mut c_void)->Parameters {
+    unsafe extern "C" fn record(raw:*mut c_void, source:*mut syntax::wire::SignatureNode)->u32 {
         let f=unsafe{frame(raw)};
-        let key=if f.input.canonical {f.world.records.get_key_value(&f.input.name).map(|(key,_)|key.to_owned())}
-            else {f.world.resolve(&f.input.name,f.module,f.imports,false).unique()};
-        let Some(key)=key else {
+        let Some((key,declaration))=f.world.resolved_record(&f.input.name,f.module,f.imports,f.input.canonical) else {
             f.error=Some(Diagnostic{source:f.source.clone(),span:f.span,code:"B031",message:format!("未知或不明确的类型 {}",f.input.name)});
-            return Parameters{present:0,types:0,count:0};
+            return 0;
         };
-        let declaration=f.world.record(&key);
-        let record=&declaration.0;
-        let types=record.types().len() as u64;let count=types+record.values().len() as u64;
-        f.record=Some(declaration);f.resolved=Some(key);
-        Parameters{present:1,types,count}
+        unsafe { source.write(declaration.0.signature_node()) };
+        f.record=Some(declaration);f.resolved=Some(key.to_owned());
+        1
     }
     unsafe extern "C" fn reserve(raw:*mut c_void,count:u64) {unsafe{frame(raw)}.arguments.reserve(count as usize);}
     unsafe extern "C" fn argument(raw:*mut c_void,index:u64)->Argument {
@@ -1206,10 +1138,8 @@ pub(super) mod reference {
     }
     unsafe extern "C" fn append_release(raw:*mut c_void,value:*const c_void)->u32 {
         let f=unsafe{frame(raw)};let value=unsafe{&*value.cast::<TypeName>()};
-        let key=if value.canonical && f.world.functions.contains_key(&value.name) {Some(value.name.clone())}
-            else {f.world.resolve(&value.name,f.module,f.imports,true).unique()};
-        match key {
-            Some(key)=>{let mut value=TypeName::named(key);value.canonical=true;f.arguments.push(GenericArgument::Type(value));1},
+        match f.world.resolved_function(value, f.module, f.imports) {
+            Some((key, _))=>{let mut value=TypeName::named(key);value.canonical=true;f.arguments.push(GenericArgument::Type(value));1},
             None=>{f.error=Some(Diagnostic{source:f.source.clone(),span:f.span,code:"B158",message:format!("未知或未导出的释放函数 {}",value.name)});0},
         }
     }
@@ -1280,9 +1210,6 @@ pub(super) mod reference {
     }
 
     #[repr(u32)]
-    enum PathMember { Field, Variant, MissingType, MissingField }
-
-    #[repr(u32)]
     enum PathAction {
         Layout, Specialize, Builtin, Length, Variant, LengthTail, VariantTail,
         MissingType, MissingField, RecordNumeric,
@@ -1291,18 +1218,13 @@ pub(super) mod reference {
     #[repr(C)]
     struct PathInput { kind: Kind, wrappers: u32, builtin: u32, field: Name }
 
-    #[repr(C)]
-    struct PathHost {
-        context: *mut c_void,
-        member: unsafe extern "C" fn(*mut c_void, Name) -> PathMember,
-        ordinary_record: unsafe extern "C" fn(*mut c_void) -> u32,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.type_reference::contract_path_start"]
         fn contract_path_start(kind: Kind, wrappers: u32, remaining: u64) -> PathStart;
         #[link_name = "bootstrap.type_reference::contract_path_next"]
-        fn contract_path_next(path: &mut ContractPath, input: PathInput, host: PathHost) -> PathAction;
+        fn contract_path_next(path: &mut ContractPath, input: PathInput, context: *mut c_void,
+            record: unsafe extern "C" fn(*mut c_void, *mut syntax::wire::SignatureNode) -> u32,
+            selected: *mut syntax::wire::TypeRef) -> PathAction;
         #[link_name = "bootstrap.type_reference::contract_path_bindings"]
         fn contract_path_bindings(types: usize, values: usize, host: BindingHost) -> BindingResult;
     }
@@ -1313,34 +1235,18 @@ pub(super) mod reference {
         module: &'a str,
         imports: &'a crate::names::Imports,
         record: Option<&'world RecordDeclaration>,
-        selected: Option<(&'world RecordDeclaration, crate::syntax::Type)>,
     }
 
-    impl<'world> PathLookup<'world, '_> {
-        fn declaration(&self) -> Option<&'world RecordDeclaration> {
-            self.record.or_else(|| {
-                self.world.resolve(&self.name.name, self.module, self.imports, false)
-                    .unique().map(|key| self.world.record(&key))
-            })
-        }
-    }
-
-    unsafe extern "C" fn path_member(raw: *mut c_void, field: Name) -> PathMember {
+    unsafe extern "C" fn path_declaration(raw: *mut c_void, source: *mut syntax::wire::SignatureNode) -> u32 {
         let lookup = unsafe { &mut *raw.cast::<PathLookup<'_, '_>>() };
-        let Some(declaration) = lookup.declaration() else { return PathMember::MissingType; };
-        match declaration.0.contract_member(unsafe { field.text() }) {
-            crate::syntax::ContractMember::Field(ty) => {
-                lookup.selected = Some((declaration, ty));
-                PathMember::Field
-            }
-            crate::syntax::ContractMember::Variant => PathMember::Variant,
-            crate::syntax::ContractMember::Missing => PathMember::MissingField,
-        }
-    }
-
-    unsafe extern "C" fn path_ordinary_record(raw: *mut c_void) -> u32 {
-        let lookup = unsafe { &*raw.cast::<PathLookup<'_, '_>>() };
-        u32::from(lookup.declaration().is_some_and(|(record, ..)| record.enumeration().is_none()))
+        let declaration = lookup.record.or_else(|| {
+            lookup.world.resolved_record(&lookup.name.name, lookup.module, lookup.imports, false)
+                .map(|(_, declaration)| declaration)
+        });
+        let Some(declaration) = declaration else { return 0; };
+        lookup.record = Some(declaration);
+        unsafe { source.write(declaration.0.signature_node()) };
+        1
     }
 
     #[repr(u32)]
@@ -1349,25 +1255,25 @@ pub(super) mod reference {
     #[repr(C)]
     struct BindingHost {
         context: *mut c_void,
-        add_type: unsafe extern "C" fn(*mut c_void, usize) -> bool,
-        add_value: unsafe extern "C" fn(*mut c_void, usize) -> bool,
+        add_type: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+        add_value: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     }
     struct PathBindings<'a> {
         record: &'a crate::syntax::Record,
         arguments: std::vec::IntoIter<GenericArgument>,
         value: crate::generics::Bindings,
     }
-    unsafe extern "C" fn bind_path_type(raw: *mut c_void, index: usize) -> bool {
+    unsafe extern "C" fn bind_path_type(raw: *mut c_void, index: usize) -> u32 {
         let output = unsafe { &mut *raw.cast::<PathBindings<'_>>() };
-        let Some(GenericArgument::Type(ty)) = output.arguments.next() else { return false; };
+        let Some(GenericArgument::Type(ty)) = output.arguments.next() else { return 0; };
         output.value.add_type(output.record.types().at(index).name(), ty);
-        true
+        1
     }
-    unsafe extern "C" fn bind_path_value(raw: *mut c_void, index: usize) -> bool {
+    unsafe extern "C" fn bind_path_value(raw: *mut c_void, index: usize) -> u32 {
         let output = unsafe { &mut *raw.cast::<PathBindings<'_>>() };
-        let Some(GenericArgument::Value(Shape::Literal(value))) = output.arguments.next() else { return false; };
+        let Some(GenericArgument::Value(Shape::Literal(value))) = output.arguments.next() else { return 0; };
         output.value.add_value(output.record.values().at(index).name(), value);
-        true
+        1
     }
 
     impl World {
@@ -1393,14 +1299,14 @@ pub(super) mod reference {
                     unsafe { self.call(bind(self, &input, source, span, module, imports, builtin)).await }?;
                 let field_index = path.index as usize;
                 let field = fields.get(field_index).copied().unwrap_or_default();
-                let mut lookup = PathLookup { world: self, name: &name, module, imports, record, selected: None };
+                let mut lookup = PathLookup { world: self, name: &name, module, imports, record };
                 let descriptor = PathInput { kind: builtin.kind, wrappers, builtin: u32::from(builtin.is_present()),
                     field: Name::new(field) };
-                let host = PathHost { context: (&mut lookup as *mut PathLookup<'_, '_>).cast(),
-                    member: path_member, ordinary_record: path_ordinary_record };
-                let action = unsafe { contract_path_next(&mut path, descriptor, host) };
-                let (declaration, field_type) = match action {
-                    PathAction::Specialize => lookup.selected.unwrap(),
+                let mut selected = MaybeUninit::uninit();
+                let action = unsafe { contract_path_next(&mut path, descriptor,
+                    ptr::from_mut(&mut lookup).cast(), path_declaration, selected.as_mut_ptr()) };
+                let declaration = match action {
+                    PathAction::Specialize => lookup.record.unwrap(),
                     PathAction::Layout => return unsafe { self.call(self.ty(&name, source, span, module, imports)).await },
                     PathAction::Builtin => {
                         let ty = ir::Ty::from_builtin(builtin).unwrap();
@@ -1418,6 +1324,7 @@ pub(super) mod reference {
                     PathAction::RecordNumeric => return source.fail(span, "B147", "结构体和资源视图不能作为数值进行运算"),
                 };
                 let (record, record_source, record_module, record_imports) = declaration;
+                let field_type = record.child(unsafe { selected.assume_init() }.offset);
                 let mut output = PathBindings {
                     record, arguments: name.arguments.into_iter(), value: crate::generics::Bindings::default(),
                 };

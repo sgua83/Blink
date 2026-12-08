@@ -348,13 +348,6 @@ pub enum InstanceStep {
     Open = 3,
     Done = 4,
 }
-#[repr(C, u32)]
-pub enum RecordMember {
-    Missing = 0,
-    Variant = 1,
-    Field(TypeRef) = 2,
-}
-
 #[repr(C)]
 pub struct CfnParameter {
     pub access: crate::ast::Access,
@@ -387,8 +380,6 @@ unsafe extern "C" {
     ) -> Optional<u32>;
     #[link_name = "bootstrap.signatures::cfn_parameter"]
     pub fn cfn_parameter(formal: SignatureNode) -> CfnParameter;
-    #[link_name = "bootstrap.signatures::record_member"]
-    pub fn record_member(record: SignatureNode, name: *const u8, length: u64) -> RecordMember;
     #[link_name = "bootstrap.signatures::compare_condition"]
     pub fn compare_condition(left: SignatureNode, right: SignatureNode) -> i32;
     #[link_name = "bootstrap.signatures::compare_predicate"]

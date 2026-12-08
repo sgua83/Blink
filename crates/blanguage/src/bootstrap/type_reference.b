@@ -1,4 +1,5 @@
 module bootstrap.type_reference;
+import bootstrap.signatures;
 
 extern "C" Cursor start(Reference source) on cpu {
     Cursor cursor;
@@ -26,9 +27,10 @@ extern "C" Need step(address state,address context,Host host) on cpu
         else if(source.kind==BuiltinKind::Task||source.kind==BuiltinKind::TaskStartError){cursor.types=1u64;cursor.count=1u64;cursor.code=Code::Owned;}
         else if(source.kind==BuiltinKind::Void||source.kind==BuiltinKind::Never){cursor.code=Code::Void;}
         else if(source.kind==BuiltinKind::Missing||source.kind==BuiltinKind::CFunction){
-            Parameters parameters=host.record(context);
-            if(parameters.present==0){return give(state,cursor,Need::Done);}
-            cursor.types=parameters.types;cursor.count=parameters.count;cursor.canonical=1;
+            SignatureNode declaration=SignatureNode(StorageView(address(),0u64,address(),0u64,address(),0u64),0u64);
+            if(host.record(context,address_of(declaration))==0){return give(state,cursor,Need::Done);}
+            let record=unsafe_position<RecordNode>(unsafe_address(address_bits(declaration.storage.nodes)+declaration.offset));
+            cursor.types=record.types.count;cursor.count=cursor.types+record.values.count;cursor.canonical=1;
         }
         if(source.arguments!=cursor.count){
             host.fail(context,cursor.code,Problem::Arity,cursor.count);
@@ -91,11 +93,16 @@ PathAction variant_path(bool tail) on cpu {
     return tail ? PathAction::VariantTail : PathAction::Variant;
 }
 
-extern "C" PathAction contract_path_next(address path,PathInput input,PathHost host) on cpu
-    requires nonzero(host.member) requires nonzero(host.ordinary_record) {
+extern "C" PathAction contract_path_next(address path,PathInput input,address context,
+    cfn<u32,address,address> record,address selected) on cpu requires nonzero(record) {
     ContractPath cursor=unsafe_position<ContractPath>(path);
+    SignatureNode declaration=SignatureNode(StorageView(address(),0u64,address(),0u64,address(),0u64),0u64);
     if (cursor.index==cursor.count) {
-        return host.ordinary_record(host.context)!=0 ? PathAction::RecordNumeric : PathAction::Layout;
+        if (record(context,address_of(declaration))!=0) {
+            let node=unsafe_position<RecordNode>(unsafe_address(address_bits(declaration.storage.nodes)+declaration.offset));
+            if (node.enumeration.present==0) { return PathAction::RecordNumeric; }
+        }
+        return PathAction::Layout;
     }
 
     bool tail=cursor.index+1u64<cursor.count;
@@ -107,24 +114,28 @@ extern "C" PathAction contract_path_next(address path,PathInput input,PathHost h
     }
     if (input.builtin!=0) { return PathAction::Builtin; }
 
-    PathMember member=host.member(host.context,input.field);
-    if (member==PathMember::Variant) { return variant_path(tail); }
-    if (member==PathMember::MissingType) { return PathAction::MissingType; }
-    if (member==PathMember::MissingField) { return PathAction::MissingField; }
-    unsafe_position<ContractPath>(path).index=cursor.index+1u64;
-    return PathAction::Specialize;
+    if (record(context,address_of(declaration))==0) { return PathAction::MissingType; }
+    match (record_member(declaration,input.field.bytes,input.field.length)) {
+        RecordMember::Missing() { return PathAction::MissingField; }
+        RecordMember::Variant() { return variant_path(tail); }
+        RecordMember::Field(field) {
+            unsafe_position<TypeRef>(selected)=field;
+            unsafe_position<ContractPath>(path).index=cursor.index+1u64;
+            return PathAction::Specialize;
+        }
+    }
 }
 
 extern "C" BindingResult contract_path_bindings(usize types,usize values,BindingHost host) on cpu
     requires nonzero(host.add_type) requires nonzero(host.add_value) {
     usize index=0u64;
     while(index<types){
-        if(!host.add_type(host.context,index)){return BindingResult::Type;}
+        if(host.add_type(host.context,index)==0){return BindingResult::Type;}
         index+=1u64;
     }
     index=0u64;
     while(index<values){
-        if(!host.add_value(host.context,index)){return BindingResult::Value;}
+        if(host.add_value(host.context,index)==0){return BindingResult::Value;}
         index+=1u64;
     }
     return BindingResult::Complete;

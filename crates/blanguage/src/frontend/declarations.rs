@@ -184,6 +184,7 @@ struct Insertion {
 struct Resolution {
     name: Bytes,
     count: u64,
+    declaration: Address,
 }
 
 unsafe extern "C" {
@@ -373,11 +374,18 @@ impl<T: Visibility> Directory<T> {
         ResolutionCatalog { catalog: &self.catalog, visible: visible::<T> }
     }
 
-    pub(crate) fn resolve(&self, name: &str, module: &str, imports: &Imports) -> NameResolution {
+    fn resolve_name(&self, name: &str, module: &str, imports: &Imports) -> Resolution {
         let directory = self.resolution_catalog();
-        let result = unsafe {
-            resolve(directory.catalog, Bytes::new(name), Bytes::new(module), imports.view(), directory.visible)
-        };
+        unsafe { resolve(directory.catalog, Bytes::new(name), Bytes::new(module), imports.view(), directory.visible) }
+    }
+
+    pub(super) fn resolve_entry(&self, name: &str, module: &str, imports: &Imports) -> Option<(&str, &T)> {
+        let found = self.resolve_name(name, module, imports);
+        (found.count == 1).then(|| unsafe { (found.name.text(), &*found.declaration.cast::<T>()) })
+    }
+
+    pub(crate) fn resolve(&self, name: &str, module: &str, imports: &Imports) -> NameResolution {
+        let result = self.resolve_name(name, module, imports);
         match result.count {
             0 => NameResolution::Missing,
             1 => NameResolution::Unique(unsafe { result.name.text() }.to_owned()),

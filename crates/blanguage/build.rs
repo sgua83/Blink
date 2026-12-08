@@ -237,7 +237,8 @@ fn native_modules(out: &Path, linker: bool, compiler: bool) -> Result<(), Box<dy
             let inputs: &[&str] = match name {
                 "condition_index" => &["proof_facts", "clause_storage", "fact_key", "ordered_tree"],
                 "active_types" => &["names", "ordered_tree"],
-                "type_value" => &["active_types", "ordered_tree"],
+                "type_reference" => &["signatures"],
+                "type_value" => &["active_types", "ordered_tree", "instance_domain"],
                 "type_families" => &["active_types"],
                 "aggregate_positions" => &["clause_storage", "fact_key", "proof_facts", "ownership_position", "builtin_type", "ordered_tree"],
                 "aggregate_proof" => &["aggregate_positions", "clause_storage", "fact_key", "proof_origins", "ownership_position", "ordered_tree"],
