@@ -3,36 +3,37 @@ import codec.builtin_type;
 import bootstrap.ast_storage;
 import bootstrap.source_bind;
 
-// Descriptors borrow the original semantic input until its real query ends.
 struct Name { address bytes; u64 length; };
 struct Reference {
     BuiltinKind kind; u32 wrappers; u32 resource; u32 pending_count; u64 arguments; Name name;
     Optional<u32> known_count;
 };
-struct SelectedRecord { SignatureNode node; Name name; };
+struct SelectedRecord { SignatureNode node; Name name; address declaration; };
 enum RecordSelection:u32 { Missing()=0; Selected(SelectedRecord)=1; };
 struct Argument { address reference; u32 wrappers; u64 arguments; Optional<u32> literal; };
 enum Code:u32 { Owned=224; Void=228; Ordinary=232; Array=238; Result=269; };
 enum Problem:u32 { Arity=0; Type=1; ReleaseType=2; ReleaseForm=3; };
-enum Need:u32 { Done=0; Function=1; Type=2; Value=3; Count=4; };
-struct Cursor { Reference source; u64 types; u64 count; u64 index; Code code; u32 canonical; u32 stage; address reference; };
+struct Node { address input; address output; };
+struct ValueRequest { Node node; u64 index; };
+enum Need:u32 { Done()=0; Failed()=1; Function(Node)=2; Value(ValueRequest)=3; Count(address)=4; };
 struct Host {
     BoundTypeLayout layout;
     cfn<void,address,Optional<u32>> put_count;
-    cfn<address,address> resource;
-    cfn<RecordSelection,address> record;
-    cfn<void,address,u64> reserve;
+    cfn<Reference,address> describe;
+    cfn<void,Node> resource;
+    cfn<RecordSelection,address,address> record;
     cfn<Argument,address,u64> argument;
+    cfn<address,address> append_type;
     cfn<void,address,u32> append_value;
-    cfn<bool,address,address> append_release;
-    cfn<void,address,Code,Problem,u64,Name> fail;
-    cfn<address,address,Name> finish;
+    cfn<bool,address,address,address> append_release;
+    cfn<void,address,Code,Problem,u64,u64,Name> fail;
+    cfn<void,Node,Name> finish;
 };
 
-extern "C" Cursor start(Reference source) on cpu;
-extern "C" Need step(address state,address context,Optional<u32> resolved,Host host) on cpu
-    requires nonzero(host.put_count) requires nonzero(host.resource) requires nonzero(host.record) requires nonzero(host.reserve)
-    requires nonzero(host.argument) requires nonzero(host.append_value) requires nonzero(host.append_release)
+extern "C" void reference_start(address stack,Node node,Reference source) on cpu;
+extern "C" Need reference_advance(address stack,address context,address root_record,Optional<u32> resolved,Host host) on cpu
+    requires nonzero(host.put_count) requires nonzero(host.describe) requires nonzero(host.resource) requires nonzero(host.record)
+    requires nonzero(host.argument) requires nonzero(host.append_type) requires nonzero(host.append_value) requires nonzero(host.append_release)
     requires nonzero(host.fail) requires nonzero(host.finish);
 
 enum PathStart:u32 { Bind=0; FunctionNumeric=1; FunctionField=2; };
