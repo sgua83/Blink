@@ -1779,6 +1779,66 @@ pub(crate) fn compiler_output<T: Encode>(value: &T) -> Vec<u8> {
     value.encode(&mut writer);
     writer.0
 }
+unsafe extern "C" {
+    #[link_name = "bootstrap.gpu_plugin::load_gpu_program"]
+    fn load_gpu_program(
+        path: crate::file_bytes::UnitSpan,
+        context: *mut std::ffi::c_void,
+        decode: unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize) -> u32,
+    ) -> crate::file_bytes::PluginInputIssue;
+}
+
+struct GpuEntry<'a> {
+    name: &'a str,
+    image: Option<spirv::ProgramImage<TemplateProgram>>,
+    error: Option<std::io::Error>,
+}
+
+unsafe extern "C" fn read_program(context: *mut std::ffi::c_void, bytes: *const u8, length: usize) -> u32 {
+    let entry = unsafe { &mut *context.cast::<GpuEntry<'_>>() };
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, length) };
+    let image = match unsafe { read_gpu_library(bytes) } {
+        Ok(image) => image,
+        Err(error) => {
+            entry.error = Some(error);
+            return 2;
+        }
+    };
+    if image.program().interface.name() != entry.name {
+        return 0;
+    }
+    entry.image = Some(image);
+    1
+}
+
+/// Loads a GPU program from a .bll or the explicitly selected plugin description.
+///
+/// # Safety
+/// The selected package and its executable image must be trusted as native code.
+pub unsafe fn load_gpu_input(
+    path: &std::path::Path,
+    name: &str,
+) -> std::io::Result<spirv::ProgramImage<crate::ExecutableProgram>> {
+    use crate::file_bytes::{UnitSpan, host_path};
+    use std::io::{Error, ErrorKind};
+
+    let native_path = host_path(path)?;
+    let mut entry = GpuEntry { name, image: None, error: None };
+    let issue = unsafe {
+        load_gpu_program(UnitSpan::terminated(&native_path), std::ptr::from_mut(&mut entry).cast(), read_program)
+    };
+    match issue.kind {
+        2 => return Err(Error::other(format!("B file buffer error {}", issue.detail))),
+        17 => return Err(Error::new(ErrorKind::NotFound, format!("Plugin does not export GPU program {name}"))),
+        18 => return Err(Error::new(ErrorKind::InvalidData, format!("More than one GPU program declares {name}"))),
+        20 => return Err(entry.error.unwrap()),
+        21 => return Err(Error::new(ErrorKind::InvalidInput, "GPU 装载需要 .bll 或 .blplugin")),
+        22 => return Err(Error::new(ErrorKind::NotFound, format!("GPU 库没有入口 {name}"))),
+        _ => issue.into_result(path)?,
+    }
+    entry.image.unwrap().into_executable()
+}
+
 /// Loads a selected entry from a trusted, GPU-only Blink execution library.
 ///
 /// # Safety
@@ -1802,12 +1862,15 @@ impl spirv::ProgramImage<TemplateProgram> {
     #[doc(hidden)]
     pub fn executable(self, name: &str) -> std::io::Result<spirv::ProgramImage<crate::ExecutableProgram>> {
         use std::io::{Error, ErrorKind};
-        let plan = self.program();
-        if plan.interface.name() != name {
+        if self.program().interface.name() != name {
             return Err(Error::new(ErrorKind::NotFound, format!("GPU 库没有入口 {name}")));
         }
-        if plan.requires_bindings() {
-            return Err(Error::new(ErrorKind::InvalidInput, "GPU 程序需要前置条件和原生绑定"));
+        self.into_executable()
+    }
+
+    fn into_executable(self) -> std::io::Result<spirv::ProgramImage<crate::ExecutableProgram>> {
+        if self.program().requires_bindings() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "GPU 程序需要前置条件和原生绑定"));
         }
         // The standalone entry has no preconditions to carry into the runtime.
         Ok(unsafe { self.with_entry_type() })

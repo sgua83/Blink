@@ -1,4 +1,4 @@
-use self::paths::UnitSpan;
+pub(crate) use self::paths::UnitSpan;
 #[cfg(feature = "compiler")]
 use std::borrow::Cow;
 use std::{
@@ -189,8 +189,8 @@ struct HostArtifact {
 
 #[repr(C)]
 pub struct PluginInputIssue {
-    kind: u32,
-    detail: u32,
+    pub(crate) kind: u32,
+    pub(crate) detail: u32,
 }
 
 impl PluginInputIssue {

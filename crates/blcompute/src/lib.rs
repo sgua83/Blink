@@ -4,7 +4,9 @@ mod bindings;
 pub mod cpu;
 pub mod ffi;
 #[cfg(feature = "gpu-library")]
-pub mod gpu_plugin;
+pub mod gpu_plugin {
+    pub use blanguage::resource::load_gpu_input as load;
+}
 mod texture;
 mod views;
 pub use texture::{Texture2D, Texture3D, TextureAddress, TextureFormat, TextureMip, TextureMip3D, TextureTexels};
