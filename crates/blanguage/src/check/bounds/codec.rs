@@ -6,8 +6,120 @@ use crate::codec::{
 };
 use std::{ffi::c_void, mem::{ManuallyDrop, MaybeUninit}, ptr::{self, NonNull}};
 
-#[path = "condition_slots.rs"]
-mod slots;
+mod slots {
+    use super::{Condition, SharedCondition};
+    use std::{ffi::c_void, ops::Deref, slice};
+
+    /// The B buffer owns the strong reference in each present slot.
+    #[repr(C)]
+    pub(crate) struct ConditionSlots {
+        records: *mut Option<SharedCondition>,
+        root: usize,
+        count: usize,
+        capacity: usize,
+    }
+
+    unsafe impl Send for ConditionSlots {}
+    unsafe impl Sync for ConditionSlots {}
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.clause_storage::condition_slots_push"]
+        fn push(owner: &mut ConditionSlots, payload: *mut c_void);
+        #[link_name = "bootstrap.clause_storage::condition_slots_resize"]
+        fn resize(owner: &mut ConditionSlots, width: usize);
+        #[link_name = "bootstrap.clause_storage::condition_slots_clear"]
+        fn clear(owner: &mut ConditionSlots);
+        #[link_name = "bootstrap.clause_storage::condition_slots_copy"]
+        fn copy(original: &ConditionSlots, output: &mut ConditionSlots);
+        #[link_name = "bootstrap.clause_storage::condition_slots_set"]
+        fn set(owner: &mut ConditionSlots, index: usize, payload: *mut c_void);
+        #[link_name = "bootstrap.condition_slot_fields::condition_slots_conjoin"]
+        fn conjoin(owner: &mut ConditionSlots, index: usize, no: *mut c_void, yes: *mut c_void);
+        #[link_name = "bootstrap.condition_slot_fields::condition_slots_rows"]
+        fn rows(owner: &ConditionSlots, count: &mut usize) -> *const Option<SharedCondition>;
+        #[link_name = "bootstrap.condition_order::equal_condition_slots"]
+        fn equal(left: &ConditionSlots, right: &ConditionSlots) -> bool;
+    }
+
+    impl ConditionSlots {
+        pub(crate) const fn new() -> Self {
+            Self { records: std::ptr::null_mut(), root: 0, count: 0, capacity: 0 }
+        }
+
+        pub(crate) fn resize(&mut self, width: usize) {
+            unsafe { resize(self, width) }
+        }
+
+        pub(crate) fn push(&mut self, condition: Option<SharedCondition>) {
+            let payload = condition.map_or(std::ptr::null_mut(), SharedCondition::into_raw);
+            unsafe { push(self, payload) }
+        }
+
+        pub(crate) fn set(&mut self, index: usize, condition: Option<SharedCondition>) {
+            assert!(index < self.count);
+            let payload = condition.map_or(std::ptr::null_mut(), SharedCondition::into_raw);
+            unsafe { set(self, index, payload) }
+        }
+
+        pub(crate) fn merge(&mut self, index: usize, condition: &Condition) {
+            assert!(index < self.count);
+            unsafe { conjoin(self, index, condition.cases[0].raw(), condition.cases[1].raw()) }
+        }
+    }
+
+    impl Default for ConditionSlots {
+        fn default() -> Self { Self::new() }
+    }
+
+    impl Drop for ConditionSlots {
+        fn drop(&mut self) { unsafe { clear(self) }; }
+    }
+
+    impl Clone for ConditionSlots {
+        fn clone(&self) -> Self {
+            let mut copy_slots = Self::new();
+            unsafe { copy(self, &mut copy_slots) };
+            copy_slots
+        }
+    }
+
+    impl Deref for ConditionSlots {
+        type Target = [Option<SharedCondition>];
+
+        fn deref(&self) -> &Self::Target {
+            let mut count = 0;
+            let records = unsafe { rows(self, &mut count) };
+            if count == 0 { return &[]; }
+            // Option<SharedCondition> uses the nullable native payload pointer.
+            unsafe { slice::from_raw_parts(records, count) }
+        }
+    }
+
+    impl PartialEq for ConditionSlots {
+        fn eq(&self, other: &Self) -> bool {
+            unsafe { equal(self, other) }
+        }
+    }
+    impl Eq for ConditionSlots {}
+
+    impl Extend<Option<SharedCondition>> for ConditionSlots {
+        fn extend<I: IntoIterator<Item = Option<SharedCondition>>>(&mut self, source: I) {
+            for condition in source { self.push(condition); }
+        }
+    }
+    impl FromIterator<Option<SharedCondition>> for ConditionSlots {
+        fn from_iter<I: IntoIterator<Item = Option<SharedCondition>>>(source: I) -> Self {
+            let mut result = Self::new();
+            result.extend(source);
+            result
+        }
+    }
+    impl<const N: usize> From<[Option<SharedCondition>; N]> for ConditionSlots {
+        fn from(source: [Option<SharedCondition>; N]) -> Self { source.into_iter().collect() }
+    }
+
+
+}
 pub(crate) use slots::ConditionSlots;
 
 type Borrowed = *const c_void;

@@ -6,3 +6,5 @@ extern "C" i32 compare_proof_condition(ConditionOrderRoots left, ConditionOrderR
 extern "C" i32 compare_clause_order(address left, address right) on cpu;
 extern "C" bool equal_relation_paths(ConditionOrderRoots left, ConditionOrderRoots right) on cpu;
 extern "C" i32 compare_relation_path_order(ConditionOrderRoots left, ConditionOrderRoots right) on cpu;
+
+extern "C" bool equal_condition_slots(address left,address right) on cpu;

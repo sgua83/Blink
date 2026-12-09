@@ -233,3 +233,22 @@ extern "C" i32 compare_relation_path_order(ConditionOrderRoots left, ConditionOr
     if (right.when_false == address()) { return -compare_guard_exclusion(right, left.when_false, true); }
     return compare_clause_order(left.when_false, right.when_false);
 }
+
+extern "C" bool equal_condition_slots(address left,address right) on cpu {
+    let count=unsafe_position<OrderedTree>(left).count;
+    if(count!=unsafe_position<OrderedTree>(right).count){return false;}
+    usize index=0u64;
+    while(index<count){
+        let a=unsafe_position<address>(condition_slot_at(left,index));
+        let b=unsafe_position<address>(condition_slot_at(right,index));
+        if(a!=b){
+            if(a==address()||b==address()){return false;}
+            let a_cases=clause_source(address_of(a));
+            let b_cases=clause_source(address_of(b));
+            if(!equal_condition_structure(ConditionOrderRoots(a_cases.left,a_cases.right),
+                                          ConditionOrderRoots(b_cases.left,b_cases.right))){return false;}
+        }
+        index+=1u64;
+    }
+    return true;
+}

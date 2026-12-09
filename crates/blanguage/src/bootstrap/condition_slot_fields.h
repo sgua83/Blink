@@ -8,3 +8,5 @@ address condition_payload(ProofConditionCases cases) on cpu;
 extern "C" void condition_slots_conjoin_field(address output,usize index,address original) on cpu;
 extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes) on cpu;
 extern "C" void condition_slots_deny(address owner,usize index,u32 branch) on cpu;
+
+extern "C" address condition_slots_rows(address owner,address count) on cpu;

@@ -68,3 +68,9 @@ extern "C" void condition_slots_deny(address owner,usize index,u32 branch) on cp
     address yes=branch==0 ? other : blocked;
     condition_slots_set(owner,index,clause_pair(StoredClauseKind::Condition,0,no,yes));
 }
+
+extern "C" address condition_slots_rows(address owner,address count) on cpu {
+    let slots=unsafe_position<OrderedTree>(owner);
+    unsafe_position<usize>(count)=slots.count;
+    return slots.records;
+}
