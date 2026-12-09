@@ -37,56 +37,58 @@ void impl_normalize_address_origin(u32 derived, u32 pending, OriginNormalization
     }
     if (pending != 0) { host.emit(host.context, OriginSourceAction::Pending); }
 }
-usize find_address_component(u32 word, usize parts, address context,
-    cfn<u32,address,usize> ensures memory(read) offset) on cpu requires nonzero(offset) {
+usize find_address_component(u32 word, PartSlice parts) on cpu {
     usize index = 0u64;
-    while (index < parts && offset(context, index) != word) { index += 1u64; }
+    while (index < parts.count && part_word(parts, index) != word) { index += 1u64; }
     return index;
 }
-OriginProjectionResult impl_project_address_origin(usize selected, usize parent,
-    u32 selected_writable, u32 parent_writable, OriginProjectionHost host) on cpu
-    requires nonzero(host.selected) requires nonzero(host.parent_offset)
-    requires nonzero(host.parent) requires nonzero(host.emit) {
+OriginProjectionResult impl_project_address_origin(OriginProjectionInput input) on cpu {
     usize slot = 0u64;
-    while (slot < selected) {
-        let field = host.selected(host.context, slot);
-        let index = find_address_component(field.word, parent, host.context, host.parent_offset);
-        if (index == parent) { return OriginProjectionResult::Missing; }
-        let candidate = host.parent(host.context, index);
-        host.emit(host.context, index, candidate.word, candidate.initialized | field.initialized);
+    while (slot < input.selected_count) {
+        u32 field_word = unsafe_position<u32>(unsafe_address(address_bits(input.selected_words) + slot * 4u64));
+        u8 field_init = unsafe_position<u8>(unsafe_address(address_bits(input.selected_init) + slot));
+        let index = find_address_component(field_word, input.parent_parts);
+        if (index == input.parent_parts.count) { return OriginProjectionResult::Missing; }
+        u32 parent_word = unsafe_position<u32>(unsafe_address(address_bits(input.parent_words) + index * 4u64));
+        u8 parent_init = unsafe_position<u8>(unsafe_address(address_bits(input.parent_init) + index));
+        unsafe_position<u32>(unsafe_address(address_bits(input.out_words) + slot * 4u64)) = parent_word;
+        unsafe_position<u8>(unsafe_address(address_bits(input.out_init) + slot)) = parent_init | field_init;
+        unsafe_position<usize>(unsafe_address(address_bits(input.out_sources) + slot * 8u64)) = index;
         slot += 1u64;
     }
-    return selected_writable != 0 && parent_writable != 0
+    return input.selected_writable != 0 && input.parent_writable != 0
         ? OriginProjectionResult::Writable : OriginProjectionResult::ReadOnly;
 }
-u32 impl_address_position_at(u32 word, usize parts, u32 stored, AddressPositionRoot root,
-    AddressPositionHost host) on cpu requires nonzero(host.offset) requires nonzero(host.initialized)
-    requires nonzero(host.emit) requires nonzero(host.next) requires nonzero(host.resolve)
-    requires nonzero(host.same) requires nonzero(host.accept) requires nonzero(host.pending) {
-    let slot = find_address_component(word, parts, host.context, host.offset);
-    if (slot == parts) { return 0; }
+AddressPositionResult impl_address_position_at(u32 word, PartSlice parts, address initialized,
+    u32 stored, u32 pending, AddressPositionRoot root, address context,
+    cfn<AddressSourceEntry,address> next, cfn<u32,address,usize,u32> resolve) on cpu
+    requires nonzero(next) requires nonzero(resolve) {
+    let slot = find_address_component(word, parts);
+    if (slot == parts.count) { return AddressPositionResult(AddressPositionResultKind::Missing, 0u64); }
     if (stored != 0) {
-        host.emit(host.context, slot, AddressPositionValue::Stored);
-        return 1;
+        return AddressPositionResult(AddressPositionResultKind::Stored, slot);
     }
-    if (root != AddressPositionRoot::Dataset && host.initialized(host.context, slot) != 0) {
-        host.emit(host.context, slot, AddressPositionValue::Initialized);
-        return 1;
+    if (root != AddressPositionRoot::Dataset && unsafe_position<u8>(unsafe_address(address_bits(initialized) + slot)) != u8(0)) {
+        return AddressPositionResult(AddressPositionResultKind::Initialized, slot);
     }
-    if (root == AddressPositionRoot::Other) { return 0; }
+    if (root == AddressPositionRoot::Other) { return AddressPositionResult(AddressPositionResultKind::Missing, 0u64); }
 
     u32 agreed = 0;
     while (true) {
-        let source = host.next(host.context);
+        let source = next(context);
         if (source.kind == AddressSourceKind::End) { break; }
         if (source.possible == 0) { continue; }
-        if (source.kind != AddressSourceKind::Position || host.resolve(host.context, slot) == 0) { return 0; }
-        if (agreed != 0 && host.same(host.context) == 0) { return 0; }
-        host.accept(host.context);
+        if (source.kind != AddressSourceKind::Position || resolve(context, slot, agreed) == 0) {
+            return AddressPositionResult(AddressPositionResultKind::Missing, 0u64);
+        }
         agreed = 1;
     }
-    if (root == AddressPositionRoot::Dataset && host.pending(host.context) != 0) { return 0; }
-    return agreed;
+    if (root == AddressPositionRoot::Dataset && pending != 0) {
+        return AddressPositionResult(AddressPositionResultKind::Missing, 0u64);
+    }
+    return agreed != 0
+        ? AddressPositionResult(AddressPositionResultKind::Resolved, slot)
+        : AddressPositionResult(AddressPositionResultKind::Missing, 0u64);
 }
 ContentWriteCoverage impl_classify_content_write(ContentStorageKind storage, u32 has_position,
     ContentWriteHost host) on cpu requires nonzero(host.same_index) requires nonzero(host.same_word)
@@ -98,36 +100,26 @@ ContentWriteCoverage impl_classify_content_write(ContentStorageKind storage, u32
     if (!indexed && host.same_position(host.context) != 0) { return ContentWriteCoverage::Complete; }
     return host.may_write(host.context) != 0 ? ContentWriteCoverage::Partial : ContentWriteCoverage::Disjoint;
 }
-void impl_borrowed_address_positions(usize fields, BorrowedPositionHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.remember) requires nonzero(host.compare)
-    requires nonzero(host.forget) requires nonzero(host.publish) {
+u32 impl_borrowed_address_positions(usize fields, address context,
+    cfn<AddressSourceEntry,address> next, cfn<u32,address,usize,u32> field) on cpu
+    requires nonzero(next) requires nonzero(field) {
     usize remaining = fields;
     u32 retain = 0;
     while (remaining != 0u64) {
-        let source = host.next(host.context);
+        let source = next(context);
         if (source.kind == AddressSourceKind::End) { break; }
         if (source.possible == 0) { continue; }
         if (source.kind != AddressSourceKind::Position) {
-            retain = 0;
-            break;
+            return 0;
         }
-        usize field = 0u64;
-        while (field < fields) {
-            if (retain == 0) {
-                if (host.remember(host.context, field) == 0) { remaining -= 1u64; }
-            } else if (host.compare(host.context, field) == BorrowedPositionMatch::Different) {
-                host.forget(host.context, field);
-                remaining -= 1u64;
-            }
-            field += 1u64;
+        usize at = 0u64;
+        while (at < fields) {
+            if (field(context, at, retain == 0 ? 1 : 0) == 0) { remaining -= 1u64; }
+            at += 1u64;
         }
         retain = 1;
     }
-    usize field = 0u64;
-    while (field < fields) {
-        host.publish(host.context, field, retain);
-        field += 1u64;
-    }
+    return retain;
 }
 u32 impl_address_layout_valid(AddressLayoutHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.validate) {
@@ -140,50 +132,37 @@ u32 impl_address_layout_valid(AddressLayoutHost host) on cpu
         if (host.validate(host.context) == 0) { return 0; }
     }
 }
-u32 impl_query_address_origin(AddressOriginRoot root, AddressOriginQuery query, AddressOriginHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.follow)
-    requires nonzero(host.symbolic_relation) requires nonzero(host.possible) {
+AddressOriginResult impl_query_address_origin(AddressOriginRoot root, AddressOriginQuery query,
+    address context, cfn<AddressOriginSource,address> next, cfn<u32,address> check) on cpu
+    requires nonzero(next) requires nonzero(check) {
     if (query == AddressOriginQuery::Storage) {
-        if (root == AddressOriginRoot::External) { return 0; }
-        if (root != AddressOriginRoot::Derived) { return host.possible(host.context); }
+        if (root == AddressOriginRoot::External) { return AddressOriginResult::False; }
+        if (root != AddressOriginRoot::Derived) { return AddressOriginResult::CheckPossible; }
     } else if (root != AddressOriginRoot::Derived && root != AddressOriginRoot::Dataset) {
-        return 0;
+        return AddressOriginResult::False;
     }
     while (true) {
-        let source = host.next(host.context);
-        if (source == AddressOriginSource::End) { return 0; }
+        let source = next(context);
+        if (source == AddressOriginSource::End) { return AddressOriginResult::False; }
         if (source == AddressOriginSource::Position) {
-            if (host.follow(host.context) != 0) { return 1; }
+            if (check(context) != 0) { return AddressOriginResult::True; }
         } else if (query == AddressOriginQuery::Symbolic) {
-            if (source == AddressOriginSource::Symbolic) { return 1; }
-            if (source == AddressOriginSource::Relation && host.symbolic_relation(host.context) != 0) { return 1; }
+            if (source == AddressOriginSource::Symbolic) { return AddressOriginResult::True; }
+            if (source == AddressOriginSource::Relation && check(context) != 0) { return AddressOriginResult::True; }
         }
     }
 }
-void impl_bind_address_origin(AddressOriginRoot root, AddressOriginBindingMode mode, AddressOriginBindingHost host) on cpu
-    requires nonzero(host.parameter) requires nonzero(host.unresolved_parameter)
-    requires nonzero(host.bind_borrow) requires nonzero(host.external)
-    requires nonzero(host.clear_positions) requires nonzero(host.index) requires nonzero(host.unresolved_index) {
-    if (root == AddressOriginRoot::Stored) { return; }
+OriginBindPlan impl_bind_address_origin(AddressOriginRoot root, AddressOriginBindingMode mode) on cpu {
+    if (root == AddressOriginRoot::Stored) { return OriginBindPlan(0, 0, 0, 0, 0, 0); }
     if (root == AddressOriginRoot::Parameter) {
-        if (mode == AddressOriginBindingMode::Outputs) { return; }
-        if (host.parameter(host.context) != 0) {
-            host.clear_positions(host.context);
-        } else if (mode == AddressOriginBindingMode::Call) {
-            host.unresolved_parameter(host.context);
-            host.clear_positions(host.context);
-        }
-        return;
+        if (mode == AddressOriginBindingMode::Outputs) { return OriginBindPlan(0, 0, 0, 0, 0, 0); }
+        return OriginBindPlan(1, u32(mode == AddressOriginBindingMode::Call), 0, 0, 1, 0);
     }
-    if (root == AddressOriginRoot::External) {
-        host.external(host.context);
-    } else if (root != AddressOriginRoot::Dataset || mode != AddressOriginBindingMode::Substitute) {
-        host.bind_borrow(host.context);
-    }
-    if (mode == AddressOriginBindingMode::Call) { host.clear_positions(host.context); }
-    if (root == AddressOriginRoot::Dataset || root == AddressOriginRoot::Resource) {
-        if (host.index(host.context) == 0) { host.unresolved_index(host.context); }
-    }
+    u32 bind_external = u32(root == AddressOriginRoot::External);
+    u32 bind_borrow = u32(bind_external == 0 && (root != AddressOriginRoot::Dataset || mode != AddressOriginBindingMode::Substitute));
+    u32 clear_positions = u32(mode == AddressOriginBindingMode::Call);
+    u32 bind_index = u32(root == AddressOriginRoot::Dataset || root == AddressOriginRoot::Resource);
+    return OriginBindPlan(0, 0, bind_borrow, bind_external, clear_positions, bind_index);
 }
 address impl_bind_address_identity_values(address original,address output,
     AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
@@ -212,29 +191,29 @@ address impl_bind_address_identity_values(address original,address output,
     }
     return address();
 }
-void impl_bind_external_address_storage(AddressStorageHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.local) requires nonzero(host.emit) {
+void impl_bind_external_address_storage(address context,
+    cfn<u32,address> next, cfn<void,address,u32> emit) on cpu
+    requires nonzero(next) requires nonzero(emit) {
     while (true) {
-        let source = host.next(host.context);
-        if (source == AddressSourceKind::End) { return; }
-        let external = source == AddressSourceKind::Position && host.local(host.context) != 0;
-        host.emit(host.context, external ? 1 : 0);
+        u32 source = next(context);
+        if (source == 0) { return; }
+        emit(context, source == 1 ? 1 : 0);
     }
 }
-void impl_join_address_identities(usize width, usize left, usize right, u32 conditional, AddressJoinHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.inspect) requires nonzero(host.emit) {
+void impl_join_address_identities(usize width, usize left, usize right, u32 conditional, address context,
+    cfn<AddressJoinEntry,address,usize> inspect, cfn<void,address,usize,AddressJoinAction> emit) on cpu
+    requires nonzero(inspect) requires nonzero(emit) {
     if (width == 0u64 || (left == 0u64 && right == 0u64)) { return; }
-    host.reserve(host.context, width);
     usize component = 0u64;
     while (component < width) {
-        let entry = host.inspect(host.context, component);
+        let entry = inspect(context, component);
         AddressJoinAction action = AddressJoinAction::Keep;
         if (entry.equal == 0) {
             if (entry.storage == 0) { action = AddressJoinAction::Unknown; }
             else if (conditional != 0) { action = AddressJoinAction::Conditional; }
             else { action = AddressJoinAction::Union; }
         }
-        host.emit(host.context, component, action);
+        emit(context, component, action);
         component += 1u64;
     }
 }
@@ -279,9 +258,19 @@ AddressViolation impl_validate_address_requirements(AddressRequirements required
         return host.applies(host.context) != 0 ? failure : AddressViolation::Inactive;
     }
 }
-u32 impl_address_tail(address context,u64 count,u32 size,u32 first,AddressTailHost host) on cpu
- requires nonzero(host.offset) requires nonzero(host.append) {
- u64 i=0u64;while(i<count){u32 at=host.offset(context,i);if(at>=first){host.append(context,i,at-first);}i+=1u64;}return size-first;
+AddressTailResult impl_address_tail(PartSlice parts, u32 size, u32 first, address out_indices, address out_offsets) on cpu {
+    usize i = 0u64;
+    usize written = 0u64;
+    while (i < parts.count) {
+        u32 at = part_word(parts, i);
+        if (at >= first) {
+            unsafe_position<usize>(unsafe_address(address_bits(out_indices) + written * 8u64)) = i;
+            unsafe_position<u32>(unsafe_address(address_bits(out_offsets) + written * 4u64)) = at - first;
+            written += 1u64;
+        }
+        i += 1u64;
+    }
+    return AddressTailResult(size - first, written);
 }
 ExternalPositionStep impl_external_position_step(Phase cursor,ExternalPositionFacts facts) on cpu {
  Phase c=cursor;

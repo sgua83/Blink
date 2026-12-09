@@ -3,46 +3,54 @@ import bootstrap.ir_dataflow;
 import bootstrap.names;
 
 extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
-u32 impl_seed_memory_regions(RegionSeed seed, RegionSeedHost host) on cpu
-    requires nonzero(host.part) requires nonzero(host.reserve) requires nonzero(host.emit) {
-    if (seed.kind == RegionSeedKind::External) { return 0; }
-    if (seed.materialize == 0) { return 1; }
-    let count = min(seed.parts, seed.kind == RegionSeedKind::Resource ? seed.words : seed.positions);
-    if (count == 0u64) { return 1; }
-    host.reserve(host.context, count);
+CallAccess known_access(KnownSlice known, usize at) on cpu {
+    return unsafe_position<CallAccess>(unsafe_address(address_bits(known.data) + at * known.stride + known.access_offset));
+}
+RegionBytes region_bytes_at(address data, usize at, RegionLayout layout) on cpu {
+    u64 base = address_bits(data) + at * layout.stride;
+    return RegionBytes(
+        unsafe_position<u32>(unsafe_address(base + layout.word_offset)),
+        unsafe_position<u32>(unsafe_address(base + layout.offset_offset)),
+        unsafe_position<u32>(unsafe_address(base + layout.size_offset))
+    );
+}
+u32 impl_seed_memory_regions(PartSlice parts, usize limit, RegionSeedKind kind, u32 materialize, address out_bytes) on cpu {
+    if (kind == RegionSeedKind::External) { return 0; }
+    if (materialize == 0) { return 1; }
+    let count = min(parts.count, limit);
     usize slot = 0u64;
     while (slot < count) {
-        let part = host.part(host.context, slot);
-        host.emit(host.context, slot, RegionBytes(part.word, 0, part.size));
+        unsafe_position<RegionBytes>(unsafe_address(address_bits(out_bytes) + slot * size_of<RegionBytes>()))
+            = RegionBytes(part_word(parts, slot), 0, part_scalar_size(parts, slot));
         slot += 1u64;
     }
     return 1;
 }
-u32 impl_project_memory_regions(address origin, usize parts, u32 parent_size, RegionSpan parent,
-    RegionHost host) on cpu
-    requires nonzero(host.part) requires nonzero(host.region) requires nonzero(host.emit) requires nonzero(host.finish) {
-    usize slot=0u64;
-    while (slot<parts) {
-        RegionBytes part=host.part(origin,slot);
-        u64 limit=u64(part.offset)+u64(part.size);
-        if (limit>u64(parent_size)) { return 0; }
-        usize at=parent.first;
-        while (at<parent.end) {
-            RegionBytes region=host.region(parent.regions,at);
-            u32 first=part.offset>region.word ? part.offset : region.word;
-            u32 region_end=region.word+region.size;
-            u32 end=u32(limit)<region_end ? u32(limit) : region_end;
-            if (first<end) {
-                host.emit(parent.regions,at,RegionBytes(
-                    part.word+(first-part.offset),
-                    region.offset+(first-region.word),
-                    end-first));
+u32 impl_project_memory_regions(RegionProjectInput input, address output,
+    cfn<void,address,usize,RegionBytes> emit) on cpu requires nonzero(emit) {
+    usize slot = 0u64;
+    while (slot < input.parts.count) {
+        u32 part_w = part_word(input.parts, slot);
+        u32 part_off = unsafe_position<u32>(unsafe_address(address_bits(input.words) + slot * 4u64));
+        u32 part_sz = part_scalar_size(input.parts, slot);
+        u64 limit = u64(part_off) + u64(part_sz);
+        if (limit > u64(input.parent_size)) { return 0; }
+        usize at = 0u64;
+        while (at < input.parent_count) {
+            RegionBytes region = region_bytes_at(input.regions_data, at, input.region_layout);
+            u32 first = part_off > region.word ? part_off : region.word;
+            u32 region_end = region.word + region.size;
+            u32 end = u32(limit) < region_end ? u32(limit) : region_end;
+            if (first < end) {
+                emit(output, at, RegionBytes(
+                    part_w + (first - part_off),
+                    region.offset + (first - region.word),
+                    end - first));
             }
-            at+=1u64;
+            at += 1u64;
         }
-        slot+=1u64;
+        slot += 1u64;
     }
-    if (parent.first < parent.end) { host.finish(parent); }
     return 1;
 }
 u8 scalar_write_mask(u32 width) on cpu {
@@ -62,9 +70,8 @@ u8 impl_region_written_bytes(RegionWriteFacts facts, u32 width) on cpu {
     return u8(mask << u32(first));
 }
 u8 impl_project_address_write_bytes(address position, u32 width, WriteProjectionHost host) on cpu
-    requires nonzero(host.distinct_element) requires nonzero(host.position) requires nonzero(host.child)
+    requires nonzero(host.position) requires nonzero(host.child)
     requires nonzero(host.regions) requires nonzero(host.region) {
-    if (host.distinct_element(host.context, position) != 0) { return u8(0); }
     let view = host.position(host.context, position);
     if (view.kind == WritePositionKind::None) { return u8(0); }
     if (view.kind == WritePositionKind::All) { return scalar_write_mask(width); }
@@ -86,20 +93,22 @@ u8 impl_project_address_write_bytes(address position, u32 width, WriteProjection
     }
     return bytes;
 }
-u32 impl_collect_memory_effect_sources(CallAccess request, EffectSourceHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.possible) requires nonzero(host.external)
-    requires nonzero(host.record) {
+u32 impl_collect_memory_effect_sources(CallAccess request, address context,
+    cfn<EffectSourceView,address> next, cfn<u32,address,u32> check,
+    cfn<void,address,CallAccess,u32> record) on cpu
+    requires nonzero(next) requires nonzero(check) requires nonzero(record) {
     u32 external = 0;
     while (true) {
-        let source = host.next(host.context);
+        let source = next(context);
         if (source.kind == EffectSourceKind::End) { return external; }
         if (source.kind != EffectSourceKind::Position &&
             (source.kind != EffectSourceKind::External || external != 0)) { continue; }
-        if (host.possible(host.context) == 0) { continue; }
-        if (external == 0) { external = host.external(host.context); }
+        u32 status = check(context, external == 0 ? 1 : 0);
+        if (status == 0) { continue; }
+        if (status == 2) { external = 1; }
         if (source.kind == EffectSourceKind::Position) {
             let access = source.writable != 0 ? request : CallAccess::Read;
-            host.record(host.context, access, writes(access) ? 1 : 0);
+            record(context, access, writes(access) ? 1 : 0);
         }
     }
 }
@@ -134,19 +143,10 @@ OptionalMemoryAccess impl_collect_closed_ir_memory(address known, usize count, O
     }
     return impl_merge_external_memory_access(external, incoming);
 }
-void impl_append_ir_memory_aliases(address known, address aliases, usize count, CallAccess access,
-    cfn<MemoryIrRow,address,usize,CallAccess> row) on cpu requires nonzero(row) {
-    usize index = 0u64;
-    while (index < count) {
-        let record = row(aliases, index, access);
-        impl_push_memory_effect_record(known, size_of<MemoryIrRow>(), address_of(record));
-        index += 1u64;
-    }
-}
 MemoryIrRow recorded_ir_access(address known, usize at) on cpu {
     return unsafe_position<MemoryIrRow>(unsafe_address(address_bits(known) + at * size_of<MemoryIrRow>()));
 }
-u32 impl_contains_ir_memory_record(address known, usize count, MemoryIrRow sought) on cpu {
+u32 contains_ir_memory_record_in(address known, usize count, MemoryIrRow sought) on cpu {
     usize at = 0u64;
     while (at < count) {
         let record = recorded_ir_access(known, at);
@@ -156,10 +156,9 @@ u32 impl_contains_ir_memory_record(address known, usize count, MemoryIrRow sough
     }
     return 0;
 }
-MemoryIrRow memory_ir_row(MemoryIrRows rows, usize at, MemoryIrRowsHost host) on cpu
-    requires nonzero(host.local) {
+MemoryIrRow memory_ir_row(MemoryIrRows rows, usize at) on cpu {
     if (at < rows.known_count) { return recorded_ir_access(rows.known, at); }
-    let local = host.local(host.context);
+    let local = unsafe_position<MemoryIrLocal>(unsafe_address(address_bits(rows.locals_data) + (at - rows.known_count) * size_of<MemoryIrLocal>()));
     return MemoryIrRow(MemoryIrRowKind::Local, rows.external, local.end - local.length, local.length);
 }
 bool memory_alias_less(array<u64,3> left, array<u64,3> right) on cpu {
@@ -269,16 +268,40 @@ void impl_project_memory_aliases(MemoryAliasOrigin origin, MemoryAliasOriginHost
     }
     fact_tree_clear(address_of(keys));
 }
+struct KnownAliasFilter { address known; usize count; CallAccess access; };
+extern "C" u32 ir_memory_alias_missing(address context, MemoryIrRow row) on cpu {
+    let filter = unsafe_position<KnownAliasFilter>(context);
+    let sought = MemoryIrRow(row.kind, filter.access, row.base, row.length);
+    return contains_ir_memory_record_in(filter.known, filter.count, sought) == 0 ? 1 : 0;
+}
+void impl_append_ir_memory_origin(address known, CallAccess access, MemoryAliasOrigin origin, MemoryAliasOriginHost host) on cpu
+    requires nonzero(host.possible) requires nonzero(host.borrow) {
+    let current = unsafe_position<OrderedTree>(known);
+    let filter = KnownAliasFilter(current.records, current.count, access);
+    OrderedTree keys = OrderedTree(address(), 0u64, 0u64, 0u64);
+    impl_collect_memory_origin_aliases(origin,
+        MemoryAliasCollector(address_of(keys), address(), address_of(filter), c_function(ir_memory_alias_missing)), host);
+    let width = size_of<MemoryAliasCell>();
+    usize at = ordered_tree_first(keys, width);
+    while (at != 0u64) {
+        let key = unsafe_position<MemoryAliasCell>(memory_alias_cell(keys, at)).key;
+        let kind = key[0] == 0u64 ? MemoryIrRowKind::Local : MemoryIrRowKind::Data;
+        let row = MemoryIrRow(kind, access, key[1], key[2]);
+        impl_push_memory_effect_record(known, size_of<MemoryIrRow>(), address_of(row));
+        at = ordered_tree_next(keys, width, at);
+    }
+    fact_tree_clear(address_of(keys));
+}
 extern "C" bool memory_alias_before(address left, address right, address context) on cpu {
     return memory_alias_less(unsafe_position<array<u64,3>>(left), unsafe_position<array<u64,3>>(right));
 }
-void impl_materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, address output, MemoryIrRowsHost host) on cpu
-    requires nonzero(host.local) requires nonzero(host.emit) {
-    let count = rows.known_count + (rows.external_present != 0 ? rows.locals : 0u64);
+void impl_materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, address output,
+    cfn<void,address,MemoryIrRow> emit) on cpu requires nonzero(emit) {
+    let count = rows.known_count + (rows.external_present != 0 ? rows.locals_count : 0u64);
     if (format == MemoryIrOutput::Call || count < 2u64) {
         usize at = 0u64;
         while (at < count) {
-            host.emit(output, memory_ir_row(rows, at, host));
+            emit(output, memory_ir_row(rows, at));
             at += 1u64;
         }
         return;
@@ -289,7 +312,7 @@ void impl_materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, addres
     let width = size_of<array<u64,3>>();
     usize at = 0u64;
     while (at < count) {
-        let row = memory_ir_row(rows, at, host);
+        let row = memory_ir_row(rows, at);
         let key = array<u64,3>(row.kind == MemoryIrRowKind::Local ? 0u64 : 1u64, row.base, row.length);
         impl_push_memory_effect_record(address_of(keys), width, address_of(key));
         at += 1u64;
@@ -301,7 +324,7 @@ void impl_materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, addres
         let key = unsafe_position<array<u64,3>>(unsafe_address(address_bits(keys.records) + at * width));
         if (at == 0u64 || memory_alias_less(previous, key)) {
             let kind = key[0] == 0u64 ? MemoryIrRowKind::Local : MemoryIrRowKind::Data;
-            host.emit(output, MemoryIrRow(kind, CallAccess::Value, key[1], key[2]));
+            emit(output, MemoryIrRow(kind, CallAccess::Value, key[1], key[2]));
             previous = key;
         }
         at += 1u64;
@@ -370,35 +393,32 @@ u32 impl_same_position_resource(address left, address right, ResourceIdentityHos
         b = y.parent;
     }
 }
-u32 impl_memory_access_conflicts(CallAccess access, AccessConflictHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.possible) requires nonzero(host.held_count)
-    requires nonzero(host.held) requires nonzero(host.descendant) requires nonzero(host.region_count)
-    requires nonzero(host.region) {
-    while (true) {
-        let source = host.next(host.context);
-        if (source == EffectSourceKind::End) { return 0; }
-        if (source != EffectSourceKind::Position || host.possible(host.context) == 0) { continue; }
-
+u32 impl_memory_access_conflicts(CallAccess access, RegionLayout region_layout, address context,
+    cfn<u32,address> next, cfn<KnownSlice,address> held, cfn<u32,address,usize> descendant,
+    cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
+    requires nonzero(next) requires nonzero(held) requires nonzero(descendant)
+    requires nonzero(regions) requires nonzero(region_bytes) {
+    while (next(context) != 0) {
         // An entire held dataset also covers its elements' owned resources.
-        let held_count = host.held_count(host.context);
+        let held_slice = held(context);
         usize held_at = 0u64;
-        while (held_at < held_count) {
-            let held = host.held(host.context, held_at);
-            if (held.whole_dataset != 0 && (writes(access) || writes(held.access)) &&
-                host.descendant(host.context, held_at) != 0) { return 1; }
+        while (held_at < held_slice.count) {
+            let held_access = known_access(held_slice, held_at);
+            if ((writes(access) || writes(held_access)) && descendant(context, held_at) != 0) { return 1; }
             held_at += 1u64;
         }
 
-        let regions = host.region_count(host.context);
+        let reg_slice = regions(context);
         usize at = 0u64;
-        while (at < regions) {
-            let region = host.region(host.context, at);
-            let bytes = u16(region.bytes) >> u16(region.offset);
-            let mask = (u16(1) << u16(region.size)) - u16(1);
+        while (at < reg_slice.count) {
+            let r = region_bytes_at(reg_slice.data, at, region_layout);
+            let bytes = u16(region_bytes(context, at)) >> u16(r.offset);
+            let mask = (u16(1) << u16(r.size)) - u16(1);
             if ((bytes & mask) != u16(0)) { return 1; }
             at += 1u64;
         }
     }
+    return 0;
 }
 void impl_push_memory_effect_record(address records, usize width, address record) on cpu
     requires nonzero(width) {
@@ -429,53 +449,54 @@ void impl_drop_memory_effect_records(address records, cfn<void,address,usize> re
     if (current.count != 0u64) { release(current.records, current.count); }
     fact_tree_clear(records);
 }
-u8 impl_memory_effect_bytes(MemoryEffectCoverage effect, MemoryEffectCoverageHost host) on cpu
-    requires nonzero(host.access) requires nonzero(host.same_element) requires nonzero(host.project) {
+u8 impl_memory_effect_bytes(MemoryEffectCoverage effect, address context,
+    cfn<u8,address,usize,u32> project) on cpu requires nonzero(project) {
     let selects_reads = writes(effect.request);
     if (effect.external_present != 0 && (selects_reads || writes(effect.external))) {
         return scalar_write_mask(effect.width);
     }
     u8 bytes = u8(0);
     usize at = 0u64;
-    while (at < effect.count) {
-        if ((selects_reads || writes(host.access(host.context, at))) &&
-            (effect.outside_element == 0 || host.same_element(host.context, at) == 0)) {
-            bytes |= host.project(host.context, at);
+    while (at < effect.known.count) {
+        if (selects_reads || writes(known_access(effect.known, at))) {
+            bytes |= project(context, at, effect.outside_element);
         }
         at += 1u64;
     }
     return bytes;
 }
-u32 exact_written_value(u32 width, u8 all, WrittenValueHost host) on cpu
-    requires nonzero(host.regions) requires nonzero(host.region) requires nonzero(host.retain) {
-    let count = host.regions(host.context);
+u32 exact_written_value(u32 width, u8 all, RegionLayout region_layout, address context,
+    cfn<RegionSlice,address> regions, cfn<u32,address,usize,u8,u32> region_check) on cpu
+    requires nonzero(regions) requires nonzero(region_check) {
+    let slice = regions(context);
     usize at = 0u64;
     u32 exact = 0;
-    while (at < count) {
-        let region = host.region(host.context, at);
-        if (region.bytes != u8(0)) {
-            if (region.offset != 0 || region.size != width || region.bytes != all ||
-                host.retain(host.context, at) == 0) {
-                return 0;
-            }
-            exact = 1;
-        }
+    while (at < slice.count) {
+        let r = region_bytes_at(slice.data, at, region_layout);
+        u32 status = region_check(context, at, all, u32(r.offset == 0 && r.size == width));
+        if (status == 2) { return 0; }
+        if (status == 1) { exact = 1; }
         at += 1u64;
     }
     return exact;
 }
-u32 impl_written_memory_value(WrittenValueFacts facts, WrittenValueHost host) on cpu
-    requires nonzero(host.access) requires nonzero(host.project) requires nonzero(host.regions)
-    requires nonzero(host.region) requires nonzero(host.retain) requires nonzero(host.merge) {
+u32 impl_written_memory_value(WrittenValueFacts facts, address context,
+    cfn<WrittenValueSource,address,usize> project,
+    cfn<RegionSlice,address> regions,
+    cfn<u32,address,usize,u8,u32> region_check,
+    cfn<void,address,WrittenValueBits> merge) on cpu
+    requires nonzero(project) requires nonzero(regions) requires nonzero(region_check) requires nonzero(merge) {
     if (writes(facts.external)) { return 1; }
     let all = scalar_write_mask(facts.width);
     usize at = 0u64;
-    while (at < facts.count) {
-        if (writes(host.access(host.context, at))) {
-            let source = host.project(host.context, at);
+    while (at < facts.known.count) {
+        if (writes(known_access(facts.known, at))) {
+            let source = project(context, at);
             if (source.bytes != u8(0)) {
                 u32 exact = 0;
-                if (source.proof != 0) { exact = exact_written_value(facts.width, all, host); }
+                if (source.proof != 0) {
+                    exact = exact_written_value(facts.width, all, facts.region_layout, context, regions, region_check);
+                }
                 u64 changed = 0u64;
                 u64 kept = 0u64;
                 u64 ordered = 0u64;
@@ -492,7 +513,7 @@ u32 impl_written_memory_value(WrittenValueFacts facts, WrittenValueHost host) on
                     ordered = kept ^ facts.bias;
                     partial_integer = 1;
                 }
-                host.merge(host.context, WrittenValueBits(changed, kept, ordered, exact, partial_integer));
+                merge(context, WrittenValueBits(changed, kept, ordered, exact, partial_integer));
             }
         }
         at += 1u64;
