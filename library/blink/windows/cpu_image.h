@@ -15,6 +15,7 @@ struct ImageName {
     ReadBytes symbol;
 };
 struct ImageCode {
+    address original;
     ReadBytes bytes;
     ReadBytes unwind;
     u64 function_end;
@@ -31,7 +32,7 @@ struct ImageSection {
     ReadBytes bytes;
     u64 patch_count;
     u32 flags;
-    u32 unwind;
+    ReadBytes name;
 };
 struct SectionPatch {
     u64 offset;
@@ -48,15 +49,17 @@ struct SymbolPosition {
 };
 struct ImageInput {
     address context;
-    u64 code_count;
+    u64 function_start;
+    u64 function_count;
     u64 section_count;
     u32 has_module;
     ReadBytes runtime_library;
-    cfn<ImageCode,address,u64> code;
-    cfn<CodePatch,address,u64,u64> code_patch;
+    cfn<ImageCode,address> next_code;
+    cfn<ReadBytes,address,u64> function_name;
+    cfn<CodePatch,address,u64> code_patch;
     cfn<ImageSection,address,u64> section;
     cfn<SectionPatch,address,u64,u64> section_patch;
-    cfn<SymbolPosition,address,ReadBytes> symbol;
+    cfn<SymbolPosition,address,ReadBytes> module_symbol;
     cfn<address,address,ReadBytes> resource;
 };
 enum ImageFailure:u32 {
@@ -69,7 +72,8 @@ struct ImageResult {
     address owner;
     address base;
     address table;
-    address factory_count;
+    u64 code_count;
+    u64 factory_count;
     address factories;
     ImageError error;
 };
@@ -77,10 +81,9 @@ struct ImageResult {
 // The input and its callbacks are synchronous borrows. The returned owner holds
 // mapped pages, registered unwind tables and loaded libraries until release.
 extern "C" ImageResult load_image(ImageInput input) on cpu
-    requires nonzero(input.code) requires nonzero(input.code_patch)
+    requires nonzero(input.next_code) requires nonzero(input.function_name) requires nonzero(input.code_patch)
     requires nonzero(input.section) requires nonzero(input.section_patch)
-    requires nonzero(input.symbol) requires nonzero(input.resource)
-   ;
+    requires nonzero(input.module_symbol) requires nonzero(input.resource);
 extern "C" void release_image(address owner) on cpu;
 
 struct MemoryInformation {

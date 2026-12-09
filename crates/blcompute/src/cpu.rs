@@ -1,6 +1,5 @@
 pub use crate::texture::{TextureInput, CpuTextureBinding, CpuTextures};
 mod dataset;
-mod image;
 use image::{Allocation, LoadedCode};
 use crate::{Dataset, DomainBindings, ReadDataset, Result, Value, arguments, error};
 use crate::bindings::{self, DomainRelations, StorageSlots};
@@ -1181,5 +1180,332 @@ impl CpuCode {
             })?;
             crate::application::take_error(error)
         }
+    }
+}
+
+mod image {
+    //! Typed input borrows and runtime handles for the CPU SDK.
+    use super::{CpuCode, CpuCodeMemory, CpuTemplate};
+    use crate::{Result, application::Definitions, error};
+    use blanguage::{
+        ast::ExternalName,
+        native::{ModuleCode, ModuleTarget, NativeCode, NativeSymbol, ProgramImage},
+    };
+    use std::{ffi::{CString, c_void}, io, ptr::{self, NonNull}, slice, str, sync::Arc};
+
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct Bytes {
+        data: *const u8,
+        length: usize,
+    }
+
+    impl Bytes {
+        const EMPTY: Self = Self { data: ptr::null(), length: 0 };
+
+        fn new(bytes: &[u8]) -> Self {
+            Self { data: bytes.as_ptr(), length: bytes.len() }
+        }
+
+        unsafe fn text<'a>(self) -> &'a str {
+            if self.length == 0 {
+                return "";
+            }
+            // Symbol text comes from the image's original strings or fixed Blink names.
+            unsafe { str::from_utf8_unchecked(slice::from_raw_parts(self.data, self.length)) }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Name {
+        library: Bytes,
+        symbol: Bytes,
+    }
+
+    impl Name {
+        const NONE: Self = Self { library: Bytes::EMPTY, symbol: Bytes::EMPTY };
+
+        fn external(name: &ExternalName) -> Self {
+            Self { library: Bytes::new(name.library.as_bytes()), symbol: Bytes::new(name.symbol.as_bytes()) }
+        }
+    }
+
+    #[repr(u32)]
+    enum Target { Missing, Root, Section, External, Print }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct Code {
+        original: *const c_void,
+        bytes: Bytes,
+        unwind: Bytes,
+        function_end: usize,
+        patch_count: usize,
+    }
+
+    #[repr(C)]
+    struct CodePatch {
+        offset: usize,
+        target: Target,
+        scalar: u32,
+        name: Name,
+    }
+
+    #[repr(C)]
+    struct Section {
+        bytes: Bytes,
+        patch_count: usize,
+        flags: u32,
+        name: Bytes,
+    }
+
+    #[repr(C)]
+    struct SectionPatch {
+        offset: usize,
+        section_index: usize,
+        section_value: usize,
+        kind: u32,
+        external: u32,
+        name: Name,
+    }
+
+    #[repr(C)]
+    struct SymbolPosition {
+        index: usize,
+        value: usize,
+        target: Target,
+    }
+
+    #[repr(C)]
+    struct Input {
+        context: *mut c_void,
+        function_start: usize,
+        function_count: usize,
+        section_count: usize,
+        has_module: u32,
+        runtime_library: Bytes,
+        next_code: unsafe extern "C" fn(*mut c_void) -> Code,
+        function_name: unsafe extern "C" fn(*const c_void, usize) -> Bytes,
+        code_patch: unsafe extern "C" fn(*const c_void, usize) -> CodePatch,
+        section: unsafe extern "C" fn(*const c_void, usize) -> Section,
+        section_patch: unsafe extern "C" fn(*const c_void, usize, usize) -> SectionPatch,
+        module_symbol: unsafe extern "C" fn(*const c_void, Bytes) -> SymbolPosition,
+        resource: unsafe extern "C" fn(*const c_void, Bytes) -> *const (),
+    }
+
+    #[repr(C)]
+    struct ImageError {
+        kind: u32,
+        detail: u32,
+        name: Name,
+    }
+
+    impl ImageError {
+        fn result(&self) -> Result<()> {
+            let windows = || io::Error::from_raw_os_error(self.detail as i32);
+            let library = || unsafe { self.name.library.text() };
+            let symbol = || unsafe { self.name.symbol.text() };
+            let error = match self.kind {
+                0 => return Ok(()),
+                1 | 2 => return Err(windows().into()),
+                3 | 12 => error("out of range integral type conversion attempted"),
+                4 => error("Windows未接受CPU代码的原生展开信息"),
+                5 => error(format!("范围映像缺少所属模块函数 {}", symbol())),
+                6 => error(format!("加载 {} 失败：{}", library(), windows())),
+                7 => error(format!("解析 {}!{} 失败：{}", library(), symbol(), windows())),
+                8 => return Err(CString::new(symbol()).unwrap_err().into()),
+                9 => error(format!("未知的Blink资源C符号 {}", symbol())),
+                10 => error(format!("不支持 AMD64 重定位类型 {}", self.detail)),
+                11 => error("COFF 重定位位置越界"),
+                _ => unreachable!("Blink native image status"),
+            };
+            Err(error)
+        }
+    }
+
+    #[repr(C)]
+    struct Loaded {
+        owner: *mut c_void,
+        base: *mut u8,
+        table: *const RuntimeFunction,
+        code_count: usize,
+        factory_count: usize,
+        factories: *const blanguage::resource::ModuleFactory,
+        error: ImageError,
+    }
+
+    #[repr(C)]
+    pub(super) struct RuntimeFunction {
+        pub(super) begin: u32,
+        end: u32,
+        unwind: u32,
+    }
+
+    #[repr(C)]
+    struct MemoryInfo {
+        base_address: usize,
+        allocation_base: usize,
+        allocation_protect: u32,
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    #[repr(C)]
+    struct MemoryResult {
+        info: MemoryInfo,
+        error: u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "blink.windows.cpu_image::load_image"]
+        fn load_image(input: Input) -> Loaded;
+        #[link_name = "blink.windows.cpu_image::release_image"]
+        fn release_image(owner: *mut c_void);
+        #[link_name = "blink.windows.cpu_image::query_image_memory"]
+        fn query_image_memory(entry: *const c_void) -> MemoryResult;
+    }
+
+    struct Image<'a, 'stream> {
+        code: &'stream mut dyn Iterator<Item = &'a NativeCode>,
+        module: Option<&'a ModuleCode>,
+        functions: &'a [(String, NativeCode)],
+    }
+
+    unsafe extern "C" fn next_code(context: *mut c_void) -> Code {
+        let image = unsafe { &mut *context.cast::<Image<'_, '_>>() };
+        match image.code.next() {
+            Some(code) => Code {
+                original: ptr::from_ref(code).cast(),
+                bytes: Bytes::new(&code.bytes),
+                unwind: Bytes::new(&code.unwind),
+                function_end: code.function_end,
+                patch_count: code.relocations.len(),
+            },
+            None => Code::default(),
+        }
+    }
+
+    unsafe extern "C" fn function_name(context: *const c_void, index: usize) -> Bytes {
+        let image = unsafe { &*context.cast::<Image<'_, '_>>() };
+        Bytes::new(image.functions[index].0.as_bytes())
+    }
+
+    unsafe extern "C" fn code_patch(original: *const c_void, patch: usize) -> CodePatch {
+        let relocation = &unsafe { &*original.cast::<NativeCode>() }.relocations[patch];
+        let (target, name, scalar) = match &relocation.target {
+            NativeSymbol::Function(name) => (
+                Target::Root, Name { library: Bytes::EMPTY, symbol: Bytes::new(name.as_bytes()) }, 0,
+            ),
+            NativeSymbol::External(name) => (Target::External, Name::external(name), 0),
+            NativeSymbol::Print(scalar) => (Target::Print, Name::NONE, *scalar as u32),
+        };
+        CodePatch { offset: relocation.offset, target, scalar, name }
+    }
+
+    unsafe extern "C" fn section(context: *const c_void, index: usize) -> Section {
+        let image = unsafe { &*context.cast::<Image<'_, '_>>() };
+        let section = &image.module.unwrap().sections[index];
+        Section {
+            bytes: Bytes::new(&section.bytes),
+            patch_count: section.relocations.len(),
+            flags: section.flags,
+            name: Bytes::new(section.name.as_bytes()),
+        }
+    }
+
+    unsafe extern "C" fn section_patch(context: *const c_void, index: usize, patch: usize) -> SectionPatch {
+        let image = unsafe { &*context.cast::<Image<'_, '_>>() };
+        let relocation = &image.module.unwrap().sections[index].relocations[patch];
+        let (section_index, section_value, external, name) = match &relocation.target {
+            ModuleTarget::Section { section, value } => (*section, *value as usize, 0, Name::NONE),
+            ModuleTarget::Import(name) => (0, 0, 1, Name::external(name)),
+        };
+        SectionPatch { offset: relocation.offset, section_index, section_value, kind: relocation.kind.into(), external, name }
+    }
+
+    unsafe extern "C" fn module_symbol(context: *const c_void, name: Bytes) -> SymbolPosition {
+        let image = unsafe { &*context.cast::<Image<'_, '_>>() };
+        match image.module.unwrap().symbols.get(unsafe { name.text() }) {
+            Some(&(index, value)) => SymbolPosition { index, value: value as usize, target: Target::Section },
+            None => SymbolPosition { index: 0, value: 0, target: Target::Missing },
+        }
+    }
+
+    unsafe extern "C" fn resource(_: *const c_void, name: Bytes) -> *const () {
+        crate::application::resource_symbol(unsafe { name.text() }).unwrap_or(ptr::null())
+    }
+
+    pub(super) struct Allocation(NonNull<c_void>);
+
+    impl Drop for Allocation {
+        fn drop(&mut self) {
+            unsafe { release_image(self.0.as_ptr()); }
+        }
+    }
+
+    pub(super) struct LoadedCode {
+        pub(super) allocation: Arc<Allocation>,
+        pub(super) base: *mut u8,
+        table: NonNull<[RuntimeFunction]>,
+    }
+
+    impl LoadedCode {
+        pub(super) fn entries(&self) -> &[RuntimeFunction] {
+            // The initialized root table remains live in the original B allocation.
+            unsafe { self.table.as_ref() }
+        }
+    }
+
+    pub(super) fn load<P>(image: &ProgramImage<P>, workers: usize) -> Result<(Option<LoadedCode>, Option<Definitions>)> {
+        let mut code = image.code();
+        let mut context = Image { code: &mut code, module: image.module_code(), functions: image.functions() };
+        let input = Input {
+            function_start: image.stage_code_count(),
+            function_count: context.functions.len(),
+            section_count: context.module.map_or(0, |module| module.sections.len()),
+            has_module: u32::from(context.module.is_some()),
+            runtime_library: Bytes::new(blanguage::resource::RUNTIME_LIBRARY.as_bytes()),
+            next_code, function_name, code_patch, section, section_patch, module_symbol, resource,
+            context: ptr::from_mut(&mut context).cast(),
+        };
+        let loaded = unsafe { load_image(input) };
+        loaded.error.result()?;
+        let Some(owner) = NonNull::new(loaded.owner) else { return Ok((None, None)); };
+        let allocation = Arc::new(Allocation(owner));
+        let table = NonNull::slice_from_raw_parts(NonNull::new(loaded.table.cast_mut()).unwrap(), loaded.code_count);
+        let definitions = if loaded.factory_count == 0 {
+            None
+        } else {
+            let entries = NonNull::new(loaded.factories.cast_mut()).unwrap();
+            let factories = unsafe { slice::from_raw_parts(entries.as_ptr(), loaded.factory_count) };
+            Some(unsafe { Definitions::linked(factories, |image, entries| {
+                Ok(CpuTemplate { code: CpuCode::bind_indices(image, workers, entries, Some(&allocation)) })
+            }) }?)
+        };
+        Ok((Some(LoadedCode { allocation, base: loaded.base, table }), definitions))
+    }
+
+    pub(super) fn query(stage: usize, entry: *const c_void, runtime_owned: bool) -> Result<CpuCodeMemory> {
+        let result = unsafe { query_image_memory(entry) };
+        if result.error != 0 {
+            return Err(io::Error::from_raw_os_error(result.error as i32).into());
+        }
+        let info = result.info;
+        Ok(CpuCodeMemory {
+            stage,
+            entry_address: entry as usize,
+            runtime_owned,
+            allocation_address: info.allocation_base,
+            region_address: info.base_address,
+            region_bytes: info.region_size,
+            allocation_protection: info.allocation_protect,
+            protection: info.protect,
+            state: info.state,
+            kind: info.kind,
+        })
     }
 }
