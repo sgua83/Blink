@@ -49,16 +49,23 @@ try {
     Invoke-SeedTool $seedLinker @($object, '-o', $program)
     Invoke-SeedTool $program @($Role.ToLowerInvariant(), $BootstrapSdk, $library, $compilerSource, $OutputDirectory,
         (Join-Path $compilerSource 'bootstrap/bootstrap-modules.tsv'), $workers)
+    if ($Role -eq 'Compiler') {
+        $inputObject = Join-Path $OutputDirectory 'BBuildInputs.obj'
+        $inputProgram = Join-Path $OutputDirectory 'BBuildInputs.exe'
+        Invoke-SeedTool $seedCompiler @('--jobs', $workers, '-c',
+            (Join-Path $driverSource 'bootstrap/compiler_identity.b'), '-I', $driverSource, '-o', $inputObject)
+        Invoke-SeedTool $seedLinker @($inputObject, '-o', $inputProgram)
+    }
 } finally {
     $seedVersion.Dispose()
 }
 
-$libraries = @('blink_value_format.lib')
-if ($Role -ne 'Runtime') { $libraries += 'blink_compiled_targets.lib' }
-if ($Role -eq 'Compiler') { $libraries += 'blink_compiler_bootstrap.lib' }
+$artifacts = @('blink_value_format.lib')
+if ($Role -ne 'Runtime') { $artifacts += 'blink_compiled_targets.lib' }
+if ($Role -eq 'Compiler') { $artifacts += @('blink_compiler_bootstrap.lib', 'BBuildInputs.exe') }
 
 $native = Join-Path $SourceRoot 'crates/blanguage/native'
 [IO.Directory]::CreateDirectory($native) | Out-Null
-foreach ($name in $libraries) {
+foreach ($name in $artifacts) {
     [IO.File]::Copy((Join-Path $OutputDirectory $name), (Join-Path $native $name), $true)
 }
