@@ -627,7 +627,7 @@ impl Drop for RelationBuild {
 struct ReadFrameResult {
     parent: usize,
     carried: u32,
-    fresh: u32,
+    _pad: u32,
     replayed: WalkSlice,
 }
 
@@ -638,14 +638,14 @@ struct ReadFrameHost {
     active_scopes: unsafe extern "C" fn(Borrowed, usize, Slot),
     carried_scope: unsafe extern "C" fn(Borrowed, usize) -> CarriedScope,
     memory_facts: unsafe extern "C" fn(Borrowed, usize) -> u32,
-    apply_frame: unsafe extern "C" fn(Slot, usize, usize, usize, Slot) -> usize,
+    apply_frame: unsafe extern "C" fn(Slot, usize, usize, usize, u32) -> usize,
 }
 
 type ExpandKey = unsafe extern "C" fn(Slot, usize, Slot);
 
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::create_relation_build"]
-    fn create_relation_build(write_cache: Slot, normalizer_bytes: usize) -> Slot;
+    fn create_relation_build(write_cache: Slot) -> Slot;
     #[link_name = "bootstrap.relation_order::drop_relation_build"]
     fn drop_relation_build(
         state: Slot, expand: ExpandKey,
@@ -653,8 +653,6 @@ unsafe extern "C" {
     );
     #[link_name = "bootstrap.relation_order::relation_build_write_cache"]
     fn relation_build_write_cache(state: Slot) -> Slot;
-    #[link_name = "bootstrap.relation_order::relation_build_normalizer"]
-    fn relation_build_normalizer(state: Slot) -> Slot;
     #[link_name = "bootstrap.relation_order::push_relation_scope"]
     fn push_relation_scope(list: Slot, scope: usize);
     #[link_name = "bootstrap.relation_order::enqueue_relation_key"]
@@ -1381,17 +1379,16 @@ impl Builder<'_> {
     }
 
     unsafe extern "C" fn apply_frame(
-        context: Slot, memory: usize, parent: usize, source_frame: usize, normalizer: Slot,
+        context: Slot, memory: usize, parent: usize, source_frame: usize, restrict: u32,
     ) -> usize {
         let builder = unsafe { &mut *context.cast::<Self>() };
         let mut writes = builder.graph.frames[source_frame].writes.clone();
-        if !normalizer.is_null() {
-            let normal = unsafe { &mut *normalizer.cast::<bounds::Normalizer>() };
+        if restrict != 0 {
             let path = &builder.function.uses[memory].path;
             for write in &mut writes {
-                write.when = normal.condition(&bounds::Condition::paths(
+                write.when = bounds::Condition::paths(
                     write.when.assume(path, true), write.when.assume(path, false),
-                ));
+                );
             }
         }
         builder.intern_frame((parent != usize::MAX).then_some(parent), writes)
@@ -1413,12 +1410,6 @@ impl Builder<'_> {
         let result = unsafe {
             build_read_frame(state, ptr::from_mut(self).cast(), ptr::from_ref(function).cast(), memory, host)
         };
-        if result.fresh != 0 && let Some(observe) = &self.known.observe {
-            let normal = unsafe { &*relation_build_normalizer(state).cast::<bounds::Normalizer>() };
-            observe(self.state.name, crate::compiler::BorrowSolveStorage::ReadFrame {
-                memory, tables: normal.storage(),
-            });
-        }
         let replayed_events = if result.replayed.count == 0 {
             &[]
         } else {
@@ -1738,7 +1729,7 @@ impl SelfCallInputs<'_, '_> {
 
 impl Graph {
     fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Self::builder_with_cache(function,state,known,ptr::null_mut())}
-    fn builder_with_cache<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States,write_cache:Slot)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),build:RelationBuild(unsafe{create_relation_build(write_cache,size_of::<bounds::Normalizer>())}),graph:Self::default(),parameters:BTreeMap::new()}}
+    fn builder_with_cache<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States,write_cache:Slot)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),build:RelationBuild(unsafe{create_relation_build(write_cache)}),graph:Self::default(),parameters:BTreeMap::new()}}
     pub(super) fn recursive_inputs(
         name: &str, function: &Function, state: LoopScope<'_>, known: &States,
     ) -> Option<SelfRecursiveInputs> {

@@ -187,7 +187,7 @@ extern "C" void collect_address_captures(usize count, u32 indexed, address conte
 struct ReadFrameResult {
     usize parent;
     u32 carried;
-    u32 fresh;
+    u32 pad;
     WalkSlice replayed;
 };
 
@@ -197,15 +197,14 @@ struct ReadFrameHost {
     cfn<void,address,usize,address> active_scopes;
     cfn<CarriedScope,address,usize> carried_scope;
     cfn<u32,address,usize> memory_facts;
-    cfn<usize,address,usize,usize,usize,address> apply_frame;
+    cfn<usize,address,usize,usize,usize,u32> apply_frame;
 };
 
-extern "C" address create_relation_build(address write_cache, usize normalizer_bytes) on cpu;
+extern "C" address create_relation_build(address write_cache) on cpu;
 extern "C" void drop_relation_build(address state, cfn<void,address,usize,address> expand,
     cfn<void,address> drop_condition, cfn<void,address> drop_borrow) on cpu
     requires nonzero(expand) requires nonzero(drop_condition) requires nonzero(drop_borrow);
 extern "C" address relation_build_write_cache(address state) on cpu;
-extern "C" address relation_build_normalizer(address state) on cpu;
 extern "C" void push_relation_scope(address list, usize scope) on cpu;
 extern "C" void enqueue_relation_key(address state, usize id, address key, address context,
     cfn<void,address,usize,address> expand) on cpu requires nonzero(expand);

@@ -2,7 +2,6 @@ module bootstrap.relation_order;
 import bootstrap.clause_storage;
 import bootstrap.compiled_relation;
 import bootstrap.ordered_tree;
-import bootstrap.contract_codec;
 import bootstrap.call_projection;
 
 extern "C" u32 expand_initial_definition(address context, usize count, InitialDefinitionHost host) on cpu
@@ -556,8 +555,6 @@ struct RelationBuild {
     TraversalStack renamed_scopes;
     TraversalStack prefix_frames;
     address write_cache;
-    address normalizer;
-    usize normalizer_bytes;
 };
 
 u64 mix_u64(u64 x) on cpu {
@@ -779,28 +776,15 @@ void drain_relation_keys(address state, address context, cfn<void,address,usize,
     unsafe_position<RelationBuild>(state).expanding = 0;
 }
 
-extern "C" address create_relation_build(address write_cache, usize normalizer_bytes) on cpu {
+extern "C" address create_relation_build(address write_cache) on cpu {
     address state = calloc(1u64, size_of<RelationBuild>());
     if (state == address()) { abort(); }
     unsafe_position<RelationBuild>(state).write_cache = retain_call_write_cache(write_cache);
-    unsafe_position<RelationBuild>(state).normalizer_bytes = normalizer_bytes;
     return state;
 }
 
 extern "C" address relation_build_write_cache(address state) on cpu {
     return unsafe_position<RelationBuild>(state).write_cache;
-}
-
-extern "C" address relation_build_normalizer(address state) on cpu {
-    address norm = unsafe_position<RelationBuild>(state).normalizer;
-    if (norm == address()) {
-        usize bytes = unsafe_position<RelationBuild>(state).normalizer_bytes;
-        norm = calloc(1u64, bytes);
-        if (norm == address()) { abort(); }
-        start_contract_normalizer(norm);
-        unsafe_position<RelationBuild>(state).normalizer = norm;
-    }
-    return norm;
 }
 
 extern "C" void drop_relation_build(address state, cfn<void,address,usize,address> expand,
@@ -814,11 +798,6 @@ extern "C" void drop_relation_build(address state, cfn<void,address,usize,addres
         PendingKey item = unsafe_position<PendingKey>(stack_slot(pending.records, head, size_of<PendingKey>()));
         expand(address(), 0u64, item.key);
         head += 1u64;
-    }
-    address norm = unsafe_position<RelationBuild>(state).normalizer;
-    if (norm != address()) {
-        drop_contract_normalizer(norm);
-        free(norm);
     }
     release_call_write_cache(unsafe_position<RelationBuild>(state).write_cache, drop_condition, drop_borrow);
     traversal_stack_drop(unsafe_position<RelationBuild>(state).runs);
@@ -907,7 +886,7 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
                         if (source_frame != WALK_END) {
                             usize linked = find_carried_link(state, parent, source_frame);
                             if (linked == WALK_END) {
-                                linked = host.apply_frame(builder, memory, parent, source_frame, address());
+                                linked = host.apply_frame(builder, memory, parent, source_frame, 0);
                                 store_carried_link(state, parent, source_frame, linked);
                             }
                             parent = linked;
@@ -953,7 +932,7 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
             }
         }
         if (source_frame != WALK_END) {
-            parent = host.apply_frame(builder, memory, parent, source_frame, relation_build_normalizer(state));
+            parent = host.apply_frame(builder, memory, parent, source_frame, 1);
             address slot = traversal_append(unsafe_position<RelationBuild>(state).replayed, size_of<usize>());
             unsafe_position<usize>(slot) = pf.memory;
         }
@@ -966,7 +945,7 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
     hash_table_bind(address_of(unsafe_position<RelationBuild>(state).read_frames), memory, row_index + 1u64);
     address replayed = replayed_count == 0u64 ? address()
         : stack_slot(unsafe_position<RelationBuild>(state).replayed.records, replayed_start, size_of<usize>());
-    return ReadFrameResult(parent, u32(carried), 1, WalkSlice(replayed, replayed_count));
+    return ReadFrameResult(parent, u32(carried), 0, WalkSlice(replayed, replayed_count));
 }
 
 extern "C" void finish_read_frame(address state, address context,
