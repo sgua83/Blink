@@ -1,0 +1,36 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BVulkanAcceleration",
+  "author": "Blink",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BVulkanAcceleration.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/windows/vulkan_ray.b",
+          "object": "blink_compiler_vulkan_ray.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BVulkanAcceleration-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BVulkanAcceleration.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/vulkan_ray.h",
+      "requires": []
+    }
+  ]
+}

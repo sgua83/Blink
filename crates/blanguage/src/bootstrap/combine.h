@@ -1,4 +1,8 @@
 module bootstrap.combine;
+struct CombineObject {
+    u64 section_start;u64 section_count;u64 symbol_start;u64 symbol_count;
+    u64 frame_start;u64 frame_count;
+};
 struct CombineSection {
     // A null source with nonzero byte_length denotes zero fill when writing.
     address name;u64 name_length;address bytes;u64 byte_length;u64 flags;u64 object;
@@ -13,23 +17,12 @@ struct CombineRelocation {
 };
 struct CombineFrame {u64 section;u64 start;u64 present;u64 relocation_start;address original;};
 struct CombinePlan {u64 groups;u64 imports;u64 absolutes;u64 error;u64 at;};
-struct CombineSourceObject {
+struct CombineSource {
+    address objects; u64 object_count;
     address sections; u64 section_count;
     address symbols; u64 symbol_count;
-    address frames; u64 frame_count;
-};
-struct CombineSourceSection {
-    address name; u64 name_length; address bytes; u64 byte_length; u64 flags;
     address relocations; u64 relocation_count;
-};
-struct CombineSource {
-    address context; u64 count;
-    cfn<CombineSourceObject,address,u64> object;
-    cfn<u64,address,u64> relocation_count;
-    cfn<CombineSourceSection,address,address,u64> section;
-    cfn<CombineSymbol,address,u64> symbol;
-    cfn<CombineRelocation,address,u64> relocation;
-    cfn<CombineFrame,address,u64> frame;
+    address frames; u64 frame_count;
 };
 struct CombineWorkspace {
     address storage; address sections; u64 section_count; address groups;
@@ -37,10 +30,7 @@ struct CombineWorkspace {
     address frames; u64 frame_count; address order; CombinePlan plan;
 };
 
-extern "C" CombineWorkspace prepare(CombineSource source,address local,u64 local_count,u32 pe) on cpu
-    requires nonzero(source.object) requires nonzero(source.relocation_count)
-    requires nonzero(source.section) requires nonzero(source.symbol)
-    requires nonzero(source.relocation) requires nonzero(source.frame);
+extern "C" CombineWorkspace prepare(CombineSource source,address local,u64 local_count,u32 pe) on cpu;
 extern "C" void release(address storage) on cpu;
 CombineSection section_at(address sections,u64 i) on cpu;
 CombineGroup group_at(address groups,u64 i) on cpu;
@@ -48,16 +38,24 @@ void encode_section(CombineSection row,address output) on cpu;
 struct CombineIssue { u64 error; CombineName name; };
 CombineIssue combine_issue(CombineWorkspace workspace) on cpu;
 
-struct CombineModuleOutput {
-    address context;
-    cfn<address,address,CombineName,u64,u64,u32> section;
-    cfn<void,address,u64,u64> initialized;
-    cfn<void,address,u64,u64,u64,u32> symbol;
-    cfn<void,address,u64,u64,u64,CombineRelocation> relocation;
+struct CombinedModuleSection {
+    CombineName name;
+    u64 byte_offset;
+    u64 byte_length;
+    u64 relocation_count;
+    u64 flags;
 };
-extern "C" CombineIssue module_image(CombineSource source,address local,u64 local_count,CombineModuleOutput output) on cpu
-    requires nonzero(source.object) requires nonzero(source.relocation_count)
-    requires nonzero(source.section) requires nonzero(source.symbol)
-    requires nonzero(source.relocation) requires nonzero(source.frame)
-    requires nonzero(output.section) requires nonzero(output.initialized)
-    requires nonzero(output.symbol) requires nonzero(output.relocation);
+struct CombinedModule {
+    CombineIssue issue;
+    address storage;
+    address pool;
+    address sections;
+    u64 section_count;
+    address bytes;
+    address symbols;
+    u64 symbol_count;
+    address relocations;
+    u64 relocation_count;
+};
+extern "C" CombinedModule module_image(CombineSource source,address local,u64 local_count) on cpu;
+extern "C" void release_module_image(address storage,address pool) on cpu;

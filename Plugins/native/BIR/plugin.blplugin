@@ -1,0 +1,47 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BIR",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BIR.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "codec/ir_dataflow.b",
+          "object": "blink_compiler_shared_ir_dataflow.obj"
+        },
+        {
+          "source": "codec/ir_inspection.b",
+          "object": "blink_compiler_ir_inspection.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BIR-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BIR.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/ir_dataflow.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/ir_inspection.h",
+      "requires": []
+    }
+  ]
+}

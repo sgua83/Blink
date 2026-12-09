@@ -65,7 +65,7 @@ pub(crate) fn link_module<'a, 'object>(
         if selected.objects.is_empty() {
             None
         } else {
-            Some(combine_module(selected.objects, &image.local).map_err(|error| error.to_string())?)
+            Some(combine_module(&selected.objects, &image.local).map_err(|error| error.to_string())?)
         }
     };
     if *image.output == linked {
@@ -423,14 +423,14 @@ mod windows_output {
 
     enum LinkBytes {
         Code(Vec<u8>),
-        Imports(FileBytes),
+        Heap(FileBytes),
     }
 
     impl LinkBytes {
         fn as_slice(&self) -> &[u8] {
             match self {
                 Self::Code(bytes) => bytes,
-                Self::Imports(bytes) => bytes,
+                Self::Heap(bytes) => bytes,
             }
         }
     }
@@ -484,7 +484,7 @@ mod windows_output {
                 }
                 LinkInputKind::Imports => {
                     if self.imports.is_empty() { return Ok(None); }
-                    Some(LinkBytes::Imports(std::mem::take(&mut self.imports).archive()?))
+                    Some(LinkBytes::Heap(std::mem::take(&mut self.imports).archive()?))
                 }
             })
         }
@@ -527,7 +527,7 @@ mod windows_output {
     unsafe extern "C" fn link_pe(context: *mut c_void, reserve: u64) -> HostFilePart {
         let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
         match link_pe_image(link.objects, reserve) {
-            Ok(bytes) => link.bytes.insert(LinkBytes::Code(bytes)).as_slice().into(),
+            Ok(bytes) => link.bytes.insert(LinkBytes::Heap(bytes)).as_slice().into(),
             Err(error) => { link.error = Err(error); HostFilePart::absent() }
         }
     }
@@ -595,56 +595,33 @@ mod windows_output {
 
 
 #[repr(C)]
-struct CombineSymbol {name:*const u8,name_length:u64,section:u64,value:u64}
+struct CombineObject {
+    section_start: u64, section_count: u64, symbol_start: u64, symbol_count: u64,
+    frame_start: u64, frame_count: u64,
+}
+#[repr(C)]
+struct CombineSection {
+    name: *const u8, name_length: u64, bytes: *const u8, byte_length: u64, flags: u64, object: u64,
+    group: u64, begin: u64, padding: u64, relocation_start: u64, relocation_base: u64,
+}
+#[repr(C)]
+struct CombineSymbol { name: *const u8, name_length: u64, section: u64, value: u64 }
 #[repr(C)]
 struct CombineRelocation {
-    source:u64,slot:u64,offset:u64,target_kind:u64,section:u64,value:u64,
-    name:*const u8,name_length:u64,kind:u64,library:*const u8,library_length:u64,
+    source: u64, slot: u64, offset: u64, target_kind: u64, section: u64, value: u64,
+    name: *const u8, name_length: u64, kind: u64, library: *const u8, library_length: u64,
 }
 #[repr(C)]
-struct CombineFrame {section:u64,start:u64,present:u64,relocation_start:usize,original:*const c_void}
-#[repr(C)]
-struct CombinePlan {
-    groups: usize,
-    imports: usize,
-    absolutes: usize,
-    error: u64,
-    at: usize,
-}
-
-#[repr(C)]
-struct CombineSourceObject {
-    sections: *const c_void,
-    section_count: usize,
-    symbols: *const c_void,
-    symbol_count: usize,
-    frames: *const c_void,
-    frame_count: usize,
-}
-
-#[repr(C)]
-struct CombineSourceSection {
-    name: *const u8,
-    name_length: usize,
-    bytes: *const u8,
-    byte_length: usize,
-    flags: u64,
-    relocations: *const c_void,
-    relocation_count: usize,
-}
+struct CombineFrame { section: u64, start: u64, present: u64, relocation_start: u64, original: *const c_void }
 
 #[repr(C)]
 pub(crate) struct CombineSource {
-    context: *const c_void,
-    count: usize,
-    object: unsafe extern "C" fn(*const c_void, usize) -> CombineSourceObject,
-    relocation_count: unsafe extern "C" fn(*const c_void, usize) -> usize,
-    section: unsafe extern "C" fn(*const c_void, *const c_void, usize) -> CombineSourceSection,
-    symbol: unsafe extern "C" fn(*const c_void, usize) -> CombineSymbol,
-    relocation: unsafe extern "C" fn(*const c_void, usize) -> CombineRelocation,
-    frame: unsafe extern "C" fn(*const c_void, usize) -> CombineFrame,
+    objects: *const CombineObject, object_count: u64,
+    sections: *const CombineSection, section_count: u64,
+    symbols: *const CombineSymbol, symbol_count: u64,
+    relocations: *const CombineRelocation, relocation_count: u64,
+    frames: *const CombineFrame, frame_count: u64,
 }
-
 
 #[repr(C)]
 struct CombineName { data: *const u8, length: usize }
@@ -676,110 +653,152 @@ impl CombineIssue {
 }
 
 #[repr(C)]
-struct ModuleOutput {
-    context: *mut c_void,
-    section: unsafe extern "C" fn(*mut c_void, CombineName, usize, usize, u32) -> *mut u8,
-    initialized: unsafe extern "C" fn(*mut c_void, usize, usize),
-    symbol: unsafe extern "C" fn(*mut c_void, usize, usize, usize, u32),
-    relocation: unsafe extern "C" fn(*mut c_void, usize, usize, usize, CombineRelocation),
+struct CombinedModuleSection {
+    name: CombineName, byte_offset: u64, byte_length: u64, relocation_count: u64, flags: u64,
 }
-
-struct ModuleRows<'code> {
-    objects: *mut Selected<LinkSectionBytes<'code>>,
-    image: ModuleCode,
-}
-
-unsafe extern "C" fn module_section(
-    context: *mut c_void, name: CombineName, bytes: usize, relocations: usize, flags: u32,
-) -> *mut u8 {
-    let output = unsafe { &mut *context.cast::<ModuleRows<'_>>() };
-    let mut section = ModuleSection {
-        name: name.text().to_owned(), bytes: Vec::with_capacity(bytes), flags,
-        relocations: Vec::with_capacity(relocations),
-    };
-    let storage = section.bytes.as_mut_ptr();
-    output.image.sections.push(section);
-    storage
-}
-
-unsafe extern "C" fn module_initialized(context: *mut c_void, group: usize, bytes: usize) {
-    let output = unsafe { &mut *context.cast::<ModuleRows<'_>>() };
-    // The module writer initializes the full group before committing its length.
-    unsafe { output.image.sections[group].bytes.set_len(bytes); }
-}
-
-unsafe extern "C" fn module_symbol(context: *mut c_void, object: usize, symbol: usize, section: usize, value: u32) {
-    let output = unsafe { &mut *context.cast::<ModuleRows<'_>>() };
-    let original = unsafe { &mut *output.objects.add(object) };
-    let name = std::mem::take(&mut original.definitions[symbol].name);
-    output.image.symbols.insert(name, (section, value));
-}
-
-unsafe extern "C" fn module_relocation(
-    context: *mut c_void, object: usize, section: usize, slot: usize, row: CombineRelocation,
-) {
-    let output = unsafe { &mut *context.cast::<ModuleRows<'_>>() };
-    let target = if row.target_kind == 0 {
-        ModuleTarget::Section { section: row.section as usize, value: row.value as u32 }
-    } else {
-        // Only original imports still have a named target after B resolves symbols.
-        let original = unsafe { &mut *output.objects.add(object) };
-        let target = &mut original.sections[section].relocations[slot].target;
-        let Target::Import(import) = std::mem::replace(target, Target::Section(0, 0)) else { unreachable!() };
-        ModuleTarget::Import(crate::ast::ExternalName { library: import.dll, symbol: import.name })
-    };
-    output.image.sections[row.source as usize].relocations.push(ModuleRelocation {
-        offset: row.offset as usize, kind: row.kind as u16, target,
-    });
-}
-
 #[repr(C)]
-struct PeOutput {
-    context: *mut c_void,
-    reserve: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
+struct CombinedModule {
+    issue: CombineIssue, storage: *mut c_void, pool: *mut c_void,
+    sections: *const CombinedModuleSection, section_count: u64, bytes: *const u8,
+    symbols: *const CombineSymbol, symbol_count: u64,
+    relocations: *const CombineRelocation, relocation_count: u64,
 }
+impl Drop for CombinedModule {
+    fn drop(&mut self) { unsafe { release_module_image(self.storage, self.pool); } }
+}
+
 #[repr(C)]
 struct PeWriteResult {
+    bytes: crate::file_bytes::FileBytes,
     error: u64,
     status: CoffRelocationStatus,
     kind: u32,
-    length: usize,
 }
 #[repr(C)]
 struct PeCombination { issue: CombineIssue, written: PeWriteResult }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.combine::module_image"]
-    fn module_image(source: CombineSource, local: *const ModuleName<'_>, count: usize, output: ModuleOutput) -> CombineIssue;
+    fn module_image(source: CombineSource, local: *const ModuleName<'_>, count: usize) -> CombinedModule;
+    #[link_name = "bootstrap.combine::release_module_image"]
+    fn release_module_image(storage: *mut c_void, pool: *mut c_void);
     #[link_name = "bootstrap.pe::link_objects"]
-    fn write_pe(source: CombineSource, stack_reserve: u64, output: PeOutput) -> PeCombination;
+    fn write_pe(source: CombineSource, stack_reserve: u64) -> PeCombination;
 }
 
-fn combine_module(mut objects: Vec<Selected<LinkSectionBytes<'_>>>, local: &[ModuleName<'_>]) -> Result<ModuleCode> {
-    let rows = objects.as_mut_ptr();
-    let source = CombineBorrow { objects: rows, count: objects.len(), extent };
-    let mut output = ModuleRows { objects: rows, image: ModuleCode { sections: Vec::new(), symbols: BTreeMap::new() } };
-    let host = ModuleOutput {
-        context: std::ptr::from_mut(&mut output).cast(), section: module_section,
-        initialized: module_initialized, symbol: module_symbol, relocation: module_relocation,
-    };
-    unsafe { module_image(source.source(), local.as_ptr(), local.len(), host) }.result()?;
-    Ok(output.image)
+struct CombineFlat {
+    objects: Vec<CombineObject>, sections: Vec<CombineSection>, symbols: Vec<CombineSymbol>,
+    relocations: Vec<CombineRelocation>, frames: Vec<CombineFrame>,
 }
 
-unsafe extern "C" fn reserve_pe(context: *mut c_void, bytes: usize) -> *mut u8 {
-    let output = unsafe { &mut *context.cast::<Vec<u8>>() };
-    match output.try_reserve_exact(bytes) {
-        Ok(()) => output.as_mut_ptr(),
-        Err(_) => std::ptr::null_mut(),
+impl CombineFlat {
+    fn new<Payload>(objects: &[Selected<Payload>], extent: fn(&Payload) -> (*const u8, usize)) -> Self {
+        let mut flat = Self {
+            objects: Vec::with_capacity(objects.len()), sections: Vec::new(),
+            symbols: Vec::new(), relocations: Vec::new(), frames: Vec::new(),
+        };
+        for (object_index, object) in objects.iter().enumerate() {
+            flat.objects.push(CombineObject {
+                section_start: flat.sections.len() as u64, section_count: object.sections.len() as u64,
+                symbol_start: flat.symbols.len() as u64, symbol_count: object.definitions.len() as u64,
+                frame_start: flat.frames.len() as u64, frame_count: object.stack.len() as u64,
+            });
+            for entry in &object.sections {
+                let section_index = flat.sections.len() as u64;
+                let (bytes, byte_length) = match &entry.bytes {
+                    SectionData::Initialized(bytes) => extent(bytes),
+                    SectionData::ZeroFill(length) => (std::ptr::null(), *length),
+                };
+                flat.sections.push(CombineSection {
+                    name: entry.name.as_ptr(), name_length: entry.name.len() as u64,
+                    bytes, byte_length: byte_length as u64, flags: u64::from(entry.flags),
+                    object: object_index as u64, group: 0, begin: 0, padding: 0,
+                    relocation_start: flat.relocations.len() as u64, relocation_base: 0,
+                });
+                for (slot, row) in entry.relocations.iter().enumerate() {
+                    let (target_kind, section, value, name, library) = match &row.target {
+                        Target::Section(section, value) => (0, *section as u64, u64::from(*value), "", ""),
+                        Target::Import(import) => (1, 0, 0, import.name.as_str(), import.dll.as_str()),
+                        Target::Symbol(name) => (2, 0, 0, name.as_str(), ""),
+                    };
+                    flat.relocations.push(CombineRelocation {
+                        source: section_index, slot: slot as u64, offset: row.offset as u64,
+                        target_kind, section, value, name: name.as_ptr(), name_length: name.len() as u64,
+                        kind: u64::from(row.kind), library: library.as_ptr(), library_length: library.len() as u64,
+                    });
+                }
+            }
+            for symbol in &object.definitions {
+                flat.symbols.push(CombineSymbol {
+                    name: symbol.name.as_ptr(), name_length: symbol.name.len() as u64,
+                    section: symbol.section as u64, value: u64::from(symbol.value),
+                });
+            }
+            for frame in &object.stack {
+                let (section, start, present) = frame.coff.map_or((0, 0, 0), |(s, v)| (s as u64, u64::from(v), 1));
+                flat.frames.push(CombineFrame {
+                    section, start, present, relocation_start: 0, original: std::ptr::from_ref(frame).cast(),
+                });
+            }
+        }
+        flat
+    }
+
+    fn source(&self) -> CombineSource {
+        CombineSource {
+            objects: self.objects.as_ptr(), object_count: self.objects.len() as u64,
+            sections: self.sections.as_ptr(), section_count: self.sections.len() as u64,
+            symbols: self.symbols.as_ptr(), symbol_count: self.symbols.len() as u64,
+            relocations: self.relocations.as_ptr(), relocation_count: self.relocations.len() as u64,
+            frames: self.frames.as_ptr(), frame_count: self.frames.len() as u64,
+        }
     }
 }
 
-fn link_pe_image(objects: &[Selected<LinkSectionBytes<'_>>], stack_reserve: u64) -> Result<Vec<u8>> {
-    let input = CombineBorrow { objects: objects.as_ptr(), count: objects.len(), extent };
-    let mut output = Vec::new();
-    let destination = PeOutput { context: std::ptr::from_mut(&mut output).cast(), reserve: reserve_pe };
-    let PeCombination { issue, written } = unsafe { write_pe(input.source(), stack_reserve, destination) };
+fn combine_module(objects: &[Selected<LinkSectionBytes<'_>>], local: &[ModuleName<'_>]) -> Result<ModuleCode> {
+    let flat = CombineFlat::new(objects, extent);
+    let owned = unsafe { module_image(flat.source(), local.as_ptr(), local.len()) };
+    owned.issue.result()?;
+    let sections_slice = if owned.section_count == 0 { &[] } else {
+        unsafe { std::slice::from_raw_parts(owned.sections, owned.section_count as usize) }
+    };
+    let mut sections: Vec<ModuleSection> = sections_slice.iter().map(|row| ModuleSection {
+        name: row.name.text().to_owned(),
+        bytes: if row.byte_length == 0 { Vec::new() } else {
+            unsafe { std::slice::from_raw_parts(owned.bytes.add(row.byte_offset as usize), row.byte_length as usize) }.to_vec()
+        },
+        flags: row.flags as u32,
+        relocations: Vec::with_capacity(row.relocation_count as usize),
+    }).collect();
+    let symbols_slice = if owned.symbol_count == 0 { &[] } else {
+        unsafe { std::slice::from_raw_parts(owned.symbols, owned.symbol_count as usize) }
+    };
+    let symbols = symbols_slice.iter().map(|row| {
+        let name = CombineName { data: row.name, length: row.name_length as usize }.text().to_owned();
+        (name, (row.section as usize, row.value as u32))
+    }).collect::<BTreeMap<_, _>>();
+    let relocations_slice = if owned.relocation_count == 0 { &[] } else {
+        unsafe { std::slice::from_raw_parts(owned.relocations, owned.relocation_count as usize) }
+    };
+    for row in relocations_slice {
+        let target = if row.target_kind == 0 {
+            ModuleTarget::Section { section: row.section as usize, value: row.value as u32 }
+        } else {
+            ModuleTarget::Import(crate::ast::ExternalName {
+                library: CombineName { data: row.library, length: row.library_length as usize }.text().to_owned(),
+                symbol: CombineName { data: row.name, length: row.name_length as usize }.text().to_owned(),
+            })
+        };
+        sections[row.source as usize].relocations.push(ModuleRelocation {
+            offset: row.offset as usize, kind: row.kind as u16, target,
+        });
+    }
+    Ok(ModuleCode { sections, symbols })
+}
+
+fn link_pe_image(objects: &[Selected<LinkSectionBytes<'_>>], stack_reserve: u64) -> Result<crate::file_bytes::FileBytes> {
+    let flat = CombineFlat::new(objects, extent);
+    let PeCombination { issue, written } = unsafe { write_pe(flat.source(), stack_reserve) };
     issue.result()?;
     match written.error {
         0 => {}
@@ -790,100 +809,19 @@ fn link_pe_image(objects: &[Selected<LinkSectionBytes<'_>>], stack_reserve: u64)
         code => return Err(format!("PE格式生成失败 {code}").into()),
     }
     written.status.result(written.kind)?;
-    unsafe { output.set_len(written.length); }
-    Ok(output)
+    Ok(written.bytes)
 }
 
 fn combine_stack_report(
     objects: &[Selected<usize>], budget: Option<u64>, reserve: Option<u64>, runtime: bool,
 ) -> Result<String> {
-    let input = CombineBorrow {
-        objects: objects.as_ptr(), count: objects.len(), extent: |&length| (std::ptr::null(), length),
-    };
-    stack::report_combined(input.source(), &objects[0].name, budget, reserve, runtime)
+    let flat = CombineFlat::new(objects, |&length| (std::ptr::null(), length));
+    stack::report_combined(flat.source(), &objects[0].name, budget, reserve, runtime)
 }
 
 fn extent(bytes: &LinkSectionBytes<'_>) -> (*const u8, usize) {
     let bytes = bytes.as_ref();
     (bytes.as_ptr(), bytes.len())
-}
-
-struct CombineBorrow<Payload> {
-    objects: *const Selected<Payload>,
-    count: usize,
-    extent: fn(&Payload) -> (*const u8, usize),
-}
-
-impl<Payload> CombineBorrow<Payload> {
-    fn source(&self) -> CombineSource {
-        CombineSource {
-            context: std::ptr::from_ref(self).cast(), count: self.count,
-            object: source_object::<Payload>, relocation_count: relocation_count::<Payload>,
-            section: source_section::<Payload>, symbol: source_symbol,
-            relocation: source_relocation, frame: source_frame,
-        }
-    }
-}
-
-// These views borrow original selected records. B owns indexing, projection order and storage.
-unsafe extern "C" fn source_object<Payload>(context: *const c_void, index: usize) -> CombineSourceObject {
-    let source = unsafe { &*context.cast::<CombineBorrow<Payload>>() };
-    let object = unsafe { &*source.objects.add(index) };
-    CombineSourceObject {
-        sections: object.sections.as_ptr().cast(), section_count: object.sections.len(),
-        symbols: object.definitions.as_ptr().cast(), symbol_count: object.definitions.len(),
-        frames: object.stack.as_ptr().cast(), frame_count: object.stack.len(),
-    }
-}
-
-unsafe extern "C" fn relocation_count<Payload>(sections: *const c_void, index: usize) -> usize {
-    let entry = unsafe { &*sections.cast::<Section<SectionData<Payload>>>().add(index) };
-    entry.relocations.len()
-}
-
-unsafe extern "C" fn source_section<Payload>(
-    context: *const c_void, sections: *const c_void, index: usize,
-) -> CombineSourceSection {
-    let source = unsafe { &*context.cast::<CombineBorrow<Payload>>() };
-    let entry = unsafe { &*sections.cast::<Section<SectionData<Payload>>>().add(index) };
-    let (bytes, byte_length) = match &entry.bytes {
-        SectionData::Initialized(bytes) => (source.extent)(bytes),
-        SectionData::ZeroFill(length) => (std::ptr::null(), *length),
-    };
-    CombineSourceSection {
-        name: entry.name.as_ptr(), name_length: entry.name.len(),
-        bytes, byte_length, flags: u64::from(entry.flags),
-        relocations: entry.relocations.as_ptr().cast(), relocation_count: entry.relocations.len(),
-    }
-}
-
-unsafe extern "C" fn source_symbol(symbols: *const c_void, index: usize) -> CombineSymbol {
-    let symbol = unsafe { &*symbols.cast::<Definition>().add(index) };
-    CombineSymbol {
-        name: symbol.name.as_ptr(), name_length: symbol.name.len() as u64,
-        section: symbol.section as u64, value: u64::from(symbol.value),
-    }
-}
-
-unsafe extern "C" fn source_relocation(rows: *const c_void, index: usize) -> CombineRelocation {
-    let row = unsafe { &*rows.cast::<Relocation>().add(index) };
-    let empty = "";
-    let (target_kind, section, value, name, library) = match &row.target {
-        Target::Section(section, value) => (0, *section as u64, u64::from(*value), empty, empty),
-        Target::Import(import) => (1, 0, 0, import.name.as_str(), import.dll.as_str()),
-        Target::Symbol(name) => (2, 0, 0, name.as_str(), empty),
-    };
-    CombineRelocation {
-        source: 0, slot: 0, offset: row.offset as u64,
-        target_kind, section, value, name: name.as_ptr(), name_length: name.len() as u64,
-        kind: u64::from(row.kind), library: library.as_ptr(), library_length: library.len() as u64,
-    }
-}
-
-unsafe extern "C" fn source_frame(frames: *const c_void, index: usize) -> CombineFrame {
-    let frame = unsafe { &*frames.cast::<stack::Frame>().add(index) };
-    let (section, start, present) = frame.coff.map_or((0, 0, 0), |(section, start)| (section as u64, u64::from(start), 1));
-    CombineFrame { section, start, present, relocation_start: 0, original: std::ptr::from_ref(frame).cast() }
 }
 
 #[derive(Clone, Copy)]

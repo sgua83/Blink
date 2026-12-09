@@ -4,19 +4,13 @@ extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address memory) on cpu from "KERNEL32.dll";
 
-const u64 OBJECT_BYTES=48u64;
-const u64 SYMBOL_BYTES=32u64;
-struct CombineObject {
-    u64 section_start;u64 section_count;u64 symbol_start;u64 symbol_count;
-    u64 frame_start;u64 frame_count;
-};
 struct CombineInput {
     address objects;u64 object_count;address sections;u64 section_count;
     address symbols;u64 symbol_count;address relocations;u64 relocation_count;
     address frames;address order;address groups;
 };
 
-CombineObject object_at(address objects,u64 i) on cpu {return unsafe_position<CombineObject>(unsafe_address(address_bits(objects)+i*OBJECT_BYTES));}
+CombineObject object_at(address objects,u64 i) on cpu {return unsafe_position<CombineObject>(unsafe_address(address_bits(objects)+i*size_of<CombineObject>()));}
 CombineSection section_at(address sections,u64 i) on cpu {return unsafe_position<CombineSection>(unsafe_address(address_bits(sections)+i*size_of<CombineSection>()));}
 void section_put(CombineInput input,u64 i,CombineSection value) on cpu {unsafe_position<CombineSection>(unsafe_address(address_bits(input.sections)+i*size_of<CombineSection>()))=value;}
 CombineGroup group_at(address groups,u64 i) on cpu {
@@ -25,8 +19,8 @@ CombineGroup group_at(address groups,u64 i) on cpu {
 void group_put(address groups,u64 i,CombineGroup value) on cpu {
     unsafe_position<CombineGroup>(unsafe_address(address_bits(groups)+i*size_of<CombineGroup>()))=value;
 }
-CombineSymbol symbol_at(CombineInput input,u64 i) on cpu {return unsafe_position<CombineSymbol>(unsafe_address(address_bits(input.symbols)+i*SYMBOL_BYTES));}
-void symbol_put(CombineInput input,u64 i,CombineSymbol value) on cpu {unsafe_position<CombineSymbol>(unsafe_address(address_bits(input.symbols)+i*SYMBOL_BYTES))=value;}
+CombineSymbol symbol_at(CombineInput input,u64 i) on cpu {return unsafe_position<CombineSymbol>(unsafe_address(address_bits(input.symbols)+i*size_of<CombineSymbol>()));}
+void symbol_put(CombineInput input,u64 i,CombineSymbol value) on cpu {unsafe_position<CombineSymbol>(unsafe_address(address_bits(input.symbols)+i*size_of<CombineSymbol>()))=value;}
 CombineRelocation relocation_at(CombineInput input,u64 i) on cpu {return unsafe_position<CombineRelocation>(unsafe_address(address_bits(input.relocations)+i*size_of<CombineRelocation>()));}
 void relocation_put(CombineInput input,u64 i,CombineRelocation value) on cpu {unsafe_position<CombineRelocation>(unsafe_address(address_bits(input.relocations)+i*size_of<CombineRelocation>()))=value;}
 CombineFrame frame_at(CombineInput input,u64 i) on cpu {return unsafe_position<CombineFrame>(unsafe_address(address_bits(input.frames)+i*size_of<CombineFrame>()));}
@@ -35,6 +29,21 @@ u64 order_at(CombineInput input,u64 i) on cpu {return unsafe_position<u64>(unsaf
 void order_put(CombineInput input,u64 i,u64 value) on cpu {unsafe_position<u64>(unsafe_address(address_bits(input.order)+i*8u64))=value;}
 u8 byte_at(address data,u64 i) on cpu {return unsafe_position<u8>(unsafe_address(address_bits(data)+i));}
 void byte_put(address data,u64 i,u8 value) on cpu {unsafe_position<u8>(unsafe_address(address_bits(data)+i))=value;}
+
+void copy_words(address dst, address src, u64 byte_count) on cpu {
+    if (byte_count == 0u64 || src == address()) { return; }
+    u64 offset = 0u64;
+    while (offset + 8u64 <= byte_count) {
+        unsafe_position<u64>(unsafe_address(address_bits(dst) + offset)) =
+            unsafe_position<u64>(unsafe_address(address_bits(src) + offset));
+        offset += 8u64;
+    }
+    while (offset < byte_count) {
+        byte_put(dst, offset, byte_at(src, offset));
+        offset += 1u64;
+    }
+}
+
 i32 compare(address a,u64 na,address b,u64 nb) on cpu {
     u64 i=0u64;while(i<na&&i<nb){u8 x=byte_at(a,i);u8 y=byte_at(b,i);if(x<y){return -1;}if(x>y){return i32(1);}i+=1u64;}
     if(na<nb){return -1;}if(na>nb){return i32(1);}return i32(0);
@@ -178,99 +187,33 @@ void encode_section(CombineSection row,address output) on cpu {
         while(j<row.byte_length){byte_put(output,row.begin+j,u8(0));j+=1u64;}
     }
 }
-struct CombineCounts { u64 sections; u64 symbols; u64 relocations; u64 frames; };
 
-CombineCounts measure(CombineSource source) on cpu
-    requires nonzero(source.object) requires nonzero(source.relocation_count) {
-    CombineCounts counts = CombineCounts(0u64,0u64,0u64,0u64);
-    u64 index = 0u64;
-    while (index < source.count) {
-        CombineSourceObject input = source.object(source.context,index);
-        counts.sections += input.section_count;
-        counts.symbols += input.symbol_count;
-        counts.frames += input.frame_count;
-        u64 item = 0u64;
-        while (item < input.section_count) {
-            counts.relocations += source.relocation_count(input.sections,item);
-            item += 1u64;
-        }
-        index += 1u64;
-    }
-    return counts;
-}
-
-void populate(CombineInput input,CombineSource source) on cpu
-    requires nonzero(source.object) requires nonzero(source.section)
-    requires nonzero(source.symbol) requires nonzero(source.relocation) requires nonzero(source.frame) {
-    u64 section = 0u64;
-    u64 symbol = 0u64;
-    u64 relocation = 0u64;
-    u64 frame = 0u64;
-    u64 index = 0u64;
-    while (index < source.count) {
-        CombineSourceObject object = source.object(source.context,index);
-        address range = unsafe_address(address_bits(input.objects)+index*OBJECT_BYTES);
-        unsafe_position<CombineObject>(range) = CombineObject(section,object.section_count,
-            symbol,object.symbol_count,frame,object.frame_count);
-        u64 item = 0u64;
-        while (item < object.section_count) {
-            CombineSourceSection entry = source.section(source.context,object.sections,item);
-            section_put(input,section,CombineSection(entry.name,entry.name_length,entry.bytes,
-                entry.byte_length,entry.flags,index,0u64,0u64,0u64,relocation,0u64));
-            u64 slot = 0u64;
-            while (slot < entry.relocation_count) {
-                CombineRelocation row = source.relocation(entry.relocations,slot);
-                row.source = section;
-                row.slot = slot;
-                relocation_put(input,relocation,row);
-                relocation += 1u64;
-                slot += 1u64;
-            }
-            section += 1u64;
-            item += 1u64;
-        }
-        item = 0u64;
-        while (item < object.symbol_count) {
-            symbol_put(input,symbol,source.symbol(object.symbols,item));
-            symbol += 1u64;
-            item += 1u64;
-        }
-        item = 0u64;
-        while (item < object.frame_count) {
-            frame_put(input,frame,source.frame(object.frames,item));
-            frame += 1u64;
-            item += 1u64;
-        }
-        index += 1u64;
-    }
-}
-
-extern "C" CombineWorkspace prepare(CombineSource source,address local,u64 local_count,u32 pe) on cpu
-    requires nonzero(source.object) requires nonzero(source.relocation_count)
-    requires nonzero(source.section) requires nonzero(source.symbol)
-    requires nonzero(source.relocation) requires nonzero(source.frame) {
-    CombineCounts counts = measure(source);
-    u64 sections = source.count*OBJECT_BYTES;
-    u64 symbols = sections+counts.sections*size_of<CombineSection>();
-    u64 relocations = symbols+counts.symbols*SYMBOL_BYTES;
-    u64 frames = relocations+counts.relocations*size_of<CombineRelocation>();
-    u64 groups = frames+counts.frames*size_of<CombineFrame>();
-    u64 order = groups+counts.sections*size_of<CombineGroup>();
-    u64 size = order+max(counts.sections,counts.symbols)*size_of<u64>();
-    address storage = HeapAlloc(GetProcessHeap(),0,size);
+extern "C" CombineWorkspace prepare(CombineSource source,address local,u64 local_count,u32 pe) on cpu {
+    u64 sections = source.object_count*size_of<CombineObject>();
+    u64 symbols = sections+source.section_count*size_of<CombineSection>();
+    u64 relocations = symbols+source.symbol_count*size_of<CombineSymbol>();
+    u64 frames = relocations+source.relocation_count*size_of<CombineRelocation>();
+    u64 groups = frames+source.frame_count*size_of<CombineFrame>();
+    u64 order = groups+source.section_count*size_of<CombineGroup>();
+    u64 size = order+max(source.section_count,source.symbol_count)*size_of<u64>();
+    address storage = HeapAlloc(GetProcessHeap(),0,size == 0u64 ? 1u64 : size);
     if (storage == address()) {
         return CombineWorkspace(address(),address(),0u64,address(),address(),0u64,
             address(),0u64,address(),0u64,address(),invalid(7u64,0u64));
     }
     u64 start = address_bits(storage);
-    CombineInput input = CombineInput(storage,source.count,unsafe_address(start+sections),counts.sections,
-        unsafe_address(start+symbols),counts.symbols,unsafe_address(start+relocations),counts.relocations,
+    CombineInput input = CombineInput(storage,source.object_count,unsafe_address(start+sections),source.section_count,
+        unsafe_address(start+symbols),source.symbol_count,unsafe_address(start+relocations),source.relocation_count,
         unsafe_address(start+frames),unsafe_address(start+order),unsafe_address(start+groups));
-    populate(input,source);
+    copy_words(storage, source.objects, source.object_count * size_of<CombineObject>());
+    copy_words(input.sections, source.sections, source.section_count * size_of<CombineSection>());
+    copy_words(input.symbols, source.symbols, source.symbol_count * size_of<CombineSymbol>());
+    copy_words(input.relocations, source.relocations, source.relocation_count * size_of<CombineRelocation>());
+    copy_words(input.frames, source.frames, source.frame_count * size_of<CombineFrame>());
     CombinePlan plan = layout(input,local,local_count,pe != 0);
     return CombineWorkspace(storage,input.sections,input.section_count,input.groups,
         input.symbols,input.symbol_count,input.relocations,input.relocation_count,
-        input.frames,counts.frames,input.order,plan);
+        input.frames,source.frame_count,input.order,plan);
 }
 
 extern "C" void release(address storage) on cpu {
@@ -291,74 +234,55 @@ CombineIssue combine_issue(CombineWorkspace workspace) on cpu {
     return CombineIssue(workspace.plan.error,name);
 }
 
-void write_module_sections(CombineWorkspace workspace,CombineModuleOutput output) on cpu
-    requires nonzero(output.section) requires nonzero(output.initialized) {
-    // Layout has consumed the permutation. The same storage now lends the final byte buffers.
+CombinedModule empty_module(CombineIssue issue) on cpu {
+    return CombinedModule(issue,address(),address(),address(),0u64,address(),address(),0u64,address(),0u64);
+}
+
+extern "C" CombinedModule module_image(CombineSource source,address local,u64 local_count) on cpu {
+    let workspace=prepare(source,local,local_count,0);
+    let issue=combine_issue(workspace);
+    if(issue.error!=0u64){
+        release(workspace.storage);
+        return empty_module(issue);
+    }
+    u64 total_bytes=0u64;
     u64 index=0u64;
+    while(index<workspace.plan.groups){
+        total_bytes+=group_at(workspace.groups,index).size;
+        index+=1u64;
+    }
+    u64 header_bytes=workspace.plan.groups*size_of<CombinedModuleSection>();
+    u64 pool_bytes=header_bytes+total_bytes;
+    address pool=HeapAlloc(GetProcessHeap(),0,pool_bytes==0u64 ? 1u64 : pool_bytes);
+    if(pool==address()){
+        release(workspace.storage);
+        return empty_module(CombineIssue(7u64,CombineName(address(),0u64)));
+    }
+    u64 offset=0u64;
+    index=0u64;
     while(index<workspace.plan.groups){
         let group=group_at(workspace.groups,index);
         let first=section_at(workspace.sections,group.first);
-        let slot=unsafe_address(address_bits(workspace.order)+index*size_of<address>());
-        unsafe_position<address>(slot)=output.section(output.context,CombineName(first.name,first.name_length),
-            group.size,group.relocation_count,u32(first.flags));
+        let slot=unsafe_address(address_bits(pool)+index*size_of<CombinedModuleSection>());
+        unsafe_position<CombinedModuleSection>(slot)=CombinedModuleSection(
+            CombineName(first.name,first.name_length),offset,group.size,group.relocation_count,first.flags);
+        offset+=group.size;
         index+=1u64;
     }
+    address byte_base=unsafe_address(address_bits(pool)+header_bytes);
     index=0u64;
     while(index<workspace.section_count){
         let row=section_at(workspace.sections,index);
-        let slot=unsafe_address(address_bits(workspace.order)+row.group*size_of<address>());
-        encode_section(row,unsafe_position<address>(slot));
+        let meta=unsafe_position<CombinedModuleSection>(
+            unsafe_address(address_bits(pool)+row.group*size_of<CombinedModuleSection>()));
+        encode_section(row,unsafe_address(address_bits(byte_base)+meta.byte_offset));
         index+=1u64;
     }
-    index=0u64;
-    while(index<workspace.plan.groups){
-        output.initialized(output.context,index,group_at(workspace.groups,index).size);
-        index+=1u64;
-    }
+    return CombinedModule(issue,workspace.storage,pool,pool,workspace.plan.groups,byte_base,
+        workspace.symbols,workspace.symbol_count,workspace.relocations,workspace.relocation_count);
 }
 
-void write_module_records(CombineWorkspace workspace,u64 objects,CombineModuleOutput output) on cpu
-    requires nonzero(output.symbol) requires nonzero(output.relocation) {
-    u64 object=0u64;
-    while(object<objects){
-        let range=object_at(workspace.storage,object);
-        u64 index=0u64;
-        while(index<range.symbol_count){
-            let slot=unsafe_address(address_bits(workspace.symbols)+(range.symbol_start+index)*size_of<CombineSymbol>());
-            let row=unsafe_position<CombineSymbol>(slot);
-            output.symbol(output.context,object,index,row.section,u32(row.value));
-            index+=1u64;
-        }
-        index=0u64;
-        while(index<range.section_count){
-            let section=range.section_start+index;
-            let row=section_at(workspace.sections,section);
-            let end=section+1u64<workspace.section_count
-                ? section_at(workspace.sections,section+1u64).relocation_start : workspace.relocation_count;
-            u64 slot=row.relocation_start;
-            while(slot<end){
-                let relocation=unsafe_address(address_bits(workspace.relocations)+slot*size_of<CombineRelocation>());
-                output.relocation(output.context,object,index,slot-row.relocation_start,unsafe_position<CombineRelocation>(relocation));
-                slot+=1u64;
-            }
-            index+=1u64;
-        }
-        object+=1u64;
-    }
-}
-
-extern "C" CombineIssue module_image(CombineSource source,address local,u64 local_count,CombineModuleOutput output) on cpu
-    requires nonzero(source.object) requires nonzero(source.relocation_count)
-    requires nonzero(source.section) requires nonzero(source.symbol)
-    requires nonzero(source.relocation) requires nonzero(source.frame)
-    requires nonzero(output.section) requires nonzero(output.initialized)
-    requires nonzero(output.symbol) requires nonzero(output.relocation) {
-    let workspace=prepare(source,local,local_count,0);
-    let issue=combine_issue(workspace);
-    if(issue.error==0u64){
-        write_module_sections(workspace,output);
-        write_module_records(workspace,source.count,output);
-    }
-    release(workspace.storage);
-    return issue;
+extern "C" void release_module_image(address storage,address pool) on cpu {
+    release(pool);
+    release(storage);
 }

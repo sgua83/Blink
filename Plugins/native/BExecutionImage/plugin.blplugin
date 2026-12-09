@@ -1,0 +1,62 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BExecutionImage",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BExecutionImage.lib",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "codec/resource_plan.b",
+          "object": "blink_compiler_resource_plan.obj"
+        },
+        {
+          "source": "codec/resource_image.b",
+          "object": "blink_compiler_resource_image.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BExecutionImage-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BExecutionImage.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/resource_plan.h",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/resource_image.h",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}

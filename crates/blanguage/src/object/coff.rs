@@ -1312,7 +1312,7 @@ pub(super) mod facts;
 
 pub(super) mod stack_report {
     use super::{BindingBytes, BindingDefinition, BindingRelocation, Definition, Section, SectionData, borrow_relocation};
-    use crate::{ir::dataflow::Span, json::ArtifactSink, linker::{CombineIssue, CombineSource}, object::stack::{Call, Frame}};
+    use crate::{file_bytes::FileBytes, ir::dataflow::Span, linker::{CombineIssue, CombineSource}, object::stack::{Call, Frame}};
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -1345,11 +1345,14 @@ pub(super) mod stack_report {
         relocation: unsafe extern "C" fn(*const c_void, usize) -> BindingRelocation,
     }
 
+    #[repr(C)]
+    struct StackReportOutput { bytes: FileBytes, issue: CombineIssue }
+
     unsafe extern "C" {
         #[link_name = "bootstrap.stack_report::report"]
-        fn write_report(source: StackSource, report: Report, sink: ArtifactSink, host: Host);
+        fn write_report(source: StackSource, report: Report, host: Host) -> StackReportOutput;
         #[link_name = "bootstrap.stack_report::combined_report"]
-        fn write_combined_report(source: CombineSource, report: Report, sink: ArtifactSink, host: Host) -> CombineIssue;
+        fn write_combined_report(source: CombineSource, report: Report, host: Host) -> StackReportOutput;
     }
 
     unsafe extern "C" fn frame(value: *const Frame) -> FrameInfo {
@@ -1392,17 +1395,15 @@ pub(super) mod stack_report {
         budget: Option<u64>, reserve: Option<u64>, runtime: bool, runtime_library: &str,
     ) -> String {
         let source = StackSource { frames: Span::slice(frames), symbols, sections: Span::slice(sections) };
-        let mut output = String::new();
-        unsafe { write_report(source, request(name, budget, reserve, runtime, runtime_library), ArtifactSink::string(&mut output), host::<Bytes>()); }
-        output
+        let output = unsafe { write_report(source, request(name, budget, reserve, runtime, runtime_library), host::<Bytes>()) };
+        unsafe { std::str::from_utf8_unchecked(&output.bytes) }.to_owned()
     }
 
     pub(crate) fn report_combined(source: CombineSource, name: &str, budget: Option<u64>, reserve: Option<u64>,
         runtime: bool) -> crate::linker::Result<String> {
-        let mut output = String::new();
-        unsafe { write_combined_report(source, request(name, budget, reserve, runtime, ""),
-            ArtifactSink::string(&mut output), host::<usize>()) }.result()?;
-        Ok(output)
+        let output = unsafe { write_combined_report(source, request(name, budget, reserve, runtime, ""), host::<usize>()) };
+        output.issue.result()?;
+        Ok(unsafe { std::str::from_utf8_unchecked(&output.bytes) }.to_owned())
     }
 }
 #[repr(C)]

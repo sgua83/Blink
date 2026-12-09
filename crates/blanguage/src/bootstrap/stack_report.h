@@ -2,6 +2,7 @@ module bootstrap.stack_report;
 import bootstrap.combine;
 import bootstrap.bindings;
 import bootstrap.coff;
+import bootstrap.host_file;
 
 struct StackName {
     address data;
@@ -41,7 +42,6 @@ struct StackReport {
 };
 struct StackSpan { address data; usize count; usize stride; };
 struct StackSource { StackSpan frames; StackSpan symbols; StackSpan sections; };
-struct StackSink { address context; cfn<void,address,address,u64> append; };
 struct StackHost {
     cfn<StackFrame,address> frame;
     cfn<StackCall,address,u64> call;
@@ -49,15 +49,16 @@ struct StackHost {
     cfn<StackSpan,address> section;
     cfn<BindingRelocation,address,usize> relocation;
 };
+struct StackReportOutput {
+    HostBytes bytes;
+    CombineIssue issue;
+};
 
 // Both consumers lend the original physical records until the report ends.
-extern "C" void report(StackSource source,StackReport input,StackSink sink,StackHost host) on cpu
+extern "C" StackReportOutput report(StackSource source,StackReport input,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
-    requires nonzero(host.section) requires nonzero(host.relocation) requires nonzero(sink.append);
+    requires nonzero(host.section) requires nonzero(host.relocation);
 
-extern "C" CombineIssue combined_report(CombineSource source,StackReport input,StackSink sink,StackHost host) on cpu
-    requires nonzero(source.object) requires nonzero(source.relocation_count)
-    requires nonzero(source.section) requires nonzero(source.symbol)
-    requires nonzero(source.relocation) requires nonzero(source.frame)
+extern "C" StackReportOutput combined_report(CombineSource source,StackReport input,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
-    requires nonzero(host.section) requires nonzero(host.relocation) requires nonzero(sink.append);
+    requires nonzero(host.section) requires nonzero(host.relocation);

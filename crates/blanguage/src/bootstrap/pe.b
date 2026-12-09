@@ -2,6 +2,7 @@ module bootstrap.pe;
 
 import blink.windows.coff;
 import bootstrap.combine;
+import bootstrap.host_file;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -392,43 +393,48 @@ PeRelocationResult encode(PeInput input,PeLayout layout,address rows,address gro
     return relocate_sections(input,groups,layout.image_base,payload);
 }
 
-PeWriteResult link(PeLinkSource source, PeOutput output) on cpu
-    requires nonzero(output.reserve) {
+HostBytes empty_pe_bytes() on cpu {
+    return HostBytes(address(),0u64,HostReadError(0,0));
+}
+
+PeWriteResult link(PeLinkSource source) on cpu {
     u64 section_bytes=source.group_count*size_of<PeSection>();
     u64 import_bytes=source.import_count*size_of<PeImport>();
     u64 temporary_bytes=section_bytes+import_bytes+source.absolute_count*size_of<PeAbsolute>();
     handle heap=GetProcessHeap();
-    address temporary=HeapAlloc(heap,0,temporary_bytes);
-    if(temporary==address()){return PeWriteResult(3u64,0,0,0u64);}
+    address temporary=HeapAlloc(heap,0,temporary_bytes == 0u64 ? 1u64 : temporary_bytes);
+    if(temporary==address()){return PeWriteResult(empty_pe_bytes(),3u64,0,0);}
     u64 start=address_bits(temporary);
     PeInput input=PeInput(temporary,source.group_count,source.relocations,
         unsafe_address(start+section_bytes),source.import_count,
         unsafe_address(start+section_bytes+import_bytes),source.absolute_count,source.stack_reserve);
     PeLayout planned=layout(input,source.rows,source.groups,source.relocation_count);
-    PeWriteResult result=PeWriteResult(planned.error,0,0,0u64);
+    PeWriteResult result=PeWriteResult(empty_pe_bytes(),planned.error,0,0);
     if(planned.error==0u64){
-        address file=output.reserve(output.context,planned.length);
+        address file=HeapAlloc(heap,0,planned.length);
         if(file==address()){
-            result=PeWriteResult(3u64,0,0,0u64);
+            result=PeWriteResult(empty_pe_bytes(),3u64,0,0);
         }else{
             PeRelocationResult relocation=encode(input,planned,source.rows,source.groups,source.row_count,file);
-            result=PeWriteResult(0u64,relocation.status,relocation.kind,planned.length);
+            if(relocation.status!=0){
+                HeapFree(heap,0,file);
+                result=PeWriteResult(empty_pe_bytes(),0u64,relocation.status,relocation.kind);
+            }else{
+                result=PeWriteResult(HostBytes(file,planned.length,HostReadError(0,0)),0u64,0,0);
+            }
         }
     }
     HeapFree(heap,0,temporary);
     return result;
 }
 
-extern "C" PeCombination link_objects(CombineSource source,u64 stack_reserve,PeOutput output) on cpu
-    requires nonzero(source.object) requires nonzero(source.relocation_count)
-    requires nonzero(source.section) requires nonzero(source.symbol)
-    requires nonzero(source.relocation) requires nonzero(source.frame) requires nonzero(output.reserve) {
+extern "C" PeCombination link_objects(CombineSource source,u64 stack_reserve) on cpu {
     let workspace=prepare(source,address(),0u64,1);
     let issue=combine_issue(workspace);
-    PeWriteResult written=PeWriteResult(0u64,0,0,0u64);
+    PeWriteResult written=PeWriteResult(empty_pe_bytes(),0u64,0,0);
     if(issue.error==0u64){
         written=link(PeLinkSource(workspace.sections,workspace.section_count,workspace.groups,workspace.plan.groups,
-            workspace.relocations,workspace.relocation_count,workspace.plan.imports,workspace.plan.absolutes,stack_reserve),output);
+            workspace.relocations,workspace.relocation_count,workspace.plan.imports,workspace.plan.absolutes,stack_reserve));
     }
     release(workspace.storage);
     return PeCombination(issue,written);

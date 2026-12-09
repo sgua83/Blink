@@ -2,6 +2,7 @@ module bootstrap.stack_report;
 import bootstrap.combine;
 import bootstrap.bindings;
 import bootstrap.names;
+import bootstrap.host_file;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -455,37 +456,65 @@ void release_graph(StackGraph graph) on cpu {
     }
 }
 
-void render_report(StackSource source,u64 frames,u64 symbols,StackMap map,StackReport input,
-    StackSink sink,StackHost host) on cpu
+struct StackOutputBuffer { address data; u64 length; u64 capacity; };
+
+extern "C" void append_output(address state, address data, u64 length) on cpu {
+    if (length == 0u64) { return; }
+    StackOutputBuffer buf = unsafe_position<StackOutputBuffer>(state);
+    u64 needed = buf.length + length;
+    if (needed > buf.capacity) {
+        u64 next = buf.capacity == 0u64 ? 4096u64 : buf.capacity;
+        while (next < needed) { next *= 2u64; }
+        address grown = buf.data == address()
+            ? HeapAlloc(GetProcessHeap(), 0, next)
+            : HeapReAlloc(GetProcessHeap(), 0, buf.data, next);
+        if (grown == address()) { return; }
+        buf.data = grown;
+        buf.capacity = next;
+    }
+    u64 i = 0u64;
+    while (i < length) {
+        unsafe_position<u8>(at_byte(buf.data, buf.length + i)) = unsafe_position<u8>(at_byte(data, i));
+        i += 1u64;
+    }
+    buf.length = needed;
+    unsafe_position<StackOutputBuffer>(state) = buf;
+}
+
+StackReportOutput render_report(StackSource source,u64 frames,u64 symbols,StackMap map,StackReport input,
+    StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
-    requires nonzero(host.section) requires nonzero(host.relocation) requires nonzero(sink.append) {
+    requires nonzero(host.section) requires nonzero(host.relocation) {
     StackGraph graph = StackGraph(allocate(frames * size_of<StackRow>()),
         allocate(frames * size_of<u64>()), BindingForest(address(), 0u64, 0u64, 0u64),
         0u64, StackBuffer(address(), 0u64), 0u64, address());
     build_edges(graph, source, frames, symbols, map, host);
     propagate(graph, frames, input);
-    report_text(sink.context, sink.append, "Blink CPU stack report: ");
-    sink.append(sink.context, input.name.data, input.name.length);
-    report_text(sink.context, sink.append, "\nTarget: Windows x64; unit: bytes\n");
-    report_text(sink.context, sink.append, "Each row starts immediately before calling the named function. Local includes saved registers and outgoing argument space, excluding its 8-byte return address. Known path includes return addresses and stops at unreported calls; it is not a bound on the rest of execution.\n");
-    report_text(sink.context, sink.append, "Upper is available only for a closed, acyclic reported call graph. A reachable cycle has no established finite bound; it does not assert infinite recursion for an actual input.\n");
+    StackOutputBuffer out = StackOutputBuffer(address(), 0u64, 0u64);
+    address context = address_of(out);
+    let append = c_function(append_output);
+    report_text(context, append, "Blink CPU stack report: ");
+    append_output(context, input.name.data, input.name.length);
+    report_text(context, append, "\nTarget: Windows x64; unit: bytes\n");
+    report_text(context, append, "Each row starts immediately before calling the named function. Local includes saved registers and outgoing argument space, excluding its 8-byte return address. Known path includes return addresses and stops at unreported calls; it is not a bound on the rest of execution.\n");
+    report_text(context, append, "Upper is available only for a closed, acyclic reported call graph. A reachable cycle has no established finite bound; it does not assert infinite recursion for an actual input.\n");
     if (input.has_reserve != 0) {
-        report_text(sink.context, sink.append, "PE stack reserve: ");
-        report_amount(sink.context, sink.append, StackAmount(input.reserve, 0u64));
-        report_text(sink.context, sink.append, "; nominal image capacity, not the remaining capacity on an arbitrary caller/thread.\n");
+        report_text(context, append, "PE stack reserve: ");
+        report_amount(context, append, StackAmount(input.reserve, 0u64));
+        report_text(context, append, "; nominal image capacity, not the remaining capacity on an arbitrary caller/thread.\n");
     }
     if (input.has_budget != 0) {
-        report_text(sink.context, sink.append, "Supplied budget: ");
-        report_amount(sink.context, sink.append, StackAmount(input.budget, 0u64));
-        report_text(sink.context, sink.append, "; before an independent call to each named function. The caller owns this remaining-capacity declaration.\n");
+        report_text(context, append, "Supplied budget: ");
+        report_amount(context, append, StackAmount(input.budget, 0u64));
+        report_text(context, append, "; before an independent call to each named function. The caller owns this remaining-capacity declaration.\n");
     }
     if (frames == 0u64) {
-        report_text(sink.context, sink.append, "No ordinary CPU function frames in this object. Compute/runtime/native library stack is not established.\n");
+        report_text(context, append, "No ordinary CPU function frames in this object. Compute/runtime/native library stack is not established.\n");
     }
     if (input.runtime != 0) {
-        report_text(sink.context, sink.append, "Compute and resource execution belongs to its runtime/thread owner; its native/Rust stack is not established by this report.\n");
+        report_text(context, append, "Compute and resource execution belongs to its runtime/thread owner; its native/Rust stack is not established by this report.\n");
     }
-    report_text(sink.context, sink.append, "\nFunction\tLocal\tKnown path\tUpper\tCapacity comparison\tUnknown / callees\n");
+    report_text(context, append, "\nFunction\tLocal\tKnown path\tUpper\tCapacity comparison\tUnknown / callees\n");
 
     u64 at = 0u64;
     while (at < frames) {
@@ -499,61 +528,60 @@ void render_report(StackSource source,u64 frames,u64 symbols,StackMap map,StackR
         StackRow row = unsafe_position<StackRow>(row_at(graph.rows, index));
         StackFrame frame = row.frame;
         StackMetric metric = row.metric;
-        sink.append(sink.context, frame.name.data, frame.name.length);
-        report_text(sink.context, sink.append, "\t");
-        report_metric(sink.context, sink.append, StackAmount(u64(frame.local), 0u64), 1);
-        report_metric(sink.context, sink.append, metric.amount, metric.closed);
-        report_metric(sink.context, sink.append, metric.amount, metric.upper);
+        append_output(context, frame.name.data, frame.name.length);
+        report_text(context, append, "\t");
+        report_metric(context, append, StackAmount(u64(frame.local), 0u64), 1);
+        report_metric(context, append, metric.amount, metric.closed);
+        report_metric(context, append, metric.amount, metric.upper);
         if (metric.capacity == StackBudget::NotSupplied) {
-            report_text(sink.context, sink.append, "not supplied\t");
+            report_text(context, append, "not supplied\t");
         } else if (metric.capacity == StackBudget::LocalExceeds) {
-            report_text(sink.context, sink.append, "local alone exceeds if entered\t");
+            report_text(context, append, "local alone exceeds if entered\t");
         } else if (metric.capacity == StackBudget::UpperFits) {
-            report_text(sink.context, sink.append, "closed upper fits supplied budget\t");
+            report_text(context, append, "closed upper fits supplied budget\t");
         } else if (metric.capacity == StackBudget::UpperExceeds) {
-            report_text(sink.context, sink.append, "upper exceeds; actual path not established\t");
+            report_text(context, append, "upper exceeds; actual path not established\t");
         } else {
-            report_text(sink.context, sink.append, "unknown\t");
+            report_text(context, append, "unknown\t");
         }
 
-        write_labels(graph.forest, row.reasons, sink.context, sink.append, "; ");
+        write_labels(graph.forest, row.reasons, context, append, "; ");
         if (metric.closed == 0) {
-            if (row.reasons != 0u64) { report_text(sink.context, sink.append, "; "); }
-            report_text(sink.context, sink.append, "recursion reachable; finite bound not established");
+            if (row.reasons != 0u64) { report_text(context, append, "; "); }
+            report_text(context, append, "recursion reachable; finite bound not established");
         }
         if (row.callees != 0u64) {
-            if (row.reasons != 0u64 || metric.closed == 0) { report_text(sink.context, sink.append, "; "); }
-            report_text(sink.context, sink.append, "calls: ");
-            write_labels(graph.forest, row.callees, sink.context, sink.append, ", ");
+            if (row.reasons != 0u64 || metric.closed == 0) { report_text(context, append, "; "); }
+            report_text(context, append, "calls: ");
+            write_labels(graph.forest, row.callees, context, append, ", ");
         }
-        report_text(sink.context, sink.append, "\n");
+        report_text(context, append, "\n");
         at += 1u64;
     }
     release_graph(graph);
+    return StackReportOutput(HostBytes(out.data, out.length, HostReadError(0, 0)), CombineIssue(0u64, CombineName(address(), 0u64)));
 }
 
 
-extern "C" void report(StackSource source,StackReport input,StackSink sink,StackHost host) on cpu
+extern "C" StackReportOutput report(StackSource source,StackReport input,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
-    requires nonzero(host.section) requires nonzero(host.relocation) requires nonzero(sink.append) {
+    requires nonzero(host.section) requires nonzero(host.relocation) {
     StackReport logical=input;
     logical.runtime=u32(input.runtime!=0 || uses_runtime(source,input.runtime_library,host));
-    render_report(source,source.frames.count,source.symbols.count,StackMap(address(),address()),logical,sink,host);
+    return render_report(source,source.frames.count,source.symbols.count,StackMap(address(),address()),logical,host);
 }
 
-extern "C" CombineIssue combined_report(CombineSource source,StackReport input,StackSink sink,StackHost host) on cpu
-    requires nonzero(source.object) requires nonzero(source.relocation_count)
-    requires nonzero(source.section) requires nonzero(source.symbol)
-    requires nonzero(source.relocation) requires nonzero(source.frame)
+extern "C" StackReportOutput combined_report(CombineSource source,StackReport input,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
-    requires nonzero(host.section) requires nonzero(host.relocation) requires nonzero(sink.append) {
+    requires nonzero(host.section) requires nonzero(host.relocation) {
     let workspace=bootstrap.combine::prepare(source,address(),0u64,0);
     let issue=bootstrap.combine::combine_issue(workspace);
+    StackReportOutput result=StackReportOutput(HostBytes(address(),0u64,HostReadError(0,0)),issue);
     if(issue.error==0u64){
         StackSpan empty=StackSpan(address(),0u64,0u64);
         StackSource original=StackSource(empty,empty,empty);
-        render_report(original,workspace.frame_count,0u64,StackMap(workspace.frames,workspace.relocations),input,sink,host);
+        result=render_report(original,workspace.frame_count,0u64,StackMap(workspace.frames,workspace.relocations),input,host);
     }
     bootstrap.combine::release(workspace.storage);
-    return issue;
+    return result;
 }
