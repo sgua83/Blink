@@ -461,7 +461,7 @@ extern "C" u32 print_float(u64 bits, u32 width) on cpu {
     address format = width == 64 ? address_of(wide_format[0]) : address_of(narrow_format[0]);
     i32 count = __stdio_common_vsprintf(2u64, address_of(text[0]), 32u64, format, locale, address_of(value));
     _free_locale(locale);
-    if (count < i32(0) || u32(count) > 32) { return 0; }
+    if (count < i32(0) || u32(count) >= 32) { return 0; }
     return write_stdout(address_of(text[0]), u32(count));
 }
 

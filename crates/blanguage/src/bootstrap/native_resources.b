@@ -136,12 +136,8 @@ u8 byte_at(address data,u64 i) on cpu {return unsafe_position<u8>(unsafe_address
 void put(address data,u64 i,u8 value) on cpu {unsafe_position<u8>(unsafe_address(address_bits(data)+i))=value;}
 void literal(address output,u64 at,u64 value,u64 length) on cpu {u64 i=0u64;while(i<length){put(output,at+i,u8(value>>(i*8u64)));i+=1u64;}}
 
-ResourceStatus generate(ResourceInput input, ResourceHost host) on cpu
+void generate_planned(ResourceInput input, u64 module_fields, ResourceLayout output, ResourceHost host) on cpu
     requires nonzero(host.section) requires nonzero(host.definition) requires nonzero(host.relocation) {
-    u64 module_fields = 8u64 + 8u64 * input.module_count;
-    ResourceLayout output = layout(input, module_fields);
-    if (output.status.error != 0u64) { return output.status; }
-
     array<u8,6> rdata = ".rdata";
     array<u8,20> count = "__blink_module_count";
     array<u8,24> factories = "__blink_module_factories";
@@ -198,6 +194,14 @@ ResourceStatus generate(ResourceInput input, ResourceHost host) on cpu
             runtime_index += 1u64;
         }
     }
+}
+
+ResourceStatus generate(ResourceInput input, ResourceHost host) on cpu
+    requires nonzero(host.section) requires nonzero(host.definition) requires nonzero(host.relocation) {
+    u64 module_fields = 8u64 + 8u64 * input.module_count;
+    ResourceLayout output = layout(input, module_fields);
+    if (output.status.error != 0u64) { return output.status; }
+    generate_planned(input, module_fields, output, host);
     return output.status;
 }
 
@@ -359,11 +363,7 @@ extern "C" GeneratedResourceObject generate_object(address modules, u64 module_c
         0u64, 0u64, 0u64, 0u64, 0u64);
     let host = ResourceHost(address_of(builder), c_function(generated_section),
         c_function(generated_definition), c_function(generated_relocation));
-    ResourceStatus status = generate(input, host);
-    if (status.error != 0u64) {
-        free(storage);
-        return empty_generated(resource_issue(input, status));
-    }
+    generate_planned(input, module_fields, planned, host);
     return GeneratedResourceObject(ok, storage, builder.sections, builder.section_count,
         builder.definitions, builder.definition_count, builder.relocations, builder.relocation_count);
 }

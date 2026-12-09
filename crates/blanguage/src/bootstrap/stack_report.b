@@ -8,6 +8,7 @@ extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
 
 enum StackBudget:u32 { NotSupplied=0; LocalExceeds=1; UpperFits=2; UpperExceeds=3; Unknown=4; };
 struct StackAmount { u64 low; u64 high; };
@@ -466,9 +467,9 @@ extern "C" void append_output(address state, address data, u64 length) on cpu {
         u64 next = buf.capacity == 0u64 ? 4096u64 : buf.capacity;
         while (next < needed) { next *= 2u64; }
         address grown = buf.data == address()
-            ? HeapAlloc(GetProcessHeap(), 0, next)
-            : HeapReAlloc(GetProcessHeap(), 0, buf.data, next);
-        if (grown == address()) { return; }
+            ? HeapAlloc(GetProcessHeap(), 4, next)
+            : HeapReAlloc(GetProcessHeap(), 4, buf.data, next);
+        if (grown == address()) { abort(); }
         buf.data = grown;
         buf.capacity = next;
     }

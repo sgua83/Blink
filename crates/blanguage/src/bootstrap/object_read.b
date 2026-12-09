@@ -1568,7 +1568,8 @@ bool insert_restored_binding(address ctx, ReadBytes name, ReadBytes value, bool 
         return true;
     }
     if (!reserve_host_record(owner.bindings, size_of<RestoredBinding>()) || !ensure_binding_forest(owner)) {
-        unsafe_position<RestoredOwner>(ctx).allocation_failed = 1;
+        owner.allocation_failed = 1;
+        unsafe_position<RestoredOwner>(ctx) = owner;
         return false;
     }
     u64 index = owner.bindings.count;
@@ -1782,6 +1783,9 @@ RestoreObjectStatus restore_rows(RestoreSource source, ObjectRows rows, ObjectSy
         if (recovered.complete == 0) {
             u32 obj_err = unsafe_position<RestoredOwner>(ctx).allocation_failed != 0 ? 24 : 0;
             return RestoreObjectStatus(0, obj_err, recovered.error);
+        }
+        if (unsafe_position<RestoredOwner>(ctx).allocation_failed != 0) {
+            return RestoreObjectStatus(0, 24, 0);
         }
     }
     u32 error = emit_restored_sections(rows, definitions, ctx);
