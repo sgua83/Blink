@@ -12,6 +12,30 @@ address origin_list_entry(address list,usize index) on cpu {
     return origin_at(unsafe_position<OrderedTree>(list).records,index);
 }
 
+extern "C" OriginStorageView origin_storage_view(address owner) on cpu {
+    let tree=unsafe_position<OrderedTree>(owner);
+    return OriginStorageView(tree.records,tree.count);
+}
+
+extern "C" address origin_list_get(address list,usize index) on cpu {
+    if(index>=unsafe_position<OrderedTree>(list).count){return address();}
+    return origin_list_entry(list,index);
+}
+
+extern "C" i32 origin_list_compare(address left,address right) on cpu {
+    let a=unsafe_position<OrderedTree>(left);
+    let b=unsafe_position<OrderedTree>(right);
+    let count=min(a.count,b.count);
+    usize index=0u64;
+    while(index<count){
+        let order=order_identity(origin_at(a.records,index),origin_at(b.records,index));
+        if(order!=i32(0)){return order;}
+        index+=1u64;
+    }
+    if(a.count==b.count){return i32(0);}
+    return a.count<b.count ? -i32(1) : i32(1);
+}
+
 usize origin_list_index(OrderedTree row,address identity) on cpu {
     usize index=0u64;
     while(index<row.count){
@@ -55,6 +79,17 @@ extern "C" void origin_list_truncate(address list,usize length) on cpu {
 
 address origin_row(address rows,usize index) on cpu {
     return unsafe_address(address_bits(unsafe_position<OrderedTree>(rows).records)+index*size_of<OrderedTree>());
+}
+
+extern "C" bool origin_rows_equal(address left,address right) on cpu {
+    let count=unsafe_position<OrderedTree>(left).count;
+    if(count!=unsafe_position<OrderedTree>(right).count){return false;}
+    usize index=0u64;
+    while(index<count){
+        if(origin_list_compare(origin_row(left,index),origin_row(right,index))!=i32(0)){return false;}
+        index+=1u64;
+    }
+    return true;
 }
 
 void append_origin_row(address rows,OrderedTree list) on cpu {

@@ -2,6 +2,11 @@ module bootstrap.proof_origins;
 
 bool origin_list_contains(address list,address identity) on cpu;
 address origin_list_entry(address list,usize index) on cpu;
+struct OriginStorageView { address records; usize count; };
+extern "C" OriginStorageView origin_storage_view(address owner) on cpu;
+extern "C" address origin_list_get(address list,usize index) on cpu;
+extern "C" i32 origin_list_compare(address left,address right) on cpu;
+extern "C" bool origin_rows_equal(address left,address right) on cpu;
 extern "C" void origin_list_insert(address list,usize index,address identity) on cpu;
 extern "C" void origin_list_append(address list,address records,usize count) on cpu;
 extern "C" void origin_list_copy(address original,address output) on cpu;

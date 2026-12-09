@@ -5,8 +5,221 @@ use crate::{
 };
 use std::{cmp::Ordering, ffi::c_void, ptr};
 
-#[path = "origin_store.rs"]
-pub(crate) mod origins;
+pub(crate) mod origins {
+    use super::{ValueIdentity, clear_tree};
+    use crate::ir::Reg;
+    use crate::codec::{ReadStatus, contracts::{self, Bytes, Native, Slot}};
+    use std::{cmp::Ordering, ffi::c_void, mem::ManuallyDrop, ops::{Deref, DerefMut}, ptr, slice};
+
+    /// The native list preserves source order, including the primary origin and repetitions.
+    #[repr(C)]
+    pub(crate) struct OriginList {
+        records: *mut ValueIdentity,
+        root: usize,
+        count: usize,
+        capacity: usize,
+    }
+
+    /// Each initialized row owns its B origin list. Moving a row transfers that allocation.
+    #[repr(C)]
+    pub(crate) struct OriginRows {
+        records: *mut OriginList,
+        root: usize,
+        count: usize,
+        capacity: usize,
+    }
+
+    unsafe impl Send for OriginList {}
+    unsafe impl Sync for OriginList {}
+    unsafe impl Send for OriginRows {}
+    unsafe impl Sync for OriginRows {}
+
+    type Append = unsafe extern "C" fn(Slot, *const u8, usize);
+
+    #[repr(C)]
+    struct OriginStorageView { records: *mut c_void, count: usize }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.proof_origins::origin_storage_view"]
+        fn view(owner: *const c_void) -> OriginStorageView;
+        #[link_name = "bootstrap.proof_origins::origin_list_compare"]
+        fn compare_list(left: &OriginList, right: &OriginList) -> i32;
+        #[link_name = "bootstrap.proof_origins::origin_rows_equal"]
+        fn equal_rows(left: &OriginRows, right: &OriginRows) -> bool;
+        #[link_name = "bootstrap.proof_origins::origin_list_get"]
+        fn get_value(list: &OriginList, index: usize) -> *const ValueIdentity;
+        #[link_name = "bootstrap.proof_origins::origin_list_append"]
+        fn append_list(list: &mut OriginList, values: *const ValueIdentity, count: usize);
+        #[link_name = "bootstrap.proof_origins::origin_list_copy"]
+        fn copy_list(source: &OriginList, output: &mut OriginList);
+        #[link_name = "bootstrap.proof_origins::origin_list_promote"]
+        fn promote(list: &mut OriginList, identity: &ValueIdentity);
+        #[link_name = "bootstrap.proof_origins::origin_rows_push"]
+        fn push_row(rows: &mut OriginRows, list: &mut OriginList);
+        #[link_name = "bootstrap.proof_origins::origin_rows_bind_registers"]
+        fn bind_registers(owner: &mut OriginRows, registers: *const Reg, width: usize,
+                          register_count: usize, order: RegisterOriginOrder);
+        #[link_name = "bootstrap.proof_origins::origin_rows_resize"]
+        fn resize_rows(rows: &mut OriginRows, length: usize);
+        #[link_name = "bootstrap.proof_origins::origin_rows_copy"]
+        fn copy_rows(source: &OriginRows, output: &mut OriginRows);
+        #[link_name = "bootstrap.proof_origins::origin_rows_clear"]
+        fn clear_rows(rows: &mut OriginRows);
+
+        #[link_name = "bootstrap.contract_codec::write_origin_list"]
+        fn write_list(list: &OriginList, output: Slot, append: Append);
+        #[link_name = "bootstrap.contract_codec::read_origin_list"]
+        fn read_list(input: Bytes, position: *mut usize, list: &mut OriginList) -> ReadStatus;
+        #[link_name = "bootstrap.contract_codec::write_origin_rows"]
+        fn write_rows(rows: &OriginRows, output: Slot, append: Append);
+        #[link_name = "bootstrap.contract_codec::read_origin_rows"]
+        fn read_rows(input: Bytes, position: *mut usize, rows: &mut OriginRows) -> ReadStatus;
+    }
+
+    impl OriginList {
+        pub(crate) const fn new() -> Self {
+            Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 }
+        }
+
+        pub(crate) fn as_slice(&self) -> &[ValueIdentity] { self }
+
+        pub(crate) fn push(&mut self, value: ValueIdentity) {
+            unsafe { append_list(self, &value, 1) }
+        }
+
+        pub(crate) fn promote(&mut self, identity: ValueIdentity) {
+            unsafe { promote(self, &identity); }
+        }
+
+    }
+
+    #[repr(u32)]
+    pub(crate) enum RegisterOriginOrder { Preserve, Primary }
+
+    impl OriginRows {
+        pub(crate) fn bind_registers(&mut self, registers: &[Reg], width: usize, order: RegisterOriginOrder) {
+            unsafe { bind_registers(self, registers.as_ptr(), width, registers.len(), order); }
+        }
+
+        pub(crate) const fn new() -> Self {
+            Self { records: ptr::null_mut(), root: 0, count: 0, capacity: 0 }
+        }
+
+        pub(crate) fn resize(&mut self, length: usize) {
+            unsafe { resize_rows(self, length) }
+        }
+
+        pub(crate) fn push(&mut self, list: OriginList) {
+            let mut moving = ManuallyDrop::new(list);
+            unsafe { push_row(self, &mut moving); }
+        }
+    }
+
+    macro_rules! owned_sequence {
+        ($table:ty, $element:ty, $copy:ident, $drop:expr, $write:ident, $read:ident, $equal:expr) => {
+            impl Default for $table {
+                fn default() -> Self { Self::new() }
+            }
+            impl Clone for $table {
+                fn clone(&self) -> Self {
+                    let mut output = Self::new();
+                    unsafe { $copy(self, &mut output); }
+                    output
+                }
+            }
+            impl Drop for $table {
+                fn drop(&mut self) { ($drop)(self) }
+            }
+            impl Deref for $table {
+                type Target = [$element];
+                fn deref(&self) -> &Self::Target {
+                    let storage = unsafe { view(ptr::from_ref(self).cast()) };
+                    if storage.count == 0 { return &[]; }
+                    unsafe { slice::from_raw_parts(storage.records.cast(), storage.count) }
+                }
+            }
+            impl DerefMut for $table {
+                fn deref_mut(&mut self) -> &mut Self::Target {
+                    let storage = unsafe { view(ptr::from_mut(self).cast()) };
+                    if storage.count == 0 { return &mut []; }
+                    unsafe { slice::from_raw_parts_mut(storage.records.cast(), storage.count) }
+                }
+            }
+            impl PartialEq for $table {
+                fn eq(&self, other: &Self) -> bool { ($equal)(self, other) }
+            }
+            impl Eq for $table {}
+            impl Extend<$element> for $table {
+                fn extend<I: IntoIterator<Item = $element>>(&mut self, values: I) {
+                    for value in values { self.push(value); }
+                }
+            }
+            impl FromIterator<$element> for $table {
+                fn from_iter<I: IntoIterator<Item = $element>>(values: I) -> Self {
+                    let mut result = Self::new();
+                    result.extend(values);
+                    result
+                }
+            }
+            impl<const N: usize> From<[$element; N]> for $table {
+                fn from(values: [$element; N]) -> Self { values.into_iter().collect() }
+            }
+            impl<'a> IntoIterator for &'a $table {
+                type Item = &'a $element;
+                type IntoIter = slice::Iter<'a, $element>;
+                fn into_iter(self) -> Self::IntoIter { self.iter() }
+            }
+            impl<'a> IntoIterator for &'a mut $table {
+                type Item = &'a mut $element;
+                type IntoIter = slice::IterMut<'a, $element>;
+                fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+            }
+            impl Native for $table {
+                fn empty() -> Self { Self::new() }
+                unsafe fn write(&self, output: Slot) {
+                    unsafe { $write(self, output, contracts::append) }
+                }
+                unsafe fn read(input: Slot, output: &mut Self) -> ReadStatus {
+                    let (bytes, position) = unsafe { contracts::input(input) };
+                    unsafe { $read(bytes, position, output) }
+                }
+            }
+        };
+    }
+
+    owned_sequence!(OriginList, ValueIdentity, copy_list, |list: &mut OriginList| unsafe {
+        clear_tree(contracts::slot(list));
+    }, write_list, read_list, |left, right| unsafe { compare_list(left, right) == 0 });
+
+    impl Ord for OriginList {
+        fn cmp(&self, other: &Self) -> Ordering { unsafe { compare_list(self, other).cmp(&0) } }
+    }
+
+    impl PartialOrd for OriginList {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+    }
+    owned_sequence!(OriginRows, OriginList, copy_rows, |rows: &mut OriginRows| unsafe {
+        clear_rows(rows);
+    }, write_rows, read_rows, |left, right| unsafe { equal_rows(left, right) });
+
+    pub(crate) struct OriginValues {
+        list: OriginList,
+        index: usize,
+    }
+    impl Iterator for OriginValues {
+        type Item = ValueIdentity;
+        fn next(&mut self) -> Option<Self::Item> {
+            let value = unsafe { get_value(&self.list, self.index).as_ref() }.copied()?;
+            self.index += 1;
+            Some(value)
+        }
+    }
+    impl IntoIterator for OriginList {
+        type Item = ValueIdentity;
+        type IntoIter = OriginValues;
+        fn into_iter(self) -> Self::IntoIter { OriginValues { list: self, index: 0 } }
+    }
+}
 pub(crate) mod ranges {
     //! Typed access to the initialized rows of the Blink-owned proof range column.
     use crate::ir::scalar_ranges::{BitRange as Range, Pair};
