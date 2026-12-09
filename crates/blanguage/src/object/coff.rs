@@ -6,10 +6,6 @@ const ARCHIVE: &str = ".blrt";
 const BUILD: &str = ".blbuild";
 const FORMAT: u32 = 95;
 
-#[repr(u64)]
-#[derive(Clone, Copy)]
-enum CoffBody { Bytes, Metadata }
-
 #[repr(C)]
 // B holds this physical row through binding, layout and final write.
 struct CoffSectionView {
@@ -19,18 +15,7 @@ struct CoffSectionView {
     offset: usize, relocation_offset: usize,
     relocations: *const c_void, associated: *const usize, associated_count: usize,
     owner: u64, symbol: u64,
-    body: *const c_void, body_kind: CoffBody,
-}
-#[repr(C)]
-struct CoffSymbolView {
-    name: *const u8, name_length: usize, section: u64, value: u64,
-    function: u64, external: u64, auxiliary: u64, owner: u64, generated: u64, source: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CoffInput {
-    sections: *mut CoffSectionView, section_count: usize,
-    symbols: *const CoffSymbolView, symbol_count: usize,
+    body: *const c_void, body_kind: u64,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -38,39 +23,27 @@ pub(crate) enum CoffError {
     None, SectionCount, SectionSize, Offset, RelocationCount, SymbolCount, Strings,
     BindingSectionCount, BindingRelocationOffset, Allocation,
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CoffLayout { length: usize, symbols: usize, strings: usize, symbol_count: usize, error: CoffError }
 type ReadRelocationView = unsafe extern "C" fn(*const c_void, usize) -> BindingRelocation;
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct CoffBindingSource {
-    module: BindingBytes, sections: *const CoffSectionView, nodes: *const [u64; 9],
-    names_root: u64, imports_root: u64, read_relocation: Option<ReadRelocationView>,
-}
-#[repr(C)]
-struct CoffSource {
-    name: BindingBytes,
-    sections: *mut CoffSectionView,
-    section_count: usize,
-    bound_count: usize,
-    definition_count: usize,
-    next_section: Option<unsafe extern "C" fn(*mut c_void) -> CoffSectionView>,
-    next_definition: unsafe extern "C" fn(*mut c_void) -> BindingDefinition,
-    read_relocation: Option<ReadRelocationView>,
-}
-#[repr(C)]
-struct CoffWork {
-    context: *mut c_void,
-    consume: unsafe extern "C" fn(*mut c_void, CoffOutput<'_>),
-    imports: *mut c_void,
+struct CoffEncoded {
+    bytes: crate::file_bytes::FileBytes,
+    error: CoffError,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.coff::with_output"]
-    fn coff_with_output(source: CoffSource, work: CoffWork) -> CoffError;
-    #[link_name = "bootstrap.coff_write::write"]
-    fn coff_write(plan: &CoffOutput<'_>, output: *mut u8, stack: MetadataObjectHost);
+    #[link_name = "bootstrap.coff_write::encode_coff_bytes"]
+    fn coff_encode_bytes(
+        name: BindingBytes, sections: *mut CoffSectionView, section_count: usize, bound_count: usize,
+        definitions: *const BindingDefinition, definition_count: usize,
+        read_relocation: Option<ReadRelocationView>, imports: *mut c_void,
+    ) -> CoffEncoded;
+    #[link_name = "bootstrap.coff_write::with_flat_coff_plan"]
+    fn coff_with_flat_plan(
+        name: BindingBytes, sections: *mut CoffSectionView, section_count: usize, bound_count: usize,
+        definitions: *const BindingDefinition, definition_count: usize,
+        read_relocation: Option<ReadRelocationView>,
+        context: *mut c_void, consume: unsafe extern "C" fn(*mut c_void, *const c_void),
+    ) -> CoffError;
 }
 
 // Synchronous borrowed fields; Object and caller-owned storage outlive both B phases.
@@ -423,7 +396,15 @@ struct MetadataObject {
 }
 
 #[repr(C)]
-struct MetadataPlan { _private: [u8; 0] }
+struct MetadataFlatRows {
+    requirements: *const MetadataRequirement,
+    bindings: *const MetadataBinding,
+    libraries: *const MetadataBytes,
+    exports: *const MetadataBytes,
+    codes: *const MetadataBytes,
+    frames: *const MetadataFrame,
+    calls: *const MetadataCall,
+}
 
 #[repr(u32)]
 enum MetadataError { None, Count, Field, SectionSize, Conflict, Allocation }
@@ -431,117 +412,15 @@ enum MetadataError { None, Count, Field, SectionSize, Conflict, Allocation }
 #[repr(C)]
 struct MetadataPreparation { error: MetadataError, conflict: MetadataBytes }
 
-#[repr(u32)]
-enum MetadataStringGroup { Library, Export, Code }
-
 #[repr(C)]
-struct MetadataObjectHost {
-    frame: unsafe extern "C" fn(*const c_void, usize) -> MetadataFrame,
-    call: unsafe extern "C" fn(*const c_void, usize, usize) -> MetadataCall,
-    name: unsafe extern "C" fn(*const c_void, MetadataStringGroup, usize) -> MetadataBytes,
-}
-
-#[repr(C)]
-struct MetadataRowsHost {
-    requirement: unsafe extern "C" fn(*mut c_void) -> MetadataRequirement,
-    binding: unsafe extern "C" fn(*mut c_void, usize) -> MetadataBinding,
-    consume: unsafe extern "C" fn(*mut c_void, &MetadataPlan, usize),
+struct EncodedMetadata {
+    bytes: crate::file_bytes::FileBytes,
+    preparation: MetadataPreparation,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.metadata::with_object"]
-    fn metadata_object(
-        object: MetadataObject, source: *const c_void, context: *mut c_void,
-        host: MetadataObjectHost, rows: MetadataRowsHost,
-    ) -> MetadataPreparation;
-}
-
-const METADATA_OBJECT: MetadataObjectHost = MetadataObjectHost {
-    frame: metadata_frame,
-    call: metadata_call,
-    name: metadata_name,
-};
-
-unsafe extern "C" fn metadata_name(source: *const c_void, group: MetadataStringGroup, index: usize) -> MetadataBytes {
-    let object = unsafe { &*source.cast::<Object>() };
-    let archive = object.archive.as_ref().unwrap();
-    let names = match group {
-        MetadataStringGroup::Library => &archive.libraries,
-        MetadataStringGroup::Export => &archive.exports,
-        MetadataStringGroup::Code => &archive.resources.as_ref().unwrap().code,
-    };
-    MetadataBytes::new(names[index].as_bytes())
-}
-
-unsafe extern "C" fn metadata_frame(source: *const c_void, index: usize) -> MetadataFrame {
-    let object = unsafe { &*source.cast::<Object>() };
-    let frame = &object.stack[index];
-    let (has_coff, section, start) = match frame.coff {
-        Some((section, start)) => (1, section as u64, u64::from(start)),
-        None => (0, 0, 0),
-    };
-    MetadataFrame {
-        name: MetadataBytes::new(frame.name.as_bytes()), has_coff, section, start,
-        local: u64::from(frame.local), call_count: frame.calls.len(),
-    }
-}
-
-unsafe extern "C" fn metadata_call(source: *const c_void, frame: usize, index: usize) -> MetadataCall {
-    let object = unsafe { &*source.cast::<Object>() };
-    let frame = &object.stack[frame];
-    let empty = MetadataBytes::new(&[]);
-    let (kind, offset, reason) = match &frame.calls[index] {
-        stack::Call::Reference { relocation, tail } => {
-            let (section, _) = frame.coff.unwrap();
-            let offset = object.sections[section].relocations[*relocation].offset;
-            (u64::from(*tail), offset as u64, empty)
-        }
-        stack::Call::Indirect => (2, 0, empty),
-        stack::Call::Unreported(reason) => (3, 0, MetadataBytes::new(reason.as_bytes())),
-    };
-    MetadataCall { kind, offset, reason }
-}
-
-struct MetadataRows<'a> {
-    object: &'a Object,
-    build: Option<&'a [u8]>,
-    requirements: Option<std::collections::btree_map::Iter<'a, String, Requirement>>,
-    imports: std::collections::btree_map::Iter<'a, String, Vec<u8>>,
-    result: Option<Result<Vec<u8>>>,
-}
-
-impl MetadataRows<'_> {
-    unsafe extern "C" fn requirement(context: *mut c_void) -> MetadataRequirement {
-        let rows = unsafe { &mut *context.cast::<Self>() };
-        let (name, requirement) = rows.requirements.as_mut().unwrap().next().unwrap();
-        MetadataRequirement {
-            name: MetadataBytes::new(name.as_bytes()),
-            kind: *requirement as u64,
-        }
-    }
-
-    unsafe extern "C" fn binding(context: *mut c_void, index: usize) -> MetadataBinding {
-        let rows = unsafe { &mut *context.cast::<Self>() };
-        let (name, value) = if let Some(symbol) = rows.object.symbols.get(index) {
-            (&symbol.definition.name, &symbol.contract)
-        } else {
-            rows.imports.next().unwrap()
-        };
-        MetadataBinding {
-            name: MetadataBytes::new(name.as_bytes()), value: MetadataBytes::new(value),
-        }
-    }
-
-    unsafe extern "C" fn consume(context: *mut c_void, input: &MetadataPlan, length: usize) {
-        let rows = unsafe { &mut *context.cast::<Self>() };
-        let object = rows.object;
-        let extra = std::iter::once(CoffSectionView::extra(META, CoffPayload::Metadata(input, length), 0x840))
-            .chain(rows.build.map(|bytes| CoffSectionView::extra(BUILD, CoffPayload::Borrowed(bytes), 0x840)))
-            .chain(object.archive.as_ref().map(|archive|
-                CoffSectionView::extra(ARCHIVE, CoffPayload::Borrowed(archive.bytes.as_ref()), 0x840)));
-        let extra_count = 1 + usize::from(rows.build.is_some()) + usize::from(object.archive.is_some());
-        rows.result = Some(with_object_sections(object, extra, extra_count, owned_output));
-    }
+    #[link_name = "bootstrap.metadata::encode_object_bytes"]
+    fn metadata_encode_bytes(object: MetadataObject, rows: MetadataFlatRows) -> EncodedMetadata;
 }
 
 pub(super) fn encode(o: &Object) -> Result<Vec<u8>> {
@@ -551,6 +430,7 @@ pub(super) fn encode_build(o: &Object, build: Option<&[u8]>) -> Result<Vec<u8>> 
     let archive = o.archive.as_ref();
     let resource = archive.and_then(|archive| archive.resources.as_ref());
     let empty = MetadataBytes::new(&[]);
+    let mut requirements = Vec::new();
     let mut object = MetadataObject {
         format_version: u64::from(FORMAT), name: MetadataBytes::new(o.name.as_bytes()), kind: 0,
         interface: empty, stack_bytes: 0, prefix: empty, header: empty, binding: empty,
@@ -567,7 +447,6 @@ pub(super) fn encode_build(o: &Object, build: Option<&[u8]>) -> Result<Vec<u8>> 
         export_count: archive.map_or(0, |value| value.exports.len()),
         definition_count: o.symbols.len(), import_count: o.imports.len(), frame_count: o.stack.len(),
     };
-    let mut rows = MetadataRows { object: o, build, requirements: None, imports: o.imports.iter(), result: None };
     match &o.kind {
         Kind::Application { stack_bytes } => object.stack_bytes = u64::from(*stack_bytes),
         Kind::Library { prefix, header, binding } => {
@@ -576,77 +455,98 @@ pub(super) fn encode_build(o: &Object, build: Option<&[u8]>) -> Result<Vec<u8>> 
             object.header = MetadataBytes::new(header.as_bytes());
             object.binding = MetadataBytes::new(binding.as_bytes());
         }
-        Kind::Module { interface, requirements, stack_bytes } => {
+        Kind::Module { interface, requirements: declared, stack_bytes } => {
             object.kind = 2;
             object.interface = MetadataBytes::new(interface.as_bytes());
             object.stack_bytes = u64::from(*stack_bytes);
-            object.requirement_count = requirements.len();
-            rows.requirements = Some(requirements.iter());
+            object.requirement_count = declared.len();
+            requirements = declared.iter().map(|(name, kind)| MetadataRequirement {
+                name: MetadataBytes::new(name.as_bytes()), kind: *kind as u64,
+            }).collect();
         }
     }
-    let host = MetadataRowsHost {
-        requirement: MetadataRows::requirement,
-        binding: MetadataRows::binding,
-        consume: MetadataRows::consume,
+    let bindings: Vec<MetadataBinding> = o.symbols.iter()
+        .map(|s| MetadataBinding { name: MetadataBytes::new(s.definition.name.as_bytes()), value: MetadataBytes::new(&s.contract) })
+        .chain(o.imports.iter().map(|(name, value)| MetadataBinding {
+            name: MetadataBytes::new(name.as_bytes()), value: MetadataBytes::new(value),
+        })).collect();
+    let libraries: Vec<MetadataBytes> = archive.map(|a| a.libraries.iter().map(|s| MetadataBytes::new(s.as_bytes())).collect()).unwrap_or_default();
+    let exports: Vec<MetadataBytes> = archive.map(|a| a.exports.iter().map(|s| MetadataBytes::new(s.as_bytes())).collect()).unwrap_or_default();
+    let codes: Vec<MetadataBytes> = resource.map(|r| r.code.iter().map(|s| MetadataBytes::new(s.as_bytes())).collect()).unwrap_or_default();
+    let mut frames = Vec::with_capacity(o.stack.len());
+    let mut calls = Vec::new();
+    for frame in &o.stack {
+        let (has_coff, section, start) = match frame.coff {
+            Some((section, start)) => (1, section as u64, u64::from(start)),
+            None => (0, 0, 0),
+        };
+        frames.push(MetadataFrame {
+            name: MetadataBytes::new(frame.name.as_bytes()), has_coff, section, start,
+            local: u64::from(frame.local), call_count: frame.calls.len(),
+        });
+        for call in &frame.calls {
+            let (kind, offset, reason) = match call {
+                stack::Call::Reference { relocation, tail } => {
+                    let (section, _) = frame.coff.unwrap();
+                    (u64::from(*tail), o.sections[section].relocations[*relocation].offset as u64, empty)
+                }
+                stack::Call::Indirect => (2, 0, empty),
+                stack::Call::Unreported(reason) => (3, 0, MetadataBytes::new(reason.as_bytes())),
+            };
+            calls.push(MetadataCall { kind, offset, reason });
+        }
+    }
+    let rows = MetadataFlatRows {
+        requirements: requirements.as_ptr(), bindings: bindings.as_ptr(),
+        libraries: libraries.as_ptr(), exports: exports.as_ptr(), codes: codes.as_ptr(),
+        frames: frames.as_ptr(), calls: calls.as_ptr(),
     };
-    let prepared = unsafe {
-        metadata_object(object, std::ptr::from_ref(o).cast(), std::ptr::from_mut(&mut rows).cast(), METADATA_OBJECT, host)
-    };
-    match prepared.error {
-        MetadataError::None => rows.result.unwrap(),
-        MetadataError::Count => Err("对象元数据条目数量超过32位字段".into()),
-        MetadataError::Field => Err("对象元数据字段超过32位编码".into()),
-        MetadataError::SectionSize => Err("COFF元数据节超过32位长度字段".into()),
+    let encoded = unsafe { metadata_encode_bytes(object, rows) };
+    match encoded.preparation.error {
+        MetadataError::None => {}
+        MetadataError::Count => return Err("对象元数据条目数量超过32位字段".into()),
+        MetadataError::Field => return Err("对象元数据字段超过32位编码".into()),
+        MetadataError::SectionSize => return Err("COFF元数据节超过32位长度字段".into()),
         MetadataError::Conflict => {
-            let name = prepared.conflict;
-            // B reports a range in the original definition or import.
+            let name = encoded.preparation.conflict;
             let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.bytes, name.length)) };
-            Err(format!("对象内模块接口冲突 {name}").into())
+            return Err(format!("对象内模块接口冲突 {name}").into());
         }
-        MetadataError::Allocation => Err("COFF对象元数据工作区内存分配失败".into()),
+        MetadataError::Allocation => return Err("COFF对象元数据工作区内存分配失败".into()),
     }
-}
-
-fn with_object_sections<'a>(
-    object: &'a Object,
-    extra: impl Iterator<Item = CoffSectionView>,
-    extra_count: usize,
-    finish: impl FnOnce(CoffOutput<'_>) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
-    with_sections(
-        &object.name, object.sections.len(), extra_count,
-        object.sections.iter().map(|section| CoffSectionView::from_section(section, coff_payload(&section.bytes)))
-            .chain(extra),
-        object.symbols.len(), object.symbols.iter().map(|symbol| BindingDefinition::from(&symbol.definition)),
-        Some(borrow_relocation), None, finish,
-    )
+    let mut sections: Vec<CoffSectionView> = o.sections.iter()
+        .map(|s| CoffSectionView::from_section(s, coff_payload(&s.bytes))).collect();
+    sections.push(CoffSectionView::extra(META, CoffPayload::Borrowed(&encoded.bytes), 0x840));
+    if let Some(bytes) = build {
+        sections.push(CoffSectionView::extra(BUILD, CoffPayload::Borrowed(bytes), 0x840));
+    }
+    if let Some(archive) = archive {
+        sections.push(CoffSectionView::extra(ARCHIVE, CoffPayload::Borrowed(archive.bytes.as_ref()), 0x840));
+    }
+    let definitions: Vec<BindingDefinition> = o.symbols.iter().map(|s| BindingDefinition::from(&s.definition)).collect();
+    encode_flat_coff(&o.name, &mut sections, o.sections.len(), &definitions, None)
 }
 
 pub(crate) fn encode_native(name: &str, source: &[Section], declared: &[Definition]) -> Result<Vec<u8>> {
-    with_sections(
-        name, source.len(), 0,
-        source.iter().map(|section| CoffSectionView::from_section(section, CoffPayload::Borrowed(&section.bytes))),
-        declared.len(), declared.iter().map(BindingDefinition::from),
-        Some(borrow_relocation), None, owned_output,
-    )
+    let mut sections: Vec<CoffSectionView> = source.iter()
+        .map(|s| CoffSectionView::from_section(s, CoffPayload::Borrowed(&s.bytes))).collect();
+    let definitions: Vec<BindingDefinition> = declared.iter().map(BindingDefinition::from).collect();
+    encode_flat_coff(name, &mut sections, source.len(), &definitions, None)
 }
 
 pub(crate) fn encode_native_with_imports<'a>(
     name: &str, source: &'a [Section<SectionData<LinkSectionBytes<'_>>>], declared: &'a [Definition],
     imports: &mut NativeImports<'a>,
 ) -> Result<Vec<u8>> {
-    with_sections(
-        name, source.len(), 0,
-        source.iter().map(|section| CoffSectionView::from_section(section, coff_payload(&section.bytes))),
-        declared.len(), declared.iter().map(BindingDefinition::from),
-        Some(borrow_relocation), Some(imports), owned_output,
-    )
+    let mut sections: Vec<CoffSectionView> = source.iter()
+        .map(|s| CoffSectionView::from_section(s, coff_payload(&s.bytes))).collect();
+    let definitions: Vec<BindingDefinition> = declared.iter().map(BindingDefinition::from).collect();
+    encode_flat_coff(name, &mut sections, source.len(), &definitions, Some(imports))
 }
 
 enum CoffPayload<'a> {
     Borrowed(&'a [u8]),
     ZeroFill(usize),
-    Metadata(&'a MetadataPlan, usize),
 }
 fn coff_payload<Bytes: AsRef<[u8]>>(data: &SectionData<Bytes>) -> CoffPayload<'_> {
     match data {
@@ -657,16 +557,15 @@ fn coff_payload<Bytes: AsRef<[u8]>>(data: &SectionData<Bytes>) -> CoffPayload<'_
 
 impl CoffSectionView {
     fn extra(name: &str, payload: CoffPayload<'_>, flags: u32) -> Self {
-        let (body, byte_length, uninitialized, body_kind) = match payload {
-            CoffPayload::Borrowed(bytes) => (bytes.as_ptr().cast(), bytes.len(), 0, CoffBody::Bytes),
-            CoffPayload::ZeroFill(length) => (std::ptr::null(), length, 1, CoffBody::Bytes),
-            CoffPayload::Metadata(input, length) => (std::ptr::from_ref(input).cast(), length, 0, CoffBody::Metadata),
+        let (body, byte_length, uninitialized) = match payload {
+            CoffPayload::Borrowed(bytes) => (bytes.as_ptr().cast(), bytes.len(), 0),
+            CoffPayload::ZeroFill(length) => (std::ptr::null(), length, 1),
         };
         Self {
             name: name.as_ptr(), name_length: name.len(), byte_length, flags: u64::from(flags),
             relocation_count: 0, uninitialized, offset: 0, relocation_offset: 0,
             relocations: std::ptr::null(), associated: std::ptr::null(), associated_count: 0,
-            owner: 0, symbol: 0, body, body_kind,
+            owner: 0, symbol: 0, body, body_kind: 0,
         }
     }
 
@@ -684,72 +583,39 @@ impl CoffSectionView {
     }
 }
 
-fn with_sections<'a>(
-    name: &str, bound_count: usize, extra_count: usize, sections: impl Iterator<Item = CoffSectionView>,
-    definition_count: usize, definitions: impl Iterator<Item = BindingDefinition>,
-    read_relocation: Option<ReadRelocationView>, imports: Option<&mut NativeImports<'a>>,
-    finish: impl FnOnce(CoffOutput<'_>) -> Result<Vec<u8>>,
+fn encode_flat_coff<'a>(
+    name: &str, sections: &mut [CoffSectionView], bound_count: usize,
+    definitions: &[BindingDefinition], imports: Option<&mut NativeImports<'a>>,
 ) -> Result<Vec<u8>> {
-    let section_count = bound_count + extra_count;
-    encode_coff(
-        name, std::ptr::null_mut(), section_count, bound_count, Some(sections),
-        definition_count, definitions, read_relocation, imports, finish,
-    )
-}
-
-struct CoffContext<S, D, F> {
-    sections: Option<S>,
-    definitions: D,
-    finish: Option<F>,
-    result: Option<Result<Vec<u8>>>,
-}
-
-impl<S, D, F> CoffContext<S, D, F>
-where
-    S: Iterator<Item = CoffSectionView>,
-    D: Iterator<Item = BindingDefinition>,
-    F: FnOnce(CoffOutput<'_>) -> Result<Vec<u8>>,
-{
-    unsafe extern "C" fn section(context: *mut c_void) -> CoffSectionView {
-        unsafe { &mut *context.cast::<Self>() }.sections.as_mut().unwrap().next().unwrap()
-    }
-
-    unsafe extern "C" fn definition(context: *mut c_void) -> BindingDefinition {
-        unsafe { &mut *context.cast::<Self>() }.definitions.next().unwrap()
-    }
-
-    unsafe extern "C" fn consume(context: *mut c_void, plan: CoffOutput<'_>) {
-        // The destination and observers borrow the B plan during this call.
-        let finish = unsafe { &mut *context.cast::<Self>() }.finish.take().unwrap();
-        let result = finish(plan);
-        unsafe { &mut *context.cast::<Self>() }.result = Some(result);
-    }
-}
-
-fn encode_coff<'a, S, D, F>(
-    name: &str, physical: *mut CoffSectionView, section_count: usize, bound_count: usize, sections: Option<S>,
-    definition_count: usize, definitions: D, read_relocation: Option<ReadRelocationView>,
-    imports: Option<&mut NativeImports<'a>>, finish: F,
-) -> Result<Vec<u8>>
-where
-    S: Iterator<Item = CoffSectionView>,
-    D: Iterator<Item = BindingDefinition>,
-    F: FnOnce(CoffOutput<'_>) -> Result<Vec<u8>>,
-{
-    let next_section = sections.as_ref()
-        .map(|_| CoffContext::<S, D, F>::section as unsafe extern "C" fn(*mut c_void) -> CoffSectionView);
-    let mut context = CoffContext { sections, definitions, finish: Some(finish), result: None };
-    let source = CoffSource {
-        name: BindingBytes::new(name.as_bytes()), sections: physical, section_count, bound_count, definition_count,
-        next_section, next_definition: CoffContext::<S, D, F>::definition, read_relocation,
+    let encoded = unsafe {
+        coff_encode_bytes(
+            BindingBytes::new(name.as_bytes()), sections.as_mut_ptr(), sections.len(), bound_count,
+            definitions.as_ptr(), definitions.len(), Some(borrow_relocation),
+            imports.map_or(std::ptr::null_mut(), NativeImports::slot),
+        )
     };
-    let work = CoffWork {
-        context: std::ptr::from_mut(&mut context).cast(),
-        consume: CoffContext::<S, D, F>::consume,
-        imports: imports.map_or(std::ptr::null_mut(), NativeImports::slot),
-    };
-    unsafe { coff_with_output(source, work) }.check()?;
-    context.result.unwrap()
+    encoded.error.check()?;
+    Ok(encoded.bytes.to_vec())
+}
+
+fn with_object_plan<F: FnOnce(*const c_void) -> Result<Vec<u8>>>(object: &Object, finish: F) -> Result<Vec<u8>> {
+    struct State<F> { finish: Option<F>, result: Option<Result<Vec<u8>>> }
+    unsafe extern "C" fn consume<F: FnOnce(*const c_void) -> Result<Vec<u8>>>(ctx: *mut c_void, plan: *const c_void) {
+        let state = unsafe { &mut *ctx.cast::<State<F>>() };
+        state.result = Some((state.finish.take().unwrap())(plan));
+    }
+    let mut sections: Vec<CoffSectionView> = object.sections.iter()
+        .map(|s| CoffSectionView::from_section(s, coff_payload(&s.bytes))).collect();
+    let definitions: Vec<BindingDefinition> = object.symbols.iter().map(|s| BindingDefinition::from(&s.definition)).collect();
+    let mut state = State { finish: Some(finish), result: None };
+    unsafe {
+        coff_with_flat_plan(
+            BindingBytes::new(object.name.as_bytes()), sections.as_mut_ptr(), sections.len(), sections.len(),
+            definitions.as_ptr(), definitions.len(), Some(borrow_relocation),
+            std::ptr::from_mut(&mut state).cast(), consume::<F>,
+        )
+    }.check()?;
+    state.result.unwrap()
 }
 
 impl CoffError {
@@ -767,32 +633,6 @@ impl CoffError {
             CoffError::Allocation => Err("COFF写出工作区内存分配失败".into()),
         }
     }
-}
-
-#[repr(C)]
-struct CoffOutput<'a> {
-    input: CoffInput,
-    layout: CoffLayout,
-    binding: CoffBindingSource,
-    storage: std::marker::PhantomData<&'a [u8]>,
-}
-
-impl CoffOutput<'_> {
-    fn len(&self) -> usize { self.layout.length }
-
-    /// The caller owns this exclusive, non-overlapping range of len() bytes.
-    unsafe fn write(&self, output: *mut u8) {
-        unsafe { coff_write(self, output, METADATA_OBJECT); }
-    }
-}
-
-fn owned_output(plan: CoffOutput<'_>) -> Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(plan.len());
-    unsafe {
-        plan.write(output.as_mut_ptr());
-        output.set_len(plan.len());
-    }
-    Ok(output)
 }
 
 pub(super) fn decode<Bytes: super::ReadSection>(b: &super::ObjectBytes, mode: ReadMode) -> Result<Object<Bytes>> {
@@ -1502,7 +1342,7 @@ pub(super) mod facts {
         if !object.sections.iter().any(|section| section.flags & 0x20 != 0) {
             return state.write(ptr::null());
         }
-        with_object_sections(object, std::iter::empty(), 0, |plan| state.write(ptr::from_ref(&plan).cast()))
+        with_object_plan(object, |plan| state.write(plan))
     }
 }
 

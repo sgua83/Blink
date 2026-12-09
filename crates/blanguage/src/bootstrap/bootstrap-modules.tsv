@@ -54,8 +54,8 @@ l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree
 l	s	archive	bootstrap/archive.b		
 l	s	coff_format	bootstrap/coff_format.b	bindings	
 l	s	coff	bootstrap/coff.b	bindings;coff_format	
-l	s	coff_write	bootstrap/coff_write.b	bindings;coff_format;metadata	
-l	s	metadata	bootstrap/metadata.b		
+l	s	coff_write	bootstrap/coff_write.b	bindings;coff;coff_format;host_file	
+l	s	metadata	bootstrap/metadata.b	host_file;names	
 l	s	bindings	bootstrap/bindings.b	names	
 l	s	metadata_read	bootstrap/metadata_read.b	coff_read	
 l	s	object_read	bootstrap/object_read.b	bindings;coff_read;metadata_read;names;build_digest;text_core;archive;coff;coff_format;coff_write	

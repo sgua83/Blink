@@ -1,7 +1,8 @@
 module bootstrap.coff_write;
 import bootstrap.bindings;
 import bootstrap.coff_format;
-import bootstrap.metadata;
+import bootstrap.coff;
+import bootstrap.host_file;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 length) on cpu from "KERNEL32.dll";
@@ -135,23 +136,72 @@ extern "C" EntryObject write_entry_object(CoffPlan plan) on cpu {
     return EntryObject(bytes,length,0);
 }
 
-extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host) on cpu
-    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name) {
-    write_layout(plan,output);
-    let input=plan.input;
-    u64 i=0u64;
-    while(i<input.section_count){
-        CoffSection section=section_at(input.sections,i);
-        if(section.offset!=0u64){
-            address destination=unsafe_address(address_bits(output)+section.offset);
-            if(section.body_kind==1u64){
-                bootstrap.metadata::encode(unsafe_position<MetadataInput>(section.body),destination,host);
-            }else{
-                write_section_bytes(section,output);
-            }
-        }
-        i+=1u64;
+struct FlatCoffState {
+    address definitions;
+    u64 next_definition;
+    HostBytes output;
+    u32 alloc_failed;
+};
+
+extern "C" BindingDefinition flat_coff_definition(address ctx) on cpu {
+    u64 index=unsafe_position<FlatCoffState>(ctx).next_definition;
+    unsafe_position<FlatCoffState>(ctx).next_definition=index+1u64;
+    return unsafe_position<BindingDefinition>(unsafe_address(
+        address_bits(unsafe_position<FlatCoffState>(ctx).definitions)+index*size_of<BindingDefinition>()));
+}
+
+extern "C" void flat_coff_write(address ctx,CoffPlan plan) on cpu {
+    let length=plan.layout.length;
+    let bytes=HeapAlloc(GetProcessHeap(),0,length);
+    if(bytes==address()){
+        unsafe_position<FlatCoffState>(ctx).alloc_failed=1;
+        return;
     }
+    write_native_sections(plan,bytes);
+    unsafe_position<FlatCoffState>(ctx).output=HostBytes(bytes,length,HostReadError(0,0));
+}
+
+extern "C" CoffEncoded encode_coff_bytes(BindingBytes name,address sections,u64 section_count,u64 bound_count,
+    address definitions,u64 definition_count,cfn<BindingRelocation,address,u64> read_relocation,address imports) on cpu {
+    FlatCoffState state=FlatCoffState(definitions,0u64,HostBytes(address(),0u64,HostReadError(0,0)),0);
+    CoffSource source=CoffSource(name,sections,section_count,bound_count,definition_count,
+        cfn<CoffSection,address>(),c_function(flat_coff_definition),read_relocation);
+    CoffWork work=CoffWork(address_of(state),c_function(flat_coff_write),imports);
+    u32 error=with_output(source,work);
+    if(error!=0){return CoffEncoded(HostBytes(address(),0u64,HostReadError(0,0)),error);}
+    if(state.alloc_failed!=0){return CoffEncoded(HostBytes(address(),0u64,HostReadError(0,0)),9);}
+    return CoffEncoded(state.output,0);
+}
+
+struct FlatPlanState {
+    address definitions;
+    u64 next_definition;
+    address context;
+    cfn<void,address,address> consume;
+};
+
+extern "C" BindingDefinition flat_plan_definition(address ctx) on cpu {
+    u64 index=unsafe_position<FlatPlanState>(ctx).next_definition;
+    unsafe_position<FlatPlanState>(ctx).next_definition=index+1u64;
+    return unsafe_position<BindingDefinition>(unsafe_address(
+        address_bits(unsafe_position<FlatPlanState>(ctx).definitions)+index*size_of<BindingDefinition>()));
+}
+
+extern "C" void flat_plan_consume(address ctx,CoffPlan plan) on cpu {
+    FlatPlanState state=unsafe_position<FlatPlanState>(ctx);
+    if(state.consume!=cfn<void,address,address>()){
+        state.consume(state.context,address_of(plan));
+    }
+}
+
+extern "C" u32 with_flat_coff_plan(BindingBytes name,address sections,u64 section_count,u64 bound_count,
+    address definitions,u64 definition_count,cfn<BindingRelocation,address,u64> read_relocation,
+    address context,cfn<void,address,address> consume) on cpu requires nonzero(consume) {
+    FlatPlanState state=FlatPlanState(definitions,0u64,context,consume);
+    CoffSource source=CoffSource(name,sections,section_count,bound_count,definition_count,
+        cfn<CoffSection,address>(),c_function(flat_plan_definition),read_relocation);
+    CoffWork work=CoffWork(address_of(state),c_function(flat_plan_consume),address());
+    return with_output(source,work);
 }
 
 extern "C" void host_headers(address output, u64 sections, u64 symbols, u64 cache_end, u64 cache_length) on cpu {
