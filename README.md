@@ -203,7 +203,7 @@ B 以数据、函数、模块和执行域组织程序，不采用面向对象。
 
 ### 想研究编译器或从源码构建？
 
-先安装稳定 Blink 种子，再按[主线构建指南](Open/Docs/GettingStarted.md#从-main-构建研发工具)构建研发工具。默认构建直接消费 `%ProgramFiles%/Blink` 中的稳定输入；已发布版本见[Releases](https://github.com/sgua83/Blink/releases)。
+先安装稳定 Blink 种子，再按[主线构建指南](Open/Docs/GettingStarted.md#从-main-构建研发工具)构建研发工具。B 引导入口默认使用 `%ProgramFiles%/Blink` 中的稳定输入；已发布版本见[Releases](https://github.com/sgua83/Blink/releases)。
 
 <a id="feedback"></a>
 <a id="反馈与技术交流"></a>

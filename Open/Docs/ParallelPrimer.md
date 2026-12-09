@@ -17,6 +17,7 @@
 如需复测，先按[原书附录 A.5](../../sample/并行编程的艺术.md)构建额外的性能对照工具；普通工作区构建不生成 `bperf.exe`：
 
 ```powershell
+./crates/blanguage/BuildNative.ps1
 cargo build --release --manifest-path sample/performance/Cargo.toml --target-dir target
 ```
 

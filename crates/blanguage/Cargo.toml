@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 autobins = false
 license = "MIT"
-build = "build.rs"
+build = "build-sdk.rs"
 
 [lib]
 path = "src/lib.rs"
@@ -13,9 +13,6 @@ path = "src/lib.rs"
 [dependencies]
 iced-x86 = { version = "1.21", optional = true, default-features = false, features = ["std", "decoder", "instr_info"] }
 
-
-[build-dependencies]
-jobserver = "0.1.35"
 
 [features]
 default = ["compiler"]

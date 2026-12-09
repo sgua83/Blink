@@ -67,26 +67,28 @@ const u32 DETACHED_PROCESS = 0x00000008;
 const u32 GENERIC_READ = 0x80000000;
 const u32 OPEN_EXISTING = 3;
 
-struct HostPipe { handle read_end; handle write_end; u32 status; };
-
-HostPipe host_pipe() on cpu {
+extern "C" HostPipe create_uninherited_host_pipe() on cpu {
     handle read_end = handle();
     handle write_end = handle();
     if (CreatePipe(read_end, write_end, address(), 0) == i32(0)) {
         return HostPipe(handle(), handle(), GetLastError());
     }
-    if (SetHandleInformation(write_end, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == i32(0)) {
-        u32 status = GetLastError();
-        CloseHandle(read_end);
-        CloseHandle(write_end);
-        return HostPipe(handle(), handle(), status);
-    }
     return HostPipe(read_end, write_end, 0);
 }
 
-struct HostChild { handle process; u32 status; };
+HostPipe host_pipe() on cpu {
+    let pipe = create_uninherited_host_pipe();
+    if (pipe.status != 0) { return pipe; }
+    if (SetHandleInformation(pipe.write_end, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == i32(0)) {
+        u32 status = GetLastError();
+        CloseHandle(pipe.read_end);
+        CloseHandle(pipe.write_end);
+        return HostPipe(handle(), handle(), status);
+    }
+    return pipe;
+}
 
-HostChild create_host_child(address executable,address command_line,u32 flags,
+HostChild create_host_child(address executable,address command_line,address directory,u32 flags,
     read array<handle,3> stdio) on cpu {
     usize size = 0u64;
     InitializeProcThreadAttributeList(address(), 1, 0, size);
@@ -115,7 +117,7 @@ HostChild create_host_child(address executable,address command_line,u32 flags,
         StartupInfoEx extended = StartupInfoEx(startup, attributes);
         ProcessInformation info;
         if (blink.windows.process_extended::CreateProcessW(executable, command_line, address(), address(),
-                i32(1), EXTENDED_STARTUPINFO_PRESENT | flags, address(), address(),
+                i32(1), EXTENDED_STARTUPINFO_PRESENT | flags, address(), directory,
                 extended, info) == i32(0)) {
             child.status = GetLastError();
         } else {
@@ -201,36 +203,64 @@ address host_command_line(address executable, usize units, address arguments, us
     return data;
 }
 
-HostChild start_host_child(UnitSpan executable, UnitSpan arguments, u32 flags,
-    handle stdout, handle stderr) on cpu {
+HostChild start_host_streams(UnitSpan executable, UnitSpan arguments, address directory,u32 flags,
+    read array<handle,3> stdio) on cpu {
     let path = native_path(executable.data, executable.length, true);
     if (path.status != 0) { return HostChild(handle(), path.status); }
 
-    let name = array<u16,4>(u16(78), u16(85), u16(76), u16(0)); // NUL
-    handle stdin = CreateFileW(address_of(name[0]), GENERIC_READ, 7, address(), OPEN_EXISTING, 0, handle());
-    HostChild child = HostChild(handle(), 0);
-    if (stdin == INVALID_HANDLE_VALUE) {
-        child.status = GetLastError();
-    } else {
-        if (SetHandleInformation(stdin, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == i32(0)) {
-            child.status = GetLastError();
-        } else {
-            let stdio = array<handle,3>(stdin, stdout, stderr);
-            address command_line = host_command_line(executable.data, executable.length, arguments.data, arguments.length);
-            if (command_line == address()) {
-                child.status = u32(ERROR_NOT_ENOUGH_MEMORY);
-            } else {
-                child = create_host_child(path.name, command_line, flags, stdio);
-                release_host_wide(command_line);
-            }
-        }
-        CloseHandle(stdin);
+    address command_line = host_command_line(executable.data, executable.length, arguments.data, arguments.length);
+    HostChild child=HostChild(handle(),u32(ERROR_NOT_ENOUGH_MEMORY));
+    if (command_line != address()) {
+        child=create_host_child(path.name,command_line,directory,flags,stdio);
+        release_host_wide(command_line);
     }
     release_native_path(path);
     return child;
 }
 
-struct HostProcessExit { u32 exit_code; u32 status; };
+HostChild start_host_child(UnitSpan executable, UnitSpan arguments, u32 flags,
+    handle stdout, handle stderr) on cpu {
+    let name = array<u16,4>(u16(78), u16(85), u16(76), u16(0)); // NUL
+    handle stdin = CreateFileW(address_of(name[0]), GENERIC_READ, 7, address(), OPEN_EXISTING, 0, handle());
+    if (stdin == INVALID_HANDLE_VALUE) { return HostChild(handle(),GetLastError()); }
+
+    HostChild child = HostChild(handle(), 0);
+    if (SetHandleInformation(stdin, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == i32(0)) {
+        child.status = GetLastError();
+    } else {
+        let stdio = array<handle,3>(stdin, stdout, stderr);
+        child=start_host_streams(executable,arguments,address(),flags,stdio);
+    }
+    CloseHandle(stdin);
+    return child;
+}
+
+extern "C" i32 DuplicateHandle(handle source_process, handle source, handle target_process,
+    write handle duplicate, u32 access, i32 inheritable, u32 options) on cpu
+    ensures initialized(duplicate,returned!=0) from "KERNEL32.dll";
+
+extern "C" HostChild start_attached_host_process(UnitSpan executable, UnitSpan arguments,
+    UnitSpan directory, handle input) on cpu {
+    let process=GetCurrentProcess();
+    let streams=array<handle,3>(input,GetStdHandle(STD_OUTPUT_HANDLE),GetStdHandle(STD_ERROR_HANDLE));
+    array<handle,3> duplicates=array<handle,3>(handle());
+    u32 count=0;
+    HostChild child=HostChild(handle(),0);
+    for(index in 0..3){
+        handle duplicate;
+        if(DuplicateHandle(process,streams[index],process,duplicate,0,i32(1),2)==0){
+            child.status=GetLastError();
+            break;
+        }
+        duplicates[index]=duplicate;
+        count+=1;
+    }
+    if(child.status==0){
+        child=start_host_streams(executable,arguments,directory.data,0,duplicates);
+    }
+    for(index in 0..3){ if(index<count){CloseHandle(duplicates[index]);} }
+    return child;
+}
 
 struct HostReadWork { handle pipe; HostBytes bytes; };
 
@@ -289,7 +319,7 @@ extern "C" HostProcessOutput capture_host_process(address executable, usize unit
     return HostProcessOutput(output,work.bytes,result.exit_code,result.status);
 }
 
-HostProcessExit finish_host_child(handle process) on cpu {
+extern "C" HostProcessExit finish_host_child(handle process) on cpu {
     u32 exit_code=0;u32 status=0;
     if(WaitForSingleObject(process,INFINITE)!=0){status=GetLastError();}
     else {u32 code;if(GetExitCodeProcess(process,code)!=i32(0)){exit_code=code;}else{status=GetLastError();}}

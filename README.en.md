@@ -201,7 +201,7 @@ Complete books are currently primarily in Chinese. The four books and their PDFs
 
 ### Want to study or build the compiler?
 
-Install a stable Blink seed first, then follow the [main build guide](Open/Docs/GettingStarted.en.md#build-development-tools-from-main). The default build consumes stable inputs in `%ProgramFiles%/Blink`. Published versions are available in [Releases](https://github.com/sgua83/Blink/releases).
+Install a stable Blink seed first, then follow the [main build guide](Open/Docs/GettingStarted.en.md#build-development-tools-from-main). The Blink bootstrap tool uses the stable SDK in `%ProgramFiles%/Blink`. Published versions are available in [Releases](https://github.com/sgua83/Blink/releases).
 
 <a id="feedback"></a>
 <a id="feedback-and-technical-discussion"></a>

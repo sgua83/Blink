@@ -17,6 +17,7 @@ The examples use the current language rules and formal Release tools. Historical
 To reproduce them, build the additional measurement program as described in [Appendix A.5](../../sample/并行编程的艺术.md). A normal workspace build does not produce `bperf.exe`:
 
 ```powershell
+./crates/blanguage/BuildNative.ps1
 cargo build --release --manifest-path sample/performance/Cargo.toml --target-dir target
 ```
 

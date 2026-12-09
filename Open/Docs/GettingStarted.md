@@ -191,6 +191,7 @@ blink gpu.obj -o gpu.exe
 ```powershell
 git clone https://github.com/sgua83/Blink.git Blink-main
 Set-Location Blink-main
+./crates/blanguage/BuildNative.ps1
 cargo build --workspace --release
 ```
 

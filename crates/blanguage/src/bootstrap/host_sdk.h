@@ -27,4 +27,13 @@ extern "C" HostProcessOutput run_host_process(address executable, usize units,
 extern "C" HostProcessOutput capture_host_process(address executable, usize units,
     address arguments, usize argument_units, u32 flags) on cpu;
 
+struct HostPipe { handle read_end; handle write_end; u32 status; };
+struct HostChild { handle process; u32 status; };
+struct HostProcessExit { u32 exit_code; u32 status; };
+
+extern "C" HostPipe create_uninherited_host_pipe() on cpu;
+// The input remains owned by the caller. The child receives only the duplicated standard streams.
+extern "C" HostChild start_attached_host_process(UnitSpan executable, UnitSpan arguments, UnitSpan directory, handle input) on cpu;
+extern "C" HostProcessExit finish_host_child(handle process) on cpu;
+
 extern "C" UnitSpan join_tool_path(UnitSpan base,UnitSpan tail) on cpu;

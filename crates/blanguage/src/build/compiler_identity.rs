@@ -16,7 +16,6 @@ pub fn emit(mut identity: Identity) -> Result<(), Box<dyn std::error::Error>> {
     let mut files = Vec::new();
     sources(Path::new("src"), &mut files)?;
     files.extend([
-        "build.rs".into(),
         "build-sdk.rs".into(),
         "Cargo.toml".into(),
         "../../Cargo.toml".into(),
