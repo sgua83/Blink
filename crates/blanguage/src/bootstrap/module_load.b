@@ -265,7 +265,7 @@ bool load_declarations(LoadInput input,NameBytes module_name,Slice declarations,
 }
 
 ModuleResult load_opened(ModuleFrame frame,ModuleLoadHost host) on cpu
-    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.open) requires nonzero(host.close)
     requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report) {
     NameBytes empty=NameBytes(address(),0u64);
@@ -303,14 +303,17 @@ ModuleResult load_opened(ModuleFrame frame,ModuleLoadHost host) on cpu
 }
 
 extern "C" ModuleResult load(ModuleLoadHost host,ModuleRequest request,NameBytes name) on cpu
-    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.open) requires nonzero(host.close)
     requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report) {
     address compiled=address();
     if(request!=ModuleRequest::Entry){
         let present=find(host.catalogs.modules,name);
         if(present!=address()){return ModuleResult(1,entry(present).name);}
-        compiled=host.compiled(host.context,name);
+        if (host.catalogs.providers != address()) {
+            let node = find(host.catalogs.providers, name);
+            if (node != address()) { compiled = entry(node).value; }
+        }
         if(request==ModuleRequest::Export&&compiled==address()){return ModuleResult(1,name);}
     }
     let frame=host.open(host.context,name,request,compiled);
@@ -562,7 +565,7 @@ extern "C" void close_export_walk(ExportWalk walk) on cpu {
 }
 
 extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoadHost host) on cpu
-    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.open) requires nonzero(host.close)
     requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report) {
     ExportWalk walk=export_walk(storage,arguments);
@@ -578,7 +581,7 @@ extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoa
 
 extern "C" u32 load_captured_modules(address owners,u64 count,cfn<NameBytes,address,u64> name,ModuleLoadHost host) on cpu
     requires nonzero(name)
-    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.open) requires nonzero(host.close)
     requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report) {
     u64 index=0u64;

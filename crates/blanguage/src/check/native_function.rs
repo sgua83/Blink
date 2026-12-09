@@ -5006,7 +5006,7 @@ pub(crate) async fn bind_module_instances(
                 })?;
             let definition = &world.functions[&key];
             let imports = crate::names::Imports::owned(definition.imports.iter()
-                .chain(imported.into_iter().flat_map(|input| input.modules.keys()).map(String::as_str)));
+                .chain(imported.into_iter().flat_map(|input| input.keys())));
             let bindings = Arc::new(crate::generics::Bindings::default());
             let arguments = match arguments.as_ref() {
                 Some(arguments) => Some(unsafe { world.call(bindings.arguments(world, arguments,
@@ -5071,7 +5071,7 @@ pub(crate) async fn compile_module(
     requests: crate::ExportRequests<'_>,
     imported: Option<&crate::module::Imports>,
     interface: crate::module::ModuleInterface,
-) -> Result<(crate::module::ContractBuild, crate::module::ModuleBody)> {
+) -> Result<(crate::module::ContractBuild, crate::module::ModuleCodeBuild)> {
     let requested = requests.map(|request| request.map(std::borrow::Cow::into_owned)).collect::<Vec<_>>();
     let mut bindings = module_bindings(&world.declarations, entry, requested.len()).into_iter();
     let views = unsafe { world.call(prepare_module_views(world, async || {
@@ -5153,7 +5153,7 @@ pub(crate) async fn finish_module_views(
     entry: &str,
     interface: crate::module::ModuleInterface,
     views: ModuleViews,
-) -> Result<(crate::module::ContractBuild, crate::module::ModuleBody)> {
+) -> Result<(crate::module::ContractBuild, crate::module::ModuleCodeBuild)> {
     let ModuleViews { units, signatures, resources, programs, roots, jobs, diagnostics, .. } = views;
     let mut module = Module { units, signatures, resources, programs, interrupted_units: None };
     for index in diagnostics {
@@ -5166,13 +5166,13 @@ pub(crate) async fn finish_module_views(
     let contract = crate::module::ContractBuild::new(
         entry.into(), interface, finalized.imports, finalized.module_exports,
     );
-    let body = crate::module::ModuleBody {
-        functions: finalized.functions,
+    let body = crate::module::ModuleCodeBuild {
+        functions: finalized.functions.into_iter().map(std::cell::UnsafeCell::new).collect(),
         resources: finalized.resources,
         unframed: finalized.unframed,
         framed: finalized.framed,
         fallible: finalized.fallible,
-        ranges: finalized.ranges,
+        ranges: finalized.ranges.into_iter().map(std::cell::UnsafeCell::new).collect(),
         declarations: world.declarations.clone(),
     };
     Ok((contract, body))

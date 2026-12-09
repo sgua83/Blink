@@ -7,6 +7,8 @@ struct Insertion { address replaced; u32 success; };
 struct Resolution { NameBytes name; u64 count; address declaration; };
 
 extern "C" Insertion insert(address catalog, NameBytes name, address value) on cpu;
+enum UniqueInsertion:u32 { AllocationFailed=0; Added=1; Duplicate=2; };
+extern "C" UniqueInsertion insert_unique(address catalog, NameBytes name, address value) on cpu;
 address find_qualified(address catalog,NameBytes prefix,NameBytes name) on cpu;
 extern "C" address find(address catalog, NameBytes name) on cpu;
 extern "C" Entry entry(address node) on cpu;

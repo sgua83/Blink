@@ -29,7 +29,17 @@ pub(crate) use frontend::declarations as names;
 #[cfg(feature = "linker")]
 pub mod linker;
 #[cfg(feature = "compiler")]
-pub mod module;
+pub mod module {
+    //! Compiled module interfaces and the native module compiler.
+    pub use crate::build::{Module, compile_native_module as compile};
+    pub use crate::object::CompiledInterface;
+    pub(crate) use crate::{check::ContractBuild, codec, object::Requirement};
+    pub(crate) use crate::build::{ModuleCode, ModuleCodeBuild, ModuleContract};
+    pub(crate) use crate::frontend::declarations::{
+        CompiledProviders as Imports, ContractDefinitions, ContractSlot, ContractTable, Imported,
+        ModuleInterface, PublishedContracts, domain_symbol,
+    };
+}
 pub mod native;
 #[cfg(feature = "linker")]
 pub mod object;

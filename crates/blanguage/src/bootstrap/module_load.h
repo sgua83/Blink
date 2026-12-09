@@ -33,11 +33,10 @@ extern "C" void release_function_declarations(address pairs) on cpu;
 struct ImportSources { SignatureNode interface; SignatureNode implementation; u32 has_implementation; };
 extern "C" NameRows collect_module_imports(read ImportSources sources,u32 ordered) on cpu;
 struct ModuleResult { u32 success; NameBytes name; };
-struct LoadCatalogs { address modules; address records; address functions; address type_sets; };
+struct LoadCatalogs { address modules; address records; address functions; address type_sets; address providers; };
 struct ModuleLoadHost {
     address context;
     LoadCatalogs catalogs;
-    cfn<address,address,NameBytes> compiled;
     cfn<ModuleFrame,address,NameBytes,ModuleRequest,address> open;
     cfn<void,address> close;
     cfn<void,address,address> enter;
@@ -47,7 +46,7 @@ struct ModuleLoadHost {
 };
 
 extern "C" ModuleResult load(ModuleLoadHost host,ModuleRequest request,NameBytes name) on cpu
-    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.open) requires nonzero(host.close)
     requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report);
 
@@ -135,11 +134,11 @@ extern "C" ExportWalk export_walk(StorageView storage,Slice arguments) on cpu;
 extern "C" NameBytes next_export_owner(inout ExportWalk walk) on cpu;
 extern "C" void close_export_walk(ExportWalk walk) on cpu;
 extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoadHost host) on cpu
-    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.open) requires nonzero(host.close)
     requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report);
 extern "C" u32 load_captured_modules(address owners,u64 count,cfn<NameBytes,address,u64> name,ModuleLoadHost host) on cpu
     requires nonzero(name)
-    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.open) requires nonzero(host.close)
     requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report);

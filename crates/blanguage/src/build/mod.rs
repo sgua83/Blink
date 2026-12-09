@@ -1,7 +1,11 @@
 //! 正式入口构建：复用实际源码与公开合同编译，原链接器消费当前模块代码。
 mod object {
     //! 正式COFF对象的构建输入与最终产物复用；链接端不参与。
-    use std::sync::Arc;
+    use crate::{
+        application::{Resources, Unit as NativeUnit, UnitKind as NativeUnitKind}, codec,
+        ir::FunctionBody, module::{ContractDefinitions, ModuleInterface, Requirement},
+    };
+    use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, sync::Arc};
     use super::{ArtifactPublication, Result, identity, produce, publish};
     use crate::{module::{CompiledInterface, Imports}, object::Object, source_path};
     use std::{cell::{RefCell, UnsafeCell}, io::Error, path::{Path, PathBuf}, sync::OnceLock};
@@ -107,7 +111,7 @@ mod object {
                 source: crate::ast::Source { path: path.to_path_buf(), text: "".into() },
                 span: crate::ast::Span::default(), code: "B270", message: value.to_string(),
             })?;
-        let imported = (!imports.modules.is_empty()).then_some(&imports);
+        let imported = (!imports.is_empty()).then_some(&imports);
         let requests = match kind { ObjectKind::Module(requests) => requests, _ => &[] };
         let used = std::cell::RefCell::default();
         let (declarations, module, requests) = crate::frontend::read_declarations(
@@ -168,7 +172,7 @@ mod object {
     ) -> Result<ModulePreparation> {
         let source = module_source(worker, input, instances, interface)?;
         let input = &source.input;
-        let imported = (!input.imports.modules.is_empty()).then_some(&input.imports);
+        let imported = (!input.imports.is_empty()).then_some(&input.imports);
         let (reused, _) = produce(
             input.replace_existing, (),
             |_| reuse_object(&input.artifact, &source.identity, &input.declarations, imported)
@@ -240,22 +244,22 @@ mod object {
             self,
             worker: &crate::compiler::Worker,
             build: impl FnOnce(&crate::World, &str, crate::frontend::ExportRequests<'_>, Option<&Imports>, crate::module::ModuleInterface)
-                -> crate::ast::Result<(crate::module::ContractBuild, crate::module::ModuleBody)>,
+                -> crate::ast::Result<(crate::module::ContractBuild, crate::module::ModuleCodeBuild)>,
         ) -> Result<ModuleEmission> {
             let Self { input, identity: source, interface } = self;
             let DeclaredObject { module, declarations, requested, imports, used, artifact, replace_existing, .. } = input;
-            let imported = (!imports.modules.is_empty()).then_some(&imports);
+            let imported = (!imports.is_empty()).then_some(&imports);
             let mut world = crate::World::new(declarations, worker.clone());
             world.build_declarations = Some(used);
             let interface = interface.unwrap_or_else(|| crate::module::ModuleInterface::declared(&world.declarations, &module));
             let requests = crate::frontend::ExportRequests::Owned(requested.into_iter());
-            let (contract, body) = build(&world, &module, requests, imported, interface)?;
+            let (contract, code) = build(&world, &module, requests, imported, interface)?;
             let direct = world.build_declarations.as_ref().unwrap().borrow();
             let declarations = super::used_declarations(&world, &direct);
             let imports = identity::references(&world.declarations, imported,
                 contract.contract.definitions.imports.keys(), declarations.iter());
             let manifest = identity::encode(&source, &imports, None, &declarations);
-            Ok(ModuleEmission { contracts: contract, code: body.into_build(), manifest, artifact, replace_existing })
+            Ok(ModuleEmission { contracts: contract, code, manifest, artifact, replace_existing })
         }
     }
 
@@ -288,7 +292,7 @@ mod object {
                     }
                 }
                 crate::check::ModuleBinding::Requested(_) => {
-                    let imported = (!input.imports.modules.is_empty()).then_some(&input.imports);
+                    let imported = (!input.imports.is_empty()).then_some(&input.imports);
                     unsafe { world.run(crate::check::bind_module_instances(
                         &world, &input.module, imported, &input.requested, *binding,
                     )) }
@@ -362,7 +366,7 @@ mod object {
             },
         };
         let DeclaredObject { module, declarations, imports, used, path, root, artifact, replace_existing, .. } = source;
-        let imported = (!imports.modules.is_empty()).then_some(&imports);
+        let imported = (!imports.is_empty()).then_some(&imports);
         let mut world = crate::World::new(declarations, worker.clone());
         world.build_declarations = Some(used);
         let definitions = &world.declarations;
@@ -395,6 +399,121 @@ mod object {
             },
         )?;
         Ok(object)
+    }
+
+    pub struct Module {
+        pub(crate) compiler: crate::Compiler,
+        pub(crate) contract: ModuleContract,
+        pub(crate) code: ModuleCode,
+    }
+    pub(crate) struct ModuleContract {
+        pub(crate) name: String,
+        pub(crate) header: Arc<str>,
+        pub(crate) requirements: Arc<BTreeMap<String, Requirement>>,
+        pub(crate) definitions: Arc<ContractDefinitions>,
+    }
+
+    pub(crate) struct ModuleCodeBuild {
+        pub(crate) functions: Vec<UnsafeCell<FunctionBody>>,
+        pub(crate) ranges: Vec<UnsafeCell<crate::check::ModuleRange>>,
+        pub(crate) resources: Resources,
+        pub(crate) unframed: BTreeSet<String>,
+        pub(crate) framed: BTreeSet<String>,
+        pub(crate) fallible: BTreeSet<String>,
+        pub(crate) declarations: Arc<crate::Declarations>,
+    }
+
+    // Every lowering job has an exclusive code slot. The object sees them after they finish.
+    unsafe impl Sync for ModuleCodeBuild {}
+
+    impl ModuleCodeBuild {
+        pub(crate) fn len(&self) -> usize { self.functions.len() + self.ranges.len() }
+
+        pub(crate) fn prepare(&self, worker: &crate::compiler::Worker, path: &Path) -> crate::ast::Result<()> {
+            crate::parallel::try_map(worker, 0..self.len(), Clone::clone, |worker, index| unsafe { self.lower(worker, index) })
+                .map_err(|error| match error {
+                    crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(path, error),
+                    crate::parallel::Error::Work(error) => error,
+                })?;
+            Ok(())
+        }
+    }
+
+    pub(crate) struct ModuleCode {
+        pub(crate) functions: Vec<FunctionBody>,
+        pub(crate) resources: Option<Resources>,
+    }
+
+    impl ModuleContract {
+        pub(crate) fn emit(&self, code: &ModuleCode, worker: &crate::compiler::Worker) -> codec::Result<Object> {
+            NativeUnit {
+                name: &self.name,
+                kind: NativeUnitKind::Module {
+                    interface: &self.header, requirements: &self.requirements, exports: &self.definitions.exports,
+                },
+                functions: &code.functions,
+                imports: Cow::Owned(self.definitions.imports.iter()
+                    .map(|(name, contract)| (name.to_owned(), contract.get().unwrap().clone())).collect()),
+                resources: code.resources.as_ref(),
+            }.compile(worker)
+        }
+    }
+
+    impl Module {
+        pub fn name(&self) -> &str {
+            &self.contract.name
+        }
+        pub fn compile(&self) -> codec::Result<Object> {
+            self.compiler.execute(|worker| self.contract.emit(&self.code, worker).map_err(|error| error.to_string()))
+                .map_err(|error| std::io::Error::other(error.to_string()).into())
+        }
+    }
+    /// 编译一个普通原生模块；dependencies 是实际已编译模块，instances 选择开放泛型的具体导出。
+    pub fn compile(
+        path: &Path,
+        module_root: &Path,
+        dependencies: &[Object],
+        instances: &[String],
+    ) -> crate::ast::Result<Module> {
+        let compiler = crate::Compiler::available().map_err(|error| crate::compiler::diagnostic(path, error))?;
+        compiler.compile_native_module(path, module_root, dependencies, instances)
+    }
+    impl crate::Compiler {
+        pub fn compile_native_module(
+            &self, path: &Path, module_root: &Path, dependencies: &[Object], instances: &[String],
+        ) -> crate::ast::Result<Module> {
+            self.compile_native_module_importing(path, module_root, instances, || Imports::new(dependencies))
+        }
+
+        /// Compiles a native module against the declared interfaces of compiled providers.
+        pub fn compile_native_module_with_interfaces(
+            &self, path: &Path, module_root: &Path, interfaces: Vec<CompiledInterface>, instances: &[String],
+        ) -> crate::ast::Result<Module> {
+            self.compile_native_module_importing(path, module_root, instances, || Imports::interfaces(interfaces))
+        }
+
+        fn compile_native_module_importing(
+            &self, path: &Path, module_root: &Path, instances: &[String],
+            load: impl FnOnce() -> codec::Result<Imports> + Send,
+        ) -> crate::ast::Result<Module> {
+            self.ast(path, |worker| {
+                let imports = load().map_err(|error| crate::ast::Diagnostic {
+                    source: crate::ast::Source { path: path.into(), text: "".into() },
+                    span: crate::ast::Span::default(), code: "B270", message: error.to_string(),
+                })?;
+                let imported = (!imports.is_empty()).then_some(&imports);
+                let (world, entry, requests) = crate::read_world(path, module_root, imported, instances, worker, None, None)?;
+                let interface = ModuleInterface::declared(&world.declarations, &entry);
+                let (contract, code) = unsafe {
+                    world.run(crate::check::compile_native_module(&world, &entry, requests, imported, interface))
+                }?;
+                drop(world);
+                contract.finish(worker).map_err(|error| crate::compiler::diagnostic(path, error))?;
+                    code.prepare(worker, path)?;
+                let code = code.assemble();
+                Ok(Module { compiler: worker.compiler().clone(), contract: contract.contract, code })
+            })
+        }
     }
 }
 mod identity {
@@ -575,7 +694,7 @@ mod identity {
     unsafe extern "C" fn reference_requirement(context: *const c_void, provider: ByteField, name: ByteField) -> u32 {
         let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
         let (provider, name) = unsafe { (reference_text(&provider), reference_text(&name)) };
-        source.imported.and_then(|imports| imports.modules.get(provider))
+        source.imported.and_then(|imports| imports.get(provider))
             .and_then(|module| module.interface.requirements.get(name))
             .map_or(0, |requirement| *requirement as u32 + 1)
     }
@@ -620,7 +739,7 @@ mod identity {
     unsafe extern "C" fn reference_contract(context: *const c_void, provider: ByteField, name: ByteField) -> ByteField {
         let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
         let (provider, name) = unsafe { (reference_text(&provider), reference_text(&name)) };
-        source.imported.and_then(|imports| imports.modules.get(provider))
+        source.imported.and_then(|imports| imports.get(provider))
             .and_then(|module| module.definitions.get(name))
             .map_or(ABSENT, |bytes| bytes.as_slice().into())
     }
@@ -1873,6 +1992,8 @@ pub use code_observation::{code_facts, image_code_facts, source_facts, image_sou
 pub(crate) use inputs::Inputs;
 pub use identity::{Declaration, Inputs as InputFacts, Selection, SourceInput, SourceInputs};
 pub use object::{ObjectCompilation, ObjectKind, compile_object};
+pub use object::{Module, compile as compile_native_module};
+pub(crate) use object::{ModuleCode, ModuleCodeBuild, ModuleContract};
 use crate::{file_bytes::{ArtifactPublication, FileBytes}, native::ModuleLink};
 use crate::resource::{BuildImageStatus, ByteField, decode_build_image as decode};
 use crate::{Compiler, ExecutableProgram, TemplateProgram, ast::Target, object::Object, resource, source_path};
@@ -2590,7 +2711,7 @@ struct Prepared<'a> {
 struct GraphRequests<'a, 'source> {
     units: &'a [Unit<'source>],
     library: Option<&'source Path>,
-    interfaces: &'source [(&'source str, &'source crate::module::Imported)],
+    interfaces: Option<&'source crate::module::Imports>,
 }
 
 enum GraphProvider<'source> {
@@ -2658,10 +2779,9 @@ struct GraphSource<'object> {
 unsafe extern "C" fn graph_row(units: *const c_void, index: usize) -> GraphRow {
     let requests = unsafe { &*units.cast::<GraphRequests<'_, '_>>() };
     let unit = &requests.units[index];
-    let (dependencies, count) = if requests.interfaces.is_empty() {
-        (unit.dependencies.as_ptr().cast(), unit.dependencies.len())
-    } else {
-        (requests.interfaces.as_ptr().cast(), requests.interfaces.len())
+    let (dependencies, count) = match requests.interfaces {
+        Some(interfaces) => (ptr::from_ref(interfaces).cast(), interfaces.len()),
+        None => (unit.dependencies.as_ptr().cast(), unit.dependencies.len()),
     };
     GraphRow {
         dependencies,
@@ -2750,18 +2870,21 @@ impl<'object> GraphPlan<'object> {
         }
     }
 
-    fn provider(&self, id: usize, interfaces: &[(&'object str, &'object crate::module::Imported)]) -> GraphProvider<'object> {
+    fn provider(&self, id: usize, interfaces: Option<&'object crate::module::Imports>) -> GraphProvider<'object> {
         if id < self.units {
             return GraphProvider::Unit(id);
         }
         let external = self.ids()[id - self.units];
-        if interfaces.is_empty() {
-            let object = ptr::with_exposed_provenance::<Object>(external);
-            // The plan retains only the borrowed identities supplied by graph_edge.
-            GraphProvider::Object(unsafe { &*object })
-        } else {
-            let (name, provider) = interfaces[external];
-            GraphProvider::Interface(name, provider)
+        match interfaces {
+            Some(interfaces) => {
+                // The graph's external index is in the original published catalog.
+                let (name, provider) = unsafe { interfaces.ordered(external as u64) };
+                GraphProvider::Interface(name, provider)
+            }
+            None => {
+                let object = ptr::with_exposed_provenance::<Object>(external);
+                GraphProvider::Object(unsafe { &*object })
+            }
         }
     }
 
@@ -2926,7 +3049,7 @@ struct GraphExecution<'graph, 'source> {
     compiler: &'graph Compiler,
     prepared: &'graph [Prepared<'source>],
     inputs: &'graph [Inputs],
-    interfaces: &'source [(&'source str, &'source crate::module::Imported)],
+    interfaces: Option<&'source crate::module::Imports>,
     plan: GraphPlan<'source>,
     semaphore: *mut c_void,
     device_views: std::sync::Mutex<std::collections::BTreeMap<
@@ -2993,24 +3116,24 @@ impl Published {
         }
     }
 
-    fn import_into(&self, index: usize, imports: &mut crate::module::Imports) -> crate::codec::Result<()> {
+    fn import_into(&self, index: usize, imports: &mut crate::frontend::declarations::Directory<crate::module::Imported>) -> crate::codec::Result<()> {
         match self.get(index) {
-            GraphValue::Declared(value) => imports.insert_provider(value.name.clone(), value.provider.clone()),
+            GraphValue::Declared(value) => imports.insert_provider(&value.name, value.provider.clone()),
             GraphValue::Output(Output::Object(value)) => imports.object(&value.object),
             _ => unreachable!(),
         }
     }
 
     fn imports(&self, graph: &GraphExecution<'_, '_>, unit: usize) -> crate::codec::Result<crate::module::Imports> {
-        let mut imports = crate::module::Imports::default();
+        let mut imports = crate::frontend::declarations::Directory::default();
         for provider in graph.dependencies(unit) {
             match provider {
                 GraphProvider::Unit(id) => self.import_into(graph.plan.interface(id), &mut imports)?,
                 GraphProvider::Object(value) => imports.object(value)?,
-                GraphProvider::Interface(name, value) => imports.insert_provider(name.to_owned(), value.clone())?,
+                GraphProvider::Interface(name, value) => imports.insert_provider(name, value.clone())?,
             }
         }
-        Ok(imports)
+        Ok(imports.publish())
     }
 
     fn module(&self, slot: usize) -> &DeclaredModule {
@@ -3388,7 +3511,7 @@ pub(super) struct ProviderBindings<'graph, 'source> {
     names: ProviderNames,
     plan: &'graph GraphPlan<'source>,
     prepared: &'graph [Prepared<'source>],
-    interfaces: &'source [(&'source str, &'source crate::module::Imported)],
+    interfaces: Option<&'source crate::module::Imports>,
 }
 
 impl ProviderBindings<'_, '_> {
@@ -3485,13 +3608,13 @@ pub fn compile_graph(units: &[Unit<'_>]) -> Result<Vec<Output>> {
 
 impl Compiler {
     pub fn build_graph(&self, units: &[Unit<'_>]) -> Result<Vec<Output>> {
-        let outputs = self.build_graph_requests(GraphRequests { units, library: None, interfaces: &[] })?;
+        let outputs = self.build_graph_requests(GraphRequests { units, library: None, interfaces: None })?;
         Ok(outputs.into_iter().map(GraphValue::into_output).collect())
     }
 
     #[doc(hidden)]
     pub fn build_bootstrap(&self, units: &[Unit<'_>], library: &Path) -> Result<()> {
-        self.build_graph_requests(GraphRequests { units, library: Some(library), interfaces: &[] }).map(drop)
+        self.build_graph_requests(GraphRequests { units, library: Some(library), interfaces: None }).map(drop)
     }
 
     fn build_object_graph(
@@ -3502,10 +3625,9 @@ impl Compiler {
             source: crate::ast::Source { path: path.to_path_buf(), text: "".into() },
             span: crate::ast::Span::default(), code: "B270", message: error.to_string(),
         })?;
-        let interfaces: Vec<_> = imports.modules.iter().map(|(name, provider)| (name.as_str(), provider)).collect();
         let unit = Unit { path, root, kind: UnitKind::Object(kind), dependencies: &[], output };
         let mut outputs = self.build_graph_requests(GraphRequests {
-            units: std::slice::from_ref(&unit), library: None, interfaces: &interfaces,
+            units: std::slice::from_ref(&unit), library: None, interfaces: Some(&imports),
         })?;
         let GraphValue::Output(Output::Object(built)) = outputs.swap_remove(0) else { unreachable!() };
         Ok(Arc::into_inner(built).expect("the graph released all internal object references"))
@@ -3522,7 +3644,7 @@ impl Compiler {
             };
             let plan = unsafe { prepare_graph(GraphSource {
                 units: ptr::from_ref(&requests).cast(), count, row: graph_row,
-                edge: if requests.interfaces.is_empty() { graph_edge } else { interface_edge }, objects: PhantomData,
+                edge: if requests.interfaces.is_some() { interface_edge } else { graph_edge }, objects: PhantomData,
             }, GraphPreparation {
                 capture: CaptureSource {
                     context: ptr::from_mut(&mut capture).cast(),

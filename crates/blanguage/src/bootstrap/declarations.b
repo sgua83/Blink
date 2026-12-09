@@ -97,7 +97,7 @@ address make_node(NameBytes name, address value, u64 hash) on cpu {
     unsafe_position<Node>(node) = Node(Entry(NameBytes(bytes, name.length), value), hash);
     return node;
 }
-extern "C" Insertion insert(address catalog, NameBytes name, address value) on cpu {
+Insertion put(address catalog, NameBytes name, address value, bool replace) on cpu {
     Catalog storage = unsafe_position<Catalog>(catalog);
     u64 hash = hash_name(empty(), name);
     address slot = address();
@@ -106,7 +106,7 @@ extern "C" Insertion insert(address catalog, NameBytes name, address value) on c
         address node = unsafe_position<address>(slot);
         if (present(node)) {
             address old = unsafe_position<Node>(node).entry.value;
-            unsafe_position<Node>(node).entry.value = value;
+            if (replace) { unsafe_position<Node>(node).entry.value = value; }
             return Insertion(old, 1);
         }
     }
@@ -120,6 +120,16 @@ extern "C" Insertion insert(address catalog, NameBytes name, address value) on c
     unsafe_position<address>(slot) = node;
     unsafe_position<Catalog>(catalog).count += 1u64;
     return Insertion(address(), 1);
+}
+
+extern "C" Insertion insert(address catalog, NameBytes name, address value) on cpu {
+    return put(catalog, name, value, true);
+}
+
+extern "C" UniqueInsertion insert_unique(address catalog, NameBytes name, address value) on cpu {
+    let inserted = put(catalog, name, value, false);
+    if (inserted.success == 0) { return UniqueInsertion::AllocationFailed; }
+    return inserted.replaced == address() ? UniqueInsertion::Added : UniqueInsertion::Duplicate;
 }
 
 address find_qualified(address catalog, NameBytes prefix, NameBytes name) on cpu {

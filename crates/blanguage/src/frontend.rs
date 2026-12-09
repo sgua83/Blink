@@ -174,13 +174,13 @@ struct ModuleCatalogs {
     records: *mut declarations::Catalog,
     functions: *mut declarations::Catalog,
     type_sets: *mut declarations::Catalog,
+    providers: *const declarations::Catalog,
 }
 
 #[repr(C)]
 struct ModuleLoadHost {
     context: *mut c_void,
     catalogs: ModuleCatalogs,
-    compiled: unsafe extern "C" fn(*mut c_void, Bytes) -> *const module::Imported,
     open: unsafe extern "C" fn(*mut c_void, Bytes, ModuleRequestKind, *const module::Imported) -> ModuleFrame,
     close: unsafe extern "C" fn(*mut c_void),
     enter: unsafe extern "C" fn(*mut c_void, *const c_void),
@@ -256,12 +256,12 @@ impl<'a> ModuleLoad<'a> {
                 records: Directory::catalog_address(&raw mut (*world).records),
                 functions: Directory::catalog_address(&raw mut (*world).functions),
                 type_sets: Directory::catalog_address(&raw mut (*world).type_sets),
+                providers: self.imported.map_or(std::ptr::null(), |imports| imports.catalog()),
             }
         };
         ModuleLoadHost {
             context: std::ptr::from_mut(self).cast(),
             catalogs,
-            compiled: compiled_module,
             open: open_module,
             close: close_module,
             enter: enter_module,
@@ -312,12 +312,6 @@ impl<'a> ModuleLoad<'a> {
         if success == 0 { return Err(self.error.take().unwrap()); }
         Ok(())
     }
-}
-
-unsafe extern "C" fn compiled_module(raw: *mut c_void, name: Bytes) -> *const module::Imported {
-    let state = unsafe { &*raw.cast::<ModuleLoad<'_>>() };
-    state.imported.and_then(|imports| imports.modules.get(unsafe { name.text() }))
-        .map_or(std::ptr::null(), std::ptr::from_ref)
 }
 
 unsafe extern "C" fn open_module(raw: *mut c_void, name: Bytes, mode: ModuleRequestKind,
@@ -946,7 +940,7 @@ fn compile_module_importing(
             source: Source { path: path.into(), text: "".into() },
             span: Span::default(), code: "B270", message: error.to_string(),
         })?;
-        let imported = (!imports.modules.is_empty()).then_some(&imports);
+        let imported = (!imports.is_empty()).then_some(&imports);
         let (world, entry, _) = read_world(path, module_root, imported, &[], worker, None, None)?;
         compile_world(&world, entry, require_program, requested, None)
     })

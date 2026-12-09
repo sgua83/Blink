@@ -1,6 +1,11 @@
 //! The B catalog holds the keys, ordering, and owning locations of native values.
-use crate::{frontend::{Definition, NameResolution}, syntax::wire};
-use std::{ffi::c_void, marker::PhantomData, ops::{Deref, Index}, sync::Arc};
+use crate::{
+    codec,
+    frontend::{Definition, NameResolution},
+    object::{self, CompiledInterface, Kind, Object, Requirement},
+    syntax::wire,
+};
+use std::{collections::BTreeMap, ffi::c_void, marker::PhantomData, ops::{Deref, Index}, sync::{Arc, OnceLock}};
 
 #[derive(Clone,Copy)]
 #[repr(C)]
@@ -180,6 +185,10 @@ struct Insertion {
     success: u32,
 }
 
+#[repr(u32)]
+#[expect(dead_code, reason = "returned by the Blink catalog")]
+enum UniqueInsertion { AllocationFailed, Added, Duplicate }
+
 #[repr(C)]
 struct Resolution {
     name: Bytes,
@@ -190,6 +199,8 @@ struct Resolution {
 unsafe extern "C" {
     #[link_name = "bootstrap.declarations::insert"]
     fn insert(catalog: &mut Catalog, name: Bytes, value: Address) -> Insertion;
+    #[link_name = "bootstrap.declarations::insert_unique"]
+    fn insert_unique(catalog: &mut Catalog, name: Bytes, value: Address) -> UniqueInsertion;
     #[link_name = "bootstrap.declarations::find"]
     fn find(catalog: &Catalog, name: Bytes) -> Address;
     #[link_name = "bootstrap.declarations::entry"]
@@ -286,6 +297,8 @@ impl<T> OrderedDirectory<T> {
     pub(crate) fn catalog(&self) -> &Catalog { &self.0.catalog }
 
     pub(crate) fn len(&self) -> usize { self.catalog.count as usize }
+
+    pub(crate) fn is_empty(&self) -> bool { self.catalog.count == 0 }
 
     pub(crate) fn iter(&self) -> Iter<'_, T> {
         Iter { ordered: self.catalog.ordered, indices: 0..self.catalog.count, values: PhantomData }
@@ -390,6 +403,159 @@ impl<T: Visibility> Directory<T> {
             0 => NameResolution::Missing,
             1 => NameResolution::Unique(unsafe { result.name.text() }.to_owned()),
             _ => NameResolution::Ambiguous,
+        }
+    }
+}
+
+pub(crate) fn domain_symbol(name: &str, target: crate::ast::Target) -> String {
+    use crate::{json::ArtifactSink, names::Bytes};
+    unsafe extern "C" {
+        #[link_name = "bootstrap.names::write_domain_symbol"]
+        fn write(name: Bytes, cpu: u32, output: ArtifactSink);
+    }
+    let mut symbol = String::with_capacity(name.len() + "#domaingpu".len());
+    unsafe { write(Bytes::new(name), u32::from(target == crate::ast::Target::Cpu), ArtifactSink::string(&mut symbol)); }
+    symbol
+}
+
+#[derive(Clone)]
+pub(crate) struct ModuleInterface {
+    pub header: Arc<str>,
+    pub requirements: Arc<BTreeMap<String, Requirement>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Imported {
+    pub interface: ModuleInterface,
+    pub definitions: Arc<PublishedContracts>,
+}
+pub(crate) struct PublishedContracts {
+    pub(crate) source_unit: Option<usize>,
+    definitions: OnceLock<Arc<ContractDefinitions>>,
+}
+
+impl PublishedContracts {
+    fn ready(definitions: ContractDefinitions) -> Self {
+        Self { source_unit: None, definitions: OnceLock::from(Arc::new(definitions)) }
+    }
+
+    pub(crate) fn from_source(source_unit: usize) -> Self {
+        Self { source_unit: Some(source_unit), definitions: OnceLock::new() }
+    }
+
+    pub(crate) fn publish(&self, definitions: Arc<ContractDefinitions>) {
+        self.definitions.get_or_init(|| definitions);
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Vec<u8>> {
+        // The build graph releases contract consumers after the provider finishes.
+        self.definitions.get().unwrap().get(name)
+    }
+}
+
+impl ModuleInterface {
+    pub(crate) fn declared(world: &crate::Declarations, name: &str) -> Self {
+        Self {
+            header: world.modules[name].interface.source.text.clone(),
+            requirements: Arc::new(world.functions.iter()
+                .filter(|(_, definition)| definition.module == name && definition.public)
+                .map(|(symbol, definition)| (symbol.to_owned(), definition.execution)).collect()),
+        }
+    }
+}
+
+pub(crate) type ContractSlot = Arc<OnceLock<Vec<u8>>>;
+pub(crate) type ContractTable = OrderedDirectory<ContractSlot>;
+
+fn contract_table<N: AsRef<str>>(entries: impl IntoIterator<Item = (N, Vec<u8>)>) -> ContractTable {
+    let mut directory = Directory::default();
+    for (name, bytes) in entries {
+        directory.insert(name.as_ref(), Arc::new(OnceLock::from(bytes)));
+    }
+    directory.publish()
+}
+
+pub(crate) struct ContractDefinitions {
+    pub(crate) imports: ContractTable,
+    pub(crate) exports: ContractTable,
+}
+
+impl ContractDefinitions {
+    pub(crate) fn new(imports: BTreeMap<String, Vec<u8>>, exports: BTreeMap<String, Vec<u8>>) -> Self {
+        Self { imports: contract_table(imports), exports: contract_table(exports) }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Vec<u8>> {
+        self.imports.compiled(&self.exports, name).and_then(|slot| slot.get())
+    }
+
+    pub(crate) fn from_object(object: &Object) -> Self {
+        Self {
+            imports: contract_table(object.imports.iter().map(|(name, contract)| (name, contract.clone()))),
+            exports: contract_table(object.symbols.iter().map(|symbol| (&symbol.definition.name, symbol.contract.clone()))),
+        }
+    }
+}
+
+pub(crate) type CompiledProviders = OrderedDirectory<Imported>;
+
+impl OrderedDirectory<Imported> {
+    pub(crate) fn new<'a>(objects: impl IntoIterator<Item = &'a Object>) -> codec::Result<Self> {
+        let mut imports = Directory::default();
+        for object in objects { imports.object(object)?; }
+        Ok(imports.publish())
+    }
+
+    pub(crate) fn inputs(inputs: &[object::Input]) -> codec::Result<Self> {
+        let mut imports = Directory::default();
+        for input in inputs {
+            match input {
+                object::Input::Object(object) => imports.object(object)?,
+                object::Input::Library(library) => {
+                    for interface in library.interfaces() { imports.interface(interface?)?; }
+                }
+            }
+        }
+        Ok(imports.publish())
+    }
+
+    pub(crate) fn interfaces(interfaces: Vec<CompiledInterface>) -> codec::Result<Self> {
+        let mut imports = Directory::default();
+        for interface in interfaces { imports.interface(interface)?; }
+        Ok(imports.publish())
+    }
+}
+
+impl Directory<Imported> {
+    fn interface(&mut self, CompiledInterface { name, kind, definitions }: CompiledInterface) -> codec::Result<()> {
+        let Kind::Module { interface: header, requirements, .. } = kind else {
+            return Err(format!("{name} 不是独立模块产物").into());
+        };
+        self.insert_provider(&name, Imported {
+            interface: ModuleInterface { header, requirements },
+            definitions: Arc::new(PublishedContracts::ready(ContractDefinitions::new(BTreeMap::new(), definitions))),
+        })
+    }
+
+    pub(crate) fn object(&mut self, object: &Object) -> codec::Result<()> {
+        let Kind::Module { interface, requirements, .. } = &object.kind else {
+            return Err(format!("{} 不是独立模块产物", object.name).into());
+        };
+        self.insert_provider(&object.name, Imported {
+            interface: ModuleInterface { header: interface.clone(), requirements: requirements.clone() },
+            definitions: Arc::new(PublishedContracts::ready(ContractDefinitions::from_object(object))),
+        })
+    }
+
+    pub(crate) fn insert_provider(&mut self, name: &str, provider: Imported) -> codec::Result<()> {
+        let pointer = Box::into_raw(Box::new(provider)).cast();
+        match unsafe { insert_unique(&mut self.catalog, Bytes::new(name), pointer) } {
+            UniqueInsertion::Added => Ok(()),
+            UniqueInsertion::Duplicate => {
+                unsafe { drop_value::<Imported>(pointer); }
+                Err(format!("模块有多个提供者 {name}").into())
+            }
+            UniqueInsertion::AllocationFailed => std::process::abort(),
         }
     }
 }
