@@ -147,10 +147,14 @@ u64 bound<const VIEW:u32,const DOMAIN:u32 in {0,1,2}>(address records, u64 root,
     if (limit.key == address()) { return extreme<DOMAIN>(records,root,reverse); }
     u64 result = 0u64;
     u64 current = root;
+    u64 base = address_bits(records);
+    u64 stride = tree_stride<DOMAIN>();
+    u64 hdr = size_of<OrderedNode>();
     while (current != 0u64) {
-        i32 order = order_tree_key<VIEW,DOMAIN>(limit.key,payload<DOMAIN>(records,current));
+        u64 cell = base + (current - 1u64) * stride;
+        i32 order = order_tree_key<VIEW,DOMAIN>(limit.key,unsafe_address(cell + hdr));
         if (order == 0 && limit.exclusive == 0) { return current; }
-        OrderedNode value = unsafe_position<OrderedNode>(node<DOMAIN>(records,current));
+        OrderedNode value = unsafe_position<OrderedNode>(unsafe_address(cell));
         if (reverse ? order > 0 : order < 0) {
             result = current;
             current = reverse ? value.right : value.left;
@@ -182,9 +186,13 @@ FactCursor fact_tree_range_view(address owner,FactBound start,FactBound end) on 
 u64 fact_kind_edge(OrderedTree tree,u32 kind,bool reverse) on cpu {
     u64 current = tree.root;
     u64 edge = 0u64;
+    u64 base = address_bits(tree.records);
+    u64 stride = size_of<FactCell>();
+    u64 hdr = size_of<OrderedNode>();
     while (current != 0u64) {
-        let tag = unsafe_position<u32>(payload<0>(tree.records,current));
-        let links = unsafe_position<OrderedNode>(node<0>(tree.records,current));
+        u64 cell = base + (current - 1u64) * stride;
+        let tag = unsafe_position<u32>(unsafe_address(cell + hdr));
+        let links = unsafe_position<OrderedNode>(unsafe_address(cell));
         if (reverse ? tag <= kind : tag >= kind) {
             edge = current;
             current = reverse ? links.right : links.left;

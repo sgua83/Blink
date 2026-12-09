@@ -55,6 +55,9 @@ void collect_required(address left,address right,u32 operation,address output) o
 }
 
 extern "C" RequiredValue required_leaf_value(address records,address environment,address facts) on cpu {
+    if(unsafe_position<OrderedTree>(environment).count==0u64||unsafe_position<OrderedTree>(facts).count==0u64){
+        return RequiredValue(facts,address());
+    }
     if(fact_tree_relation(facts,environment,0)!=0){
         return cross_conflict(environment,facts,0)==0 ? RequiredValue(facts,address()) : required_empty();
     }
@@ -158,9 +161,12 @@ bool cross_zero_excluded(address tree,FactView zero,FactKind kind,u32 reverse) o
   if(integer_limit_excludes_zero(read_fact_fields(row))){return true;}
  }
 }
-bool equal_has_below_conflict(address other,FactView fact) on cpu {
+bool equal_has_below_conflict(address other,FactView fact,inout i32 other_has_below) on cpu {
  if(order_identity(fact.first,fact.second)>i32(0)){return false;}
- if(fact_tree_kind_range(other,u32(FactKind::Below),u32(FactKind::Below)).front==0u64){return false;}
+ if(other_has_below<i32(0)){
+  other_has_below=fact_tree_kind_range(other,u32(FactKind::Below),u32(FactKind::Below)).front==0u64 ? i32(0) : i32(1);
+ }
+ if(other_has_below==i32(0)){return false;}
  array<u8,4> integers=array<u8,4>(u8(u32(BuiltinScalar::U32)),u8(u32(BuiltinScalar::I32)),u8(u32(BuiltinScalar::U64)),u8(u32(BuiltinScalar::I64)));
  for(i in 0..4){
   FactView key=fact;key.kind=FactKind::Below;key.flag=1;key.scalar=address_of(integers[i]);
@@ -172,18 +178,21 @@ bool equal_has_below_conflict(address other,FactView fact) on cpu {
 }
 
 u32 cross_conflict(address left,address right,u32 may_share) on cpu {
- u64 lc=unsafe_position<OrderedTree>(left).count;
- u64 rc=unsafe_position<OrderedTree>(right).count;
- if(lc==0u64||rc==0u64){return 0;}
- bool left_smaller=lc<rc;
- address side=left_smaller ? left : right;
+ OrderedTree lt=unsafe_position<OrderedTree>(left);
+ OrderedTree rt=unsafe_position<OrderedTree>(right);
+ if(lt.count==0u64||rt.count==0u64){return 0;}
+ bool left_smaller=lt.count<rt.count;
+ OrderedTree side_tree=left_smaller ? lt : rt;
  address other=left_smaller ? right : left;
- FactCursor cursor=fact_tree_cursor(side);
- while(true){
-  address original=fact_tree_next(side,address_of(cursor),0);
-  if(original==address()){return 0;}
+ u64 base=address_bits(side_tree.records)+size_of<OrderedNode>();
+ u64 stride=size_of<OrderedNode>()+size_of<FactKey>();
+ i32 other_has_below=-i32(1);
+ u64 index=0u64;
+ while(index<side_tree.count){
+  address original=unsafe_address(base+index*stride);
+  index+=1u64;
   if(may_share!=0&&fact_tree_contains(other,original)!=0){continue;}
-  FactView fact=inspect_fact(original);
+  FactView fact=read_fact_fields(original);
   FactView key=fact;
   if(fact.kind==FactKind::Boolean||fact.kind==FactKind::Predicate){
    key.flag=1-fact.flag;if(cross_contains(other,key)!=0){return 1;}
@@ -204,21 +213,24 @@ u32 cross_conflict(address left,address right,u32 may_share) on cpu {
    }
   }else if(fact.kind==FactKind::Equal){
    key.kind=FactKind::NotEqual;if(cross_contains(other,key)!=0){return 1;}
-   if(equal_has_below_conflict(other,fact)){return 1;}
+   if(equal_has_below_conflict(other,fact,other_has_below)){return 1;}
   }else if(fact.kind==FactKind::NotEqual){
    if(cross_contains(other,ordered_fact_equal(fact,order_identity(fact.first,fact.second)))!=0){return 1;}
   }else if(fact.kind==FactKind::Minimum){
+   FactScalarView scalar=inspect_fact_scalar(fact.scalar);
    key.kind=FactKind::Zero;
-   if(integer_limit_excludes_zero(fact)&&cross_contains(other,key)!=0){return 1;}
+   if(scalar.kind<2&&fact.value>scalar.bias&&cross_contains(other,key)!=0){return 1;}
    key.kind=FactKind::Maximum;FactView lower=key;lower.value=0u64;
    if(cross_range(other,lower,key,0,1)){return 1;}
   }else if(fact.kind==FactKind::Maximum){
+   FactScalarView scalar=inspect_fact_scalar(fact.scalar);
    key.kind=FactKind::Zero;
-   if(integer_limit_excludes_zero(fact)&&cross_contains(other,key)!=0){return 1;}
-   key.kind=FactKind::Minimum;FactView upper=key;upper.value=fact.mask;
+   if(scalar.kind<2&&fact.value<scalar.bias&&cross_contains(other,key)!=0){return 1;}
+   key.kind=FactKind::Minimum;FactView upper=key;upper.value=scalar.mask;
    if(cross_range(other,key,upper,1,0)){return 1;}
   }
  }
+ return 0;
 }
 
 extern "C" bool required_facts_consistent(address records,address environment,address facts) on cpu {

@@ -51,14 +51,7 @@ i32 signed_wide(address left, address right) on cpu {
 }
 
 u64 identity_words(u32 tag) on cpu {
-    if (tag == u32(IdentityKind::TileLength)) { return 0u64; }
-    if (tag == u32(IdentityKind::DatasetContent)) { return 3u64; }
-    if (tag == u32(IdentityKind::ParameterContent) || tag == u32(IdentityKind::ResourceParameter)
-        || tag == u32(IdentityKind::ElementParent) || tag == u32(IdentityKind::MemoryValue)
-        || tag == u32(IdentityKind::LoopValue) || tag == u32(IdentityKind::TaskCompletion)) {
-        return 2u64;
-    }
-    return 1u64;
+    return tag <= 16 ? ((0x159AD9685u64 >> (u64(tag) * 2u64)) & 3u64) : 1u64;
 }
 
 extern "C" i32 order_identity(address left, address right) on cpu {
@@ -66,9 +59,14 @@ extern "C" i32 order_identity(address left, address right) on cpu {
     u32 a = unsafe_position<u32>(left);
     u32 b = unsafe_position<u32>(right);
     if (a != b) { return a < b ? -i32(1) : i32(1); }
-    if (a == u32(IdentityKind::TileLength)) { return i32(0); }
     u64 lb = address_bits(left);
     u64 rb = address_bits(right);
+    if (a == 0) {
+        u64 x1 = unsafe_position<u64>(unsafe_address(lb + 8u64));
+        u64 y1 = unsafe_position<u64>(unsafe_address(rb + 8u64));
+        return x1 == y1 ? i32(0) : (x1 < y1 ? -i32(1) : i32(1));
+    }
+    if (a == u32(IdentityKind::TileLength)) { return i32(0); }
     if (a == u32(IdentityKind::TaskWorkCompletion)) {
         u32 x0 = unsafe_position<u32>(unsafe_address(lb + 4u64));
         u32 y0 = unsafe_position<u32>(unsafe_address(rb + 4u64));
@@ -77,10 +75,10 @@ extern "C" i32 order_identity(address left, address right) on cpu {
         u32 y1 = unsafe_position<u32>(unsafe_address(rb + 8u64));
         return x1 == y1 ? i32(0) : (x1 < y1 ? -i32(1) : i32(1));
     }
-    u64 count = identity_words(a);
     u64 x1 = unsafe_position<u64>(unsafe_address(lb + 8u64));
     u64 y1 = unsafe_position<u64>(unsafe_address(rb + 8u64));
     if (x1 != y1) { return x1 < y1 ? -i32(1) : i32(1); }
+    u64 count = a <= 16 ? ((0x159AD9685u64 >> (u64(a) * 2u64)) & 3u64) : 1u64;
     if (count < 2u64) { return i32(0); }
     u64 x2 = unsafe_position<u64>(unsafe_address(lb + 16u64));
     u64 y2 = unsafe_position<u64>(unsafe_address(rb + 16u64));
@@ -257,8 +255,19 @@ extern "C" i32 order_fact<const VIEW:u32>(address left,address right) on cpu {
         return fl == fr ? i32(0) : (fl < fr ? -i32(1) : i32(1));
     }
     address first = VIEW == 0 ? unsafe_address(address_bits(left) + 8u64) : unsafe_position<FactView>(left).first;
-    i32 identity = order_identity(first,other);
-    if (identity != 0) { return identity; }
+    if (first != other) {
+        u32 ta = unsafe_position<u32>(first);
+        u32 tb = unsafe_position<u32>(other);
+        if (ta != tb) { return ta < tb ? -i32(1) : i32(1); }
+        if (ta == 0) {
+            u64 x1 = unsafe_position<u64>(unsafe_address(address_bits(first) + 8u64));
+            u64 y1 = unsafe_position<u64>(unsafe_address(rb + 16u64));
+            if (x1 != y1) { return x1 < y1 ? -i32(1) : i32(1); }
+        } else {
+            i32 identity = order_identity(first,other);
+            if (identity != 0) { return identity; }
+        }
+    }
     if (a == u32(FactKind::NonZero) || a == u32(FactKind::Zero)) { return i32(0); }
     address payload_other = unsafe_address(rb + 40u64);
     if (a == u32(FactKind::Index) || a == u32(FactKind::Outside)) {
@@ -280,8 +289,20 @@ extern "C" i32 order_fact<const VIEW:u32>(address left,address right) on cpu {
         return fl == fr ? i32(0) : (fl < fr ? -i32(1) : i32(1));
     }
     address payload = VIEW == 0 ? unsafe_address(address_bits(left) + 40u64) : unsafe_position<FactView>(left).second;
-    i32 value = order_identity(payload,payload_other);
-    if (value != 0 || a != u32(FactKind::Below)) { return value; }
+    if (payload != payload_other) {
+        u32 ta = unsafe_position<u32>(payload);
+        u32 tb = unsafe_position<u32>(payload_other);
+        if (ta != tb) { return ta < tb ? -i32(1) : i32(1); }
+        if (ta == 0) {
+            u64 x1 = unsafe_position<u64>(unsafe_address(address_bits(payload) + 8u64));
+            u64 y1 = unsafe_position<u64>(unsafe_address(rb + 48u64));
+            if (x1 != y1) { return x1 < y1 ? -i32(1) : i32(1); }
+        } else {
+            i32 value = order_identity(payload,payload_other);
+            if (value != 0) { return value; }
+        }
+    }
+    if (a != u32(FactKind::Below)) { return i32(0); }
     u32 fl = VIEW == 0 ? u32(unsafe_position<u8>(unsafe_address(address_bits(left) + 72u64))) : unsafe_position<FactView>(left).flag;
     u32 fr = u32(unsafe_position<u8>(unsafe_address(rb + 72u64)));
     if (fl != fr) { return fl < fr ? -i32(1) : i32(1); }
@@ -308,13 +329,14 @@ extern "C" FactScalarView inspect_fact_scalar(address scalar) on cpu {
 }
 
 extern "C" FactView read_fact_fields(address source) on cpu {
+    u64 sb = address_bits(source);
     FactKind kind = unsafe_position<FactKind>(source);
     FactView view = FactView(1,kind,address(),address(),address(),address(),0u64,0u64,0,0);
-    address first = field(source,8u64);
-    address tail = field(source,40u64);
+    address first = unsafe_address(sb + 8u64);
+    address tail = unsafe_address(sb + 40u64);
     if (kind == FactKind::Predicate) {
         view.payload = first;
-        view.flag = u32(unsafe_position<u8>(field(source,96u64)));
+        view.flag = u32(unsafe_position<u8>(unsafe_address(sb + 96u64)));
         return view;
     }
 
@@ -322,14 +344,14 @@ extern "C" FactView read_fact_fields(address source) on cpu {
     if (kind == FactKind::Equal || kind == FactKind::NotEqual || kind == FactKind::Below) {
         view.second = tail;
         if (kind == FactKind::Below) {
-            view.flag = u32(unsafe_position<u8>(field(source,72u64)));
-            view.scalar = field(source,73u64);
+            view.flag = u32(unsafe_position<u8>(unsafe_address(sb + 72u64)));
+            view.scalar = unsafe_address(sb + 73u64);
         }
     } else if (kind == FactKind::Index || kind == FactKind::Outside) {
         view.payload = tail;
     } else if (kind == FactKind::Minimum || kind == FactKind::Maximum) {
         view.scalar = tail;
-        view.value = unsafe_position<u64>(field(source,48u64));
+        view.value = unsafe_position<u64>(unsafe_address(sb + 48u64));
     } else if (kind == FactKind::Boolean) {
         view.flag = u32(unsafe_position<u8>(tail));
     }
@@ -362,25 +384,26 @@ extern "C" FactView fact_numeric_alias(FactView input,u32 scalar_kind) on cpu {
 }
 
 extern "C" void materialize_fact(FactView source, address output) on cpu {
-    address first = field(output,8u64);
-    address tail = field(output,40u64);
+    u64 ob = address_bits(output);
+    address first = unsafe_address(ob + 8u64);
+    address tail = unsafe_address(ob + 40u64);
     u8 truth = u8(source.flag != 0);
     if (source.kind == FactKind::Predicate) {
         copy_bytes(first,source.payload,88u64);
-        unsafe_position<u8>(field(output,96u64)) = truth;
+        unsafe_position<u8>(unsafe_address(ob + 96u64)) = truth;
     } else {
-        copy_bytes(first,source.first,32u64);
+        unsafe_position<IdentityKey>(first) = unsafe_position<IdentityKey>(source.first);
         if (source.kind == FactKind::Equal || source.kind == FactKind::NotEqual || source.kind == FactKind::Below) {
-            copy_bytes(tail,source.second,32u64);
+            unsafe_position<IdentityKey>(tail) = unsafe_position<IdentityKey>(source.second);
             if (source.kind == FactKind::Below) {
-                unsafe_position<u8>(field(output,72u64)) = truth;
-                unsafe_position<u8>(field(output,73u64)) = unsafe_position<u8>(source.scalar);
+                unsafe_position<u8>(unsafe_address(ob + 72u64)) = truth;
+                unsafe_position<u8>(unsafe_address(ob + 73u64)) = unsafe_position<u8>(source.scalar);
             }
         } else if (source.kind == FactKind::Index || source.kind == FactKind::Outside) {
             copy_bytes(tail,source.payload,104u64);
         } else if (source.kind == FactKind::Minimum || source.kind == FactKind::Maximum) {
             unsafe_position<u8>(tail) = unsafe_position<u8>(source.scalar);
-            unsafe_position<u64>(field(output,48u64)) = source.value;
+            unsafe_position<u64>(unsafe_address(ob + 48u64)) = source.value;
         } else if (source.kind == FactKind::Boolean) {
             unsafe_position<u8>(tail) = truth;
         }

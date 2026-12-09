@@ -20,14 +20,20 @@ u64 mix_word(u64 x) on cpu {
 
 u64 hash_identity_key(address id) on cpu {
     u32 tag = unsafe_position<u32>(id);
-    if (tag == u32(IdentityKind::TileLength)) { return mix_word(u64(tag)); }
     u64 b = address_bits(id);
+    if (tag == 0) {
+        u64 x = unsafe_position<u64>(unsafe_address(b + 8u64));
+        u64 h = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64;
+        h = (h ^ (h >> 27u64)) * 0x94d049bb133111ebu64;
+        return h ^ (h >> 31u64);
+    }
+    if (tag == u32(IdentityKind::TileLength)) { return mix_word(u64(tag)); }
     if (tag == u32(IdentityKind::TaskWorkCompletion)) {
         u64 w0 = u64(unsafe_position<u32>(unsafe_address(b + 4u64)));
         u64 w1 = u64(unsafe_position<u32>(unsafe_address(b + 8u64)));
         return mix_word(u64(tag) ^ (w0 << 16u64) ^ (w1 << 40u64));
     }
-    u64 count = identity_words(tag);
+    u64 count = tag <= 16 ? ((0x159AD9685u64 >> (u64(tag) * 2u64)) & 3u64) : 1u64;
     u64 h = mix_word(u64(tag) ^ unsafe_position<u64>(unsafe_address(b + 8u64)));
     if (count >= 2u64) {
         h = mix_word(h ^ unsafe_position<u64>(unsafe_address(b + 16u64)));
@@ -313,20 +319,22 @@ enum ContractVariableKind:u32 { Range=0; Atom=1; };
 struct ContractVariableKey { ContractVariableKind kind; FactKey payload; };
 struct ContractRangeKey { IdentityKey identity; u8 scalar; };
 struct OwnedContractDecision { ContractDecision decision; ContractVariableKey variable; };
+struct DecisionIndex { HashTable table; address arena; };
 
 extern "C" i32 order_contract_variable(address left,address right) on cpu {
+    if(left==right){return i32(0);}
     let a=unsafe_position<ContractVariableKey>(left).kind;
     let b=unsafe_position<ContractVariableKey>(right).kind;
-    i32 order=ordered_word(u64(u32(a)),u64(u32(b)));
-    if(order!=i32(0)){return order;}
+    if(a!=b){return u32(a)<u32(b)?-i32(1):i32(1);}
     address first=unsafe_address(address_bits(left)+size_of<u64>());
     address second=unsafe_address(address_bits(right)+size_of<u64>());
     if(a==ContractVariableKind::Atom){return order_fact<0>(first,second);}
 
-    order=order_identity(first,second);
+    i32 order=order_identity(first,second);
     if(order!=i32(0)){return order;}
-    return ordered_word(u64(unsafe_position<ContractRangeKey>(first).scalar),
-                        u64(unsafe_position<ContractRangeKey>(second).scalar));
+    u8 sa=unsafe_position<ContractRangeKey>(first).scalar;
+    u8 sb=unsafe_position<ContractRangeKey>(second).scalar;
+    return sa==sb?i32(0):(sa<sb?-i32(1):i32(1));
 }
 
 
@@ -361,9 +369,10 @@ u64 hash_contract_decision(ContractDecision value) on cpu {
         ? mix_word(1u64 ^ hash_fact_key(payload))
         : mix_word(hash_identity_key(payload) ^ (u64(unsafe_position<ContractRangeKey>(payload).scalar) << 56u64));
     h = mix_word(h ^ value.count);
+    u64 base = address_bits(value.cells);
     usize index = 0u64;
     while (index < value.count) {
-        let cell = decision_cell(value, index);
+        let cell = unsafe_position<ContractDecisionCell>(unsafe_address(base + index * size_of<ContractDecisionCell>()));
         h = mix_word(h ^ cell.low ^ mix_word(cell.high ^ (cell.child * 0x9e3779b97f4a7c15u64)));
         index += 1u64;
     }
@@ -372,13 +381,16 @@ u64 hash_contract_decision(ContractDecision value) on cpu {
 
 bool decision_equal(ContractDecision left,ContractDecision right) on cpu {
     if (left.count != right.count) { return false; }
+    u64 lb = address_bits(left.cells);
+    u64 rb = address_bits(right.cells);
     usize index = 0u64;
     while (index < left.count) {
-        let a = decision_cell(left, index);
-        let b = decision_cell(right, index);
+        let a = unsafe_position<ContractDecisionCell>(unsafe_address(lb + index * size_of<ContractDecisionCell>()));
+        let b = unsafe_position<ContractDecisionCell>(unsafe_address(rb + index * size_of<ContractDecisionCell>()));
         if (a.high != b.high || a.low != b.low || a.child != b.child) { return false; }
         index += 1u64;
     }
+    if (left.variable == right.variable) { return true; }
     return order_contract_variable(left.variable, right.variable) == i32(0);
 }
 
@@ -388,11 +400,13 @@ address decision_record_at(address records,usize zero_based) on cpu {
 
 extern "C" usize intern_contract_decision(address tree,ContractDecision value) on cpu {
     OrderedTree rows = unsafe_position<OrderedTree>(tree);
-    address hash_owner = rows.root == 0u64 ? address() : unsafe_address(rows.root);
-    if (hash_owner == address()) {
-        hash_owner = alloc_zeroed(size_of<HashTable>());
-        unsafe_position<OrderedTree>(tree).root = address_bits(hash_owner);
+    address index_owner = rows.root == 0u64 ? address() : unsafe_address(rows.root);
+    if (index_owner == address()) {
+        index_owner = alloc_zeroed(size_of<DecisionIndex>());
+        unsafe_position<DecisionIndex>(index_owner).arena = scratch_create();
+        unsafe_position<OrderedTree>(tree).root = address_bits(index_owner);
     }
+    address hash_owner = address_of(unsafe_position<DecisionIndex>(index_owner).table);
     HashTable table = unsafe_position<HashTable>(hash_owner);
     if (rows.count * 2u64 >= table.capacity) {
         hash_table_grow(hash_owner, true);
@@ -400,13 +414,15 @@ extern "C" usize intern_contract_decision(address tree,ContractDecision value) o
     }
     u64 h = hash_contract_decision(value);
     u64 mask = table.capacity - 1u64;
+    u64 entries_base = address_bits(table.entries);
     u64 at = h & mask;
     while (true) {
-        address slot_addr = unsafe_address(address_bits(table.entries) + at * size_of<HashSlot>());
+        address slot_addr = unsafe_address(entries_base + at * size_of<HashSlot>());
         HashSlot slot = unsafe_position<HashSlot>(slot_addr);
         if (slot.value == 0u64) {
             let cells_bytes = value.count * size_of<ContractDecisionCell>();
-            address saved = alloc_bytes(size_of<OwnedContractDecision>() + cells_bytes);
+            address arena = unsafe_position<DecisionIndex>(index_owner).arena;
+            address saved = scratch_alloc(arena, size_of<OwnedContractDecision>() + cells_bytes);
             address variable = address_of(unsafe_position<OwnedContractDecision>(saved).variable);
             address cells = unsafe_address(address_bits(saved) + size_of<OwnedContractDecision>());
             copy_bytes(variable, value.variable, size_of<ContractVariableKey>());
@@ -428,7 +444,7 @@ extern "C" usize intern_contract_decision(address tree,ContractDecision value) o
             return rows.count + 2u64;
         }
         if (slot.key == h) {
-            address existing = decision_record_at(rows.records, slot.value - 1u64);
+            address existing = unsafe_position<address>(unsafe_address(address_bits(rows.records) + (slot.value - 1u64) * size_of<address>()));
             if (decision_equal(value, unsafe_position<ContractDecision>(existing))) {
                 return slot.value + 1u64;
             }
@@ -438,23 +454,19 @@ extern "C" usize intern_contract_decision(address tree,ContractDecision value) o
 }
 
 extern "C" ContractDecision contract_decision_at(address tree,usize node) on cpu {
-    let rows = unsafe_position<OrderedTree>(tree);
-    let saved = decision_record_at(rows.records, node - 2u64);
+    address records = unsafe_position<OrderedTree>(tree).records;
+    address saved = unsafe_position<address>(unsafe_address(address_bits(records) + (node - 2u64) * size_of<address>()));
     return unsafe_position<ContractDecision>(saved);
 }
 
 extern "C" void drop_contract_decisions(address tree) on cpu {
     let rows = unsafe_position<OrderedTree>(tree);
-    usize index = 0u64;
-    while (index < rows.count) {
-        free_bytes(decision_record_at(rows.records, index));
-        index += 1u64;
-    }
     free_bytes(rows.records);
     if (rows.root != 0u64) {
-        address hash_owner = unsafe_address(rows.root);
-        hash_table_drop(hash_owner);
-        free_bytes(hash_owner);
+        address index_owner = unsafe_address(rows.root);
+        hash_table_drop(address_of(unsafe_position<DecisionIndex>(index_owner).table));
+        scratch_destroy(unsafe_position<DecisionIndex>(index_owner).arena);
+        free_bytes(index_owner);
     }
     unsafe_position<OrderedTree>(tree) = OrderedTree(address(), 0u64, 0u64, 0u64);
 }

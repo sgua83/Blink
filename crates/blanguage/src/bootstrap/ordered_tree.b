@@ -230,12 +230,13 @@ address ordered_tree_prepare(address owner,u64 stride) on cpu requires nonzero(s
 
 void ordered_tree_publish(address owner,u64 stride,u64 parent,i32 order) on cpu {
     OrderedTree tree=unsafe_position<OrderedTree>(owner);
+    u64 base=address_bits(tree.records);
     u64 fresh=tree.count+1u64;
-    unsafe_position<OrderedNode>(ordered_tree_row(tree.records,stride,fresh))=OrderedNode(0u64,0u64,parent,1u64);
+    unsafe_position<OrderedNode>(unsafe_address(base+(fresh-1u64)*stride))=OrderedNode(0u64,0u64,parent,1u64);
     if(parent==0u64){
         unsafe_position<OrderedTree>(owner).root=fresh;
     }else{
-        address slot=ordered_tree_row(tree.records,stride,parent);
+        address slot=unsafe_address(base+(parent-1u64)*stride);
         OrderedNode pnode=unsafe_position<OrderedNode>(slot);
         u64 sibling=0u64;
         if(order<0){
@@ -410,16 +411,37 @@ extern "C" address ordered_tree_step(address owner,u64 stride,address cursor,u32
     FactCursor state = unsafe_position<FactCursor>(cursor);
     if (state.front == 0u64) { return address(); }
     OrderedTree tree = unsafe_position<OrderedTree>(owner);
+    u64 base = address_bits(tree.records);
     u64 at = reverse == 0 ? state.front : state.back;
+    u64 cell = base + (at - 1u64) * stride;
     if (state.front == state.back) {
         state = FactCursor(0u64,0u64);
     } else if (reverse == 0) {
-        state.front = ordered_tree_neighbor(tree.records,stride,state.front,false);
+        OrderedNode first = unsafe_position<OrderedNode>(unsafe_address(cell));
+        u64 next_at = first.right;
+        if (next_at != 0u64) {
+            while (true) {
+                u64 l = unsafe_position<OrderedNode>(unsafe_address(base + (next_at - 1u64) * stride)).left;
+                if (l == 0u64) { break; }
+                next_at = l;
+            }
+        } else {
+            u64 child = at;
+            u64 parent = first.parent;
+            while (parent != 0u64) {
+                OrderedNode row = unsafe_position<OrderedNode>(unsafe_address(base + (parent - 1u64) * stride));
+                if (row.left == child) { break; }
+                child = parent;
+                parent = row.parent;
+            }
+            next_at = parent;
+        }
+        state.front = next_at;
     } else {
         state.back = ordered_tree_neighbor(tree.records,stride,state.back,true);
     }
     unsafe_position<FactCursor>(cursor) = state;
-    return offset(ordered_tree_row(tree.records,stride,at),size_of<OrderedNode>());
+    return unsafe_address(cell + size_of<OrderedNode>());
 }
 
 
@@ -430,7 +452,7 @@ LinkedTree ordered_tree_link_sorted(address records,u64 stride,u64 first,u64 cou
     let left = ordered_tree_link_sorted(records,stride,first,left_count,index);
     let right = ordered_tree_link_sorted(records,stride,index + 1u64,count - left_count - 1u64,index);
     let height = 1u64 + max(left.height,right.height);
-    unsafe_position<OrderedNode>(ordered_tree_row(records,stride,index)) = OrderedNode(left.root,right.root,parent,height);
+    unsafe_position<OrderedNode>(unsafe_address(address_bits(records) + (index - 1u64) * stride)) = OrderedNode(left.root,right.root,parent,height);
     return LinkedTree(index,height);
 }
 
@@ -520,9 +542,10 @@ address hash_table_probe(HashTable table,u64 key) on cpu {
     hash=hash*0xff51afd7ed558ccdu64;
     hash=hash^(hash>>33u64);
     u64 mask=table.capacity-1u64;
+    u64 base=address_bits(table.entries);
     u64 at=hash&mask;
     while(true){
-        address slot=hash_slot_at(table.entries,at);
+        address slot=unsafe_address(base+at*size_of<HashSlot>());
         HashSlot value=unsafe_position<HashSlot>(slot);
         if(value.value==0u64||value.key==key){return slot;}
         at=(at+1u64)&mask;
