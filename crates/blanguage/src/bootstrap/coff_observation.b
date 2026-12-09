@@ -352,9 +352,53 @@ CoffLayoutRanges coff_layout_ranges(CoffObservationLayout layout,u64 length,Enco
     return CoffLayoutRanges(main,CoffMaterialStatus::Ready);
 }
 
-CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservationWriter writer) on cpu
+void encode_capture_layout(CoffObservationLayout layout,EncodedBytes references,address sources,u32 scalar,
+    CoffObservationWriter writer,cfn<EncodedBytes,address,u64,address> reference) on cpu
+    requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(writer.output.append) {
+    let output=writer.output;
+    let kind=u32(layout.kind);
+    output.append(output.context,address_of(kind),4u64);
+    if(layout.kind==CoffLayoutKind::Print){
+        output.append(output.context,address_of(scalar),4u64);
+    }
+    if(layout.kind==CoffLayoutKind::Function){
+        let tails=layout.tails;
+        let count=tails.length;
+        output.append(output.context,address_of(count),8u64);
+        u64 index=0u64;
+        while(index<count){
+            let tail=unsafe_position<NativeTailRegion>(at(tails.data,index*size_of<NativeTailRegion>()));
+            let end=tail.end;
+            let tail_kind=u32(tail.kind);
+            output.append(output.context,address_of(end),8u64);
+            output.append(output.context,address_of(tail_kind),4u64);
+            index+=1u64;
+        }
+        let has_references=references.data!=address();
+        let present=has_references ? u8(1) : u8(0);
+        output.append(output.context,address_of(present),1u64);
+        if(has_references){
+            let reference_count=references.length;
+            output.append(output.context,address_of(reference_count),8u64);
+            index=0u64;
+            while(index<reference_count){
+                u64 target=0u64;
+                let row=reference(references.data,index,address_of(target));
+                let fields=row.length;
+                output.append(output.context,address_of(target),8u64);
+                output.append(output.context,address_of(fields),8u64);
+                if(fields!=0u64){output.append(output.context,row.data,fields*8u64);}
+                index+=1u64;
+            }
+        }
+        writer.encode_sources(writer.context,sources);
+    }
+}
+
+CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservationWriter writer,
+    cfn<EncodedBytes,address,u64,address> reference) on cpu
     requires nonzero(writer.layout)
-    requires nonzero(writer.encode) requires nonzero(writer.output.append) {
+    requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(writer.output.append) {
     u64 count=0u64;
     u64 index=0u64;
     while(index<input.count){
@@ -368,7 +412,10 @@ CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservatio
     while(index<input.count){
         let section=physical_section(input,index);
         if((section.flags&32u64)!=0u64){
-            let layout=writer.layout(writer.context,index);
+            EncodedBytes references=EncodedBytes(address(),0u64);
+            address sources=address();
+            u32 scalar=0;
+            let layout=writer.layout(writer.context,index,address_of(references),address_of(sources),address_of(scalar));
             let ranges=coff_layout_ranges(layout,section.length,section.spans);
             if(ranges.status!=CoffMaterialStatus::Ready){return ranges.status;}
             let number=index+1u64;
@@ -377,7 +424,7 @@ CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservatio
             let raw=address_of(identity[0]);
             identify(section,input,raw);
             writer.output.append(writer.output.context,raw,32u64);
-            writer.encode(writer.context,index);
+            encode_capture_layout(layout,references,sources,scalar,writer,reference);
         }
         index+=1u64;
     }
@@ -655,6 +702,62 @@ void query_ascii<const N:u32>(ArtifactSink sink,read array<u8,N> text) on cpu
     requires nonzero(sink.append) {
     sink.append(sink.context,address_of(text[0]),u64(N));
 }
+CoffReportIssue issue_text<const N:u32>(ArtifactSink sink,read array<u8,N> text) on cpu
+    requires nonzero(sink.append) {
+    query_ascii(sink,text);
+    return CoffReportIssue::Message;
+}
+
+CoffReportIssue material_issue(CoffMaterialStatus status,ArtifactSink sink) on cpu requires nonzero(sink.append) {
+    if(status==CoffMaterialStatus::Unsupported){return issue_text(sink,"unsupported COFF code observation material");}
+    if(status==CoffMaterialStatus::Truncated){return issue_text(sink,"模块接口被截断");}
+    if(status==CoffMaterialStatus::Extra){return issue_text(sink,"模块接口有未消费内容");}
+    if(status==CoffMaterialStatus::Count){return issue_text(sink,"COFF observation code section count does not match");}
+    if(status==CoffMaterialStatus::Identity){
+        return issue_text(sink,"COFF observation material does not match the original code section and relocations");
+    }
+    if(status==CoffMaterialStatus::MissingLayout){return issue_text(sink,"COFF producer code ranges were not retained");}
+    if(status==CoffMaterialStatus::MissingMain){
+        return issue_text(sink,"COFF generated function material has no matching original .pdata range");
+    }
+    if(status==CoffMaterialStatus::AmbiguousMain){return issue_text(sink,"COFF original main range is ambiguous");}
+    if(status==CoffMaterialStatus::Tail){return issue_text(sink,"COFF generated tail is outside or out of order in its section");}
+    if(status==CoffMaterialStatus::Coverage){return issue_text(sink,"COFF generated ranges do not cover the complete section");}
+    return status==CoffMaterialStatus::Source ? CoffReportIssue::Source : CoffReportIssue::Ready;
+}
+
+CoffReportIssue pdata_issue(CoffPdataStatus status,ArtifactSink sink) on cpu requires nonzero(sink.append) {
+    if(status==CoffPdataStatus::Incomplete){return issue_text(sink,"COFF x64 .pdata contains an incomplete function record");}
+    if(status==CoffPdataStatus::Multiple){return issue_text(sink,"COFF .pdata field has multiple relocations");}
+    if(status==CoffPdataStatus::Target){return issue_text(sink,"COFF .pdata target section is outside the section table");}
+    if(status==CoffPdataStatus::Outside){return issue_text(sink,"COFF .pdata address is outside its target section");}
+    if(status==CoffPdataStatus::Reversed){return issue_text(sink,"COFF .pdata function range is reversed");}
+    return status==CoffPdataStatus::Name ? CoffReportIssue::Utf8 : CoffReportIssue::Ready;
+}
+
+CoffReportIssue report_issue(CoffReportResult result,ArtifactSink sink) on cpu requires nonzero(sink.append) {
+    let status=result.status;
+    if(status==CoffReportStatus::Outside){return issue_text(sink,"COFF section number is outside the section table");}
+    if(status==CoffReportStatus::Missing){return issue_text(sink,"COFF function symbol was not found");}
+    if(status==CoffReportStatus::Ambiguous){
+        return issue_text(sink,"COFF function symbol is ambiguous; select its physical section");
+    }
+    if(status==CoffReportStatus::Undefined){return issue_text(sink,"COFF function symbol has no defined section");}
+    if(status==CoffReportStatus::Typed){return CoffReportIssue::Instruction;}
+    if(status==CoffReportStatus::Layout){return material_issue(result.layout,sink);}
+    if(status==CoffReportStatus::Physical){return CoffReportIssue::Physical;}
+    if(status==CoffReportStatus::Primary){return issue_text(sink,"COFF relocation does not refer to a primary symbol record");}
+    if(status==CoffReportStatus::Memory){return issue_text(sink,"COFF observation working memory allocation failed");}
+    if(status==CoffReportStatus::Pdata){return pdata_issue(result.pdata,sink);}
+    if(status==CoffReportStatus::Utf8){return CoffReportIssue::Utf8;}
+    if(status==CoffReportStatus::ReversedRange){return issue_text(sink,"COFF source query range is reversed");}
+    return CoffReportIssue::Ready;
+}
+
+CoffReportError report_error(CoffReportResult result,ArtifactSink diagnostic) on cpu requires nonzero(diagnostic.append) {
+    return CoffReportError(result.source,result.format,report_issue(result,diagnostic));
+}
+
 EncodedBytes query_slice(EncodedBytes input,u64 start,u64 end) on cpu {
     return EncodedBytes(at(input.data,start),end-start);
 }
@@ -1017,8 +1120,9 @@ CoffReportResult render_report(CoffQueryInput input,CoffQueryRange range,CoffQue
     return outcome(CoffReportStatus::Ready);
 }
 
-CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObservationWriter writer) on cpu
-    requires nonzero(writer.layout) requires nonzero(writer.encode) requires nonzero(writer.output.append) {
+CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObservationWriter writer,
+    cfn<EncodedBytes,address,u64,address> reference) on cpu
+    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(writer.output.append) {
     let spans=reserve_pdata(input.pdata_count,false);
     if(input.pdata_count!=0u64&&spans.spans.data==address()){return outcome(CoffReportStatus::Memory);}
     CoffPdataRows rows=spans;
@@ -1027,23 +1131,24 @@ CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObserv
     if(pdata.status==CoffPdataStatus::Ready){
         if(rows.spans.length>1u64){qsort(rows.spans.data,rows.spans.length,size_of<CoffObservationSpan>(),c_function(compare_span_origin));}
         input.spans=rows.spans;
-        let status=write_material(input,writer);
+        let status=write_material(input,writer,reference);
         result=status==CoffMaterialStatus::Ready ? outcome(CoffReportStatus::Ready) : layout_error(status);
     }
     free(rows.spans.data);
     return result;
 }
 
-extern "C" CoffReportResult write_coff_observations(address plan,CoffObservationWriter writer) on cpu
-    requires nonzero(writer.layout) requires nonzero(writer.encode) requires nonzero(writer.output.append) {
+CoffReportResult capture_observations(address plan,CoffObservationWriter writer,
+    cfn<EncodedBytes,address,u64,address> reference) on cpu
+    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(writer.output.append) {
     CoffObservationInput input=empty_physical();
     if(plan==address()){
-        let status=write_material(input,writer);
+        let status=write_material(input,writer,reference);
         return status==CoffMaterialStatus::Ready ? outcome(CoffReportStatus::Ready) : layout_error(status);
     }
     input.plan=plan;
     CoffReportResult result=outcome(CoffReportStatus::Memory);
-    if(prepare_plan(input)){result=write_plan_material(input,writer);}
+    if(prepare_plan(input)){result=write_plan_material(input,writer,reference);}
     free(input.zeros);
     free(input.names);
     free(input.indices);
@@ -1075,9 +1180,10 @@ CoffReportResult report_with_rows(inout CoffObservationInput physical,CoffQueryS
     return result;
 }
 
-extern "C" CoffReportResult write_coff_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target,
+CoffReportResult query_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target,
     ArtifactSink sink) on cpu requires nonzero(sink.append) requires nonzero(source.decode) {
     CoffObservationInput physical=empty_physical();
+    if(range.source!=0&&range.start>range.end){return outcome(CoffReportStatus::ReversedRange);}
     physical.artifact=ReadBytes(source.artifact.data,source.artifact.length);
     let opened=validate_file(physical);
     if(opened.status!=CoffReportStatus::Ready){return opened;}
@@ -1088,4 +1194,17 @@ extern "C" CoffReportResult write_coff_report(CoffQuerySource source,CoffQueryRa
     free(rows.records.data);
     free(rows.spans.data);
     return result;
+}
+
+extern "C" CoffReportError write_coff_observations(address plan,CoffObservationWriter writer,
+    cfn<EncodedBytes,address,u64,address> reference,ArtifactSink diagnostic) on cpu
+    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources)
+    requires nonzero(writer.output.append) requires nonzero(diagnostic.append) {
+    return report_error(capture_observations(plan,writer,reference),diagnostic);
+}
+
+extern "C" CoffReportError write_coff_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target,
+    ArtifactSink sink,ArtifactSink diagnostic) on cpu
+    requires nonzero(sink.append) requires nonzero(source.decode) requires nonzero(diagnostic.append) {
+    return report_error(query_report(source,range,target,sink),diagnostic);
 }

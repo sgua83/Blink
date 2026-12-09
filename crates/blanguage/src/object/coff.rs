@@ -1272,7 +1272,239 @@ impl Reader<'_, super::ObjectBytes> {
 }
 
 #[cfg(feature = "compiler")]
-pub(super) mod facts;
+pub(super) mod facts {
+    use super::*;
+    use crate::{codec::{Encode, Writer}, native::{Region, TailReference}};
+    use std::{ffi::c_void, ptr};
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum CodeSelection<'a> {
+        CodeSections,
+        /// The original COFF section number, starting at one.
+        Section(usize),
+        /// An exact, defined function symbol; aliases do not determine a new function end.
+        Function(&'a str),
+    }
+    #[repr(u32)]
+    enum QueryTargetKind { CodeSections, Section, Function }
+
+    #[repr(C)]
+    struct QueryTarget { name: ReadBytes, number: usize, kind: QueryTargetKind }
+
+    #[repr(C)]
+    struct QueryRange { start: usize, end: usize, source: u32 }
+
+    #[repr(C)]
+    struct QueryInput {
+        artifact: ReadBytes,
+        material: ReadBytes,
+        context: *mut c_void,
+        decode: unsafe extern "C" fn(*mut c_void, usize, usize, ReadBytes, MaterialSink) -> bool,
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)]
+    enum Issue { Ready, Message, Physical, Instruction, Source, Utf8 }
+
+    #[repr(C)]
+    struct QueryResult {
+        source: crate::native::material::SavedSourceError,
+        format: ReadError,
+        status: Issue,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.coff_observation::write_coff_report"]
+        fn write_report(input: QueryInput, range: QueryRange, target: QueryTarget, sink: MaterialSink,
+            diagnostic: MaterialSink) -> QueryResult;
+    }
+
+    impl QueryResult {
+        fn result(self, diagnostic: Vec<u8>, error: Option<Box<dyn std::error::Error>>) -> Result<()> {
+            match self.status {
+                Issue::Ready => Ok(()),
+                Issue::Message => Err(String::from_utf8(diagnostic)?.into()),
+                Issue::Physical => self.format.check(),
+                Issue::Instruction => Err(error.unwrap()),
+                Issue::Source => unsafe { self.source.check("COFF observation working memory allocation failed") },
+                Issue::Utf8 => Err(unsafe { self.source.utf8_error() }),
+            }
+        }
+    }
+
+    unsafe extern "C" fn append_report(context: *mut c_void, bytes: *const u8, length: usize) {
+        unsafe { &mut *context.cast::<Vec<u8>>() }.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, length) });
+    }
+
+    impl MaterialSink {
+        fn report(output: &mut Vec<u8>) -> Self {
+            Self { context: ptr::from_mut(output).cast(), append: append_report }
+        }
+    }
+
+    unsafe extern "C" fn decode_instructions(
+        context: *mut c_void, section: usize, start: usize, raw: ReadBytes, sink: MaterialSink,
+    ) -> bool {
+        let error = unsafe { &mut *context.cast::<Option<Box<dyn std::error::Error>>>() };
+        let output = crate::native::ArtifactSink::borrowed(sink.context, sink.append);
+        match crate::native::append_instructions(unsafe { raw.borrowed() }, start as u64, output) {
+            Ok(()) => true,
+            Err(decoded) => {
+                *error = Some(format!("COFF section {}: {}", section + 1, crate::native::DecodeError {
+                    offset: start + decoded.offset, ip: decoded.ip, reason: decoded.reason,
+                }).into());
+                false
+            }
+        }
+    }
+
+    /// Inspects original physical COFF records without source, compilation, loading, or execution.
+    /// A selected symbol identifies its containing section. Only resolved x64 ranges are decoded.
+    pub fn code_facts(bytes: &[u8], selection: CodeSelection<'_>) -> Result<String> {
+        query(bytes, selection, None, None)
+    }
+
+    /// Reads explicitly supplied producer material and verifies it against the physical object.
+    pub fn code_facts_with_observations(bytes: &[u8], selection: CodeSelection<'_>, material: &[u8]) -> Result<String> {
+        query(bytes, selection, Some(material), None)
+    }
+
+    /// Queries all original source records intersecting a section-relative byte range.
+    pub fn source_facts(bytes: &[u8], selection: CodeSelection<'_>, range: std::ops::Range<usize>, material: Option<&[u8]>) -> Result<String> {
+        query(bytes, selection, material, Some(range))
+    }
+
+    fn query(bytes: &[u8], selection: CodeSelection<'_>, material: Option<&[u8]>, range: Option<std::ops::Range<usize>>) -> Result<String> {
+        let empty = ReadBytes::new(&[]);
+        let target = match selection {
+            CodeSelection::CodeSections => QueryTarget { name: empty, number: 0, kind: QueryTargetKind::CodeSections },
+            CodeSelection::Section(number) => QueryTarget { name: empty, number, kind: QueryTargetKind::Section },
+            CodeSelection::Function(name) => QueryTarget { name: ReadBytes::new(name.as_bytes()), number: 0, kind: QueryTargetKind::Function },
+        };
+        let mut decode_error: Option<Box<dyn std::error::Error>> = None;
+        let mut output = Vec::new();
+        let input = QueryInput {
+            artifact: ReadBytes::new(bytes),
+            material: material.map_or(ReadBytes { bytes: ptr::null(), length: 0 }, ReadBytes::new),
+            context: ptr::from_mut(&mut decode_error).cast(),
+            decode: decode_instructions,
+        };
+        let range = range.map_or(QueryRange { start: 0, end: 0, source: 0 },
+            |range| QueryRange { start: range.start, end: range.end, source: 1 });
+        let mut diagnostic = Vec::new();
+        let result = unsafe {
+            write_report(input, range, target, MaterialSink::report(&mut output), MaterialSink::report(&mut diagnostic))
+        };
+        result.result(diagnostic, decode_error)?;
+        Ok(String::from_utf8(output)?)
+    }
+
+    pub(crate) enum Layout {
+        /// The original .pdata owns the main end; ABI facts and tails belong to this section.
+        Function { tails: Vec<Region>, references: Option<Vec<TailReference>>, sources: crate::native::CodeSources },
+        /// Each original handwritten producer owns this entire code section.
+        Startup,
+        Print(crate::ir::Scalar),
+        ImportThunk,
+        ResourceFactory,
+    }
+    fn rows<T>(rows: &[T]) -> ReadBytes {
+        ReadBytes { bytes: rows.as_ptr().cast(), length: rows.len() }
+    }
+
+    #[repr(u32)]
+    enum LayoutKind { Function, Startup, Print, ImportThunk, ResourceFactory, Missing }
+
+    #[repr(C)]
+    struct LayoutView { tails: ReadBytes, kind: LayoutKind }
+
+    #[repr(C)]
+    struct MaterialSink {
+        context: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+    }
+
+    #[repr(C)]
+    struct MaterialWriter {
+        context: *mut c_void,
+        layout: unsafe extern "C" fn(*mut c_void, usize, *mut ReadBytes,
+            *mut *const crate::native::CodeSources, *mut u32) -> LayoutView,
+        encode_sources: unsafe extern "C" fn(*mut c_void, *const crate::native::CodeSources),
+        output: MaterialSink,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.coff_observation::write_coff_observations"]
+        fn write_coff_observations(plan: *const c_void, writer: MaterialWriter,
+            reference: unsafe extern "C" fn(*const TailReference, usize, *mut usize) -> ReadBytes,
+            diagnostic: MaterialSink) -> QueryResult;
+    }
+
+    struct CapturedMaterial<'a> {
+        object: &'a Object,
+        writer: crate::codec::Writer,
+    }
+
+    impl CapturedMaterial<'_> {
+        unsafe extern "C" fn view(context: *mut c_void, index: usize, references: *mut ReadBytes,
+            sources: *mut *const crate::native::CodeSources, scalar: *mut u32) -> LayoutView {
+            let state = unsafe { &*context.cast::<Self>() };
+            let empty = ReadBytes::new(&[]);
+            match state.object.sections[index].layout.as_ref() {
+                Some(Layout::Function { tails, references: captured, sources: captured_sources }) => {
+                    unsafe {
+                        *references = captured.as_deref().map_or(ReadBytes { bytes: ptr::null(), length: 0 }, rows);
+                        *sources = captured_sources;
+                    }
+                    LayoutView { tails: rows(tails), kind: LayoutKind::Function }
+                }
+                Some(Layout::Startup) => LayoutView { tails: empty, kind: LayoutKind::Startup },
+                Some(Layout::Print(value)) => {
+                    unsafe { *scalar = *value as u32; }
+                    LayoutView { tails: empty, kind: LayoutKind::Print }
+                }
+                Some(Layout::ImportThunk) => LayoutView { tails: empty, kind: LayoutKind::ImportThunk },
+                Some(Layout::ResourceFactory) => LayoutView { tails: empty, kind: LayoutKind::ResourceFactory },
+                None => LayoutView { tails: empty, kind: LayoutKind::Missing },
+            }
+        }
+
+        unsafe extern "C" fn reference(input: *const TailReference, index: usize, target: *mut usize) -> ReadBytes {
+            let reference = unsafe { &*input.add(index) };
+            unsafe { *target = reference.target; }
+            rows(&reference.rel32_fields)
+        }
+
+        unsafe extern "C" fn encode_sources(context: *mut c_void, sources: *const crate::native::CodeSources) {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            unsafe { &*sources }.encode(&mut state.writer);
+        }
+
+        unsafe extern "C" fn append(context: *mut c_void, bytes: *const u8, length: usize) {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            state.writer.0.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, length) });
+        }
+
+        fn write(mut self, plan: *const c_void) -> Result<Vec<u8>> {
+            let context = ptr::from_mut(&mut self).cast();
+            let mut diagnostic = Vec::new();
+            let status = unsafe { write_coff_observations(plan, MaterialWriter {
+                context, layout: Self::view, encode_sources: Self::encode_sources,
+                output: MaterialSink { context, append: Self::append },
+            }, Self::reference, MaterialSink::report(&mut diagnostic)) };
+            status.result(diagnostic, None)?;
+            Ok(self.writer.0)
+        }
+    }
+
+    pub(crate) fn capture(object: &Object) -> Result<Vec<u8>> {
+        let state = CapturedMaterial { object, writer: Writer::default() };
+        if !object.sections.iter().any(|section| section.flags & 0x20 != 0) {
+            return state.write(ptr::null());
+        }
+        with_object_sections(object, std::iter::empty(), 0, |plan| state.write(ptr::from_ref(&plan).cast()))
+    }
+}
 
 pub(super) mod stack_report {
     use super::{BindingBytes, BindingDefinition, BindingRelocation, Definition, Section, SectionData, borrow_relocation};
