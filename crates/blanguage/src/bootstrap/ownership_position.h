@@ -38,9 +38,6 @@ struct Host {
     cfn<u32,address,address> presence_equal;
     cfn<u32,address,PositionIndex> presence_uses_index;
     cfn<u32,address,address> contains;
-    cfn<u32,address,u64,u64> contains_parameter;
-    cfn<u32,address,u64,PositionIndex,u32> contains_element;
-    cfn<u32,address,u64,u64,PositionIndex,u32> contains_input;
     cfn<u32,LoopFieldState,PositionNode> field_coverage;
     cfn<address,address,address> iterate;
     cfn<PositionItem,address> next;
@@ -74,40 +71,10 @@ extern "C" address word(address value,PositionIndex selected,u32 field,Host host
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position);
 struct SharedPositionSpan { address positions; usize count; };
-struct OutputWritePresence {
-    cfn<address,u32> truth;
-    cfn<address,address> copy;
-    cfn<address,address,PositionIndex,PositionIndex> compare;
-    cfn<address,PositionIndex,u32> selection;
-    cfn<address,address,address,u32> combine;
-    cfn<address,address> negate;
-    cfn<void,address> release;
-};
-struct OutputInitializationParts { address fact; address origin; usize count; };
-struct OutputInitializationPart { address owner; address position; };
-struct OutputInitializationHost {
-    address context;
-    Host positions;
-    OutputWritePresence presence;
-    cfn<address,address,address,address> select_position;
-    cfn<address,address,address> join_positions;
-    cfn<void,address> release_position;
-    cfn<OutputInitializationParts,address> parts;
-    cfn<OutputInitializationPart,address,address,address,usize> part;
-    cfn<address,address,address> publish_part;
-    cfn<void,address> release_part;
-    cfn<void,address,address> publish_position;
-};
-extern "C" void forget_output_initialization(address previous, SharedPositionSpan writes, OutputInitializationHost host) on cpu
-    requires nonzero(host.positions.equal) requires nonzero(host.positions.iterate)
-    requires nonzero(host.positions.next) requires nonzero(host.positions.drop_iterator)
-    requires nonzero(host.positions.transfer) requires nonzero(host.positions.clone_position)
-    requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
-    requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
-    requires nonzero(host.presence.negate) requires nonzero(host.presence.release)
-    requires nonzero(host.select_position) requires nonzero(host.join_positions) requires nonzero(host.release_position)
-    requires nonzero(host.parts) requires nonzero(host.part) requires nonzero(host.publish_part)
-    requires nonzero(host.release_part) requires nonzero(host.publish_position);
+address position_payload(address value, PositionView view) on cpu;
+PositionIndex absent_index() on cpu;
+address make_position(PositionNode value,address first,address second,address choices,Host host) on cpu
+    requires nonzero(host.transfer);
 
 enum SharedNodeKind:u32 { Position=0; Presence=1; };
 extern "C" address allocate_shared_positions(usize bytes) on cpu;
@@ -185,9 +152,6 @@ extern "C" u32 ready(address value,address known,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -202,8 +166,7 @@ extern "C" u32 initialization_read(InitializationReadSpan positions, address kno
     InitializationReadMode mode, Host host, InitializationReadHost read) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
-    requires nonzero(host.contains) requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element) requires nonzero(host.contains_input)
+    requires nonzero(host.contains)
     requires nonzero(host.field_coverage) requires nonzero(host.iterate)
     requires nonzero(host.next) requires nonzero(host.drop_iterator)
     requires nonzero(read.input) requires nonzero(read.emit);
@@ -212,9 +175,6 @@ extern "C" u32 word_ready(address value,PositionIndex selected,u32 field,address
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -223,9 +183,6 @@ extern "C" u32 prefix_ready(address value,u32 length,u32 field,address known,Hos
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -243,9 +200,6 @@ extern "C" address merge_initialization(address exits, usize count, usize condit
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -268,9 +222,6 @@ extern "C" void loop_field_initialization(address context, address output, usize
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -295,9 +246,6 @@ extern "C" void array_initialization(address context, address output, usize coun
     requires nonzero(host.presence_equal)
     requires nonzero(host.presence_uses_index)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)

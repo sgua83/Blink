@@ -1,4 +1,5 @@
 module bootstrap.ownership_storage;
+import blink.windows.native_rows;
 
 extern "C" Cursor start() on cpu {return Cursor(0,0u64);}
 extern "C" Layout dataset_layout(u32 root_size,u32 root_align,u32 length_size,u32 length_align) on cpu {
@@ -149,19 +150,25 @@ extern "C" Step<ConstructNeed> construct_step(Cursor state,ConstructFacts facts)
     return Step<ConstructNeed>(cursor,ConstructNeed::AbandonInspect);
 }
 extern "C" void variant_projection(address root,address child,u32 offset,address output,VariantHost host) on cpu
-    requires nonzero(host.count) requires nonzero(host.component) requires nonzero(host.select)
-    requires nonzero(host.proof) requires nonzero(host.selected) requires nonzero(host.forget) {
-    u64 count=host.count(child);u64 i=0u64;
+    requires nonzero(host.count) requires nonzero(host.component)
+    requires nonzero(host.proof) requires nonzero(host.forget) {
+    u64 count=host.count(child);
+    if(count==0u64){u64 empty=0u64;host.proof(output,address_of(empty),0u64);return;}
+    address indices=alloc_bytes(count*size_of<u64>());
+    u64 i=0u64;
     while(i<count){
         Component wanted=host.component(child,i);u32 word=offset+wanted.word;u64 source=0u64;
         Component actual=host.component(root,source);
         while(!(actual.word<=word&&word<actual.word+actual.size)){source+=1u64;actual=host.component(root,source);}
-        host.select(output,source);i+=1u64;
+        unsafe_position<u64>(unsafe_address(address_bits(indices)+i*size_of<u64>()))=source;
+        i+=1u64;
     }
-    host.proof(output);i=0u64;
+    host.proof(output,indices,count);i=0u64;
     while(i<count){
-        Component wanted=host.component(child,i);Component actual=host.component(root,host.selected(output,i));
+        u64 selected=unsafe_position<u64>(unsafe_address(address_bits(indices)+i*size_of<u64>()));
+        Component wanted=host.component(child,i);Component actual=host.component(root,selected);
         if(wanted.scalar!=actual.scalar||wanted.word!=actual.word-offset){host.forget(output,i,count);}
         i+=1u64;
     }
+    free_bytes(indices);
 }

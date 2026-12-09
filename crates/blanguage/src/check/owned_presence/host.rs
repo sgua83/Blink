@@ -9,7 +9,7 @@ use std::ffi::c_void;
 type Address = *mut c_void;
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Selection { operation: u32, a: PositionIndex, b: PositionIndex }
+pub(in crate::check) struct Selection { operation: u32, a: PositionIndex, b: PositionIndex }
 #[repr(C)]
 pub(in crate::check) struct PresenceView {
     payload_offset: usize,
@@ -148,7 +148,7 @@ unsafe extern "C" fn input_offset(inputs: Address, index: PositionIndex) -> u32 
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Host {
+pub(in crate::check) struct Host {
     layout: &'static PresenceView,
     input_mentions: unsafe extern "C" fn(Address, Address) -> u32,
     clone_input: unsafe extern "C" fn(Address, Address),
@@ -160,21 +160,21 @@ struct Host {
     input_offset: unsafe extern "C" fn(Address, PositionIndex) -> u32,
     condition_query: unsafe extern "C" fn(&bounds::Clause) -> u32,
 }
-const HOST: Host = Host {
+pub(in crate::check) const HOST: Host = Host {
     layout: &PRESENCE_VIEW, input_mentions, clone_input, drop_payload,
     position_equal,
     condition_input, condition_index, condition_substitute,
     input_offset, condition_query: bounds::condition_query,
 };
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_presence::relation"] fn source_relation(output: Address, value: Selection, host: Host);
+    #[link_name = "bootstrap.ownership_presence::relation"] pub(in crate::check) fn source_relation(output: Address, value: Selection, host: Host);
     #[link_name = "bootstrap.ownership_presence::compare"] fn source_compare(a: Address, b: Address, host: Host) -> i32;
     #[link_name = "bootstrap.ownership_presence::uses_index"] fn source_uses_index(value: Address, wanted: PositionIndex, host: Host) -> u32;
     #[link_name = "bootstrap.ownership_presence::from_value"]
     fn source_from_value(output: Address, value: Address, constant: u32, layout: &PresenceView,
         capture: unsafe extern "C" fn(Address, Address), drop_payload: unsafe extern "C" fn(Address, SharedNodeKind));
-    #[link_name = "bootstrap.ownership_presence::combine"] fn source_combine(left: Address, right: Address, any: u32, host: Host);
-    #[link_name = "bootstrap.ownership_presence::negate"] fn source_negate(value: Address, host: Host);
+    #[link_name = "bootstrap.ownership_presence::combine"] pub(in crate::check) fn source_combine(left: Address, right: Address, any: u32, host: Host);
+    #[link_name = "bootstrap.ownership_presence::negate"] pub(in crate::check) fn source_negate(value: Address, host: Host);
     #[link_name = "bootstrap.ownership_presence::selected"] fn source_selected(output: Address, position: Address, wanted: Address, host: Host);
     #[link_name = "bootstrap.ownership_presence::condition"] fn source_condition(output: Address, value: Address, host: Host);
     #[link_name = "bootstrap.ownership_presence::loop_condition"] fn source_loop_condition(output: Address, value: Address, inputs: Address, host: Host);
@@ -182,13 +182,13 @@ unsafe extern "C" {
     #[link_name = "bootstrap.ownership_presence::ownership_available"] fn source_available(value: Address, host: Host) -> u32;
     #[link_name = "bootstrap.ownership_presence::ownership_presence"] fn source_presence(output: Address, value: Address, host: Host);
     #[link_name = "bootstrap.ownership_presence::ownership_from_presence"] fn source_from_presence(output: Address, value: Address, host: Host);
-    #[link_name = "bootstrap.ownership_presence::ownership_either"] fn source_either(output: Address, a: Address, b: Address, choice: Address, has_choice: u32, host: Host);
+    #[link_name = "bootstrap.ownership_presence::ownership_either"] pub(in crate::check) fn source_either(output: Address, a: Address, b: Address, choice: Address, has_choice: u32, host: Host);
     #[link_name = "bootstrap.ownership_presence::ownership_restricted"] fn source_restricted(output: Address, value: Address, when: Address, host: Host);
     #[link_name = "bootstrap.ownership_presence::ownership_compatible"] fn source_compatible(a: Address, b: Address, inputs: Address, path: Address, host: Host) -> u32;
 }
 unsafe extern "C" {
     #[link_name = "bootstrap.ownership_presence::clone_presence"]
-    fn source_clone_presence(output: Address, source: Address, host: Host);
+    pub(in crate::check) fn source_clone_presence(output: Address, source: Address, host: Host);
     #[link_name = "bootstrap.ownership_position::clone_ownership"]
     fn source_clone_ownership(output: Address, source: Address, layout: &PresenceView,
         drop_payload: unsafe extern "C" fn(Address, SharedNodeKind));

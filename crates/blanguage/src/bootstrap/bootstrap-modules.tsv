@@ -234,9 +234,10 @@ c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;sca
 c	s	contract_condition	bootstrap/contract_condition.b	scalar_values	
 c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
 c	s	ownership_presence	bootstrap/ownership_presence.b	ownership_position;fact_key;clause_storage;proof_facts;ordered_tree	
+c	s	ownership_output	bootstrap/ownership_output.b	native_rows;ownership_position	
 c	s	ownership_path	bootstrap/ownership_path.b	native_rows	
 c	s	ownership_projection	bootstrap/ownership_projection.b	numeric_literal	
-c	s	ownership_storage	bootstrap/ownership_storage.b		
+c	s	ownership_storage	bootstrap/ownership_storage.b	native_rows	
 c	s	ownership_release	bootstrap/ownership_release.b		
 c	s	ownership_cleanup	bootstrap/ownership_cleanup.b	native_rows	
 c	s	dataset_drop	bootstrap/dataset_drop.b		
@@ -246,8 +247,8 @@ c	s	task_lower	bootstrap/task_lower.b
 c	s	native_canonical	bootstrap/native_canonical.b		
 c	s	function_inputs	bootstrap/function_inputs.b		
 c	s	task_parameters	bootstrap/task_parameters.b	native_rows;compiled_task_inputs;type_layout;shared_type_layout;ordered_tree;names;fact_key;output_bindings;integer_ranges	
-c	s	ownership_payload	bootstrap/ownership_payload.b		
-c	s	ownership_place	bootstrap/ownership_place.b		
+c	s	ownership_payload	bootstrap/ownership_payload.b	native_rows	
+c	s	ownership_place	bootstrap/ownership_place.b	ownership_position;fact_key	
 c	s	active_types	bootstrap/active_types.b	native_rows;names;ordered_tree	
 c	s	sparse_proof_columns	bootstrap/sparse_proof_columns.b	clause_storage;condition_slot_fields;fact_key;ordered_tree;proof_facts;proof_ranges;scalar_values;proof_range_storage;scalar_fold	
 c	s	prefix_facts_types	bootstrap/prefix_facts_types.b	shared_type_layout;scalar_ranges	

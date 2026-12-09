@@ -50,6 +50,10 @@
           "object": "blink_compiler_ownership_presence.obj"
         },
         {
+          "source": "bootstrap/ownership_output.b",
+          "object": "blink_compiler_ownership_output.obj"
+        },
+        {
           "source": "bootstrap/ownership_path.b",
           "object": "blink_compiler_ownership_path.obj"
         },
@@ -115,6 +119,12 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/bootstrap/ownership_presence.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_output.h",
       "requires": []
     },
     {

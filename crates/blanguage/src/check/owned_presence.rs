@@ -35,7 +35,11 @@ pub(super) enum Presence {
 }
 mod host;
 pub(super) use host::OutputGuards;
-pub(in crate::check) use host::{PresenceNode, PresenceView, SharedNodeKind, PRESENCE_VIEW, drop_payload};
+pub(in crate::check) use host::{
+    Host as PresenceHost, HOST as PRESENCE_HOST, PresenceNode, PresenceView, Selection as PresenceSelection,
+    SharedNodeKind, PRESENCE_VIEW, drop_payload,
+    source_clone_presence, source_combine, source_either, source_negate, source_relation,
+};
 pub(super) mod path {
     use super::*;
     use crate::ir::properties::{DATASET_PATH_TYPES, Host as TypeHost};

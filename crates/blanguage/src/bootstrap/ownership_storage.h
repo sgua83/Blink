@@ -13,9 +13,7 @@ struct Component {u32 scalar;u32 word;u32 size;};
 struct VariantHost {
     cfn<u64,address> count;
     cfn<Component,address,u64> component;
-    cfn<void,address,u64> select;
-    cfn<void,address> proof;
-    cfn<u64,address,u64> selected;
+    cfn<void,address,address,u64> proof;
     cfn<void,address,u64,u64> forget;
 };
 extern "C" Cursor start() on cpu;
@@ -24,5 +22,5 @@ extern "C" Step<UnpackNeed> unpack_step(Cursor state,UnpackFacts facts) on cpu;
 extern "C" Step<TemplateNeed> template_step(Cursor state,TemplateFacts facts) on cpu;
 extern "C" Step<ConstructNeed> construct_step(Cursor state,ConstructFacts facts) on cpu;
 extern "C" void variant_projection(address root,address child,u32 offset,address output,VariantHost host) on cpu
-    requires nonzero(host.count) requires nonzero(host.component) requires nonzero(host.select)
-    requires nonzero(host.proof) requires nonzero(host.selected) requires nonzero(host.forget);
+    requires nonzero(host.count) requires nonzero(host.component)
+    requires nonzero(host.proof) requires nonzero(host.forget);

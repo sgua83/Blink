@@ -22,13 +22,23 @@ void free_presence(address slot, address layout, cfn<void,address,SharedNodeKind
     HeapFree(GetProcessHeap(), 0, slot);
 }
 
-void take_shared_presence(address shared, address output, Host host) on cpu
-    requires nonzero(host.clone_input)
-    requires nonzero(host.drop_payload) {
-    let width = unsafe_position<PresenceView>(host.layout).width;
+struct PresenceCore {
+    address layout;
+    cfn<void,address,address> clone_input;
+    cfn<void,address,SharedNodeKind> drop_payload;
+};
+
+PresenceCore host_core(Host host) on cpu {
+    return PresenceCore(host.layout, host.clone_input, host.drop_payload);
+}
+
+void take_shared_presence_core(address shared, address output, PresenceCore core) on cpu
+    requires nonzero(core.clone_input)
+    requires nonzero(core.drop_payload) {
+    let width = unsafe_position<PresenceView>(core.layout).width;
     if (take_unique_shared_position(shared, output, width) == 0) {
-        clone_presence(output, shared, host);
-        release_shared_presence(shared, host.layout, host.drop_payload);
+        clone_presence_core(output, shared, core);
+        release_shared_presence(shared, core.layout, core.drop_payload);
     }
 }
 
@@ -57,19 +67,25 @@ Node read_presence(address value, address layout) on cpu {
     return result;
 }
 
-extern "C" void clone_presence(address output,address source,Host host) on cpu
-    requires nonzero(host.clone_input)
-    requires nonzero(host.drop_payload) {
+void clone_presence_core(address output,address source,PresenceCore core) on cpu
+    requires nonzero(core.clone_input)
+    requires nonzero(core.drop_payload) {
     if (address_bits(output) == address_bits(source)) { return; }
-    let node = read_presence(source, host.layout);
-    if (node.kind < 2) { write_truth(output, node.kind, host.layout, host.drop_payload); return; }
-    if (node.kind == 2) { host.clone_input(output, node.value); return; }
+    let node = read_presence(source, core.layout);
+    if (node.kind < 2) { write_truth(output, node.kind, core.layout, core.drop_payload); return; }
+    if (node.kind == 2) { core.clone_input(output, node.value); return; }
     if (node.kind == 3) {
-        write_comparison(output, Selection(node.operation, node.a, node.b), host.layout, host.drop_payload);
+        write_comparison(output, Selection(node.operation, node.a, node.b), core.layout, core.drop_payload);
         return;
     }
     clone_presence_branches(output, unsafe_position<PresenceTag>(source),
-        PresenceBranches(node.first, node.second), host.layout, host.drop_payload);
+        PresenceBranches(node.first, node.second), core.layout, core.drop_payload);
+}
+
+extern "C" void clone_presence(address output,address source,Host host) on cpu
+    requires nonzero(host.clone_input)
+    requires nonzero(host.drop_payload) {
+    clone_presence_core(output, source, host_core(host));
 }
 
 OwnershipNode read_ownership(address value, address layout) on cpu {
@@ -98,31 +114,36 @@ if(operation==0){return 1;} if(operation==1){return 0;}
     return operation==3 ? 4 : 3;
 }
 
-extern "C" void relation(address output,Selection value,Host host) on cpu
-    requires nonzero(host.drop_payload)
+void relation_core(address output,Selection value,PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
      {
 Selection current=value;
-    if(compare_position_index(current.a,current.b)==0){write_truth(output,(comparison_mask(current.operation)&2)!=0 ? 1 : 0, host.layout, host.drop_payload);return;}
+    if(compare_position_index(current.a,current.b)==0){write_truth(output,(comparison_mask(current.operation)&2)!=0 ? 1 : 0, core.layout, core.drop_payload);return;}
     if(current.a.kind==1&&current.b.kind==1){
         u32 bit=current.a.value<current.b.value ? 1 : (current.a.value==current.b.value ? 2 : 4);
-        write_truth(output,(comparison_mask(current.operation)&bit)!=0 ? 1 : 0, host.layout, host.drop_payload);return;
+        write_truth(output,(comparison_mask(current.operation)&bit)!=0 ? 1 : 0, core.layout, core.drop_payload);return;
     }
     if(current.a.kind==1){PositionIndex saved=current.a;current.a=current.b;current.b=saved;current.operation=reverse_comparison(current.operation);}
     if(current.b.kind==1&&current.b.value==0){
-        if(current.operation==2){write_truth(output,0, host.layout, host.drop_payload);return;}
-        if(current.operation==5){write_truth(output,1, host.layout, host.drop_payload);return;}
+        if(current.operation==2){write_truth(output,0, core.layout, core.drop_payload);return;}
+        if(current.operation==5){write_truth(output,1, core.layout, core.drop_payload);return;}
         if(current.operation==4){current.operation=0;}else if(current.operation==3){current.operation=1;}
     }
     if(current.b.kind==1&&current.b.value==0xffffffff){
-        if(current.operation==3){write_truth(output,0, host.layout, host.drop_payload);return;}
-        if(current.operation==4){write_truth(output,1, host.layout, host.drop_payload);return;}
+        if(current.operation==3){write_truth(output,0, core.layout, core.drop_payload);return;}
+        if(current.operation==4){write_truth(output,1, core.layout, core.drop_payload);return;}
         if(current.operation==5){current.operation=0;}else if(current.operation==2){current.operation=1;}
     }
-    write_comparison(output,current, host.layout, host.drop_payload);
+    write_comparison(output,current, core.layout, core.drop_payload);
 }
 
-extern "C" i32 compare(address a,address b,Host host) on cpu {
-Node left=read_presence(a, host.layout);Node right=read_presence(b, host.layout);
+extern "C" void relation(address output,Selection value,Host host) on cpu
+    requires nonzero(host.drop_payload) {
+    relation_core(output, value, host_core(host));
+}
+
+i32 compare_layout(address a,address b,address layout) on cpu {
+Node left=read_presence(a, layout);Node right=read_presence(b, layout);
     if(left.kind!=right.kind){return left.kind<right.kind ? i32(-1) : i32(1);}
     if(left.kind==2){return bootstrap.fact_key::order_identity(left.value,right.value);}
     if(left.kind==3){
@@ -130,9 +151,13 @@ Node left=read_presence(a, host.layout);Node right=read_presence(b, host.layout)
         i32 first=compare_position_index(left.a,right.a);
         return first!=0 ? first : compare_position_index(left.b,right.b);
     }
-    if(left.kind==4){return compare(left.first,right.first,host);}
-    if(left.kind==5||left.kind==6){i32 first=compare(left.first,right.first,host);return first!=0 ? first : compare(left.second,right.second,host);}
+    if(left.kind==4){return compare_layout(left.first,right.first,layout);}
+    if(left.kind==5||left.kind==6){i32 first=compare_layout(left.first,right.first,layout);return first!=0 ? first : compare_layout(left.second,right.second,layout);}
     return i32(0);
+}
+
+extern "C" i32 compare(address a,address b,Host host) on cpu {
+    return compare_layout(a, b, host.layout);
 }
 
 extern "C" u32 uses_index(address value,PositionIndex wanted,Host host) on cpu
@@ -165,29 +190,35 @@ if(right.kind!=3){return 8;}
     return any!=0 ? (comparison_mask(left.operation)|mask) : (comparison_mask(left.operation)&mask);
 }
 
-void masked_relation(address output,Selection value,u32 mask,Host host) on cpu
-    requires nonzero(host.drop_payload)
+void masked_relation(address output,Selection value,u32 mask,PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
      {
 Selection current=value;
-    if(mask==0||mask==7){write_truth(output,mask==7 ? 1 : 0, host.layout, host.drop_payload);return;}
+    if(mask==0||mask==7){write_truth(output,mask==7 ? 1 : 0, core.layout, core.drop_payload);return;}
     if(mask==1){current.operation=2;}else if(mask==2){current.operation=0;}
     else if(mask==4){current.operation=3;}else if(mask==3){current.operation=4;}
     else{current.operation=mask==5 ? 1 : 5;}
-    relation(output,current,host);
+    relation_core(output,current,core);
+}
+
+void combine_cloned_core(address output, address other, u32 any, u32 prepend, PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
+    requires nonzero(core.clone_input) {
+    let temporary = alloc_presence(core.layout);
+    clone_presence_core(temporary, other, core);
+    if (prepend != 0) {
+        combine_core(temporary, output, any, core);
+        move_presence(output, temporary, core.layout, core.drop_payload);
+    } else {
+        combine_core(output, temporary, any, core);
+    }
+    free_presence(temporary, core.layout, core.drop_payload);
 }
 
 void combine_cloned(address output, address other, u32 any, u32 prepend, Host host) on cpu
     requires nonzero(host.drop_payload)
     requires nonzero(host.clone_input) {
-    let temporary = alloc_presence(host.layout);
-    clone_presence(temporary, other, host);
-    if (prepend != 0) {
-        combine(temporary, output, any, host);
-        move_presence(output, temporary, host.layout, host.drop_payload);
-    } else {
-        combine(output, temporary, any, host);
-    }
-    free_presence(temporary, host.layout, host.drop_payload);
+    combine_cloned_core(output, other, any, prepend, host_core(host));
 }
 
 struct PresenceReductionFrame { address first; address second; u32 kind; u32 right; };
@@ -225,10 +256,10 @@ PresenceReduction find_presence_match(address other, Selection original, address
 }
 
 void apply_presence_match(address output, Selection original, PresenceReduction selected,
-    PositionFrames frames, Host host) on cpu
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input) {
-    masked_relation(output, original, selected.mask, host);
+    PositionFrames frames, PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
+    requires nonzero(core.clone_input) {
+    masked_relation(output, original, selected.mask, core);
     usize depth = selected.depth;
     while (depth != 0u64) {
         depth -= 1u64;
@@ -236,111 +267,123 @@ void apply_presence_match(address output, Selection original, PresenceReduction 
         let frame = unsafe_position<PresenceReductionFrame>(slot);
         let sibling = frame.right == 0 ? frame.second : frame.first;
         if (frame.kind == 5) {
-            combine_cloned(output, sibling, 0, frame.right, host);
+            combine_cloned_core(output, sibling, 0, frame.right, core);
         } else {
-            let temporary = alloc_presence(host.layout);
-            relation(temporary, original, host);
-            combine_cloned(temporary, sibling, 0, 0, host);
+            let temporary = alloc_presence(core.layout);
+            relation_core(temporary, original, core);
+            combine_cloned_core(temporary, sibling, 0, 0, core);
             if (frame.right != 0) {
-                combine(temporary, output, 1, host);
-                move_presence(output, temporary, host.layout, host.drop_payload);
+                combine_core(temporary, output, 1, core);
+                move_presence(output, temporary, core.layout, core.drop_payload);
             } else {
-                combine(output, temporary, 1, host);
+                combine_core(output, temporary, 1, core);
             }
-            free_presence(temporary, host.layout, host.drop_payload);
+            free_presence(temporary, core.layout, core.drop_payload);
         }
     }
 }
 
-extern "C" u32 within_selected(address output, address other, Selection original, Host host) on cpu
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input) {
+extern "C" u32 within_selected(address output, address other, Selection original, PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
+    requires nonzero(core.clone_input) {
     PositionFrames frames = PositionFrames(address(), 0u64);
-    let selected = find_presence_match(other, original, host.layout, frames);
-    if (selected.mask != 8) { apply_presence_match(output, original, selected, frames, host); }
+    let selected = find_presence_match(other, original, core.layout, frames);
+    if (selected.mask != 8) { apply_presence_match(output, original, selected, frames, core); }
     release_position_frames(frames);
     return selected.mask != 8 ? 1 : 0;
 }
 
-u32 with_saved_selection(address output, address other, Selection value, Host host,
-    cfn<u32,address,address,Selection,Host>
+u32 with_saved_selection(address output, address other, Selection value, PresenceCore core,
+    cfn<u32,address,address,Selection,PresenceCore>
     requires nonzero(argument3.drop_payload)
     requires nonzero(argument3.clone_input) apply) on cpu
     requires nonzero(apply)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input) {
+    requires nonzero(core.drop_payload)
+    requires nonzero(core.clone_input) {
     SavedIdentities storage = selection_storage();
     let saved = save_selection(value, address_of(storage.a), address_of(storage.b));
-    return apply(output, other, saved, host);
+    return apply(output, other, saved, core);
 }
 
-u32 within(address output, address other, Host host) on cpu
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input) {
-    Node node = read_presence(output, host.layout);
+u32 within(address output, address other, PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
+    requires nonzero(core.clone_input) {
+    Node node = read_presence(output, core.layout);
     if (node.kind != 3) { return 0; }
     return with_saved_selection(output, other, Selection(node.operation, node.a, node.b),
-        host, c_function(within_selected));
+        core, c_function(within_selected));
+}
+
+void combine_core(address left, address right, u32 any, PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
+    requires nonzero(core.clone_input) {
+    if (compare_layout(left, right, core.layout) == 0) { return; }
+    Node a = read_presence(left, core.layout);
+    Node b = read_presence(right, core.layout);
+    if ((a.kind == 4 && compare_layout(a.first, right, core.layout) == 0)
+        || (b.kind == 4 && compare_layout(left, b.first, core.layout) == 0)) {
+        write_truth(left, any, core.layout, core.drop_payload);
+        return;
+    }
+    if (any == 0) {
+        if (within(left, right, core) != 0) { return; }
+        if (within(right, left, core) != 0) { move_presence(left, right, core.layout, core.drop_payload); return; }
+        if (a.kind == 0 || b.kind == 0) { write_truth(left, 0, core.layout, core.drop_payload); return; }
+        if (a.kind == 1) { move_presence(left, right, core.layout, core.drop_payload); return; }
+        if (b.kind == 1) { return; }
+    } else {
+        if (a.kind == 3) {
+            u32 mask = pair_mask(Selection(a.operation, a.a, a.b), b, 1);
+            if (mask != 8) { masked_relation(left, Selection(a.operation, a.a, a.b), mask, core); return; }
+        }
+        if (a.kind == 1 || b.kind == 1) { write_truth(left, 1, core.layout, core.drop_payload); return; }
+        if (a.kind == 0) { move_presence(left, right, core.layout, core.drop_payload); return; }
+        if (b.kind == 0) { return; }
+    }
+    pair_presence(left, right, any, core.layout);
 }
 
 extern "C" void combine(address left, address right, u32 any, Host host) on cpu
     requires nonzero(host.drop_payload)
     requires nonzero(host.clone_input) {
-    if (compare(left, right, host) == 0) { return; }
-    Node a = read_presence(left, host.layout);
-    Node b = read_presence(right, host.layout);
-    if ((a.kind == 4 && compare(a.first, right, host) == 0)
-        || (b.kind == 4 && compare(left, b.first, host) == 0)) {
-        write_truth(left, any, host.layout, host.drop_payload);
+    combine_core(left, right, any, host_core(host));
+}
+
+void negate_core(address value, PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
+    requires nonzero(core.clone_input) {
+    Node node = read_presence(value, core.layout);
+    if (node.kind == 0 || node.kind == 1) {
+        write_truth(value, node.kind == 0 ? 1 : 0, core.layout, core.drop_payload);
         return;
     }
-    if (any == 0) {
-        if (within(left, right, host) != 0) { return; }
-        if (within(right, left, host) != 0) { move_presence(left, right, host.layout, host.drop_payload); return; }
-        if (a.kind == 0 || b.kind == 0) { write_truth(left, 0, host.layout, host.drop_payload); return; }
-        if (a.kind == 1) { move_presence(left, right, host.layout, host.drop_payload); return; }
-        if (b.kind == 1) { return; }
-    } else {
-        if (a.kind == 3) {
-            u32 mask = pair_mask(Selection(a.operation, a.a, a.b), b, 1);
-            if (mask != 8) { masked_relation(left, Selection(a.operation, a.a, a.b), mask, host); return; }
-        }
-        if (a.kind == 1 || b.kind == 1) { write_truth(left, 1, host.layout, host.drop_payload); return; }
-        if (a.kind == 0) { move_presence(left, right, host.layout, host.drop_payload); return; }
-        if (b.kind == 0) { return; }
+    if (node.kind == 3) {
+        relation_core(value, Selection(inverse_comparison(node.operation), node.a, node.b), core);
+        return;
     }
-    pair_presence(left, right, any, host.layout);
+    if (node.kind == 4 || node.kind == 5 || node.kind == 6) {
+        unsafe_position<PresenceTag>(value) = PresenceTag::None;
+        let left = alloc_presence(core.layout);
+        take_shared_presence_core(node.first, left, core);
+        if (node.kind != 4) {
+            let right = alloc_presence(core.layout);
+            take_shared_presence_core(node.second, right, core);
+            negate_core(left, core);
+            negate_core(right, core);
+            combine_core(left, right, node.kind == 5 ? 1 : 0, core);
+            free_presence(right, core.layout, core.drop_payload);
+        }
+        move_presence(value, left, core.layout, core.drop_payload);
+        free_presence(left, core.layout, core.drop_payload);
+        return;
+    }
+    wrap_not_presence(value, core.layout);
 }
 
 extern "C" void negate(address value, Host host) on cpu
     requires nonzero(host.drop_payload)
     requires nonzero(host.clone_input) {
-    Node node = read_presence(value, host.layout);
-    if (node.kind == 0 || node.kind == 1) {
-        write_truth(value, node.kind == 0 ? 1 : 0, host.layout, host.drop_payload);
-        return;
-    }
-    if (node.kind == 3) {
-        relation(value, Selection(inverse_comparison(node.operation), node.a, node.b), host);
-        return;
-    }
-    if (node.kind == 4 || node.kind == 5 || node.kind == 6) {
-        unsafe_position<PresenceTag>(value) = PresenceTag::None;
-        let left = alloc_presence(host.layout);
-        take_shared_presence(node.first, left, host);
-        if (node.kind != 4) {
-            let right = alloc_presence(host.layout);
-            take_shared_presence(node.second, right, host);
-            negate(left, host);
-            negate(right, host);
-            combine(left, right, node.kind == 5 ? 1 : 0, host);
-            free_presence(right, host.layout, host.drop_payload);
-        }
-        move_presence(value, left, host.layout, host.drop_payload);
-        free_presence(left, host.layout, host.drop_payload);
-        return;
-    }
-    wrap_not_presence(value, host.layout);
+    negate_core(value, host_core(host));
 }
 
 void project_position_choices(address output, address position, address wanted,
@@ -519,55 +562,75 @@ extern "C" u32 ownership_available(address value,Host host) on cpu
 OwnershipNode node=read_ownership(value, host.layout);return node.kind==1||node.kind==2 ? 1 : 0;
 }
 
+void ownership_presence_core(address output,address value,PresenceCore core) on cpu
+    requires nonzero(core.clone_input)
+    requires nonzero(core.drop_payload) {
+OwnershipNode node=read_ownership(value, core.layout);
+    if(node.kind==3){clone_presence_core(output,node.presence,core);}else{write_truth(output,node.kind==0 ? 0 : 1, core.layout, core.drop_payload);}
+}
+
 extern "C" void ownership_presence(address output,address value,Host host) on cpu
     requires nonzero(host.clone_input)
     requires nonzero(host.drop_payload) {
-OwnershipNode node=read_ownership(value, host.layout);
-    if(node.kind==3){clone_presence(output,node.presence,host);}else{write_truth(output,node.kind==0 ? 0 : 1, host.layout, host.drop_payload);}
+    ownership_presence_core(output, value, host_core(host));
+}
+
+void ownership_from_presence_core(address output,address value,PresenceCore core) on cpu
+    requires nonzero(core.drop_payload) {
+Node node=read_presence(value, core.layout);
+    if(node.kind==0||node.kind==1){write_ownership_constant(output,node.kind, core.layout, core.drop_payload);}else{conditional_ownership(output,value, core.layout, core.drop_payload);}
 }
 
 extern "C" void ownership_from_presence(address output,address value,Host host) on cpu
-    requires nonzero(host.drop_payload)
-     {
-Node node=read_presence(value, host.layout);
-    if(node.kind==0||node.kind==1){write_ownership_constant(output,node.kind, host.layout, host.drop_payload);}else{conditional_ownership(output,value, host.layout, host.drop_payload);}
+    requires nonzero(host.drop_payload) {
+    ownership_from_presence_core(output, value, host_core(host));
 }
 
-u32 same_ownership(address a,address b,Host host) on cpu {
-OwnershipNode left=read_ownership(a, host.layout);OwnershipNode right=read_ownership(b, host.layout);
+extern "C" u32 same_ownership(address a,address b,address layout) on cpu {
+OwnershipNode left=read_ownership(a, layout);OwnershipNode right=read_ownership(b, layout);
     if(left.kind!=right.kind){return 0;}
-    return left.kind!=3||compare(left.presence,right.presence,host)==0 ? 1 : 0;
+    return left.kind!=3||compare_layout(left.presence,right.presence,layout)==0 ? 1 : 0;
+}
+
+void ownership_either_core(address output, address a, address b, address choice, u32 has_choice,
+    PresenceCore core) on cpu
+    requires nonzero(core.drop_payload)
+    requires nonzero(core.clone_input) {
+    if (same_ownership(a, b, core.layout) != 0) {
+        if (address_bits(output) != address_bits(a)) { clone_ownership(output, a, core.layout, core.drop_payload); }
+        return;
+    }
+    OwnershipNode left = read_ownership(a, core.layout);
+    OwnershipNode right = read_ownership(b, core.layout);
+    if (left.kind == 2 || right.kind == 2) { write_ownership_constant(output, 0, core.layout, core.drop_payload); return; }
+    let a_presence = alloc_presence(core.layout);
+    let b_presence = alloc_presence(core.layout);
+    ownership_presence_core(a_presence, a, core);
+    ownership_presence_core(b_presence, b, core);
+    if (has_choice == 0) {
+        combine_core(a_presence, b_presence, 0, core);
+        ownership_from_presence_core(output, a_presence, core);
+    } else {
+        let left_choice = alloc_presence(core.layout);
+        let right_choice = alloc_presence(core.layout);
+        clone_presence_core(left_choice, choice, core);
+        combine_core(left_choice, a_presence, 0, core);
+        clone_presence_core(right_choice, choice, core);
+        negate_core(right_choice, core);
+        combine_core(right_choice, b_presence, 0, core);
+        combine_core(left_choice, right_choice, 1, core);
+        ownership_from_presence_core(output, left_choice, core);
+        free_presence(right_choice, core.layout, core.drop_payload);
+        free_presence(left_choice, core.layout, core.drop_payload);
+    }
+    free_presence(b_presence, core.layout, core.drop_payload);
+    free_presence(a_presence, core.layout, core.drop_payload);
 }
 
 extern "C" void ownership_either(address output, address a, address b, address choice, u32 has_choice, Host host) on cpu
     requires nonzero(host.drop_payload)
     requires nonzero(host.clone_input) {
-    if (same_ownership(a, b, host) != 0) { clone_ownership(output, a, host.layout, host.drop_payload); return; }
-    OwnershipNode left = read_ownership(a, host.layout);
-    OwnershipNode right = read_ownership(b, host.layout);
-    if (left.kind == 2 || right.kind == 2) { write_ownership_constant(output, 0, host.layout, host.drop_payload); return; }
-    let a_presence = alloc_presence(host.layout);
-    let b_presence = alloc_presence(host.layout);
-    ownership_presence(a_presence, a, host);
-    ownership_presence(b_presence, b, host);
-    if (has_choice == 0) {
-        combine(a_presence, b_presence, 0, host);
-        ownership_from_presence(output, a_presence, host);
-    } else {
-        let left_choice = alloc_presence(host.layout);
-        let right_choice = alloc_presence(host.layout);
-        clone_presence(left_choice, choice, host);
-        combine(left_choice, a_presence, 0, host);
-        clone_presence(right_choice, choice, host);
-        negate(right_choice, host);
-        combine(right_choice, b_presence, 0, host);
-        combine(left_choice, right_choice, 1, host);
-        ownership_from_presence(output, left_choice, host);
-        free_presence(right_choice, host.layout, host.drop_payload);
-        free_presence(left_choice, host.layout, host.drop_payload);
-    }
-    free_presence(b_presence, host.layout, host.drop_payload);
-    free_presence(a_presence, host.layout, host.drop_payload);
+    ownership_either_core(output, a, b, choice, has_choice, host_core(host));
 }
 
 extern "C" void ownership_restricted(address output, address value, address when, Host host) on cpu

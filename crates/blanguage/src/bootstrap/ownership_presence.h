@@ -172,3 +172,5 @@ extern "C" void merge_output_guards(address values,address declared,address comp
     requires nonzero(host.clone_input);
 extern "C" void finish_output_guards(address values,address declared,usize count,Host host) on cpu
     requires nonzero(host.drop_payload);
+
+extern "C" u32 same_ownership(address a,address b,address layout) on cpu;

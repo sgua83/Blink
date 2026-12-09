@@ -165,13 +165,31 @@ bool completable(Projection value,Host host) on cpu
     }
     return false;
 }
+void write_scalar_position(address output, PositionNode value, PositionView view) on cpu {
+    address payload = position_payload(output, view);
+    unsafe_position<u32>(output) = value.kind;
+    if (value.kind == 7) {
+        unsafe_position<PositionParameter>(payload) = PositionParameter(value.owner, value.word);
+    } else if (value.kind == 8) {
+        unsafe_position<u64>(payload) = value.owner;
+        usize selected = address_bits(payload) + size_of<u64>();
+        write_index(unsafe_address(selected), value.index, view);
+        unsafe_position<u32>(unsafe_address(selected + view.index_width)) = u32(value.word);
+    } else if (value.kind == 9) {
+        unsafe_position<LoopPositionInput>(payload) = LoopPositionInput(value.owner, value.member);
+        usize selected = address_bits(payload) + size_of<LoopPositionInput>();
+        unsafe_position<u32>(unsafe_address(selected)) = u32(value.index.kind != 0);
+        if (value.index.kind != 0) {
+            write_index(unsafe_address(selected + view.selection_payload_offset), value.index, view);
+        }
+        unsafe_position<u32>(unsafe_address(selected + view.selection_width)) = u32(value.word);
+    }
+}
+
 bool contained(Projection value,address initialized,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator) { 
@@ -179,9 +197,13 @@ bool contained(Projection value,address initialized,Host host) on cpu
     if(actual.mode==0){return host.contains(initialized,actual.node)!=0;}
     PositionNode shape=node(actual,host);
     if(shape.kind==0){return host.contains(initialized,actual.node)!=0;}
-    if(shape.kind==7){return host.contains_parameter(initialized,shape.owner,shape.word)!=0;}
-    if(shape.kind==8){return host.contains_element(initialized,shape.owner,shape.index,u32(shape.word))!=0;}
-    if(shape.kind==9){return host.contains_input(initialized,shape.owner,shape.member,shape.index,u32(shape.word))!=0;}
+    if(shape.kind==7||shape.kind==8||shape.kind==9){
+        address scratch=alloc_bytes(host.positions.stride);
+        write_scalar_position(scratch,shape,host.positions);
+        bool found=host.contains(initialized,scratch)!=0;
+        free_bytes(scratch);
+        return found;
+    }
     address iterator=host.iterate(initialized,unsafe_address(0u64));bool found=false;
     while(true){PositionItem item=host.next(iterator);if(item.present==0){break;}if(equivalent(actual,original(item.node),host)){found=true;break;}}
     host.drop_iterator(iterator);return found;
@@ -195,9 +217,6 @@ bool initialized(Projection value,LoopFieldState edge,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator) { 
@@ -229,21 +248,8 @@ address make_position(PositionNode value,address first,address second,address ch
     address payload=position_payload(output,view);
     unsafe_position<u32>(output)=value.kind;
     if(value.kind==0){return output;}
-    if(value.kind==7){
-        unsafe_position<PositionParameter>(payload)=PositionParameter(value.owner,value.word);
-    }else if(value.kind==8){
-        unsafe_position<u64>(payload)=value.owner;
-        usize selected=address_bits(payload)+size_of<u64>();
-        write_index(unsafe_address(selected),value.index,view);
-        unsafe_position<u32>(unsafe_address(selected+view.index_width))=u32(value.word);
-    }else if(value.kind==9){
-        unsafe_position<LoopPositionInput>(payload)=LoopPositionInput(value.owner,value.member);
-        usize selected=address_bits(payload)+size_of<LoopPositionInput>();
-        unsafe_position<u32>(unsafe_address(selected))=u32(value.index.kind!=0);
-        if(value.index.kind!=0){
-            write_index(unsafe_address(selected+view.selection_payload_offset),value.index,view);
-        }
-        unsafe_position<u32>(unsafe_address(selected+view.selection_width))=u32(value.word);
+    if(value.kind==7||value.kind==8||value.kind==9){
+        write_scalar_position(output,value,view);
     }else if(value.kind==10){
         host.transfer(PositionTransfer::ShareVector,choices,payload);
         write_index(unsafe_address(address_bits(payload)+size_of<SharedPositionSpan>()),value.index,view);
@@ -311,9 +317,6 @@ bool prefix(address value,u32 length,u32 word,address known,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -855,9 +858,6 @@ extern "C" u32 ready(address value,address known,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -889,8 +889,7 @@ extern "C" u32 initialization_read(InitializationReadSpan positions, address kno
     InitializationReadMode mode, Host host, InitializationReadHost read) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
-    requires nonzero(host.contains) requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element) requires nonzero(host.contains_input)
+    requires nonzero(host.contains)
     requires nonzero(host.field_coverage) requires nonzero(host.iterate)
     requires nonzero(host.next) requires nonzero(host.drop_iterator)
     requires nonzero(read.input) requires nonzero(read.emit) {
@@ -913,9 +912,6 @@ extern "C" u32 word_ready(address value,PositionIndex selected,u32 field,address
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -926,9 +922,6 @@ extern "C" u32 prefix_ready(address value,u32 length,u32 field,address known,Hos
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -939,9 +932,6 @@ address intersect(address a, address b, Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -974,9 +964,6 @@ extern "C" address merge_initialization(address exits, usize count, usize condit
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -1017,9 +1004,6 @@ extern "C" void loop_field_initialization(address context, address output, usize
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -1059,9 +1043,6 @@ extern "C" void array_initialization(address context, address output, usize coun
     requires nonzero(host.presence_equal)
     requires nonzero(host.presence_uses_index)
     requires nonzero(host.contains)
-    requires nonzero(host.contains_parameter)
-    requires nonzero(host.contains_element)
-    requires nonzero(host.contains_input)
     requires nonzero(host.field_coverage)
     requires nonzero(host.iterate)
     requires nonzero(host.next)
@@ -1096,174 +1077,6 @@ extern "C" void array_initialization(address context, address output, usize coun
     }
 }
 
-
-bool same_indexed_positions(address left, address right, u64 count, Host host) on cpu
-    requires nonzero(host.equal) {
-    u64 index = 0u64;
-    while (index < count) {
-        if (host.equal(position_child(left,index,host.positions),position_child(right,index,host.positions)) == 0) {
-            return false;
-        }
-        index += 1u64;
-    }
-    return true;
-}
-
-address output_position_overlap(address left, address right, OutputInitializationHost host) on cpu
-    requires nonzero(host.positions.equal)
-    requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
-    requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
-    requires nonzero(host.presence.negate) requires nonzero(host.presence.release) {
-    if (host.positions.equal(left,right) != 0) { return host.presence.truth(1); }
-
-    let a = inspect_position(left,host.positions.positions);
-    let b = inspect_position(right,host.positions.positions);
-    if (a.kind == 7 && b.kind == 8 && a.owner == b.owner && a.word == b.word) {
-        return host.presence.truth(1);
-    }
-    if (a.kind == 10 && b.kind == 10 && a.count == b.count && same_indexed_positions(left,right,a.count,host.positions)) {
-        return host.presence.compare(host.context,a.index,b.index);
-    }
-
-    if (a.kind == 10 || b.kind == 10) {
-        let indexed = a.kind == 10 ? left : right;
-        let other = a.kind == 10 ? right : left;
-        let shape = a.kind == 10 ? a : b;
-        address result = host.presence.truth(0);
-        u64 index = 0u64;
-        while (index < shape.count) {
-            let covered = output_position_overlap(position_child(indexed,index,host.positions.positions),other,host);
-            if (covered == address()) {
-                host.presence.release(result);
-                return address();
-            }
-            let selected = host.presence.selection(shape.index,u32(index));
-            result = host.presence.combine(result,host.presence.combine(selected,covered,0),1);
-            index += 1u64;
-        }
-        return result;
-    }
-
-    if (a.kind == 11 || b.kind == 11 || a.kind == 12 || b.kind == 12) {
-        // A conditional governs each branch before a pair contributes both.
-        let from_left = a.kind == 11 || (b.kind != 11 && a.kind == 12);
-        let branch = from_left ? left : right;
-        let other = from_left ? right : left;
-        let shape = from_left ? a : b;
-        let yes = output_position_overlap(position_child(branch,0u64,host.positions.positions),other,host);
-        if (yes == address()) { return address(); }
-        let no = output_position_overlap(position_child(branch,1u64,host.positions.positions),other,host);
-        if (no == address()) {
-            host.presence.release(yes);
-            return address();
-        }
-        if (shape.kind == 12) { return host.presence.combine(yes,no,1); }
-        let when = host.presence.copy(shape.condition);
-        let otherwise = host.presence.negate(host.presence.copy(shape.condition));
-        return host.presence.combine(host.presence.combine(when,yes,0),host.presence.combine(otherwise,no,0),1);
-    }
-    return host.presence.truth(0);
-}
-
-address output_position_writes(address value, SharedPositionSpan writes, OutputInitializationHost host) on cpu
-    requires nonzero(host.positions.equal)
-    requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
-    requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
-    requires nonzero(host.presence.negate) requires nonzero(host.presence.release) {
-    address covered = host.presence.truth(0);
-    usize index = 0u64;
-    while (index < writes.count) {
-        let write = position_frame(writes.positions,index,host.positions.positions.stride);
-        let overlap = output_position_overlap(write,value,host);
-        if (overlap == address()) {
-            host.presence.release(covered);
-            return address();
-        }
-        covered = host.presence.combine(covered,overlap,1);
-        index += 1u64;
-    }
-    return covered;
-}
-
-address initialized_output(Host host) on cpu requires nonzero(host.transfer) {
-    let shape = PositionNode(0,0u64,0u64,0u64,absent_index(),address(),0u64);
-    return make_position(shape,address(),address(),address(),host);
-}
-
-address revoke_output_position(address value, SharedPositionSpan writes, OutputInitializationHost host) on cpu
-    requires nonzero(host.positions.equal)
-    requires nonzero(host.positions.transfer) requires nonzero(host.positions.clone_position)
-    requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
-    requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
-    requires nonzero(host.presence.negate) requires nonzero(host.presence.release)
-    requires nonzero(host.select_position) requires nonzero(host.join_positions) requires nonzero(host.release_position)
-    requires nonzero(host.parts) requires nonzero(host.part) requires nonzero(host.publish_part)
-    requires nonzero(host.release_part) {
-    let shape = inspect_position(value,host.positions.positions);
-    if (shape.kind == 11 || shape.kind == 12) {
-        let first = revoke_output_position(position_child(value,0u64,host.positions.positions),writes,host);
-        if (first == address()) { return address(); }
-        let second = revoke_output_position(position_child(value,1u64,host.positions.positions),writes,host);
-        if (second == address()) {
-            host.release_position(first);
-            return address();
-        }
-        if (shape.kind == 11) { return host.select_position(shape.condition,first,second); }
-        return host.join_positions(first,second);
-    }
-
-    if (shape.kind == 3) {
-        let parts = host.parts(position_payload(value,host.positions.positions));
-        if (parts.fact != address()) {
-            address surviving = initialized_output(host.positions);
-            usize index = 0u64;
-            while (index < parts.count) {
-                let part = host.part(host.context,parts.fact,parts.origin,index);
-                address retained = address();
-                if (part.position != address()) {
-                    let covered = output_position_writes(part.position,writes,host);
-                    if (covered == address()) {
-                        host.release_part(part.owner);
-                        host.release_position(surviving);
-                        return address();
-                    }
-                    retained = host.presence.negate(covered);
-                }
-                let published = host.publish_part(part.owner,retained);
-                if (published != address()) { surviving = host.join_positions(surviving,published); }
-                index += 1u64;
-            }
-            return surviving;
-        }
-    }
-
-    let covered = output_position_writes(value,writes,host);
-    if (covered == address()) { return address(); }
-    let remaining = host.select_position(covered,initialized_output(host.positions),host.positions.clone_position(value));
-    host.presence.release(covered);
-    return remaining;
-}
-
-extern "C" void forget_output_initialization(address previous, SharedPositionSpan writes, OutputInitializationHost host) on cpu
-    requires nonzero(host.positions.equal) requires nonzero(host.positions.iterate)
-    requires nonzero(host.positions.next) requires nonzero(host.positions.drop_iterator)
-    requires nonzero(host.positions.transfer) requires nonzero(host.positions.clone_position)
-    requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
-    requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
-    requires nonzero(host.presence.negate) requires nonzero(host.presence.release)
-    requires nonzero(host.select_position) requires nonzero(host.join_positions) requires nonzero(host.release_position)
-    requires nonzero(host.parts) requires nonzero(host.part) requires nonzero(host.publish_part)
-    requires nonzero(host.release_part) requires nonzero(host.publish_position) {
-    let iterator = host.positions.iterate(previous,address());
-    while (true) {
-        let item = host.positions.next(iterator);
-        if (item.present == 0) { break; }
-        let position = revoke_output_position(item.node,writes,host);
-        if (position == address()) { break; }
-        host.publish_position(host.context,position);
-    }
-    host.positions.drop_iterator(iterator);
-}
 
 bool initialization_matches(PositionNode position, InitializationFilter filter) on cpu {
     if (filter.kind == 0) { return position.kind == 2 || position.kind == 3; }
