@@ -99,6 +99,8 @@ struct WorkQueue {
     address rows;
     address edges;
     address ready;
+    address priority_scratch;
+    u64 priority_capacity;
     u64 jobs;
     u64 capacity;
     u64 edge_count;
@@ -107,6 +109,17 @@ struct WorkQueue {
     u64 unfinished;
     u32 device;
 };
+
+address reserve_priority_scratch(address queue,u64 bytes) on cpu {
+    let capacity=unsafe_position<WorkQueue>(queue).priority_capacity;
+    if (bytes<=capacity) { return unsafe_position<WorkQueue>(queue).priority_scratch; }
+    let next=bytes>capacity*2u64 ? bytes : capacity*2u64;
+    let scratch=schedule_realloc(unsafe_position<WorkQueue>(queue).priority_scratch,next);
+    if (scratch==address()) { return address(); }
+    unsafe_position<WorkQueue>(queue).priority_scratch=scratch;
+    unsafe_position<WorkQueue>(queue).priority_capacity=next;
+    return scratch;
+}
 
 address build_row(address queue,u64 index) on cpu {
     let rows=unsafe_position<WorkQueue>(queue).rows;
@@ -141,7 +154,7 @@ extern "C" bool reserve_build_edges(address queue,u64 required) on cpu {
 extern "C" address create_build_queue(u64 jobs,u32 device) on cpu {
     let queue=HeapAlloc(GetProcessHeap(),0,size_of<WorkQueue>());
     if (queue==address()) { return queue; }
-    unsafe_position<WorkQueue>(queue)=WorkQueue(address(),address(),address(),jobs,0u64,0u64,0u64,0u64,jobs,device);
+    unsafe_position<WorkQueue>(queue)=WorkQueue(address(),address(),address(),address(),0u64,jobs,0u64,0u64,0u64,0u64,jobs,device);
     if (!reserve_build_nodes(queue,jobs)) {
         release_build_queue(queue);
         return address();
@@ -154,6 +167,7 @@ extern "C" void release_build_queue(address queue) on cpu {
     free_bytes(data.rows);
     free_bytes(data.edges);
     free_bytes(data.ready);
+    free_bytes(data.priority_scratch);
     free_bytes(queue);
 }
 
@@ -177,7 +191,7 @@ void compute_build_priorities(address queue) on cpu {
     let data=unsafe_position<WorkQueue>(queue);
     let jobs=data.jobs;
     if (jobs==0u64) { return; }
-    address scratch=HeapAlloc(GetProcessHeap(),0,jobs*32u64);
+    address scratch=reserve_priority_scratch(queue,jobs*32u64);
     if (scratch==address()) { return; }
     address indeg=scratch;
     address order=offset(scratch,jobs*8u64);
@@ -241,12 +255,11 @@ void compute_build_priorities(address queue) on cpu {
         put_word(fanout,u,clamped);
         unsafe_position<BuildRow>(row).priority=priority_pack(max_depth,clamped,0u64);
     }
-    free_bytes(scratch);
 }
 
 void propagate_child_priorities(address queue,u64 first,u64 count) on cpu {
     if (count<=1u64) { return; }
-    address scratch=HeapAlloc(GetProcessHeap(),0,count*24u64);
+    address scratch=reserve_priority_scratch(queue,count*24u64);
     if (scratch==address()) { return; }
     let edges=unsafe_position<WorkQueue>(queue).edges;
     let end=first+count;
@@ -305,7 +318,6 @@ void propagate_child_priorities(address queue,u64 first,u64 count) on cpu {
             unsafe_position<BuildRow>(row).priority=base|min(max_local,65535u64);
         }
     }
-    free_bytes(scratch);
 }
 
 extern "C" void activate_build_queue(address queue) on cpu {
@@ -374,10 +386,15 @@ void notify_work(address owner) on cpu {
     if (waiters!=0u64) {
         let queue=unsafe_position<WorkState>(owner).queue;
         let ready=unsafe_position<WorkQueue>(queue).ready_count;
-        if (finished || ready>1u64) {
+        if (finished || ready>=waiters) {
             WakeAllConditionVariable(address_of(unsafe_position<WorkState>(owner).changed));
-        } else if (ready==1u64) {
-            WakeConditionVariable(address_of(unsafe_position<WorkState>(owner).changed));
+        } else if (ready!=0u64) {
+            let changed=address_of(unsafe_position<WorkState>(owner).changed);
+            u64 wake=0u64;
+            while (wake<ready) {
+                WakeConditionVariable(changed);
+                wake+=1u64;
+            }
         }
     }
     let done=unsafe_position<WorkState>(owner).done;

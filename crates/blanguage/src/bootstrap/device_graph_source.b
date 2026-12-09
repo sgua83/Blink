@@ -37,7 +37,7 @@ bool pack_source_graph(RequiredDeviceRound round,OpenSource request,address cont
  let source=request.owner;
  let atoms=request.atoms;
  SourceGraph owner=unsafe_position<SourceGraph>(source);
- let count=round.nodes.count;
+ let count=owner.live_count;
  let memory=allocate(context,count,atoms,owner.names_count);
  let graph=memory.graph;
  let topology=memory.nodes;

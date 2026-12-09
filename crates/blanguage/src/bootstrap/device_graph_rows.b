@@ -11,10 +11,14 @@ address graph_entry<T>(address base,u64 index) on cpu {
 T graph_row<T>(address base,u64 index) on cpu {
  return unsafe_position<T>(graph_entry<T>(base,index));
 }
-u64 append_graph_nodes(address owner_of_atoms,ConditionNodes source,address nodes,u32 environment) on cpu {
+u64 append_graph_nodes(address owner_of_atoms,ConditionNodes source,address nodes,u32 environment,address live,u64 live_count) on cpu {
  u64 alternatives=0u64;
- for(node_index in 0..u32(source.count)){
+ for(node_index in 0..u32(live_count)){
   u64 index=u64(node_index);
+  if(unsafe_position<u8>(graph_entry<u8>(live,index))==u8(0)){
+   unsafe_position<array<u32,6>>(graph_entry<array<u32,6>>(nodes,index))=array<u32,6>(0,0,0,0,0,0);
+   continue;
+  }
   let node=condition_fields(source,index);
   u32 begin=u32(unsafe_position<SourceBuild>(owner_of_atoms).atoms_count);
   u32 kind=u32(node.kind);
@@ -49,7 +53,7 @@ extern "C" EncodedDeviceRows encode_device_rows(
  append_graph_atoms(address_of(build),environment);
  u32 environment_atoms=u32(build.atoms_count);
  sort_graph_atoms(memory.atoms,build.atoms_count);
- let alternatives=append_graph_nodes(address_of(build),nodes,memory.nodes,environment_atoms);
+ let alternatives=append_graph_nodes(address_of(build),nodes,memory.nodes,environment_atoms,owner.live,owner.live_count);
  let codes=build.codes_count;
  unsafe_position<SourceGraph>(source).codes_count=codes;
  clear_graph_tables(address_of(build));

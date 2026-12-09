@@ -347,23 +347,31 @@ void write_device_tables(DevicePackedBatch batch,DeviceBatchRequest request,Devi
   placement.offsets.atom=written[2];
   u64 node_count=request.input[1].words/6u64;
   u64 atom_count=request.input[2].words/7u64;
-  u64 row_next_300=0u64;
-  let row_end_300=node_count;
-  while(row_next_300<row_end_300){
-   let row=row_next_300;
-   row_next_300+=1u64;
-   let node=device_table_row<array<u32,6>>(request.input[1].data,row);
-   address target=device_table_entry<array<u32,6>>(batch.input[1].data,u64(written[1])+row);
-   unsafe_position<array<u32,6>>(target)=place_device_batch_node(node,placement.offsets.atom);
+  if(placement.offsets.atom==0){
+   write_device_words(batch.input[1].data,u64(written[1])*6u64,request.input[1]);
+  }else{
+   u64 row_next_300=0u64;
+   let row_end_300=node_count;
+   while(row_next_300<row_end_300){
+    let row=row_next_300;
+    row_next_300+=1u64;
+    let node=device_table_row<array<u32,6>>(request.input[1].data,row);
+    address target=device_table_entry<array<u32,6>>(batch.input[1].data,u64(written[1])+row);
+    unsafe_position<array<u32,6>>(target)=place_device_batch_node(node,placement.offsets.atom);
+   }
   }
-  u64 row_next_305=0u64;
-  let row_end_305=atom_count;
-  while(row_next_305<row_end_305){
-   let row=row_next_305;
-   row_next_305+=1u64;
-   let fact=device_table_row<array<u32,7>>(request.input[2].data,row);
-   address target=device_table_entry<array<u32,7>>(batch.input[2].data,u64(written[2])+row);
-   unsafe_position<array<u32,7>>(target)=place_device_batch_fact(fact,placement.offsets.codes);
+  if(placement.offsets.codes==0){
+   write_device_words(batch.input[2].data,u64(written[2])*7u64,request.input[2]);
+  }else{
+   u64 row_next_305=0u64;
+   let row_end_305=atom_count;
+   while(row_next_305<row_end_305){
+    let row=row_next_305;
+    row_next_305+=1u64;
+    let fact=device_table_row<array<u32,7>>(request.input[2].data,row);
+    address target=device_table_entry<array<u32,7>>(batch.input[2].data,u64(written[2])+row);
+    unsafe_position<array<u32,7>>(target)=place_device_batch_fact(fact,placement.offsets.codes);
+   }
   }
   written[1]+=u32(node_count);
   written[2]+=u32(atom_count);
@@ -471,7 +479,7 @@ extern "C" DevicePackedBatch join_device_graphs(address requests,u64 count) on c
  u64 representatives_bytes=count*size_of<DeviceRepresentatives>();
  u64 placements_bytes=count*size_of<DeviceBatchPlacement>();
  u64 order_bytes=count*size_of<u64>();
- address workspace=alloc_zeroed(representatives_bytes+placements_bytes+order_bytes+
+ address workspace=alloc_bytes(representatives_bytes+placements_bytes+order_bytes+
   layers*size_of<DeviceLayerCursor>());
  address placements=device_batch_address(workspace,representatives_bytes);
  address order=device_batch_address(placements,placements_bytes);

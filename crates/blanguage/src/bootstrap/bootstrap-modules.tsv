@@ -266,16 +266,16 @@ c	s	condition_topology	bootstrap/condition_topology.b	native_rows;condition_sear
 c	s	condition_relation_expression	bootstrap/condition_relation_expression.b	proof_facts;fact_key;output_bindings;numeric_bounds;integer_ranges;scalar_ranges;builtin_type;ordered_tree;clause_storage	
 c	s	condition_relation_bounds	bootstrap/condition_relation_bounds.b	native_rows;condition_relation_expression;builtin_type;fact_key;integer_ranges;numeric_bounds;ordered_tree;proof_facts	
 c	s	condition_relation_source	bootstrap/condition_relation_source.b	condition_relation_expression;clause_storage;proof_facts;fact_key;numeric_bounds;integer_ranges;scalar_ranges;builtin_type;ordered_tree	
-c	s	device_graph_layout	bootstrap/device_graph_layout.b	native_rows	
+c	s	device_graph_layout	bootstrap/device_graph_layout.b	native_rows;names	
 c	s	device_batch	bootstrap/device_batch.b	native_rows	
 c	s	device_readback	bootstrap/device_readback.b	native_rows;device_batch	
 c	s	device_grants	bootstrap/device_grants.b	native_rows	
-c	s	device_reply	bootstrap/device_reply.b		
+c	s	device_reply	bootstrap/device_reply.b	native_rows	
 c	s	device_pool	bootstrap/device_pool.b	native_rows;names	
 c	s	device_dispatch	bootstrap/device_dispatch.b	device_batch;device_readback	
 c	s	device_condition_symbols	bootstrap/device_condition_symbols.b	condition_relation_expression;fact_key;names;ordered_tree;proof_facts;builtin_type	
 c	s	device_graph_members	bootstrap/device_graph_members.b	native_rows;condition_index;device_condition_symbols;ordered_tree;output_bindings	
-c	s	device_graph_results	bootstrap/device_graph_results.b	device_graph_members;device_condition_symbols;fact_key;proof_facts	
+c	s	device_graph_results	bootstrap/device_graph_results.b	native_rows;device_graph_members;device_condition_symbols;fact_key;ordered_tree;proof_facts	
 c	s	device_graph_rows	bootstrap/device_graph_rows.b	condition_index;device_condition_symbols;device_graph_members;ordered_tree;output_bindings	
 c	s	device_graph_source	bootstrap/device_graph_source.b	native_rows;device_batch;device_graph_layout;device_graph_members;device_graph_rows	
 c	s	condition_required_facts	bootstrap/condition_required_facts.b	common_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree	

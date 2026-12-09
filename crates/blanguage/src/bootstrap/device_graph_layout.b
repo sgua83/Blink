@@ -119,25 +119,29 @@ void envelope_computed_roots(EnvelopeOrder order,address indices,u32 count) on c
  }
 }
 
-array<u32,8> envelope_key(EnvelopeOrder order,u32 index) on cpu {
- array<u32,7> fact=envelope_fact(order.input,index);
+array<u64,4> envelope_packed_key(array<u32,7> fact,DeviceEnvelopeInput input,address components) on cpu {
  u32 code=fact[2];
- u32 root=envelope_root(order.components,fact[0]);
- if(code>=ENVELOPE_INLINE){return array<u32,8>(3,root,code,0,fact[3],fact[4],fact[5],fact[6]);}
- u32 kind=envelope_code(order.input,code)[0];
- if(kind==6||kind==9){return array<u32,8>(1,fact[0],code,fact[1],fact[3],fact[4],fact[5],fact[6]);}
- if(kind==0){return array<u32,8>(0,fact[0],0,0,0,0,0,0);}
- return array<u32,8>(2,root,code,0,0,0,0,0);
+ u32 root=envelope_root(components,fact[0]);
+ if(code>=ENVELOPE_INLINE){
+  return array<u64,4>((3u64<<32u64)|u64(root),u64(code)<<32u64,
+   (u64(fact[3])<<32u64)|u64(fact[4]),(u64(fact[5])<<32u64)|u64(fact[6]));
+ }
+ u32 kind=envelope_code(input,code)[0];
+ if(kind==6||kind==9){
+  return array<u64,4>((1u64<<32u64)|u64(fact[0]),(u64(code)<<32u64)|u64(fact[1]),
+   (u64(fact[3])<<32u64)|u64(fact[4]),(u64(fact[5])<<32u64)|u64(fact[6]));
+ }
+ if(kind==0){return array<u64,4>(u64(fact[0]),0u64,0u64,0u64);}
+ return array<u64,4>((2u64<<32u64)|u64(root),u64(code)<<32u64,0u64,0u64);
 }
 
-extern "C" bool envelope_fact_before(address left,address right,address context) on cpu {
- EnvelopeOrder order=unsafe_position<EnvelopeOrder>(context);
- array<u32,8> a=envelope_key(order,unsafe_position<u32>(left));
- array<u32,8> b=envelope_key(order,unsafe_position<u32>(right));
- for(field in 0..8) {
-  if(a[field]!=b[field]){return a[field]<b[field];}
- }
- return false;
+extern "C" bool envelope_packed_before(address left,address right,address ignored) on cpu {
+ array<u64,4> a=unsafe_position<array<u64,4>>(left);
+ array<u64,4> b=unsafe_position<array<u64,4>>(right);
+ if(a[0]!=b[0]){return a[0]<b[0];}
+ if(a[1]!=b[1]){return a[1]<b[1];}
+ if(a[2]!=b[2]){return a[2]<b[2];}
+ return a[3]<b[3];
 }
 
 u64 envelope_product(u64 value,u64 multiplier) on cpu {
@@ -148,9 +152,10 @@ u64 envelope_product(u64 value,u64 multiplier) on cpu {
 
 extern "C" DeviceFactEnvelope device_fact_envelope(DeviceEnvelopeInput input) on cpu {
  usize component_bytes=u64(input.names)*size_of<DeviceEnvelopeComponent>();
- usize bytes=component_bytes+u64(input.count)*size_of<u32>();
+ usize tail_offset=(component_bytes+7u64)&18446744073709551608u64;
+ usize bytes=tail_offset+u64(input.count)*size_of<array<u64,4>>();
  address components=alloc_bytes(bytes);
- address indices=unsafe_address(address_bits(components)+component_bytes);
+ address tail=unsafe_address(address_bits(components)+tail_offset);
  EnvelopeOrder order=EnvelopeOrder(input,components);
  for(name in 0..input.names) {
   unsafe_position<DeviceEnvelopeComponent>(envelope_component(components,name))=
@@ -166,12 +171,12 @@ extern "C" DeviceFactEnvelope device_fact_envelope(DeviceEnvelopeInput input) on
   if(fact[2]==0) {
    envelope_join(components,fact[0],fact[1]);
   }else if(fact[2]<ENVELOPE_INLINE && envelope_code(input,fact[2])[5]!=ENVELOPE_NONE) {
-   unsafe_position<u32>(envelope_position<u32>(indices,expressions))=index;
+   unsafe_position<u32>(envelope_position<u32>(tail,expressions))=index;
    expressions+=1;
   }
  }
  envelope_refresh(components,input.names);
- envelope_computed_roots(order,indices,expressions);
+ envelope_computed_roots(order,tail,expressions);
 
  for(name in 0..input.names) {
   u32 root=envelope_root(components,name);
@@ -199,33 +204,29 @@ extern "C" DeviceFactEnvelope device_fact_envelope(DeviceEnvelopeInput input) on
    u32 kind=envelope_code(input,fact[2])[0];
    if(kind==2||kind==3){limits=1;}
   }
-  unsafe_position<u32>(envelope_position<u32>(indices,facts))=index;
+  unsafe_position<array<u64,4>>(envelope_position<array<u64,4>>(tail,facts))=
+   envelope_packed_key(fact,input,components);
   facts+=1;
  }
- sort_rows<u32>(indices,u64(facts),address_of(order),c_function(envelope_fact_before));
+ sort_rows<array<u64,4>>(tail,u64(facts),address(),c_function(envelope_packed_before));
  u64 pair_rows=0u64;
  u64 projected_names=0u64;
  u64 original_bits=0u64;
  u64 bit_shapes=0u64;
- array<u32,8> previous=array<u32,8>(ENVELOPE_NONE,0,0,0,0,0,0,0);
+ array<u64,4> previous=array<u64,4>(u64(ENVELOPE_NONE)<<32u64,0u64,0u64,0u64);
  for(at in 0..facts) {
-  u32 index=unsafe_position<u32>(envelope_position<u32>(indices,at));
-  array<u32,8> key=envelope_key(order,index);
-  bool same=true;
-  for(field in 0..8) {
-   if(key[field]!=previous[field]){same=false;break;}
-  }
-  if(same){continue;}
-  u32 category=key[0];
+  array<u64,4> key=unsafe_position<array<u64,4>>(envelope_position<array<u64,4>>(tail,at));
+  if(key[0]==previous[0]&&key[1]==previous[1]&&key[2]==previous[2]&&key[3]==previous[3]){continue;}
+  u32 category=u32(key[0]>>32u64);
   if(category<=1) {
    pair_rows+=1u64;
   }else{
-   u64 count=envelope_size(components,key[1]);
+   u64 count=envelope_size(components,u32(key[0]));
    if(category==2) {
     projected_names+=count;
    }else{
     original_bits+=count;
-    if(previous[0]!=category||previous[1]!=key[1]||previous[2]!=key[2]) {
+    if(previous[0]!=key[0]||(previous[1]>>32u64)!=(key[1]>>32u64)) {
      bit_shapes=obligation_sum(bit_shapes,count*count);
     }
    }
