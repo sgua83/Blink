@@ -1,14 +1,10 @@
 module bootstrap.build_graph;
+import blink.windows.memory;
 import bootstrap.build_schedule;
 import bootstrap.names;
 import bootstrap.ordered_tree;
 import blink.windows.path_core;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address to,address from,usize bytes) on cpu from "KERNEL32.dll";
 
 extern "C" BuiltArtifact build_artifact(address context,u32 replace,ArtifactProduction host) on cpu
     requires nonzero(host.cached) requires nonzero(host.generate) {

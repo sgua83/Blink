@@ -1,4 +1,5 @@
 module bootstrap.parser;
+import blink.windows.memory;
 import bootstrap.lexer;
 import blink.unicode_scalar;
 
@@ -69,9 +70,6 @@ extern "C" LinkStringResult decode_link_string(address source,u64 length,address
     return LinkStringResult(count,0);
 }
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 extern "C" u32 GetLastError() on cpu ensures memory(read) from "KERNEL32.dll";
 
 Text empty_text() on cpu {return Text(0,Span(0u64,0u64));}
@@ -246,7 +244,6 @@ u32 operator_precedence(read ParseInputs input,u64 cursor) on cpu {
     return 0;
 }
 
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
 struct TemporaryValues {address data;u64 count;u64 capacity;};
 TemporaryValues temporary_values() on cpu {return TemporaryValues(unsafe_address(0u64),0u64,0u64);}
 void parse_fail(inout ParseError failure,u32 kind,u32 detail,Span span) on cpu {

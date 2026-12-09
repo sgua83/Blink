@@ -1,4 +1,6 @@
 module bootstrap.build_schedule;
+import blink.windows.memory;
+import blink.windows.native_rows;
 import blink.windows.system;
 import blink.windows.error;
 import blink.windows.environment;
@@ -6,10 +8,10 @@ import blink.windows.environment;
 extern "C" void WakeConditionVariable(address condition) on cpu from "KERNEL32.dll";
 extern "C" void WakeAllConditionVariable(address condition) on cpu from "KERNEL32.dll";
 
-extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" address realloc(address storage,u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address storage) on cpu from "ucrtbase.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
+address schedule_realloc(address storage,u64 bytes) on cpu {
+    let heap=GetProcessHeap();
+    return storage==address() ? HeapAlloc(heap,0,bytes) : HeapReAlloc(heap,0,storage,bytes);
+}
 
 address offset(address data,u64 bytes) on cpu {
     return unsafe_address(address_bits(data)+bytes);
@@ -115,10 +117,10 @@ bool reserve_build_nodes(address queue,u64 required) on cpu {
     let capacity=unsafe_position<WorkQueue>(queue).capacity;
     if (required<=capacity) { return true; }
     let next=required>capacity*2u64 ? required : capacity*2u64;
-    let rows=realloc(unsafe_position<WorkQueue>(queue).rows,next*size_of<BuildRow>());
+    let rows=schedule_realloc(unsafe_position<WorkQueue>(queue).rows,next*size_of<BuildRow>());
     if (rows==address()) { return false; }
     unsafe_position<WorkQueue>(queue).rows=rows;
-    let ready=realloc(unsafe_position<WorkQueue>(queue).ready,next*8u64);
+    let ready=schedule_realloc(unsafe_position<WorkQueue>(queue).ready,next*8u64);
     if (ready==address()) { return false; }
     unsafe_position<WorkQueue>(queue).ready=ready;
     unsafe_position<WorkQueue>(queue).capacity=next;
@@ -129,7 +131,7 @@ extern "C" bool reserve_build_edges(address queue,u64 required) on cpu {
     let capacity=unsafe_position<WorkQueue>(queue).edge_capacity;
     if (required<=capacity) { return true; }
     let next=required>capacity*2u64 ? required : capacity*2u64;
-    let edges=realloc(unsafe_position<WorkQueue>(queue).edges,next*size_of<BuildEdge>());
+    let edges=schedule_realloc(unsafe_position<WorkQueue>(queue).edges,next*size_of<BuildEdge>());
     if (edges==address()) { return false; }
     unsafe_position<WorkQueue>(queue).edges=edges;
     unsafe_position<WorkQueue>(queue).edge_capacity=next;
@@ -137,7 +139,7 @@ extern "C" bool reserve_build_edges(address queue,u64 required) on cpu {
 }
 
 extern "C" address create_build_queue(u64 jobs,u32 device) on cpu {
-    let queue=malloc(size_of<WorkQueue>());
+    let queue=HeapAlloc(GetProcessHeap(),0,size_of<WorkQueue>());
     if (queue==address()) { return queue; }
     unsafe_position<WorkQueue>(queue)=WorkQueue(address(),address(),address(),jobs,0u64,0u64,0u64,0u64,jobs,device);
     if (!reserve_build_nodes(queue,jobs)) {
@@ -149,10 +151,10 @@ extern "C" address create_build_queue(u64 jobs,u32 device) on cpu {
 
 extern "C" void release_build_queue(address queue) on cpu {
     let data=unsafe_position<WorkQueue>(queue);
-    free(data.rows);
-    free(data.edges);
-    free(data.ready);
-    free(queue);
+    free_bytes(data.rows);
+    free_bytes(data.edges);
+    free_bytes(data.ready);
+    free_bytes(queue);
 }
 
 extern "C" void set_build_node(address queue,u64 index,BuildNode node) on cpu {
@@ -175,7 +177,7 @@ void compute_build_priorities(address queue) on cpu {
     let data=unsafe_position<WorkQueue>(queue);
     let jobs=data.jobs;
     if (jobs==0u64) { return; }
-    address scratch=malloc(jobs*32u64);
+    address scratch=HeapAlloc(GetProcessHeap(),0,jobs*32u64);
     if (scratch==address()) { return; }
     address indeg=scratch;
     address order=offset(scratch,jobs*8u64);
@@ -239,12 +241,12 @@ void compute_build_priorities(address queue) on cpu {
         put_word(fanout,u,clamped);
         unsafe_position<BuildRow>(row).priority=priority_pack(max_depth,clamped,0u64);
     }
-    free(scratch);
+    free_bytes(scratch);
 }
 
 void propagate_child_priorities(address queue,u64 first,u64 count) on cpu {
     if (count<=1u64) { return; }
-    address scratch=malloc(count*24u64);
+    address scratch=HeapAlloc(GetProcessHeap(),0,count*24u64);
     if (scratch==address()) { return; }
     let edges=unsafe_position<WorkQueue>(queue).edges;
     let end=first+count;
@@ -303,7 +305,7 @@ void propagate_child_priorities(address queue,u64 first,u64 count) on cpu {
             unsafe_position<BuildRow>(row).priority=base|min(max_local,65535u64);
         }
     }
-    free(scratch);
+    free_bytes(scratch);
 }
 
 extern "C" void activate_build_queue(address queue) on cpu {
@@ -554,8 +556,7 @@ extern "C" void compile_native_emission(EmissionInputs inputs,address context,Re
     if(capacity==0u64){return;}
     u64 program_size=size_of<ResourceProgram>();
     u64 range_size=size_of<ResourceRange>();
-    address programs=malloc(count*program_size+capacity*range_size);
-    if(programs==address()){abort();}
+    address programs=alloc_bytes(count*program_size+capacity*range_size);
     address ranges=offset(programs,count*program_size);
 
     u64 used=0u64;
@@ -617,7 +618,7 @@ extern "C" void compile_native_emission(EmissionInputs inputs,address context,Re
             index+=1u64;
         }
     }
-    free(programs);
+    free_bytes(programs);
 }
 
 void finish_batch_order(address order) on cpu {
@@ -665,9 +666,6 @@ extern "C" void release_batch_outputs(BatchValues values,u64 count,cfn<void,addr
     }
 }
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 extern "C" handle OpenSemaphoreW(u32 access,i32 inherit,address name) on cpu from "KERNEL32.dll";
 extern "C" i32 ReleaseSemaphore(handle semaphore,i32 amount,address previous) on cpu from "KERNEL32.dll";
 extern "C" handle CreateEventW(address attributes,i32 manual_reset,i32 initial,address name) on cpu from "KERNEL32.dll";

@@ -12,6 +12,10 @@
       "path": "Binaries/windows-x64/BObject.lib",
       "requires": [
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BCoff",
           "version": "1.0"
         },

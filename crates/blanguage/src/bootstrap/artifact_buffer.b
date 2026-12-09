@@ -1,10 +1,6 @@
 module bootstrap.artifact_buffer;
+import blink.windows.memory;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address destination,address source,usize bytes) on cpu from "KERNEL32.dll";
 
 bool reserve(inout ArtifactBuffer buffer,u64 length) on cpu {
     if (length <= buffer.capacity) { return true; }

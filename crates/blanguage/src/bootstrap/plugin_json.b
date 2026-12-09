@@ -1,9 +1,8 @@
 module bootstrap.plugin_json;
+import blink.windows.memory;
 import blink.unicode_scalar;
 import blink.windows.path_core;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
 
 address offset(address base,usize bytes) on cpu {
     return unsafe_address(address_bits(base)+bytes);

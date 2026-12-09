@@ -1,10 +1,8 @@
 module bootstrap.export_output;
+import blink.windows.memory;
 import bootstrap.host_file;
 import blink.windows.path_core;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address allocation) on cpu from "KERNEL32.dll";
 extern "C" u32 GetLastError() on cpu ensures memory(read) from "KERNEL32.dll";
 extern "C" i32 MultiByteToWideChar(u32 page,u32 flags,address input,i32 bytes,
     address output,i32 units) on cpu from "KERNEL32.dll";

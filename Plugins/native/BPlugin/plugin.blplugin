@@ -12,6 +12,10 @@
       "path": "Binaries/windows-x64/BPlugin.lib",
       "requires": [
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BFileIO",
           "version": "1.0"
         },

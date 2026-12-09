@@ -1,12 +1,10 @@
 module bootstrap.compiler_slots;
+import blink.windows.memory;
 import blink.windows.error;
 import blink.windows.system;
 import blink.windows.thread;
 import bootstrap.names;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 
 struct CompilerSlots { SRWLock lock; ConditionVariable ready; usize count; address processors; };
 const usize NO_COMPILER_SLOT = 0xffffffffffffffffu64;

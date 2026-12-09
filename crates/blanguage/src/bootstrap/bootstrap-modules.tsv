@@ -202,7 +202,7 @@ c	s	program_description	bootstrap/program_description.b
 c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	
 c	s	numeric_literal	bootstrap/numeric_literal.b		
 c	s	build_graph	bootstrap/build_graph.b	ordered_tree	
-c	s	build_schedule	bootstrap/build_schedule.b		
+c	s	build_schedule	bootstrap/build_schedule.b	native_rows	
 c	s	build_dependencies	bootstrap/build_dependencies.b	native_rows;build_digest;declarations;names;metadata_read;coff_read;ordered_tree	
 c	s	view_liveness_store	bootstrap/view_liveness_store.b	native_rows;ordered_tree	
 c	s	view_liveness_expression	bootstrap/view_liveness_expression.b	native_rows;view_liveness_store	

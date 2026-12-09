@@ -1,4 +1,5 @@
 module bootstrap.host_file;
+import blink.windows.memory;
 import blink.windows.error;
 import blink.windows.file_native;
 import blink.windows.path_core;
@@ -273,10 +274,6 @@ extern "C" i32 NtOpenFile(inout handle file,u32 access,address object,address st
     on cpu from "NTDLL.dll";
 extern "C" u32 RtlNtStatusToDosError(i32 status) on cpu from "NTDLL.dll";
 extern "C" i32 GetFileInformationByHandleEx(handle file,u32 kind,address buffer,u32 bytes) on cpu from "KERNEL32.dll";
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 
 address workspace_handle_slot(WorkspaceHandles entries,usize index) on cpu {
     return unsafe_address(address_bits(entries.data)+index*size_of<handle>());

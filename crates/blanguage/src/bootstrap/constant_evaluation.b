@@ -1,4 +1,5 @@
 module bootstrap.constant_evaluation;
+import blink.windows.memory;
 import codec.ir_dataflow;
 import codec.type_layout;
 import bootstrap.ast_storage;
@@ -7,10 +8,6 @@ import bootstrap.signatures;
 import bootstrap.names;
 import bootstrap.generic_bindings;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address rows,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
 
 address dependency_at(address rows, u64 index) on cpu {
     return unsafe_address(address_bits(rows) + index * size_of<DependencyKey>());

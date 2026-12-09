@@ -1,4 +1,5 @@
 module bootstrap.native_import;
+import blink.windows.memory;
 import bootstrap.bindings;
 import bootstrap.coff;
 import bootstrap.coff_format;
@@ -9,11 +10,7 @@ import bootstrap.object_read;
 import blink.unicode_scalar;
 import blink.windows.path_core;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 
-extern "C" void RtlMoveMemory(address to,address from,usize bytes) on cpu from "KERNEL32.dll";
 
 struct NativeImportMember { BindingBytes name; BindingBytes bytes; u64 slot_start; u64 slot_end; };
 struct NativeImportArchive { address members; u64 count; u32 error; u32 coff_error; };

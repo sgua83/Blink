@@ -12,6 +12,10 @@
       "path": "Binaries/windows-x64/BBuildGraph.lib",
       "requires": [
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BFileSystem",
           "version": "1.0"
         },

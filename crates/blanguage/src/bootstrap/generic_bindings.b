@@ -1,8 +1,5 @@
 module bootstrap.generic_bindings;
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
+import blink.windows.memory;
 
 struct BindingRow { NameBytes name; u64 value; u32 kind; u32 wrapped; };
 struct BindingTable { BindingView view; u64 capacity; };
