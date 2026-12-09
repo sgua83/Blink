@@ -1,5 +1,6 @@
 module bootstrap.native_select;
 import bootstrap.bindings;
+import bootstrap.build_digest;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -253,6 +254,28 @@ void include(inout SelectState state,u64 object_index,u64 section) on cpu {
         while(i<object.section_start+object.section_count){if((section_at(state.view,i).flags&4096u64)==0u64){enqueue(state,i);}i+=1u64;}}
     enqueue(state,object.section_start+section);
 }
+bool is_digest_reference(BindingBytes value) on cpu {
+    if(value.length!=40u64){return false;}
+    u64 i=0u64;
+    while(i<8u64){
+        if(byte_at(value,i)!=u8(255)){return false;}
+        i+=1u64;
+    }
+    return true;
+}
+bool digest_matches(BindingBytes contract,BindingBytes reference) on cpu {
+    array<u8,32> digest=array<u8,32>(u8(0));
+    sha256(contract.bytes,contract.length,address_of(digest[0]));
+    return equal(BindingBytes(address_of(digest[0]),32u64),
+        BindingBytes(unsafe_address(address_bits(reference.bytes)+8u64),32u64));
+}
+bool contract_matches(BindingBytes actual,BindingBytes expected) on cpu {
+    bool actual_digest=is_digest_reference(actual);
+    bool expected_digest=is_digest_reference(expected);
+    if(actual_digest==expected_digest){return equal(actual,expected);}
+    if(expected_digest){return actual.length!=0u64&&digest_matches(actual,expected);}
+    return expected.length!=0u64&&digest_matches(expected,actual);
+}
 SelectTarget resolve(inout SelectState state,u64 definition,BindingBytes name,BindingBytes contract,address context,SelectHost host) on cpu
     requires nonzero(host.object) requires nonzero(host.rows) requires nonzero(host.extract) {
     u64 at=definition;
@@ -275,7 +298,7 @@ SelectTarget resolve(inout SelectState state,u64 definition,BindingBytes name,Bi
         if(at==0u64){return SelectTarget(0u64,0u64,result(5u64,name,object_at(state.view,object_index).name,state.entry));}
     }
     SelectSymbol symbol=symbol_at(state.view,node_at(state.forest,at).value-1u64);
-    if(!equal(symbol.contract,contract)){return SelectTarget(0u64,0u64,result(4u64,name,empty(),state.entry));}
+    if(!contract_matches(symbol.contract,contract)){return SelectTarget(0u64,0u64,result(4u64,name,empty(),state.entry));}
     return SelectTarget(symbol.owner,symbol.section,success(state.entry));
 }
 bool defer_unbound(read SelectState state,BindingBytes name,bool runtime) on cpu {

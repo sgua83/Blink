@@ -3771,7 +3771,6 @@ pub(super) fn calls<F: FnMut(&mut Call)>(code: &mut [Inst], visit: &mut F) {
 pub(super) struct Finalized {
     pub functions: Vec<FunctionBody>,
     pub imports: BTreeMap<String, Vec<u8>>,
-    module_imports: BTreeMap<String, Contract>,
     module_exports: BTreeMap<String, Option<Contract>>,
     pub resources: crate::application::Resources,
     unframed: BTreeSet<String>,
@@ -4750,7 +4749,7 @@ async fn finalize(
         }
         if owner.is_none() && unit.function.is_none() && (!standalone || reachable.contains(name))
         {
-            imports.insert(name.clone(), unit.contract.bytes());
+            imports.insert(name.clone(), world.declarations.compiled_function(name).unwrap().2.to_vec());
         }
     }
     let mut range_frames = Vec::new();
@@ -4801,7 +4800,6 @@ async fn finalize(
     let mut result = Finalized {
         functions: Vec::new(),
         imports,
-        module_imports: BTreeMap::new(),
         module_exports: BTreeMap::new(),
         resources,
         unframed,
@@ -4813,12 +4811,12 @@ async fn finalize(
         if let Some(owner) = owner
             && (unit.function.is_none() || unit.module != owner)
         {
-            let contract = if unit.function.is_some() {
-                unit.contract.module_output()
+            let bytes = if unit.function.is_some() {
+                unit.contract.module_output().bytes()
             } else {
-                unit.contract
+                world.declarations.compiled_function(&name).unwrap().2.to_vec()
             };
-            result.module_imports.insert(name, contract);
+            result.imports.insert(name, bytes);
             continue;
         }
         if reachable.contains(&name) && let Some(mut function) = unit.function {
@@ -5182,7 +5180,7 @@ pub(crate) async fn finish_module_views(
     }
     let finalized = unsafe { world.call(finalize(world, module, roots, None, Some(entry), &mut [])).await }?;
     let contract = crate::module::ContractBuild::new(
-        entry.into(), interface, finalized.imports, finalized.module_imports, finalized.module_exports,
+        entry.into(), interface, finalized.imports, finalized.module_exports,
     );
     let body = crate::module::ModuleBody {
         functions: finalized.functions,

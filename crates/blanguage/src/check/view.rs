@@ -1785,7 +1785,6 @@ impl Requirement {
 pub(super) type Source = CompiledSource<Borrow, address::Origin, view_contracts::relation::Graph, outputs::TaskGuard, TaskInputCompletion>;
 
 impl PublishedRelation for view_contracts::relation::Graph {
-    fn publish_from(graph: &Arc<Self>, root: usize) -> (Arc<Self>, usize) { graph.published(root) }
     fn has_root(&self, root: usize) -> bool { root < self.nodes.len() }
 }
 

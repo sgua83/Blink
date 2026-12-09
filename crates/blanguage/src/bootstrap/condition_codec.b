@@ -104,16 +104,26 @@ extern "C" void encode_conditions(ConditionView source, address output, cfn<void
     condition_graph_drop(index);
 }
 
-// A standalone condition keeps the proof record's field order and carries only its condition graph.
+const u64 PROOF_CONDITION_TRUE = 18446744073709551614u64;
+const u64 PROOF_CONDITION_INLINE = 18446744073709551613u64;
+const u64 PROOF_CONDITION_FALSE = 18446744073709551612u64;
+
+// A standalone condition encodes trivial true/false in one sentinel word, and non-trivial
+// conditions without the five trailing empty proof columns. Legacy zero-prefixed records remain readable.
 extern "C" void write_proof_condition(address cases, address output, cfn<void,address,address,u64> append) on cpu
     requires nonzero(append) {
-    wide(0u64, output, append); // origins
+    let no = clause_source(clause_cell(cases, 0u64));
+    let yes = clause_source(clause_cell(cases, 1u64));
+    if (no.kind == 0 && yes.kind == 1 && yes.empty != 0) {
+        wide(PROOF_CONDITION_TRUE, output, append);
+        return;
+    }
+    if (no.kind == 1 && no.empty != 0 && yes.kind == 0) {
+        wide(PROOF_CONDITION_FALSE, output, append);
+        return;
+    }
+    wide(PROOF_CONDITION_INLINE, output, append);
     encode_conditions(ConditionView(cases, 1u64, 0), output, append);
-    wide(0u64, output, append); // ranges
-    wide(0u64, output, append); // nonzero
-    wide(0u64, output, append); // domains
-    wide(0u64, output, append); // views
-    wide(0u64, output, append); // addresses
 }
 
 struct WireNode { ReadStatus status; u32 invalid_reference; address payload; };
@@ -231,14 +241,31 @@ ReadStatus read_empty_proof_columns(Bytes input, inout u64 position, u64 count) 
 }
 
 extern "C" ConditionRead read_proof_condition(Bytes input, inout u64 position, address output) on cpu {
-    let origins = read_empty_proof_columns(input, position, 1u64);
-    if (origins != ReadStatus::Success) { return ConditionRead(origins, 0); }
+    let header = fixed_value(input, position, 8);
+    if (header.status != ReadStatus::Success) { return ConditionRead(header.status, 0); }
+    if (header.value == PROOF_CONDITION_TRUE || header.value == PROOF_CONDITION_FALSE) {
+        OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+        let impossible = clause_impossible();
+        let unconditional = checked_clause_facts(address_of(empty));
+        if (header.value == PROOF_CONDITION_TRUE) {
+            unsafe_position<array<address,2>>(output) = array<address,2>(impossible, unconditional);
+        } else {
+            unsafe_position<array<address,2>>(output) = array<address,2>(unconditional, impossible);
+        }
+        return ConditionRead(ReadStatus::Success, 0);
+    }
+    let legacy = header.value == 0u64;
+    if (!legacy && header.value != PROOF_CONDITION_INLINE) {
+        return ConditionRead(ReadStatus::Condition, 0);
+    }
 
     OrderedTree slots = OrderedTree(address(), 0u64, 0u64, 0u64);
     let owner = address_of(slots);
     ConditionRead result = decode_conditions(input, position, owner);
     if (result.wire == ReadStatus::Success && result.invalid_reference == 0) {
-        result.wire = read_empty_proof_columns(input, position, 5u64);
+        if (legacy) {
+            result.wire = read_empty_proof_columns(input, position, 5u64);
+        }
         if (result.wire == ReadStatus::Success) {
             address payload = address();
             if (slots.count == 1u64) {

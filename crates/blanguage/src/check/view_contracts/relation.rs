@@ -1907,15 +1907,6 @@ impl Graph {
                 size_of::<Borrow>(), RelationSource::GRAPH, plan_variable)
         })
     }
-    pub(in crate::check) fn published(self: &Arc<Self>, root: usize) -> (Arc<Self>, usize) {
-        let view = RelationView { base: self, tail: &[], residual: None };
-        let reached = view.reachable(root, true);
-        if reached.0.nodes.count == self.nodes.len() && reached.0.frames.count == self.frames.len() {
-            return (Arc::clone(self), root);
-        }
-        let (graph, root) = view.compact(&reached, RelationValues::Unchanged);
-        (Arc::new(graph), root)
-    }
     pub(in crate::check) fn has_local(&self, root: usize) -> bool {
         self.any_reachable(root, |node| node.seeds.has_local())
     }

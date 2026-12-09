@@ -118,6 +118,18 @@
           "object": "blink_compiler_contract_codec.obj"
         },
         {
+          "source": "bootstrap/contract_borrow_codec.b",
+          "object": "blink_compiler_contract_borrow_codec.obj"
+        },
+        {
+          "source": "bootstrap/contract_value_codec.b",
+          "object": "blink_compiler_contract_value_codec.obj"
+        },
+        {
+          "source": "bootstrap/contract_ordinary_codec.b",
+          "object": "blink_compiler_contract_ordinary_codec.obj"
+        },
+        {
           "source": "bootstrap/condition_codec.b",
           "object": "blink_compiler_condition_codec.obj"
         },
@@ -366,6 +378,39 @@
           "name": "BScalar",
           "version": "1.0"
         },
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/contract_borrow_codec.h",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/contract_value_codec.h",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/contract_ordinary_codec.h",
+      "requires": [
         {
           "name": "BWire",
           "version": "1.0"

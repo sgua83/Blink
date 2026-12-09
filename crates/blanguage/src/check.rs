@@ -934,7 +934,8 @@ mod compiled_contract {
     unsafe extern "C" {
         #[link_name = "bootstrap.declarations::contract_delivery"]
         fn contract_delivery(table: &crate::frontend::declarations::Catalog, name: crate::names::Bytes,
-            compiled: u32, has_model: u32) -> ContractDelivery;
+            compiled: u32, has_model: u32, input: crate::codec::contracts::Bytes, output: crate::codec::contracts::Slot,
+            append: unsafe extern "C" fn(crate::codec::contracts::Slot, *const u8, usize)) -> ContractDelivery;
     }
 
     impl ContractBuild {
@@ -942,7 +943,6 @@ mod compiled_contract {
             name: String,
             interface: ModuleInterface,
             imported: BTreeMap<String, Vec<u8>>,
-            imports: BTreeMap<String, Contract>,
             exports: BTreeMap<String, Option<Contract>>,
         ) -> Self {
             let mut import_slots = Directory::default();
@@ -950,10 +950,13 @@ mod compiled_contract {
             let mut encodings = Vec::new();
             let mut publish = |table: &mut Directory<ContractSlot>, key: String,
                                model: Option<Contract>, bytes: Vec<u8>, compiled: bool| {
+                let mut delivered = crate::codec::Writer::default();
                 let delivery = unsafe { contract_delivery(table.catalog(), crate::names::Bytes::new(&key),
-                    u32::from(compiled), u32::from(model.is_some())) };
+                    u32::from(compiled), u32::from(model.is_some()),
+                    crate::codec::contracts::Bytes { data: bytes.as_ptr(), count: bytes.len() },
+                    crate::codec::contracts::slot(&mut delivered), crate::codec::contracts::append) };
                 let output = match delivery {
-                    ContractDelivery::Ready => Arc::new(OnceLock::from(bytes)),
+                    ContractDelivery::Ready => Arc::new(OnceLock::from(delivered.0)),
                     ContractDelivery::Encode => {
                         let output = Arc::new(OnceLock::new());
                         encodings.push(ContractEncoding { value: UnsafeCell::new(model), output: output.clone() });
@@ -963,7 +966,6 @@ mod compiled_contract {
                 };
                 table.insert(&key, output);
             };
-            for (key, model) in imports { publish(&mut import_slots, key, Some(model), Vec::new(), false); }
             for (key, bytes) in imported { publish(&mut import_slots, key, None, bytes, true); }
             for (key, model) in exports { publish(&mut export_slots, key, model, Vec::new(), false); }
             Self {

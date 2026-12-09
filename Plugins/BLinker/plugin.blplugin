@@ -18,6 +18,10 @@
           "name": "BFileSystem"
         },
         {
+          "name": "BHash",
+          "version": "1.0"
+        },
+        {
           "name": "BHostTools",
           "version": "1.0"
         },
@@ -154,6 +158,7 @@
           "BExecutionImage",
           "BFileIO",
           "BFileSystem",
+          "BHash",
           "BHostTools",
           "BIR",
           "BLinkImage",

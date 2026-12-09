@@ -1,4 +1,5 @@
 module bootstrap.declarations;
+import bootstrap.build_digest;
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
@@ -234,8 +235,33 @@ extern "C" void release(address catalog, cfn<void,address> drop_value) on cpu re
     if (present(storage.slots)) { HeapFree(heap, 0, storage.slots); }
 }
 
+bool is_contract_digest(NameBytes input) on cpu {
+    if (input.length != 40u64) { return false; }
+    u64 i = 0u64;
+    while (i < 8u64) {
+        if (byte_at(input, i) != u8(255)) { return false; }
+        i += 1u64;
+    }
+    return true;
+}
+
+void write_contract_digest(NameBytes input, address output, cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    if (input.length == 0u64) { return; }
+    if (is_contract_digest(input)) {
+        append(output, input.bytes, input.length);
+        return;
+    }
+    array<u8,40> reference = array<u8,40>(u8(255));
+    sha256(input.bytes, input.length, address_of(reference[8]));
+    append(output, address_of(reference[0]), 40u64);
+}
+
 // The checked definition takes precedence over its compiled contract.
-extern "C" ContractDelivery contract_delivery(address catalog, NameBytes name, u32 compiled, u32 has_model) on cpu {
+extern "C" ContractDelivery contract_delivery(address catalog, NameBytes name, u32 compiled, u32 has_model,
+    NameBytes input, address output, cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
     if (compiled != 0 && present(find(catalog, name))) { return ContractDelivery::Superseded; }
-    return has_model != 0 ? ContractDelivery::Encode : ContractDelivery::Ready;
+    if (has_model != 0) { return ContractDelivery::Encode; }
+    if (compiled != 0) { write_contract_digest(input, output, append); }
+    return ContractDelivery::Ready;
 }

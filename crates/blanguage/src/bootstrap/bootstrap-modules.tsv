@@ -65,7 +65,7 @@ l	s	native_import	bootstrap/native_import.b	archive;bindings;names;coff;coff_for
 l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;coff_format;coff_write	
 l	s	artifact_buffer	bootstrap/artifact_buffer.b		
 l	s	artifact_encoding	bootstrap/artifact_encoding.b	artifact_buffer;bindings;text_core	
-l	s	native_select	bootstrap/native_select.b		
+l	s	native_select	bootstrap/native_select.b	build_digest	
 l	s	entry_contracts	bootstrap/entry_contracts.b	bindings;native_select;ordered_tree;value_wire	
 l	s	runtime_report	bootstrap/runtime_report.b		
 l	s	msvc_link	bootstrap/msvc_link.b	artifact_encoding;bindings;export_output;host_file;host_sdk;metadata;names;native_select;native_resources;path_core	
@@ -86,6 +86,9 @@ l	s	output_bindings	bootstrap/output_bindings.b	native_rows;fact_key;proof_facts
 l	s	condition_index	bootstrap/condition_index.b	proof_facts;clause_storage;fact_key;ordered_tree	
 l	s	clause_storage	bootstrap/clause_storage.b	native_rows;proof_facts;fact_key;numeric_bounds;output_bindings;ordered_tree	
 l	s	contract_codec	bootstrap/contract_codec.b	proof_origins;value_wire;fact_key;proof_facts;ordered_tree;proof_range_storage;clause_storage;condition_evaluation	
+l	s	contract_borrow_codec	bootstrap/contract_borrow_codec.b	value_wire;ordered_tree;proof_facts	
+l	s	contract_value_codec	bootstrap/contract_value_codec.b	value_wire;contract_codec	
+l	s	contract_ordinary_codec	bootstrap/contract_ordinary_codec.b	value_wire;contract_codec;ordered_tree;proof_facts;clause_storage;condition_evaluation	
 l	s	condition_codec	bootstrap/condition_codec.b	value_wire;contract_codec;condition_index;clause_storage;proof_facts;ordered_tree	
 l	s	condition_order	bootstrap/condition_order.b	condition_index;condition_evaluation;contract_codec;clause_storage;fact_key;proof_facts;ordered_tree	
 l	s	canonical_terms	bootstrap/canonical_terms.b	condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
@@ -179,7 +182,7 @@ c	s	tile_liveness	bootstrap/tile_liveness.b	shared_ir_dataflow;private_slots;pri
 c	s	stage_fusion	bootstrap/stage_fusion.b	ordered_tree;ir_reduction;native_rows	
 c	s	source_bind	bootstrap/source_bind.b		
 c	s	generic_bindings	bootstrap/generic_bindings.b		
-c	s	declarations	bootstrap/declarations.b		
+c	s	declarations	bootstrap/declarations.b	build_digest	
 c	s	capture_inputs	bootstrap/capture_inputs.b	declarations;ordered_tree;module_load	
 c	s	type_reference	bootstrap/type_reference.b	signatures;source_bind;clause_storage	
 c	s	c_function	bootstrap/c_function.b	value_format	
