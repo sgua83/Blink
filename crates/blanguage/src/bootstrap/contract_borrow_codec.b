@@ -170,21 +170,22 @@ extern "C" ReadStatus contract_read_address_identity(Bytes input,inout u64 posit
 }
 extern "C" void contract_write_address_origin(address output,ContractAddressOriginFields fields,ContractAddressOriginWriter host) on cpu requires nonzero(host.root) requires nonzero(host.layout) requires nonzero(host.base) requires nonzero(host.words) requires nonzero(host.writable) requires nonzero(host.initialized){host.root(fields.root,output);host.layout(fields.layout,output);host.base(fields.base,output);host.words(fields.words,output);host.writable(fields.writable,output);host.initialized(fields.initialized,output);}
 extern "C" ReadStatus contract_read_address_origin(address context,ContractAddressOriginFields fields,ContractAddressOriginReader host) on cpu requires nonzero(host.root) requires nonzero(host.layout) requires nonzero(host.base) requires nonzero(host.words) requires nonzero(host.writable) requires nonzero(host.initialized){ReadStatus s0=host.root(context,fields.root);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.layout(context,fields.layout);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.base(context,fields.base);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.words(context,fields.words);if(s3!=ReadStatus::Success){return s3;}ReadStatus s4=host.writable(context,fields.writable);if(s4!=ReadStatus::Success){return s4;}ReadStatus s5=host.initialized(context,fields.initialized);if(s5!=ReadStatus::Success){return s5;}return ReadStatus::Success;}
-extern "C" void contract_write_borrow_source_data(address output,ContractBorrowSourceDataFields fields,ContractBorrowSourceDataWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.id) requires nonzero(append){word(0,output,append);host.id(fields.id,output);}
-extern "C" ReadStatus contract_read_borrow_source_data(address context,ContractBorrowSourceDataFields fields,ContractBorrowSourceDataReader host) on cpu requires nonzero(host.id){ReadStatus s0=host.id(context,fields.id);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-extern "C" void contract_write_borrow_source_parameter(address output,ContractBorrowSourceParameterFields fields,ContractBorrowSourceParameterWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.id) requires nonzero(host.indices) requires nonzero(append){word(1,output,append);host.id(fields.id,output);host.indices(fields.indices,output);}
-extern "C" ReadStatus contract_read_borrow_source_parameter(address context,ContractBorrowSourceParameterFields fields,ContractBorrowSourceParameterReader host) on cpu requires nonzero(host.id) requires nonzero(host.indices){ReadStatus s0=host.id(context,fields.id);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.indices(context,fields.indices);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
-extern "C" void contract_write_borrow_source_unresolved(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(2,output,append);}
-extern "C" void contract_write_borrow_source_inactive(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(3,output,append);}
-extern "C" void contract_write_borrow_source_external(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(4,output,append);}
-extern "C" void contract_write_borrow_source_position(address output,ContractBorrowSourcePositionFields fields,ContractBorrowSourcePositionWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.origin) requires nonzero(append){word(5,output,append);host.origin(fields.origin,output);}
-extern "C" ReadStatus contract_read_borrow_source_position(address context,ContractBorrowSourcePositionFields fields,ContractBorrowSourcePositionReader host) on cpu requires nonzero(host.origin){ReadStatus s0=host.origin(context,fields.origin);if(s0!=ReadStatus::Success){return s0;}return ReadStatus::Success;}
-extern "C" void contract_write_borrow_source_element(address output,ContractBorrowSourceElementFields fields,ContractBorrowSourceElementWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.parent) requires nonzero(host.fields) requires nonzero(host.index) requires nonzero(append){word(6,output,append);host.parent(fields.parent,output);host.fields(fields.fields,output);host.index(fields.index,output);}
-extern "C" ReadStatus contract_read_borrow_source_element(address context,ContractBorrowSourceElementFields fields,ContractBorrowSourceElementReader host) on cpu requires nonzero(host.parent) requires nonzero(host.fields) requires nonzero(host.index){ReadStatus s0=host.parent(context,fields.parent);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.fields(context,fields.fields);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.index(context,fields.index);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
-extern "C" void contract_write_borrow_source_projection(address output,ContractBorrowSourceProjectionFields fields,ContractBorrowSourceProjectionWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.parent) requires nonzero(host.fields) requires nonzero(append){word(7,output,append);host.parent(fields.parent,output);host.fields(fields.fields,output);}
-extern "C" ReadStatus contract_read_borrow_source_projection(address context,ContractBorrowSourceProjectionFields fields,ContractBorrowSourceProjectionReader host) on cpu requires nonzero(host.parent) requires nonzero(host.fields){ReadStatus s0=host.parent(context,fields.parent);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.fields(context,fields.fields);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
-extern "C" void contract_write_borrow_source_contents(address output,ContractBorrowSourceContentsFields fields,ContractBorrowSourceContentsWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.origin) requires nonzero(host.word) requires nonzero(append){word(8,output,append);host.origin(fields.origin,output);host.word(fields.word,output);}
-extern "C" ReadStatus contract_read_borrow_source_contents(address context,ContractBorrowSourceContentsFields fields,ContractBorrowSourceContentsReader host) on cpu requires nonzero(host.origin) requires nonzero(host.word){ReadStatus s0=host.origin(context,fields.origin);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.word(context,fields.word);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
+extern "C" void contract_write_borrow_source(address output,u32 tag,u32 word_value,
+    address p0,address p1,address p2,address p3,address p4,
+    cfn<void,address,address> w0,cfn<void,address,address> w1,cfn<void,address,address> w2,
+    cfn<void,address,address> w3,cfn<void,address,address> w4,
+    cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
+    word(tag,output,append);
+    if (w0 != cfn<void,address,address>()) { w0(p0,output); }
+    if (tag == 8) {
+        word(word_value,output,append);
+        return;
+    }
+    if (w1 != cfn<void,address,address>()) { w1(p1,output); }
+    if (w2 != cfn<void,address,address>()) { w2(p2,output); }
+    if (w3 != cfn<void,address,address>()) { w3(p3,output); }
+    if (w4 != cfn<void,address,address>()) { w4(p4,output); }
+}
 struct ContractRelationEntry { address graph; u64 reference; };
 struct ContractRelationRow { OrderedNode links; ContractRelationEntry relation; };
 extern "C" void contract_write_borrow_source_relation(address output,address relations,address graph,u64 root,
@@ -235,10 +236,6 @@ extern "C" void contract_clear_relations(address relations,u32 indexed,cfn<void,
     }
     fact_tree_clear(relations);
 }
-extern "C" void contract_write_borrow_source_task(address output,ContractBorrowSourceTaskFields fields,ContractBorrowSourceTaskWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.captures) requires nonzero(host.outputs) requires nonzero(host.initialized) requires nonzero(host.guards) requires nonzero(host.completions) requires nonzero(append){word(10,output,append);host.captures(fields.captures,output);host.outputs(fields.outputs,output);host.initialized(fields.initialized,output);host.guards(fields.guards,output);host.completions(fields.completions,output);}
-extern "C" ReadStatus contract_read_borrow_source_task(address context,ContractBorrowSourceTaskFields fields,ContractBorrowSourceTaskReader host) on cpu requires nonzero(host.captures) requires nonzero(host.outputs) requires nonzero(host.initialized) requires nonzero(host.guards) requires nonzero(host.completions){ReadStatus s0=host.captures(context,fields.captures);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.outputs(context,fields.outputs);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.initialized(context,fields.initialized);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.guards(context,fields.guards);if(s3!=ReadStatus::Success){return s3;}ReadStatus s4=host.completions(context,fields.completions);if(s4!=ReadStatus::Success){return s4;}return ReadStatus::Success;}
-extern "C" void contract_write_borrow_source_task_output(address output,ContractBorrowSourceTaskOutputFields fields,ContractBorrowSourceTaskOutputWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.task) requires nonzero(host.projection) requires nonzero(append){word(11,output,append);host.task(fields.task,output);host.projection(fields.projection,output);}
-extern "C" ReadStatus contract_read_borrow_source_task_output(address context,ContractBorrowSourceTaskOutputFields fields,ContractBorrowSourceTaskOutputReader host) on cpu requires nonzero(host.task) requires nonzero(host.projection){ReadStatus s0=host.task(context,fields.task);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.projection(context,fields.projection);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
 extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,inout ContractOwnershipKind kind) on cpu {
     let tag = fixed_value(input,position,4);
     if (tag.status != ReadStatus::Success) { return tag.status; }
@@ -248,45 +245,83 @@ extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,ino
     else { return ReadStatus::ContractOwnership; }
     return ReadStatus::Success;
 }
-extern "C" ReadStatus contract_read_borrow_source(Bytes input,inout u64 position,address context,address output,address relations,ContractBorrowSourceVariants host) on cpu requires nonzero(host.data) requires nonzero(host.parameter) requires nonzero(host.unresolved) requires nonzero(host.inactive) requires nonzero(host.external) requires nonzero(host.position) requires nonzero(host.element) requires nonzero(host.projection) requires nonzero(host.contents) requires nonzero(host.relation) requires nonzero(host.task) requires nonzero(host.task_output) requires nonzero(host.relation_reference) {
-    let tag = fixed_value(input,position,4);
-    if (tag.status != ReadStatus::Success) { return tag.status; }
-    if (tag.value == 0u64) { return host.data(context,output); }
-    if (tag.value == 1u64) { return host.parameter(context,output); }
-    if (tag.value == 2u64) { return host.unresolved(context,output); }
-    if (tag.value == 3u64) { return host.inactive(context,output); }
-    if (tag.value == 4u64) { return host.external(context,output); }
-    if (tag.value == 5u64) { return host.position(context,output); }
-    if (tag.value == 6u64) { return host.element(context,output); }
-    if (tag.value == 7u64) { return host.projection(context,output); }
-    if (tag.value == 8u64) { return host.contents(context,output); }
-    if (tag.value == 9u64 || tag.value == 13u64) {
-        let definition = host.relation(context);
+extern "C" ReadStatus contract_read_borrow_source(Bytes input,inout u64 position,address context,address relations,
+    inout u32 tag,inout u32 word_value,inout address out_graph,inout u64 out_root,
+    address id,address indices,address origin,address first_borrow,address second_borrow,
+    address fields,address index,address outputs,address guards,address completions,address projection,
+    cfn<ReadStatus,address,address> read_id,cfn<ReadStatus,address,address> read_indices,
+    cfn<ReadStatus,address,address> read_origin,cfn<ReadStatus,address,address> read_borrow,
+    cfn<ReadStatus,address,address> read_fields,cfn<ReadStatus,address,address> read_index,
+    cfn<ReadStatus,address,address> read_outputs,cfn<ReadStatus,address,address> read_guards,
+    cfn<ReadStatus,address,address> read_completions,cfn<ReadStatus,address,address> read_projection,
+    cfn<DecodedContractRelation,address> read_relation) on cpu
+    requires nonzero(read_id) requires nonzero(read_indices) requires nonzero(read_origin)
+    requires nonzero(read_borrow) requires nonzero(read_fields) requires nonzero(read_index)
+    requires nonzero(read_outputs) requires nonzero(read_guards) requires nonzero(read_completions)
+    requires nonzero(read_projection) requires nonzero(read_relation) {
+    let raw_tag = fixed_value(input,position,4);
+    if (raw_tag.status != ReadStatus::Success) { return raw_tag.status; }
+    if (raw_tag.value == 0u64) {
+        let s = read_id(context,id); if (s != ReadStatus::Success) { return s; }
+    } else if (raw_tag.value == 1u64) {
+        let s0 = read_id(context,id); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_indices(context,indices); if (s1 != ReadStatus::Success) { return s1; }
+    } else if (raw_tag.value == 2u64 || raw_tag.value == 3u64 || raw_tag.value == 4u64) {
+    } else if (raw_tag.value == 5u64) {
+        let s = read_origin(context,origin); if (s != ReadStatus::Success) { return s; }
+    } else if (raw_tag.value == 6u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_fields(context,fields); if (s1 != ReadStatus::Success) { return s1; }
+        let s2 = read_index(context,index); if (s2 != ReadStatus::Success) { return s2; }
+    } else if (raw_tag.value == 7u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_fields(context,fields); if (s1 != ReadStatus::Success) { return s1; }
+    } else if (raw_tag.value == 8u64) {
+        let s0 = read_origin(context,origin); if (s0 != ReadStatus::Success) { return s0; }
+        let w = fixed_value(input,position,4); if (w.status != ReadStatus::Success) { return w.status; }
+        word_value = u32(w.value);
+    } else if (raw_tag.value == 9u64 || raw_tag.value == 13u64) {
+        let definition = read_relation(context);
         if (definition.status != ReadStatus::Success) { return definition.status; }
         save_decoded_relation(relations,definition.graph);
         u64 root = 0u64;
-        if (tag.value == 13u64) {
+        if (raw_tag.value == 13u64) {
             let decoded_root = fixed_value(input,position,8);
             if (decoded_root.status != ReadStatus::Success) { return decoded_root.status; }
             root = decoded_root.value;
         }
-        return host.relation_reference(output,definition.graph,root);
-    }
-    if (tag.value == 10u64) { return host.task(context,output); }
-    if (tag.value == 11u64) { return host.task_output(context,output); }
-    if (tag.value == 12u64 || tag.value == 14u64) {
+        out_graph = definition.graph;
+        out_root = root;
+        tag = 9;
+        return ReadStatus::Success;
+    } else if (raw_tag.value == 10u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_outputs(context,outputs); if (s1 != ReadStatus::Success) { return s1; }
+        let s2 = read_borrow(context,second_borrow); if (s2 != ReadStatus::Success) { return s2; }
+        let s3 = read_guards(context,guards); if (s3 != ReadStatus::Success) { return s3; }
+        let s4 = read_completions(context,completions); if (s4 != ReadStatus::Success) { return s4; }
+    } else if (raw_tag.value == 11u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_projection(context,projection); if (s1 != ReadStatus::Success) { return s1; }
+    } else if (raw_tag.value == 12u64 || raw_tag.value == 14u64) {
         let reference = fixed_value(input,position,8);
         if (reference.status != ReadStatus::Success) { return reference.status; }
         let tree = unsafe_position<OrderedTree>(relations);
         if (reference.value >= tree.count) { return ReadStatus::ContractBorrowSource; }
         u64 root = 0u64;
-        if (tag.value == 14u64) {
+        if (raw_tag.value == 14u64) {
             let decoded_root = fixed_value(input,position,8);
             if (decoded_root.status != ReadStatus::Success) { return decoded_root.status; }
             root = decoded_root.value;
         }
         let row = ordered_tree_row(tree.records,size_of<address>(),reference.value+1u64);
-        return host.relation_reference(output,unsafe_position<address>(row),root);
+        out_graph = unsafe_position<address>(row);
+        out_root = root;
+        tag = 9;
+        return ReadStatus::Success;
+    } else {
+        return ReadStatus::ContractBorrowSource;
     }
-    return ReadStatus::ContractBorrowSource;
+    tag = u32(raw_tag.value);
+    return ReadStatus::Success;
 }

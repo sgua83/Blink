@@ -49,26 +49,7 @@ struct ContractExclusion { u32 tag; u32 access; };
 struct ContractPositionAccessFields {address layout;address written;address writable;address initialized;};
 struct ContractPositionAccessWriter {cfn<void,address,address> layout;cfn<void,address,address> written;cfn<void,address,address> writable;cfn<void,address,address> initialized;};
 struct ContractPositionAccessReader {cfn<ReadStatus,address,address> layout;cfn<ReadStatus,address,address> written;cfn<ReadStatus,address,address> writable;cfn<ReadStatus,address,address> initialized;};
-struct ContractViewAccessResourceFields {address resources;address borrows;address kind;address when;};
-struct ContractViewAccessResourceWriter {cfn<void,address,address> resources;cfn<void,address,address> borrows;cfn<void,address,address> kind;cfn<void,address,address> when;};
-struct ContractViewAccessResourceReader {cfn<ReadStatus,address,address> resources;cfn<ReadStatus,address,address> borrows;cfn<ReadStatus,address,address> kind;cfn<ReadStatus,address,address> when;};
-struct ContractViewAccessPositionFields {address borrows;address when;address position;};
-struct ContractViewAccessPositionWriter {cfn<void,address,address> borrows;cfn<void,address,address> when;cfn<void,address,address> position;};
-struct ContractViewAccessPositionReader {cfn<ReadStatus,address,address> borrows;cfn<ReadStatus,address,address> when;cfn<ReadStatus,address,address> position;};
-struct ContractViewAccessMemoryFields {address borrows;address when;address access;};
-struct ContractViewAccessMemoryWriter {cfn<void,address,address> borrows;cfn<void,address,address> when;cfn<void,address,address> access;};
-struct ContractViewAccessMemoryReader {cfn<ReadStatus,address,address> borrows;cfn<ReadStatus,address,address> when;cfn<ReadStatus,address,address> access;};
-struct ContractViewAccessDatasetFields {address borrows;address when;address index;address access;address atomic;};
-struct ContractViewAccessDatasetWriter {cfn<void,address,address> borrows;cfn<void,address,address> when;cfn<void,address,address> index;cfn<void,address,address> access;cfn<void,address,address> atomic;};
-struct ContractViewAccessDatasetReader {cfn<ReadStatus,address,address> borrows;cfn<ReadStatus,address,address> when;cfn<ReadStatus,address,address> index;cfn<ReadStatus,address,address> access;cfn<ReadStatus,address,address> atomic;};
-struct ContractViewAccessInitializedFields {address borrows;address initialized;address when;};
-struct ContractViewAccessInitializedWriter {cfn<void,address,address> borrows;cfn<void,address,address> initialized;cfn<void,address,address> when;};
-struct ContractViewAccessInitializedReader {cfn<ReadStatus,address,address> borrows;cfn<ReadStatus,address,address> initialized;cfn<ReadStatus,address,address> when;};
-struct ContractViewAccessStoredFields {address borrows;address word;address value;address when;};
-struct ContractViewAccessStoredWriter {cfn<void,address,address> borrows;cfn<void,address,address> word;cfn<void,address,address> value;cfn<void,address,address> when;};
-struct ContractViewAccessStoredReader {cfn<ReadStatus,address,address> borrows;cfn<ReadStatus,address,address> word;cfn<ReadStatus,address,address> value;cfn<ReadStatus,address,address> when;};
 struct ContractInitializationSourceVariants{cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> task;};
-struct ContractViewAccessVariants{cfn<ReadStatus,address,address> resource;cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> memory;cfn<ReadStatus,address,address> dataset;cfn<ReadStatus,address,address> initialized;cfn<ReadStatus,address,address> stored;cfn<ReadStatus,address,address> external_atomic;};
 extern "C" void contract_write_value(address output,ContractValueFields fields,ContractValueWriter host) on cpu requires nonzero(host.proof) requires nonzero(host.literal) requires nonzero(host.ty) requires nonzero(host.regs) requires nonzero(host.uniform) requires nonzero(host.constant);
 extern "C" ReadStatus contract_read_value(address context,ContractValueFields fields,ContractValueReader host) on cpu requires nonzero(host.proof) requires nonzero(host.literal) requires nonzero(host.ty) requires nonzero(host.regs) requires nonzero(host.uniform) requires nonzero(host.constant);
 extern "C" void contract_write_initialization_source(address output,InitializationSourceKind kind,address value,
@@ -106,18 +87,22 @@ extern "C" void contract_write_exclusion(address source,address output,cfn<void,
 extern "C" ReadStatus contract_read_exclusion(Bytes input,inout u64 position,address output) on cpu;
 extern "C" void contract_write_position_access(address output,ContractPositionAccessFields fields,ContractPositionAccessWriter host) on cpu requires nonzero(host.layout) requires nonzero(host.written) requires nonzero(host.writable) requires nonzero(host.initialized);
 extern "C" ReadStatus contract_read_position_access(address context,ContractPositionAccessFields fields,ContractPositionAccessReader host) on cpu requires nonzero(host.layout) requires nonzero(host.written) requires nonzero(host.writable) requires nonzero(host.initialized);
-extern "C" void contract_write_view_access_resource(address output,ContractViewAccessResourceFields fields,ContractViewAccessResourceWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.resources) requires nonzero(host.borrows) requires nonzero(host.kind) requires nonzero(host.when) requires nonzero(append);
-extern "C" ReadStatus contract_read_view_access_resource(address context,ContractViewAccessResourceFields fields,ContractViewAccessResourceReader host) on cpu requires nonzero(host.resources) requires nonzero(host.borrows) requires nonzero(host.kind) requires nonzero(host.when);
-extern "C" void contract_write_view_access_position(address output,ContractViewAccessPositionFields fields,ContractViewAccessPositionWriter host,cfn<void,address,address,u64> append,u32 external_atomic) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.position) requires nonzero(append);
-extern "C" ReadStatus contract_read_view_access_position(address context,ContractViewAccessPositionFields fields,ContractViewAccessPositionReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.position);
-extern "C" void contract_write_view_access_memory(address output,ContractViewAccessMemoryFields fields,ContractViewAccessMemoryWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.access) requires nonzero(append);
-extern "C" ReadStatus contract_read_view_access_memory(address context,ContractViewAccessMemoryFields fields,ContractViewAccessMemoryReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.access);
-extern "C" void contract_write_view_access_dataset(address output,ContractViewAccessDatasetFields fields,ContractViewAccessDatasetWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.index) requires nonzero(host.access) requires nonzero(host.atomic) requires nonzero(append);
-extern "C" ReadStatus contract_read_view_access_dataset(address context,ContractViewAccessDatasetFields fields,ContractViewAccessDatasetReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.index) requires nonzero(host.access) requires nonzero(host.atomic);
-extern "C" void contract_write_view_access_initialized(address output,ContractViewAccessInitializedFields fields,ContractViewAccessInitializedWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrows) requires nonzero(host.initialized) requires nonzero(host.when) requires nonzero(append);
-extern "C" ReadStatus contract_read_view_access_initialized(address context,ContractViewAccessInitializedFields fields,ContractViewAccessInitializedReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.initialized) requires nonzero(host.when);
-extern "C" void contract_write_view_access_stored(address output,ContractViewAccessStoredFields fields,ContractViewAccessStoredWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrows) requires nonzero(host.word) requires nonzero(host.value) requires nonzero(host.when) requires nonzero(append);
-extern "C" ReadStatus contract_read_view_access_stored(address context,ContractViewAccessStoredFields fields,ContractViewAccessStoredReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.word) requires nonzero(host.value) requires nonzero(host.when);
+extern "C" void contract_write_view_access(address output,u32 tag,u32 scalar,
+    address first,address second,address third,address fourth,
+    cfn<void,address,address> write_first,cfn<void,address,address> write_second,
+    cfn<void,address,address> write_third,cfn<void,address,address> write_fourth,
+    cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+extern "C" ReadStatus contract_read_view_access(Bytes input,inout u64 position,address context,
+    inout u32 tag,inout u32 scalar,
+    address first_borrow,address second_borrow,address kind,address when_slot,
+    address position_slot,address access_slot,address index_slot,address initialized_slot,
+    cfn<ReadStatus,address,address> read_borrow,cfn<ReadStatus,address,address> read_kind,
+    cfn<ReadStatus,address,address> read_when,cfn<ReadStatus,address,address> read_position,
+    cfn<ReadStatus,address,address> read_access,cfn<ReadStatus,address,address> read_index,
+    cfn<ReadStatus,address,address> read_initialized) on cpu
+    requires nonzero(read_borrow) requires nonzero(read_kind) requires nonzero(read_when)
+    requires nonzero(read_position) requires nonzero(read_access) requires nonzero(read_index)
+    requires nonzero(read_initialized);
 extern "C" ReadStatus contract_read_initialization_source(Bytes input,inout u64 position,address context,address output,ContractInitializationSourceVariants host) on cpu requires nonzero(host.position) requires nonzero(host.task);
 extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position,address context,
     ContractElementFactsFields fields,ContractElementFactsReader host,inout ContractElementFactsKind kind) on cpu
@@ -128,4 +113,3 @@ extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,a
 extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,address context,address output,
     ContractReturnedReader host) on cpu
     requires nonzero(host.value) requires nonzero(host.dataset) requires nonzero(host.owned_value);
-extern "C" ReadStatus contract_read_view_access(Bytes input,inout u64 position,address context,address output,ContractViewAccessVariants host) on cpu requires nonzero(host.resource) requires nonzero(host.position) requires nonzero(host.memory) requires nonzero(host.dataset) requires nonzero(host.initialized) requires nonzero(host.stored) requires nonzero(host.external_atomic);

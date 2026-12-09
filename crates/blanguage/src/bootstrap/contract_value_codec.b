@@ -112,18 +112,74 @@ extern "C" ReadStatus contract_read_exclusion(Bytes input,inout u64 position,add
 }
 extern "C" void contract_write_position_access(address output,ContractPositionAccessFields fields,ContractPositionAccessWriter host) on cpu requires nonzero(host.layout) requires nonzero(host.written) requires nonzero(host.writable) requires nonzero(host.initialized){host.layout(fields.layout,output);host.written(fields.written,output);host.writable(fields.writable,output);host.initialized(fields.initialized,output);}
 extern "C" ReadStatus contract_read_position_access(address context,ContractPositionAccessFields fields,ContractPositionAccessReader host) on cpu requires nonzero(host.layout) requires nonzero(host.written) requires nonzero(host.writable) requires nonzero(host.initialized){ReadStatus s0=host.layout(context,fields.layout);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.written(context,fields.written);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.writable(context,fields.writable);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.initialized(context,fields.initialized);if(s3!=ReadStatus::Success){return s3;}return ReadStatus::Success;}
-extern "C" void contract_write_view_access_resource(address output,ContractViewAccessResourceFields fields,ContractViewAccessResourceWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.resources) requires nonzero(host.borrows) requires nonzero(host.kind) requires nonzero(host.when) requires nonzero(append){word(0,output,append);host.resources(fields.resources,output);host.borrows(fields.borrows,output);host.kind(fields.kind,output);host.when(fields.when,output);}
-extern "C" ReadStatus contract_read_view_access_resource(address context,ContractViewAccessResourceFields fields,ContractViewAccessResourceReader host) on cpu requires nonzero(host.resources) requires nonzero(host.borrows) requires nonzero(host.kind) requires nonzero(host.when){ReadStatus s0=host.resources(context,fields.resources);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.borrows(context,fields.borrows);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.kind(context,fields.kind);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.when(context,fields.when);if(s3!=ReadStatus::Success){return s3;}return ReadStatus::Success;}
-extern "C" void contract_write_view_access_position(address output,ContractViewAccessPositionFields fields,ContractViewAccessPositionWriter host,cfn<void,address,address,u64> append,u32 external_atomic) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.position) requires nonzero(append){word(external_atomic!=0?6:1,output,append);host.borrows(fields.borrows,output);host.when(fields.when,output);host.position(fields.position,output);}
-extern "C" ReadStatus contract_read_view_access_position(address context,ContractViewAccessPositionFields fields,ContractViewAccessPositionReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.position){ReadStatus s0=host.borrows(context,fields.borrows);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.when(context,fields.when);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.position(context,fields.position);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
-extern "C" void contract_write_view_access_memory(address output,ContractViewAccessMemoryFields fields,ContractViewAccessMemoryWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.access) requires nonzero(append){word(2,output,append);host.borrows(fields.borrows,output);host.when(fields.when,output);host.access(fields.access,output);}
-extern "C" ReadStatus contract_read_view_access_memory(address context,ContractViewAccessMemoryFields fields,ContractViewAccessMemoryReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.access){ReadStatus s0=host.borrows(context,fields.borrows);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.when(context,fields.when);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.access(context,fields.access);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
-extern "C" void contract_write_view_access_dataset(address output,ContractViewAccessDatasetFields fields,ContractViewAccessDatasetWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.index) requires nonzero(host.access) requires nonzero(host.atomic) requires nonzero(append){word(3,output,append);host.borrows(fields.borrows,output);host.when(fields.when,output);host.index(fields.index,output);host.access(fields.access,output);host.atomic(fields.atomic,output);}
-extern "C" ReadStatus contract_read_view_access_dataset(address context,ContractViewAccessDatasetFields fields,ContractViewAccessDatasetReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.when) requires nonzero(host.index) requires nonzero(host.access) requires nonzero(host.atomic){ReadStatus s0=host.borrows(context,fields.borrows);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.when(context,fields.when);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.index(context,fields.index);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.access(context,fields.access);if(s3!=ReadStatus::Success){return s3;}ReadStatus s4=host.atomic(context,fields.atomic);if(s4!=ReadStatus::Success){return s4;}return ReadStatus::Success;}
-extern "C" void contract_write_view_access_initialized(address output,ContractViewAccessInitializedFields fields,ContractViewAccessInitializedWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrows) requires nonzero(host.initialized) requires nonzero(host.when) requires nonzero(append){word(4,output,append);host.borrows(fields.borrows,output);host.initialized(fields.initialized,output);host.when(fields.when,output);}
-extern "C" ReadStatus contract_read_view_access_initialized(address context,ContractViewAccessInitializedFields fields,ContractViewAccessInitializedReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.initialized) requires nonzero(host.when){ReadStatus s0=host.borrows(context,fields.borrows);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.initialized(context,fields.initialized);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.when(context,fields.when);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
-extern "C" void contract_write_view_access_stored(address output,ContractViewAccessStoredFields fields,ContractViewAccessStoredWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.borrows) requires nonzero(host.word) requires nonzero(host.value) requires nonzero(host.when) requires nonzero(append){word(5,output,append);host.borrows(fields.borrows,output);host.word(fields.word,output);host.value(fields.value,output);host.when(fields.when,output);}
-extern "C" ReadStatus contract_read_view_access_stored(address context,ContractViewAccessStoredFields fields,ContractViewAccessStoredReader host) on cpu requires nonzero(host.borrows) requires nonzero(host.word) requires nonzero(host.value) requires nonzero(host.when){ReadStatus s0=host.borrows(context,fields.borrows);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.word(context,fields.word);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.value(context,fields.value);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.when(context,fields.when);if(s3!=ReadStatus::Success){return s3;}return ReadStatus::Success;}
+extern "C" void contract_write_view_access(address output,u32 tag,u32 scalar,
+    address first,address second,address third,address fourth,
+    cfn<void,address,address> write_first,cfn<void,address,address> write_second,
+    cfn<void,address,address> write_third,cfn<void,address,address> write_fourth,
+    cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
+    word(tag,output,append);
+    if (tag == 5) {
+        if (write_first != cfn<void,address,address>()) { write_first(first,output); }
+        word(scalar,output,append);
+        if (write_second != cfn<void,address,address>()) { write_second(second,output); }
+        if (write_third != cfn<void,address,address>()) { write_third(third,output); }
+        return;
+    }
+    if (write_first != cfn<void,address,address>()) { write_first(first,output); }
+    if (write_second != cfn<void,address,address>()) { write_second(second,output); }
+    if (write_third != cfn<void,address,address>()) { write_third(third,output); }
+    if (write_fourth != cfn<void,address,address>()) { write_fourth(fourth,output); }
+    if (tag == 3) { byte(scalar != 0 ? u8(1) : u8(0),output,append); }
+}
+
+extern "C" ReadStatus contract_read_view_access(Bytes input,inout u64 position,address context,
+    inout u32 tag,inout u32 scalar,
+    address first_borrow,address second_borrow,address kind,address when_slot,
+    address position_slot,address access_slot,address index_slot,address initialized_slot,
+    cfn<ReadStatus,address,address> read_borrow,cfn<ReadStatus,address,address> read_kind,
+    cfn<ReadStatus,address,address> read_when,cfn<ReadStatus,address,address> read_position,
+    cfn<ReadStatus,address,address> read_access,cfn<ReadStatus,address,address> read_index,
+    cfn<ReadStatus,address,address> read_initialized) on cpu
+    requires nonzero(read_borrow) requires nonzero(read_kind) requires nonzero(read_when)
+    requires nonzero(read_position) requires nonzero(read_access) requires nonzero(read_index)
+    requires nonzero(read_initialized) {
+    let raw_tag = fixed_value(input,position,4);
+    if (raw_tag.status != ReadStatus::Success) { return raw_tag.status; }
+    if (raw_tag.value > 6u64) { return ReadStatus::ContractViewAccess; }
+    if (raw_tag.value == 0u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_borrow(context,second_borrow); if (s1 != ReadStatus::Success) { return s1; }
+        let s2 = read_kind(context,kind); if (s2 != ReadStatus::Success) { return s2; }
+        let s3 = read_when(context,when_slot); if (s3 != ReadStatus::Success) { return s3; }
+    } else if (raw_tag.value == 1u64 || raw_tag.value == 6u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_when(context,when_slot); if (s1 != ReadStatus::Success) { return s1; }
+        let s2 = read_position(context,position_slot); if (s2 != ReadStatus::Success) { return s2; }
+    } else if (raw_tag.value == 2u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_when(context,when_slot); if (s1 != ReadStatus::Success) { return s1; }
+        let s2 = read_access(context,access_slot); if (s2 != ReadStatus::Success) { return s2; }
+    } else if (raw_tag.value == 3u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_when(context,when_slot); if (s1 != ReadStatus::Success) { return s1; }
+        let s2 = read_index(context,index_slot); if (s2 != ReadStatus::Success) { return s2; }
+        let s3 = read_access(context,access_slot); if (s3 != ReadStatus::Success) { return s3; }
+        let b = read_boolean(input,position); if (b.status != ReadStatus::Success) { return b.status; }
+        scalar = u32(b.value);
+    } else if (raw_tag.value == 4u64) {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_initialized(context,initialized_slot); if (s1 != ReadStatus::Success) { return s1; }
+        let s2 = read_when(context,when_slot); if (s2 != ReadStatus::Success) { return s2; }
+    } else {
+        let s0 = read_borrow(context,first_borrow); if (s0 != ReadStatus::Success) { return s0; }
+        let w = fixed_value(input,position,4); if (w.status != ReadStatus::Success) { return w.status; }
+        scalar = u32(w.value);
+        let s1 = read_borrow(context,second_borrow); if (s1 != ReadStatus::Success) { return s1; }
+        let s2 = read_when(context,when_slot); if (s2 != ReadStatus::Success) { return s2; }
+    }
+    tag = u32(raw_tag.value);
+    return ReadStatus::Success;
+}
 extern "C" ReadStatus contract_read_initialization_source(Bytes input,inout u64 position,address context,address output,ContractInitializationSourceVariants host) on cpu requires nonzero(host.position) requires nonzero(host.task){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.position(context,output);}if(tag.value==1u64){return host.task(context,output);}return ReadStatus::ContractInitializationSource;}
 extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position,address context,
     ContractElementFactsFields fields,ContractElementFactsReader host,inout ContractElementFactsKind kind) on cpu
@@ -187,4 +243,3 @@ extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,addr
     }
     return status;
 }
-extern "C" ReadStatus contract_read_view_access(Bytes input,inout u64 position,address context,address output,ContractViewAccessVariants host) on cpu requires nonzero(host.resource) requires nonzero(host.position) requires nonzero(host.memory) requires nonzero(host.dataset) requires nonzero(host.initialized) requires nonzero(host.stored) requires nonzero(host.external_atomic){ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}if(tag.value==0u64){return host.resource(context,output);}if(tag.value==1u64){return host.position(context,output);}if(tag.value==2u64){return host.memory(context,output);}if(tag.value==3u64){return host.dataset(context,output);}if(tag.value==4u64){return host.initialized(context,output);}if(tag.value==5u64){return host.stored(context,output);}if(tag.value==6u64){return host.external_atomic(context,output);}return ReadStatus::ContractViewAccess;}
