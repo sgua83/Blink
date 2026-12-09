@@ -1,5 +1,3 @@
-mod evaluation;
-pub(crate) use evaluation::Call;
 mod type_value;
 pub(crate) mod declarations;
 use declarations::{Directory, OrderedDirectory};
@@ -10,9 +8,13 @@ use crate::{file_bytes::FileBytes, *};
 use std::{
     cell::{RefCell, UnsafeCell},
     fmt::Write,
+    future::Future,
     io,
-    mem::offset_of,
+    marker::{PhantomData, PhantomPinned},
+    mem::{self, MaybeUninit, offset_of},
+    pin::Pin,
     ptr,
+    task::{Context, Poll, Waker},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -630,8 +632,133 @@ pub(crate) struct Declarations {
     pub(crate) functions: OrderedDirectory<Arc<Definition>>,
     pub(crate) type_sets: OrderedDirectory<(crate::syntax::TypeSet, Source, String, Imports)>,
 }
+#[repr(C)]
+struct EvaluationLink {
+    parent: *mut c_void,
+    output: *mut c_void,
+}
+
+#[repr(C)]
+struct EvaluationFrame {
+    link: MaybeUninit<EvaluationLink>,
+    poll: unsafe fn(*mut EvaluationFrame, *mut c_void, &mut Context<'_>) -> u32,
+    release: unsafe fn(*mut EvaluationFrame),
+}
+
+#[repr(C)]
+struct Evaluation<F> {
+    frame: EvaluationFrame,
+    future: F,
+}
+
+fn evaluation_frame<F: Future>(future: F) -> *mut c_void {
+    Box::into_raw(Box::new(Evaluation {
+        frame: EvaluationFrame { link: MaybeUninit::uninit(), poll: poll_typed::<F>, release: release_typed::<F> },
+        future,
+    })).cast()
+}
+
+unsafe fn poll_typed<F: Future>(frame: *mut EvaluationFrame, output: *mut c_void, context: &mut Context<'_>) -> u32 {
+    let invocation = unsafe { &mut *frame.cast::<Evaluation<F>>() };
+    match unsafe { Pin::new_unchecked(&mut invocation.future) }.poll(context) {
+        Poll::Ready(value) => {
+            unsafe { output.cast::<Option<F::Output>>().write(Some(value)); }
+            1
+        }
+        Poll::Pending => 0,
+    }
+}
+
+unsafe fn release_typed<F>(frame: *mut EvaluationFrame) {
+    drop(unsafe { Box::from_raw(frame.cast::<Evaluation<F>>()) });
+}
+
+unsafe extern "C-unwind" fn poll_evaluation(frame: *mut c_void, output: *mut c_void, context: *mut c_void) -> u32 {
+    let frame = frame.cast::<EvaluationFrame>();
+    unsafe { ((*frame).poll)(frame, output, &mut *context.cast::<Context<'_>>()) }
+}
+
+unsafe extern "C-unwind" fn release_evaluation(frame: *mut c_void) {
+    let frame = frame.cast::<EvaluationFrame>();
+    unsafe { ((*frame).release)(frame); }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.world_evaluation::enter_pending"]
+    fn enter_pending(top: *mut *mut c_void, child: &mut *mut c_void, output: *mut c_void);
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "bootstrap.world_evaluation::run"]
+    fn run_evaluation(top: *mut *mut c_void, root: *mut c_void, output: *mut c_void, context: *mut c_void,
+        poll: unsafe extern "C-unwind" fn(*mut c_void, *mut c_void, *mut c_void) -> u32,
+        release: unsafe extern "C-unwind" fn(*mut c_void));
+    #[link_name = "bootstrap.world_evaluation::discard_pending"]
+    fn discard_pending(child: *mut c_void, release: unsafe extern "C-unwind" fn(*mut c_void));
+    #[link_name = "bootstrap.world_evaluation::drain"]
+    fn drain_evaluation(top: *mut *mut c_void, release: unsafe extern "C-unwind" fn(*mut c_void));
+}
+
+#[derive(Default)]
+pub(crate) struct EvaluationCalls {
+    top: UnsafeCell<*mut c_void>,
+}
+
+pub(crate) struct Call<'a, T> {
+    calls: &'a EvaluationCalls,
+    child: *mut c_void,
+    output: Option<T>,
+    _borrow: PhantomData<&'a mut T>,
+    _pinned: PhantomPinned,
+}
+
+impl<T> Future for Call<'_, T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<T> {
+        let this = unsafe { self.get_unchecked_mut() };
+        if let Some(result) = this.output.take() { return Poll::Ready(result); }
+        unsafe { enter_pending(this.calls.top.get(), &mut this.child, ptr::from_mut(&mut this.output).cast()); }
+        Poll::Pending
+    }
+}
+
+impl<T> Drop for Call<'_, T> {
+    fn drop(&mut self) {
+        unsafe { discard_pending(self.child, release_evaluation); }
+    }
+}
+
+impl EvaluationCalls {
+    /// Await the child in the current invocation on this evaluation stack.
+    pub(crate) unsafe fn call<'a, F: Future + 'a>(&'a self, future: F) -> Call<'a, F::Output> {
+        Call { calls: self, child: evaluation_frame(future), output: None, _borrow: PhantomData, _pinned: PhantomPinned }
+    }
+
+    /// Run an original invocation whose children are awaited on this stack.
+    pub(crate) unsafe fn run<F: Future>(&self, future: F) -> F::Output {
+        let mut output = None;
+        let mut context = Context::from_waker(Waker::noop());
+        let cleanup = EvaluationScope(self);
+        unsafe {
+            run_evaluation(self.top.get(), evaluation_frame(future), ptr::from_mut(&mut output).cast(),
+                ptr::from_mut(&mut context).cast(), poll_evaluation, release_evaluation);
+        }
+        mem::forget(cleanup);
+        output.unwrap()
+    }
+}
+
+struct EvaluationScope<'a>(&'a EvaluationCalls);
+
+impl Drop for EvaluationScope<'_> {
+    fn drop(&mut self) {
+        unsafe { drain_evaluation(self.0.top.get(), release_evaluation); }
+    }
+}
+
 pub(crate) struct World {
-    calls: evaluation::Calls,
+    calls: EvaluationCalls,
     pub(crate) declarations: Arc<Declarations>,
     pub(crate) worker: compiler::Worker,
     pub(crate) evaluating_constants: crate::check::ActiveDependencies,
@@ -643,11 +770,11 @@ impl std::ops::Deref for World {
 }
 impl World {
     pub(crate) fn new(declarations: Arc<Declarations>, worker: compiler::Worker) -> Self {
-        Self { declarations, worker, calls: evaluation::Calls::default(), evaluating_constants: crate::check::ActiveDependencies::default(), build_declarations: None }
+        Self { declarations, worker, calls: EvaluationCalls::default(), evaluating_constants: crate::check::ActiveDependencies::default(), build_declarations: None }
     }
     /// The child is awaited by this World's current original invocation.
     /// The caller preserves that invocation protocol through completion.
-    pub(crate) unsafe fn call<'f, F: std::future::Future + 'f>(&'f self, future: F) -> evaluation::Call<'f, F::Output> {
+    pub(crate) unsafe fn call<'f, F: std::future::Future + 'f>(&'f self, future: F) -> Call<'f, F::Output> {
         unsafe { self.calls.call(future) }
     }
     /// Only original World functions using the same awaited call protocol run
