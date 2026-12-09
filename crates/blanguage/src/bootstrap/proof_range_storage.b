@@ -151,3 +151,7 @@ extern "C" void range_set_full(address output) on cpu {
 extern "C" void range_set_interval(address output,u64 lower,u64 upper) on cpu {
     if(lower<=upper){proof_range_push(output,BitRange(lower,upper));}
 }
+
+extern "C" ProofRangeSpan proof_range_span(address storage) on cpu {
+    return ProofRangeSpan(proof_range_records(storage), unsafe_position<ProofRangeStorage>(storage).count);
+}

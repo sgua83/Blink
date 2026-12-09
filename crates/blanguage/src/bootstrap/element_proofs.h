@@ -47,3 +47,6 @@ extern "C" void contract_write_proof(address output,address proof,ContractProofW
 extern "C" ReadStatus contract_read_proof(Bytes input,address position,address context,address proof,
     ContractProofReader host,cfn<ReadStatus,address> invalid_reference) on cpu
     requires nonzero(host.views) requires nonzero(host.addresses) requires nonzero(invalid_reference);
+
+extern "C" void contract_write_proof_range(address storage,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append);

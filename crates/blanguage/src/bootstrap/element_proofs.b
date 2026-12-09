@@ -155,6 +155,12 @@ extern "C" void copy_numeric_proof_fields(address result,address source) on cpu 
     copy_proof_numeric(proof_record_columns(result),proof_record_columns(source));
 }
 
+extern "C" void contract_write_proof_range(address storage,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    let span = proof_range_span(storage);
+    numeric_write_ranges(span.rows,span.count,output,append);
+}
+
 void write_proof_ranges(address owner,address output,cfn<void,address,address,u64> append) on cpu
     requires nonzero(append) {
     let ranges=unsafe_position<ProofColumn>(owner);
@@ -162,7 +168,7 @@ void write_proof_ranges(address owner,address output,cfn<void,address,address,u6
     u64 row=0u64;
     while(row<ranges.count){
         let range=proof_range_column_row(owner,row);
-        numeric_write_ranges(proof_range_records(range),unsafe_position<ProofRangeStorage>(range).count,output,append);
+        contract_write_proof_range(range,output,append);
         row+=1u64;
     }
 }
@@ -207,11 +213,11 @@ ReadStatus read_proof_ranges(Bytes input,inout u64 position,address owner) on cp
     if(count.status!=ReadStatus::Success){return count.status;}
     u64 row=0u64;
     while(row<count.value){
-        ProofRangeStorage range=ProofRangeStorage(0u64,BitRange(0u64,0u64));
-        let target=address_of(range);
+        let target=proof_range_column_tail(owner,1u64);
+        unsafe_position<ProofRangeStorage>(target)=ProofRangeStorage(0u64,BitRange(0u64,0u64));
         let status=numeric_read_ranges(input,position,target);
         if(status!=ReadStatus::Success){proof_range_drop(target);return status;}
-        proof_range_column_push(owner,target);
+        proof_range_column_commit(owner,1u64);
         row+=1u64;
     }
     return ReadStatus::Success;

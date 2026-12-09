@@ -75,3 +75,9 @@ extern "C" void proof_range_column_clear(address owner) on cpu {
     proof_range_column_resize(owner, 0u64, false);
     proof_column_release_storage(owner);
 }
+
+extern "C" ProofRangeSpan proof_range_column_span(address owner) on cpu {
+    let column = unsafe_position<ProofRangeColumn>(owner);
+    // An empty slice borrows the aligned column address for its zero bytes.
+    return ProofRangeSpan(column.count == 0u64 ? owner : column.rows, column.count);
+}

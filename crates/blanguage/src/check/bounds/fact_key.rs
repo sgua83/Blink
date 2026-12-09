@@ -7,8 +7,241 @@ use std::{cmp::Ordering, ffi::c_void, ptr};
 
 #[path = "origin_store.rs"]
 pub(crate) mod origins;
-#[path = "proof_ranges.rs"]
-pub(crate) mod ranges;
+pub(crate) mod ranges {
+    //! Typed access to the initialized rows of the Blink-owned proof range column.
+    use crate::ir::scalar_ranges::{BitRange as Range, Pair};
+    use crate::codec::{ReadStatus, contracts::{self, Bytes, Native, Slot, append}};
+    use std::{mem::ManuallyDrop, ops::{Deref, DerefMut}, ptr, slice};
+
+    #[derive(Clone)]
+    #[repr(transparent)]
+    pub(crate) struct ScalarRanges(pub(crate) RangeStorage);
+
+    impl Default for ScalarRanges {
+        fn default() -> Self {
+            let mut storage = RangeStorage::empty();
+            unsafe { all(storage.slot()) };
+            Self(storage)
+        }
+    }
+
+    impl ScalarRanges {
+        pub(crate) fn empty() -> Self {
+            Self(RangeStorage::empty())
+        }
+
+        pub(crate) fn to_pairs(&self) -> Vec<Pair> {
+            self.0.to_pairs()
+        }
+
+        pub(crate) fn records(&self) -> &[Range] {
+            self.0.as_slice()
+        }
+    }
+
+    /// Native storage. Blink produces the borrowed view of its initialized records.
+    #[repr(C)]
+    pub(crate) struct RangeStorage([u64; 3]);
+
+    #[repr(C)]
+    struct RangeSpan<T> {
+        rows: *mut T,
+        count: usize,
+    }
+
+    impl RangeStorage {
+        pub(crate) fn empty() -> Self {
+            Self([0; 3])
+        }
+
+        pub(crate) fn as_slice(&self) -> &[Range] {
+            let span = unsafe { range_span(self) };
+            unsafe { slice::from_raw_parts(span.rows, span.count) }
+        }
+
+        pub(crate) fn to_pairs(&self) -> Vec<Pair> {
+            self.as_slice().iter().copied().map(Pair::from).collect()
+        }
+
+        pub(crate) fn slot(&mut self) -> Slot {
+            ptr::from_mut(self).cast()
+        }
+    }
+    impl Deref for RangeStorage {
+        type Target = [Range];
+        fn deref(&self) -> &Self::Target {
+            self.as_slice()
+        }
+    }
+
+    impl PartialEq for RangeStorage {
+        fn eq(&self, other: &Self) -> bool {
+            self.as_slice() == other.as_slice()
+        }
+    }
+
+    impl Clone for RangeStorage {
+        fn clone(&self) -> Self {
+            let mut result = Self::empty();
+            unsafe { clone_ranges(ptr::from_ref(self).cast(), result.slot()) }
+            result
+        }
+    }
+
+    impl Drop for RangeStorage {
+        fn drop(&mut self) {
+            unsafe { drop_ranges(self.slot()) }
+        }
+    }
+
+    // Shared borrows only read initialized records. A move transfers the whole
+    // allocation, and cloning gives each owner independent storage.
+    unsafe impl Send for RangeStorage {}
+    unsafe impl Sync for RangeStorage {}
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.proof_range_storage::proof_range_span"]
+        fn range_span(storage: &RangeStorage) -> RangeSpan<Range>;
+        #[link_name = "bootstrap.proof_range_storage::proof_range_record"]
+        pub(crate) fn read_record(records: Borrowed, index: usize) -> Range;
+        #[link_name = "bootstrap.proof_range_storage::proof_range_clone"]
+        fn clone_ranges(storage: Borrowed, output: Slot);
+        #[link_name = "bootstrap.proof_range_storage::proof_range_drop"]
+        fn drop_ranges(storage: Slot);
+        #[link_name = "bootstrap.proof_range_storage::range_set_full"]
+        fn all(output: Slot);
+    }
+
+    type Borrowed = *const std::ffi::c_void;
+
+    type Append = unsafe extern "C" fn(Slot, *const u8, usize);
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.element_proofs::contract_write_proof_range"]
+        fn write_range(storage: &RangeStorage, output: Slot, append: Append);
+        #[link_name = "bootstrap.contract_codec::numeric_read_ranges"]
+        fn read_ranges(input: Bytes, position: *mut usize, output: Slot) -> ReadStatus;
+    }
+
+    impl Native for ScalarRanges {
+        fn empty() -> Self {
+            Self::empty()
+        }
+
+        unsafe fn write(&self, output: Slot) {
+            unsafe { write_range(&self.0, output, append) }
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let (bytes, position) = unsafe { contracts::input(context) };
+            unsafe { read_ranges(bytes, position, output.0.slot()) }
+        }
+    }
+    contracts::codec!(ScalarRanges);
+
+    #[derive(Default)]
+    #[repr(C)]
+    pub(crate) struct ProofRanges([usize; 3]);
+    // Blink exclusively owns the allocation. Slice borrows cover initialized rows.
+    unsafe impl Send for ProofRanges {}
+    unsafe impl Sync for ProofRanges {}
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.proof_ranges::proof_range_column_span"]
+        fn column_span(owner: *const ProofRanges) -> RangeSpan<ScalarRanges>;
+        #[link_name = "bootstrap.proof_ranges::proof_range_column_reserve"]
+        fn reserve(owner: &mut ProofRanges, width: usize);
+        #[link_name = "bootstrap.proof_ranges::proof_range_column_resize"]
+        fn resize(owner: &mut ProofRanges, width: usize, full: bool) -> *mut ScalarRanges;
+        #[link_name = "bootstrap.proof_ranges::proof_range_column_push"]
+        fn push(owner: &mut ProofRanges, source: &mut ScalarRanges);
+        #[link_name = "bootstrap.proof_ranges::proof_range_column_copy"]
+        fn copy(source: &ProofRanges, output: &mut ProofRanges);
+        #[link_name = "bootstrap.proof_ranges::proof_range_column_repeat"]
+        fn repeat(output: &mut ProofRanges, source: &ScalarRanges, width: usize);
+        #[link_name = "bootstrap.proof_ranges::proof_range_column_clear"]
+        fn clear(owner: &mut ProofRanges);
+    }
+
+    impl ProofRanges {
+        pub(crate) fn with_capacity(width: usize) -> Self {
+            let mut output = Self::default();
+            unsafe { reserve(&mut output, width) };
+            output
+        }
+
+        pub(crate) fn repeated(range: &ScalarRanges, width: usize) -> Self {
+            let mut output = Self::default();
+            unsafe { repeat(&mut output, range, width) };
+            output
+        }
+
+        pub(crate) fn resize_full(&mut self, width: usize) {
+            unsafe { resize(self, width, true) };
+        }
+
+        pub(crate) fn resize_empty(&mut self, width: usize) {
+            unsafe { resize(self, width, false) };
+        }
+
+        pub(crate) fn push(&mut self, value: ScalarRanges) {
+            let mut moving = ManuallyDrop::new(value);
+            unsafe { push(self, &mut moving) };
+        }
+    }
+
+    impl Clone for ProofRanges {
+        fn clone(&self) -> Self {
+            let mut output = Self::default();
+            unsafe { copy(self, &mut output) };
+            output
+        }
+    }
+
+    impl Drop for ProofRanges {
+        fn drop(&mut self) {
+            unsafe { clear(self) };
+        }
+    }
+
+    impl Deref for ProofRanges {
+        type Target = [ScalarRanges];
+
+        fn deref(&self) -> &Self::Target {
+            let span = unsafe { column_span(self) };
+            unsafe { slice::from_raw_parts(span.rows, span.count) }
+        }
+    }
+
+    impl DerefMut for ProofRanges {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            let span = unsafe { column_span(ptr::from_mut(self)) };
+            unsafe { slice::from_raw_parts_mut(span.rows, span.count) }
+        }
+    }
+    impl Extend<ScalarRanges> for ProofRanges {
+        fn extend<T: IntoIterator<Item = ScalarRanges>>(&mut self, values: T) {
+            for value in values {
+                self.push(value);
+            }
+        }
+    }
+
+    impl FromIterator<ScalarRanges> for ProofRanges {
+        fn from_iter<T: IntoIterator<Item = ScalarRanges>>(values: T) -> Self {
+            let values = values.into_iter();
+            let mut output = Self::with_capacity(values.size_hint().0);
+            output.extend(values);
+            output
+        }
+    }
+
+    impl<const N: usize> From<[ScalarRanges; N]> for ProofRanges {
+        fn from(values: [ScalarRanges; N]) -> Self {
+            values.into_iter().collect()
+        }
+    }
+}
 #[path = "facts.rs"]
 pub(crate) mod tree;
 #[path = "codec.rs"]

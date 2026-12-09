@@ -1,4 +1,5 @@
 module bootstrap.proof_ranges;
+import bootstrap.proof_range_storage;
 
 struct ProofRangeColumn { address rows; usize count; usize capacity; };
 
@@ -11,3 +12,5 @@ extern "C" void proof_range_column_push(address owner, address source) on cpu;
 extern "C" void proof_range_column_copy(address source, address output) on cpu;
 extern "C" void proof_range_column_repeat(address output, address source, usize width) on cpu;
 extern "C" void proof_range_column_clear(address owner) on cpu;
+
+extern "C" ProofRangeSpan proof_range_column_span(address owner) on cpu;

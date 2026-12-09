@@ -25,3 +25,6 @@ extern "C" void range_set_sorted(address input,cfn<RangeSetNext,address> pull,ad
 extern "C" void range_set_full(address output) on cpu;
 extern "C" void range_set_interval(address output,u64 lower,u64 upper) on cpu;
 u64 range_set_normalize(address output,u64 count) on cpu;
+
+struct ProofRangeSpan { address rows; usize count; };
+extern "C" ProofRangeSpan proof_range_span(address storage) on cpu;
