@@ -612,36 +612,50 @@ unsafe extern "C" fn exchange_feedback_edges(edges: Slot, retained: usize, next:
     unsafe { ptr::swap(edges.add(retained), edges.add(next)) };
 }
 
-#[derive(Default)]
-struct FramePrefix {
-    through: usize,
-    runs: Vec<PrefixBoundary>,
+struct RelationBuild(Slot);
+
+impl Drop for RelationBuild {
+    fn drop(&mut self) {
+        unsafe { drop_relation_build(self.0, Builder::expand_key) };
+    }
 }
 
 #[repr(C)]
-struct PrefixBoundary {
-    memory: usize,
-    frame: usize,
+struct ReadFrameResult {
+    parent: usize,
+    carried: u32,
+    fresh: u32,
+    replayed: WalkSlice,
 }
 
 #[repr(C)]
-struct PrefixState {
-    through: usize,
-    runs: WalkSlice,
+struct ReadFrameHost {
+    emit_frame: unsafe extern "C" fn(Slot, usize, usize, usize, Borrowed, usize) -> usize,
+    frame_parent: unsafe extern "C" fn(Borrowed, usize) -> usize,
+    active_scopes: unsafe extern "C" fn(Borrowed, usize, Slot),
+    carried_scope: unsafe extern "C" fn(Borrowed, usize) -> CarriedScope,
+    memory_facts: unsafe extern "C" fn(Borrowed, usize) -> u32,
+    apply_frame: unsafe extern "C" fn(Slot, usize, usize, usize, Slot) -> usize,
 }
 
-#[repr(C)]
-struct PrefixHost {
-    state: unsafe extern "C" fn(Slot) -> PrefixState,
-    emit: unsafe extern "C" fn(Slot, usize, usize) -> usize,
-    publish: unsafe extern "C" fn(Slot, usize, PrefixBoundary, u32, usize),
-}
+type ExpandKey = unsafe extern "C" fn(Slot, usize, Slot);
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::lexical_frame"]
-    fn lexical_frame(context: Slot, memory: usize, host: PrefixHost) -> usize;
-    #[link_name = "bootstrap.relation_order::label_lexical_frames"]
-    fn label_lexical_frames(runs: WalkSlice, frames: *mut PrefixBoundary, count: usize);
+    #[link_name = "bootstrap.relation_order::create_relation_build"]
+    fn create_relation_build() -> Slot;
+    #[link_name = "bootstrap.relation_order::drop_relation_build"]
+    fn drop_relation_build(state: Slot, expand: ExpandKey);
+    #[link_name = "bootstrap.relation_order::push_relation_scope"]
+    fn push_relation_scope(list: Slot, scope: usize);
+    #[link_name = "bootstrap.relation_order::enqueue_relation_key"]
+    fn enqueue_relation_key(state: Slot, id: usize, key: Slot, context: Slot, expand: ExpandKey);
+    #[link_name = "bootstrap.relation_order::build_read_frame"]
+    fn build_read_frame(
+        state: Slot, builder: Slot, function: Borrowed, normalizer: Slot,
+        memory: usize, host: ReadFrameHost,
+    ) -> ReadFrameResult;
+    #[link_name = "bootstrap.relation_order::finish_read_frame"]
+    fn finish_read_frame(state: Slot, context: Slot, expand: ExpandKey);
 }
 
 #[repr(C)]
@@ -656,14 +670,12 @@ struct CarriedWriteHost {
     next_scope: unsafe extern "C" fn(Slot) -> usize,
     history: unsafe extern "C" fn(Borrowed, usize) -> CarriedScope,
     memory_facts: unsafe extern "C" fn(Borrowed, usize) -> u32,
-    consider: unsafe extern "C" fn(Borrowed, Slot, usize, usize, Borrowed) -> u32,
+    possible: unsafe extern "C" fn(Borrowed, usize, Borrowed) -> u32,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::visit_carried_writes"]
-    fn visit_carried_writes(
-        function: Borrowed, scopes: Slot, consumer: Slot, host: CarriedWriteHost,
-    ) -> u32;
+    #[link_name = "bootstrap.relation_order::has_carried_writes"]
+    fn has_carried_writes(function: Borrowed, scopes: Slot, host: CarriedWriteHost) -> u32;
 }
 
 type ActiveScopes<'a> = std::iter::Copied<std::collections::btree_set::Iter<'a, usize>>;
@@ -704,23 +716,15 @@ unsafe extern "C" {
 }
 
 impl Function {
-    pub(super) fn visit_carried_writes<F>(&self, memory: usize, mut consumer: F) -> bool
-    where
-        F: FnMut(usize, usize, bounds::Clause) -> bool,
-    {
+    pub(super) fn has_carried_writes(&self, memory: usize) -> bool {
         let mut scopes = self.uses[memory].active_loops.iter().copied();
         let host = CarriedWriteHost {
             next_scope: next_relation_root::<ActiveScopes<'_>>,
             history: Self::carried_scope,
             memory_facts: Self::carried_memory_facts,
-            consider: Self::consider_carried_write::<F>,
+            possible: Self::carried_possible,
         };
-        unsafe {
-            visit_carried_writes(
-                ptr::from_ref(self).cast(), ptr::from_mut(&mut scopes).cast(),
-                ptr::from_mut(&mut consumer).cast(), host,
-            ) != 0
-        }
+        unsafe { has_carried_writes(ptr::from_ref(self).cast(), ptr::from_mut(&mut scopes).cast(), host) != 0 }
     }
 
     unsafe extern "C" fn carried_scope(function: Borrowed, scope: usize) -> CarriedScope {
@@ -742,20 +746,10 @@ impl Function {
             | (u32::from(!address_fields.is_empty()) << 2)
     }
 
-    unsafe extern "C" fn consider_carried_write<F>(
-        function: Borrowed, consumer: Slot, scope: usize, at: usize, backedge: Borrowed,
-    ) -> u32
-    where
-        F: FnMut(usize, usize, bounds::Clause) -> bool,
-    {
+    unsafe extern "C" fn carried_possible(function: Borrowed, at: usize, backedge: Borrowed) -> u32 {
         let function = unsafe { &*function.cast::<Self>() };
         let backedge = unsafe { &*backedge.cast::<bounds::Clause>() };
-        let prior = bounds::Clause::both(&function.uses[at].path, backedge);
-        if !prior.possible() {
-            return 0;
-        }
-        let consumer = unsafe { &mut *consumer.cast::<F>() };
-        1 + u32::from(consumer(scope, at, prior))
+        u32::from(bounds::Clause::both(&function.uses[at].path, backedge).possible())
     }
     pub(super) fn history_names(&self, at: usize, memory: usize, prior: Option<usize>)
         -> bounds::OutputBindings
@@ -1234,7 +1228,7 @@ impl BorrowEvaluation<'_> {
     }
 }
 
-struct Builder<'a> { function:&'a Function,state:LoopScope<'a>,known:&'a States,keys:BTreeMap<Key,usize>,prefix:FramePrefix,graph:Graph,parameters:BTreeMap<ValueIdentity,usize> }
+struct Builder<'a> { function:&'a Function,state:LoopScope<'a>,known:&'a States,keys:BTreeMap<Key,usize>,build:RelationBuild,graph:Graph,parameters:BTreeMap<ValueIdentity,usize> }
 impl Builder<'_> {
     fn empty(&mut self)->usize{let id=self.graph.nodes.len();self.graph.nodes.push(Node::default());id}
     fn edge(&mut self,to:usize,from:usize,op:Op,when:bounds::Clause){self.graph.nodes[to].edges.push(Edge{from,op,when:RelationPath::Guard(when)})}
@@ -1322,114 +1316,108 @@ impl Builder<'_> {
         writes
     }
 
-    fn frame(&mut self, memory: usize) -> Option<usize> {
-        let host = PrefixHost {
-            state: Self::prefix_state, emit: Self::emit_prefix_frame, publish: Self::publish_prefix_frame,
-        };
-        let frame = unsafe { lexical_frame(ptr::from_mut(self).cast(), memory, host) };
-        (frame != usize::MAX).then_some(frame)
+    fn intern_frame(&mut self, parent: Option<usize>, writes: Vec<Write>) -> usize {
+        let frame = Frame { parent, writes };
+        self.graph.frames.iter().position(|existing| *existing == frame).unwrap_or_else(|| {
+            let id = self.graph.frames.len();
+            self.graph.frames.push(frame);
+            id
+        })
     }
 
-    unsafe extern "C" fn prefix_state(context: Slot) -> PrefixState {
-        let builder = unsafe { &*context.cast::<Self>() };
-        let prefix = &builder.prefix;
-        PrefixState { through: prefix.through, runs: WalkSlice::of(&prefix.runs) }
-    }
-
-    unsafe extern "C" fn emit_prefix_frame(context: Slot, at: usize, parent: usize) -> usize {
+    unsafe extern "C" fn emit_frame(
+        context: Slot, at: usize, memory: usize, scope: usize, backedge: Borrowed, parent: usize,
+    ) -> usize {
         let builder = unsafe { &mut *context.cast::<Self>() };
-        builder.prefix.through = at + 1;
-        let mut writes = builder.writes(at, &bounds::OutputBindings::new());
-        if writes.is_empty() {
-            return usize::MAX;
+        let function = builder.function;
+        let prior = if scope != usize::MAX {
+            let clause = bounds::Clause::both(&function.uses[at].path, unsafe { &*backedge.cast() });
+            if !clause.possible() { return usize::MAX - 1; }
+            Some(clause)
+        } else {
+            None
+        };
+        let names = if memory == usize::MAX {
+            bounds::OutputBindings::new()
+        } else {
+            function.history_names(at, memory, (scope != usize::MAX).then_some(scope))
+        };
+        let mut writes = builder.writes(at, &names);
+        if writes.is_empty() { return usize::MAX; }
+        let parent = (parent != usize::MAX).then_some(parent);
+        if let Some(prior) = prior {
+            let prior = prior.output_bound(&names);
+            for write in &mut writes {
+                write.when = bounds::Condition::paths(write.when.assume(&prior, true), bounds::Clause::default());
+            }
+            return builder.intern_frame(parent, writes);
         }
-        let execution = bounds::Condition::execution(&builder.function.uses[at].path);
+        let execution = bounds::Condition::execution(&function.uses[at].path).output_bound(&names);
         for write in &mut writes {
             write.when = write.when.clone().logical(execution.clone(), false);
         }
         let id = builder.graph.frames.len();
-        builder.graph.frames.push(Frame { parent: (parent != usize::MAX).then_some(parent), writes });
+        builder.graph.frames.push(Frame { parent, writes });
         id
     }
 
-    unsafe extern "C" fn publish_prefix_frame(
-        context: Slot,
-        position: usize,
-        boundary: PrefixBoundary,
-        restore: u32,
-        previous: usize,
-    ) {
-        let builder = unsafe { &mut *context.cast::<Self>() };
-        let runs = &mut builder.prefix.runs;
-        let memory = boundary.memory;
-        runs.insert(position, boundary);
-        if restore != 0 {
-            runs.insert(position + 1, PrefixBoundary { memory: memory + 1, frame: previous });
+    unsafe extern "C" fn frame_parent(context: Borrowed, frame: usize) -> usize {
+        unsafe { &*context.cast::<Self>() }.graph.frames[frame].parent.unwrap_or(usize::MAX)
+    }
+
+    unsafe extern "C" fn active_scopes(function: Borrowed, at: usize, list: Slot) {
+        for &scope in &unsafe { &*function.cast::<Function>() }.uses[at].active_loops {
+            unsafe { push_relation_scope(list, scope) };
         }
     }
 
-    fn read_frame(&mut self, epoch: &mut Epoch) -> (Option<usize>, bool) {
-        let Epoch::Local { memory, snapshots, captures } = epoch else { return (None, false); };
-        let memory = *memory;
-        let mut current = self.frame(memory);
-        let mut frames = Vec::new();
-        while let Some(frame) = current {
-            frames.push(PrefixBoundary { memory: usize::MAX, frame });
-            current = self.graph.frames[frame].parent;
-        }
-        unsafe {
-            label_lexical_frames(WalkSlice::of(&self.prefix.runs), frames.as_mut_ptr(), frames.len());
-        }
-        let function = self.function;
-        let path = &function.uses[memory].path;
-        let mut parent = None;
-        let mut normal = bounds::Normalizer::new();
-        let mut replayed_events = Vec::new();
-        let carried = function.visit_carried_writes(memory, |scope, at, prior| {
-            let names = function.history_names(at, memory, Some(scope));
-            let prior = prior.output_bound(&names);
-            let mut writes = self.writes(at, &names);
-            for write in &mut writes {
-                // An earlier iteration may contribute this write. The current
-                // read can still be reached without that iteration's write.
-                write.when = bounds::Condition::paths(
-                    write.when.assume(&prior, true), bounds::Clause::default(),
-                );
-            }
-            if !writes.is_empty() {
-                let id = self.graph.frames.len();
-                self.graph.frames.push(Frame { parent, writes });
-                parent = Some(id);
-            }
-            false
-        });
-        for PrefixBoundary { memory: at, frame: id } in frames.into_iter().rev() {
-            let names = function.history_names(at, memory, None);
-            let mut writes = if names.is_empty() {
-                self.graph.frames[id].writes.clone()
-            } else {
-                let execution = bounds::Condition::execution(&function.uses[at].path).output_bound(&names);
-                let mut writes = self.writes(at, &names);
-                for write in &mut writes {
-                    write.when = write.when.clone().logical(execution.clone(), false);
-                }
-                writes
-            };
+    unsafe extern "C" fn apply_frame(
+        context: Slot, memory: usize, parent: usize, source_frame: usize, normalizer: Slot,
+    ) -> usize {
+        let builder = unsafe { &mut *context.cast::<Self>() };
+        let mut writes = builder.graph.frames[source_frame].writes.clone();
+        if !normalizer.is_null() {
+            let normal = unsafe { &mut *normalizer.cast::<bounds::Normalizer>() };
+            let path = &builder.function.uses[memory].path;
             for write in &mut writes {
                 write.when = normal.condition(&bounds::Condition::paths(
                     write.when.assume(path, true), write.when.assume(path, false),
                 ));
             }
-            if snapshots.is_some() && !writes.is_empty() {
-                replayed_events.push(at);
-            }
-            let frame=Frame{parent,writes};let id=match self.graph.frames.iter().position(|f|*f==frame){Some(id)=>id,None=>{let id=self.graph.frames.len();self.graph.frames.push(frame);id}};parent=Some(id);
         }
-        if let Some(observe) = &self.known.observe {
+        builder.intern_frame((parent != usize::MAX).then_some(parent), writes)
+    }
+
+    fn read_frame(&mut self, epoch: &mut Epoch) -> (Option<usize>, bool) {
+        let Epoch::Local { memory, snapshots, captures } = epoch else { return (None, false); };
+        let memory = *memory;
+        let mut normal = bounds::Normalizer::new();
+        let host = ReadFrameHost {
+            emit_frame: Self::emit_frame,
+            frame_parent: Self::frame_parent,
+            active_scopes: Self::active_scopes,
+            carried_scope: Function::carried_scope,
+            memory_facts: Function::carried_memory_facts,
+            apply_frame: Self::apply_frame,
+        };
+        let state = self.build.0;
+        let function = self.function;
+        let result = unsafe {
+            build_read_frame(
+                state, ptr::from_mut(self).cast(), ptr::from_ref(function).cast(),
+                ptr::from_mut(&mut normal).cast(), memory, host,
+            )
+        };
+        if result.fresh != 0 && let Some(observe) = &self.known.observe {
             observe(self.state.name, crate::compiler::BorrowSolveStorage::ReadFrame {
                 memory, tables: normal.storage(),
             });
         }
+        let replayed_events = if result.replayed.count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(result.replayed.data.cast::<usize>(), result.replayed.count) }
+        };
         let inputs = snapshots.as_deref().unwrap_or_default();
         *captures = inputs.iter().map(|snapshot| {
             if snapshot.scalar != Scalar::U64 { return ReadCapture::ABSENT; }
@@ -1437,50 +1425,47 @@ impl Builder<'_> {
                 Position::Borrowed(borrow, ..) => self.borrow(borrow, &Epoch::Input),
                 _ => usize::MAX,
             };
-            let value = AddressCaptures::before_replay(snapshot, &replayed_events);
+            let value = AddressCaptures::before_replay(snapshot, replayed_events);
             ReadCapture { position, value: self.borrow(&value, &Epoch::Input) }
         }).collect();
-        (parent, carried)
+        unsafe { finish_read_frame(state, ptr::from_mut(self).cast(), Self::expand_key) };
+        ((result.parent != usize::MAX).then_some(result.parent), result.carried != 0)
     }
-    fn key(&mut self,key:Key)->usize{
-        if let Some(&id)=self.keys.get(&key){return id;}
-        let id=self.empty();self.keys.insert(key.clone(),id);
-        match key{
-            Key::Loop(input)=>{self.graph.inputs.insert(input,id);self.graph.variables.insert(id);self.fill(id,&self.function.loops[&input].borrow.clone(),&Epoch::Input)},
+
+    unsafe extern "C" fn expand_key(context: Slot, id: usize, key: Slot) {
+        let key = unsafe { *Box::from_raw(key.cast::<Key>()) };
+        if context.is_null() { return; }
+        let builder = unsafe { &mut *context.cast::<Self>() };
+        match key {
+            Key::Loop(input)=>{builder.graph.inputs.insert(input,id);builder.graph.variables.insert(id);builder.fill(id,&builder.function.loops[&input].borrow.clone(),&Epoch::Input)},
             Key::Read(ContentRead::Relation { memory, graph, root, snapshots }) => {
                 let mut epoch = Epoch::local(memory, snapshots);
-                let (prefix, _) = self.read_frame(&mut epoch);
-                let from = self.import(&graph, root, prefix, &epoch);
-                self.edge(id, from, Op::Identity, bounds::Clause::default());
+                let (prefix, _) = builder.read_frame(&mut epoch);
+                let from = builder.import(&graph, root, prefix, &epoch);
+                builder.edge(id, from, Op::Identity, bounds::Clause::default());
             },
             Key::Read(ContentRead::Value { memory, word, borrow, snapshots }) => {
-                let from = self.borrow(&borrow, &Epoch::Input);
-                let when = RelationPath::Cases(bounds::Condition::execution(&self.function.uses[memory].path));
-                if self.read(id, from, word, Epoch::local(memory, Some(snapshots)), when) {
-                    self.graph.variables.insert(id);
+                let from = builder.borrow(&borrow, &Epoch::Input);
+                let when = RelationPath::Cases(bounds::Condition::execution(&builder.function.uses[memory].path));
+                if builder.read(id, from, word, Epoch::local(memory, Some(snapshots)), when) {
+                    builder.graph.variables.insert(id);
                 }
             },
             Key::Read(ContentRead::Call { memory, origin, word, snapshots }) => {
-                let from = self.position(&origin, &Epoch::Input);
-                let when = RelationPath::Cases(bounds::Condition::execution(&self.function.uses[memory].path));
-                if self.read(id, from, word, Epoch::local(memory, snapshots), when) {
-                    self.graph.variables.insert(id);
+                let from = builder.position(&origin, &Epoch::Input);
+                let when = RelationPath::Cases(bounds::Condition::execution(&builder.function.uses[memory].path));
+                if builder.read(id, from, word, Epoch::local(memory, snapshots), when) {
+                    builder.graph.variables.insert(id);
                 }
             },
             Key::Read(ContentRead::Snapshot{memory,position:Position::Local(slot),initial,..})=>{
-                let from=self.borrow(&initial.view_borrow(0),&Epoch::Input);
-                let writes = self.writes(memory, &bounds::OutputBindings::new());
-                let frame = if writes.is_empty() {
-                    None
-                } else {
-                    let id = self.graph.frames.len();
-                    self.graph.frames.push(Frame { parent: None, writes });
-                    Some(id)
-                };
+                let from=builder.borrow(&initial.view_borrow(0),&Epoch::Input);
+                let writes = builder.writes(memory, &bounds::OutputBindings::new());
+                let frame = (!writes.is_empty()).then(|| builder.intern_frame(None, writes));
                 let layout=address::Layout::of(&Ty::scalar(Scalar::U64));
                 let origin=address::Origin{root:address::Root::Local{base:slot,len:1},layout:layout.clone(),base:layout,words:Arc::from([0]),positions:vec![Position::Local(slot)].into(),writable:true,initialized:Arc::from([true])};
-                let path = self.function.uses[memory].path.clone();
-                self.graph.nodes[id].edges.push(Edge {
+                let path = builder.function.uses[memory].path.clone();
+                builder.graph.nodes[id].edges.push(Edge {
                     from,
                     op: Op::Initial { origin, frame },
                     when: RelationPath::Cases(bounds::Condition::paths(path, bounds::Clause::impossible())),
@@ -1488,10 +1473,22 @@ impl Builder<'_> {
             },
             Key::Read(read)=>{
                 let epoch=match &read{ContentRead::Snapshot{memory,..}|ContentRead::Returned{memory}=>Epoch::local(*memory,None),_=>Epoch::Input};
-                let mut evaluation=BorrowEvaluation{function:self.function,state:self.state,known:self.known,expand_loops:false,deferred_reads:true,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};let value=evaluation.content_read(&read,LoopSources::Deferred);self.fill(id,&value,&epoch);
+                let mut evaluation=BorrowEvaluation{function:builder.function,state:builder.state,known:builder.known,expand_loops:false,deferred_reads:true,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};let value=evaluation.content_read(&read,LoopSources::Deferred);builder.fill(id,&value,&epoch);
             },
-            Key::Call(result)=>{let call=&self.function.calls[result.call];let value=self.known[&call.function].interface.outputs.get(&result.output).map(|output|call_content_sources(output,call,&call.arguments).at_call(&call.arguments)).unwrap_or_else(||Borrow::source(Origin::Unresolved));self.fill(id,&value,&Epoch::local(call.memory,call.snapshots.clone()));},
-        }id
+            Key::Call(result)=>{let call=&builder.function.calls[result.call];let value=builder.known[&call.function].interface.outputs.get(&result.output).map(|output|call_content_sources(output,call,&call.arguments).at_call(&call.arguments)).unwrap_or_else(||Borrow::source(Origin::Unresolved));builder.fill(id,&value,&Epoch::local(call.memory,call.snapshots.clone()));},
+        }
+    }
+
+    fn key(&mut self, key: Key) -> usize {
+        if let Some(&id) = self.keys.get(&key) {
+            return id;
+        }
+        let id = self.empty();
+        self.keys.insert(key.clone(), id);
+        let state = self.build.0;
+        let boxed = Box::into_raw(Box::new(key)).cast();
+        unsafe { enqueue_relation_key(state, id, boxed, ptr::from_mut(self).cast(), Self::expand_key) };
+        id
     }
     fn import(&mut self, graph: &Graph, root: usize, prefix: Option<usize>, entry: &Epoch) -> usize {
         let offsets = RelationOffsets {
@@ -1733,7 +1730,7 @@ impl SelfCallInputs<'_, '_> {
 }
 
 impl Graph {
-    fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),prefix:FramePrefix::default(),graph:Self::default(),parameters:BTreeMap::new()}}
+    fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),build:RelationBuild(unsafe{create_relation_build()}),graph:Self::default(),parameters:BTreeMap::new()}}
     pub(super) fn recursive_inputs(
         name: &str, function: &Function, state: LoopScope<'_>, known: &States,
     ) -> Option<SelfRecursiveInputs> {

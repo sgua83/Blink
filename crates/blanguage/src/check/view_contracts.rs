@@ -1285,7 +1285,7 @@ impl StoredPaths<'_> {
 
 impl Function {
     fn repeated_read(&self, memory: usize) -> bool {
-        self.visit_carried_writes(memory, |_, _, _| true)
+        self.has_carried_writes(memory)
     }
 }
 

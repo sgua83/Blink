@@ -75,12 +75,12 @@ struct CarriedWriteHost {
     cfn<usize,address> next_scope;
     cfn<CarriedScope,address,usize> history;
     cfn<u32,address,usize> memory_facts;
-    cfn<u32,address,address,usize,usize,address> consider;
+    cfn<u32,address,usize,address> possible;
 };
 
-extern "C" u32 visit_carried_writes(address function, address scopes, address consumer, CarriedWriteHost host) on cpu
+extern "C" u32 has_carried_writes(address function, address scopes, CarriedWriteHost host) on cpu
     requires nonzero(host.next_scope) requires nonzero(host.history)
-    requires nonzero(host.memory_facts) requires nonzero(host.consider);
+    requires nonzero(host.memory_facts) requires nonzero(host.possible);
 
 struct HistoryRegisters {
     usize first;
@@ -184,26 +184,35 @@ struct CaptureHost {
 extern "C" void collect_address_captures(usize count, u32 indexed, address context, CaptureHost host) on cpu
     requires nonzero(host.candidate) requires nonzero(host.same_index) requires nonzero(host.accept);
 
-struct PrefixBoundary {
-    usize memory;
-    usize frame;
+struct ReadFrameResult {
+    usize parent;
+    u32 carried;
+    u32 fresh;
+    WalkSlice replayed;
 };
 
-struct PrefixState {
-    usize through;
-    WalkSlice runs;
+struct ReadFrameHost {
+    cfn<usize,address,usize,usize,usize,address,usize> emit_frame;
+    cfn<usize,address,usize> frame_parent;
+    cfn<void,address,usize,address> active_scopes;
+    cfn<CarriedScope,address,usize> carried_scope;
+    cfn<u32,address,usize> memory_facts;
+    cfn<usize,address,usize,usize,usize,address> apply_frame;
 };
 
-struct PrefixHost {
-    cfn<PrefixState,address> state;
-    cfn<usize,address,usize,usize> emit;
-    cfn<void,address,usize,PrefixBoundary,u32,usize> publish;
-};
-
-extern "C" usize lexical_frame(address context, usize memory, PrefixHost host) on cpu
-    requires nonzero(host.state) requires nonzero(host.emit) requires nonzero(host.publish);
-
-extern "C" void label_lexical_frames(WalkSlice runs, address frames, usize count) on cpu;
+extern "C" address create_relation_build() on cpu;
+extern "C" void drop_relation_build(address state, cfn<void,address,usize,address> expand) on cpu
+    requires nonzero(expand);
+extern "C" void push_relation_scope(address list, usize scope) on cpu;
+extern "C" void enqueue_relation_key(address state, usize id, address key, address context,
+    cfn<void,address,usize,address> expand) on cpu requires nonzero(expand);
+extern "C" ReadFrameResult build_read_frame(address state, address builder, address function,
+    address normalizer, usize memory, ReadFrameHost host) on cpu
+    requires nonzero(host.emit_frame) requires nonzero(host.frame_parent)
+    requires nonzero(host.active_scopes) requires nonzero(host.carried_scope)
+    requires nonzero(host.memory_facts) requires nonzero(host.apply_frame);
+extern "C" void finish_read_frame(address state, address context,
+    cfn<void,address,usize,address> expand) on cpu requires nonzero(expand);
 
 extern "C" void expand_component_ports(address context, cfn<usize,address> count,
     cfn<void,address,usize> visit) on cpu

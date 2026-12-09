@@ -208,13 +208,10 @@ extern "C" u32 replay_content_write(address context,address path,address written
 const u32 WRITES_MEMORY = 1;
 const u32 HAS_WRITTEN_VALUE = 2;
 const u32 HAS_ADDRESS_FIELDS = 4;
-const u32 CARRIED_STOP = 2;
-
-extern "C" u32 visit_carried_writes(address function, address scopes, address consumer, CarriedWriteHost host) on cpu
+extern "C" u32 has_carried_writes(address function, address scopes, CarriedWriteHost host) on cpu
     requires nonzero(host.next_scope) requires nonzero(host.history)
-    requires nonzero(host.memory_facts) requires nonzero(host.consider)
+    requires nonzero(host.memory_facts) requires nonzero(host.possible)
 {
-    bool carried = false;
     usize scope = host.next_scope(scopes);
     while (scope != WALK_END) {
         CarriedScope history = host.history(function,scope);
@@ -222,15 +219,13 @@ extern "C" u32 visit_carried_writes(address function, address scopes, address co
         while (at < history.end) {
             u32 facts = host.memory_facts(function,at);
             if ((facts & WRITES_MEMORY) != 0 && (facts & (HAS_WRITTEN_VALUE | HAS_ADDRESS_FIELDS)) != HAS_WRITTEN_VALUE) {
-                u32 found = host.consider(function,consumer,scope,at,history.backedge);
-                if (found == CARRIED_STOP) { return 1; }
-                carried = carried || found != 0;
+                if (host.possible(function,at,history.backedge) != 0) { return 1; }
             }
             at += 1u64;
         }
         scope = host.next_scope(scopes);
     }
-    return carried ? 1 : 0;
+    return 0;
 }
 
 // History registers describe earlier iterations, outside the physical register index range.
@@ -501,6 +496,71 @@ extern "C" void collect_address_captures(usize count, u32 indexed, address conte
     }
 }
 
+extern "C" address calloc(usize count, usize bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address data) on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
+const usize BOUND_IMPOSSIBLE = 18446744073709551614u64;
+
+struct PrefixBoundary {
+    usize memory;
+    usize frame;
+};
+
+struct PendingKey {
+    usize id;
+    address key;
+};
+
+struct ReadFrameEntry {
+    usize parent;
+    u32 carried;
+    u32 pad;
+    usize replayed_start;
+    usize replayed_count;
+};
+
+struct BoundWriteEntry {
+    usize at;
+    usize prior;
+    usize scope_start;
+    usize scope_count;
+    usize frame;
+};
+
+struct CarriedLinkEntry {
+    usize parent;
+    usize source;
+    usize linked;
+};
+
+struct RelationBuild {
+    usize through;
+    TraversalStack runs;
+    TraversalStack pending_keys;
+    usize pending_head;
+    u32 expanding;
+    u32 pad;
+    HashTable read_frames;
+    TraversalStack read_rows;
+    TraversalStack replayed;
+    HashTable bound_writes;
+    TraversalStack bound_rows;
+    TraversalStack bound_scopes;
+    HashTable carried_links;
+    TraversalStack carried_rows;
+    TraversalStack active_scopes;
+    TraversalStack source_scopes;
+    TraversalStack renamed_scopes;
+    TraversalStack prefix_frames;
+};
+
+u64 mix_u64(u64 x) on cpu {
+    u64 v = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64;
+    v = (v ^ (v >> 27u64)) * 0x94d049bb133111ebu64;
+    return v ^ (v >> 31u64);
+}
+
 PrefixBoundary prefix_boundary(WalkSlice runs, usize index) on cpu {
     return unsafe_position<PrefixBoundary>(relation_cell(runs.data,index,16u64));
 }
@@ -519,31 +579,7 @@ usize prefix_after(WalkSlice runs, usize memory) on cpu {
     return first;
 }
 
-extern "C" usize lexical_frame(address context, usize memory, PrefixHost host) on cpu
-    requires nonzero(host.state) requires nonzero(host.emit) requires nonzero(host.publish)
-{
-    PrefixState prefix = host.state(context);
-    while (prefix.through < memory) {
-        usize at = prefix.through;
-        usize parent = prefix.runs.count == 0u64 ? WALK_END : prefix_boundary(prefix.runs,prefix.runs.count - 1u64).frame;
-        usize frame = host.emit(context,at,parent);
-        prefix = host.state(context);
-        if (frame != WALK_END) {
-            // An inner read can advance past the inherited slot before it is published.
-            usize slot = at + 1u64;
-            usize position = prefix_after(prefix.runs,slot);
-            bool restore = slot < prefix.through
-                && (position == prefix.runs.count || prefix_boundary(prefix.runs,position).memory != slot + 1u64);
-            host.publish(context,position,PrefixBoundary(slot,frame),restore ? 1 : 0,parent);
-            prefix = host.state(context);
-        }
-    }
-
-    usize end = prefix_after(prefix.runs,memory);
-    return end == 0u64 ? WALK_END : prefix_boundary(prefix.runs,end - 1u64).frame;
-}
-
-extern "C" void label_lexical_frames(WalkSlice runs, address frames, usize count) on cpu {
+void label_lexical_frames_internal(WalkSlice runs, address frames, usize count) on cpu {
     usize remaining = count;
     usize index = 0u64;
     while (remaining != 0u64 && index < runs.count) {
@@ -556,6 +592,358 @@ extern "C" void label_lexical_frames(WalkSlice runs, address frames, usize count
         }
         index += 1u64;
     }
+}
+
+usize advance_lexical_frame(address state, address builder, usize memory,
+    cfn<usize,address,usize,usize,usize,address,usize> emit_frame) on cpu
+    requires nonzero(emit_frame)
+{
+    while (unsafe_position<RelationBuild>(state).through < memory) {
+        usize at = unsafe_position<RelationBuild>(state).through;
+        unsafe_position<RelationBuild>(state).through = at + 1u64;
+        TraversalStack runs = unsafe_position<RelationBuild>(state).runs;
+        usize parent = runs.length == 0u64 ? WALK_END
+            : unsafe_position<PrefixBoundary>(stack_slot(runs.records, runs.length - 1u64, size_of<PrefixBoundary>())).frame;
+        usize frame = emit_frame(builder, at, WALK_END, WALK_END, address(), parent);
+        if (frame != WALK_END) {
+            address slot = traversal_append(unsafe_position<RelationBuild>(state).runs, size_of<PrefixBoundary>());
+            unsafe_position<PrefixBoundary>(slot) = PrefixBoundary(at + 1u64, frame);
+        }
+    }
+    TraversalStack runs = unsafe_position<RelationBuild>(state).runs;
+    usize end = prefix_after(WalkSlice(runs.records, runs.length), memory);
+    return end == 0u64 ? WALK_END
+        : unsafe_position<PrefixBoundary>(stack_slot(runs.records, end - 1u64, size_of<PrefixBoundary>())).frame;
+}
+
+void compute_renamed_scopes(address state) on cpu {
+    unsafe_position<RelationBuild>(state).renamed_scopes.length = 0u64;
+    TraversalStack source = unsafe_position<RelationBuild>(state).source_scopes;
+    TraversalStack active = unsafe_position<RelationBuild>(state).active_scopes;
+    usize si = 0u64;
+    usize ai = 0u64;
+    while (si < source.length) {
+        usize scope = unsafe_position<usize>(stack_slot(source.records, si, size_of<usize>()));
+        while (ai < active.length
+            && unsafe_position<usize>(stack_slot(active.records, ai, size_of<usize>())) < scope)
+        {
+            ai += 1u64;
+        }
+        if (ai == active.length
+            || unsafe_position<usize>(stack_slot(active.records, ai, size_of<usize>())) != scope)
+        {
+            address out = traversal_append(unsafe_position<RelationBuild>(state).renamed_scopes, size_of<usize>());
+            unsafe_position<usize>(out) = scope;
+        }
+        si += 1u64;
+    }
+}
+
+u64 hash_bound_write(usize at, usize prior, WalkSlice renamed) on cpu {
+    u64 h = mix_u64(at ^ mix_u64(prior ^ renamed.count));
+    usize i = 0u64;
+    while (i < renamed.count) {
+        usize scope = unsafe_position<usize>(relation_cell(renamed.data, i, size_of<usize>()));
+        h = mix_u64(h ^ scope);
+        i += 1u64;
+    }
+    return h;
+}
+
+bool bound_write_matches(address state, usize row_index, usize at, usize prior, WalkSlice renamed) on cpu {
+    BoundWriteEntry row = unsafe_position<BoundWriteEntry>(stack_slot(
+        unsafe_position<RelationBuild>(state).bound_rows.records, row_index, size_of<BoundWriteEntry>()));
+    if (row.at != at || row.prior != prior || row.scope_count != renamed.count) { return false; }
+    address saved = unsafe_position<RelationBuild>(state).bound_scopes.records;
+    usize i = 0u64;
+    while (i < renamed.count) {
+        usize a = unsafe_position<usize>(stack_slot(saved, row.scope_start + i, size_of<usize>()));
+        usize b = unsafe_position<usize>(relation_cell(renamed.data, i, size_of<usize>()));
+        if (a != b) { return false; }
+        i += 1u64;
+    }
+    return true;
+}
+
+u64 find_bound_write(address state, usize at, usize prior, WalkSlice renamed) on cpu {
+    HashTable table = unsafe_position<RelationBuild>(state).bound_writes;
+    if (table.capacity == 0u64) { return 0u64; }
+    u64 h = hash_bound_write(at, prior, renamed);
+    u64 mask = table.capacity - 1u64;
+    u64 slot = h & mask;
+    while (true) {
+        HashSlot entry = unsafe_position<HashSlot>(relation_cell(table.entries, slot, size_of<HashSlot>()));
+        if (entry.value == 0u64) { return 0u64; }
+        if (entry.key == h && bound_write_matches(state, entry.value - 1u64, at, prior, renamed)) {
+            return entry.value;
+        }
+        slot = (slot + 1u64) & mask;
+    }
+}
+
+void store_bound_write(address state, usize at, usize prior, WalkSlice renamed, usize frame) on cpu {
+    usize scope_start = unsafe_position<RelationBuild>(state).bound_scopes.length;
+    usize i = 0u64;
+    while (i < renamed.count) {
+        address out = traversal_append(unsafe_position<RelationBuild>(state).bound_scopes, size_of<usize>());
+        unsafe_position<usize>(out) = unsafe_position<usize>(relation_cell(renamed.data, i, size_of<usize>()));
+        i += 1u64;
+    }
+    usize row_one = unsafe_position<RelationBuild>(state).bound_rows.length + 1u64;
+    address row = traversal_append(unsafe_position<RelationBuild>(state).bound_rows, size_of<BoundWriteEntry>());
+    unsafe_position<BoundWriteEntry>(row) = BoundWriteEntry(at, prior, scope_start, renamed.count, frame);
+
+    address table_addr = address_of(unsafe_position<RelationBuild>(state).bound_writes);
+    HashTable table = unsafe_position<HashTable>(table_addr);
+    if ((table.count + 1u64) * 2u64 >= table.capacity) {
+        hash_table_grow(table_addr, true);
+        table = unsafe_position<HashTable>(table_addr);
+    }
+    u64 h = hash_bound_write(at, prior, renamed);
+    u64 mask = table.capacity - 1u64;
+    u64 slot = h & mask;
+    while (true) {
+        address cell = relation_cell(table.entries, slot, size_of<HashSlot>());
+        if (unsafe_position<HashSlot>(cell).value == 0u64) {
+            unsafe_position<HashSlot>(cell) = HashSlot(h, row_one);
+            unsafe_position<HashTable>(table_addr).count = table.count + 1u64;
+            return;
+        }
+        slot = (slot + 1u64) & mask;
+    }
+}
+
+usize find_carried_link(address state, usize parent, usize source) on cpu {
+    HashTable table = unsafe_position<RelationBuild>(state).carried_links;
+    if (table.capacity == 0u64) { return WALK_END; }
+    u64 h = mix_u64(parent ^ mix_u64(source));
+    u64 mask = table.capacity - 1u64;
+    u64 slot = h & mask;
+    address rows = unsafe_position<RelationBuild>(state).carried_rows.records;
+    while (true) {
+        HashSlot entry = unsafe_position<HashSlot>(relation_cell(table.entries, slot, size_of<HashSlot>()));
+        if (entry.value == 0u64) { return WALK_END; }
+        if (entry.key == h) {
+            CarriedLinkEntry row = unsafe_position<CarriedLinkEntry>(stack_slot(rows, entry.value - 1u64, size_of<CarriedLinkEntry>()));
+            if (row.parent == parent && row.source == source) { return row.linked; }
+        }
+        slot = (slot + 1u64) & mask;
+    }
+}
+
+void store_carried_link(address state, usize parent, usize source, usize linked) on cpu {
+    if (find_carried_link(state, parent, source) != WALK_END) { return; }
+    usize row_one = unsafe_position<RelationBuild>(state).carried_rows.length + 1u64;
+    address row = traversal_append(unsafe_position<RelationBuild>(state).carried_rows, size_of<CarriedLinkEntry>());
+    unsafe_position<CarriedLinkEntry>(row) = CarriedLinkEntry(parent, source, linked);
+
+    address table_addr = address_of(unsafe_position<RelationBuild>(state).carried_links);
+    HashTable table = unsafe_position<HashTable>(table_addr);
+    if ((table.count + 1u64) * 2u64 >= table.capacity) {
+        hash_table_grow(table_addr, true);
+        table = unsafe_position<HashTable>(table_addr);
+    }
+    u64 h = mix_u64(parent ^ mix_u64(source));
+    u64 mask = table.capacity - 1u64;
+    u64 slot = h & mask;
+    while (true) {
+        address cell = relation_cell(table.entries, slot, size_of<HashSlot>());
+        if (unsafe_position<HashSlot>(cell).value == 0u64) {
+            unsafe_position<HashSlot>(cell) = HashSlot(h, row_one);
+            unsafe_position<HashTable>(table_addr).count = table.count + 1u64;
+            return;
+        }
+        slot = (slot + 1u64) & mask;
+    }
+}
+
+void drain_relation_keys(address state, address context, cfn<void,address,usize,address> expand) on cpu
+    requires nonzero(expand)
+{
+    if (unsafe_position<RelationBuild>(state).expanding != 0) { return; }
+    unsafe_position<RelationBuild>(state).expanding = 1;
+    while (unsafe_position<RelationBuild>(state).pending_head < unsafe_position<RelationBuild>(state).pending_keys.length) {
+        usize head = unsafe_position<RelationBuild>(state).pending_head;
+        PendingKey item = unsafe_position<PendingKey>(stack_slot(
+            unsafe_position<RelationBuild>(state).pending_keys.records, head, size_of<PendingKey>()));
+        unsafe_position<RelationBuild>(state).pending_head = head + 1u64;
+        expand(context, item.id, item.key);
+    }
+    unsafe_position<RelationBuild>(state).pending_head = 0u64;
+    unsafe_position<RelationBuild>(state).pending_keys.length = 0u64;
+    unsafe_position<RelationBuild>(state).expanding = 0;
+}
+
+extern "C" address create_relation_build() on cpu {
+    address state = calloc(1u64, size_of<RelationBuild>());
+    if (state == address()) { abort(); }
+    return state;
+}
+
+extern "C" void drop_relation_build(address state, cfn<void,address,usize,address> expand) on cpu
+    requires nonzero(expand)
+{
+    if (state == address()) { return; }
+    usize head = unsafe_position<RelationBuild>(state).pending_head;
+    TraversalStack pending = unsafe_position<RelationBuild>(state).pending_keys;
+    while (head < pending.length) {
+        PendingKey item = unsafe_position<PendingKey>(stack_slot(pending.records, head, size_of<PendingKey>()));
+        expand(address(), 0u64, item.key);
+        head += 1u64;
+    }
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).runs);
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).pending_keys);
+    hash_table_drop(address_of(unsafe_position<RelationBuild>(state).read_frames));
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).read_rows);
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).replayed);
+    hash_table_drop(address_of(unsafe_position<RelationBuild>(state).bound_writes));
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).bound_rows);
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).bound_scopes);
+    hash_table_drop(address_of(unsafe_position<RelationBuild>(state).carried_links));
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).carried_rows);
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).active_scopes);
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).source_scopes);
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).renamed_scopes);
+    traversal_stack_drop(unsafe_position<RelationBuild>(state).prefix_frames);
+    free(state);
+}
+
+extern "C" void push_relation_scope(address list, usize scope) on cpu {
+    address slot = traversal_append(unsafe_position<TraversalStack>(list), size_of<usize>());
+    unsafe_position<usize>(slot) = scope;
+}
+
+extern "C" void enqueue_relation_key(address state, usize id, address key, address context,
+    cfn<void,address,usize,address> expand) on cpu requires nonzero(expand)
+{
+    address slot = traversal_append(unsafe_position<RelationBuild>(state).pending_keys, size_of<PendingKey>());
+    unsafe_position<PendingKey>(slot) = PendingKey(id, key);
+    drain_relation_keys(state, context, expand);
+}
+
+extern "C" ReadFrameResult build_read_frame(address state, address builder, address function,
+    address normalizer, usize memory, ReadFrameHost host) on cpu
+    requires nonzero(host.emit_frame) requires nonzero(host.frame_parent)
+    requires nonzero(host.active_scopes) requires nonzero(host.carried_scope)
+    requires nonzero(host.memory_facts) requires nonzero(host.apply_frame)
+{
+    unsafe_position<RelationBuild>(state).expanding += 1;
+    u64 cached = hash_table_find(address_of(unsafe_position<RelationBuild>(state).read_frames), memory);
+    if (cached != 0u64) {
+        ReadFrameEntry entry = unsafe_position<ReadFrameEntry>(stack_slot(
+            unsafe_position<RelationBuild>(state).read_rows.records, cached - 1u64, size_of<ReadFrameEntry>()));
+        address replayed = entry.replayed_count == 0u64 ? address()
+            : stack_slot(unsafe_position<RelationBuild>(state).replayed.records, entry.replayed_start, size_of<usize>());
+        return ReadFrameResult(entry.parent, entry.carried, 0, WalkSlice(replayed, entry.replayed_count));
+    }
+
+    usize current = advance_lexical_frame(state, builder, memory, host.emit_frame);
+    unsafe_position<RelationBuild>(state).prefix_frames.length = 0u64;
+    while (current != WALK_END) {
+        address slot = traversal_append(unsafe_position<RelationBuild>(state).prefix_frames, size_of<PrefixBoundary>());
+        unsafe_position<PrefixBoundary>(slot) = PrefixBoundary(WALK_END, current);
+        current = host.frame_parent(builder, current);
+    }
+    TraversalStack runs = unsafe_position<RelationBuild>(state).runs;
+    TraversalStack pframes = unsafe_position<RelationBuild>(state).prefix_frames;
+    label_lexical_frames_internal(WalkSlice(runs.records, runs.length), pframes.records, pframes.length);
+
+    unsafe_position<RelationBuild>(state).active_scopes.length = 0u64;
+    host.active_scopes(function, memory, address_of(unsafe_position<RelationBuild>(state).active_scopes));
+
+    usize parent = WALK_END;
+    bool carried = false;
+    usize si = 0u64;
+    while (si < unsafe_position<RelationBuild>(state).active_scopes.length) {
+        usize scope = unsafe_position<usize>(stack_slot(
+            unsafe_position<RelationBuild>(state).active_scopes.records, si, size_of<usize>()));
+        CarriedScope history = host.carried_scope(function, scope);
+        usize at = history.first;
+        while (at < history.end) {
+            u32 facts = host.memory_facts(function, at);
+            if ((facts & WRITES_MEMORY) != 0 && (facts & (HAS_WRITTEN_VALUE | HAS_ADDRESS_FIELDS)) != HAS_WRITTEN_VALUE) {
+                unsafe_position<RelationBuild>(state).source_scopes.length = 0u64;
+                host.active_scopes(function, at, address_of(unsafe_position<RelationBuild>(state).source_scopes));
+                compute_renamed_scopes(state);
+                TraversalStack ren = unsafe_position<RelationBuild>(state).renamed_scopes;
+                WalkSlice renamed = WalkSlice(ren.records, ren.length);
+                u64 found = find_bound_write(state, at, scope, renamed);
+                usize source_frame = WALK_END;
+                if (found != 0u64) {
+                    source_frame = unsafe_position<BoundWriteEntry>(stack_slot(
+                        unsafe_position<RelationBuild>(state).bound_rows.records, found - 1u64, size_of<BoundWriteEntry>())).frame;
+                    if (source_frame != BOUND_IMPOSSIBLE) {
+                        carried = true;
+                        if (source_frame != WALK_END) {
+                            usize linked = find_carried_link(state, parent, source_frame);
+                            if (linked == WALK_END) {
+                                linked = host.apply_frame(builder, memory, parent, source_frame, address());
+                                store_carried_link(state, parent, source_frame, linked);
+                            }
+                            parent = linked;
+                        }
+                    }
+                } else {
+                    source_frame = host.emit_frame(builder, at, memory, scope, history.backedge, parent);
+                    store_bound_write(state, at, scope, renamed, source_frame);
+                    if (source_frame != BOUND_IMPOSSIBLE) {
+                        carried = true;
+                        if (source_frame != WALK_END) {
+                            store_carried_link(state, parent, source_frame, source_frame);
+                            parent = source_frame;
+                        }
+                    }
+                }
+            }
+            at += 1u64;
+        }
+        si += 1u64;
+    }
+
+    usize replayed_start = unsafe_position<RelationBuild>(state).replayed.length;
+    usize remaining = unsafe_position<RelationBuild>(state).prefix_frames.length;
+    while (remaining != 0u64) {
+        remaining -= 1u64;
+        PrefixBoundary pf = unsafe_position<PrefixBoundary>(stack_slot(
+            unsafe_position<RelationBuild>(state).prefix_frames.records, remaining, size_of<PrefixBoundary>()));
+        unsafe_position<RelationBuild>(state).source_scopes.length = 0u64;
+        host.active_scopes(function, pf.memory, address_of(unsafe_position<RelationBuild>(state).source_scopes));
+        compute_renamed_scopes(state);
+        TraversalStack ren = unsafe_position<RelationBuild>(state).renamed_scopes;
+        usize source_frame = pf.frame;
+        if (ren.length != 0u64) {
+            WalkSlice renamed = WalkSlice(ren.records, ren.length);
+            u64 found = find_bound_write(state, pf.memory, WALK_END, renamed);
+            if (found != 0u64) {
+                source_frame = unsafe_position<BoundWriteEntry>(stack_slot(
+                    unsafe_position<RelationBuild>(state).bound_rows.records, found - 1u64, size_of<BoundWriteEntry>())).frame;
+            } else {
+                source_frame = host.emit_frame(builder, pf.memory, memory, WALK_END, address(), WALK_END);
+                store_bound_write(state, pf.memory, WALK_END, renamed, source_frame);
+            }
+        }
+        if (source_frame != WALK_END) {
+            parent = host.apply_frame(builder, memory, parent, source_frame, normalizer);
+            address slot = traversal_append(unsafe_position<RelationBuild>(state).replayed, size_of<usize>());
+            unsafe_position<usize>(slot) = pf.memory;
+        }
+    }
+
+    usize replayed_count = unsafe_position<RelationBuild>(state).replayed.length - replayed_start;
+    usize row_index = unsafe_position<RelationBuild>(state).read_rows.length;
+    address row_slot = traversal_append(unsafe_position<RelationBuild>(state).read_rows, size_of<ReadFrameEntry>());
+    unsafe_position<ReadFrameEntry>(row_slot) = ReadFrameEntry(parent, u32(carried), 0, replayed_start, replayed_count);
+    hash_table_bind(address_of(unsafe_position<RelationBuild>(state).read_frames), memory, row_index + 1u64);
+    address replayed = replayed_count == 0u64 ? address()
+        : stack_slot(unsafe_position<RelationBuild>(state).replayed.records, replayed_start, size_of<usize>());
+    return ReadFrameResult(parent, u32(carried), 1, WalkSlice(replayed, replayed_count));
+}
+
+extern "C" void finish_read_frame(address state, address context,
+    cfn<void,address,usize,address> expand) on cpu requires nonzero(expand)
+{
+    unsafe_position<RelationBuild>(state).expanding -= 1;
+    drain_relation_keys(state, context, expand);
 }
 
 extern "C" void expand_component_ports(address context, cfn<usize,address> count,
