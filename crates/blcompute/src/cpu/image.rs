@@ -1,11 +1,9 @@
 //! Borrow the existing compiler image for the native loader. Its returned handle
 //! holds the executable bytes, unwind registrations and imported DLL references.
-use super::{CpuCode, CpuCodeMemory, CpuTemplate, print_bool, print_float, print_i32, print_i64,
-    print_u32, print_u64};
+use super::{CpuCode, CpuCodeMemory, CpuTemplate};
 use crate::{Result, application::Definitions, error};
 use blanguage::{
     ast::ExternalName,
-    ir::Scalar,
     native::{ModuleCode, ModuleTarget, NativeCode, NativeSymbol, ProgramImage},
 };
 use std::{collections::BTreeMap, ffi::{CString, c_void}, io, ptr::{self, NonNull}, slice, str, sync::Arc};
@@ -63,7 +61,7 @@ struct Code {
 struct CodePatch {
     offset: usize,
     target: Target,
-    service: *const (),
+    scalar: u32,
     name: Name,
 }
 
@@ -201,24 +199,14 @@ unsafe extern "C" fn code(context: *const c_void, index: usize) -> Code {
 unsafe extern "C" fn code_patch(context: *const c_void, index: usize, patch: usize) -> CodePatch {
     let image = unsafe { &*context.cast::<Image<'_>>() };
     let relocation = &image.code[index].relocations[patch];
-    let (target, name, service) = match &relocation.target {
+    let (target, name, scalar) = match &relocation.target {
         NativeSymbol::Function(name) => (
-            Target::Root, Name { library: Bytes::EMPTY, symbol: Bytes::new(name.as_bytes()) }, ptr::null(),
+            Target::Root, Name { library: Bytes::EMPTY, symbol: Bytes::new(name.as_bytes()) }, 0,
         ),
-        NativeSymbol::External(name) => (Target::External, Name::external(name), ptr::null()),
-        NativeSymbol::Print(scalar) => {
-            let address = match scalar {
-                Scalar::U8 | Scalar::U16 | Scalar::U32 => print_u32 as *const (),
-                Scalar::I8 | Scalar::I16 | Scalar::I32 => print_i32 as *const (),
-                Scalar::U64 => print_u64 as *const (),
-                Scalar::I64 => print_i64 as *const (),
-                Scalar::Bool => print_bool as *const (),
-                Scalar::F32 | Scalar::F64 => print_float as *const (),
-            };
-            (Target::Print, Name::NONE, address)
-        }
+        NativeSymbol::External(name) => (Target::External, Name::external(name), 0),
+        NativeSymbol::Print(scalar) => (Target::Print, Name::NONE, *scalar as u32),
     };
-    CodePatch { offset: relocation.offset, target, service, name }
+    CodePatch { offset: relocation.offset, target, scalar, name }
 }
 
 unsafe extern "C" fn section(context: *const c_void, index: usize) -> Section {

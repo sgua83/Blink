@@ -15,10 +15,19 @@ extern "C" i32 MultiByteToWideChar(u32 page, u32 flags, address input, i32 bytes
 extern "C" handle LoadLibraryW(address name) on cpu from "KERNEL32.dll";
 extern "C" address GetProcAddress(handle library, address name) on cpu from "KERNEL32.dll";
 extern "C" i32 FreeLibrary(handle library) on cpu from "KERNEL32.dll";
+extern "C" handle GetStdHandle(u32 std_handle) on cpu from "KERNEL32.dll";
+extern "C" i32 WriteFile(handle file, address buffer, u32 bytes, write u32 written,
+    address overlapped) on cpu ensures initialized(written, returned != 0) from "KERNEL32.dll";
+extern "C" address _create_locale(i32 category, address locale) on cpu from "ucrtbase.dll";
+extern "C" void _free_locale(address locale) on cpu from "ucrtbase.dll";
+extern "C" i32 __stdio_common_vsprintf(u64 options, address buffer, u64 count,
+    address format, address locale, address arguments) on cpu from "ucrtbase.dll";
 
 const u64 PAGE_SIZE = 4096u64;
 const u64 U32_MAX = 4294967295u64;
 const u64 I32_MAX = 2147483647u64;
+const u32 STD_OUTPUT_HANDLE = 4294967285;
+const handle INVALID_HANDLE = unsafe_handle(18446744073709551615u64);
 
 struct RuntimeFunction { u32 begin; u32 end; u32 unwind; };
 struct ImageOwner { address base; Rows registered; Rows libraries; };
@@ -384,6 +393,87 @@ ImageError patch_sections(ImageInput input, ImageLayout layout, address base) on
     return failure(ImageFailure::None, 0);
 }
 
+u32 write_stdout(address data, u32 length) on cpu {
+    handle stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (stdout == handle() || stdout == INVALID_HANDLE) { return 0; }
+    u32 written;
+    if (WriteFile(stdout, data, length, written, unsafe_address(0u64)) == 0) { return 0; }
+    return written == length ? 1 : 0;
+}
+
+u32 write_unsigned(u64 value, bool negative) on cpu {
+    array<u8,24> text = array<u8,24>(u8(0));
+    u32 cursor = 23;
+    text[23] = u8(10);
+    u64 remaining = value;
+    while (cursor > 1) {
+        cursor -= 1;
+        text[cursor] = u8(48u64 + remaining % 10u64);
+        remaining /= 10u64;
+        if (remaining == 0u64) { break; }
+    }
+    if (negative) {
+        cursor -= 1;
+        text[cursor] = u8(45);
+    }
+    return write_stdout(offset_at(address_of(text[0]), u64(cursor)), 24 - cursor);
+}
+
+extern "C" u32 print_u32(u32 value) on cpu {
+    return write_unsigned(u64(value), false);
+}
+
+extern "C" u32 print_i32(i32 value) on cpu {
+    bool negative = value < i32(0);
+    u64 magnitude = negative ? u64(i64(0) - i64(value)) : u64(value);
+    return write_unsigned(magnitude, negative);
+}
+
+extern "C" u32 print_u64(u64 value) on cpu {
+    return write_unsigned(value, false);
+}
+
+extern "C" u32 print_i64(i64 value) on cpu {
+    if (value < i64(0)) {
+        u64 magnitude = u64(i64(0) - (value + i64(1))) + 1u64;
+        return write_unsigned(magnitude, true);
+    }
+    return write_unsigned(u64(value), false);
+}
+
+extern "C" u32 print_bool(u32 value) on cpu {
+    if (value != 0) {
+        array<u8,5> text = "true\n";
+        return write_stdout(address_of(text[0]), 5);
+    }
+    array<u8,6> text = "false\n";
+    return write_stdout(address_of(text[0]), 6);
+}
+
+extern "C" u32 print_float(u64 bits, u32 width) on cpu {
+    f64 value = width == 64 ? bitcast_f64(bits) : f64(bitcast_f32(u32(bits)));
+    array<u8,2> c_locale = array<u8,2>(u8(67), u8(0));
+    address locale = _create_locale(i32(4), address_of(c_locale[0]));
+    if (address_bits(locale) == 0u64) { return 0; }
+    array<u8,32> text = array<u8,32>(u8(0));
+    array<u8,7> wide_format = array<u8,7>(u8(37), u8(46), u8(49), u8(55), u8(103), u8(10), u8(0));
+    array<u8,6> narrow_format = array<u8,6>(u8(37), u8(46), u8(57), u8(103), u8(10), u8(0));
+    address format = width == 64 ? address_of(wide_format[0]) : address_of(narrow_format[0]);
+    i32 count = __stdio_common_vsprintf(2u64, address_of(text[0]), 32u64, format, locale, address_of(value));
+    _free_locale(locale);
+    if (count < i32(0) || u32(count) > 32) { return 0; }
+    return write_stdout(address_of(text[0]), u32(count));
+}
+
+address print_service(u32 scalar) on cpu {
+    if (scalar == 1 || scalar == 7 || scalar == 9) { return function_address(c_function(print_u32)); }
+    if (scalar == 2 || scalar == 8 || scalar == 10) { return function_address(c_function(print_i32)); }
+    if (scalar == 4) { return function_address(c_function(print_u64)); }
+    if (scalar == 5) { return function_address(c_function(print_i64)); }
+    if (scalar == 3) { return function_address(c_function(print_bool)); }
+    return function_address(c_function(print_float));
+}
+
 ImageError patch_code(ImageInput input, inout ImageLayout layout, inout ImageOwner owner, address table) on cpu
     requires nonzero(input.code) requires nonzero(input.code_patch) requires nonzero(input.symbol)
     requires nonzero(input.resource) {
@@ -412,7 +502,7 @@ ImageError patch_code(ImageInput input, inout ImageLayout layout, inout ImageOwn
                     }
                 }
             } else {
-                value = patch.service;
+                value = print_service(patch.scalar);
             }
             store_pointer(offset_at(owner.base, u64(row.begin) + patch.offset), value);
             ordinal += 1u64;

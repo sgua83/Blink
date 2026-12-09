@@ -24,7 +24,7 @@ enum ImageTarget:u32 { Missing=0; Root=1; Section=2; External=3; Print=4; };
 struct CodePatch {
     u64 offset;
     ImageTarget target;
-    address service;
+    u32 scalar;
     ImageName name;
 };
 struct ImageSection {
