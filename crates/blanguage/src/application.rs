@@ -7,7 +7,6 @@ use crate::{
     object::{self, Kind, Object},
 };
 use std::{borrow::Cow, collections::BTreeMap, ffi::c_void, path::Path, ptr, sync::Arc};
-pub(crate) mod factory;
 pub struct Application {
     pub(crate) compiler: crate::Compiler,
     pub(crate) name: String,
@@ -98,7 +97,10 @@ impl Unit<'_> {
             },
         )?;
         let compiled_resources = resources.map(|(resources, image)| {
-            compile_resource_factory(&prefix, resources, image, &task_types, main.is_some())
+            let types = u32::try_from(resources.types.len() + task_types.len())?;
+            let factory = factory::ResourceFactory::new(&prefix, types, resources.programs.len().try_into()?, image, false);
+            let archive = factory::wrappers(&factory, resources, main.is_some(), resources.task_starts)?;
+            Ok::<_, Box<dyn std::error::Error>>((archive, factory))
         }).transpose()?;
         let factory_entry_count = resource_code.len();
         functions.extend(resource_code);
@@ -579,19 +581,253 @@ pub(crate) fn resource_prefix(name: &str) -> String {
         String::from_utf8_unchecked(output)
     }
 }
-fn compile_resource_factory(
-    prefix: &str,
-    resources: &Resources,
-    image: Vec<u8>,
-    task_types: &[Ty],
-    root: bool,
-) -> object::Result<(object::Archive, factory::ResourceFactory)> {
-    let types = u32::try_from(resources.types.len() + task_types.len())?;
-    let factory = factory::ResourceFactory::new(
-        prefix.to_owned(), types, u32::try_from(resources.programs.len())?, image, false,
-    );
-    let archive = factory::wrappers(&factory, resources, root, resources.task_starts)?;
-    Ok((archive, factory))
+mod factory {
+    use super::{ElementCompletion, Resources};
+    use crate::ir::{dataflow::{self, Span}, layout::Text};
+    use crate::object::{self, CodeLayout, Definition, Object, Relocation, ResourceBinding, Section, Symbol, Target, stack::Frame};
+    use std::{ffi::c_void, ptr};
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Names { factory: Text, ranges: Text }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct FactoryInfo { prefix: Text, names: Names, types: u32, programs: u32 }
+
+    pub(super) struct ResourceFactory { info: FactoryInfo, image: Vec<u8> }
+
+    #[repr(C)]
+    struct FactoryRelocation { offset: usize, section: usize, kind: u16 }
+
+    #[repr(u32)]
+    #[allow(dead_code)]
+    enum SectionKind { Image, Ranges, Code }
+
+    #[repr(C)]
+    struct FactorySection {
+        name: Text,
+        bytes: *const u8,
+        length: usize,
+        relocations: *const FactoryRelocation,
+        relocation_count: usize,
+        flags: u32,
+        kind: SectionKind,
+    }
+
+    #[repr(C)]
+    struct FactoryObject {
+        section: unsafe extern "C" fn(*mut c_void, FactorySection),
+        define: unsafe extern "C" fn(*mut c_void, Text, usize, u32),
+        bind: unsafe extern "C" fn(*mut c_void, FactoryInfo, usize),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.resource_factory::own_factory"]
+        fn own_factory(prefix: Text, types: u32, programs: u32, expose_ranges: u32) -> FactoryInfo;
+        #[link_name = "bootstrap.resource_factory::release_factory"]
+        fn release_factory(info: FactoryInfo);
+        #[link_name = "bootstrap.resource_factory::emit_module_factory"]
+        fn emit_module_factory(info: FactoryInfo, section: usize, bytes: u64, entries: u64,
+            context: *mut c_void, output: FactoryObject);
+        #[link_name = "bootstrap.resource_factory::write_range_name"]
+        fn write_range_name(prefix: Text, index: usize, output: *mut u8) -> usize;
+        #[link_name = "bootstrap.resource_factory::encode_wrappers"]
+        fn encode_wrappers(input: WrapperInput, resources: *const c_void, host: WrapperHost) -> WrapperResult;
+    }
+
+    pub(super) fn range_name(prefix: &str, index: usize) -> String {
+        let mut output = Vec::with_capacity(prefix.len() + 35);
+        unsafe {
+            let length = write_range_name(prefix.into(), index, output.as_mut_ptr());
+            output.set_len(length);
+            String::from_utf8_unchecked(output)
+        }
+    }
+
+    impl ResourceFactory {
+        pub(super) fn new(prefix: &str, types: u32, programs: u32, image: Vec<u8>, expose_ranges: bool) -> Self {
+            Self { info: unsafe { own_factory(prefix.into(), types, programs, u32::from(expose_ranges)) }, image }
+        }
+
+        pub(super) fn symbol(&self) -> &str { unsafe { self.info.names.factory.as_str() } }
+
+        pub(super) fn range_table(&self) -> Option<&str> {
+            (!self.info.names.ranges.bytes.is_null()).then(|| unsafe { self.info.names.ranges.as_str() })
+        }
+
+        pub(super) fn emit(mut self, object: &mut Object, entries: Vec<Relocation>) {
+            let section = object.sections.len();
+            let bytes = self.image.len() as u64;
+            let count = entries.len() as u64;
+            let mut output = Output { object, image: std::mem::take(&mut self.image), entries };
+            unsafe {
+                emit_module_factory(self.info, section, bytes, count, ptr::from_mut(&mut output).cast(),
+                    FactoryObject { section: Output::section, define: Output::define, bind: Output::bind });
+            }
+        }
+    }
+
+    impl Drop for ResourceFactory {
+        fn drop(&mut self) { unsafe { release_factory(self.info) } }
+    }
+
+    struct Output<'a> {
+        object: &'a mut Object,
+        image: Vec<u8>,
+        entries: Vec<Relocation>,
+    }
+
+    impl Output<'_> {
+        unsafe extern "C" fn section(context: *mut c_void, input: FactorySection) {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            let (bytes, relocations, layout) = match input.kind {
+                SectionKind::Image => (std::mem::take(&mut state.image), Vec::new(), None),
+                SectionKind::Ranges => (vec![0; input.length], std::mem::take(&mut state.entries), None),
+                SectionKind::Code => {
+                    let bytes = unsafe { std::slice::from_raw_parts(input.bytes, input.length) }.to_vec();
+                    let rows = unsafe { std::slice::from_raw_parts(input.relocations, input.relocation_count) };
+                    let relocations = rows.iter().map(|row| Relocation {
+                        offset: row.offset, kind: row.kind, target: Target::Section(row.section, 0),
+                    }).collect();
+                    (bytes, relocations, Some(CodeLayout::ResourceFactory))
+                }
+            };
+            state.object.sections.push(Section {
+                name: unsafe { input.name.as_str() }.to_owned(), bytes, flags: input.flags, relocations,
+                associated: Vec::new(), layout,
+            }.initialized());
+        }
+
+        unsafe extern "C" fn define(context: *mut c_void, text: Text, section: usize, function: u32) {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            state.object.symbols.push(Symbol {
+                definition: Definition { name: unsafe { text.as_str() }.to_owned(), section, value: 0, function: function != 0 },
+                contract: Vec::new(),
+            });
+        }
+
+        unsafe extern "C" fn bind(context: *mut c_void, info: FactoryInfo, section: usize) {
+            let state = unsafe { &mut *context.cast::<Self>() };
+            let name = unsafe { info.names.factory.as_str() }.to_owned();
+            state.object.stack.push(Frame { name: name.clone(), coff: Some((section, 0)), local: 0, calls: Vec::new() });
+            state.object.archive.as_mut().unwrap().resources = Some(ResourceBinding {
+                prefix: unsafe { info.prefix.as_str() }.to_owned(), types: info.types, programs: info.programs,
+                abi: crate::resource::ABI.to_vec(), code: vec![name],
+            });
+        }
+    }
+
+    #[repr(C)]
+    struct WrapperInput {
+        prefix: Text,
+        factory: Text,
+        types: u32,
+        root: u32,
+        tasks: u32,
+        programs: usize,
+        completions: usize,
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)] // Returned by Blink's wrapper encoder.
+    enum WrapperStatus { Complete, NumberRange, ProgramStack, CompletionStack }
+
+    #[repr(C)]
+    struct WrapperResult {
+        archive: object::EntryArchive,
+        status: WrapperStatus,
+        coff: object::CoffError,
+    }
+
+    #[repr(C)]
+    struct ProgramCallInput {
+        index: usize,
+        datasets: usize,
+        textures: usize,
+        uniforms: Span,
+    }
+
+    #[repr(C)]
+    struct CompletionField {
+        offset: u32,
+        known_mask: u64,
+        known_value: u64,
+        intervals: Span,
+        limits: Span,
+    }
+
+    #[repr(C)]
+    struct WrapperHost {
+        ir: dataflow::Host,
+        program: unsafe extern "C" fn(*const c_void, usize) -> ProgramCallInput,
+        fields: unsafe extern "C" fn(*const c_void, usize) -> Span,
+        field: unsafe extern "C" fn(*const c_void, u32) -> CompletionField,
+        exports: *mut c_void,
+        export_name: unsafe extern "C" fn(*mut c_void, Text),
+    }
+
+    unsafe extern "C" fn program_input(context: *const c_void, index: usize) -> ProgramCallInput {
+        let resources = unsafe { &*context.cast::<Resources>() };
+        let program = &resources.programs[index].1;
+        ProgramCallInput {
+            index,
+            datasets: program.buffers.len(),
+            textures: program.textures.len(),
+            uniforms: Span::slice(&program.uniforms),
+        }
+    }
+
+    unsafe extern "C" fn completion_input(context: *const c_void, index: usize) -> Span {
+        let resources = unsafe { &*context.cast::<Resources>() };
+        Span::slice(&resources.completions[index])
+    }
+
+    unsafe extern "C" fn completion_field(fields: *const c_void, index: u32) -> CompletionField {
+        let field = unsafe { &*fields.cast::<ElementCompletion>().add(index as usize) };
+        CompletionField {
+            offset: field.offset,
+            known_mask: field.known_bits.0,
+            known_value: field.known_bits.1,
+            intervals: Span::slice(&field.intervals),
+            limits: Span::slice(&field.limits),
+        }
+    }
+
+    unsafe extern "C" fn export_name(context: *mut c_void, name: Text) {
+        let exports = unsafe { &mut *context.cast::<Vec<String>>() };
+        exports.push(unsafe { name.as_str() }.to_owned());
+    }
+
+    pub(super) fn wrappers(
+        factory: &ResourceFactory, resources: &Resources, root: bool, tasks: bool,
+    ) -> object::Result<object::Archive> {
+        let input = WrapperInput {
+            prefix: factory.info.prefix, factory: factory.info.names.factory,
+            types: factory.info.types,
+            root: u32::from(root),
+            tasks: u32::from(tasks),
+            programs: resources.programs.len(),
+            completions: resources.completions.len(),
+        };
+        let mut exports = Vec::new();
+        let result = unsafe { encode_wrappers(input, ptr::from_ref(resources).cast(), WrapperHost {
+            ir: dataflow::HOST,
+            program: program_input,
+            fields: completion_input,
+            field: completion_field,
+            exports: ptr::from_mut(&mut exports).cast(),
+            export_name,
+        }) };
+        match result.status {
+            WrapperStatus::Complete => {}
+            WrapperStatus::NumberRange => return Err("out of range integral type conversion attempted".into()),
+            WrapperStatus::ProgramStack => return Err("应用程序包装超出 Windows x64 栈位移或代码范围".into()),
+            WrapperStatus::CompletionStack => return Err("应用完成包装超出 Windows x64 栈位移或代码范围".into()),
+        }
+        result.coff.check()?;
+        result.archive.finish(exports, root)
+    }
 }
 
 pub(crate) mod dll {
@@ -712,7 +948,7 @@ pub(crate) mod dll {
             let image = crate::resource::compile_linked(resources, &[], self.worker,
                 |code| self.enter_function(None, code))
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
-            Ok(ResourceFactory::new(super::resource_prefix(self.program.name()),
+            Ok(ResourceFactory::new(&super::resource_prefix(self.program.name()),
                 resources.types.len().try_into()?, resources.programs.len().try_into()?, image, true))
         }
 
@@ -741,6 +977,7 @@ pub(crate) mod dll {
             let outputs = unsafe { &*context.cast::<Self>() };
             outputs.functions[index].0.as_str().into()
         }
+
 
         unsafe extern "C" fn export_name(context: *mut c_void, name: Text) {
             let outputs = unsafe { &mut *context.cast::<Self>() };
@@ -777,7 +1014,7 @@ pub(crate) mod dll {
                 program: ptr::from_ref(&ir).cast(), values: LayoutInterface::for_program::<crate::ir::Program>(),
                 types: DATASET_PATH_TYPES, dataset_flags: dataset_flags.as_mut_ptr() },
             context: ptr::from_mut(&mut outputs).cast(),
-            resources: program.resources.as_ref().map_or(ptr::null(), |value| ptr::from_ref(value).cast()),
+            resources: program.resources.as_deref().map_or(ptr::null(), |value| ptr::from_ref(value).cast()),
             cpu: Outputs::cpu, build_factory: Outputs::build_factory, gpu: Outputs::gpu,
             function_name: Outputs::function_name, export_name: Outputs::export_name,
         }) };

@@ -6,20 +6,23 @@ import codec.ir_dataflow;
 import bootstrap.object_emit;
 import bootstrap.x64_instruction;
 
+struct FactoryNames { BindingBytes factory; BindingBytes ranges; };
+struct FactoryInfo { BindingBytes prefix; FactoryNames names; u32 types; u32 programs; };
+extern "C" FactoryInfo own_factory(BindingBytes prefix,u32 types,u32 programs,bool expose_ranges) on cpu;
+extern "C" void release_factory(FactoryInfo info) on cpu;
 struct FactoryRelocation { usize offset; usize section; u16 kind; };
-struct ModuleFactoryPlan {
-    usize image;
-    usize ranges;
-    usize text;
-    u64 range_bytes;
-    u64 code_bytes;
-    array<FactoryRelocation,2> relocations;
-    u32 text_flags;
-    u32 data_flags;
+enum FactorySectionKind:u32 { Image=0; Ranges=1; Code=2; };
+struct FactorySection {
+    BindingBytes name; address bytes; usize length; address relocations; usize relocation_count;
+    u32 flags; FactorySectionKind kind;
 };
-extern "C" ModuleFactoryPlan plan_module_factory(usize section, u64 bytes, u64 entries, address code) on cpu;
-enum FactorySuffix:u32 { Resource=0; Ranges=1; };
-extern "C" usize write_factory_name(BindingBytes prefix,FactorySuffix kind,address output) on cpu;
+struct FactoryObject {
+    cfn<void,address,FactorySection> section;
+    cfn<void,address,BindingBytes,usize,bool> define;
+    cfn<void,address,FactoryInfo,usize> bind;
+};
+extern "C" void emit_module_factory(FactoryInfo info,usize section,u64 bytes,u64 entries,address context,FactoryObject output)
+    on cpu requires nonzero(output.section) requires nonzero(output.define) requires nonzero(output.bind);
 // output holds prefix.length + 35 bytes, enough for a 64-bit range index.
 extern "C" usize write_range_name(BindingBytes prefix,usize index,address output) on cpu;
 

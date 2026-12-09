@@ -17,17 +17,28 @@ address advance(address base,u64 offset) on cpu {
     return unsafe_address(address_bits(base)+offset);
 }
 
-extern "C" usize write_factory_name(BindingBytes prefix,FactorySuffix kind,address output) on cpu {
-    memcpy(output,prefix.bytes,prefix.length);
-    address suffix=advance(output,prefix.length);
-    if(kind==FactorySuffix::Ranges){
-        array<u8,7> ranges="_ranges";
-        memcpy(suffix,address_of(ranges[0]),7u64);
-        return prefix.length+7u64;
-    }
+extern "C" FactoryInfo own_factory(BindingBytes prefix,u32 types,u32 programs,bool expose_ranges) on cpu {
+    let length=prefix.length+10u64;
+    let ranges_length=expose_ranges ? prefix.length+7u64 : 0u64;
+    let storage=malloc(length+ranges_length);
+    if(storage==address()){abort();}
+    memcpy(storage,prefix.bytes,prefix.length);
     array<u8,10> factory="_resources";
-    memcpy(suffix,address_of(factory[0]),10u64);
-    return prefix.length+10u64;
+    memcpy(advance(storage,prefix.length),address_of(factory[0]),10u64);
+
+    BindingBytes ranges=BindingBytes(address(),0u64);
+    if(expose_ranges){
+        let start=advance(storage,length);
+        memcpy(start,prefix.bytes,prefix.length);
+        array<u8,7> suffix="_ranges";
+        memcpy(advance(start,prefix.length),address_of(suffix[0]),7u64);
+        ranges=BindingBytes(start,ranges_length);
+    }
+    return FactoryInfo(BindingBytes(storage,prefix.length),FactoryNames(BindingBytes(storage,length),ranges),types,programs);
+}
+
+extern "C" void release_factory(FactoryInfo info) on cpu {
+    free(info.names.factory.bytes);
 }
 
 u64 write_index(address output,u64 index) on cpu {
@@ -57,16 +68,30 @@ extern "C" usize write_range_name(BindingBytes prefix,usize index,address output
     return at+1u64+write_index(advance(output,at+1u64),index);
 }
 
-extern "C" ModuleFactoryPlan plan_module_factory(usize section, u64 bytes, u64 entries, address code) on cpu {
+extern "C" void emit_module_factory(FactoryInfo info,usize section,u64 bytes,u64 entries,address context,FactoryObject output)
+    on cpu requires nonzero(output.section) requires nonzero(output.define) requires nonzero(output.bind) {
     let ranges=section+(entries==0u64 ? 0u64 : 1u64);
     let text=ranges+1u64;
+    array<u64,8> storage=array<u64,8>(0u64);
+    let code=address_of(storage[0]);
     let image=module_factory_code(bytes,entries,code);
     let plan=function_sections(text,0,0,address());
     array<FactoryRelocation,2> relocations=array<FactoryRelocation,2>(
         FactoryRelocation(image.image_field,section,u16(1)),
         FactoryRelocation(image.ranges_field,ranges,u16(1)));
-    return ModuleFactoryPlan(section,ranges,text,entries*size_of<address>(),image.length,
-        relocations,plan.text_flags,0x40401040);
+    array<u8,6> data_name=".rdata";
+    let data=BindingBytes(address_of(data_name[0]),6u64);
+    output.section(context,FactorySection(data,address(),bytes,address(),0u64,0x40401040,FactorySectionKind::Image));
+    if(entries!=0u64){
+        let length=entries*size_of<address>();
+        output.section(context,FactorySection(data,address(),length,address(),entries,0x40401040,FactorySectionKind::Ranges));
+    }
+    array<u8,5> code_name=".text";
+    output.section(context,FactorySection(BindingBytes(address_of(code_name[0]),5u64),code,image.length,
+        address_of(relocations[0]),2u64,plan.text_flags,FactorySectionKind::Code));
+    output.define(context,info.names.factory,text,true);
+    if(info.names.ranges.length!=0u64){output.define(context,info.names.ranges,ranges,false);}
+    output.bind(context,info,text);
 }
 
 struct FactoryName {BindingBytes bytes;bool prefixed;bool indexed;u64 index;};
