@@ -32,6 +32,10 @@
           "version": "1.0"
         },
         {
+          "name": "BValueCodec",
+          "version": "1.0"
+        },
+        {
           "name": "BWire",
           "version": "1.0"
         }

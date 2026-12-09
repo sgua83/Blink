@@ -3716,12 +3716,8 @@ pub(crate) mod function {
 
         #[repr(C)]
         struct Writer {
-            parameters: WriteCallback,
-            result: WriteCallback,
             element_inputs: WriteCallback,
             returned: WriteCallback,
-            written: WriteCallback,
-            requires: WriteCallback,
             domain: WriteCallback,
             residency: WriteCallback,
             view_access: WriteCallback,
@@ -3753,7 +3749,12 @@ pub(crate) mod function {
 
         unsafe extern "C" {
             #[link_name = "bootstrap.contract_ordinary_codec::contract_write_ordinary_contract"]
-            fn write(output: Slot, fields: Fields, inputs: Registers, entry: Entry, host: Writer, append: Append);
+            fn write(
+                output: Slot, fields: Fields,
+                parameters_bytes: Bytes, result_bytes: Bytes, requires_bytes: Bytes,
+                inputs: Registers, entry: Entry, written_count: usize, written_stride: usize,
+                host: Writer, append: Append,
+            );
 
             #[link_name = "bootstrap.contract_ordinary_codec::contract_read_ordinary_contract"]
             fn read(
@@ -3780,30 +3781,37 @@ pub(crate) mod function {
                 view_access: &BTreeSet<ViewAccess>,
                 initialization: &Vec<Initialization>,
             ) {
+                let mut parameters_bytes = crate::codec::Writer::default();
+                contracts::encode(parameters, &mut parameters_bytes);
+                let mut result_bytes = crate::codec::Writer::default();
+                contracts::encode(result, &mut result_bytes);
+                let mut requires_bytes = crate::codec::Writer::default();
+                contracts::encode(requires, &mut requires_bytes);
                 unsafe {
                     write(
                         output.cast(),
                         Fields {
-                            parameters: contracts::address(parameters).cast_mut(),
-                            result: contracts::address(result).cast_mut(),
+                            parameters: std::ptr::null_mut(),
+                            result: std::ptr::null_mut(),
                             element_inputs: contracts::address(element_inputs).cast_mut(),
                             returned: contracts::address(returned).cast_mut(),
-                            written: contracts::address(written).cast_mut(),
-                            requires: contracts::address(requires).cast_mut(),
+                            written: written.as_ptr().cast_mut().cast(),
+                            requires: std::ptr::null_mut(),
                             domain: contracts::address(domain).cast_mut(),
                             residency: contracts::address(residency).cast_mut(),
                             view_access: contracts::address(view_access).cast_mut(),
                             initialization: contracts::address(initialization).cast_mut(),
                         },
+                        Bytes { data: parameters_bytes.0.as_ptr(), count: parameters_bytes.0.len() },
+                        Bytes { data: result_bytes.0.as_ptr(), count: result_bytes.0.len() },
+                        Bytes { data: requires_bytes.0.as_ptr(), count: requires_bytes.0.len() },
                         Registers { values: inputs.as_ptr(), count: inputs.len() },
                         Entry { target: *target, frame: u8::from(*frame), fallible: u8::from(*fallible) },
+                        written.len(),
+                        size_of::<Option<Returned>>(),
                         Writer {
-                            parameters: contracts::write_value::<Vec<CallParameter>>,
-                            result: contracts::write_value::<Option<Ty>>,
                             element_inputs: contracts::write_value::<BTreeMap<ResourceInput, (usize, usize)>>,
                             returned: contracts::write_value::<Option<Returned>>,
-                            written: contracts::write_value::<Vec<Option<Returned>>>,
-                            requires: contracts::write_value::<BTreeSet<(ContractKind, ContractPredicate)>>,
                             domain: contracts::write_value::<Option<domain::Interface<Proof>>>,
                             residency: contracts::write_value::<residency::Contract<Proof>>,
                             view_access: contracts::write_value::<BTreeSet<ViewAccess>>,

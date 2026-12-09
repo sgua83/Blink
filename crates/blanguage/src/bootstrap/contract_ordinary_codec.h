@@ -53,12 +53,8 @@ struct ContractOrdinaryRegisters { address values; u64 count; };
 struct ContractOrdinaryRegisterInput { address owner; u64 count; };
 struct ContractOrdinaryEntry { u32 target; u8 frame; u8 fallible; };
 struct ContractOrdinaryContractWriter {
-    cfn<void,address,address> parameters;
-    cfn<void,address,address> result;
     cfn<void,address,address> element_inputs;
     cfn<void,address,address> returned;
-    cfn<void,address,address> written;
-    cfn<void,address,address> requires;
     cfn<void,address,address> domain;
     cfn<void,address,address> residency;
     cfn<void,address,address> view_access;
@@ -109,12 +105,14 @@ extern "C" ReadStatus contract_read_residency_contract(address context,ContractR
 extern "C" void contract_write_residency_call(address output,ContractResidencyCallFields fields,ContractResidencyCallWriter host) on cpu requires nonzero(host.function) requires nonzero(host.arguments) requires nonzero(host.bindings) requires nonzero(host.path);
 extern "C" ReadStatus contract_read_residency_call(address context,ContractResidencyCallFields fields,ContractResidencyCallReader host) on cpu requires nonzero(host.function) requires nonzero(host.arguments) requires nonzero(host.bindings) requires nonzero(host.path);
 extern "C" void contract_write_ordinary_contract(address output, ContractOrdinaryContractFields fields,
-    ContractOrdinaryRegisters inputs, ContractOrdinaryEntry entry, ContractOrdinaryContractWriter host,
+    Bytes parameters_bytes, Bytes result_bytes, Bytes requires_bytes,
+    ContractOrdinaryRegisters inputs, ContractOrdinaryEntry entry,
+    u64 written_count, u64 written_stride, ContractOrdinaryContractWriter host,
     cfn<void,address,address,u64> append) on cpu
-    requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.element_inputs)
-    requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires)
-    requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access)
-    requires nonzero(host.initialization) requires nonzero(append);
+    requires nonzero(host.element_inputs) requires nonzero(host.returned)
+    requires nonzero(host.domain) requires nonzero(host.residency)
+    requires nonzero(host.view_access) requires nonzero(host.initialization)
+    requires nonzero(append);
 extern "C" ReadStatus contract_read_ordinary_contract(address context, Bytes input, address position,
     ContractOrdinaryContractFields fields, inout ContractOrdinaryRegisterInput inputs, inout ContractOrdinaryEntry entry,
     ContractOrdinaryContractReader host) on cpu

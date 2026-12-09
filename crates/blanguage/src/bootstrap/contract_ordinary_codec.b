@@ -1,4 +1,6 @@
 module bootstrap.contract_ordinary_codec;
+import codec.builtin_type;
+import codec.value_format;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.clause_storage;
@@ -139,13 +141,273 @@ bool contract_has_digest_magic(Bytes input) on cpu {
     }
     return true;
 }
+u8 wire_byte_at(Bytes value, u64 index) on cpu {
+    return unsafe_position<u8>(unsafe_address(address_bits(value.data) + index));
+}
+bool wire_is_address_name(Bytes name) on cpu {
+    if (name.count != 7u64) { return false; }
+    return wire_byte_at(name, 0u64) == u8(97) && wire_byte_at(name, 1u64) == u8(100)
+        && wire_byte_at(name, 2u64) == u8(100) && wire_byte_at(name, 3u64) == u8(114)
+        && wire_byte_at(name, 4u64) == u8(101) && wire_byte_at(name, 5u64) == u8(115)
+        && wire_byte_at(name, 6u64) == u8(115);
+}
+bool wire_is_task_name(Bytes name) on cpu {
+    if (name.count < 5u64) { return false; }
+    return wire_byte_at(name, 0u64) == u8(116) && wire_byte_at(name, 1u64) == u8(97)
+        && wire_byte_at(name, 2u64) == u8(115) && wire_byte_at(name, 3u64) == u8(107)
+        && wire_byte_at(name, 4u64) == u8(60);
+}
+bool wire_is_internal_name(Bytes name) on cpu {
+    if (name.count < 8u64) { return false; }
+    return wire_byte_at(name, 0u64) == u8(95) && wire_byte_at(name, 1u64) == u8(95)
+        && wire_byte_at(name, 2u64) == u8(98) && wire_byte_at(name, 3u64) == u8(108)
+        && wire_byte_at(name, 4u64) == u8(105) && wire_byte_at(name, 5u64) == u8(110)
+        && wire_byte_at(name, 6u64) == u8(107) && wire_byte_at(name, 7u64) == u8(95);
+}
+bool wire_is_frame_name(Bytes name) on cpu {
+    if (name.count != 13u64 || !wire_is_internal_name(name)) { return false; }
+    return wire_byte_at(name, 8u64) == u8(102) && wire_byte_at(name, 9u64) == u8(114)
+        && wire_byte_at(name, 10u64) == u8(97) && wire_byte_at(name, 11u64) == u8(109)
+        && wire_byte_at(name, 12u64) == u8(101);
+}
+struct WireSlot { address scan; u32 tag; u32 pad; };
+struct WireScan {
+    u64 scratch;
+    u32 non_plain;
+    u32 is_frame;
+    u32 seen_root;
+    u32 pending_task;
+    u32 pred_non_mem;
+    u32 pad;
+    array<WireSlot, 11> slots;
+};
+extern "C" TypeFields scan_type_fields(address output) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let s = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    let w = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    if (slot.tag != 1) { return TypeFields(s, s, s, w, w, s, s, s, s, w, w, s, s, s, s); }
+    return TypeFields(
+        address_of(unsafe_position<WireScan>(slot.scan).slots[2]),
+        address_of(unsafe_position<WireScan>(slot.scan).slots[3]),
+        s, w, w, s,
+        address_of(unsafe_position<WireScan>(slot.scan).slots[4]),
+        address_of(unsafe_position<WireScan>(slot.scan).slots[5]),
+        address_of(unsafe_position<WireScan>(slot.scan).slots[6]),
+        w, w,
+        address_of(unsafe_position<WireScan>(slot.scan).slots[4]),
+        address_of(unsafe_position<WireScan>(slot.scan).slots[7]),
+        address_of(unsafe_position<WireScan>(slot.scan).slots[8]),
+        address_of(unsafe_position<WireScan>(slot.scan).slots[9]));
+}
+extern "C" NameFields scan_name_fields(address output) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let s = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    let w = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    return NameFields(s, w, s, w, w, w, s, s);
+}
+extern "C" FunctionFields scan_function_fields(address output) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let s = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    return FunctionFields(s, s, s);
+}
+extern "C" ConstantFields scan_constant_fields(address output) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let s = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    return ConstantFields(s, s);
+}
+extern "C" ReadStatus scan_text(address context, address output, Bytes value) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    if (slot.tag == 2) {
+        if (unsafe_position<WireScan>(context).seen_root == 0) {
+            unsafe_position<WireScan>(context).seen_root = 1;
+            if (wire_is_frame_name(value)) {
+                unsafe_position<WireScan>(context).is_frame = 1;
+            }
+        }
+        if (wire_is_address_name(value) || wire_is_internal_name(value)) {
+            unsafe_position<WireScan>(context).non_plain = 1;
+        }
+        unsafe_position<WireScan>(context).pending_task = wire_is_task_name(value) ? 1 : 0;
+    }
+    return ReadStatus::Success;
+}
+extern "C" ReadStatus scan_string_option(address context, address output, Bytes value) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    if (slot.tag == 8) { unsafe_position<WireScan>(context).non_plain = 1; }
+    return ReadStatus::Success;
+}
+extern "C" void scan_push_u32(address output, u32 value) on cpu {}
+extern "C" void scan_push_u64(address output, u64 value) on cpu {}
+extern "C" void scan_push_component(address output, BuiltinScalar scalar, u32 word) on cpu {}
+extern "C" ReadRow scan_row(address output, RowKind kind) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    let live = address_of(unsafe_position<WireScan>(slot.scan).slots[1]);
+    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    if (slot.tag == 3) {
+        if (unsafe_position<WireScan>(slot.scan).pending_task != 0) {
+            unsafe_position<WireScan>(slot.scan).non_plain = 1;
+            unsafe_position<WireScan>(slot.scan).pending_task = 0;
+        }
+        return ReadRow(skip, skip, skip);
+    }
+    if (kind == RowKind::Field || kind == RowKind::Variant) {
+        if (slot.tag == 4) {
+            unsafe_position<WireScan>(slot.scan).pending_task = 0;
+            return ReadRow(skip, scratch, live);
+        }
+        return ReadRow(skip, scratch, skip);
+    }
+    return ReadRow(skip, skip, skip);
+}
+extern "C" address scan_argument(address output, ArgumentTag kind) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    return address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+}
+extern "C" address scan_optional_value(address output, OptionalKind kind) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    let live = address_of(unsafe_position<WireScan>(slot.scan).slots[1]);
+    if (slot.tag == 5 || slot.tag == 7 || slot.tag == 9) {
+        unsafe_position<WireScan>(slot.scan).non_plain = 1;
+        return skip;
+    }
+    if (slot.tag == 6) { return live; }
+    return skip;
+}
+extern "C" address scan_shape_expression(address output) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    return address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+}
+extern "C" void scan_shape_literal(address output, u32 value) on cpu {}
+extern "C" ReadStatus scan_shape_name(address context, address output, Bytes value) on cpu {
+    return ReadStatus::Success;
+}
+extern "C" ExpressionFields scan_expression(address output, ExpressionTag kind) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    return ExpressionFields(skip, skip, skip, skip, skip, skip, skip, skip, scratch);
+}
+extern "C" ConditionFields scan_condition(address output, ConditionTag kind) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    return ConditionFields(skip, skip, skip, scratch, skip);
+}
+extern "C" PredicateFields scan_predicate(address output, PredicateTag kind) on cpu {
+    let slot = unsafe_position<WireSlot>(output);
+    let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
+    if (slot.tag == 10 && kind != PredicateTag::Memory) {
+        unsafe_position<WireScan>(slot.scan).pred_non_mem = 1;
+    }
+    return PredicateFields(skip, skip, skip, skip, skip, skip);
+}
+extern "C" void scan_access(address output, AccessTag value) on cpu {}
+extern "C" void scan_target(address output, TargetTag value) on cpu {}
+extern "C" void scan_optional_access(address output, AccessTag value) on cpu {}
+extern "C" void scan_expression_span(address output, u64 start, u64 end) on cpu {}
+WireScan wire_scan_empty() on cpu {
+    return WireScan(0u64, 0, 0, 0, 0, 0, 0, array<WireSlot, 11>(WireSlot(address(), 0, 0)));
+}
+void wire_scan_bind(address base) on cpu {
+    for (tag in 0..11) {
+        unsafe_position<WireScan>(base).slots[tag] = WireSlot(base, tag, 0);
+    }
+}
+ReadHost wire_scan_host(address scan_ptr) on cpu {
+    return ReadHost(
+        scan_ptr,
+        unsafe_function<cfn<TypeFields,address> ensures memory(read)>(function_address(c_function(scan_type_fields))),
+        unsafe_function<cfn<NameFields,address> ensures memory(read)>(function_address(c_function(scan_name_fields))),
+        unsafe_function<cfn<FunctionFields,address> ensures memory(read)>(function_address(c_function(scan_function_fields))),
+        unsafe_function<cfn<ConstantFields,address> ensures memory(read)>(function_address(c_function(scan_constant_fields))),
+        c_function(scan_text),
+        c_function(scan_string_option),
+        c_function(scan_push_u32),
+        c_function(scan_push_u64),
+        c_function(scan_push_component),
+        c_function(scan_row),
+        c_function(scan_argument),
+        c_function(scan_optional_value),
+        c_function(scan_shape_expression),
+        c_function(scan_shape_literal),
+        c_function(scan_shape_name),
+        c_function(scan_expression),
+        c_function(scan_condition),
+        c_function(scan_predicate),
+        c_function(scan_access),
+        c_function(scan_target),
+        c_function(scan_optional_access),
+        c_function(scan_expression_span));
+}
+u32 wire_scan_ty(Bytes input, inout u64 position) on cpu {
+    WireScan scan = wire_scan_empty();
+    address base = address_of(scan);
+    wire_scan_bind(base);
+    ReadHost host = wire_scan_host(base);
+    if (read_type(input, position, address_of(scan.slots[1]), host) != ReadStatus::Success) { return 0; }
+    if (scan.is_frame != 0) { return 3; }
+    return scan.non_plain != 0 ? 1 : 2;
+}
+bool wire_requires_has_ensures(Bytes input) on cpu {
+    u64 position = 0u64;
+    let count = fixed_value(input, position, 8);
+    if (count.status != ReadStatus::Success) { return true; }
+    if (count.value == 0u64) { return false; }
+    WireScan scan = wire_scan_empty();
+    address base = address_of(scan);
+    wire_scan_bind(base);
+    ReadHost host = wire_scan_host(base);
+    address root_pred = address_of(scan.slots[10]);
+    u64 i = 0u64;
+    while (i < count.value) {
+        let kind = fixed_value(input, position, 4);
+        if (kind.status != ReadStatus::Success) { return true; }
+        scan.pred_non_mem = 0;
+        if (read_predicate(input, position, root_pred, host) != ReadStatus::Success) { return true; }
+        if (kind.value == 1u64 && scan.pred_non_mem != 0) { return true; }
+        i += 1u64;
+    }
+    return false;
+}
+bool wire_result_is_plain(Bytes input) on cpu {
+    u64 position = 0u64;
+    let present = fixed_value(input, position, 1);
+    if (present.status != ReadStatus::Success || present.value == 0u64) { return false; }
+    return wire_scan_ty(input, position) == 2;
+}
+u32 wire_parse_call_parameter(Bytes input, inout u64 position) on cpu {
+    let kind = fixed_value(input, position, 4);
+    if (kind.status != ReadStatus::Success) { return 0; }
+    u32 state = wire_scan_ty(input, position);
+    if (state == 0) { return 0; }
+    if (kind.value == 0u64) { return state; }
+    if (kind.value == 1u64) {
+        let access = fixed_value(input, position, 4);
+        if (access.status != ReadStatus::Success) { return 0; }
+        return state;
+    }
+    return 0;
+}
+bool wire_align_parameters(Bytes parameters_bytes, inout u64 param_pos, u64 written_count) on cpu {
+    let param_count = fixed_value(parameters_bytes, param_pos, 8);
+    if (param_count.status != ReadStatus::Success) { return false; }
+    if (param_count.value == written_count) { return true; }
+    if (param_count.value == written_count + 1u64) {
+        return wire_parse_call_parameter(parameters_bytes, param_pos) == 3;
+    }
+    return false;
+}
 extern "C" void contract_write_ordinary_contract(address output, ContractOrdinaryContractFields fields,
-    ContractOrdinaryRegisters inputs, ContractOrdinaryEntry entry, ContractOrdinaryContractWriter host,
+    Bytes parameters_bytes, Bytes result_bytes, Bytes requires_bytes,
+    ContractOrdinaryRegisters inputs, ContractOrdinaryEntry entry,
+    u64 written_count, u64 written_stride, ContractOrdinaryContractWriter host,
     cfn<void,address,address,u64> append) on cpu
-    requires nonzero(host.parameters) requires nonzero(host.result) requires nonzero(host.element_inputs)
-    requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires)
-    requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access)
-    requires nonzero(host.initialization) requires nonzero(append) {
+    requires nonzero(host.element_inputs) requires nonzero(host.returned)
+    requires nonzero(host.domain) requires nonzero(host.residency)
+    requires nonzero(host.view_access) requires nonzero(host.initialization)
+    requires nonzero(append) {
     if (inputs.count == 5u64 && unsafe_position<u64>(inputs.values) == CONTRACT_DIGEST_MAGIC) {
         u64 word_index = 0u64;
         while (word_index < 5u64) {
@@ -154,8 +416,8 @@ extern "C" void contract_write_ordinary_contract(address output, ContractOrdinar
         }
         return;
     }
-    host.parameters(fields.parameters, output);
-    host.result(fields.result, output);
+    append(output, parameters_bytes.data, parameters_bytes.count);
+    append(output, result_bytes.data, result_bytes.count);
     wide(inputs.count, output, append);
     u64 index = 0u64;
     while (index < inputs.count) {
@@ -163,9 +425,31 @@ extern "C" void contract_write_ordinary_contract(address output, ContractOrdinar
         index += 1u64;
     }
     host.element_inputs(fields.element_inputs, output);
-    host.returned(fields.returned, output);
-    host.written(fields.written, output);
-    host.requires(fields.requires, output);
+    bool has_ensures = wire_requires_has_ensures(requires_bytes);
+    if (!has_ensures && wire_result_is_plain(result_bytes)) {
+        byte(u8(0), output, append);
+    } else {
+        host.returned(fields.returned, output);
+    }
+    wide(written_count, output, append);
+    u64 param_pos = 0u64;
+    bool aligned = !has_ensures && written_count != 0u64
+        && wire_align_parameters(parameters_bytes, param_pos, written_count);
+    index = 0u64;
+    while (index < written_count) {
+        u32 param_state = aligned ? wire_parse_call_parameter(parameters_bytes, param_pos) : 1;
+        if (param_state == 0) {
+            aligned = false;
+            param_state = 1;
+        }
+        if (param_state == 2) {
+            byte(u8(0), output, append);
+        } else {
+            host.returned(unsafe_address(address_bits(fields.written) + index * written_stride), output);
+        }
+        index += 1u64;
+    }
+    append(output, requires_bytes.data, requires_bytes.count);
     word(entry.target, output, append);
     byte(entry.frame, output, append);
     byte(entry.fallible, output, append);

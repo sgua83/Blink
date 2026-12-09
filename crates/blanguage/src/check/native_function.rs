@@ -1213,22 +1213,6 @@ impl Contract {
     fn residency_dependencies(&self) -> BTreeSet<String> {
         residency::dependencies(&self.residency, self.returned.iter().chain(self.written.iter().flatten()))
     }
-
-    fn module_output(mut self) -> Self {
-        // The module header owns ordinary value guarantees. Resource and
-        // borrowed results still carry the relations needed to use the value.
-        if let Some(Returned::Value(value)) = &self.returned
-            && !value.ty.contains_borrows()
-            && !value.ty.owns_resources()
-            && !value.ty.is_c_function()
-            && !self.requires.iter().any(|(kind, predicate)| {
-                *kind == ContractKind::Ensures && !matches!(predicate, ContractPredicate::Memory(_))
-            })
-        {
-            self.returned = None;
-        }
-        self
-    }
 }
 
 
@@ -4812,7 +4796,7 @@ async fn finalize(
             && (unit.function.is_none() || unit.module != owner)
         {
             let bytes = if unit.function.is_some() {
-                unit.contract.module_output().bytes()
+                unit.contract.bytes()
             } else {
                 world.declarations.compiled_function(&name).unwrap().2.to_vec()
             };
@@ -4822,7 +4806,7 @@ async fn finalize(
         if reachable.contains(&name) && let Some(mut function) = unit.function {
             function.fallible = unit.contract.fallible;
             if owner.is_some() {
-                result.module_exports.insert(name.clone(), exports.contains(&name).then(|| unit.contract.module_output()));
+                result.module_exports.insert(name.clone(), exports.contains(&name).then_some(unit.contract));
             }
             result.functions.push(function);
         }
