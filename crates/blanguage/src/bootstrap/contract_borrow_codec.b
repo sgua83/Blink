@@ -121,22 +121,12 @@ extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,a
     tag = u32(raw_tag.value);
     return ReadStatus::Success;
 }
-extern "C" void contract_write_relation_edge(address output,ContractRelationEdgeFields fields,ContractRelationEdgeWriter host) on cpu requires nonzero(host.from) requires nonzero(host.op) requires nonzero(host.when){host.from(fields.from,output);host.op(fields.op,output);host.when(fields.when,output);}
-extern "C" ReadStatus contract_read_relation_edge(address context,ContractRelationEdgeFields fields,ContractRelationEdgeReader host) on cpu requires nonzero(host.from) requires nonzero(host.op) requires nonzero(host.when){ReadStatus s0=host.from(context,fields.from);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.op(context,fields.op);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.when(context,fields.when);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
-extern "C" void contract_write_relation_node(address output,ContractRelationNodeFields fields,ContractRelationNodeWriter host) on cpu requires nonzero(host.seeds) requires nonzero(host.edges){host.seeds(fields.seeds,output);host.edges(fields.edges,output);}
-extern "C" ReadStatus contract_read_relation_node(address context,ContractRelationNodeFields fields,ContractRelationNodeReader host) on cpu requires nonzero(host.seeds) requires nonzero(host.edges){ReadStatus s0=host.seeds(context,fields.seeds);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.edges(context,fields.edges);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
-extern "C" void contract_write_relation_write(address output,ContractRelationWriteFields fields,ContractRelationWriteWriter host) on cpu requires nonzero(host.target) requires nonzero(host.fields) requires nonzero(host.when){host.target(fields.target,output);host.fields(fields.fields,output);host.when(fields.when,output);}
-extern "C" ReadStatus contract_read_relation_write(address context,ContractRelationWriteFields fields,ContractRelationWriteReader host) on cpu requires nonzero(host.target) requires nonzero(host.fields) requires nonzero(host.when){ReadStatus s0=host.target(context,fields.target);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.fields(context,fields.fields);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.when(context,fields.when);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
-extern "C" void contract_write_relation_frame(address output,ContractRelationFrameFields fields,ContractRelationFrameWriter host) on cpu requires nonzero(host.parent) requires nonzero(host.writes){host.parent(fields.parent,output);host.writes(fields.writes,output);}
-extern "C" ReadStatus contract_read_relation_frame(address context,ContractRelationFrameFields fields,ContractRelationFrameReader host) on cpu requires nonzero(host.parent) requires nonzero(host.writes){ReadStatus s0=host.parent(context,fields.parent);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.writes(context,fields.writes);if(s1!=ReadStatus::Success){return s1;}return ReadStatus::Success;}
-extern "C" void contract_write_relation_graph(address output,ContractRelationGraphFields fields,ContractRelationGraphWriter host) on cpu requires nonzero(host.nodes) requires nonzero(host.variables) requires nonzero(host.frames){host.nodes(fields.nodes,output);host.variables(fields.variables,output);host.frames(fields.frames,output);}
-extern "C" ReadStatus contract_read_relation_graph(address context,ContractRelationGraphFields fields,ContractRelationGraphReader host) on cpu requires nonzero(host.nodes) requires nonzero(host.variables) requires nonzero(host.frames){ReadStatus s0=host.nodes(context,fields.nodes);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.variables(context,fields.variables);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.frames(context,fields.frames);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
 extern "C" void contract_write_ownership(address source,address output,cfn<void,address,address,u64> append) on cpu
     requires nonzero(append) {
     let kind = unsafe_position<u32>(source);
     u32 tag = 0;
-    if (kind == u32(ContractOwnershipKind::Moved)) { tag = 2; }
-    else if (kind == u32(ContractOwnershipKind::Borrowed)) { tag = 1; }
+    if (kind == 0) { tag = 2; }
+    else if (kind == 2) { tag = 1; }
     word(tag,output,append);
 }
 extern "C" void contract_write_address_identity(address output,u32 tag,u64 bits,address payload,
@@ -236,12 +226,12 @@ extern "C" void contract_clear_relations(address relations,u32 indexed,cfn<void,
     }
     fact_tree_clear(relations);
 }
-extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,inout ContractOwnershipKind kind) on cpu {
+extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,inout u32 kind) on cpu {
     let tag = fixed_value(input,position,4);
     if (tag.status != ReadStatus::Success) { return tag.status; }
-    if (tag.value == 0u64) { kind = ContractOwnershipKind::Owned; }
-    else if (tag.value == 1u64) { kind = ContractOwnershipKind::Borrowed; }
-    else if (tag.value == 2u64) { kind = ContractOwnershipKind::Moved; }
+    if (tag.value == 0u64) { kind = 1; }
+    else if (tag.value == 1u64) { kind = 2; }
+    else if (tag.value == 2u64) { kind = 0; }
     else { return ReadStatus::ContractOwnership; }
     return ReadStatus::Success;
 }
