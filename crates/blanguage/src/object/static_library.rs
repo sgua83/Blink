@@ -1,7 +1,7 @@
 //! 标准 COFF 静态库保存原对象；目录归库所有，实际符号绑定仍归链接器。
 use super::{Kind, Object, ReadMode, ReadSection, Result, coff};
 use crate::file_bytes::FileBytes;
-use std::{collections::BTreeMap, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
+use std::{collections::BTreeMap, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
 fn has_signature(bytes: &[u8]) -> bool {
     unsafe { archive_has_signature(bytes.as_ptr(), bytes.len()) }
 }
@@ -43,18 +43,13 @@ impl CompiledInterface {
         if !has_signature(&bytes) {
             return Ok(vec![read_interface(&bytes)?]);
         }
-        let mut interfaces = Vec::new();
-        let mut member_result = Ok(());
-        visit_archive(&bytes, |member| {
-            // The whole archive must pass format checks before a member error wins.
-            if member_result.is_ok() {
-                member_result = read_member_interface(
-                    member.name.validated_name(&bytes), member.body.bytes(&bytes),
-                )
-                    .map(|interface| interfaces.push(interface));
-            }
-        })?;
-        member_result?;
+        let members = list_archive_members(&bytes)?;
+        let mut interfaces = Vec::with_capacity(members.as_slice().len());
+        for member in members.as_slice() {
+            interfaces.push(read_member_interface(
+                member.name.validated_name(&bytes), member.body.bytes(&bytes),
+            )?);
+        }
         Ok(interfaces)
     }
 }
@@ -141,12 +136,6 @@ pub(crate) struct Member<'a> {
     bytes: &'a [u8],
 }
 
-impl<'a> Member<'a> {
-    fn archive_symbols(self, emit: impl FnMut(&'a str)) -> Result<bool> {
-        coff::Reader::new(self.bytes).and_then(|reader| reader.archive_symbols(emit))
-            .map_err(|error|format!("静态库成员 {}：{error}",self.name).into())
-    }
-}
 fn member_object<Bytes: ReadSection>(name: &str, bytes: &ObjectBytes, native: bool, mode: ReadMode) -> Result<Object<Bytes>> {
     (if native {coff::Reader::new(bytes)?.native(name)} else {coff::decode(bytes, mode)})
         .map_err(|error|format!("静态库成员 {name}：{error}").into())
@@ -195,7 +184,18 @@ enum ArchiveReadError {
     IndexRange, StringOffset, UnterminatedString, UnterminatedName, MemberOffset, Receiver, Allocation, Signature,
 }
 #[repr(C)]
-struct ArchiveReadResult { error: ArchiveReadError, at: usize }
+#[derive(Clone, Copy)]
+struct ArchiveReadResult { error: ArchiveReadError, at: usize, invalid_name: ArchiveRange }
+#[repr(C)]
+struct ArchiveMemberList { members: *mut ArchiveReadMember, count: usize, read: ArchiveReadResult }
+impl ArchiveMemberList {
+    fn as_slice(&self) -> &[ArchiveReadMember] {
+        if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.members, self.count) } }
+    }
+}
+impl Drop for ArchiveMemberList {
+    fn drop(&mut self) { unsafe { release_member_list(self.members); } }
+}
 #[repr(C)]
 struct ArchiveLoad {
     library: *mut std::ffi::c_void,
@@ -205,13 +205,11 @@ unsafe extern "C" {
     #[link_name = "bootstrap.archive::has_signature"]
     fn archive_has_signature(bytes: *const u8, length: usize) -> bool;
     #[link_name = "bootstrap.archive::load"]
-    fn archive_load(bytes: *const u8, length: usize, recognized: bool, context: *mut std::ffi::c_void,
-        validate: unsafe extern "C" fn(*mut std::ffi::c_void, ArchiveRange) -> u32) -> ArchiveLoad;
-    #[link_name = "bootstrap.archive::visit_members"]
-    fn archive_visit_members(bytes: *const u8, length: usize, name_context: *mut std::ffi::c_void,
-        validate: unsafe extern "C" fn(*mut std::ffi::c_void, ArchiveRange) -> u32,
-        member_context: *mut std::ffi::c_void,
-        emit: unsafe extern "C" fn(*mut std::ffi::c_void, ArchiveRange, ArchiveRange)) -> ArchiveReadResult;
+    fn archive_load(bytes: *const u8, length: usize, recognized: bool) -> ArchiveLoad;
+    #[link_name = "bootstrap.archive::list_members"]
+    fn archive_list_members(bytes: *const u8, length: usize) -> ArchiveMemberList;
+    #[link_name = "bootstrap.archive::release_member_list"]
+    fn release_member_list(members: *mut ArchiveReadMember);
     #[link_name="bootstrap.archive::library_member_count"]
     fn library_member_count(library:*mut std::ffi::c_void)->usize;
     #[link_name="bootstrap.archive::library_member"]
@@ -225,22 +223,11 @@ unsafe extern "C" {
 struct ArchiveMemberState {member:ArchiveReadMember,available:u32}
 #[repr(C)]
 struct ArchiveSelection {member:ArchiveReadMember,result:u32}
-struct ArchiveNames<'a> {
-    bytes: &'a [u8],
-    error: Option<std::str::Utf8Error>,
-}
 
-unsafe extern "C" fn validate_name(context: *mut std::ffi::c_void, name: ArchiveRange) -> u32 {
-    let names = unsafe { &mut *context.cast::<ArchiveNames<'_>>() };
-    match std::str::from_utf8(name.bytes(names.bytes)) {
-        Ok(_) => 1,
-        Err(error) => {
-            names.error = Some(error);
-            0
-        }
+fn archive_read_result(bytes: &[u8], result: ArchiveReadResult) -> Result<()> {
+    if matches!(result.error, ArchiveReadError::Receiver) && result.invalid_name.length > 0 {
+        return Err(std::str::from_utf8(result.invalid_name.bytes(bytes)).unwrap_err().into());
     }
-}
-fn archive_read_result(result: ArchiveReadResult) -> Result<()> {
     let message=match result.error {
         ArchiveReadError::None => return Ok(()),
         ArchiveReadError::Truncated => "静态库被截断",
@@ -264,15 +251,10 @@ impl Library {
         Self::decode(bytes, true)
     }
     fn decode(bytes: ObjectBytes, native: bool) -> Result<Self> {
-        let mut names = ArchiveNames { bytes: &bytes, error: None };
         // File input passed archive classification. The embedded range arrives from its COFF section.
         let recognized = !native;
-        let result = unsafe {
-            archive_load(bytes.as_ptr(), bytes.len(), recognized,
-                (&mut names as *mut ArchiveNames<'_>).cast(), validate_name)
-        };
-        if let Some(error) = names.error { return Err(error.into()); }
-        archive_read_result(result.read)?;
+        let result = unsafe { archive_load(bytes.as_ptr(), bytes.len(), recognized) };
+        archive_read_result(&bytes, result.read)?;
         // Successful load transfers the directory while the original bytes stay owned here.
         let directory = unsafe { NonNull::new_unchecked(result.library) };
         Ok(Self { directory, bytes, native })
@@ -297,15 +279,6 @@ impl Library {
         Ok(Some(object))
     }
 }
-// The archive writer owns its directory. The callbacks borrow the source and
-// write each original payload into the final output range.
-#[repr(C)]
-struct ArchiveEntry {
-    name: *const u8,
-    name_length: usize,
-    byte_length: usize,
-    status: u32,
-}
 #[repr(u32)]
 pub(super) enum ArchiveError {
     None, MemberField, MemberOffset, SymbolCount, MemberCount, MemberIndex, Allocation, Source,
@@ -324,102 +297,31 @@ impl ArchiveError {
         }
     }
 }
-#[repr(C)]
-struct ArchiveWriteResult { length: usize, error: ArchiveError }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.archive::declare_symbol"]
-    fn declare_symbol(writer: *mut c_void, name: *const u8, length: usize);
-    #[link_name = "bootstrap.archive::write_archive"]
-    fn write_archive(
-        context: *mut c_void,
-        next: unsafe extern "C" fn(*mut c_void, *mut c_void) -> ArchiveEntry,
-        allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
-        body: unsafe extern "C" fn(*mut c_void, *mut u8),
-    ) -> ArchiveWriteResult;
+fn list_archive_members(source: &[u8]) -> Result<ArchiveMemberList> {
+    let list = unsafe { archive_list_members(source.as_ptr(), source.len()) };
+    archive_read_result(source, list.read)?;
+    Ok(list)
 }
 
-struct ArchiveSource<I> {
-    listing: I,
-    contents: I,
-    output: Vec<u8>,
-    error: Option<Box<dyn std::error::Error>>,
-}
-
-unsafe extern "C" fn next_entry<'a, I: Iterator<Item = Member<'a>>>(
-    context: *mut c_void, writer: *mut c_void,
-) -> ArchiveEntry {
-    let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
-    if let Some(member) = source.listing.next() {
-        let expose = |name: &str| unsafe { declare_symbol(writer, name.as_ptr(), name.len()) };
-        match member.archive_symbols(expose) {
-            Ok(true) => return ArchiveEntry {
-                name: member.name.as_ptr(), name_length: member.name.len(),
-                byte_length: member.bytes.len(), status: 1,
-            },
-            Ok(false) => source.error = Some(format!("{} 不是独立模块产物", member.name).into()),
-            Err(error) => source.error = Some(error),
-        }
-    }
-    ArchiveEntry {
-        name: std::ptr::null(), name_length: 0, byte_length: 0,
-        status: if source.error.is_some() { 2 } else { 0 },
-    }
-}
-
-unsafe extern "C" fn reserve_output<I>(context: *mut c_void, length: usize) -> *mut u8 {
-    let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
-    if source.output.try_reserve_exact(length).is_err() {
-        return std::ptr::null_mut();
-    }
-    source.output.as_mut_ptr()
-}
-
-unsafe extern "C" fn member_body<'a, I: Iterator<Item = Member<'a>>>(
-    context: *mut c_void, bytes: *mut u8,
-) {
-    let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
-    // The iterator repeats the member enumeration that set the B directory.
-    let member = source.contents.next().unwrap();
-    unsafe { std::ptr::copy_nonoverlapping(member.bytes.as_ptr(), bytes, member.bytes.len()); }
-}
-
-unsafe extern "C" fn visit_member<Emit: FnMut(ArchiveReadMember)>(
-    context: *mut std::ffi::c_void, name: ArchiveRange, body: ArchiveRange,
-) {
-    let emit = unsafe { &mut *context.cast::<Emit>() };
-    emit(ArchiveReadMember { name, body });
-}
-
-fn visit_archive<Emit: FnMut(ArchiveReadMember)>(source: &[u8], mut emit: Emit) -> Result<()> {
-    let mut names = ArchiveNames { bytes: source, error: None };
-    let result = unsafe {
-        archive_visit_members(source.as_ptr(), source.len(),
-            (&mut names as *mut ArchiveNames<'_>).cast(), validate_name,
-            std::ptr::from_mut(&mut emit).cast(), visit_member::<Emit>)
-    };
-    if let Some(error) = names.error { return Err(error.into()); }
-    archive_read_result(result)
+fn member_rows(sources: &[MemberSource<'_>]) -> Vec<MemberRow> {
+    sources.iter().flat_map(MemberSource::members)
+        .map(|member| MemberRow {
+            name: coff::ReadBytes::new(member.name.as_bytes()),
+            input: coff::ReadBytes::new(member.bytes),
+        }).collect()
 }
 
 /// 将已编译模块保存为标准 COFF 静态库；原对象字节保持，不调用编译器。
 pub fn archive(inputs: &[impl AsRef<Path>], path: &Path) -> Result<()> {
-    let output = {
-        let sources = member_sources(inputs)?;
-        encode(sources.iter().flat_map(MemberSource::members))?
-    };
-    write_archive_file(path, &output)
+    let sources = member_sources(inputs)?;
+    write_archive_file(path, &coff::module_archive_bytes(&member_rows(&sources))?)
 }
 
 /// Publish the compiled modules and their native import members for static host linking.
 pub fn host_archive(inputs: &[impl AsRef<Path>], path: &Path) -> Result<()> {
     let sources = member_sources(inputs)?;
-    let rows: Vec<_> = sources.iter().flat_map(MemberSource::members)
-        .map(|member| MemberRow {
-            name: coff::ReadBytes::new(member.name.as_bytes()),
-            input: coff::ReadBytes::new(member.bytes),
-        }).collect();
-    write_archive_file(path, &coff::host_archive_bytes(&rows)?)
+    write_archive_file(path, &coff::host_archive_bytes(&member_rows(&sources))?)
 }
 
 fn write_archive_file(path: &Path, output: &[u8]) -> Result<()> {
@@ -466,8 +368,8 @@ pub(crate) fn member_sources(inputs: &[impl AsRef<Path>]) -> Result<Vec<MemberSo
         let input = input.as_ref();
         let bytes = FileBytes::read_path(input)?;
         let members = if has_signature(&bytes) {
-            let mut ranges = Vec::new();
-            visit_archive(&bytes, |member| ranges.push(member))?;
+            let list = list_archive_members(&bytes)?;
+            let ranges = list.as_slice().to_vec();
             if ranges.is_empty() { continue; }
             MemberRanges::Archive(ranges)
         } else {
@@ -479,22 +381,4 @@ pub(crate) fn member_sources(inputs: &[impl AsRef<Path>]) -> Result<Vec<MemberSo
         sources.push(MemberSource { bytes, members });
     }
     Ok(sources)
-}
-
-fn encode<'a, I: Iterator<Item = Member<'a>> + Clone>(members: I) -> Result<Vec<u8>> {
-    let mut source = ArchiveSource {
-        listing: members.clone(), contents: members, output: Vec::new(), error: None,
-    };
-    let result = unsafe {
-        write_archive(
-            std::ptr::from_mut(&mut source).cast(),
-            next_entry::<I>, reserve_output::<I>, member_body::<I>,
-        )
-    };
-    if let Some(error) = source.error {
-        return Err(error);
-    }
-    result.error.check()?;
-    unsafe { source.output.set_len(result.length); }
-    Ok(source.output)
 }

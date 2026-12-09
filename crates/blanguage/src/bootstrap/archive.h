@@ -19,20 +19,19 @@ extern "C" ArchiveWriteResult write_archive(address context,cfn<ArchiveEntry,add
 
 struct ArchiveRange {u64 start;u64 length;};
 struct ArchiveReadMember {ArchiveRange name;ArchiveRange body;};
-struct ArchiveReadResult {u32 error;u64 at;};
+struct ArchiveReadResult {u32 error;u64 at;ArchiveRange invalid_name;};
 extern "C" bool has_signature(address bytes, u64 length) on cpu;
-// Visit validated physical members in input order. The caller owns the bytes
-// and the receiver; the walk retains no symbol index or member state.
-extern "C" ArchiveReadResult visit_members(address bytes, u64 length, address name_context,
-    cfn<u32,address,ArchiveRange> validate, address member_context,
-    cfn<void,address,ArchiveRange,ArchiveRange> emit) on cpu requires nonzero(validate) requires nonzero(emit);
+// List validated physical members in input order. The caller owns the bytes
+// and releases the returned member list via release_member_list.
+struct ArchiveMemberList { address members; u64 count; ArchiveReadResult read; };
+extern "C" ArchiveMemberList list_members(address bytes, u64 length) on cpu;
+extern "C" void release_member_list(address members) on cpu;
 
 // A successful load transfers the directory. Its ranges borrow the original
-// archive until library_destroy. validate checks only the UTF-8 name range.
+// archive until library_destroy.
 struct ArchiveLoad { address library; ArchiveReadResult read; };
 // File arguments classified as archives use their COFF directory. An embedded entry uses its native COFF symbol table.
-extern "C" ArchiveLoad load(address bytes, u64 length, bool external_archive, address context,
-    cfn<u32,address,ArchiveRange> validate) on cpu requires nonzero(validate);
+extern "C" ArchiveLoad load(address bytes, u64 length, bool external_archive) on cpu;
 
 struct ArchiveMemberState {ArchiveReadMember member;u32 available;};
 struct ArchiveSelection {ArchiveReadMember member;u32 result;};

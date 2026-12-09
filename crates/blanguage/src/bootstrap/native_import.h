@@ -17,3 +17,4 @@ struct HostArchiveProduct {
     NativeArchiveWrite written;
 };
 extern "C" HostArchiveProduct collect_host_archive(address source,u64 count,u64 format,BindingBytes runtime) on cpu;
+extern "C" HostArchiveProduct collect_module_archive(address source,u64 count,u64 format) on cpu;

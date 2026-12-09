@@ -404,3 +404,71 @@ extern "C" HostArchiveProduct collect_host_archive(address source,u64 count,u64 
     release_host_members(rows.host.rows,rows.host.count);
     return HostArchiveProduct(rows.error.failed_member,rows.error.invalid_name,rows.error.headers_error,rows.error.content,written);
 }
+
+struct ModuleArchiveRows {
+    address source;
+    u64 count;
+    u64 format;
+    u64 listing;
+    u64 writing;
+    address output;
+    HostArchiveError error;
+};
+
+extern "C" void emit_module_export(address writer,ReadBytes name) on cpu {
+    declare_symbol(writer,name.bytes,name.length);
+}
+
+extern "C" ArchiveEntry module_archive_entry(address context,address writer) on cpu {
+    let rows=unsafe_position<ModuleArchiveRows>(context);
+    if(rows.listing==rows.count){return ArchiveEntry(address(),0u64,0u64,0);}
+    let member=unsafe_position<HostArchiveSource>(
+        unsafe_address(address_bits(rows.source)+rows.listing*size_of<HostArchiveSource>()));
+    let table=headers(member.input);
+    if(table.error!=0){
+        unsafe_position<ModuleArchiveRows>(context).error.failed_member=member.name;
+        unsafe_position<ModuleArchiveRows>(context).error.headers_error=table.error;
+        return ArchiveEntry(address(),0u64,0u64,2);
+    }
+    let invalid=address_of(unsafe_position<ModuleArchiveRows>(context).error.invalid_name);
+    let scan=archive_exports(member.input,table.bytes,rows.format,
+        ArchiveExportSink(invalid,c_function(validate_archive_name),writer,c_function(emit_module_export)));
+    if(unsafe_position<ReadBytes>(invalid).bytes!=address()
+        || scan.format_error!=0 || scan.metadata_error!=0 || scan.state!=ArchiveExportState::Module){
+        unsafe_position<ModuleArchiveRows>(context).error.failed_member=member.name;
+        unsafe_position<ModuleArchiveRows>(context).error.content=
+            HostArchiveStatus(scan,0,HostBuildError::None,0);
+        return ArchiveEntry(address(),0u64,0u64,2);
+    }
+    unsafe_position<ModuleArchiveRows>(context).listing=rows.listing+1u64;
+    return ArchiveEntry(member.name.bytes,member.name.length,member.input.length,1);
+}
+
+extern "C" address module_archive_output(address context,u64 length) on cpu {
+    let output=HeapAlloc(GetProcessHeap(),0,length);
+    unsafe_position<ModuleArchiveRows>(context).output=output;
+    return output;
+}
+
+extern "C" void module_archive_body(address context,address output) on cpu {
+    let rows=unsafe_position<ModuleArchiveRows>(context);
+    let member=unsafe_position<HostArchiveSource>(
+        unsafe_address(address_bits(rows.source)+rows.writing*size_of<HostArchiveSource>()));
+    unsafe_position<ModuleArchiveRows>(context).writing=rows.writing+1u64;
+    RtlMoveMemory(output,member.input.bytes,member.input.length);
+}
+
+extern "C" HostArchiveProduct collect_module_archive(address source,u64 count,u64 format) on cpu {
+    let empty=empty_bytes();
+    ModuleArchiveRows rows=ModuleArchiveRows(source,count,format,0u64,0u64,address(),
+        HostArchiveError(empty,empty,0,empty_content()));
+    let result=write_archive(address_of(rows),c_function(module_archive_entry),
+        c_function(module_archive_output),c_function(module_archive_body));
+    if(result.error!=0 && rows.output!=address()){
+        HeapFree(GetProcessHeap(),0,rows.output);
+        rows.output=address();
+    }
+    let written=NativeArchiveWrite(HostBytes(rows.output,result.length,HostReadError(0,0)),result.error,0,0);
+    return HostArchiveProduct(rows.error.failed_member,rows.error.invalid_name,
+        rows.error.headers_error,rows.error.content,written);
+}

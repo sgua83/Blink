@@ -319,24 +319,6 @@ impl ArchiveExportScan {
     }
 }
 
-#[repr(C)]
-struct ArchiveExportSink {
-    names: *mut c_void,
-    validate: ValidateObjectName,
-    context: *mut c_void,
-    emit: unsafe extern "C" fn(*mut c_void, ReadBytes),
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::archive_exports"]
-    fn archive_exports(input: ReadBytes, headers: ReadBytes, format: u64, sink: ArchiveExportSink) -> ArchiveExportScan;
-}
-
-unsafe extern "C" fn emit_archive_export<'a, F: FnMut(&'a str)>(context: *mut c_void, bytes: ReadBytes) {
-    // The native scan validates every symbol name before selecting the export.
-    unsafe { (*context.cast::<F>())(validated_text(bytes)); }
-}
-
 fn read_object_names(read: impl FnOnce(*mut c_void) -> ObjectScanStatus) -> Result<()> {
     let mut invalid = None::<std::str::Utf8Error>;
     read(std::ptr::from_mut(&mut invalid).cast()).error.check()?;
@@ -926,24 +908,6 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         table.error.check()?;
         Ok(table)
     }
-    /// The native scanner passes names that belong to loadable sections.
-    pub(crate) fn archive_symbols<F: FnMut(&'a str)>(&self, mut emit: F) -> Result<bool> {
-        let mut invalid = None::<std::str::Utf8Error>;
-        let scan = unsafe {
-            archive_exports(
-                ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), u64::from(FORMAT),
-                ArchiveExportSink {
-                    names: std::ptr::from_mut(&mut invalid).cast(),
-                    validate: validate_object_name,
-                    context: std::ptr::from_mut(&mut emit).cast(),
-                    emit: emit_archive_export::<F>,
-                },
-            )
-        };
-        scan.format_error.check()?;
-        if let Some(error) = invalid { return Err(error.into()); }
-        scan.module()
-    }
     /// 从库成员借用公开接口与合同。完整对象负责代码、重定位和诊断材料。
     pub(crate) fn interface(&self) -> Result<(String, Kind, BTreeMap<String, Vec<u8>>)> {
         let source = RestoreSource {
@@ -1468,6 +1432,9 @@ unsafe extern "C" {
     #[link_name = "bootstrap.native_import::collect_host_archive"]
     fn collect_host_archive(members: *const super::static_library::MemberRow, count: usize,
         format: u64, runtime: BindingBytes) -> HostArchiveProduct;
+    #[link_name = "bootstrap.native_import::collect_module_archive"]
+    fn collect_module_archive(members: *const super::static_library::MemberRow, count: usize,
+        format: u64) -> HostArchiveProduct;
     #[link_name = "bootstrap.bindings::release_imports"]
     fn release_imports(rows: *mut c_void);
 }
@@ -1498,11 +1465,7 @@ impl Drop for NativeImports<'_> {
     }
 }
 
-pub(super) fn host_archive_bytes(members: &[super::static_library::MemberRow]) -> Result<crate::file_bytes::FileBytes> {
-    let product = unsafe {
-        collect_host_archive(members.as_ptr(), members.len(), u64::from(FORMAT),
-            BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()))
-    };
+fn finish_archive_product(product: HostArchiveProduct) -> Result<crate::file_bytes::FileBytes> {
     if product.failed_member.bytes.is_null() {
         return product.written.finish();
     }
@@ -1516,4 +1479,15 @@ pub(super) fn host_archive_bytes(members: &[super::static_library::MemberRow]) -
     product.headers_error.check().and_then(|()| product.content.check(invalid))
         .map_err(|error| format!("静态库成员 {name}：{error}"))?;
     Err(format!("{name} 不是独立模块产物").into())
+}
+
+pub(super) fn module_archive_bytes(members: &[super::static_library::MemberRow]) -> Result<crate::file_bytes::FileBytes> {
+    finish_archive_product(unsafe { collect_module_archive(members.as_ptr(), members.len(), u64::from(FORMAT)) })
+}
+
+pub(super) fn host_archive_bytes(members: &[super::static_library::MemberRow]) -> Result<crate::file_bytes::FileBytes> {
+    finish_archive_product(unsafe {
+        collect_host_archive(members.as_ptr(), members.len(), u64::from(FORMAT),
+            BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()))
+    })
 }

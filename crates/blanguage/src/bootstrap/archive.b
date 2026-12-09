@@ -307,11 +307,54 @@ bool header_named(address bytes,ArchiveRange name,u32 slashes) on cpu {
     for(i in 0..slashes){if(read_byte(bytes,name.start+u64(i))!=47){return false;}}
     return true;
 }
+ArchiveReadResult read_ok(u64 at) on cpu {
+    return ArchiveReadResult(0,at,ArchiveRange(0u64,0u64));
+}
+ArchiveReadResult read_err(u32 error,u64 at) on cpu {
+    return ArchiveReadResult(error,at,ArchiveRange(0u64,0u64));
+}
+ArchiveReadResult read_invalid_utf8(ArchiveRange name) on cpu {
+    return ArchiveReadResult(11,name.start,name);
+}
+bool valid_archive_utf8(address bytes,ArchiveRange range) on cpu {
+    u64 i=0u64;
+    while(i<range.length){
+        u32 b0=read_byte(bytes,range.start+i);
+        if(b0<128){
+            i+=1u64;
+        }else if(b0>=194&&b0<=223){
+            if(i+1u64>=range.length){return false;}
+            u32 b1=read_byte(bytes,range.start+i+1u64);
+            if((b1&192)!=128){return false;}
+            i+=2u64;
+        }else if(b0>=224&&b0<=239){
+            if(i+2u64>=range.length){return false;}
+            u32 b1=read_byte(bytes,range.start+i+1u64);
+            u32 b2=read_byte(bytes,range.start+i+2u64);
+            if((b1&192)!=128||(b2&192)!=128){return false;}
+            if(b0==224&&b1<160){return false;}
+            if(b0==237&&b1>=160){return false;}
+            i+=3u64;
+        }else if(b0>=240&&b0<=244){
+            if(i+3u64>=range.length){return false;}
+            u32 b1=read_byte(bytes,range.start+i+1u64);
+            u32 b2=read_byte(bytes,range.start+i+2u64);
+            u32 b3=read_byte(bytes,range.start+i+3u64);
+            if((b1&192)!=128||(b2&192)!=128||(b3&192)!=128){return false;}
+            if(b0==240&&b1<144){return false;}
+            if(b0==244&&b1>=144){return false;}
+            i+=4u64;
+        }else{
+            return false;
+        }
+    }
+    return true;
+}
 ArchiveReadResult read_terminated(address bytes,ArchiveRange region,u64 offset) on cpu {
-    if(offset>region.length){return ArchiveReadResult(7,region.start);}
+    if(offset>region.length){return read_err(7,region.start);}
     u64 at=offset;
-    while(at<region.length){if(read_byte(bytes,region.start+at)==0){return ArchiveReadResult(0,region.start+at);}at+=1u64;}
-    return ArchiveReadResult(8,region.start+offset);
+    while(at<region.length){if(read_byte(bytes,region.start+at)==0){return read_ok(region.start+at);}at+=1u64;}
+    return read_err(8,region.start+offset);
 }
 // The directory header and both row arrays share one allocation. Symbol names
 // borrow the caller's immutable archive until the directory is destroyed.
@@ -409,20 +452,18 @@ struct ArchiveReadLayout {
     ArchiveReadResult result;
 };
 
-ArchiveReadResult read_entries(address bytes,u64 length,ArchiveReadLayout layout,address library,
-    address name_context,cfn<u32,address,ArchiveRange> validate,
-    address member_context,cfn<void,address,ArchiveRange,ArchiveRange> emit) on cpu requires nonzero(validate) {
+ArchiveReadResult read_entries(address bytes,u64 length,ArchiveReadLayout layout,address library,address list) on cpu {
     address symbols=address_bits(library)==0u64 ? library : directory_symbols(library);
     u64 at=layout.indices+u64(layout.symbol_entries)*2u64;
     for(i in 0..layout.symbol_entries){
         u64 index_at=layout.indices+u64(i)*2u64;
         u32 index=read_byte(bytes,index_at)|read_byte(bytes,index_at+1u64)<<8;
-        if(index==0){return ArchiveReadResult(5,index_at);}
-        if(index>layout.offset_count){return ArchiveReadResult(6,index_at);}
+        if(index==0){return read_err(5,index_at);}
+        if(index>layout.offset_count){return read_err(6,index_at);}
         ArchiveReadResult name_end=read_terminated(bytes,layout.directory,at-layout.directory.start);
         if(name_end.error!=0){return name_end;}
         ArchiveRange name=ArchiveRange(at,name_end.at-at);
-        if(validate(name_context,name)==0){return ArchiveReadResult(11,at);}
+        if(!valid_archive_utf8(bytes,name)){return read_invalid_utf8(name);}
         if(address_bits(symbols)!=0u64){
             u32 offset=read_word(bytes,layout.offsets+u64(index-1)*4u64);
             symbol_put(symbols,u64(i),ArchiveSymbol(unsafe_address(address_bits(bytes)+at),name.length,u64(offset)+MEMBER_HEADER_BYTES));
@@ -438,30 +479,31 @@ ArchiveReadResult read_entries(address bytes,u64 length,ArchiveReadLayout layout
             ArchiveRange name=item.name;
             if(name.length!=0u64&&read_byte(bytes,name.start)==47){
                 ArchiveReadNumber index=read_decimal(bytes,ArchiveRange(name.start+1u64,name.length-1u64));
-                if(!index.valid){return ArchiveReadResult(3,name.start+1u64);}
+                if(!index.valid){return read_err(3,name.start+1u64);}
                 ArchiveReadResult name_end=read_terminated(bytes,layout.names,index.value);
                 if(name_end.error!=0){return name_end;}
                 name=ArchiveRange(layout.names.start+index.value,name_end.at-layout.names.start-index.value);
             }else{
-                if(name.length==0u64||read_byte(bytes,name.start+name.length-1u64)!=47){return ArchiveReadResult(9,name.start);}
+                if(name.length==0u64||read_byte(bytes,name.start+name.length-1u64)!=47){return read_err(9,name.start);}
                 name=ArchiveRange(name.start,name.length-1u64);
             }
-            if(validate(name_context,name)==0){return ArchiveReadResult(11,name.start);}
-            if(emit!=cfn<void,address,ArchiveRange,ArchiveRange>()){
-                emit(member_context,name,item.body);
-            }else{
+            if(!valid_archive_utf8(bytes,name)){return read_invalid_utf8(name);}
+            if(address_bits(list)!=0u64){
+                unsafe_position<ArchiveReadMember>(unsafe_address(address_bits(list)+member_index*size_of<ArchiveReadMember>()))=
+                    ArchiveReadMember(name,item.body);
+            }else if(address_bits(library)!=0u64){
                 directory_member_put(library,member_index,LibraryMember(ArchiveReadMember(name,item.body),0));
-                member_index+=1u64;
             }
+            member_index+=1u64;
         }
         at=item.next;
     }
-    return ArchiveReadResult(0,0u64);
+    return read_ok(0u64);
 }
 
 ArchiveReadLayout invalid_read(u32 error,u64 at) on cpu {
     ArchiveRange empty=ArchiveRange(0u64,0u64);
-    return ArchiveReadLayout(empty,empty,0u64,0u64,0u64,0,0,ArchiveReadResult(error,at));
+    return ArchiveReadLayout(empty,empty,0u64,0u64,0u64,0,0,read_err(error,at));
 }
 ArchiveReadLayout inspect(address bytes,u64 length) on cpu {
     if(length<8u64){return invalid_read(1,0u64);}
@@ -490,26 +532,34 @@ ArchiveReadLayout inspect(address bytes,u64 length) on cpu {
     u64 indices=at+4u64;
     if(u64(symbol_entries)>(end-indices)/2u64){return invalid_read(1,indices);}
     return ArchiveReadLayout(directory,names,member_count,offsets,indices,offset_count,
-        symbol_entries,ArchiveReadResult(0,0u64));
+        symbol_entries,read_ok(0u64));
 }
 
-extern "C" ArchiveReadResult visit_members(address bytes,u64 length,address name_context,
-    cfn<u32,address,ArchiveRange> validate,address member_context,
-    cfn<void,address,ArchiveRange,ArchiveRange> emit) on cpu requires nonzero(validate) requires nonzero(emit) {
+extern "C" ArchiveMemberList list_members(address bytes,u64 length) on cpu {
     ArchiveReadLayout layout=inspect(bytes,length);
-    if(layout.result.error!=0){return layout.result;}
-    return read_entries(bytes,length,layout,unsafe_address(0u64),name_context,validate,member_context,emit);
+    if(layout.result.error!=0){return ArchiveMemberList(address(),0u64,layout.result);}
+    address list=layout.member_count==0u64 ? address() : malloc(layout.member_count*size_of<ArchiveReadMember>());
+    if(layout.member_count!=0u64 && list==address()){return ArchiveMemberList(address(),0u64,read_err(12,0u64));}
+    ArchiveReadResult result=read_entries(bytes,length,layout,address(),list);
+    if(result.error!=0){
+        if(list!=address()){free(list);}
+        return ArchiveMemberList(address(),0u64,result);
+    }
+    return ArchiveMemberList(list,layout.member_count,result);
 }
 
-ArchiveLoad load_embedded_object(ReadBytes input,address context,cfn<u32,address,ArchiveRange> validate) on cpu
-    requires nonzero(validate) {
+extern "C" void release_member_list(address members) on cpu {
+    if(members!=address()){free(members);}
+}
+
+ArchiveLoad load_embedded_object(ReadBytes input) on cpu {
     let section_headers=blink.windows.coff::headers(input);
-    if(section_headers.error!=0){return ArchiveLoad(address(),ArchiveReadResult(2,0u64));}
+    if(section_headers.error!=0){return ArchiveLoad(address(),read_err(2,0u64));}
     let table=blink.windows.coff::symbols(input);
-    if(table.error!=0){return ArchiveLoad(address(),ArchiveReadResult(2,table.offset));}
+    if(table.error!=0){return ArchiveLoad(address(),read_err(2,table.offset));}
     let symbol_offset=directory_member_offset(1u64);
     let library=malloc(symbol_offset+table.count*size_of<ArchiveSymbol>());
-    if(library==address()){return ArchiveLoad(address(),ArchiveReadResult(12,0u64));}
+    if(library==address()){return ArchiveLoad(address(),read_err(12,0u64));}
     unsafe_position<LibraryDirectory>(library)=LibraryDirectory(1u64,0u64,symbol_offset);
     let names=directory_symbols(library);
     ArchiveRange member_name=ArchiveRange(0u64,0u64);
@@ -519,14 +569,14 @@ ArchiveLoad load_embedded_object(ReadBytes input,address context,cfn<u32,address
         let position=blink.windows.coff::symbol(input,table,index);
         if(position.error!=0){
             library_destroy(library);
-            return ArchiveLoad(address(),ArchiveReadResult(2,table.offset+index*18u64));
+            return ArchiveLoad(address(),read_err(2,table.offset+index*18u64));
         }
         if(position.storage==2u64&&position.section>0){
             let start=address_bits(position.name.bytes)-address_bits(input.bytes);
             let name=ArchiveRange(start,position.name.length);
-            if(validate(context,name)==0){
+            if(!valid_archive_utf8(input.bytes,name)){
                 library_destroy(library);
-                return ArchiveLoad(address(),ArchiveReadResult(11,start));
+                return ArchiveLoad(address(),read_invalid_utf8(name));
             }
             if(count==0u64){member_name=name;}
             symbol_put(names,count,ArchiveSymbol(position.name.bytes,position.name.length,0u64));
@@ -536,21 +586,19 @@ ArchiveLoad load_embedded_object(ReadBytes input,address context,cfn<u32,address
     }
     directory_member_put(library,0u64,LibraryMember(ArchiveReadMember(member_name,ArchiveRange(0u64,input.length)),0));
     unsafe_position<LibraryDirectory>(library).symbol_count=order_directory_symbols(names,count);
-    return ArchiveLoad(library,ArchiveReadResult(0,0u64));
+    return ArchiveLoad(library,read_ok(0u64));
 }
 
-extern "C" ArchiveLoad load(address bytes,u64 length,bool external_archive,address context,
-    cfn<u32,address,ArchiveRange> validate) on cpu requires nonzero(validate) {
-    if(!external_archive){return load_embedded_object(ReadBytes(bytes,length),context,validate);}
+extern "C" ArchiveLoad load(address bytes,u64 length,bool external_archive) on cpu {
+    if(!external_archive){return load_embedded_object(ReadBytes(bytes,length));}
     address empty=unsafe_address(0u64);
     ArchiveReadLayout layout=inspect(bytes,length);
     if(layout.result.error!=0){return ArchiveLoad(empty,layout.result);}
     u64 symbol_offset=directory_member_offset(layout.member_count);
     address library=malloc(symbol_offset+u64(layout.symbol_entries)*size_of<ArchiveSymbol>());
-    if(library==empty){return ArchiveLoad(empty,ArchiveReadResult(12,0u64));}
+    if(library==empty){return ArchiveLoad(empty,read_err(12,0u64));}
     unsafe_position<LibraryDirectory>(library)=LibraryDirectory(layout.member_count,0u64,symbol_offset);
-    ArchiveReadResult result=read_entries(bytes,length,layout,library,context,validate,empty,
-        cfn<void,address,ArchiveRange,ArchiveRange>());
+    ArchiveReadResult result=read_entries(bytes,length,layout,library,empty);
     if(result.error!=0){
         library_destroy(library);
         return ArchiveLoad(empty,result);
