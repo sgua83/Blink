@@ -2,7 +2,7 @@
 //! Original Rust objects and libraries supply typed fields directly to B-owned selection rows.
 use super::{EntryPlan, EntryProduct, Inputs, LibraryBinding, Result, Roots, Selected, Selection, Source, resource_object};
 use crate::{native::ModuleName, object::{self, Object, Kind, Target, Library, ReadSection}};
-use super::{ImportBytes as Bytes, ResourceLocal as LocalView, ResourceRuntime as RuntimeView};
+use super::{ImportBytes as Bytes, ResourceLocal as LocalView, ResourceModule, ResourceRuntime as RuntimeView};
 use std::{ffi::c_void, marker::PhantomData};
 #[derive(Clone,Copy)]#[repr(C)]
 struct ObjectView {
@@ -62,8 +62,7 @@ impl<'a> RootBinding<'a> {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.entry_contracts::bind_wire_root_contracts"]
-    fn bind_wire_roots<'a>(names: *const ModuleName<'a>, count: u64, input: Bytes,
-        valid_text: unsafe extern "C" fn(Bytes) -> u32) -> WireRootBinding<'a>;
+    fn bind_wire_roots<'a>(names: *const ModuleName<'a>, count: u64, input: Bytes) -> WireRootBinding<'a>;
     #[link_name = "bootstrap.native_select::bind_root_contracts"]
     fn bind_native_roots<'a>(names: *const ModuleName<'a>, count: u64, context: *const c_void,
         lookup: unsafe extern "C" fn(*const c_void, Bytes) -> Bytes) -> RootBinding<'a>;
@@ -91,13 +90,8 @@ where
     binding.into_roots()
 }
 
-unsafe extern "C" fn valid_contract_name(bytes: Bytes) -> u32 {
-    let bytes = unsafe { std::slice::from_raw_parts(bytes.bytes, bytes.length as usize) };
-    u32::from(std::str::from_utf8(bytes).is_ok())
-}
-
 pub(super) fn bind_wire_root_contracts<'a>(names: &[ModuleName<'a>], contracts: &'a [u8]) -> Result<RootBindings<'a>> {
-    let result = unsafe { bind_wire_roots(names.as_ptr(), names.len() as u64, borrowed(contracts), valid_contract_name) };
+    let result = unsafe { bind_wire_roots(names.as_ptr(), names.len() as u64, borrowed(contracts)) };
     match result.status {
         WireRootStatus::Ready => Ok(result.binding.into_roots()?),
         WireRootStatus::Overflow => Err("模块接口长度溢出".into()),
@@ -445,11 +439,14 @@ unsafe extern "C" fn binding<Payload: ReadSection>(
         unsafe { std::slice::from_raw_parts(request.locals, request.local_count as usize) }
     };
     // B activates archives from live sections. Borrow those sources in their original order.
-    let result = resource_object(
-        context.sources.len(),
-        |index| (unsafe { (*view.objects.add(index)).active_archive != 0 }).then(|| context.sources[index].archive().unwrap()),
-        request.types, request.programs, runtime, locals,
-    ).map(|code| code.map(Payload::from_generated));
+    let modules: Vec<ResourceModule> = context.sources.iter().enumerate().filter_map(|(index, source)| {
+        (unsafe { (*view.objects.add(index)).active_archive != 0 })
+            .then(|| source.archive().unwrap().resources.as_ref())
+            .flatten()
+            .map(ResourceModule::borrow)
+    }).collect();
+    let result = resource_object(&modules, request.types, request.programs, runtime, locals)
+        .map(|code| code.map(Payload::from_generated));
     context.append_result(result)
 }
 pub(super) fn entry<'a, Payload: ReadSection>(

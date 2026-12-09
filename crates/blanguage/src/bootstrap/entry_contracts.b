@@ -32,8 +32,42 @@ extern "C" BindingBytes lookup_entry_wire(address tree,BindingBytes name) on cpu
     return unsafe_position<EntryContract>(place.entry).payload;
 }
 
-WireRootBinding read_entry_contracts(address names,u64 count,Bytes input,address tree,
-    cfn<u32,BindingBytes> valid_text) on cpu requires nonzero(valid_text) {
+bool valid_utf8(BindingBytes text) on cpu {
+    u64 i = 0u64;
+    while (i < text.length) {
+        u8 b0 = unsafe_position<u8>(unsafe_address(address_bits(text.bytes) + i));
+        if (b0 < u8(128)) {
+            i += 1u64;
+        } else if (b0 >= u8(194) && b0 <= u8(223)) {
+            if (i + 1u64 >= text.length) { return false; }
+            u8 b1 = unsafe_position<u8>(unsafe_address(address_bits(text.bytes) + i + 1u64));
+            if ((b1 & u8(192)) != u8(128)) { return false; }
+            i += 2u64;
+        } else if (b0 >= u8(224) && b0 <= u8(239)) {
+            if (i + 2u64 >= text.length) { return false; }
+            u8 b1 = unsafe_position<u8>(unsafe_address(address_bits(text.bytes) + i + 1u64));
+            u8 b2 = unsafe_position<u8>(unsafe_address(address_bits(text.bytes) + i + 2u64));
+            if ((b1 & u8(192)) != u8(128) || (b2 & u8(192)) != u8(128)) { return false; }
+            if (b0 == u8(224) && b1 < u8(160)) { return false; }
+            if (b0 == u8(237) && b1 >= u8(160)) { return false; }
+            i += 3u64;
+        } else if (b0 >= u8(240) && b0 <= u8(244)) {
+            if (i + 3u64 >= text.length) { return false; }
+            u8 b1 = unsafe_position<u8>(unsafe_address(address_bits(text.bytes) + i + 1u64));
+            u8 b2 = unsafe_position<u8>(unsafe_address(address_bits(text.bytes) + i + 2u64));
+            u8 b3 = unsafe_position<u8>(unsafe_address(address_bits(text.bytes) + i + 3u64));
+            if ((b1 & u8(192)) != u8(128) || (b2 & u8(192)) != u8(128) || (b3 & u8(192)) != u8(128)) { return false; }
+            if (b0 == u8(240) && b1 < u8(144)) { return false; }
+            if (b0 == u8(244) && b1 >= u8(144)) { return false; }
+            i += 4u64;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+WireRootBinding read_entry_contracts(address names,u64 count,Bytes input,address tree) on cpu {
     u64 position=0u64;
     let entries=fixed_value(input,position,8);
     if(entries.status!=ReadStatus::Success){return wire_error(WireRootStatus::Truncated,empty_bytes());}
@@ -43,7 +77,7 @@ WireRootBinding read_entry_contracts(address names,u64 count,Bytes input,address
         if(key.status==ReadStatus::Overflow){return wire_error(WireRootStatus::Overflow,empty_bytes());}
         if(key.status!=ReadStatus::Success){return wire_error(WireRootStatus::Truncated,empty_bytes());}
         let name=BindingBytes(key.value.data,key.value.count);
-        if(valid_text(name)==0){return wire_error(WireRootStatus::InvalidName,name);}
+        if(!valid_utf8(name)){return wire_error(WireRootStatus::InvalidName,name);}
         let contract=counted_bytes(input,position);
         if(contract.status!=ReadStatus::Success){return wire_error(WireRootStatus::Truncated,empty_bytes());}
         let place=ordered_tree_seek(tree,size_of<EntryRow>(),address_of(name),c_function(compare_entry_name));
@@ -57,10 +91,9 @@ WireRootBinding read_entry_contracts(address names,u64 count,Bytes input,address
     return WireRootBinding(roots,empty_bytes(),WireRootStatus::Ready);
 }
 
-extern "C" WireRootBinding bind_wire_root_contracts(address names,u64 count,BindingBytes input,
-    cfn<u32,BindingBytes> valid_text) on cpu requires nonzero(valid_text) {
+extern "C" WireRootBinding bind_wire_root_contracts(address names,u64 count,BindingBytes input) on cpu {
     OrderedTree tree=OrderedTree(address(),0u64,0u64,0u64);
-    let bound=read_entry_contracts(names,count,Bytes(input.bytes,input.length),address_of(tree),valid_text);
+    let bound=read_entry_contracts(names,count,Bytes(input.bytes,input.length),address_of(tree));
     fact_tree_clear(address_of(tree));
     return bound;
 }

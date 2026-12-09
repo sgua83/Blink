@@ -11,5 +11,4 @@ struct WireRootBinding {
 };
 
 // The returned roots borrow the compiled contract bytes and the original image names.
-extern "C" WireRootBinding bind_wire_root_contracts(address names,u64 count,BindingBytes input,
-    cfn<u32,BindingBytes> valid_text) on cpu requires nonzero(valid_text);
+extern "C" WireRootBinding bind_wire_root_contracts(address names,u64 count,BindingBytes input) on cpu;

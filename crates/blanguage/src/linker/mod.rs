@@ -846,7 +846,16 @@ impl ImportBytes {
 }
 
 #[repr(C)]
-struct ResourceModule { prefix: ImportBytes, abi: ImportBytes, types: u64, programs: u64 }
+pub(super) struct ResourceModule { prefix: ImportBytes, abi: ImportBytes, types: u64, programs: u64 }
+
+impl ResourceModule {
+    pub(super) fn borrow(row: &crate::object::ResourceBinding) -> Self {
+        Self {
+            prefix: ImportBytes::new(&row.prefix), abi: ImportBytes::borrow(&row.abi),
+            types: row.types.into(), programs: row.programs.into(),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -861,13 +870,7 @@ struct ResourceRow { module: ResourceModule, present: u64 }
 impl ResourceRow {
     fn borrow(archive: Option<&Archive>) -> Self {
         match archive.and_then(|archive| archive.resources.as_ref()) {
-            Some(row) => Self {
-                module: ResourceModule {
-                    prefix: ImportBytes::new(&row.prefix), abi: ImportBytes::borrow(&row.abi),
-                    types: row.types.into(), programs: row.programs.into(),
-                },
-                present: 1,
-            },
+            Some(row) => Self { module: ResourceModule::borrow(row), present: 1 },
             None => Self {
                 module: ResourceModule {
                     prefix: ImportBytes::new(""), abi: ImportBytes::new(""), types: 0, programs: 0,
@@ -876,13 +879,6 @@ impl ResourceRow {
             },
         }
     }
-}
-
-#[repr(C)]
-struct ResourceFeed {
-    context: *const c_void,
-    count: usize,
-    row: unsafe extern "C" fn(*const c_void, usize) -> ResourceRow,
 }
 
 #[repr(C)]
@@ -915,104 +911,81 @@ impl ResourceIssue {
 }
 
 #[repr(C)]
-struct ResourceName { prefix: ImportBytes, suffix: ImportBytes }
-
-impl ResourceName {
-    unsafe fn owned(&self) -> String {
-        let prefix = unsafe { self.prefix.text() };
-        let suffix = unsafe { self.suffix.text() };
-        let mut name = String::with_capacity(prefix.len() + suffix.len());
-        name.push_str(prefix);
-        name.push_str(suffix);
-        name
-    }
-}
-
+struct GeneratedResourceSection { name: ImportBytes, bytes: *const u8, byte_length: u64, flags: u64 }
 #[repr(C)]
-struct ResourceHost {
-    context: *mut c_void,
-    section: unsafe extern "C" fn(*mut c_void, ImportBytes, usize, u32) -> *mut u8,
-    definition: unsafe extern "C" fn(*mut c_void, ResourceName, usize, u32, bool),
-    relocation: unsafe extern "C" fn(*mut c_void, ResourceName, ImportBytes, usize, usize, u16),
+struct GeneratedResourceDefinition { name: ImportBytes, section: u64, value: u32, function: u32 }
+#[repr(C)]
+struct GeneratedResourceRelocation { name: ImportBytes, library: ImportBytes, section: u64, offset: u64, kind: u64 }
+#[repr(C)]
+struct GeneratedResourceObject {
+    issue: ResourceIssue, storage: *mut c_void,
+    sections: *const GeneratedResourceSection, section_count: u64,
+    definitions: *const GeneratedResourceDefinition, definition_count: u64,
+    relocations: *const GeneratedResourceRelocation, relocation_count: u64,
+}
+impl Drop for GeneratedResourceObject {
+    fn drop(&mut self) { unsafe { release_generated_object(self.storage); } }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.native_resources::generate_object"]
-    fn generate_resource_object(feed: ResourceFeed, root: ResourceRoot, host: ResourceHost) -> ResourceIssue;
+    fn generate_resource_object(modules: *const ResourceModule, count: u64, root: ResourceRoot) -> GeneratedResourceObject;
+    #[link_name = "bootstrap.native_resources::release_generated_object"]
+    fn release_generated_object(storage: *mut c_void);
 }
 
-unsafe extern "C" fn resource_row<'archive, F>(context: *const c_void, index: usize) -> ResourceRow
-where
-    F: Fn(usize) -> Option<&'archive Archive>,
-{
-    let archive = unsafe { &*context.cast::<F>() };
-    ResourceRow::borrow(archive(index))
-}
-
-unsafe extern "C" fn resource_section(context: *mut c_void, name: ImportBytes, size: usize, flags: u32) -> *mut u8 {
-    let output = unsafe { &mut *context.cast::<Object>() };
-    let mut bytes = vec![0; size];
-    let destination = bytes.as_mut_ptr();
-    output.sections.push(Section::initialized(Section {
-        name: unsafe { name.text() }.to_owned(), bytes, flags, associated: Vec::new(),
-        #[cfg(feature = "compiler")]
-        layout: None,
-        relocations: Vec::new(),
-    }));
-    destination
-}
-
-unsafe extern "C" fn resource_definition(
-    context: *mut c_void, name: ResourceName, section: usize, value: u32, function: bool,
-) {
-    let output = unsafe { &mut *context.cast::<Object>() };
-    output.symbols.push(Symbol {
-        definition: Definition { name: unsafe { name.owned() }, section, value, function },
-        contract: Vec::new(),
-    });
-}
-
-unsafe extern "C" fn resource_relocation(
-    context: *mut c_void, name: ResourceName, library: ImportBytes, section: usize, offset: usize, kind: u16,
-) {
-    let output = unsafe { &mut *context.cast::<Object>() };
-    let name = unsafe { name.owned() };
-    let target = if library.length == 0 {
-        output.imports.entry(name.clone()).or_default();
-        Target::Symbol(name)
-    } else {
-        Target::Import(crate::object::Import { dll: unsafe { library.text() }.to_owned(), name })
-    };
-    output.sections[section].relocations.push(Relocation { offset, kind, target });
-}
-
-fn resource_object<'archive, F>(
-    count: usize, archive: F, types: u64, programs: u64,
+fn resource_object(
+    modules: &[ResourceModule], types: u64, programs: u64,
     runtime: &[ResourceRuntime], locals: &[ResourceLocal],
-) -> Result<Option<Object>>
-where
-    F: Fn(usize) -> Option<&'archive Archive>,
-{
-    let feed = ResourceFeed { context: std::ptr::from_ref(&archive).cast(), count, row: resource_row::<F> };
+) -> Result<Option<Object>> {
     let root = ResourceRoot {
         locals: locals.as_ptr(), local_count: locals.len(), runtime: runtime.as_ptr(), runtime_count: runtime.len(),
         abi: ImportBytes::borrow(crate::resource::ABI), runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
         types, programs,
     };
-    let mut output = Object {
-        name: String::new(),
+    let generated = unsafe { generate_resource_object(modules.as_ptr(), modules.len() as u64, root) };
+    generated.issue.result()?;
+    if generated.section_count == 0 { return Ok(None); }
+    let sec_rows = unsafe { std::slice::from_raw_parts(generated.sections, generated.section_count as usize) };
+    let mut sections: Vec<_> = sec_rows.iter().map(|row| Section::initialized(Section {
+        name: unsafe { row.name.text() }.to_owned(),
+        bytes: unsafe { std::slice::from_raw_parts(row.bytes, row.byte_length as usize) }.to_vec(),
+        flags: row.flags as u32, associated: Vec::new(),
+        #[cfg(feature = "compiler")]
+        layout: None,
+        relocations: Vec::new(),
+    })).collect();
+    let def_rows = if generated.definition_count == 0 { &[] } else {
+        unsafe { std::slice::from_raw_parts(generated.definitions, generated.definition_count as usize) }
+    };
+    let symbols = def_rows.iter().map(|row| Symbol {
+        definition: Definition {
+            name: unsafe { row.name.text() }.to_owned(), section: row.section as usize,
+            value: row.value, function: row.function != 0,
+        },
+        contract: Vec::new(),
+    }).collect();
+    let mut imports = BTreeMap::new();
+    let rel_rows = if generated.relocation_count == 0 { &[] } else {
+        unsafe { std::slice::from_raw_parts(generated.relocations, generated.relocation_count as usize) }
+    };
+    for row in rel_rows {
+        let name = unsafe { row.name.text() }.to_owned();
+        let target = if row.library.length == 0 {
+            imports.entry(name.clone()).or_default();
+            Target::Symbol(name)
+        } else {
+            Target::Import(crate::object::Import { dll: unsafe { row.library.text() }.to_owned(), name })
+        };
+        sections[row.section as usize].relocations.push(Relocation {
+            offset: row.offset as usize, kind: row.kind as u16, target,
+        });
+    }
+    Ok(Some(Object {
+        name: "@blink.resources@".into(),
         kind: Kind::Module { interface: "".into(), requirements: Default::default(), stack_bytes: 0 },
-        sections: Vec::new(), symbols: Vec::new(), imports: BTreeMap::new(), archive: None, stack: Vec::new(),
-    };
-    let host = ResourceHost {
-        context: std::ptr::from_mut(&mut output).cast(), section: resource_section,
-        definition: resource_definition, relocation: resource_relocation,
-    };
-    let result = unsafe { generate_resource_object(feed, root, host) };
-    result.result()?;
-    if output.sections.is_empty() { return Ok(None); }
-    output.name = "@blink.resources@".into();
-    Ok(Some(output))
+        sections, symbols, imports, archive: None, stack: Vec::new(),
+    }))
 }
 
 #[doc(hidden)]

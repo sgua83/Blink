@@ -248,18 +248,128 @@ ResourceIssue resource_issue(ResourceInput input,ResourceStatus status) on cpu {
     return ResourceIssue(status.error,prefix);
 }
 
-extern "C" ResourceIssue generate_object(ResourceFeed feed,ResourceRoot root,ResourceHost host) on cpu
-    requires nonzero(feed.row)
-    requires nonzero(host.section) requires nonzero(host.definition) requires nonzero(host.relocation) {
-    let rows=collect_modules(feed);
-    ResourceIssue issue=ResourceIssue(0u64,BindingBytes(address(),0u64));
-    if(rows.count!=0u64){
-        let input=ResourceInput(rows.rows,rows.count,root.locals,root.local_count,root.runtime,root.runtime_count,
-            root.abi,root.runtime_library,1u64,root.types,root.programs);
-        issue=resource_issue(input,generate(input,host));
+struct GeneratedBuilder {
+    address sections;
+    address definitions;
+    address relocations;
+    address data;
+    address names;
+    u64 section_count;
+    u64 definition_count;
+    u64 relocation_count;
+    u64 data_written;
+    u64 name_written;
+};
+
+BindingBytes generated_name(address owner, ResourceName name) on cpu {
+    let output = advance(unsafe_position<GeneratedBuilder>(owner).names,
+        unsafe_position<GeneratedBuilder>(owner).name_written);
+    u64 length = name.prefix.length + name.suffix.length;
+    if (name.prefix.length != 0u64) {
+        RtlMoveMemory(output, name.prefix.bytes, name.prefix.length);
     }
-    free(rows.rows);
-    return issue;
+    if (name.suffix.length != 0u64) {
+        RtlMoveMemory(advance(output, name.prefix.length), name.suffix.bytes, name.suffix.length);
+    }
+    unsafe_position<GeneratedBuilder>(owner).name_written += length;
+    return BindingBytes(output, length);
+}
+
+extern "C" address generated_section(address owner, BindingBytes name, u64 bytes, u32 flags) on cpu {
+    let index = unsafe_position<GeneratedBuilder>(owner).section_count;
+    let payload = advance(unsafe_position<GeneratedBuilder>(owner).data,
+        unsafe_position<GeneratedBuilder>(owner).data_written);
+    unsafe_position<GeneratedBuilder>(owner).data_written += bytes;
+    let stored = generated_name(owner, ResourceName(name, BindingBytes(address(), 0u64)));
+    let sections = unsafe_position<GeneratedBuilder>(owner).sections;
+    unsafe_position<GeneratedResourceSection>(advance(sections, index * size_of<GeneratedResourceSection>())) =
+        GeneratedResourceSection(stored, payload, bytes, u64(flags));
+    unsafe_position<GeneratedBuilder>(owner).section_count += 1u64;
+    return payload;
+}
+
+extern "C" void generated_definition(address owner, ResourceName name, u64 section, u32 value, bool function) on cpu {
+    let index = unsafe_position<GeneratedBuilder>(owner).definition_count;
+    let stored = generated_name(owner, name);
+    let defs = unsafe_position<GeneratedBuilder>(owner).definitions;
+    unsafe_position<GeneratedResourceDefinition>(advance(defs, index * size_of<GeneratedResourceDefinition>())) =
+        GeneratedResourceDefinition(stored, section, value, function ? 1 : 0);
+    unsafe_position<GeneratedBuilder>(owner).definition_count += 1u64;
+}
+
+extern "C" void generated_relocation(address owner, ResourceName name, BindingBytes library,
+    u64 section, u64 offset, u16 kind) on cpu {
+    let index = unsafe_position<GeneratedBuilder>(owner).relocation_count;
+    let stored = generated_name(owner, name);
+    let rels = unsafe_position<GeneratedBuilder>(owner).relocations;
+    unsafe_position<GeneratedResourceRelocation>(advance(rels, index * size_of<GeneratedResourceRelocation>())) =
+        GeneratedResourceRelocation(stored, library, section, offset, u64(kind));
+    unsafe_position<GeneratedBuilder>(owner).relocation_count += 1u64;
+}
+
+GeneratedResourceObject empty_generated(ResourceIssue issue) on cpu {
+    return GeneratedResourceObject(issue, address(), address(), 0u64, address(), 0u64, address(), 0u64);
+}
+
+extern "C" GeneratedResourceObject generate_object(address modules, u64 module_count, ResourceRoot root) on cpu {
+    ResourceIssue ok = ResourceIssue(0u64, BindingBytes(address(), 0u64));
+    if (module_count == 0u64) { return empty_generated(ok); }
+    let input = ResourceInput(modules, module_count, root.locals, root.local_count, root.runtime, root.runtime_count,
+        root.abi, root.runtime_library, 1u64, root.types, root.programs);
+    u64 module_fields = 8u64 + 8u64 * input.module_count;
+    ResourceLayout planned = layout(input, module_fields);
+    if (planned.status.error != 0u64) { return empty_generated(resource_issue(input, planned.status)); }
+
+    u64 sec_cap = planned.text != 0u64 ? 2u64 : 1u64;
+    u64 name_bytes = 6u64 + 20u64 + 24u64;
+    u64 i = 0u64;
+    while (i < input.module_count) {
+        name_bytes += module_at(input, i).prefix.length * 3u64 + 10u64 + 10u64 + 13u64;
+        i += 1u64;
+    }
+    i = 0u64;
+    while (i < input.local_count) {
+        let local_row = local_at(input, i);
+        name_bytes += local_row.slot.length + local_row.name.length;
+        i += 1u64;
+    }
+    if (planned.text != 0u64) { name_bytes += 5u64; }
+    u64 used_runtime = 0u64;
+    i = 0u64;
+    while (i < input.runtime_count) {
+        let rt_row = runtime_at(input, i);
+        if (rt_row.used != 0u64) {
+            used_runtime += 1u64;
+            name_bytes += rt_row.name.length * 2u64;
+        }
+        i += 1u64;
+    }
+    u64 def_cap = 2u64 + 2u64 * input.module_count + input.local_count + used_runtime;
+    u64 rel_cap = input.module_count + input.local_count + used_runtime;
+    u64 defs_off = sec_cap * size_of<GeneratedResourceSection>();
+    u64 rels_off = defs_off + def_cap * size_of<GeneratedResourceDefinition>();
+    u64 data_off = rels_off + rel_cap * size_of<GeneratedResourceRelocation>();
+    u64 names_off = data_off + planned.data + planned.text;
+    address storage = calloc(1u64, names_off + name_bytes);
+    if (storage == address()) { abort(); }
+
+    GeneratedBuilder builder = GeneratedBuilder(
+        storage, advance(storage, defs_off), advance(storage, rels_off),
+        advance(storage, data_off), advance(storage, names_off),
+        0u64, 0u64, 0u64, 0u64, 0u64);
+    let host = ResourceHost(address_of(builder), c_function(generated_section),
+        c_function(generated_definition), c_function(generated_relocation));
+    ResourceStatus status = generate(input, host);
+    if (status.error != 0u64) {
+        free(storage);
+        return empty_generated(resource_issue(input, status));
+    }
+    return GeneratedResourceObject(ok, storage, builder.sections, builder.section_count,
+        builder.definitions, builder.definition_count, builder.relocations, builder.relocation_count);
+}
+
+extern "C" void release_generated_object(address storage) on cpu {
+    if (storage != address()) { free(storage); }
 }
 
 struct CoffResources {
