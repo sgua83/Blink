@@ -102,6 +102,10 @@
           "object": "blink_compiler_contract_apply.obj"
         },
         {
+          "source": "bootstrap/condition_slot_fields.b",
+          "object": "blink_compiler_condition_slot_fields.obj"
+        },
+        {
           "source": "bootstrap/condition_slots.b",
           "object": "blink_compiler_condition_slots.obj"
         },
@@ -335,6 +339,12 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/bootstrap/contract_apply.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/condition_slot_fields.h",
       "requires": []
     },
     {

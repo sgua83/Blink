@@ -69,6 +69,10 @@
           "object": "blink_compiler_condition_topology.obj"
         },
         {
+          "source": "bootstrap/condition_required_step.b",
+          "object": "blink_compiler_condition_required_step.obj"
+        },
+        {
           "source": "bootstrap/condition_required_evaluate.b",
           "object": "blink_compiler_condition_required_evaluate.obj"
         },
@@ -241,6 +245,12 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/bootstrap/condition_topology.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/condition_required_step.h",
       "requires": []
     },
     {

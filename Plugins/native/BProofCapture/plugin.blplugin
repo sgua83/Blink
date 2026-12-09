@@ -50,6 +50,10 @@
       ],
       "inputs": [
         {
+          "source": "bootstrap/sparse_proof_columns.b",
+          "object": "blink_compiler_sparse_proof_columns.obj"
+        },
+        {
           "source": "bootstrap/branch_refinement.b",
           "object": "blink_compiler_branch_refinement.obj"
         },
@@ -79,6 +83,17 @@
       "input": {
         "archive": "Binaries/windows-x64/BProofCapture.lib"
       }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/sparse_proof_columns.h",
+      "requires": [
+        {
+          "name": "BProof",
+          "version": "1.0"
+        }
+      ]
     },
     {
       "kind": "b-header",
