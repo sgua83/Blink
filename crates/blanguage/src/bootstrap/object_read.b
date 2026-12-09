@@ -94,8 +94,8 @@ ObjectScanStatus scan_sections(ReadBytes input, ReadBytes headers, address rows,
     u64 index = 0u64;
     while (index < count) {
         let section = logical_section(input, headers, index, mapped, parts, table);
-        if (section.error != 0) { return ObjectScanStatus(section.error, 0); }
-        if (validate(context, section.value.name) == 0) { return ObjectScanStatus(0, 0); }
+        if (section.error != 0) { return ObjectScanStatus(empty_bytes(), section.error, 0); }
+        if (validate(context, section.value.name) == 0) { return ObjectScanStatus(empty_bytes(), 0, 0); }
         if (keep_rows) {
             address slot = unsafe_address(address_bits(rows) + index * size_of<ObjectSection>());
             unsafe_position<ObjectSection>(slot) = section.value;
@@ -105,7 +105,7 @@ ObjectScanStatus scan_sections(ReadBytes input, ReadBytes headers, address rows,
         }
         index += 1u64;
     }
-    return ObjectScanStatus(0, 1);
+    return ObjectScanStatus(empty_bytes(), 0, 1);
 }
 
 ObjectScanStatus object_sections(ReadBytes input,ReadBytes headers,address rows,
@@ -173,37 +173,25 @@ extern "C" ArchiveExportScan archive_exports(ReadBytes input,ReadBytes headers,u
 }
 
 extern "C" ObjectScanStatus object_metadata_sections(ReadBytes input, ReadBytes headers, u32 include_runtime,
-    inout ObjectParts parts, inout ReadSymbols table, address context, cfn<u32,address,ReadBytes> validate) on cpu
-    requires nonzero(validate) {
+    inout ObjectParts parts, inout ReadSymbols table) on cpu {
     u64 index = 0u64;
     u64 count = headers.length / 40u64;
     while (index < count) {
         let name = section_name_with_symbols(input, headers, index, table);
-        if (name.error != 0) { return ObjectScanStatus(name.error, 0); }
-        if (validate(context, name.bytes) == 0) { return ObjectScanStatus(0, 0); }
+        if (name.error != 0) { return ObjectScanStatus(empty_bytes(), name.error, 0); }
+        if (!valid_object_utf8(name.bytes)) { return ObjectScanStatus(name.bytes, 0, 0); }
         let kind = section_kind(name.bytes);
         bool metadata = kind == SectionKind::Metadata;
         if ((metadata && address_bits(parts.metadata.bytes) == 0u64)
             || (include_runtime != 0 && kind == SectionKind::Runtime && address_bits(parts.runtime.bytes) == 0u64)) {
             let row = section(input, headers, index);
-            if (row.error != 0) { return ObjectScanStatus(row.error, 0); }
+            if (row.error != 0) { return ObjectScanStatus(empty_bytes(), row.error, 0); }
             if (metadata) { parts.metadata = row.bytes; }
             else { parts.runtime = row.bytes; }
         }
         index += 1u64;
     }
-    return ObjectScanStatus(0, 1);
-}
-
-extern "C" ObjectScanStatus object_definitions(ReadBytes input, ReadSymbols table, address context,
-    cfn<u32,address,ReadBytes> consume) on cpu requires nonzero(consume) {
-    u64 index = 0u64;
-    while (true) {
-        let row = next_export(input, table, index);
-        if (row.error != 0) { return ObjectScanStatus(row.error, 0); }
-        if (row.bytes.bytes == address()) { return ObjectScanStatus(0, 1); }
-        if (consume(context, row.bytes) == 0) { return ObjectScanStatus(0, 0); }
-    }
+    return ObjectScanStatus(empty_bytes(), 0, 1);
 }
 
 address reuse_name_at(address rows, u64 index) on cpu {
@@ -220,7 +208,7 @@ extern "C" bool reuse_name_before(address left, address right, address unused) o
 }
 
 ObjectScanStatus retain_reuse_import_names(ReadBytes input, ReadSymbols table, address rows,
-    inout u64 count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate) {
+    inout u64 count) on cpu {
     u64 index = 1u64;
     while (index < count) {
         if (reuse_name_before(reuse_name_at(rows, index), reuse_name_at(rows, index - 1u64), address())) {
@@ -233,9 +221,9 @@ ObjectScanStatus retain_reuse_import_names(ReadBytes input, ReadSymbols table, a
     u64 symbol = 0u64;
     while (true) {
         let row = next_export(input, table, symbol);
-        if (row.error != 0) { return ObjectScanStatus(row.error, 0); }
+        if (row.error != 0) { return ObjectScanStatus(empty_bytes(), row.error, 0); }
         if (row.bytes.bytes == address()) { break; }
-        if (validate(context, row.bytes) == 0) { return ObjectScanStatus(0, 0); }
+        if (!valid_object_utf8(row.bytes)) { return ObjectScanStatus(row.bytes, 0, 0); }
         u64 start = 0u64;
         u64 end = count;
         while (start < end) {
@@ -267,11 +255,11 @@ ObjectScanStatus retain_reuse_import_names(ReadBytes input, ReadSymbols table, a
         index += 1u64;
     }
     count = retained;
-    return ObjectScanStatus(0, 1);
+    return ObjectScanStatus(empty_bytes(), 0, 1);
 }
 
 extern "C" ReuseRead reuse_import_names(ReadBytes input, ReadSymbols table, MetaCursor bindings,
-    u64 binding_count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate) {
+    u64 binding_count) on cpu {
     // Each binding has two four-byte length fields, even when both ranges are empty.
     u64 capacity = min(binding_count, (bindings.input.length - bindings.position) / 8u64);
     address rows = address();
@@ -279,7 +267,7 @@ extern "C" ReuseRead reuse_import_names(ReadBytes input, ReadSymbols table, Meta
         rows = malloc(capacity * size_of<ReuseName>());
         if (rows == address()) { abort(); }
     }
-    ReuseRead output = ReuseRead(ReuseNames(rows,0u64),table,0,0);
+    ReuseRead output = ReuseRead(ReuseNames(rows,0u64),table,empty_bytes(),0,0);
     MetaCursor cursor = bindings;
     u64 index = 0u64;
     while (index < binding_count) {
@@ -288,7 +276,10 @@ extern "C" ReuseRead reuse_import_names(ReadBytes input, ReadSymbols table, Meta
             output.metadata_error = item.error;
             return output;
         }
-        if (validate(context,item.name) == 0) { return output; }
+        if (!valid_object_utf8(item.name)) {
+            output.invalid_utf8 = item.name;
+            return output;
+        }
         unsafe_position<ReuseName>(reuse_name_at(rows,index)) = ReuseName(item.name,0u64);
         index += 1u64;
     }
@@ -299,7 +290,8 @@ extern "C" ReuseRead reuse_import_names(ReadBytes input, ReadSymbols table, Meta
         return output;
     }
     u64 retained = binding_count;
-    let status = retain_reuse_import_names(input,output.table,rows,retained,context,validate);
+    let status = retain_reuse_import_names(input,output.table,rows,retained);
+    output.invalid_utf8 = status.invalid_utf8;
     output.object_error = status.error;
     if (status.complete != 0) { output.names.count = retained; }
     return output;
@@ -315,10 +307,10 @@ ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, address rows
     let auxiliary = ObjectSymbol(empty_bytes(), 0, i16(0), u8(0), u8(0));
     while (index < table.count) {
         let primary = object_symbol(input, table, index, definitions, definition_count);
-        if (primary.error != 0) { return ObjectScanStatus(primary.error, 0); }
+        if (primary.error != 0) { return ObjectScanStatus(empty_bytes(), primary.error, 0); }
         let value = primary.value;
         u64 export_section = defined_external(value) ? u64(value.section) : 0u64;
-        if (consume(context, value.name, export_section) == 0) { return ObjectScanStatus(0, 0); }
+        if (consume(context, value.name, export_section) == 0) { return ObjectScanStatus(empty_bytes(), 0, 0); }
         if (keep_rows) {
             address slot = unsafe_address(address_bits(rows) + index * size_of<ObjectSymbol>());
             unsafe_position<ObjectSymbol>(slot) = value.section <= i16(0) ? undefined_symbol(value) : value;
@@ -331,7 +323,7 @@ ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, address rows
         }
         index = primary.next;
     }
-    return ObjectScanStatus(0, 1);
+    return ObjectScanStatus(empty_bytes(), 0, 1);
 }
 
 struct ObjectAssociation {u64 present;u64 owner;u32 error;};
@@ -1822,9 +1814,14 @@ RestoreObjectStatus restore_rows(RestoreSource source, ObjectRows rows, ObjectSy
 RestoreObjectStatus restore_interface_only(RestoreSource source, address ctx) on cpu {
     ObjectParts parts = ObjectParts(empty_bytes(), empty_bytes(), 0u64);
     ReadSymbols table = source.table;
-    let scanned_sections = object_metadata_sections(source.input, source.headers, 0, parts, table,
-        ctx, c_function(restore_check_text));
-    if (scanned_sections.complete == 0) { return RestoreObjectStatus(scanned_sections.error, 0, 0); }
+    let scanned_sections = object_metadata_sections(source.input, source.headers, 0, parts, table);
+    if (scanned_sections.complete == 0) {
+        if (address_bits(scanned_sections.invalid_utf8.bytes) != 0u64) {
+            unsafe_position<RestoredOwner>(ctx).has_invalid_utf8 = 1;
+            unsafe_position<RestoredOwner>(ctx).invalid_utf8 = scanned_sections.invalid_utf8;
+        }
+        return RestoreObjectStatus(scanned_sections.error, 0, 0);
+    }
     if (address_bits(parts.metadata.bytes) == 0u64) { return RestoreObjectStatus(0, 18, 0); }
     MetaCursor cursor = MetaCursor(parts.metadata, 0u64);
     MetaNameSink names = MetaNameSink(ctx, c_function(restore_emit_name), u32(MetaNameGroup::Requirement));

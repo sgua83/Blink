@@ -20,7 +20,7 @@ struct SectionDefinition {u16 owner;u8 selection;u8 present;};
 struct ObjectTarget {
     u64 kind;u64 section;u64 value;ReadBytes dll;ReadBytes name;u32 error;
 };
-struct ObjectScanStatus { u32 error; u32 complete; };
+struct ObjectScanStatus { ReadBytes invalid_utf8; u32 error; u32 complete; };
 enum ArchiveExportState:u32 { Other=0; Module=1; MissingMetadata=2; InvalidSection=3; Allocation=4; };
 struct ArchiveExportScan {u32 format_error;u32 metadata_error;ArchiveExportState state;};
 struct ArchiveExportSink {
@@ -32,17 +32,14 @@ struct ArchiveExportSink {
 extern "C" ArchiveExportScan archive_exports(ReadBytes input,ReadBytes headers,u64 format,ArchiveExportSink sink) on cpu
     requires nonzero(sink.validate) requires nonzero(sink.emit);
 extern "C" ObjectScanStatus object_metadata_sections(ReadBytes input, ReadBytes headers, u32 include_runtime,
-    inout ObjectParts parts, inout ReadSymbols table, address context, cfn<u32,address,ReadBytes> validate) on cpu
-    requires nonzero(validate);
-extern "C" ObjectScanStatus object_definitions(ReadBytes input, ReadSymbols table, address context,
-    cfn<u32,address,ReadBytes> consume) on cpu requires nonzero(consume);
+    inout ObjectParts parts, inout ReadSymbols table) on cpu;
 struct ReuseName { ReadBytes name; u64 defined; };
 struct ReuseNames { address rows; u64 count; };
-struct ReuseRead { ReuseNames names; ReadSymbols table; u32 metadata_error; u32 object_error; };
+struct ReuseRead { ReuseNames names; ReadSymbols table; ReadBytes invalid_utf8; u32 metadata_error; u32 object_error; };
 // The result owns the rows, including on error. Names borrow the original COFF
 // bytes until the caller finishes the reuse decision and releases the rows.
 extern "C" ReuseRead reuse_import_names(ReadBytes input, ReadSymbols table, MetaCursor bindings,
-    u64 binding_count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate);
+    u64 binding_count) on cpu;
 extern "C" void release_reuse_names(address rows) on cpu;
 enum HostBuildError:u32 { None=0; Truncated=1; Placement=2; };
 struct HostBuildSection {

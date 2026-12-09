@@ -5,6 +5,7 @@ import bootstrap.coff_format;
 import bootstrap.coff_write;
 import bootstrap.source_observation_read;
 import bootstrap.operation_observation_read;
+import bootstrap.host_file;
 import blink.windows.coff;
 
 const u64 COFF_OBSERVATION_FORMAT=0x0000000a46434c42u64;
@@ -40,6 +41,53 @@ struct CoffQueryInput { CoffObservationInput physical; CoffQuerySource source; E
 extern "C" address calloc(u64 count,u64 bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
 extern "C" void qsort(address data,u64 count,u64 width,cfn<i32,address,address> compare) on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+
+struct CoffByteBuffer { address data; u64 length; u64 capacity; };
+
+extern "C" void append_coff_bytes(address state,address data,u64 length) on cpu {
+    if(length==0u64){return;}
+    CoffByteBuffer buf=unsafe_position<CoffByteBuffer>(state);
+    u64 needed=buf.length+length;
+    if(needed<buf.length){abort();}
+    if(needed>buf.capacity){
+        u64 next=buf.capacity==0u64 ? 4096u64 : buf.capacity;
+        while(next<needed){
+            if(next>0x7fffffffffffffffu64){abort();}
+            next*=2u64;
+        }
+        address grown=buf.data==address()
+            ? HeapAlloc(GetProcessHeap(),4,next)
+            : HeapReAlloc(GetProcessHeap(),4,buf.data,next);
+        if(grown==address()){abort();}
+        buf.data=grown;
+        buf.capacity=next;
+    }
+    u64 i=0u64;
+    while(i<length){
+        unsafe_position<u8>(at(buf.data,buf.length+i))=unsafe_position<u8>(at(data,i));
+        i+=1u64;
+    }
+    buf.length=needed;
+    unsafe_position<CoffByteBuffer>(state)=buf;
+}
+
+HostBytes finalize_coff_bytes(CoffByteBuffer buf,bool keep) on cpu {
+    if(!keep){
+        if(buf.data!=address()){HeapFree(GetProcessHeap(),0,buf.data);}
+        return HostBytes(address(),0u64,HostReadError(0,0));
+    }
+    if(buf.data==address()){
+        address empty_alloc=HeapAlloc(GetProcessHeap(),4,1u64);
+        if(empty_alloc==address()){abort();}
+        return HostBytes(empty_alloc,0u64,HostReadError(0,0));
+    }
+    return HostBytes(buf.data,buf.length,HostReadError(0,0));
+}
 
 struct CoffObservationInput {
     ReadBytes artifact;
@@ -353,9 +401,8 @@ CoffLayoutRanges coff_layout_ranges(CoffObservationLayout layout,u64 length,Enco
 }
 
 void encode_capture_layout(CoffObservationLayout layout,EncodedBytes references,address sources,u32 scalar,
-    CoffObservationWriter writer,cfn<EncodedBytes,address,u64,address> reference) on cpu
-    requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(writer.output.append) {
-    let output=writer.output;
+    CoffObservationWriter writer,cfn<EncodedBytes,address,u64,address> reference,ArtifactSink output) on cpu
+    requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(output.append) {
     let kind=u32(layout.kind);
     output.append(output.context,address_of(kind),4u64);
     if(layout.kind==CoffLayoutKind::Print){
@@ -391,14 +438,14 @@ void encode_capture_layout(CoffObservationLayout layout,EncodedBytes references,
                 index+=1u64;
             }
         }
-        writer.encode_sources(writer.context,sources);
+        writer.encode_sources(writer.context,sources,output);
     }
 }
 
 CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservationWriter writer,
-    cfn<EncodedBytes,address,u64,address> reference) on cpu
+    cfn<EncodedBytes,address,u64,address> reference,ArtifactSink output) on cpu
     requires nonzero(writer.layout)
-    requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(writer.output.append) {
+    requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(output.append) {
     u64 count=0u64;
     u64 index=0u64;
     while(index<input.count){
@@ -407,7 +454,7 @@ CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservatio
         index+=1u64;
     }
     let header=array<u64,2>(COFF_OBSERVATION_FORMAT,count);
-    writer.output.append(writer.output.context,address_of(header[0]),16u64);
+    output.append(output.context,address_of(header[0]),16u64);
     index=0u64;
     while(index<input.count){
         let section=physical_section(input,index);
@@ -419,12 +466,12 @@ CoffMaterialStatus write_material(read CoffObservationInput input,CoffObservatio
             let ranges=coff_layout_ranges(layout,section.length,section.spans);
             if(ranges.status!=CoffMaterialStatus::Ready){return ranges.status;}
             let number=index+1u64;
-            writer.output.append(writer.output.context,address_of(number),8u64);
+            output.append(output.context,address_of(number),8u64);
             array<u8,32> identity;
             let raw=address_of(identity[0]);
             identify(section,input,raw);
-            writer.output.append(writer.output.context,raw,32u64);
-            encode_capture_layout(layout,references,sources,scalar,writer,reference);
+            output.append(output.context,raw,32u64);
+            encode_capture_layout(layout,references,sources,scalar,writer,reference,output);
         }
         index+=1u64;
     }
@@ -1121,8 +1168,8 @@ CoffReportResult render_report(CoffQueryInput input,CoffQueryRange range,CoffQue
 }
 
 CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObservationWriter writer,
-    cfn<EncodedBytes,address,u64,address> reference) on cpu
-    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(writer.output.append) {
+    cfn<EncodedBytes,address,u64,address> reference,ArtifactSink output) on cpu
+    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(output.append) {
     let spans=reserve_pdata(input.pdata_count,false);
     if(input.pdata_count!=0u64&&spans.spans.data==address()){return outcome(CoffReportStatus::Memory);}
     CoffPdataRows rows=spans;
@@ -1131,7 +1178,7 @@ CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObserv
     if(pdata.status==CoffPdataStatus::Ready){
         if(rows.spans.length>1u64){qsort(rows.spans.data,rows.spans.length,size_of<CoffObservationSpan>(),c_function(compare_span_origin));}
         input.spans=rows.spans;
-        let status=write_material(input,writer,reference);
+        let status=write_material(input,writer,reference,output);
         result=status==CoffMaterialStatus::Ready ? outcome(CoffReportStatus::Ready) : layout_error(status);
     }
     free(rows.spans.data);
@@ -1139,16 +1186,16 @@ CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObserv
 }
 
 CoffReportResult capture_observations(address plan,CoffObservationWriter writer,
-    cfn<EncodedBytes,address,u64,address> reference) on cpu
-    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(writer.output.append) {
+    cfn<EncodedBytes,address,u64,address> reference,ArtifactSink output) on cpu
+    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources) requires nonzero(output.append) {
     CoffObservationInput input=empty_physical();
     if(plan==address()){
-        let status=write_material(input,writer,reference);
+        let status=write_material(input,writer,reference,output);
         return status==CoffMaterialStatus::Ready ? outcome(CoffReportStatus::Ready) : layout_error(status);
     }
     input.plan=plan;
     CoffReportResult result=outcome(CoffReportStatus::Memory);
-    if(prepare_plan(input)){result=write_plan_material(input,writer,reference);}
+    if(prepare_plan(input)){result=write_plan_material(input,writer,reference,output);}
     free(input.zeros);
     free(input.names);
     free(input.indices);
@@ -1196,15 +1243,29 @@ CoffReportResult query_report(CoffQuerySource source,CoffQueryRange range,CoffQu
     return result;
 }
 
-extern "C" CoffReportError write_coff_observations(address plan,CoffObservationWriter writer,
-    cfn<EncodedBytes,address,u64,address> reference,ArtifactSink diagnostic) on cpu
-    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources)
-    requires nonzero(writer.output.append) requires nonzero(diagnostic.append) {
-    return report_error(capture_observations(plan,writer,reference),diagnostic);
+extern "C" CoffObservationOutput write_coff_observations(address plan,CoffObservationWriter writer,
+    cfn<EncodedBytes,address,u64,address> reference) on cpu
+    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources) {
+    CoffByteBuffer out=CoffByteBuffer(address(),0u64,0u64);
+    CoffByteBuffer diag=CoffByteBuffer(address(),0u64,0u64);
+    ArtifactSink out_sink=ArtifactSink(address_of(out),c_function(append_coff_bytes));
+    ArtifactSink diag_sink=ArtifactSink(address_of(diag),c_function(append_coff_bytes));
+    let err=report_error(capture_observations(plan,writer,reference,out_sink),diag_sink);
+    return CoffObservationOutput(
+        finalize_coff_bytes(out,err.issue==CoffReportIssue::Ready),
+        finalize_coff_bytes(diag,err.issue==CoffReportIssue::Message),
+        err);
 }
 
-extern "C" CoffReportError write_coff_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target,
-    ArtifactSink sink,ArtifactSink diagnostic) on cpu
-    requires nonzero(sink.append) requires nonzero(source.decode) requires nonzero(diagnostic.append) {
-    return report_error(query_report(source,range,target,sink),diagnostic);
+extern "C" CoffObservationOutput write_coff_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target) on cpu
+    requires nonzero(source.decode) {
+    CoffByteBuffer out=CoffByteBuffer(address(),0u64,0u64);
+    CoffByteBuffer diag=CoffByteBuffer(address(),0u64,0u64);
+    ArtifactSink out_sink=ArtifactSink(address_of(out),c_function(append_coff_bytes));
+    ArtifactSink diag_sink=ArtifactSink(address_of(diag),c_function(append_coff_bytes));
+    let err=report_error(query_report(source,range,target,out_sink),diag_sink);
+    return CoffObservationOutput(
+        finalize_coff_bytes(out,err.issue==CoffReportIssue::Ready),
+        finalize_coff_bytes(diag,err.issue==CoffReportIssue::Message),
+        err);
 }

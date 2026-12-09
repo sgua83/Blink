@@ -1,6 +1,7 @@
 module bootstrap.coff_observation;
 import bootstrap.artifact_encoding;
 import bootstrap.abi_observation_read;
+import bootstrap.host_file;
 
 enum CoffMaterialStatus:u32 {
     Ready=0; Unsupported=1; Truncated=2; Extra=3; Count=4; Identity=5;
@@ -11,8 +12,7 @@ struct CoffObservationLayout { EncodedBytes tails; CoffLayoutKind kind; };
 struct CoffObservationWriter {
     address context;
     cfn<CoffObservationLayout,address,u64,address,address,address> layout;
-    cfn<void,address,address> encode_sources;
-    ArtifactSink output;
+    cfn<void,address,address,ArtifactSink> encode_sources;
 };
 enum CoffPdataStatus:u32 { Ready=0; Incomplete=1; Multiple=2; Target=3; Outside=4; Reversed=5; Name=6; };
 enum CoffQueryKind:u32 { CodeSections=0; Section=1; Function=2; };
@@ -38,11 +38,10 @@ struct CoffReportResult {
 
 enum CoffReportIssue:u32 { Ready=0; Message=1; Physical=2; Instruction=3; Source=4; Utf8=5; };
 struct CoffReportError { SavedSourceError source; u32 format; CoffReportIssue issue; };
+struct CoffObservationOutput { HostBytes bytes; HostBytes diagnostic; CoffReportError error; };
 
-extern "C" CoffReportError write_coff_observations(address plan,CoffObservationWriter writer,
-    cfn<EncodedBytes,address,u64,address> reference,ArtifactSink diagnostic) on cpu
-    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources)
-    requires nonzero(writer.output.append) requires nonzero(diagnostic.append);
-extern "C" CoffReportError write_coff_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target,
-    ArtifactSink sink,ArtifactSink diagnostic) on cpu
-    requires nonzero(sink.append) requires nonzero(source.decode) requires nonzero(diagnostic.append);
+extern "C" CoffObservationOutput write_coff_observations(address plan,CoffObservationWriter writer,
+    cfn<EncodedBytes,address,u64,address> reference) on cpu
+    requires nonzero(writer.layout) requires nonzero(reference) requires nonzero(writer.encode_sources);
+extern "C" CoffObservationOutput write_coff_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target) on cpu
+    requires nonzero(source.decode);
