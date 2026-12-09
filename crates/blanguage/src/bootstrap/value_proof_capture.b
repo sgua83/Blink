@@ -206,7 +206,7 @@ ValueCaptureOutput capture_output(ProofRecordColumns destination,usize nonzero,u
         proof_column_tail(destination.domains,domains,size_of<OrderedTree>()),address(),address());
 }
 
-extern "C" void capture_value_proof(ValueProofCapture input,
+void capture_proof_rows(ValueProofCapture input,
     ValueCaptureKind kind,ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.copy) requires nonzero(host.views.empty)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
@@ -337,7 +337,7 @@ bool cast_proof_row(CaptureSource source,ProofRecordColumns output,u32 target,Pr
     return destination.used||related;
 }
 
-extern "C" void cast_value_proof(ValueProofSource value,address proof,u32 target,ProofStorageRows host) on cpu
+void cast_proof_rows(ValueProofSource value,address proof,u32 target,ProofStorageRows host) on cpu
     requires nonzero(host.views.stride) requires nonzero(host.views.copy)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
     requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
@@ -363,7 +363,7 @@ extern "C" void cast_value_proof(ValueProofSource value,address proof,u32 target
     proof_column_resize(output.domains,ProofColumnKind::Domains,domains);
 }
 
-extern "C" void bitcast_value_proof(ValueProofSource value,u32 target,address output) on cpu {
+void bitcast_proof_ranges(ValueProofSource value,u32 target,address output) on cpu {
     let source=capture_source(value);
     let full=BitRange(0u64,18446744073709551615u64);
     let fallback=unsafe_address(address_bits(address_of(full)));
@@ -377,6 +377,56 @@ extern "C" void bitcast_value_proof(ValueProofSource value,u32 target,address ou
         component+=1u64;
     }
     proof_range_column_commit(output,source.value.registers_count);
+}
+
+extern "C" void capture_value_proof(ValueProofCapture input,
+    ValueCaptureKind kind,u32 target,ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.copy) requires nonzero(host.views.empty)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
+    requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
+    if(kind!=ValueCaptureKind::Append){
+        initialize_proof_record(input.output);
+    }
+    if(kind==ValueCaptureKind::Cast){
+        cast_proof_rows(input.source,input.output,target,host);
+    }else if(kind==ValueCaptureKind::Bitcast){
+        bitcast_proof_ranges(input.source,target,proof_record_columns(input.output).ranges);
+    }else{
+        capture_proof_rows(input,kind,host);
+    }
+}
+
+extern "C" void splat_value_proof(address source,address output,usize width,ProofStorageRows host) on cpu
+    requires nonzero(host.views.stride) requires nonzero(host.views.copy)
+    requires nonzero(host.views.empty) requires nonzero(host.views.drop)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy) {
+    initialize_proof_record(output);
+    let original=proof_record_columns(source);
+    let result=proof_record_columns(output);
+    let views=unsafe_position<ProofColumn>(original.views);
+    let addresses=unsafe_position<ProofColumn>(original.addresses);
+    if(views.count==0u64){
+        proof_owned_column_resize(result.views,width,host.views);
+    }else{
+        proof_owned_column_repeat(result.views,views.rows,width,host.views);
+    }
+    if(addresses.count!=0u64){
+        proof_owned_column_repeat(result.addresses,addresses.rows,width,host.addresses);
+    }
+
+    proof_range_column_repeat(result.ranges,proof_range_column_row(original.ranges,0u64),width);
+    proof_column_repeat(result.nonzero,ProofColumnKind::Nonzero,
+        unsafe_position<ProofColumn>(original.nonzero).rows,width);
+    proof_column_repeat(result.domains,ProofColumnKind::Domains,
+        unsafe_position<ProofColumn>(original.domains).rows,width);
+    origin_rows_resize(result.origins,width);
+    condition_slots_resize(result.conditions,width);
+    usize component=0u64;
+    while(component<width){
+        origin_rows_replace_field(result.origins,component,original.origins,0u64);
+        condition_slots_replace_field(result.conditions,component,original.conditions,0u64);
+        component+=1u64;
+    }
 }
 
 address range_endpoint_clause(address scalar,address identity,BitRange interval) on cpu {

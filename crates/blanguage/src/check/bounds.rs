@@ -14,7 +14,6 @@ use equality::Roots as EqualityRoots;
 mod integer_relations;
 mod index_domains;
 mod proof_facts;
-mod proof_capture;
 mod output_bindings;
 pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings};
 use crate::compiled_facts::tree as facts;
@@ -36,7 +35,7 @@ pub(in crate::check) type ProofAddresses = ProofColumn<Option<address::Identity>
 use super::*;
 use crate::compiled_facts::{Fact, FloatingForm, IndexSelection, ScalarPredicate};
 pub(super) use crate::compiled_facts::{FloatingBound, IntegerExpression, IntegerOperation, Operand, Selector};
-use crate::ir::scalar_ranges::BitRange;
+use crate::ir::scalar_ranges::{BitRange, RangeInput};
 mod floating;
 mod known_bits;
 mod integer;
@@ -45,7 +44,7 @@ use crate::compiled_facts::conditions as codec;
 pub(super) use codec::{Clause, Condition, RelationPath, SharedCondition};
 use codec::{ClauseIdentity, ClauseNode, StoredClause, TraversalStack};
 pub(super) use crate::compiled_facts::contract::Normalizer;
-use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::ManuallyDrop};
+use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::{ManuallyDrop, MaybeUninit, offset_of, size_of}, ptr::{self, NonNull}};
 
 pub(crate) fn required_scope() -> impl Drop {
     condition_graph::required_scope()
@@ -867,23 +866,34 @@ impl Proof {
         self.conditions.get(component)?.as_deref()
     }
     fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
-        proof_capture::value_condition(value, component)
+        unsafe { capture_condition(ValueProofSource::borrow(value), component) }.map(SharedCondition)
     }
     fn range_set(&self, component: usize) -> Cow<'_, ScalarRanges> {
         self.ranges.get(component).map_or_else(|| Cow::Owned(ScalarRanges::default()), Cow::Borrowed)
     }
+    fn capture_record(value: &Value, kind: CaptureKind, indices: &[usize], width: usize, target: u32) -> Self {
+        let mut output = MaybeUninit::uninit();
+        let input = ValueProofCapture {
+            source: ValueProofSource::borrow(value), output: output.as_mut_ptr(),
+            indices: indices.as_ptr(), selected_count: indices.len(), selected_width: width,
+        };
+        unsafe {
+            capture_value_proof(input, kind, target, PROOF_FIELD_HOST);
+            output.assume_init()
+        }
+    }
     pub(super) fn bitcast(value: &Value, target: Scalar) -> Self {
-        proof_capture::bitcast(value, target)
+        Self::capture_record(value, CaptureKind::Bitcast, &[], 0, target as u32)
     }
     pub(super) fn cast(value: &Value, target: Scalar) -> Self {
-        proof_capture::cast(value, target)
+        Self::capture_record(value, CaptureKind::Cast, &[], 0, target as u32)
     }
     pub(super) fn capture_selected(value: &Value, components: &[usize], width: usize) -> Self {
-        proof_capture::selected(value, components, width)
+        Self::capture_record(value, CaptureKind::Selected, components, width, 0)
     }
 
     pub(super) fn capture(value: &Value) -> Self {
-        proof_capture::full(value)
+        Self::capture_record(value, CaptureKind::Full, &[], 0, 0)
     }
     pub(super) fn common(a: &Value, b: &Value, choice: Option<&Condition>, outputs: Option<&[Reg]>) -> Self {
         let mut proof = Self::capture(a);
@@ -913,7 +923,7 @@ impl Proof {
         environment: &BTreeMap<String, Binding>,
         path: &Clause,
     ) -> Self {
-        let mut proof = proof_capture::returned(value);
+        let mut proof = Self::capture_record(value, CaptureKind::Returned, &[], 0, 0);
         combination::bind_proof_path(&mut proof, &value.ty, path, Some(environment));
         proof
     }
@@ -921,17 +931,18 @@ impl Proof {
         combination::bind_proof_path(self, ty, path, None);
     }
     pub(super) fn append(&mut self, value: &Value) {
-        proof_capture::append(self, value);
+        let input = ValueProofCapture {
+            source: ValueProofSource::borrow(value), output: self,
+            indices: ptr::null(), selected_count: 0, selected_width: 0,
+        };
+        unsafe { capture_value_proof(input, CaptureKind::Append, 0, PROOF_FIELD_HOST) };
     }
     pub fn splat(&mut self, width: usize) {
-        if !self.addresses.is_empty(){self.addresses=ProofAddresses::repeated(&self.addresses[0],width);}
-        self.views = ProofViews::repeated(&self.view_borrow(0), width);
-        self.conditions = std::iter::repeat(self.conditions.first().cloned().flatten()).take(width).collect();
-        let origins = self.origins[0].clone();
-        self.origins = std::iter::repeat(origins).take(width).collect();
-        self.nonzero = ProofNonzero::repeated(&self.nonzero[0], width);
-        self.ranges = ProofRanges::repeated(&self.ranges[0], width);
-        self.domains = ProofDomains::repeated(&self.domains[0], width);
+        let mut output = MaybeUninit::uninit();
+        unsafe {
+            splat_value_proof(self, output.as_mut_ptr(), width, PROOF_FIELD_HOST);
+            *self = output.assume_init();
+        }
     }
     pub(super) fn mark_nonzero(&mut self, component: usize) {
         unsafe { prefix::proof_record_mark_nonzero(self, component) };
@@ -968,6 +979,83 @@ impl ValueConditionBases {
     }
 }
 
+#[repr(u32)]
+enum CaptureKind { Full, Selected, Append, Returned, Projected, Cast, Bitcast }
+
+#[repr(C)]
+struct ValueProofSource {
+    proof: *const Proof,
+    registers: *const Reg,
+    registers_count: usize,
+    constants: *const Bits,
+    scalar_fields: *const Scalar,
+    scalar_stride: usize,
+}
+
+impl ValueProofSource {
+    fn borrow(value: &Value) -> Self {
+        let mut source = Self::proof(&value.proof, &value.ty);
+        source.registers = value.regs.as_ptr();
+        source.registers_count = value.regs.len();
+        source.constants = value.constant.as_ref().map_or(ptr::null(), |bits| bits.as_ptr());
+        source
+    }
+
+    fn proof(proof: &Proof, ty: &Ty) -> Self {
+        let components = ty.components.as_ptr().cast::<u8>();
+        let scalar_fields = components.wrapping_add(offset_of!((Scalar, u32), 0)).cast();
+        Self {
+            proof,
+            registers: ptr::null(),
+            registers_count: ty.components.len(),
+            constants: ptr::null(),
+            scalar_fields,
+            scalar_stride: size_of::<(Scalar, u32)>(),
+        }
+    }
+
+    fn scalar(proof: &Proof, scalar: &Scalar) -> Self {
+        Self {
+            proof,
+            registers: ptr::null(),
+            registers_count: 0,
+            constants: ptr::null(),
+            scalar_fields: scalar,
+            scalar_stride: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct ValueProofCapture {
+    source: ValueProofSource,
+    output: *mut Proof,
+    indices: *const usize,
+    selected_count: usize,
+    selected_width: usize,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.value_proof_capture::capture_value_proof"]
+    fn capture_value_proof(input: ValueProofCapture, kind: CaptureKind, target: u32, host: ProofFieldHost);
+    #[link_name = "bootstrap.value_proof_capture::splat_value_proof"]
+    fn splat_value_proof(source: &Proof, output: *mut Proof, width: usize, host: ProofFieldHost);
+    #[link_name = "bootstrap.value_proof_capture::capture_value_cases"]
+    fn capture_cases(source: ValueProofSource, component: usize) -> OwnedValueCases;
+    #[link_name = "bootstrap.value_proof_capture::capture_value_condition"]
+    fn capture_condition(source: ValueProofSource, component: usize) -> Option<NonNull<StoredClause>>;
+    #[link_name = "bootstrap.value_proof_capture::declared_range_path"]
+    fn declared_range_path(source: ValueProofSource, scalar: &Scalar, ranges: RangeInput) -> NonNull<std::ffi::c_void>;
+    #[link_name = "bootstrap.value_proof_capture::observed_range_path"]
+    fn observed_range_path(source: ValueProofSource, scalar: &Scalar) -> NonNull<std::ffi::c_void>;
+}
+
+impl OwnedValueCases {
+    fn into_condition(self) -> Condition {
+        Condition { cases: unsafe { [Clause::from_raw(self.no), Clause::from_raw(self.yes)] } }
+    }
+}
+
 #[repr(C)]
 struct ValueConditionInput {
     identity: *const ValueIdentity,
@@ -996,8 +1084,7 @@ fn project_value_condition(identity: &ValueIdentity, scalar: &Scalar, constant: 
         identity, scalar, component: range_sets::ProofComponentInput::new(intervals, constant),
         domains: domains.map_or(std::ptr::null(), std::ptr::from_ref), base, nonzero: u32::from(nonzero),
     };
-    let OwnedValueCases { no, yes } = unsafe { b_value_condition(input) };
-    Condition { cases: unsafe { [Clause::from_raw(no), Clause::from_raw(yes)] } }
+    unsafe { b_value_condition(input) }.into_condition()
 }
 
 #[derive(Clone)]
@@ -1161,7 +1248,7 @@ impl Value {
         std::array::from_fn(|i| self.component_identity(i))
     }
     pub(super) fn projected_proof(&self, indices: &[usize]) -> Proof {
-        proof_capture::projected(self, indices)
+        Proof::capture_record(self, CaptureKind::Projected, indices, 0, 0)
     }
 }
 #[repr(C)]
@@ -1889,16 +1976,21 @@ impl Condition {
         Self::component(value, 0)
     }
     pub(super) fn range_value(value: &Value, scalar: Scalar, intervals: &[(Bits, Bits)]) -> Self {
-        Self::guard(proof_capture::declared_range(value, scalar, intervals))
+        let range = RangeInput::borrowed(&intervals);
+        let node = unsafe { declared_range_path(ValueProofSource::borrow(value), &scalar, range) };
+        Self::guard(unsafe { Clause::from_raw(node) })
     }
 
     pub(super) fn floating_range_covers(value: &Value, scalar: Scalar, intervals: &[(Bits, Bits)], path: &Clause) -> bool {
-        let rejected = proof_capture::declared_range(value, scalar, intervals).negate();
-        let observed = proof_capture::observed_range(value, scalar);
+        let source = ValueProofSource::borrow(value);
+        let range = RangeInput::borrowed(&intervals);
+        let rejected = unsafe { Clause::from_raw(declared_range_path(source, &scalar, range)) }.negate();
+        let source = ValueProofSource::borrow(value);
+        let observed = unsafe { Clause::from_raw(observed_range_path(source, &scalar)) };
         !rejected.overlaps(&Clause::both(&observed, path))
     }
     fn component(value: &Value, component: usize) -> Self {
-        proof_capture::project_component_condition(value, component)
+        unsafe { capture_cases(ValueProofSource::borrow(value), component) }.into_condition()
     }
     pub(super) fn branch(c: Self, a: Self, b: Self) -> Self {
         combination::select_condition(&c, &a, &b)

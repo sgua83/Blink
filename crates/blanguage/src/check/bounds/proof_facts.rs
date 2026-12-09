@@ -6,7 +6,7 @@ enum ProjectionMode { Proof, Value, Identity }
 
 #[repr(C)]
 struct FactSource {
-    value: proof_capture::Source,
+    value: ValueProofSource,
     first: usize,
     count: usize,
     primary: *const ValueIdentity,
@@ -25,22 +25,22 @@ impl Source<'_> {
     fn describe(&self) -> FactSource {
         match self {
             Self::Proof(proof, ty) => FactSource {
-                value: proof_capture::Source::proof(proof, ty),
+                value: ValueProofSource::proof(proof, ty),
                 first: 0, count: ty.components.len(), primary: ptr::null(),
                 mode: ProjectionMode::Proof, numeric_only: 0,
             },
             Self::Value(value, numeric_only) => FactSource {
-                value: proof_capture::Source::borrow(value),
+                value: ValueProofSource::borrow(value),
                 first: 0, count: value.regs.len(), primary: ptr::null(),
                 mode: ProjectionMode::Value, numeric_only: u32::from(*numeric_only),
             },
             Self::Identity(proof, scalar, primary) => FactSource {
-                value: proof_capture::Source::scalar(proof, scalar),
+                value: ValueProofSource::scalar(proof, scalar),
                 first: 0, count: 1, primary,
                 mode: ProjectionMode::Identity, numeric_only: 0,
             },
             Self::Component(proof, component, scalar) => FactSource {
-                value: proof_capture::Source::scalar(proof, scalar),
+                value: ValueProofSource::scalar(proof, scalar),
                 first: *component, count: 1, primary: ptr::null(),
                 mode: ProjectionMode::Proof, numeric_only: 0,
             },
