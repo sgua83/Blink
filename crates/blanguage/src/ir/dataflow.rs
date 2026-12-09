@@ -3,7 +3,7 @@
 //! results nor own, copy, retain, or rewrite the IR containers.
 use super::*;
 use crate::ir::layout::ScalarCode;
-use std::{ffi::c_void, mem::{size_of, MaybeUninit}, ptr, slice};
+use std::{ffi::c_void, mem::{MaybeUninit, size_of}, ops::Deref, ptr, slice};
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -103,27 +103,14 @@ struct LengthQuery {
     right: usize,
 }
 
-#[repr(C)]
-struct LengthScratch {
-    context: *mut c_void,
-    allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u64,
-}
-
 unsafe extern "C" {
     #[link_name = "codec.type_layout::same_length"]
-    fn b_same_length(query: LengthQuery, source: Host, scratch: LengthScratch) -> u32;
+    fn b_same_length(query: LengthQuery, source: Host) -> u32;
 }
 
 pub(crate) fn same_length(buffers: &[Buffer], relations: &[(usize, usize)], left: usize, right: usize) -> bool {
-    unsafe extern "C" fn allocate(context: *mut c_void, words: usize) -> *mut u64 {
-        let storage = unsafe { &mut *context.cast::<Vec<MaybeUninit<u64>>>() };
-        storage.resize_with(words, MaybeUninit::uninit);
-        storage.as_mut_ptr().cast()
-    }
-    let mut storage = Vec::<MaybeUninit<u64>>::new();
     let query = LengthQuery { buffers: Span::slice(buffers), relations: Span::slice(relations), left, right };
-    let scratch = LengthScratch { context: ptr::from_mut(&mut storage).cast(), allocate };
-    unsafe { b_same_length(query, HOST, scratch) != 0 }
+    unsafe { b_same_length(query, HOST) != 0 }
 }
 
 #[cfg(feature = "compiler")]
@@ -171,6 +158,8 @@ pub(crate) fn result_origins<F: FnMut(Reg, ResultRole)>(value: &Inst, mut visit:
 unsafe extern "C" {
     #[link_name = "codec.ir_dataflow::inspect_atomic_operation"]
     fn inspect_atomic_operation(operation: *const c_void) -> View;
+    #[link_name = "codec.ir_dataflow::inspect_c_node"]
+    fn inspect_c_node(node: Node) -> View;
 }
 
 // Each Node points at the original concrete Rust field with the matching
@@ -263,36 +252,9 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.second = Span::slice(value.element.as_slice()); view
         }
         Kind::AtomicOp => unsafe { inspect_atomic_operation(node.data) },
-        Kind::Alias => match unsafe { &*node.data.cast::<MemoryAlias>() } {
-            MemoryAlias::Local { base, len } => { let mut view = View::tag(0); view.a = *base; view.b = *len; view }
-            MemoryAlias::Data(binding) => { let mut view = View::tag(1); view.a = *binding; view }
-        },
-        Kind::Effect => {
-            let value = unsafe { &*node.data.cast::<MemoryAccess>() };
-            let mut view = View::tag(0); view.a = value.access as usize;
-            view.left = Node::of(&value.alias, Kind::Alias); view
-        }
-        Kind::Division => {
-            let (tag, a, b) = match unsafe { &*node.data.cast::<IntegerDivisionResult>() } {
-                IntegerDivisionResult::Quotient(a) => (0, *a, 0),
-                IntegerDivisionResult::Remainder(a) => (1, *a, 0),
-                IntegerDivisionResult::Both { quotient, remainder } => (2, *quotient, *remainder),
-            };
-            let mut view = View::tag(tag); view.a = a; view.b = b; view
-        }
-        Kind::Divisor => match unsafe { &*node.data.cast::<IntegerDivisor>() } {
-            IntegerDivisor::Constant(value) => { let mut view = View::tag(0); view.a = value.get() as usize; view },
-            IntegerDivisor::Value(a) => { let mut view = View::tag(1); view.a = *a; view }
-        },
-        Kind::Words3 => {
-            let values = unsafe { &*node.data.cast::<[Reg; 3]>() };
-            let mut view = View::tag(0); view.first = Span::slice(values); view
-        }
-        Kind::Register => {
-            let mut view = View::tag(0);
-            view.a = unsafe { *node.data.cast::<Reg>() };
-            view
-        }
+        Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Words3 | Kind::Register
+        | Kind::Comparison | Kind::BinaryOperation | Kind::CollectiveOperator | Kind::Scalar
+        | Kind::ScalarAt | Kind::Compaction => unsafe { inspect_c_node(node) },
         Kind::Component => {
             let (scalar, byte) = unsafe { &*node.data.cast::<(Scalar, u32)>() };
             let mut view = View::tag(0); view.a = *byte as usize; view.b = scalar.size() as usize;
@@ -310,10 +272,8 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             unsafe { &*node.data.cast::<Operation<ReductionLayout>>() },
             |tag, value, _| range_bindings(tag, value.fields.source, value.fields.target),
         ),
-        Kind::CollectiveOperator => View::tag(unsafe { *node.data.cast::<CollectiveOperator>() } as u32),
         Kind::Scan => scan_range(unsafe { &*node.data.cast::<Scan>() }),
         Kind::SegmentedReduction => segmented_range(unsafe { &*node.data.cast::<SegmentedReduction>() }),
-        Kind::Compaction => compaction_range(unsafe { &*node.data.cast::<Compaction>() }),
         Kind::Sorting => sort_range(unsafe { &*node.data.cast::<Sorting>() }),
         Kind::SortKey => {
             let &(word, scalar, order) = unsafe { &*node.data.cast::<(u32, Scalar, SortOrder)>() };
@@ -365,8 +325,6 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.left = Node::of(variant.ty.as_ref(), Kind::PageType);
             view
         }
-        Kind::BinaryOperation => View::tag(binary_code(unsafe { *node.data.cast::<BinaryOp>() })),
-        Kind::Comparison => View::tag(unsafe { *node.data.cast::<Comparison>() } as u32),
         Kind::PageField => {
             let field = unsafe { &*node.data.cast::<(String, u32, Box<Ty>)>() };
             let mut view = View::tag(0);
@@ -398,7 +356,6 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             let values = unsafe { &*node.data.cast::<Vec<Reg>>() };
             let mut view = View::tag(0); view.first = Span::slice(values); view
         }
-        Kind::Scalar => View::tag(crate::ir::layout::ScalarCode::from(unsafe { *node.data.cast::<Scalar>() }) as u32),
         Kind::FirstComponentScalar => {
             let ty = unsafe { &*node.data.cast::<Ty>() };
             let scalar = ty.components[0].0;
@@ -409,11 +366,6 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view
         }
         Kind::Tile => tile_view(unsafe { &*node.data.cast::<Tile>() }),
-        Kind::ScalarAt => {
-            let selected = unsafe { &*node.data.cast::<SpanIndex>() };
-            let scalars = unsafe { selected.values.as_slice::<Scalar>() };
-            View::tag(ScalarCode::from(scalars[selected.index]) as u32)
-        }
         Kind::LengthBuffer => {
             let selected = unsafe { &*node.data.cast::<SpanIndex>() };
             let buffers = unsafe { selected.values.as_slice::<Buffer>() };
@@ -449,7 +401,7 @@ fn operation_view<R>(operation: &Operation<R>, custom: fn(u32, &R, &[u32]) -> Vi
         }
         Operation::SegmentedReduce(v) => segmented_range(v),
         Operation::ScanExclusive(v) => scan_range(v),
-        Operation::Compact(v) => compaction_range(v),
+        Operation::Compact(v) => unsafe { inspect_c_node(Node::compaction(v)) },
         Operation::StableSort(v) => sort_range(v),
     }
 }
@@ -488,14 +440,6 @@ fn custom_range(tag: u32, value: &CustomReduction, head: &[u32]) -> View {
     view
 }
 
-fn compaction_range(value: &Compaction) -> View {
-    let mut view = range_bindings(7, value.source, value.target);
-    view.c = value.flags;
-    view.d = value.flag_word as usize;
-    view.first = Span::slice(slice::from_ref(&value.count));
-    view.second = Span::slice(slice::from_ref(&value.count_word));
-    view
-}
 
 fn sort_range(value: &Sorting) -> View {
     let mut view = range_bindings(8, value.source, value.target);
@@ -503,15 +447,6 @@ fn sort_range(value: &Sorting) -> View {
     view
 }
 
-fn binary_code(op: BinaryOp) -> u32 {
-    match op {
-        BinaryOp::FAdd => 0, BinaryOp::FSub => 1, BinaryOp::FMul => 2, BinaryOp::FDiv => 3,
-        BinaryOp::IAdd => 4, BinaryOp::ISub => 5, BinaryOp::IMul => 6,
-        BinaryOp::Compare(cmp) => 7 + cmp as u32,
-        BinaryOp::And => 13, BinaryOp::Or => 14, BinaryOp::Xor => 15,
-        BinaryOp::ShiftLeft => 16, BinaryOp::ShiftRightLogical => 17, BinaryOp::ShiftRightArithmetic => 18,
-    }
-}
 
 #[repr(C)]
 struct SpanIndex { values: Span, index: usize }
@@ -732,9 +667,7 @@ pub(super) fn float_preserve(stage: &Stage, scalar: Scalar) -> bool {
 #[cfg(feature = "compiler")]
 mod compiler {
     use super::*;
-    use std::mem::MaybeUninit;
-    use tile::TileGroup;
-    pub(crate) use tile::StorageLayout;
+
 
     #[cfg(feature="compiler")]
     unsafe extern "C" {
@@ -767,35 +700,23 @@ mod compiler {
         pub(crate) part: u32,
         pub(crate) unit: ScalarCode,
     }
-    pub(crate) type TileLayout = Vec<TilePlacedWord>;
+    pub(crate) use tile::{TileLayout, TileUses};
 
     #[repr(C)]
     pub(crate) struct TileUse { pub(in crate::ir) key: TileKey, pub(in crate::ir) end: i64, pub(in crate::ir) read_mask: u32 }
-
-    pub(in crate::ir) struct LayoutFacts {
-        pub(in crate::ir) reads: Vec<TileUse>,
-        pub(in crate::ir) publication_phases: Vec<i64>,
-        pub(in crate::ir) groups: Vec<MaybeUninit<TileGroup>>,
-    }
-
-    pub(in crate::ir) fn tile_layout_facts(stage: &Stage) -> LayoutFacts {
-        let mut publication_phases = vec![-1i64; stage.tiles.len()];
-        let mut groups = Vec::new();
-        let (reads, facts) = tile::storage_usage(stage, &mut publication_phases, &mut groups);
-        groups.truncate(facts.group_count);
-        LayoutFacts { reads, publication_phases, groups }
-    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub(crate) struct TileInputFragment { binding: usize, byte: u32, unit: ScalarCode }
 
-    impl TileInputFragment {
-        fn order(&self) -> (usize, u32, u32) { (self.binding, self.byte, self.unit as u32) }
+    #[repr(C)]
+    pub(crate) struct InputFragments { data: *const TileInputFragment, count: usize }
+    impl Default for InputFragments { fn default() -> Self { Self { data: ptr::null(), count: 0 } } }
+    impl Deref for InputFragments {
+        type Target = [TileInputFragment];
+        fn deref(&self) -> &[TileInputFragment] { if self.count == 0 { &[] } else { unsafe { slice::from_raw_parts(self.data, self.count) } } }
     }
-
-    type TileInputWord = unsafe extern "C" fn(*mut c_void, TileInputFragment);
-    pub(crate) type InputFragments = Vec<TileInputFragment>;
+    impl Drop for InputFragments { fn drop(&mut self) { unsafe { b_release_tile_input_fragments(self.data.cast()); } } }
 
     pub(crate) fn input_snapshot_words(fragments: &[TileInputFragment]) -> BTreeSet<(usize, u32)> {
         fragments.iter().map(|fragment| (fragment.binding, fragment.byte & !3)).collect()
@@ -803,29 +724,14 @@ mod compiler {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ir_tiles::tile_input_words"]
-        fn b_tile_input_words(
-            tiles: Span, host: Host, uses: Span, output: *mut c_void, emit: TileInputWord,
-        );
+        fn b_tile_input_words(tiles: Span, host: Host, uses: Span) -> InputFragments;
+        #[link_name = "bootstrap.ir_tiles::release_tile_input_fragments"]
+        fn b_release_tile_input_fragments(data: *const c_void);
     }
 
     pub(in crate::ir) fn input_fragments(stage: &Stage, uses: &[TileUse]) -> InputFragments {
-        let mut output = Vec::new();
-        if uses.is_empty() {
-            return output;
-        }
-        unsafe {
-            b_tile_input_words(
-                Span::slice(&stage.tiles), HOST, Span::slice(uses),
-                ptr::from_mut(&mut output).cast(), emit_input_fragment,
-            );
-        }
-        output.sort_unstable_by_key(TileInputFragment::order);
-        output.dedup_by_key(|fragment| fragment.order());
-        output
-    }
-
-    unsafe extern "C" fn emit_input_fragment(output: *mut c_void, fragment: TileInputFragment) {
-        unsafe { &mut *output.cast::<InputFragments>() }.push(fragment);
+        if uses.is_empty() { return InputFragments::default(); }
+        unsafe { b_tile_input_words(Span::slice(&stage.tiles), HOST, Span::slice(uses)) }
     }
 
     #[derive(Clone, Copy)]

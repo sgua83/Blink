@@ -5,6 +5,9 @@ import bootstrap.cpu_range;
 import bootstrap.frame_layout;
 import bootstrap.private_liveness;
 import bootstrap.private_slots;
+import bootstrap.x64_encoding;
+import bootstrap.x64_packet;
+import bootstrap.x64_tile;
 import bootstrap.x64_instruction;
 
 GraphBuilt prepare_function_graph(address request, Span inputs, Span outputs, GraphHost host) on cpu

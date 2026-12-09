@@ -50,6 +50,34 @@
           "object": "blink_compiler_cpu_range.obj"
         },
         {
+          "source": "bootstrap/x64_encoding.b",
+          "object": "blink_compiler_x64_encoding.obj"
+        },
+        {
+          "source": "bootstrap/x64_tail.b",
+          "object": "blink_compiler_x64_tail.obj"
+        },
+        {
+          "source": "bootstrap/x64_scalar.b",
+          "object": "blink_compiler_x64_scalar.obj"
+        },
+        {
+          "source": "bootstrap/x64_texture.b",
+          "object": "blink_compiler_x64_texture.obj"
+        },
+        {
+          "source": "bootstrap/x64_tile.b",
+          "object": "blink_compiler_x64_tile.obj"
+        },
+        {
+          "source": "bootstrap/x64_packet.b",
+          "object": "blink_compiler_x64_packet.obj"
+        },
+        {
+          "source": "bootstrap/x64_collective.b",
+          "object": "blink_compiler_x64_collective.obj"
+        },
+        {
           "source": "bootstrap/x64_instruction.b",
           "object": "blink_compiler_x64_instruction.obj"
         },
@@ -96,14 +124,62 @@
     {
       "kind": "b-header",
       "target": "portable",
-      "path": "SDK/bootstrap/x64_instruction.h",
+      "path": "SDK/bootstrap/x64_encoding.h",
       "requires": [
         {
           "name": "BIR",
           "version": "1.0"
         },
         {
-          "name": "BIRAnalysis",
+          "name": "BScalar",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_tail.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_scalar.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_texture.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_tile.h",
+      "requires": [
+        {
+          "name": "BIR",
           "version": "1.0"
         },
         {
@@ -112,6 +188,47 @@
         },
         {
           "name": "BScalar",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_packet.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_collective.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_instruction.h",
+      "requires": [
+        {
+          "name": "BIR",
           "version": "1.0"
         }
       ]

@@ -1,4 +1,5 @@
 module bootstrap.operation_observation;
+import codec.ir_inspection;
 
 void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(bytes[0]),u64(N));
@@ -36,6 +37,12 @@ void write_column(address node,OperationNode parent,u32 column,
     requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.item)
     requires nonzero(host.source) requires nonzero(sink.append) {
     let field=host.field(node,parent,column);
+    if(parent==OperationNode::Generated&&column==0){
+        let name=generation_reason_name(u32(field.number));
+        wide(sink,name.bytes);
+        sink.append(sink.context,name.data,name.bytes);
+        return;
+    }
     if(count==Cardinality::Maybe||count==Cardinality::MaybeMany){
         flag(sink,field.present!=0);
         if(field.present==0){return;}

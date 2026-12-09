@@ -1,6 +1,6 @@
 module bootstrap.frame_layout;
 import bootstrap.private_slots;
-import bootstrap.x64_instruction;
+import bootstrap.x64_encoding;
 import bootstrap.unwind;
 import bootstrap.ir_tiles;
 import codec.ir_dataflow;

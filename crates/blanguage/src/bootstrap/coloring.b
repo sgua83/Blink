@@ -7,7 +7,9 @@ import codec.ir_dataflow;
 import bootstrap.private_liveness;
 import bootstrap.stage_fusion;
 import bootstrap.ordered_tree;
-import bootstrap.x64_instruction;
+import bootstrap.x64_encoding;
+import bootstrap.x64_packet;
+import bootstrap.x64_scalar;
 import bootstrap.frame_layout;
 import bootstrap.scalar_values;
 
@@ -638,7 +640,7 @@ GraphCall graph_call(View node,Host ir) on cpu requires nonzero(ir.inspect) {
         node.tag==OP_VIEW_LOAD || node.tag==OP_LOAD_INDEXED || node.tag==OP_STORE_INDEXED || node.tag==OP_ATOMIC){
         uses_r15=1;
     } else if(node.tag==OP_PRINT){outgoing=32u64;}
-    else if(node.tag==OP_MATH){outgoing=scalar_math_outgoing(ScalarMathOperation(u32(node.b)));}
+    else if(node.tag==OP_MATH){outgoing=scalar_math_outgoing_bytes(ScalarMathOperation(u32(node.b)));}
 
     return GraphCall(outgoing,uses_r15);
 }

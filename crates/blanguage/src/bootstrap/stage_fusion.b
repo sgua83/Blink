@@ -7,6 +7,7 @@ import bootstrap.names;
 import bootstrap.ordered_tree;
 import codec.builtin_type;
 import codec.type_layout;
+import blink.windows.native_rows;
 
 extern "C" void abort() on cpu from "ucrtbase.dll";
 extern "C" void RtlMoveMemory(address destination,address source,u64 bytes) on cpu from "KERNEL32.dll";
@@ -87,25 +88,26 @@ extern "C" void record_tile_read(address owner, u64 storage, usize binding, u32 
     ordered_tree_publish(owner, size_of<TileReadNode>(), parent, order);
 }
 
-extern "C" TileUsageResult collect_tile_usage(TileUsageInput input, TileUsageOutput output) on cpu
-    requires nonzero(input.source.fields.inspect)
-    requires nonzero(input.layout.reserve_groups) requires nonzero(output.reserve) {
+extern "C" TileUsageResult collect_tile_usage(TileUsageInput input) on cpu
+    requires nonzero(input.source.fields.inspect) {
     OrderedTree tree = OrderedTree(address(), 0u64, 0u64, 0u64);
     address owner = address_of(tree);
     StorageFacts storage = storage_facts(input.code, input.source, input.first_phase,
-        StorageOutput(owner, c_function(record_tile_read), input.layout));
-    address words = output.reserve(output.context, tree.count);
+        StorageOutput(owner, c_function(record_tile_read), input.publication_phases));
+    Rows uses = empty_rows();
     usize row = ordered_tree_first(tree, size_of<TileReadNode>());
-    usize index = 0u64;
     while (row != 0u64) {
-        unsafe_position<TileUse>(tile_piece<TileUse>(words, index)) =
+        if (!reserve_one(uses, size_of<TileUse>())) { abort(); }
+        unsafe_position<TileUse>(tile_piece<TileUse>(uses.data, uses.count)) =
             unsafe_position<TileReadNode>(tile_piece<TileReadNode>(tree.records, row - 1u64)).usage;
+        uses.count += 1u64;
         row = ordered_tree_next(tree, size_of<TileReadNode>(), row);
-        index += 1u64;
     }
     fact_tree_clear(owner);
-    return TileUsageResult(storage, index);
+    return TileUsageResult(storage, uses.data, uses.count);
 }
+
+extern "C" void release_tile_uses(address uses) on cpu { free_bytes(uses); }
 
 void tile_push<T>(inout ReadList rows, T value) on cpu {
     unsafe_position<T>(append_read(rows,size_of<T>())) = value;
@@ -119,16 +121,16 @@ extern "C" bool tile_cell_before(address left, address right, address context) o
     return a.ordinal < b.ordinal;
 }
 
-ReadList tile_describe_cells(Span tiles, TileLayoutHost host) on cpu
-    requires nonzero(host.ir.inspect) {
+ReadList tile_describe_cells(Span tiles, Host ir) on cpu
+    requires nonzero(ir.inspect) {
     ReadList cells = ReadList(ReadStorage(address(),0u64),0u64);
     u64 index = 0u64;
     while (index < tiles.count) {
-        View tile = host.ir.inspect(Node(span_item_at(tiles, index), N_TILE));
+        View tile = ir.inspect(Node(span_item_at(tiles, index), N_TILE));
         TileKey origin = tile_key_for_view(tile, index, 0);
         u64 component = 0u64;
         while (component < tile.first.count) {
-            View field = host.ir.inspect(Node(span_item_at(tile.first, component), N_COMPONENT));
+            View field = ir.inspect(Node(span_item_at(tile.first, component), N_COMPONENT));
             u32 low = (origin.byte + u32(field.a)) & 0xfffffffc;
             u32 bytes = field.b == 8u64 ? 8 : 4;
             TileCellRow row = TileCellRow(
@@ -257,12 +259,13 @@ extern "C" bool tile_row_before(address left, address right, address context) on
     return a.end < b.end;
 }
 
-void tile_write_word(inout Span output, TilePlacedWord word) on cpu {
+void tile_write_word(inout Rows output, TilePlacedWord word) on cpu {
+    if (!reserve_one(output, size_of<TilePlacedWord>())) { abort(); }
     unsafe_position<TilePlacedWord>(tile_piece<TilePlacedWord>(output.data, output.count)) = word;
     output.count += 1u64;
 }
 
-void tile_publish_word(inout Span output, TileKey key, BuiltinScalar unit, u64 slot, bool wide, Span cells) on cpu {
+void tile_publish_word(inout Rows output, TileKey key, BuiltinScalar unit, u64 slot, bool wide, Span cells) on cpu {
     if (!wide) {
         tile_write_word(output, TilePlacedWord(key, usize(slot), 0, unit));
     } else {
@@ -328,8 +331,7 @@ u64 tile_order_output(Span output, address order) on cpu {
     return kept;
 }
 
-TileLayoutResult tile_place_rows(TilePlan plan, bool wide, bool publish, TileLayoutHost host) on cpu
-    requires nonzero(host.words) {
+TileLayoutResult tile_place_rows(TilePlan plan, bool wide, bool publish) on cpu {
     TileExtents capacity = TileExtents(0u64, 0u64);
     u64 index = 0u64;
     while (index < plan.rows.count) {
@@ -347,7 +349,7 @@ TileLayoutResult tile_place_rows(TilePlan plan, bool wide, bool publish, TileLay
     ReadStorage wide_plane = ReadStorage(address(), 0u64);
     reserve_reads(wide_plane, capacity.wide, size_of<i64>(), 0);
     address large = wide_plane.data;
-    Span output = Span(publish ? host.words(host.context, word_capacity) : address(), 0u64, size_of<TilePlacedWord>());
+    Rows output = empty_rows();
     index = 0u64;
     while (index < plan.rows.count) {
         unsafe_position<u64>(tile_piece<u64>(order, index)) = index;
@@ -387,18 +389,18 @@ TileLayoutResult tile_place_rows(TilePlan plan, bool wide, bool publish, TileLay
         }
         index += 1u64;
     }
-    u64 count = publish ? tile_order_output(output, order) : 0u64;
+    u64 count = publish ? tile_order_output(Span(output.data, output.count, size_of<TilePlacedWord>()), order) : 0u64;
     release_reads(wide_plane);
     release_reads(narrow_order);
-    return TileLayoutResult(placed, count);
+    return TileLayoutResult(placed, output.data, count);
 }
 
-extern "C" TileLayoutResult place_tile(TileLayoutInput input, TileLayoutHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.words) {
+extern "C" TileLayoutResult place_tile(TileLayoutInput input, Host ir) on cpu
+    requires nonzero(ir.inspect) {
     bool wide = input.wide != 0;
     u64 count = input.use_count;
     ReadList empty = ReadList(ReadStorage(address(),0u64),0u64);
-    ReadList cell_rows = wide ? tile_describe_cells(input.tiles,host) : empty;
+    ReadList cell_rows = wide ? tile_describe_cells(input.tiles,ir) : empty;
     Span cells = Span(cell_rows.storage.data,cell_rows.count,size_of<TileCellRow>());
     if (wide) { count = tile_join_uses(input.uses,count,cells); }
     TilePlan plan = TilePlan(empty, empty, cells, input.publication_phases);
@@ -419,12 +421,14 @@ extern "C" TileLayoutResult place_tile(TileLayoutInput input, TileLayoutHost hos
         }
         index += 1u64;
     }
-    TileLayoutResult result = tile_place_rows(plan, wide, input.publish != 0, host);
+    TileLayoutResult result = tile_place_rows(plan, wide, input.publish != 0);
     release_reads(plan.rows.storage);
     release_reads(plan.members.storage);
     release_reads(cell_rows.storage);
     return result;
 }
+
+extern "C" void release_placed_words(address words) on cpu { free_bytes(words); }
 
 
 bool overwrites_stage_guarantee(address writes, StageGuarantee guarantee, GuaranteeHost host) on cpu

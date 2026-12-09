@@ -1,9 +1,9 @@
 module codec.ir_inspection;
 
 // Labels follow the report shapes and field order consumed by the SDK.
-const array<u8,4901> LABEL_TEXT="prefix_countbindingwordselectionregionoffsetbytesprefix_relationdomaindomain_regioncountelement_rangescalarintervalsknown_bitselement_indextargetlocalbaselendataconstantvaluewordsindexviewaddressstridepointeraliasestilereferencestorageexternallibrarysymboldefinednameindirectregistertypeorigininput_registersaccesssource_parameterinstancesitegenerated_parameterimplicit_frameimplicit_frame_argumentparameter_argumentvaluesmemory_accessaliastextureelementparameterStoreAddSubExchangeMinMaxAndOrXorLoadCompareExchangeexpecteddesiredfailureAnyClosestregistersFAddFSubFMulFDivIAddISubIMulShiftLeftShiftRightLogicalShiftRightArithmeticComparepredicateQuotientdstRemainderBothquotientremainderbitsTextureSampleresultcoordinatelodsource_sitegenerated_originTextureSizelevelTextureBindingAddressTextureLevelsTextureAddressTextureFormatTextureReadTextureFetchLoadIndexedsourceStoreIndexedAtomicoperationorderAppendacceptedTileBarrierTilePublishTileCollectiveoperatorresultsTileLengthTileLaneTileLoadSubgroupargumentPrintCallargumentsmemorymemory_useerrorViewLoadRayQueryscenedirectionminimummaximumcull_back_facesConstantFunctionAddressPositionAddressBufferStrideIndexUniformLoadLocalslotStoreLocalLoadLocalIndexedStoreLocalIndexedUnaryaBinarybIntegerDividesrcdivisorCastMathargsSelectconditionIfyesnoLooptestbodyBreakContinueScopeExitRaiseCleanupcomponentend_componentvalue_irentry_originlocalsinputsoutputscodefunction_irfalliblesource_originparametersreductionsource_wordtarget_wordreduction_specfieldscustom_reductionsource_typeprojectidentitycombineMapReduceCustomReduceCustomScanhead_wordCustomSegmentedReduceSegmentedReduceScanExclusiveCompactflagsflag_wordcount_wordStableSortkeyskeywidthinputpublishedstage_irprefixboundary_beforeoperation_sourcereadswritescross_accessprefix_guaranteeselement_guaranteestilesreduction_kernel_irstageinvariant_endinitialize_endproject_endinvariantsprojectedinitialleftrighttexture_bindingdimensionformatsame_lengthprogram_irinterfacesource_stagesaccelerationstexturesprefix_requirementselement_requirementslength_requirementsstagesresourcestypesprogramsresource_programprogramapplication_irfunctionsimportsmodule_irexportssource_definitionmoduledefinitionsource_pathsource_sha256source_bytesspan_unitspan_rangestart_byteend_bytecolumn_unitposition_basestartendpath_utf16path_bytessource_declarationdeclarationrepresentationinline_sitedomain_sitetransitionsource_syntaxsyntaxinlined_at_orderinlined_atdomain_path_orderdomain_pathvalue_entryparameter_index_basecapture_parameter_startcapturesvalue_captureoperation_originstage_for_boundexpressionevaluationstage_for_iterationreturnedcallsexpansionexpression_reuse_inputinput_resultslocal_read_forward_inputresult_indexresult_countindexed_store_read_forward_inputstorereadinput_read_forwardinput_indexreduction_input_read_forwardrolecomponent_indexeliminated_valueresult_typesinteger_division_resultseliminated_private_writecomponent_countindex_typebyte_offsetlower_bitsupper_bitsreasontriggercpu_texture_samplesampledefinition_instanceinteger_division_inputsexpression_reuseretainedreusedlocal_read_forwardresult_index_baseindexed_store_read_forwardindexed_read_reuselocal_input_forwardinput_index_basereduction_input_forwardcomponent_index_baseeliminated_operationsoperationsempty_map_removalstage_fusioninteger_division_result_pruneoutput_resultsreduction_uniform_extractpartitionuniform_operand_countunary_constant_foldinput_bitsresult_bitsbinary_constant_foldresult_scalarleft_bitsright_bitsleft_component_indexleft_component_countright_component_indexright_component_countcast_constant_foldsource_scalartarget_scalarbitcast_constant_foldminmax_known_valueinterval_orderinterval_boundsleft_rangesright_rangesleft_constant_presentright_constant_presentsame_valuebasiscomparison_known_valuefalse_possibletrue_possiblemodule_constant_evaluationstage_constant_evaluationstage_if_selectionstage_for_expansionstatementcounterfirstlastiterationsdomain_entrycontextstage_constant_referencedomain_call_literalcalldeclaration_referencecontract_conditionF32U32I32BoolU64I64F64U8I8U16I16ValueReadWriteInOutAtomicRelaxedAcquireReleaseAcquireReleaseEqualNotEqualLessGreaterLessEqualGreaterEqualReduceSumScanExclusiveSumReduceMinReduceMaxScanExclusiveMinScanExclusiveMaxReduceBitAndReduceBitOrReduceBitXorScanExclusiveBitAndScanExclusiveBitOrScanExclusiveBitXorLaneSizeIdElectAnyAllCountPrefixCountBroadcastFirstShuffleShuffleXorShuffleUpShuffleDownSumExclusiveSumMinMaxBitAndBitOrBitXorExclusiveBitAndExclusiveBitOrExclusiveBitXorFloatNegateSignedNegateUnsignedNegateLogicalNotBitNotBitcastAbsFloorSinCosPowExpLogExp2Log2SqrtMinMaxCeilSumMinMaxBitAndBitOrBitXorAscendingDescendingComputeCpuGpuutf8_bytehalf_openunicode_scalaroutermost_firstdirectindexedinclusivescalar_numericfloat_bit_orderstatementexpressionplaceparametersourcecompiled_interfaceexpandedcompiledvaluequotientremaindersourceleftrightquotientremainderTextureStore";
+const array<u8,6604> LABEL_TEXT="prefix_countbindingwordselectionregionoffsetbytesprefix_relationdomaindomain_regioncountelement_rangescalarintervalsknown_bitselement_indextargetlocalbaselendataconstantvaluewordsindexviewaddressstridepointeraliasestilereferencestorageexternallibrarysymboldefinednameindirectregistertypeorigininput_registersaccesssource_parameterinstancesitegenerated_parameterimplicit_frameimplicit_frame_argumentparameter_argumentvaluesmemory_accessaliastextureelementparameterStoreAddSubExchangeMinMaxAndOrXorLoadCompareExchangeexpecteddesiredfailureAnyClosestregistersFAddFSubFMulFDivIAddISubIMulShiftLeftShiftRightLogicalShiftRightArithmeticComparepredicateQuotientdstRemainderBothquotientremainderbitsTextureSampleresultcoordinatelodsource_sitegenerated_originTextureSizelevelTextureBindingAddressTextureLevelsTextureAddressTextureFormatTextureReadTextureFetchLoadIndexedsourceStoreIndexedAtomicoperationorderAppendacceptedTileBarrierTilePublishTileCollectiveoperatorresultsTileLengthTileLaneTileLoadSubgroupargumentPrintCallargumentsmemorymemory_useerrorViewLoadRayQueryscenedirectionminimummaximumcull_back_facesConstantFunctionAddressPositionAddressBufferStrideIndexUniformLoadLocalslotStoreLocalLoadLocalIndexedStoreLocalIndexedUnaryaBinarybIntegerDividesrcdivisorCastMathargsSelectconditionIfyesnoLooptestbodyBreakContinueScopeExitRaiseCleanupcomponentend_componentvalue_irentry_originlocalsinputsoutputscodefunction_irfalliblesource_originparametersreductionsource_wordtarget_wordreduction_specfieldscustom_reductionsource_typeprojectidentitycombineMapReduceCustomReduceCustomScanhead_wordCustomSegmentedReduceSegmentedReduceScanExclusiveCompactflagsflag_wordcount_wordStableSortkeyskeywidthinputpublishedstage_irprefixboundary_beforeoperation_sourcereadswritescross_accessprefix_guaranteeselement_guaranteestilesreduction_kernel_irstageinvariant_endinitialize_endproject_endinvariantsprojectedinitialleftrighttexture_bindingdimensionformatsame_lengthprogram_irinterfacesource_stagesaccelerationstexturesprefix_requirementselement_requirementslength_requirementsstagesresourcestypesprogramsresource_programprogramapplication_irfunctionsimportsmodule_irexportssource_definitionmoduledefinitionsource_pathsource_sha256source_bytesspan_unitspan_rangestart_byteend_bytecolumn_unitposition_basestartendpath_utf16path_bytessource_declarationdeclarationrepresentationinline_sitedomain_sitetransitionsource_syntaxsyntaxinlined_at_orderinlined_atdomain_path_orderdomain_pathvalue_entryparameter_index_basecapture_parameter_startcapturesvalue_captureoperation_originstage_for_boundexpressionevaluationstage_for_iterationreturnedcallsexpansionexpression_reuse_inputinput_resultslocal_read_forward_inputresult_indexresult_countindexed_store_read_forward_inputstorereadinput_read_forwardinput_indexreduction_input_read_forwardrolecomponent_indexeliminated_valueresult_typesinteger_division_resultseliminated_private_writecomponent_countindex_typebyte_offsetlower_bitsupper_bitsreasontriggercpu_texture_samplesampledefinition_instanceinteger_division_inputsexpression_reuseretainedreusedlocal_read_forwardresult_index_baseindexed_store_read_forwardindexed_read_reuselocal_input_forwardinput_index_basereduction_input_forwardcomponent_index_baseeliminated_operationsoperationsempty_map_removalstage_fusioninteger_division_result_pruneoutput_resultsreduction_uniform_extractpartitionuniform_operand_countunary_constant_foldinput_bitsresult_bitsbinary_constant_foldresult_scalarleft_bitsright_bitsleft_component_indexleft_component_countright_component_indexright_component_countcast_constant_foldsource_scalartarget_scalarbitcast_constant_foldminmax_known_valueinterval_orderinterval_boundsleft_rangesright_rangesleft_constant_presentright_constant_presentsame_valuebasiscomparison_known_valuefalse_possibletrue_possiblemodule_constant_evaluationstage_constant_evaluationstage_if_selectionstage_for_expansionstatementcounterfirstlastiterationsdomain_entrycontextstage_constant_referencedomain_call_literalcalldeclaration_referencecontract_conditionF32U32I32BoolU64I64F64U8I8U16I16ValueReadWriteInOutAtomicRelaxedAcquireReleaseAcquireReleaseEqualNotEqualLessGreaterLessEqualGreaterEqualReduceSumScanExclusiveSumReduceMinReduceMaxScanExclusiveMinScanExclusiveMaxReduceBitAndReduceBitOrReduceBitXorScanExclusiveBitAndScanExclusiveBitOrScanExclusiveBitXorLaneSizeIdElectAnyAllCountPrefixCountBroadcastFirstShuffleShuffleXorShuffleUpShuffleDownSumExclusiveSumMinMaxBitAndBitOrBitXorExclusiveBitAndExclusiveBitOrExclusiveBitXorFloatNegateSignedNegateUnsignedNegateLogicalNotBitNotBitcastAbsFloorSinCosPowExpLogExp2Log2SqrtMinMaxCeilSumMinMaxBitAndBitOrBitXorAscendingDescendingComputeCpuGpuutf8_bytehalf_openunicode_scalaroutermost_firstdirectindexedinclusivescalar_numericfloat_bit_orderstatementexpressionplaceparametersourcecompiled_interfaceexpandedcompiledvaluequotientremaindersourceleftrightquotientremainderTextureStoreparallel_indexclear_prefixapplication_entryapplication_entry_callframe_error_receiverframe_error_contextframe_createframe_readinessframe_failure_exitframe_destroydataset_allocatedataset_initialize_cursordataset_initialize_conditiondataset_initialize_calldataset_initialize_writedataset_initialize_advancedataset_initialize_loopdataset_bind_slotsdataset_assign_slotsdataset_releasedataset_drop_cursordataset_drop_conditiondataset_drop_indexdataset_drop_element_readdataset_drop_advancedataset_drop_loopuser_owned_dropconditional_drop_branchconditional_drop_conditionvariant_drop_branchvariant_drop_conditiondataset_resize_filldataset_resize_calldataset_addressdataset_storage_addressdataset_root_addressdataset_offset_addressdataset_write_addressdataset_access_layoutdataset_field_layoutdataset_projection_addressdataset_uploaddataset_downloadapplication_domain_calldomain_entrydomain_call_literaldomain_part_calldataset_call_argumentdataset_borrow_stride_castcpu_texture_samplearray_parameter_storeinteger_division_pairexpression_reuselocal_read_forwardindexed_store_read_forwardindexed_read_reuseunused_operationsempty_map_removalstage_fusioninteger_division_result_prunereduction_uniform_extractunary_constant_foldbinary_constant_foldcast_constant_foldbitcast_constant_foldminmax_known_valuecomparison_known_valuemodule_constant_evaluationstage_constant_evaluationstage_if_selectionstage_for_expansionstage_constant_referencedeclaration_referencecontract_conditiondataset_initialize_completedataset_resize_completedataset_write_completedataset_call_completedataset_element_dropidentityprojectcombineConstantUniformBufferStrideUnaryBinaryCastMathSelectConstantIntegerDividesingleton_rangezero_condition";
 
-const array<u32,507> LABEL_OFFSETS=array<u32,507>(
+const array<u32,600> LABEL_OFFSETS=array<u32,600>(
     0, 0, 12, 19, 23, 32, 38, 44, 49, 64, 70, 83, 88, 101, 107, 116,
     126, 139, 145, 150, 154, 157, 161, 169, 174, 179, 184, 188, 195, 201, 208, 215,
     219, 228, 235, 243, 250, 256, 263, 267, 275, 283, 287, 293, 308, 314, 330, 338,
@@ -35,7 +35,13 @@ const array<u32,507> LABEL_OFFSETS=array<u32,507>(
     4472, 4486, 4501, 4512, 4524, 4538, 4548, 4554, 4561, 4564, 4569, 4572, 4575, 4578, 4581, 4584,
     4588, 4592, 4596, 4599, 4602, 4606, 4609, 4612, 4615, 4621, 4626, 4632, 4641, 4651, 4658, 4661,
     4664, 4673, 4682, 4696, 4711, 4717, 4724, 4733, 4747, 4762, 4771, 4781, 4786, 4795, 4801, 4819,
-    4827, 4835, 4840, 4848, 4857, 4863, 4867, 4872, 4880, 4889, 4901
+    4827, 4835, 4840, 4848, 4857, 4863, 4867, 4872, 4880, 4889, 4901,
+    4915, 4927, 4944, 4966, 4986, 5005, 5017, 5032, 5050, 5063, 5079, 5104, 5132, 5155, 5179, 5205,
+    5228, 5246, 5266, 5281, 5300, 5322, 5340, 5365, 5385, 5402, 5417, 5440, 5466, 5485, 5507, 5526,
+    5545, 5560, 5583, 5603, 5625, 5646, 5667, 5687, 5713, 5727, 5743, 5766, 5778, 5797, 5813, 5834,
+    5860, 5878, 5899, 5920, 5936, 5954, 5980, 5998, 6015, 6032, 6044, 6073, 6098, 6117, 6137, 6155,
+    6176, 6194, 6216, 6242, 6267, 6285, 6304, 6328, 6349, 6367, 6394, 6417, 6439, 6460, 6480, 6488,
+    6495, 6502, 6510, 6517, 6529, 6534, 6540, 6544, 6548, 6554, 6575, 6590, 6604
 );
 
 const array<u32,191> SHAPE_OFFSETS=array<u32,191>(
@@ -114,9 +120,9 @@ const array<u32,914> SHAPE_LABELS=array<u32,914>(
     505, 55, 96, 23, 98, 99
 );
 
-const array<u32,18> ENUM_LABELS=array<u32,18>(
+const array<u32,22> ENUM_LABELS=array<u32,22>(
     389, 400, 405, 409, 415, 427, 450, 456, 469, 475, 477, 480, 489, 493, 495, 497,
-    500, 503
+    500, 503, 506, 585, 588, 597
 );
 
 address at(address bytes,u64 offset) on cpu {
@@ -126,19 +132,76 @@ u32 word_at(address base,u64 index) on cpu {
     return unsafe_position<u32>(at(base,index*4u64));
 }
 
-void write_label(IrHost host,address out,u32 id) on cpu requires nonzero(host.string) {
+u8 ir_hex_digit(u32 nibble) on cpu {
+    return u8(nibble<10 ? 48+nibble : 87+nibble);
+}
+
+void write_u64(IrSink sink,u64 value) on cpu requires nonzero(sink.append) {
+    array<u8,20> digits=array<u8,20>(u8(48));
+    let data=address_of(digits[0]);
+    u64 cursor=20u64;
+    u64 remaining=value;
+    while(cursor>0u64){
+        cursor-=1u64;
+        unsafe_position<u8>(at(data,cursor))=u8(48u64+remaining%10u64);
+        remaining/=10u64;
+        if(remaining==0u64){break;}
+    }
+    sink.append(sink.context,at(data,cursor),20u64-cursor);
+}
+
+void write_quoted(IrSink sink,address input,u64 count) on cpu requires nonzero(sink.append) {
+    array<u8,6> escape=array<u8,6>(u8(34),u8(0),u8(48),u8(48),u8(0),u8(0));
+    address encoded=address_of(escape[0]);
+    sink.append(sink.context,encoded,1u64);
+    u64 start=0u64;
+    u64 index=0u64;
+    while(index<count){
+        u8 byte=unsafe_position<u8>(at(input,index));
+        if(byte<u8(32)||byte==u8(34)||byte==u8(92)){
+            if(start<index){sink.append(sink.context,at(input,start),index-start);}
+            escape[0]=u8(92);
+            u64 length=2u64;
+            if(byte==u8(34)||byte==u8(92)){escape[1]=byte;}
+            else if(byte==u8(10)){escape[1]=u8(110);}
+            else if(byte==u8(13)){escape[1]=u8(114);}
+            else if(byte==u8(9)){escape[1]=u8(116);}
+            else{
+                escape[1]=u8(117);
+                escape[4]=ir_hex_digit(u32(byte)>>4);
+                escape[5]=ir_hex_digit(u32(byte)&15);
+                length=6u64;
+            }
+            sink.append(sink.context,encoded,length);
+            start=index+1u64;
+        }
+        index+=1u64;
+    }
+    if(start<count){sink.append(sink.context,at(input,start),count-start);}
+    escape[0]=u8(34);
+    sink.append(sink.context,encoded,1u64);
+}
+
+extern "C" IrText generation_reason_name(u32 reason) on cpu {
+    let offsets=address_of(LABEL_OFFSETS[0]);
+    let id=u64(506+reason);
+    let start=u64(word_at(offsets,id));
+    let end=u64(word_at(offsets,id+1u64));
+    return IrText(at(address_of(LABEL_TEXT[0]),start),end-start);
+}
+void write_label(IrSink sink,u32 id) on cpu requires nonzero(sink.append) {
     let offsets=address_of(LABEL_OFFSETS[0]);
     let start=u64(word_at(offsets,u64(id)));
     let end=u64(word_at(offsets,u64(id)+1u64));
-    host.string(out,IrText(at(address_of(LABEL_TEXT[0]),start),end-start));
+    write_quoted(sink,at(address_of(LABEL_TEXT[0]),start),end-start);
 }
 
-void literal<const N:u32>(IrHost host,address out,read array<u8,N> text) on cpu
-    requires nonzero(host.text) {
-    host.text(out,IrText(address_of(text[0]),u64(N)));
+void literal<const N:u32>(IrSink sink,read array<u8,N> text) on cpu
+    requires nonzero(sink.append) {
+    sink.append(sink.context,address_of(text[0]),u64(N));
 }
 
-void hex_word(IrHost host,address out,u64 word) on cpu requires nonzero(host.text) {
+void hex_word(IrSink sink,u64 word) on cpu requires nonzero(sink.append) {
     array<u8,18> text="0x0000000000000000";
     let data=address_of(text[0]);
     u64 index=18u64;
@@ -147,13 +210,13 @@ void hex_word(IrHost host,address out,u64 word) on cpu requires nonzero(host.tex
         let nibble=(word>>((17u64-index)*4u64))&15u64;
         unsafe_position<u8>(at(data,index))=u8(nibble<10u64 ? 48u64+nibble : 87u64+nibble);
     }
-    literal(host,out,"\"");
-    host.text(out,IrText(data,18u64));
-    literal(host,out,"\"");
+    literal(sink,"\"");
+    sink.append(sink.context,data,18u64);
+    literal(sink,"\"");
 }
 
-void write_fields(IrFields fields,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
+void write_fields(IrFields fields,IrSink sink,IrHost host) on cpu requires nonzero(sink.append)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
     let shapes=address_of(SHAPE_OFFSETS[0]);
     let keys=address_of(SHAPE_LABELS[0]);
     let start=u64(word_at(shapes,u64(fields.shape)));
@@ -162,36 +225,36 @@ void write_fields(IrFields fields,address out,IrHost host) on cpu requires nonze
     let count=u64(word_at(shapes,u64(fields.shape)+1u64))-start-1u64;
     let tuple=kind==0;
     bool separated=!tuple&&kind!=0xffffffff;
-    if(tuple){literal(host,out,"[");}
+    if(tuple){literal(sink,"[");}
     else{
-        literal(host,out,"{");
+        literal(sink,"{");
         if(separated){
-            literal(host,out,"\"kind\":");
-            write_label(host,out,kind);
+            literal(sink,"\"kind\":");
+            write_label(sink,kind);
         }
     }
     u64 index=0u64;
     while(index<count){
         let value=unsafe_position<IrValue>(at(values,index*size_of<IrValue>()));
         if(value.kind!=ValueKind::Missing){
-            if(separated){literal(host,out,",");}
+            if(separated){literal(sink,",");}
             if(!tuple){
-                write_label(host,out,word_at(keys,start+index+1u64));
-                literal(host,out,":");
+                write_label(sink,word_at(keys,start+index+1u64));
+                literal(sink,":");
             }
-            write_value(value,out,host);
+            write_value(value,sink,host);
             separated=true;
         }
         index+=1u64;
     }
-    if(tuple){literal(host,out,"]");}else{literal(host,out,"}");}
+    if(tuple){literal(sink,"]");}else{literal(sink,"}");}
 }
 
-extern "C" void write_report_item(IrValue value,u64 ordinal,address out,IrHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
-    if(ordinal!=0u64){literal(host,out,",");}
-    write_value(value,out,host);
+extern "C" void write_report_item(IrValue value,u64 ordinal,IrSink sink,IrHost host) on cpu
+    requires nonzero(sink.append)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
+    if(ordinal!=0u64){literal(sink,",");}
+    write_value(value,sink,host);
 }
 
 const array<u32,50> EMPTY_INSTRUCTION_SHAPES=array<u32,50>(0,0,0,0,0,0,0,0,0,0,0,0,74,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,105,106,0,108,0,0,0);
@@ -292,93 +355,93 @@ IrFields atomic_row(View v) on cpu {
     return row(shape,array<IrValue,1>(number(v.a)));
 }
 
-void write_instruction(address instruction,address out,IrHost host) on cpu 
-    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
+void write_instruction(address instruction,IrSink sink,IrHost host) on cpu
+    requires nonzero(sink.append)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
     let extra=host.instruction(instruction);
     IrFields fields=instruction_row(host.ir.inspect(Node(instruction,N_INSTRUCTION)),extra,host);
     let values=address_of(fields.values[0]);
     unsafe_position<IrValue>(at(values,u64(fields.used)*size_of<IrValue>()))=extra.source;
     unsafe_position<IrValue>(at(values,(u64(fields.used)+1u64)*size_of<IrValue>()))=extra.generated;
-    write_fields(fields,out,host);
+    write_fields(fields,sink,host);
 }
 
-void write_borrowed_list(IrValue value,address out,IrHost host) on cpu 
-    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
-    literal(host,out,"[");
+void write_borrowed_list(IrValue value,IrSink sink,IrHost host) on cpu
+    requires nonzero(sink.append)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
+    literal(sink,"[");
     u64 index=0u64;
     while(index<value.word){
-        if(index!=0u64){literal(host,out,",");}
+        if(index!=0u64){literal(sink,",");}
         if(value.kind==ValueKind::ComponentList){
             let offset=unsafe_position<u32>(at(unsafe_address(value.detail),index*u64(value.role)));
             let register=unsafe_position<u64>(at(value.data,index*u64(value.role)));
-            write_fields(row(111,array<IrValue,2>(number(u64(offset)),number(register))),out,host);
+            write_fields(row(111,array<IrValue,2>(number(u64(offset)),number(register))),sink,host);
         }else{
             let item=at(value.data,index*value.detail);
-            if(value.kind==ValueKind::InstructionList){write_instruction(item,out,host);}
-            else if(value.kind==ValueKind::RegisterList){host.number(out,unsafe_position<u64>(item));}
-            else{write_fields(host.project(IrValue(item,0u64,0u64,ValueKind::Record,value.role)),out,host);}
+            if(value.kind==ValueKind::InstructionList){write_instruction(item,sink,host);}
+            else if(value.kind==ValueKind::RegisterList){write_u64(sink,unsafe_position<u64>(item));}
+            else{write_fields(host.project(IrValue(item,0u64,0u64,ValueKind::Record,value.role)),sink,host);}
         }
         index+=1u64;
     }
-    literal(host,out,"]");
+    literal(sink,"]");
 }
 
-void write_value(IrValue value,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
-    if(value.kind==ValueKind::Null){literal(host,out,"null");return;}
+void write_value(IrValue value,IrSink sink,IrHost host) on cpu requires nonzero(sink.append)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
+    if(value.kind==ValueKind::Null){literal(sink,"null");return;}
     if(value.kind==ValueKind::Boolean){
-        if(value.word==0u64){literal(host,out,"false");}else{literal(host,out,"true");}
+        if(value.word==0u64){literal(sink,"false");}else{literal(sink,"true");}
         return;
     }
-    if(value.kind==ValueKind::Number){host.number(out,value.word);return;}
-    if(value.kind==ValueKind::Hex){hex_word(host,out,value.word);return;}
-    if(value.kind==ValueKind::Text){host.string(out,IrText(value.data,value.word));return;}
+    if(value.kind==ValueKind::Number){write_u64(sink,value.word);return;}
+    if(value.kind==ValueKind::Hex){hex_word(sink,value.word);return;}
+    if(value.kind==ValueKind::Text){write_quoted(sink,value.data,value.word);return;}
     if(value.kind==ValueKind::Label){
         let start=word_at(address_of(ENUM_LABELS[0]),u64(value.role));
-        write_label(host,out,start+u32(value.word));
+        write_label(sink,start+u32(value.word));
         return;
     }
     if(value.kind==ValueKind::List){
-        literal(host,out,"[");
-        host.visit(value,out,IrText(address(),0u64),0);
-        literal(host,out,"]");
+        literal(sink,"[");
+        host.visit(value,address_of(sink),IrText(address(),0u64),0);
+        literal(sink,"]");
         return;
     }
     if(value.kind==ValueKind::Position){
-        literal(host,out,"{\"line\":");
-        host.number(out,value.word);
-        literal(host,out,",\"column\":");
-        host.number(out,value.detail);
-        literal(host,out,"}");
+        literal(sink,"{\"line\":");
+        write_u64(sink,value.word);
+        literal(sink,",\"column\":");
+        write_u64(sink,value.detail);
+        literal(sink,"}");
         return;
     }
     if(value.kind==ValueKind::IntervalOrder){
         // The Scalar wire values are shared with the existing label table.
-        if(value.word==3u64){literal(host,out,"null");}
-        else{write_label(host,out,value.word==0u64||value.word==6u64 ? 488 : 487);}
+        if(value.word==3u64){literal(sink,"null");}
+        else{write_label(sink,value.word==0u64||value.word==6u64 ? 488 : 487);}
         return;
     }
-    if(value.kind==ValueKind::Raw){host.raw(value,out);return;}
-    if(value.kind==ValueKind::Instruction){write_instruction(value.data,out,host);return;}
+    if(value.kind==ValueKind::Raw){host.raw(value,address_of(sink));return;}
+    if(value.kind==ValueKind::Instruction){write_instruction(value.data,sink,host);return;}
     if(value.kind==ValueKind::InstructionList||value.kind==ValueKind::RegisterList||
         value.kind==ValueKind::RecordList||value.kind==ValueKind::ComponentList){
-        write_borrowed_list(value,out,host);return;
+        write_borrowed_list(value,sink,host);return;
     }
     if(value.kind==ValueKind::AtomicOperation){
-        write_fields(atomic_row(host.ir.inspect(Node(value.data,N_ATOMIC_OP))),out,host);return;
+        write_fields(atomic_row(host.ir.inspect(Node(value.data,N_ATOMIC_OP))),sink,host);return;
     }
     if(value.kind==ValueKind::Prefix){
-        write_fields(row(0,array<IrValue,2>(number(value.word),number(value.detail))),out,host);return;
+        write_fields(row(0,array<IrValue,2>(number(value.word),number(value.detail))),sink,host);return;
     }
     if(value.kind==ValueKind::RayResult){
         let result=Span(value.data,value.word,value.detail);
         let shape=value.word==1u64 ? row(41,array<IrValue,1>(number(codec.ir_dataflow::word_at(result,0u64))))
                                    : row(42,array<IrValue,1>(registers(result)));
-        write_fields(shape,out,host);return;
+        write_fields(shape,sink,host);return;
     }
-    write_fields(host.project(value),out,host);
+    write_fields(host.project(value),sink,host);
 }
 
 bool equal(IrText first,IrText second) on cpu {
@@ -391,22 +454,24 @@ bool equal(IrText first,IrText second) on cpu {
     return true;
 }
 
-extern "C" u32 write_named_item(IrValue value,IrText name,address out,IrHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
+extern "C" u32 write_named_item(IrValue value,IrText name,IrSink sink,IrHost host) on cpu
+    requires nonzero(sink.append)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
     let fields=host.project(value);
     let actual=fields.values[0];
     if(!equal(IrText(actual.data,actual.word),name)){return 1;}
-    write_fields(fields,out,host);
+    write_fields(fields,sink,host);
     return 0;
 }
 
-extern "C" void write_report(IrValue value,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
-    write_value(value,out,host);
+extern "C" void write_report(IrValue value,IrSink sink,IrHost host) on cpu
+    requires nonzero(sink.append)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
+    write_value(value,sink,host);
 }
 
-extern "C" u32 write_named_report(IrValue functions,IrText name,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
-    return host.visit(functions,out,name,1)==0 ? 1 : 0;
+extern "C" u32 write_named_report(IrValue functions,IrText name,IrSink sink,IrHost host) on cpu
+    requires nonzero(sink.append)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
+    return host.visit(functions,address_of(sink),name,1)==0 ? 1 : 0;
 }

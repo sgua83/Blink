@@ -197,8 +197,7 @@ extern "C" void describe_program(ReportProgram source,ReportSink sink,IrHost hos
     requires nonzero(source.relation) requires nonzero(source.stage)
     requires nonzero(source.tile_budget) requires nonzero(source.tile)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
-    requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
     ProgramRow facts = source.header(source.context);
     literal(sink,"program ");
     text(sink,facts.name);
@@ -305,7 +304,7 @@ extern "C" void describe_program(ReportProgram source,ReportSink sink,IrHost hos
         literal(sink,"  stage ");
         number(sink,index);
         literal(sink,": ");
-        write_report(row.operation,address_of(sink),host);
+        write_report(row.operation,IrSink(sink.context,sink.append),host);
         literal(sink,", domain=");
         text(sink,row.domain);
         literal(sink,", reads=");

@@ -1,5 +1,6 @@
 module bootstrap.object_emit;
-import bootstrap.x64_instruction;
+import bootstrap.x64_encoding;
+import bootstrap.x64_tail;
 import bootstrap.unwind;
 import bootstrap.bindings;
 

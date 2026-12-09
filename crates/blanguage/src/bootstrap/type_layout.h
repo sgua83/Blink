@@ -86,13 +86,9 @@ extern "C" PathEntry declared_variant(address value, Text name, usize count,
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu requires nonzero(entry);
 
 struct DllComponent { BuiltinScalar scalar; u32 offset; u32 size; };
-struct DllText {
-    address output;
-    cfn<void,address,LayoutText> append;
-};
 struct DllLayoutHost {
-    DllText c;
-    DllText rust;
+    LayoutOutput c;
+    LayoutOutput rust;
     cfn<LayoutMatchNode,address> shape;
     cfn<LayoutField,address,u64> field;
     cfn<address,address> array_element;

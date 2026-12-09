@@ -385,11 +385,11 @@ extern "C" PathEntry declared_variant(address value, Text name, usize count,
     return named_entry(value,name,Child::Variant,count,entry);
 }
 
-void dll_text<const N:u32>(DllText out, array<u8,N> bytes) on cpu requires nonzero(out.append) {
-    out.append(out.output, LayoutText(address_of(bytes[0]), u64(N)));
+void dll_text<const N:u32>(LayoutOutput out, array<u8,N> bytes) on cpu requires nonzero(out.append) {
+    out.append(out.context, address_of(bytes[0]), u64(N));
 }
 
-void dll_decimal(DllText out, u64 value) on cpu requires nonzero(out.append) {
+void dll_decimal(LayoutOutput out, u64 value) on cpu requires nonzero(out.append) {
     array<u8,20> digits = array<u8,20>(u8(0));
     u32 start = 19;
     u64 remaining = value;
@@ -399,7 +399,7 @@ void dll_decimal(DllText out, u64 value) on cpu requires nonzero(out.append) {
         remaining /= 10u64;
         if (remaining == 0u64) { break; }
     }
-    out.append(out.output, LayoutText(address_of(digits[start]), u64(20 - start)));
+    out.append(out.context, address_of(digits[start]), u64(20 - start));
 }
 
 u8 dll_name_byte(LayoutText name, u64 index) on cpu {
@@ -421,7 +421,7 @@ extern "C" bool dll_identifier(LayoutText name) on cpu {
 enum DllPathKind:u32 { Root=0; Field=1; Element=2; Tag=3; Payload=4; Vector=5; };
 struct DllPath { DllPathKind kind; address parent; LayoutText field; u64 index; };
 
-void dll_write_name(DllText out, address position) on cpu requires nonzero(out.append) {
+void dll_write_name(LayoutOutput out, address position) on cpu requires nonzero(out.append) {
     DllPath path = unsafe_position<DllPath>(position);
     if (path.kind == DllPathKind::Root) {
         dll_text(out, "v");
@@ -451,11 +451,11 @@ void dll_write_name(DllText out, address position) on cpu requires nonzero(out.a
     } else {
         array<u8,4> axes = "xyzw";
         dll_text(out, "_");
-        out.append(out.output, LayoutText(unsafe_address(address_bits(address_of(axes[0])) + path.index), 1u64));
+        out.append(out.context, unsafe_address(address_bits(address_of(axes[0])) + path.index), 1u64);
     }
 }
 
-void dll_scalar(DllText out, BuiltinScalar scalar, bool rust) on cpu requires nonzero(out.append) {
+void dll_scalar(LayoutOutput out, BuiltinScalar scalar, bool rust) on cpu requires nonzero(out.append) {
     if (scalar == BuiltinScalar::F32) {
         if (rust) { dll_text(out, "f32"); } else { dll_text(out, "float"); }
     } else if (scalar == BuiltinScalar::F64) {
@@ -592,10 +592,10 @@ extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHos
     LayoutText empty = LayoutText(address(), 0u64);
     if (dll_handle(shape.layout)) {
         dll_text(host.c, "typedef void *");
-        host.c.append(host.c.output, name);
+        host.c.append(host.c.context, name.bytes, name.length);
         dll_text(host.c, ";\n");
         dll_text(host.rust, "pub type ");
-        host.rust.append(host.rust.output, name);
+        host.rust.append(host.rust.context, name.bytes, name.length);
         dll_text(host.rust, " = *mut core::ffi::c_void;\n");
         return empty;
     }
@@ -605,10 +605,10 @@ extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHos
             dll_text(host.c, "typedef ");
             dll_scalar(host.c, value.scalar, false);
             dll_text(host.c, " ");
-            host.c.append(host.c.output, name);
+            host.c.append(host.c.context, name.bytes, name.length);
             dll_text(host.c, ";\n");
             dll_text(host.rust, "pub type ");
-            host.rust.append(host.rust.output, name);
+            host.rust.append(host.rust.context, name.bytes, name.length);
             dll_text(host.rust, " = ");
             dll_scalar(host.rust, value.scalar, true);
             dll_text(host.rust, ";\n");
@@ -618,12 +618,12 @@ extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHos
     dll_text(host.c, "typedef struct __declspec(align(");
     dll_decimal(host.c, u64(shape.layout.align));
     dll_text(host.c, ")) ");
-    host.c.append(host.c.output, name);
+    host.c.append(host.c.context, name.bytes, name.length);
     dll_text(host.c, " {\n");
     dll_text(host.rust, "#[repr(C, align(");
     dll_decimal(host.rust, u64(shape.layout.align));
     dll_text(host.rust, "))]\n#[derive(Clone, Copy, Default)]\npub struct ");
-    host.rust.append(host.rust.output, name);
+    host.rust.append(host.rust.context, name.bytes, name.length);
     dll_text(host.rust, " {\n");
 
     DllPath root = DllPath(DllPathKind::Root, address(), empty, 0u64);
@@ -631,7 +631,7 @@ extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHos
     if (written.invalid.bytes != address()) { return written.invalid; }
     dll_padding(host, written.end, dll_stride(shape.layout));
     dll_text(host.c, "} ");
-    host.c.append(host.c.output, name);
+    host.c.append(host.c.context, name.bytes, name.length);
     dll_text(host.c, ";\n");
     dll_text(host.rust, "}\n");
     return empty;

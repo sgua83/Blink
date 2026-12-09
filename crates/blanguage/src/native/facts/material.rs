@@ -158,11 +158,7 @@ pub(crate) mod cpu_ranges {
         }
     }
 
-    #[repr(C)]
-    struct Sink {
-        context: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    }
+    use crate::json::ArtifactSink as Sink;
 
     #[repr(u32)]
     #[expect(dead_code, reason = "Blink returns the range codec status")]
@@ -301,7 +297,7 @@ pub(crate) mod cpu_ranges {
     pub(crate) fn capture<'a, I: Iterator<Item = &'a NativeCode>>(codes: I) -> Outcome<Vec<u8>> {
         let mut state = Capture { codes, current: None, encoded: Writer::default(), writer: Writer::default() };
         let status = unsafe { capture_cpu_ranges(CaptureHost {
-            sink: Sink { context: ptr::from_mut(&mut state).cast(), append: Capture::<I>::append },
+            sink: Sink::borrowed(ptr::from_mut(&mut state).cast(), Capture::<I>::append),
             next: Capture::<I>::next, write_source: Capture::<I>::write_source, patch: Capture::<I>::patch,
         }) };
         finish(status, None)?;
@@ -417,22 +413,7 @@ pub(super) mod source {
         domains: usize,
     }
 
-    #[repr(C)]
-    struct Sink {
-        context: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    }
-
-    impl Sink {
-        fn from_bytes(bytes: &mut Vec<u8>) -> Self {
-            Self { context: ptr::from_mut(bytes).cast(), append: Self::append }
-        }
-
-        unsafe extern "C" fn append(context: *mut c_void, data: *const u8, length: usize) {
-            let output = unsafe { &mut *context.cast::<Vec<u8>>() };
-            output.extend_from_slice(unsafe { slice::from_raw_parts(data, length) });
-        }
-    }
+    use super::writer_sink; use crate::json::ArtifactSink as Sink;
 
     #[repr(u32)]
     #[allow(dead_code)]
@@ -508,7 +489,7 @@ pub(super) mod source {
             unsafe {
                 capture_source_fact(kind, CaptureInput {
                     context: ptr::from_mut(&mut capture).cast(), node: Self::node, inlines, domains,
-                }, Sink::from_bytes(&mut writer.0));
+                }, writer_sink(writer));
             }
         }
 
@@ -895,7 +876,7 @@ pub(super) mod abi {
                 row.values[1] = *word as u64;
                 row.values[2] = *result as u64;
                 row.values[3] = *scalar as u64;
-                row.values[4] = tile_operation(*operation);
+                row.values[4] = *operation as u64;
                 collective(part, row);
                 22
             }
@@ -929,22 +910,6 @@ pub(super) mod abi {
         };
     }
 
-    fn tile_operation(value: ir::TileOp) -> u64 {
-        match value {
-            ir::TileOp::ReduceSum => 0,
-            ir::TileOp::ScanExclusiveSum => 1,
-            ir::TileOp::ReduceMin => 2,
-            ir::TileOp::ReduceMax => 3,
-            ir::TileOp::ScanExclusiveMin => 4,
-            ir::TileOp::ScanExclusiveMax => 5,
-            ir::TileOp::ReduceBitAnd => 6,
-            ir::TileOp::ReduceBitOr => 7,
-            ir::TileOp::ReduceBitXor => 8,
-            ir::TileOp::ScanExclusiveBitAnd => 9,
-            ir::TileOp::ScanExclusiveBitOr => 10,
-            ir::TileOp::ScanExclusiveBitXor => 11,
-        }
-    }
 
 }
 
@@ -1119,7 +1084,7 @@ pub(super) mod operations {
             Record::Generated => {
                 let value = unsafe { &*node.cast::<ir::GeneratedOrigin>() };
                 match column {
-                    0 => Value::text(value.reason.ir_name()),
+                    0 => Value::number(value.reason as u64),
                     _ => value.trigger.as_ref().map_or_else(Value::default, Value::record),
                 }
             }
@@ -1153,7 +1118,7 @@ pub(super) mod operations {
             Record::ReuseInput => {
                 let value = unsafe { &*node.cast::<ir::ExpressionReuse>() };
                 match column {
-                    0 => Value::number(reuse_tag(*(&value.result))),
+                    0 => Value::number(value.result as u64),
                     1 => Value::number(u64::from(*(&value.paired_input))),
                     _ => Value::record((&value.origin)),
                 }
@@ -1163,7 +1128,7 @@ pub(super) mod operations {
                 match column {
                     0 => Value::number(*(&value.result_index) as u64),
                     1 => Value::number(*(&value.result_count) as u64),
-                    2 => Value::number(reuse_tag(*(&value.result))),
+                    2 => Value::number(value.result as u64),
                     _ => Value::record((&value.origin)),
                 }
             }
@@ -1172,7 +1137,7 @@ pub(super) mod operations {
                 match column {
                     0 => Value::number(*(&value.result_index) as u64),
                     1 => Value::number(*(&value.result_count) as u64),
-                    2 => Value::number(reuse_tag(*(&value.result))),
+                    2 => Value::number(value.result as u64),
                     3 => Value::record((&value.store)),
                     _ => Value::record((&value.read)),
                 }
@@ -1187,7 +1152,7 @@ pub(super) mod operations {
             Record::ReductionInput => {
                 let value = unsafe { &*node.cast::<ir::ReductionInputReadForward>() };
                 match column {
-                    0 => Value::number(role_tag(*(&value.role))),
+                    0 => Value::number(value.role as u64),
                     1 => Value::number(*(&value.component_index) as u64),
                     _ => Value::items((&value.reads)),
                 }
@@ -1251,14 +1216,14 @@ pub(super) mod operations {
                     },
                     ir::GenerationAnchor::ReductionUniformExtract { retained, partition, operation, uniform_operand_count } => match column {
                         0 => Value::record(retained),
-                        1 => Value::number(partition_tag(*partition)),
-                        2 => Value::number(uniform_tag(*operation)),
+                        1 => Value::number(*partition as u64),
+                        2 => Value::number(*operation as u64),
                         _ => Value::number(*uniform_operand_count as u64),
                     },
                     ir::GenerationAnchor::UnaryConstantFold { expression, operation, scalar, input_bits, result_bits, component_index, component_count } => match column {
                         0 => expression.as_deref().map_or_else(Value::default, Value::record),
-                        1 => Value::number(unary_tag(*operation)),
-                        2 => Value::number(scalar_tag(*scalar)),
+                        1 => Value::number(*operation as u64),
+                        2 => Value::number(*scalar as u64),
                         3 => Value::number(*input_bits),
                         4 => Value::number(*result_bits),
                         5 => Value::number(*component_index as u64),
@@ -1267,8 +1232,8 @@ pub(super) mod operations {
                     ir::GenerationAnchor::BinaryConstantFold { expression, operation, scalar, result_scalar, left_bits, right_bits, result_bits, left_component_index, left_component_count, right_component_index, right_component_count, component_index, component_count, retained } => match column {
                         0 => expression.as_deref().map_or_else(Value::default, Value::record),
                         1 => Value::text(operation),
-                        2 => Value::number(scalar_tag(*scalar)),
-                        3 => Value::number(scalar_tag(*result_scalar)),
+                        2 => Value::number(*scalar as u64),
+                        3 => Value::number(*result_scalar as u64),
                         4 => Value::number(*left_bits),
                         5 => Value::number(*right_bits),
                         6 => Value::number(*result_bits),
@@ -1282,8 +1247,8 @@ pub(super) mod operations {
                     },
                     ir::GenerationAnchor::CastConstantFold { expression, source_scalar, target_scalar, input_bits, result_bits, component_index, component_count } => match column {
                         0 => expression.as_deref().map_or_else(Value::default, Value::record),
-                        1 => Value::number(scalar_tag(*source_scalar)),
-                        2 => Value::number(scalar_tag(*target_scalar)),
+                        1 => Value::number(*source_scalar as u64),
+                        2 => Value::number(*target_scalar as u64),
                         3 => Value::number(*input_bits),
                         4 => Value::number(*result_bits),
                         5 => Value::number(*component_index as u64),
@@ -1291,8 +1256,8 @@ pub(super) mod operations {
                     },
                     ir::GenerationAnchor::BitcastConstantFold { expression, source_scalar, target_scalar, bits, component_index, component_count } => match column {
                         0 => expression.as_deref().map_or_else(Value::default, Value::record),
-                        1 => Value::number(scalar_tag(*source_scalar)),
-                        2 => Value::number(scalar_tag(*target_scalar)),
+                        1 => Value::number(*source_scalar as u64),
+                        2 => Value::number(*target_scalar as u64),
                         3 => Value::number(*bits),
                         4 => Value::number(*component_index as u64),
                         _ => Value::number(*component_count as u64),
@@ -1300,14 +1265,14 @@ pub(super) mod operations {
                     ir::GenerationAnchor::MinmaxKnownValue { expression, operation, scalar, left_ranges, right_ranges, left_constant_present, right_constant_present, same_value, result_bits, basis, left_component_index, left_component_count, right_component_index, right_component_count, component_index, component_count } => match column {
                         0 => expression.as_deref().map_or_else(Value::default, Value::record),
                         1 => Value::text(operation),
-                        2 => Value::number(scalar_tag(*scalar)),
+                        2 => Value::number(*scalar as u64),
                         3 => Value::items(left_ranges),
                         4 => Value::items(right_ranges),
                         5 => Value::number(u64::from(*left_constant_present)),
                         6 => Value::number(u64::from(*right_constant_present)),
                         7 => Value::number(u64::from(*same_value)),
                         8 => Value::number(*result_bits),
-                        9 => Value::number(basis_tag(*basis)),
+                        9 => Value::number(*basis as u64),
                         10 => Value::number(*left_component_index as u64),
                         11 => Value::number(*left_component_count as u64),
                         12 => Value::number(*right_component_index as u64),
@@ -1318,7 +1283,7 @@ pub(super) mod operations {
                     ir::GenerationAnchor::ComparisonKnownValue { expression, operation, scalar, left_ranges, right_ranges, left_constant_present, right_constant_present, same_value, result_bits, false_possible, true_possible, left_component_index, left_component_count, right_component_index, right_component_count, component_index, component_count, retained } => match column {
                         0 => expression.as_deref().map_or_else(Value::default, Value::record),
                         1 => Value::text(operation),
-                        2 => Value::number(scalar_tag(*scalar)),
+                        2 => Value::number(*scalar as u64),
                         3 => left_ranges.as_deref().map_or_else(Value::default, Value::items),
                         4 => right_ranges.as_deref().map_or_else(Value::default, Value::items),
                         5 => Value::number(u64::from(*left_constant_present)),
@@ -1394,14 +1359,14 @@ pub(super) mod operations {
                         _ => Value::record(origin),
                     },
                     ir::EliminatedOperation::DirectPrivateWrite { scalar, origin } => match column {
-                        0 => Value::number(scalar_tag(*scalar)),
+                        0 => Value::number(*scalar as u64),
                         _ => Value::record(origin),
                     },
                     ir::EliminatedOperation::IndexedPrivateWrite { component_count, index_type, byte_offset, scalar, origin } => match column {
                         0 => Value::number(*component_count as u64),
-                        1 => Value::number(scalar_tag(*index_type)),
+                        1 => Value::number(*index_type as u64),
                         2 => Value::number(u64::from(*byte_offset)),
-                        3 => Value::number(scalar_tag(*scalar)),
+                        3 => Value::number(*scalar as u64),
                         _ => Value::record(origin),
                     },
                 }
@@ -1491,91 +1456,12 @@ pub(super) mod operations {
             }
             Item::Scalar => {
                 let value = unsafe { &*data.cast::<ir::Scalar>().add(index) };
-                Value::number(scalar_tag(*value))
+                Value::number(*value as u64)
             }
             Item::Division => {
                 let value = unsafe { &*data.cast::<ir::IntegerDivisionOp>().add(index) };
-                Value::number(division_tag(*value))
+                Value::number(*value as u64)
             }
-        }
-    }
-
-    fn scalar_tag(value: ir::Scalar) -> u64 {
-        match value {
-            ir::Scalar::F32 => 0,
-            ir::Scalar::U32 => 1,
-            ir::Scalar::I32 => 2,
-            ir::Scalar::Bool => 3,
-            ir::Scalar::U64 => 4,
-            ir::Scalar::I64 => 5,
-            ir::Scalar::F64 => 6,
-            ir::Scalar::U8 => 7,
-            ir::Scalar::I8 => 8,
-            ir::Scalar::U16 => 9,
-            ir::Scalar::I16 => 10,
-        }
-    }
-
-    fn unary_tag(value: ir::UnaryOp) -> u64 {
-        match value {
-            ir::UnaryOp::FloatNegate => 0,
-            ir::UnaryOp::SignedNegate => 1,
-            ir::UnaryOp::UnsignedNegate => 2,
-            ir::UnaryOp::LogicalNot => 3,
-            ir::UnaryOp::BitNot => 4,
-            ir::UnaryOp::Bitcast => 5,
-        }
-    }
-
-    fn reuse_tag(value: ir::ReuseResult) -> u64 {
-        match value {
-            ir::ReuseResult::Value => 0,
-            ir::ReuseResult::Quotient => 1,
-            ir::ReuseResult::Remainder => 2,
-        }
-    }
-
-    fn role_tag(value: ir::ReductionInputRole) -> u64 {
-        match value {
-            ir::ReductionInputRole::Source => 0,
-            ir::ReductionInputRole::Left => 1,
-            ir::ReductionInputRole::Right => 2,
-        }
-    }
-
-    fn division_tag(value: ir::IntegerDivisionOp) -> u64 {
-        match value {
-            ir::IntegerDivisionOp::Quotient => 0,
-            ir::IntegerDivisionOp::Remainder => 1,
-        }
-    }
-
-    fn partition_tag(value: ir::ReductionPartition) -> u64 {
-        match value {
-            ir::ReductionPartition::Identity => 0,
-            ir::ReductionPartition::Project => 1,
-            ir::ReductionPartition::Combine => 2,
-        }
-    }
-
-    fn uniform_tag(value: ir::ReductionUniformOperation) -> u64 {
-        match value {
-            ir::ReductionUniformOperation::Constant => 0,
-            ir::ReductionUniformOperation::Uniform => 1,
-            ir::ReductionUniformOperation::BufferStride => 2,
-            ir::ReductionUniformOperation::Unary => 3,
-            ir::ReductionUniformOperation::Binary => 4,
-            ir::ReductionUniformOperation::Cast => 5,
-            ir::ReductionUniformOperation::Math => 6,
-            ir::ReductionUniformOperation::Select => 7,
-            ir::ReductionUniformOperation::ConstantIntegerDivide => 8,
-        }
-    }
-
-    fn basis_tag(value: ir::IntegerKnownValueBasis) -> u64 {
-        match value {
-            ir::IntegerKnownValueBasis::SingletonRange => 0,
-            ir::IntegerKnownValueBasis::ZeroCondition => 1,
         }
     }
 

@@ -1,4 +1,5 @@
 module bootstrap.spirv_stage;
+import bootstrap.spirv_sort;
 
 const u32 N_EXECUTION_BUFFER = 20;
 

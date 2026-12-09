@@ -16,7 +16,7 @@ pub(crate) mod layout {
     use crate::ast::TypeName;
     #[cfg(feature = "compiler")]
     use std::collections::BTreeSet;
-    use std::{ffi::c_void, fmt::Write, ptr, slice, str};
+    use std::{ffi::c_void, ptr, slice, str};
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -101,9 +101,6 @@ pub(crate) mod layout {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct LayoutSink {
-        text: unsafe extern "C" fn(*mut c_void, Text),
-        string: unsafe extern "C" fn(*mut c_void, Text),
-        number: unsafe extern "C" fn(*mut c_void, u64),
         push: unsafe extern "C" fn(*mut c_void, Part),
         pop: unsafe extern "C" fn(*mut c_void) -> Part,
     }
@@ -158,22 +155,20 @@ pub(crate) mod layout {
 
     unsafe extern "C" {
         #[link_name = "codec.layout::write_value"]
-        fn write_value(out: *mut c_void, value: *const c_void, sink: LayoutSink, source: LayoutSource);
+        fn write_value(sink: ArtifactSink, out: *mut c_void, value: *const c_void, stack: LayoutSink, source: LayoutSource);
         #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::next_reference"]
-        fn next_reference(out: *mut c_void, sink: LayoutSink, source: LayoutSource) -> Request;
+        fn next_reference(sink: ArtifactSink, out: *mut c_void, stack: LayoutSink, source: LayoutSource) -> Request;
         #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::resolved_element"]
-        fn resolved_element(out: *mut c_void, value: *const c_void, repeated: u32,
-            sink: LayoutSink, source: LayoutSource);
+        fn resolved_element(sink: ArtifactSink, out: *mut c_void, value: *const c_void, repeated: u32,
+            stack: LayoutSink, source: LayoutSource);
         #[link_name = "codec.layout::write_interface"]
-        fn write_interface(out: *mut c_void, program: *const c_void, sink: LayoutSink,
+        fn write_interface(sink: ArtifactSink, out: *mut c_void, program: *const c_void, stack: LayoutSink,
             source: LayoutSource, interface: LayoutInterface);
     }
 
-    const SINK: LayoutSink = LayoutSink {
-        text: sink_text, string: sink_string, number: sink_number, push: push_part, pop: pop_part,
-    };
+    const SINK: LayoutSink = LayoutSink { push: push_part, pop: pop_part };
     const SOURCE: LayoutSource = LayoutSource {
         node, argument, value, component, field, variant, array, view, dataset_name, cleanup,
     };
@@ -184,15 +179,9 @@ pub(crate) mod layout {
         parts: Vec<Part>,
     }
 
-    struct Emission<'a> {
-        sink: ArtifactSink,
-        parts: &'a mut Vec<Part>,
-    }
-
     impl Output {
-        fn emit<R>(&mut self, write: impl FnOnce(*mut c_void) -> R) -> R {
-            let mut emission = Emission { sink: ArtifactSink::string(&mut self.text), parts: &mut self.parts };
-            write(ptr::from_mut(&mut emission).cast())
+        fn emit<R>(&mut self, write: impl FnOnce(ArtifactSink, *mut c_void) -> R) -> R {
+            write(ArtifactSink::string(&mut self.text), ptr::from_mut(&mut self.parts).cast())
         }
     }
 
@@ -200,7 +189,7 @@ pub(crate) mod layout {
         /// Describes this actual value layout. Referenced storage is separate from its descriptor.
         pub fn layout_json(&self) -> String {
             let mut out = Output::default();
-            out.emit(|output| unsafe { write_value(output, ptr::from_ref(self).cast(), SINK, SOURCE) });
+            out.emit(|sink, parts| unsafe { write_value(sink, parts, ptr::from_ref(self).cast(), SINK, SOURCE) });
             out.text
         }
     }
@@ -224,7 +213,7 @@ pub(crate) mod layout {
 
         pub(crate) fn next(&mut self) -> Option<&TypeName> {
             loop {
-                let request = self.out.emit(|output| unsafe { next_reference(output, SINK, SOURCE) });
+                let request = self.out.emit(|sink, parts| unsafe { next_reference(sink, parts, SINK, SOURCE) });
                 match request.need {
                     Need::Done => return None,
                     Need::Resolve => return unsafe { &*request.value.cast::<Ty>() }.dataset.as_deref(),
@@ -239,12 +228,12 @@ pub(crate) mod layout {
         pub(crate) fn expand(&mut self, value: Ty) {
             let repeated = !self.active.insert(value.name.clone());
             if repeated {
-                self.out.emit(|output| unsafe { resolved_element(output, ptr::from_ref(&value).cast(), 1, SINK, SOURCE) });
+                self.out.emit(|sink, parts| unsafe { resolved_element(sink, parts, ptr::from_ref(&value).cast(), 1, SINK, SOURCE) });
             } else {
                 let value = Box::new(value);
                 let pointer = ptr::from_ref(value.as_ref()).cast();
                 self.resolved.push(value);
-                self.out.emit(|output| unsafe { resolved_element(output, pointer, 0, SINK, SOURCE) });
+                self.out.emit(|sink, parts| unsafe { resolved_element(sink, parts, pointer, 0, SINK, SOURCE) });
             }
         }
 
@@ -262,9 +251,8 @@ pub(crate) mod layout {
 
     #[doc(hidden)]
     pub fn interface_layout_into<P: ProgramInterface + ?Sized>(program: &P, sink: ArtifactSink) {
-        let mut parts = Vec::new();
-        let mut output = Emission { sink, parts: &mut parts };
-        unsafe { write_interface(ptr::from_mut(&mut output).cast(), ptr::from_ref(&program).cast(), SINK, SOURCE,
+        let mut parts = Vec::<Part>::new();
+        unsafe { write_interface(sink, ptr::from_mut(&mut parts).cast(), ptr::from_ref(&program).cast(), SINK, SOURCE,
             LayoutInterface::for_program::<P>()) };
     }
 
@@ -274,24 +262,12 @@ pub(crate) mod layout {
         }
     }
 
-    unsafe extern "C" fn sink_text(out: *mut c_void, value: Text) {
-        unsafe { &mut *out.cast::<Emission>() }.sink.append(unsafe { value.as_str() });
-    }
-
-    unsafe extern "C" fn sink_string(out: *mut c_void, value: Text) {
-        unsafe { &*out.cast::<Emission>() }.sink.quoted(unsafe { value.as_str() });
-    }
-
-    unsafe extern "C" fn sink_number(out: *mut c_void, value: u64) {
-        write!(unsafe { &mut *out.cast::<Emission>() }.sink, "{value}").unwrap();
-    }
-
     unsafe extern "C" fn push_part(out: *mut c_void, part: Part) {
-        unsafe { &mut *out.cast::<Emission>() }.parts.push(part);
+        unsafe { &mut *out.cast::<Vec<Part>>() }.push(part);
     }
 
     unsafe extern "C" fn pop_part(out: *mut c_void) -> Part {
-        unsafe { &mut *out.cast::<Emission>() }.parts.pop()
+        unsafe { &mut *out.cast::<Vec<Part>>() }.pop()
             .unwrap_or(Part { kind: PartKind::Done, value: ptr::null(), index: 0 })
     }
 
@@ -361,7 +337,7 @@ pub(crate) mod layout {
     unsafe extern "C" fn dataset_name(out: *mut c_void, value: *const c_void) {
         let reference = unsafe { &*value.cast::<Ty>() }.dataset.as_deref().unwrap();
         let name = crate::ast::type_name(reference);
-        unsafe { &*out.cast::<Emission>() }.sink.quoted(&name);
+        unsafe { &*out.cast::<ArtifactSink>() }.quoted(&name);
     }
 
     unsafe extern "C" fn cleanup(value: *const c_void) -> Text {
@@ -539,26 +515,14 @@ pub(crate) mod layout {
 
     #[cfg(feature = "compiler")]
     #[repr(C)]
-    struct DllText {
-        output: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, Text),
-    }
-
-    #[cfg(feature = "compiler")]
-    #[repr(C)]
     pub(crate) struct DllLayoutHost {
-        c: DllText,
-        rust: DllText,
+        c: ArtifactSink,
+        rust: ArtifactSink,
         shape: unsafe extern "C" fn(*const c_void) -> LayoutMatchNode,
         field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
         array_element: unsafe extern "C" fn(*const c_void) -> *const c_void,
         value: unsafe extern "C" fn(*const c_void, usize) -> u32,
         component: unsafe extern "C" fn(*const c_void, usize) -> DllComponent,
-    }
-
-    #[cfg(feature = "compiler")]
-    unsafe extern "C" fn dll_append(output: *mut c_void, text: Text) {
-        unsafe { &mut *output.cast::<String>() }.push_str(unsafe { text.as_str() });
     }
 
     #[cfg(feature = "compiler")]
@@ -576,8 +540,8 @@ pub(crate) mod layout {
     impl DllLayoutHost {
         pub(crate) fn new(c: &mut String, rust: &mut String) -> Self {
             Self {
-                c: DllText { output: ptr::from_mut(c).cast(), append: dll_append },
-                rust: DllText { output: ptr::from_mut(rust).cast(), append: dll_append },
+                c: ArtifactSink::string(c),
+                rust: ArtifactSink::string(rust),
                 shape: match_node,
                 field,
                 array_element: array,
@@ -1855,11 +1819,13 @@ mod external {
     use super::*;
     /// Original allocation roots reached through a CPU address; these do not own storage.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(C, u32)]
     pub enum MemoryAlias {
         Local { base: usize, len: usize },
         Data(usize),
     }
     #[derive(Clone, Copy, Debug)]
+    #[repr(C)]
     pub struct MemoryAccess {
         pub alias: MemoryAlias,
         pub access: Access,
@@ -3573,7 +3539,7 @@ pub enum UnaryOp {
     Bitcast,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u32)]
+#[repr(C, u32)]
 pub enum BinaryOp {
     FAdd,
     FSub,
@@ -3592,64 +3558,30 @@ pub enum BinaryOp {
 }
 impl BinaryOp {
     pub fn from_source(op: &str, scalar: Scalar) -> Option<Self> {
-        use BinaryOp::*;
-        Some(match op {
-            "+" => {
-                if scalar.is_float() {
-                    FAdd
-                } else {
-                    IAdd
-                }
-            }
-            "-" => {
-                if scalar.is_float() {
-                    FSub
-                } else {
-                    ISub
-                }
-            }
-            "*" => {
-                if scalar.is_float() {
-                    FMul
-                } else {
-                    IMul
-                }
-            }
-            "/" if scalar.is_float() => FDiv,
-            "==" => Compare(Comparison::Equal),
-            "!=" => Compare(Comparison::NotEqual),
-            "<" => Compare(Comparison::Less),
-            ">" => Compare(Comparison::Greater),
-            "<=" => Compare(Comparison::LessEqual),
-            ">=" => Compare(Comparison::GreaterEqual),
-            "&" => And,
-            "|" => Or,
-            "^" => Xor,
-            "<<" => ShiftLeft,
-            ">>" => {
-                if scalar.is_signed() {
-                    ShiftRightArithmetic
-                } else {
-                    ShiftRightLogical
-                }
-            }
-            _ => return None,
-        })
+        unsafe extern "C" {
+            #[link_name = "codec.ir_dataflow::binary_op_from_source"]
+            fn parse(bytes: *const u8, length: usize, floating: u8, signed: u8, out: *mut BinaryOp) -> u32;
+        }
+        let mut out = std::mem::MaybeUninit::<Self>::uninit();
+        let ok = unsafe { parse(op.as_ptr(), op.len(), u8::from(scalar.is_float()), u8::from(scalar.is_signed()), out.as_mut_ptr()) };
+        (ok != 0).then(|| unsafe { out.assume_init() })
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C, u32)]
 pub enum IntegerDivisor {
     Constant(NonZeroU64),
     /// 当前控制域内已证明非零的整数 SSA 值；不得移出该证明成立的控制流。
     Value(Reg),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
 pub enum IntegerDivisionOp {
     Quotient,
     Remainder,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
+#[repr(C, u32)]
 pub enum IntegerDivisionResult {
     Quotient(Reg),
     Remainder(Reg),
@@ -4000,6 +3932,7 @@ pub enum InstKind {
     },
 }
 #[derive(Clone, Debug)]
+#[repr(C, u32)]
 pub enum RayResult {
     Any(Reg),
     Closest([Reg; 39]), // 基础命中、物体空间顶点、object_to_world、world_to_object。
@@ -4365,25 +4298,12 @@ pub enum TileOp {
 }
 impl TileOp {
     pub fn operator(self) -> CollectiveOperator {
-        match self {
-            Self::ReduceSum | Self::ScanExclusiveSum => CollectiveOperator::Sum,
-            Self::ReduceMin | Self::ScanExclusiveMin => CollectiveOperator::Min,
-            Self::ReduceMax | Self::ScanExclusiveMax => CollectiveOperator::Max,
-            Self::ReduceBitAnd | Self::ScanExclusiveBitAnd => CollectiveOperator::BitAnd,
-            Self::ReduceBitOr | Self::ScanExclusiveBitOr => CollectiveOperator::BitOr,
-            Self::ReduceBitXor | Self::ScanExclusiveBitXor => CollectiveOperator::BitXor,
-        }
+        unsafe extern "C" { #[link_name = "codec.ir_dataflow::tile_op_operator"] fn b_op(op: TileOp) -> CollectiveOperator; }
+        unsafe { b_op(self) }
     }
     pub fn exclusive(self) -> bool {
-        matches!(
-            self,
-            Self::ScanExclusiveSum
-                | Self::ScanExclusiveMin
-                | Self::ScanExclusiveMax
-                | Self::ScanExclusiveBitAnd
-                | Self::ScanExclusiveBitOr
-                | Self::ScanExclusiveBitXor
-        )
+        unsafe extern "C" { #[link_name = "codec.ir_dataflow::tile_op_exclusive"] fn b_ex(op: TileOp) -> u32; }
+        unsafe { b_ex(self) != 0 }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4508,7 +4428,6 @@ const _: () = {
 
 mod ray {
     use super::*;
-    use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 
     use super::dataflow::{Host, Span, HOST};
 
@@ -4518,15 +4437,9 @@ mod ray {
     #[repr(C)]
     struct Range { start: usize, end: usize }
 
-    #[repr(C)]
-    struct Memory {
-        resize: unsafe extern "C" fn(*mut u8, usize, usize) -> *mut u8,
-        release: unsafe extern "C" fn(*mut u8, usize),
-    }
-
     unsafe extern "C" {
         #[link_name = "codec.type_layout::visit_ray_results"]
-        fn visit_ray_results(code: Code, ranges: Span, source: Host, memory: Memory,
+        fn visit_ray_results(code: Code, ranges: Span, source: Host,
             range: unsafe extern "C" fn(Span, usize) -> Range, context: *mut c_void,
             visit: unsafe extern "C" fn(*mut c_void, usize, Reg) -> u32) -> u32;
     }
@@ -4534,23 +4447,6 @@ mod ray {
     unsafe extern "C" fn range(ranges: Span, index: usize) -> Range {
         let range = unsafe { ranges.as_slice::<std::ops::Range<usize>>().get_unchecked(index) };
         Range { start: range.start, end: range.end }
-    }
-
-    unsafe extern "C" fn resize(data: *mut u8, old: usize, bytes: usize) -> *mut u8 {
-        let layout = Layout::from_size_align(bytes, align_of::<usize>()).unwrap_or_else(|_| std::process::abort());
-        let next = if data.is_null() {
-            unsafe { alloc(layout) }
-        } else {
-            let former = unsafe { Layout::from_size_align_unchecked(old, align_of::<usize>()) };
-            unsafe { realloc(data, former, bytes) }
-        };
-        if next.is_null() { handle_alloc_error(layout); }
-        next
-    }
-
-    unsafe extern "C" fn release(data: *mut u8, bytes: usize) {
-        let layout = unsafe { Layout::from_size_align_unchecked(bytes, align_of::<usize>()) };
-        unsafe { dealloc(data, layout); }
     }
 
     unsafe extern "C" fn forward<F: FnMut(usize, Reg) -> bool>(context: *mut c_void, group: usize, reg: Reg) -> u32 {
@@ -4561,8 +4457,7 @@ mod ray {
         stage: &Stage, ranges: &[std::ops::Range<usize>], visit: &mut F,
     ) -> bool {
         let spans = Code { parts: [Span::slice(&stage.code), Span::EMPTY, Span::EMPTY, Span::EMPTY] };
-        let memory = Memory { resize, release };
-        let status = unsafe { visit_ray_results(spans, Span::slice(ranges), HOST, memory, range,
+        let status = unsafe { visit_ray_results(spans, Span::slice(ranges), HOST, range,
             std::ptr::from_mut(visit).cast(), forward::<F>) };
         match status {
             0 => false,
@@ -5205,30 +5100,9 @@ pub(crate) mod rewrite {
                     AtomicOp::CompareExchange { expected, desired, .. } => { v.tag=2; v.a=expected; v.b=desired; }
                 } v
             }
-            Kind::Alias => match unsafe { &mut *node.data.cast::<MemoryAlias>() } {
-                MemoryAlias::Local { base, len } => { let mut v=View::tag(0); v.a=base; v.len=*len; v }
-                MemoryAlias::Data(_) => View::tag(1),
-            },
-            Kind::Effect => {
-                let e=unsafe { &mut *node.data.cast::<MemoryAccess>() }; let mut v=View::tag(0);
-                v.left=Node::of(&mut e.alias, Kind::Alias); v
-            }
-            Kind::Division => {
-                let mut v=View::tag(0);
-                match unsafe { &mut *node.data.cast::<IntegerDivisionResult>() } {
-                    IntegerDivisionResult::Quotient(a)|IntegerDivisionResult::Remainder(a) => v.a=a,
-                    IntegerDivisionResult::Both { quotient, remainder } => { v.a=quotient; v.b=remainder; }
-                } v
-            }
-            Kind::Divisor => match unsafe { &mut *node.data.cast::<IntegerDivisor>() } {
-                IntegerDivisor::Constant(_) => View::tag(0),
-                IntegerDivisor::Value(a) => { let mut v=View::tag(1); v.a=a; v }
-            },
-            Kind::Ray => {
-                let mut v=View::tag(0);
-                v.first=Span::slice(match unsafe { &mut *node.data.cast::<RayResult>() } {
-                    RayResult::Any(a) => std::slice::from_mut(a), RayResult::Closest(words) => words,
-                }); v
+            Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Ray => {
+                unsafe extern "C" { #[link_name = "bootstrap.ir_rewrite::inspect_c_mut"] fn c_mut(node: Node) -> View; }
+                unsafe { c_mut(node) }
             }
         }
     }
@@ -5374,7 +5248,7 @@ pub(crate) mod rewrite {
 mod tile {
     //! 发布点切分块内阶段；私有值与共享 word 分别按实际消费者安排生命周期。
     use super::*;
-    use std::{ffi::c_void, mem::MaybeUninit};
+    use std::ffi::c_void;
     #[cfg(feature = "compiler")]
     use std::collections::{BTreeMap, BTreeSet};
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -5403,8 +5277,40 @@ mod tile {
     }
 
     #[cfg(feature = "compiler")]
+    pub(crate) struct TileLayout { data: *mut dataflow::TilePlacedWord, count: usize }
+    #[cfg(feature = "compiler")]
+    impl Default for TileLayout { fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0 } } }
+    #[cfg(feature = "compiler")]
+    impl std::ops::Deref for TileLayout {
+        type Target = [dataflow::TilePlacedWord];
+        fn deref(&self) -> &[dataflow::TilePlacedWord] { if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count) } } }
+    }
+    #[cfg(feature = "compiler")]
+    impl std::ops::DerefMut for TileLayout {
+        fn deref_mut(&mut self) -> &mut [dataflow::TilePlacedWord] { if self.count == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.data, self.count) } } }
+    }
+    #[cfg(feature = "compiler")]
+    impl Drop for TileLayout { fn drop(&mut self) { unsafe { release_placed_words(self.data.cast()); } } }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) struct TileUses { data: *mut dataflow::TileUse, count: usize }
+    #[cfg(feature = "compiler")]
+    impl Default for TileUses { fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0 } } }
+    #[cfg(feature = "compiler")]
+    impl std::ops::Deref for TileUses {
+        type Target = [dataflow::TileUse];
+        fn deref(&self) -> &[dataflow::TileUse] { if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count) } } }
+    }
+    #[cfg(feature = "compiler")]
+    impl std::ops::DerefMut for TileUses {
+        fn deref_mut(&mut self) -> &mut [dataflow::TileUse] { if self.count == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.data, self.count) } } }
+    }
+    #[cfg(feature = "compiler")]
+    impl Drop for TileUses { fn drop(&mut self) { unsafe { release_tile_uses(self.data.cast()); } } }
+
+    #[cfg(feature = "compiler")]
     #[repr(C)]
-    struct TileLayoutResult { extents: TileExtents, count: usize }
+    struct TileLayoutResult { extents: TileExtents, words: *mut dataflow::TilePlacedWord, count: usize }
 
     #[cfg(feature = "compiler")]
     #[repr(C)]
@@ -5419,24 +5325,11 @@ mod tile {
     }
 
     #[cfg(feature = "compiler")]
-    #[repr(C)]
-    struct TileLayoutHost {
-        ir: dataflow::Host,
-        context: *mut c_void,
-        words: unsafe extern "C" fn(*mut c_void, usize) -> *mut dataflow::TilePlacedWord,
-    }
-
-    #[cfg(feature = "compiler")]
     unsafe extern "C" {
         #[link_name = "bootstrap.stage_fusion::place_tile"]
-        fn place_tile(input: TileLayoutInput, host: TileLayoutHost) -> TileLayoutResult;
-    }
-
-    #[cfg(feature = "compiler")]
-    unsafe extern "C" fn reserve_placed_words(context: *mut c_void, count: usize) -> *mut dataflow::TilePlacedWord {
-        let words = unsafe { &mut *context.cast::<dataflow::TileLayout>() };
-        words.reserve_exact(count);
-        words.as_mut_ptr()
+        fn place_tile(input: TileLayoutInput, ir: dataflow::Host) -> TileLayoutResult;
+        #[link_name = "bootstrap.stage_fusion::release_placed_words"]
+        fn release_placed_words(words: *mut c_void);
     }
 
 
@@ -5564,17 +5457,10 @@ mod tile {
     type StorageRead = unsafe extern "C" fn(*mut c_void, u64, usize, u32, i64);
 
     #[repr(C)]
-    pub(crate) struct StorageLayout {
-        publication_phases: *mut i64,
-        group_storage: *mut c_void,
-        reserve_groups: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
-    }
-
-    #[repr(C)]
     struct StorageOutput {
         context: *mut c_void,
         read: StorageRead,
-        layout: StorageLayout,
+        publication_phases: *mut i64,
     }
 
     #[cfg(feature = "compiler")]
@@ -5582,36 +5468,29 @@ mod tile {
     struct TileUsageInput {
         code: dataflow::Span,
         source: StorageHost,
-        layout: StorageLayout,
+        publication_phases: *mut i64,
         first_phase: i64,
     }
 
     #[cfg(feature = "compiler")]
     #[repr(C)]
-    struct TileUsageOutput {
-        context: *mut c_void,
-        reserve: unsafe extern "C" fn(*mut c_void, usize) -> *mut dataflow::TileUse,
-    }
-
-    #[cfg(feature = "compiler")]
-    #[repr(C)]
-    struct TileUsageResult { storage: StorageFacts, count: usize }
+    struct TileUsageResult { storage: StorageFacts, uses: *mut dataflow::TileUse, count: usize }
 
     #[repr(C)]
-    pub(super) struct StorageFacts { pub(super) preserve: u32, pub(super) group_count: usize }
+    struct StorageFacts { _preserve: u32, groups: *const TileGroup, group_count: usize }
 
     unsafe extern "C" {
         #[link_name = "codec.type_layout::storage_facts"]
         fn b_storage_facts(code: dataflow::Span, host: StorageHost, phase: i64, output: StorageOutput) -> StorageFacts;
         #[cfg(feature = "compiler")]
+        #[link_name = "codec.type_layout::release_tile_groups"]
+        fn release_tile_groups(groups: *const c_void);
+        #[cfg(feature = "compiler")]
         #[link_name = "bootstrap.stage_fusion::collect_tile_usage"]
-        fn b_collect_tile_usage(input: TileUsageInput, output: TileUsageOutput) -> TileUsageResult;
-    }
-
-    unsafe extern "C" fn reserve_tile_groups(storage: *mut c_void, count: usize) -> *mut c_void {
-        let groups = unsafe { &mut *storage.cast::<Vec<MaybeUninit<TileGroup>>>() };
-        groups.resize_with(count, MaybeUninit::uninit);
-        groups.as_mut_ptr().cast()
+        fn b_collect_tile_usage(input: TileUsageInput) -> TileUsageResult;
+        #[cfg(feature = "compiler")]
+        #[link_name = "bootstrap.stage_fusion::release_tile_uses"]
+        fn release_tile_uses(uses: *mut c_void);
     }
 
     fn storage_host(stage: &Stage) -> StorageHost {
@@ -5622,39 +5501,14 @@ mod tile {
         }
     }
 
-    impl StorageLayout {
-        pub(crate) const READS: Self = Self {
-            publication_phases: std::ptr::null_mut(),
-            group_storage: std::ptr::null_mut(),
-            reserve_groups: reserve_tile_groups,
-        };
-
-        fn new(publication_phases: *mut i64, group_storage: *mut c_void) -> Self {
-            Self { publication_phases, group_storage, reserve_groups: reserve_tile_groups }
-        }
-    }
-
     #[cfg(feature = "compiler")]
-    unsafe extern "C" fn reserve_tile_reads(context: *mut c_void, count: usize) -> *mut dataflow::TileUse {
-        let reads = unsafe { &mut *context.cast::<Vec<dataflow::TileUse>>() };
-        reads.reserve_exact(count);
-        reads.as_mut_ptr()
-    }
-
-    #[cfg(feature = "compiler")]
-    pub(super) fn storage_usage(
-        stage: &Stage, phases: &mut [i64], groups: &mut Vec<MaybeUninit<TileGroup>>,
-    ) -> (Vec<dataflow::TileUse>, StorageFacts) {
-        let layout = StorageLayout::new(phases.as_mut_ptr(), std::ptr::from_mut(groups).cast());
-        let mut reads = Vec::new();
+    fn storage_usage(stage: &Stage, phases: &mut [i64]) -> (TileUses, *const TileGroup, usize) {
         let input = TileUsageInput {
-            code: dataflow::Span::slice(&stage.code), source: storage_host(stage), layout, first_phase: 0,
+            code: dataflow::Span::slice(&stage.code), source: storage_host(stage),
+            publication_phases: phases.as_mut_ptr(), first_phase: 0,
         };
-        let output = TileUsageOutput { context: std::ptr::from_mut(&mut reads).cast(), reserve: reserve_tile_reads };
-        let result = unsafe { b_collect_tile_usage(input, output) };
-        // The collector initializes exactly the prefix it returns.
-        unsafe { reads.set_len(result.count); }
-        (reads, result.storage)
+        let result = unsafe { b_collect_tile_usage(input) };
+        (TileUses { data: result.uses, count: result.count }, result.storage.groups, result.storage.group_count)
     }
 
     impl Tile {
@@ -5685,7 +5539,7 @@ mod tile {
                 }
                 let output = StorageOutput {
                     context: std::ptr::from_mut(&mut words).cast(), read,
-                    layout: StorageLayout::READS,
+                    publication_phases: std::ptr::null_mut(),
                 };
                 unsafe { b_storage_facts(dataflow::Span::slice(&self.code), storage_host(self), -1, output); }
             }
@@ -5703,35 +5557,30 @@ mod tile {
         #[cfg(feature = "compiler")]
         pub(crate) fn tile_layout(
             &self, wide: bool,
-        ) -> (PlacedTiles, dataflow::InputFragments, Vec<dataflow::TileUse>) {
+        ) -> (PlacedTiles, dataflow::InputFragments, dataflow::TileUses) {
             self.place_tile_layout(wide, true)
         }
 
         #[cfg(feature = "compiler")]
         fn place_tile_layout(
             &self, wide: bool, publish: bool,
-        ) -> (PlacedTiles, dataflow::InputFragments, Vec<dataflow::TileUse>) {
+        ) -> (PlacedTiles, dataflow::InputFragments, dataflow::TileUses) {
             if self.tiles.is_empty() {
-                return (PlacedTiles::default(), Vec::new(), Vec::new());
+                return (PlacedTiles::default(), dataflow::InputFragments::default(), dataflow::TileUses::default());
             }
-            let dataflow::LayoutFacts { reads: mut uses, publication_phases, groups } = dataflow::tile_layout_facts(self);
+            let mut publication_phases = vec![-1i64; self.tiles.len()];
+            let (mut uses, group_ptr, group_count) = storage_usage(self, &mut publication_phases);
+            let groups = if group_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(group_ptr, group_count) } };
             // Vulkan normalizes the layout input to cells after the exact reads are consumed.
-            let inputs = if publish { dataflow::input_fragments(self, &uses) } else { Vec::new() };
-            let mut words = Vec::new();
+            let inputs = if publish { dataflow::input_fragments(self, &uses) } else { dataflow::InputFragments::default() };
             let input = TileLayoutInput {
-                tiles: dataflow::Span::slice(&self.tiles), groups: dataflow::Span::slice(&groups),
+                tiles: dataflow::Span::slice(&self.tiles), groups: dataflow::Span::slice(groups),
                 publication_phases: dataflow::Span::slice(&publication_phases),
                 uses: uses.as_mut_ptr(), use_count: uses.len(), wide: u32::from(wide), publish: u32::from(publish),
             };
-            let result = unsafe {
-                place_tile(input, TileLayoutHost {
-                    ir: dataflow::HOST, context: std::ptr::from_mut(&mut words).cast(),
-                    words: reserve_placed_words,
-                })
-            };
-            // B initialized and compacted precisely this prefix of the output storage.
-            unsafe { words.set_len(result.count); }
-            (PlacedTiles { words, extents: result.extents }, inputs, uses)
+            let result = unsafe { place_tile(input, dataflow::HOST) };
+            unsafe { release_tile_groups(group_ptr.cast()); }
+            (PlacedTiles { words: TileLayout { data: result.words, count: result.count }, extents: result.extents }, inputs, uses)
         }
 
 

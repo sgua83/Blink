@@ -762,10 +762,7 @@ pub mod spirv {
             let stage = original_stage;
             let (code, registers, locals, tile_layout, tile_width, facts) = match reduction {
                 Some(prepared) => {
-                    empty_tiles = PlacedTiles {
-                        words: Vec::new(),
-                        extents: Default::default(),
-                    };
+                    empty_tiles = PlacedTiles::default();
                     let body = &prepared.kernel.stage;
                     (ShaderInstructions::prepared(&prepared.kernel), &body.registers, &body.locals, &empty_tiles, None, &prepared.facts)
                 }

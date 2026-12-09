@@ -1,6 +1,7 @@
 module bootstrap.coloring;
 import codec.ir_dataflow;
-import bootstrap.x64_instruction;
+import bootstrap.x64_encoding;
+import bootstrap.x64_packet;
 import bootstrap.frame_layout;
 
 

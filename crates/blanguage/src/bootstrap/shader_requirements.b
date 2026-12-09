@@ -4,11 +4,7 @@ import codec.type_layout;
 import bootstrap.names;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-
-const u32 HEAP_GENERATE_EXCEPTIONS=4;
 
 CodeRequirements stage_code_requirements(
  Node operation,ShaderInstructions code,Span registers,Host host,CodeRequirements facts,CodeQuery query) on cpu
@@ -36,18 +32,8 @@ extern "C" ShaderCodeRequirements shader_code_requirements(
 }
 const u32 RAY_QUERY_WORDS=u32(size_of<RayQuery>()/size_of<u64>());
 
-extern "C" address resize_ray_memory(address current,usize former,usize bytes) on cpu {
- handle heap=GetProcessHeap();
- return current==address() ? HeapAlloc(heap,HEAP_GENERATE_EXCEPTIONS,bytes)
-     : HeapReAlloc(heap,HEAP_GENERATE_EXCEPTIONS,current,bytes);
-}
-
 extern "C" void release_ray_queries(address rows) on cpu {
  if(rows!=address()){HeapFree(GetProcessHeap(),0,rows);}
-}
-
-extern "C" void release_ray_memory(address rows,usize bytes) on cpu {
- release_ray_queries(rows);
 }
 
 extern "C" bool ray_query_before(address left,address right,address context) on cpu {
@@ -58,8 +44,7 @@ extern "C" bool ray_query_before(address left,address right,address context) on 
 
 extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
  requires nonzero(source.inspect) {
- let memory=RayMemory(c_function(resize_ray_memory),c_function(release_ray_memory));
- let usage=shader_ray_usage(code,source,memory);
+ let usage=shader_ray_usage(code,source);
  sort_rows<array<u64,RAY_QUERY_WORDS>>(usage.rows.data,usage.rows.count,address(),c_function(ray_query_before));
  return ShaderRayQueries(Span(usage.rows.data,usage.rows.count,usage.rows.stride),usage.position_fetch);
 }

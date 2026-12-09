@@ -1,4 +1,5 @@
 module bootstrap.ir_tiles;
+import blink.windows.native_rows;
 import codec.ir_dataflow;
 import codec.type_layout;
 import codec.builtin_type;
@@ -52,9 +53,32 @@ TileInputFragment tile_input_fragment(Span fragments, usize index) on cpu {
  return unsafe_position<TileInputFragment>(node_at(fragments,index,0).data);
 }
 
-extern "C" void tile_input_words(Span tiles,Host host,Span uses,address output,
- cfn<void,address,TileInputFragment> emit) on cpu
- requires nonzero(host.inspect) requires nonzero(emit) {
+extern "C" void abort() on cpu from "ucrtbase.dll";
+
+bool input_fragment_less(TileInputFragment a, TileInputFragment b) on cpu {
+ if(a.binding!=b.binding) { return a.binding<b.binding; }
+ if(a.byte!=b.byte) { return a.byte<b.byte; }
+ return u32(a.unit)<u32(b.unit);
+}
+
+void insert_input_fragment(inout Rows rows, TileInputFragment item) on cpu {
+ usize pos=0u64;
+ usize stride=size_of<TileInputFragment>();
+ while(pos<rows.count) {
+  TileInputFragment prior=unsafe_position<TileInputFragment>(unsafe_address(address_bits(rows.data)+pos*stride));
+  if(input_fragment_less(item,prior)) { break; }
+  if(!input_fragment_less(prior,item)) { return; }
+  pos+=1u64;
+ }
+ if(!reserve_one(rows,stride)) { abort(); }
+ shift_rows(rows,pos,stride);
+ unsafe_position<TileInputFragment>(unsafe_address(address_bits(rows.data)+pos*stride))=item;
+ rows.count+=1u64;
+}
+
+extern "C" TileInputFragments tile_input_words(Span tiles,Host host,Span uses) on cpu
+ requires nonzero(host.inspect) {
+ Rows rows=empty_rows();
  usize index=0u64;
  while(index<tiles.count) {
   View tile=host.inspect(node_at(tiles,index,N_TILE));
@@ -69,7 +93,7 @@ extern "C" void tile_input_words(Span tiles,Host host,Span uses,address output,
      if(tile_word_read(uses,TileKey(0u64,tile.a,byte))) {
       BuiltinScalar unit = bytes == 1 ? BuiltinScalar::U8 :
           (bytes == 2 ? BuiltinScalar::U16 : BuiltinScalar::U32);
-      emit(output,TileInputFragment(tile.a,byte,unit));
+      insert_input_fragment(rows,TileInputFragment(tile.a,byte,unit));
      }
      part+=1;
     }
@@ -78,7 +102,10 @@ extern "C" void tile_input_words(Span tiles,Host host,Span uses,address output,
   }
   index+=1u64;
  }
+ return TileInputFragments(rows.data,rows.count);
 }
+
+extern "C" void release_tile_input_fragments(address data) on cpu { free_bytes(data); }
 TileKey tile_key_for_view(View tile, usize index, u32 byte) on cpu {
     return tile.tag == 0 ? TileKey(0u64, tile.a, u32(tile.b) + byte) : TileKey(1u64, index, byte);
 }

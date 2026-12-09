@@ -18,10 +18,11 @@ void private_spans(Span code,Host host,address context,
                               cfn<void,address,usize,usize> emit) on cpu
  requires nonzero(host.inspect) requires nonzero(emit);
 
-// Borrow the Stage tiles and used words for this call and deliver only matching input fragments.
-extern "C" void tile_input_words(Span tiles,Host host,Span uses,address output,
- cfn<void,address,TileInputFragment> emit) on cpu
- requires nonzero(host.inspect) requires nonzero(emit);
+// Borrow the Stage tiles and used words for this call and return sorted, deduplicated input fragments.
+struct TileInputFragments { address data; usize count; };
+extern "C" TileInputFragments tile_input_words(Span tiles,Host host,Span uses) on cpu
+ requires nonzero(host.inspect);
+extern "C" void release_tile_input_fragments(address data) on cpu;
 
 // Borrow the typed component spans, fill the original IR storage, and publish once.
 struct TileInstruction {

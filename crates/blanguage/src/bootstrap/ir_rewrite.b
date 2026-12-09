@@ -424,3 +424,54 @@ extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Spa
 
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) {rewrite_inputs(instruction_fields(host.inspect(source)),host,mapping);}
+
+struct MutMemoryAlias { u32 tag; usize first; usize second; };
+struct MutDivision { u32 tag; usize first; usize second; };
+struct MutDivisor { u32 tag; u64 value; };
+struct MutRayResult { u32 tag; array<usize, 39> regs; };
+
+RewriteView empty_rewrite_view(u32 tag) on cpu {
+    let sp = RewriteSpan(address(), 0u64, 0u64);
+    let nd = RewriteNode(address(), 0);
+    return RewriteView(tag, address(), address(), address(), address(), sp, sp, sp, nd, nd, 0u64);
+}
+
+extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu {
+    if (node.kind == N_MEMORY_ALIAS) {
+        let alias = unsafe_position<MutMemoryAlias>(node.data);
+        if (alias.tag == 0) {
+            RewriteView v = empty_rewrite_view(0);
+            v.a = address_of(unsafe_position<MutMemoryAlias>(node.data).first);
+            v.length = alias.second;
+            return v;
+        }
+        return empty_rewrite_view(1);
+    }
+    if (node.kind == N_MEMORY_EFFECT) {
+        RewriteView v = empty_rewrite_view(0);
+        v.left = RewriteNode(node.data, N_MEMORY_ALIAS);
+        return v;
+    }
+    if (node.kind == N_DIVISION) {
+        let div = unsafe_position<MutDivision>(node.data);
+        RewriteView v = empty_rewrite_view(0);
+        v.a = address_of(unsafe_position<MutDivision>(node.data).first);
+        if (div.tag == 2) { v.b = address_of(unsafe_position<MutDivision>(node.data).second); }
+        return v;
+    }
+    if (node.kind == N_DIVISOR) {
+        let div = unsafe_position<MutDivisor>(node.data);
+        if (div.tag == 0) { return empty_rewrite_view(0); }
+        RewriteView v = empty_rewrite_view(1);
+        v.a = address_of(unsafe_position<MutDivisor>(node.data).value);
+        return v;
+    }
+    if (node.kind == 16) {
+        let ray = unsafe_position<MutRayResult>(node.data);
+        RewriteView v = empty_rewrite_view(0);
+        v.first = RewriteSpan(address_of(unsafe_position<MutRayResult>(node.data).regs[0]),
+            ray.tag == 0 ? 1u64 : 39u64, size_of<usize>());
+        return v;
+    }
+    return empty_rewrite_view(0);
+}

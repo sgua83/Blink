@@ -1,5 +1,8 @@
 module bootstrap.spirv_stage;
+import bootstrap.spirv_collective;
 import bootstrap.spirv_envelope;
+import bootstrap.spirv_ops;
+import bootstrap.spirv_words;
 import spirv.scan_roles;
 import codec.ir_dataflow;
 import codec.type_layout;

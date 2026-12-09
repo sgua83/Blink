@@ -17,17 +17,16 @@ extern "C" u64 merge_bindings(address output, u64 left_count, BindingSpan right)
 struct TileUsageInput {
     Span code;
     StorageHost source;
-    StorageLayout layout;
+    address publication_phases;
     i64 first_phase;
 };
-struct TileUsageOutput { address context; cfn<address,address,usize> reserve; };
-struct TileUsageResult { StorageFacts storage; usize count; };
-extern "C" TileUsageResult collect_tile_usage(TileUsageInput input, TileUsageOutput output) on cpu
-    requires nonzero(input.source.fields.inspect)
-    requires nonzero(input.layout.reserve_groups) requires nonzero(output.reserve);
+struct TileUsageResult { StorageFacts storage; address uses; usize count; };
+extern "C" TileUsageResult collect_tile_usage(TileUsageInput input) on cpu
+    requires nonzero(input.source.fields.inspect);
+extern "C" void release_tile_uses(address uses) on cpu;
 
 struct TileExtents { u64 narrow; u64 wide; };
-struct TileLayoutResult { TileExtents extents; u64 count; };
+struct TileLayoutResult { TileExtents extents; address words; u64 count; };
 struct TileLayoutInput {
     Span tiles;
     Span groups;
@@ -37,13 +36,9 @@ struct TileLayoutInput {
     u32 wide;
     u32 publish;
 };
-struct TileLayoutHost {
-    Host ir;
-    address context;
-    cfn<address,address,u64> words;
-};
-extern "C" TileLayoutResult place_tile(TileLayoutInput input, TileLayoutHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.words);
+extern "C" TileLayoutResult place_tile(TileLayoutInput input, Host ir) on cpu
+    requires nonzero(ir.inspect);
+extern "C" void release_placed_words(address words) on cpu;
 
 
 struct WriteEnd { u32 end; u32 present; };

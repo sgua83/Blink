@@ -1,817 +1,23 @@
 module bootstrap.spirv_envelope;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_reduction;
-import bootstrap.shader_requirements;
-import codec.ir_dataflow;
-import codec.builtin_type;
 import bootstrap.scalar_values;
-import spirv.scan_roles;
+import bootstrap.shader_requirements;
+import bootstrap.spirv_collective;
+import bootstrap.spirv_control;
+import bootstrap.spirv_memory;
+import bootstrap.spirv_ops;
+import bootstrap.spirv_words;
+import codec.builtin_type;
+import codec.ir_dataflow;
+import codec.type_layout;
 
-struct Features {
-    u32 atomic64;
-    u32 float64;
-    u32 integer8;
-    u32 integer16;
-    u32 preserve32;
-    u32 preserve64;
-    u32 subgroup_basic;
-    u32 subgroup_vote;
-    u32 subgroup_arithmetic;
-    u32 subgroup_ballot;
-    u32 subgroup_shuffle;
-    u32 subgroup_shuffle_relative;
-    u32 acceleration;
-    u32 position_fetch;
-    u32 descriptor_indexing;
-    u32 maximal_reconvergence;
-};
-struct Envelope {
-    u32 bound;
-    u32 ext;
-    u32 entry;
-    u32 workgroup_width;
-    u32 prepare;
-    Features features;
-};
-struct TextureObjectType { u32 object; u32 pointer; };
-struct ShaderResourceIds {
-    u32 vec3;
-    u32 vec2;
-    u32 vec4;
-    u32 acceleration;
-    u32 ray_pointer;
-    u32 index_type;
-    u32 global;
-    u32 num_groups;
-    u32 words32;
-    u32 words64;
-    u32 bytes;
-    u32 shorts;
-    u32 table_pointer;
-    u32 push;
-    u32 push_pointer;
-    TextureObjectType sampled2;
-    TextureObjectType sampled3;
-    u32 texel_coordinate;
-    u32 storage_rgba32f;
-    u32 storage_rgba8;
-};
-struct ShaderEntryIds {
-    array<u32,2> workgroup_inputs;
-    array<u32,2> subgroup_inputs;
-    array<u32,3> subgroup_builtins;
-    array<u32,2> tile_inputs;
-};
-struct ShaderResourceTable { address data; usize pages; usize accelerations; usize textures; };
-
-// Word streams remain owned by one shader until assembly or failure.
-struct ShaderWordStream { address data; usize capacity; usize used; };
-struct ShaderLocals { address slots; address arrays; usize array_count; };
-const u32 SHADER_SCALAR_COUNT = u32(BuiltinScalar::I16) + 1;
-struct ShaderScalarTypes {
-    array<u32,SHADER_SCALAR_COUNT> types;
-    array<u32,SHADER_SCALAR_COUNT> pointers;
-};
-struct ShaderConstantPool { address rows; usize slots; usize used; };
-struct EmitStorage { address data; usize capacity; };
-struct ShaderTileState { EmitStorage components; u32 lane; u32 length; };
-enum ShaderFailure:u32 { None=0; Print=1; CpuCall=2; CpuTexture=3; CpuAddress=4; CpuFunction=5; FloatMath=6; AtomicAddress=7; SortPass=8; SegmentedPass=9; SharedLength=10; StorageImageFormat=11; };
-struct ShaderStreams {
-    ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body;
-    ShaderLocals locals;
-    u32 next_id; u32 current_label;
-    ShaderResourceTable resources;
-    ShaderResourceIds resource_ids;
-    array<u32,2> ray_types;
-    u32 ray_base;
-    ShaderScalarTypes scalar_types;
-    ShaderConstantPool constants;
-    ShaderTileState tile;
-    ShaderFailure rejection;
-    u32 index;
-};
-extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
-extern "C" address shader_body_tail(address streams,usize count) on cpu;
-extern "C" void finish_shader_body(address streams,u64 count) on cpu;
-extern "C" u32 shader_ids(address streams,u32 count) on cpu;
-extern "C" u64 shader_module_capacity(Envelope input,read ShaderStreams streams) on cpu;
-extern "C" u64 assemble_shader(Envelope input,read ShaderEntryIds builtins,read ShaderStreams streams,address output) on cpu;
-extern "C" u32 shader_physical_pointer(address streams,BuiltinScalar scalar) on cpu;
-
-extern "C" u32 shader_scalars(u32 float64,u32 integer8,u32 integer16,inout ShaderStreams streams) on cpu;
-extern "C" u32 shader_constant(address streams,BuiltinScalar scalar,u64 bits) on cpu;
-
-enum TypeShape:u32 { Void=0; Vector=1; Matrix=2; SampledImage=3; Array=4; Function=5; Acceleration=6; RayQuery=7; Image=8; Pointer=9; StorageImage2D=10; };
-
-extern "C" u32 declare_shader_type(address streams,TypeShape shape,u32 first,u32 second) on cpu;
-// A zero length ID selects the runtime array for the page table.
-struct ShaderResourceInput {
-    usize buffers;
-    usize slots;
-    usize indirect;
-    usize textures;
-    usize accelerations;
-    u32 uniform_bytes;
-    u32 publishes_summary;
-    u32 single_group;
-    u32 argument_pass;
-    u32 grid;
-};
-enum TextureImageFormat:u32 { Sampled=0; Rgba32f=1; Rgba8=4; UnsupportedStorage=4294967295; };
-struct TextureDeclaration { u32 dimensions; u32 arrayed; u32 length; TextureImageFormat image_format; };
-struct ShaderResourceHost {
-    address textures;
-    cfn<TextureDeclaration,address,usize> texture;
-};
-// Borrow the original texture list. Initialize every interface slot
-// and write declarations into the emitter's definition and decoration buffers.
-extern "C" bool shader_resources(ShaderResourceInput input, ShaderResourceHost host, inout ShaderStreams streams) on cpu
-    requires nonzero(host.texture);
-
-enum StorageClass:u32 {
-    UniformConstant=0; Input=1; Workgroup=4; Function=7; PushConstant=9; StorageBuffer=12; PhysicalStorageBuffer=5349;
-};
-enum VariableAnnotation:u32 { Descriptor=0; PageTable=1; BuiltIn=2; };
-
-struct FunctionLocal { usize end; Node ty; };
-// Pinned to the original local declarations for the duration of this shader.
-struct PrivateArray { usize end; Span components; u32 variable; BuiltinScalar unit; };
-struct FunctionStorageInput {
-    ShaderInstructions code;
-    usize slots;
-    usize rays; u32 ray_pointer;
-};
-struct FunctionStorageHost {
-    address context;
-    Host ir;
-    cfn<Node,address,usize> ensures memory(read) local_type;
-    cfn<FunctionLocal,address> next_local;
-};
-// The shader owns the local slots and sorted private array descriptors through emission.
-extern "C" void function_storage(FunctionStorageInput input, FunctionStorageHost host,
-    inout ShaderStreams streams) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.local_type)
-    requires nonzero(host.next_local);
-// Output has room for four definition words and eleven decoration words.
-
-enum FlagDecoration:u32 { NoContraction=42; NonUniform=5300; };
-// Appends one flag to the borrowed decoration words and returns the new end.
-extern "C" void shader_decoration(inout ShaderStreams streams,FlagDecoration decoration,u32 id) on cpu;
-
-struct BinaryEmission {
-    BinaryOperation operation;
-    BuiltinScalar scalar;
-    u32 result_type;
-    u32 result;
-    u32 left;
-    u32 right;
-};
-struct ScalarWords { u64 body; u64 decorations; };
-struct ScalarStreams { address body; address decorations; };
-struct ScalarHost {
-    address context;
-    address streams;
-};
-struct CastEmission {
-    BuiltinScalar from;
-    BuiltinScalar to;
-    u32 result_type;
-    u32 result;
-    u32 value;
-};
-
-
-struct CollectivePair {
-    CollectiveOperation operation;
-    BuiltinScalar scalar;
-    u32 raw_type;
-    u32 value_type;
-    u32 bool_type;
-    u32 left;
-    u32 right;
-    u32 next;
-};
-// The inputs and result carry the original unsigned payload bits.
-
-struct ScalarDivision {
-    BuiltinScalar scalar;
-    u32 numerator;
-    u32 denominator;
-    u32 quotient;
-    u32 remainder;
-    u64 immediate;
-};
-
-// Operation identities follow the original IR UnaryOp and MathOp.
-enum UnaryOperation:u32 {
-    FloatNegate=0; SignedNegate=1; UnsignedNegate=2; LogicalNot=3; BitNot=4; Bitcast=5;
-};
-enum MathOperation:u32 {
-    Abs=0; Floor=1; Sin=2; Cos=3; Pow=4; Exp=5; Log=6; Exp2=7; Log2=8; Sqrt=9; Min=10; Max=11; Ceil=12;
-};
-struct UnaryEmission {
-    UnaryOperation operation;
-    BuiltinScalar scalar;
-    u32 result_type;
-    u32 result;
-    u32 value;
-};
-struct MathEmission {
-    MathOperation operation;
-    BuiltinScalar scalar;
-    u32 result_type;
-    u32 result;
-    u32 left;
-    u32 right;
-    u32 extended_set;
-};
-
-struct PageAddress {
-    u32 u32_type;
-    u32 u64_type;
-    u32 descriptor_pointer;
-    u32 page_pointer;
-    u32 result_pointer;
-    u32 descriptor;
-    u32 low;
-    u32 high;
-    u32 stride;
-    u32 index;
-    u32 word;
-    u32 extra;
-    u32 zero;
-    u32 one;
-    u32 high_shift;
-    u32 page_shift;
-    u32 page_bytes;
-    u32 next;
-};
-struct PageAddressResult { u64 words; u32 next; u32 pointer; u32 second; };
-struct PageInputs {
-    u32 descriptor_pointer;
-    u32 page_pointer;
-    u32 descriptor;
-    u32 low;
-    u32 high;
-    u32 stride;
-    u32 index;
-    u32 word;
-    u32 has_word;
-    u32 extra;
-    u32 page_bytes;
-};
-extern "C" PageAddress prepare_page(PageInputs input, u32 result_pointer, ScalarHost host) on cpu;
-// A descriptor ID selects the dataset header. Otherwise the input contains the
-// view page table and stride IDs. The extra byte offset is an optional ID.
-// A nonzero step ID adds a second pointer from the same physical address.
-// The emitter owns the next ID and up to 118 output words.
-extern "C" PageAddressResult page_address(PageAddress input, u32 step, address body) on cpu;
-enum PayloadAccess:u32 { Words=0; Local=1; Physical=2; };
-struct PayloadEmission {
-    PayloadAccess access;
-    u32 raw_type;
-    u32 unit_type;
-    u32 unit_bytes;
-    u32 count;
-    u32 next;
-};
-struct PayloadRead { u64 words; u32 next; u32 value; };
-struct PayloadWrite { u64 words; u32 next; };
-struct PayloadResult { u32 type_id; u32 id; u32 compare_zero; };
-struct PhysicalAccess {
-    PageInputs page;
-    BuiltinScalar scalar;
-    u32 value;
-    u32 value_type;
-};
-// An absent result ID returns a raw payload to the existing shared-word consumer.
-extern "C" u32 physical_scalar_read(PhysicalAccess input, ScalarHost host) on cpu
-   ;
-extern "C" void physical_scalar_write(PhysicalAccess input, ScalarHost host) on cpu
-   ;
-struct UniformRead {
-    u32 next;
-    u32 push_pointer;
-    u32 push_block;
-    u32 uint_type;
-    u32 raw_type;
-    PayloadResult result;
-    u32 zero;
-    u32 low_word;
-    u32 high_word;
-    u32 byte_shift;
-    u32 high_shift;
-};
-// The emitter supplies the declared IDs and room for both word loads,
-// the original payload join and the final scalar definition.
-struct PackedField { u32 value; u32 offset; u32 raw_type; u32 bytes; };
-// The original paged record contains count consecutive u32 words. The caller
-// provides count pointer slots; step is the constant ID for a four-byte advance.
-// Operands are word IDs in Words mode and pointer IDs for storage accesses.
-// Shifts contains the original constant ID for each nonzero word position.
-// The emitter supplies count operand slots and 20*count (read) or 14*count
-// (write) body words. Only a Words write uses the output-ID buffer.
-// Summary cells are consecutive u32 result IDs or borrowed u32 value IDs.
-struct PayloadShape { PayloadAccess access; BuiltinScalar scalar; BuiltinScalar unit; u32 count; };
-extern "C" void emit_payload_store(PayloadShape shape, u32 value, address pointers, address output, ScalarHost host) on cpu;
-
-extern "C" u64 plain_load(address body, u64 at, u32 type_id, u32 result, u32 pointer) on cpu;
-extern "C" u64 plain_store(address body, u64 at, u32 pointer, u32 value) on cpu;
-extern "C" u64 aligned_load(address body, u64 at, u32 type_id, u32 result, u32 pointer, u32 alignment) on cpu;
-extern "C" u64 read_shader_index(u32 vector_type, u32 uint_type, u32 input, u32 global, u32 x, address body) on cpu;
-
-struct ControlWords { u64 words; u32 label; u32 reaches_next; };
-extern "C" void finish_control_words(address streams,ControlWords words) on cpu;
-// The emitter supplies allocated labels and the actual exit status of each
-// child block. A zero result label means the fragment opened no new block.
-// The return edge slice contains label/returned u32 pairs.
-extern "C" ControlWords begin_shader_body(u32 result_type, u32 function, u32 signature, u32 entry, address body) on cpu;
-extern "C" ControlWords end_shader_body(address body) on cpu;
-extern "C" ControlWords open_selection(u32 merge, u32 condition, u32 yes, u32 no, address body) on cpu;
-extern "C" ControlWords next_control_block(u32 target, u32 label, u32 reaches, address body) on cpu;
-// Borrowed original blocks. The host owns instruction storage and word buffers.
-enum BlockFlow:u32 { Error=0; Stop=1; Next=2; };
-struct StructuredHost { address streams; };
-struct BlockValues {
-    address registers;
-    usize count;
-    ScalarHost scalars;
-    cfn<BuiltinScalar,address,usize> scalar;
-    cfn<BinaryOperation,address> binary;
-    u32 extended_set;
-};
-struct BlockSubgroup { u32 lane; u32 size; u32 id; u32 ballot_type; };
-struct TilePlanes { u32 narrow; u32 narrow_pointer; u32 wide; u32 wide_pointer; };
-struct TileInputLayout {
-    PageInputs page;
-    address descriptors;
-    TilePlanes planes;
-    u32 count;
-    u32 active;
-    u32 width;
-    u32 label;
-};
-// Borrow the original ordered placement and source fragments.
-struct TileInputSource { Span cells; Span fragments; };
-
-struct TileStorage {
-    Span placed;
-    Span tiles;
-    TilePlanes planes;
-    u32 width;
-    u32 data_words;
-};
-
-struct TextureSampling {
-    address bindings;
-    address offsets;
-    address used;
-    cfn<TextureDeclaration,address,usize> declaration;
-};
-
-struct BlockHost {
-    Host ir;
-    BlockValues values;
-    PageInputs paging;
-    TileStorage tile;
-    BlockSubgroup subgroup;
-    TextureSampling textures;
-    Span rays;
-};
-struct TilePhaseView { Span code; Node step; Span saved; };
-struct TilePhaseHost {
-    Span phases;
-    cfn<TilePhaseView,address,usize> ensures memory(read) phase;
-};
-struct AppendEmission {
-    u32 uint_type;
-    u32 bool_type;
-    u32 ballot_type;
-    u32 device_scope;
-    u32 relaxed;
-    u32 subgroup_scope;
-    u32 active;
-    u32 counter;
-    u32 push_pointer_type;
-    u32 push;
-    u32 capacity_word;
-    u32 outer;
-    u32 accepted;
-    u32 next;
-};
-
-struct AppendWords {
-    u64 words;
-    u32 next;
-    u32 ticket;
-    u32 write_label;
-    u32 finish;
-};
-
-struct SharedAddress {
-    u32 index_type;
-    u32 pointer_type;
-    u32 variable;
-    u32 node;
-    u32 scale;
-    u32 count;
-    u32 next;
-};
-struct SharedAddressWords { u64 words; u32 next; };
-
-struct TreeComponent {
-    u32 shared;
-    u32 pointer_type;
-    u32 low;
-    u32 high;
-    u32 scale;
-    u32 shift;
-    u32 count;
-    CollectiveOperation operation;
-    BuiltinScalar scalar;
-    u32 raw_type;
-    u32 value_type;
-};
-struct CollectiveComponent { BuiltinScalar scalar; u32 offset; };
-struct CollectiveLayout {
-    address source;
-    usize count;
-    cfn<CollectiveComponent,address,usize> component;
-};
-struct CollectiveTree { u32 shared; u32 pointer; CollectiveOperation operation; };
-struct CustomTree {
-    u32 lane;
-    u32 shared;
-    u32 pointer;
-    u32 remaining;
-    u32 value_words;
-    u32 tag_words;
-    u32 down;
-};
-
-struct CustomMerge {
-    u32 value_words;
-    u32 tag_words;
-    u32 label;
-};
-
-struct CustomCollectiveHost {
-    BlockHost block;
-    address definitions;
-    usize combine_first;
-    usize combine_end;
-    CollectiveLayout layout;
-    Span identity_code;
-    Span project_code;
-    Span combine_code;
-    Span initial;
-    Span source;
-    Span projected;
-    Span left;
-    Span right;
-    Span result;
-};
-
-struct TreeLayer {
-    u32 uint_type;
-    u32 bool_type;
-    u32 lane;
-    u32 stride;
-    u32 selector;
-    u32 tile_capacity;
-    u32 remaining;
-    u32 one;
-    u32 scope;
-    u32 semantics;
-    u32 down;
-    u32 next;
-};
-struct TreeExit { u32 next; u32 label; };
-
-
-struct CollectiveField {
-    u32 source_offset;
-    u32 target_offset;
-    u32 unit_type;
-    u32 unit_bytes;
-    u32 pointer_type;
-    u32 step;
-    u32 shift;
-    u32 slot;
-};
-
-struct ReductionWriteback {
-    PageAddress target;
-    u32 bool_type;
-    u32 push_pointer;
-    u32 push;
-    u32 width;
-    u32 length_word;
-    u32 bias;
-};
-
-struct CollectiveInput {
-    array<u32,2> identity;
-    u32 source;
-    u32 lane;
-    u32 active;
-    u32 count;
-    u32 before;
-    u32 scope;
-    u32 semantics;
-};
-
-struct ReductionGroup {
-    ReductionWriteback output;
-    CollectiveInput lanes;
-};
-
-struct ScanGroup {
-    PageAddress target;
-    CollectiveInput lanes;
-    u32 summary;
-    u32 width;
-    u32 last;
-    u32 bool_type;
-    u32 normalize;
-};
-
-struct NumericDispatch {
-    u32 lane; u32 shared; u32 pointer; u32 active; u32 count; u32 before;
-};
-struct NumericGroupInput {
-    CollectiveLayout fields;
-    CollectiveOperation operation;
-    u32 source_word;
-    u32 tail;
-    NumericDispatch dispatch;
-};
-struct CollectiveSource { usize source; usize target; usize summary; usize scan_source; };
-struct CollectiveBindings {
-    address descriptors;
-    usize source; usize prefix; usize target; usize summary;
-};
-struct NumericScanOptions { u32 target_word; u32 root_operation; u32 normalized_input; };
-struct NumericOutput { usize binding; u32 word; u32 push_pointer; u32 push; };
-struct ScanPrefix {
-    PageAddress target;
-    u32 prefix_descriptor;
-    u32 head_descriptor;
-    u32 head_word;
-    u32 width;
-    u32 bool_type;
-    CollectiveOperation operation;
-    u32 label;
-};
-
-struct PhysicalField {
-    BuiltinScalar scalar;
-    u32 raw_type;
-    u32 value_type;
-    u32 unit_type;
-    u32 unit_bytes;
-    u32 pointer_type;
-    u32 offset;
-    u32 step;
-    u32 shift;
-};
-
-struct NumericPrefix {
-    CollectiveLayout fields;
-    CollectiveOperation operation;
-    u32 target_word; u32 value_bytes; u32 root; u32 segmented; u32 label;
-};
-struct CustomInput {
-    PageInputs source;
-    CollectiveLayout layout;
-    u32 source_word;
-    u32 summary_descriptor;
-    u32 active;
-    u32 lane;
-    u32 shared;
-    u32 pointer;
-    u32 value_words;
-    u32 tag_words;
-    u32 head_word;
-    u32 tail;
-    u32 before;
-};
-
-struct CollectiveBranch {
-    u64 words;
-    u32 next;
-    u32 run;
-    u32 end;
-};
-
-struct CustomSegmentPrefix {
-    PageAddress parent;
-    u32 bool_type;
-    u32 active;
-    u32 step;
-};
-
-struct CustomSegmentOutput {
-    PageAddress source;
-    u32 bool_type;
-    u32 length;
-    u32 from;
-    u32 end;
-    u32 target;
-    u32 target_word;
-    u32 count_target;
-    u32 count_word;
-};
-
-
-enum SummaryRootMode : u32 { Publish = 0; PublishReset = 1; EmptyCountReset = 2; };
-
-struct CustomSummaryRoot {
-    PageAddress target;
-    SummaryRootMode mode;
-    u32 bool_type;
-    u32 zero;
-    u32 lane;
-    u32 active;
-    u32 length;
-    u32 width;
-    u32 last;
-    u32 shared;
-    u32 pointer;
-    u32 step;
-    u32 scope;
-    u32 semantics;
-};
-
-struct SummaryRootWords {
-    u64 words;
-    u32 next;
-    u32 label;
-    u32 group;
-};
-
-
-struct CustomScanWrite {
-    PageAddress target;
-    u32 active;
-    u32 bool_type;
-    u32 head;
-    u32 step;
-    u32 tail;
-};
-
-
-struct CustomPrefix {
-    PageAddress target;
-    u32 prefix_descriptor;
-    u32 head_descriptor;
-    u32 head_word;
-    u32 width;
-    u32 bool_type;
-    u32 active;
-    u32 step;
-    u32 packed;
-    u32 words;
-    u32 field_count;
-};
-
-struct CustomPrefixOpen {
-    u64 words;
-    u32 next;
-    u32 label;
-    u32 end;
-    u32 head_end;
-};
-
-
-struct ScanLevel { u32 mask; u32 stride; };
-
-struct PrivateAddress {
-    u32 index_type;
-    u32 pointer_type;
-    u32 variable;
-    u32 index;
-    u32 offset;
-    u32 width;
-    u32 count;
-    u32 next;
-};
-struct PrivateAddressWords { u64 words; u32 next; };
-// A zero index means parts already holds fixed element IDs. Otherwise parts
-// holds the relative element IDs after the first one. Zero offset or width
-// omits the corresponding arithmetic. The caller owns count pointer slots
-// and 10*count+5 body words.
-
-struct DispatchLayout {
-    u32 table_pointer;
-    u32 page_pointer;
-    u32 word_pointer;
-    u32 descriptor;
-    u32 width;
-    u32 width_shift;
-    u32 record_bytes;
-};
-
-struct DispatchScalars {
-    u32 uint_type;
-    u32 bool_type;
-    u32 zero;
-    u32 one;
-};
-
-struct SortRankEmission {
-    PageAddress source;
-    PageAddress totals;
-    PageAddress target;
-    DispatchScalars scalars;
-    u32 histogram;
-    u32 count;
-    u32 index;
-    u32 label;
-    u32 wave_input;
-    u32 lane_input;
-    u32 ballot_type;
-    u32 shared;
-    u32 shared_pointer;
-    u32 shift;
-    u32 width;
-    u32 wave_width;
-    u32 bins;
-    u32 mask;
-    array<u32,4> bit_masks;
-    u32 subgroup_scope;
-    u32 workgroup_scope;
-    u32 shared_semantics;
-    u32 pair_step;
-    u32 next;
-};
-struct StageWords { u64 words; u32 next; u32 label; };
-extern "C" u64 workgroup_barrier(address body, u64 at, u32 scope, u32 semantics) on cpu;
-
-struct PrefixIndexEmission {
-    u32 uint_type;
-    u32 wide_type;
-    u32 bool_type;
-    u32 vector_type;
-    u32 global;
-    u32 global_x;
-    u32 num_groups;
-    u32 count_pointer;
-    u32 width;
-    u32 wide_width;
-    u32 zero;
-    u32 one;
-    u32 collective;
-    u32 next;
-};
-
-struct PrefixIndexWords {
-    u64 words;
-    u32 next;
-    u32 index;
-    u32 count;
-    u32 active;
-    u32 label;
-    u32 groups_x;
-    u32 groups_y;
-};
-
-struct DispatchPush { u32 uint_type; u32 pointer_type; u32 block; u32 zero; };
-// Requests are sent in the native emitter's order, stopping at its first error.
-enum EntryPass:u32 {
-    Main=0; ReductionTail=1; ScanTail=2; ScanAdd=3; ScanRootAdd=4;
-    SegmentedSingleGroup=5; CompactScatter=6; SelectionArguments=7;
-    SelectionScan=8; SelectionScatter=9; SortHistogram=10; SortScatter=11;
-    SortKey=12; SortScan=13; SortGather=14; DispatchArguments=15;
-};
 struct ShaderPass {
     EntryPass kind; u32 numeric; usize parameter; u32 word; u32 arguments;
 };
-extern "C" ShaderPass shader_pass(EntryPass kind, usize parameter, u32 word) on cpu;
 
-struct SegmentLayout {
-    CollectiveLayout fields;
-    CollectiveOperation operation;
-    u32 value_bytes;
-    u32 counted;
-    u32 source_byte;
-    u32 target_byte;
-    u32 head_byte;
-    u32 count_byte;
-};
-struct SegmentBindings {
-    address descriptors;
-    usize source;
-    usize prefix;
-    usize target;
-    usize summary;
-    usize counter;
-};
-struct SegmentDispatch {
-    u32 lane; u32 shared; u32 pointer; u32 active; u32 count;
-    u32 run; u32 end; u32 before;
-};
 struct WorkgroupLayout { u32 scan; u32 local_index; u32 ranks; u32 words; };
+
 struct ShaderBodyDomain {
     usize indirect;
     usize selection_binding;
@@ -830,6 +36,7 @@ struct ShaderBodyDomain {
     u32 continuation_id;
     u32 continuation_bytes;
 };
+
 struct ShaderInvocation {
     u32 count; u32 active;
     array<u32,2> groups;
@@ -850,6 +57,7 @@ struct CustomKernel {
     u32 source_word;
     u32 target_word;
 };
+
 struct ShaderBodyInput {
     u32 operation;
     EntryPass pass;
@@ -879,33 +87,19 @@ struct ShaderBodyInput {
     u32 ballot_type;
     usize sort_parameter;
 };
-enum CustomCollectivePhase:u32 { Segmented=0; Scan=1; ScanAdd=2; Reduce=3; };
-struct CustomCollective {
-    CollectiveLayout source_layout;
-    u32 value_bytes;
-    EntryPass pass;
-    CustomCollectivePhase phase;
-    u32 tags;
-    u32 single_group;
-    u32 source_word;
-    u32 target_word;
-    u32 head_word;
-    u32 counter_word;
-    usize counter_binding;
-    u32 push_pointer;
-    u32 push;
-};
 
 struct TilePhaseSource {
     address context;
     cfn<Span,address> load;
     cfn<TilePhaseView,address,usize> ensures memory(read) phase;
 };
+
 struct ShaderBodySource {
     BlockHost block;
     TilePhaseSource phases;
     cfn<CollectiveComponent,address,usize> component;
 };
+
 struct ShaderModuleRequest {
     u32 operation;
     EntryPass pass;
@@ -927,9 +121,8 @@ struct ShaderModulePlan {
     u32 subgroup_mask;
 };
 
-extern "C" ShaderModulePlan plan_shader_module(ShaderModuleRequest input,read ShaderCodeRequirements code) on cpu;
-
 struct ShaderCount { usize binding; u32 word; u32 present; };
+
 struct ShaderDomainSource {
     usize domain;
     ShaderCount prefix;
@@ -943,6 +136,7 @@ struct ShaderDomainSource {
     usize segment_counter;
     u32 segment_count_word;
 };
+
 struct ShaderTileLayout {
     u32 width;
     u32 present;
@@ -950,6 +144,7 @@ struct ShaderTileLayout {
     u64 wide_cells;
     u64 scratch_words;
 };
+
 struct ShaderPageShape {
     u32 page_bytes;
     u32 scan_width_shift;
@@ -957,6 +152,7 @@ struct ShaderPageShape {
     u32 continuation_id;
     u32 continuation_bytes;
 };
+
 struct ShaderStorageSource {
     ShaderInstructions code;
     Span register_types;
@@ -966,6 +162,7 @@ struct ShaderStorageSource {
     Span rays;
     usize local_slots;
 };
+
 struct ShaderAssemblyInput {
     ShaderModuleRequest module_request;
     ShaderPass pass;
@@ -981,6 +178,7 @@ struct ShaderAssemblyInput {
     u32 uniform_bytes;
     u32 publishes_summary;
 };
+
 struct ShaderAssemblySource {
     FunctionStorageHost locals;
     TilePhaseSource phases;
@@ -989,22 +187,17 @@ struct ShaderAssemblySource {
     cfn<BinaryOperation,address> binary;
     cfn<CollectiveComponent,address,usize> component;
 };
+
 struct ShaderOutput {
     address context;
     cfn<address,address,usize> reserve;
 };
+
 struct ShaderAssemblyResult {
     ShaderFailure failure;
     u64 words;
     u64 shared_bytes;
 };
-extern "C" ShaderAssemblyResult assemble_shader_stage(ShaderAssemblyInput input, read ShaderCodeRequirements code,
-    ShaderAssemblySource source, ShaderOutput output) on cpu
-    requires nonzero(input.module_request.scan_width)
-    requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
-    requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
-    requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
-    requires nonzero(source.component) requires nonzero(output.reserve);
 
 struct WorkgroupDeclaration {
     WorkgroupLayout layout;
@@ -1015,7 +208,9 @@ struct WorkgroupDeclaration {
     u64 wide_cells;
     u64 scratch_words;
 };
+
 struct SharedArray { u32 variable; u32 pointer; };
+
 struct WorkgroupVariables {
     u64 shared_bytes;
     u32 local;
@@ -1030,9 +225,16 @@ struct WorkgroupVariables {
     SharedArray tile;
     SharedArray tile_wide;
 };
-// Initialize the result and append words when the tile arrays fit SPIR-V lengths.
-extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, inout ShaderStreams streams,
-    address output) on cpu;
+
+extern "C" ShaderPass shader_pass(EntryPass kind, usize parameter, u32 word) on cpu;
 
 extern "C" ReductionInput custom_kernel_preparation(Node operation,u32 entry,EntryPass pass,Host ir) on cpu
     requires nonzero(ir.inspect);
+
+extern "C" ShaderAssemblyResult assemble_shader_stage(ShaderAssemblyInput input, read ShaderCodeRequirements code,
+    ShaderAssemblySource source, ShaderOutput output) on cpu
+    requires nonzero(input.module_request.scan_width)
+    requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
+    requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
+    requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
+    requires nonzero(source.component) requires nonzero(output.reserve);

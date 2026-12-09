@@ -358,6 +358,138 @@ extern "C" usize native_function_address(NativeEmitter code, address target, cfn
     return register;
 }
 
+
+struct NativeCompaction { usize source; usize flags; u32 flag_word; usize target; usize count; u32 count_word; };
+
+extern "C" u32 tile_op_operator(u8 op) on cpu {
+    u32 v = u32(op);
+    if (v <= 1) { return 0; }
+    if (v == 2 || v == 4) { return 1; }
+    if (v == 3 || v == 5) { return 2; }
+    if (v == 6 || v == 9) { return 3; }
+    if (v == 7 || v == 10) { return 4; }
+    return 5;
+}
+
+extern "C" u32 tile_op_exclusive(u8 op) on cpu {
+    u32 v = u32(op);
+    return (v == 1 || v == 4 || v == 5 || v >= 9) ? 1 : 0;
+}
+struct NativeBinaryOp { u32 tag; u8 comparison; };
+struct NativeMemoryAlias { u32 tag; usize first; usize second; };
+struct NativeMemoryAccess { NativeMemoryAlias alias; u32 access; };
+struct NativeDivision { u32 tag; usize first; usize second; };
+struct NativeDivisor { u32 tag; u64 value; };
+
+u8 source_byte(address bytes, usize index) on cpu {
+    return unsafe_position<u8>(unsafe_address(address_bits(bytes) + index));
+}
+
+extern "C" u32 binary_op_from_source(address bytes, usize length, u8 floating, u8 signed_int, address output) on cpu {
+    u32 tag = 255;
+    u8 cmp = u8(0);
+    if (length == 1u64) {
+        u8 a = source_byte(bytes, 0u64);
+        if (a == u8(43)) { tag = floating != u8(0) ? 0 : 4; }
+        else if (a == u8(45)) { tag = floating != u8(0) ? 1 : 5; }
+        else if (a == u8(42)) { tag = floating != u8(0) ? 2 : 6; }
+        else if (a == u8(47) && floating != u8(0)) { tag = 3; }
+        else if (a == u8(60)) { tag = 7; cmp = u8(2); }
+        else if (a == u8(62)) { tag = 7; cmp = u8(3); }
+        else if (a == u8(38)) { tag = 8; }
+        else if (a == u8(124)) { tag = 9; }
+        else if (a == u8(94)) { tag = 10; }
+    } else if (length == 2u64) {
+        u8 a = source_byte(bytes, 0u64);
+        u8 b = source_byte(bytes, 1u64);
+        if (a == u8(61) && b == u8(61)) { tag = 7; cmp = u8(0); }
+        else if (a == u8(33) && b == u8(61)) { tag = 7; cmp = u8(1); }
+        else if (a == u8(60) && b == u8(61)) { tag = 7; cmp = u8(4); }
+        else if (a == u8(62) && b == u8(61)) { tag = 7; cmp = u8(5); }
+        else if (a == u8(60) && b == u8(60)) { tag = 11; }
+        else if (a == u8(62) && b == u8(62)) { tag = signed_int != u8(0) ? 13 : 12; }
+    }
+    if (tag == 255) { return 0; }
+    unsafe_position<NativeBinaryOp>(output) = NativeBinaryOp(tag, cmp);
+    return 1;
+}
+
+View empty_view(u32 tag) on cpu {
+    let empty_span = Span(address(), 0u64, 0u64);
+    let empty_node = Node(address(), 0);
+    return View(tag, 0u64, 0u64, 0u64, 0u64, empty_span, empty_span, empty_node, empty_node);
+}
+
+extern "C" View inspect_c_node(Node node) on cpu {
+    if (node.kind == N_MEMORY_ALIAS) {
+        let alias = unsafe_position<NativeMemoryAlias>(node.data);
+        View view = empty_view(alias.tag);
+        view.a = alias.first;
+        if (alias.tag == 0) { view.b = alias.second; }
+        return view;
+    }
+    if (node.kind == N_MEMORY_EFFECT) {
+        let effect = unsafe_position<NativeMemoryAccess>(node.data);
+        View view = empty_view(0);
+        view.a = usize(effect.access);
+        view.left = Node(node.data, N_MEMORY_ALIAS);
+        return view;
+    }
+    if (node.kind == N_DIVISION) {
+        let div = unsafe_position<NativeDivision>(node.data);
+        View view = empty_view(div.tag);
+        view.a = div.first;
+        if (div.tag == 2) { view.b = div.second; }
+        return view;
+    }
+    if (node.kind == N_DIVISOR) {
+        let div = unsafe_position<NativeDivisor>(node.data);
+        View view = empty_view(div.tag);
+        view.a = usize(div.value);
+        return view;
+    }
+    if (node.kind == N_WORDS3) {
+        View view = empty_view(0);
+        view.first = Span(node.data, 3u64, size_of<usize>());
+        return view;
+    }
+    if (node.kind == 18) {
+        View view = empty_view(0);
+        view.a = unsafe_position<usize>(node.data);
+        return view;
+    }
+    if (node.kind == N_SCALAR) {
+        return empty_view(u32(unsafe_position<u8>(node.data)));
+    }
+    if (node.kind == N_COMPARISON) {
+        return empty_view(u32(unsafe_position<u8>(node.data)));
+    }
+    if (node.kind == 33) {
+        let op = unsafe_position<NativeBinaryOp>(node.data);
+        u32 code = op.tag < 7 ? op.tag : (op.tag == 7 ? 7 + u32(op.comparison) : op.tag + 5);
+        return empty_view(code);
+    }
+    if (node.kind == 37) {
+        return empty_view(unsafe_position<u32>(node.data));
+    }
+    if (node.kind == N_SCALAR_AT) {
+        let selected = unsafe_position<SpanIndex>(node.data);
+        let item = unsafe_address(address_bits(selected.values.data) + selected.index * selected.values.stride);
+        return empty_view(u32(unsafe_position<u8>(item)));
+    }
+    if (node.kind == 40) {
+        let value = unsafe_position<NativeCompaction>(node.data);
+        View view = empty_view(7);
+        view.a = value.source;
+        view.b = value.target;
+        view.c = value.flags;
+        view.d = usize(value.flag_word);
+        view.first = Span(address_of(unsafe_position<NativeCompaction>(node.data).count), 1u64, size_of<usize>());
+        view.second = Span(address_of(unsafe_position<NativeCompaction>(node.data).count_word), 1u64, size_of<u32>());
+        return view;
+    }
+    return empty_view(0);
+}
 extern "C" CallInputSpan call_input_span(inout usize offset, usize components, u32 reference) on cpu {
     usize count = reference != 0 ? 2u64 : components;
     usize first = offset;

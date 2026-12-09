@@ -4,6 +4,8 @@ import bootstrap.coloring;
 import bootstrap.cpu_range;
 import bootstrap.frame_layout;
 import bootstrap.private_slots;
+import bootstrap.x64_encoding;
+import bootstrap.x64_tile;
 import bootstrap.x64_instruction;
 
 struct EntryFrameSource {

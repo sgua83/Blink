@@ -2,7 +2,7 @@ module bootstrap.resource_factory;
 import bootstrap.bindings;
 import bootstrap.object_emit;
 import bootstrap.unwind;
-import bootstrap.x64_instruction;
+import bootstrap.x64_tail;
 import bootstrap.coff;
 import bootstrap.coff_format;
 import bootstrap.coff_write;

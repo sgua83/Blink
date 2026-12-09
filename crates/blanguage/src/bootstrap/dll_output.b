@@ -4,7 +4,7 @@ import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.object_emit;
 import bootstrap.unwind;
-import bootstrap.x64_instruction;
+import bootstrap.x64_tail;
 import bootstrap.coff;
 import bootstrap.coff_format;
 import bootstrap.coff_write;
@@ -47,11 +47,11 @@ u8 byte_at(LayoutText value,usize index) on cpu {
     return unsafe_position<u8>(advance_text(value.bytes,index));
 }
 
-void text<const N:u32>(DllText out,array<u8,N> value) on cpu requires nonzero(out.append) {
-    out.append(out.output,LayoutText(address_of(value[0]),usize(N)));
+void text<const N:u32>(LayoutOutput out,array<u8,N> value) on cpu requires nonzero(out.append) {
+    out.append(out.context,address_of(value[0]),usize(N));
 }
 
-void decimal(DllText out, u64 value) on cpu requires nonzero(out.append) {
+void decimal(LayoutOutput out, u64 value) on cpu requires nonzero(out.append) {
     array<u8,20> digits = array<u8,20>(u8(0));
     u32 start = 19;
     u64 remaining = value;
@@ -61,10 +61,10 @@ void decimal(DllText out, u64 value) on cpu requires nonzero(out.append) {
         remaining /= 10u64;
         if (remaining == 0u64) { break; }
     }
-    out.append(out.output, LayoutText(address_of(digits[start]), u64(20 - start)));
+    out.append(out.context, address_of(digits[start]), u64(20 - start));
 }
 
-void constant_name(DllText out,LayoutText source) on cpu requires nonzero(out.append) {
+void constant_name(LayoutOutput out,LayoutText source) on cpu requires nonzero(out.append) {
     array<u8,16> hex="0123456789ABCDEF";
     array<u8,3> encoded;
     usize at=0u64;
@@ -72,15 +72,15 @@ void constant_name(DllText out,LayoutText source) on cpu requires nonzero(out.ap
         let byte=byte_at(source,at);
         if(byte>=u8(97) && byte<=u8(121)){
             encoded[0]=byte-u8(32);
-            out.append(out.output,LayoutText(address_of(encoded[0]),1u64));
+            out.append(out.context,address_of(encoded[0]),1u64);
         } else if(byte>=u8(48) && byte<=u8(57)){
             encoded[0]=byte;
-            out.append(out.output,LayoutText(address_of(encoded[0]),1u64));
+            out.append(out.context,address_of(encoded[0]),1u64);
         } else {
             encoded[0]=u8(90);
             encoded[1]=hex[u32(byte>>u8(4))];
             encoded[2]=hex[u32(byte&u8(15))];
-            out.append(out.output,LayoutText(address_of(encoded[0]),3u64));
+            out.append(out.context,address_of(encoded[0]),3u64);
         }
         at+=1u64;
     }
@@ -127,19 +127,19 @@ LayoutText append_layout(DllLayoutHost host,LayoutText prefix,DllArgument row,bo
 
 enum ParameterForm:u32 { C=0; Rust=1; Call=2; Safe=3; SafeCall=4; };
 
-void write_type(DllText out,LayoutText prefix,LayoutText name,bool uniform) on cpu
+void write_type(LayoutOutput out,LayoutText prefix,LayoutText name,bool uniform) on cpu
     requires nonzero(out.append) {
-    out.append(out.output,prefix);
+    out.append(out.context,prefix.bytes,prefix.length);
     if(uniform){text(out,"_uniform_");} else {text(out,"_data_");}
-    out.append(out.output,name);
+    out.append(out.context,name.bytes,name.length);
 }
 
-void write_param(DllText out,LayoutText name,bool uniform) on cpu requires nonzero(out.append) {
+void write_param(LayoutOutput out,LayoutText name,bool uniform) on cpu requires nonzero(out.append) {
     if(uniform){text(out,"param_");} else {text(out,"data_");}
-    out.append(out.output,name);
+    out.append(out.context,name.bytes,name.length);
 }
 
-void write_pointer(DllText out,LayoutText prefix,DllArgument row,bool uniform,ParameterForm form) on cpu
+void write_pointer(LayoutOutput out,LayoutText prefix,DllArgument row,bool uniform,ParameterForm form) on cpu
     requires nonzero(out.append) {
     let mutable=row.writes;
     if(form==ParameterForm::C){
@@ -167,20 +167,20 @@ void write_pointer(DllText out,LayoutText prefix,DllArgument row,bool uniform,Pa
     }
 }
 
-void write_count(DllText out,DllArgument row,ParameterForm form) on cpu requires nonzero(out.append) {
+void write_count(LayoutOutput out,DllArgument row,ParameterForm form) on cpu requires nonzero(out.append) {
     if(form==ParameterForm::SafeCall && row.size!=0){
         text(out,"u32::try_from(data_");
-        out.append(out.output,row.name);
+        out.append(out.context,row.name.bytes,row.name.length);
         text(out,".len()).map_err(|e| e.to_string())?");
     } else {
         if(form==ParameterForm::C){text(out,"uint32_t ");}
         text(out,"count_");
-        out.append(out.output,row.name);
+        out.append(out.context,row.name.bytes,row.name.length);
         if(form==ParameterForm::Rust || form==ParameterForm::Safe){text(out,": u32");}
     }
 }
 
-void parameters(DllText out,InterfaceInput input,InterfaceHost host,ParameterForm form) on cpu
+void parameters(LayoutOutput out,InterfaceInput input,InterfaceHost host,ParameterForm form) on cpu
     requires nonzero(out.append) requires nonzero(host.layout.shape)
     requires nonzero(host.values.buffer) requires nonzero(host.values.uniform) {
     usize index=0u64;
@@ -217,7 +217,7 @@ bool key_is<const N:u32>(LayoutText key, array<u8,N> pattern) on cpu {
     return true;
 }
 
-void render(DllText out,LayoutText template,InterfaceInput input,InterfaceHost host,usize uniforms) on cpu
+void render(LayoutOutput out,LayoutText template,InterfaceInput input,InterfaceHost host,usize uniforms) on cpu
     requires nonzero(out.append) requires nonzero(host.layout.shape)
     requires nonzero(host.values.buffer) requires nonzero(host.values.uniform) {
     usize start=0u64;
@@ -230,19 +230,19 @@ void render(DllText out,LayoutText template,InterfaceInput input,InterfaceHost h
         while(at<template.length && byte_at(template,at)!=u8(64)){at+=1u64;}
         if(at==template.length){break;}
         let key=LayoutText(advance_text(template.bytes,key_start),at-key_start);
-        if(tag_start!=start){out.append(out.output,LayoutText(advance_text(template.bytes,start),tag_start-start));}
-        if(key_is(key,"PREFIX")){out.append(out.output,input.prefix);}
+        if(tag_start!=start){out.append(out.context,advance_text(template.bytes,start),tag_start-start);}
+        if(key_is(key,"PREFIX")){out.append(out.context,input.prefix.bytes,input.prefix.length);}
         else if(key_is(key,"COMMA")){if(input.datasets!=0u64 || uniforms!=0u64){text(out,", ");}}
         else if(key_is(key,"C_PARAMS")){parameters(out,input,host,ParameterForm::C);}
         else if(key_is(key,"R_PARAMS")){parameters(out,input,host,ParameterForm::Rust);}
         else if(key_is(key,"ARGS")){parameters(out,input,host,ParameterForm::Call);}
         else if(key_is(key,"SAFE_PARAMS")){parameters(out,input,host,ParameterForm::Safe);}
         else if(key_is(key,"SAFE_ARGS")){parameters(out,input,host,ParameterForm::SafeCall);}
-        else if(!key_is(key,"TYPES")){out.append(out.output,LayoutText(advance_text(template.bytes,tag_start),at-tag_start+1u64));}
+        else if(!key_is(key,"TYPES")){out.append(out.context,advance_text(template.bytes,tag_start),at-tag_start+1u64);}
         at+=1u64;
         start=at;
     }
-    if(start<template.length){out.append(out.output,LayoutText(advance_text(template.bytes,start),template.length-start));}
+    if(start<template.length){out.append(out.context,advance_text(template.bytes,start),template.length-start);}
 }
 
 InterfaceResult write_interface(InterfaceInput input,InterfaceHost host) on cpu

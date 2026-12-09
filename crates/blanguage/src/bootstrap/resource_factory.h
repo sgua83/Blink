@@ -4,7 +4,7 @@ import bootstrap.coff;
 import bootstrap.coff_write;
 import codec.ir_dataflow;
 import bootstrap.object_emit;
-import bootstrap.x64_instruction;
+import bootstrap.x64_tail;
 
 struct FactoryNames { BindingBytes factory; BindingBytes ranges; };
 struct FactoryInfo { BindingBytes prefix; FactoryNames names; u32 types; u32 programs; };

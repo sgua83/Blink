@@ -1182,7 +1182,7 @@ mod x64 {
             program: &'a Program,
             index: usize,
             inputs: crate::ir::dataflow::InputFragments,
-            reads: Vec<crate::ir::dataflow::TileUse>,
+            reads: crate::ir::dataflow::TileUses,
             tile_layout: crate::ir::dataflow::TileLayout,
             error: Option<&'static str>,
         }
@@ -2018,7 +2018,7 @@ mod x64 {
             code: Span, registers: Span, ir: dataflow::Host, locals: &std::collections::BTreeMap<usize, Ty>,
             mut live: PrivateSlots, inputs: Span, outputs: Span,
         ) -> Self {
-            Self::prepare(code, registers, ir, locals, &mut live, &[], Stage::DEFAULT_WORKGROUP_WIDTH, Vec::new(),
+            Self::prepare(code, registers, ir, locals, &mut live, &[], Stage::DEFAULT_WORKGROUP_WIDTH, Default::default(),
                 |source| unsafe { prepare_scalar_frame(source, inputs, outputs) })
         }
 

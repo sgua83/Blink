@@ -199,6 +199,10 @@ enum Label {
     ReuseResult = 15,
     ReductionInputRole = 16,
     IntegerDivisionOp = 17,
+    GenerationReason = 18,
+    ReductionPartition = 19,
+    ReductionUniformOperation = 20,
+    IntegerKnownValueBasis = 21,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -887,10 +891,10 @@ struct ListConsumer {
 impl ListConsumer {
     fn item(self, value: Value, index: usize) -> u32 {
         if self.named != 0 {
-            unsafe { write_named_item(value, self.name, self.out, host()) }
+            unsafe { write_named_item(value, self.name, *self.out, host()) }
         } else {
             unsafe {
-                write_report_item(value, index, self.out, host());
+                write_report_item(value, index, *self.out, host());
             }
             1
         }
@@ -904,38 +908,17 @@ struct Host {
     instruction: unsafe extern "C" fn(*const Inst) -> InstructionDetails,
     visit: unsafe extern "C" fn(Value, *const ArtifactSink, Text, u32) -> u32,
     raw: unsafe extern "C" fn(Value, *const ArtifactSink),
-    text: unsafe extern "C" fn(*const ArtifactSink, Text),
-    string: unsafe extern "C" fn(*const ArtifactSink, Text),
-    number: unsafe extern "C" fn(*const ArtifactSink, u64),
 }
 
 unsafe extern "C" {
     #[link_name = "codec.ir_inspection::write_report"]
-    fn write_report(value: Value, out: *const ArtifactSink, host: Host);
+    fn write_report(value: Value, out: ArtifactSink, host: Host);
     #[link_name = "codec.ir_inspection::write_report_item"]
-    fn write_report_item(value: Value, ordinal: usize, out: *const ArtifactSink, host: Host);
+    fn write_report_item(value: Value, ordinal: usize, out: ArtifactSink, host: Host);
     #[link_name = "codec.ir_inspection::write_named_item"]
-    fn write_named_item(value: Value, name: Text, out: *const ArtifactSink, host: Host) -> u32;
+    fn write_named_item(value: Value, name: Text, out: ArtifactSink, host: Host) -> u32;
     #[link_name = "codec.ir_inspection::write_named_report"]
-    fn write_named_report(functions: Value, name: Text, out: *const ArtifactSink, host: Host) -> u32;
-}
-
-unsafe extern "C" fn emit_text(out: *const ArtifactSink, text: Text) {
-    unsafe {
-        (&*out).append(text.get());
-    }
-}
-
-unsafe extern "C" fn emit_string(out: *const ArtifactSink, text: Text) {
-    unsafe {
-        (&*out).quoted(text.get());
-    }
-}
-
-unsafe extern "C" fn emit_number(out: *const ArtifactSink, number: u64) {
-    unsafe {
-        (&*out).append(&number.to_string());
-    }
+    fn write_named_report(functions: Value, name: Text, out: ArtifactSink, host: Host) -> u32;
 }
 
 struct Local<'a> {
@@ -2448,7 +2431,7 @@ fn describe_generated_origin(value: &GeneratedOrigin) -> Row {
     Row::new(
         Shape::GeneratedOrigin,
         [
-            Value::text(v.reason().ir_name()),
+            label!(Label::GenerationReason, v.reason()),
             v.anchor().map_or(Value::NULL, Value::node),
         ],
     )
@@ -2548,8 +2531,8 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             Shape::AnchorReductionUniformExtract,
             [
                 Value::node(retained),
-                Value::text(partition.ir_name()),
-                Value::text(operation.ir_name()),
+                label!(Label::ReductionPartition, *partition),
+                label!(Label::ReductionUniformOperation, *operation),
                 number!(*uniform_operand_count),
             ],
         ),
@@ -2680,7 +2663,7 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 Value::boolean(*right_constant_present),
                 Value::boolean(*same_value),
                 Value::hex(*result_bits),
-                Value::text(basis.ir_name()),
+                label!(Label::IntegerKnownValueBasis, *basis),
                 number!(0),
                 number!(*left_component_index),
                 number!(*left_component_count),
@@ -3141,28 +3124,25 @@ fn host() -> Host {
         instruction,
         visit,
         raw: emit_raw,
-        text: emit_text,
-        string: emit_string,
-        number: emit_number,
     }
 }
 
 fn report(value: Value) -> String {
     let mut text = String::new();
-    unsafe { write_report(value, &ArtifactSink::string(&mut text), host()); }
+    unsafe { write_report(value, ArtifactSink::string(&mut text), host()); }
     text
 }
 
 #[cfg(feature = "compiler")]
 pub(super) fn write_record(value: &impl ReportRecord, sink: ArtifactSink) {
-    unsafe { write_report(Value::node(value), &sink, host()); }
+    unsafe { write_report(Value::node(value), sink, host()); }
 }
 
 #[cfg(feature = "compiler")]
 fn named_report(functions: &[FunctionBody], name: &str) -> Option<String> {
     let mut text = String::new();
     let found =
-        unsafe { write_named_report(Value::list(functions), name.into(), &ArtifactSink::string(&mut text), host()) };
+        unsafe { write_named_report(Value::list(functions), name.into(), ArtifactSink::string(&mut text), host()) };
     (found != 0).then_some(text)
 }
 

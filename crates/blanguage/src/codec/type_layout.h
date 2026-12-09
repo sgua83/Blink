@@ -161,9 +161,8 @@ extern "C" address field_layout_at(address value, u32 offset, address expected, 
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) requires nonzero(equal);
 
 struct LengthQuery { Span buffers; Span relations; usize left; usize right; };
-struct LengthScratch { address context; cfn<address,address,usize> allocate; };
-extern "C" u32 same_length(LengthQuery query, Host source, LengthScratch scratch) on cpu
-    requires nonzero(source.inspect) requires nonzero(scratch.allocate);
+extern "C" u32 same_length(LengthQuery query, Host source) on cpu
+    requires nonzero(source.inspect);
 
 struct DeviceSlotNeeds { bool intermediate; bool prefix; bool selection; bool in_place_scan; };
 struct ExecutionBuffers { usize indirect; usize auxiliary; };
@@ -212,10 +211,6 @@ extern "C" u32 float_preserve(Node source,u32 requested,Host host) on cpu
 
 struct RayCode { array<Span,4> parts; };
 struct RayResultRange { usize start; usize end; };
-struct RayMemory {
-    cfn<address,address,usize,usize> resize;
-    cfn<void,address,usize> release;
-};
 
 const u32 RAY_POSITIONS = 1;
 const u32 RAY_OBJECT_TO_WORLD = 2;
@@ -223,17 +218,15 @@ const u32 RAY_WORLD_TO_OBJECT = 4;
 struct RayQuery { Span fields; usize result; u32 ordinal; u32 used; };
 struct RayUsage { Span rows; u32 position_fetch; };
 
-// The returned rows belong to the supplied allocator. The shader caller sorts
-// these declarations for lookup and retains them through the last emission.
-extern "C" RayUsage shader_ray_usage(RayCode code, Host source, RayMemory memory) on cpu
-    requires nonzero(source.inspect)
-    requires nonzero(memory.resize) requires nonzero(memory.release);
+// The returned rows belong to the process heap and are released via release_ray_queries.
+extern "C" RayUsage shader_ray_usage(RayCode code, Host source) on cpu
+    requires nonzero(source.inspect);
 
 // 0 stops at the visitor, 1 completes, 2 identifies an invalid result range.
-extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source, RayMemory memory,
+extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source,
     cfn<RayResultRange,Span,usize> ensures memory(read) range_at, address context, cfn<u32,address,usize,usize> visit) on cpu
     requires nonzero(source.inspect)
-    requires nonzero(memory.resize) requires nonzero(memory.release) requires nonzero(range_at) requires nonzero(visit);
+    requires nonzero(range_at) requires nonzero(visit);
 
 struct StorageHost {
     Span tiles;
@@ -241,20 +234,15 @@ struct StorageHost {
     Host fields;
 };
 struct TileGroup { u64 storage; usize owner; u32 first; u32 end; };
-struct StorageLayout {
-    address publication_phases;
-    address group_storage;
-    cfn<address,address,usize> reserve_groups;
-};
 struct StorageOutput {
     address context;
     cfn<void,address,u64,usize,u32,i64> read;
-    StorageLayout layout;
+    address publication_phases;
 };
-struct StorageFacts { u32 preserve; usize group_count; };
+struct StorageFacts { u32 preserve; address groups; usize group_count; };
 extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, StorageOutput output) on cpu
-    requires nonzero(host.fields.inspect)
-    requires nonzero(output.read) requires nonzero(output.layout.reserve_groups);
+    requires nonzero(host.fields.inspect) requires nonzero(output.read);
+extern "C" void release_tile_groups(address groups) on cpu;
 
 // Typed consumers lend the selected plan, input iterator and one output storage to this call.
 struct ExecutionArgumentLayout { Span buffers; Span relations; Span uniforms; usize stages; u32 bytes; };

@@ -66,7 +66,6 @@ struct PipelineStageHost {
  cfn<PipelineValues,address> custom;
  cfn<void,address> flow;
  cfn<void,address> eliminate;
- StorageLayout tile_layout;
  cfn<void,address,usize,usize> swap_root;
  cfn<void,address,usize> resize_root;
  cfn<void,address,usize> trim_publication;
@@ -91,7 +90,7 @@ extern "C" void optimize_program(usize count,PipelineProgram host) on cpu
 extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.custom)
  requires nonzero(host.values.flow) requires nonzero(host.values.eliminate) requires nonzero(host.values.compact)
- requires nonzero(host.flow) requires nonzero(host.eliminate) requires nonzero(host.tile_layout.reserve_groups)
+ requires nonzero(host.flow) requires nonzero(host.eliminate)
  requires nonzero(host.swap_root) requires nonzero(host.resize_root) requires nonzero(host.trim_publication)
  requires nonzero(host.rewrite.inspect) requires nonzero(host.bindings) requires nonzero(host.select_source)
  requires nonzero(host.selection.ir.inspect) requires nonzero(host.selection.block) requires nonzero(host.selection.storage)

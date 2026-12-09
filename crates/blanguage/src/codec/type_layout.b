@@ -2,6 +2,23 @@ module codec.type_layout;
 import codec.ir_dataflow;
 import codec.scalar_ranges;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap, u32 flags, address data, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
+const u32 LAYOUT_HEAP_EXCEPTIONS = 4;
+
+address layout_heap_resize(address current, usize bytes) on cpu {
+    handle heap = GetProcessHeap();
+    return current == address()
+        ? HeapAlloc(heap, LAYOUT_HEAP_EXCEPTIONS, bytes)
+        : HeapReAlloc(heap, LAYOUT_HEAP_EXCEPTIONS, current, bytes);
+}
+
+void layout_heap_release(address data) on cpu {
+    if (data != address()) { HeapFree(GetProcessHeap(), 0, data); }
+}
+
 extern "C" u32 mip_level_count(MipExtent base) on cpu {
     u32 side = max(base.width, max(base.height, base.depth));
     u32 levels = 0;
@@ -637,8 +654,8 @@ void merge_lengths(address parents, u64 left, u64 right) on cpu {
     }
 }
 
-extern "C" u32 same_length(LengthQuery query, Host source, LengthScratch scratch) on cpu
-    requires nonzero(source.inspect) requires nonzero(scratch.allocate) {
+extern "C" u32 same_length(LengthQuery query, Host source) on cpu
+    requires nonzero(source.inspect) {
     if (query.left == query.right) { return 1; }
     let left = fixed_length_key(query.buffers, query.left, source);
     let right = fixed_length_key(query.buffers, query.right, source);
@@ -649,7 +666,7 @@ extern "C" u32 same_length(LengthQuery query, Host source, LengthScratch scratch
     let endpoints = min(query.buffers.count, 2u64 * (query.relations.count + 1u64));
     let slots = first_binding_slots(endpoints);
     let bucket_words = size_of<FirstBinding>() / size_of<u64>();
-    let parents = scratch.allocate(scratch.context, query.buffers.count + slots * bucket_words);
+    let parents = layout_heap_resize(address(), (query.buffers.count + slots * bucket_words) * size_of<u64>());
     let fixed = FirstBindings(parent_slot(parents, query.buffers.count), slots);
     usize index = 0u64;
     while (index < query.buffers.count) {
@@ -668,7 +685,9 @@ extern "C" u32 same_length(LengthQuery query, Host source, LengthScratch scratch
         merge_lengths(parents, a, b);
         index += 1u64;
     }
-    return u32(length_root(parents, first) == length_root(parents, second));
+    let result = u32(length_root(parents, first) == length_root(parents, second));
+    layout_heap_release(parents);
+    return result;
 }
 
 enum StageOperation : u32 {
@@ -892,13 +911,12 @@ extern "C" u32 float_preserve(Node source,u32 requested,Host host) on cpu
     return requested^facts.remaining_floats;
 }
 
-void add_ray_row(inout RayRows rows, Span fields, bool closest, RayMemory memory) on cpu
-    requires nonzero(memory.resize) {
+void add_ray_row(inout RayRows rows, Span fields, bool closest) on cpu {
     usize index=rows.span.count;
     let stride=size_of<RayQuery>();
     if (index==rows.capacity) {
         let capacity=max(8u64,rows.capacity*2u64);
-        rows.span.data=memory.resize(rows.span.data,rows.capacity*stride,capacity*stride);
+        rows.span.data=layout_heap_resize(rows.span.data,capacity*stride);
         rows.capacity=capacity;
     }
     unsafe_position<RayQuery>(span_item(rows.span,index))=RayQuery(fields,span_word(fields,0u64),u32(index),0);
@@ -914,27 +932,27 @@ View ray_instruction(Span code, usize index, Host source) on cpu requires nonzer
     return source.inspect(Node(span_item(code,index),N_INSTRUCTION));
 }
 
-void scan_ray_rows(Span code, Host source, RayMemory memory, bool closest_only,
-    inout RayRows rows) on cpu requires nonzero(source.inspect) requires nonzero(memory.resize) {
+void scan_ray_rows(Span code, Host source, bool closest_only,
+    inout RayRows rows) on cpu requires nonzero(source.inspect) {
     usize index=0u64;
     while (index<code.count) {
         let node=ray_instruction(code,index,source);
         if (node.tag==OP_RAY_QUERY) {
             let closest=node.first.count==CLOSEST_RAY_FIELDS;
-            if (closest || !closest_only) { add_ray_row(rows,node.first,closest,memory); }
+            if (closest || !closest_only) { add_ray_row(rows,node.first,closest); }
         } else if (ray_block(node.tag)) {
-            scan_ray_rows(node.first,source,memory,closest_only,rows);
-            scan_ray_rows(node.second,source,memory,closest_only,rows);
+            scan_ray_rows(node.first,source,closest_only,rows);
+            scan_ray_rows(node.second,source,closest_only,rows);
         }
         index+=1u64;
     }
 }
 
-RayRows collect_ray_rows(RayCode code, Host source, RayMemory memory, bool closest_only) on cpu
-    requires nonzero(source.inspect) requires nonzero(memory.resize) {
+RayRows collect_ray_rows(RayCode code, Host source, bool closest_only) on cpu
+    requires nonzero(source.inspect) {
     RayRows rows=RayRows(Span(address(),0u64,size_of<RayQuery>()),0u64,0u64);
     for (part in 0..4) {
-        scan_ray_rows(code.parts[part],source,memory,closest_only,rows);
+        scan_ray_rows(code.parts[part],source,closest_only,rows);
     }
     return rows;
 }
@@ -962,13 +980,13 @@ usize ray_registry_bytes(usize slots) on cpu {
     return slots*(size_of<usize>()+size_of<u8>());
 }
 
-RayRegisterSet build_ray_registers(RayRows rows, RayMemory memory) on cpu requires nonzero(memory.resize) {
+RayRegisterSet build_ray_registers(RayRows rows) on cpu {
     let fields=rows.closest*CLOSEST_RAY_FIELDS;
     usize slots=2u64;
     while (slots/2u64<fields) {
         slots*=2u64;
     }
-    let list=RayRegisterSet(memory.resize(address(),0u64,ray_registry_bytes(slots)),slots);
+    let list=RayRegisterSet(layout_heap_resize(address(),ray_registry_bytes(slots)),slots);
     usize slot=0u64;
     while (slot<slots) {
         unsafe_position<u8>(ray_register_state(list,slot))=u8(0);
@@ -1013,9 +1031,9 @@ void mark_ray_operands(Span code, Host source, address registers) on cpu
     }
 }
 
-RayRegisterSet ray_register_usage(RayCode code, RayRows rows, Host source, RayMemory memory) on cpu
-    requires nonzero(source.inspect) requires nonzero(memory.resize) {
-    let list=build_ray_registers(rows,memory);
+RayRegisterSet ray_register_usage(RayCode code, RayRows rows, Host source) on cpu
+    requires nonzero(source.inspect) {
+    let list=build_ray_registers(rows);
     for (part in 0..4) {
         mark_ray_operands(code.parts[part],source,address_of(list));
     }
@@ -1050,14 +1068,13 @@ u32 shader_ray_fields(Span rows, RayRegisterSet registers) on cpu {
     return position_fetch;
 }
 
-extern "C" RayUsage shader_ray_usage(RayCode code, Host source, RayMemory memory) on cpu
-    requires nonzero(source.inspect)
-    requires nonzero(memory.resize) requires nonzero(memory.release) {
-    let rows=collect_ray_rows(code,source,memory,false);
+extern "C" RayUsage shader_ray_usage(RayCode code, Host source) on cpu
+    requires nonzero(source.inspect) {
+    let rows=collect_ray_rows(code,source,false);
     if (rows.closest==0u64) { return RayUsage(rows.span,0); }
-    let registers=ray_register_usage(code,rows,source,memory);
+    let registers=ray_register_usage(code,rows,source);
     let position_fetch=shader_ray_fields(rows.span,registers);
-    memory.release(registers.data,ray_registry_bytes(registers.slots));
+    layout_heap_release(registers.data);
     return RayUsage(rows.span,position_fetch);
 }
 
@@ -1080,16 +1097,16 @@ u32 select_ray_results(Span rows, Span ranges, RayRegisterSet registers,
     return 1;
 }
 
-extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source, RayMemory memory,
+extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source,
     cfn<RayResultRange,Span,usize> ensures memory(read) range_at, address context, cfn<u32,address,usize,usize> visit) on cpu
     requires nonzero(source.inspect)
-    requires nonzero(memory.resize) requires nonzero(memory.release) requires nonzero(range_at) requires nonzero(visit) {
-    let rows=collect_ray_rows(code,source,memory,true);
+    requires nonzero(range_at) requires nonzero(visit) {
+    let rows=collect_ray_rows(code,source,true);
     if (rows.span.count==0u64) { return 1; }
-    let registers=ray_register_usage(code,rows,source,memory);
+    let registers=ray_register_usage(code,rows,source);
     let result=select_ray_results(rows.span,ranges,registers,range_at,context,visit);
-    memory.release(registers.data,ray_registry_bytes(registers.slots));
-    memory.release(rows.span.data,rows.capacity*size_of<RayQuery>());
+    layout_heap_release(registers.data);
+    layout_heap_release(rows.span.data);
     return result;
 }
 
@@ -1125,8 +1142,7 @@ address tile_group_at(address groups,usize index) on cpu {
  return unsafe_address(address_bits(groups)+u64(index)*size_of<TileGroup>());
 }
 
-void add_tile_group(inout TileGroupBuffer groups,TileGroup next,StorageLayout layout) on cpu
- requires nonzero(layout.reserve_groups) {
+void add_tile_group(inout TileGroupBuffer groups,TileGroup next) on cpu {
  TileGroup current=next;
  usize kept=0u64;
  usize read=0u64;
@@ -1144,7 +1160,7 @@ void add_tile_group(inout TileGroupBuffer groups,TileGroup next,StorageLayout la
  }
  if(kept==groups.capacity) {
   groups.capacity=max(8u64,groups.capacity*2u64);
-  groups.data=layout.reserve_groups(layout.group_storage,groups.capacity);
+  groups.data=layout_heap_resize(groups.data,groups.capacity*size_of<TileGroup>());
  }
  unsafe_position<TileGroup>(tile_group_at(groups.data,kept))=current;
  groups.count=kept+1u64;
@@ -1171,7 +1187,7 @@ void shared_parts(StorageTile tile,u32 byte,u32 bytes,i64 phase,StorageOutput ou
 
 void storage_components(StorageTile tile, Host host, i64 phase,
     inout TileGroupBuffer groups, StorageOutput output) on cpu
-    requires nonzero(host.inspect) requires nonzero(output.read) requires nonzero(output.layout.reserve_groups) {
+    requires nonzero(host.inspect) requires nonzero(output.read) {
     usize component = 0u64;
     while (component < tile.components.count) {
         View field = host.inspect(Node(span_item(tile.components, component), N_COMPONENT));
@@ -1181,14 +1197,13 @@ void storage_components(StorageTile tile, Host host, i64 phase,
     if (phase >= i64(0)) {
         u32 first = tile.start / 4;
         u32 count = u32((u64(tile.bytes) + u64(tile.start % 4) + 3u64) / 4u64);
-        add_tile_group(groups, TileGroup(tile.storage, tile.owner, first, first + count), output.layout);
+        add_tile_group(groups, TileGroup(tile.storage, tile.owner, first, first + count));
     }
 }
 
 u32 storage_visit(Span code, StorageHost host, i64 first_phase, bool root,
     inout TileGroupBuffer groups, StorageOutput output) on cpu
-    requires nonzero(host.fields.inspect)
-    requires nonzero(output.read) requires nonzero(output.layout.reserve_groups) {
+    requires nonzero(host.fields.inspect) requires nonzero(output.read) {
     i64 phase = first_phase;
     u32 preserve = 0;
     usize index = 0u64;
@@ -1225,7 +1240,7 @@ u32 storage_visit(Span code, StorageHost host, i64 first_phase, bool root,
         }
         if (root && phase >= i64(0)) {
             if (inst.tag == OP_TILE_PUBLISH) {
-                address target = unsafe_address(address_bits(output.layout.publication_phases)
+                address target = unsafe_address(address_bits(output.publication_phases)
                     + u64(inst.a) * size_of<i64>());
                 unsafe_position<i64>(target) = phase;
             }
@@ -1239,12 +1254,13 @@ u32 storage_visit(Span code, StorageHost host, i64 first_phase, bool root,
 }
 
 extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, StorageOutput output) on cpu
-    requires nonzero(host.fields.inspect)
-    requires nonzero(output.read) requires nonzero(output.layout.reserve_groups) {
+    requires nonzero(host.fields.inspect) requires nonzero(output.read) {
     TileGroupBuffer groups = TileGroupBuffer(address(), 0u64, 0u64);
     u32 preserve = storage_visit(code, host, phase, true, groups, output);
-    return StorageFacts(preserve, groups.count);
+    return StorageFacts(preserve, groups.data, groups.count);
 }
+
+extern "C" void release_tile_groups(address groups) on cpu { layout_heap_release(groups); }
 
 address execution_argument_word(address words, usize index) on cpu {
     return unsafe_address(address_bits(words) + index * 4u64);

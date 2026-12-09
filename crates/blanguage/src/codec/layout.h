@@ -35,10 +35,12 @@ struct LayoutPart { LayoutPartKind kind; address value; usize index; };
 enum LayoutNeed : u32 { Done=0; Resolve=1; Release=2; };
 struct LayoutRequest { LayoutNeed need; address value; };
 
+struct LayoutOutput {
+    address context;
+    cfn<void,address,address,u64> append;
+};
+
 struct LayoutSink {
-    cfn<void,address,LayoutText> text;
-    cfn<void,address,LayoutText> string;
-    cfn<void,address,u64> number;
     cfn<void,address,LayoutPart> push;
     cfn<LayoutPart,address> pop;
 };
@@ -65,29 +67,29 @@ struct LayoutInterface {
     cfn<LayoutUniform,address,u64> uniform;
 };
 
-extern "C" void write_value(address out, address value, LayoutSink sink, LayoutSource source) on cpu
-    requires nonzero(sink.text) requires nonzero(sink.string) requires nonzero(sink.number)
+extern "C" void write_value(LayoutOutput output, address out, address value, LayoutSink sink, LayoutSource source) on cpu
+    requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
     requires nonzero(source.node) requires nonzero(source.argument) requires nonzero(source.value)
     requires nonzero(source.component) requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.array) requires nonzero(source.view) requires nonzero(source.dataset_name)
     requires nonzero(source.cleanup);
 
-extern "C" LayoutRequest next_reference(address out, LayoutSink sink, LayoutSource source) on cpu
-    requires nonzero(sink.text) requires nonzero(sink.string) requires nonzero(sink.number)
+extern "C" LayoutRequest next_reference(LayoutOutput output, address out, LayoutSink sink, LayoutSource source) on cpu
+    requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
     requires nonzero(source.node) requires nonzero(source.argument) requires nonzero(source.value)
     requires nonzero(source.component) requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.array) requires nonzero(source.view) requires nonzero(source.dataset_name)
     requires nonzero(source.cleanup);
 
-extern "C" void resolved_element(address out, address value, u32 repeated, LayoutSink sink, LayoutSource source) on cpu
-    requires nonzero(sink.text) requires nonzero(sink.string) requires nonzero(sink.number)
+extern "C" void resolved_element(LayoutOutput output, address out, address value, u32 repeated, LayoutSink sink, LayoutSource source) on cpu
+    requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(source.node);
 
-extern "C" void write_interface(address out, address owner, LayoutSink sink, LayoutSource source,
+extern "C" void write_interface(LayoutOutput output, address out, address owner, LayoutSink sink, LayoutSource source,
     LayoutInterface declaration) on cpu
-    requires nonzero(sink.text) requires nonzero(sink.string) requires nonzero(sink.number)
+    requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
     requires nonzero(source.node) requires nonzero(source.argument) requires nonzero(source.value)
     requires nonzero(source.component) requires nonzero(source.field) requires nonzero(source.variant)

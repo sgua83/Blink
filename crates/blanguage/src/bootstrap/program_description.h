@@ -108,8 +108,7 @@ extern "C" void describe_program(ReportProgram source,ReportSink sink,IrHost hos
     requires nonzero(source.relation) requires nonzero(source.stage)
     requires nonzero(source.tile_budget) requires nonzero(source.tile)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
-    requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
-    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number);
+    requires nonzero(host.ir.inspect) requires nonzero(host.instruction);
 
 extern "C" void describe_gpu_stage(ReportSink sink,u64 index,u64 shared_bytes) on cpu
     requires nonzero(sink.append);

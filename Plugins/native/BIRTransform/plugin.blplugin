@@ -20,6 +20,10 @@
           "version": "1.0"
         },
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BMap",
           "version": "1.0"
         },

@@ -293,7 +293,6 @@ struct StageHost {
     custom: unsafe extern "C" fn(*mut c_void) -> Values,
     flow: unsafe extern "C" fn(*mut c_void),
     eliminate: unsafe extern "C" fn(*mut c_void),
-    tile_layout: crate::ir::dataflow::StorageLayout,
     swap_root: unsafe extern "C" fn(*mut Vec<Inst>, usize, usize),
     resize_root: unsafe extern "C" fn(*mut Vec<Inst>, usize),
     trim_publication: unsafe extern "C" fn(*mut Inst, usize),
@@ -459,7 +458,6 @@ fn run_stage(stage: &mut Stage) {
     unsafe { b_stage(StageHost {
         ir: crate::ir::dataflow::HOST, context: ptr::from_mut(stage).cast(), values: VALUE_HOST,
         custom, flow: stage_flow, eliminate: stage_eliminate,
-        tile_layout: crate::ir::dataflow::StorageLayout::READS,
         swap_root, resize_root, trim_publication, rewrite: rewrite::HOST,
         select_source: selection_source, selection: SELECTION_HOST, bindings: bindings_map, compact: stage_compact,
     }, has_tiles); }

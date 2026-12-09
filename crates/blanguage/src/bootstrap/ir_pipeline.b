@@ -347,7 +347,7 @@ extern "C" void optimize_value(address value,PipelineValue host) on cpu
 extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.custom)
  requires nonzero(host.values.flow) requires nonzero(host.values.eliminate) requires nonzero(host.values.compact)
- requires nonzero(host.flow) requires nonzero(host.eliminate) requires nonzero(host.tile_layout.reserve_groups)
+ requires nonzero(host.flow) requires nonzero(host.eliminate)
  requires nonzero(host.swap_root) requires nonzero(host.resize_root) requires nonzero(host.trim_publication)
  requires nonzero(host.rewrite.inspect) requires nonzero(host.bindings) requires nonzero(host.select_source)
  requires nonzero(host.selection.ir.inspect) requires nonzero(host.selection.block) requires nonzero(host.selection.storage)
@@ -361,29 +361,25 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
   optimize_value(values.identity,host.values);optimize_value(values.combine,host.values);return;
  }
  host.flow(host.context);
- ReadStorage storage=ReadStorage(address(),0u64);
  Span words=Span(address(),0u64,size_of<TileUse>());
  while(true){
   host.eliminate(host.context);
   StageCode source=host.select_source(host.context);
   u32 changed=0;
   if(has_tiles!=0){
+   release_tile_uses(words.data);
    Span code=host.selection.block(source.code);
-   TileUsageInput input=TileUsageInput(code,StorageHost(source.tiles,source.input.registers,host.ir),host.tile_layout,-i64(1));
-   TileUsageResult usage=collect_tile_usage(input,TileUsageOutput(address_of(storage),c_function(pipeline_reserve_words)));
-   words=Span(storage.data,usage.count,size_of<TileUse>());
+   TileUsageInput input=TileUsageInput(code,StorageHost(source.tiles,source.input.registers,host.ir),address(),-i64(1));
+   TileUsageResult usage=collect_tile_usage(input);
+   words=Span(usage.uses,usage.count,size_of<TileUse>());
    changed=pipeline_prune(source,words,usage.storage.preserve,host);
   }
   if(selection_run(source.code,source.input,host.selection)!=0){changed=1;host.flow(host.context);}
   if(changed==0){break;}
  }
  if(operation==0){host.bindings(host.context,words);}
- release_reads(storage);
+ release_tile_uses(words.data);
  host.compact(host.context);
-}
-extern "C" address pipeline_reserve_words(address context,usize count) on cpu {
- reserve_reads(unsafe_position<ReadStorage>(context),count,size_of<TileUse>(),0);
- return unsafe_position<ReadStorage>(context).data;
 }
 
 enum PipelineRootAction:u32 { Keep=0; Drop=1; Trim=2; };
