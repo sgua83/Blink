@@ -34,7 +34,6 @@ struct Host {
     cfn<void,address,u32> length_constant;
     cfn<u32,address> view_empty;
     cfn<void,address> install_source;
-    cfn<void,address,address,u64,JoinStorage,address,address,u32> join_child;
     cfn<void,address,address,u64> move_child;
     cfn<address,address> data_root;
     cfn<address,address> data_length;
@@ -87,13 +86,14 @@ extern "C" u32 initial_root_incomplete(Item item,Host host) on cpu
     requires nonzero(host.inspect) requires nonzero(host.ownership) requires nonzero(host.child)
     requires nonzero(host.field) requires nonzero(host.state) requires nonzero(host.data_ownership);
 struct LoopOwnerHost {
-    cfn<u32,address,address,address,address> compatible;
+    cfn<u32,address,address,address,address,bootstrap.ownership_presence::Host> compatible;
     cfn<u32,address,address,address> active_path;
 };
 struct LoopCursor {address before;address after;u64 count;u64 index;};
 struct LoopNeed {u32 kind;u32 value;address before;address after;};
 // kind=0 is the actual final value; kind=3/4 asks for the original Data/Owned child.
-extern "C" LoopNeed loop_start(address state,address before,address after,address context,address path,Host host,LoopOwnerHost owner) on cpu
+extern "C" LoopNeed loop_start(address state,address before,address after,address inputs,address context,
+    address path,Host host,LoopOwnerHost owner,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.ownership)
     requires nonzero(host.child)
@@ -102,7 +102,8 @@ extern "C" LoopNeed loop_start(address state,address before,address after,addres
 extern "C" LoopNeed loop_step(address state,u32 compatible,Host host) on cpu
     requires nonzero(host.child);
 enum LoopDatasetNeed:u32 { Mismatch=0; Inactive=1; Residency=2; Elements=3; };
-extern "C" LoopDatasetNeed loop_dataset_start(address before,address after,address context,address path,u32 before_modeled,u32 after_modeled,LoopOwnerHost owner) on cpu
+extern "C" LoopDatasetNeed loop_dataset_start(address before,address after,address inputs,address context,
+    address path,u32 before_modeled,u32 after_modeled,LoopOwnerHost owner,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(owner.compatible) requires nonzero(owner.active_path);
 extern "C" LoopNeed loop_dataset_child(Item before,Item after) on cpu;
 extern "C" void invalidate(address value,Host host) on cpu
@@ -151,11 +152,13 @@ extern "C" void handles(address value,address context,cfn<u32,address,address> v
     requires nonzero(visit);
 struct DataPathHost {
     cfn<address,address,u64> child;
-    cfn<u32,Item> moved;
+    cfn<address,address> ownership;
+    cfn<address,address> data_ownership;
 };
 extern "C" address data_at(address value, Indices path, u32 live, DataPathHost host) on cpu
     requires nonzero(host.child)
-    requires nonzero(host.moved);
+    requires nonzero(host.ownership)
+    requires nonzero(host.data_ownership);
 
 extern "C" u32 resources(Item item,address context,cfn<u32,address,address> visit,Host host) on cpu
     requires nonzero(host.inspect)
@@ -164,11 +167,15 @@ extern "C" u32 resources(Item item,address context,cfn<u32,address,address> visi
     requires nonzero(host.state)
     requires nonzero(visit);
 
-struct Alternative { address owner; address choice; };
+struct Alternative { address owner; address choice; address when; };
 struct SelectionHost {
     cfn<Alternative,address,u64> alternative;
-    cfn<void,address,Alternative> accumulate;
-    cfn<void,Item,address,address,u32> commit;
+    cfn<address,address> ownership;
+    cfn<address,address> data_ownership;
+    cfn<void,address,address,bootstrap.ownership_presence::Host> ownership_presence;
+    cfn<void,address,address,bootstrap.ownership_presence::Host> ownership_from_presence;
+    cfn<void,address,address,bootstrap.ownership_presence::Host> clone_presence;
+    cfn<void,address,address,u32,bootstrap.ownership_presence::Host> combine;
     cfn<void,Item> reset_residency;
     cfn<void,Item,Alternative> join_residency;
     cfn<void,address,Alternative> push_proof;
@@ -181,28 +188,35 @@ struct SelectionHost {
 struct LivePathHost {
     cfn<Info,address> inspect;
     cfn<address,address,u64> child;
-    cfn<u32,Item> moved;
+    cfn<address,address> ownership;
+    cfn<address,address> data_ownership;
     cfn<u32,address,address,u32,Indices> visit;
 };
 
 extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address context, LivePathHost host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.child)
-    requires nonzero(host.moved)
+    requires nonzero(host.ownership)
+    requires nonzero(host.data_ownership)
     requires nonzero(host.visit);
 
 extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHost host,
-    address presence_layout) on cpu
+    bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.alternative)
-    requires nonzero(host.accumulate)
-    requires nonzero(host.commit)
+    requires nonzero(host.ownership)
+    requires nonzero(host.data_ownership)
+    requires nonzero(host.ownership_presence)
+    requires nonzero(host.ownership_from_presence)
+    requires nonzero(host.clone_presence)
+    requires nonzero(host.combine)
     requires nonzero(host.reset_residency)
     requires nonzero(host.join_residency)
     requires nonzero(host.push_proof)
     requires nonzero(host.finish_proofs)
     requires nonzero(host.inspect)
     requires nonzero(host.mutable_child)
-    requires nonzero(host.select_child);
+    requires nonzero(host.select_child)
+    requires nonzero(presence.drop_payload);
 
 struct PayloadLeaf {
     address ty;
@@ -266,7 +280,7 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
     requires nonzero(host.values.proof_join_stored) requires nonzero(host.values.proof_join_common)
     requires nonzero(host.values.uniform) requires nonzero(host.values.set_uniform)
     requires nonzero(host.values.constant_equal) requires nonzero(host.values.clear_constant)
-    requires nonzero(host.values.join_child) requires nonzero(host.values.move_child)
+    requires nonzero(host.values.move_child)
     requires nonzero(host.values.data_root) requires nonzero(host.values.data_length) requires nonzero(host.values.data_ownership)
     requires nonzero(host.data.ownership_slot)
     requires nonzero(host.data.ownership_either)

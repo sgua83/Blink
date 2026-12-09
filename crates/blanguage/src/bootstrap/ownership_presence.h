@@ -138,21 +138,21 @@ struct TaskSourceHost {
     cfn<u32,address,u64> matches;
     cfn<address,address> next_control;
     cfn<TaskSplit,address,address,address> partition;
-    cfn<void,address,u32> truth;
-    cfn<void,address,address,address,address> merge;
+    cfn<void,address,address> capture;
 };
-extern "C" u32 task_source_select(address input,u64 count,address output,TaskSourceHost host) on cpu
+extern "C" u32 task_source_select(address input,u64 count,address output,TaskSourceHost host,Host presence) on cpu
     requires nonzero(host.matches)
     requires nonzero(host.next_control)
     requires nonzero(host.partition)
-    requires nonzero(host.truth);
+    requires nonzero(presence.drop_payload);
 extern "C" TaskSplit task_source_split(u64 count,address control,TaskSourceBranches branches,address output,
-    TaskSourceHost host) on cpu
+    TaskSourceHost host,Host presence) on cpu
     requires nonzero(host.matches)
     requires nonzero(host.next_control)
     requires nonzero(host.partition)
-    requires nonzero(host.truth)
-    requires nonzero(host.merge);
+    requires nonzero(host.capture)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.clone_input);
 
 struct TaskControlValue { u64 register; address value; };
 struct TaskControlHost {
@@ -173,4 +173,7 @@ extern "C" void merge_output_guards(address values,address declared,address comp
 extern "C" void finish_output_guards(address values,address declared,usize count,Host host) on cpu
     requires nonzero(host.drop_payload);
 
+extern "C" u32 same_presence(address a,address b,address layout) on cpu;
+extern "C" u32 uses_index_direct(address value,PositionIndex wanted,address layout,
+    cfn<u32,address,address> input_mentions) on cpu requires nonzero(input_mentions);
 extern "C" u32 same_ownership(address a,address b,address layout) on cpu;

@@ -141,7 +141,7 @@ bool equal_ready(Projection left_view,Projection right_view,Host host) on cpu
     if(left.kind==10||left.kind==11||left.kind==12){
         if(left.count!=right.count){return false;}
         if(left.kind==10&&compare_position_index(left.index, right.index) != 0){return false;}
-        if(left.kind==11&&host.presence_equal(left.condition,right.condition)==0){return false;}
+        if(left.kind==11&&host.presence_equal(left.condition,right.condition,host.presence_layout)==0){return false;}
         u64 i=0u64;while(i<left.count){if(!equivalent(child(left_view,i,host),child(right_view,i,host),host)){return false;}i+=1u64;}
         return true;
     }
@@ -345,11 +345,12 @@ bool scope(address value,u64 owner,Host host) on cpu
     return false;
 }
 bool uses_index(address value,PositionIndex index,Host host) on cpu
+    requires nonzero(host.input_mentions)
     requires nonzero(host.presence_uses_index) { 
     if(index.kind==1){return false;}PositionNode shape=inspect_position(value,host.positions);
     if(shape.kind==8||shape.kind==9){return compare_position_index(shape.index, index) == 0;}
     if(shape.kind==10&&compare_position_index(shape.index, index) == 0){return true;}
-    if(shape.kind==11&&host.presence_uses_index(shape.condition,index)!=0){return true;}
+    if(shape.kind==11&&host.presence_uses_index(shape.condition,index,host.presence_layout,host.input_mentions)!=0){return true;}
     if(shape.kind==10||shape.kind==11||shape.kind==12){u64 i=0u64;while(i<shape.count){if(uses_index(position_child(value,i,host.positions),index,host)){return true;}i+=1u64;}}
     return false;
 }
@@ -366,18 +367,16 @@ extern "C" u32 both(address a,address b,cfn<u32,address,address> equal) on cpu
     if(position_kind(b)==0){return 0;}
     return 2;
 }
-extern "C" address index(address values,PositionIndex selected,u64 width,Host host) on cpu
+extern "C" address index(SharedPositionSpan values,PositionIndex selected,u64 width,Host host) on cpu
     requires nonzero(host.fresh_vector)
     requires nonzero(host.push_vector)
-    requires nonzero(host.vector_count)
-    requires nonzero(host.vector_at)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position) { 
-    address result=host.fresh_vector();u64 count=host.vector_count(values);if(count==0u64){return result;}
+    address result=host.fresh_vector();u64 count=values.count;if(count==0u64){return result;}
     u64 component=0u64;while(component<width){
-        if(selected.kind==1){host.push_vector(result,host.clone_position(host.vector_at(values,u64(selected.value)*width+component)));}
+        if(selected.kind==1){host.push_vector(result,host.clone_position(position_frame(values.positions,u64(selected.value)*width+component,host.positions.stride)));}
         else{
-            address choices=host.fresh_vector();u64 i=0u64;while(i<count/width){host.push_vector(choices,host.clone_position(host.vector_at(values,i*width+component)));i+=1u64;}
+            address choices=host.fresh_vector();u64 i=0u64;while(i<count/width){host.push_vector(choices,host.clone_position(position_frame(values.positions,i*width+component,host.positions.stride)));i+=1u64;}
             PositionNode shape=PositionNode(10,0u64,0u64,0u64,selected,unsafe_address(0u64),count/width);
             host.push_vector(result,make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices,host));
         }
@@ -1041,6 +1040,7 @@ extern "C" void array_initialization(address context, address output, usize coun
     PositionIndex selected, Host host, ArrayExitHost exits) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
+    requires nonzero(host.input_mentions)
     requires nonzero(host.presence_uses_index)
     requires nonzero(host.contains)
     requires nonzero(host.field_coverage)
@@ -1133,83 +1133,6 @@ extern "C" u32 visit_initialization_effects(address initialized, address context
     return done ? 1 : 0;
 }
 
-
-extern "C" void resolve_position(address value,address context,ResolutionHost resolver) on cpu
-    requires nonzero(resolver.equal)
-    requires nonzero(resolver.truth)
-    requires nonzero(resolver.assume)
-    requires nonzero(resolver.leave)
-    requires nonzero(resolver.mark)
-    requires nonzero(resolver.query_choice)
-    requires nonzero(resolver.assume_choice)
-    requires nonzero(resolver.release_choices)
-    requires nonzero(resolver.emit)
-    requires nonzero(resolver.pair)
-    requires nonzero(resolver.finish_pair)
-    requires nonzero(resolver.result)
-    requires nonzero(resolver.finish_indexed) {
-    PositionNode shape=inspect_position(value,resolver.positions);
-    if(shape.kind==11){
-        u32 truth=resolver.truth(context,shape.condition);
-        if(truth!=2){
-            resolve_position(position_child(value,truth==1 ? 0u64 : 1u64,resolver.positions),context,resolver);
-            return;
-        }
-        resolver.assume(context,shape.condition,0);
-        resolve_position(position_child(value,0u64,resolver.positions),context,resolver);
-        resolver.leave(context);
-        resolver.assume(context,shape.condition,1);
-        resolve_position(position_child(value,1u64,resolver.positions),context,resolver);
-        resolver.leave(context);
-        ResolutionPair pair=resolver.pair(context);
-        resolver.finish_pair(context,value,select(shape.condition,pair.left,pair.right,resolver.equal));
-        return;
-    }
-    if(shape.kind==12){
-        resolve_position(position_child(value,0u64,resolver.positions),context,resolver);
-        resolve_position(position_child(value,1u64,resolver.positions),context,resolver);
-        ResolutionPair pair=resolver.pair(context);
-        resolver.finish_pair(context,value,both(pair.left,pair.right,resolver.equal));
-        return;
-    }
-    if(shape.kind!=10){
-        resolver.emit(context,value);
-        return;
-    }
-
-    // A proven index supersedes every unresolved candidate in this same selection.
-    ResolutionBase base=resolver.mark(context);
-    u64 at=0u64;
-    while(at<shape.count){
-        if(resolver.query_choice(context,shape.index,at)==1){
-            resolver.release_choices(context,base.choices);
-            resolve_position(position_child(value,at,resolver.positions),context,resolver);
-            return;
-        }
-        at+=1u64;
-    }
-    at=0u64;
-    while(at<shape.count){
-        if(resolver.assume_choice(context,base.choices+at)!=0){
-            resolve_position(position_child(value,at,resolver.positions),context,resolver);
-            resolver.leave(context);
-        }else{
-            resolver.emit(context,unsafe_address(0u64));
-        }
-        at+=1u64;
-    }
-    resolver.release_choices(context,base.choices);
-    address first=resolver.result(context,base.results);
-    at=1u64;
-    while(at<shape.count){
-        if(resolver.equal(first,resolver.result(context,base.results+at))==0){
-            resolver.finish_indexed(context,shape.index,base.results,0);
-            return;
-        }
-        at+=1u64;
-    }
-    resolver.finish_indexed(context,shape.index,base.results,1);
-}
 
 extern "C" void owned_position_leaves(address value,address output,PositionView view,
     cfn<void,address,address> add) on cpu requires nonzero(add) {

@@ -29,19 +29,21 @@ address push_frame(address parent,address node,address output,usize count,WalkRo
     return storage;
 }
 
-address push_subject(address parent,CleanupNode subject,address output,CleanupHost host) on cpu
-    requires nonzero(host.owner) requires nonzero(host.data) requires nonzero(host.owner_views)
-    requires nonzero(host.initialize) {
-    if (subject.kind == Kind::Owned) {
+address push_subject(address parent,Item subject,address output,CleanupHost host) on cpu
+    requires nonzero(host.owner) requires nonzero(host.data_ownership) requires nonzero(host.data_maximum)
+    requires nonzero(host.owner_views) requires nonzero(host.initialize) {
+    if (subject.kind == 4) {
         let info = host.owner(subject.node);
         if ((info.flags & 1) == 0) { return parent; }
         host.owner_views(subject.node,output,info);
         if (info.count == 0u64) { return parent; }
         return push_frame(parent,subject.node,output,info.count,WalkRole::Owner,(info.flags & 2) != 0,host);
     }
-    if (subject.kind == Kind::Data) {
-        let info = host.data(subject.node);
-        if ((info & 1) != 0) { return push_frame(parent,subject.node,output,0u64,WalkRole::Data,(info & 2) != 0,host); }
+    if (subject.kind == 3) {
+        let tag = unsafe_position<u32>(host.data_ownership(subject.node));
+        if ((tag == 1 || tag == 3) && host.data_maximum(subject.node) != 0) {
+            return push_frame(parent,subject.node,output,0u64,WalkRole::Data,tag == 3,host);
+        }
     }
     return parent;
 }
@@ -53,42 +55,43 @@ address pop_frame(address current,CleanupHost host) on cpu requires nonzero(host
     return frame.parent;
 }
 
-extern "C" address cleanup_begin(CleanupNode subject,address output,CleanupHost host) on cpu
-    requires nonzero(host.owner) requires nonzero(host.data) requires nonzero(host.owner_views)
-    requires nonzero(host.initialize) {
+extern "C" address cleanup_begin(Item subject,address output,CleanupHost host) on cpu
+    requires nonzero(host.owner) requires nonzero(host.data_ownership) requires nonzero(host.data_maximum)
+    requires nonzero(host.owner_views) requires nonzero(host.initialize) {
     return push_subject(address(),subject,output,host);
 }
 
 extern "C" address cleanup_advance(address top,bool stored,CleanupHost host) on cpu
-    requires nonzero(host.owner) requires nonzero(host.data) requires nonzero(host.owner_views)
+    requires nonzero(host.owner) requires nonzero(host.ownership) requires nonzero(host.data_ownership)
+    requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
     requires nonzero(host.child) requires nonzero(host.element) requires nonzero(host.initialize)
-    requires nonzero(host.drop_borrow) requires nonzero(host.restrict_owner) requires nonzero(host.restrict_data)
+    requires nonzero(host.drop_borrow) requires nonzero(host.restrict)
     requires nonzero(host.unresolved) requires nonzero(host.merge) {
     address current = unsafe_position<address>(top);
     while (current != address()) {
         let frame = unsafe_position<WalkFrame>(current);
         if (frame.role == WalkRole::Owner || frame.role == WalkRole::Children) {
             if (frame.index < frame.count) {
-                let child = host.child(frame.node,frame.index);
+                let child = returned_item(host.child(frame.node,frame.index));
                 unsafe_position<WalkFrame>(current).index = frame.index + 1u64;
                 address output = frame.role == WalkRole::Owner ? frame.nested : frame.output;
-                if (child.kind == Kind::Owned) {
+                if (child.kind == 4) {
                     let info = host.owner(child.node);
                     if ((info.flags & 1) != 0 && info.count != 0u64) {
                         current = push_frame(current,child.node,output,info.count,WalkRole::Children,false,host);
                     }
-                } else if (child.kind == Kind::Data) {
+                } else if (child.kind == 3) {
                     current = push_subject(current,child,output,host);
                 }
                 continue;
             }
             if (frame.role == WalkRole::Owner) {
-                if (frame.conditional) { host.restrict_owner(frame.node,frame.nested); }
+                if (frame.conditional) { host.restrict(host.ownership(frame.node),frame.nested); }
                 host.merge(frame.output,frame.nested);
             }
         } else if (frame.role == WalkRole::Data) {
-            let element = host.element(frame.node);
-            if (element.kind == Kind::Unknown) {
+            let element = returned_item(host.element(frame.node));
+            if (element.kind == 0) {
                 unsafe_position<WalkFrame>(current).role = WalkRole::Awaiting;
                 unsafe_position<address>(top) = current;
                 return frame.node;
@@ -98,7 +101,7 @@ extern "C" address cleanup_advance(address top,bool stored,CleanupHost host) on 
             continue;
         } else {
             if (frame.role == WalkRole::Awaiting && stored) { host.unresolved(frame.nested); }
-            if (frame.conditional) { host.restrict_data(frame.node,frame.nested); }
+            if (frame.conditional) { host.restrict(host.data_ownership(frame.node),frame.nested); }
             host.merge(frame.output,frame.nested);
         }
         current = pop_frame(current,host);
@@ -111,37 +114,37 @@ extern "C" void cleanup_cancel(address current,CleanupHost host) on cpu requires
     address frame = current;
     while (frame != address()) { frame = pop_frame(frame,host); }
 }
-extern "C" void views(address node,u32 offset,address path,address context,Info info,Host host) on cpu
+extern "C" void views(address node,u32 offset,address path,address context,CleanupInfo info,ViewHost host) on cpu
  requires nonzero(host.inspect) requires nonzero(host.selected) requires nonzero(host.fields)
  requires nonzero(host.child) requires nonzero(host.offset) {
  if((info.flags&1)!=0){views_active(node,offset,path,context,info,host);}
 }
-extern "C" void views_active(address node,u32 offset,address path,address context,Info info,Host host) on cpu
+extern "C" void views_active(address node,u32 offset,address path,address context,CleanupInfo info,ViewHost host) on cpu
  requires nonzero(host.inspect) requires nonzero(host.selected) requires nonzero(host.fields)
  requires nonzero(host.child) requires nonzero(host.offset) {
  if((info.flags&2)!=0){host.selected(node,offset,path,context,info);}
  else{views_selected(node,offset,path,context,info,host);}
 }
-extern "C" void views_selected(address node,u32 offset,address path,address context,Info info,Host host) on cpu
+extern "C" void views_selected(address node,u32 offset,address path,address context,CleanupInfo info,ViewHost host) on cpu
  requires nonzero(host.inspect) requires nonzero(host.selected) requires nonzero(host.fields)
  requires nonzero(host.child) requires nonzero(host.offset) {
  if((info.flags&12)!=0){host.fields(node,offset,path,context);return;}
  u64 i=0u64;
  while(i<info.count){
-  address child=host.child(node,i);
-  if(address_bits(child)!=0u64){
-   Info next=host.inspect(child);
-   if((next.flags&1)!=0){views_active(child,offset+host.offset(node,i,info.flags&16),path,context,next,host);}
+  let item=returned_item(host.child(node,i));
+  if(item.kind==4){
+   CleanupInfo next=host.inspect(item.node);
+   if((next.flags&1)!=0){views_active(item.node,offset+host.offset(node,i,info.flags&16),path,context,next,host);}
   }
   i+=1u64;
  }
 }
-extern "C" void fields(address list,u64 count,u32 offset,address path,address context,Host host) on cpu
+extern "C" void fields(address list,u64 count,u32 offset,address path,address root_ty,address context,ViewHost host) on cpu
  requires nonzero(host.word) requires nonzero(host.field) requires nonzero(host.emit) {
  u64 i=0u64;
  while(i<count){
-  Field field=host.field(list,i);u32 word=offset+field.word;u64 component=0u64;
-  while(host.word(context,component)!=word){component+=1u64;}
+  CleanupField field=host.field(list,i);u32 word=offset+field.word;u64 component=0u64;
+  while(host.word(root_ty,component)!=word){component+=1u64;}
   host.emit(context,component,field.ty,path);
   i+=1u64;
  }

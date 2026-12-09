@@ -32,11 +32,14 @@ struct PositionItem { address node; u32 present; };
 struct LoopFieldState { address known; address path; address effects; };
 // Every address is borrowed for this synchronous model operation or belongs to
 // the one actual output container. No node directory or second tree is stored.
+struct SharedPositionSpan { address positions; usize count; };
 struct Host {
     PositionView positions;
+    address presence_layout;
     cfn<u32,address,address> equal;
-    cfn<u32,address,address> presence_equal;
-    cfn<u32,address,PositionIndex> presence_uses_index;
+    cfn<u32,address,address,address> presence_equal;
+    cfn<u32,address,address> input_mentions;
+    cfn<u32,address,PositionIndex,address,cfn<u32,address,address>> presence_uses_index;
     cfn<u32,address,address> contains;
     cfn<u32,LoopFieldState,PositionNode> field_coverage;
     cfn<address,address,address> iterate;
@@ -44,8 +47,6 @@ struct Host {
     cfn<void,address> drop_iterator;
     cfn<address> fresh_vector;
     cfn<void,address,address> push_vector;
-    cfn<u64,address> vector_count;
-    cfn<address,address,u64> vector_at;
     cfn<address,PositionTransfer,address,address> transfer;
     cfn<address,address> clone_position;
     cfn<address> fresh_set;
@@ -56,11 +57,9 @@ extern "C" u32 select(address when,address a,address b,cfn<u32,address,address> 
     requires nonzero(equal);
 extern "C" u32 both(address a,address b,cfn<u32,address,address> equal) on cpu
     requires nonzero(equal);
-extern "C" address index(address values,PositionIndex selected,u64 width,Host host) on cpu
+extern "C" address index(SharedPositionSpan values,PositionIndex selected,u64 width,Host host) on cpu
     requires nonzero(host.fresh_vector)
     requires nonzero(host.push_vector)
-    requires nonzero(host.vector_count)
-    requires nonzero(host.vector_at)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position);
 extern "C" address word(address value,PositionIndex selected,u32 field,Host host) on cpu
@@ -70,7 +69,6 @@ extern "C" address word(address value,PositionIndex selected,u32 field,Host host
     requires nonzero(host.push_vector)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position);
-struct SharedPositionSpan { address positions; usize count; };
 address position_payload(address value, PositionView view) on cpu;
 PositionIndex absent_index() on cpu;
 address make_position(PositionNode value,address first,address second,address choices,Host host) on cpu
@@ -244,6 +242,7 @@ extern "C" void array_initialization(address context, address output, usize coun
     PositionIndex selected, Host host, ArrayExitHost exits) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
+    requires nonzero(host.input_mentions)
     requires nonzero(host.presence_uses_index)
     requires nonzero(host.contains)
     requires nonzero(host.field_coverage)
@@ -277,45 +276,6 @@ extern "C" u32 visit_initialization_position(address position, address context,
     requires nonzero(sink.effect);
 
 
-
-struct ResolutionBase {
-    u64 choices;
-    u64 results;
-};
-struct ResolutionPair {
-    address left;
-    address right;
-};
-struct ResolutionHost {
-    PositionView positions;
-    cfn<u32,address,address> equal;
-    cfn<u32,address,address> truth;
-    cfn<void,address,address,u32> assume;
-    cfn<void,address> leave;
-    cfn<ResolutionBase,address> mark;
-    cfn<u32,address,PositionIndex,u64> query_choice;
-    cfn<u32,address,u64> assume_choice;
-    cfn<void,address,u64> release_choices;
-    cfn<void,address,address> emit;
-    cfn<ResolutionPair,address> pair;
-    cfn<void,address,address,u32> finish_pair;
-    cfn<address,address,u64> result;
-    cfn<void,address,PositionIndex,u64,u32> finish_indexed;
-};
-extern "C" void resolve_position(address value,address context,ResolutionHost resolver) on cpu
-    requires nonzero(resolver.equal)
-    requires nonzero(resolver.truth)
-    requires nonzero(resolver.assume)
-    requires nonzero(resolver.leave)
-    requires nonzero(resolver.mark)
-    requires nonzero(resolver.query_choice)
-    requires nonzero(resolver.assume_choice)
-    requires nonzero(resolver.release_choices)
-    requires nonzero(resolver.emit)
-    requires nonzero(resolver.pair)
-    requires nonzero(resolver.finish_pair)
-    requires nonzero(resolver.result)
-    requires nonzero(resolver.finish_indexed);
 
 extern "C" void owned_position_leaves(address value,address output,PositionView view,
     cfn<void,address,address> add) on cpu requires nonzero(add);

@@ -5,8 +5,9 @@ pub(super) mod position {
     use super::*;
     use owned_presence::{
         Presence, PresenceHost, PresenceSelection, PresenceView, SharedNodeKind,
-        PRESENCE_HOST, PRESENCE_VIEW, drop_payload,
+        PRESENCE_HOST, PRESENCE_VIEW, drop_payload, input_mentions,
         source_clone_presence, source_combine, source_negate, source_relation,
+        source_same_presence, source_uses_index_direct,
     };
     use std::{ffi::c_void, collections::btree_set};
     type Address = *mut c_void;
@@ -195,10 +196,6 @@ pub(super) mod position {
     };
 
     pub(in crate::check) unsafe extern "C" fn equal(a:Address,b:Address)->u32 {u32::from(unsafe{&*a.cast::<Position>()==&*b.cast::<Position>()})}
-    unsafe extern "C" fn presence_equal(a:Address,b:Address)->u32 {u32::from(unsafe{&*a.cast::<owned_presence::Presence>()==&*b.cast::<owned_presence::Presence>()})}
-    unsafe extern "C" fn presence_uses_index(value:Address,at:PositionIndex)->u32 {
-        u32::from(unsafe{&*value.cast::<owned_presence::Presence>()}.uses_index(unsafe{required_index(at)}))
-    }
     unsafe extern "C" fn contains(set:Address,value:Address)->u32 {u32::from(unsafe{&*set.cast::<BTreeSet<Position>>()}.contains(unsafe{&*value.cast::<Position>()}))}
     enum Iter { One(btree_set::Iter<'static,Position>), Difference(btree_set::Difference<'static,Position>) }
     unsafe extern "C" fn iterate(a:Address,b:Address)->Address {
@@ -215,8 +212,6 @@ pub(super) mod position {
     unsafe extern "C" fn drop_iterator(value:Address){drop(unsafe{Box::from_raw(value.cast::<Iter>())});}
     unsafe extern "C" fn fresh_vector()->Address {Box::into_raw(Box::new(Vec::<Position>::new())).cast()}
     unsafe extern "C" fn push_vector(vector:Address,value:Address) {unsafe{&mut *vector.cast::<Vec<Position>>()}.push(*unsafe{Box::from_raw(value.cast::<Position>())});}
-    unsafe extern "C" fn vector_count(value:Address)->u64 {unsafe{&*value.cast::<Vec<Position>>()}.len() as u64}
-    unsafe extern "C" fn vector_at(value:Address,at:u64)->Address {pointer(&unsafe{&*value.cast::<Vec<Position>>()}[at as usize])}
     #[allow(dead_code)] // The B position writer selects the storage operation.
     #[repr(u32)]
     enum PositionTransfer { Allocate, MoveBox, ShareVector, SharePresence }
@@ -247,9 +242,11 @@ pub(super) mod position {
     #[derive(Clone,Copy)]
     struct Host {
         positions: PositionView,
+        presence_layout: &'static PresenceView,
         equal:unsafe extern "C" fn(Address,Address)->u32,
-        presence_equal:unsafe extern "C" fn(Address,Address)->u32,
-        presence_uses_index:unsafe extern "C" fn(Address,PositionIndex)->u32,
+        presence_equal:unsafe extern "C" fn(Address,Address,&'static PresenceView)->u32,
+        input_mentions:unsafe extern "C" fn(Address,Address)->u32,
+        presence_uses_index:unsafe extern "C" fn(Address,PositionIndex,&'static PresenceView,unsafe extern "C" fn(Address,Address)->u32)->u32,
         contains:unsafe extern "C" fn(Address,Address)->u32,
         field_coverage: unsafe extern "C" fn(LoopFieldState, Node) -> u32,
         iterate:unsafe extern "C" fn(Address,Address)->Address,
@@ -257,14 +254,12 @@ pub(super) mod position {
         drop_iterator:unsafe extern "C" fn(Address),
         fresh_vector:unsafe extern "C" fn()->Address,
         push_vector:unsafe extern "C" fn(Address,Address),
-        vector_count:unsafe extern "C" fn(Address)->u64,
-        vector_at:unsafe extern "C" fn(Address,u64)->Address,
         transfer:unsafe extern "C" fn(PositionTransfer,Address,Address)->Address,
         clone_position:unsafe extern "C" fn(Address)->Address,
         fresh_set:unsafe extern "C" fn()->Address,
         insert_set:unsafe extern "C" fn(Address,Address),
     }
-    const HOST:Host=Host{positions:POSITION_VIEW,equal,presence_equal,presence_uses_index,contains,field_coverage,iterate,next,drop_iterator,fresh_vector,push_vector,vector_count,vector_at,transfer:transfer_position,clone_position,fresh_set,insert_set};
+    const HOST:Host=Host{positions:POSITION_VIEW,presence_layout:&PRESENCE_VIEW,equal,presence_equal:source_same_presence,input_mentions,presence_uses_index:source_uses_index_direct,contains,field_coverage,iterate,next,drop_iterator,fresh_vector,push_vector,transfer:transfer_position,clone_position,fresh_set,insert_set};
     #[repr(C)]
     struct DatasetPositionCleanup {
         position: unsafe extern "C" fn(Address),
@@ -424,7 +419,7 @@ pub(super) mod position {
         fn source_compare_index(a: PositionIndex, b: PositionIndex) -> i32;
         #[link_name="bootstrap.ownership_position::select"] fn source_select(when:Address,a:Address,b:Address,equal:EqualPosition)->u32;
         #[link_name="bootstrap.ownership_position::both"] fn source_both(a:Address,b:Address,equal:EqualPosition)->u32;
-        #[link_name="bootstrap.ownership_position::index"] fn source_index(values:Address,index:PositionIndex,width:u64,host:Host)->Address;
+        #[link_name="bootstrap.ownership_position::index"] fn source_index(values:SharedPositionSpan,index:PositionIndex,width:u64,host:Host)->Address;
         #[link_name="bootstrap.ownership_position::word"] fn source_word(value:Address,index:PositionIndex,word:u32,host:Host)->Address;
         #[link_name = "bootstrap.ownership_position::dataset_position"]
         fn source_dataset_position(value: Address, selected: PositionIndex, host: Host, cleanup: DatasetPositionCleanup) -> Address;
@@ -446,7 +441,10 @@ pub(super) mod position {
         match unsafe{source_select(pointer(&when),pointer(&a),pointer(&b),equal)} {0=>a,1=>b,_=>Position::Conditional(PresenceNode::new(when),PositionChild::new(a),PositionChild::new(b))}
     }
     pub(super) fn both(a:Position,b:Position)->Position {match unsafe{source_both(pointer(&a),pointer(&b),equal)} {0=>a,1=>b,_=>Position::Both(PositionChild::new(a),PositionChild::new(b))}}
-    pub(super) fn indexed(values:Vec<Position>,at:ApplicationIndex,width:usize)->Vec<Position> {*unsafe{Box::from_raw(source_index(pointer(&values),position_index(Some(&at)),width as u64,HOST).cast::<Vec<Position>>())}}
+    pub(super) fn indexed(values:Vec<Position>,at:ApplicationIndex,width:usize)->Vec<Position> {
+        let span = SharedPositionSpan { positions: values.as_ptr().cast_mut().cast(), count: values.len() };
+        *unsafe{Box::from_raw(source_index(span,position_index(Some(&at)),width as u64,HOST).cast::<Vec<Position>>())}
+    }
     pub(super) fn word(value:&Position,at:Option<ApplicationIndex>,word:u32)->Position {*unsafe{Box::from_raw(source_word(pointer(value),position_index(at.as_ref()),word,HOST).cast::<Position>())}}
     pub(super) fn dataset_position(value: &Position, operand: bounds::Operand) -> Option<Position> {
         let selected = match operand {
@@ -926,8 +924,6 @@ pub(super) mod position {
         initial: Option<&'a Presence>,
         initial_condition: Option<&'a bounds::Condition>,
         assumptions: Vec<(Presence,bounds::Condition)>,
-        choices: Vec<Option<Presence>>,
-        results: Vec<Position>,
     }
 
     impl Resolution<'_,'_> {
@@ -948,11 +944,6 @@ pub(super) mod position {
         }
     }
 
-    #[repr(C)]
-    struct ResolutionBase { choices: u64, results: u64 }
-    #[repr(C)]
-    struct ResolutionPair { left: Address, right: Address }
-
     unsafe fn resolution<'a,'w>(context: Address) -> &'a mut Resolution<'a,'w> {
         unsafe { &mut *context.cast() }
     }
@@ -971,105 +962,19 @@ pub(super) mod position {
         unsafe { resolution(context) }.assumptions.pop();
     }
 
-    unsafe extern "C" fn resolution_mark(context: Address) -> ResolutionBase {
-        let state = unsafe { &*context.cast::<Resolution<'_,'_>>() };
-        ResolutionBase { choices: state.choices.len() as u64, results: state.results.len() as u64 }
-    }
-
-    unsafe extern "C" fn resolution_query_choice(context: Address, index: PositionIndex, at: u64) -> u32 {
-        let state = unsafe { resolution(context) };
-        let when = Presence::indices(
-            Comparison::Equal, unsafe { required_index(index) }, ApplicationIndex::Constant(at as u32),
-        );
-        let truth = state.truth(&when);
-        if truth != 1 {
-            state.choices.push((truth == 2).then_some(when));
-        }
-        truth
-    }
-
-    unsafe extern "C" fn resolution_assume_choice(context: Address, at: u64) -> u32 {
-        let state = unsafe { resolution(context) };
-        match state.choices[at as usize].take() {
-            Some(when) => { state.assume(when); 1 }
-            None => 0,
-        }
-    }
-
-    unsafe extern "C" fn resolution_release_choices(context: Address, base: u64) {
-        unsafe { resolution(context) }.choices.truncate(base as usize);
-    }
-
-    unsafe extern "C" fn resolution_emit(context: Address, value: Address) {
-        let position = if value.is_null() {
-            Position::Initialized
-        } else {
-            unsafe { &*value.cast::<Position>() }.clone()
-        };
-        unsafe { resolution(context) }.results.push(position);
-    }
-
-    unsafe extern "C" fn resolution_pair(context: Address) -> ResolutionPair {
-        let state = unsafe { &*context.cast::<Resolution<'_,'_>>() };
-        let count = state.results.len();
-        ResolutionPair { left: pointer(&state.results[count-2]), right: pointer(&state.results[count-1]) }
-    }
-
-    unsafe extern "C" fn resolution_finish_pair(context: Address, source: Address, selected: u32) {
-        let results = &mut unsafe { resolution(context) }.results;
-        let right = results.pop().unwrap();
-        let left = results.pop().unwrap();
-        let selected = match selected {
-            0 => left,
-            1 => right,
-            _ => match unsafe { &*source.cast::<Position>() } {
-                Position::Conditional(when, ..) =>
-                    Position::Conditional(when.clone(),PositionChild::new(left),PositionChild::new(right)),
-                Position::Both(..) => Position::Both(PositionChild::new(left),PositionChild::new(right)),
-                _ => unsafe { std::hint::unreachable_unchecked() },
-            },
-        };
-        results.push(selected);
-    }
-
-    unsafe extern "C" fn resolution_result(context: Address, at: u64) -> Address {
-        let state = unsafe { &*context.cast::<Resolution<'_,'_>>() };
-        pointer(&state.results[at as usize])
-    }
-
-    unsafe extern "C" fn resolution_finish_indexed(context: Address, index: PositionIndex, base: u64, uniform: u32) {
-        let results = &mut unsafe { resolution(context) }.results;
-        let mut choices = results.drain(base as usize..);
-        let position = if uniform != 0 {
-            choices.next().unwrap()
-        } else {
-            Position::Indexed(choices.by_ref().collect(),unsafe { required_index(index) })
-        };
-        drop(choices);
-        results.push(position);
-    }
-
     #[repr(C)]
     struct ResolutionHost {
-        positions: PositionView,
-        equal: EqualPosition,
+        positions: Host,
+        release_position: unsafe extern "C" fn(Address),
+        relation: unsafe extern "C" fn(Address, PresenceSelection, PresenceHost),
         truth: unsafe extern "C" fn(Address,Address) -> u32,
         assume: unsafe extern "C" fn(Address,Address,u32),
         leave: unsafe extern "C" fn(Address),
-        mark: unsafe extern "C" fn(Address) -> ResolutionBase,
-        query_choice: unsafe extern "C" fn(Address,PositionIndex,u64) -> u32,
-        assume_choice: unsafe extern "C" fn(Address,u64) -> u32,
-        release_choices: unsafe extern "C" fn(Address,u64),
-        emit: unsafe extern "C" fn(Address,Address),
-        pair: unsafe extern "C" fn(Address) -> ResolutionPair,
-        finish_pair: unsafe extern "C" fn(Address,Address,u32),
-        result: unsafe extern "C" fn(Address,u64) -> Address,
-        finish_indexed: unsafe extern "C" fn(Address,PositionIndex,u64,u32),
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ownership_position::resolve_position"]
-        fn source_resolve_position(value: Address, context: Address, resolver: ResolutionHost);
+        #[link_name = "bootstrap.ownership_output::resolve_position"]
+        fn source_resolve_position(value: Address, context: Address, resolver: ResolutionHost, presence: PresenceHost) -> Address;
     }
 
     pub(in crate::check) fn resolve_initialization(
@@ -1078,19 +983,13 @@ pub(super) mod position {
         initial: Option<&Presence>,
         initial_condition: Option<&bounds::Condition>,
     ) -> Position {
-        let mut state = Resolution {
-            builder, initial, initial_condition,
-            assumptions: Vec::new(), choices: Vec::new(), results: Vec::new(),
-        };
+        let mut state = Resolution { builder, initial, initial_condition, assumptions: Vec::new() };
         let resolver = ResolutionHost {
-            positions: POSITION_VIEW, equal,
+            positions: HOST, release_position: drop_position, relation: source_relation,
             truth: resolution_truth, assume: resolution_assume, leave: resolution_leave,
-            mark: resolution_mark, query_choice: resolution_query_choice, assume_choice: resolution_assume_choice,
-            release_choices: resolution_release_choices, emit: resolution_emit, pair: resolution_pair,
-            finish_pair: resolution_finish_pair, result: resolution_result, finish_indexed: resolution_finish_indexed,
         };
-        unsafe { source_resolve_position(pointer(value),(&mut state as *mut Resolution<'_,'_>).cast(),resolver) };
-        state.results.pop().unwrap()
+        let result = unsafe { source_resolve_position(pointer(value), std::ptr::from_mut(&mut state).cast(), resolver, PRESENCE_HOST) };
+        *unsafe { Box::from_raw(result.cast::<Position>()) }
     }
 
     unsafe extern "C" {
@@ -1100,11 +999,7 @@ pub(super) mod position {
     }
 
     pub(in crate::check) fn owned_leaves(position: &Position, output: &mut BTreeSet<Position>) {
-        unsafe extern "C" fn add(output: Address, value: Address) {
-            unsafe { &mut *output.cast::<BTreeSet<Position>>() }
-                .insert(unsafe { &*value.cast::<Position>() }.clone());
-        }
-        unsafe { owned_position_leaves(pointer(position), std::ptr::from_mut(output).cast(), POSITION_VIEW, add); }
+        unsafe { owned_position_leaves(pointer(position), std::ptr::from_mut(output).cast(), POSITION_VIEW, insert_set); }
     }
 }
 mod place {
@@ -1157,9 +1052,7 @@ mod place {
     unsafe extern "C" fn equal(kind:u32,a:Address,b:Address)->u32{
      u32::from(match kind{
       0=>unsafe{*a.cast::<ReferenceAddress>()==*b.cast::<ReferenceAddress>()},
-      1=>unsafe{*a.cast::<ValueIdentity>()==*b.cast::<ValueIdentity>()},
       2=>unsafe{*a.cast::<(Position,ownership::ApplicationIndex)>()==*b.cast::<(Position,ownership::ApplicationIndex)>()},
-      3=>unsafe{*a.cast::<[ValueIdentity;3]>()==*b.cast::<[ValueIdentity;3]>()},
       4=>unsafe{*a.cast::<ElementStride>()==*b.cast::<ElementStride>()},
       _=>unsafe{*a.cast::<Place>()==*b.cast::<Place>()},
      })

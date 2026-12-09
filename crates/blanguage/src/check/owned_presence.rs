@@ -37,8 +37,10 @@ mod host;
 pub(super) use host::OutputGuards;
 pub(in crate::check) use host::{
     Host as PresenceHost, HOST as PRESENCE_HOST, PresenceNode, PresenceView, Selection as PresenceSelection,
-    SharedNodeKind, PRESENCE_VIEW, drop_payload,
-    source_clone_presence, source_combine, source_either, source_negate, source_relation,
+    SharedNodeKind, PRESENCE_VIEW, capture_input, drop_payload, input_mentions,
+    source_clone_presence, source_combine, source_compatible, source_either,
+    source_from_presence, source_negate, source_presence, source_relation,
+    source_same_presence, source_uses_index_direct,
 };
 pub(super) mod path {
     use super::*;

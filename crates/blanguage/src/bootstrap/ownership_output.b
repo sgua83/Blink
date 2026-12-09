@@ -254,3 +254,126 @@ extern "C" void forget_output_initialization(address previous, SharedPositionSpa
     }
     host.positions.drop_iterator(iterator);
 }
+
+address slot_ptr(address array, u64 index) on cpu {
+    return unsafe_address(address_bits(array) + index * size_of<address>());
+}
+
+extern "C" address resolve_position(address value, address context, ResolutionHost resolver,
+    bootstrap.ownership_presence::Host presence) on cpu
+    requires nonzero(resolver.positions.equal)
+    requires nonzero(resolver.positions.fresh_vector)
+    requires nonzero(resolver.positions.push_vector)
+    requires nonzero(resolver.positions.transfer)
+    requires nonzero(resolver.positions.clone_position)
+    requires nonzero(resolver.release_position)
+    requires nonzero(resolver.relation)
+    requires nonzero(resolver.truth)
+    requires nonzero(resolver.assume)
+    requires nonzero(resolver.leave)
+    requires nonzero(presence.drop_payload) {
+    let view = resolver.positions.positions;
+    let shape = inspect_position(value, view);
+    if (shape.kind == 11) {
+        let truth = resolver.truth(context, shape.condition);
+        if (truth != 2) {
+            return resolve_position(position_child(value, truth == 1 ? 0u64 : 1u64, view), context, resolver, presence);
+        }
+        resolver.assume(context, shape.condition, 0);
+        let left = resolve_position(position_child(value, 0u64, view), context, resolver, presence);
+        resolver.leave(context);
+        resolver.assume(context, shape.condition, 1);
+        let right = resolve_position(position_child(value, 1u64, view), context, resolver, presence);
+        resolver.leave(context);
+        let choice = select(shape.condition, left, right, resolver.positions.equal);
+        if (choice == 0) { resolver.release_position(right); return left; }
+        if (choice == 1) { resolver.release_position(left); return right; }
+        return make_position(PositionNode(11, 0u64, 0u64, 0u64, absent_index(), shape.condition, 2u64),
+            left, right, address(), resolver.positions);
+    }
+    if (shape.kind == 12) {
+        let left = resolve_position(position_child(value, 0u64, view), context, resolver, presence);
+        let right = resolve_position(position_child(value, 1u64, view), context, resolver, presence);
+        let choice = both(left, right, resolver.positions.equal);
+        if (choice == 0) { resolver.release_position(right); return left; }
+        if (choice == 1) { resolver.release_position(left); return right; }
+        return make_position(PositionNode(12, 0u64, 0u64, 0u64, absent_index(), address(), 2u64),
+            left, right, address(), resolver.positions);
+    }
+    if (shape.kind != 10) {
+        return resolver.positions.clone_position(value);
+    }
+
+    // A proven index supersedes every unresolved candidate in this same selection.
+    let choices = alloc_bytes(shape.count * size_of<address>());
+    u64 at = 0u64;
+    while (at < shape.count) {
+        let slot = alloc_presence_slot(presence.layout);
+        resolver.relation(slot, Selection(0, shape.index, PositionIndex(1, u32(at), address(), 0u64)), presence);
+        let truth = resolver.truth(context, slot);
+        if (truth == 1) {
+            free_presence_slot(slot, presence.layout, presence.drop_payload);
+            u64 j = 0u64;
+            while (j < at) {
+                let prev = unsafe_position<address>(slot_ptr(choices, j));
+                if (prev != address()) { free_presence_slot(prev, presence.layout, presence.drop_payload); }
+                j += 1u64;
+            }
+            free_bytes(choices);
+            return resolve_position(position_child(value, at, view), context, resolver, presence);
+        }
+        if (truth == 2) {
+            unsafe_position<address>(slot_ptr(choices, at)) = slot;
+        } else {
+            free_presence_slot(slot, presence.layout, presence.drop_payload);
+            unsafe_position<address>(slot_ptr(choices, at)) = address();
+        }
+        at += 1u64;
+    }
+
+    let items = alloc_bytes(shape.count * size_of<address>());
+    at = 0u64;
+    while (at < shape.count) {
+        let when = unsafe_position<address>(slot_ptr(choices, at));
+        if (when != address()) {
+            resolver.assume(context, when, 0);
+            let resolved = resolve_position(position_child(value, at, view), context, resolver, presence);
+            resolver.leave(context);
+            free_presence_slot(when, presence.layout, presence.drop_payload);
+            unsafe_position<address>(slot_ptr(items, at)) = resolved;
+        } else {
+            unsafe_position<address>(slot_ptr(items, at)) = initialized_output(resolver.positions);
+        }
+        at += 1u64;
+    }
+    free_bytes(choices);
+
+    let first = unsafe_position<address>(slot_ptr(items, 0u64));
+    bool uniform = true;
+    at = 1u64;
+    while (at < shape.count) {
+        if (resolver.positions.equal(first, unsafe_position<address>(slot_ptr(items, at))) == 0) {
+            uniform = false;
+            break;
+        }
+        at += 1u64;
+    }
+    if (uniform) {
+        at = 1u64;
+        while (at < shape.count) {
+            resolver.release_position(unsafe_position<address>(slot_ptr(items, at)));
+            at += 1u64;
+        }
+        free_bytes(items);
+        return first;
+    }
+    let vec = resolver.positions.fresh_vector();
+    at = 0u64;
+    while (at < shape.count) {
+        resolver.positions.push_vector(vec, unsafe_position<address>(slot_ptr(items, at)));
+        at += 1u64;
+    }
+    free_bytes(items);
+    return make_position(PositionNode(10, 0u64, 0u64, 0u64, shape.index, address(), shape.count),
+        address(), address(), vec, resolver.positions);
+}

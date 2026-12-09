@@ -123,8 +123,14 @@ extern "C" u32 components(address output,address place,address owner,Host host) 
  u32 matches=0;
  if(selected.kind==0&&root.kind==0){matches=host.equal(0,selected.primary,root.primary);}
  else if(selected.kind==1&&root.kind==1){
-  matches=host.equal(1,selected.primary,root.primary)!=0&&(((selected.flags&4)!=0&&(root.flags&4)!=0&&host.equal(2,selected.secondary,root.secondary)!=0)||selected.first==root.first) ? 1 : 0;
- }else if(selected.kind==3&&root.kind==3){matches=host.equal(3,selected.primary,root.primary)!=0&&selected.first==root.first&&host.equal(4,selected.secondary,root.secondary)!=0 ? 1 : 0;}
+  matches=order_identity(selected.primary,root.primary)==0&&(((selected.flags&4)!=0&&(root.flags&4)!=0&&host.equal(2,selected.secondary,root.secondary)!=0)||selected.first==root.first) ? 1 : 0;
+ }else if(selected.kind==3&&root.kind==3){
+  usize step=size_of<IdentityKey>();
+  u32 same_src=order_identity(selected.primary,root.primary)==0
+   && order_identity(unsafe_address(address_bits(selected.primary)+step),unsafe_address(address_bits(root.primary)+step))==0
+   && order_identity(unsafe_address(address_bits(selected.primary)+step*2u64),unsafe_address(address_bits(root.primary)+step*2u64))==0 ? 1 : 0;
+  matches=same_src!=0&&selected.first==root.first&&host.equal(4,selected.secondary,root.secondary)!=0 ? 1 : 0;
+ }
  else if(selected.kind==4&&root.kind==4){matches=selected.first==root.first&&selected.second==root.second ? 1 : 0;}
  else if(selected.kind==7&&root.kind==7){matches=host.equal(5,selected.primary,root.primary)!=0&&selected.first==root.first ? 1 : 0;}
  else if((selected.kind==5||selected.kind==6)&&(root.kind==5||root.kind==6)){matches=1;}

@@ -160,18 +160,24 @@ extern "C" i32 compare(address a,address b,Host host) on cpu {
     return compare_layout(a, b, host.layout);
 }
 
-extern "C" u32 uses_index(address value,PositionIndex wanted,Host host) on cpu
-    requires nonzero(host.input_mentions) {
-Node node=read_presence(value, host.layout);
+extern "C" u32 uses_index_direct(address value,PositionIndex wanted,address layout,
+    cfn<u32,address,address> input_mentions) on cpu
+    requires nonzero(input_mentions) {
+Node node=read_presence(value, layout);
     if(node.kind==3){return compare_position_index(node.a,wanted)==0||compare_position_index(node.b,wanted)==0 ? 1 : 0;}
     if (node.kind == 2) {
         if (wanted.kind == 1) { return 0; }
         if (bootstrap.fact_key::order_identity(node.value, wanted.identity) == 0) { return 1; }
-        return host.input_mentions(node.value, wanted.identity);
+        return input_mentions(node.value, wanted.identity);
     }
-    if(node.kind==4){return uses_index(node.first,wanted,host);}
-    if(node.kind==5||node.kind==6){return uses_index(node.first,wanted,host)!=0||uses_index(node.second,wanted,host)!=0 ? 1 : 0;}
+    if(node.kind==4){return uses_index_direct(node.first,wanted,layout,input_mentions);}
+    if(node.kind==5||node.kind==6){return uses_index_direct(node.first,wanted,layout,input_mentions)!=0||uses_index_direct(node.second,wanted,layout,input_mentions)!=0 ? 1 : 0;}
     return 0;
+}
+
+extern "C" u32 uses_index(address value,PositionIndex wanted,Host host) on cpu
+    requires nonzero(host.input_mentions) {
+    return uses_index_direct(value, wanted, host.layout, host.input_mentions);
 }
 
 extern "C" void from_value(address output, address value, u32 constant, address layout,
@@ -586,6 +592,10 @@ extern "C" void ownership_from_presence(address output,address value,Host host) 
     ownership_from_presence_core(output, value, host_core(host));
 }
 
+extern "C" u32 same_presence(address a,address b,address layout) on cpu {
+    return compare_layout(a, b, layout) == 0 ? 1 : 0;
+}
+
 extern "C" u32 same_ownership(address a,address b,address layout) on cpu {
 OwnershipNode left=read_ownership(a, layout);OwnershipNode right=read_ownership(b, layout);
     if(left.kind!=right.kind){return 0;}
@@ -733,11 +743,11 @@ extern "C" void emit_presence_branch(address context,EmitBranch work,address rig
     }
 }
 
-extern "C" u32 task_source_select(address input,u64 count,address output,TaskSourceHost host) on cpu
+extern "C" u32 task_source_select(address input,u64 count,address output,TaskSourceHost host,Host presence) on cpu
     requires nonzero(host.matches)
     requires nonzero(host.next_control)
     requires nonzero(host.partition)
-    requires nonzero(host.truth) {
+    requires nonzero(presence.drop_payload) {
     bool matching=false;
     bool other=false;
     u64 index=0u64;
@@ -747,7 +757,7 @@ extern "C" u32 task_source_select(address input,u64 count,address output,TaskSou
         index+=1u64;
     }
     if(!matching || !other){
-        host.truth(output,u32(matching));
+        write_truth(output,u32(matching),presence.layout,presence.drop_payload);
         return 1;
     }
     address control=host.next_control(input);
@@ -761,16 +771,28 @@ extern "C" u32 task_source_select(address input,u64 count,address output,TaskSou
 }
 
 extern "C" TaskSplit task_source_split(u64 count,address control,TaskSourceBranches branches,address output,
-    TaskSourceHost host) on cpu
+    TaskSourceHost host,Host presence) on cpu
     requires nonzero(host.matches)
     requires nonzero(host.next_control)
     requires nonzero(host.partition)
-    requires nonzero(host.truth)
-    requires nonzero(host.merge) {
+    requires nonzero(host.capture)
+    requires nonzero(presence.drop_payload)
+    requires nonzero(presence.clone_input) {
     if(branches.yes_count>=count || branches.no_count>=count){return TaskSplit::Unchanged;}
-    if(task_source_select(branches.yes,branches.yes_count,branches.yes_result,host)==0){return TaskSplit::Unresolved;}
-    if(task_source_select(branches.no,branches.no_count,branches.no_result,host)==0){return TaskSplit::Unresolved;}
-    host.merge(output,control,branches.yes_result,branches.no_result);
+    if(task_source_select(branches.yes,branches.yes_count,branches.yes_result,host,presence)==0){return TaskSplit::Unresolved;}
+    if(task_source_select(branches.no,branches.no_count,branches.no_result,host,presence)==0){return TaskSplit::Unresolved;}
+    let core=host_core(presence);
+    let cond_yes=alloc_presence(presence.layout);
+    let cond_no=alloc_presence(presence.layout);
+    from_value(cond_yes,control,0,presence.layout,host.capture,presence.drop_payload);
+    clone_presence_core(cond_no,cond_yes,core);
+    negate_core(cond_no,core);
+    combine_core(cond_yes,branches.yes_result,0,core);
+    combine_core(cond_no,branches.no_result,0,core);
+    combine_core(cond_yes,cond_no,1,core);
+    move_presence(output,cond_yes,presence.layout,presence.drop_payload);
+    free_presence(cond_no,presence.layout,presence.drop_payload);
+    free_presence(cond_yes,presence.layout,presence.drop_payload);
     return TaskSplit::Selected;
 }
 
