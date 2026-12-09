@@ -955,3 +955,252 @@ pub(super) mod sort {
         unsafe { record_sort(loan.host(Some(stage), arguments, partition.get()), dispatch, sets.stages, sets.scan.as_ptr(), reused); }
     }
 }
+
+pub(super) type CreateFence =
+    unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut VkFence) -> i32;
+pub(super) type ResetFences = unsafe extern "system" fn(VkDevice, u32, *const VkFence) -> i32;
+pub(super) type WaitForFences =
+    unsafe extern "system" fn(VkDevice, u32, *const VkFence, u32, u64) -> i32;
+pub(super) type GetFenceStatus = unsafe extern "system" fn(VkDevice, VkFence) -> i32;
+pub(super) type DestroyFence = unsafe extern "system" fn(VkDevice, VkFence, *const c_void);
+type ReportDeviceLoss = unsafe extern "C" fn(*const c_void);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct FenceState {
+    handle: VkFence,
+    status: i32,
+    known: u32,
+}
+
+#[repr(C)]
+pub(super) struct FenceObservation {
+    status: i32,
+    known: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_fence::create_fence_state"]
+    fn create_fence_state(state: *mut FenceState, device: VkDevice, create: CreateFence) -> i32;
+    #[link_name = "blink.windows.vulkan_fence::reset_fence_state"]
+    fn reset_fence_state(state: *mut FenceState, device: VkDevice, reset: ResetFences) -> i32;
+    #[link_name = "blink.windows.vulkan_fence::terminal_fence"]
+    fn terminal_fence(state: *const FenceState, queue_lost: u32) -> FenceObservation;
+    #[link_name = "blink.windows.vulkan_fence::wait_fence"]
+    fn wait_fence(state: *mut FenceState, device: VkDevice, queue_lost: u32,
+        wait: WaitForFences, queue: *const c_void, report_loss: ReportDeviceLoss) -> i32;
+    #[link_name = "blink.windows.vulkan_fence::poll_fence"]
+    fn poll_fence(state: *mut FenceState, device: VkDevice, queue_lost: u32,
+        poll: GetFenceStatus, queue: *const c_void, report_loss: ReportDeviceLoss) -> FenceObservation;
+    #[link_name = "blink.windows.vulkan_fence::inherit_fence_observation"]
+    pub(super) fn inherit_fence_observation(state: *mut FenceState, completed: *const FenceState);
+    #[link_name = "blink.windows.vulkan_fence::wait_fence_for_release"]
+    fn wait_fence_for_release(state: *mut FenceState, device: VkDevice, queue_lost: u32,
+        wait: WaitForFences, queue: *const c_void, report_loss: ReportDeviceLoss,
+        report_wait_error: unsafe extern "C" fn(i32)) -> i32;
+    #[link_name = "blink.windows.vulkan_fence::release_fence_state"]
+    fn release_fence_state(state: *mut FenceState, device: VkDevice, destroy: DestroyFence);
+}
+
+unsafe extern "C" fn report_device_loss(queue: *const c_void) {
+    unsafe { &*queue.cast::<Inner>() }.observe_device_loss(-4);
+}
+
+unsafe extern "C" fn report_wait_error(status: i32) {
+    eprintln!("设备提交生命周期终止：vkWaitForFences 返回 VkResult {status}");
+}
+
+pub(super) struct NativeFence(pub(super) Cell<FenceState>);
+
+impl NativeFence {
+    pub(super) fn new(inner: &Inner) -> Result<Self> {
+        let mut fence = std::mem::MaybeUninit::uninit();
+        let status = unsafe {
+            create_fence_state(fence.as_mut_ptr(), inner.owner.device, inner.functions.vkCreateFence)
+        };
+        check(status, "vkCreateFence")?;
+        Ok(Self(Cell::new(unsafe { fence.assume_init() })))
+    }
+
+    pub(super) fn handle(&self) -> VkFence {
+        self.0.get().handle
+    }
+
+    pub(super) fn reset(&self, inner: &Inner) -> i32 {
+        unsafe { reset_fence_state(self.0.as_ptr(), inner.owner.device, inner.functions.vkResetFences) }
+    }
+
+    pub(super) fn terminal(&self, queue_lost: bool) -> Option<i32> {
+        let result = unsafe { terminal_fence(self.0.as_ptr(), u32::from(queue_lost)) };
+        (result.known != 0).then_some(result.status)
+    }
+
+    pub(super) fn wait(&self, inner: &Inner) -> i32 {
+        unsafe {
+            wait_fence(self.0.as_ptr(), inner.owner.device, u32::from(inner.queue_lost()),
+                inner.functions.vkWaitForFences, std::ptr::from_ref(inner).cast(), report_device_loss)
+        }
+    }
+
+    pub(super) fn poll(&self, inner: &Inner, operation: &str) -> Result<bool> {
+        let result = self.poll_raw(inner);
+        check(result.status, operation)?;
+        Ok(result.known != 0)
+    }
+
+    pub(super) fn poll_raw(&self, inner: &Inner) -> FenceObservation {
+        unsafe {
+            poll_fence(self.0.as_ptr(), inner.owner.device, u32::from(inner.queue_lost()),
+                inner.functions.vkGetFenceStatus, std::ptr::from_ref(inner).cast(), report_device_loss)
+        }
+    }
+
+    pub(super) fn release(&self, inner: &Inner) {
+        unsafe { release_fence_state(self.0.as_ptr(), inner.owner.device, inner.functions.vkDestroyFence); }
+    }
+}
+
+pub(super) struct Completion {
+    pub inner: Rc<Inner>,
+    pub sequence: u64,
+    pub(super) fence: NativeFence,
+}
+
+impl Completion {
+    pub fn submit(inner: Rc<Inner>, next: u64, batch: Option<&CommandBatch<'_>>) -> Result<Self> {
+        let fence = NativeFence::new(&inner)?;
+        let point = Self { inner, sequence: next - 1, fence };
+        point.inner.enqueue(next, point.handle(), batch)?;
+        Ok(point)
+    }
+
+    pub(super) fn handle(&self) -> VkFence {
+        self.fence.handle()
+    }
+
+    pub fn reset(&mut self, sequence: u64) -> Result<()> {
+        check(self.fence.reset(&self.inner), "vkResetFences")?;
+        self.sequence = sequence;
+        Ok(())
+    }
+
+    pub(super) fn terminal_result(&self) -> Option<i32> {
+        self.fence.terminal(self.inner.queue_lost())
+    }
+
+    pub fn finish_for_drop(&self) {
+        self.wait_for_release();
+    }
+
+    pub(super) fn wait_for_release(&self) -> i32 {
+        let inner = &*self.inner;
+        unsafe {
+            wait_fence_for_release(self.fence.0.as_ptr(), inner.owner.device, u32::from(inner.queue_lost()),
+                inner.functions.vkWaitForFences, std::ptr::from_ref(inner).cast(), report_device_loss, report_wait_error)
+        }
+    }
+
+    pub(super) fn release_fence(&self) {
+        self.fence.release(&self.inner);
+    }
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.release_fence();
+    }
+}
+
+pub(super) type CreateQueryPool =
+    unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut u64) -> i32;
+pub(super) type DestroyQueryPool = unsafe extern "system" fn(VkDevice, u64, *const c_void);
+pub(super) type ResetQueryPool = unsafe extern "system" fn(VkCommandBuffer, u64, u32, u32);
+pub(super) type WriteTimestamp = unsafe extern "system" fn(VkCommandBuffer, u32, u64, u32);
+pub(super) type GetQueryPoolResults =
+    unsafe extern "system" fn(VkDevice, u64, u32, u32, usize, *mut c_void, u64, u32) -> i32;
+
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct TimestampQueries {
+    pool: u64,
+    count: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_query::begin_timestamp_queries"]
+    fn begin_queries(queries: &mut TimestampQueries, device: VkDevice, commands: VkCommandBuffer,
+        count: u32, create: CreateQueryPool, reset: ResetQueryPool) -> i32;
+    #[link_name = "blink.windows.vulkan_query::write_timestamp"]
+    fn record_query(queries: &TimestampQueries, commands: VkCommandBuffer, index: u32, write: WriteTimestamp);
+    #[link_name = "blink.windows.vulkan_query::read_timestamps"]
+    fn read_queries(queries: &TimestampQueries, device: VkDevice, stamps: *mut u64,
+        results: GetQueryPoolResults) -> i32;
+    #[link_name = "blink.windows.vulkan_query::release_timestamp_queries"]
+    fn release_queries(queries: &mut TimestampQueries, device: VkDevice, destroy: DestroyQueryPool);
+    #[link_name = "blink.windows.vulkan_query::timestamp_milliseconds"]
+    fn timestamp_milliseconds(stamps: *const u64, count: u32, bits: u32, period_ns: f32, stages: *mut f64) -> f64;
+}
+
+impl TimestampQueries {
+    pub(super) fn begin(&mut self, inner: &Inner, commands: VkCommandBuffer, count: u32) -> Result<()> {
+        let f = &inner.functions;
+        let status = unsafe { begin_queries(self, inner.owner.device, commands, count, f.vkCreateQueryPool, f.vkCmdResetQueryPool) };
+        check(status, "vkCreateQueryPool")
+    }
+
+    pub(super) fn record(&self, commands: VkCommandBuffer, index: u32, write: WriteTimestamp) {
+        unsafe { record_query(self, commands, index, write); }
+    }
+
+    pub(super) fn release(&mut self, inner: &Inner) {
+        unsafe { release_queries(self, inner.owner.device, inner.functions.vkDestroyQueryPool); }
+    }
+
+    fn read(&self, inner: &Inner) -> Result<Vec<u64>> {
+        inner.active_sequence()?;
+        let mut stamps = vec![0; self.count as usize];
+        let result = unsafe { read_queries(self, inner.owner.device, stamps.as_mut_ptr(), inner.functions.vkGetQueryPoolResults) };
+        check(inner.observe_device_loss(result), "vkGetQueryPoolResults")?;
+        Ok(stamps)
+    }
+}
+
+pub(super) struct QueryPool {
+    inner: Rc<Inner>,
+    queries: TimestampQueries,
+    program: Arc<Program>,
+}
+impl QueryPool {
+    pub fn take(commands: &mut Commands, program: Arc<Program>) -> Rc<Self> {
+        Rc::new(Self {
+            inner: commands.inner.clone(),
+            queries: std::mem::take(&mut commands.queries),
+            program,
+        })
+    }
+
+    pub(super) fn timestamps(&self, point: &Completion) -> Result<GpuTimestamps> {
+        Ok(GpuTimestamps {
+            device: point.inner.owner.device as usize,
+            sequence: point.sequence,
+            period_ns: self.inner.properties.timestamp_period,
+            valid_bits: self.inner.timestamp_bits,
+            program: self.program.clone(),
+            stamps: self.queries.read(&self.inner)?,
+        })
+    }
+
+    pub(super) fn timings(&self) -> Result<GpuTimings> {
+        let stamps = self.queries.read(&self.inner)?;
+        let mut stage_ms = vec![0.0; stamps.len() / 2];
+        let elapsed_ms = unsafe {
+            timestamp_milliseconds(stamps.as_ptr(), self.queries.count, self.inner.timestamp_bits,
+                self.inner.properties.timestamp_period, stage_ms.as_mut_ptr())
+        };
+        Ok(GpuTimings { elapsed_ms, stage_ms })
+    }
+}
+impl Drop for QueryPool {
+    fn drop(&mut self) {
+        self.queries.release(&self.inner);
+    }
+}

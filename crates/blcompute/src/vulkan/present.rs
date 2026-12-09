@@ -1,5 +1,5 @@
 use super::*;
-use super::execution::NativeFence;
+use super::commands::NativeFence;
 use std::{collections::VecDeque, rc::Weak, task::Poll};
 
 #[repr(C)]

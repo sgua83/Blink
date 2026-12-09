@@ -18,3 +18,7 @@ extern "C" void inherit_fence_observation(address owner, address completed) on c
 extern "C" void complete_fence_dependency(address owner, i32 result) on cpu;
 extern "C" void release_fence_state(address owner, address device,
     cfn<void,address,u64,address> destroy) on cpu requires nonzero(destroy);
+extern "C" i32 wait_fence_for_release(address owner, address device, u32 queue_lost,
+    cfn<i32,address,u32,address,u32,u64> wait, address queue,
+    cfn<void,address> report_loss, cfn<void,i32> report_wait_error)
+    on cpu requires nonzero(wait) requires nonzero(report_loss) requires nonzero(report_wait_error);

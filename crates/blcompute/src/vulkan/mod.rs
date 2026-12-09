@@ -1,6 +1,5 @@
 //! Vulkan 执行后端。每个逻辑设备拥有队列，执行资源在原生完成后释放。
 mod commands;
-mod execution;
 mod present;
 mod ray;
 mod texture;
@@ -18,10 +17,9 @@ use blanguage::{
     ir::{DeviceRequirements, ExecutionPlan as Program, ExecutionStage, Operation, ProgramInterface, SubgroupCapabilities, Ty},
     spirv::{DISPATCH_CONTINUATION_SPEC_ID, DISPATCH_RECORD_BYTES, ShaderCode, StageCode, TerminalScan},
 };
-pub use execution::{GpuCompletion, GpuStageTimestamps, GpuTimestamps};
-use execution::{Completion, CreateFence, CreateQueryPool, Dependencies, DependencySources, DestroyFence,
-    DestroyQueryPool, Execution, ExecutionResources, GetFenceStatus, GetQueryPoolResults, QueryPool,
-    ResetFences, ResetQueryPool, TimestampQueries, WaitForFences, WriteTimestamp};
+use commands::{Completion, CreateFence, CreateQueryPool, DestroyFence, DestroyQueryPool, GetFenceStatus,
+    GetQueryPoolResults, QueryPool, ResetFences, ResetQueryPool, TimestampQueries, WaitForFences,
+    WriteTimestamp, FenceObservation, inherit_fence_observation};
 pub use present::{PresentStatus, Swapchain};
 type VkInstance = *mut c_void;
 type VkPhysicalDevice = *mut c_void;
@@ -38,7 +36,7 @@ type VkDescriptorSet = u64;
 type VkFence = u64;
 type VkSemaphore = u64;
 pub use ray::{Acceleration, BottomLevel, RayInstance};
-use std::{borrow::BorrowMut, num::NonZeroU32};
+use std::{borrow::BorrowMut, num::NonZeroU32, sync::Arc};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -3079,5 +3077,475 @@ impl Submission {
             accelerations: self.accelerations,
             timings,
         })
+    }
+}
+
+/// 已提交执行的原生完成与时间戳；不拥有另一份数据或帧计数。
+/// 数据及AS继续通过原物理最后使用点保持到实际GPU消费结束。
+pub struct GpuCompletion {
+    pub(super) execution: Rc<Execution>,
+    pub(super) queries: Option<Rc<QueryPool>>,
+}
+impl GpuCompletion {
+    pub fn is_complete(&self) -> Result<bool> {
+        self.execution.is_complete()
+    }
+    pub fn wait(self) -> Result<Option<GpuTimings>> {
+        self.wait_timings()
+    }
+
+    fn wait_timings(&self) -> Result<Option<GpuTimings>> {
+        self.execution.wait()?;
+        self.queries.as_ref().map(|queries| queries.timings()).transpose()
+    }
+
+    pub(crate) fn wait_bound<'a>(&self, datasets: impl Iterator<Item = &'a mut GpuDataset>) -> Result<Option<GpuTimings>> {
+        let timings = self.wait_timings()?;
+        for dataset in datasets {
+            if dataset.last_use.as_ref().is_some_and(|used| Rc::ptr_eq(used.execution(), &self.execution)) {
+                dataset.last_use = None;
+            }
+        }
+        Ok(timings)
+    }
+
+    /// 等待本次提交结束，交回显式请求的原设备时间戳与实际阶段。
+    pub fn wait_timestamps(self) -> Result<Option<GpuTimestamps>> {
+        self.execution.wait()?;
+        self.queries
+            .as_ref()
+            .map(|queries| queries.timestamps(&self.execution.point))
+            .transpose()
+    }
+}
+
+/// 同一完成提交的设备时间戳。设备与序号只在原存活逻辑设备内关联。
+pub struct GpuTimestamps {
+    pub device: usize,
+    pub sequence: u64,
+    /// 每个设备tick对应的纳秒数。
+    pub period_ns: f32,
+    /// 原计算队列实际使用的低位位数。
+    pub valid_bits: u32,
+    program: Arc<Program>,
+    stamps: Vec<u64>,
+}
+
+/// 原提交的一轮及该轮实际阶段，序号从零开始。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuStageTimestamps {
+    pub step: usize,
+    pub stage: usize,
+    pub start_ticks: u64,
+    pub end_ticks: u64,
+}
+impl GpuTimestamps {
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    pub fn stages(&self) -> impl ExactSizeIterator<Item = GpuStageTimestamps> + '_ {
+        let stage_count = self.program.stages().len();
+        self.stamps.chunks_exact(2).enumerate().map(move |(index, pair)| {
+            GpuStageTimestamps {
+                step: index / stage_count,
+                stage: index % stage_count,
+                start_ticks: pair[0],
+                end_ticks: pair[1],
+            }
+        })
+    }
+}
+
+pub(super) enum ExecutionResources {
+    Compute {
+        commands: Commands,
+        _resources: Option<ComputeResources>,
+        _queries: Option<Rc<QueryPool>>,
+    },
+    DatasetTransfer {
+        commands: Commands,
+        _staging: Vec<Allocation>,
+        covers_view_sources: bool,
+    },
+    DatasetReadback {
+        commands: Commands,
+        _source_pages: Vec<Rc<Allocation>>,
+    },
+    Present { commands: Commands, _source_pages: Vec<Rc<Allocation>> },
+    ImageCopy {
+        commands: Commands,
+        _staging: Option<Allocation>,
+        _source_pages: Vec<Rc<Allocation>>,
+        _storage: Rc<texture::Storage>,
+    },
+    Acceleration {
+        commands: Commands,
+        _scratch: Allocation,
+        _inputs: Vec<Allocation>,
+        _source: Option<Rc<ray::Structure>>,
+        retired: Option<Box<ray::StructureStorage>>,
+    },
+}
+impl ExecutionResources {
+    fn commands(&self) -> &Commands {
+        match self {
+            Self::Compute { commands, .. }
+            | Self::DatasetTransfer { commands, .. }
+            | Self::DatasetReadback { commands, .. }
+            | Self::Present { commands, .. }
+            | Self::ImageCopy { commands, .. }
+            | Self::Acceleration { commands, .. } => commands,
+        }
+    }
+}
+pub(super) enum DiscardedDataset {
+    TransferTargets {
+        _pages: Vec<Rc<Allocation>>,
+        _instance_pointers: Option<Allocation>,
+    },
+    Owned {
+        _binding_table: Allocation,
+        _pages: Vec<Rc<Allocation>>,
+        _sources: Vec<ReadDataset>,
+        _instances: Option<ray::InstanceInput>,
+    },
+    Read { _source: ReadDataset },
+}
+impl DatasetStorage {
+    pub(super) fn into_retirement(self) -> (Option<HostDatasetLayout>, DiscardedDataset) {
+        match self {
+            Self::Owned(GpuStorage {
+                allocation, pages, ty, views: Views { sources, bindings }, instances, ..
+            }) => (
+                Some(HostDatasetLayout { ty, bindings }),
+                DiscardedDataset::Owned {
+                    _binding_table: allocation,
+                    _pages: pages,
+                    _sources: sources,
+                    _instances: instances,
+                },
+            ),
+            Self::Read(source) => (None, DiscardedDataset::Read { _source: source }),
+        }
+    }
+}
+impl DiscardedDataset {
+    pub(super) fn retire(self, last_use: Option<&DatasetUse>) {
+        let previous;
+        let execution = match last_use {
+            Some(DatasetUse::Binding(execution)) => execution,
+            Some(DatasetUse::ImageCopy { binding, .. }) => {
+                let Some(execution) = binding.upgrade() else { return; };
+                previous = execution;
+                &previous
+            }
+            None => return,
+        };
+        if execution.point.terminal_result().is_some() {
+            return;
+        }
+        let storage = match self {
+            Self::Owned { _pages, _instances, .. }
+                if matches!(execution.resources.borrow().as_ref(), Some(ExecutionResources::DatasetTransfer { .. })) =>
+            {
+                // Initialization writes pages and instance pointers without following the binding table.
+                Self::TransferTargets {
+                    _pages,
+                    _instance_pointers: _instances.and_then(|input| input.pointers),
+                }
+            }
+            storage => storage,
+        };
+        execution.discarded.borrow_mut().push(storage);
+    }
+}
+
+pub(super) struct Execution {
+    pub point: Completion,
+    resources: RefCell<Option<ExecutionResources>>,
+    // B owns the attached graph and its terminal publication.
+    native: std::cell::UnsafeCell<NativeSubmissionState>,
+    discarded: RefCell<Vec<DiscardedDataset>>,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeSubmissionEntry {
+    sequence: u64,
+    source: *const c_void,
+    fence: *mut c_void,
+    state: *mut NativeSubmissionState,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeDependencyRows {
+    data: *mut NativeSubmissionEntry,
+    count: u64,
+    capacity: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeDependencyList {
+    first: NativeSubmissionEntry,
+    rows: NativeDependencyRows,
+}
+
+#[repr(C)]
+struct NativeSubmissionState {
+    dependencies: NativeDependencyList,
+    pending: u32,
+}
+
+#[repr(u32)]
+pub(super) enum SubmissionObserve { Poll, Wait, Recorded }
+
+#[repr(C)]
+struct SubmissionObservation { status: i32, known: u32, waited: u32 }
+
+impl SubmissionObservation {
+    fn result(self) -> Result<bool> {
+        check(self.status, if self.waited == 0 { "vkGetFenceStatus" } else { "vkWaitForFences" })?;
+        Ok(self.known != 0)
+    }
+}
+
+type DependencyReference = unsafe extern "C" fn(*const c_void);
+
+#[repr(C)]
+struct SubmissionHost {
+    wait: unsafe extern "C" fn(*const c_void) -> i32,
+    poll: unsafe extern "C" fn(*const c_void) -> FenceObservation,
+    queue_lost: unsafe extern "C" fn(*const c_void) -> u32,
+    release: DependencyReference,
+    release_resources: DependencyReference,
+}
+
+impl SubmissionHost {
+    const NATIVE: Self = Self {
+        wait: wait_execution_fence,
+        poll: poll_execution_fence,
+        queue_lost: execution_queue_lost,
+        release: release_execution,
+        release_resources: release_execution_resources,
+    };
+}
+unsafe extern "C" {
+    #[link_name = "blink.windows.gpu_dependencies::insert_submission_dependency"]
+    fn insert_submission_dependency(
+        owner: *mut NativeDependencyList, entry: NativeSubmissionEntry, owned: u32,
+        retain: DependencyReference, release: DependencyReference,
+    );
+    #[link_name = "blink.windows.gpu_dependencies::observe_submission"]
+    fn observe_submission(entry: NativeSubmissionEntry, mode: SubmissionObserve, host: SubmissionHost) -> SubmissionObservation;
+    #[link_name = "blink.windows.gpu_dependencies::observe_submission_dependencies"]
+    fn observe_submission_dependencies(
+        owner: *const NativeDependencyList, mode: SubmissionObserve, host: SubmissionHost,
+    ) -> SubmissionObservation;
+    #[link_name = "blink.windows.gpu_dependencies::prepare_submission_dependencies"]
+    fn prepare_submission_dependencies(
+        owner: *mut NativeDependencyList, host: SubmissionHost,
+    ) -> SubmissionObservation;    #[link_name = "blink.windows.gpu_dependencies::drop_submission_dependencies"]
+    fn drop_submission_dependencies(owner: *mut NativeDependencyList, release: DependencyReference);
+    #[link_name = "blink.windows.gpu_dependencies::attach_submission_dependencies"]
+    fn attach_submission_dependencies(state: *mut NativeSubmissionState, owner: *mut NativeDependencyList);
+    #[link_name = "blink.windows.gpu_dependencies::finish_submission"]
+    fn finish_submission(
+        entry: NativeSubmissionEntry, queue_lost: u32,
+        release: DependencyReference, release_resources: DependencyReference,
+    );
+}
+
+unsafe extern "C" fn retain_execution(source: *const c_void) {
+    unsafe { Rc::increment_strong_count(source.cast::<Execution>()); }
+}
+
+unsafe extern "C" fn release_execution(source: *const c_void) {
+    drop(unsafe { Rc::from_raw(source.cast::<Execution>()) });
+}
+
+unsafe extern "C" fn release_execution_resources(source: *const c_void) {
+    unsafe { &*source.cast::<Execution>() }.release_resources();
+}
+
+unsafe extern "C" fn wait_execution_fence(source: *const c_void) -> i32 {
+    let point = &unsafe { &*source.cast::<Execution>() }.point;
+    point.fence.wait(&point.inner)
+}
+
+unsafe extern "C" fn poll_execution_fence(source: *const c_void) -> FenceObservation {
+    let point = &unsafe { &*source.cast::<Execution>() }.point;
+    point.fence.poll_raw(&point.inner)
+}
+
+unsafe extern "C" fn execution_queue_lost(source: *const c_void) -> u32 {
+    u32::from(unsafe { &*source.cast::<Execution>() }.point.inner.queue_lost())
+}
+#[derive(Default)]
+pub(super) struct Dependencies(NativeDependencyList);
+
+impl Dependencies {
+    pub fn single(source: Rc<Execution>) -> Self {
+        let mut sources = DependencySources::default();
+        sources.insert_owned(source);
+        sources.0
+    }
+
+    pub fn observe(&self, mode: SubmissionObserve) -> Result<bool> {
+        unsafe { observe_submission_dependencies(&self.0, mode, SubmissionHost::NATIVE) }.result()
+    }
+
+}
+
+impl Drop for Dependencies {
+    fn drop(&mut self) {
+        unsafe { drop_submission_dependencies(&mut self.0, release_execution); }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DependencySources(Dependencies);
+
+impl DependencySources {
+    pub fn is_empty(&self) -> bool {
+        self.0.0.rows.count == 0
+    }
+
+    pub fn insert(&mut self, source: &Rc<Execution>) {
+        let entry = NativeSubmissionEntry { source: Rc::as_ptr(source).cast(), ..source.submission_entry() };
+        unsafe { insert_submission_dependency(&mut self.0.0, entry, 0, retain_execution, release_execution); }
+    }
+
+    pub fn insert_owned(&mut self, source: Rc<Execution>) {
+        let mut entry = source.submission_entry();
+        entry.source = Rc::into_raw(source).cast();
+        unsafe { insert_submission_dependency(&mut self.0.0, entry, 1, retain_execution, release_execution); }
+    }
+
+    pub fn insert_pending(&mut self, source: Option<&Rc<Execution>>) -> Result<()> {
+        if let Some(source) = source
+            && !source.observe(SubmissionObserve::Recorded)?
+        {
+            self.insert(source);
+        }
+        Ok(())
+    }
+
+    pub fn prepare(self) -> Result<Dependencies> {
+        let mut dependencies = self.0;
+        unsafe { prepare_submission_dependencies(&mut dependencies.0, SubmissionHost::NATIVE) }.result()?;
+        Ok(dependencies)
+    }
+}
+
+impl Execution {
+    pub fn submit(
+        resources: ExecutionResources,
+        dependencies: Dependencies,
+    ) -> Result<Rc<Self>> {
+        Self::submit_with(resources, dependencies, &[], &[], &[])
+    }
+    pub fn submit_with(
+        resources: ExecutionResources,
+        dependencies: Dependencies,
+        wait: &[u64],
+        stages: &[u32],
+        signal: &[u64],
+    ) -> Result<Rc<Self>> {
+        let point = resources.commands().submit_with(wait, stages, signal)?;
+        Ok(Self::submitted(point, Some(resources), dependencies))
+    }
+    pub fn submit_fence(inner: Rc<Inner>, dependencies: Dependencies) -> Result<Rc<Self>> {
+        let next = inner.next_submission()?;
+        let point = Completion::submit(inner, next, None)?;
+        Ok(Self::submitted(point, None, dependencies))
+    }
+    fn submitted(point: Completion, resources: Option<ExecutionResources>, mut dependencies: Dependencies) -> Rc<Self> {
+        let mut native = MaybeUninit::uninit();
+        unsafe { attach_submission_dependencies(native.as_mut_ptr(), &mut dependencies.0); }
+        Rc::new(Self {
+            point,
+            resources: RefCell::new(resources),
+            native: std::cell::UnsafeCell::new(unsafe { native.assume_init() }),
+            discarded: RefCell::new(Vec::new()),
+        })
+    }
+
+    fn submission_entry(&self) -> NativeSubmissionEntry {
+        NativeSubmissionEntry {
+            sequence: self.point.sequence,
+            source: std::ptr::from_ref(self).cast(),
+            fence: self.point.fence.0.as_ptr().cast(),
+            state: self.native.get(),
+        }
+    }
+    pub fn prepare_one(source: Option<&Rc<Self>>) -> Result<Option<&Rc<Self>>> {
+        if let Some(source) = source
+            && !source.is_complete()?
+        {
+            return Ok(Some(source));
+        }
+        Ok(None)
+    }
+    /// The retained initial upload owns the copies for this storage and its CPU view sources.
+    pub(super) fn uploads_dataset_graph(&self) -> bool {
+        matches!(
+            self.resources.borrow().as_ref(),
+            Some(ExecutionResources::DatasetTransfer { covers_view_sources: true, .. }),
+        )
+    }
+    pub fn discard_structure(&self, storage: ray::StructureStorage) {
+        if self.point.terminal_result().is_none()
+            && let Some(ExecutionResources::Acceleration { retired, .. }) = self.resources.borrow_mut().as_mut()
+        {
+            *retired = Some(Box::new(storage));
+        }
+    }
+    fn release_known(&self) {
+        unsafe {
+            finish_submission(self.submission_entry(), u32::from(self.point.inner.queue_lost()),
+                release_execution, release_execution_resources);
+        }
+    }
+    pub fn borrow_synchronous(source: Option<&Rc<Self>>) -> Result<Option<&Self>> {
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        if source.observe(SubmissionObserve::Recorded)? {
+            return Ok(None);
+        }
+        // The readback fence covers earlier work on this queue.
+        Ok(Some(source))
+    }
+    pub fn wait_synchronous(point: &Completion, previous: Option<&Self>) -> Result<()> {
+        let result = check(point.wait_for_release(), "vkWaitForFences");
+        if let Some(previous) = previous {
+            unsafe { inherit_fence_observation(previous.point.fence.0.as_ptr(), point.fence.0.as_ptr()); }
+            previous.release_known();
+        }
+        result
+    }
+    fn release_resources(&self) {
+        drop(self.resources.take());
+        let storage = std::mem::take(&mut *self.discarded.borrow_mut());
+        drop(storage);
+        self.point.release_fence();
+    }
+    fn observe(&self, mode: SubmissionObserve) -> Result<bool> {
+        unsafe { observe_submission(self.submission_entry(), mode, SubmissionHost::NATIVE) }.result()
+    }
+    pub fn is_complete(&self) -> Result<bool> {
+        self.observe(SubmissionObserve::Poll)
+    }
+    pub fn wait(&self) -> Result<()> {
+        self.observe(SubmissionObserve::Wait).map(drop)
+    }
+}
+impl Drop for Execution {
+    fn drop(&mut self) {
+        self.point.finish_for_drop();
+        self.release_known();
     }
 }

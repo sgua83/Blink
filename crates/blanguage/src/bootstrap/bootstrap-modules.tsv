@@ -16,7 +16,7 @@ s	s	scan_roles	spirv/scan_roles.b
 s	l	native_rows	blink/windows/native_rows.b		
 s	l	owned_words	blink/windows/owned_words.b	native_rows	
 s	l	cpu_image	blink/windows/cpu_image.b	native_rows	
-s	l	gpu_dependencies	blink/windows/gpu_dependencies.b	native_rows	
+s	l	gpu_dependencies	blink/windows/gpu_dependencies.b	native_rows;vulkan_fence	
 s	l	cpu_sort	blink/windows/cpu_sort.b	cpu_work	
 s	l	cpu_work	blink/windows/work.b	cpu_time	
 s	l	native_error	blink/windows/native_error.b		

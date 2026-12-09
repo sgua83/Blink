@@ -292,12 +292,12 @@ pub struct GpuReadback {
 impl GpuReadback {
     /// 查询实际GPU执行的完成点，不等待或领取主机结果。
     pub fn is_complete(&self) -> Result<bool> {
-        self.executions.observe(Execution::is_complete)
+        self.executions.observe(SubmissionObserve::Poll)
     }
 
     /// 等待实际GPU执行完成并领取 CPU 数据及原域关系。
     pub fn wait(self) -> Result<DomainBindings<CpuDataset>> {
-        self.executions.observe(|execution| execution.wait().map(|()| true))?;
+        self.executions.observe(SubmissionObserve::Wait)?;
         let Self { sources, roots, domains, .. } = self;
         let mut ready = Vec::with_capacity(sources.len());
         for source in sources {

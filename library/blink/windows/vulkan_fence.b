@@ -1,5 +1,7 @@
 module blink.windows.vulkan_fence;
 
+extern "C" void abort() on cpu from "ucrtbase.dll";
+
 const u32 FenceCreateInfoType = 8;
 const i32 DeviceLost = i32(-4);
 const i32 NotReady = i32(1);
@@ -92,4 +94,19 @@ extern "C" void release_fence_state(address owner, address device,
         unsafe_position<FenceState>(owner).handle = 0u64;
         destroy(device, handle, address());
     }
+}
+
+extern "C" i32 wait_fence_for_release(address owner, address device, u32 queue_lost,
+    cfn<i32,address,u32,address,u32,u64> wait, address queue,
+    cfn<void,address> report_loss, cfn<void,i32> report_wait_error)
+    on cpu requires nonzero(wait) requires nonzero(report_loss) requires nonzero(report_wait_error) {
+    let observed = terminal_fence(owner, queue_lost);
+    if (observed.known != 0) { return observed.status; }
+    let status = wait_fence(owner, device, queue_lost, wait, queue, report_loss);
+    // A failed wait does not grant release while work can still be in flight.
+    if (status != i32(0) && status != DeviceLost) {
+        report_wait_error(status);
+        abort();
+    }
+    return status;
 }

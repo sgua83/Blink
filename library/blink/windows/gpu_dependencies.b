@@ -1,11 +1,12 @@
 module blink.windows.gpu_dependencies;
 import blink.windows.native_rows;
+import blink.windows.vulkan_fence;
 
 extern "C" void RtlMoveMemory(address output, address input, u64 size) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
 SubmissionDependencies empty_dependencies() on cpu {
-    return SubmissionDependencies(SubmissionEntry(0u64, unsafe_address(0u64)), empty_rows());
+    return SubmissionDependencies(SubmissionEntry(0u64, address(), address(), address()), empty_rows());
 }
 
 address dependency_slot(address data, u64 index) on cpu {
@@ -64,21 +65,40 @@ extern "C" void insert_submission_dependency(address owner, SubmissionEntry entr
     insert_dependency(unsafe_position<SubmissionDependencies>(owner), entry, owned, retain, release);
 }
 
-extern "C" DependencyObservation observe_submission_dependencies(address owner, address context,
-    cfn<DependencyObservation,address,address,u32> observe) on cpu requires nonzero(observe) {
-    SubmissionDependencies dependencies = unsafe_position<SubmissionDependencies>(owner);
+extern "C" SubmissionObservation observe_submission(SubmissionEntry entry, SubmissionObserve mode, SubmissionHost host)
+    on cpu requires nonzero(host.wait) requires nonzero(host.poll) requires nonzero(host.queue_lost)
+    requires nonzero(host.release) requires nonzero(host.release_resources) {
+    if (mode == SubmissionObserve::Recorded) {
+        let observed = terminal_fence(entry.fence, host.queue_lost(entry.source));
+        return SubmissionObservation(observed.status, observed.known, 0);
+    }
+    FenceObservation observed = FenceObservation(i32(0), 0);
+    u32 waited = 0;
+    if (mode == SubmissionObserve::Wait) {
+        observed = FenceObservation(host.wait(entry.source), 1);
+        waited = 1;
+    } else {
+        observed = host.poll(entry.source);
+    }
+    finish_submission(entry, host.queue_lost(entry.source), host.release, host.release_resources);
+    return SubmissionObservation(observed.status, observed.known, waited);
+}
+
+extern "C" SubmissionObservation observe_submission_dependencies(address owner, SubmissionObserve mode, SubmissionHost host)
+    on cpu requires nonzero(host.wait) requires nonzero(host.poll) requires nonzero(host.queue_lost)
+    requires nonzero(host.release) requires nonzero(host.release_resources) {
+    let dependencies = unsafe_position<SubmissionDependencies>(owner);
     u64 index = 0u64;
-    DependencyObservation status = DependencyObservation::Complete;
+    SubmissionObservation status = SubmissionObservation(i32(0), 1, 0);
     while (index < dependencies.rows.count) {
-        address source = dependency_at(dependencies, index).source;
-        DependencyObservation current = observe(context, source, status == DependencyObservation::Complete ? 0 : 1);
-        if (current == DependencyObservation::Failed) { return current; }
-        if (current == DependencyObservation::Waiting) { status = current; }
+        let entry = dependency_at(dependencies, index);
+        let current = observe_submission(entry, status.known != 0 ? mode : SubmissionObserve::Recorded, host);
+        if (current.status != i32(0)) { return current; }
+        if (current.known == 0) { status = current; }
         index += 1u64;
     }
     return status;
 }
-
 void remove_prefix(inout SubmissionDependencies dependencies, u64 removed) on cpu {
     u64 remaining = dependencies.rows.count - removed;
     if (remaining == 0u64) {
@@ -96,37 +116,36 @@ void remove_prefix(inout SubmissionDependencies dependencies, u64 removed) on cp
     }
 }
 
-DependencyObservation prepare_dependencies(inout SubmissionDependencies dependencies, address context,
-    cfn<DependencyObservation,address,address,u32> observe, cfn<void,address> release)
-    on cpu requires nonzero(observe) requires nonzero(release) {
+SubmissionObservation prepare_dependencies(inout SubmissionDependencies dependencies, SubmissionHost host)
+    on cpu requires nonzero(host.wait) requires nonzero(host.poll) requires nonzero(host.queue_lost)
+    requires nonzero(host.release) requires nonzero(host.release_resources) {
     u64 completed = 0u64;
-    u64 count = dependencies.rows.count;
-    DependencyObservation status = DependencyObservation::Complete;
+    let count = dependencies.rows.count;
+    SubmissionObservation status = SubmissionObservation(i32(0), 1, 0);
     while (completed < count) {
-        address source = dependency_at(dependencies, completed).source;
-        status = observe(context, source, 0);
-        if (status != DependencyObservation::Complete) { break; }
-        release(source);
+        let entry = dependency_at(dependencies, completed);
+        status = observe_submission(entry, SubmissionObserve::Poll, host);
+        if (status.status != i32(0) || status.known == 0) { break; }
+        host.release(entry.source);
         completed += 1u64;
     }
     if (completed != 0u64) { remove_prefix(dependencies, completed); }
-    if (status == DependencyObservation::Waiting) {
+    if (status.status == i32(0) && status.known == 0) {
         u64 index = 1u64;
         while (index < dependencies.rows.count) {
-            DependencyObservation later = observe(context, dependency_at(dependencies, index).source, 1);
-            if (later == DependencyObservation::Failed) { return later; }
+            let later = observe_submission(dependency_at(dependencies, index), SubmissionObserve::Recorded, host);
+            if (later.status != i32(0)) { return later; }
             index += 1u64;
         }
     }
     return status;
 }
 
-extern "C" DependencyObservation prepare_submission_dependencies(address owner, address context,
-    cfn<DependencyObservation,address,address,u32> observe, cfn<void,address> release)
-    on cpu requires nonzero(observe) requires nonzero(release) {
-    return prepare_dependencies(unsafe_position<SubmissionDependencies>(owner), context, observe, release);
+extern "C" SubmissionObservation prepare_submission_dependencies(address owner, SubmissionHost host)
+    on cpu requires nonzero(host.wait) requires nonzero(host.poll) requires nonzero(host.queue_lost)
+    requires nonzero(host.release) requires nonzero(host.release_resources) {
+    return prepare_dependencies(unsafe_position<SubmissionDependencies>(owner), host);
 }
-
 extern "C" void drop_submission_dependencies(address owner, cfn<void,address> release)
     on cpu requires nonzero(release) {
     SubmissionDependencies dependencies = unsafe_position<SubmissionDependencies>(owner);
@@ -139,20 +158,32 @@ extern "C" void drop_submission_dependencies(address owner, cfn<void,address> re
     free_bytes(dependencies.rows.data);
 }
 
-extern "C" void retire_submission_dependencies(address owner, i32 result,
-    cfn<u32,address,i32,address> take, cfn<void,address> release, cfn<void,address> retire)
-    on cpu requires nonzero(take) requires nonzero(release) requires nonzero(retire) {
-    SubmissionDependencies completed = unsafe_position<SubmissionDependencies>(owner);
+extern "C" void attach_submission_dependencies(address state, address owner) on cpu {
+    unsafe_position<SubmissionState>(state) = SubmissionState(unsafe_position<SubmissionDependencies>(owner), 1);
     unsafe_position<SubmissionDependencies>(owner) = empty_dependencies();
+}
+
+bool publish_dependency(SubmissionEntry entry, i32 result, address output) on cpu {
+    if (unsafe_position<SubmissionState>(entry.state).pending == 0) { return false; }
+    complete_fence_dependency(entry.fence, result);
+    unsafe_position<SubmissionDependencies>(output) = unsafe_position<SubmissionState>(entry.state).dependencies;
+    unsafe_position<SubmissionState>(entry.state) = SubmissionState(empty_dependencies(), 0);
+    return true;
+}
+
+void retire_dependencies(SubmissionDependencies roots, i32 result,
+    cfn<void,address> release, cfn<void,address> release_resources)
+    on cpu requires nonzero(release) requires nonzero(release_resources) {
+    SubmissionDependencies completed = roots;
     u64 index = 0u64;
     while (index < completed.rows.count) {
-        address source = dependency_at(completed, index).source;
+        let entry = dependency_at(completed, index);
         SubmissionDependencies children = empty_dependencies();
-        if (take(source, result, address_of(children)) == 0) {
+        if (!publish_dependency(entry, result, address_of(children))) {
             completed.rows.count -= 1u64;
             SubmissionEntry last = dependency_at(completed, completed.rows.count);
             set_dependency(completed, index, last);
-            release(source);
+            release(entry.source);
             continue;
         }
         u64 child = 0u64;
@@ -167,7 +198,21 @@ extern "C" void retire_submission_dependencies(address owner, i32 result,
     // Every reachable point is published before a resource destructor can query it.
     while (index != 0u64) {
         index -= 1u64;
-        retire(dependency_at(completed, index).source);
+        let source = dependency_at(completed, index).source;
+        release_resources(source);
+        release(source);
     }
     free_bytes(completed.rows.data);
+}
+
+extern "C" void finish_submission(SubmissionEntry entry, u32 queue_lost,
+    cfn<void,address> release, cfn<void,address> release_resources)
+    on cpu requires nonzero(release) requires nonzero(release_resources) {
+    let observation = terminal_fence(entry.fence, queue_lost);
+    if (observation.known == 0) { return; }
+    SubmissionDependencies dependencies = empty_dependencies();
+    if (publish_dependency(entry, observation.status, address_of(dependencies))) {
+        retire_dependencies(dependencies, observation.status, release, release_resources);
+        release_resources(entry.source);
+    }
 }
