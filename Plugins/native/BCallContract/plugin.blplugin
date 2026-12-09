@@ -1,140 +1,334 @@
 {
-  "format": "blink.plugin",
-  "schema": 2,
-  "name": "BCallContract",
-  "author": "Blink",
-  "version": "1.0",
-  "sourceRoot": "crates/blanguage/src",
-  "artifacts": [
-    {
-      "kind": "module-library",
-      "target": "windows-x64",
-      "path": "Binaries/windows-x64/BCallContract.lib",
-      "requires": [
-        {
-          "name": "BBorrow",
-          "version": "1.0"
-        },
-        {
-          "name": "BIR",
-          "version": "1.0"
-        },
-        {
-          "name": "BIRAnalysis",
-          "version": "1.0"
-        },
-        {
-          "name": "BMap",
-          "version": "1.0"
-        },
-        {
-          "name": "BModuleInterface",
-          "version": "1.0"
-        },
-        {
-          "name": "BNames",
-          "version": "1.0"
-        },
-        {
-          "name": "BProof",
-          "version": "1.0"
-        },
-        {
-          "name": "BSyntax",
-          "version": "1.0"
-        }
-      ],
-      "inputs": [
-        {
-          "source": "bootstrap/source_call.b",
-          "object": "blink_compiler_source_call.obj"
-        },
-        {
-          "source": "bootstrap/c_function.b",
-          "object": "blink_compiler_c_function.obj"
-        },
-        {
-          "source": "bootstrap/call_arguments.b",
-          "object": "blink_compiler_call_arguments.obj"
-        },
-        {
-          "source": "bootstrap/call_execution.b",
-          "object": "blink_compiler_call_execution.obj"
-        },
-        {
-          "source": "bootstrap/function_inputs.b",
-          "object": "blink_compiler_function_inputs.obj"
-        }
-      ]
-    },
-    {
-      "kind": "native-host-library",
-      "target": "windows-x64",
-      "path": "Binaries/windows-x64/BCallContract-host.lib",
-      "requires": [],
-      "input": {
-        "archive": "Binaries/windows-x64/BCallContract.lib"
-      }
-    },
-    {
-      "kind": "b-header",
-      "target": "portable",
-      "path": "SDK/bootstrap/source_call.h",
-      "requires": [
-        {
-          "name": "BModuleInterface",
-          "version": "1.0"
-        },
-        {
-          "name": "BSyntax",
-          "version": "1.0"
-        }
-      ]
-    },
-    {
-      "kind": "b-header",
-      "target": "portable",
-      "path": "SDK/bootstrap/c_function.h",
-      "requires": []
-    },
-    {
-      "kind": "b-header",
-      "target": "portable",
-      "path": "SDK/bootstrap/call_arguments.h",
-      "requires": [
-        {
-          "name": "BBorrow",
-          "version": "1.0"
-        },
-        {
-          "name": "BIR",
-          "version": "1.0"
-        },
-        {
-          "name": "BMap",
-          "version": "1.0"
-        },
-        {
-          "name": "BModuleInterface",
-          "version": "1.0"
-        },
-        {
-          "name": "BSyntax",
-          "version": "1.0"
-        }
-      ]
-    },
-    {
-      "kind": "b-header",
-      "target": "portable",
-      "path": "SDK/bootstrap/call_execution.h",
-      "requires": []
-    },
-    {
-      "kind": "b-header",
-      "target": "portable",
-      "path": "SDK/bootstrap/function_inputs.h",
-      "requires": []
-    }
-  ]
+    "format":  "blink.plugin",
+    "schema":  2,
+    "name":  "BCallContract",
+    "author":  "Blink",
+    "version":  "1.0",
+    "sourceRoot":  "crates/blanguage/src",
+    "artifacts":  [
+                      {
+                          "kind":  "module-library",
+                          "target":  "windows-x64",
+                          "path":  "Binaries/windows-x64/BCallContract.lib",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIRAnalysis",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BNames",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BProof",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ],
+                          "inputs":  [
+                                         {
+                                             "source":  "bootstrap/source_call.b",
+                                             "object":  "blink_compiler_source_call.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/c_function.b",
+                                             "object":  "blink_compiler_c_function.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/call_arguments_types.b",
+                                             "object":  "blink_compiler_call_arguments_types.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/call_arguments_inputs.b",
+                                             "object":  "blink_compiler_call_arguments_inputs.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/call_arguments_address.b",
+                                             "object":  "blink_compiler_call_arguments_address.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/call_arguments_borrows.b",
+                                             "object":  "blink_compiler_call_arguments_borrows.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/call_arguments_reach.b",
+                                             "object":  "blink_compiler_call_arguments_reach.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/call_arguments_memory.b",
+                                             "object":  "blink_compiler_call_arguments_memory.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/call_arguments.b",
+                                             "object":  "blink_compiler_call_arguments.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/call_execution.b",
+                                             "object":  "blink_compiler_call_execution.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/function_inputs.b",
+                                             "object":  "blink_compiler_function_inputs.obj"
+                                         }
+                                     ]
+                      },
+                      {
+                          "kind":  "native-host-library",
+                          "target":  "windows-x64",
+                          "path":  "Binaries/windows-x64/BCallContract-host.lib",
+                          "requires":  [
+
+                                       ],
+                          "input":  {
+                                        "archive":  "Binaries/windows-x64/BCallContract.lib"
+                                    }
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/source_call.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/c_function.h",
+                          "requires":  [
+
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_arguments_types.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_arguments_inputs.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_arguments_address.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_arguments_borrows.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_arguments_reach.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_arguments_memory.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_arguments.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_execution.h",
+                          "requires":  [
+
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/function_inputs.h",
+                          "requires":  [
+
+                                       ]
+                      }
+                  ]
 }

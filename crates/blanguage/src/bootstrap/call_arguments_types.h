@@ -1,0 +1,13 @@
+module bootstrap.call_arguments_types;
+import bootstrap.borrow_storage;
+import bootstrap.ast_storage;
+import bootstrap.signatures;
+
+enum CallAccess:u32 {Value=0;Read=1;Write=2;InOut=3;Atomic=4;};
+struct Parameter {CallAccess access;DeclaredArgumentForm form;Optional<ParamRef> concrete;};
+struct Phase {u32 phase;};
+struct BorrowOutputShape { BorrowEdgeGroup inputs; BorrowEdgeGroup calls; BorrowEdgeGroup reads; BorrowEdgeGroup sources; };
+struct BorrowOutputKey { cfn<i32,address,address> compare; cfn<void,address,address> key; };
+
+bool reads(CallAccess access) on cpu;
+bool writes(CallAccess access) on cpu;
