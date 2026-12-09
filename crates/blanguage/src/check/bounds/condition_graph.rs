@@ -338,12 +338,26 @@ struct CallProjectionHost {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.call_projection::create_call_projection_scope"]
+    fn create_call_projection_scope() -> Slot;
+    #[link_name = "bootstrap.call_projection::drop_call_projection_scope"]
+    fn drop_call_projection_scope(scope: Slot);
     #[link_name = "bootstrap.call_projection::project_call_graph"]
     fn project_call_graph(roots: Span, slot: Slot, shared: u32, host: CallProjectionHost);
+    #[link_name = "bootstrap.call_projection::project_call_in_scope"]
+    fn project_call_in_scope(scope: Slot, roots: Span, slot: Slot, shared: u32, host: CallProjectionHost);
 }
 
-pub(super) fn project_call<P, N, R>(
-    roots: &[&Clause], bindings: &P, shared: bool, numeric: N, required: R,
+pub(super) struct CallProjectionScope(Slot);
+impl CallProjectionScope {
+    pub(super) fn new() -> Self { Self(unsafe { create_call_projection_scope() }) }
+}
+impl Drop for CallProjectionScope {
+    fn drop(&mut self) { unsafe { drop_call_projection_scope(self.0) }; }
+}
+
+pub(super) fn project_call_scoped<P, N, R>(
+    scope: Option<&CallProjectionScope>, roots: &[&Clause], bindings: &P, shared: bool, numeric: N, required: R,
 ) -> Vec<Clause>
 where
     P: CallBindings,
@@ -358,8 +372,19 @@ where
         leaf: call_leaf::<P, N, R>,
         numeric: call_numeric::<P, N, R>, supplement: call_supplement::<P, N, R>, emit: call_emit::<P, N, R>,
     };
-    unsafe { project_call_graph(roots, ptr::from_mut(&mut projection).cast(), u32::from(shared), host) };
+    unsafe { match scope { Some(s) => project_call_in_scope(s.0, roots, ptr::from_mut(&mut projection).cast(), u32::from(shared), host), None => project_call_graph(roots, ptr::from_mut(&mut projection).cast(), u32::from(shared), host) } };
     projection.output
+}
+
+pub(super) fn project_call<P, N, R>(
+    roots: &[&Clause], bindings: &P, shared: bool, numeric: N, required: R,
+) -> Vec<Clause>
+where
+    P: CallBindings,
+    N: FnMut(Option<&Clause>) -> bool,
+    R: FnMut(&Clause) -> Option<Facts>,
+{
+    project_call_scoped(None, roots, bindings, shared, numeric, required)
 }
 
 
@@ -430,7 +455,7 @@ impl RequiredCache {
     }
 }
 
-pub(super) fn required_scope() -> impl Drop {
+pub(crate) fn required_scope() -> impl Drop {
     struct Scope(Option<RequiredCache>);
     impl Drop for Scope {
         fn drop(&mut self) {

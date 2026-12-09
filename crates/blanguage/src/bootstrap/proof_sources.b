@@ -2,32 +2,9 @@ module bootstrap.proof_sources;
 import bootstrap.proof_projection;
 import bootstrap.proof_columns;
 import bootstrap.value_proof_capture;
-import bootstrap.value_conditions;
-import bootstrap.proof_range_storage;
-import bootstrap.proof_origins;
-import bootstrap.ordered_tree;
 import bootstrap.fact_key;
-import bootstrap.condition_slots;
+import bootstrap.condition_slot_fields;
 import bootstrap.clause_storage;
-
-address proof_fact_row(address column,usize component,usize stride) on cpu {
-    let fields=unsafe_position<ProofColumn>(column);
-    if(component>=fields.count){return address();}
-    return unsafe_address(address_bits(fields.rows)+component*stride);
-}
-
-ProofFactFields proof_fact_fields(ProofRecordColumns record,usize component) on cpu {
-    let origins=component<unsafe_position<OrderedTree>(record.origins).count
-        ? unsafe_position<OrderedTree>(origin_row(record.origins,component))
-        : OrderedTree(address(),0u64,0u64,0u64);
-    let ranges=proof_fact_row(record.ranges,component,size_of<ProofRangeStorage>());
-    let domains=proof_fact_row(record.domains,component,size_of<OrderedTree>());
-    let nonzero=proof_fact_row(record.nonzero,component,size_of<u8>());
-    let intervals=ranges==address() ? ProofFactSpan(address(),1u64)
-        : ProofFactSpan(proof_range_records(ranges),unsafe_position<ProofRangeStorage>(ranges).count);
-    let known=u32(nonzero!=address() && unsafe_position<u8>(nonzero)!=u8(0));
-    return ProofFactFields(ProofFactSpan(origins.records,origins.count),intervals,domains,known);
-}
 
 void project_fact_component(address facts,ProofFactSource input,ProofRecordColumns record,usize component) on cpu {
     let scalar=unsafe_address(address_bits(input.value.scalar_fields)+component*input.value.scalar_stride);

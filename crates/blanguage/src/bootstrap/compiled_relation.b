@@ -225,6 +225,17 @@ extern "C" u32 match_relation(address graph,address context,WalkLimits limits,us
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
     requires nonzero(source.write) requires nonzero(source.field) requires nonzero(accept)
 {
+    if (accept(graph,context,root) != 0) { return 1; }
+    if (source.edges(graph,root).count == 0u64) { return 0; }
+    if (limits.nodes <= 1024u64 && limits.frames <= 1024u64) {
+        array<u8,1024> node_buf = array<u8,1024>(u8(0));
+        array<u8,1024> frame_buf = array<u8,1024>(u8(0));
+        ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]),limits.nodes,0u64),
+            ReachMarks(address_of(frame_buf[0]),limits.frames,0u64),address(),0u64,0u64);
+        u32 found = traverse_reachable(graph,context,work,root,feedback,source,accept);
+        free(work.pending);
+        return found;
+    }
     ReachWork work = reach_work(limits);
     u32 found = traverse_reachable(graph,context,work,root,feedback,source,accept);
     free_reach_work(work);
@@ -235,6 +246,19 @@ RelationSelection select_reachable(address graph,WalkLimits limits,usize root,Re
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
     requires nonzero(source.write) requires nonzero(source.field)
 {
+    if (limits.nodes <= 1024u64 && limits.frames <= 1024u64) {
+        array<u8,1024> node_buf = array<u8,1024>(u8(0));
+        array<u8,1024> frame_buf = array<u8,1024>(u8(0));
+        ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]),limits.nodes,0u64),
+            ReachMarks(address_of(frame_buf[0]),limits.frames,0u64),address(),0u64,0u64);
+        traverse_reachable(graph,address(),work,root,0,source,c_function(ignore_reachable));
+        let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();
+        let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
+        let nodes = reachable_ids(work.nodes,node_indices);
+        let frames = with_frames != 0 ? reachable_ids(work.frames,frame_indices) : WalkSlice(address(),0u64);
+        free(work.pending);
+        return RelationSelection(nodes,frames,root,WalkSlice(node_indices,limits.nodes),frame_indices);
+    }
     ReachWork work = reach_work(limits);
     traverse_reachable(graph,address(),work,root,0,source,c_function(ignore_reachable));
     let node_indices = with_frames != 0 ? plan_cells(limits.nodes,size_of<usize>()) : address();

@@ -24,7 +24,7 @@ unsafe extern "C" {
     fn copy(original: &ConditionSlots, output: &mut ConditionSlots);
     #[link_name = "bootstrap.clause_storage::condition_slots_set"]
     fn set(owner: &mut ConditionSlots, index: usize, payload: *mut c_void);
-    #[link_name = "bootstrap.condition_slots::condition_slots_conjoin"]
+    #[link_name = "bootstrap.condition_slot_fields::condition_slots_conjoin"]
     fn conjoin(owner: &mut ConditionSlots, index: usize, no: *mut c_void, yes: *mut c_void);
     #[link_name = "bootstrap.clause_storage::condition_slots_take"]
     fn take(owner: &mut ConditionSlots, index: usize) -> *mut StoredClause;

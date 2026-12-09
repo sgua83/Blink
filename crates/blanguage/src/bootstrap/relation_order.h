@@ -200,14 +200,17 @@ struct ReadFrameHost {
     cfn<usize,address,usize,usize,usize,address> apply_frame;
 };
 
-extern "C" address create_relation_build() on cpu;
-extern "C" void drop_relation_build(address state, cfn<void,address,usize,address> expand) on cpu
-    requires nonzero(expand);
+extern "C" address create_relation_build(address write_cache, usize normalizer_bytes) on cpu;
+extern "C" void drop_relation_build(address state, cfn<void,address,usize,address> expand,
+    cfn<void,address> drop_condition, cfn<void,address> drop_borrow) on cpu
+    requires nonzero(expand) requires nonzero(drop_condition) requires nonzero(drop_borrow);
+extern "C" address relation_build_write_cache(address state) on cpu;
+extern "C" address relation_build_normalizer(address state) on cpu;
 extern "C" void push_relation_scope(address list, usize scope) on cpu;
 extern "C" void enqueue_relation_key(address state, usize id, address key, address context,
     cfn<void,address,usize,address> expand) on cpu requires nonzero(expand);
 extern "C" ReadFrameResult build_read_frame(address state, address builder, address function,
-    address normalizer, usize memory, ReadFrameHost host) on cpu
+    usize memory, ReadFrameHost host) on cpu
     requires nonzero(host.emit_frame) requires nonzero(host.frame_parent)
     requires nonzero(host.active_scopes) requires nonzero(host.carried_scope)
     requires nonzero(host.memory_facts) requires nonzero(host.apply_frame);

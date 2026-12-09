@@ -91,11 +91,11 @@ unsafe extern "C" fn grow_proof_column(context: Slot, column: SparseProofColumn,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.branch_refinement::extend_numeric_proof_domains"]
+    #[link_name = "bootstrap.sparse_proof_columns::extend_numeric_proof_domains"]
     pub(super) fn extend_numeric_domains(output: &mut Domains, source: &Domains);
-    #[link_name = "bootstrap.branch_refinement::bind_sparse_proof_domain"]
+    #[link_name = "bootstrap.sparse_proof_columns::bind_sparse_proof_domain"]
     fn bind_sparse_domain(columns: &mut SparseProofColumns, component: usize, domain: &IndexDomain, grow: GrowProofColumn);
-    #[link_name = "bootstrap.branch_refinement::refine_sparse_proof_fact"]
+    #[link_name = "bootstrap.sparse_proof_columns::refine_sparse_proof_fact"]
     fn refine_sparse_fact(columns: &mut SparseProofColumns, component: usize, scalar: u32, fact: Fields, grow: GrowProofColumn);
     #[link_name = "bootstrap.prefix_facts::apply_scope_proof"]
     fn apply_scope_proof(scalars: ProofScalarRows, width: usize, origins: Borrowed, origin_count: usize,

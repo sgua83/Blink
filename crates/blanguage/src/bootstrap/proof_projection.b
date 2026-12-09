@@ -7,6 +7,8 @@ import bootstrap.fact_key;
 import bootstrap.numeric_bounds;
 import bootstrap.output_bindings;
 import bootstrap.proof_range_storage;
+import bootstrap.proof_columns;
+import bootstrap.proof_origins;
 
 address proof_part(address base,usize index,usize stride) on cpu {
     return unsafe_address(address_bits(base)+index*stride);
@@ -170,4 +172,23 @@ extern "C" void proof_facts(address facts,ProofFactsInput input) on cpu {
     if(from_output&&!have_target){
         append_identity_claims(facts,input,scalar,limits,impossible,input.primary);
     }
+}
+
+address proof_fact_row(address column,usize component,usize stride) on cpu {
+    let fields=unsafe_position<ProofColumn>(column);
+    if(component>=fields.count){return address();}
+    return unsafe_address(address_bits(fields.rows)+component*stride);
+}
+
+ProofFactFields proof_fact_fields(ProofRecordColumns record,usize component) on cpu {
+    let origins=component<unsafe_position<OrderedTree>(record.origins).count
+        ? unsafe_position<OrderedTree>(origin_row(record.origins,component))
+        : OrderedTree(address(),0u64,0u64,0u64);
+    let ranges=proof_fact_row(record.ranges,component,size_of<ProofRangeStorage>());
+    let domains=proof_fact_row(record.domains,component,size_of<OrderedTree>());
+    let nonzero=proof_fact_row(record.nonzero,component,size_of<u8>());
+    let intervals=ranges==address() ? ProofFactSpan(address(),1u64)
+        : ProofFactSpan(proof_range_records(ranges),unsafe_position<ProofRangeStorage>(ranges).count);
+    let known=u32(nonzero!=address() && unsafe_position<u8>(nonzero)!=u8(0));
+    return ProofFactFields(ProofFactSpan(origins.records,origins.count),intervals,domains,known);
 }

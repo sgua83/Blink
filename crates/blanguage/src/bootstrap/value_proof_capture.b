@@ -8,10 +8,10 @@ import bootstrap.proof_ranges;
 import bootstrap.proof_range_storage;
 import bootstrap.known_bits;
 import bootstrap.scalar_fold;
-import bootstrap.condition_slots;
+import bootstrap.condition_slot_fields;
 import bootstrap.clause_storage;
 import bootstrap.value_conditions;
-import bootstrap.branch_refinement;
+import bootstrap.sparse_proof_columns;
 import codec.scalar_ranges;
 
 struct CaptureSource { ValueProofSource value; ProofRecordColumns proof; };

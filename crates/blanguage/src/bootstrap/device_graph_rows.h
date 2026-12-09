@@ -1,5 +1,4 @@
 module bootstrap.device_graph_rows;
-import bootstrap.condition_required_evaluate;
 
 struct DeviceSourceBuffers {
  address graph;

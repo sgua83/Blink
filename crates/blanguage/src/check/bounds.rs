@@ -47,7 +47,7 @@ use codec::{ClauseIdentity, ClauseNode, StoredClause, TraversalStack};
 pub(super) use crate::compiled_facts::contract::Normalizer;
 use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::ManuallyDrop};
 
-pub(super) fn required_scope() -> impl Drop {
+pub(crate) fn required_scope() -> impl Drop {
     condition_graph::required_scope()
 }
 
@@ -1289,7 +1289,7 @@ unsafe extern "C" {
 pub(super) struct PublicGuards<'a> {
     pub(super) bindings: &'a BTreeMap<ValueIdentity, Proof>,
     results: Option<std::cell::RefCell<std::collections::HashMap<usize, PublicGuard>>>,
-    relation: Option<std::cell::OnceCell<RelationGuards>>,
+    relation: Option<std::cell::OnceCell<RelationGuards<'static>>>,
 }
 
 impl RelationPath {
@@ -1314,32 +1314,47 @@ impl RelationPath {
 
 }
 
-pub(super) struct RelationGuards {
-    pub(super) bindings: BTreeMap<ValueIdentity, Proof>,
-    projected: std::cell::RefCell<std::collections::HashMap<(usize, Option<usize>), ProjectedEdge>>,
+
+pub(super) struct RelationGuards<'a> {
+    pub(super) bindings: Cow<'a, BTreeMap<ValueIdentity, Proof>>,
+    scope: condition_graph::CallProjectionScope,
 }
 
-struct ProjectedEdge {
-    // Keep the identities of the actual projection inputs stable for this pass.
-    _path: ClauseIdentity,
-    _exclusion: Option<ClauseIdentity>,
-    value: Clause,
-}
+impl<'a> RelationGuards<'a> {
+    pub(super) fn borrowed(bindings: &'a BTreeMap<ValueIdentity, Proof>) -> Self {
+        Self { bindings: Cow::Borrowed(bindings), scope: condition_graph::CallProjectionScope::new() }
+    }
 
-impl RelationGuards {
     pub(super) fn edge(&self, source: &RelationPath) -> Clause {
-        let path = source.path();
-        let exclusion = match source {
-            RelationPath::Guard(_) => None,
-            RelationPath::Cases(value) => Some(&value.cases[0]),
-        };
-        let key = (path.key(), exclusion.map(Clause::key));
-        let mut projected = self.projected.borrow_mut();
-        projected.entry(key).or_insert_with(|| ProjectedEdge {
-            _path: path.retain_identity(),
-            _exclusion: exclusion.map(Clause::retain_identity),
-            value: source.project(&self.bindings),
-        }).value.clone()
+        let bindings = self.bindings.as_ref();
+        match source {
+            RelationPath::Guard(path) => condition_graph::project_call_scoped(
+                Some(&self.scope), &[path], bindings, true,
+                |_| path.guard_needs_numeric(bindings), Clause::required,
+            ).pop().unwrap(),
+            RelationPath::Cases(value) => condition_graph::project_call_scoped(
+                Some(&self.scope), &[&value.cases[1]], bindings, true,
+                |_| value.cases[0].has_private_numeric(bindings), Clause::required,
+            ).pop().unwrap(),
+        }
+    }
+
+    pub(super) fn condition(&self, source: &Condition) -> Condition {
+        let mut cases = condition_graph::project_call_scoped(
+            Some(&self.scope), &source.cases.each_ref(), self.bindings.as_ref(), true,
+            |_| false, Clause::required,
+        ).into_iter();
+        Condition { cases: [cases.next().unwrap(), cases.next().unwrap()] }
+    }
+
+    pub(super) fn substitute_condition(&self, source: &Condition) -> Condition {
+        let lookup = |id| self.bindings.get(&id);
+        let bindings = Substitution(&lookup);
+        let mut cases = condition_graph::project_call_scoped(
+            Some(&self.scope), &source.cases.each_ref(), &bindings, true,
+            |_| false, Clause::required,
+        ).into_iter();
+        Condition { cases: [cases.next().unwrap(), cases.next().unwrap()] }
     }
 }
 
@@ -1370,9 +1385,9 @@ impl<'a> PublicGuards<'a> {
         }
     }
 
-    pub(super) fn relation(&self, bindings: impl FnOnce() -> BTreeMap<ValueIdentity, Proof>) -> Option<&RelationGuards> {
+    pub(super) fn relation(&self, bindings: impl FnOnce() -> BTreeMap<ValueIdentity, Proof>) -> Option<&RelationGuards<'static>> {
         self.relation.as_ref().map(|scope| scope.get_or_init(|| RelationGuards {
-            bindings: bindings(), projected: Default::default(),
+            bindings: Cow::Owned(bindings()), scope: condition_graph::CallProjectionScope::new(),
         }))
     }
 

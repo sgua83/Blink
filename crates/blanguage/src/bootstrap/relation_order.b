@@ -2,6 +2,8 @@ module bootstrap.relation_order;
 import bootstrap.clause_storage;
 import bootstrap.compiled_relation;
 import bootstrap.ordered_tree;
+import bootstrap.contract_codec;
+import bootstrap.call_projection;
 
 extern "C" u32 expand_initial_definition(address context, usize count, InitialDefinitionHost host) on cpu
     requires nonzero(host.initial) requires nonzero(host.begin) requires nonzero(host.edge)
@@ -37,7 +39,7 @@ extern "C" address select_read_path(address left, address right, u32 left_proven
     // A target may contribute no facts beyond the write path already queried.
     if (condition.kind == StoredClauseKind::Facts || (left_proven != 0 && selected == left)) { return selected; }
     if (condition.kind != StoredClauseKind::Impossible
-        && required(address_of(selected),u32(selected == left || selected == right)) != 0) {
+        && required(address_of(selected),1) != 0) {
         return selected;
     }
     clause_release(selected);
@@ -553,6 +555,9 @@ struct RelationBuild {
     TraversalStack source_scopes;
     TraversalStack renamed_scopes;
     TraversalStack prefix_frames;
+    address write_cache;
+    address normalizer;
+    usize normalizer_bytes;
 };
 
 u64 mix_u64(u64 x) on cpu {
@@ -774,14 +779,33 @@ void drain_relation_keys(address state, address context, cfn<void,address,usize,
     unsafe_position<RelationBuild>(state).expanding = 0;
 }
 
-extern "C" address create_relation_build() on cpu {
+extern "C" address create_relation_build(address write_cache, usize normalizer_bytes) on cpu {
     address state = calloc(1u64, size_of<RelationBuild>());
     if (state == address()) { abort(); }
+    unsafe_position<RelationBuild>(state).write_cache = retain_call_write_cache(write_cache);
+    unsafe_position<RelationBuild>(state).normalizer_bytes = normalizer_bytes;
     return state;
 }
 
-extern "C" void drop_relation_build(address state, cfn<void,address,usize,address> expand) on cpu
-    requires nonzero(expand)
+extern "C" address relation_build_write_cache(address state) on cpu {
+    return unsafe_position<RelationBuild>(state).write_cache;
+}
+
+extern "C" address relation_build_normalizer(address state) on cpu {
+    address norm = unsafe_position<RelationBuild>(state).normalizer;
+    if (norm == address()) {
+        usize bytes = unsafe_position<RelationBuild>(state).normalizer_bytes;
+        norm = calloc(1u64, bytes);
+        if (norm == address()) { abort(); }
+        start_contract_normalizer(norm);
+        unsafe_position<RelationBuild>(state).normalizer = norm;
+    }
+    return norm;
+}
+
+extern "C" void drop_relation_build(address state, cfn<void,address,usize,address> expand,
+    cfn<void,address> drop_condition, cfn<void,address> drop_borrow) on cpu
+    requires nonzero(expand) requires nonzero(drop_condition) requires nonzero(drop_borrow)
 {
     if (state == address()) { return; }
     usize head = unsafe_position<RelationBuild>(state).pending_head;
@@ -791,6 +815,12 @@ extern "C" void drop_relation_build(address state, cfn<void,address,usize,addres
         expand(address(), 0u64, item.key);
         head += 1u64;
     }
+    address norm = unsafe_position<RelationBuild>(state).normalizer;
+    if (norm != address()) {
+        drop_contract_normalizer(norm);
+        free(norm);
+    }
+    release_call_write_cache(unsafe_position<RelationBuild>(state).write_cache, drop_condition, drop_borrow);
     traversal_stack_drop(unsafe_position<RelationBuild>(state).runs);
     traversal_stack_drop(unsafe_position<RelationBuild>(state).pending_keys);
     hash_table_drop(address_of(unsafe_position<RelationBuild>(state).read_frames));
@@ -822,7 +852,7 @@ extern "C" void enqueue_relation_key(address state, usize id, address key, addre
 }
 
 extern "C" ReadFrameResult build_read_frame(address state, address builder, address function,
-    address normalizer, usize memory, ReadFrameHost host) on cpu
+    usize memory, ReadFrameHost host) on cpu
     requires nonzero(host.emit_frame) requires nonzero(host.frame_parent)
     requires nonzero(host.active_scopes) requires nonzero(host.carried_scope)
     requires nonzero(host.memory_facts) requires nonzero(host.apply_frame)
@@ -923,7 +953,7 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
             }
         }
         if (source_frame != WALK_END) {
-            parent = host.apply_frame(builder, memory, parent, source_frame, normalizer);
+            parent = host.apply_frame(builder, memory, parent, source_frame, relation_build_normalizer(state));
             address slot = traversal_append(unsafe_position<RelationBuild>(state).replayed, size_of<usize>());
             unsafe_position<usize>(slot) = pf.memory;
         }

@@ -6,7 +6,7 @@ use crate::{
 };
 mod address;
 mod bounds;
-pub(crate) use bounds::{Proof, RequiredCache, clear_ordered_tree};
+pub(crate) use bounds::{Proof, RequiredCache, clear_ordered_tree, required_scope};
 pub(crate) use view_contracts::PreparedViewEffects;
 use external::callback;
 pub(crate) use constant::evaluate as evaluate_constant;

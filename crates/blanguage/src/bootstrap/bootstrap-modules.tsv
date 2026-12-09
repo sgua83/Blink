@@ -94,7 +94,8 @@ l	s	condition_evaluation	bootstrap/condition_evaluation.b	clause_storage;proof_f
 l	s	condition_contract	bootstrap/condition_contract.b	clause_storage;fact_key;scalar_values	
 l	s	borrow_storage	bootstrap/borrow_storage.b	ordered_tree;clause_storage	
 l	s	contract_apply	bootstrap/contract_apply.b	condition_index	
-l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_index;output_bindings;proof_origins;scalar_values	
+l	s	condition_slot_fields	bootstrap/condition_slot_fields.b	ordered_tree;clause_storage	
+l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_slot_fields;condition_index;output_bindings;proof_origins;scalar_values	
 l	s	element_proofs	bootstrap/element_proofs.b	ordered_tree;value_wire;proof_columns;proof_origins;proof_ranges;clause_storage;proof_range_storage;proof_facts;contract_codec;condition_codec;scalar_ranges	
 c	s	lexer	bootstrap/lexer.b		
 c	s	ast_storage	bootstrap/ast_storage.b		
@@ -179,7 +180,8 @@ c	s	build_dependencies	bootstrap/build_dependencies.b	build_digest;declarations;
 c	s	view_liveness_store	bootstrap/view_liveness_store.b	ordered_tree	
 c	s	view_liveness_expression	bootstrap/view_liveness_expression.b	view_liveness_store	
 c	s	view_liveness	bootstrap/view_liveness.b	view_liveness_store;view_liveness_expression	
-c	s	relation_order	bootstrap/relation_order.b	compiled_relation;clause_storage;ordered_tree	
+c	s	call_projection	bootstrap/call_projection.b	clause_storage;proof_facts;ordered_tree	
+c	s	relation_order	bootstrap/relation_order.b	compiled_relation;clause_storage;ordered_tree;contract_codec;call_projection	
 c	s	view_call_topology	bootstrap/view_call_topology.b		
 c	s	return_scope	bootstrap/return_scope.b		
 c	s	source_writes	bootstrap/source_writes.b	ordered_tree;integer_ranges;ownership_projection;clause_storage;signatures;fact_key;proof_facts	
@@ -202,9 +204,10 @@ c	s	task_parameters	bootstrap/task_parameters.b	compiled_task_inputs;type_layout
 c	s	ownership_payload	bootstrap/ownership_payload.b		
 c	s	ownership_place	bootstrap/ownership_place.b		
 c	s	active_types	bootstrap/active_types.b	names;ordered_tree	
-c	s	prefix_facts	bootstrap/prefix_facts.b	element_proofs;proof_facts;common_facts;proof_origins;shared_type_layout;type_layout;names;clause_storage;fact_key;scalar_fold;scalar_ranges;condition_slots;branch_refinement;ordered_tree;scalar_values;proof_range_storage;proof_ranges;proof_columns;known_bits	
-c	s	branch_refinement	bootstrap/branch_refinement.b	proof_facts;proof_origins;fact_key;output_bindings;scalar_fold;builtin_type;scalar_ranges;condition_slots;clause_storage;proof_ranges;ordered_tree;scalar_values;proof_range_storage;condition_required_evaluate	
-c	s	value_proof_capture	bootstrap/value_proof_capture.b	fact_key;ordered_tree;proof_facts;proof_origins;proof_columns;proof_ranges;proof_range_storage;known_bits;scalar_fold;condition_slots;clause_storage;value_conditions;branch_refinement;scalar_ranges	
+c	s	sparse_proof_columns	bootstrap/sparse_proof_columns.b	clause_storage;condition_slot_fields;fact_key;ordered_tree;proof_facts;proof_ranges;scalar_values;proof_range_storage;scalar_fold	
+c	s	prefix_facts	bootstrap/prefix_facts.b	element_proofs;proof_facts;common_facts;proof_origins;shared_type_layout;type_layout;names;clause_storage;fact_key;scalar_fold;scalar_ranges;condition_slot_fields;sparse_proof_columns;ordered_tree;scalar_values;proof_range_storage;proof_ranges;proof_columns;known_bits	
+c	s	branch_refinement	bootstrap/branch_refinement.b	proof_facts;proof_origins;fact_key;output_bindings;clause_storage;ordered_tree;scalar_values;sparse_proof_columns;condition_required_evaluate	
+c	s	value_proof_capture	bootstrap/value_proof_capture.b	fact_key;ordered_tree;proof_facts;proof_origins;proof_columns;proof_ranges;proof_range_storage;known_bits;scalar_fold;condition_slot_fields;clause_storage;value_conditions;sparse_proof_columns	
 c	s	aggregate_positions	bootstrap/aggregate_positions.b	clause_storage;fact_key;proof_facts;ownership_position;builtin_type;ordered_tree	
 c	s	aggregate_proof	bootstrap/aggregate_proof.b	aggregate_positions;clause_storage;fact_key;proof_origins;ownership_position;ordered_tree	
 c	s	length_proof	bootstrap/length_proof.b	output_bindings;fact_key;proof_facts;scalar_fold;builtin_type;scalar_ranges;ordered_tree;proof_range_storage	
@@ -228,14 +231,14 @@ c	s	device_graph_rows	bootstrap/device_graph_rows.b	condition_index;device_condi
 c	s	device_graph_source	bootstrap/device_graph_source.b	device_batch;device_graph_layout;device_graph_members;device_graph_rows	
 c	s	condition_required_facts	bootstrap/condition_required_facts.b	common_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree	
 c	s	condition_required	bootstrap/condition_required.b	condition_required_facts	
-c	s	condition_required_evaluate	bootstrap/condition_required_evaluate.b	condition_required;condition_required_facts;condition_closure;condition_topology;clause_storage;proof_facts;ordered_tree;numeric_bounds;output_bindings	
+c	s	condition_required_step	bootstrap/condition_required_step.b	clause_storage;condition_required;condition_required_facts;condition_index	
+c	s	condition_required_evaluate	bootstrap/condition_required_evaluate.b	condition_required;condition_required_facts;condition_required_step;condition_closure;condition_topology;clause_storage;proof_facts;ordered_tree;numeric_bounds;output_bindings;condition_index	
 c	s	condition_closure	bootstrap/condition_closure.b	condition_required_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree;condition_relation_bounds	
-c	s	call_projection	bootstrap/call_projection.b	clause_storage;proof_facts;ordered_tree	
-c	s	proof_projection	bootstrap/proof_projection.b	ordered_tree;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;scalar_ranges;proof_range_storage	
-c	s	proof_sources	bootstrap/proof_sources.b	proof_projection;proof_columns;value_proof_capture;value_conditions;proof_range_storage;proof_origins;ordered_tree;fact_key;condition_slots;clause_storage	
-c	s	output_proof_aliases	bootstrap/output_proof_aliases.b	ordered_tree;condition_slots;clause_storage;fact_key;proof_projection;proof_sources;proof_columns	
+c	s	proof_projection	bootstrap/proof_projection.b	ordered_tree;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;proof_range_storage;proof_columns;proof_origins	
+c	s	proof_sources	bootstrap/proof_sources.b	proof_projection;proof_columns;value_proof_capture;fact_key;condition_slot_fields;clause_storage	
+c	s	output_proof_aliases	bootstrap/output_proof_aliases.b	ordered_tree;condition_slots;condition_slot_fields;clause_storage;fact_key;proof_projection;proof_columns	
 c	s	value_conditions	bootstrap/value_conditions.b	fact_key;scalar_fold;proof_facts;scalar_ranges;clause_storage;numeric_bounds;ordered_tree	
-c	s	predicate_cases	bootstrap/predicate_cases.b	clause_storage;condition_evaluation;fact_key;ordered_tree;proof_facts;scalar_values;proof_range_storage;float_ranges;scalar_fold;condition_slots;value_conditions;builtin_type;scalar_ranges	
+c	s	predicate_cases	bootstrap/predicate_cases.b	clause_storage;condition_evaluation;fact_key;ordered_tree;proof_facts;scalar_values;proof_range_storage;float_ranges;scalar_fold;value_conditions	
 c	s	task_sources	bootstrap/task_sources.b	clause_storage;proof_facts;fact_key;condition_index;ordered_tree;proof_range_storage;scalar_fold	
 c	s	common_facts	bootstrap/common_facts.b	fact_key;proof_facts;output_bindings;ordered_tree;known_bits	
 c	s	proof_domain_join	bootstrap/proof_domain_join.b	proof_facts;fact_key;scalar_fold;proof_origins;ordered_tree;proof_range_storage;known_bits	

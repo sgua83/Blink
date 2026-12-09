@@ -9,7 +9,6 @@ import bootstrap.scalar_values;
 import bootstrap.proof_range_storage;
 import bootstrap.float_ranges;
 import bootstrap.scalar_fold;
-import bootstrap.condition_slots;
 import bootstrap.value_conditions;
 import codec.builtin_type;
 import codec.scalar_ranges;

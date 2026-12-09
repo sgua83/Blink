@@ -1,11 +1,11 @@
 module bootstrap.output_proof_aliases;
 import bootstrap.condition_slots;
+import bootstrap.condition_slot_fields;
 import bootstrap.clause_storage;
 import bootstrap.fact_key;
 import bootstrap.ordered_tree;
 import bootstrap.proof_columns;
 import bootstrap.proof_projection;
-import bootstrap.proof_sources;
 
 address conjoin_output_truth(address clause,address identity,u32 truth) on cpu {
     OrderedTree fact=OrderedTree(address(),0u64,0u64,0u64);

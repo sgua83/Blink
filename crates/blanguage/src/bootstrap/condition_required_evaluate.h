@@ -1,11 +1,8 @@
 module bootstrap.condition_required_evaluate;
 import bootstrap.condition_required_facts;
-import bootstrap.condition_index;
 import bootstrap.condition_closure;
-import bootstrap.condition_required;
 
 enum RequiredDeviceOutcome:u32 { Host=0; Impossible=1; Facts=2; };
-RequiredEvaluation required_evaluate(address query,RequiredInput input) on cpu;
 
 enum RequiredAnswer:u32 { Impossible=0; Possible=1; };
 extern "C" RequiredAnswer clause_required_result(address cache,address source_slot,address environment,

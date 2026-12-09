@@ -960,6 +960,7 @@ pub(crate) mod parallel {
         };
         let worker = |current: &Worker| {
             let _unwind = StopOnUnwind(&stop);
+            let _required_scope = crate::check::required_scope();
             let mut context = context(current);
             while let Some((ordinal, job)) = take() {
                 match compile(&mut context, job) {

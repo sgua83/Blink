@@ -1,7 +1,7 @@
 module bootstrap.prefix_facts;
 import bootstrap.proof_origins;
-import bootstrap.branch_refinement;
-import bootstrap.condition_slots;
+import bootstrap.sparse_proof_columns;
+import bootstrap.condition_slot_fields;
 import bootstrap.fact_key;
 import bootstrap.scalar_values;
 import bootstrap.proof_range_storage;

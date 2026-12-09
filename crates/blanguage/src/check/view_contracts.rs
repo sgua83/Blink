@@ -1246,40 +1246,81 @@ struct BorrowEvaluation<'a>{
     values: BTreeMap<(LoopSources, EvaluationInput), Borrow>,
     stored: Option<Arc<StoredLocations>>,
     exit_writes: Option<&'a ReturnedWrites>,
-    stored_paths: StoredPaths<'a>,
+    stored_paths: CallWritePaths,
 }
-// A replay may visit the same physical write for many words or exits.
-// The callee contracts and argument bindings stay fixed inside this evaluation,
-// including the nested relation scopes that replay its writes.
-type CallWritePaths = std::sync::Mutex<
-    BTreeMap<(usize, usize), Arc<std::sync::OnceLock<bounds::Condition>>>,
->;
-
-enum StoredPaths<'a> {
-    Own(CallWritePaths),
-    Borrowed(&'a CallWritePaths),
+unsafe extern "C" {
+    #[link_name = "bootstrap.call_projection::create_call_write_cache"]
+    fn create_call_write_cache() -> *mut std::ffi::c_void;
+    #[link_name = "bootstrap.call_projection::retain_call_write_cache"]
+    fn retain_call_write_cache(cache: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    #[link_name = "bootstrap.call_projection::release_call_write_cache"]
+    fn release_call_write_cache(
+        cache: *mut std::ffi::c_void,
+        drop_condition: unsafe extern "C" fn(*mut std::ffi::c_void),
+        drop_borrow: unsafe extern "C" fn(*mut std::ffi::c_void),
+    );
+    #[link_name = "bootstrap.call_projection::call_write_cache_get"]
+    fn call_write_cache_get(
+        cache: *mut std::ffi::c_void, call_index: usize, access_index: usize, kind: u32, value_size: usize,
+        context: *mut std::ffi::c_void, output: *mut std::ffi::c_void,
+        compute: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void),
+        clone_value: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void),
+    );
 }
 
-impl Default for StoredPaths<'_> {
-    fn default() -> Self { Self::Own(Default::default()) }
+unsafe extern "C" fn drop_cached<T>(ptr: *mut std::ffi::c_void) {
+    unsafe { std::ptr::drop_in_place(ptr.cast::<T>()) };
 }
 
-impl StoredPaths<'_> {
-    fn paths(&self) -> &CallWritePaths {
-        match self {
-            Self::Own(paths) => paths,
-            Self::Borrowed(paths) => paths,
+struct CallWritePaths(*mut std::ffi::c_void);
+unsafe impl Send for CallWritePaths {}
+unsafe impl Sync for CallWritePaths {}
+impl Default for CallWritePaths { fn default() -> Self { Self(unsafe { create_call_write_cache() }) } }
+impl Clone for CallWritePaths { fn clone(&self) -> Self { Self(unsafe { retain_call_write_cache(self.0) }) } }
+impl Drop for CallWritePaths {
+    fn drop(&mut self) {
+        unsafe { release_call_write_cache(self.0, drop_cached::<bounds::Condition>, drop_cached::<Borrow>) };
+    }
+}
+
+impl CallWritePaths {
+    fn from_retained(raw: *mut std::ffi::c_void) -> Self { Self(unsafe { retain_call_write_cache(raw) }) }
+    fn raw(&self) -> *mut std::ffi::c_void { self.0 }
+
+    fn get<T: Clone, F: FnMut() -> T>(cache: *mut std::ffi::c_void, call_index: usize, index: usize, kind: u32, mut f: F) -> T {
+        unsafe extern "C" fn compute<T, F: FnMut() -> T>(ctx: *mut std::ffi::c_void, out: *mut std::ffi::c_void) {
+            unsafe { out.cast::<T>().write((&mut *ctx.cast::<F>())()) };
+        }
+        unsafe extern "C" fn clone_val<T: Clone>(src: *mut std::ffi::c_void, dst: *mut std::ffi::c_void) {
+            unsafe { dst.cast::<T>().write((*src.cast::<T>()).clone()) };
+        }
+        let mut out = std::mem::MaybeUninit::<T>::uninit();
+        unsafe {
+            call_write_cache_get(
+                cache, call_index, index, kind, size_of::<T>(),
+                std::ptr::from_mut(&mut f).cast(), out.as_mut_ptr().cast(),
+                compute::<T, F>, clone_val::<T>,
+            );
+            out.assume_init()
         }
     }
 
     fn project(&self, call_index: usize, index: usize, guard: &bounds::Condition,
         path: &bounds::Clause, call: &Call,
     ) -> bounds::Condition {
-        let projected = self.paths().lock().unwrap().entry((call_index, index))
-            .or_default().clone();
-        projected.get_or_init(|| {
-            bounds::Condition::execution(path).logical(guard.at_call(&call.arguments), false)
-        }).clone()
+        Self::get(self.0, call_index, index, 0, || bounds::Condition::execution(path).logical(guard.at_call(&call.arguments), false))
+    }
+
+    fn borrow(&self, call_index: usize, index: usize, kind: u32, value: &Borrow, call: &Call) -> Borrow {
+        Self::borrow_raw(self.0, call_index, index, kind, value, call)
+    }
+
+    fn borrow_raw(cache: *mut std::ffi::c_void, call_index: usize, index: usize, kind: u32, value: &Borrow, call: &Call) -> Borrow {
+        Self::get(cache, call_index, index, kind, || call_content_sources(value, call, &call.arguments).at_call(&call.arguments))
+    }
+
+    fn write_when_raw(cache: *mut std::ffi::c_void, call_index: usize, index: usize, when: &bounds::Condition, call: &Call) -> bounds::Condition {
+        Self::get(cache, call_index, index, 3, || when.at_call(&call.arguments))
     }
 }
 
@@ -1299,11 +1340,11 @@ impl BorrowEvaluation<'_>{
         if let Some((call_index, call)) = call() {
             for (index, access) in known[&call.function].interface.access.iter().enumerate().rev() {
                 let Access::Stored { borrows, word, value, when } = access else { continue; };
-                let target = self.evaluate(&call_content_sources(borrows, call, &call.arguments).at_call(&call.arguments));
+                let target = self.evaluate(&self.stored_paths.borrow(call_index, index, 1, borrows, call));
                 let execution = self.stored_paths.project(call_index, index, when, &usage.path, call);
                 let path = content_write_paths(query, position, &target, *word, &execution);
                 if path.active() {
-                    let stored = self.evaluate(&call_content_sources(value, call, &call.arguments).at_call(&call.arguments));
+                    let stored = self.evaluate(&self.stored_paths.borrow(call_index, index, 2, value, call));
                     write(stored, path, true);
                 }
             }
@@ -1390,7 +1431,7 @@ impl BorrowEvaluation<'_>{
             relation::StoredLocation::Call(call_index, call) => {
                 for (index, access) in known[&call.function].interface.access.iter().enumerate() {
                     let Access::Stored { borrows, word, when, .. } = access else { continue; };
-                    let target = self.evaluate(&call_content_sources(borrows, call, &call.arguments).at_call(&call.arguments));
+                    let target = self.evaluate(&self.stored_paths.borrow(call_index, index, 1, borrows, call));
                     let write_path = std::cell::LazyCell::new(|| self.stored_paths.project(call_index, index, when, path, call)
                         .assume(&bounds::Clause::default(), true));
                     for (source, when) in target.sources.entries() {
@@ -1431,7 +1472,7 @@ impl BorrowEvaluation<'_>{
         let function=self.function;
         let value=match read {
             ContentRead::Relation{memory,graph,root,snapshots}=>{
-                let (graph,root)=graph.bind_incoming(*root,*memory,snapshots.clone(),function,self.state,self.known);
+                let (graph,root)=graph.bind_incoming(*root,*memory,snapshots.clone(),function,self.state,self.known,self.stored_paths.raw());
                 graph.solve(root,self).restricted_by(&function.uses[*memory].path)
             },
             ContentRead::Returned{memory}=>{
@@ -1460,7 +1501,7 @@ impl BorrowEvaluation<'_>{
             ContentRead::Value { memory, .. } | ContentRead::Call { memory, .. }
                 if function.repeated_read(*memory) =>
             {
-                let (graph, root) = relation::Graph::loop_content(read, function, self.state, self.known);
+                let (graph, root) = relation::Graph::loop_content(read, function, self.state, self.known, self.stored_paths.raw());
                 graph.solve(root, self)
             }
             ContentRead::Value{memory,word,borrow,snapshots}=>{
@@ -1513,7 +1554,7 @@ impl BorrowEvaluation<'_>{
             return value.clone();
         }
         let value = if graph.pending(root) {
-            let (graph, root) = graph.bind(root, self.function, self.state, self.known);
+            let (graph, root) = graph.bind(root, self.function, self.state, self.known, self.stored_paths.raw());
             graph.solve(root, self)
         } else {
             graph.solve(root, self)
@@ -1564,8 +1605,8 @@ impl BorrowEvaluation<'_>{
         for(read,when)in borrow.reads.entries(){if matches!(sources,LoopSources::Deferred){value.reads.insert_when(read.clone(),when);}else{value.union_restricted(&self.content_read(read,sources), &when);}}
         for(result,when)in borrow.calls.entries(){
             let call=&function.calls[result.call];
-            let Some(output)=known[&call.function].interface.outputs.get(&result.output)else {value.sources.insert_when(Origin::Unresolved,when.clone());continue;};
-            let actual=call_content_sources(output,call,&call.arguments).at_call(&call.arguments);
+            let Some((oi,(_,output)))=known[&call.function].interface.outputs.iter().enumerate().find(|(_, (k, _))| **k == result.output)else {value.sources.insert_when(Origin::Unresolved,when.clone());continue;};
+            let actual=self.stored_paths.borrow(result.call,oi,4,output,call);
             value.union_restricted(&self.evaluate(&actual), &when);
         }value
     }
@@ -2618,12 +2659,12 @@ fn stored_outputs<'p>(
     // Each location owns its result and the original exit/write order.
     // The write guards have the same bindings in every worker and already have
     // an owner in this pass. Mutable reads and loop values stay worker-local.
-    let paths = evaluation.stored_paths.paths();
+    let paths = &evaluation.stored_paths;
     let results = crate::parallel::try_map(worker, stored, |_| {
         (BorrowEvaluation {
             function, state, known, expand_loops: true, deferred_reads: false,
             values: BTreeMap::new(),
-            stored: Some(locations.clone()), exit_writes: None, stored_paths: StoredPaths::Borrowed(paths),
+            stored: Some(locations.clone()), exit_writes: None, stored_paths: paths.clone(),
         }, bounds::PublicGuards::stored(bindings))
     }, |(evaluation, guards), entry| Ok(store(evaluation, guards, entry)))?;
     Ok(results.into_iter().collect())
@@ -3104,7 +3145,7 @@ fn prepare_returned_writes(
     let evaluation = || BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
         values: BTreeMap::new(), stored: None, exit_writes: None,
-        stored_paths: StoredPaths::Borrowed(paths),
+        stored_paths: paths.clone(),
     };
     let mut source = evaluation();
     let parameters = std::cell::LazyCell::new(|| public_parameters(function));
@@ -3268,12 +3309,12 @@ fn finish_function_uses(
             let evaluation = BorrowEvaluation {
                 function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
                 values: BTreeMap::new(), stored: None, exit_writes: history.as_ref(),
-                stored_paths: StoredPaths::Borrowed(&paths),
+                stored_paths: paths.clone(),
             };
             let symbolic = BorrowEvaluation {
                 function, state: state.loop_scope(), known, expand_loops: false, deferred_reads: false,
                 values: BTreeMap::new(), stored: None, exit_writes: None,
-                stored_paths: StoredPaths::Borrowed(&symbolic_paths),
+                stored_paths: symbolic_paths.clone(),
             };
             (bounds::required_scope(), evaluation, symbolic)
         },
@@ -3319,7 +3360,7 @@ fn finish_function_uses(
     let mut evaluation = BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
         values: BTreeMap::new(), stored: None, exit_writes: None,
-        stored_paths: StoredPaths::Borrowed(&paths),
+        stored_paths: paths.clone(),
     };
     for call in &function.calls{
         let path=bounds::Clause::both(&call.path,&context);

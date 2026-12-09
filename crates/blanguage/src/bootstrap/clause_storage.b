@@ -393,25 +393,107 @@ void clear_empty_required_result(address root) on cpu {
     }
 }
 
+struct ClausePairEntry {
+    u64 kind;
+    u64 first;
+    u64 second;
+    u64 value;
+};
+struct ClausePairTable {
+    address entries;
+    u64 count;
+    u64 capacity;
+};
+struct RequiredCacheTables {
+    HashTable pointers;
+    ClausePairTable pairs;
+    TraversalStack aliases;
+};
+struct ClauseResolveFrame {
+    address node;
+    u64 left_id;
+    u32 stage;
+    u32 pad;
+};
+
+u64 clause_pair_hash(u64 kind,u64 first,u64 second) on cpu {
+    u64 h = first * 0x9e3779b97f4a7c15u64 ^ (second * 0xbf58476d1ce4e5b9u64) ^ (kind * 0x94d049bb133111ebu64);
+    h = (h ^ (h >> 30u64)) * 0xbf58476d1ce4e5b9u64;
+    h = (h ^ (h >> 27u64)) * 0x94d049bb133111ebu64;
+    return h ^ (h >> 31u64);
+}
+
+address clause_pair_slot(address entries,u64 index) on cpu {
+    return unsafe_address(address_bits(entries) + index * size_of<ClausePairEntry>());
+}
+
+u64 clause_pair_find(address table,u64 kind,u64 first,u64 second) on cpu {
+    ClausePairTable t = unsafe_position<ClausePairTable>(table);
+    if (t.capacity == 0u64) { return 0u64; }
+    u64 mask = t.capacity - 1u64;
+    u64 slot = clause_pair_hash(kind, first, second) & mask;
+    while (true) {
+        ClausePairEntry e = unsafe_position<ClausePairEntry>(clause_pair_slot(t.entries, slot));
+        if (e.kind == 0u64) { return 0u64; }
+        if (e.kind == kind && e.first == first && e.second == second) { return e.value; }
+        slot = (slot + 1u64) & mask;
+    }
+}
+
+void clause_pair_grow(address table) on cpu {
+    ClausePairTable old = unsafe_position<ClausePairTable>(table);
+    u64 new_cap = old.capacity == 0u64 ? 64u64 : old.capacity * 2u64;
+    handle heap = GetProcessHeap();
+    address entries = HeapAlloc(heap, 8, new_cap * size_of<ClausePairEntry>());
+    if (entries == address()) { abort(); }
+    u64 mask = new_cap - 1u64;
+    u64 idx = 0u64;
+    while (idx < old.capacity) {
+        ClausePairEntry e = unsafe_position<ClausePairEntry>(clause_pair_slot(old.entries, idx));
+        if (e.kind != 0u64) {
+            u64 slot = clause_pair_hash(e.kind, e.first, e.second) & mask;
+            while (unsafe_position<ClausePairEntry>(clause_pair_slot(entries, slot)).kind != 0u64) {
+                slot = (slot + 1u64) & mask;
+            }
+            unsafe_position<ClausePairEntry>(clause_pair_slot(entries, slot)) = e;
+        }
+        idx += 1u64;
+    }
+    if (old.entries != address()) { HeapFree(heap, 0, old.entries); }
+    unsafe_position<ClausePairTable>(table).entries = entries;
+    unsafe_position<ClausePairTable>(table).capacity = new_cap;
+}
+
+void clause_pair_bind(address table,u64 kind,u64 first,u64 second,u64 value) on cpu {
+    ClausePairTable t = unsafe_position<ClausePairTable>(table);
+    if (t.capacity == 0u64 || (t.count + 1u64) * 10u64 >= t.capacity * 7u64) {
+        clause_pair_grow(table);
+        t = unsafe_position<ClausePairTable>(table);
+    }
+    u64 mask = t.capacity - 1u64;
+    u64 slot = clause_pair_hash(kind, first, second) & mask;
+    while (true) {
+        address p = clause_pair_slot(t.entries, slot);
+        ClausePairEntry e = unsafe_position<ClausePairEntry>(p);
+        if (e.kind == 0u64) {
+            unsafe_position<ClausePairEntry>(p) = ClausePairEntry(kind, first, second, value);
+            unsafe_position<ClausePairTable>(table).count = t.count + 1u64;
+            return;
+        }
+        if (e.kind == kind && e.first == first && e.second == second) {
+            unsafe_position<ClausePairEntry>(p).value = value;
+            return;
+        }
+        slot = (slot + 1u64) & mask;
+    }
+}
+
 address required_root_row(address records,u64 zero_based) on cpu {
     return unsafe_address(address_bits(records) + zero_based * size_of<RequiredCacheRoot>());
 }
 
-address required_cache_root(address cache,address source,bool insert) on cpu {
+u64 required_cache_alloc_root(address cache,address pointers,address source) on cpu {
     OrderedTree state = unsafe_position<OrderedTree>(cache);
-    u64 key = address_bits(source);
-    if (state.root == 0u64) {
-        if (!insert) { return address(); }
-        address h = HeapAlloc(GetProcessHeap(), 8, size_of<HashTable>());
-        if (h == address()) { abort(); }
-        state.root = address_bits(h);
-        unsafe_position<OrderedTree>(cache).root = state.root;
-    }
-    address hash_owner = unsafe_address(state.root);
-    u64 existing = hash_table_find(hash_owner, key);
-    if (existing != 0u64) { return required_root_row(state.records, existing - 1u64); }
-    if (!insert) { return address(); }
-
     if (state.count == state.capacity) {
         u64 new_cap = state.capacity == 0u64 ? 16u64 : state.capacity * 2u64;
         handle heap = GetProcessHeap();
@@ -429,9 +511,151 @@ address required_cache_root(address cache,address source,bool insert) on cpu {
     clause_retain_identity(source);
     unsafe_position<RequiredCacheRoot>(root) = RequiredCacheRoot(source, 0u64, empty_required_result(),
         OrderedTree(address(), 0u64, 0u64, 0u64));
-    unsafe_position<OrderedTree>(cache).count = state.count + 1u64;
-    hash_table_bind(hash_owner, key, state.count + 1u64);
-    return root;
+    u64 id = state.count + 1u64;
+    unsafe_position<OrderedTree>(cache).count = id;
+    hash_table_bind(pointers, address_bits(source), id);
+    return id;
+}
+
+address resolve_frame_slot(address frames,u64 index) on cpu {
+    return unsafe_address(address_bits(frames) + index * size_of<ClauseResolveFrame>());
+}
+
+u64 required_cache_resolve_deep(address cache,address tables,address source,bool insert) on cpu {
+    address pointers = address_of(unsafe_position<RequiredCacheTables>(tables).pointers);
+    address pairs = address_of(unsafe_position<RequiredCacheTables>(tables).pairs);
+    handle heap = GetProcessHeap();
+    u64 cap = 32u64;
+    address stack = HeapAlloc(heap, 0, cap * size_of<ClauseResolveFrame>());
+    if (stack == address()) { abort(); }
+    HashTable local_seen = HashTable(address(), 0u64, 0u64);
+    address seen = address_of(local_seen);
+    unsafe_position<ClauseResolveFrame>(resolve_frame_slot(stack, 0u64)) = ClauseResolveFrame(source, 0u64, 0, 0);
+    u64 depth = 1u64;
+    u64 result = 0u64;
+    while (depth != 0u64) {
+        address top = resolve_frame_slot(stack, depth - 1u64);
+        ClauseResolveFrame f = unsafe_position<ClauseResolveFrame>(top);
+        if (f.stage == 0) {
+            u64 key = address_bits(f.node);
+            u64 id = hash_table_find(pointers, key);
+            if (id == 0u64 && local_seen.capacity != 0u64) { id = hash_table_find(seen, key); }
+            if (id != 0u64) {
+                result = id;
+                depth -= 1u64;
+                continue;
+            }
+            StoredClause hdr = clause_header(f.node);
+            if (hdr.kind != StoredClauseKind::Both && hdr.kind != StoredClauseKind::Either) {
+                if (!insert) { result = 0u64; break; }
+                result = required_cache_alloc_root(cache, pointers, f.node);
+                depth -= 1u64;
+                continue;
+            }
+            unsafe_position<ClauseResolveFrame>(top).stage = 1;
+            ClausePair children = clause_edges(f.node);
+            if (depth == cap) {
+                cap *= 2u64;
+                stack = HeapReAlloc(heap, 0, stack, cap * size_of<ClauseResolveFrame>());
+                if (stack == address()) { abort(); }
+            }
+            unsafe_position<ClauseResolveFrame>(resolve_frame_slot(stack, depth)) = ClauseResolveFrame(children.first, 0u64, 0, 0);
+            depth += 1u64;
+        } else if (f.stage == 1) {
+            if (result == 0u64) { break; }
+            unsafe_position<ClauseResolveFrame>(top).left_id = result;
+            unsafe_position<ClauseResolveFrame>(top).stage = 2;
+            ClausePair children = clause_edges(f.node);
+            if (depth == cap) {
+                cap *= 2u64;
+                stack = HeapReAlloc(heap, 0, stack, cap * size_of<ClauseResolveFrame>());
+                if (stack == address()) { abort(); }
+            }
+            unsafe_position<ClauseResolveFrame>(resolve_frame_slot(stack, depth)) = ClauseResolveFrame(children.second, 0u64, 0, 0);
+            depth += 1u64;
+        } else {
+            if (result == 0u64) { break; }
+            u64 id_a = f.left_id;
+            u64 id_b = result;
+            u64 resolved = id_a;
+            if (id_a != id_b) {
+                u64 lo = id_a < id_b ? id_a : id_b;
+                u64 hi = id_a < id_b ? id_b : id_a;
+                u64 kind = u64(u32(clause_header(f.node).kind));
+                resolved = clause_pair_find(pairs, kind, lo, hi);
+                if (resolved == 0u64) {
+                    if (!insert) { result = 0u64; break; }
+                    resolved = required_cache_alloc_root(cache, pointers, f.node);
+                    clause_pair_bind(pairs, kind, lo, hi, resolved);
+                } else if (f.node != source) {
+                    clause_retain_identity(f.node);
+                    address aslot = traversal_append(unsafe_position<RequiredCacheTables>(tables).aliases, size_of<address>());
+                    unsafe_position<address>(aslot) = f.node;
+                    hash_table_bind(pointers, address_bits(f.node), resolved);
+                } else {
+                    hash_table_bind(seen, address_bits(f.node), resolved);
+                }
+            } else if (f.node != source) {
+                clause_retain_identity(f.node);
+                address aslot = traversal_append(unsafe_position<RequiredCacheTables>(tables).aliases, size_of<address>());
+                unsafe_position<address>(aslot) = f.node;
+                hash_table_bind(pointers, address_bits(f.node), resolved);
+            } else {
+                hash_table_bind(seen, address_bits(f.node), resolved);
+            }
+            result = resolved;
+            depth -= 1u64;
+        }
+    }
+    hash_table_drop(seen);
+    HeapFree(heap, 0, stack);
+    return result;
+}
+
+address required_cache_root(address cache,address source,bool insert) on cpu {
+    OrderedTree state = unsafe_position<OrderedTree>(cache);
+    if (state.root == 0u64) {
+        if (!insert) { return address(); }
+        address t = HeapAlloc(GetProcessHeap(), 8, size_of<RequiredCacheTables>());
+        if (t == address()) { abort(); }
+        state.root = address_bits(t);
+        unsafe_position<OrderedTree>(cache).root = state.root;
+    }
+    address tables = unsafe_address(state.root);
+    address pointers = address_of(unsafe_position<RequiredCacheTables>(tables).pointers);
+    u64 existing = hash_table_find(pointers, address_bits(source));
+    if (existing != 0u64) { return required_root_row(state.records, existing - 1u64); }
+
+    StoredClause hdr = clause_header(source);
+    if (hdr.kind != StoredClauseKind::Both && hdr.kind != StoredClauseKind::Either) {
+        if (!insert) { return address(); }
+        u64 id = required_cache_alloc_root(cache, pointers, source);
+        return required_root_row(unsafe_position<OrderedTree>(cache).records, id - 1u64);
+    }
+
+    // Fast path for 1-level Both/Either over already-registered children (zero heap allocation).
+    ClausePair children = clause_edges(source);
+    u64 id_a = hash_table_find(pointers, address_bits(children.first));
+    u64 id_b = hash_table_find(pointers, address_bits(children.second));
+    u64 resolved = 0u64;
+    if (id_a != 0u64 && id_b != 0u64) {
+        if (id_a == id_b) {
+            resolved = id_a;
+        } else {
+            u64 lo = id_a < id_b ? id_a : id_b;
+            u64 hi = id_a < id_b ? id_b : id_a;
+            address pairs = address_of(unsafe_position<RequiredCacheTables>(tables).pairs);
+            resolved = clause_pair_find(pairs, u64(u32(hdr.kind)), lo, hi);
+            if (resolved == 0u64 && insert) {
+                resolved = required_cache_alloc_root(cache, pointers, source);
+                clause_pair_bind(pairs, u64(u32(hdr.kind)), lo, hi, resolved);
+            }
+        }
+    } else {
+        resolved = required_cache_resolve_deep(cache, tables, source, insert);
+    }
+    if (resolved == 0u64) { return address(); }
+    return required_root_row(unsafe_position<OrderedTree>(cache).records, resolved - 1u64);
 }
 
 extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,address environment,address output) on cpu {
@@ -522,9 +746,18 @@ extern "C" void required_cache_clear(address cache) on cpu {
     handle heap = GetProcessHeap();
     if (state.records != address()) { HeapFree(heap, 0, state.records); }
     if (state.root != 0u64) {
-        address hash_owner = unsafe_address(state.root);
-        hash_table_drop(hash_owner);
-        HeapFree(heap, 0, hash_owner);
+        address tables = unsafe_address(state.root);
+        TraversalStack aliases = unsafe_position<RequiredCacheTables>(tables).aliases;
+        u64 ai = 0u64;
+        while (ai < aliases.length) {
+            clause_release_identity(unsafe_position<address>(stack_slot(aliases.records, ai, size_of<address>())));
+            ai += 1u64;
+        }
+        traversal_stack_drop(unsafe_position<RequiredCacheTables>(tables).aliases);
+        hash_table_drop(address_of(unsafe_position<RequiredCacheTables>(tables).pointers));
+        address pair_entries = unsafe_position<RequiredCacheTables>(tables).pairs.entries;
+        if (pair_entries != address()) { HeapFree(heap, 0, pair_entries); }
+        HeapFree(heap, 0, tables);
     }
     unsafe_position<OrderedTree>(cache) = OrderedTree(address(), 0u64, 0u64, 0u64);
 }

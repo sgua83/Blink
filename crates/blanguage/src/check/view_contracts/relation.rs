@@ -466,15 +466,15 @@ struct PublicRelationValues<'a> {
     function: &'a Function,
     exposed: &'a BTreeMap<Origin, Borrow>,
     guards: &'a bounds::PublicGuards<'a>,
-    relation: Option<&'a bounds::RelationGuards>,
+    relation: Option<&'a bounds::RelationGuards<'static>>,
     parameters: &'a BTreeMap<ValueIdentity, bounds::Proof>,
 }
 
 #[derive(Clone, Copy)]
 enum RelationValues<'a> {
     Unchanged,
-    Arguments(&'a BTreeMap<ValueIdentity, bounds::Proof>),
-    Substitution(&'a BTreeMap<ValueIdentity, bounds::Proof>),
+    Arguments(&'a bounds::RelationGuards<'a>),
+    Substitution(&'a bounds::RelationGuards<'a>),
     Outputs(&'a bounds::OutputBindings),
     Public(&'a PublicRelationValues<'a>),
 }
@@ -490,8 +490,8 @@ impl RelationValues<'_> {
     fn seed(self, seed: &Borrow) -> Borrow {
         match self {
             Self::Unchanged => seed.clone(),
-            Self::Arguments(values) => seed.at_call(values),
-            Self::Substitution(values) => seed.substitute_values(values),
+            Self::Arguments(guards) => seed.at_call(&guards.bindings),
+            Self::Substitution(guards) => seed.substitute_values(&guards.bindings),
             Self::Outputs(values) => seed.output_bound(values),
             Self::Public(public) => canonical_with_guards(
                 seed.clone(), public.function, None, public.exposed, public.guards, BorrowProjection::Input,
@@ -502,8 +502,8 @@ impl RelationValues<'_> {
     fn guard(self, guard: &RelationPath) -> RelationPath {
         match self {
             Self::Unchanged => guard.clone(),
-            Self::Arguments(values) => RelationPath::Guard(guard.project(values)),
-            Self::Substitution(values) => RelationPath::Cases(guard.condition().substitute_values(values)),
+            Self::Arguments(guards) => RelationPath::Guard(guards.edge(guard)),
+            Self::Substitution(guards) => RelationPath::Cases(guards.substitute_condition(&guard.condition())),
             Self::Outputs(values) => RelationPath::Guard(guard.path().output_bound(values)),
             Self::Public(public) => RelationPath::Guard(match public.relation {
                 Some(scope) => scope.edge(guard),
@@ -515,17 +515,20 @@ impl RelationValues<'_> {
     fn condition(self, condition: &bounds::Condition) -> bounds::Condition {
         match self {
             Self::Unchanged => condition.clone(),
-            Self::Arguments(values) => condition.at_call(values),
-            Self::Substitution(values) => condition.substitute_values(values),
+            Self::Arguments(guards) => guards.condition(condition),
+            Self::Substitution(guards) => guards.substitute_condition(condition),
             Self::Outputs(values) => condition.output_bound(values),
-            Self::Public(public) => condition.at_call(public.parameters),
+            Self::Public(public) => match public.relation {
+                Some(scope) => scope.condition(condition),
+                None => condition.at_call(public.parameters),
+            },
         }
     }
 
     fn operation(self, op: &Op) -> Op {
         match (self, op) {
-            (Self::Arguments(values), Op::Position(origin)) => Op::Position(origin.bound_at_call(values)),
-            (Self::Substitution(values), Op::Position(origin)) => Op::Position(origin.substitute_values(values)),
+            (Self::Arguments(guards), Op::Position(origin)) => Op::Position(origin.bound_at_call(&guards.bindings)),
+            (Self::Substitution(guards), Op::Position(origin)) => Op::Position(origin.substitute_values(&guards.bindings)),
             (Self::Outputs(values), Op::Position(origin)) => Op::Position(origin.bind_outputs(values)),
             (Self::Public(public), Op::Position(origin)) => {
                 Op::Position(canonical_address(origin, public.function, public.exposed, public.guards))
@@ -533,8 +536,8 @@ impl RelationValues<'_> {
             (Self::Public(_), Op::Read { word, frame, .. }) => {
                 Op::Read { word: *word, epoch: Epoch::Input, frame: *frame }
             }
-            (Self::Arguments(values), _) => Self::selectors(op, |index| Origin::index_at_call(index, values)),
-            (Self::Substitution(values), _) => Self::selectors(op, |index| Origin::index_substitute(index, values)),
+            (Self::Arguments(guards), _) => Self::selectors(op, |index| Origin::index_at_call(index, &guards.bindings)),
+            (Self::Substitution(guards), _) => Self::selectors(op, |index| Origin::index_substitute(index, &guards.bindings)),
             _ => op.clone(),
         }
     }
@@ -616,7 +619,7 @@ struct RelationBuild(Slot);
 
 impl Drop for RelationBuild {
     fn drop(&mut self) {
-        unsafe { drop_relation_build(self.0, Builder::expand_key) };
+        unsafe { drop_relation_build(self.0, Builder::expand_key, drop_cached::<bounds::Condition>, drop_cached::<Borrow>) };
     }
 }
 
@@ -642,16 +645,23 @@ type ExpandKey = unsafe extern "C" fn(Slot, usize, Slot);
 
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::create_relation_build"]
-    fn create_relation_build() -> Slot;
+    fn create_relation_build(write_cache: Slot, normalizer_bytes: usize) -> Slot;
     #[link_name = "bootstrap.relation_order::drop_relation_build"]
-    fn drop_relation_build(state: Slot, expand: ExpandKey);
+    fn drop_relation_build(
+        state: Slot, expand: ExpandKey,
+        drop_condition: unsafe extern "C" fn(Slot), drop_borrow: unsafe extern "C" fn(Slot),
+    );
+    #[link_name = "bootstrap.relation_order::relation_build_write_cache"]
+    fn relation_build_write_cache(state: Slot) -> Slot;
+    #[link_name = "bootstrap.relation_order::relation_build_normalizer"]
+    fn relation_build_normalizer(state: Slot) -> Slot;
     #[link_name = "bootstrap.relation_order::push_relation_scope"]
     fn push_relation_scope(list: Slot, scope: usize);
     #[link_name = "bootstrap.relation_order::enqueue_relation_key"]
     fn enqueue_relation_key(state: Slot, id: usize, key: Slot, context: Slot, expand: ExpandKey);
     #[link_name = "bootstrap.relation_order::build_read_frame"]
     fn build_read_frame(
-        state: Slot, builder: Slot, function: Borrowed, normalizer: Slot,
+        state: Slot, builder: Slot, function: Borrowed,
         memory: usize, host: ReadFrameHost,
     ) -> ReadFrameResult;
     #[link_name = "bootstrap.relation_order::finish_read_frame"]
@@ -1286,17 +1296,16 @@ impl Builder<'_> {
         let bind = |value: Borrow| {
             if names.is_empty() { value } else { value.output_bound(names) }
         };
-        if let Some((_, call)) = self.function.call_at_memory(memory, false) {
-            for access in &self.known[&call.function].interface.access {
+        if let Some((call_index, call)) = self.function.call_at_memory(memory, false) {
+            let cache = unsafe { relation_build_write_cache(self.build.0) };
+            for (index, access) in self.known[&call.function].interface.access.iter().enumerate() {
                 if let Access::Stored { borrows, word, value, when } = access {
-                    let target = self.borrow(&bind(call_content_sources(borrows, call, &call.arguments)
-                        .at_call(&call.arguments)), &Epoch::Input);
-                    let value = self.borrow(&bind(call_content_sources(value, call, &call.arguments)
-                        .at_call(&call.arguments)), &Epoch::Input);
+                    let target = self.borrow(&bind(CallWritePaths::borrow_raw(cache, call_index, index, 1, borrows, call)), &Epoch::Input);
+                    let value = self.borrow(&bind(CallWritePaths::borrow_raw(cache, call_index, index, 2, value, call)), &Epoch::Input);
                     writes.push(Write {
                         target,
                         fields: Some(vec![(*word, value)]),
-                        when: when.at_call(&call.arguments).output_bound(names),
+                        when: CallWritePaths::write_when_raw(cache, call_index, index, when, call).output_bound(names),
                     });
                 }
             }
@@ -1391,7 +1400,6 @@ impl Builder<'_> {
     fn read_frame(&mut self, epoch: &mut Epoch) -> (Option<usize>, bool) {
         let Epoch::Local { memory, snapshots, captures } = epoch else { return (None, false); };
         let memory = *memory;
-        let mut normal = bounds::Normalizer::new();
         let host = ReadFrameHost {
             emit_frame: Self::emit_frame,
             frame_parent: Self::frame_parent,
@@ -1403,12 +1411,10 @@ impl Builder<'_> {
         let state = self.build.0;
         let function = self.function;
         let result = unsafe {
-            build_read_frame(
-                state, ptr::from_mut(self).cast(), ptr::from_ref(function).cast(),
-                ptr::from_mut(&mut normal).cast(), memory, host,
-            )
+            build_read_frame(state, ptr::from_mut(self).cast(), ptr::from_ref(function).cast(), memory, host)
         };
         if result.fresh != 0 && let Some(observe) = &self.known.observe {
+            let normal = unsafe { &*relation_build_normalizer(state).cast::<bounds::Normalizer>() };
             observe(self.state.name, crate::compiler::BorrowSolveStorage::ReadFrame {
                 memory, tables: normal.storage(),
             });
@@ -1473,9 +1479,10 @@ impl Builder<'_> {
             },
             Key::Read(read)=>{
                 let epoch=match &read{ContentRead::Snapshot{memory,..}|ContentRead::Returned{memory}=>Epoch::local(*memory,None),_=>Epoch::Input};
-                let mut evaluation=BorrowEvaluation{function:builder.function,state:builder.state,known:builder.known,expand_loops:false,deferred_reads:true,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};let value=evaluation.content_read(&read,LoopSources::Deferred);builder.fill(id,&value,&epoch);
+                let stored_paths=CallWritePaths::from_retained(unsafe{relation_build_write_cache(builder.build.0)});
+                let mut evaluation=BorrowEvaluation{function:builder.function,state:builder.state,known:builder.known,expand_loops:false,deferred_reads:true,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths};let value=evaluation.content_read(&read,LoopSources::Deferred);builder.fill(id,&value,&epoch);
             },
-            Key::Call(result)=>{let call=&builder.function.calls[result.call];let value=builder.known[&call.function].interface.outputs.get(&result.output).map(|output|call_content_sources(output,call,&call.arguments).at_call(&call.arguments)).unwrap_or_else(||Borrow::source(Origin::Unresolved));builder.fill(id,&value,&Epoch::local(call.memory,call.snapshots.clone()));},
+            Key::Call(result)=>{let call=&builder.function.calls[result.call];let cache=unsafe{relation_build_write_cache(builder.build.0)};let value=builder.known[&call.function].interface.outputs.iter().enumerate().find(|(_, (k, _))| **k == result.output).map(|(oi,(_,output))|CallWritePaths::borrow_raw(cache,result.call,oi,4,output,call)).unwrap_or_else(||Borrow::source(Origin::Unresolved));builder.fill(id,&value,&Epoch::local(call.memory,call.snapshots.clone()));},
         }
     }
 
@@ -1730,7 +1737,8 @@ impl SelfCallInputs<'_, '_> {
 }
 
 impl Graph {
-    fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),build:RelationBuild(unsafe{create_relation_build()}),graph:Self::default(),parameters:BTreeMap::new()}}
+    fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Self::builder_with_cache(function,state,known,ptr::null_mut())}
+    fn builder_with_cache<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States,write_cache:Slot)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),build:RelationBuild(unsafe{create_relation_build(write_cache,size_of::<bounds::Normalizer>())}),graph:Self::default(),parameters:BTreeMap::new()}}
     pub(super) fn recursive_inputs(
         name: &str, function: &Function, state: LoopScope<'_>, known: &States,
     ) -> Option<SelfRecursiveInputs> {
@@ -1844,20 +1852,20 @@ impl Graph {
     pub(super) fn input_root(&self, input: LoopInput) -> usize {
         self.inputs[&input]
     }
-    pub(super) fn bind(&self,root:usize,function:&Function,state:LoopScope<'_>,known:&States)->(Arc<Self>,usize){let mut b=Self::builder(function,state,known);let root=b.import(self,root,None,&Epoch::Input);(Arc::new(b.graph),root)}
-    pub(super) fn loop_content(read: &ContentRead, function: &Function, state: LoopScope<'_>, known: &States)
+    pub(super) fn bind(&self,root:usize,function:&Function,state:LoopScope<'_>,known:&States,write_cache:Slot)->(Arc<Self>,usize){let mut b=Self::builder_with_cache(function,state,known,write_cache);let root=b.import(self,root,None,&Epoch::Input);(Arc::new(b.graph),root)}
+    pub(super) fn loop_content(read: &ContentRead, function: &Function, state: LoopScope<'_>, known: &States, write_cache: Slot)
         -> (Arc<Self>, usize)
     {
-        let mut builder = Self::builder(function, state, known);
+        let mut builder = Self::builder_with_cache(function, state, known, write_cache);
         let root = builder.key(Key::Read(read.clone()));
         (Arc::new(builder.graph), root)
     }
 
     pub(super) fn bind_incoming(
         &self, root: usize, memory: usize, snapshots: Option<Arc<[ValueSnapshot]>>,
-        function: &Function, state: LoopScope<'_>, known: &States,
+        function: &Function, state: LoopScope<'_>, known: &States, write_cache: Slot,
     ) -> (Arc<Self>, usize) {
-        let mut builder = Self::builder(function, state, known);
+        let mut builder = Self::builder_with_cache(function, state, known, write_cache);
         let mut epoch = Epoch::local(memory, snapshots);
         let (prefix, _) = builder.read_frame(&mut epoch);
         let root = builder.import(self, root, prefix, &epoch);
@@ -1974,11 +1982,13 @@ impl Graph {
         self.reachable(root).nodes().iter().map(|&id| &self.nodes[id].seeds).collect()
     }
     pub(in crate::check) fn at_call(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> (Self, usize) {
-        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Arguments(values))
+        let guards = bounds::RelationGuards::borrowed(values);
+        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Arguments(&guards))
     }
 
     pub(in crate::check) fn substitute_values(&self, root: usize, values: &BTreeMap<ValueIdentity, bounds::Proof>) -> (Self, usize) {
-        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Substitution(values))
+        let guards = bounds::RelationGuards::borrowed(values);
+        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Substitution(&guards))
     }
 
     pub(in crate::check) fn output_bound(&self, root: usize, values: &bounds::OutputBindings) -> (Self, usize) {

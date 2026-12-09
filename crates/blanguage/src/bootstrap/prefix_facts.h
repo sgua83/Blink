@@ -5,7 +5,7 @@ import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.call_arguments;
 import bootstrap.borrow_storage;
-import bootstrap.branch_refinement;
+import bootstrap.sparse_proof_columns;
 import bootstrap.common_facts;
 import bootstrap.proof_origins;
 import bootstrap.proof_columns;
