@@ -217,8 +217,18 @@ c	s	call_projection	bootstrap/call_projection.b	native_rows;clause_storage;proof
 c	s	relation_order	bootstrap/relation_order.b	compiled_relation;clause_storage;ordered_tree;contract_codec;call_projection	
 c	s	view_call_topology	bootstrap/view_call_topology.b		
 c	s	return_scope	bootstrap/return_scope.b		
-c	s	source_writes	bootstrap/source_writes.b	ordered_tree;integer_ranges;ownership_projection;clause_storage;signatures;fact_key;proof_facts	
-c	s	operator_types	bootstrap/operator_types.b		
+c	s	source_writes_core	bootstrap/source_writes_core.b	native_rows;ordered_tree;clause_storage;signatures;names	
+c	s	source_writes_loop	bootstrap/source_writes_loop.b	source_writes_core;native_rows;ordered_tree;integer_ranges;ownership_projection;clause_storage;signatures;fact_key;proof_facts;names	
+c	s	source_writes_walk	bootstrap/source_writes_walk.b	source_writes_core;ordered_tree;ownership_projection;clause_storage;signatures;names	
+c	s	source_writes_calls	bootstrap/source_writes_calls.b	source_writes_core;signatures;names;builtin_type	
+c	s	source_writes_numeric	bootstrap/source_writes_numeric.b	source_writes_core;ordered_tree;integer_ranges;clause_storage;signatures;names;fact_key;proof_facts;builtin_type	
+c	s	source_writes	bootstrap/source_writes.b	ordered_tree;integer_ranges;ownership_projection;signatures;names;source_writes_core;source_writes_loop;source_writes_walk;source_writes_calls;source_writes_numeric	
+c	s	operator_types_core	bootstrap/operator_types_core.b	ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
+c	s	operator_types_dataset	bootstrap/operator_types_dataset.b	operator_types_core;ir_dataflow;shared_ir_dataflow;builtin_type;shared_type_layout	
+c	s	operator_types_matrix	bootstrap/operator_types_matrix.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
+c	s	operator_types_builtins	bootstrap/operator_types_builtins.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
+c	s	operator_types_values	bootstrap/operator_types_values.b	operator_types_core;ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
+c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;scalar_fold;operator_types_core;operator_types_dataset;operator_types_matrix;operator_types_builtins;operator_types_values	
 c	s	contract_condition	bootstrap/contract_condition.b	scalar_values	
 c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
 c	s	ownership_presence	bootstrap/ownership_presence.b	ownership_position;fact_key;clause_storage;proof_facts;ordered_tree	

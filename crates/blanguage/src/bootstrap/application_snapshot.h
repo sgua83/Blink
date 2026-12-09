@@ -2,6 +2,8 @@ module bootstrap.application_snapshot;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.source_writes;
+import bootstrap.source_writes_loop;
+import bootstrap.source_writes_core;
 
 enum SnapshotTruth:u32 { Unknown=0; Yes=1; No=2; };
 struct SnapshotSource { address context; usize blocks; usize instructions; Span registers; };

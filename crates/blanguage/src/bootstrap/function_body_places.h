@@ -2,6 +2,7 @@ module bootstrap.function_body_places;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.operator_types;
+import bootstrap.operator_types_core;
 import bootstrap.function_body_types;
 
 enum SourceValueNeed:u32 {BadFunction=0;BadCooperate=1;StaticU32=2;Bool=3;Number=4;Name=5;Specialized=6;Member=7;Index=8;Select=9;Target=10;ConstructType=11;Construct=12;Returned=13;FinishReturned=14;Negative=15;Operand=16;Unary=17;Left=18;Right=19;Binary=20;Condition=21;RequireCondition=22;ShortCircuit=23;Empty=24;};

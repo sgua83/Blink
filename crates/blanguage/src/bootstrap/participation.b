@@ -6,6 +6,7 @@ import bootstrap.signatures;
 import bootstrap.names;
 import bootstrap.declarations;
 import bootstrap.operator_types;
+import bootstrap.operator_types_builtins;
 
 struct BodyState { u32 domain; u32 local; u32 host; u32 target; u32 requirement; };
 struct BodyPlan { BodyState state; Slice body; };

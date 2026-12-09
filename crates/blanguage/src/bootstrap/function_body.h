@@ -2,6 +2,8 @@ module bootstrap.function_body;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.operator_types;
+import bootstrap.operator_types_builtins;
+import bootstrap.operator_types_core;
 import bootstrap.function_body_types;
 import bootstrap.function_body_loops;
 import bootstrap.function_body_lifecycle;

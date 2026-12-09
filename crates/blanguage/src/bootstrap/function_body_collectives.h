@@ -2,6 +2,7 @@ module bootstrap.function_body_collectives;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.operator_types;
+import bootstrap.operator_types_builtins;
 import bootstrap.function_body_types;
 
 enum ValueKernelError:u32 {Valid=0;Missing=1;Reference=2;};

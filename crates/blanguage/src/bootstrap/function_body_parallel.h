@@ -2,6 +2,7 @@ module bootstrap.function_body_parallel;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.operator_types;
+import bootstrap.operator_types_builtins;
 import bootstrap.function_body_types;
 
 enum StageRootQuery:u32 { Binding=0; Scope=1; Constant=2; };

@@ -2,6 +2,7 @@ module bootstrap.function_body_tiles;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.operator_types;
+import bootstrap.operator_types_builtins;
 import bootstrap.function_body_types;
 
 struct TileCursor {u64 index;u32 phase;};
