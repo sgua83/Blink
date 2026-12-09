@@ -1,5 +1,6 @@
 module bootstrap.ownership_path;
 import bootstrap.type_layout;
+import bootstrap.ownership_position;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
@@ -63,87 +64,100 @@ extern "C" void select_residency_input(ResidencyInputPath path, address output,
     }
 }
 
-extern "C" Cursor start() on cpu {return Cursor(0,0u64);}
+// The native Ownership value starts with its shared C u32 discriminant.
+extern "C" u32 ownership_kind(address value) on cpu {return unsafe_position<u32>(value);}
+
 extern "C" u32 ownership(u32 kind,u32 truth) on cpu {
- if(kind==3&&truth!=2){return truth!=0 ? 1 : 0;}return kind;
+    if(kind==3 && truth!=2){return truth!=0 ? 1 : 0;}
+    return kind;
 }
+
 extern "C" u32 possible(u32 truth) on cpu {return truth!=0 ? 1 : 0;}
-extern "C" ResidencyStep residency_step(Cursor state,ResidencyFacts f) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return ResidencyStep(c,ResidencyNeed::Inspect);}
- if(c.phase==1){
-  if(f.selected!=0){c.phase=2;return ResidencyStep(c,ResidencyNeed::Query);}
-  c.phase=8;return ResidencyStep(c,ResidencyNeed::Copy);
- }
- if(c.phase==2){
-  if(f.truth==1){c.phase=8;return ResidencyStep(c,ResidencyNeed::Yes);}
-  if(f.truth==0){c.phase=8;return ResidencyStep(c,ResidencyNeed::No);}
-  c.phase=3;return ResidencyStep(c,ResidencyNeed::Left);
- }
- if(c.phase==3){c.phase=4;return ResidencyStep(c,ResidencyNeed::Right);}
- if(c.phase==4){c.phase=8;return ResidencyStep(c,ResidencyNeed::Conditional);}
- return ResidencyStep(c,ResidencyNeed::Complete);
+
+extern "C" void resolve_path_residency(address context,address value,address output,PathResidencyHost host) on cpu
+    requires nonzero(host.branch) requires nonzero(host.truth)
+    requires nonzero(host.copy) requires nonzero(host.join) {
+    address node=value;
+    while(true){
+        let branch=host.branch(node);
+        if(branch.condition==address()){
+            host.copy(node,output);
+            return;
+        }
+        let result=host.truth(context,branch.condition);
+        if(result==2){
+            resolve_path_residency(context,branch.yes,output,host);
+            host.join(context,output,branch);
+            return;
+        }
+        node=result==1 ? branch.yes : branch.no;
+    }
 }
-extern "C" ModelStep model_step(Cursor state,ModelFacts f) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return ModelStep(c,ModelNeed::Inspect);}
- if(c.phase==1){
-  if(f.kind==2){c.phase=2;return ModelStep(c,ModelNeed::Ownership);}
-  if(f.kind==3){c.phase=10;return ModelStep(c,ModelNeed::Ownership);}
-  return ModelStep(c,ModelNeed::Complete);
- }
- if(c.phase==2){c.phase=3;return ModelStep(c,ModelNeed::Residency);}
- if(c.phase==3){
-  c.phase=8;return ModelStep(c,f.initialization!=0 ? ModelNeed::Initialization : ModelNeed::Complete);
- }
- if(c.phase==10){c.phase=11;c.index=0u64;}
- if(c.phase==12&&f.present!=0){c.phase=13;return ModelStep(c,ModelNeed::Recurse);}
- if(c.phase==12||c.phase==13){c.index+=1u64;c.phase=11;}
- if(c.phase==11&&c.index<f.count){c.phase=12;return ModelStep(c,ModelNeed::Child);}
- return ModelStep(c,ModelNeed::Complete);
+
+extern "C" void resolve_path_model(address context,address value,PathModelHost host) on cpu
+    requires nonzero(host.refine) requires nonzero(host.child) {
+    let children=host.refine(context,value);
+    usize index=0u64;
+    while(index<children){
+        let child=host.child(value,index);
+        if(child!=address()){resolve_path_model(context,child,host);}
+        index+=1u64;
+    }
 }
-extern "C" MetadataStep metadata_step(Cursor state,MetadataFacts f) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return MetadataStep(c,MetadataNeed::Inspect);}
- if(c.phase==1){
-  if(f.kind==2||(f.kind==3&&f.presence!=0)){
-   if(f.forget==0){c.phase=2;return MetadataStep(c,f.resolved!=0 ? MetadataNeed::ResolvedAvailability : MetadataNeed::Availability);}
-   c.phase=3;
-  }else if(f.kind==3){
-   c.phase=10;c.index=0u64;
-  }else{return MetadataStep(c,MetadataNeed::Complete);}
- }
- if(c.phase==2){
-  if(f.available==0){return MetadataStep(c,MetadataNeed::Complete);}
-  c.phase=3;
- }
- if(c.phase==3){
-  if(f.place!=0){c.phase=8;return MetadataStep(c,f.forget!=0 ? MetadataNeed::Forget : MetadataNeed::Initialize);}
-  return MetadataStep(c,MetadataNeed::Complete);
- }
- if(c.phase==11&&f.owns!=0){
-  if(f.place!=0){c.phase=12;return MetadataStep(c,MetadataNeed::Project);}
-  c.phase=13;return MetadataStep(c,MetadataNeed::Recurse);
- }
- if(c.phase==12){c.phase=13;return MetadataStep(c,MetadataNeed::Recurse);}
- if(c.phase==11||c.phase==13){c.index+=1u64;c.phase=10;}
- if(c.phase==10&&c.index<f.count){c.phase=11;return MetadataStep(c,MetadataNeed::Child);}
- return MetadataStep(c,MetadataNeed::Complete);
+
+u32 metadata_available(address context,address ownership_value,u32 resolved,PathMetadataHost host) on cpu
+    requires nonzero(host.resolved_kind) {
+    let kind=resolved!=0 ? host.resolved_kind(context,ownership_value) : ownership_kind(ownership_value);
+    return kind==1 || kind==2 ? 1 : 0;
 }
-extern "C" IntersectStep intersect_step(Cursor state,IntersectFacts f) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return IntersectStep(c,IntersectNeed::Contains);}
- if(c.phase==1){
-  if(f.hit!=0){return IntersectStep(c,IntersectNeed::Yes);}
-  if(f.indexed==0){return IntersectStep(c,IntersectNeed::No);}
-  c.index=0u64;
- }
- if(c.phase==3){
-  if(f.child!=0){return IntersectStep(c,IntersectNeed::Yes);}
-  c.index+=1u64;
- }
- if(c.index>=f.count){return IntersectStep(c,IntersectNeed::No);}
- c.phase=3;return IntersectStep(c,IntersectNeed::Child);
+
+extern "C" void update_path_metadata(address context,PathMetadata value,address declared,address inherited,
+    u32 is_field,u32 forget,u32 resolved,PathMetadataHost host) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.field) requires nonzero(host.child) requires nonzero(host.resolved_kind) requires nonzero(host.apply) requires nonzero(host.project) {
+    if(value.kind==PathModelKind::Other){return;}
+    address place=value.place;
+    if(value.kind==PathModelKind::Dataset){
+        if(inherited!=address()){place=inherited;}
+        if(forget==0 && metadata_available(context,value.ownership,resolved,host)==0){return;}
+        if(place!=address()){host.apply(context,place,forget);}
+        return;
+    }
+    if(is_field!=0){place=inherited;}
+    let ty=declared!=address() ? declared : value.ty;
+    let shape=host.types.inspect(ty);
+    if(shape.variants!=0u64 || shape.cleanup!=0 || shape.task!=0){
+        if(forget==0 && metadata_available(context,value.ownership,resolved,host)==0){return;}
+        if(place!=address()){host.apply(context,place,forget);}
+        return;
+    }
+    let fields=shape.array!=0 ? u64(shape.count) : shape.fields;
+    usize index=0u64;
+    while(index<fields){
+        let field=host.field(ty,index);
+        if(contains(field.ty,Property::Resources,host.types)!=0){
+            let child=host.child(value.node,index);
+            if(place==address()){
+                update_path_metadata(context,child,field.ty,address(),1,forget,resolved,host);
+            }else{
+                host.project(context,ty,place,field,child,forget,resolved);
+            }
+        }
+        index+=1u64;
+    }
+}
+
+extern "C" u32 path_overlaps(address changed,address value,PositionView positions,cfn<u32,address,address> contains) on cpu
+    requires nonzero(contains) {
+    if(contains(changed,value)!=0){return 1;}
+    let node=inspect_position(value,positions);
+    if(node.kind!=10){return 0;}
+    usize index=0u64;
+    while(index<node.count){
+        if(path_overlaps(changed,position_child(value,index,positions),positions,contains)!=0){return 1;}
+        index+=1u64;
+    }
+    return 0;
 }
 
 extern "C" u32 compare_residency(address context,ResidencyPair pair,ResidencyCompareHost host) on cpu

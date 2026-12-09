@@ -1,5 +1,6 @@
 module bootstrap.ownership_path;
 import bootstrap.names;
+import bootstrap.ownership_position;
 import codec.type_layout;
 enum ResidencyInputPart:u32 { Field=0; Family=1; Selected=2; };
 enum ResidencyInputMode:u32 { Family=0; Model=1; FamilyModel=2; ScopedModel=3; };
@@ -17,29 +18,49 @@ extern "C" usize project_residency_input(ResidencyInputPath path, ResidencyInput
 extern "C" void select_residency_input(ResidencyInputPath path, address output,
     cfn<void,address,address,usize> emit) on cpu requires nonzero(path.kind) requires nonzero(emit);
 
-struct Cursor {u32 phase;u64 index;};
-enum ResidencyNeed:u32 {Inspect=0;Query=1;Yes=2;No=3;Left=4;Right=5;Conditional=6;Copy=7;Complete=8;};
-struct ResidencyFacts {u32 selected;u32 truth;};
-struct ResidencyStep {Cursor cursor;ResidencyNeed need;};
-enum ModelNeed:u32 {Inspect=0;Ownership=1;Residency=2;Initialization=3;Child=4;Recurse=5;Complete=6;};
-struct ModelFacts {u32 kind;u32 initialization;u32 present;u64 count;};
-struct ModelStep {Cursor cursor;ModelNeed need;};
-enum MetadataNeed:u32 {Inspect=0;Availability=1;ResolvedAvailability=2;Initialize=3;Forget=4;Child=5;Project=6;Recurse=7;Complete=8;};
-struct MetadataFacts {u32 kind;u32 forget;u32 presence;u32 available;u32 place;u32 owns;u32 resolved;u64 count;};
-struct MetadataStep {Cursor cursor;MetadataNeed need;};
-enum IntersectNeed:u32 {Contains=0;Child=1;Yes=2;No=3;};
-struct IntersectFacts {u32 hit;u32 indexed;u32 child;u64 count;};
-struct IntersectStep {Cursor cursor;IntersectNeed need;};
-extern "C" Cursor start() on cpu;
+extern "C" u32 ownership_kind(address value) on cpu;
 extern "C" u32 ownership(u32 kind,u32 truth) on cpu;
 extern "C" u32 possible(u32 truth) on cpu;
-extern "C" ResidencyStep residency_step(Cursor state,ResidencyFacts f) on cpu;
-extern "C" ModelStep model_step(Cursor state,ModelFacts f) on cpu;
-extern "C" MetadataStep metadata_step(Cursor state,MetadataFacts f) on cpu;
-extern "C" IntersectStep intersect_step(Cursor state,IntersectFacts f) on cpu;
 
 struct ResidencyPair { address left; address right; address path; };
 struct ResidencyBranch { address condition; address yes; address no; };
+struct PathResidencyHost {
+    cfn<ResidencyBranch,address> branch;
+    cfn<u32,address,address> truth;
+    cfn<void,address,address> copy;
+    cfn<void,address,address,ResidencyBranch> join;
+};
+extern "C" void resolve_path_residency(address context,address value,address output,PathResidencyHost host) on cpu
+    requires nonzero(host.branch) requires nonzero(host.truth)
+    requires nonzero(host.copy) requires nonzero(host.join);
+
+struct PathModelHost {
+    cfn<usize,address,address> refine;
+    cfn<address,address,usize> child;
+};
+extern "C" void resolve_path_model(address context,address value,PathModelHost host) on cpu
+    requires nonzero(host.refine) requires nonzero(host.child);
+
+enum PathModelKind:u32 { Other=0; Dataset=2; Aggregate=3; };
+struct PathMetadata { address node; address ty; address place; address ownership; PathModelKind kind; };
+struct PathMetadataField { address ty; u32 offset; };
+struct PathMetadataHost {
+    TypeHost types;
+    cfn<PathMetadataField,address,usize> field;
+    cfn<PathMetadata,address,usize> child;
+    cfn<u32,address,address> resolved_kind;
+    cfn<void,address,address,u32> apply;
+    cfn<void,address,address,address,PathMetadataField,PathMetadata,u32,u32> project;
+};
+// A projected Place is lent by the existing slot owner through its nested visit.
+extern "C" void update_path_metadata(address context,PathMetadata value,address declared,address inherited,
+    u32 is_field,u32 forget,u32 resolved,PathMetadataHost host) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.field) requires nonzero(host.child) requires nonzero(host.resolved_kind) requires nonzero(host.apply) requires nonzero(host.project);
+
+extern "C" u32 path_overlaps(address changed,address value,PositionView positions,cfn<u32,address,address> contains) on cpu
+    requires nonzero(contains);
+
 struct ResidencyCompareHost {
     cfn<u32,address> possible;
     cfn<u32,address,address> equivalent;
