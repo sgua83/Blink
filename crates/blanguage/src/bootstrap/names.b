@@ -1,10 +1,6 @@
 module bootstrap.names;
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 extern "C" i32 memcmp(address left,address right,u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
 address name_allocation(address rows) on cpu {
     return unsafe_address(address_bits(rows) - size_of<u64>());
@@ -12,8 +8,7 @@ address name_allocation(address rows) on cpu {
 
 address allocate_name_rows(u64 count,u64 text_bytes) on cpu {
     if (count == 0u64) { return address(); }
-    let storage = HeapAlloc(GetProcessHeap(), 0, size_of<u64>() + count * size_of<NameBytes>() + text_bytes);
-    if (storage == address()) { abort(); }
+    let storage = alloc_bytes(size_of<u64>() + count * size_of<NameBytes>() + text_bytes);
     unsafe_position<u64>(storage) = 1u64;
     return unsafe_address(address_bits(storage) + size_of<u64>());
 }
@@ -29,7 +24,7 @@ extern "C" void release_name_rows(NameRows rows) on cpu {
     if (rows.data != address()) {
         let storage = name_allocation(rows.data);
         if (atomic_sub(unsafe_position<atomic<u64>>(storage), 1u64, acq_rel) == 1u64) {
-            HeapFree(GetProcessHeap(), 0, storage);
+            free_bytes(storage);
         }
     }
 }
@@ -40,7 +35,7 @@ NameRows own_name_text(NameRows rows,u64 slots) on cpu {
     while (index < rows.count) {
         let name = name_at(rows.data,index);
         let destination = unsafe_address(address_bits(rows.data) + offset);
-        RtlMoveMemory(destination,name.bytes,name.length);
+        copy_bytes(destination,name.bytes,name.length);
         unsafe_position<NameBytes>(row_at<NameBytes>(rows.data,index)) = NameBytes(destination,name.length);
         offset += name.length;
         index += 1u64;
@@ -54,7 +49,7 @@ extern "C" NameRows copy_name_rows(address source,u64 count) on cpu {
     u64 index=0u64;
     while (index<count) { bytes+=name_at(source,index).length;index+=1u64; }
     let rows=allocate_name_rows(count,bytes);
-    RtlMoveMemory(rows,source,count*size_of<NameBytes>());
+    copy_bytes(rows,source,count*size_of<NameBytes>());
     return own_name_text(NameRows(rows,order_imports(rows,count)),count);
 }
 

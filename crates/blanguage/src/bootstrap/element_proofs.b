@@ -1,4 +1,5 @@
 module bootstrap.element_proofs;
+import blink.windows.native_rows;
 import bootstrap.clause_storage;
 import bootstrap.proof_origins;
 import bootstrap.proof_ranges;
@@ -51,8 +52,6 @@ extern "C" void visit_element_proofs(PrefixFieldTree fields,address context,cfn<
     }
 }
 
-extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
-
 extern "C" void write_element_proofs(PrefixFieldTree fields, address output,
     cfn<void,address,address> write_proof, cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_proof) requires nonzero(append) {
@@ -83,7 +82,7 @@ extern "C" ReadStatus read_element_proofs(PrefixFieldTree fields, Bytes input, a
         let slot = element_proof_slot(fields, binding.value, 1);
         let proof = prefix_field_value(fields, slot.row);
         if (slot.inserted == 0) { drop_proof(proof); }
-        RtlMoveMemory(proof, scratch, proof_size);
+        copy_bytes(proof, scratch, proof_size);
         index += 1u64;
     }
     return ReadStatus::Success;

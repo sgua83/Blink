@@ -1,17 +1,11 @@
 module bootstrap.build_dependencies;
+import blink.windows.native_rows;
 import bootstrap.build_digest;
 import bootstrap.ordered_tree;
 import bootstrap.declarations;
 import bootstrap.names;
 import bootstrap.metadata_read;
 import blink.windows.coff;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-
-const u32 SOURCE_HEAP_EXCEPTIONS = 4;
 
 address at(address base,u64 offset) on cpu {
     return unsafe_address(address_bits(base)+offset);
@@ -252,10 +246,9 @@ void append_source_signature(address slot, SourceSignature signature) on cpu {
     if (region.rows.count == region.capacity) {
         let capacity = max(4u64, region.capacity * 2u64);
         let bytes = capacity * size_of<SourceSignature>();
-        let heap = GetProcessHeap();
         region.rows.signatures = region.capacity == 0u64
-            ? HeapAlloc(heap, SOURCE_HEAP_EXCEPTIONS, bytes)
-            : HeapReAlloc(heap, SOURCE_HEAP_EXCEPTIONS, region.rows.signatures, bytes);
+            ? alloc_bytes(bytes)
+            : realloc_bytes(region.rows.signatures, bytes);
         region.capacity = capacity;
     }
     unsafe_position<SourceSignature>(at(region.rows.signatures, region.rows.count * size_of<SourceSignature>())) = signature;
@@ -264,13 +257,12 @@ void append_source_signature(address slot, SourceSignature signature) on cpu {
 }
 
 void release_source_regions(address regions) on cpu {
-    let heap = GetProcessHeap();
     let stride = size_of<SourceRegionCell>();
     FactCursor cursor = ordered_tree_cursor(regions, stride);
     address slot = ordered_tree_step(regions, stride, address_of(cursor), 0);
     while (slot != address()) {
         let rows = unsafe_position<SourceRegion>(slot).rows;
-        if (rows.count != 0u64) { HeapFree(heap, 0, rows.signatures); }
+        if (rows.count != 0u64) { free_bytes(rows.signatures); }
         slot = ordered_tree_step(regions, stride, address_of(cursor), 0);
     }
     fact_tree_clear(regions);

@@ -1,12 +1,8 @@
 module bootstrap.call_projection;
+import blink.windows.native_rows;
 import bootstrap.clause_storage;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct CallProjectionEntry {
     address source;
@@ -128,9 +124,7 @@ void finish_call_projection(address results,ProjectionRoots roots,address contex
 }
 
 extern "C" address create_call_projection_scope() on cpu {
-    address scope = HeapAlloc(GetProcessHeap(), 8, size_of<CallProjectionMap>());
-    if (scope == address()) { abort(); }
-    return scope;
+    return alloc_zeroed(size_of<CallProjectionMap>());
 }
 
 extern "C" void drop_call_projection_scope(address scope) on cpu {
@@ -146,7 +140,7 @@ extern "C" void drop_call_projection_scope(address scope) on cpu {
     }
     hash_table_drop(address_of(unsafe_position<CallProjectionMap>(scope).index));
     traversal_stack_drop(unsafe_position<CallProjectionMap>(scope).entries);
-    HeapFree(GetProcessHeap(), 0, scope);
+    free_bytes(scope);
 }
 
 void finish_scoped_projection(address results,ProjectionRoots roots,address context,u32 shared,CallProjectionHost host) on cpu
@@ -286,9 +280,7 @@ void call_write_place(address entries, u64 mask, CallWriteEntry entry) on cpu {
 void call_write_grow(address cache) on cpu {
     CallWriteCache old = unsafe_position<CallWriteCache>(cache);
     u64 new_cap = old.capacity == 0u64 ? 64u64 : old.capacity * 2u64;
-    handle heap = GetProcessHeap();
-    address entries = HeapAlloc(heap, 8, new_cap * size_of<CallWriteEntry>());
-    if (entries == address()) { abort(); }
+    address entries = alloc_zeroed(new_cap * size_of<CallWriteEntry>());
     u64 mask = new_cap - 1u64;
     u64 i = 0u64;
     while (i < old.capacity) {
@@ -296,7 +288,7 @@ void call_write_grow(address cache) on cpu {
         if (e.occupied != 0) { call_write_place(entries, mask, e); }
         i += 1u64;
     }
-    if (old.entries != address()) { HeapFree(heap, 0, old.entries); }
+    free_bytes(old.entries);
     unsafe_position<CallWriteCache>(cache).entries = entries;
     unsafe_position<CallWriteCache>(cache).capacity = new_cap;
 }
@@ -314,8 +306,7 @@ address call_write_find(CallWriteCache c, usize call_index, usize access_index, 
 }
 
 extern "C" address create_call_write_cache() on cpu {
-    address cache = HeapAlloc(GetProcessHeap(), 8, size_of<CallWriteCache>());
-    if (cache == address()) { abort(); }
+    address cache = alloc_zeroed(size_of<CallWriteCache>());
     unsafe_position<CallWriteCache>(cache).refs = 1u64;
     return cache;
 }
@@ -324,7 +315,7 @@ extern "C" address retain_call_write_cache(address cache) on cpu {
     if (cache == address()) { return create_call_write_cache(); }
     address counter = address_of(unsafe_position<CallWriteCache>(cache).refs);
     u64 prev = atomic_add(unsafe_position<atomic<u64>>(counter), 1u64, relaxed);
-    if (prev > 9223372036854775807u64) { abort(); }
+    if (prev > 9223372036854775807u64) { abort_memory(); }
     return cache;
 }
 
@@ -334,18 +325,17 @@ extern "C" void release_call_write_cache(address cache, cfn<void,address> drop_c
     address counter = address_of(unsafe_position<CallWriteCache>(cache).refs);
     if (atomic_sub(unsafe_position<atomic<u64>>(counter), 1u64, acq_rel) != 1u64) { return; }
     CallWriteCache c = unsafe_position<CallWriteCache>(cache);
-    handle heap = GetProcessHeap();
     u64 i = 0u64;
     while (i < c.capacity) {
         CallWriteEntry e = unsafe_position<CallWriteEntry>(call_write_slot(c.entries, i));
         if (e.occupied != 0 && e.value != address()) {
             if (e.kind == 0 || e.kind == 3) { drop_condition(e.value); } else { drop_borrow(e.value); }
-            HeapFree(heap, 0, e.value);
+            free_bytes(e.value);
         }
         i += 1u64;
     }
-    if (c.entries != address()) { HeapFree(heap, 0, c.entries); }
-    HeapFree(heap, 0, cache);
+    free_bytes(c.entries);
+    free_bytes(cache);
 }
 
 extern "C" void call_write_cache_get(
@@ -372,8 +362,7 @@ extern "C" void call_write_cache_get(
             call_write_grow(cache);
             c = unsafe_position<CallWriteCache>(cache);
         }
-        address stored = HeapAlloc(GetProcessHeap(), 0, value_size);
-        if (stored == address()) { abort(); }
+        address stored = alloc_bytes(value_size);
         clone_value(output, stored);
         call_write_place(c.entries, c.capacity - 1u64, CallWriteEntry(call_index, access_index, kind, 1, stored));
         unsafe_position<CallWriteCache>(cache).count = c.count + 1u64;

@@ -1,11 +1,6 @@
 module bootstrap.active_types;
+import blink.windows.native_rows;
 import bootstrap.ordered_tree;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 
 struct ActiveKey { TypeIdentity kind; NameBytes name; };
 struct ActiveCell { OrderedNode node; ActiveKey key; };
@@ -23,9 +18,8 @@ bool enter_type(address active, TypeIdentity kind, NameBytes name) on cpu {
     let place = ordered_tree_seek(active, stride, address_of(key), c_function(compare_key));
     if (place.entry != address()) { return false; }
 
-    let bytes = HeapAlloc(GetProcessHeap(), 0, name.length);
-    if (bytes == address()) { abort(); }
-    RtlMoveMemory(bytes, name.bytes, name.length);
+    let bytes = alloc_bytes(name.length);
+    copy_bytes(bytes, name.bytes, name.length);
     let entry = ordered_tree_insert_slot(active, stride, place.parent, place.order);
     unsafe_position<ActiveKey>(entry) = ActiveKey(kind, NameBytes(bytes, name.length));
     return true;
@@ -35,17 +29,16 @@ void leave_type(address active, TypeIdentity kind, NameBytes name) on cpu {
     let key = ActiveKey(kind, name);
     let stride = size_of<ActiveCell>();
     let place = ordered_tree_seek(active, stride, address_of(key), c_function(compare_key));
-    HeapFree(GetProcessHeap(), 0, unsafe_position<ActiveKey>(place.entry).name.bytes);
+    free_bytes(unsafe_position<ActiveKey>(place.entry).name.bytes);
     ordered_tree_erase_slot(active, stride, place.entry);
 }
 
 extern "C" void release_types(address active) on cpu {
-    let heap = GetProcessHeap();
     let stride = size_of<ActiveCell>();
     FactCursor cursor = ordered_tree_cursor(active, stride);
     address entry = ordered_tree_step(active, stride, address_of(cursor), 0);
     while (entry != address()) {
-        HeapFree(heap, 0, unsafe_position<ActiveKey>(entry).name.bytes);
+        free_bytes(unsafe_position<ActiveKey>(entry).name.bytes);
         entry = ordered_tree_step(active, stride, address_of(cursor), 0);
     }
     fact_tree_clear(active);

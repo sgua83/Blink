@@ -1,13 +1,7 @@
 module bootstrap.ownership_path;
+import blink.windows.native_rows;
 import bootstrap.type_layout;
 import bootstrap.ownership_position;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address rows, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address rows) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
 address input_path_part(ResidencyInputPath path, usize index) on cpu {
     return unsafe_address(address_bits(path.parts) + index * path.stride);
@@ -404,7 +398,6 @@ address residency_work_slot(address work,u64 index) on cpu {
 
 extern "C" void walk_residency_contracts(address context,ResidencyContractHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.begin) requires nonzero(host.next) {
-    handle heap=GetProcessHeap();
     address work=address();
     u64 capacity=0u64;
     u64 count=0u64;
@@ -417,7 +410,7 @@ extern "C" void walk_residency_contracts(address context,ResidencyContractHost h
                 if(count==capacity){
                     u64 grown=max(4u64,capacity*2u64);
                     usize bytes=grown*size_of<ResidencyContractWork>();
-                    work=capacity==0u64 ? HeapAlloc(heap,4,bytes) : HeapReAlloc(heap,4,work,bytes);
+                    work=realloc_bytes(work,bytes);
                     capacity=grown;
                 }
                 unsafe_position<ResidencyContractWork>(residency_work_slot(work,count))=next.work;
@@ -433,7 +426,7 @@ extern "C" void walk_residency_contracts(address context,ResidencyContractHost h
             current=unsafe_position<ResidencyContractWork>(residency_work_slot(work,count));
         }
     }
-    if(capacity!=0u64){HeapFree(heap,0,work);}
+    free_bytes(work);
 }
 
 bool same_residency_condition(address a,address b,ResidencyAlgebraHost host) on cpu
@@ -608,18 +601,17 @@ extern "C" address own_resource_output_path(address tail,usize depth) on cpu {
     if(depth==0u64){return address();}
     let limit=9223372036854775807u64/size_of<usize>();
     let header=size_of<OwnedResourceOutputPath>()/size_of<usize>();
-    if(depth>=limit-header){abort();return address();}
+    if(depth>=limit-header){abort_memory();}
     let prefix=header+depth+1u64;
     address cursor=tail;
     usize words=0u64;
     while(cursor!=address()){
         let part=unsafe_position<ResourceOutputSegment>(cursor);
-        if(part.count>limit-prefix-words){abort();return address();}
+        if(part.count>limit-prefix-words){abort_memory();}
         words+=part.count;
         cursor=part.parent;
     }
-    let path=HeapAlloc(GetProcessHeap(),0,(prefix+words)*size_of<usize>());
-    if(path==address()){abort();return address();}
+    let path=alloc_bytes((prefix+words)*size_of<usize>());
     unsafe_position<OwnedResourceOutputPath>(path)=OwnedResourceOutputPath(1u64,depth);
     let offsets=resource_path_offsets(path);
     let records=return_path_word(path,prefix);
@@ -631,7 +623,7 @@ extern "C" address own_resource_output_path(address tail,usize depth) on cpu {
         words-=part.count;
         index-=1u64;
         unsafe_position<usize>(return_path_word(offsets,index))=words;
-        if(part.count!=0u64){RtlMoveMemory(return_path_word(records,words),part.fields,part.count*size_of<usize>());}
+        if(part.count!=0u64){copy_bytes(return_path_word(records,words),part.fields,part.count*size_of<usize>());}
         cursor=part.parent;
     }
     return path;
@@ -640,12 +632,12 @@ extern "C" address own_resource_output_path(address tail,usize depth) on cpu {
 extern "C" void retain_resource_output_path(address path) on cpu {
     if(path==address()){return;}
     let previous=atomic_add(unsafe_position<atomic<u64>>(path),1u64,relaxed);
-    if(previous>9223372036854775807u64){abort();}
+    if(previous>9223372036854775807u64){abort_memory();}
 }
 
 extern "C" void release_resource_output_path(address path) on cpu {
     if(path!=address()&&atomic_sub(unsafe_position<atomic<u64>>(path),1u64,acq_rel)==1u64){
-        HeapFree(GetProcessHeap(),0,path);
+        free_bytes(path);
     }
 }
 
@@ -747,7 +739,7 @@ extern "C" void clone_borrow_call_result(address source,address output) on cpu {
 }
 
 extern "C" void move_borrow_call_result(address source,address output) on cpu {
-    RtlMoveMemory(output,source,size_of<BorrowCallOutputStorage>());
+    copy_bytes(output,source,size_of<BorrowCallOutputStorage>());
 }
 
 extern "C" void release_borrow_call_result(address owner) on cpu {
@@ -760,11 +752,7 @@ extern "C" void collect_return_path(address context, address fields, usize count
     if (end > paths.capacity) {
         paths.capacity = max(end, max(paths.capacity * 2u64, 4u64));
         usize bytes = paths.capacity * size_of<usize>();
-        handle heap = GetProcessHeap();
-        address words = paths.words == address()
-            ? HeapAlloc(heap, 0, bytes) : HeapReAlloc(heap, 0, paths.words, bytes);
-        if (words == address()) { abort(); }
-        paths.words = words;
+        paths.words = realloc_bytes(paths.words, bytes);
     }
     unsafe_position<usize>(return_path_word(paths.words, paths.count)) = count;
     usize index = 0u64;
@@ -812,7 +800,7 @@ void walk_return_children(ResourceOutputWalk walk, address root, usize ordinal, 
             walk_return_children(walk, root, ordinal, child, address_of(part), depth + 1u64, available);
         }
     }
-    if (paths.words != address()) { HeapFree(GetProcessHeap(), 0, paths.words); }
+    free_bytes(paths.words);
 }
 
 extern "C" void visit_return_resources(ResourceOutputSource source, u32 borrow, address context,
@@ -848,7 +836,7 @@ extern "C" void visit_return_resources(ResourceOutputSource source, u32 borrow, 
         }
         ordinal += 1u64;
     }
-    if (paths.words != address()) { HeapFree(GetProcessHeap(), 0, paths.words); }
+    free_bytes(paths.words);
 }
 
 extern "C" ResidencyPrefix find_residency_prefix(address context,u64 fields,cfn<address,address,u64> lookup) on cpu

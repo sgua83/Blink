@@ -1,10 +1,6 @@
 module bootstrap.device_readback;
+import blink.windows.native_rows;
 import bootstrap.device_batch;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address storage) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 address readback_entry<T>(address base,u64 index) on cpu {
  return unsafe_address(address_bits(base)+index*size_of<T>());
@@ -39,8 +35,7 @@ extern "C" DeviceReadback plan_device_readback(DevicePackedBatch batch) on cpu {
  u64 plans=batch.input[5].words/7u64;
  u64 slots_bytes=plans*size_of<u32>();
  u64 offsets_bytes=(u64(levels)+1u64)*size_of<u32>();
- address allocation=HeapAlloc(GetProcessHeap(),8,outputs_bytes+layers_bytes+order_bytes+slots_bytes+offsets_bytes);
- if(allocation==address()){abort();}
+ address allocation=alloc_zeroed(outputs_bytes+layers_bytes+order_bytes+slots_bytes+offsets_bytes);
  address layers=unsafe_address(address_bits(allocation)+outputs_bytes);
  address order=unsafe_address(address_bits(layers)+layers_bytes);
  address slots=unsafe_address(address_bits(order)+order_bytes);
@@ -132,7 +127,7 @@ extern "C" DeviceReadback plan_device_readback(DevicePackedBatch batch) on cpu {
  return DeviceReadback(allocation,allocation,layers,order,u32(batch.outputs),levels,bound,combined,last_level);
 }
 extern "C" void release_device_readback(DeviceReadback layout) on cpu {
- HeapFree(GetProcessHeap(),0,layout.allocation);
+ free_bytes(layout.allocation);
 }
 extern "C" DeviceReadbackValue completed_device_value(DeviceOutput output,address rows) on cpu {
  if(output.level==0){

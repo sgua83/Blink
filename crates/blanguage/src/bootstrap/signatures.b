@@ -1,12 +1,8 @@
 module bootstrap.signatures;
+import blink.windows.native_rows;
 import bootstrap.ast_storage;
 import bootstrap.names;
 import codec.builtin_type;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 
 extern "C" InterfaceTypeStep interface_type_step(InterfaceTypeCursor cursor,SignatureNode declared,
     SignatureNode implemented,u32 matches) on cpu {
@@ -314,9 +310,7 @@ extern "C" bool same_signature(SignatureNode left, SignatureNode right) on cpu {
     if (a.contracts.count == 0u64 || b.contracts.count == 0u64) {
         return a.contracts.count == b.contracts.count;
     }
-    handle heap = GetProcessHeap();
-    address left_contracts = HeapAlloc(heap, 0, (a.contracts.count + b.contracts.count) * size_of<u64>());
-    if (left_contracts == address()) { abort(); }
+    address left_contracts = alloc_bytes((a.contracts.count + b.contracts.count) * size_of<u64>());
     address right_contracts = offset_slot(left_contracts, a.contracts.count);
     u64 left_count = order_contracts(a_store, a.contracts, left_contracts);
     u64 right_count = order_contracts(b_store, b.contracts, right_contracts);
@@ -328,7 +322,7 @@ extern "C" bool same_signature(SignatureNode left, SignatureNode right) on cpu {
         equal = contract_order(a_store, first, b_store, second) == i32(0);
         index += 1u64;
     }
-    HeapFree(heap, 0, left_contracts);
+    free_bytes(left_contracts);
     return equal;
 }
 

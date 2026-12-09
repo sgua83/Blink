@@ -1,4 +1,6 @@
 module bootstrap.module_load;
+import blink.windows.memory;
+import blink.windows.native_rows;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.names;
@@ -186,14 +188,12 @@ void store_function_names(ModuleView module,Slice functions,address names,u64 fi
 
 address make_function_pairs(ModuleView interface,Slice declarations,ModuleView implementation,Slice definitions) on cpu {
     u64 count=declarations.count+definitions.count;
-    handle heap=GetProcessHeap();
-    address pairs=HeapAlloc(heap,0,count*size_of<u64>());
-    address names=HeapAlloc(heap,0,count*size_of<FunctionName>());
-    if(pairs==address()||names==address()){abort();}
+    address pairs=alloc_bytes(count*size_of<u64>());
+    address names=alloc_bytes(count*size_of<FunctionName>());
     store_function_names(interface,declarations,names,0u64);
     store_function_names(implementation,definitions,names,declarations.count);
     pair_functions(names,declarations.count,definitions.count,pairs);
-    HeapFree(heap,0,names);
+    free_bytes(names);
     return pairs;
 }
 
@@ -232,7 +232,7 @@ extern "C" FunctionDeclarations prepare_function_declarations(
 }
 
 extern "C" void release_function_declarations(address pairs) on cpu {
-    if(pairs!=address()){HeapFree(GetProcessHeap(),0,pairs);}
+    free_bytes(pairs);
 }
 
 bool accept_function_declarations(LoadInput input,Slice declarations,Slice definitions,FunctionDeclarations facts,
@@ -414,12 +414,6 @@ extern "C" void compile_source_instance(SourceRoute route,u32 cpu_signature,Sour
     else { host.build_program(host.context,route == SourceRoute::Program ? 1 : 0); }
 }
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-
 const u32 CHECK_CONSTANT=1;
 const u32 CHECK_INTERFACE=2;
 const u32 CHECK_EXTERNAL=4;
@@ -517,7 +511,7 @@ extern "C" u64 prepare_world(WorldPreparation host) on cpu
         append_signature_checks(rows,count,CHECK_EXTERNAL,WorldCheck::External,jobs,ready);
         host.ready(host.context,jobs,ready);
     }
-    HeapFree(heap,0,rows);
+    free_bytes(rows);
     return 0u64;
 }
 
@@ -525,10 +519,7 @@ void save_export_range(inout ExportWalk walk) on cpu {
     if(walk.depth==walk.capacity){
         u64 capacity=walk.capacity==0u64?4u64:walk.capacity*2u64;
         let bytes=capacity*size_of<ExportRange>();
-        let heap=GetProcessHeap();
-        let rows=walk.parents==address()?HeapAlloc(heap,0,bytes):HeapReAlloc(heap,0,walk.parents,bytes);
-        if(rows==address()){abort();}
-        walk.parents=rows;
+        walk.parents=realloc_bytes(walk.parents,bytes);
         walk.capacity=capacity;
     }
     unsafe_position<ExportRange>(at(walk.parents,walk.depth*size_of<ExportRange>()))=walk.active;
@@ -567,7 +558,7 @@ extern "C" ExportWalk export_walk(StorageView storage,Slice arguments) on cpu {
 }
 
 extern "C" void close_export_walk(ExportWalk walk) on cpu {
-    if(walk.parents!=address()){HeapFree(GetProcessHeap(),0,walk.parents);}
+    free_bytes(walk.parents);
 }
 
 extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoadHost host) on cpu

@@ -1,4 +1,5 @@
 module bootstrap.ownership_position;
+import blink.windows.native_rows;
 import bootstrap.fact_key;
 // mode bit 0 applies application_complete; bit 1 applies application_word first.
 // These are stack views of existing nodes, never a materialized projection tree.
@@ -30,7 +31,7 @@ extern "C" void write_index(address output, PositionIndex value, PositionView vi
     if (value.kind == 1) {
         unsafe_position<u32>(unsafe_address(payload)) = value.value;
     } else {
-        RtlMoveMemory(unsafe_address(payload), value.identity, size_of<IdentityKey>());
+        copy_bytes(unsafe_address(payload), value.identity, size_of<IdentityKey>());
         unsafe_position<u64>(unsafe_address(payload + view.index_register_offset)) = value.reg;
     }
     unsafe_position<u32>(output) = value.kind;
@@ -254,7 +255,7 @@ address make_position(PositionNode value,address first,address second,address ch
         }
         unsafe_position<PositionPairFields>(unsafe_address(branches))=
             PositionPairFields(move_position_child(first,host),move_position_child(second,host));
-    }else{abort();}
+    }else{abort_memory();}
     return output;
 }
 
@@ -263,9 +264,9 @@ extern "C" void write_place_position(address output,PlacePosition value,PlacePos
     address fields=position_payload(output,layout.position);
     usize payload=address_bits(fields);
     if(value.kind==5){
-        RtlMoveMemory(fields,value.identities,layout.source_bytes);
+        copy_bytes(fields,value.identities,layout.source_bytes);
         unsafe_position<usize>(unsafe_address(payload+layout.index_offset))=value.owner;
-        RtlMoveMemory(unsafe_address(payload+layout.stride_offset),value.stride,layout.stride_bytes);
+        copy_bytes(unsafe_address(payload+layout.stride_offset),value.stride,layout.stride_bytes);
         unsafe_position<u32>(unsafe_address(payload+layout.word_offset))=value.word;
         return;
     }
@@ -388,16 +389,6 @@ extern "C" address word(address value,PositionIndex selected,u32 field,Host host
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position) { return materialize(Projection(value,2,selected,field),host);}
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output, address input, usize bytes) on cpu from "KERNEL32.dll";
-
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
-const u32 POSITION_HEAP_EXCEPTIONS = 4;
-
 struct DatasetFrame {
     address source;
     PositionNode shape;
@@ -412,17 +403,16 @@ address position_frame(address data, usize index, usize width) on cpu {
 address reserve_position_frame(inout PositionFrames frames, usize depth, usize width) on cpu {
     if (depth == frames.capacity) {
         usize capacity = max(8u64, frames.capacity * 2u64);
-        handle heap = GetProcessHeap();
         frames.data = frames.capacity == 0u64
-            ? HeapAlloc(heap, POSITION_HEAP_EXCEPTIONS, capacity * width)
-            : HeapReAlloc(heap, POSITION_HEAP_EXCEPTIONS, frames.data, capacity * width);
+            ? alloc_bytes(capacity * width)
+            : realloc_bytes(frames.data, capacity * width);
         frames.capacity = capacity;
     }
     return position_frame(frames.data, depth, width);
 }
 
 void release_position_frames(PositionFrames frames) on cpu {
-    if (frames.capacity != 0u64) { HeapFree(GetProcessHeap(), 0, frames.data); }
+    if (frames.capacity != 0u64) { free_bytes(frames.data); }
 }
 
 void push_dataset_frame(inout PositionFrames frames, usize depth, DatasetFrame frame) on cpu {
@@ -438,7 +428,7 @@ address shared_position_header(address positions) on cpu {
 }
 
 extern "C" address allocate_shared_positions(usize bytes) on cpu {
-    let header = HeapAlloc(GetProcessHeap(), POSITION_HEAP_EXCEPTIONS, SHARED_POSITION_HEADER + bytes);
+    let header = alloc_bytes(SHARED_POSITION_HEADER + bytes);
     unsafe_position<u64>(header) = 1u64;
     return unsafe_address(address_bits(header) + SHARED_POSITION_HEADER);
 }
@@ -446,7 +436,7 @@ extern "C" address allocate_shared_positions(usize bytes) on cpu {
 extern "C" void retain_shared_positions(address positions) on cpu {
     let header = shared_position_header(positions);
     let previous = atomic_add(unsafe_position<atomic<u64>>(header), 1u64, relaxed);
-    if (previous > 9223372036854775807u64) { abort(); }
+    if (previous > 9223372036854775807u64) { abort_memory(); }
 }
 
 bool release_position_reference(address positions) on cpu {
@@ -458,8 +448,8 @@ extern "C" u32 take_unique_shared_position(address value, address output, usize 
     let header = shared_position_header(value);
     let previous = atomic_compare_exchange(unsafe_position<atomic<u64>>(header), 1u64, 0u64, acq_rel, acquire);
     if (previous != 1u64) { return 0; }
-    RtlMoveMemory(output, value, width);
-    HeapFree(GetProcessHeap(), 0, header);
+    copy_bytes(output, value, width);
+    free_bytes(header);
     return 1;
 }
 
@@ -560,7 +550,7 @@ void release_shared_nodes(SharedNode root, PresenceView view,
         if (descend) { continue; }
 
         if (current.owns_payload) {
-            HeapFree(GetProcessHeap(), 0, shared_position_header(current.node.span.positions));
+            free_bytes(shared_position_header(current.node.span.positions));
         }
         if (depth == 0u64) { break; }
         depth -= 1u64;
@@ -583,7 +573,7 @@ extern "C" void release_shared_presence(address value, address layout,
 }
 
 void transfer_presence(address output, address source, usize width) on cpu {
-    RtlMoveMemory(output, source, width);
+    copy_bytes(output, source, width);
     unsafe_position<PresenceTag>(source) = PresenceTag::None;
 }
 
@@ -630,11 +620,11 @@ extern "C" SavedIdentities selection_storage() on cpu {
 extern "C" Selection save_selection(Selection value, address a, address b) on cpu {
     Selection saved = value;
     if (value.a.kind == 2) {
-        RtlMoveMemory(a, value.a.identity, size_of<IdentityKey>());
+        copy_bytes(a, value.a.identity, size_of<IdentityKey>());
         saved.a.identity = a;
     }
     if (value.b.kind == 2) {
-        RtlMoveMemory(b, value.b.identity, size_of<IdentityKey>());
+        copy_bytes(b, value.b.identity, size_of<IdentityKey>());
         saved.b.identity = b;
     }
     return saved;

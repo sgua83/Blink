@@ -1,4 +1,5 @@
 module bootstrap.view_liveness_store;
+import blink.windows.native_rows;
 
 address at(address data,u64 offset) on cpu {return unsafe_address(address_bits(data)+offset);}
 bool same(Bytes a,Bytes b) on cpu {
@@ -7,11 +8,6 @@ bool same(Bytes a,Bytes b) on cpu {
     while(i<a.length){if(unsafe_position<u8>(at(a.data,i))!=unsafe_position<u8>(at(b.data,i))){return false;}i+=1u64;}
     return true;
 }
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 extern "C" i32 memcmp(address first,address second,u64 bytes) on cpu ensures memory(read) from "ucrtbase.dll";
 
 struct PathHeader { u64 references; u64 length; u64 capacity; };
@@ -26,12 +22,10 @@ struct LiveState { OrderedTree points; address initial; address current; address
 
 OrderedTree empty_tree() on cpu { return OrderedTree(address(),0u64,0u64,0u64); }
 address allocate(u64 bytes) on cpu {
-    let data=HeapAlloc(GetProcessHeap(),0,bytes);
-    if(data==address()){abort();}
-    return data;
+    return alloc_bytes(bytes);
 }
 void free(address data) on cpu {
-    if(data!=address()){HeapFree(GetProcessHeap(),0,data);}
+    free_bytes(data);
 }
 address cell(OrderedTree tree,u64 stride,u64 index) on cpu {
     return at(tree.records,(index-1u64)*stride);
@@ -129,9 +123,7 @@ void append_step(address value,PathStep step) on cpu {
     let length=unsafe_position<PathHeader>(path).length;
     let capacity=unsafe_position<PathHeader>(path).capacity;
     if(length==capacity){
-        let grown=HeapReAlloc(GetProcessHeap(),0,path,size_of<PathHeader>()+capacity*2u64*size_of<PathStep>());
-        if(grown==address()){abort();}
-        path=grown;
+        path=realloc_bytes(path,size_of<PathHeader>()+capacity*2u64*size_of<PathStep>());
         unsafe_position<Location>(value).path=path;
         unsafe_position<PathHeader>(path).capacity=capacity*2u64;
     }

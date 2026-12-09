@@ -1,13 +1,9 @@
 module bootstrap.device_graph_source;
+import blink.windows.native_rows;
 import bootstrap.device_batch;
 import bootstrap.device_graph_layout;
 import bootstrap.device_graph_rows;
 import bootstrap.device_graph_members;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address storage) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 address graph_entry<T>(address base,u64 index) on cpu {
  return unsafe_address(address_bits(base)+index*size_of<T>());
@@ -16,12 +12,10 @@ T graph_row<T>(address base,u64 index) on cpu {
  return unsafe_position<T>(graph_entry<T>(base,index));
 }
 address graph_storage(u64 size) on cpu {
- let block=HeapAlloc(GetProcessHeap(),8,size);
- if(block==address()){abort();}
- return block;
+ return alloc_zeroed(size);
 }
 void graph_release(address block) on cpu {
- HeapFree(GetProcessHeap(),0,block);
+ free_bytes(block);
 }
 struct GraphPhysicalPlan { address scratch; DeviceFrontierBuffers memory; };
 struct GraphExtent { u64 facts; u64 height; };

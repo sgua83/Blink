@@ -1,11 +1,6 @@
 module bootstrap.device_batch;
+import blink.windows.native_rows;
 import bootstrap.names;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address storage) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address destination,address source,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct DeviceRepresentatives { u64 topology; u64 codes; u64 roots; u64 query; };
 struct DeviceIdentityOrder { address requests; address representatives; u32 field; };
@@ -303,7 +298,7 @@ address device_batch_address(address allocation,u64 bytes) on cpu {
 }
 void write_device_words(address output,u64 begin,DeviceWords source) on cpu {
  if(source.words!=0u64){
-  RtlMoveMemory(device_table_entry<u32>(output,begin),source.data,source.words*4u64);
+  copy_bytes(device_table_entry<u32>(output,begin),source.data,source.words*4u64);
  }
 }
 DevicePackedBatch allocate_device_batch(DeviceBatchSize size) on cpu {
@@ -315,8 +310,7 @@ DevicePackedBatch allocate_device_batch(DeviceBatchSize size) on cpu {
  u64 end_replies=reply_begin+size.outputs*size_of<DeviceReplySpan>();
  u64 consumer_begin=(end_replies+7u64)&18446744073709551608u64;
  u64 bytes=consumer_begin+size.consumers*size_of<DeviceBatchRecipient>();
- address allocation=HeapAlloc(GetProcessHeap(),0,bytes);
- if(allocation==address()){abort();}
+ address allocation=alloc_bytes(bytes);
  let first=DeviceWords(allocation,0u64);
  let empty=array<DeviceWords,8>(first,first,first,first,first,first,first,first);
  DevicePackedBatch batch=DevicePackedBatch(allocation,empty,size.capacity,0,
@@ -477,20 +471,19 @@ extern "C" DevicePackedBatch join_device_graphs(address requests,u64 count) on c
  u64 representatives_bytes=count*size_of<DeviceRepresentatives>();
  u64 placements_bytes=count*size_of<DeviceBatchPlacement>();
  u64 order_bytes=count*size_of<u64>();
- address workspace=HeapAlloc(GetProcessHeap(),8,representatives_bytes+placements_bytes+order_bytes+
+ address workspace=alloc_zeroed(representatives_bytes+placements_bytes+order_bytes+
   layers*size_of<DeviceLayerCursor>());
- if(workspace==address()){abort();}
  address placements=device_batch_address(workspace,representatives_bytes);
  address order=device_batch_address(placements,placements_bytes);
  address cursors=device_batch_address(order,order_bytes);
  identify_device_queries(requests,workspace,count,order);
  let batch=pack_device_batch(requests,workspace,count,placements,cursors);
- HeapFree(GetProcessHeap(),0,workspace);
+ free_bytes(workspace);
  return batch;
 }
 
 extern "C" void release_device_batch(DevicePackedBatch batch) on cpu {
- HeapFree(GetProcessHeap(),0,batch.allocation);
+ free_bytes(batch.allocation);
 }
 
 extern "C" u32 restore_device_reply(DeviceReplySpan span,address rows,u32 count) on cpu {

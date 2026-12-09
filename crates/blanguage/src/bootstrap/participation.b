@@ -1,15 +1,11 @@
 module bootstrap.participation;
+import blink.windows.memory;
+import blink.windows.native_rows;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.names;
 import bootstrap.declarations;
 import bootstrap.operator_types;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address block,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address block) on cpu from "KERNEL32.dll";
 
 struct BodyState { u32 domain; u32 local; u32 host; u32 target; u32 requirement; };
 struct BodyPlan { BodyState state; Slice body; };
@@ -77,15 +73,8 @@ struct VisitStack { address rows; u64 length; u64 capacity; };
 
 void visit_push(inout VisitStack work,VisitItem item) on cpu {
     if(work.length==work.capacity){
-        let heap=GetProcessHeap();
-        if(work.capacity==0u64){
-            work.capacity=8u64;
-            work.rows=HeapAlloc(heap,0,work.capacity*size_of<VisitItem>());
-        }else{
-            work.capacity*=2u64;
-            work.rows=HeapReAlloc(heap,0,work.rows,work.capacity*size_of<VisitItem>());
-        }
-        if(work.rows==address()){abort();}
+        work.capacity=work.capacity==0u64 ? 8u64 : work.capacity*2u64;
+        work.rows=realloc_bytes(work.rows,work.capacity*size_of<VisitItem>());
     }
     unsafe_position<VisitItem>(at(work.rows,work.length*size_of<VisitItem>()))=item;
     work.length+=1u64;
@@ -267,7 +256,7 @@ u32 visit_block(ScanContext context,Slice block) on cpu
         VisitItem item=visit_pop(work);
         result|=visit_item(context,item,work);
     }
-    if(work.rows!=address()){HeapFree(GetProcessHeap(),0,work.rows);}
+    free_bytes(work.rows);
     return result;
 }
 
@@ -321,11 +310,8 @@ void append_call(address owner,CallEdge edge) on cpu {
     CallRows calls = unsafe_position<CallRows>(owner);
     if (calls.count == calls.capacity) {
         let capacity = calls.capacity == 0u64 ? 4u64 : calls.capacity*2u64;
-        let heap = GetProcessHeap();
         let bytes = capacity*size_of<CallEdge>();
-        let records = calls.capacity == 0u64 ? HeapAlloc(heap,0,bytes) : HeapReAlloc(heap,0,calls.records,bytes);
-        if (records == address()) { abort(); }
-        calls.records = records;
+        calls.records = realloc_bytes(calls.records,bytes);
         calls.capacity = capacity;
     }
     unsafe_position<CallEdge>(edge_at(calls.records,calls.count)) = edge;
@@ -367,16 +353,15 @@ extern "C" u32 read_requirement(address owner,u64 ordinal) on cpu {
 }
 
 extern "C" void release_rows(address owner) on cpu {
-    let heap = GetProcessHeap();
     let rows = batch_rows(owner);
     let count = unsafe_position<u64>(owner);
     u64 index = 0u64;
     while (index < count) {
         let records = unsafe_position<ParticipationRow>(row_at(rows,index)).calls.records;
-        if (records != address()) { HeapFree(heap,0,records); }
+        free_bytes(records);
         index += 1u64;
     }
-    HeapFree(heap,0,owner);
+    free_bytes(owner);
 }
 
 void register_callers(address rows,u64 count,address heads) on cpu {
@@ -474,6 +459,6 @@ extern "C" bool solve(address owner) on cpu {
         unsafe_position<BodyState>(row).requirement = state.host != 0 ? 2 : state.domain != 0 ? 1 : 0;
         index += 1u64;
     }
-    HeapFree(heap,0,heads);
+    free_bytes(heads);
     return true;
 }

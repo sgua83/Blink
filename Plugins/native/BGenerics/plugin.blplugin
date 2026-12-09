@@ -12,6 +12,10 @@
       "path": "Binaries/windows-x64/BGenerics.lib",
       "requires": [
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BModuleInterface",
           "version": "1.0"
         },

@@ -1,15 +1,14 @@
 module bootstrap.borrow_storage;
+import blink.windows.native_rows;
 import bootstrap.ordered_tree;
 import bootstrap.clause_storage;
-
-extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
 struct BorrowEdgeClone { usize condition; cfn<void,address,address> key; };
 
 extern "C" void clone_borrow_edge_payload(address context,address source,address output) on cpu {
     let clone=unsafe_position<BorrowEdgeClone>(context);
     if(clone.key!=cfn<void,address,address>()){clone.key(source,output);}
-    else{RtlMoveMemory(output,source,clone.condition);}
+    else{copy_bytes(output,source,clone.condition);}
     let path=unsafe_position<address>(unsafe_address(address_bits(source)+clone.condition));
     clause_retain(path);
     unsafe_position<address>(unsafe_address(address_bits(output)+clone.condition))=path;

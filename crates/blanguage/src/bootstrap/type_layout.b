@@ -1,11 +1,6 @@
 module bootstrap.type_layout;
+import blink.windows.native_rows;
 import bootstrap.active_types;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address rows, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address rows) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 
 extern "C" ReferenceStep reference_step(inout ReferenceCursor cursor, read ReferenceShape shape,
         address visited, NameBytes name) on cpu {
@@ -126,12 +121,8 @@ struct DatasetPathScratch { address indices; usize capacity; };
 void reserve_dataset_path(inout DatasetPathScratch scratch, usize count) on cpu {
     if (count <= scratch.capacity) { return; }
     usize capacity = max(count, scratch.capacity * 2u64);
-    handle heap = GetProcessHeap();
     usize bytes = capacity * size_of<usize>();
-    address indices = scratch.indices == address()
-        ? HeapAlloc(heap, 0, bytes) : HeapReAlloc(heap, 0, scratch.indices, bytes);
-    if (indices == address()) { abort(); }
-    scratch.indices = indices;
+    scratch.indices = realloc_bytes(scratch.indices, bytes);
     scratch.capacity = capacity;
 }
 
@@ -184,7 +175,7 @@ extern "C" void dataset_path(address value, usize ordinal, TypeHost host, addres
     DatasetPathScratch scratch = DatasetPathScratch(address(), 0u64);
     DatasetPath selected = select_dataset_path(value, ordinal, host, scratch, 0u64);
     if (selected.found != 0) { emit(context, scratch.indices, selected.depth); }
-    if (scratch.indices != address()) { HeapFree(GetProcessHeap(), 0, scratch.indices); }
+    free_bytes(scratch.indices);
 }
 
 void walk_dataset_paths(address value, TypeHost host, address context, cfn<void,address,address,usize> emit,
@@ -223,7 +214,7 @@ extern "C" void dataset_paths(address value, TypeHost host, address context,
     requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(emit) {
     DatasetPathScratch scratch = DatasetPathScratch(address(), 0u64);
     walk_dataset_paths(value, host, context, emit, scratch, 0u64);
-    if (scratch.indices != address()) { HeapFree(GetProcessHeap(), 0, scratch.indices); }
+    free_bytes(scratch.indices);
 }
 
 extern "C" void visit_fields(address value, FieldHost host, FieldSelection selection, address context,

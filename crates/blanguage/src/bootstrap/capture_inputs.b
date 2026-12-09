@@ -1,21 +1,16 @@
 module bootstrap.capture_inputs;
+import blink.windows.memory;
+import blink.windows.native_rows;
 import bootstrap.names;
 import bootstrap.declarations;
 import bootstrap.ordered_tree;
 import bootstrap.module_load;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 
 extern "C" void AcquireSRWLockExclusive(address lock) on cpu from "KERNEL32.dll";
 extern "C" void ReleaseSRWLockExclusive(address lock) on cpu from "KERNEL32.dll";
 extern "C" void AcquireSRWLockShared(address lock) on cpu from "KERNEL32.dll";
 extern "C" void ReleaseSRWLockShared(address lock) on cpu from "KERNEL32.dll";
 extern "C" u8 TryAcquireSRWLockShared(address lock) on cpu from "KERNEL32.dll";
-extern "C" address memcpy(address target, address source, u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 
 const u32 CAPTURE_OUT_OF_MEMORY=8;
 const u64 NO_CAPTURE_PROVIDER=18446744073709551615u64;
@@ -39,7 +34,7 @@ extern "C" address select_capture_source(address sources,NameBytes name,address 
         return same(prior,path)==0 ? prior : address();
     }
     let stored=insert(sources,name,retain(path));
-    if (stored.success==0) { abort(); }
+    if (stored.success==0) { abort_memory(); }
     return address();
 }
 
@@ -294,12 +289,11 @@ extern "C" address check_entry(address owner, EntryCheckKey key, u32 job_bytes, 
         return entry_check_address(job,u64(value_offset));
     }
 
-    let job = HeapAlloc(GetProcessHeap(),0,u64(job_bytes)+key.name.length);
-    if (job == address()) { abort(); }
+    let job = alloc_bytes(u64(job_bytes)+key.name.length);
     unsafe_position<u64>(job) = 0u64;
     AcquireSRWLockExclusive(job);
     let name = entry_check_address(job,u64(job_bytes));
-    memcpy(name,key.name.bytes,key.name.length);
+    copy_bytes(name,key.name.bytes,key.name.length);
     unsafe_position<EntryCheckRow>(slot.record) = EntryCheckRow(EntryCheckKey(NameBytes(name,key.name.length),key.route,key.cpu_signature),job);
     ReleaseSRWLockExclusive(lock);
     let value = entry_check_address(job,u64(value_offset));
@@ -317,13 +311,12 @@ extern "C" void release_entry_checks(address owner, u32 value_offset, cfn<void,a
     requires nonzero(destroy) {
     let rows = address_of(unsafe_position<EntryCheckTable>(owner).rows);
     let stride = size_of<OrderedNode>() + size_of<EntryCheckRow>();
-    let heap = GetProcessHeap();
     FactCursor cursor = ordered_tree_cursor(rows, stride);
     address slot = ordered_tree_step(rows, stride, address_of(cursor), 0);
     while (slot != address()) {
         let job = unsafe_position<EntryCheckRow>(slot).job;
         destroy(entry_check_address(job, u64(value_offset)));
-        HeapFree(heap, 0, job);
+        free_bytes(job);
         slot = ordered_tree_step(rows, stride, address_of(cursor), 0);
     }
     fact_tree_clear(rows);

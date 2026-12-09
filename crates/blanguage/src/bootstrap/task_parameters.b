@@ -1,4 +1,5 @@
 module bootstrap.task_parameters;
+import blink.windows.native_rows;
 import bootstrap.names;
 import bootstrap.ordered_tree;
 import bootstrap.compiled_task_inputs;
@@ -437,11 +438,6 @@ extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address
     return u64(tail);
 }
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
 SnapshotOperand snapshot_integer(u64 bits,u32 present) on cpu {
     let unused=NumericIdentity(IdentityKind::Register,0u64,0u64,0u64);
     return SnapshotOperand(make_key_operand(NumericOperand(OperandKind::Constant,unused,BuiltinScalar::U32,bits)),present);
@@ -536,15 +532,13 @@ extern "C" u32 materialize_task_result(usize count,usize available,address conte
     if(count>available) { return 0; }
     if(count==0u64) { return 1; }
     let stride=size_of<TaskWord>();
-    if(count>0xffffffffffffffffu64/stride) { abort(); }
-    let heap=GetProcessHeap();
-    let words=HeapAlloc(heap,0,count*stride);
-    if(words==address()) { abort(); }
+    if(count>0xffffffffffffffffu64/stride) { abort_memory(); }
+    let words=alloc_bytes(count*stride);
     usize index=0u64;
     while(index<count) {
         let word=host.word(context,index);
         if(word.kind==TaskWordKind::Missing) {
-            HeapFree(heap,0,words);
+            free_bytes(words);
             return 0;
         }
         unsafe_position<TaskWord>(unsafe_address(address_bits(words)+index*stride))=word;
@@ -556,7 +550,7 @@ extern "C" u32 materialize_task_result(usize count,usize available,address conte
         append_task_word(context,host.constant,host.append,word);
         index+=1u64;
     }
-    HeapFree(heap,0,words);
+    free_bytes(words);
     return 1;
 }
 

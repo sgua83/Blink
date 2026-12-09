@@ -1,11 +1,7 @@
 module bootstrap.device_grants;
 import blink.windows.environment;
 import blink.windows.error;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address storage) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 struct GrantField { u64 begin; u64 end; };
 struct GrantNumber { u64 value; bool valid; };
@@ -83,8 +79,7 @@ bool is_none_grant(address text,u64 length) on cpu {
 }
 extern "C" DeviceGrantList parse_device_grants(address text,u64 length) on cpu {
  if(is_none_grant(text,length)){
-  address empty=HeapAlloc(GetProcessHeap(),8,1u64);
-  if(empty==address()){abort();}
+  address empty=alloc_zeroed(1u64);
   return DeviceGrantList(empty,0u64,0);
  }
  u64 count=1u64;
@@ -93,8 +88,7 @@ extern "C" DeviceGrantList parse_device_grants(address text,u64 length) on cpu {
   if(grant_character(text,cursor)==44){count+=1u64;}
   cursor+=1u64;
  }
- address grants=HeapAlloc(GetProcessHeap(),8,count*size_of<DeviceGrant>());
- if(grants==address()){abort();}
+ address grants=alloc_zeroed(count*size_of<DeviceGrant>());
  cursor=0u64;
  u64 index=0u64;
  while(index<count){
@@ -104,7 +98,7 @@ extern "C" DeviceGrantList parse_device_grants(address text,u64 length) on cpu {
   unsafe_position<DeviceGrant>(placed).lanes=16;
   u32 error=parse_device_grant(text,GrantField(start,cursor),unsafe_position<DeviceGrant>(placed));
   if(error!=0){
-   HeapFree(GetProcessHeap(),0,grants);
+   free_bytes(grants);
    return DeviceGrantList(address(),0u64,error);
   }
   index+=1u64;
@@ -118,14 +112,12 @@ bool same_uuid(array<u8,16> a,array<u8,16> b) on cpu {
 }
 DeviceGrantList read_env_grants() on cpu {
  let name=array<u16,21>(u16(66),u16(76),u16(73),u16(78),u16(75),u16(95),u16(66),u16(79),u16(79),u16(84),u16(83),u16(84),u16(82),u16(65),u16(80),u16(95),u16(71),u16(80),u16(85),u16(83),u16(0));
- handle heap=GetProcessHeap();
  SetLastError(0);
  let capacity=GetEnvironmentVariableW(address_of(name[0]),address(),0);
  if(capacity==0 && GetLastError()==203){return DeviceGrantList(address(),0u64,99);}
  if(capacity==0){return parse_device_grants(address(),0u64);}
- address wide=HeapAlloc(heap,0,u64(capacity)*2u64);
- address bytes=HeapAlloc(heap,0,u64(capacity));
- if(wide==address()||bytes==address()){abort();}
+ address wide=alloc_bytes(u64(capacity)*2u64);
+ address bytes=alloc_bytes(u64(capacity));
  let written=GetEnvironmentVariableW(address_of(name[0]),wide,capacity);
  u64 count=u64(written);
  bool ascii=written<capacity;
@@ -137,27 +129,26 @@ DeviceGrantList read_env_grants() on cpu {
   at+=1u64;
  }
  DeviceGrantList result=ascii ? parse_device_grants(bytes,count) : DeviceGrantList(address(),0u64,3);
- HeapFree(heap,0,wide);
- HeapFree(heap,0,bytes);
+ free_bytes(wide);
+ free_bytes(bytes);
  return result;
 }
 extern "C" u32 device_grant_mode() on cpu {
  let env=read_env_grants();
  if(env.error==99){return 0;}
  let disabled=env.error==0 && env.count==0u64;
- if(env.grants!=address()){HeapFree(GetProcessHeap(),0,env.grants);}
+ free_bytes(env.grants);
  return disabled ? 1 : 2;
 }
 DeviceGrantList finalize_grants(DeviceGrantList list,address uuids,u64 uuid_count) on cpu {
  if(list.error!=0 || list.count==0u64){return list;}
- handle heap=GetProcessHeap();
  u64 i=0u64;
  while(i<list.count){
   address slot=unsafe_address(address_bits(list.grants)+i*size_of<DeviceGrant>());
   DeviceGrant g=unsafe_position<DeviceGrant>(slot);
   if(g.by_index!=0){
    if(g.index>=uuid_count || uuids==address()){
-    HeapFree(heap,0,list.grants);
+    free_bytes(list.grants);
     return DeviceGrantList(address(),0u64,4);
    }
    g.uuid=unsafe_position<array<u8,16>>(unsafe_address(address_bits(uuids)+g.index*16u64));
@@ -168,7 +159,7 @@ DeviceGrantList finalize_grants(DeviceGrantList list,address uuids,u64 uuid_coun
   while(prev<i){
    let other=unsafe_position<DeviceGrant>(unsafe_address(address_bits(list.grants)+prev*size_of<DeviceGrant>())).uuid;
    if(same_uuid(g.uuid,other)){
-    HeapFree(heap,0,list.grants);
+    free_bytes(list.grants);
     return DeviceGrantList(address(),0u64,5);
    }
    prev+=1u64;
@@ -190,14 +181,11 @@ DeviceGrantList finalize_grants(DeviceGrantList list,address uuids,u64 uuid_coun
 extern "C" DeviceGrantList resolve_device_grants(address text,u64 length,u32 explicit,address uuids,u64 uuid_count) on cpu {
  DeviceGrantList raw=explicit!=0 ? parse_device_grants(text,length) : read_env_grants();
  if(raw.error==99){
-  handle heap=GetProcessHeap();
   if(uuid_count==0u64 || uuids==address()){
-   address empty=HeapAlloc(heap,8,1u64);
-   if(empty==address()){abort();}
+   address empty=alloc_zeroed(1u64);
    return DeviceGrantList(empty,0u64,0);
   }
-  address grants=HeapAlloc(heap,8,uuid_count*size_of<DeviceGrant>());
-  if(grants==address()){abort();}
+  address grants=alloc_zeroed(uuid_count*size_of<DeviceGrant>());
   u64 index=0u64;
   while(index<uuid_count){
    address placed=unsafe_address(address_bits(grants)+index*size_of<DeviceGrant>());
@@ -210,5 +198,5 @@ extern "C" DeviceGrantList resolve_device_grants(address text,u64 length,u32 exp
  return finalize_grants(raw,uuids,uuid_count);
 }
 extern "C" void release_device_grants(address grants) on cpu {
- HeapFree(GetProcessHeap(),0,grants);
+ free_bytes(grants);
 }

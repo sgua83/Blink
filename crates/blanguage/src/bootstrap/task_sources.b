@@ -1,4 +1,5 @@
 module bootstrap.task_sources;
+import blink.windows.native_rows;
 import bootstrap.clause_storage;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
@@ -8,11 +9,6 @@ import bootstrap.scalar_fold;
 import codec.scalar_ranges;
 import codec.builtin_type;
 import bootstrap.condition_index;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct TaskSourceSet {
     u32 known;
@@ -91,8 +87,7 @@ extern "C" u32 task_return_sources(address root,address identity,address output)
     traversal_stack_drop(stack);
     let root_index=condition_node_index(owner,address_bits(unsafe_position<address>(root)));
     let count=graph.nodes.count;
-    let results=HeapAlloc(GetProcessHeap(),8,count*size_of<TaskSourceRow>());
-    if(results==address()){abort();}
+    let results=alloc_zeroed(count*size_of<TaskSourceRow>());
     usize index=0u64;
     while(index<count) {
         let node=condition_node_at(owner,index);
@@ -122,7 +117,7 @@ extern "C" u32 task_return_sources(address root,address identity,address output)
     }
     let result=unsafe_position<TaskSourceRow>(source_row(results,root_index)).set;
     unsafe_position<ProofRangeStorage>(output)=result.ranges;
-    HeapFree(GetProcessHeap(),0,results);
+    free_bytes(results);
     condition_graph_drop(owner);
     return result.known;
 }

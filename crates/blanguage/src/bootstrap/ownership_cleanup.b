@@ -1,9 +1,5 @@
 module bootstrap.ownership_cleanup;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address memory) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 enum WalkRole:u32 { Owner=0; Children=1; Data=2; Awaiting=3; FinishData=4; };
 struct WalkFrame {
@@ -22,8 +18,7 @@ address push_frame(address parent,address node,address output,usize count,WalkRo
     bool owns_borrow = role != WalkRole::Children;
     usize bytes = size_of<WalkFrame>();
     if (owns_borrow) { bytes += host.borrow_size + host.borrow_align - 1u64; }
-    address storage = HeapAlloc(GetProcessHeap(),0,bytes);
-    if (storage == address()) { abort(); }
+    address storage = alloc_bytes(bytes);
     address nested = address();
     if (owns_borrow) {
         usize mask = host.borrow_align - 1u64;
@@ -54,7 +49,7 @@ address push_subject(address parent,CleanupNode subject,address output,CleanupHo
 address pop_frame(address current,CleanupHost host) on cpu requires nonzero(host.drop_borrow) {
     let frame = unsafe_position<WalkFrame>(current);
     if (frame.nested != address()) { host.drop_borrow(frame.nested); }
-    HeapFree(GetProcessHeap(),0,current);
+    free_bytes(current);
     return frame.parent;
 }
 

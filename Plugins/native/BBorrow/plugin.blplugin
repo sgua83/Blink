@@ -12,6 +12,10 @@
       "path": "Binaries/windows-x64/BBorrow.lib",
       "requires": [
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BMap",
           "version": "1.0"
         },

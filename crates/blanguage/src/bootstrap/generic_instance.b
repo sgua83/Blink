@@ -1,6 +1,6 @@
 module bootstrap.generic_instance;
+import blink.windows.native_rows;
 import bootstrap.generic_bindings;
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 address at(address data,u64 offset) on cpu { return unsafe_address(address_bits(data)+offset); }
 T row<T>(StorageView storage,u64 offset) on cpu { return unsafe_position<T>(at(storage.nodes,offset)); }
@@ -396,14 +396,14 @@ extern "C" InstanceChecks bind_instance(SignatureNode function,u32 tracking,Inst
     while(index<smaller(declaration.types.count,product.key.type_count)){
         TypeParameterNode parameter=row<TypeParameterNode>(function.storage,item(function.storage,declaration.types,index));
         BoundArgument actual=host.take_type(context);
-        if(!bind_type(product.bindings,text(function.storage,parameter.name),actual.value,actual.wrapped,host.release_type)){abort();}
+        if(!bind_type(product.bindings,text(function.storage,parameter.name),actual.value,actual.wrapped,host.release_type)){abort_memory();}
         index+=1u64;
     }
     index=0u64;
     while(index<smaller(declaration.values.count,product.key.value_count)){
         ValueParameterNode parameter=row<ValueParameterNode>(function.storage,item(function.storage,declaration.values,index));
         u32 value=unsafe_position<u32>(at(product.key.values,index*4u64));
-        if(!bind_value(product.bindings,text(function.storage,parameter.name),value)){abort();}
+        if(!bind_value(product.bindings,text(function.storage,parameter.name),value)){abort_memory();}
         index+=1u64;
     }
     index=0u64;

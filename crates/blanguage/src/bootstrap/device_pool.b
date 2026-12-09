@@ -1,11 +1,7 @@
 module bootstrap.device_pool;
 import bootstrap.names;
+import blink.windows.native_rows;
 import blink.windows.system;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address storage) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 T device_table_row<T>(address data,u64 index) on cpu {
  return unsafe_position<T>(unsafe_address(address_bits(data)+index*size_of<T>()));
@@ -265,9 +261,7 @@ struct DevicePool {
  address error;
 };
 address device_heap(u64 bytes,u32 zero) on cpu {
- let block=HeapAlloc(GetProcessHeap(),zero,bytes);
- if(block==address()){abort();}
- return block;
+ return zero!=0 ? alloc_zeroed(bytes) : alloc_bytes(bytes);
 }
 u64 device_ticks() on cpu {
  u64 ticks=0u64;
@@ -288,7 +282,7 @@ void notify_device_pool(address pool) on cpu {
  WakeAllConditionVariable(device_pool_signal(pool));
 }
 void wait_device_pool(address pool) on cpu {
- if(SleepConditionVariableSRW(device_pool_signal(pool),device_pool_lock(pool),4294967295,0)==i32(0)){abort();}
+ if(SleepConditionVariableSRW(device_pool_signal(pool),device_pool_lock(pool),4294967295,0)==i32(0)){abort_memory();}
 }
 void finish_device_graph(DeviceReadyGraph job,u32 outcome,address error,cfn<void,address,u32,address> finish) on cpu
  requires nonzero(finish) {
@@ -350,7 +344,7 @@ void grow_device_pending(inout DevicePending pending) on cpu {
    device_table_row<DeviceReadyGraph>(old.rows,slot);
   index+=1u64;
  }
- if(old.rows!=address()){HeapFree(GetProcessHeap(),0,old.rows);}
+ free_bytes(old.rows);
  pending=DevicePending(rows,0u64,old.count,capacity);
 }
 extern "C" void enqueue_device_work(address pool,DeviceReadyGraph work,cfn<void,address,u32,address> finish) on cpu requires nonzero(finish) {
@@ -467,7 +461,7 @@ extern "C" DeviceClaim claim_device_work(address pool,u64 index,u64 bytes,cfn<vo
     notify_device_pool(pool);
     break;
    }
-   HeapFree(GetProcessHeap(),0,selected);
+   free_bytes(selected);
    finish_unadmitted_work(pool,pending,finish);
   }
   wait_device_pool(pool);
@@ -505,16 +499,16 @@ extern "C" void close_device_pool(address pool,cfn<void,address,u32,address> fin
  ReleaseSRWLockExclusive(lock);
 }
 extern "C" void release_device_claim(DeviceClaim claim) on cpu {
- HeapFree(GetProcessHeap(),0,claim.jobs);
+ free_bytes(claim.jobs);
 }
 extern "C" void release_device_pool(address pool,cfn<void,address> release) on cpu requires nonzero(release) {
  let state=unsafe_position<DevicePool>(pool);
  if(state.error!=address()){release(state.error);}
- if(state.pending.rows!=address()){HeapFree(GetProcessHeap(),0,state.pending.rows);}
+ free_bytes(state.pending.rows);
  if(state.count!=0u64){
   address scratch=unsafe_position<DevicePhase>(pool_device(pool,0u64)).timings;
-  if(scratch!=address()){HeapFree(GetProcessHeap(),0,scratch);}
+  free_bytes(scratch);
  }
- HeapFree(GetProcessHeap(),0,state.devices);
- HeapFree(GetProcessHeap(),0,pool);
+ free_bytes(state.devices);
+ free_bytes(pool);
 }

@@ -1,4 +1,5 @@
 module bootstrap.compiled_task_inputs;
+import blink.windows.native_rows;
 import bootstrap.names;
 import bootstrap.ordered_tree;
 
@@ -27,37 +28,30 @@ NameBytes task_snapshot_root(NameBytes key) on cpu {
     return NameBytes(key.bytes,index);
 }
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
-extern "C" address memcpy(address target,address source,usize size) on cpu from "ucrtbase.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
 struct TaskSnapshotRecord { OrderedNode node; TaskSnapshotRow row; };
 
 TaskSnapshotRow allocate_task_snapshot(NameBytes name,address type,usize count) on cpu {
     let limit=0xffffffffffffffffu64;
     let stride=size_of<SnapshotOperand>();
     let alignment=align_of<SnapshotOperand>();
-    if(name.length>limit-(alignment-1u64)) { abort(); }
+    if(name.length>limit-(alignment-1u64)) { abort_memory(); }
     let offset=(name.length+(alignment-1u64))&~(alignment-1u64);
-    if(count>(limit-offset)/stride) { abort(); }
-    let storage=HeapAlloc(GetProcessHeap(),0,max(1u64,offset+count*stride));
-    if(storage==address()) { abort(); }
-    if(name.length!=0u64) { memcpy(storage,name.bytes,name.length); }
+    if(count>(limit-offset)/stride) { abort_memory(); }
+    let storage=alloc_bytes(max(1u64,offset+count*stride));
+    if(name.length!=0u64) { copy_bytes(storage,name.bytes,name.length); }
     let words=unsafe_address(address_bits(storage)+offset);
     return TaskSnapshotRow(NameBytes(storage,name.length),type,words,count);
 }
 
 TaskSnapshotRow copy_task_snapshot(TaskSnapshotRow row,address type) on cpu {
     let output=allocate_task_snapshot(row.name,type,row.count);
-    if(row.count!=0u64) { memcpy(output.words,row.words,row.count*size_of<SnapshotOperand>()); }
+    if(row.count!=0u64) { copy_bytes(output.words,row.words,row.count*size_of<SnapshotOperand>()); }
     return output;
 }
 
 void drop_task_snapshot(TaskSnapshotRow row,cfn<void,address> drop_type) on cpu requires nonzero(drop_type) {
     drop_type(row.type);
-    HeapFree(GetProcessHeap(),0,row.name.bytes);
+    free_bytes(row.name.bytes);
 }
 
 void store_task_snapshot(address snapshots,TaskSnapshotRow row,cfn<void,address> drop_type) on cpu

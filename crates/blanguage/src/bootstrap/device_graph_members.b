@@ -1,24 +1,18 @@
 module bootstrap.device_graph_members;
+import blink.windows.native_rows;
 import bootstrap.condition_index;
 import bootstrap.device_condition_symbols;
 import bootstrap.ordered_tree;
 import bootstrap.output_bindings;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address storage) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
 address graph_entry<T>(address base,u64 index) on cpu {
  return unsafe_address(address_bits(base)+index*size_of<T>());
 }
 address graph_storage(u64 size) on cpu {
- let block=HeapAlloc(GetProcessHeap(),8,size);
- if(block==address()){abort();}
- return block;
+ return alloc_zeroed(size);
 }
 void graph_release(address block) on cpu {
- HeapFree(GetProcessHeap(),0,block);
+ free_bytes(block);
 }
 u64 count_graph_atoms(ConditionNodes nodes,address environment) on cpu {
  u64 atoms=unsafe_position<OrderedTree>(environment).count;

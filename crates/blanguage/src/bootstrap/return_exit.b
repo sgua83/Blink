@@ -1,11 +1,5 @@
 module bootstrap.return_exit;
-
-extern "C" void abort() on cpu from "ucrtbase.dll";
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address allocation,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address allocation) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address destination,address source,usize bytes) on cpu from "KERNEL32.dll";
+import blink.windows.native_rows;
 
 extern "C" Statement statement_form(u32 context,u32 expected,u32 expression) on cpu {
     if(context==0){return Statement::NoContext;}
@@ -96,22 +90,18 @@ extern "C" void exit_push(inout ExitRows rows,address source,usize stride) on cp
     if(rows.first+rows.count==rows.capacity){
         if(rows.first!=0u64){
             if(rows.count!=0u64){
-                RtlMoveMemory(rows.data,exit_address(rows,0u64,stride),rows.count*stride);
+                copy_bytes(rows.data,exit_address(rows,0u64,stride),rows.count*stride);
             }
             rows.first=0u64;
         }else{
             let limit=9223372036854775807u64/stride;
-            if(rows.capacity==limit){abort();return;}
+            if(rows.capacity==limit){abort_memory();}
             let capacity=min(limit,max(4u64,rows.capacity*2u64));
-            let heap=GetProcessHeap();
-            let data=rows.data==address() ? HeapAlloc(heap,0,capacity*stride)
-                : HeapReAlloc(heap,0,rows.data,capacity*stride);
-            if(data==address()){abort();return;}
-            rows.data=data;
+            rows.data=realloc_bytes(rows.data,capacity*stride);
             rows.capacity=capacity;
         }
     }
-    RtlMoveMemory(exit_address(rows,rows.count,stride),source,stride);
+    copy_bytes(exit_address(rows,rows.count,stride),source,stride);
     rows.count+=1u64;
 }
 
@@ -124,7 +114,7 @@ extern "C" void exit_select(inout ExitRows rows,usize first,usize yes_end,u32 tr
     else{
         let tail=rows.count-yes_end;
         if(tail!=0u64 && first!=yes_end){
-            RtlMoveMemory(exit_address(rows,first,stride),exit_address(rows,yes_end,stride),tail*stride);
+            copy_bytes(exit_address(rows,first,stride),exit_address(rows,yes_end,stride),tail*stride);
         }
         rows.count-=yes_end-first;
     }
@@ -132,7 +122,7 @@ extern "C" void exit_select(inout ExitRows rows,usize first,usize yes_end,u32 tr
 
 extern "C" u32 exit_take(inout ExitRows rows,address target,usize stride) on cpu {
     if(rows.count==0u64){return 0;}
-    RtlMoveMemory(target,exit_address(rows,0u64,stride),stride);
+    copy_bytes(target,exit_address(rows,0u64,stride),stride);
     rows.first+=1u64;
     rows.count-=1u64;
     return 1;
@@ -142,7 +132,7 @@ extern "C" void exit_release(inout ExitRows rows,usize stride,cfn<void,address> 
     requires nonzero(drop_row) {
     usize index=0u64;
     while(index<rows.count){drop_row(exit_address(rows,index,stride));index+=1u64;}
-    if(rows.data!=address()){HeapFree(GetProcessHeap(),0,rows.data);}
+    free_bytes(rows.data);
 }
 
 bool owns_exit(Span code,Host ir) on cpu requires nonzero(ir.inspect) {

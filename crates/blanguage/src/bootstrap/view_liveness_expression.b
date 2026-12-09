@@ -1,4 +1,5 @@
 module bootstrap.view_liveness_expression;
+import blink.windows.native_rows;
 
 address at(address data,u64 offset) on cpu {return unsafe_address(address_bits(data)+offset);}
 T node<T>(StorageView storage,u64 offset) on cpu {return unsafe_position<T>(at(storage.nodes,offset));}
@@ -11,12 +12,6 @@ bool word<const N:u32 in {2,3,5,7}>(Bytes name,read array<u8,N> expected) on cpu
     for(i in 0..N){if(unsafe_position<u8>(at(name.data,u64(i)))!=expected[i]){return false;}}
     return true;
 }
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 size) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-
 
 address location(cfn<Optional<u32>,address,ExprRef> literal,address query,StorageView storage,ExprRef expr) on cpu
     requires nonzero(literal)
@@ -66,8 +61,7 @@ void push_expression(inout ExpressionWalk walk,ExpressionWork item) on cpu {
     if(walk.count==walk.capacity){
         u64 capacity=walk.capacity==0u64 ? 8u64 : walk.capacity*2u64;
         u64 size=capacity*size_of<ExpressionWork>();
-        handle heap=GetProcessHeap();
-        walk.rows=walk.capacity==0u64 ? HeapAlloc(heap,4,size) : HeapReAlloc(heap,4,walk.rows,size);
+        walk.rows=realloc_bytes(walk.rows,size);
         walk.capacity=capacity;
     }
     unsafe_position<ExpressionWork>(at(walk.rows,walk.count*size_of<ExpressionWork>()))=item;
@@ -281,7 +275,7 @@ address walk_expression(ExpressionInput input,ExpressionWork root,address after)
     while(walk.count!=0u64){
         advance_expression(input,walk);
     }
-    HeapFree(GetProcessHeap(),0,walk.rows);
+    free_bytes(walk.rows);
     return walk.live;
 }
 

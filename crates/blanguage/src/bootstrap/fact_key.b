@@ -1,4 +1,5 @@
 module bootstrap.fact_key;
+import blink.windows.native_rows;
 
 // Tagged Rust keys have a u32 tag followed by their C-layout fields.
 // Only the selected fields are read; padding does not participate in the order.
@@ -290,8 +291,6 @@ extern "C" i32 order_fact<const VIEW:u32>(address left,address right) on cpu {
     return sa == sb ? i32(0) : (sa < sb ? -i32(1) : i32(1));
 }
 
-extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
-
 extern "C" BuiltinScalar fact_scalar_tag(address scalar) on cpu {
     u32 code = u32(unsafe_position<u8>(scalar));
     return unsafe_position<BuiltinScalar>(address_of(code));
@@ -367,18 +366,18 @@ extern "C" void materialize_fact(FactView source, address output) on cpu {
     address tail = field(output,40u64);
     u8 truth = u8(source.flag != 0);
     if (source.kind == FactKind::Predicate) {
-        RtlMoveMemory(first,source.payload,88u64);
+        copy_bytes(first,source.payload,88u64);
         unsafe_position<u8>(field(output,96u64)) = truth;
     } else {
-        RtlMoveMemory(first,source.first,32u64);
+        copy_bytes(first,source.first,32u64);
         if (source.kind == FactKind::Equal || source.kind == FactKind::NotEqual || source.kind == FactKind::Below) {
-            RtlMoveMemory(tail,source.second,32u64);
+            copy_bytes(tail,source.second,32u64);
             if (source.kind == FactKind::Below) {
                 unsafe_position<u8>(field(output,72u64)) = truth;
                 unsafe_position<u8>(field(output,73u64)) = unsafe_position<u8>(source.scalar);
             }
         } else if (source.kind == FactKind::Index || source.kind == FactKind::Outside) {
-            RtlMoveMemory(tail,source.payload,104u64);
+            copy_bytes(tail,source.payload,104u64);
         } else if (source.kind == FactKind::Minimum || source.kind == FactKind::Maximum) {
             unsafe_position<u8>(tail) = unsafe_position<u8>(source.scalar);
             unsafe_position<u64>(field(output,48u64)) = source.value;
@@ -480,7 +479,7 @@ IndexDomainKey common_range_key(address origin,u8 scalar) on cpu {
     let tags=u64(scalar)*16843009u64;
     IndexDomainKey key=IndexDomainKey(array<u64,13>(u64(u32(DomainKind::CommonRange)),
         0u64,0u64,0u64,0u64,tags,0u64,0u64,0u64,0u64,0u64,0u64,0u64));
-    RtlMoveMemory(address_of(key.words[1]),origin,size_of<IdentityKey>());
+    copy_bytes(address_of(key.words[1]),origin,size_of<IdentityKey>());
     return key;
 }
 
@@ -489,7 +488,7 @@ IndexDomainKey floating_bound_key(address origin, u8 scalar, u64 lower, u64 uppe
     u64 flags = u64(scalar) | (u64(upper_form) << 8u64);
     IndexDomainKey key = IndexDomainKey(array<u64,13>(u64(u32(DomainKind::Floating)),
         0u64, 0u64, 0u64, 0u64, lower, upper, scale, offset, reciprocal, flags, 0u64, 0u64));
-    RtlMoveMemory(address_of(key.words[1]), origin, size_of<IdentityKey>());
+    copy_bytes(address_of(key.words[1]), origin, size_of<IdentityKey>());
     return key;
 }
 
@@ -541,7 +540,7 @@ extern "C" address rename_index_domain(address source,address output,address con
         address mapped=lookup(context,identity);
         if(mapped==address()){continue;}
         if(!copied){
-            RtlMoveMemory(output,source,size_of<IndexDomainKey>());
+            copy_bytes(output,source,size_of<IndexDomainKey>());
             copied=true;
         }
         address slot=field(output,address_bits(identity)-address_bits(source));
@@ -583,7 +582,7 @@ void normalize_renamed_predicate(address predicate) on cpu {
 
 extern "C" void rename_fact_key(address source,address output,address context,cfn<address,address,address> lookup) on cpu
     requires nonzero(lookup) {
-    RtlMoveMemory(output,source,size_of<FactKey>());
+    copy_bytes(output,source,size_of<FactKey>());
     FactView fact=read_fact_fields(output);
     array<address,4> slots=fact_identity_slots(fact,true);
     for(i in 0..4){

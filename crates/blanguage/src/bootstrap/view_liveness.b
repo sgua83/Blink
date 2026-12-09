@@ -1,4 +1,5 @@
 module bootstrap.view_liveness;
+import blink.windows.native_rows;
 
 T statement_node<T>(StorageView storage,u64 offset) on cpu {
     return unsafe_position<T>(unsafe_address(address_bits(storage.nodes)+offset));
@@ -25,11 +26,6 @@ u32 boolean(StorageView storage,ExprRef expr) on cpu {
         ExprKind::Select(ignored) {return 0;}
     }
 }
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 size) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-
 struct StatementInput { Host host; Analysis context; StorageView storage; address outputs; };
 struct ControlEdges { address broken; address continued; };
 struct BodyWork { Slice body; ControlEdges edges; };
@@ -63,8 +59,7 @@ void schedule_statement(inout StatementWalk walk,StatementStep step) on cpu {
     if(walk.count==walk.capacity){
         u64 capacity=walk.capacity==0u64 ? 8u64 : walk.capacity*2u64;
         u64 bytes=capacity*size_of<StatementStep>();
-        handle heap=GetProcessHeap();
-        walk.pending=walk.capacity==0u64 ? HeapAlloc(heap,4,bytes) : HeapReAlloc(heap,4,walk.pending,bytes);
+        walk.pending=realloc_bytes(walk.pending,bytes);
         walk.capacity=capacity;
     }
     unsafe_position<StatementStep>(statement_step_at(walk.pending,walk.count))=step;
@@ -273,7 +268,7 @@ address walk_body(StatementInput input,Slice body,address live) on cpu
     StatementWalk walk=StatementWalk(address(),0u64,0u64,live);
     schedule_body(walk,body,ControlEdges(address(),address()),live);
     while(walk.count!=0u64){advance_statement(input,walk);}
-    HeapFree(GetProcessHeap(),0,walk.pending);
+    free_bytes(walk.pending);
     return walk.live;
 }
 extern "C" address run(SignatureNode function,Host host,address query) on cpu 
