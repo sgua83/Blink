@@ -1,6 +1,6 @@
 //! COFF 节、符号与 AMD64 重定位；Blink 元数据不替代标准重定位表。
 use super::*;
-use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, ffi::c_void, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, ffi::c_void, slice, sync::Arc};
 const META: &str = ".blmeta";
 const ARCHIVE: &str = ".blrt";
 const BUILD: &str = ".blbuild";
@@ -248,21 +248,6 @@ impl<'a> ObjectSymbol<'a> {
     }
 }
 
-#[repr(u64)]
-enum ObjectTargetKind { Section, Import, Symbol }
-#[repr(C)]
-struct ObjectTarget<'a> {
-    kind: ObjectTargetKind, section: usize, value: u64, dll: ReadBytes, name: ReadBytes, error: ObjectReadError,
-    source: std::marker::PhantomData<&'a [u8]>,
-}
-
-impl<'a> ObjectTarget<'a> {
-    // Only import targets have both ranges. B splits the already validated
-    // primary name at a UTF-8 boundary, and both ranges borrow the reader input.
-    unsafe fn import_names(&self) -> (&'a str, &'a str) {
-        unsafe { (validated_text(self.dll), validated_text(self.name)) }
-    }
-}
 #[repr(C)]
 struct ObjectScanStatus { error: ReadError, complete: u32 }
 #[repr(C)]
@@ -292,9 +277,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.object_read::object_metadata_sections"]
     fn object_metadata_sections(input: ReadBytes, headers: ReadBytes, include_runtime: u32,
         parts: &mut ObjectParts, table: &mut ReadSymbols, context: *mut c_void, validate: ValidateObjectName) -> ObjectScanStatus;
-    #[link_name = "bootstrap.object_read::object_definitions"]
-    fn object_definitions(input: ReadBytes, table: ReadSymbols, context: *mut c_void,
-        consume: ValidateObjectName) -> ObjectScanStatus;
     #[link_name = "bootstrap.object_read::reuse_import_names"]
     fn reuse_import_names(input: ReadBytes, table: ReadSymbols, bindings: MetadataReadCursor,
         binding_count: u64, context: *mut c_void, validate: ValidateObjectName) -> ReuseRead;
@@ -303,7 +285,6 @@ unsafe extern "C" {
 }
 
 type ValidateObjectName = unsafe extern "C" fn(*mut c_void, ReadBytes) -> u32;
-type ValidateSymbolName = unsafe extern "C" fn(*mut c_void, ReadBytes, usize) -> u32;
 
 unsafe extern "C" fn validate_object_name(context: *mut c_void, bytes: ReadBytes) -> u32 {
     match std::str::from_utf8(unsafe { bytes.borrowed() }) {
@@ -313,10 +294,6 @@ unsafe extern "C" fn validate_object_name(context: *mut c_void, bytes: ReadBytes
             0
         }
     }
-}
-
-unsafe extern "C" fn validate_symbol_name(context: *mut c_void, bytes: ReadBytes, _: usize) -> u32 {
-    unsafe { validate_object_name(context, bytes) }
 }
 
 #[repr(u32)]
@@ -366,11 +343,7 @@ fn read_object_names(read: impl FnOnce(*mut c_void) -> ObjectScanStatus) -> Resu
     invalid.map_or(Ok(()), |error| Err(error.into()))
 }
 
-fn read_text(bytes: ReadBytes) -> Result<String> {
-    Ok(std::str::from_utf8(unsafe { bytes.borrowed() })?.to_owned())
-}
-
-// One metadata cursor; B owns byte interpretation, Rust owns the recovered values.
+// One metadata cursor; B owns byte interpretation and decoded object rows.
 #[repr(C)]
 struct MetadataReadCursor { input: ReadBytes, position: usize }
 #[repr(u32)]
@@ -416,96 +389,16 @@ struct MetadataReadPrefix {
     resource: ReadBytes, binding_count: u64,
 }
 #[repr(C)]
-struct MetadataReadBinding { name: ReadBytes, value: ReadBytes, error: MetadataReadError }
-#[repr(C)]
 struct MetadataReadFrame { name: ReadBytes, has_coff: u64, section: u64, start: u64, local: u64, calls: u64, error: MetadataReadError }
 #[repr(C)]
 struct MetadataReadCall { kind: ReadCallKind, offset: u64, reason: ReadBytes, error: MetadataReadError }
-#[repr(C)]
-struct MetadataReadResourceBody {
-    types: u64,
-    programs: u64,
-    abi: ReadBytes,
-    code_count: usize,
-    error: MetadataReadError,
-}
 unsafe extern "C" {
-    #[link_name = "bootstrap.metadata_read::prefix"]
-    fn metadata_read_prefix(
-        cursor: *mut MetadataReadCursor, format: u64, sink: MetadataNameSink,
-    ) -> MetadataReadPrefix;
-    #[link_name = "bootstrap.metadata_read::project_names"]
-    fn metadata_project_names(prefix: MetadataReadPrefix, sink: MetadataNameSink) -> MetadataReadError;
-    #[link_name = "bootstrap.metadata_read::restore_kind"]
-    fn metadata_restore_kind(header: MetadataReadHeader, output: MetadataReceiver) -> u32;
-    #[link_name = "bootstrap.metadata_read::restore_bindings"]
-    fn metadata_restore_bindings(cursor: &mut MetadataReadCursor, count: u64, same_producer: u32,
-        context: *mut c_void, consume: unsafe extern "C" fn(*mut c_void, MetadataReadBinding, u32) -> u32,
-    ) -> MetadataRecovery;
+    #[link_name = "bootstrap.object_read::read_metadata_prefix"]
+    fn metadata_read_prefix(cursor: *mut MetadataReadCursor, format: u64) -> MetadataReadPrefix;
 }
 
 impl MetadataReadCursor {
     fn new(input: &[u8]) -> Self { Self { input: ReadBytes::new(input), position: 0 } }
-}
-
-#[repr(u32)]
-enum MetadataNameGroup { Requirement = 1, Library = 2, Export = 4, RequirementText = 8 }
-
-#[repr(C)]
-struct MetadataNameSink {
-    context: *mut c_void,
-    emit: unsafe extern "C" fn(*mut c_void, MetadataNameGroup, ReadBytes, ReadRequirementKind),
-    groups: u32,
-}
-
-#[derive(Default)]
-struct MetadataNames {
-    requirements: BTreeMap<String, Requirement>,
-    libraries: Vec<String>,
-    exports: Vec<String>,
-    archive: bool,
-    error: Option<std::str::Utf8Error>,
-}
-
-impl MetadataNames {
-    fn sink(&mut self, groups: u32) -> MetadataNameSink {
-        MetadataNameSink { context: std::ptr::from_mut(self).cast(), emit: consume_metadata_name, groups }
-    }
-
-    fn check(&mut self) -> Result<()> {
-        match self.error.take() {
-            Some(error) => Err(error.into()),
-            None => Ok(()),
-        }
-    }
-}
-
-const REQUIREMENTS: u32 = MetadataNameGroup::Requirement as u32;
-const LIBRARIES: u32 = MetadataNameGroup::Library as u32;
-
-unsafe extern "C" fn consume_metadata_name(
-    context: *mut c_void, group: MetadataNameGroup, name: ReadBytes, requirement: ReadRequirementKind,
-) {
-    let names = unsafe { &mut *context.cast::<MetadataNames>() };
-    if names.error.is_some() { return; }
-    // Check borrowed text once, while its original COFF snapshot is live.
-    let name = match std::str::from_utf8(unsafe { name.borrowed() }) {
-        Ok(name) => name,
-        Err(error) => { names.error = Some(error); return; }
-    };
-    match group {
-        MetadataNameGroup::Requirement => {
-            let requirement = match requirement {
-                ReadRequirementKind::Invocation => Requirement::Invocation,
-                ReadRequirementKind::Domain => Requirement::Domain,
-                ReadRequirementKind::Host => Requirement::Host,
-            };
-            names.requirements.insert(name.to_owned(), requirement);
-        }
-        MetadataNameGroup::Library if names.archive => names.libraries.push(name.to_owned()),
-        MetadataNameGroup::Export if names.archive => names.exports.push(name.to_owned()),
-        _ => {}
-    }
 }
 
 // Synchronous borrowed metadata views; the original Object owns every field.
@@ -931,15 +824,11 @@ struct Metadata<'a> {
 }
 
 impl<'a> Metadata<'a> {
-    fn read(input: &'a [u8], sink: MetadataNameSink) -> Result<Self> {
+    fn read(input: &'a [u8]) -> Result<Self> {
         let mut cursor = MetadataReadCursor::new(input);
-        let prefix = unsafe { metadata_read_prefix(&mut cursor, u64::from(FORMAT), sink) };
+        let prefix = unsafe { metadata_read_prefix(&mut cursor, u64::from(FORMAT)) };
         prefix.header.error.check()?;
         Ok(Self { input, prefix, binding_start: cursor.position })
-    }
-
-    fn project_names(&self, sink: MetadataNameSink) -> Result<()> {
-        unsafe { metadata_project_names(self.prefix, sink) }.check()
     }
 
     fn bindings_cursor(&self) -> MetadataReadCursor {
@@ -963,16 +852,22 @@ impl<'a> ReuseInputs<'a> {
 
     pub(crate) fn restore(self) -> Result<Option<Object>> {
         drop(self.imports);
-        let mut names = MetadataNames { archive: self.has_archive, ..Default::default() };
-        self.metadata.project_names(names.sink(LIBRARIES))?;
-        names.check()?;
-        for library in &names.libraries {
+        let source = RestoreSource {
+            input: ReadBytes::default(), headers: ReadBytes::default(), table: ReadSymbols::default(),
+            native_name: ReadBytes::default(), reused_prefix: &raw const self.metadata.prefix,
+            reused_cursor: MetadataReadCursor::new(&[]), format: u64::from(FORMAT),
+            mode: RestoreMode::LibrariesOnly, has_archive: u32::from(self.has_archive),
+        };
+        let owned = OwnedRestoredObject(unsafe { restore_object(source) });
+        owned.check()?;
+        let libraries: Vec<String> = owned.libraries().iter().map(|name| unsafe { validated_text(*name) }.to_owned()).collect();
+        for library in &libraries {
             let path = Path::new(library);
             if path.is_absolute() && !path.try_exists()? {
                 return Ok(None);
             }
         }
-        self.reader.restore(None, Some((self.metadata, names.libraries)), self.table, ReadMode::Full).map(Some)
+        self.reader.restore(None, Some((self.metadata, libraries)), self.table, ReadMode::Full).map(Some)
     }
 }
 
@@ -1051,55 +946,31 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
     }
     /// 从库成员借用公开接口与合同。完整对象负责代码、重定位和诊断材料。
     pub(crate) fn interface(&self) -> Result<(String, Kind, BTreeMap<String, Vec<u8>>)> {
-        let (parts, table) = self.metadata_sections(false)?;
-        let mut names = MetadataNames::default();
-        let metadata = Metadata::read(self.metadata(parts.metadata)?, names.sink(REQUIREMENTS))?;
-        let mut output = MetadataOutput { names, ..Default::default() };
-        let context = std::ptr::from_mut(&mut output).cast();
-        unsafe { metadata_restore_kind(metadata.prefix.header, MetadataOutput::receiver(context)) };
-        output.check()?;
-        let (name, kind) = output.identity.take().unwrap();
-        let recovery = unsafe {
-            metadata_restore_bindings(
-                &mut metadata.bindings_cursor(), metadata.prefix.binding_count, 0, context, MetadataOutput::binding,
-            )
+        let source = RestoreSource {
+            input: ReadBytes::new(self.bytes.as_ref()), headers: ReadBytes::new(self.headers),
+            table: ReadSymbols::default(), native_name: ReadBytes::default(),
+            reused_prefix: std::ptr::null(), reused_cursor: MetadataReadCursor::new(&[]),
+            format: u64::from(FORMAT), mode: RestoreMode::InterfaceOnly, has_archive: 0,
         };
-        recovery.error.check()?;
-        output.check()?;
-        let bindings = output.bindings;
-        let mut exports = BTreeSet::new();
-        self.for_each_definition(self.symbol_table(table)?, |symbol| {
-            if !bindings.contains_key(symbol) || !exports.insert(symbol) {
-                return Err("导出符号缺少模块接口合同".into());
-            }
-            Ok(())
-        })?;
-        Ok((name, kind, bindings))
-    }
-
-    fn for_each_definition<F: FnMut(&'a str) -> Result<()>>(&self, table: ReadSymbols, mut consume: F) -> Result<()> {
-        unsafe extern "C" fn visit<'a, F: FnMut(&'a str) -> Result<()>>(context: *mut c_void, name: ReadBytes) -> u32 {
-            let (consume, result) = unsafe { &mut *context.cast::<(&mut F, &mut Result<()>)>() };
-            **result = std::str::from_utf8(unsafe { name.borrowed() })
-                .map_err(Into::into)
-                .and_then(consume);
-            u32::from(result.is_ok())
+        let owned = OwnedRestoredObject(unsafe { restore_object(source) });
+        owned.check()?;
+        let (name, kind) = owned.identity();
+        let mut bindings = BTreeMap::new();
+        for row in owned.bindings() {
+            let key = unsafe { validated_text(row.name) }.to_owned();
+            let contract = crate::codec::contracts::compiled_function::read_function_contract(
+                unsafe { row.value.borrowed() }, false,
+            )?;
+            bindings.insert(key, contract);
         }
-
-        let mut result = Ok(());
-        let mut context = (&mut consume, &mut result);
-        let status = unsafe {
-            object_definitions(ReadBytes::new(self.bytes.as_ref()), table, std::ptr::from_mut(&mut context).cast(), visit::<F>)
-        };
-        status.error.check()?;
-        result
+        Ok((name, kind, bindings))
     }
 }
 impl<'a> Reader<'a, super::ObjectBytes> {
     /// 借用判等所需的名称，等采用后再恢复完整对象。
     pub(crate) fn reuse_inputs(self) -> Result<ReuseInputs<'a>> {
         let (parts, table) = self.metadata_sections(true)?;
-        let metadata = Metadata::read(self.metadata(parts.metadata)?, MetadataNames::default().sink(0))?;
+        let metadata = Metadata::read(self.metadata(parts.metadata)?)?;
         let mut invalid = None::<std::str::Utf8Error>;
         let read = unsafe {
             reuse_import_names(
@@ -1127,122 +998,17 @@ impl<'a> Reader<'a, super::ObjectBytes> {
         self.restore(Some(name), None, self.symbol_table(ReadSymbols::default())?, ReadMode::Link { stack: false })
     }
 }
-#[repr(C)]
-struct MetadataRecovery { error: MetadataReadError, complete: u32 }
-
-#[repr(C)]
-struct MetadataReceiver {
-    context: *mut c_void,
-    kind: unsafe extern "C" fn(*mut c_void, MetadataReadHeader) -> u32,
-    valid_text: ValidateObjectName,
-    binding: unsafe extern "C" fn(*mut c_void, MetadataReadBinding, u32) -> u32,
-    resource: unsafe extern "C" fn(*mut c_void, ReadBytes, MetadataReadResourceBody),
-    code: unsafe extern "C" fn(*mut c_void, ReadBytes),
-}
-
-#[derive(Default)]
-struct MetadataOutput {
-    names: MetadataNames,
-    identity: Option<(String, Kind)>,
-    bindings: BTreeMap<String, Vec<u8>>,
-    resources: Option<ResourceBinding>,
-    error: Option<Box<dyn std::error::Error>>,
-}
-
-impl MetadataOutput {
-    fn receiver(context: *mut c_void) -> MetadataReceiver {
-        MetadataReceiver {
-            context, kind: Self::kind, valid_text: Self::validate_text, binding: Self::binding,
-            resource: Self::resource, code: Self::code,
-        }
-    }
-
-    fn name_sink(context: *mut c_void, group: MetadataNameGroup) -> MetadataNameSink {
-        MetadataNameSink { context, emit: Self::name, groups: group as u32 }
-    }
-
-    unsafe extern "C" fn name(
-        context: *mut c_void, group: MetadataNameGroup, text: ReadBytes, requirement: ReadRequirementKind,
-    ) {
-        let output = unsafe { &mut *context.cast::<Self>() };
-        unsafe { consume_metadata_name(std::ptr::from_mut(&mut output.names).cast(), group, text, requirement) };
-    }
-
-    fn check(&mut self) -> Result<()> {
-        self.error.take().map_or(Ok(()), Err)
-    }
-
-    unsafe extern "C" fn kind(context: *mut c_void, header: MetadataReadHeader) -> u32 {
-        let output = unsafe { &mut *context.cast::<Self>() };
-        let text = |value| unsafe { validated_text(value) };
-        let kind = match header.kind {
-            ReadObjectKind::Application => Kind::Application { stack_bytes: header.stack as u32 },
-            ReadObjectKind::Library => Kind::Library {
-                prefix: text(header.prefix).to_owned(),
-                header: text(header.header).to_owned(),
-                binding: text(header.binding).to_owned(),
-            },
-            ReadObjectKind::Module => Kind::Module {
-                interface: text(header.interface).into(),
-                requirements: Arc::new(std::mem::take(&mut output.names.requirements)),
-                stack_bytes: header.stack as u32,
-            },
-        };
-        match output.names.check() {
-            Ok(()) => {
-                output.identity = Some((text(header.name).to_owned(), kind));
-                1
-            }
-            Err(error) => { output.error = Some(error); 0 }
-        }
-    }
-
-    unsafe extern "C" fn validate_text(context: *mut c_void, text: ReadBytes) -> u32 {
-        let output = unsafe { &mut *context.cast::<Self>() };
-        match std::str::from_utf8(unsafe { text.borrowed() }) {
-            Ok(_) => 1,
-            Err(error) => { output.error = Some(error.into()); 0 }
-        }
-    }
-
-    unsafe extern "C" fn binding(context: *mut c_void, item: MetadataReadBinding, same_producer: u32) -> u32 {
-        let output = unsafe { &mut *context.cast::<Self>() };
-        match read_text(item.name).and_then(|name| {
-            let input = unsafe { item.value.borrowed() };
-            let bytes = crate::codec::contracts::compiled_function::read_function_contract(input, same_producer != 0)?;
-            Ok((name, bytes))
-        }) {
-            Ok((name, bytes)) => { output.bindings.insert(name, bytes); 1 }
-            Err(error) => { output.error = Some(error); 0 }
-        }
-    }
-
-    unsafe extern "C" fn resource(context: *mut c_void, prefix: ReadBytes, body: MetadataReadResourceBody) {
-        let output = unsafe { &mut *context.cast::<Self>() };
-        output.resources = Some(ResourceBinding {
-            prefix: unsafe { validated_text(prefix) }.to_owned(),
-            types: body.types as u32,
-            programs: body.programs as u32,
-            abi: unsafe { body.abi.borrowed() }.to_vec(),
-            code: Vec::new(),
-        });
-    }
-
-    unsafe extern "C" fn code(context: *mut c_void, text: ReadBytes) {
-        let output = unsafe { &mut *context.cast::<Self>() };
-        output.resources.as_mut().unwrap().code.push(unsafe { validated_text(text) }.to_owned());
-    }
-
-}
 
 // All callers borrow the reader input for the synchronous restore and only
-// use this after the same name passed its UTF-8 consumer.
+// use this after the same name passed B's UTF-8 validation.
 unsafe fn validated_text<'a>(bytes: ReadBytes) -> &'a str {
+    if bytes.length == 0 { return ""; }
     unsafe { std::str::from_utf8_unchecked(bytes.borrowed()) }
 }
 
-#[repr(C)]
-struct RestoreRelocations { values: *const Relocation, count: usize }
+#[repr(u32)]
+enum RestoreMode { Full = 0, LinkNoStack = 1, LinkWithStack = 2, InterfaceOnly = 3, LibrariesOnly = 4 }
+
 #[repr(C)]
 struct RestoreSource {
     input: ReadBytes,
@@ -1252,178 +1018,173 @@ struct RestoreSource {
     reused_prefix: *const MetadataReadPrefix,
     reused_cursor: MetadataReadCursor,
     format: u64,
-    relocation_stride: usize,
-    stack_output: u32,
+    mode: RestoreMode,
+    has_archive: u32,
 }
-#[repr(C)]
-struct RestoreObjectSink<'a> {
-    context: *mut c_void,
-    name_context: *mut c_void,
-    symbol_name: ValidateSymbolName,
-    section_name: ValidateObjectName,
-    archive: unsafe extern "C" fn(*mut c_void, ReadBytes),
-    section: unsafe extern "C" fn(*mut c_void, ReadBytes, ReadBytes, u64, usize),
-    associate: unsafe extern "C" fn(*mut c_void, usize, usize),
-    relocation: unsafe extern "C" fn(*mut c_void, usize, usize, u32, ObjectTarget<'a>),
-    relocated: unsafe extern "C" fn(*mut c_void, usize) -> RestoreRelocations,
-    bind_import: unsafe extern "C" fn(*mut c_void, ReadBytes, u32) -> u32,
-    take_contract: unsafe extern "C" fn(*mut c_void, ReadBytes) -> u32,
-    definition: unsafe extern "C" fn(*mut c_void, ObjectSymbol<'a>, usize, u32),
-    frame: unsafe extern "C" fn(*mut c_void, MetadataReadFrame),
-    call: unsafe extern "C" fn(*mut c_void, MetadataReadCall),
-}
+
 #[repr(C)]
 struct RestoreObjectStatus { format: ReadError, object: ObjectReadError, metadata: MetadataReadError }
+
+#[repr(C)]
+struct RestoredRequirement { name: ReadBytes, kind: ReadRequirementKind }
+
+#[repr(C)]
+struct RestoredBinding { name: ReadBytes, value: ReadBytes, consumed: u32, reserved: u32 }
+
+#[repr(C)]
+struct RestoredSection {
+    name: ReadBytes,
+    body: ReadBytes,
+    flags: u64,
+    zero_fill: usize,
+    reloc_start: usize,
+    reloc_count: usize,
+}
+
+#[repr(C)]
+struct RestoredAssociation { parent: usize, child: usize }
+
+#[repr(C)]
+struct RestoredRelocation {
+    offset: usize,
+    section: usize,
+    target_kind: u64,
+    target_section: usize,
+    target_value: u64,
+    dll: ReadBytes,
+    name: ReadBytes,
+    kind: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct RestoredDefinition<'a> {
+    symbol: ObjectSymbol<'a>,
+    section: usize,
+    binding_index: usize,
+}
+
+#[repr(C)]
+struct RestoredResource {
+    prefix: ReadBytes,
+    types: u64,
+    programs: u64,
+    abi: ReadBytes,
+    present: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct RestoredObject<'a> {
+    status: RestoreObjectStatus,
+    has_invalid_utf8: u32,
+    invalid_utf8: ReadBytes,
+    header: MetadataReadHeader,
+    archive: ReadBytes,
+    resource: RestoredResource,
+    requirements: *const RestoredRequirement,
+    requirement_count: usize,
+    libraries: *const ReadBytes,
+    library_count: usize,
+    exports: *const ReadBytes,
+    export_count: usize,
+    resource_codes: *const ReadBytes,
+    resource_code_count: usize,
+    bindings: *const RestoredBinding,
+    binding_count: usize,
+    sections: *const RestoredSection,
+    section_count: usize,
+    associations: *const RestoredAssociation,
+    association_count: usize,
+    relocations: *const RestoredRelocation,
+    relocation_count: usize,
+    definitions: *const RestoredDefinition<'a>,
+    definition_count: usize,
+    frames: *const MetadataReadFrame,
+    frame_count: usize,
+    calls: *const MetadataReadCall,
+    call_count: usize,
+    owner: *mut c_void,
+}
+
+struct OwnedRestoredObject<'a>(RestoredObject<'a>);
+impl Drop for OwnedRestoredObject<'_> {
+    fn drop(&mut self) {
+        unsafe { release_restored_object(self.0.owner); }
+    }
+}
+
+impl<'a> OwnedRestoredObject<'a> {
+    fn check(&self) -> Result<()> {
+        self.0.status.format.check()?;
+        self.0.status.object.check()?;
+        self.0.status.metadata.check()?;
+        if self.0.has_invalid_utf8 != 0 {
+            return Err(std::str::from_utf8(unsafe { self.0.invalid_utf8.borrowed() }).unwrap_err().into());
+        }
+        Ok(())
+    }
+
+    fn slice<T>(ptr: *const T, count: usize) -> &'a [T] {
+        if count == 0 { &[] } else { unsafe { slice::from_raw_parts(ptr, count) } }
+    }
+
+    fn libraries(&self) -> &'a [ReadBytes] { Self::slice(self.0.libraries, self.0.library_count) }
+    fn exports(&self) -> &'a [ReadBytes] { Self::slice(self.0.exports, self.0.export_count) }
+    fn resource_codes(&self) -> &'a [ReadBytes] { Self::slice(self.0.resource_codes, self.0.resource_code_count) }
+    fn bindings(&self) -> &'a [RestoredBinding] { Self::slice(self.0.bindings, self.0.binding_count) }
+
+    fn identity(&self) -> (String, Kind) {
+        let header = self.0.header;
+        let text = |value| unsafe { validated_text(value) };
+        let kind = match header.kind {
+            ReadObjectKind::Application => Kind::Application { stack_bytes: header.stack as u32 },
+            ReadObjectKind::Library => Kind::Library {
+                prefix: text(header.prefix).to_owned(),
+                header: text(header.header).to_owned(),
+                binding: text(header.binding).to_owned(),
+            },
+            ReadObjectKind::Module => {
+                let mut requirements = BTreeMap::new();
+                for row in Self::slice(self.0.requirements, self.0.requirement_count) {
+                    let kind = match row.kind {
+                        ReadRequirementKind::Invocation => Requirement::Invocation,
+                        ReadRequirementKind::Domain => Requirement::Domain,
+                        ReadRequirementKind::Host => Requirement::Host,
+                    };
+                    requirements.insert(text(row.name).to_owned(), kind);
+                }
+                Kind::Module {
+                    interface: text(header.interface).into(),
+                    requirements: Arc::new(requirements),
+                    stack_bytes: header.stack as u32,
+                }
+            }
+        };
+        (text(header.name).to_owned(), kind)
+    }
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.object_read::restore_object"]
-    fn restore_object(source: RestoreSource, sink: RestoreObjectSink<'_>,
-        names: MetadataNameSink, metadata: MetadataReceiver,
-    ) -> RestoreObjectStatus;
-}
-
-struct ObjectOwner<'reader, 'input, Bytes> {
-    reader: &'reader Reader<'input, super::ObjectBytes>,
-    metadata: *mut MetadataOutput,
-    sections: Vec<Section<SectionData<Bytes>>>,
-    symbols: Vec<Symbol>,
-    archive: Option<super::ObjectBytes>,
-    contract: Option<(String, Vec<u8>)>,
-    stack: Vec<stack::Frame>,
-}
-
-impl<'input, Bytes: super::ReadSection> ObjectOwner<'_, 'input, Bytes> {
-    fn sink(&mut self, invalid: &mut Option<std::str::Utf8Error>) -> RestoreObjectSink<'input> {
-        RestoreObjectSink {
-            context: std::ptr::from_mut(self).cast(),
-            name_context: std::ptr::from_mut(invalid).cast(),
-            symbol_name: validate_symbol_name, section_name: validate_object_name,
-            archive: Self::archive, section: Self::section, associate: Self::associate,
-            relocation: Self::relocation, relocated: Self::relocated,
-            bind_import: Self::bind_import, take_contract: Self::take_contract,
-            definition: Self::definition, frame: Self::frame, call: Self::call,
-        }
-    }
-
-    unsafe extern "C" fn archive(context: *mut c_void, range: ReadBytes) {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        let bytes = owner.reader.bytes;
-        let start = range.bytes.addr() - bytes.as_ptr().addr();
-        owner.archive = Some(bytes.slice(start..start + range.length));
-        unsafe { &mut *owner.metadata }.names.archive = true;
-    }
-
-    unsafe extern "C" fn section(context: *mut c_void, name: ReadBytes, body: ReadBytes, flags: u64, zero_fill: usize) {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        let bytes = if zero_fill == 0 {
-            SectionData::Initialized(Bytes::from_coff(owner.reader.bytes, unsafe { body.borrowed() }))
-        } else {
-            SectionData::ZeroFill(zero_fill)
-        };
-        owner.sections.push(Section {
-            associated: Vec::new(), name: unsafe { validated_text(name) }.to_owned(),
-            #[cfg(feature = "compiler")]
-            layout: None,
-            bytes, flags: flags as u32, relocations: Vec::new(),
-        });
-    }
-
-    unsafe extern "C" fn associate(context: *mut c_void, parent: usize, child: usize) {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        owner.sections[parent].associated.push(child);
-    }
-
-    unsafe extern "C" fn relocation(
-        context: *mut c_void, section: usize, offset: usize, kind: u32, value: ObjectTarget<'input>,
-    ) {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        let target = match value.kind {
-            ObjectTargetKind::Section => Target::Section(value.section, value.value as u32),
-            ObjectTargetKind::Import => {
-                let (dll, name) = unsafe { value.import_names() };
-                Target::Import(Import { dll: dll.to_owned(), name: name.to_owned() })
-            }
-            ObjectTargetKind::Symbol => Target::Symbol(unsafe { validated_text(value.name) }.to_owned()),
-        };
-        owner.sections[section].relocations.push(Relocation { offset, kind: kind as u16, target });
-    }
-
-    unsafe extern "C" fn relocated(context: *mut c_void, section: usize) -> RestoreRelocations {
-        let owner = unsafe { &*context.cast::<Self>() };
-        let records = &owner.sections[section].relocations;
-        RestoreRelocations { values: records.as_ptr(), count: records.len() }
-    }
-
-    unsafe extern "C" fn bind_import(context: *mut c_void, name: ReadBytes, native: u32) -> u32 {
-        let owner = unsafe { &*context.cast::<Self>() };
-        let bindings = &mut unsafe { &mut *owner.metadata }.bindings;
-        let name = unsafe { validated_text(name) };
-        if native != 0 {
-            bindings.entry(name.to_owned()).or_default();
-            1
-        } else {
-            u32::from(bindings.contains_key(name))
-        }
-    }
-
-    unsafe extern "C" fn take_contract(context: *mut c_void, name: ReadBytes) -> u32 {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        let metadata = unsafe { &mut *owner.metadata };
-        owner.contract = metadata.bindings.remove_entry(unsafe { validated_text(name) });
-        u32::from(owner.contract.is_some())
-    }
-
-    unsafe extern "C" fn definition(context: *mut c_void, symbol: ObjectSymbol<'input>, section: usize, native: u32) {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        let (name, contract) = if native != 0 {
-            (unsafe { symbol.validated_name() }.to_owned(), Vec::new())
-        } else {
-            owner.contract.take().unwrap()
-        };
-        owner.symbols.push(Symbol {
-            definition: Definition { name, section, value: symbol.value, function: symbol.is_function() },
-            contract,
-        });
-    }
-
-    unsafe extern "C" fn frame(context: *mut c_void, frame: MetadataReadFrame) {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        owner.stack.push(stack::Frame {
-            name: unsafe { validated_text(frame.name) }.to_owned(),
-            coff: (frame.has_coff != 0).then_some((frame.section as usize, frame.start as u32)),
-            local: frame.local as u32,
-            calls: Vec::with_capacity(frame.calls as usize),
-        });
-    }
-
-    unsafe extern "C" fn call(context: *mut c_void, call: MetadataReadCall) {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        let call = match call.kind {
-            ReadCallKind::Reference => stack::Call::Reference { relocation: call.offset as usize, tail: false },
-            ReadCallKind::Tail => stack::Call::Reference { relocation: call.offset as usize, tail: true },
-            ReadCallKind::Indirect => stack::Call::Indirect,
-            ReadCallKind::Unreported => stack::Call::Unreported(unsafe { validated_text(call.reason) }.to_owned()),
-        };
-        owner.stack.last_mut().unwrap().calls.push(call);
-    }
+    fn restore_object<'a>(source: RestoreSource) -> RestoredObject<'a>;
+    #[link_name = "bootstrap.object_read::release_restored_object"]
+    fn release_restored_object(owner: *mut c_void);
 }
 
 impl Reader<'_, super::ObjectBytes> {
     fn restore<Bytes: super::ReadSection>(&self, native: Option<&str>,
         reuse: Option<(Metadata<'_>, Vec<String>)>, table: ReadSymbols, mode: ReadMode,
     ) -> Result<Object<Bytes>> {
-        let (name_group, stack_output) = match mode {
-            ReadMode::Full => (MetadataNameGroup::Requirement, true),
-            ReadMode::Link { stack } => (MetadataNameGroup::RequirementText, stack),
+        let restore_mode = match mode {
+            ReadMode::Full => RestoreMode::Full,
+            ReadMode::Link { stack: false } => RestoreMode::LinkNoStack,
+            ReadMode::Link { stack: true } => RestoreMode::LinkWithStack,
         };
-        let (reused, libraries) = match reuse {
-            Some((reused, libraries)) => (Some(reused), libraries),
-            None => (None, Vec::new()),
-        };
-        let mut output = MetadataOutput { names: MetadataNames { libraries, ..Default::default() }, ..Default::default() };
-        let metadata: *mut c_void = std::ptr::from_mut(&mut output).cast();
-        let mut owner = ObjectOwner {
-            reader: self, metadata: metadata.cast(), sections: Vec::new(), symbols: Vec::new(),
-            archive: None, contract: None, stack: Vec::new(),
+        let same_producer = reuse.is_some();
+        let (reused, reused_libraries) = match reuse {
+            Some((reused, libraries)) => (Some(reused), Some(libraries)),
+            None => (None, None),
         };
         let source = RestoreSource {
             input: ReadBytes::new(self.bytes.as_ref()),
@@ -1432,27 +1193,117 @@ impl Reader<'_, super::ObjectBytes> {
             native_name: native.map_or_else(ReadBytes::default, |name| ReadBytes::new(name.as_bytes())),
             reused_prefix: reused.as_ref().map_or(std::ptr::null(), |meta| &raw const meta.prefix),
             reused_cursor: reused.as_ref().map_or_else(|| MetadataReadCursor::new(&[]), Metadata::bindings_cursor),
-            format: u64::from(FORMAT), relocation_stride: size_of::<Relocation>(), stack_output: u32::from(stack_output),
+            format: u64::from(FORMAT), mode: restore_mode, has_archive: 0,
         };
-        let mut invalid = None;
-        let status = unsafe {
-            restore_object(source, owner.sink(&mut invalid),
-                MetadataOutput::name_sink(metadata, name_group), MetadataOutput::receiver(metadata))
-        };
-        status.format.check()?;
-        status.object.check()?;
-        status.metadata.check()?;
-        if let Some(error) = invalid { return Err(error.into()); }
-        output.check()?;
+        let owned = OwnedRestoredObject(unsafe { restore_object(source) });
+        owned.check()?;
 
-        let (name, kind) = output.identity.unwrap();
-        let archive = owner.archive.map(|bytes| Archive {
-            bytes, libraries: output.names.libraries, exports: output.names.exports, resources: output.resources,
-        });
-        Ok(Object {
-            name, kind, archive, symbols: owner.symbols, imports: output.bindings,
-            sections: owner.sections, stack: owner.stack,
-        })
+        let b_bindings = owned.bindings();
+        let mut decoded_contracts = Vec::with_capacity(b_bindings.len());
+        for row in b_bindings {
+            let contract = if native.is_some() {
+                Vec::new()
+            } else {
+                crate::codec::contracts::compiled_function::read_function_contract(
+                    unsafe { row.value.borrowed() }, same_producer,
+                )?
+            };
+            decoded_contracts.push(Some(contract));
+        }
+
+        let b_sections = OwnedRestoredObject::slice(owned.0.sections, owned.0.section_count);
+        let mut sections = Vec::with_capacity(b_sections.len());
+        for row in b_sections {
+            let bytes = if row.zero_fill == 0 {
+                SectionData::Initialized(Bytes::from_coff(self.bytes, unsafe { row.body.borrowed() }))
+            } else {
+                SectionData::ZeroFill(row.zero_fill)
+            };
+            sections.push(Section {
+                associated: Vec::new(), name: unsafe { validated_text(row.name) }.to_owned(),
+                #[cfg(feature = "compiler")]
+                layout: None,
+                bytes, flags: row.flags as u32, relocations: Vec::with_capacity(row.reloc_count),
+            });
+        }
+        for assoc in OwnedRestoredObject::slice(owned.0.associations, owned.0.association_count) {
+            sections[assoc.parent].associated.push(assoc.child);
+        }
+        for rel in OwnedRestoredObject::slice(owned.0.relocations, owned.0.relocation_count) {
+            let target = match rel.target_kind {
+                0 => Target::Section(rel.target_section, rel.target_value as u32),
+                1 => Target::Import(Import {
+                    dll: unsafe { validated_text(rel.dll) }.to_owned(),
+                    name: unsafe { validated_text(rel.name) }.to_owned(),
+                }),
+                _ => Target::Symbol(unsafe { validated_text(rel.name) }.to_owned()),
+            };
+            sections[rel.section].relocations.push(Relocation { offset: rel.offset, kind: rel.kind as u16, target });
+        }
+
+        let b_defs = OwnedRestoredObject::slice(owned.0.definitions, owned.0.definition_count);
+        let mut symbols = Vec::with_capacity(b_defs.len());
+        for def in b_defs {
+            let (name, contract) = if native.is_some() {
+                (unsafe { def.symbol.validated_name() }.to_owned(), Vec::new())
+            } else {
+                (unsafe { validated_text(b_bindings[def.binding_index].name) }.to_owned(),
+                 decoded_contracts[def.binding_index].take().unwrap())
+            };
+            symbols.push(Symbol {
+                definition: Definition { name, section: def.section, value: def.symbol.value, function: def.symbol.is_function() },
+                contract,
+            });
+        }
+
+        let mut imports = BTreeMap::new();
+        for (index, row) in b_bindings.iter().enumerate() {
+            if row.consumed == 0 {
+                imports.insert(unsafe { validated_text(row.name) }.to_owned(), decoded_contracts[index].take().unwrap());
+            }
+        }
+
+        let b_frames = OwnedRestoredObject::slice(owned.0.frames, owned.0.frame_count);
+        let b_calls = OwnedRestoredObject::slice(owned.0.calls, owned.0.call_count);
+        let mut stack = Vec::with_capacity(b_frames.len());
+        let mut call_cursor = 0usize;
+        for frame in b_frames {
+            let count = frame.calls as usize;
+            let calls = b_calls[call_cursor..call_cursor + count].iter().map(|call| match call.kind {
+                ReadCallKind::Reference => stack::Call::Reference { relocation: call.offset as usize, tail: false },
+                ReadCallKind::Tail => stack::Call::Reference { relocation: call.offset as usize, tail: true },
+                ReadCallKind::Indirect => stack::Call::Indirect,
+                ReadCallKind::Unreported => stack::Call::Unreported(unsafe { validated_text(call.reason) }.to_owned()),
+            }).collect();
+            call_cursor += count;
+            stack.push(stack::Frame {
+                name: unsafe { validated_text(frame.name) }.to_owned(),
+                coff: (frame.has_coff != 0).then_some((frame.section as usize, frame.start as u32)),
+                local: frame.local as u32,
+                calls,
+            });
+        }
+
+        let (name, kind) = owned.identity();
+        let archive = if owned.0.archive.bytes.is_null() {
+            None
+        } else {
+            let start = owned.0.archive.bytes.addr() - self.bytes.as_ptr().addr();
+            let bytes = self.bytes.slice(start..start + owned.0.archive.length);
+            let libraries = reused_libraries.unwrap_or_else(|| {
+                owned.libraries().iter().map(|text| unsafe { validated_text(*text) }.to_owned()).collect()
+            });
+            let exports = owned.exports().iter().map(|text| unsafe { validated_text(*text) }.to_owned()).collect();
+            let resources = (owned.0.resource.present != 0).then(|| ResourceBinding {
+                prefix: unsafe { validated_text(owned.0.resource.prefix) }.to_owned(),
+                types: owned.0.resource.types as u32,
+                programs: owned.0.resource.programs as u32,
+                abi: unsafe { owned.0.resource.abi.borrowed() }.to_vec(),
+                code: owned.resource_codes().iter().map(|text| unsafe { validated_text(*text) }.to_owned()).collect(),
+            });
+            Some(Archive { bytes, libraries, exports, resources })
+        };
+        Ok(Object { name, kind, archive, symbols, imports, sections, stack })
     }
 }
 

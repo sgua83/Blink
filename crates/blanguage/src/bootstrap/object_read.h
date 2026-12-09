@@ -74,7 +74,7 @@ address archive_member_at(address rows,u64 index) on cpu;
 extern "C" void declare_host_member(read HostArchiveMember member,address writer) on cpu;
 extern "C" void write_host_archive_member(read HostArchiveMember member,address output) on cpu;
 extern "C" void release_host_members(address rows,u64 count) on cpu;
-struct RestoreRelocations { address values; u64 count; };
+enum RestoreMode:u32 { Full=0; LinkNoStack=1; LinkWithStack=2; InterfaceOnly=3; LibrariesOnly=4; };
 struct RestoreSource {
     ReadBytes input;
     ReadBytes headers;
@@ -83,36 +83,79 @@ struct RestoreSource {
     address reused_prefix;
     MetaCursor reused_cursor;
     u64 format;
-    u64 relocation_stride;
-    u32 stack_output;
-};
-struct RestoreObjectSink {
-    address context;
-    address name_context;
-    cfn<u32,address,ReadBytes,u64> symbol_name;
-    cfn<u32,address,ReadBytes> section_name;
-    cfn<void,address,ReadBytes> archive;
-    cfn<void,address,ReadBytes,ReadBytes,u64,u64> section;
-    cfn<void,address,u64,u64> associate;
-    cfn<void,address,u64,u64,u32,ObjectTarget> relocation;
-    cfn<RestoreRelocations,address,u64> relocated;
-    cfn<u32,address,ReadBytes,u32> bind_import;
-    cfn<u32,address,ReadBytes> take_contract;
-    cfn<void,address,ObjectSymbol,u64,u32> definition;
-    cfn<void,address,MetaFrame> frame;
-    cfn<void,address,MetaCall> call;
+    RestoreMode mode;
+    u32 has_archive;
 };
 struct RestoreObjectStatus { u32 format; u32 object; u32 metadata; };
-extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjectSink sink,
-    MetaNameSink names, MetaReceiver metadata) on cpu
-    requires nonzero(sink.symbol_name) requires nonzero(sink.section_name)
-    requires nonzero(sink.archive)
-    requires nonzero(sink.section) requires nonzero(sink.associate) requires nonzero(sink.relocation)
-    requires nonzero(sink.relocated) requires nonzero(sink.bind_import) requires nonzero(sink.take_contract) requires nonzero(sink.definition)
-    requires nonzero(sink.frame) requires nonzero(sink.call)
-    requires nonzero(names.emit)
-    requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
-    requires nonzero(metadata.resource) requires nonzero(metadata.code);
+struct RestoredRequirement { ReadBytes name; u64 kind; };
+struct RestoredBinding { ReadBytes name; ReadBytes value; u32 consumed; u32 reserved; };
+struct RestoredSection {
+    ReadBytes name;
+    ReadBytes body;
+    u64 flags;
+    u64 zero_fill;
+    u64 reloc_start;
+    u64 reloc_count;
+};
+struct RestoredAssociation { u64 parent; u64 child; };
+struct RestoredRelocation {
+    u64 offset;
+    u64 section;
+    u64 target_kind;
+    u64 target_section;
+    u64 target_value;
+    ReadBytes dll;
+    ReadBytes name;
+    u32 kind;
+    u32 reserved;
+};
+struct RestoredDefinition {
+    ObjectSymbol symbol;
+    u64 section;
+    u64 binding_index;
+};
+struct RestoredResource {
+    ReadBytes prefix;
+    u64 types;
+    u64 programs;
+    ReadBytes abi;
+    u32 present;
+    u32 reserved;
+};
+struct RestoredObject {
+    RestoreObjectStatus status;
+    u32 has_invalid_utf8;
+    ReadBytes invalid_utf8;
+    MetaHeader header;
+    ReadBytes archive;
+    RestoredResource resource;
+    address requirements;
+    u64 requirement_count;
+    address libraries;
+    u64 library_count;
+    address exports;
+    u64 export_count;
+    address resource_codes;
+    u64 resource_code_count;
+    address bindings;
+    u64 binding_count;
+    address sections;
+    u64 section_count;
+    address associations;
+    u64 association_count;
+    address relocations;
+    u64 relocation_count;
+    address definitions;
+    u64 definition_count;
+    address frames;
+    u64 frame_count;
+    address calls;
+    u64 call_count;
+    address owner;
+};
+extern "C" MetaPrefix read_metadata_prefix(inout MetaCursor cursor, u64 format) on cpu;
+extern "C" RestoredObject restore_object(RestoreSource source) on cpu;
+extern "C" void release_restored_object(address owner) on cpu;
 
 // Write the 69 ASCII bytes of the cache filename into the caller's buffer.
 extern "C" void entry_image_name(DigestField source, DigestField root, DigestField entry,

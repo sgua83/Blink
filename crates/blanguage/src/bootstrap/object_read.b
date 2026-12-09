@@ -1419,33 +1419,251 @@ u32 recover_stack(ObjectRows rows,address frames,u64 count,address calls,address
     return 0;
 }
 
-MetaRecovery restore_blink_metadata(RestoreSource source, ObjectParts parts, MetaNameSink names,
-    MetaReceiver metadata, inout MetaStack stack) on cpu
-    requires nonzero(names.emit)
-    requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
-    requires nonzero(metadata.resource) requires nonzero(metadata.code) {
+bool valid_object_utf8(ReadBytes text) on cpu {
+    u64 index = 0u64;
+    while (index < text.length) {
+        u32 b0 = byte_at(text, index);
+        if (b0 < 0x80) {
+            index += 1u64;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (index + 1u64 >= text.length) { return false; }
+            u32 b1 = byte_at(text, index + 1u64);
+            if ((b1 & 0xC0) != 0x80) { return false; }
+            index += 2u64;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (index + 2u64 >= text.length) { return false; }
+            u32 b1 = byte_at(text, index + 1u64);
+            u32 b2 = byte_at(text, index + 2u64);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { return false; }
+            if (b0 == 0xE0 && b1 < 0xA0) { return false; }
+            if (b0 == 0xED && b1 >= 0xA0) { return false; }
+            index += 3u64;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (index + 3u64 >= text.length) { return false; }
+            u32 b1 = byte_at(text, index + 1u64);
+            u32 b2 = byte_at(text, index + 2u64);
+            u32 b3 = byte_at(text, index + 3u64);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) { return false; }
+            if (b0 == 0xF0 && b1 < 0x90) { return false; }
+            if (b0 == 0xF4 && b1 >= 0x90) { return false; }
+            index += 4u64;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct RestoredOwner {
+    u32 has_invalid_utf8;
+    u32 allocation_failed;
+    u32 has_archive;
+    u32 reserved;
+    ReadBytes invalid_utf8;
+    MetaHeader header;
+    ReadBytes archive;
+    RestoredResource resource;
+    HostBuffer requirements;
+    HostBuffer libraries;
+    HostBuffer exports;
+    HostBuffer resource_codes;
+    HostBuffer bindings;
+    BindingForest binding_forest;
+    u64 binding_capacity;
+    HostBuffer sections;
+    HostBuffer associations;
+    HostBuffer relocations;
+    HostBuffer definitions;
+    MetaStack stack;
+};
+
+bool check_restored_utf8(address ctx, ReadBytes text) on cpu {
+    if (unsafe_position<RestoredOwner>(ctx).has_invalid_utf8 != 0) { return false; }
+    if (valid_object_utf8(text)) { return true; }
+    unsafe_position<RestoredOwner>(ctx).has_invalid_utf8 = 1;
+    unsafe_position<RestoredOwner>(ctx).invalid_utf8 = text;
+    return false;
+}
+
+extern "C" void ignore_meta_name(address ctx, MetaNameGroup group, ReadBytes text, u64 kind) on cpu {}
+
+extern "C" MetaPrefix read_metadata_prefix(inout MetaCursor cursor, u64 format) on cpu {
+    return prefix(cursor, format, MetaNameSink(address(), c_function(ignore_meta_name), 0));
+}
+
+extern "C" u32 restore_check_text(address ctx, ReadBytes text) on cpu {
+    return check_restored_utf8(ctx, text) ? 1 : 0;
+}
+
+extern "C" u32 restore_check_symbol_text(address ctx, ReadBytes text, u64 index) on cpu {
+    return check_restored_utf8(ctx, text) ? 1 : 0;
+}
+
+extern "C" void restore_emit_name(address ctx, MetaNameGroup group, ReadBytes text, u64 kind) on cpu {
+    if (!check_restored_utf8(ctx, text)) { return; }
+    RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+    if (owner.allocation_failed != 0) { return; }
+    if (group == MetaNameGroup::Requirement) {
+        if (!reserve_host_record(owner.requirements, size_of<RestoredRequirement>())) {
+            unsafe_position<RestoredOwner>(ctx).allocation_failed = 1;
+            return;
+        }
+        address slot = unsafe_address(address_bits(owner.requirements.rows) + owner.requirements.count * size_of<RestoredRequirement>());
+        unsafe_position<RestoredRequirement>(slot) = RestoredRequirement(text, kind);
+        owner.requirements.count += 1u64;
+        unsafe_position<RestoredOwner>(ctx).requirements = owner.requirements;
+    } else if (group == MetaNameGroup::Library && owner.has_archive != 0) {
+        if (!reserve_host_record(owner.libraries, size_of<ReadBytes>())) {
+            unsafe_position<RestoredOwner>(ctx).allocation_failed = 1;
+            return;
+        }
+        address slot = unsafe_address(address_bits(owner.libraries.rows) + owner.libraries.count * size_of<ReadBytes>());
+        unsafe_position<ReadBytes>(slot) = text;
+        owner.libraries.count += 1u64;
+        unsafe_position<RestoredOwner>(ctx).libraries = owner.libraries;
+    } else if (group == MetaNameGroup::Export && owner.has_archive != 0) {
+        if (!reserve_host_record(owner.exports, size_of<ReadBytes>())) {
+            unsafe_position<RestoredOwner>(ctx).allocation_failed = 1;
+            return;
+        }
+        address slot = unsafe_address(address_bits(owner.exports.rows) + owner.exports.count * size_of<ReadBytes>());
+        unsafe_position<ReadBytes>(slot) = text;
+        owner.exports.count += 1u64;
+        unsafe_position<RestoredOwner>(ctx).exports = owner.exports;
+    }
+}
+
+extern "C" u32 restore_set_kind(address ctx, MetaHeader header) on cpu {
+    RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+    if (owner.has_invalid_utf8 != 0 || owner.allocation_failed != 0) { return 0; }
+    unsafe_position<RestoredOwner>(ctx).header = header;
+    return 1;
+}
+
+BindingKey binding_key_for(ReadBytes name) on cpu {
+    return BindingKey(BindingBytes(name.bytes, name.length), BindingBytes(address(), 0u64));
+}
+
+bool ensure_binding_forest(inout RestoredOwner owner) on cpu {
+    if (owner.binding_forest.count < owner.binding_capacity) { return true; }
+    u64 cap = owner.binding_capacity == 0u64 ? 16u64 : owner.binding_capacity * 2u64;
+    address nodes = realloc(owner.binding_forest.nodes, cap * size_of<BindingNode>());
+    if (nodes == address()) { return false; }
+    owner.binding_forest.nodes = nodes;
+    owner.binding_capacity = cap;
+    return true;
+}
+
+bool insert_restored_binding(address ctx, ReadBytes name, ReadBytes value, bool replace_existing) on cpu {
+    RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+    if (owner.allocation_failed != 0) { return false; }
+    BindingKey key = binding_key_for(name);
+    u64 existing = find(owner.binding_forest, owner.binding_forest.names, key);
+    if (existing != 0u64) {
+        if (replace_existing) {
+            u64 index = node_at(owner.binding_forest, existing).value;
+            address slot = unsafe_address(address_bits(owner.bindings.rows) + index * size_of<RestoredBinding>());
+            unsafe_position<RestoredBinding>(slot).value = value;
+        }
+        return true;
+    }
+    if (!reserve_host_record(owner.bindings, size_of<RestoredBinding>()) || !ensure_binding_forest(owner)) {
+        unsafe_position<RestoredOwner>(ctx).allocation_failed = 1;
+        return false;
+    }
+    u64 index = owner.bindings.count;
+    address slot = unsafe_address(address_bits(owner.bindings.rows) + index * size_of<RestoredBinding>());
+    unsafe_position<RestoredBinding>(slot) = RestoredBinding(name, value, 0, 0);
+    owner.bindings.count = index + 1u64;
+    owner.binding_forest.names = insert_binding(owner.binding_forest, owner.binding_forest.names, key, index, true).root;
+    unsafe_position<RestoredOwner>(ctx) = owner;
+    return true;
+}
+
+extern "C" u32 restore_add_binding(address ctx, MetaBinding item, u32 same_producer) on cpu {
+    if (!check_restored_utf8(ctx, item.name)) { return 0; }
+    return insert_restored_binding(ctx, item.name, item.value, true) ? 1 : 0;
+}
+
+extern "C" void restore_set_resource(address ctx, ReadBytes prefix_text, MetaResourceBody body) on cpu {
+    unsafe_position<RestoredOwner>(ctx).resource = RestoredResource(prefix_text, body.types, body.programs, body.abi, 1, 0);
+}
+
+extern "C" void restore_add_code(address ctx, ReadBytes text) on cpu {
+    RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+    if (owner.allocation_failed != 0) { return; }
+    if (!reserve_host_record(owner.resource_codes, size_of<ReadBytes>())) {
+        unsafe_position<RestoredOwner>(ctx).allocation_failed = 1;
+        return;
+    }
+    address slot = unsafe_address(address_bits(owner.resource_codes.rows) + owner.resource_codes.count * size_of<ReadBytes>());
+    unsafe_position<ReadBytes>(slot) = text;
+    owner.resource_codes.count += 1u64;
+    unsafe_position<RestoredOwner>(ctx).resource_codes = owner.resource_codes;
+}
+
+extern "C" void restore_push_relocation(address ctx, u64 section, u64 offset, u32 kind, ObjectTarget target) on cpu {
+    RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+    if (owner.allocation_failed != 0) { return; }
+    if (!reserve_host_record(owner.relocations, size_of<RestoredRelocation>())) {
+        unsafe_position<RestoredOwner>(ctx).allocation_failed = 1;
+        return;
+    }
+    address slot = unsafe_address(address_bits(owner.relocations.rows) + owner.relocations.count * size_of<RestoredRelocation>());
+    unsafe_position<RestoredRelocation>(slot) = RestoredRelocation(offset, section, target.kind, target.section,
+        target.value, target.dll, target.name, kind, 0);
+    owner.relocations.count += 1u64;
+    unsafe_position<RestoredOwner>(ctx).relocations = owner.relocations;
+}
+
+extern "C" u32 restore_bind_import(address ctx, ReadBytes name, u32 native) on cpu {
+    if (native != 0) {
+        return insert_restored_binding(ctx, name, empty_bytes(), false) ? 1 : 0;
+    }
+    RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+    return find(owner.binding_forest, owner.binding_forest.names, binding_key_for(name)) != 0u64 ? 1 : 0;
+}
+
+MetaReceiver restore_receiver(address ctx) on cpu {
+    return MetaReceiver(ctx, c_function(restore_set_kind), c_function(restore_check_text),
+        c_function(restore_add_binding), c_function(restore_set_resource), c_function(restore_add_code));
+}
+
+MetaRecovery restore_blink_metadata(RestoreSource source, ObjectParts parts, u32 name_group, address ctx) on cpu {
     u32 archive = address_bits(parts.runtime.bytes) == 0u64 ? 0 : 1;
-    u32 groups = names.groups | u32(MetaNameGroup::Export);
+    u32 groups = name_group | u32(MetaNameGroup::Export);
+    MetaNameSink names = MetaNameSink(ctx, c_function(restore_emit_name), groups);
+    MetaReceiver metadata = restore_receiver(ctx);
+    MetaStack stack = unsafe_position<RestoredOwner>(ctx).stack;
+    MetaRecovery recovered = MetaRecovery(0, 0);
     if (address_bits(source.reused_prefix) != 0u64) {
         MetaCursor cursor = source.reused_cursor;
         let fields = unsafe_position<MetaPrefix>(source.reused_prefix);
-        u32 error = project_names(fields, MetaNameSink(names.context, names.emit, groups));
+        u32 error = project_names(fields, names);
         if (error != 0) { return MetaRecovery(error, 0); }
-        return restore_metadata(cursor, fields, archive, 1, metadata, stack);
+        recovered = restore_metadata(cursor, fields, archive, 1, metadata, stack);
+    } else {
+        MetaCursor cursor = MetaCursor(parts.metadata, 0u64);
+        MetaNameSink full_names = MetaNameSink(ctx, c_function(restore_emit_name), groups | u32(MetaNameGroup::Library));
+        let fields = prefix(cursor, source.format, full_names);
+        if (fields.header.error != 0) { return MetaRecovery(fields.header.error, 0); }
+        recovered = restore_metadata(cursor, fields, archive, 0, metadata, stack);
     }
-    MetaCursor cursor = MetaCursor(parts.metadata, 0u64);
-    let fields = prefix(cursor, source.format, MetaNameSink(names.context, names.emit, groups | u32(MetaNameGroup::Library)));
-    if (fields.header.error != 0) { return MetaRecovery(fields.header.error, 0); }
-    return restore_metadata(cursor, fields, archive, 0, metadata, stack);
+    unsafe_position<RestoredOwner>(ctx).stack = stack;
+    return recovered;
 }
 
-u32 emit_sections(ObjectRows rows, address definitions, RestoreObjectSink sink) on cpu
-    requires nonzero(sink.section) requires nonzero(sink.associate) {
+u32 emit_restored_sections(ObjectRows rows, address definitions, address ctx) on cpu {
     u64 index = 0u64;
     while (index < rows.count) {
         let row = row_at(rows, index);
         if (row.mapped != 0u64) {
-            sink.section(sink.context, row.name, row.bytes, row.flags, row.zero_fill);
+            RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+            if (!reserve_host_record(owner.sections, size_of<RestoredSection>())) { return 24; }
+            address slot = unsafe_address(address_bits(owner.sections.rows) + owner.sections.count * size_of<RestoredSection>());
+            unsafe_position<RestoredSection>(slot) = RestoredSection(row.name, row.bytes, row.flags, row.zero_fill, 0u64, 0u64);
+            owner.sections.count += 1u64;
+            unsafe_position<RestoredOwner>(ctx).sections = owner.sections;
         }
         index += 1u64;
     }
@@ -1456,7 +1674,12 @@ u32 emit_sections(ObjectRows rows, address definitions, RestoreObjectSink sink) 
             let associated = association(rows, definitions, index);
             if (associated.error != 0) { return associated.error; }
             if (associated.present != 0u64) {
-                sink.associate(sink.context, associated.owner, row.mapped - 1u64);
+                RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+                if (!reserve_host_record(owner.associations, size_of<RestoredAssociation>())) { return 24; }
+                address slot = unsafe_address(address_bits(owner.associations.rows) + owner.associations.count * size_of<RestoredAssociation>());
+                unsafe_position<RestoredAssociation>(slot) = RestoredAssociation(associated.owner, row.mapped - 1u64);
+                owner.associations.count += 1u64;
+                unsafe_position<RestoredOwner>(ctx).associations = owner.associations;
             }
         }
         index += 1u64;
@@ -1464,107 +1687,176 @@ u32 emit_sections(ObjectRows rows, address definitions, RestoreObjectSink sink) 
     return 0;
 }
 
-u32 emit_definitions(ObjectRows rows, ObjectSymbols symbols, bool native, RestoreObjectSink sink) on cpu
-    requires nonzero(sink.take_contract) requires nonzero(sink.definition) {
+u32 emit_restored_definitions(ObjectRows rows, ObjectSymbols symbols, bool native, address ctx) on cpu {
     u64 index = 0u64;
     while (index < symbols.count) {
         let symbol = unsafe_position<ObjectSymbol>(
             unsafe_address(address_bits(symbols.values) + index * size_of<ObjectSymbol>()));
         if (symbol.external != u8(0) && symbol.section > i16(0)) {
-            if (!native && sink.take_contract(sink.context, symbol.name) == 0) { return 19; }
+            u64 binding_index = 18446744073709551615u64;
+            if (!native) {
+                RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+                u64 found = find(owner.binding_forest, owner.binding_forest.names, binding_key_for(symbol.name));
+                if (found == 0u64) { return 19; }
+                binding_index = node_at(owner.binding_forest, found).value;
+                address bslot = unsafe_address(address_bits(owner.bindings.rows) + binding_index * size_of<RestoredBinding>());
+                if (unsafe_position<RestoredBinding>(bslot).consumed != 0) { return 19; }
+                unsafe_position<RestoredBinding>(bslot).consumed = 1;
+            }
             u64 physical = u64(symbol.section) - 1u64;
             if (physical >= rows.count) { return 20; }
             let row = row_at(rows, physical);
             if (row.mapped == 0u64) { return 20; }
-            sink.definition(sink.context, symbol, row.mapped - 1u64, native ? 1 : 0);
+            RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+            if (!reserve_host_record(owner.definitions, size_of<RestoredDefinition>())) { return 24; }
+            address dslot = unsafe_address(address_bits(owner.definitions.rows) + owner.definitions.count * size_of<RestoredDefinition>());
+            unsafe_position<RestoredDefinition>(dslot) = RestoredDefinition(symbol, row.mapped - 1u64, binding_index);
+            owner.definitions.count += 1u64;
+            unsafe_position<RestoredOwner>(ctx).definitions = owner.definitions;
         }
         index += 1u64;
     }
     return 0;
 }
 
-u32 emit_stack(ObjectRows rows, RestoreSource source, RestoreObjectSink sink, read MetaStack stack) on cpu
-    requires nonzero(sink.frame) requires nonzero(sink.call) {
-    if(stack.frames.count==0u64){return 0;}
-    address nodes=malloc(stack.frames.count*size_of<BindingNode>());
-    if(nodes==address()){return 24;}
-    u32 error=recover_stack(rows,stack.frames.values,stack.frames.count,stack.calls.values,
-        nodes,source.relocation_stride,source.stack_output);
-    free(nodes);
-    if(error!=0||source.stack_output==0){return error;}
-    u64 frame_index=0u64;
-    u64 call_index=0u64;
-    while(frame_index<stack.frames.count){
-        let frame=unsafe_position<MetaFrame>(stack_frame_address(stack.frames.values,frame_index));
-        sink.frame(sink.context,frame);
-        u64 calls=frame.calls;
-        while(calls!=0u64){
-            let call=unsafe_position<MetaCall>(stack_call_address(stack.calls.values,call_index));
-            sink.call(sink.context,call);
-            call_index+=1u64;
-            calls-=1u64;
-        }
-        frame_index+=1u64;
-    }
-    return 0;
-}
-
-RestoreObjectStatus restore_rows(RestoreSource source, RestoreObjectSink sink,
-    MetaNameSink names, MetaReceiver metadata,ObjectRows rows,ObjectSymbols symbols,address definitions,
-    inout MetaStack stack) on cpu
-    requires nonzero(sink.symbol_name) requires nonzero(sink.section_name)
-    requires nonzero(sink.archive)
-    requires nonzero(sink.section) requires nonzero(sink.associate) requires nonzero(sink.relocation)
-    requires nonzero(sink.relocated) requires nonzero(sink.bind_import) requires nonzero(sink.take_contract) requires nonzero(sink.definition)
-    requires nonzero(sink.frame) requires nonzero(sink.call)
-    requires nonzero(names.emit)
-    requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
-    requires nonzero(metadata.resource) requires nonzero(metadata.code) {
-    ReadSymbols table=source.table;
-    let scanned_symbols=object_symbols(source.input,table,symbols.values,definitions,rows.count,
-        sink.name_context,sink.symbol_name);
-    if (scanned_symbols.complete == 0) { return RestoreObjectStatus(scanned_symbols.error, 0, 0); }
-    ObjectParts parts = ObjectParts(empty_bytes(), empty_bytes(), 0u64);
-    let scanned_sections = object_sections(source.input, source.headers, rows.values, parts, table,
-        sink.name_context, sink.section_name);
-    if (scanned_sections.complete == 0) { return RestoreObjectStatus(scanned_sections.error, 0, 0); }
-    bool native = address_bits(source.native_name.bytes) != 0u64;
-    if (native) {
-        let no_interface = ReadBytes(source.native_name.bytes, 0u64);
-        let header = MetaHeader(source.native_name,2u64,no_interface,empty_bytes(),empty_bytes(),
-            empty_bytes(),0u64,0u64,0);
-        if (metadata.kind(metadata.context, header) == 0) { return RestoreObjectStatus(0, 0, 0); }
-    } else {
-        if (address_bits(parts.runtime.bytes) != 0u64) { sink.archive(sink.context, parts.runtime); }
-        if (address_bits(source.reused_prefix) == 0u64 && address_bits(parts.metadata.bytes) == 0u64) {
-            return RestoreObjectStatus(0, 18, 0);
-        }
-        let recovered = restore_blink_metadata(source, parts, names, metadata, stack);
-        if (recovered.complete == 0) { return RestoreObjectStatus(0, 0, recovered.error); }
-    }
-    u32 error = emit_sections(rows, definitions, sink);
-    if (error != 0) { return RestoreObjectStatus(0, error, 0); }
+u32 finalize_restored_stack(ObjectRows rows, u32 stack_output, address ctx) on cpu {
+    RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+    if (owner.stack.frames.count == 0u64) { return 0; }
+    // Populate decoded relocation pointers after all relocations are collected (no further realloc).
     u64 index = 0u64;
     while (index < rows.count) {
-        let slot = row_address(rows, index);
+        address slot = row_address(rows, index);
         ObjectSection row = unsafe_position<ObjectSection>(slot);
         if (row.mapped != 0u64) {
-            ObjectRelocationSink relocation=ObjectRelocationSink(sink.context,sink.relocation,sink.bind_import,
-                native ? 1 : 0,address(),address());
-            let status=read_object_relocations(source.input,rows,symbols,row,relocation);
-            if (status.format != 0 || status.object != 0) {
-                return RestoreObjectStatus(status.format, status.object, 0);
-            }
-            let owned = sink.relocated(sink.context, row.mapped - 1u64);
-            row.decoded_relocations = owned.values;
-            row.decoded_count = owned.count;
+            RestoredSection sec = unsafe_position<RestoredSection>(
+                unsafe_address(address_bits(owner.sections.rows) + (row.mapped - 1u64) * size_of<RestoredSection>()));
+            row.decoded_relocations = sec.reloc_count == 0u64
+                ? address()
+                : unsafe_address(address_bits(owner.relocations.rows) + sec.reloc_start * size_of<RestoredRelocation>());
+            row.decoded_count = sec.reloc_count;
             unsafe_position<ObjectSection>(slot) = row;
         }
         index += 1u64;
     }
-    error = emit_definitions(rows, symbols, native, sink);
+    address nodes = malloc(owner.stack.frames.count * size_of<BindingNode>());
+    if (nodes == address()) { return 24; }
+    u32 error = recover_stack(rows, owner.stack.frames.values, owner.stack.frames.count, owner.stack.calls.values,
+        nodes, size_of<RestoredRelocation>(), stack_output);
+    free(nodes);
+    if (stack_output == 0) {
+        free(owner.stack.frames.values);
+        free(owner.stack.calls.values);
+        owner.stack = MetaStack(MetaRows(address(), 0u64, 0u64), MetaRows(address(), 0u64, 0u64));
+        unsafe_position<RestoredOwner>(ctx).stack = owner.stack;
+    }
+    return error;
+}
+
+RestoreObjectStatus restore_rows(RestoreSource source, ObjectRows rows, ObjectSymbols symbols, address definitions, address ctx) on cpu {
+    ReadSymbols table = source.table;
+    let scanned_symbols = object_symbols(source.input, table, symbols.values, definitions, rows.count,
+        ctx, c_function(restore_check_symbol_text));
+    if (scanned_symbols.complete == 0) { return RestoreObjectStatus(scanned_symbols.error, 0, 0); }
+    ObjectParts parts = ObjectParts(empty_bytes(), empty_bytes(), 0u64);
+    let scanned_sections = object_sections(source.input, source.headers, rows.values, parts, table,
+        ctx, c_function(restore_check_text));
+    if (scanned_sections.complete == 0) { return RestoreObjectStatus(scanned_sections.error, 0, 0); }
+    bool native = address_bits(source.native_name.bytes) != 0u64;
+    if (native) {
+        let no_interface = ReadBytes(source.native_name.bytes, 0u64);
+        let header = MetaHeader(source.native_name, 2u64, no_interface, empty_bytes(), empty_bytes(),
+            empty_bytes(), 0u64, 0u64, 0);
+        if (restore_set_kind(ctx, header) == 0) { return RestoreObjectStatus(0, 0, 0); }
+    } else {
+        if (address_bits(parts.runtime.bytes) != 0u64) {
+            unsafe_position<RestoredOwner>(ctx).archive = parts.runtime;
+            unsafe_position<RestoredOwner>(ctx).has_archive = 1;
+        }
+        if (address_bits(source.reused_prefix) == 0u64 && address_bits(parts.metadata.bytes) == 0u64) {
+            return RestoreObjectStatus(0, 18, 0);
+        }
+        u32 name_group = source.mode == RestoreMode::Full
+            ? u32(MetaNameGroup::Requirement)
+            : u32(MetaNameGroup::RequirementText);
+        let recovered = restore_blink_metadata(source, parts, name_group, ctx);
+        if (recovered.complete == 0) {
+            u32 obj_err = unsafe_position<RestoredOwner>(ctx).allocation_failed != 0 ? 24 : 0;
+            return RestoreObjectStatus(0, obj_err, recovered.error);
+        }
+    }
+    u32 error = emit_restored_sections(rows, definitions, ctx);
     if (error != 0) { return RestoreObjectStatus(0, error, 0); }
-    return RestoreObjectStatus(0, emit_stack(rows, source, sink, stack), 0);
+    u64 index = 0u64;
+    while (index < rows.count) {
+        ObjectSection row = row_at(rows, index);
+        if (row.mapped != 0u64) {
+            u64 reloc_start = unsafe_position<RestoredOwner>(ctx).relocations.count;
+            ObjectRelocationSink relocation = ObjectRelocationSink(ctx, c_function(restore_push_relocation),
+                c_function(restore_bind_import), native ? 1 : 0, address(), address());
+            let status = read_object_relocations(source.input, rows, symbols, row, relocation);
+            if (status.format != 0 || status.object != 0) {
+                return RestoreObjectStatus(status.format, status.object, 0);
+            }
+            if (unsafe_position<RestoredOwner>(ctx).allocation_failed != 0) {
+                return RestoreObjectStatus(0, 24, 0);
+            }
+            u64 reloc_end = unsafe_position<RestoredOwner>(ctx).relocations.count;
+            address sec_slot = unsafe_address(
+                address_bits(unsafe_position<RestoredOwner>(ctx).sections.rows)
+                + (row.mapped - 1u64) * size_of<RestoredSection>());
+            unsafe_position<RestoredSection>(sec_slot).reloc_start = reloc_start;
+            unsafe_position<RestoredSection>(sec_slot).reloc_count = reloc_end - reloc_start;
+        }
+        index += 1u64;
+    }
+    error = emit_restored_definitions(rows, symbols, native, ctx);
+    if (error != 0) { return RestoreObjectStatus(0, error, 0); }
+    u32 stack_output = source.mode == RestoreMode::LinkNoStack ? 0 : 1;
+    return RestoreObjectStatus(0, finalize_restored_stack(rows, stack_output, ctx), 0);
+}
+
+RestoreObjectStatus restore_interface_only(RestoreSource source, address ctx) on cpu {
+    ObjectParts parts = ObjectParts(empty_bytes(), empty_bytes(), 0u64);
+    ReadSymbols table = source.table;
+    let scanned_sections = object_metadata_sections(source.input, source.headers, 0, parts, table,
+        ctx, c_function(restore_check_text));
+    if (scanned_sections.complete == 0) { return RestoreObjectStatus(scanned_sections.error, 0, 0); }
+    if (address_bits(parts.metadata.bytes) == 0u64) { return RestoreObjectStatus(0, 18, 0); }
+    MetaCursor cursor = MetaCursor(parts.metadata, 0u64);
+    MetaNameSink names = MetaNameSink(ctx, c_function(restore_emit_name), u32(MetaNameGroup::Requirement));
+    let fields = prefix(cursor, source.format, names);
+    if (fields.header.error != 0) { return RestoreObjectStatus(0, 0, fields.header.error); }
+    MetaReceiver receiver = restore_receiver(ctx);
+    if (restore_kind(fields.header, receiver) == 0) {
+        u32 obj_err = unsafe_position<RestoredOwner>(ctx).allocation_failed != 0 ? 24 : 0;
+        return RestoreObjectStatus(0, obj_err, 0);
+    }
+    let bindings = restore_bindings(cursor, fields.binding_count, 0, ctx, c_function(restore_add_binding));
+    if (bindings.complete == 0) {
+        u32 obj_err = unsafe_position<RestoredOwner>(ctx).allocation_failed != 0 ? 24 : 0;
+        return RestoreObjectStatus(0, obj_err, bindings.error);
+    }
+    if (address_bits(table.strings.bytes) == 0u64) {
+        table = symbols(source.input);
+        if (table.error != 0) { return RestoreObjectStatus(table.error, 0, 0); }
+    }
+    u64 index = 0u64;
+    while (index < table.count) {
+        ReadSymbol row = symbol(source.input, table, index);
+        if (row.error != 0) { return RestoreObjectStatus(row.error, 0, 0); }
+        if (row.storage == 2u64 && row.section > i64(0)) {
+            if (!check_restored_utf8(ctx, row.name)) { return RestoreObjectStatus(0, 0, 0); }
+            RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+            u64 found = find(owner.binding_forest, owner.binding_forest.names, binding_key_for(row.name));
+            if (found == 0u64) { return RestoreObjectStatus(0, 19, 0); }
+            u64 bidx = node_at(owner.binding_forest, found).value;
+            address bslot = unsafe_address(address_bits(owner.bindings.rows) + bidx * size_of<RestoredBinding>());
+            if (unsafe_position<RestoredBinding>(bslot).consumed != 0) { return RestoreObjectStatus(0, 19, 0); }
+            unsafe_position<RestoredBinding>(bslot).consumed = 1;
+        }
+        index = row.next;
+    }
+    return RestoreObjectStatus(0, 0, 0);
 }
 
 void clear_section_definitions(address definitions,u64 section_count) on cpu {
@@ -1576,32 +1868,81 @@ void clear_section_definitions(address definitions,u64 section_count) on cpu {
     }
 }
 
-extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjectSink sink,
-    MetaNameSink names, MetaReceiver metadata) on cpu
-    requires nonzero(sink.symbol_name) requires nonzero(sink.section_name)
-    requires nonzero(sink.archive)
-    requires nonzero(sink.section) requires nonzero(sink.associate) requires nonzero(sink.relocation)
-    requires nonzero(sink.relocated) requires nonzero(sink.bind_import) requires nonzero(sink.take_contract) requires nonzero(sink.definition)
-    requires nonzero(sink.frame) requires nonzero(sink.call)
-    requires nonzero(names.emit)
-    requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
-    requires nonzero(metadata.resource) requires nonzero(metadata.code) {
-    u64 section_count=source.headers.length/40u64;
-    u64 symbol_bytes=source.table.count*size_of<ObjectSymbol>();
-    u64 section_bytes=section_count*size_of<ObjectSection>();
-    address memory=malloc(symbol_bytes+section_bytes+section_count*size_of<SectionDefinition>());
-    if(memory==address()){return RestoreObjectStatus(0,24,0);}
-    address sections=unsafe_address(address_bits(memory)+symbol_bytes);
-    address definitions=unsafe_address(address_bits(sections)+section_bytes);
-    clear_section_definitions(definitions,section_count);
-    MetaRows empty=MetaRows(address(),0u64,0u64);
-    MetaStack stack=MetaStack(empty,empty);
-    RestoreObjectStatus status=restore_rows(source,sink,names,metadata,ObjectRows(sections,section_count),
-        ObjectSymbols(memory,source.table.count),definitions,stack);
-    free(stack.calls.values);
-    free(stack.frames.values);
+RestoredObject finish_restored_object(address ctx, RestoreObjectStatus status) on cpu {
+    RestoredOwner owner = unsafe_position<RestoredOwner>(ctx);
+    return RestoredObject(status, owner.has_invalid_utf8, owner.invalid_utf8, owner.header, owner.archive,
+        owner.resource,
+        owner.requirements.rows, owner.requirements.count,
+        owner.libraries.rows, owner.libraries.count,
+        owner.exports.rows, owner.exports.count,
+        owner.resource_codes.rows, owner.resource_codes.count,
+        owner.bindings.rows, owner.bindings.count,
+        owner.sections.rows, owner.sections.count,
+        owner.associations.rows, owner.associations.count,
+        owner.relocations.rows, owner.relocations.count,
+        owner.definitions.rows, owner.definitions.count,
+        owner.stack.frames.values, owner.stack.frames.count,
+        owner.stack.calls.values, owner.stack.calls.count,
+        ctx);
+}
+
+extern "C" void release_restored_object(address owner) on cpu {
+    if (owner == address()) { return; }
+    RestoredOwner state = unsafe_position<RestoredOwner>(owner);
+    free(state.requirements.rows);
+    free(state.libraries.rows);
+    free(state.exports.rows);
+    free(state.resource_codes.rows);
+    free(state.bindings.rows);
+    free(state.binding_forest.nodes);
+    free(state.sections.rows);
+    free(state.associations.rows);
+    free(state.relocations.rows);
+    free(state.definitions.rows);
+    free(state.stack.frames.values);
+    free(state.stack.calls.values);
+    free(owner);
+}
+
+extern "C" RestoredObject restore_object(RestoreSource source) on cpu {
+    address ctx = malloc(size_of<RestoredOwner>());
+    MetaHeader empty_header = MetaHeader(empty_bytes(), 0u64, empty_bytes(), empty_bytes(), empty_bytes(),
+        empty_bytes(), 0u64, 0u64, 0);
+    RestoredResource empty_res = RestoredResource(empty_bytes(), 0u64, 0u64, empty_bytes(), 0, 0);
+    if (ctx == address()) {
+        return RestoredObject(RestoreObjectStatus(0, 24, 0), 0, empty_bytes(), empty_header, empty_bytes(), empty_res,
+            address(), 0u64, address(), 0u64, address(), 0u64, address(), 0u64, address(), 0u64,
+            address(), 0u64, address(), 0u64, address(), 0u64, address(), 0u64, address(), 0u64, address(), 0u64, address());
+    }
+    HostBuffer none = HostBuffer(address(), 0u64, 0u64);
+    MetaRows no_rows = MetaRows(address(), 0u64, 0u64);
+    unsafe_position<RestoredOwner>(ctx) = RestoredOwner(
+        0, 0, source.has_archive, 0, empty_bytes(), empty_header, empty_bytes(), empty_res,
+        none, none, none, none, none, BindingForest(address(), 0u64, 0u64, 0u64), 0u64,
+        none, none, none, none, MetaStack(no_rows, no_rows));
+    if (source.mode == RestoreMode::LibrariesOnly) {
+        let fields = unsafe_position<MetaPrefix>(source.reused_prefix);
+        u32 error = project_names(fields, MetaNameSink(ctx, c_function(restore_emit_name), u32(MetaNameGroup::Library)));
+        u32 obj_err = unsafe_position<RestoredOwner>(ctx).allocation_failed != 0 ? 24 : 0;
+        return finish_restored_object(ctx, RestoreObjectStatus(0, obj_err, error));
+    }
+    if (source.mode == RestoreMode::InterfaceOnly) {
+        return finish_restored_object(ctx, restore_interface_only(source, ctx));
+    }
+    u64 section_count = source.headers.length / 40u64;
+    u64 symbol_bytes = source.table.count * size_of<ObjectSymbol>();
+    u64 section_bytes = section_count * size_of<ObjectSection>();
+    address memory = malloc(symbol_bytes + section_bytes + section_count * size_of<SectionDefinition>());
+    if (memory == address()) {
+        return finish_restored_object(ctx, RestoreObjectStatus(0, 24, 0));
+    }
+    address sections = unsafe_address(address_bits(memory) + symbol_bytes);
+    address definitions = unsafe_address(address_bits(sections) + section_bytes);
+    clear_section_definitions(definitions, section_count);
+    RestoreObjectStatus status = restore_rows(source, ObjectRows(sections, section_count),
+        ObjectSymbols(memory, source.table.count), definitions, ctx);
     free(memory);
-    return status;
+    return finish_restored_object(ctx, status);
 }
 
 HostArchiveStatus host_status(ArchiveExportScan scan,u32 error) on cpu {
