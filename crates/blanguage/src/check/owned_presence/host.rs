@@ -32,7 +32,6 @@ fn comparison(value: u32) -> Comparison {
     [Comparison::Equal, Comparison::NotEqual, Comparison::Less,
      Comparison::Greater, Comparison::LessEqual, Comparison::GreaterEqual][value as usize]
 }
-unsafe fn take(value: Address) -> Presence { std::mem::replace(unsafe { &mut *value.cast::<Presence>() }, Presence::None) }
 unsafe extern "C" fn input_mentions(value: Address, identity: Address) -> u32 {
     let value = unsafe { &*value.cast::<PresenceInput>() };
     u32::from(value.condition().mentions(unsafe { *identity.cast::<ValueIdentity>() }))
@@ -57,8 +56,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.ownership_position::release_shared_presence"]
     fn release_shared_presence(value: Address, layout: &PresenceView,
         drop_payload: unsafe extern "C" fn(Address, SharedNodeKind));
-    #[link_name = "bootstrap.ownership_position::take_unique_shared_position"]
-    fn take_unique_shared_position(value: Address, output: Address, width: usize) -> u32;
 }
 
 pub(in crate::check) unsafe extern "C" fn drop_payload(value: Address, kind: SharedNodeKind) {
@@ -82,18 +79,6 @@ impl PresenceNode {
         const { assert!(align_of::<Presence>() <= 16); }
         let node = unsafe { publish_presence(std::ptr::from_mut(&mut value).cast(), &PRESENCE_VIEW) };
         Self(unsafe { std::ptr::NonNull::new_unchecked(node.cast()) })
-    }
-
-    fn into_value(self) -> Presence {
-        let mut result = std::mem::MaybeUninit::<Presence>::uninit();
-        let moved = unsafe {
-            take_unique_shared_position(self.0.cast().as_ptr(), result.as_mut_ptr().cast(), size_of::<Presence>())
-        };
-        if moved == 0 {
-            return self.as_ref().clone();
-        }
-        std::mem::forget(self);
-        unsafe { result.assume_init() }
     }
 }
 
@@ -129,24 +114,6 @@ impl Ord for PresenceNode {
     }
 }
 
-type Children = unsafe extern "C" fn(Address, Address, Address, Address, Host) -> u32;
-type Scoped = unsafe extern "C" fn(Address, Address, Host) -> u32;
-unsafe extern "C" fn children_scope(value: Address, context: Address, host: Host, apply: Children) -> u32 {
-    let (mut left, mut right) = match unsafe { take(value) } {
-        Presence::Not(left) => (left.into_value(), Presence::None),
-        Presence::Both(left, right) | Presence::Either(left, right) => (left.into_value(), right.into_value()),
-        leaf => (leaf, Presence::None),
-    };
-    unsafe { apply(value, pointer(&mut left), pointer(&mut right), context, host) }
-}
-unsafe extern "C" fn clone_scope(value: Address, context: Address, host: Host, apply: Scoped) -> u32 {
-    let mut value = unsafe { &*value.cast::<Presence>() }.clone();
-    unsafe { apply(pointer(&mut value), context, host) }
-}
-unsafe extern "C" fn truth_scope(value: u32, context: Address, host: Host, apply: Scoped) -> u32 {
-    let mut value = if value == 0 { Presence::None } else { Presence::All };
-    unsafe { apply(pointer(&mut value), context, host) }
-}
 unsafe extern "C" fn condition_input(output: Address, value: Address) {
     let value = unsafe { &*value.cast::<PresenceInput>() }.condition();
     unsafe { output.cast::<bounds::Condition>().write(value); }
@@ -186,9 +153,6 @@ struct Host {
     input_mentions: unsafe extern "C" fn(Address, Address) -> u32,
     clone_input: unsafe extern "C" fn(Address, Address),
     drop_payload: unsafe extern "C" fn(Address, SharedNodeKind),
-    children_scope: unsafe extern "C" fn(Address, Address, Host, Children) -> u32,
-    clone_scope: unsafe extern "C" fn(Address, Address, Host, Scoped) -> u32,
-    truth_scope: unsafe extern "C" fn(u32, Address, Host, Scoped) -> u32,
     position_equal: unsafe extern "C" fn(Address, Address) -> u32,
     condition_input: unsafe extern "C" fn(Address, Address),
     condition_index: unsafe extern "C" fn(Address, u32, PositionIndex, PositionIndex),
@@ -198,7 +162,6 @@ struct Host {
 }
 const HOST: Host = Host {
     layout: &PRESENCE_VIEW, input_mentions, clone_input, drop_payload,
-    children_scope, clone_scope, truth_scope,
     position_equal,
     condition_input, condition_index, condition_substitute,
     input_offset, condition_query: bounds::condition_query,

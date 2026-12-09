@@ -19,89 +19,13 @@ struct EmitHost {
 
 struct OwnershipNode { u32 kind; address presence; };
 OwnershipNode read_ownership(address value,address layout) on cpu;
-// Opaque nodes stay in their original Rust containers. Scoped callbacks borrow
-// actual Rust stack values synchronously; no address survives its owner.
+// Opaque nodes stay in their original Rust containers. B owns temporary
+// Presence scratch slots and shared child extraction via PresenceView.
 struct Host {
     address layout;
     cfn<u32,address,address> input_mentions;
     cfn<void,address,address> clone_input;
     cfn<void,address,SharedNodeKind> drop_payload;
-    cfn<u32,address,address,Host,cfn<u32,address,address,address,address,Host>
-    requires nonzero(argument4.input_mentions)
-    requires nonzero(argument4.drop_payload)
-    requires nonzero(argument4.clone_input)
-    requires nonzero(argument4.children_scope)
-    requires nonzero(argument4.clone_scope)
-    requires nonzero(argument4.truth_scope)
-    requires nonzero(argument4.position_equal)
-    requires nonzero(argument4.condition_input)
-    requires nonzero(argument4.condition_index)
-    requires nonzero(argument4.condition_substitute)
-    requires nonzero(argument4.input_offset)
-    requires nonzero(argument4.condition_query)>
-    requires nonzero(argument2.input_mentions)
-    requires nonzero(argument2.drop_payload)
-    requires nonzero(argument2.clone_input)
-    requires nonzero(argument2.children_scope)
-    requires nonzero(argument2.clone_scope)
-    requires nonzero(argument2.truth_scope)
-    requires nonzero(argument2.position_equal)
-    requires nonzero(argument2.condition_input)
-    requires nonzero(argument2.condition_index)
-    requires nonzero(argument2.condition_substitute)
-    requires nonzero(argument2.input_offset)
-    requires nonzero(argument2.condition_query)
-    requires nonzero(argument3) children_scope;
-    cfn<u32,address,address,Host,cfn<u32,address,address,Host>
-    requires nonzero(argument2.input_mentions)
-    requires nonzero(argument2.drop_payload)
-    requires nonzero(argument2.clone_input)
-    requires nonzero(argument2.children_scope)
-    requires nonzero(argument2.clone_scope)
-    requires nonzero(argument2.truth_scope)
-    requires nonzero(argument2.position_equal)
-    requires nonzero(argument2.condition_input)
-    requires nonzero(argument2.condition_index)
-    requires nonzero(argument2.condition_substitute)
-    requires nonzero(argument2.input_offset)
-    requires nonzero(argument2.condition_query)>
-    requires nonzero(argument2.input_mentions)
-    requires nonzero(argument2.clone_input)
-    requires nonzero(argument2.children_scope)
-    requires nonzero(argument2.clone_scope)
-    requires nonzero(argument2.truth_scope)
-    requires nonzero(argument2.position_equal)
-    requires nonzero(argument2.condition_input)
-    requires nonzero(argument2.condition_index)
-    requires nonzero(argument2.condition_substitute)
-    requires nonzero(argument2.input_offset)
-    requires nonzero(argument2.condition_query)
-    requires nonzero(argument3) clone_scope;
-    cfn<u32,u32,address,Host,cfn<u32,address,address,Host>
-    requires nonzero(argument2.input_mentions)
-    requires nonzero(argument2.drop_payload)
-    requires nonzero(argument2.clone_input)
-    requires nonzero(argument2.children_scope)
-    requires nonzero(argument2.clone_scope)
-    requires nonzero(argument2.truth_scope)
-    requires nonzero(argument2.position_equal)
-    requires nonzero(argument2.condition_input)
-    requires nonzero(argument2.condition_index)
-    requires nonzero(argument2.condition_substitute)
-    requires nonzero(argument2.input_offset)
-    requires nonzero(argument2.condition_query)>
-    requires nonzero(argument2.input_mentions)
-    requires nonzero(argument2.clone_input)
-    requires nonzero(argument2.children_scope)
-    requires nonzero(argument2.clone_scope)
-    requires nonzero(argument2.truth_scope)
-    requires nonzero(argument2.position_equal)
-    requires nonzero(argument2.condition_input)
-    requires nonzero(argument2.condition_index)
-    requires nonzero(argument2.condition_substitute)
-    requires nonzero(argument2.input_offset)
-    requires nonzero(argument2.condition_query)
-    requires nonzero(argument3) truth_scope;
     cfn<u32,address,address> position_equal;
     cfn<void,address,address> condition_input;
     cfn<void,address,u32,PositionIndex,PositionIndex> condition_index;
@@ -111,8 +35,7 @@ struct Host {
 };
 
 extern "C" void relation(address output,Selection value,Host host) on cpu
-    requires nonzero(host.drop_payload)
-    ;
+    requires nonzero(host.drop_payload);
 
 extern "C" i32 compare(address a,address b,Host host) on cpu;
 
@@ -125,129 +48,57 @@ extern "C" void from_value(address output, address value, u32 constant, address 
     requires nonzero(drop_payload);
 
 extern "C" void combine(address left,address right,u32 any,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query);
+    requires nonzero(host.clone_input);
 
 extern "C" void negate(address value,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query);
+    requires nonzero(host.clone_input);
 
 extern "C" void selected(address output,address position,address wanted,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
     requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query);
+    requires nonzero(host.position_equal);
 
 extern "C" void condition(address output,address value,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query);
+    requires nonzero(host.input_offset);
 
 extern "C" void loop_condition(address output,address value,address inputs,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query);
+    requires nonzero(host.input_offset);
 
 extern "C" void clone_presence(address output,address source,Host host) on cpu
     requires nonzero(host.clone_input)
     requires nonzero(host.drop_payload);
 
-extern "C" u32 ownership_may_own(address value,Host host) on cpu
-   ;
+extern "C" u32 ownership_may_own(address value,Host host) on cpu;
 
-extern "C" u32 ownership_available(address value,Host host) on cpu
-   ;
+extern "C" u32 ownership_available(address value,Host host) on cpu;
 
 extern "C" void ownership_presence(address output,address value,Host host) on cpu
     requires nonzero(host.clone_input)
     requires nonzero(host.drop_payload);
 
 extern "C" void ownership_from_presence(address output,address value,Host host) on cpu
-    requires nonzero(host.drop_payload)
-    ;
+    requires nonzero(host.drop_payload);
 
 extern "C" void ownership_either(address output,address a,address b,address choice,u32 has_choice,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query);
+    requires nonzero(host.clone_input);
 
 extern "C" void ownership_restricted(address output,address value,address when,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query);
+    requires nonzero(host.clone_input);
 
 extern "C" u32 ownership_compatible(address a,address b,address inputs,address path,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -317,17 +168,7 @@ extern "C" void task_source_controls(u64 sources,address context,TaskControlHost
 
 extern "C" void merge_output_guards(address values,address declared,address components,usize count,
     address when,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query);
+    requires nonzero(host.clone_input);
 extern "C" void finish_output_guards(address values,address declared,usize count,Host host) on cpu
     requires nonzero(host.drop_payload);

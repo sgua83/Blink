@@ -5,7 +5,34 @@ import bootstrap.clause_storage;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
+
 struct PresenceInputHead { IdentityKey identity; u64 reg; };
+
+address alloc_presence(address layout) on cpu {
+    let width = unsafe_position<PresenceView>(layout).width;
+    let slot = HeapAlloc(GetProcessHeap(), 0, width);
+    unsafe_position<PresenceTag>(slot) = PresenceTag::None;
+    return slot;
+}
+
+void free_presence(address slot, address layout, cfn<void,address,SharedNodeKind> drop_payload) on cpu
+    requires nonzero(drop_payload) {
+    write_truth(slot, 0, layout, drop_payload);
+    HeapFree(GetProcessHeap(), 0, slot);
+}
+
+void take_shared_presence(address shared, address output, Host host) on cpu
+    requires nonzero(host.clone_input)
+    requires nonzero(host.drop_payload) {
+    let width = unsafe_position<PresenceView>(host.layout).width;
+    if (take_unique_shared_position(shared, output, width) == 0) {
+        clone_presence(output, shared, host);
+        release_shared_presence(shared, host.layout, host.drop_payload);
+    }
+}
 
 Node read_presence(address value, address layout) on cpu {
     let kind = unsafe_position<PresenceTag>(value);
@@ -54,20 +81,6 @@ OwnershipNode read_ownership(address value, address layout) on cpu {
     let payload = unsafe_address(address_bits(value) + view.ownership_payload_offset);
     return OwnershipNode(kind, unsafe_position<address>(payload));
 }
-
-struct CloneContext { address output; u32 any; u32 prepend; };
-struct EitherContext { address output; address branch; Selection original; u32 prepend; };
-struct NotContext { u32 mode; };
-struct SelectContext { address output; address choice; address wanted; PositionIndex index; u64 at; };
-struct SelectBranchContext { address output; address predicate; address choice; address wanted; };
-
-struct ProjectSelected { address output; address inputs; Selection value; PositionIndex omit_a; PositionIndex omit_b; };
-struct OwnerPair { address output; address a; address b; address choice; u32 has_choice; };
-struct OwnerSecond { OwnerPair pair; address a_presence; };
-struct OwnerChoice { address output; address a; address b; address choice; };
-struct OwnerChoiceRight { address output; address left; address b; };
-struct OwnerRestrict { address output; address owner; address when; };
-struct OwnerRestrictRight { address output; address left; };
 
 u32 comparison_mask(u32 operation) on cpu {
 if(operation==0){return 2;} if(operation==1){return 5;}
@@ -165,61 +178,18 @@ Selection current=value;
     relation(output,current,host);
 }
 
-extern "C" u32 clone_callback(address temporary,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
+void combine_cloned(address output, address other, u32 any, u32 prepend, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-CloneContext context=unsafe_position<CloneContext>(data);
-    if(context.prepend!=0){combine(temporary,context.output,context.any,host);move_presence(context.output,temporary, host.layout, host.drop_payload);}
-    else{combine(context.output,temporary,context.any,host);}
-    return 1;
-}
-
-void combine_cloned(address output,address other,u32 any,u32 prepend,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-CloneContext context=CloneContext(output,any,prepend);
-    host.clone_scope(other,address_of(context),host,c_function(clone_callback));
-}
-
-extern "C" u32 either_callback(address temporary,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-EitherContext context=unsafe_position<EitherContext>(data);
-    relation(temporary,context.original,host);
-    combine_cloned(temporary,context.branch,0,0,host);
-    if(context.prepend!=0){combine(temporary,context.output,1,host);move_presence(context.output,temporary, host.layout, host.drop_payload);}
-    else{combine(context.output,temporary,1,host);}
-    return 1;
+    requires nonzero(host.clone_input) {
+    let temporary = alloc_presence(host.layout);
+    clone_presence(temporary, other, host);
+    if (prepend != 0) {
+        combine(temporary, output, any, host);
+        move_presence(output, temporary, host.layout, host.drop_payload);
+    } else {
+        combine(output, temporary, any, host);
+    }
+    free_presence(temporary, host.layout, host.drop_payload);
 }
 
 struct PresenceReductionFrame { address first; address second; u32 kind; u32 right; };
@@ -258,18 +228,8 @@ PresenceReduction find_presence_match(address other, Selection original, address
 
 void apply_presence_match(address output, Selection original, PresenceReduction selected,
     PositionFrames frames, Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
+    requires nonzero(host.clone_input) {
     masked_relation(output, original, selected.mask, host);
     usize depth = selected.depth;
     while (depth != 0u64) {
@@ -280,25 +240,23 @@ void apply_presence_match(address output, Selection original, PresenceReduction 
         if (frame.kind == 5) {
             combine_cloned(output, sibling, 0, frame.right, host);
         } else {
-            EitherContext context = EitherContext(output, sibling, original, frame.right);
-            host.truth_scope(0, address_of(context), host, c_function(either_callback));
+            let temporary = alloc_presence(host.layout);
+            relation(temporary, original, host);
+            combine_cloned(temporary, sibling, 0, 0, host);
+            if (frame.right != 0) {
+                combine(temporary, output, 1, host);
+                move_presence(output, temporary, host.layout, host.drop_payload);
+            } else {
+                combine(output, temporary, 1, host);
+            }
+            free_presence(temporary, host.layout, host.drop_payload);
         }
     }
 }
 
 extern "C" u32 within_selected(address output, address other, Selection original, Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
+    requires nonzero(host.clone_input) {
     PositionFrames frames = PositionFrames(address(), 0u64);
     let selected = find_presence_match(other, original, host.layout, frames);
     if (selected.mask != 8) { apply_presence_match(output, original, selected, frames, host); }
@@ -308,199 +266,110 @@ extern "C" u32 within_selected(address output, address other, Selection original
 
 u32 with_saved_selection(address output, address other, Selection value, Host host,
     cfn<u32,address,address,Selection,Host>
-    requires nonzero(argument3.input_mentions)
     requires nonzero(argument3.drop_payload)
-    requires nonzero(argument3.clone_input)
-    requires nonzero(argument3.children_scope)
-    requires nonzero(argument3.clone_scope)
-    requires nonzero(argument3.truth_scope)
-    requires nonzero(argument3.position_equal)
-    requires nonzero(argument3.condition_input)
-    requires nonzero(argument3.condition_index)
-    requires nonzero(argument3.condition_substitute)
-    requires nonzero(argument3.input_offset)
-    requires nonzero(argument3.condition_query) apply) on cpu
+    requires nonzero(argument3.clone_input) apply) on cpu
     requires nonzero(apply)
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
+    requires nonzero(host.clone_input) {
     SavedIdentities storage = selection_storage();
     let saved = save_selection(value, address_of(storage.a), address_of(storage.b));
     return apply(output, other, saved, host);
 }
 
-u32 within(address output,address other,Host host) on cpu
-    requires nonzero(host.input_mentions)
+u32 within(address output, address other, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-Node node=read_presence(output, host.layout);
-    if(node.kind!=3){return 0;}
+    requires nonzero(host.clone_input) {
+    Node node = read_presence(output, host.layout);
+    if (node.kind != 3) { return 0; }
     return with_saved_selection(output, other, Selection(node.operation, node.a, node.b),
         host, c_function(within_selected));
 }
 
-extern "C" void combine(address left,address right,u32 any,Host host) on cpu
-    requires nonzero(host.input_mentions)
+extern "C" void combine(address left, address right, u32 any, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-if(compare(left,right,host)==0){return;}
-    Node a=read_presence(left, host.layout);Node b=read_presence(right, host.layout);
-    if((a.kind==4&&compare(a.first,right,host)==0)||(b.kind==4&&compare(left,b.first,host)==0)){write_truth(left,any, host.layout, host.drop_payload);return;}
-    if(any==0){
-        if(within(left,right,host)!=0){return;}
-        if(within(right,left,host)!=0){move_presence(left,right, host.layout, host.drop_payload);return;}
-        if(a.kind==0||b.kind==0){write_truth(left,0, host.layout, host.drop_payload);return;}
-        if(a.kind==1){move_presence(left,right, host.layout, host.drop_payload);return;}if(b.kind==1){return;}
-    }else{
-        if(a.kind==3){u32 mask=pair_mask(Selection(a.operation,a.a,a.b),b,1);if(mask!=8){masked_relation(left,Selection(a.operation,a.a,a.b),mask,host);return;}}
-        if(a.kind==1||b.kind==1){write_truth(left,1, host.layout, host.drop_payload);return;}
-        if(a.kind==0){move_presence(left,right, host.layout, host.drop_payload);return;}if(b.kind==0){return;}
+    requires nonzero(host.clone_input) {
+    if (compare(left, right, host) == 0) { return; }
+    Node a = read_presence(left, host.layout);
+    Node b = read_presence(right, host.layout);
+    if ((a.kind == 4 && compare(a.first, right, host) == 0)
+        || (b.kind == 4 && compare(left, b.first, host) == 0)) {
+        write_truth(left, any, host.layout, host.drop_payload);
+        return;
     }
-    pair_presence(left,right,any,host.layout);
+    if (any == 0) {
+        if (within(left, right, host) != 0) { return; }
+        if (within(right, left, host) != 0) { move_presence(left, right, host.layout, host.drop_payload); return; }
+        if (a.kind == 0 || b.kind == 0) { write_truth(left, 0, host.layout, host.drop_payload); return; }
+        if (a.kind == 1) { move_presence(left, right, host.layout, host.drop_payload); return; }
+        if (b.kind == 1) { return; }
+    } else {
+        if (a.kind == 3) {
+            u32 mask = pair_mask(Selection(a.operation, a.a, a.b), b, 1);
+            if (mask != 8) { masked_relation(left, Selection(a.operation, a.a, a.b), mask, host); return; }
+        }
+        if (a.kind == 1 || b.kind == 1) { write_truth(left, 1, host.layout, host.drop_payload); return; }
+        if (a.kind == 0) { move_presence(left, right, host.layout, host.drop_payload); return; }
+        if (b.kind == 0) { return; }
+    }
+    pair_presence(left, right, any, host.layout);
 }
 
-extern "C" u32 not_children(address output,address left,address right,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
+extern "C" void negate(address value, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-NotContext context=unsafe_position<NotContext>(data);
-    if(context.mode!=0){negate(left,host);negate(right,host);combine(left,right,context.mode==1 ? 1 : 0,host);}
-    move_presence(output,left, host.layout, host.drop_payload);return 1;
-}
-
-extern "C" void negate(address value,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-Node node=read_presence(value, host.layout);
-    if(node.kind==0||node.kind==1){write_truth(value,node.kind==0 ? 1 : 0, host.layout, host.drop_payload);return;}
+    requires nonzero(host.clone_input) {
+    Node node = read_presence(value, host.layout);
+    if (node.kind == 0 || node.kind == 1) {
+        write_truth(value, node.kind == 0 ? 1 : 0, host.layout, host.drop_payload);
+        return;
+    }
     if (node.kind == 3) {
         relation(value, Selection(inverse_comparison(node.operation), node.a, node.b), host);
         return;
     }
-    if(node.kind==4||node.kind==5||node.kind==6){NotContext context=NotContext(node.kind==4 ? 0 : (node.kind==5 ? 1 : 2));host.children_scope(value,address_of(context),host,c_function(not_children));return;}
-    wrap_not_presence(value,host.layout);
-}
-
-extern "C" u32 select_choice(address actual,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-SelectBranchContext context=unsafe_position<SelectBranchContext>(data);
-    selected(actual,context.choice,context.wanted,host);
-    combine(context.predicate,actual,0,host);combine(context.output,context.predicate,1,host);return 1;
-}
-
-extern "C" u32 select_predicate(address predicate,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-SelectContext context=unsafe_position<SelectContext>(data);
-    PositionIndex constant=PositionIndex(1,u32(context.at),address(),0u64);
-    relation(predicate,Selection(0,context.index,constant),host);
-    SelectBranchContext child=SelectBranchContext(context.output,predicate,context.choice,context.wanted);
-    return host.truth_scope(0,address_of(child),host,c_function(select_choice));
+    if (node.kind == 4 || node.kind == 5 || node.kind == 6) {
+        unsafe_position<PresenceTag>(value) = PresenceTag::None;
+        let left = alloc_presence(host.layout);
+        take_shared_presence(node.first, left, host);
+        if (node.kind != 4) {
+            let right = alloc_presence(host.layout);
+            take_shared_presence(node.second, right, host);
+            negate(left, host);
+            negate(right, host);
+            combine(left, right, node.kind == 5 ? 1 : 0, host);
+            free_presence(right, host.layout, host.drop_payload);
+        }
+        move_presence(value, left, host.layout, host.drop_payload);
+        free_presence(left, host.layout, host.drop_payload);
+        return;
+    }
+    wrap_not_presence(value, host.layout);
 }
 
 void project_position_choices(address output, address position, address wanted,
     PositionIndex index, u64 count, PositionView view, Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
     requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
+    requires nonzero(host.position_equal) {
+    let predicate = alloc_presence(host.layout);
+    let actual = alloc_presence(host.layout);
     u64 at = 0u64;
     while (at < count) {
         let choice = bootstrap.ownership_position::position_child(position, at, view);
-        SelectContext context = SelectContext(output, choice, wanted, index, at);
-        host.truth_scope(0, address_of(context), host, c_function(select_predicate));
+        PositionIndex constant = PositionIndex(1, u32(at), address(), 0u64);
+        relation(predicate, Selection(0, index, constant), host);
+        selected(actual, choice, wanted, host);
+        combine(predicate, actual, 0, host);
+        combine(output, predicate, 1, host);
         at += 1u64;
     }
+    free_presence(actual, host.layout, host.drop_payload);
+    free_presence(predicate, host.layout, host.drop_payload);
 }
 
-extern "C" void selected(address output,address position,address wanted,Host host) on cpu
-    requires nonzero(host.input_mentions)
+extern "C" void selected(address output, address position, address wanted, Host host) on cpu
     requires nonzero(host.drop_payload)
     requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
+    requires nonzero(host.position_equal) {
     let layout = unsafe_position<PresenceView>(host.layout);
     let view = unsafe_position<PositionView>(layout.positions);
     let node = bootstrap.ownership_position::inspect_position(position, view);
@@ -578,55 +447,38 @@ void index_condition(address output, Selection value, Host host) on cpu
     host.condition_index(output, value.operation == 3 ? 1 : 2, value.b, value.a);
 }
 
-extern "C" u32 project_selected(address temporary,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
+void project(address output, address value, address inputs, u32 looped, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-ProjectSelected context=unsafe_position<ProjectSelected>(data);
-    relation(temporary,context.value,host);
-    project(context.output,temporary,address(),0,host);
-    substitute_condition(context.output,context.inputs,context.omit_a,context.omit_b,host);return 1;
-}
-
-void project(address output,address value,address inputs,u32 looped,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-Node node=read_presence(value, host.layout);
-    if(node.kind==0||node.kind==1){project_truth(output,node.kind,inputs,looped,host);return;}
-    if(node.kind==2){host.condition_input(output,node.value);if(looped!=0){substitute_condition(output,inputs,omitted_index(),omitted_index(),host);}return;}
-    if(node.kind==3){
-        Selection actual=Selection(node.operation,node.a,node.b);
-        if(looped==0){index_condition(output,actual,host);return;}
-        PositionIndex omit_a=omitted_index();PositionIndex omit_b=omitted_index();
-        if(host.input_offset(inputs,node.b)!=0){
-            if(actual.operation==5){actual.operation=3;omit_b=node.b;}
-            else if(actual.operation==2){actual.operation=4;omit_b=node.b;}
+    requires nonzero(host.input_offset) {
+    Node node = read_presence(value, host.layout);
+    if (node.kind == 0 || node.kind == 1) { project_truth(output, node.kind, inputs, looped, host); return; }
+    if (node.kind == 2) {
+        host.condition_input(output, node.value);
+        if (looped != 0) { substitute_condition(output, inputs, omitted_index(), omitted_index(), host); }
+        return;
+    }
+    if (node.kind == 3) {
+        Selection actual = Selection(node.operation, node.a, node.b);
+        if (looped == 0) { index_condition(output, actual, host); return; }
+        PositionIndex omit_a = omitted_index();
+        PositionIndex omit_b = omitted_index();
+        if (host.input_offset(inputs, node.b) != 0) {
+            if (actual.operation == 5) { actual.operation = 3; omit_b = node.b; }
+            else if (actual.operation == 2) { actual.operation = 4; omit_b = node.b; }
         }
-        if(host.input_offset(inputs,node.a)!=0){
-            if(actual.operation==4){actual.operation=2;omit_a=node.a;}
-            else if(actual.operation==3){actual.operation=5;omit_a=node.a;}
+        if (host.input_offset(inputs, node.a) != 0) {
+            if (actual.operation == 4) { actual.operation = 2; omit_a = node.a; }
+            else if (actual.operation == 3) { actual.operation = 5; omit_a = node.a; }
         }
-        ProjectSelected context=ProjectSelected(output,inputs,actual,omit_a,omit_b);
-        host.truth_scope(0,address_of(context),host,c_function(project_selected));return;
+        let temporary = alloc_presence(host.layout);
+        relation(temporary, actual, host);
+        project(output, temporary, address(), 0, host);
+        substitute_condition(output, inputs, omit_a, omit_b, host);
+        free_presence(temporary, host.layout, host.drop_payload);
+        return;
     }
     project(output, node.first, inputs, looped, host);
     let left = unsafe_position<ConditionCases>(output);
@@ -641,36 +493,22 @@ Node node=read_presence(value, host.layout);
     release_cases(left);
 }
 
-extern "C" void condition(address output,address value,Host host) on cpu
-    requires nonzero(host.input_mentions)
+extern "C" void condition(address output, address value, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-project(output,value,address(),0,host);
+    requires nonzero(host.input_offset) {
+    project(output, value, address(), 0, host);
 }
 
-extern "C" void loop_condition(address output,address value,address inputs,Host host) on cpu
-    requires nonzero(host.input_mentions)
+extern "C" void loop_condition(address output, address value, address inputs, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-project(output,value,inputs,1,host);
+    requires nonzero(host.input_offset) {
+    project(output, value, inputs, 1, host);
 }
 
 extern "C" u32 ownership_may_own(address value,Host host) on cpu
@@ -703,165 +541,54 @@ OwnershipNode left=read_ownership(a, host.layout);OwnershipNode right=read_owner
     return left.kind!=3||compare(left.presence,right.presence,host)==0 ? 1 : 0;
 }
 
-extern "C" u32 choice_right(address right,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
+extern "C" void ownership_either(address output, address a, address b, address choice, u32 has_choice, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-OwnerChoiceRight context=unsafe_position<OwnerChoiceRight>(data);
-    negate(right,host);combine(right,context.b,0,host);combine(context.left,right,1,host);
-    ownership_from_presence(context.output,context.left,host);return 1;
+    requires nonzero(host.clone_input) {
+    if (same_ownership(a, b, host) != 0) { clone_ownership(output, a, host.layout, host.drop_payload); return; }
+    OwnershipNode left = read_ownership(a, host.layout);
+    OwnershipNode right = read_ownership(b, host.layout);
+    if (left.kind == 2 || right.kind == 2) { write_ownership_constant(output, 0, host.layout, host.drop_payload); return; }
+    let a_presence = alloc_presence(host.layout);
+    let b_presence = alloc_presence(host.layout);
+    ownership_presence(a_presence, a, host);
+    ownership_presence(b_presence, b, host);
+    if (has_choice == 0) {
+        combine(a_presence, b_presence, 0, host);
+        ownership_from_presence(output, a_presence, host);
+    } else {
+        let left_choice = alloc_presence(host.layout);
+        let right_choice = alloc_presence(host.layout);
+        clone_presence(left_choice, choice, host);
+        combine(left_choice, a_presence, 0, host);
+        clone_presence(right_choice, choice, host);
+        negate(right_choice, host);
+        combine(right_choice, b_presence, 0, host);
+        combine(left_choice, right_choice, 1, host);
+        ownership_from_presence(output, left_choice, host);
+        free_presence(right_choice, host.layout, host.drop_payload);
+        free_presence(left_choice, host.layout, host.drop_payload);
+    }
+    free_presence(b_presence, host.layout, host.drop_payload);
+    free_presence(a_presence, host.layout, host.drop_payload);
 }
 
-extern "C" u32 choice_left(address left,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
+extern "C" void ownership_restricted(address output, address value, address when, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-OwnerChoice context=unsafe_position<OwnerChoice>(data);
-    combine(left,context.a,0,host);
-    OwnerChoiceRight next=OwnerChoiceRight(context.output,left,context.b);
-    return host.clone_scope(context.choice,address_of(next),host,c_function(choice_right));
+    requires nonzero(host.clone_input) {
+    OwnershipNode node = read_ownership(value, host.layout);
+    if (node.kind == 2) { write_ownership_constant(output, 2, host.layout, host.drop_payload); return; }
+    let left = alloc_presence(host.layout);
+    let right = alloc_presence(host.layout);
+    ownership_presence(left, value, host);
+    clone_presence(right, when, host);
+    combine(left, right, 0, host);
+    ownership_from_presence(output, left, host);
+    free_presence(right, host.layout, host.drop_payload);
+    free_presence(left, host.layout, host.drop_payload);
 }
 
-extern "C" u32 owner_second(address b,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
+extern "C" u32 ownership_compatible(address a, address b, address inputs, address path, Host host) on cpu
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-OwnerSecond context=unsafe_position<OwnerSecond>(data);
-    ownership_presence(b,context.pair.b,host);
-    if(context.pair.has_choice==0){combine(context.a_presence,b,0,host);ownership_from_presence(context.pair.output,context.a_presence,host);return 1;}
-    OwnerChoice choice=OwnerChoice(context.pair.output,context.a_presence,b,context.pair.choice);
-    return host.clone_scope(context.pair.choice,address_of(choice),host,c_function(choice_left));
-}
-
-extern "C" u32 owner_first(address a,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-OwnerPair context=unsafe_position<OwnerPair>(data);
-    ownership_presence(a,context.a,host);
-    OwnerSecond next=OwnerSecond(context,a);
-    return host.truth_scope(0,address_of(next),host,c_function(owner_second));
-}
-
-extern "C" void ownership_either(address output,address a,address b,address choice,u32 has_choice,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-if(same_ownership(a,b,host)!=0){clone_ownership(output,a,host.layout,host.drop_payload);return;}
-    OwnershipNode left=read_ownership(a, host.layout);OwnershipNode right=read_ownership(b, host.layout);
-    if(left.kind==2||right.kind==2){write_ownership_constant(output,0, host.layout, host.drop_payload);return;}
-    OwnerPair context=OwnerPair(output,a,b,choice,has_choice);
-    host.truth_scope(0,address_of(context),host,c_function(owner_first));
-}
-
-extern "C" u32 restrict_right(address right,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-OwnerRestrictRight context=unsafe_position<OwnerRestrictRight>(data);
-    combine(context.left,right,0,host);ownership_from_presence(context.output,context.left,host);return 1;
-}
-
-extern "C" u32 restrict_left(address left,address data,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-OwnerRestrict context=unsafe_position<OwnerRestrict>(data);
-    ownership_presence(left,context.owner,host);
-    OwnerRestrictRight next=OwnerRestrictRight(context.output,left);
-    return host.clone_scope(context.when,address_of(next),host,c_function(restrict_right));
-}
-
-extern "C" void ownership_restricted(address output,address value,address when,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
-OwnershipNode node=read_ownership(value, host.layout);
-    if(node.kind==2){write_ownership_constant(output,2, host.layout, host.drop_payload);return;}
-    OwnerRestrict context=OwnerRestrict(output,value,when);
-    host.truth_scope(0,address_of(context),host,c_function(restrict_left));
-}
-
-extern "C" u32 ownership_compatible(address a,address b,address inputs,address path,Host host) on cpu
-    requires nonzero(host.input_mentions)
-    requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -1067,18 +794,8 @@ extern "C" void task_source_controls(u64 sources,address context,TaskControlHost
 
 extern "C" void merge_output_guards(address values,address declared,address components,usize count,
     address when,Host host) on cpu
-    requires nonzero(host.input_mentions)
     requires nonzero(host.drop_payload)
-    requires nonzero(host.clone_input)
-    requires nonzero(host.children_scope)
-    requires nonzero(host.clone_scope)
-    requires nonzero(host.truth_scope)
-    requires nonzero(host.position_equal)
-    requires nonzero(host.condition_input)
-    requires nonzero(host.condition_index)
-    requires nonzero(host.condition_substitute)
-    requires nonzero(host.input_offset)
-    requires nonzero(host.condition_query) {
+    requires nonzero(host.clone_input) {
     let width=unsafe_position<PresenceView>(host.layout).width;
     usize cursor=0u64;
     while(cursor<count) {
