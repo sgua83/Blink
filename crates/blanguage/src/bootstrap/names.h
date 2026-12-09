@@ -30,6 +30,5 @@ extern "C" void collect_external_module_names(address local, u64 local_count,
     address references, cfn<NameBytes,address> next, address external,
     cfn<void,address,NameBytes> push) on cpu requires nonzero(next) requires nonzero(push);
 
-struct NameOutput { address context; cfn<void,address,address,u64> append; };
-extern "C" void write_domain_symbol(NameBytes name,u32 cpu,NameOutput output) on cpu
-    requires nonzero(output.append);
+// The caller supplies name.length + 10 bytes of final symbol storage.
+extern "C" void write_domain_symbol(NameBytes name,u32 cpu,address output) on cpu;

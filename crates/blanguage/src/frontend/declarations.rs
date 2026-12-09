@@ -408,16 +408,18 @@ impl<T: Visibility> Directory<T> {
 }
 
 pub(crate) fn domain_symbol(name: &str, target: crate::ast::Target) -> String {
-    use crate::{json::ArtifactSink, names::Bytes};
     unsafe extern "C" {
         #[link_name = "bootstrap.names::write_domain_symbol"]
-        fn write(name: Bytes, cpu: u32, output: ArtifactSink);
+        fn write(name: Bytes, cpu: u32, output: *mut u8);
     }
-    let mut symbol = String::with_capacity(name.len() + "#domaingpu".len());
-    unsafe { write(Bytes::new(name), u32::from(target == crate::ast::Target::Cpu), ArtifactSink::string(&mut symbol)); }
-    symbol
+    let length = name.len() + "#domaingpu".len();
+    let mut symbol = Vec::with_capacity(length);
+    unsafe {
+        write(Bytes::new(name), u32::from(target == crate::ast::Target::Cpu), symbol.as_mut_ptr());
+        symbol.set_len(length);
+        String::from_utf8_unchecked(symbol)
+    }
 }
-
 #[derive(Clone)]
 pub(crate) struct ModuleInterface {
     pub header: Arc<str>,

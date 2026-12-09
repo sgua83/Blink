@@ -50,6 +50,7 @@ s	s	plugin_paths	bootstrap/plugin_paths.b	plugin_json;plugin_package;path_core;h
 s	s	plugin_dependencies	bootstrap/plugin_dependencies.b	plugin_json;plugin_package;plugin_paths;path_core	
 s	s	plugin_inputs	bootstrap/plugin_inputs.b	host_file;ordered_tree;plugin_json;plugin_package;plugin_paths;plugin_dependencies;path_core	
 s	s	gpu_plugin	bootstrap/gpu_plugin.b	host_file;plugin_dependencies;plugin_json;plugin_package;plugin_paths	
+s	s	artifact_buffer	bootstrap/artifact_buffer.b		
 l	l	process_core	blink/windows/process_core.b	unicode_scalar	
 l	s	compiled_task_inputs	bootstrap/compiled_task_inputs.b	native_rows;names;ordered_tree	
 l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree	
@@ -65,7 +66,6 @@ l	s	combine	bootstrap/combine.b	native_select;coff_write;coff_format;coff;bindin
 l	s	pe	bootstrap/pe.b	coff_read;combine	
 l	s	native_import	bootstrap/native_import.b	archive;bindings;names;coff;coff_format;coff_write;host_file;object_read;unicode_scalar;path_core	
 l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;coff_format;coff_write	
-l	s	artifact_buffer	bootstrap/artifact_buffer.b		
 l	s	artifact_encoding	bootstrap/artifact_encoding.b	artifact_buffer;bindings;text_core	
 l	s	native_select	bootstrap/native_select.b	build_digest	
 l	s	entry_contracts	bootstrap/entry_contracts.b	bindings;native_select;ordered_tree;value_wire	

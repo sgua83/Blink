@@ -1,6 +1,8 @@
 module bootstrap.artifact_buffer;
 import blink.windows.memory;
 
+extern "C" void abort() on cpu from "ucrtbase.dll";
+
 
 bool reserve(inout ArtifactBuffer buffer,u64 length) on cpu {
     if (length <= buffer.capacity) { return true; }
@@ -36,4 +38,10 @@ extern "C" void append_encoded(address context,address bytes,u64 count) on cpu {
 
 extern "C" void release_artifact_bytes(address data) on cpu {
     if (data != address()) { HeapFree(GetProcessHeap(),0,data); }
+}
+
+extern "C" u64 completed_artifact_length(address owner) on cpu {
+    let output = unsafe_position<ArtifactBuffer>(owner);
+    if (output.failed) { abort(); }
+    return output.length;
 }

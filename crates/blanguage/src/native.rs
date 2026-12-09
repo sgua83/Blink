@@ -676,7 +676,7 @@ mod instruction_json;
 pub use instruction_json::{DecodeError, instructions_json};
 #[cfg(feature = "compiler")]
 #[doc(hidden)]
-pub use crate::json::ArtifactSink;
+pub use crate::codec::ArtifactSink;
 #[cfg(feature = "compiler")]
 pub(crate) use instruction_json::emit as append_instructions;
 #[cfg(feature = "compiler")]
@@ -693,7 +693,7 @@ pub use material::SavedSources;
 #[cfg(feature = "compiler")]
 mod report {
     use super::*;
-    use crate::{TemplateProgram, ir::ProgramInterface, resource};
+    use crate::{TemplateProgram, codec::ArtifactBuffer, ir::ProgramInterface, resource};
     use std::{collections::btree_map, ffi::c_void, ops::Range, ptr};
     use instruction_json::{Sink, emit};
     use image::BorrowedBytes as Bytes;
@@ -705,9 +705,9 @@ mod report {
     fn addr<T>(value: &T) -> Addr { ptr::from_ref(value).cast() }
     fn text(value: &str) -> Bytes { Bytes::new(value.as_bytes()) }
     fn report(build: impl FnOnce(Sink) -> Result<()>) -> Result<String> {
-        let mut output = String::new();
-        build(Sink::string(&mut output))?;
-        Ok(output)
+        let mut output = ArtifactBuffer::default();
+        build(output.sink())?;
+        Ok(output.into_text())
     }
 
     use material::ObservationRange as ImageRange;

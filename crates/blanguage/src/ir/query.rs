@@ -1,6 +1,6 @@
 //! Borrowed Rust SDK IR for the shared Blink report writer.
 use super::*;
-use crate::json::ArtifactSink;
+use crate::codec::{ArtifactBuffer, ArtifactSink};
 use std::{ffi::c_void, ptr, slice, str};
 
 #[repr(u32)]
@@ -1402,31 +1402,18 @@ unsafe extern "C" fn visit(value: Value, out: *const ArtifactSink, name: Text, n
 
 unsafe extern "C" fn emit_raw(value: Value, out: *const ArtifactSink) {
     let kind = unsafe { std::mem::transmute::<u32, Raw>(value.role) };
-    let json = match kind {
+    let sink = unsafe { *out };
+    match kind {
         #[cfg(feature = "compiler")]
         Raw::SourceDigest => {
             let source = unsafe { value.get::<crate::ast::Source>() };
-            let digest = crate::build::artifact_digest(source.text.as_bytes());
-            unsafe {
-                (&*out).hex(&digest);
-            }
-            return;
+            sink.hex(&crate::build::artifact_digest(source.text.as_bytes()));
         }
-        Raw::Type => {
-            let value = unsafe { value.get::<Ty>() };
-            value.layout_json()
-        }
+        Raw::Type => unsafe { value.get::<Ty>() }.layout_into(sink),
         #[cfg(feature = "compiler")]
-        Raw::Interface => {
-            let value = unsafe { value.get::<Program>() };
-            interface_layout_json(value)
-        }
-    };
-    unsafe {
-        (&*out).append(&json);
+        Raw::Interface => interface_layout_into(unsafe { value.get::<Program>() }, sink),
     }
 }
-
 fn parameter_fields(value: &CallParameter, origin: Value, registers: Value) -> Row {
     match &value.kind {
         CallParameterKind::Value(ty) => {
@@ -2847,7 +2834,7 @@ pub(super) use program_summary::describe as describe_summary;
 
 #[cfg(feature = "compiler")]
 mod program_summary {
-    use super::{ArtifactSink, Host, Text, Value, host};
+    use super::{ArtifactBuffer, ArtifactSink, Host, Text, Value, host};
     use crate::ir::{Access, Program, Target, TileSource, dataflow};
     use std::{ffi::c_void, ptr};
 
@@ -2993,9 +2980,9 @@ mod program_summary {
             tile_budget,
             tile,
         };
-        let mut output = String::new();
-        unsafe { describe_program(source, ArtifactSink::string(&mut output), host()); }
-        output
+        let mut output = ArtifactBuffer::default();
+        unsafe { describe_program(source, output.sink(), host()); }
+        output.into_text()
     }
 
     unsafe extern "C" fn header(program: *const c_void) -> Header {
@@ -3128,9 +3115,9 @@ fn host() -> Host {
 }
 
 fn report(value: Value) -> String {
-    let mut text = String::new();
-    unsafe { write_report(value, ArtifactSink::string(&mut text), host()); }
-    text
+    let mut text = ArtifactBuffer::default();
+    unsafe { write_report(value, text.sink(), host()); }
+    text.into_text()
 }
 
 #[cfg(feature = "compiler")]
@@ -3140,10 +3127,9 @@ pub(super) fn write_record(value: &impl ReportRecord, sink: ArtifactSink) {
 
 #[cfg(feature = "compiler")]
 fn named_report(functions: &[FunctionBody], name: &str) -> Option<String> {
-    let mut text = String::new();
-    let found =
-        unsafe { write_named_report(Value::list(functions), name.into(), ArtifactSink::string(&mut text), host()) };
-    (found != 0).then_some(text)
+    let mut text = ArtifactBuffer::default();
+    let found = unsafe { write_named_report(Value::list(functions), name.into(), text.sink(), host()) };
+    (found != 0).then(|| text.into_text())
 }
 
 impl ValueCode {

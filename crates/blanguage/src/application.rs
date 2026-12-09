@@ -832,7 +832,7 @@ mod factory {
 
 pub(crate) mod dll {
     use super::{Resources, factory::{ResourceFactory, range_name}, object};
-    use crate::{ExecutableProgram, ast::Target, native::NativeCode,
+    use crate::{ExecutableProgram, ast::Target, codec::ArtifactBuffer, native::NativeCode,
         ir::{layout::{DllLayoutHost, LayoutInterface, Text, invalid_dll_identifier},
             properties::{Host as TypeHost, DATASET_PATH_TYPES}}};
     use std::{ffi::c_void, path::Path, ptr};
@@ -1003,8 +1003,8 @@ pub(crate) mod dll {
             datasets: program.buffers().len(), uniforms: program.uniforms().len(),
             extra_resources: u32::from(!program.accelerations().is_empty() || !program.textures().is_empty()),
         };
-        let mut header = String::new();
-        let mut binding = String::new();
+        let mut header = ArtifactBuffer::default();
+        let mut binding = ArtifactBuffer::default();
         let mut dataset_flags = vec![0; input.datasets];
         let ir: &crate::ir::Program = program;
         let mut outputs = Outputs { worker, program, prefix, functions: Vec::new(), resources: None,
@@ -1034,7 +1034,9 @@ pub(crate) mod dll {
         let emitted = object::module_code(outputs.functions, product.factory_entries, &imports, prefix)?;
         let archive = product.entry.archive.finish(outputs.exports, true)?;
         let mut object = object::Object {
-            name: program.name().into(), kind: object::Kind::Library { prefix: prefix.to_owned(), header, binding },
+            name: program.name().into(), kind: object::Kind::Library {
+                prefix: prefix.to_owned(), header: header.into_text(), binding: binding.into_text(),
+            },
             sections: emitted.sections, stack: emitted.stack, symbols: Vec::new(), imports, archive: Some(archive),
         };
         if let Some(factory) = outputs.resources {

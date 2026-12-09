@@ -158,7 +158,7 @@ pub(crate) mod cpu_ranges {
         }
     }
 
-    use crate::json::ArtifactSink as Sink;
+    use crate::codec::ArtifactSink as Sink;
 
     #[repr(u32)]
     #[expect(dead_code, reason = "Blink returns the range codec status")]
@@ -413,7 +413,7 @@ pub(super) mod source {
         domains: usize,
     }
 
-    use super::writer_sink; use crate::json::ArtifactSink as Sink;
+    use super::writer_sink; use crate::codec::ArtifactSink as Sink;
 
     #[repr(u32)]
     #[allow(dead_code)]

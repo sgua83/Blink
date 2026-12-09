@@ -23,7 +23,6 @@ mod c_function;
 #[cfg(feature = "compiler")]
 mod generics;
 pub mod ir;
-mod json;
 #[cfg(feature = "compiler")]
 pub(crate) use frontend::declarations as names;
 #[cfg(feature = "linker")]
@@ -1051,7 +1050,7 @@ pub mod spirv {
         use super::{ProgramImage, ShaderCode, StageCode, image::{ShaderWords, StageShaders}};
         use std::{ffi::c_void, ptr};
         use crate::{file_bytes::{self, HostReadError}};
-        use std::{error::Error, fmt, io, path::Path, slice, str};
+        use std::{error::Error, fmt, io, path::Path};
 
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub struct DecodeError {
@@ -1091,8 +1090,7 @@ pub mod spirv {
 
         #[repr(C)]
         pub(super) struct Encoding {
-            data: *mut u8,
-            length: u64,
+            bytes: crate::codec::ArtifactBytes,
             word_offset: u64,
             status: EncodeStatus,
         }
@@ -1138,24 +1136,17 @@ pub mod spirv {
             fn encode_shader(shader: ShaderView) -> Encoding;
             #[link_name = "bootstrap.spirv_reports::encode_spirv_image"]
             fn encode_spirv_image(name: Text, stages: u64, plan: u64, source: ImageSource) -> Encoding;
-            #[link_name = "bootstrap.artifact_buffer::release_artifact_bytes"]
-            fn release_artifact_bytes(data: *mut u8);
+
         }
 
         impl Encoding {
-            fn text(&self) -> String {
-                if self.length == 0 { return String::new(); }
-                let bytes = unsafe { slice::from_raw_parts(self.data, self.length as usize) };
-                // The encoder writes validated UTF-8 or ASCII literals and escapes.
-                unsafe { str::from_utf8_unchecked(bytes) }.to_owned()
-            }
 
             pub(super) fn into_result(self) -> Result<String, DecodeError> {
                 match self.status {
-                    EncodeStatus::Ready => Ok(self.text()),
+                    EncodeStatus::Ready => Ok(self.bytes.text()),
                     EncodeStatus::FormatError => Err(DecodeError {
                         offset_words: (self.word_offset != u64::MAX).then_some(self.word_offset as usize),
-                        reason: self.text(),
+                        reason: self.bytes.text(),
                     }),
                     EncodeStatus::NoMemory => Err(DecodeError {
                         offset_words: None,
@@ -1165,11 +1156,6 @@ pub mod spirv {
             }
         }
 
-        impl Drop for Encoding {
-            fn drop(&mut self) {
-                unsafe { release_artifact_bytes(self.data) };
-            }
-        }
 
         /// Borrows the original words for the synchronous Blink reader.
         pub fn module_json(input: &[u32]) -> Result<String, DecodeError> {

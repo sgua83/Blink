@@ -9,9 +9,9 @@ pub use origin::{SourceOrigin, SourceDeclaration, DeclarationRepresentation, Sou
 pub(crate) use origin::SourceContext;
 pub(crate) mod layout {
     //! JSON of the original value and program interface layouts. Blink controls the
-    //! traversal and writes the schema. The host lends values and owns the buffers.
+    //! traversal, writes the schema and owns the encoded text.
     use super::{ProgramInterface, Scalar, Ty};
-    use crate::json::ArtifactSink;
+    use crate::codec::{ArtifactBuffer, ArtifactSink};
     #[cfg(feature = "compiler")]
     use crate::ast::TypeName;
     #[cfg(feature = "compiler")]
@@ -173,31 +173,26 @@ pub(crate) mod layout {
         node, argument, value, component, field, variant, array, view, dataset_name, cleanup,
     };
 
-    #[derive(Default)]
-    struct Output {
-        text: String,
-        parts: Vec<Part>,
-    }
-
-    impl Output {
-        fn emit<R>(&mut self, write: impl FnOnce(ArtifactSink, *mut c_void) -> R) -> R {
-            write(ArtifactSink::string(&mut self.text), ptr::from_mut(&mut self.parts).cast())
-        }
-    }
 
     impl Ty {
         /// Describes this actual value layout. Referenced storage is separate from its descriptor.
         pub fn layout_json(&self) -> String {
-            let mut out = Output::default();
-            out.emit(|sink, parts| unsafe { write_value(sink, parts, ptr::from_ref(self).cast(), SINK, SOURCE) });
-            out.text
+            let mut output = ArtifactBuffer::default();
+            self.layout_into(output.sink());
+            output.into_text()
+        }
+
+        pub(crate) fn layout_into(&self, sink: ArtifactSink) {
+            let mut parts = Vec::<Part>::new();
+            unsafe { write_value(sink, ptr::from_mut(&mut parts).cast(), ptr::from_ref(self).cast(), SINK, SOURCE) };
         }
     }
 
     /// The source query lends its root and holds only the nominal elements still referenced by Blink.
     #[cfg(feature = "compiler")]
     pub(crate) struct ExpandedLayout<'a> {
-        out: Output,
+        text: ArtifactBuffer,
+        parts: Vec<Part>,
         active: BTreeSet<String>,
         resolved: Vec<Box<Ty>>,
         _root: &'a Ty,
@@ -206,14 +201,16 @@ pub(crate) mod layout {
     #[cfg(feature = "compiler")]
     impl<'a> ExpandedLayout<'a> {
         pub(crate) fn new(root: &'a Ty) -> Self {
-            let mut out = Output::default();
-            out.parts.push(Part { kind: PartKind::Value, value: ptr::from_ref(root).cast(), index: 0 });
-            Self { out, active: BTreeSet::from([root.name.clone()]), resolved: Vec::new(), _root: root }
+            let parts = vec![Part { kind: PartKind::Value, value: ptr::from_ref(root).cast(), index: 0 }];
+            Self { text: ArtifactBuffer::default(), parts, active: BTreeSet::from([root.name.clone()]),
+                resolved: Vec::new(), _root: root }
         }
 
         pub(crate) fn next(&mut self) -> Option<&TypeName> {
             loop {
-                let request = self.out.emit(|sink, parts| unsafe { next_reference(sink, parts, SINK, SOURCE) });
+                let request = unsafe {
+                    next_reference(self.text.sink(), ptr::from_mut(&mut self.parts).cast(), SINK, SOURCE)
+                };
                 match request.need {
                     Need::Done => return None,
                     Need::Resolve => return unsafe { &*request.value.cast::<Ty>() }.dataset.as_deref(),
@@ -227,26 +224,28 @@ pub(crate) mod layout {
 
         pub(crate) fn expand(&mut self, value: Ty) {
             let repeated = !self.active.insert(value.name.clone());
-            if repeated {
-                self.out.emit(|sink, parts| unsafe { resolved_element(sink, parts, ptr::from_ref(&value).cast(), 1, SINK, SOURCE) });
+            let pointer = if repeated {
+                ptr::from_ref(&value).cast()
             } else {
                 let value = Box::new(value);
                 let pointer = ptr::from_ref(value.as_ref()).cast();
                 self.resolved.push(value);
-                self.out.emit(|sink, parts| unsafe { resolved_element(sink, parts, pointer, 0, SINK, SOURCE) });
-            }
+                pointer
+            };
+            unsafe { resolved_element(self.text.sink(), ptr::from_mut(&mut self.parts).cast(),
+                pointer, u32::from(repeated), SINK, SOURCE) };
         }
 
         pub(crate) fn finish(self) -> String {
-            self.out.text
+            self.text.into_text()
         }
     }
 
     /// JSON of the existing interface's data layouts, including interfaces loaded from an image.
     pub fn interface_layout_json<P: ProgramInterface + ?Sized>(program: &P) -> String {
-        let mut output = String::new();
-        interface_layout_into(program, ArtifactSink::string(&mut output));
-        output
+        let mut output = ArtifactBuffer::default();
+        interface_layout_into(program, output.sink());
+        output.into_text()
     }
 
     #[doc(hidden)]
@@ -538,10 +537,10 @@ pub(crate) mod layout {
 
     #[cfg(feature = "compiler")]
     impl DllLayoutHost {
-        pub(crate) fn new(c: &mut String, rust: &mut String) -> Self {
+        pub(crate) fn new(c: &mut ArtifactBuffer, rust: &mut ArtifactBuffer) -> Self {
             Self {
-                c: ArtifactSink::string(c),
-                rust: ArtifactSink::string(rust),
+                c: c.sink(),
+                rust: rust.sink(),
                 shape: match_node,
                 field,
                 array_element: array,

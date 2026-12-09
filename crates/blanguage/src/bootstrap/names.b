@@ -223,14 +223,8 @@ extern "C" void collect_external_module_names(address local, u64 local_count,
     }
 }
 
-extern "C" void write_domain_symbol(NameBytes name,u32 cpu,NameOutput output) on cpu
-    requires nonzero(output.append) {
-    output.append(output.context,name.bytes,name.length);
-    if (cpu != 0) {
-        array<u8,10> suffix = "#domaincpu";
-        output.append(output.context,address_of(suffix[0]),10u64);
-    } else {
-        array<u8,10> suffix = "#domaingpu";
-        output.append(output.context,address_of(suffix[0]),10u64);
-    }
+extern "C" void write_domain_symbol(NameBytes name,u32 cpu,address output) on cpu {
+    let suffix = cpu != 0 ? "#domaincpu" : "#domaingpu";
+    copy_bytes(output,name.bytes,name.length);
+    copy_bytes(unsafe_address(address_bits(output)+name.length),address_of(suffix[0]),10u64);
 }

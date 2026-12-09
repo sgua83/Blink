@@ -1,8 +1,102 @@
 //! 模块产物的接口编码。该字节合同随实际定义／引用交给对象与链接器。
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void};
 #[cfg(feature = "linker")]
 use contracts::{DecodedRelations, EncodedRelations};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ArtifactBytes { data: *mut u8, length: usize }
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ArtifactBuffer { bytes: ArtifactBytes, capacity: usize, failed: u32 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.artifact_buffer::append_encoded"]
+    fn append_artifact_bytes(output: *mut c_void, bytes: *const u8, count: usize);
+    #[link_name = "bootstrap.artifact_buffer::completed_artifact_length"]
+    fn completed_artifact_length(buffer: &ArtifactBuffer) -> usize;
+    #[link_name = "bootstrap.artifact_buffer::release_artifact_bytes"]
+    fn release_artifact_bytes(data: *mut u8);
+}
+
+impl ArtifactBuffer {
+    pub(crate) fn sink(&mut self) -> ArtifactSink {
+        ArtifactSink::borrowed(std::ptr::from_mut(self).cast(), append_artifact_bytes)
+    }
+
+    pub(crate) fn into_text(self) -> String {
+        unsafe { completed_artifact_length(&self); }
+        self.bytes.text()
+    }
+}
+
+impl ArtifactBytes {
+    pub(crate) fn text(&self) -> String {
+        if self.length == 0 { return String::new(); }
+        // Blink publishes only UTF-8 text here. Copy it into the SDK's String result.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data, self.length)) }.to_owned()
+    }
+}
+
+impl Drop for ArtifactBytes {
+    fn drop(&mut self) {
+        unsafe { release_artifact_bytes(self.data); }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.text_core::append_json_string"]
+    fn append_json_string(
+        input: *const u8,
+        count: usize,
+        output: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+    );
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ArtifactSink {
+    context: *mut c_void,
+    append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+}
+
+impl ArtifactSink {
+    pub(crate) fn borrowed(context: *mut c_void, append: unsafe extern "C" fn(*mut c_void, *const u8, usize)) -> Self {
+        Self { context, append }
+    }
+
+    pub(crate) fn context(&self) -> *mut c_void { self.context }
+
+    pub(crate) fn append(&self, value: &str) {
+        unsafe { (self.append)(self.context, value.as_ptr(), value.len()); }
+    }
+
+    pub(crate) fn quoted(&self, value: &str) {
+        unsafe { append_json_string(value.as_ptr(), value.len(), self.context, self.append); }
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn hex(&self, data: &[u8]) {
+        #[repr(C)]
+        struct Bytes { data: *const u8, length: usize }
+        unsafe extern "C" {
+            #[link_name = "bootstrap.artifact_encoding::json_hex"]
+            fn write_hexadecimal(sink: ArtifactSink, bytes: Bytes);
+        }
+        unsafe { write_hexadecimal(*self, Bytes { data: data.as_ptr(), length: data.len() }); }
+    }
+}
+
+impl std::fmt::Write for ArtifactSink {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        self.append(value);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Writer(
     pub Vec<u8>,
@@ -1189,4 +1283,3 @@ impl contracts::Native for ir::CallParameter {
         status
     }
 }
-
