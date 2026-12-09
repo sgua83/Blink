@@ -110,6 +110,24 @@ pub(crate) unsafe extern "C" fn write_slice_value<T: Native>(value: Address, out
 pub(crate) unsafe extern "C" fn read_value<T: Native>(context: Slot, output: Slot) -> ReadStatus {
     unsafe { T::read(context, &mut *output.cast::<T>()) }
 }
+#[cfg(feature = "linker")]
+unsafe extern "C" fn read_proof<T: Native>(context: Slot, output: Slot) -> ReadStatus {
+    let mut value = T::empty();
+    let status = unsafe { T::read(context, &mut value) };
+    if status == ReadStatus::Success { unsafe { output.cast::<T>().write(value) }; }
+    status
+}
+#[cfg(feature = "linker")]
+unsafe extern "C" fn read_payload<T: Native>(context: Slot, output: Slot) -> ReadStatus {
+    let mut value = Box::new(T::empty());
+    let status = unsafe { T::read(context, value.as_mut()) };
+    if status == ReadStatus::Success { unsafe { output.cast::<*mut T>().write(Box::into_raw(value)) }; }
+    status
+}
+#[cfg(feature = "linker")]
+pub(crate) unsafe extern "C" fn release_value<T>(value: Slot) {
+    unsafe { ptr::drop_in_place(value.cast::<T>()) };
+}
 pub(crate) unsafe extern "C" fn append(output: Slot, bytes: *const u8, count: usize) {
     let destination = unsafe { &mut *ptr::addr_of_mut!((*output.cast::<Writer>()).0) };
     destination.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, count) });
@@ -327,53 +345,22 @@ impl<T: Native + Clone> Native for Arc<T> {
     }
 }
 impl<A: Native, B: Native> Native for (A, B) {
-    fn empty() -> Self {
-        (A::empty(), B::empty())
-    }
+    fn empty() -> Self { (A::empty(), B::empty()) }
     unsafe fn write(&self, output: Slot) {
-        unsafe {
-            write_pair(
-                output,
-                PairFields {
-                    first: address(&self.0).cast_mut(),
-                    second: address(&self.1).cast_mut(),
-                },
-                PairWriter {
-                    first: write_value::<A>,
-                    second: write_value::<B>,
-                },
-            )
-        }
+        unsafe { write_pair_with(address(&self.0), address(&self.1), output, write_value::<A>, write_value::<B>) }
     }
     unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
         unsafe {
-            read_pair(
-                context,
-                PairFields {
-                    first: slot(&mut output.0),
-                    second: slot(&mut output.1),
-                },
-                PairReader {
-                    first: read_value::<A>,
-                    second: read_value::<B>,
-                },
-            )
+            read_pair(context, PairFields { first: slot(&mut output.0), second: slot(&mut output.1) },
+                PairReader { first: read_value::<A>, second: read_value::<B> })
         }
     }
-}
-unsafe extern "C" fn insert_set<T: Native + Ord>(context: Slot, output: Slot) -> ReadStatus {
-    let mut value = T::empty();
-    let status = unsafe { T::read(context, &mut value) };
-    if status == ReadStatus::Success {
-        unsafe { &mut *output.cast::<BTreeSet<T>>() }.insert(value);
-    }
-    status
 }
 impl<T: Native + Ord> Native for BTreeSet<T> {
     fn empty() -> Self { BTreeSet::new() }
     unsafe fn write(&self, output: Slot) { unsafe { write_iter(self.iter(), self.len(), output) } }
     unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-        unsafe { read_entries(context, slot(output), insert_set::<T>) }
+        unsafe { read_elements(context, &mut |value| { output.insert(value); }) }
     }
 }
 struct EntryIterator<I: Iterator> {
@@ -388,30 +375,7 @@ unsafe extern "C" fn next_entry<I: Iterator>(iterator: Slot) -> Address {
 }
 unsafe extern "C" fn write_entry<K: Native, V: Native>(source: Address, output: Slot) {
     let (key, value) = unsafe { &*source.cast::<(&K, &V)>() };
-    unsafe {
-        write_pair(
-            output,
-            PairFields {
-                first: address(*key).cast_mut(),
-                second: address(*value).cast_mut(),
-            },
-            PairWriter {
-                first: write_value::<K>,
-                second: write_value::<V>,
-            },
-        )
-    }
-}
-unsafe extern "C" fn insert_map<K: Native + Ord, V: Native>(
-    context: Slot,
-    output: Slot,
-) -> ReadStatus {
-    let mut value = <(K, V)>::empty();
-    let status = unsafe { <(K, V)>::read(context, &mut value) };
-    if status == ReadStatus::Success {
-        unsafe { &mut *output.cast::<BTreeMap<K, V>>() }.insert(value.0, value.1);
-    }
-    status
+    unsafe { write_pair_with(address(*key), address(*value), output, write_value::<K>, write_value::<V>) }
 }
 impl<K: Native + Ord, V: Native> Native for BTreeMap<K, V> {
     fn empty() -> Self { BTreeMap::new() }
@@ -419,7 +383,7 @@ impl<K: Native + Ord, V: Native> Native for BTreeMap<K, V> {
         unsafe { write_entries(self.len(), self.iter(), output, write_entry::<K, V>) }
     }
     unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-        unsafe { read_entries(context, slot(output), insert_map::<K, V>) }
+        unsafe { read_elements(context, &mut |(key, value)| { output.insert(key, value); }) }
     }
 }
 
@@ -512,30 +476,10 @@ pub(crate) unsafe fn write_entries<I: Iterator>(
     }
 }
 
-pub(crate) unsafe fn read_entries(context: Slot, output: Slot, element: Read) -> ReadStatus {
-    let (bytes, position) = unsafe { input(context) };
-    unsafe { read_sequence(bytes, position, context, output, element) }
-}
 pub(crate) unsafe fn write_pair_with(
-    first: Address,
-    second: Address,
-    output: Slot,
-    a: Write,
-    b: Write,
+    first: Address, second: Address, output: Slot, a: Write, b: Write,
 ) {
-    unsafe {
-        write_pair(
-            output,
-            PairFields {
-                first: first.cast_mut(),
-                second: second.cast_mut(),
-            },
-            PairWriter {
-                first: a,
-                second: b,
-            },
-        )
-    }
+    unsafe { write_pair(output, PairFields { first: first.cast_mut(), second: second.cast_mut() }, PairWriter { first: a, second: b }) }
 }
 #[repr(C)]
 struct NativeSpan {
@@ -655,7 +599,7 @@ pub(crate) use {native_impl,native_codecs,projected_record};
 
 #[cfg(feature = "linker")]
 pub(crate) mod results {
-    use super::{self as contracts, Address, Bytes, Native, Read, ReadStatus, Slot, Write, some};
+    use super::{self as contracts, Address, Bytes, Native, Read, ReadStatus, Slot, Write, read_payload, read_proof, release_value};
     use crate::{ast::Access, compiled_facts::conditions::Condition, ir::{Bits, Reg, Ty}};
     use std::mem::MaybeUninit;
     use crate::compiled_facts::ValueIdentity;
@@ -775,15 +719,15 @@ pub(crate) mod results {
         fn write_element_facts(source: Address, output: Slot, write_result: Write, write_when: Write,
             write_child: Write, append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_value_codec::contract_read_element_facts"]
-        fn read_element_facts(input: Bytes, position: *mut usize, context: Slot, tag: &mut u32,
-            result: Slot, when: Slot, first: Slot, second: Slot,
-            read_result: Read, read_when: Read, read_child: Read) -> ReadStatus;
+        fn read_element_facts(input: Bytes, position: *mut usize, context: Slot, output: Slot,
+            read_result: Read, read_when: Read, read_boxed_when: Read, read_child: Read,
+            drop_when: unsafe extern "C" fn(Slot), drop_child: unsafe extern "C" fn(Slot)) -> ReadStatus;
         #[link_name = "bootstrap.contract_value_codec::contract_write_data_layout"]
         fn write_data_layout(source: Address, value_size: usize, output: Slot,
             value: Write, append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_value_codec::contract_read_data_layout"]
-        fn read_data_layout(input: Bytes, position: *mut usize, context: Slot, tag: &mut u32,
-            parameter: &mut usize, stride: Slot, offset: Slot, value: Read) -> ReadStatus;
+        fn read_data_layout(input: Bytes, position: *mut usize, context: Slot, output: Slot,
+            value_size: usize, read_value: Read, drop_value: unsafe extern "C" fn(Slot)) -> ReadStatus;
     }
 
     impl<Result: Native> Native for ElementFacts<Result> {
@@ -798,23 +742,13 @@ pub(crate) mod results {
 
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
             let (input, position) = unsafe { contracts::input(context) };
-            let (mut tag, mut result, mut when, mut first, mut second) =
-                (0u32, None::<Box<Result>>, Condition::empty(), None::<Box<Self>>, None::<Box<Self>>);
+            let mut decoded = MaybeUninit::<Self>::uninit();
             let status = unsafe {
-                read_element_facts(input, position, context, &mut tag, contracts::slot(&mut result),
-                    contracts::slot(&mut when), contracts::slot(&mut first), contracts::slot(&mut second),
-                    some::<Box<Result>>, contracts::read_value::<Condition>, some::<Box<Self>>)
+                read_element_facts(input, position, context, decoded.as_mut_ptr().cast(),
+                    read_payload::<Result>, read_proof::<Condition>, read_payload::<Condition>,
+                    read_payload::<Self>, release_value::<Box<Condition>>, release_value::<Box<Self>>)
             };
-            if status == ReadStatus::Success {
-                *output = match tag {
-                    0 => Self::Unknown,
-                    1 => Self::Known(result.unwrap()),
-                    2 => Self::Cleanup(when),
-                    3 => Self::Common(first.unwrap(), second.unwrap()),
-                    4 => Self::Selected(Box::new(when), first.unwrap(), second.unwrap()),
-                    _ => Self::Input(when),
-                };
-            }
+            if status == ReadStatus::Success { *output = unsafe { decoded.assume_init() }; }
             status
         }
     }
@@ -840,15 +774,12 @@ pub(crate) mod results {
 
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
             let (input, position) = unsafe { contracts::input(context) };
-            let (mut tag, mut parameter) = (0u32, 0usize);
-            let (mut stride, mut offset) = (Value::<Proof>::empty(), Value::<Proof>::empty());
+            let mut decoded = MaybeUninit::<Self>::uninit();
             let status = unsafe {
-                read_data_layout(input, position, context, &mut tag, &mut parameter,
-                    contracts::slot(&mut stride), contracts::slot(&mut offset), contracts::read_value::<Value<Proof>>)
+                read_data_layout(input, position, context, decoded.as_mut_ptr().cast(),
+                    size_of::<Value<Proof>>(), read_proof::<Value<Proof>>, release_value::<Value<Proof>>)
             };
-            if status == ReadStatus::Success {
-                *output = if tag == 0 { Self::Declared } else { Self::Parameter { parameter, stride, offset } };
-            }
+            if status == ReadStatus::Success { *output = unsafe { decoded.assume_init() }; }
             status
         }
     }
@@ -862,15 +793,6 @@ pub(crate) mod results {
         #[link_name = "bootstrap.contract_value_codec::contract_read_returned"]
         fn read_returned(input: Bytes, position: *mut usize, context: Slot, output: Slot,
             read_value: Read, read_dataset: Read, read_owned_value: Read) -> ReadStatus;
-    }
-
-    unsafe extern "C" fn read_payload<T: Native>(context: Slot, output: Slot) -> ReadStatus {
-        let mut value = Box::new(T::empty());
-        let status = unsafe { T::read(context, value.as_mut()) };
-        if status == ReadStatus::Success {
-            unsafe { output.cast::<*mut T>().write(Box::into_raw(value)) };
-        }
-        status
     }
 
     impl<Proof: Native, Owner: Native, Place, Residency: Native, Prefixes: Native, Position> Native for Returned<Proof, Owner, Place, Residency, Prefixes, Position> {
@@ -936,7 +858,7 @@ pub(crate) mod results {
 
 #[cfg(feature = "linker")]
 pub(crate) mod element_proofs {
-    use super::{Address, Bytes, Native, Read, ReadStatus, Slot, Write, append, input, slot, write_value};
+    use super::{Address, Bytes, Native, Read, ReadStatus, Slot, Write, append, input, read_elements, read_proof, release_value, slot, write_value};
     use super::borrow::storage::{OrderedEdgeTree, clone_owned_tree, edge_cursor, edge_step};
     use crate::ir::Scalar;
     use std::{
@@ -1027,19 +949,6 @@ pub(crate) mod element_proofs {
             scratch: Slot, size: usize, proof: Read, drop: Release) -> ReadStatus;
     }
 
-    unsafe extern "C" fn release_proof<Proof>(proof: Slot) {
-        unsafe { proof.cast::<Proof>().drop_in_place() };
-    }
-
-    unsafe extern "C" fn read_proof<Proof: Native>(context: Slot, scratch: Slot) -> ReadStatus {
-        let mut proof = Proof::empty();
-        let status = unsafe { Proof::read(context, &mut proof) };
-        if status == ReadStatus::Success {
-            unsafe { scratch.cast::<Proof>().write(proof) };
-        }
-        status
-    }
-
     impl<Proof> ElementProofs<Proof> {
         pub(crate) fn get(&self, binding: &usize) -> Option<&Proof> {
             let row = unsafe { find(ElementProofTree::borrowed(self), *binding, 0) }.row;
@@ -1089,7 +998,7 @@ pub(crate) mod element_proofs {
             unsafe {
                 read(ElementProofTree::borrowed_mut(output), input, position, context,
                     scratch.as_mut_ptr().cast(), size_of::<Proof>(), read_proof::<Proof>,
-                    release_proof::<Proof>)
+                    release_value::<Proof>)
             }
         }
     }
@@ -1161,7 +1070,7 @@ pub(crate) mod element_proofs {
         }
 
         pub(crate) fn clear(&mut self) {
-            unsafe { release(Self::tree_for(ptr::from_mut(&mut self.rows)), release_proof::<Value>) };
+            unsafe { release(Self::tree_for(ptr::from_mut(&mut self.rows)), release_value::<Value>) };
         }
 
         pub(crate) fn invalidate(&mut self, layout: &[(Scalar, u32)], written: &[usize]) {
@@ -1235,22 +1144,13 @@ pub(crate) mod element_proofs {
         }
 
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            use crate::codec::contracts;
-            unsafe extern "C" fn read_row<Value: Native + Default>(context: Slot, output: Slot) -> ReadStatus {
-                let mut row = <(u32, Value)>::empty();
-                let status = unsafe { <(u32, Value)>::read(context, &mut row) };
-                if status == ReadStatus::Success {
-                    *unsafe { &mut *output.cast::<PrefixFields<Value>>() }.field(row.0) = row.1;
-                }
-                status
-            }
-            unsafe { contracts::read_entries(context, slot(output), read_row::<Value>) }
+            unsafe { read_elements(context, &mut |(word, value)| { *output.field(word) = value; }) }
         }
     }
 
     impl<Proof> Drop for ElementProofs<Proof> {
         fn drop(&mut self) {
-            unsafe { release(ElementProofTree::borrowed_mut(self), release_proof::<Proof>) };
+            unsafe { release(ElementProofTree::borrowed_mut(self), release_value::<Proof>) };
         }
     }
 }
@@ -1788,9 +1688,7 @@ pub(crate) mod borrow {
             unsafe { slot.cast::<K>().write(input.cast::<K>().read()) };
         }
 
-        pub(crate) unsafe extern "C" fn drop_edge_key<K>(input: *mut std::ffi::c_void) {
-            unsafe { input.cast::<K>().drop_in_place() };
-        }
+        pub(crate) use super::super::release_value as drop_edge_key;
 
         pub(crate) unsafe extern "C" fn clone_edge_key<K: Clone>(input: *const std::ffi::c_void, slot: *mut std::ffi::c_void) {
             unsafe { slot.cast::<K>().write((&*input.cast::<K>()).clone()) };
@@ -1877,7 +1775,7 @@ pub(crate) mod borrow {
     }
     unsafe extern "C" {
         #[link_name = "bootstrap.contract_borrow_codec::contract_write_borrow_source"]
-        fn write_source(source: Address, id_size: usize, vec_size: usize, output: Slot,
+        fn write_source(source: Address, payload_offset: usize, id_size: usize, vec_size: usize, output: Slot,
             write_id: Write, write_indices: Write, write_origin: Write, write_borrow: Write,
             write_fields: Write, write_index: Write, write_outputs: Write, write_guards: Write,
             write_completions: Write, write_projection: Write,
@@ -1889,13 +1787,15 @@ pub(crate) mod borrow {
             append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_borrow_codec::contract_read_borrow_source"]
         fn read_source(input: Bytes, position: *mut usize, context: Slot, relations: Slot,
-            tag: &mut u32, word_value: &mut u32, out_graph: &mut Address, out_root: &mut usize,
-            id: Slot, indices: Slot, origin: Slot, first_borrow: Slot, second_borrow: Slot,
-            fields: Slot, index: Slot, outputs: Slot, guards: Slot, completions: Slot, projection: Slot,
+            output: Slot, payload_offset: usize, id_size: usize, vec_size: usize,
+            out_graph: &mut Address, out_root: &mut usize,
             read_id: Read, read_indices: Read, read_origin: Read, read_borrow: Read,
             read_fields: Read, read_index: Read, read_outputs: Read, read_guards: Read,
             read_completions: Read, read_projection: Read,
-            read_relation: unsafe extern "C" fn(Slot) -> DecodedRelation) -> ReadStatus;
+            read_relation: unsafe extern "C" fn(Slot) -> DecodedRelation,
+            drop_origin: unsafe extern "C" fn(Slot), drop_borrow: unsafe extern "C" fn(Slot),
+            drop_fields: unsafe extern "C" fn(Slot), drop_outputs: unsafe extern "C" fn(Slot),
+            drop_guards: unsafe extern "C" fn(Slot)) -> ReadStatus;
     }
 
     impl<Borrow: Native, Origin: Native + Clone, Relation: PublishedRelation, Guard: Native, Completion: Native> Native
@@ -1913,7 +1813,7 @@ pub(crate) mod borrow {
                 return;
             }
             unsafe {
-                write_source(super::address(self), size_of::<ValueIdentity>(), size_of::<Vec<usize>>(), destination,
+                write_source(super::address(self), align_of::<Self>(), size_of::<ValueIdentity>(), size_of::<Vec<usize>>(), destination,
                     write_value::<ValueIdentity>, write_value::<Vec<Option<Selector>>>,
                     write_value::<Arc<Origin>>, write_value::<Box<Borrow>>,
                     write_value::<Vec<usize>>, write_value::<Option<Selector>>,
@@ -1923,46 +1823,31 @@ pub(crate) mod borrow {
         }
         unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
             let (bytes, position) = unsafe { input(context) };
-            let (mut tag, mut word, mut out_graph, mut out_root) = (0u32, 0u32, std::ptr::null(), 0usize);
-            let (mut id, mut indices, mut origin) = (ValueIdentity::empty(), Vec::<Option<Selector>>::new(), Origin::empty());
-            let (mut first_borrow, mut second_borrow) = (Borrow::empty(), Borrow::empty());
-            let (mut fields, mut index) = (Vec::<usize>::new(), None::<Selector>);
-            let (mut outputs, mut guards, mut completions) = (Vec::<Borrow>::new(), Vec::<Guard>::new(), Vec::<Completion>::new());
-            let mut projection = TaskProjection::empty();
+            let (mut out_graph, mut out_root) = (std::ptr::null(), 0usize);
+            let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
             let status = unsafe {
                 read_source(bytes, position, context, super::decoded_relations(context, release_relation::<Relation>),
-                    &mut tag, &mut word, &mut out_graph, &mut out_root,
-                    slot(&mut id), slot(&mut indices), slot(&mut origin),
-                    slot(&mut first_borrow), slot(&mut second_borrow),
-                    slot(&mut fields), slot(&mut index), slot(&mut outputs),
-                    slot(&mut guards), slot(&mut completions), slot(&mut projection),
-                    read_value::<ValueIdentity>, read_value::<Vec<Option<Selector>>>,
-                    read_value::<Origin>, read_value::<Borrow>, read_value::<Vec<usize>>,
-                    read_value::<Option<Selector>>, read_value::<Vec<Borrow>>, read_value::<Vec<Guard>>,
-                    read_value::<Vec<Completion>>, read_value::<TaskProjection>, build_relation::<Relation>)
+                    decoded.as_mut_ptr().cast(), align_of::<Self>(), size_of::<ValueIdentity>(), size_of::<Vec<usize>>(),
+                    &mut out_graph, &mut out_root,
+                    super::read_proof::<ValueIdentity>, super::read_proof::<Vec<Option<Selector>>>,
+                    super::read_proof::<Arc<Origin>>, super::read_payload::<Borrow>,
+                    super::read_proof::<Vec<usize>>, super::read_proof::<Option<Selector>>,
+                    super::read_proof::<Vec<Borrow>>, super::read_proof::<Vec<Guard>>,
+                    super::read_proof::<Vec<Completion>>, super::read_proof::<TaskProjection>,
+                    build_relation::<Relation>,
+                    super::release_value::<Arc<Origin>>, super::release_value::<Box<Borrow>>,
+                    super::release_value::<Vec<usize>>, super::release_value::<Vec<Borrow>>,
+                    super::release_value::<Vec<Guard>>)
             };
             if status != ReadStatus::Success { return status; }
-            *destination = match tag {
-                0 => Self::Data(id),
-                1 => Self::Parameter(id, indices),
-                2 => Self::Unresolved,
-                3 => Self::Inactive,
-                4 => Self::External,
-                5 => Self::Position(Arc::new(origin)),
-                6 => Self::Element { parent: Box::new(first_borrow), fields, index },
-                7 => Self::Projection { parent: Box::new(first_borrow), fields },
-                8 => Self::Contents { origin: Arc::new(origin), word },
-                9 => {
-                    let graph = out_graph.cast::<Relation>();
-                    if !unsafe { (&*graph).has_root(out_root) } { return ReadStatus::ContractBorrowSource; }
-                    unsafe { Arc::increment_strong_count(graph); }
-                    Self::Relation(unsafe { Arc::from_raw(graph) }, out_root)
-                }
-                10 => Self::Task {
-                    captures: Box::new(first_borrow), outputs, initialized: Box::new(second_borrow), guards, completions,
-                },
-                _ => Self::TaskOutput { task: Box::new(first_borrow), projection },
-            };
+            if !out_graph.is_null() {
+                let graph = out_graph.cast::<Relation>();
+                if !unsafe { (&*graph).has_root(out_root) } { return ReadStatus::ContractBorrowSource; }
+                unsafe { Arc::increment_strong_count(graph); }
+                *destination = Self::Relation(unsafe { Arc::from_raw(graph) }, out_root);
+            } else {
+                *destination = unsafe { decoded.assume_init() };
+            }
             ReadStatus::Success
         }
     }
@@ -2090,10 +1975,11 @@ pub(crate) mod addresses {
     }
 
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(C, u32)]
     pub(crate) enum Identity<Storage> {
-        Constant(Bits),
-        Value(OriginList),
-        Storage(Storage),
+        Constant(Bits) = 0,
+        Value(OriginList) = 1,
+        Storage(Storage) = 2,
     }
 
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2116,16 +2002,14 @@ pub(crate) mod addresses {
             write_storage: super::Write, write_index: super::Write, write_identity: super::Write,
             append: unsafe extern "C" fn(super::Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_borrow_codec::contract_read_address_root"]
-        fn read_root(input: super::Bytes, position: *mut usize, context: super::Slot,
-            tag: &mut u32, first_u64: &mut usize, second_u64: &mut usize,
-            borrow: super::Slot, index: super::Slot, identity: super::Slot,
-            read_borrow: super::Read, read_index: super::Read, read_identity: super::Read) -> crate::codec::ReadStatus;
+        fn read_root(input: super::Bytes, position: *mut usize, context: super::Slot, output: super::Slot,
+            storage_size: usize, read_borrow: super::Read, read_index: super::Read, read_identity: super::Read,
+            drop_borrow: unsafe extern "C" fn(super::Slot)) -> crate::codec::ReadStatus;
         #[link_name = "bootstrap.contract_borrow_codec::contract_write_address_identity"]
         fn write_identity(output: super::Slot, tag: u32, bits: Bits, payload: super::Address,
             write_payload: Option<super::Write>, append: unsafe extern "C" fn(super::Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_borrow_codec::contract_read_address_identity"]
-        fn read_identity(input: super::Bytes, position: *mut usize, context: super::Slot,
-            tag: &mut u32, bits: &mut Bits, ids: super::Slot, borrow: super::Slot,
+        fn read_identity(input: super::Bytes, position: *mut usize, context: super::Slot, output: super::Slot,
             read_ids: super::Read, read_borrow: super::Read) -> crate::codec::ReadStatus;
     }
 
@@ -2140,22 +2024,18 @@ pub(crate) mod addresses {
         }
         unsafe fn read(context: super::Slot, destination: &mut Self) -> crate::codec::ReadStatus {
             let (bytes, position) = unsafe { super::input(context) };
-            let (mut tag, mut a, mut b) = (0u32, 0usize, 0usize);
-            let (mut borrow, mut index, mut identity) = (Storage::empty(), None::<Operand>, Identity::<Storage>::empty());
+            let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
             let status = unsafe {
-                read_root(bytes, position, context, &mut tag, &mut a, &mut b,
-                    super::slot(&mut borrow), super::slot(&mut index), super::slot(&mut identity),
-                    super::read_value::<Storage>, super::read_value::<Option<Operand>>, super::read_value::<Identity<Storage>>)
+                read_root(bytes, position, context, decoded.as_mut_ptr().cast(), size_of::<Storage>(),
+                    super::read_proof::<Storage>, super::read_proof::<Option<Operand>>,
+                    super::read_proof::<Identity<Storage>>, super::release_value::<Storage>)
             };
             if status == crate::codec::ReadStatus::Success {
-                *destination = match tag {
-                    0 | 3 => return unsafe { super::fail(context, "模块公开地址合同不能包含被调函数的私有存储") },
-                    1 => Self::Parameter(a),
-                    2 => Self::Resource { borrow, index },
-                    4 => Self::Derived(borrow),
-                    5 => Self::External(identity),
-                    _ => Self::Dataset { borrow, index },
-                };
+                let value = unsafe { decoded.assume_init() };
+                if matches!(value, Self::Local { .. } | Self::Buffer(_)) {
+                    return unsafe { super::fail(context, "模块公开地址合同不能包含被调函数的私有存储") };
+                }
+                *destination = value;
             }
             status
         }
@@ -2177,15 +2057,12 @@ pub(crate) mod addresses {
         }
         unsafe fn read(context: super::Slot, destination: &mut Self) -> crate::codec::ReadStatus {
             let (bytes, position) = unsafe { super::input(context) };
-            let (mut tag, mut bits, mut ids, mut borrow) = (0u32, 0u64, OriginList::new(), Storage::empty());
+            let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
             let status = unsafe {
-                read_identity(bytes, position, context, &mut tag, &mut bits,
-                    super::slot(&mut ids), super::slot(&mut borrow),
-                    super::read_value::<OriginList>, super::read_value::<Storage>)
+                read_identity(bytes, position, context, decoded.as_mut_ptr().cast(),
+                    super::read_proof::<OriginList>, super::read_proof::<Storage>)
             };
-            if status == crate::codec::ReadStatus::Success {
-                *destination = match tag { 0 => Self::Constant(bits), 1 => Self::Value(ids), _ => Self::Storage(borrow) };
-            }
+            if status == crate::codec::ReadStatus::Success { *destination = unsafe { decoded.assume_init() }; }
             status
         }
     }
@@ -2286,19 +2163,19 @@ pub(crate) mod access {
         #[link_name = "bootstrap.contract_value_codec::contract_read_exclusion"]
         fn read_exclusion(input: super::Bytes, position: *mut usize, output: super::Slot) -> crate::codec::ReadStatus;
         #[link_name = "bootstrap.contract_value_codec::contract_write_view_access"]
-        fn write_access(source: super::Address, borrow_size: usize, when_size: usize,
+        fn write_access(source: super::Address, payload_offset: usize, borrow_size: usize, when_size: usize,
             vec_size: usize, index_size: usize, atomic_offset: usize, output: super::Slot,
             write_borrow: super::Write, write_kind: super::Write, write_when: super::Write,
             write_position: super::Write, write_access: super::Write, write_index: super::Write,
             write_initialized: super::Write, append: unsafe extern "C" fn(super::Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_value_codec::contract_read_view_access"]
-        fn read_access(input: super::Bytes, position: *mut usize, context: super::Slot,
-            tag: &mut u32, scalar: &mut u32,
-            first_borrow: super::Slot, second_borrow: super::Slot, kind: super::Slot, when_slot: super::Slot,
-            position_slot: super::Slot, access_slot: super::Slot, index_slot: super::Slot, initialized_slot: super::Slot,
+        fn read_access(input: super::Bytes, position: *mut usize, context: super::Slot, output: super::Slot,
+            payload_offset: usize, borrow_size: usize, when_size: usize, vec_size: usize, index_size: usize, atomic_offset: usize,
             read_borrow: super::Read, read_kind: super::Read, read_when: super::Read,
             read_position: super::Read, read_access: super::Read, read_index: super::Read,
-            read_initialized: super::Read) -> crate::codec::ReadStatus;
+            read_initialized: super::Read,
+            drop_borrow: unsafe extern "C" fn(super::Slot), drop_when: unsafe extern "C" fn(super::Slot),
+            drop_initialized: unsafe extern "C" fn(super::Slot)) -> crate::codec::ReadStatus;
     }
 
     impl Native for Exclusion {
@@ -2318,7 +2195,7 @@ pub(crate) mod access {
         }
         unsafe fn write(&self, destination: super::Slot) {
             unsafe {
-                write_access(super::address(self), size_of::<Borrow>(), size_of::<Condition>(),
+                write_access(super::address(self), align_of::<Self>(), size_of::<Borrow>(), size_of::<Condition>(),
                     size_of::<Vec<Initialization>>(), size_of::<Option<Operand>>(),
                     std::mem::offset_of!(PositionAccess<Proof>, external_atomic), destination,
                     super::write_value::<Borrow>, super::write_value::<Exclusion>, super::write_value::<Condition>,
@@ -2328,30 +2205,18 @@ pub(crate) mod access {
         }
         unsafe fn read(context: super::Slot, destination: &mut Self) -> crate::codec::ReadStatus {
             let (bytes, position) = unsafe { super::input(context) };
-            let (mut tag, mut scalar) = (0u32, 0u32);
-            let (mut first_borrow, mut second_borrow, mut kind, mut when) =
-                (Borrow::empty(), Borrow::empty(), Exclusion::empty(), Condition::empty());
-            let (mut pos, mut access, mut index, mut initialized) =
-                (PositionAccess::<Proof>::empty(), AccessKind::empty(), None::<Operand>, Vec::<Initialization>::new());
+            let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
             let status = unsafe {
-                read_access(bytes, position, context, &mut tag, &mut scalar,
-                    super::slot(&mut first_borrow), super::slot(&mut second_borrow),
-                    super::slot(&mut kind), super::slot(&mut when), super::slot(&mut pos),
-                    super::slot(&mut access), super::slot(&mut index), super::slot(&mut initialized),
-                    super::read_value::<Borrow>, super::read_value::<Exclusion>, super::read_value::<Condition>,
-                    super::read_value::<PositionAccess<Proof>>, super::read_value::<AccessKind>,
-                    super::read_value::<Option<Operand>>, super::read_value::<Vec<Initialization>>)
+                read_access(bytes, position, context, decoded.as_mut_ptr().cast(), align_of::<Self>(),
+                    size_of::<Borrow>(), size_of::<Condition>(), size_of::<Vec<Initialization>>(),
+                    size_of::<Option<Operand>>(), std::mem::offset_of!(PositionAccess<Proof>, external_atomic),
+                    super::read_proof::<Borrow>, super::read_proof::<Exclusion>, super::read_proof::<Condition>,
+                    super::read_proof::<PositionAccess<Proof>>, super::read_proof::<AccessKind>,
+                    super::read_proof::<Option<Operand>>, super::read_proof::<Vec<Initialization>>,
+                    super::release_value::<Borrow>, super::release_value::<Condition>,
+                    super::release_value::<Vec<Initialization>>)
             };
-            if status == crate::codec::ReadStatus::Success {
-                *destination = match tag {
-                    0 => Self::Resource { resources: first_borrow, borrows: second_borrow, kind, when },
-                    1 | 6 => { pos.external_atomic = tag == 6; Self::Position { borrows: first_borrow, when, position: pos } }
-                    2 => Self::Memory { borrows: first_borrow, when, access },
-                    3 => Self::Dataset { borrows: first_borrow, when, index, access, atomic: scalar != 0 },
-                    4 => Self::Initialized { borrows: first_borrow, initialized, when },
-                    _ => Self::Stored { borrows: first_borrow, word: scalar, value: second_borrow, when },
-                };
-            }
+            if status == crate::codec::ReadStatus::Success { *destination = unsafe { decoded.assume_init() }; }
             status
         }
     }
@@ -2497,20 +2362,13 @@ pub(crate) mod task_guard {
         }
 
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            unsafe extern "C" fn row(context: Slot, destination: Slot) -> ReadStatus {
-                let mut row = <(String, (Ty, Vec<SnapshotOperand>))>::empty();
-                let status = unsafe { Native::read(context, &mut row) };
-                if status == ReadStatus::Success {
-                    let (name, (ty, words)) = row;
+            unsafe {
+                contracts::read_elements(context, &mut |(name, (ty, words)): (String, (Ty, Vec<SnapshotOperand>))| {
                     let row = SnapshotRow { name: Bytes::of(&name), ty: Arc::into_raw(Arc::new(ty)),
                         words: words.as_ptr(), count: words.len() };
-                    let destination = unsafe { &mut *destination.cast::<TaskSnapshots>() };
-                    unsafe { insert_snapshot(destination, row, drop_type) };
-                }
-                status
+                    insert_snapshot(output, row, drop_type);
+                })
             }
-
-            unsafe { contracts::read_entries(context, contracts::slot(output), row) }
         }
     }
 
@@ -2926,7 +2784,8 @@ pub(crate) mod function {
         }
     }
 
-    fn accesses<M: Model>(values: &mut BTreeSet<PublicAccess<M>>, normal: &mut Normalizer) {
+    unsafe extern "C" fn public_accesses<M: Model>(normal: Slot, access: Slot) {
+        let values = unsafe { &mut *access.cast::<BTreeSet<PublicAccess<M>>>() };
         let stride = const {
             assert!(align_of::<AccessGroup<M>>() <= 16);
             assert!(std::mem::offset_of!(AccessGroupRow<M>, group) == 32);
@@ -2934,7 +2793,7 @@ pub(crate) mod function {
         };
         let mut grouping = AccessGrouping::<M> { input: std::mem::take(values).into_iter(), output: values, current: None };
         let host = AccessGroupHost {
-            context: slot(&mut grouping), normal: slot(normal), initialization: PublicInitializationHost::for_model::<M>(),
+            context: slot(&mut grouping), normal, initialization: PublicInitializationHost::for_model::<M>(),
             next: AccessGrouping::<M>::next, project: access_fields::<M>, proof: normalize_proof::<M>,
             compare: AccessGrouping::<M>::compare, seed: AccessGrouping::<M>::seed,
             merge: AccessGrouping::<M>::merge, emit: AccessGrouping::<M>::emit,
@@ -2942,54 +2801,32 @@ pub(crate) mod function {
         unsafe { group_public_access_conditions(stride, host) };
     }
 
-    unsafe extern "C" fn public_accesses<M: Model>(normal: Slot, access: Slot) {
-        accesses::<M>(unsafe { &mut *access.cast::<BTreeSet<PublicAccess<M>>>() },
-            unsafe { &mut *normal.cast::<Normalizer>() });
-    }
-
     unsafe extern "C" fn public_domain_proof<M: Model>(normal: Slot, _: usize, proof: Slot) {
         unsafe { normalize_proof::<M>(normal, proof) };
     }
 
-    struct Projection<M: Model> {
-        returned: Option<ReturnedFor<M>>,
-        written: Vec<Option<ReturnedFor<M>>>,
-        residency: residency::Contract<ProofFor<M>>,
-        view_access: Option<BTreeSet<PublicAccess<M>>>,
-        initialized: Option<Vec<InitializationFor<M>>>,
-        domain: Option<domain::Interface<ProofFor<M>>>,
-    }
-
     pub(crate) fn encode_contract<M: Model>(original: &ModelContract<M>, writer: &mut crate::codec::Writer) {
-        let projection = Projection::<M> {
-            returned: original.returned.clone(),
-            written: original.written.clone(),
-            residency: original.residency.clone(),
-            view_access: original.view_access.clone(),
-            initialized: original.initialization.clone(),
-            domain: original.domain.clone(),
-        };
-        encode_projection::<M>(original, projection, writer);
+        encode_projection::<M>(original, original.returned.clone(), original.written.clone(),
+            original.residency.clone(), original.view_access.clone(), original.initialization.clone(),
+            original.domain.clone(), writer);
     }
 
     pub(crate) fn canonical_bytes<M: Model>(mut contract: ModelContract<M>) -> Vec<u8> {
-        let projection = Projection::<M> {
-            returned: contract.returned.take(),
-            written: std::mem::take(&mut contract.written),
-            residency: std::mem::take(&mut contract.residency),
-            view_access: contract.view_access.take(),
-            initialized: contract.initialization.take(),
-            domain: contract.domain.take(),
-        };
         let mut writer = crate::codec::Writer::default();
-        encode_projection::<M>(&contract, projection, &mut writer);
+        let (returned, written, residency, view_access, initialized, domain) = (
+            contract.returned.take(), std::mem::take(&mut contract.written), std::mem::take(&mut contract.residency),
+            contract.view_access.take(), contract.initialization.take(), contract.domain.take(),
+        );
+        encode_projection::<M>(&contract, returned, written, residency, view_access, initialized, domain, &mut writer);
         writer.0
     }
 
-    fn encode_projection<M: Model>(original: &ModelContract<M>, projection: Projection<M>, writer: &mut crate::codec::Writer) {
-        let Projection {
-            mut returned, mut written, mut residency, mut view_access, mut initialized, mut domain,
-        } = projection;
+    fn encode_projection<M: Model>(
+        original: &ModelContract<M>, mut returned: Option<ReturnedFor<M>>, mut written: Vec<Option<ReturnedFor<M>>>,
+        mut residency: residency::Contract<ProofFor<M>>, mut view_access: Option<BTreeSet<PublicAccess<M>>>,
+        mut initialized: Option<Vec<InitializationFor<M>>>, mut domain: Option<domain::Interface<ProofFor<M>>>,
+        writer: &mut crate::codec::Writer,
+    ) {
         let mut normal = Normalizer::new();
         let count = written.len() + 1;
         let mut roots = PublicRoots::<M> { parameters: &original.parameters, returned: &mut returned, written: &mut written };
@@ -3643,9 +3480,7 @@ pub(crate) mod relation {
         }
     }
 
-    pub(crate) unsafe extern "C" fn release_value<Borrow>(value: Slot) {
-        unsafe { ptr::drop_in_place(value.cast::<Borrow>()) };
-    }
+    pub(crate) use super::release_value;
 
     crate::codec::contracts::native_codecs!([(Origin: Native, Epoch: CompiledEpoch)], Op<Origin, Epoch>);
     crate::codec::contracts::native_codecs!([(Origin: Native, Epoch: CompiledEpoch)], Edge<Origin, Epoch>);
@@ -3653,7 +3488,7 @@ pub(crate) mod relation {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.contract_borrow_codec::contract_write_relation_op"]
-        fn write_op(source: Borrowed, origin_size: usize, vec_size: usize, output: Slot,
+        fn write_op(source: Borrowed, payload_offset: usize, origin_size: usize, vec_size: usize, output: Slot,
             write_origin: super::Write, write_frame: super::Write, write_fields: super::Write,
             write_index: super::Write, write_indices: super::Write,
             append: unsafe extern "C" fn(Slot, *const u8, usize));
@@ -3668,7 +3503,7 @@ pub(crate) mod relation {
         fn empty() -> Self { Self::Identity }
         unsafe fn write(&self, destination: Slot) {
             unsafe {
-                write_op(super::address(self), size_of::<Origin>(), size_of::<Vec<usize>>(), destination,
+                write_op(super::address(self), align_of::<Self>(), size_of::<Origin>(), size_of::<Vec<usize>>(), destination,
                     super::write_value::<Origin>, super::write_value::<Option<usize>>,
                     super::write_value::<Vec<usize>>, super::write_value::<Option<Selector>>,
                     super::write_value::<Vec<Option<Selector>>>, super::append);
@@ -3796,8 +3631,8 @@ pub(crate) mod initialization {
         fn write_source(source: Address, output: Slot, write_origin: Write, write_borrow: Write,
             append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_value_codec::contract_read_initialization_source"]
-        fn read_source(input: Bytes, position: *mut usize, context: Slot, tag: &mut u32,
-            origin: Slot, borrow: Slot, read_origin: Read, read_borrow: Read) -> ReadStatus;
+        fn read_source(input: Bytes, position: *mut usize, context: Slot, output: Slot,
+            read_origin: Read, read_borrow: Read) -> ReadStatus;
     }
 
     impl<Origin: Native, Borrow: Native> Native for Source<Origin, Borrow> {
@@ -3809,14 +3644,12 @@ pub(crate) mod initialization {
 
         unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
             let (bytes, position) = unsafe { input(context) };
-            let (mut tag, mut origin, mut borrow) = (0u32, Origin::empty(), Borrow::empty());
+            let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
             let status = unsafe {
-                read_source(bytes, position, context, &mut tag, slot(&mut origin), slot(&mut borrow),
-                    read_value::<Origin>, read_value::<Borrow>)
+                read_source(bytes, position, context, decoded.as_mut_ptr().cast(),
+                    read_proof::<Origin>, read_proof::<Borrow>)
             };
-            if status == ReadStatus::Success {
-                *destination = if tag == 0 { Self::Position(origin) } else { Self::Task(borrow) };
-            }
+            if status == ReadStatus::Success { *destination = unsafe { decoded.assume_init() }; }
             status
         }
     }
@@ -3897,8 +3730,7 @@ unsafe extern "C" {
     fn write_task_projection(source: Address, output: Slot, write_source: Write, write_initialized: Write,
         append: unsafe extern "C" fn(Slot, *const u8, usize));
     #[link_name = "bootstrap.contract_value_codec::contract_read_task_projection"]
-    fn read_task_projection(input: Bytes, position: *mut usize, context: Slot,
-        tag: &mut u32, component: &mut usize, source: Slot, initialized: Slot,
+    fn read_task_projection(input: Bytes, position: *mut usize, context: Slot, output: Slot,
         read_source: Read, read_initialized: Read) -> ReadStatus;
 }
 
@@ -3915,17 +3747,12 @@ impl Native for TaskProjection {
     unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
         use crate::compiled_facts::ValueIdentity;
         let (bytes, position) = unsafe { input(context) };
-        let (mut tag, mut component, mut source, mut initialized) = (0u32, 0usize, None::<ValueIdentity>, Vec::<Option<ValueIdentity>>::new());
+        let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
         let status = unsafe {
-            read_task_projection(bytes, position, context, &mut tag, &mut component,
-                slot(&mut source), slot(&mut initialized),
-                read_value::<Option<ValueIdentity>>, read_value::<Vec<Option<ValueIdentity>>>)
+            read_task_projection(bytes, position, context, decoded.as_mut_ptr().cast(),
+                read_proof::<Option<ValueIdentity>>, read_proof::<Vec<Option<ValueIdentity>>>)
         };
-        if status == ReadStatus::Success {
-            *destination = match tag {
-                0 => Self::Returned(component, source), 1 => Self::Writes, 2 => Self::Places, _ => Self::Initialized(initialized),
-            };
-        }
+        if status == ReadStatus::Success { *destination = unsafe { decoded.assume_init() }; }
         status
     }
 }
@@ -4116,7 +3943,7 @@ pub(crate) mod resources {
 
         use super::{Input, OutputKind, Part, Requirements, read_requirements, write_requirements};
         use crate::{
-            codec::{Encode, ReadStatus, contracts::{self, Address, Bytes, Native, Read, Slot, Write, some}},
+            codec::{Encode, ReadStatus, contracts::{self, Address, Bytes, Native, Read, Slot, Write, read_payload, read_proof, release_value}},
             compiled_facts::{ValueIdentity, conditions::{Clause, Condition}},
         };
         use std::{cmp::Ordering, collections::{BTreeMap, BTreeSet}, ptr, sync::Arc};
@@ -4204,15 +4031,15 @@ pub(crate) mod resources {
             fn write_origin(source: Address, output: Slot, write_input: Write, write_output: Write,
                 append: unsafe extern "C" fn(Slot, *const u8, usize));
             #[link_name = "bootstrap.contract_ordinary_codec::contract_read_residency_origin"]
-            fn read_origin(input: Bytes, position: *mut usize, context: Slot, tag: &mut u32,
-                input_slot: Slot, output_slot: Slot, read_input: Read, read_output: Read) -> ReadStatus;
+            fn read_origin(input: Bytes, position: *mut usize, context: Slot, output: Slot,
+                read_input: Read, read_output: Read) -> ReadStatus;
             #[link_name = "bootstrap.contract_ordinary_codec::contract_write_residency"]
             fn write_residency(source: Address, output: Slot, write_origins: Write, write_when: Write,
                 write_branch: Write, append: unsafe extern "C" fn(Slot, *const u8, usize));
             #[link_name = "bootstrap.contract_ordinary_codec::contract_read_residency"]
-            fn read_residency(input: Bytes, position: *mut usize, context: Slot, tag: &mut u32,
-                origins: Slot, when: Slot, yes: Slot, no: Slot,
-                read_origins: Read, read_when: Read, read_branch: Read) -> ReadStatus;
+            fn read_residency(input: Bytes, position: *mut usize, context: Slot, output: Slot,
+                read_origins: Read, read_when: Read, read_branch: Read,
+                drop_when: unsafe extern "C" fn(Slot), drop_branch: unsafe extern "C" fn(Slot)) -> ReadStatus;
         }
 
         impl<Result: Native> Native for Origin<Result> {
@@ -4227,17 +4054,12 @@ pub(crate) mod resources {
 
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
                 let (input, position) = unsafe { contracts::input(context) };
-                let (mut tag, mut input_record, mut output_record) = (0u32, Input::empty(), Result::empty());
+                let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
                 let status = unsafe {
-                    read_origin(input, position, context, &mut tag, contracts::slot(&mut input_record),
-                        contracts::slot(&mut output_record), contracts::read_value::<Input>, contracts::read_value::<Result>)
+                    read_origin(input, position, context, decoded.as_mut_ptr().cast(),
+                        read_proof::<Input>, read_proof::<Result>)
                 };
-                if status == ReadStatus::Success {
-                    *output = match tag {
-                        0 => Self::Cpu, 1 => Self::Gpu, 2 => Self::Input(input_record),
-                        3 => Self::Output(output_record), _ => Self::TaskTransfer,
-                    };
-                }
+                if status == ReadStatus::Success { *output = unsafe { decoded.assume_init() }; }
                 status
             }
         }
@@ -4257,19 +4079,13 @@ pub(crate) mod resources {
 
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
                 let (input, position) = unsafe { contracts::input(context) };
-                let (mut tag, mut origins, mut when, mut yes, mut no) =
-                    (0u32, BTreeSet::<Origin<Result>>::new(), None::<Box<Condition>>, None::<Box<Self>>, None::<Box<Self>>);
+                let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
                 let status = unsafe {
-                    read_residency(input, position, context, &mut tag, contracts::slot(&mut origins),
-                        contracts::slot(&mut when), contracts::slot(&mut yes), contracts::slot(&mut no),
-                        contracts::read_value::<BTreeSet<Origin<Result>>>, some::<Box<Condition>>, some::<Box<Self>>)
+                    read_residency(input, position, context, decoded.as_mut_ptr().cast(),
+                        read_proof::<BTreeSet<Origin<Result>>>, read_payload::<Condition>, read_payload::<Self>,
+                        release_value::<Box<Condition>>, release_value::<Box<Self>>)
                 };
-                if status == ReadStatus::Success {
-                    *output = match tag {
-                        0 => Self::Absent, 1 => Self::Origins(origins),
-                        _ => Self::Selected(when.unwrap(), yes.unwrap(), no.unwrap()),
-                    };
-                }
+                if status == ReadStatus::Success { *output = unsafe { decoded.assume_init() }; }
                 status
             }
         }
@@ -4282,9 +4098,8 @@ pub(crate) mod resources {
             fn empty() -> Self { Self::default() }
             unsafe fn write(&self, output: Slot) {
                 unsafe {
-                    contracts::write_pair(output,
-                        contracts::PairFields { first: contracts::address(&self.required).cast_mut(), second: contracts::address(&self.calls).cast_mut() },
-                        contracts::PairWriter { first: write_requirements, second: contracts::write_value::<Vec<Call<Proof>>> });
+                    contracts::write_pair_with(contracts::address(&self.required), contracts::address(&self.calls), output,
+                        write_requirements, contracts::write_value::<Vec<Call<Proof>>>);
                 }
             }
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
@@ -4308,12 +4123,10 @@ pub(crate) mod resources {
             unsafe fn write(&self, output: Slot) {
                 let path = Condition::guard(self.path.clone());
                 unsafe {
-                    contracts::write_pair(output,
-                        contracts::PairFields { first: contracts::address(&self.function).cast_mut(), second: contracts::address(&self.arguments).cast_mut() },
-                        contracts::PairWriter { first: contracts::write_value::<String>, second: contracts::write_value::<SharedArguments<Proof>> });
-                    contracts::write_pair(output,
-                        contracts::PairFields { first: contracts::address(&self.bindings).cast_mut(), second: contracts::address(&path).cast_mut() },
-                        contracts::PairWriter { first: contracts::write_value::<BTreeMap<ValueIdentity, Proof>>, second: contracts::write_value::<Condition> });
+                    contracts::write_pair_with(contracts::address(&self.function), contracts::address(&self.arguments), output,
+                        contracts::write_value::<String>, contracts::write_value::<SharedArguments<Proof>>);
+                    contracts::write_pair_with(contracts::address(&self.bindings), contracts::address(&path), output,
+                        contracts::write_value::<BTreeMap<ValueIdentity, Proof>>, contracts::write_value::<Condition>);
                 }
             }
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
@@ -4356,11 +4169,11 @@ pub(crate) mod resources {
             next: unsafe extern "C" fn(Slot) -> Address, key_write: WriteCallback, condition_write: WriteCallback,
             append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_ordinary_codec::contract_write_residency_part"]
-        fn write_part(source: Address, output: Slot, write_selected: WriteCallback,
+        fn write_part(source: Address, payload_offset: usize, output: Slot, write_selected: WriteCallback,
             append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_ordinary_codec::contract_read_residency_part"]
-        fn read_part(input: contracts::Bytes, position: *mut usize, context: Slot,
-            tag: &mut u32, field: &mut usize, selected: Slot, read_selected: ReadCallback) -> ReadStatus;
+        fn read_part(input: contracts::Bytes, position: *mut usize, context: Slot, output: Slot,
+            payload_offset: usize, read_selected: ReadCallback) -> ReadStatus;
         #[link_name = "bootstrap.contract_ordinary_codec::contract_write_residency_output_kind"]
         fn write_output_kind(source: Address, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "bootstrap.contract_ordinary_codec::contract_read_residency_output_kind"]
@@ -4385,18 +4198,12 @@ pub(crate) mod resources {
     }
 
     pub(crate) unsafe extern "C" fn read_requirements(context: Slot, output: Slot) -> ReadStatus {
-        unsafe { contracts::read_entries(context, output, read_requirement) }
-    }
-
-    unsafe extern "C" fn read_requirement(context: Slot, output: Slot) -> ReadStatus {
-        type Entry = ((Input, Target), BTreeSet<Condition>);
-        let mut entry = Entry::empty();
-        let status = unsafe { Entry::read(context, &mut entry) };
-        if status == ReadStatus::Success {
-            let ((input, target), guards) = entry;
-            unsafe { &mut *output.cast::<Requirements>() }.entry(input).or_default().insert(target, guards);
+        let output = unsafe { &mut *output.cast::<Requirements>() };
+        unsafe {
+            contracts::read_elements(context, &mut |((input, target), guards): ((Input, Target), BTreeSet<Condition>)| {
+                output.entry(input).or_default().insert(target, guards);
+            })
         }
-        status
     }
 
     crate::codec::contracts::codec!(Part);
@@ -4404,18 +4211,19 @@ pub(crate) mod resources {
     impl Native for Part {
         fn empty() -> Self { Self::Elements }
         unsafe fn write(&self, destination: Slot) {
-            unsafe { write_part(contracts::address(self), destination, contracts::write_value::<Option<Selector>>, contracts::append) }
+            unsafe {
+                write_part(contracts::address(self), align_of::<Self>(), destination,
+                    contracts::write_value::<Option<Selector>>, contracts::append);
+            }
         }
         unsafe fn read(context: Slot, destination: &mut Self) -> ReadStatus {
             let (bytes, position) = unsafe { contracts::input(context) };
-            let (mut tag, mut field, mut selected) = (0u32, 0usize, None::<Selector>);
+            let mut decoded = std::mem::MaybeUninit::<Self>::uninit();
             let status = unsafe {
-                read_part(bytes, position, context, &mut tag, &mut field, contracts::slot(&mut selected),
-                    contracts::read_value::<Option<Selector>>)
+                read_part(bytes, position, context, decoded.as_mut_ptr().cast(), align_of::<Self>(),
+                    contracts::read_proof::<Option<Selector>>)
             };
-            if status == ReadStatus::Success {
-                *destination = match tag { 0 => Self::Field(field), 1 => Self::Elements, _ => Self::Selected(selected) };
-            }
+            if status == ReadStatus::Success { *destination = unsafe { decoded.assume_init() }; }
             status
         }
     }

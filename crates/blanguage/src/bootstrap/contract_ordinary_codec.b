@@ -31,31 +31,37 @@ extern "C" void contract_write_requirement(address key,address guards,address ou
     clause_release(condition.no);
     clause_release(condition.yes);
 }
-extern "C" void contract_write_residency_part(address source,address output,
+struct ContractOrdinaryInline { u32 tag; u32 pad; };
+struct ContractResidencyWhen { u32 tag; address when; };
+struct ContractResidencyYes { u32 tag; address when; address yes; };
+struct ContractResidencySelected { u32 tag; address when; address yes; address no; };
+
+extern "C" void contract_write_residency_part(address source,u64 payload_offset,address output,
     cfn<void,address,address> write_selected,cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_selected) requires nonzero(append) {
     let tag = unsafe_position<u32>(source);
-    let base = address_bits(source);
+    let payload = unsafe_address(address_bits(source) + payload_offset);
     word(tag,output,append);
-    if (tag == 0) { wide(unsafe_position<u64>(unsafe_address(base + 16u64)),output,append); }
-    else if (tag == 2) { write_selected(unsafe_address(base + 16u64),output); }
+    if (tag == 0) { wide(unsafe_position<u64>(payload),output,append); }
+    else if (tag == 2) { write_selected(payload,output); }
 }
 
-extern "C" ReadStatus contract_read_residency_part(Bytes input,inout u64 position,address context,
-    inout u32 tag,inout u64 field,address selected,cfn<ReadStatus,address,address> read_selected) on cpu
+extern "C" ReadStatus contract_read_residency_part(Bytes input,inout u64 position,address context,address output,
+    u64 payload_offset,cfn<ReadStatus,address,address> read_selected) on cpu
     requires nonzero(read_selected) {
     let raw_tag = fixed_value(input,position,4);
     if (raw_tag.status != ReadStatus::Success) { return raw_tag.status; }
     if (raw_tag.value > 2u64) { return ReadStatus::ContractResidencyPart; }
+    let payload = unsafe_address(address_bits(output) + payload_offset);
     if (raw_tag.value == 0u64) {
         let value = fixed_value(input,position,8);
         if (value.status != ReadStatus::Success) { return value.status; }
-        field = value.value;
+        unsafe_position<u64>(payload) = value.value;
     } else if (raw_tag.value == 2u64) {
-        let s = read_selected(context,selected);
+        let s = read_selected(context,payload);
         if (s != ReadStatus::Success) { return s; }
     }
-    tag = u32(raw_tag.value);
+    unsafe_position<u32>(output) = u32(raw_tag.value);
     return ReadStatus::Success;
 }
 
@@ -84,24 +90,24 @@ extern "C" void contract_write_residency_origin(address source,address output,
     cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_input) requires nonzero(write_output) requires nonzero(append) {
     let tag = unsafe_position<u32>(source);
-    let base = address_bits(source);
+    let payload = unsafe_address(address_bits(source) + size_of<ContractOrdinaryInline>());
     word(tag,output,append);
-    if (tag == 2) { write_input(unsafe_address(base + 8u64),output); }
-    else if (tag == 3) { write_output(unsafe_address(base + 8u64),output); }
+    if (tag == 2) { write_input(payload,output); }
+    else if (tag == 3) { write_output(payload,output); }
 }
 extern "C" void contract_write_residency(address source,address output,
     cfn<void,address,address> write_origins,cfn<void,address,address> write_when,
     cfn<void,address,address> write_branch,cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_origins) requires nonzero(write_when) requires nonzero(write_branch) requires nonzero(append) {
     let tag = unsafe_position<u32>(source);
-    let base = address_bits(source);
     word(tag,output,append);
     if (tag == 1) {
-        write_origins(unsafe_address(base + 8u64),output);
+        write_origins(unsafe_address(address_bits(source) + size_of<ContractOrdinaryInline>()),output);
     } else if (tag == 2) {
-        write_when(unsafe_position<address>(unsafe_address(base + 8u64)),output);
-        write_branch(unsafe_position<address>(unsafe_address(base + 16u64)),output);
-        write_branch(unsafe_position<address>(unsafe_address(base + 24u64)),output);
+        let sel = unsafe_position<ContractResidencySelected>(source);
+        write_when(sel.when,output);
+        write_branch(sel.yes,output);
+        write_branch(sel.no,output);
     }
 }
 extern "C" void contract_write_domain_interface(address output,ContractDomainInterfaceFields fields,ContractDomainInterfaceWriter host) on cpu requires nonzero(host.instance) requires nonzero(host.target) requires nonzero(host.buffers) requires nonzero(host.textures) requires nonzero(host.write_regions) requires nonzero(host.uniforms) requires nonzero(host.length_requirements) requires nonzero(host.element_requirements) requires nonzero(host.prefix_guarantees) requires nonzero(host.outputs) requires nonzero(host.elements){host.instance(fields.instance,output);host.target(fields.target,output);host.buffers(fields.buffers,output);host.textures(fields.textures,output);host.write_regions(fields.write_regions,output);host.uniforms(fields.uniforms,output);host.length_requirements(fields.length_requirements,output);host.element_requirements(fields.element_requirements,output);host.prefix_guarantees(fields.prefix_guarantees,output);host.outputs(fields.outputs,output);host.elements(fields.elements,output);}
@@ -505,41 +511,46 @@ extern "C" ReadStatus contract_read_ordinary_contract(address context, Bytes inp
     if (status != ReadStatus::Success) { return status; }
     return host.initialization(context, fields.initialization);
 }
-extern "C" ReadStatus contract_read_residency_origin(Bytes input,inout u64 position,address context,
-    inout u32 tag,address input_slot,address output_slot,
+extern "C" ReadStatus contract_read_residency_origin(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_input,cfn<ReadStatus,address,address> read_output) on cpu
     requires nonzero(read_input) requires nonzero(read_output) {
     let raw_tag = fixed_value(input,position,4);
     if (raw_tag.status != ReadStatus::Success) { return raw_tag.status; }
     if (raw_tag.value > 4u64) { return ReadStatus::ContractResidencyOrigin; }
     let selected = u32(raw_tag.value);
+    let payload = unsafe_address(address_bits(output) + size_of<ContractOrdinaryInline>());
     ReadStatus status = ReadStatus::Success;
-    if (selected == 2) { status = read_input(context,input_slot); }
-    else if (selected == 3) { status = read_output(context,output_slot); }
-    if (status == ReadStatus::Success) { tag = selected; }
+    if (selected == 2) { status = read_input(context,payload); }
+    else if (selected == 3) { status = read_output(context,payload); }
+    if (status == ReadStatus::Success) { unsafe_position<u32>(output) = selected; }
     return status;
 }
-extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,address context,
-    inout u32 tag,address origins,address when_slot,address yes_slot,address no_slot,
+extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_origins,cfn<ReadStatus,address,address> read_when,
-    cfn<ReadStatus,address,address> read_branch) on cpu
-    requires nonzero(read_origins) requires nonzero(read_when) requires nonzero(read_branch) {
+    cfn<ReadStatus,address,address> read_branch,cfn<void,address> drop_when,cfn<void,address> drop_branch) on cpu
+    requires nonzero(read_origins) requires nonzero(read_when) requires nonzero(read_branch)
+    requires nonzero(drop_when) requires nonzero(drop_branch) {
     let raw_tag = fixed_value(input,position,4);
     if (raw_tag.status != ReadStatus::Success) { return raw_tag.status; }
     if (raw_tag.value > 2u64) { return ReadStatus::ContractResidency; }
     let selected = u32(raw_tag.value);
-    ReadStatus status = ReadStatus::Success;
+    let base = address_bits(output);
+    let payload = unsafe_address(base + size_of<ContractOrdinaryInline>());
     if (selected == 1) {
-        status = read_origins(context,origins);
+        let s = read_origins(context,payload);
+        if (s != ReadStatus::Success) { return s; }
     } else if (selected == 2) {
-        status = read_when(context,when_slot);
-        if (status != ReadStatus::Success) { return status; }
-        status = read_branch(context,yes_slot);
-        if (status != ReadStatus::Success) { return status; }
-        status = read_branch(context,no_slot);
+        let yes = unsafe_address(base + size_of<ContractResidencyWhen>());
+        let no = unsafe_address(base + size_of<ContractResidencyYes>());
+        let s0 = read_when(context,payload);
+        if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_branch(context,yes);
+        if (s1 != ReadStatus::Success) { drop_when(payload); return s1; }
+        let s2 = read_branch(context,no);
+        if (s2 != ReadStatus::Success) { drop_branch(yes); drop_when(payload); return s2; }
     }
-    if (status == ReadStatus::Success) { tag = selected; }
-    return status;
+    unsafe_position<u32>(output) = selected;
+    return ReadStatus::Success;
 }
 extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHost host) on cpu
     requires nonzero(stride) requires nonzero(host.next) requires nonzero(host.compare)

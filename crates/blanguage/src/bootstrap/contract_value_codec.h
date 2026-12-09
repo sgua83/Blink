@@ -46,8 +46,7 @@ extern "C" void contract_write_task_projection(address source,address output,
     cfn<void,address,address> write_source,cfn<void,address,address> write_initialized,
     cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_source) requires nonzero(write_initialized) requires nonzero(append);
-extern "C" ReadStatus contract_read_task_projection(Bytes input,inout u64 position,address context,
-    inout u32 tag,inout u64 component,address source,address initialized,
+extern "C" ReadStatus contract_read_task_projection(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_source,cfn<ReadStatus,address,address> read_initialized) on cpu
     requires nonzero(read_source) requires nonzero(read_initialized);
 extern "C" void contract_write_exclusion(address source,address output,cfn<void,address,address,u64> append) on cpu
@@ -55,7 +54,7 @@ extern "C" void contract_write_exclusion(address source,address output,cfn<void,
 extern "C" ReadStatus contract_read_exclusion(Bytes input,inout u64 position,address output) on cpu;
 extern "C" void contract_write_position_access(address output,ContractPositionAccessFields fields,ContractPositionAccessWriter host) on cpu requires nonzero(host.layout) requires nonzero(host.written) requires nonzero(host.writable) requires nonzero(host.initialized);
 extern "C" ReadStatus contract_read_position_access(address context,ContractPositionAccessFields fields,ContractPositionAccessReader host) on cpu requires nonzero(host.layout) requires nonzero(host.written) requires nonzero(host.writable) requires nonzero(host.initialized);
-extern "C" void contract_write_view_access(address source,u64 borrow_size,u64 when_size,
+extern "C" void contract_write_view_access(address source,u64 payload_offset,u64 borrow_size,u64 when_size,
     u64 vec_size,u64 index_size,u64 atomic_offset,address output,
     cfn<void,address,address> write_borrow,cfn<void,address,address> write_kind,
     cfn<void,address,address> write_when,cfn<void,address,address> write_position,
@@ -64,29 +63,29 @@ extern "C" void contract_write_view_access(address source,u64 borrow_size,u64 wh
     requires nonzero(write_borrow) requires nonzero(write_kind) requires nonzero(write_when)
     requires nonzero(write_position) requires nonzero(write_access) requires nonzero(write_index)
     requires nonzero(write_initialized) requires nonzero(append);
-extern "C" ReadStatus contract_read_view_access(Bytes input,inout u64 position,address context,
-    inout u32 tag,inout u32 scalar,
-    address first_borrow,address second_borrow,address kind,address when_slot,
-    address position_slot,address access_slot,address index_slot,address initialized_slot,
+extern "C" ReadStatus contract_read_view_access(Bytes input,inout u64 position,address context,address output,
+    u64 payload_offset,u64 borrow_size,u64 when_size,u64 vec_size,u64 index_size,u64 atomic_offset,
     cfn<ReadStatus,address,address> read_borrow,cfn<ReadStatus,address,address> read_kind,
     cfn<ReadStatus,address,address> read_when,cfn<ReadStatus,address,address> read_position,
     cfn<ReadStatus,address,address> read_access,cfn<ReadStatus,address,address> read_index,
-    cfn<ReadStatus,address,address> read_initialized) on cpu
+    cfn<ReadStatus,address,address> read_initialized,
+    cfn<void,address> drop_borrow,cfn<void,address> drop_when,cfn<void,address> drop_initialized) on cpu
     requires nonzero(read_borrow) requires nonzero(read_kind) requires nonzero(read_when)
     requires nonzero(read_position) requires nonzero(read_access) requires nonzero(read_index)
-    requires nonzero(read_initialized);
-extern "C" ReadStatus contract_read_initialization_source(Bytes input,inout u64 position,address context,
-    inout u32 tag,address origin,address borrow,
+    requires nonzero(read_initialized) requires nonzero(drop_borrow) requires nonzero(drop_when)
+    requires nonzero(drop_initialized);
+extern "C" ReadStatus contract_read_initialization_source(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_origin,cfn<ReadStatus,address,address> read_borrow) on cpu
     requires nonzero(read_origin) requires nonzero(read_borrow);
-extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position,address context,
-    inout u32 tag,address result,address when_slot,address first,address second,
+extern "C" ReadStatus contract_read_element_facts(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_result,cfn<ReadStatus,address,address> read_when,
-    cfn<ReadStatus,address,address> read_child) on cpu
-    requires nonzero(read_result) requires nonzero(read_when) requires nonzero(read_child);
-extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,address context,
-    inout u32 tag,inout u64 parameter,address stride,address offset,cfn<ReadStatus,address,address> value) on cpu
-    requires nonzero(value);
+    cfn<ReadStatus,address,address> read_boxed_when,cfn<ReadStatus,address,address> read_child,
+    cfn<void,address> drop_when,cfn<void,address> drop_child) on cpu
+    requires nonzero(read_result) requires nonzero(read_when) requires nonzero(read_boxed_when)
+    requires nonzero(read_child) requires nonzero(drop_when) requires nonzero(drop_child);
+extern "C" ReadStatus contract_read_data_layout(Bytes input,inout u64 position,address context,address output,
+    u64 value_size,cfn<ReadStatus,address,address> read_value,cfn<void,address> drop_value) on cpu
+    requires nonzero(read_value) requires nonzero(drop_value);
 extern "C" ReadStatus contract_read_returned(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_value,cfn<ReadStatus,address,address> read_dataset,
     cfn<ReadStatus,address,address> read_owned_value) on cpu

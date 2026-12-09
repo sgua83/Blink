@@ -43,11 +43,11 @@ extern "C" void contract_write_requirement(address key,address guards,address ou
     cfn<address,address> next,cfn<void,address,address> key_write,
     cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu
     requires nonzero(next) requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append);
-extern "C" void contract_write_residency_part(address source,address output,
+extern "C" void contract_write_residency_part(address source,u64 payload_offset,address output,
     cfn<void,address,address> write_selected,cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_selected) requires nonzero(append);
-extern "C" ReadStatus contract_read_residency_part(Bytes input,inout u64 position,address context,
-    inout u32 tag,inout u64 field,address selected,cfn<ReadStatus,address,address> read_selected) on cpu
+extern "C" ReadStatus contract_read_residency_part(Bytes input,inout u64 position,address context,address output,
+    u64 payload_offset,cfn<ReadStatus,address,address> read_selected) on cpu
     requires nonzero(read_selected);
 extern "C" void contract_write_residency_output_kind(address source,address output,
     cfn<void,address,address,u64> append) on cpu requires nonzero(append);
@@ -79,15 +79,14 @@ extern "C" ReadStatus contract_read_ordinary_contract(address context, Bytes inp
     requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires)
     requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access)
     requires nonzero(host.initialization) requires nonzero(host.reserve_inputs);
-extern "C" ReadStatus contract_read_residency_origin(Bytes input,inout u64 position,address context,
-    inout u32 tag,address input_slot,address output_slot,
+extern "C" ReadStatus contract_read_residency_origin(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_input,cfn<ReadStatus,address,address> read_output) on cpu
     requires nonzero(read_input) requires nonzero(read_output);
-extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,address context,
-    inout u32 tag,address origins,address when_slot,address yes_slot,address no_slot,
+extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_origins,cfn<ReadStatus,address,address> read_when,
-    cfn<ReadStatus,address,address> read_branch) on cpu
-    requires nonzero(read_origins) requires nonzero(read_when) requires nonzero(read_branch);
+    cfn<ReadStatus,address,address> read_branch,cfn<void,address> drop_when,cfn<void,address> drop_branch) on cpu
+    requires nonzero(read_origins) requires nonzero(read_when) requires nonzero(read_branch)
+    requires nonzero(drop_when) requires nonzero(drop_branch);
 struct PublicAccessFields {
     address resources; address borrow; address proof; address stored;
     PublicInitializationSpan initialized;
