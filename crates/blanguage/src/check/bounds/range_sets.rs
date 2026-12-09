@@ -1,5 +1,5 @@
 //! Borrows the canonical interval storage and supplies the actual proof inputs.
-use super::{Bits, CallBindings, IntegerExpression, IntegerOperation, Operand, Scalar, ScalarRanges, Value, ValueIdentity};
+use super::{Bits, Scalar, ScalarRanges, Value};
 use super::integer::Wide;
 use crate::ir::scalar_ranges::{BitRange as Range, Pair};
 pub(super) use crate::compiled_facts::ranges::{RangeStorage, read_record};
@@ -10,14 +10,11 @@ type Borrowed = *const c_void;
 type Push = unsafe extern "C" fn(Slot, Range);
 type Pull = unsafe extern "C" fn(Slot) -> Next;
 type Invoke = unsafe extern "C" fn(Slot, Range, Slot) -> usize;
-type Lookup = unsafe extern "C" fn(Slot, u32, Borrowed) -> CallBinding;
 type Possible = unsafe extern "C" fn(Borrowed, u32) -> bool;
 
 #[repr(C)]
 struct Next { value: Range, present: u32 }
 
-#[repr(C)]
-struct CastSummary { hull: Range, contains: u32 }
 
 #[repr(C)]
 pub(super) struct RangeRecords { records: *const Range, count: usize }
@@ -89,69 +86,6 @@ pub(super) enum Origin {
 }
 
 #[repr(C)]
-struct CallOperand {
-    kind: u32,
-    identity: Borrowed,
-    bits: u64,
-}
-
-impl CallOperand {
-    fn borrowed(value: &Operand) -> Self {
-        match value {
-            Operand::Value(id) => Self { kind: 1, identity: ptr::from_ref(id).cast(), bits: 0 },
-            Operand::Constant(_, bits) => Self { kind: 2, identity: ptr::null(), bits: *bits },
-        }
-    }
-
-    unsafe fn projected(self, original: Operand, scalar: Scalar) -> Option<Operand> {
-        match self.kind {
-            0 => None,
-            1 => Some(Operand::Value(unsafe { *self.identity.cast::<ValueIdentity>() })),
-            2 => Some(match original {
-                Operand::Constant(..) => original,
-                Operand::Value(_) => Operand::Constant(scalar, self.bits),
-            }),
-            _ => unreachable!("invalid integer call operand"),
-        }
-    }
-}
-
-#[repr(C)]
-struct CallBinding {
-    present: u32,
-    identity: Borrowed,
-    intervals: Borrowed,
-    count: usize,
-}
-
-struct CallInputs<'a, P> {
-    bindings: &'a P,
-    identities: [Option<ValueIdentity>; 2],
-}
-
-unsafe extern "C" fn call_input<P: CallBindings>(context: Slot, side: u32, source: Borrowed) -> CallBinding {
-    let call = context.cast::<CallInputs<'_, P>>();
-    let bindings = unsafe { (*call).bindings };
-    let source = unsafe { *source.cast::<ValueIdentity>() };
-    let Some(input) = bindings.input(source) else {
-        return CallBinding { present: 0, identity: ptr::null(), intervals: ptr::null(), count: 0 };
-    };
-    // B may already borrow the other identity slot.
-    let slot = unsafe { &mut *ptr::addr_of_mut!((*call).identities).cast::<Option<ValueIdentity>>().add(side as usize) };
-    *slot = input.identity();
-    let identity = slot.as_ref().map_or(ptr::null(), |id| ptr::from_ref(id).cast());
-    let intervals = input.intervals();
-    CallBinding { present: 1, identity, intervals: intervals.as_ptr().cast(), count: intervals.len() }
-}
-
-#[repr(C)]
-struct CallResult {
-    present: u32,
-    has_ranges: u32,
-    left: CallOperand,
-    right: CallOperand,
-}
-#[repr(C)]
 pub(super) struct Projection {
     lower: u64,
     upper: u64,
@@ -208,8 +142,6 @@ unsafe extern "C" {
     fn excluded(input: RangeRecords, output: Slot, value: u64);
     #[link_name = "bootstrap.scalar_fold::range_set_cast"]
     fn converted(input: RangeRecords, output: Slot, chain: CastChain);
-    #[link_name = "bootstrap.scalar_fold::range_set_cast_summary"]
-    fn converted_summary(input: RangeRecords, chain: CastChain) -> CastSummary;
     #[link_name = "bootstrap.scalar_fold::range_set_counts"]
     fn counts(input: RangeRecords, output: Slot, scalar: u32);
     #[link_name = "bootstrap.scalar_fold::range_set_map"]
@@ -221,9 +153,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.scalar_fold::proof_range_binary"]
     fn integer_binary(operator: *const u8, length: usize, left: RangeRecords, right: RangeRecords,
         flags: BinaryRangeInputs, output: Slot) -> Origin;
-    #[link_name = "bootstrap.scalar_fold::project_integer_call"]
-    fn project_call(context: Slot, operation: u32, scalar: u32, left: CallOperand,
-        right: CallOperand, with_ranges: u32, output: Slot, lookup: Lookup) -> CallResult;
     #[link_name = "bootstrap.scalar_fold::proof_known_value"]
     fn proof_known_value(scalar: u32, ranges: *const Range, count: usize,
         condition: Borrowed, possible: Possible) -> KnownProofValue;
@@ -334,31 +263,8 @@ pub(super) fn cast_chain(values: &[Range], chain: [Scalar; 4], nonzero: bool) ->
     output(|dest| unsafe { converted(RangeRecords::borrow(values), dest, CastChain::new(chain, nonzero)) })
 }
 
-pub(super) fn cast_summary(values: &[Range], chain: [Scalar; 4], nonzero: bool) -> (Pair, u32) {
-    let result = unsafe { converted_summary(RangeRecords::borrow(values), CastChain::new(chain, nonzero)) };
-    (result.hull.into(), result.contains)
-}
-
 pub(super) fn shift_counts(values: &[Range], scalar: Scalar) -> ScalarRanges {
     output(|dest| unsafe { counts(RangeRecords::borrow(values), dest, scalar as u32) })
-}
-
-pub(super) fn computed_at_call<P: CallBindings>(
-    op: IntegerOperation, scalar: Scalar, left: Operand, right: Operand, bindings: &P, with_ranges: bool,
-) -> Option<(Option<IntegerExpression>, Option<ScalarRanges>)> {
-    let mut input = CallInputs { bindings, identities: [None; 2] };
-    let mut result_ranges = RangeStorage::empty();
-    let result = unsafe {
-        project_call(ptr::from_mut(&mut input).cast(), op as u32, scalar as u32,
-            CallOperand::borrowed(&left), CallOperand::borrowed(&right), u32::from(with_ranges),
-            result_ranges.slot(), call_input::<P>)
-    };
-    if result.present == 0 {
-        return None;
-    }
-    let (a, b) = unsafe { (result.left.projected(left, scalar), result.right.projected(right, scalar)) };
-    let expression = a.zip(b).map(|(a, b)| IntegerExpression::Binary(op, scalar, a, b));
-    Some((expression, (result.has_ranges != 0).then_some(ScalarRanges(result_ranges))))
 }
 
 pub(super) fn binary(

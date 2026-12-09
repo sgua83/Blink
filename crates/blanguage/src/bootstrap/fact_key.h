@@ -92,3 +92,22 @@ FloatingBoundView inspect_floating_bound(address key) on cpu;
 
 extern "C" FactView ordered_fact_equal(FactView value,i32 order) on cpu;
 extern "C" FactView complement_fact(FactView value,address unsigned32,i32 order) on cpu;
+bool is_element_identity(address identity) on cpu;
+address operand_identity(address operand) on cpu;
+struct PredicateOperands { address left; address right; };
+PredicateOperands predicate_operands(address predicate) on cpu;
+struct CommonRangeView { address identity; u8 from; u8 low; u8 extended; u8 to; };
+CommonRangeView inspect_common_range_view(address domain) on cpu;
+IndexDomainKey common_range_cast_key(address origin, u8 from, u8 low, u8 extended, u8 to) on cpu;
+struct ComputedDomainView { u32 is_selection; u8 operation; u8 scalar; address left; address right; address selector; };
+ComputedDomainView inspect_computed_domain(address domain) on cpu;
+struct SelectorKeyView { u32 kind; address operand; address base; u64 scale_low; u64 scale_high; u64 offset_low; u64 offset_high; };
+SelectorKeyView inspect_selector_key(address selector) on cpu;
+IndexDomainKey computed_binary_domain_key(u8 operation, u8 scalar, OperandKey left, OperandKey right) on cpu;
+IndexDomainKey computed_selection_domain_key(u32 kind, OperandKey operand, address base,
+    u64 scale_low, u64 scale_high, u64 offset_low, u64 offset_high) on cpu;
+OperandKey value_operand_key(address identity) on cpu;
+OperandKey constant_operand_key(u8 scalar, u64 bits) on cpu;
+PredicateKey canonical_predicate_key(ComparisonKind op, BuiltinScalar scalar, OperandKey left, OperandKey right) on cpu;
+bool map_simple_domain(address source, address output, address context, cfn<address,address,address> lookup) on cpu
+    requires nonzero(lookup);

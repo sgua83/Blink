@@ -668,3 +668,148 @@ extern "C" FactView complement_fact(FactView value,address unsigned32,i32 order)
  }else if(fact.kind==FactKind::Outside){fact.kind=FactKind::Index;}
  return fact;
 }
+bool is_element_identity(address identity) on cpu {
+    IdentityKind kind = unsafe_position<IdentityKind>(identity);
+    return kind == IdentityKind::ElementComponent
+        || kind == IdentityKind::ElementParent
+        || kind == IdentityKind::ElementIndex;
+}
+
+PredicateOperands predicate_operands(address predicate) on cpu {
+    return PredicateOperands(field(predicate, 8u64), field(predicate, 48u64));
+}
+
+CommonRangeView inspect_common_range_view(address domain) on cpu {
+    if (unsafe_position<DomainKind>(domain) != DomainKind::CommonRange) {
+        return CommonRangeView(address(), u8(0), u8(0), u8(0), u8(0));
+    }
+    return CommonRangeView(field(domain, 8u64),
+        unsafe_position<u8>(field(domain, 40u64)),
+        unsafe_position<u8>(field(domain, 41u64)),
+        unsafe_position<u8>(field(domain, 42u64)),
+        unsafe_position<u8>(field(domain, 43u64)));
+}
+
+IndexDomainKey common_range_cast_key(address origin, u8 from, u8 low, u8 extended, u8 to) on cpu {
+    u64 tags = u64(from) | (u64(low) << 8u64) | (u64(extended) << 16u64) | (u64(to) << 24u64);
+    IndexDomainKey key = IndexDomainKey(array<u64,13>(u64(u32(DomainKind::CommonRange)),
+        0u64, 0u64, 0u64, 0u64, tags, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64));
+    copy_bytes(address_of(key.words[1]), origin, size_of<IdentityKey>());
+    return key;
+}
+
+ComputedDomainView inspect_computed_domain(address domain) on cpu {
+    address expr = field(domain, 8u64);
+    u32 tag = unsafe_position<u32>(expr);
+    if (tag == 0) {
+        return ComputedDomainView(0,
+            unsafe_position<u8>(field(expr, 4u64)),
+            unsafe_position<u8>(field(expr, 5u64)),
+            field(expr, 8u64), field(expr, 48u64), address());
+    }
+    return ComputedDomainView(1, u8(0), u8(0), address(), address(), field(expr, 8u64));
+}
+
+SelectorKeyView inspect_selector_key(address selector) on cpu {
+    u32 kind = unsafe_position<u32>(selector);
+    if (kind == 1) {
+        return SelectorKeyView(1, address(), field(selector, 8u64),
+            unsafe_position<u64>(field(selector, 48u64)),
+            unsafe_position<u64>(field(selector, 56u64)),
+            unsafe_position<u64>(field(selector, 64u64)),
+            unsafe_position<u64>(field(selector, 72u64)));
+    }
+    return SelectorKeyView(kind, field(selector, 8u64), address(), 0u64, 0u64, 0u64, 0u64);
+}
+
+IndexDomainKey computed_binary_domain_key(u8 operation, u8 scalar, OperandKey left, OperandKey right) on cpu {
+    u64 expr_header = (u64(operation) << 32u64) | (u64(scalar) << 40u64);
+    IndexDomainKey key = IndexDomainKey(array<u64,13>(u64(u32(DomainKind::Computed)),
+        expr_header, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64));
+    copy_bytes(address_of(key.words[2]), address_of(left), size_of<OperandKey>());
+    copy_bytes(address_of(key.words[7]), address_of(right), size_of<OperandKey>());
+    return key;
+}
+
+IndexDomainKey computed_selection_domain_key(u32 kind, OperandKey operand, address base,
+    u64 scale_low, u64 scale_high, u64 offset_low, u64 offset_high) on cpu {
+    IndexDomainKey key = IndexDomainKey(array<u64,13>(u64(u32(DomainKind::Computed)),
+        1u64, u64(kind), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64));
+    if (kind == 1) {
+        IdentityKey id = make_key_identity(capture_key_identity(base));
+        copy_bytes(address_of(key.words[3]), address_of(id), size_of<IdentityKey>());
+        key.words[8] = scale_low;
+        key.words[9] = scale_high;
+        key.words[10] = offset_low;
+        key.words[11] = offset_high;
+    } else {
+        copy_bytes(address_of(key.words[3]), address_of(operand), size_of<OperandKey>());
+    }
+    return key;
+}
+
+OperandKey value_operand_key(address identity) on cpu {
+    return make_key_operand(NumericOperand(OperandKind::Value, capture_key_identity(identity), BuiltinScalar::F32, 0u64));
+}
+
+OperandKey constant_operand_key(u8 scalar, u64 bits) on cpu {
+    return OperandKey(OperandKind::Constant, scalar, bits, 0u64, 0u64, 0u64);
+}
+
+i32 compare_operand_keys(OperandKey a, OperandKey b) on cpu {
+    if (a.kind != b.kind) { return tag_order(u32(a.kind), u32(b.kind)); }
+    if (a.kind == OperandKind::Constant) {
+        if (a.scalar != b.scalar) { return i32(a.scalar > b.scalar) - i32(a.scalar < b.scalar); }
+        return unsigned_order(a.first, b.first);
+    }
+    u32 ka = u32(a.first);
+    u32 kb = u32(b.first);
+    if (ka != kb) { return tag_order(ka, kb); }
+    if (ka == u32(IdentityKind::TileLength)) { return i32(0); }
+    if (ka == u32(IdentityKind::TaskWorkCompletion)) {
+        u32 p0 = u32(a.first >> 32u64);
+        u32 p1 = u32(b.first >> 32u64);
+        if (p0 != p1) { return tag_order(p0, p1); }
+        return tag_order(u32(a.second), u32(b.second));
+    }
+    u64 cnt = identity_words(ka);
+    i32 o1 = unsigned_order(a.second, b.second);
+    if (o1 != i32(0) || cnt < 2u64) { return o1; }
+    i32 o2 = unsigned_order(a.third, b.third);
+    if (o2 != i32(0) || cnt < 3u64) { return o2; }
+    return unsigned_order(a.fourth, b.fourth);
+}
+
+PredicateKey canonical_predicate_key(ComparisonKind op, BuiltinScalar scalar, OperandKey left, OperandKey right) on cpu {
+    bool reverse = op == ComparisonKind::Greater || op == ComparisonKind::GreaterEqual;
+    ComparisonKind canonical = op == ComparisonKind::Greater ? ComparisonKind::Less
+        : (op == ComparisonKind::GreaterEqual ? ComparisonKind::LessEqual : op);
+    bool swap = reverse || ((canonical == ComparisonKind::Equal || canonical == ComparisonKind::NotEqual)
+        && compare_operand_keys(left, right) > i32(0));
+    return PredicateKey(u8(u32(canonical)), u8(u32(scalar)), swap ? right : left, swap ? left : right);
+}
+
+bool map_simple_domain(address source, address output, address context, cfn<address,address,address> lookup) on cpu
+    requires nonzero(lookup) {
+    DomainKind kind = unsafe_position<DomainKind>(source);
+    if (kind == DomainKind::Fixed || kind == DomainKind::KnownBits) {
+        copy_bytes(output, source, size_of<IndexDomainKey>());
+        return true;
+    }
+    if (kind == DomainKind::Data || kind == DomainKind::Tile || kind == DomainKind::DataLength
+        || kind == DomainKind::TileLength || kind == DomainKind::CommonRange
+        || kind == DomainKind::Computed || kind == DomainKind::Floating) {
+        return false;
+    }
+    array<address,3> slots = domain_identities(source);
+    copy_bytes(output, source, size_of<IndexDomainKey>());
+    for (i in 0..3) {
+        address identity = slots[i];
+        if (identity == address()) { continue; }
+        address mapped = lookup(context, identity);
+        if (mapped == address()) { return false; }
+        address slot = field(output, address_bits(identity) - address_bits(source));
+        unsafe_position<IdentityKey>(slot) = make_key_identity(capture_key_identity(mapped));
+    }
+    return true;
+}

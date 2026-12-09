@@ -294,3 +294,6 @@ c	s	predicate_cases	bootstrap/predicate_cases.b	clause_storage;condition_evaluat
 c	s	task_sources	bootstrap/task_sources.b	native_rows;clause_storage;proof_facts;fact_key;condition_index;ordered_tree;proof_range_storage;scalar_fold	
 c	s	common_facts	bootstrap/common_facts.b	fact_key;proof_facts;output_bindings;ordered_tree;known_bits	
 c	s	proof_domain_join	bootstrap/proof_domain_join.b	proof_facts;fact_key;scalar_fold;proof_origins;ordered_tree;proof_range_storage;known_bits	
+c	s	call_domain	bootstrap/call_domain.b	builtin_type;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;proof_columns;proof_origins;proof_range_storage;scalar_values;integer_ranges;float_ranges;float_proofs;known_bits;scalar_fold	
+c	s	call_fact	bootstrap/call_fact.b	native_rows;builtin_type;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;condition_evaluation;condition_topology;call_domain;proof_range_storage;scalar_values;float_ranges;known_bits;scalar_fold;predicate_cases	
+c	s	call_proof	bootstrap/call_proof.b	native_rows;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;call_domain;proof_columns;proof_origins;proof_range_storage;proof_ranges;known_bits;scalar_fold	

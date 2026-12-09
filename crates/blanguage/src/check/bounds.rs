@@ -154,25 +154,6 @@ impl IntegerExpression {
             Self::Selection(index) => Self::selection(index.0.map(identity)?),
         })
     }
-    pub(super) fn at_call(self, bindings: &impl CallBindings) -> Option<Self> {
-        let Self::Binary(op, scalar, a, b) = self else {
-            return self.selector()?.at_call(bindings).map(Self::selection);
-        };
-        range_sets::computed_at_call(op, scalar, a, b, bindings, false)?.0
-    }
-    fn project_at_call(
-        self, bindings: &impl CallBindings,
-    ) -> Option<(Option<Self>, Option<ScalarRanges>)> {
-        let Self::Binary(op, scalar, a, b) = self else {
-            let expression = self.at_call(bindings)?;
-            let range = match expression.selector() {
-                Some(Selector::Direct(Operand::Constant(_, bits))) => Some(ScalarRanges::interval(bits, bits)),
-                _ => None,
-            };
-            return Some((Some(expression), range));
-        };
-        range_sets::computed_at_call(op, scalar, a, b, bindings, true)
-    }
 }
 
 
@@ -249,23 +230,8 @@ impl<'a> CallInput<'a> {
         }
     }
 
-    fn origins(&self) -> &[ValueIdentity] {
-        match self {
-            Self::Proof(proof) => proof.origins.first().map(OriginList::as_slice).unwrap_or_default(),
-            Self::Original(id) => std::slice::from_ref(id),
-        }
-    }
-
     fn intervals(self) -> &'a [BitRange] {
         self.proof().map_or(FULL_INTERVALS, |proof| proof.interval_source(0))
-    }
-
-    fn domains(self) -> domain_store::Iter<'a> {
-        self.proof().and_then(|proof| proof.domains.first()).map(Domains::iter).unwrap_or_default()
-    }
-
-    fn nonzero(self) -> bool {
-        self.proof().is_some_and(|proof| proof.nonzero.first() == Some(&true))
     }
 }
 
@@ -289,15 +255,6 @@ impl CallBindings for Substitution<'_, '_> {
 
 fn output_identity(identity: ValueIdentity, bindings: &OutputBindings) -> ValueIdentity {
     bindings.get(&identity).copied().unwrap_or(identity)
-}
-unsafe extern "C" {
-    #[link_name = "bootstrap.known_bits::cast_index_domain"]
-    fn cast_index_domain(domain: *mut IndexDomain, path: *const Scalar, count: usize) -> u32;
-}
-
-fn cast_domain<const N: usize>(mut domain: IndexDomain, path: [Scalar; N]) -> Option<IndexDomain> {
-    let retained = unsafe { cast_index_domain(&mut domain, path.as_ptr(), N) };
-    (retained != 0).then_some(domain)
 }
 
 impl Place {
@@ -593,55 +550,6 @@ impl Proof {
         proof.addresses = call_projection::addresses(self, &bindings, call_projection::AddressPriority::Original,
             |address| address.substitute_values(values));
         proof
-    }
-    fn call_identity(
-        id: ValueIdentity,
-        bindings: &impl CallBindings,
-    ) -> Option<ValueIdentity> {
-        bindings.input(id)?.identity()
-    }
-    fn call_domain(
-        value: IndexDomain,
-        bindings: &impl CallBindings,
-    ) -> Option<IndexDomain> {
-        Some(match value {
-            IndexDomain::Fixed(n) => IndexDomain::Fixed(n),
-            IndexDomain::KnownBits(..)=>value,
-            IndexDomain::ApplicationData(id) => {
-                IndexDomain::ApplicationData(Self::call_identity(id, bindings)?)
-            }
-            IndexDomain::ApplicationLength(id) => {
-                IndexDomain::ApplicationLength(Self::call_identity(id, bindings)?)
-            }
-            IndexDomain::View(ids) => IndexDomain::View([
-                Self::call_identity(ids[0], bindings)?,
-                Self::call_identity(ids[1], bindings)?,
-                Self::call_identity(ids[2], bindings)?,
-            ]),
-            IndexDomain::ViewLength(ids) => IndexDomain::ViewLength([
-                Self::call_identity(ids[0], bindings)?,
-                Self::call_identity(ids[1], bindings)?,
-                Self::call_identity(ids[2], bindings)?,
-            ]),
-            IndexDomain::Upper(limit, distance) => IndexDomain::Upper(Self::call_identity(limit, bindings)?, distance),
-            IndexDomain::Lower(base, distance) => IndexDomain::Lower(Self::call_identity(base, bindings)?, distance),
-            IndexDomain::Room(base) => IndexDomain::Room(Self::call_identity(base, bindings)?),
-            IndexDomain::Sum(left, right) => IndexDomain::Sum(Self::call_identity(left, bindings)?, Self::call_identity(right, bindings)?),
-            IndexDomain::Offset(base, amount) => IndexDomain::Offset(Self::call_identity(base, bindings)?, amount),
-            IndexDomain::Shifted(base, limit, distance) => IndexDomain::Shifted(Self::call_identity(base, bindings)?, Self::call_identity(limit, bindings)?, distance),
-            IndexDomain::Computed(expression) => IndexDomain::Computed(expression.at_call(bindings)?),
-            IndexDomain::Floating(bound) => IndexDomain::Floating(bound.at_call(bindings)?),
-            _ => return None,
-        })
-    }
-    fn call_common_bits(input: Option<&Proof>, from: Scalar, low: Scalar, extended: Scalar, to: Scalar) -> Option<KnownBits> {
-        if ![from, low, extended, to].into_iter().all(Scalar::is_integer) { return None; }
-        let bits = match input {
-            Some(proof) => proof.known_bits(0, from),
-            None => known_bits::from_proof(from, FULL_INTERVALS, None),
-        }?;
-        let targets = [low, extended, to];
-        known_bits::cast_path(bits, targets, targets.len())
     }
     pub(super) fn at_call(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Self {
         let mut proof = self.numeric_at_call(bindings);
@@ -1542,43 +1450,8 @@ impl Clause {
     }
 
 
-    fn supplement_call_bounds(
-        mapped: &mut Self,
-        bindings: &impl CallBindings,
-        required: Option<Facts>,
-    ) {
-        let numeric = match required {
-            Some(facts) => Self::call_facts(
-                facts.into_iter().filter(|value| matches!(value, Fact::Minimum(..) | Fact::Maximum(..))),
-                bindings,
-            ),
-            None => Self::impossible(),
-        };
-        let numeric = match numeric.view() {
-            ClauseNode::Facts(bounds) if !bounds.is_empty() => {
-                let missing = condition_graph::missing_call_bounds(mapped, bounds);
-                if missing.is_empty() {
-                    return;
-                }
-                // These are the remaining members of the already checked numeric clause.
-                Self::raw_facts(missing)
-            }
-            _ => numeric,
-        };
-        *mapped = Self::both(mapped, &numeric);
-    }
-    fn private_numeric(fact: &Fact, bindings: &impl CallBindings) -> bool {
-        match fact {
-            Fact::Below(a, b, _, _) => Proof::call_identity(*a, bindings)
-                .zip(Proof::call_identity(*b, bindings)).is_none(),
-            Fact::Index(id, IndexDomain::Computed(expression)) =>
-                Proof::call_identity(*id, bindings).and_then(|_| expression.at_call(bindings)).is_none(),
-            _ => false,
-        }
-    }
-
     fn has_private_numeric(&self, bindings: &impl CallBindings) -> bool {
-        Self::any_fact([self],&|fact|Self::private_numeric(fact,bindings))
+        call_projection::has_private_numeric(self, bindings)
     }
 
     pub(super) fn project_guard(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Self {
@@ -1594,11 +1467,7 @@ impl Clause {
     }
 
     fn guard_needs_numeric(&self, bindings: &impl CallBindings) -> bool {
-        // Only a negated computed exclusion can introduce a new numeric trigger.
-        Self::any_fact([self], &|fact| {
-            matches!(*fact, Fact::Outside(id, domain @ IndexDomain::Computed(_))
-                if Self::private_numeric(&Fact::Index(id, domain), bindings))
-        }) && self.negate().has_private_numeric(bindings)
+        call_projection::guard_needs_numeric(self, bindings)
     }
 
     pub(super) fn project_guard_paths<'a>(
@@ -1610,51 +1479,6 @@ impl Clause {
             &roots, bindings, false,
             |root| root.is_some_and(|root| root.guard_needs_numeric(bindings)), Self::required,
         )
-    }
-
-
-    fn call_facts(facts: impl IntoIterator<Item = Fact>, bindings: &impl CallBindings) -> Self {
-        Self::fold_call_facts(facts.into_iter().filter_map(|fact| Proof::call_fact(fact, bindings)))
-    }
-
-    fn project_call_leaf(
-        facts: &Facts, bindings: &impl CallBindings,
-    ) -> (Self, bool) {
-        let mut source = facts.iter().copied();
-        let mut private = false;
-        let projected = Self::fold_call_facts(source.by_ref().filter_map(|fact| {
-            let mapped = Proof::call_fact(fact, bindings);
-            if !private && mapped.is_none()
-                && matches!(fact, Fact::Below(..) | Fact::Index(_, IndexDomain::Computed(_)))
-            {
-                private = true;
-            }
-            mapped
-        }));
-        // An impossible leaf can still contribute the trigger for another output.
-        if !private {
-            private = source.any(|fact| Self::private_numeric(&fact, bindings));
-        }
-        (projected, private)
-    }
-
-    fn fold_call_facts(mut facts: impl Iterator<Item = Clause>) -> Self {
-        let mut projected = Facts::new();
-        for clause in facts.by_ref() {
-            match clause.view() {
-                ClauseNode::Impossible => return clause,
-                ClauseNode::Facts(value) => projected.extend(value.iter().copied()),
-                _ => {
-                    let mut result = Self::both(&Self::facts(projected), &clause);
-                    while !matches!(result.view(), ClauseNode::Impossible) {
-                        let Some(clause) = facts.next() else { break; };
-                        result = Self::both(&result, &clause);
-                    }
-                    return result;
-                }
-            }
-        }
-        Self::facts(projected)
     }
     pub(super) fn values<'a>(values:impl IntoIterator<Item=(Scalar,ValueIdentity,&'a Proof)>)->Self {
         let mut facts=Facts::new();

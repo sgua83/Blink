@@ -1,17 +1,11 @@
 //! 同一Proof区间集合中的有限浮点次序；不拥有运行资源或另一份事实表。
 use super::*;
-use crate::ir::scalar_ranges::RangeInput;
 #[path="floating/scalar.rs"]
 mod scalar;
 use range_sets::ProofComponentInput;
 pub(super) use scalar::{order,interval,math,sum,negate};
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.float_proofs::float_bound_at_call"]
-    fn float_bound_at_call(
-        input: RangeInput, maximum: u64, source: BitRange,
-        scale: f64, offset: f64, reciprocal: f64, include_numeric: u32,
-    ) -> FloatBoundProjection;
     #[link_name = "bootstrap.float_proofs::float_ranges_require_preserve"]
     fn ranges_require_preserve(scalar: u32, input: ProofComponentInput, domains: *const Domains) -> bool;
 }
@@ -51,45 +45,6 @@ impl Proof {
     }
 }
 
-#[repr(C)]
-struct FloatBoundProjection {
-    source: BitRange,
-    range: scalar::NumericalRange,
-}
-
-impl FloatingBound {
-    fn coefficients(self) -> [f64; 3] { self.terms.map(f64::from_bits) }
-
-    fn project(self, input: CallInput<'_>, include_numeric: bool) -> Option<(Self, scalar::NumericalRange)> {
-        let [scale, offset, reciprocal] = self.coefficients();
-        let projection = unsafe {
-            float_bound_at_call(
-                RangeInput::records(input.intervals(), range_sets::read_record),
-                self.scalar.bit_mask(), BitRange { lower: self.lower, upper: self.upper },
-                scale, offset, reciprocal, u32::from(include_numeric),
-            )
-        };
-        let BitRange { lower, upper } = projection.source;
-        (lower <= upper).then_some((Self { lower, upper, ..self }, projection.range))
-    }
-
-    pub(super) fn at_call(self, bindings: &impl CallBindings) -> Option<Self> {
-        let input = bindings.input(self.source)?;
-        let source = input.identity()?;
-        let (bound, _) = self.project(input, false)?;
-        Some(Self { source, ..bound })
-    }
-
-    pub(super) fn project_at_call(
-        self, bindings: &impl CallBindings,
-    ) -> Option<(Option<Self>, Option<ScalarRanges>)> {
-        let input = bindings.input(self.source)?;
-        let include_numeric = self.form == FloatingForm::Upper;
-        let (bound, range) = self.project(input, include_numeric)?;
-        let mapped = input.identity().map(|source| Self { source, ..bound });
-        Some((mapped, include_numeric.then(|| scalar::decoded(range))))
-    }
-}
 type ArithmeticBorrow = *const std::ffi::c_void;
 
 #[repr(C)]

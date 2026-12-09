@@ -1,5 +1,6 @@
 module bootstrap.float_proofs;
 import codec.builtin_type;
+import bootstrap.scalar_values;
 import codec.scalar_ranges;
 import bootstrap.float_ranges;
 import bootstrap.scalar_fold;

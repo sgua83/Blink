@@ -307,7 +307,7 @@ struct CallProjected {
 
 unsafe extern "C" fn call_leaf<P: CallBindings, N, R>(slot: Slot, facts: Borrowed) -> CallProjected {
     let projection = unsafe { &*slot.cast::<CallProjection<'_, P, N, R>>() };
-    let (clause, private) = Clause::project_call_leaf(unsafe { &*facts.cast::<Facts>() }, projection.bindings);
+    let (clause, private) = super::call_projection::project_leaf(unsafe { &*facts.cast::<Facts>() }, projection.bindings);
     CallProjected { clause: std::mem::ManuallyDrop::new(clause).0, private_numeric: u32::from(private) }
 }
 
@@ -321,7 +321,7 @@ unsafe extern "C" fn call_supplement<P: CallBindings, N, R: FnMut(&Clause) -> Op
 ) {
     let projection = unsafe { &mut *slot.cast::<CallProjection<'_, P, N, R>>() };
     let required = (projection.required)(unsafe { &*root.cast::<Clause>() });
-    Clause::supplement_call_bounds(unsafe { &mut *output.cast::<Clause>() }, projection.bindings, required);
+    super::call_projection::supplement_bounds(unsafe { &mut *output.cast::<Clause>() }, projection.bindings, required);
 }
 
 unsafe extern "C" fn call_emit<P, N, R>(slot: Slot, clause: std::ptr::NonNull<super::StoredClause>) {
@@ -387,17 +387,6 @@ where
     project_call_scoped(None, roots, bindings, shared, numeric, required)
 }
 
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.condition_topology::missing_call_bounds"]
-    fn b_missing_call_bounds(root: &Clause, candidates: &Facts, missing: &mut Facts);
-}
-
-pub(super) fn missing_call_bounds(root: &Clause, candidates: &Facts) -> Facts {
-    let mut missing = Facts::new();
-    unsafe { b_missing_call_bounds(root, candidates, &mut missing) };
-    missing
-}
 
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_topology::overlap"]
