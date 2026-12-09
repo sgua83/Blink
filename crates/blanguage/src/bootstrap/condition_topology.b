@@ -1,4 +1,5 @@
 module bootstrap.condition_topology;
+import blink.windows.native_rows;
 import codec.scalar_ranges;
 import codec.builtin_type;
 import bootstrap.ordered_tree;
@@ -12,12 +13,6 @@ import bootstrap.clause_storage;
 import bootstrap.fact_key;
 import bootstrap.output_bindings;
 import bootstrap.scalar_fold;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
 u64 numbered_clause_key(address clause) on cpu {
     return address_bits(unsafe_position<address>(clause));
@@ -75,9 +70,8 @@ extern "C" void missing_call_bounds(address source,address candidates,address mi
     let root=number_condition_root(owner,source,0);
     let nodes=condition_seal(owner);
 
-    let heap=GetProcessHeap();
-    let covered=HeapAlloc(heap,0,(root+1u64)*size_of<u64>());
-    if(covered==address()){abort();return;}
+    address arena=scratch_create();
+    let covered=scratch_alloc(arena,(root+1u64)*size_of<u64>());
     FactCursor cursor=fact_tree_cursor(candidates);
     u64 remaining=unsafe_position<OrderedTree>(candidates).count;
     while(remaining!=0u64){
@@ -113,7 +107,6 @@ extern "C" void missing_call_bounds(address source,address candidates,address mi
         }
         remaining-=count;
     }
-    HeapFree(heap,0,covered);
+    scratch_destroy(arena);
     condition_graph_drop(owner);
 }
-

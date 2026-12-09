@@ -1,10 +1,5 @@
 module bootstrap.ordered_tree;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 address offset(address base, u64 bytes) on cpu {
     return unsafe_address(address_bits(base) + bytes);
@@ -182,18 +177,12 @@ u64 ordered_tree_next(OrderedTree tree,u64 stride,u64 current) on cpu {
     return ordered_tree_neighbor(tree.records,stride,current,false);
 }
 
-address allocate_tree_rows(u64 bytes) on cpu {
-    let records = HeapAlloc(GetProcessHeap(),0,bytes);
-    if (records == address()) { abort(); }
-    return records;
-}
-
 void ordered_tree_resize(address owner,OrderedTree tree,u64 stride,u64 capacity) on cpu {
-    let records = allocate_tree_rows(capacity * stride);
+    let records = alloc_bytes(capacity * stride);
     if (tree.records != address()) {
         // Copy only live rows, outside the process heap lock.
-        RtlMoveMemory(records,tree.records,tree.count * stride);
-        HeapFree(GetProcessHeap(),0,tree.records);
+        copy_bytes(records,tree.records,tree.count * stride);
+        free_bytes(tree.records);
     }
     unsafe_position<OrderedTree>(owner).records = records;
     unsafe_position<OrderedTree>(owner).capacity = capacity;
@@ -201,14 +190,14 @@ void ordered_tree_resize(address owner,OrderedTree tree,u64 stride,u64 capacity)
 
 void ordered_tree_grow(address owner, OrderedTree tree, u64 bytes, u64 required) on cpu requires nonzero(bytes) {
     let limit = 9223372036854775807u64 / bytes;
-    if (required > limit) { abort(); return; }
+    if (required > limit) { abort_memory(); }
     let capacity = tree.capacity == 0u64 ? 4u64 : tree.capacity + min(tree.capacity,limit - tree.capacity);
     ordered_tree_resize(owner,tree,bytes,max(required,capacity));
 }
 
 extern "C" void fact_tree_clear(address owner) on cpu {
     address records = unsafe_position<OrderedTree>(owner).records;
-    if (records != address()) { HeapFree(GetProcessHeap(),0,records); }
+    if (records != address()) { free_bytes(records); }
     unsafe_position<OrderedTree>(owner) = OrderedTree(address(),0u64,0u64,0u64);
 }
 
@@ -218,7 +207,7 @@ void ordered_tree_reset(address owner) on cpu {
 }
 
 OrderedTree clone_storage(OrderedTree tree,u64 stride) on cpu {
-    let records = allocate_tree_rows(tree.count * stride);
+    let records = alloc_bytes(tree.count * stride);
     return OrderedTree(records,tree.root,tree.count,tree.count);
 }
 
@@ -226,7 +215,7 @@ void ordered_tree_copy(address original,address output,u64 stride) on cpu {
     OrderedTree tree = unsafe_position<OrderedTree>(original);
     if (tree.count == 0u64) { return; }
     OrderedTree copy = clone_storage(tree,stride);
-    RtlMoveMemory(copy.records,tree.records,tree.count * stride);
+    copy_bytes(copy.records,tree.records,tree.count * stride);
     unsafe_position<OrderedTree>(output) = copy;
 }
 
@@ -277,7 +266,7 @@ u64 ordered_tree_erase_index(address owner,u64 stride,u64 erased) on cpu {
     u64 next = ordered_tree_neighbor(tree.records,tree.stride,current,false);
     OrderedNode value = unsafe_position<OrderedNode>(ordered_tree_row(tree.records,tree.stride,current));
     if (value.left != 0u64 && value.right != 0u64) {
-        RtlMoveMemory(offset(ordered_tree_row(tree.records,tree.stride,current),size_of<OrderedNode>()),
+        copy_bytes(offset(ordered_tree_row(tree.records,tree.stride,current),size_of<OrderedNode>()),
             offset(ordered_tree_row(tree.records,tree.stride,next),size_of<OrderedNode>()),tree.stride-size_of<OrderedNode>());
         u64 successor = next;
         next = current;
@@ -289,7 +278,7 @@ u64 ordered_tree_erase_index(address owner,u64 stride,u64 erased) on cpu {
     rebalance(tree,value.parent);
     if (current != count) {
         OrderedNode moved = unsafe_position<OrderedNode>(ordered_tree_row(tree.records,tree.stride,count));
-        RtlMoveMemory(ordered_tree_row(tree.records,tree.stride,current),ordered_tree_row(tree.records,tree.stride,count),tree.stride);
+        copy_bytes(ordered_tree_row(tree.records,tree.stride,current),ordered_tree_row(tree.records,tree.stride,count),tree.stride);
         replace_child(tree,moved.parent,count,current);
         set_parent(tree,moved.left,current);
         set_parent(tree,moved.right,current);
@@ -543,11 +532,9 @@ address hash_table_probe(HashTable table,u64 key) on cpu {
 void hash_table_grow(address owner,bool hashed) on cpu {
     HashTable table=unsafe_position<HashTable>(owner);
     u64 limit=9223372036854775807u64/size_of<HashSlot>();
-    if(table.capacity>limit/2u64){abort();return;}
+    if(table.capacity>limit/2u64){abort_memory();}
     u64 capacity=table.capacity==0u64 ? 16u64 : table.capacity*2u64;
-    handle heap=GetProcessHeap();
-    address entries=HeapAlloc(heap,8,capacity*size_of<HashSlot>());
-    if(entries==address()){abort();return;}
+    address entries=alloc_zeroed(capacity*size_of<HashSlot>());
     HashTable grown=HashTable(entries,table.count,capacity);
     u64 mask=capacity-1u64;
     u64 i=0u64;
@@ -564,7 +551,7 @@ void hash_table_grow(address owner,bool hashed) on cpu {
         }
         i+=1u64;
     }
-    if(table.entries!=address()){HeapFree(heap,0,table.entries);}
+    if(table.entries!=address()){free_bytes(table.entries);}
     unsafe_position<HashTable>(owner)=grown;
 }
 
@@ -589,6 +576,6 @@ u64 hash_table_bind(address owner,u64 key,u64 value) on cpu {
 
 void hash_table_drop(address owner) on cpu {
     address entries=unsafe_position<HashTable>(owner).entries;
-    if(entries!=address()){HeapFree(GetProcessHeap(),0,entries);}
+    if(entries!=address()){free_bytes(entries);}
     unsafe_position<HashTable>(owner)=HashTable(address(),0u64,0u64);
 }

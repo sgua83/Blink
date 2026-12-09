@@ -1,18 +1,21 @@
 module bootstrap.condition_required;
+import blink.windows.native_rows;
 import bootstrap.condition_required_facts;
 import bootstrap.condition_index;
-import bootstrap.numeric_bounds;
-import bootstrap.ordered_tree;
+import bootstrap.output_bindings;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
-struct RequiredQuery { RequiredWork work; RequiredRecords records; };
+struct RequiredQuery {
+    RequiredWork work;
+    RequiredRecords records;
+    EqualityMemberBuffer members;
+};
 
 RequiredWork required_work(address query) on cpu {
     return unsafe_position<RequiredQuery>(query).work;
+}
+
+address required_members(address query) on cpu {
+    return address_of(unsafe_position<RequiredQuery>(query).members);
 }
 
 NodeFields required_node(ConditionNodes nodes,usize index) on compute {
@@ -32,22 +35,21 @@ extern "C" address required_create(ConditionNodes nodes) on cpu {
     usize records_size=(nodes.count+1u64)*size_of<RequiredRecord>();
     // The reachable prefix and the deepest pending continuation each fit once.
     usize pending_size=2u64*nodes.count*size_of<usize>();
-    address query=HeapAlloc(GetProcessHeap(),8,size_of<RequiredQuery>()+slots_size+records_size+pending_size);
-    if(query==address()){abort();}
+    address query=alloc_zeroed(size_of<RequiredQuery>()+slots_size+records_size+pending_size);
     address slots=unsafe_address(address_bits(query)+size_of<RequiredQuery>());
     address first=unsafe_address(address_bits(slots)+slots_size);
     address pending=unsafe_address(address_bits(first)+records_size);
     address records=address_of(unsafe_position<RequiredQuery>(query).records);
-    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
-    unsafe_position<RequiredRecords>(records)=RequiredRecords(first,first,address(),RequiredValue(address(),address()),
-        PreparedConflicts(empty,empty,empty));
+    unsafe_position<RequiredRecords>(records).first=first;
+    unsafe_position<RequiredRecords>(records).next=first;
     unsafe_position<RequiredQuery>(query).work=RequiredWork(nodes,slots,pending,0u64,0u64,records);
     return query;
 }
 
 extern "C" void required_drop(address query) on cpu {
     clear_required_records(address_of(unsafe_position<RequiredQuery>(query).records));
-    HeapFree(GetProcessHeap(),0,query);
+    release_equality_members(unsafe_position<RequiredQuery>(query).members.records);
+    free_bytes(query);
 }
 
 usize register_user(RequiredWork work,usize length,usize id) on cpu {

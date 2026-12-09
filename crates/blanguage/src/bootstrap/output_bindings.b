@@ -1,4 +1,5 @@
 module bootstrap.output_bindings;
+import blink.windows.native_rows;
 import bootstrap.fact_key;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
@@ -212,6 +213,23 @@ extern "C" void extend_proof_origins(address roots,address rows) on cpu {
     fact_tree_clear(address_of(groups));
 }
 
+void copy_output_bindings_reuse(address original,address output) on cpu {
+    OrderedTree src = unsafe_position<OrderedTree>(original);
+    if (src.count == 0u64) {
+        ordered_tree_reset(output);
+        return;
+    }
+    OrderedTree dst = unsafe_position<OrderedTree>(output);
+    let stride = size_of<OutputBindingCell>();
+    if (dst.capacity < src.count) {
+        ordered_tree_resize(output, dst, stride, src.count);
+        dst = unsafe_position<OrderedTree>(output);
+    }
+    copy_bytes(dst.records, src.records, src.count * stride);
+    unsafe_position<OrderedTree>(output).root = src.root;
+    unsafe_position<OrderedTree>(output).count = src.count;
+}
+
 extern "C" void copy_output_bindings(address original,address output) on cpu {
     ordered_tree_copy(original,output,size_of<OutputBindingCell>());
 }
@@ -268,7 +286,6 @@ EqualityChanges add_equality_root(address roots,address key,EqualityChanges prio
     let order = order_identity(left.root, right.root);
     if (order == i32(0)) { return prior; }
     let child = order < i32(0) ? right : left;
-    // A write may move the root tree; keep the selected representative in a local slot.
     IdentityKey parent_key = make_key_identity(capture_key_identity(order < i32(0) ? left.root : right.root));
     let parent = unsafe_address(address_bits(address_of(parent_key)));
     if (child.present) { write_output_binding(roots, child.root, parent); }
@@ -288,8 +305,6 @@ extern "C" u32 extend_equality_roots(address roots,address facts) on cpu {
     if (changes.merged) { flatten_equality_roots(roots); }
     return changes.changed;
 }
-
-extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
 struct ComputedRoot { IndexDomainKey expression; IdentityKey result; };
 struct ComputedBinaryKey {
@@ -312,7 +327,7 @@ void remember_computed(address produced,address equalities,address domain,addres
     let found = ordered_tree_seek(produced, stride, domain, c_function(order_domain));
     if (found.entry == address()) {
         let entry = ordered_tree_insert_slot(produced, stride, found.parent, found.order);
-        RtlMoveMemory(entry, domain, size_of<IndexDomainKey>());
+        copy_bytes(entry, domain, size_of<IndexDomainKey>());
         unsafe_position<ComputedRoot>(entry).result = make_key_identity(capture_key_identity(result));
         return;
     }
@@ -382,14 +397,6 @@ u32 resolve_computed_roots(address roots,address sources,usize count) on cpu {
     return changed;
 }
 
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address records,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-
-
 bool is_computed_fact(FactView fact) on cpu {
     return fact.kind == FactKind::Index && unsafe_position<DomainKind>(fact.payload) == DomainKind::Computed;
 }
@@ -398,12 +405,8 @@ struct ComputedSources { address records; usize count; usize capacity; };
 
 void append_computed_source(inout ComputedSources sources,address fact) on cpu {
     if (sources.count == sources.capacity) {
-        let heap = GetProcessHeap();
         let capacity = sources.capacity == 0u64 ? 8u64 : sources.capacity * 2u64;
-        let bytes = capacity * size_of<address>();
-        let records = sources.count == 0u64 ? HeapAlloc(heap, 0, bytes) : HeapReAlloc(heap, 0, sources.records, bytes);
-        if (records == address()) { abort(); }
-        sources.records = records;
+        sources.records = realloc_bytes(sources.records, capacity * size_of<address>());
         sources.capacity = capacity;
     }
     unsafe_position<address>(computed_field(sources.records, sources.count * size_of<address>())) = fact;
@@ -424,11 +427,11 @@ extern "C" u32 close_computed_facts(address roots,address environment,address ad
     collect_computed_sources(sources, environment);
     if (additions != address()) { collect_computed_sources(sources, additions); }
     if (sources.count < 2u64) {
-        if (sources.records != address()) { HeapFree(GetProcessHeap(), 0, sources.records); }
+        if (sources.records != address()) { free_bytes(sources.records); }
         return 0;
     }
     let changed = resolve_computed_roots(roots, sources.records, sources.count);
-    HeapFree(GetProcessHeap(), 0, sources.records);
+    free_bytes(sources.records);
     return changed;
 }
 
@@ -447,6 +450,18 @@ bool adds_equality_roots(address original,address additions) on cpu {
             if (is_computed_fact(read_fact_fields(key))) { return true; }
         } else { return false; }
     }
+}
+
+extern "C" u32 additional_equality_roots_reuse(address environment,address original,address additions,address output) on cpu {
+    if (!adds_equality_roots(original, additions)) { return 0; }
+    copy_output_bindings_reuse(original, output);
+    u32 changed = extend_equality_roots(output, additions);
+    changed |= close_computed_facts(output, environment, additions);
+    if (changed == 0) {
+        ordered_tree_reset(output);
+        return 0;
+    }
+    return 1;
 }
 
 extern "C" u32 additional_equality_roots(address environment,address original,address additions,address output) on cpu {
@@ -510,12 +525,42 @@ void order_members(EqualityMembers members) on cpu {
     }
 }
 
+extern "C" EqualityMembers fill_equality_members(address roots,address buffer) on cpu {
+    OrderedTree tree = unsafe_position<OrderedTree>(roots);
+    let count = tree.count;
+    if (count == 0u64) {
+        unsafe_position<EqualityMemberBuffer>(buffer).count = 0u64;
+        return EqualityMembers(address(), 0u64);
+    }
+    EqualityMemberBuffer stored = unsafe_position<EqualityMemberBuffer>(buffer);
+    if (stored.capacity < count) {
+        let capacity = max(count, stored.capacity == 0u64 ? 16u64 : stored.capacity * 2u64);
+        let records = alloc_bytes(capacity * size_of<OutputBindingEntry>());
+        if (stored.records != address()) { free_bytes(stored.records); }
+        stored.records = records;
+        stored.capacity = capacity;
+        unsafe_position<EqualityMemberBuffer>(buffer).records = records;
+        unsafe_position<EqualityMemberBuffer>(buffer).capacity = capacity;
+    }
+    unsafe_position<EqualityMemberBuffer>(buffer).count = count;
+    let members = EqualityMembers(stored.records, count);
+    usize index = 0u64;
+    while (index < count) {
+        address cell = output_binding_cell(tree, index + 1u64);
+        let src = unsafe_address(address_bits(address_of(unsafe_position<OutputBindingCell>(cell).source)));
+        let dst = unsafe_address(address_bits(address_of(unsafe_position<OutputBindingCell>(cell).target)));
+        write_member(members, index, OutputBindingEntry(src, dst));
+        index += 1u64;
+    }
+    order_members(members);
+    return members;
+}
+
 extern "C" EqualityMembers build_equality_members(address roots) on cpu {
     OrderedTree tree = unsafe_position<OrderedTree>(roots);
     let count = tree.count;
     if (count == 0u64) { return EqualityMembers(address(), 0u64); }
-    let records = HeapAlloc(GetProcessHeap(), 0, count * size_of<OutputBindingEntry>());
-    if (records == address()) { abort(); }
+    let records = alloc_bytes(count * size_of<OutputBindingEntry>());
     let members = EqualityMembers(records, count);
     usize index = 0u64;
     while (index < count) {
@@ -530,7 +575,7 @@ extern "C" EqualityMembers build_equality_members(address roots) on cpu {
 }
 
 extern "C" void release_equality_members(address records) on cpu {
-    if (records != address()) { HeapFree(GetProcessHeap(), 0, records); }
+    if (records != address()) { free_bytes(records); }
 }
 
 usize first_equality_member(EqualityMembers members,address root) on cpu {
@@ -553,7 +598,7 @@ struct AliasProjection {
     address output;
 };
 
-void append_alias_fact(AliasProjection query,FactView original,address member) on cpu {
+void append_alias_fact_tree(AliasProjection query,FactView original,address member) on cpu {
     FactView fact = original;
     fact.first = member;
     FactKey key = FactKey(array<u64,18>(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64));
@@ -564,7 +609,18 @@ void append_alias_fact(AliasProjection query,FactView original,address member) o
     }
 }
 
-void project_alias_members(AliasProjection query,FactView fact,address root,address previous) on cpu {
+void append_alias_fact_slice(AliasProjection query,FactView original,address member) on cpu {
+    FactView fact = original;
+    fact.first = member;
+    FactKey key = FactKey(array<u64,18>(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64));
+    let slot = unsafe_address(address_bits(address_of(key)));
+    materialize_fact(fact, slot);
+    if (fact_tree_contains(query.environment, slot) == 0 && fact_tree_contains(query.facts, slot) == 0) {
+        fact_slice_push(query.output, slot);
+    }
+}
+
+void project_alias_members_tree(AliasProjection query,FactView fact,address root,address previous) on cpu {
     usize index = first_equality_member(query.members, root);
     while (index < query.members.count) {
         let entry = read_member(query.members, index);
@@ -575,7 +631,22 @@ void project_alias_members(AliasProjection query,FactView fact,address root,addr
             let old = find_output_binding(query.previous, entry.source);
             if (old != address() && order_identity(old, previous) == 0) { continue; }
         }
-        append_alias_fact(query, fact, entry.source);
+        append_alias_fact_tree(query, fact, entry.source);
+    }
+}
+
+void project_alias_members_slice(AliasProjection query,FactView fact,address root,address previous) on cpu {
+    usize index = first_equality_member(query.members, root);
+    while (index < query.members.count) {
+        let entry = read_member(query.members, index);
+        if (order_identity(entry.target, root) != 0) { break; }
+        index += 1u64;
+        if (order_identity(entry.source, fact.first) == 0) { continue; }
+        if (previous != address()) {
+            let old = find_output_binding(query.previous, entry.source);
+            if (old != address() && order_identity(old, previous) == 0) { continue; }
+        }
+        append_alias_fact_slice(query, fact, entry.source);
     }
 }
 
@@ -613,7 +684,7 @@ void mark_changed_runs(address previous,EqualityMembers members,address flags) o
     }
 }
 
-void project_alias_source(AliasProjection query,address source,address changed_flags) on cpu {
+void project_alias_source_tree(AliasProjection query,address source,address changed_flags) on cpu {
     let inherited = changed_flags != address();
     FactCursor cursor = fact_tree_kind_range(source, u32(FactKind::Index), u32(FactKind::Zero));
     while (true) {
@@ -632,7 +703,45 @@ void project_alias_source(AliasProjection query,address source,address changed_f
         }
         let previous = inherited ? find_output_binding(query.previous, fact.first) : address();
         if (previous != address() && order_identity(previous, fact.first) != 0) { continue; }
-        project_alias_members(query, fact, root, previous);
+        project_alias_members_tree(query, fact, root, previous);
+    }
+}
+
+void project_alias_source_slice(AliasProjection query,address source,address changed_flags) on cpu {
+    let inherited = changed_flags != address();
+    FactCursor cursor = fact_tree_kind_range(source, u32(FactKind::Index), u32(FactKind::Zero));
+    while (true) {
+        let key = fact_tree_next(source, address_of(cursor), 0);
+        if (key == address()) { break; }
+        let kind = unsafe_position<FactKind>(key);
+        if (kind == FactKind::Below) { continue; }
+        let fact = read_fact_fields(key);
+        let root = find_output_binding(query.roots, fact.first);
+        if (root == address()) { continue; }
+        if (inherited) {
+            usize first = first_equality_member(query.members, root);
+            if (first >= query.members.count || unsafe_position<u8>(unsafe_address(address_bits(changed_flags) + first)) == u8(0)) {
+                continue;
+            }
+        }
+        let previous = inherited ? find_output_binding(query.previous, fact.first) : address();
+        if (previous != address() && order_identity(previous, fact.first) != 0) { continue; }
+        project_alias_members_slice(query, fact, root, previous);
+    }
+}
+
+extern "C" void project_alias_facts_slice(address environment,address facts,address roots,EqualityMembers members,
+    address previous,address output_slice) on cpu {
+    if (members.count == 0u64) { return; }
+    let query = AliasProjection(environment, facts, roots, members, previous, output_slice);
+    if (unsafe_position<OrderedTree>(facts).count != 0u64) {
+        project_alias_source_slice(query, facts, address());
+    }
+    if (previous != address() && unsafe_position<OrderedTree>(environment).count != 0u64) {
+        address flags = alloc_bytes(members.count);
+        mark_changed_runs(previous, members, flags);
+        project_alias_source_slice(query, environment, flags);
+        free_bytes(flags);
     }
 }
 
@@ -641,13 +750,12 @@ extern "C" void project_alias_facts(address environment,address facts,address ro
     if (members.count == 0u64) { return; }
     let query = AliasProjection(environment, facts, roots, members, previous, output);
     if (unsafe_position<OrderedTree>(facts).count != 0u64) {
-        project_alias_source(query, facts, address());
+        project_alias_source_tree(query, facts, address());
     }
     if (previous != address() && unsafe_position<OrderedTree>(environment).count != 0u64) {
-        address flags = HeapAlloc(GetProcessHeap(), 0, members.count);
-        if (flags == address()) { abort(); }
+        address flags = alloc_bytes(members.count);
         mark_changed_runs(previous, members, flags);
-        project_alias_source(query, environment, flags);
-        HeapFree(GetProcessHeap(), 0, flags);
+        project_alias_source_tree(query, environment, flags);
+        free_bytes(flags);
     }
 }

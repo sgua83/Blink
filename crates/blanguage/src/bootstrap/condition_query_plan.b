@@ -1,4 +1,5 @@
 module bootstrap.condition_query_plan;
+import blink.windows.native_rows;
 import bootstrap.condition_index;
 import bootstrap.clause_storage;
 import bootstrap.fact_key;
@@ -30,10 +31,6 @@ const usize PATHS=6u64;
 
 struct QueryAtom { address fact; usize node; };
 struct QueryAtomRow { OrderedNode link; QueryAtom atom; };
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct QueryGate { u64 kind; usize first; usize second; usize node; };
 struct QueryGateTable { address entries; u64 count; u64 capacity; };
@@ -172,7 +169,7 @@ address query_atom_set(address plan,usize side) on cpu {
 
 void query_atoms(address plan,Span terms,usize side) on cpu {
     address atoms=query_atom_set(plan,side);
-    fact_tree_clear(atoms);
+    ordered_tree_reset(atoms);
     usize at=0u64;
     while(at<terms.count){
         usize id=word_at(terms,at);
@@ -248,9 +245,7 @@ void query_gate_place(address entries,u64 mask,QueryGate e) on cpu {
 void query_gate_grow(address table) on cpu {
     QueryGateTable old=unsafe_position<QueryGateTable>(table);
     u64 new_cap=old.capacity==0u64 ? 64u64 : old.capacity*2u64;
-    handle heap=GetProcessHeap();
-    address entries=HeapAlloc(heap,8,new_cap*size_of<QueryGate>());
-    if(entries==address()){abort();}
+    address entries=alloc_zeroed(new_cap*size_of<QueryGate>());
     u64 mask=new_cap-1u64;
     u64 i=0u64;
     while(i<old.capacity){
@@ -258,7 +253,7 @@ void query_gate_grow(address table) on cpu {
         if(e.kind!=0u64){query_gate_place(entries,mask,e);}
         i+=1u64;
     }
-    if(old.entries!=address()){HeapFree(heap,0,old.entries);}
+    if(old.entries!=address()){free_bytes(old.entries);}
     unsafe_position<QueryGateTable>(table).entries=entries;
     unsafe_position<QueryGateTable>(table).capacity=new_cap;
 }
@@ -621,9 +616,9 @@ PackedQuery query_pack(address plan,QueryRoots roots) on cpu {
         ? PackedQuery(right,left,shared) : PackedQuery(left,right,shared);
 }
 
-void query_drop(address plan) on cpu {
-    usize count=unsafe_position<QueryPlan>(plan).lists.length;
+void query_plan_drop(address plan) on cpu {
     usize i=0u64;
+    usize count=unsafe_position<QueryPlan>(plan).lists.length;
     while(i<count){
         traversal_stack_drop(unsafe_position<TraversalStack>(query_list_slot(plan,i)));
         i+=1u64;
@@ -632,10 +627,10 @@ void query_drop(address plan) on cpu {
     traversal_stack_drop(unsafe_position<QueryPlan>(plan).indices);
     traversal_stack_drop(unsafe_position<QueryPlan>(plan).pending);
     traversal_stack_drop(unsafe_position<QueryPlan>(plan).seen);
-    fact_tree_clear(query_atom_set(plan,LEFT_TERMS));
-    fact_tree_clear(query_atom_set(plan,RIGHT_TERMS));
+    fact_tree_clear(query_atom_set(plan,0u64));
+    fact_tree_clear(query_atom_set(plan,1u64));
     address gate_entries=unsafe_position<QueryPlan>(plan).gates.entries;
-    if(gate_entries!=address()){HeapFree(GetProcessHeap(),0,gate_entries);}
+    if(gate_entries!=address()){free_bytes(gate_entries);}
 }
 
 extern "C" EquivalenceQuery prepare_equivalence_query(inout OrderedTree nodes,usize first,usize second) on cpu {
@@ -646,12 +641,12 @@ extern "C" EquivalenceQuery prepare_equivalence_query(inout OrderedTree nodes,us
     address local=address_of(plan);
     QueryRoots roots=query_normalize(local,first,second,count);
     if(roots.directions==0){
-        query_drop(local);
+        query_plan_drop(local);
         return EquivalenceQuery(ConditionNodes(address(),0u64),0u64,0u64,NO_QUERY_NODE,0);
     }
     PackedQuery packed=query_pack(local,roots);
     OrderedTree stored=unsafe_position<OrderedTree>(query_nodes(local));
     ConditionNodes packed_nodes=ConditionNodes(stored.records,stored.count);
-    query_drop(local);
+    query_plan_drop(local);
     return EquivalenceQuery(packed_nodes,packed.first,packed.second,packed.shared,roots.directions);
 }

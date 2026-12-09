@@ -1,13 +1,8 @@
 module bootstrap.clause_storage;
+import blink.windows.native_rows;
 import bootstrap.ordered_tree;
 import bootstrap.fact_key;
 import bootstrap.numeric_bounds;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct ClauseHeader { u64 strong; u64 identities; };
 
@@ -44,8 +39,7 @@ SourceNode clause_source(address clause) on cpu {
 }
 
 address allocate_clause(StoredClauseKind kind,u32 truth,u64 bytes) on cpu {
-    address header = HeapAlloc(GetProcessHeap(),0,size_of<ClauseHeader>() + size_of<StoredClause>() + bytes);
-    if (header == address()) { abort(); }
+    address header = alloc_bytes(size_of<ClauseHeader>() + size_of<StoredClause>() + bytes);
     // The strong group holds one identity reference until its payload is destroyed.
     unsafe_position<ClauseHeader>(header) = ClauseHeader(1u64,1u64);
     address payload = unsafe_address(address_bits(header) + size_of<ClauseHeader>());
@@ -71,7 +65,7 @@ extern "C" address clause_pair(StoredClauseKind kind,u32 truth,address first,add
 
 void retain_count(address counter) on cpu {
     u64 previous = atomic_add(unsafe_position<atomic<u64>>(counter),1u64,relaxed);
-    if (previous > 9223372036854775807u64) { abort(); }
+    if (previous > 9223372036854775807u64) { abort_memory(); }
 }
 
 address strong_at(address payload) on cpu {
@@ -92,7 +86,7 @@ extern "C" void clause_retain_identity(address payload) on cpu {
 
 extern "C" void clause_release_identity(address payload) on cpu {
     if (atomic_sub(unsafe_position<atomic<u64>>(identities_at(payload)),1u64,acq_rel) == 1u64) {
-        HeapFree(GetProcessHeap(),0,header_at(payload));
+        free_bytes(header_at(payload));
     }
 }
 
@@ -106,11 +100,7 @@ void push_clause(inout PendingClauses pending,address payload) on cpu {
     if (payload == address()) { return; }
     if (pending.length == pending.capacity) {
         u64 next = pending.capacity == 0u64 ? 8u64 : pending.capacity * 2u64;
-        address records = pending.records == address()
-            ? HeapAlloc(GetProcessHeap(),0,next * size_of<address>())
-            : HeapReAlloc(GetProcessHeap(),0,pending.records,next * size_of<address>());
-        if (records == address()) { abort(); }
-        pending.records = records;
+        pending.records = realloc_bytes(pending.records,next * size_of<address>());
         pending.capacity = next;
     }
     unsafe_position<address>(pending_slot(pending.records,pending.length)) = payload;
@@ -165,7 +155,7 @@ extern "C" void clause_release(address payload) on cpu {
         }
         if (current == address()) { current = pop_clause(pending); }
     }
-    if (pending.records != address()) { HeapFree(GetProcessHeap(),0,pending.records); }
+    if (pending.records != address()) { free_bytes(pending.records); }
 }
 
 extern "C" address query_facts_read(address owner) on cpu {
@@ -443,9 +433,7 @@ u64 clause_pair_find(address table,u64 kind,u64 first,u64 second) on cpu {
 void clause_pair_grow(address table) on cpu {
     ClausePairTable old = unsafe_position<ClausePairTable>(table);
     u64 new_cap = old.capacity == 0u64 ? 64u64 : old.capacity * 2u64;
-    handle heap = GetProcessHeap();
-    address entries = HeapAlloc(heap, 8, new_cap * size_of<ClausePairEntry>());
-    if (entries == address()) { abort(); }
+    address entries = alloc_zeroed(new_cap * size_of<ClausePairEntry>());
     u64 mask = new_cap - 1u64;
     u64 idx = 0u64;
     while (idx < old.capacity) {
@@ -459,7 +447,7 @@ void clause_pair_grow(address table) on cpu {
         }
         idx += 1u64;
     }
-    if (old.entries != address()) { HeapFree(heap, 0, old.entries); }
+    if (old.entries != address()) { free_bytes(old.entries); }
     unsafe_position<ClausePairTable>(table).entries = entries;
     unsafe_position<ClausePairTable>(table).capacity = new_cap;
 }
@@ -496,11 +484,7 @@ u64 required_cache_alloc_root(address cache,address pointers,address source) on 
     OrderedTree state = unsafe_position<OrderedTree>(cache);
     if (state.count == state.capacity) {
         u64 new_cap = state.capacity == 0u64 ? 16u64 : state.capacity * 2u64;
-        handle heap = GetProcessHeap();
-        address grown = state.records == address()
-            ? HeapAlloc(heap, 0, new_cap * size_of<RequiredCacheRoot>())
-            : HeapReAlloc(heap, 0, state.records, new_cap * size_of<RequiredCacheRoot>());
-        if (grown == address()) { abort(); }
+        address grown = realloc_bytes(state.records, new_cap * size_of<RequiredCacheRoot>());
         state.records = grown;
         state.capacity = new_cap;
         unsafe_position<OrderedTree>(cache).records = grown;
@@ -524,17 +508,13 @@ address resolve_frame_slot(address frames,u64 index) on cpu {
 u64 required_cache_resolve_deep(address cache,address tables,address source,bool insert) on cpu {
     address pointers = address_of(unsafe_position<RequiredCacheTables>(tables).pointers);
     address pairs = address_of(unsafe_position<RequiredCacheTables>(tables).pairs);
-    handle heap = GetProcessHeap();
-    u64 cap = 32u64;
-    address stack = HeapAlloc(heap, 0, cap * size_of<ClauseResolveFrame>());
-    if (stack == address()) { abort(); }
+    TraversalStack stack = TraversalStack(address(), 0u64, 0u64);
     HashTable local_seen = HashTable(address(), 0u64, 0u64);
     address seen = address_of(local_seen);
-    unsafe_position<ClauseResolveFrame>(resolve_frame_slot(stack, 0u64)) = ClauseResolveFrame(source, 0u64, 0, 0);
-    u64 depth = 1u64;
+    unsafe_position<ClauseResolveFrame>(traversal_append(stack, size_of<ClauseResolveFrame>())) = ClauseResolveFrame(source, 0u64, 0, 0);
     u64 result = 0u64;
-    while (depth != 0u64) {
-        address top = resolve_frame_slot(stack, depth - 1u64);
+    while (stack.length != 0u64) {
+        address top = resolve_frame_slot(stack.records, stack.length - 1u64);
         ClauseResolveFrame f = unsafe_position<ClauseResolveFrame>(top);
         if (f.stage == 0) {
             u64 key = address_bits(f.node);
@@ -542,37 +522,25 @@ u64 required_cache_resolve_deep(address cache,address tables,address source,bool
             if (id == 0u64 && local_seen.capacity != 0u64) { id = hash_table_find(seen, key); }
             if (id != 0u64) {
                 result = id;
-                depth -= 1u64;
+                stack.length -= 1u64;
                 continue;
             }
             StoredClause hdr = clause_header(f.node);
             if (hdr.kind != StoredClauseKind::Both && hdr.kind != StoredClauseKind::Either) {
                 if (!insert) { result = 0u64; break; }
                 result = required_cache_alloc_root(cache, pointers, f.node);
-                depth -= 1u64;
+                stack.length -= 1u64;
                 continue;
             }
             unsafe_position<ClauseResolveFrame>(top).stage = 1;
             ClausePair children = clause_edges(f.node);
-            if (depth == cap) {
-                cap *= 2u64;
-                stack = HeapReAlloc(heap, 0, stack, cap * size_of<ClauseResolveFrame>());
-                if (stack == address()) { abort(); }
-            }
-            unsafe_position<ClauseResolveFrame>(resolve_frame_slot(stack, depth)) = ClauseResolveFrame(children.first, 0u64, 0, 0);
-            depth += 1u64;
+            unsafe_position<ClauseResolveFrame>(traversal_append(stack, size_of<ClauseResolveFrame>())) = ClauseResolveFrame(children.first, 0u64, 0, 0);
         } else if (f.stage == 1) {
             if (result == 0u64) { break; }
             unsafe_position<ClauseResolveFrame>(top).left_id = result;
             unsafe_position<ClauseResolveFrame>(top).stage = 2;
             ClausePair children = clause_edges(f.node);
-            if (depth == cap) {
-                cap *= 2u64;
-                stack = HeapReAlloc(heap, 0, stack, cap * size_of<ClauseResolveFrame>());
-                if (stack == address()) { abort(); }
-            }
-            unsafe_position<ClauseResolveFrame>(resolve_frame_slot(stack, depth)) = ClauseResolveFrame(children.second, 0u64, 0, 0);
-            depth += 1u64;
+            unsafe_position<ClauseResolveFrame>(traversal_append(stack, size_of<ClauseResolveFrame>())) = ClauseResolveFrame(children.second, 0u64, 0, 0);
         } else {
             if (result == 0u64) { break; }
             u64 id_a = f.left_id;
@@ -604,11 +572,11 @@ u64 required_cache_resolve_deep(address cache,address tables,address source,bool
                 hash_table_bind(seen, address_bits(f.node), resolved);
             }
             result = resolved;
-            depth -= 1u64;
+            stack.length -= 1u64;
         }
     }
     hash_table_drop(seen);
-    HeapFree(heap, 0, stack);
+    traversal_stack_drop(stack);
     return result;
 }
 
@@ -616,8 +584,7 @@ address required_cache_root(address cache,address source,bool insert) on cpu {
     OrderedTree state = unsafe_position<OrderedTree>(cache);
     if (state.root == 0u64) {
         if (!insert) { return address(); }
-        address t = HeapAlloc(GetProcessHeap(), 8, size_of<RequiredCacheTables>());
-        if (t == address()) { abort(); }
+        address t = alloc_zeroed(size_of<RequiredCacheTables>());
         state.root = address_bits(t);
         unsafe_position<OrderedTree>(cache).root = state.root;
     }
@@ -743,8 +710,7 @@ extern "C" void required_cache_clear(address cache) on cpu {
         clause_release_identity(unsafe_position<RequiredCacheRoot>(root).source);
         idx += 1u64;
     }
-    handle heap = GetProcessHeap();
-    if (state.records != address()) { HeapFree(heap, 0, state.records); }
+    if (state.records != address()) { free_bytes(state.records); }
     if (state.root != 0u64) {
         address tables = unsafe_address(state.root);
         TraversalStack aliases = unsafe_position<RequiredCacheTables>(tables).aliases;
@@ -756,8 +722,8 @@ extern "C" void required_cache_clear(address cache) on cpu {
         traversal_stack_drop(unsafe_position<RequiredCacheTables>(tables).aliases);
         hash_table_drop(address_of(unsafe_position<RequiredCacheTables>(tables).pointers));
         address pair_entries = unsafe_position<RequiredCacheTables>(tables).pairs.entries;
-        if (pair_entries != address()) { HeapFree(heap, 0, pair_entries); }
-        HeapFree(heap, 0, tables);
+        if (pair_entries != address()) { free_bytes(pair_entries); }
+        free_bytes(tables);
     }
     unsafe_position<OrderedTree>(cache) = OrderedTree(address(), 0u64, 0u64, 0u64);
 }
@@ -883,13 +849,9 @@ address stack_slot(address records,u64 index,u64 stride) on cpu {
 extern "C" void grow_traversal_stack(inout TraversalStack stack,u64 stride) on cpu
     requires nonzero(stride) {
     u64 limit=9223372036854775807u64/stride;
-    if(stack.length==limit){abort();}
-    u64 capacity=stack.capacity==0u64?4u64:stack.length+min(stack.length,limit-stack.length);
-    address records=stack.capacity==0u64
-        ? HeapAlloc(GetProcessHeap(),0,capacity*stride)
-        : HeapReAlloc(GetProcessHeap(),0,stack.records,capacity*stride);
-    if(records==address()){abort();}
-    stack.records=records;
+    if(stack.length==limit){abort_memory();}
+    u64 capacity=stack.capacity==0u64?8u64:stack.length+min(stack.length,limit-stack.length);
+    stack.records=realloc_bytes(stack.records,capacity*stride);
     stack.capacity=capacity;
 }
 
@@ -957,7 +919,7 @@ address traversal_pop(inout TraversalStack stack,u64 stride) on cpu {
 
 extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu {
     address records=stack.records;
-    if(records!=address()){HeapFree(GetProcessHeap(),0,records);}
+    if(records!=address()){free_bytes(records);}
 }
 
 address condition_slot_at(address owner,usize index) on cpu {

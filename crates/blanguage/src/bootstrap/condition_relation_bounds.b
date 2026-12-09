@@ -1,4 +1,5 @@
 module bootstrap.condition_relation_bounds;
+import blink.windows.native_rows;
 import codec.builtin_type;
 import bootstrap.fact_key;
 import bootstrap.integer_ranges;
@@ -7,19 +8,20 @@ import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
 void emit_relation_bound(address output,address id,address scalar,u64 value,u32 minimum) on cpu {
- let key=fact_tree_prepare_key(output);
- materialize_fact(fact_bound(id,scalar,value,minimum),key);
- fact_tree_insert(output,key);
+    FactKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    materialize_fact(fact_bound(id,scalar,value,minimum),raw);
+    fact_slice_push(output,raw);
 }
 
 u32 relation_retain(RelationBoundStore store,address output,address id,address scalar,
- IntegerWide lower,IntegerWide upper,InternalScalar info) on cpu {
- address key=relation_root(store,id);
- RelationRange before=relation_bounds(store,key,scalar,info);
- if(range_less(before.upper,lower)||range_less(upper,before.lower)||range_less(upper,lower)){return 0;}
- if(range_less(before.lower,lower)){emit_relation_bound(output,key,scalar,(lower.low&info.mask)^info.bias,1);}
- if(range_less(upper,before.upper)){emit_relation_bound(output,key,scalar,(upper.low&info.mask)^info.bias,0);}
- return 1;
+    IntegerWide lower,IntegerWide upper,InternalScalar info) on cpu {
+    address key=relation_root(store,id);
+    RelationRange before=relation_bounds(store,key,scalar,info);
+    if(range_less(before.upper,lower)||range_less(upper,before.lower)||range_less(upper,lower)){return 0;}
+    if(range_less(before.lower,lower)){emit_relation_bound(output,key,scalar,(lower.low&info.mask)^info.bias,1);}
+    if(range_less(upper,before.upper)){emit_relation_bound(output,key,scalar,(upper.low&info.mask)^info.bias,0);}
+    return 1;
 }
 
 u32 apply_relation_limit(RelationBoundStore store,address output,address id,address scalar,
@@ -46,10 +48,6 @@ u32 relation_at_most_zero(RelationBoundStore store,address output,RelationAffine
     let limits=relation_scalar_bounds(info);
     let limit=integer_affine_limit(value.scale,value.offset,IntegerWideRange(limits.lower,limits.upper));
     return apply_relation_limit(store,output,source,scalar,info,limit);
-}
-
-extern "C" u32 keep_inferred_relation(address facts,address key) on cpu {
- return u32(fact_tree_contains(facts,key)==0);
 }
 
 u32 infer_order_relation(RelationOperandInput input,address output,FactView fact) on cpu {
@@ -93,6 +91,24 @@ u32 infer_index_relation(RelationOperandInput input,address output,FactView fact
     return relation_retain(input.bounds,output,id,expression.scalar,range.lower,range.upper,info);
 }
 
+void filter_novel_relation_facts(address facts,address output_slice) on cpu {
+    FactSlice slice = unsafe_position<FactSlice>(output_slice);
+    let stride = size_of<FactKey>();
+    u64 write = 0u64;
+    u64 read = 0u64;
+    while (read < slice.count) {
+        address cur = unsafe_address(address_bits(slice.keys) + read * stride);
+        if (fact_tree_contains(facts,cur) == 0) {
+            if (write != read) {
+                copy_bytes(unsafe_address(address_bits(slice.keys) + write * stride),cur,stride);
+            }
+            write += 1u64;
+        }
+        read += 1u64;
+    }
+    unsafe_position<FactSlice>(output_slice).count = write;
+}
+
 u32 infer_relation_facts(RelationOperandInput input,address output) on cpu {
     u8 selection_scalar=u8(u32(BuiltinScalar::U32));
     FactCursor index=fact_tree_kind_range(input.facts,u32(FactKind::Index),u32(FactKind::Index));
@@ -107,23 +123,36 @@ u32 infer_relation_facts(RelationOperandInput input,address output) on cpu {
         if (key==address()) { break; }
         if (infer_order_relation(input,output,inspect_fact(key))==0) { return 0; }
     }
-    fact_tree_retain(output,input.facts,c_function(keep_inferred_relation));
+    fact_slice_sort_unique(output);
+    filter_novel_relation_facts(input.facts,output);
     return 1;
 }
 
+u32 relation_facts_in(address roots,address facts,address bounds,address memo_owner,address output_slice) on cpu {
+    ordered_tree_reset(bounds);
+    ordered_tree_reset(memo_owner);
+    unsafe_position<FactSlice>(output_slice).count = 0u64;
+    numeric_bounds(facts,roots,bounds);
+    return infer_relation_facts(RelationOperandInput(facts,RelationBoundStore(bounds,roots),memo_owner),output_slice);
+}
+
 RelationFactsResult relation_facts(address roots,address facts) on cpu {
- OrderedTree output=OrderedTree(address(),0u64,0u64,0u64);
- OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
- OrderedTree memo=OrderedTree(address(),0u64,0u64,0u64);
- let bounds=address_of(limits);
- let memo_owner=address_of(memo);
- numeric_bounds(facts,roots,bounds);
- let possible=infer_relation_facts(RelationOperandInput(facts,RelationBoundStore(bounds,roots),memo_owner),address_of(output));
- fact_tree_clear(memo_owner);
- fact_tree_clear(bounds);
- if(possible==0){
-  fact_tree_clear(address_of(output));
-  return RelationFactsResult::Impossible();
- }
- return RelationFactsResult::Facts(output);
+    OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
+    OrderedTree memo=OrderedTree(address(),0u64,0u64,0u64);
+    FactSlice slice=FactSlice(address(),0u64,0u64);
+    let bounds=address_of(limits);
+    let memo_owner=address_of(memo);
+    let output_slice=address_of(slice);
+    let possible = relation_facts_in(roots,facts,bounds,memo_owner,output_slice);
+    OrderedTree output = OrderedTree(address(),0u64,0u64,0u64);
+    if (possible != 0) {
+        fact_tree_from_sorted_slice(output_slice,address_of(output));
+    }
+    fact_slice_clear(output_slice);
+    fact_tree_clear(memo_owner);
+    fact_tree_clear(bounds);
+    if (possible == 0) {
+        return RelationFactsResult::Impossible();
+    }
+    return RelationFactsResult::Facts(output);
 }

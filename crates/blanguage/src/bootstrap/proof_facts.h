@@ -2,6 +2,7 @@ module bootstrap.proof_facts;
 import bootstrap.ordered_tree;
 
 struct FactBound { address key; u32 exclusive; };
+struct FactSlice { address keys; u64 count; u64 capacity; };
 
 extern "C" void fact_tree_copy(address original, address output) on cpu;
 address fact_tree_prepare_key(address owner) on cpu;
@@ -40,6 +41,12 @@ extern "C" u64 fact_tree_union_count(address left,address right) on cpu;
 extern "C" void fact_tree_reserve(address owner,u64 count) on cpu;
 extern "C" void fact_tree_extend_ordered(address output,address source,u64 count) on cpu;
 extern "C" u32 fact_tree_relation(address left, address right, u32 subset) on cpu;
+
+extern "C" void fact_slice_push(address owner,address key) on cpu;
+extern "C" void fact_slice_sort_unique(address owner) on cpu;
+extern "C" void fact_slice_clear(address owner) on cpu;
+extern "C" void fact_tree_from_sorted_slice(address slice_owner,address output) on cpu;
+extern "C" void fact_tree_merge_sorted_slice(address owner,address incoming_owner) on cpu;
 
 extern "C" void domain_tree_copy(address original,address output) on cpu;
 extern "C" address domain_tree_key_slot(address owner) on cpu;

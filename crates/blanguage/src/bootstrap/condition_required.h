@@ -26,6 +26,7 @@ extern "C" void required_drop(address query) on cpu;
 extern "C" void required_prepare(address query,usize root) on cpu;
 RequiredWork required_work(address query) on cpu;
 RequiredWork required_start(address query) on cpu;
+address required_members(address query) on cpu;
 NodeFields required_node(ConditionNodes nodes,usize index) on compute;
 address required_slot(address slots,usize index) on compute;
 address required_pending(address pending,usize index) on compute;

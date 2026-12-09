@@ -9,7 +9,12 @@
       "kind": "module-library",
       "target": "windows-x64",
       "path": "Binaries/windows-x64/BMap.lib",
-      "requires": [],
+      "requires": [
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        }
+      ],
       "inputs": [
         {
           "source": "blink/map.b",

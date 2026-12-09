@@ -1,4 +1,5 @@
 module bootstrap.condition_required_evaluate;
+import blink.windows.native_rows;
 import bootstrap.condition_topology;
 import bootstrap.clause_storage;
 import bootstrap.proof_facts;
@@ -10,11 +11,6 @@ import bootstrap.condition_required;
 import bootstrap.condition_required_facts;
 import bootstrap.condition_required_step;
 import bootstrap.condition_index;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct DeviceClause { CanonicalGraph graph; address query; address environment; address roots; };
 
@@ -33,10 +29,10 @@ address open_required_clause(address graph,address source) on cpu {
 
 extern "C" address open_required_device_clause(address source,address environment,address output,address roots) on cpu {
     if (!prepare_required_environment(environment,roots)) { return address(); }
-    let owner=HeapAlloc(GetProcessHeap(),8,size_of<DeviceClause>());
-    if (owner==address()) { abort(); }
+    let owner=alloc_zeroed(size_of<DeviceClause>());
     let graph=address_of(unsafe_position<DeviceClause>(owner).graph);
-    unsafe_position<DeviceClause>(owner).query=open_required_clause(graph,source);
+    let query=open_required_clause(graph,source);
+    unsafe_position<DeviceClause>(owner).query=query;
     start_required_closure(environment,output,roots);
     unsafe_position<DeviceClause>(owner).environment=output;
     unsafe_position<DeviceClause>(owner).roots=roots;
@@ -53,13 +49,12 @@ extern "C" bool required_device_clause_round(address owner,address output) on cp
 }
 
 RequiredClosureResult finish_required_query_round(address query,address environment,address roots,RequiredDeviceOutcome outcome,address facts) on cpu {
+    let records=required_work(query).records;
     if (outcome==RequiredDeviceOutcome::Host) {
-        let members=build_equality_members(roots);
+        let members=fill_equality_members(roots,required_members(query));
         let evaluation=required_evaluate(query,RequiredInput(environment,roots,members));
-        release_equality_members(members.records);
         return finish_required_round(environment,roots,evaluation);
     }
-    let records=required_work(query).records;
     RequiredValue value=RequiredValue(address(),address());
     if (outcome==RequiredDeviceOutcome::Facts) {
         value=create_required_value(records);
@@ -78,7 +73,7 @@ extern "C" RequiredClosureResult advance_required_device_clause(address owner,Re
 extern "C" void close_required_device_clause(address owner) on cpu {
     required_drop(unsafe_position<DeviceClause>(owner).query);
     condition_graph_drop(address_of(unsafe_position<DeviceClause>(owner).graph));
-    HeapFree(GetProcessHeap(),0,owner);
+    free_bytes(owner);
 }
 
 RequiredAnswer required_fact_closure(address query,address input,address output,address roots) on cpu {

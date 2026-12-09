@@ -158,6 +158,7 @@
           "BIR",
           "BLinkImage",
           "BMap",
+          "BMemory",
           "BNames",
           "BNativeDebug",
           "BObject",

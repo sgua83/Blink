@@ -39,7 +39,7 @@ s	s	asset_format	codec/asset_format.b	asset_file;shared_type_layout
 s	l	cpu_collective	blink/windows/cpu_collective.b	builtin_type	
 s	l	unicode_scalar	blink/unicode_scalar.b		
 s	s	names	bootstrap/names.b		sort_rows<u64>;sort_rows<u32>;sort_rows<array<u64,3>>;sort_rows<array<u64,4>>;sort_rows<array<u64,5>>;sort_rows<address>;sort_rows<array<u32,7>>;sort_rows<array<f64,6>>
-s	s	ordered_tree	bootstrap/ordered_tree.b		
+s	s	ordered_tree	bootstrap/ordered_tree.b	native_rows	
 s	s	host_file	bootstrap/host_file.b	path_core	
 s	s	host_sdk	bootstrap/host_sdk.b	host_file;path_core	
 s	s	plugin_json	bootstrap/plugin_json.b	unicode_scalar	equal_ascii<2>;equal_ascii<3>;equal_ascii<4>;equal_ascii<5>;equal_ascii<6>;equal_ascii<7>;equal_ascii<8>;equal_ascii<9>;equal_ascii<11>;equal_ascii<12>;equal_ascii<14>;equal_ascii<18>;equal_ascii<23>;equal_ascii<25>
@@ -80,11 +80,11 @@ l	s	proof_ranges	bootstrap/proof_ranges.b	scalar_ranges;proof_columns;proof_rang
 l	s	float_ranges	bootstrap/float_ranges.b	scalar_values;scalar_ranges;builtin_type;fact_key	
 l	s	native_model	bootstrap/native_model.b	contract_codec;element_proofs	
 l	s	fact_key	bootstrap/fact_key.b	builtin_type;scalar_values	order_fact<0>;order_fact<1>
-l	s	proof_facts	bootstrap/proof_facts.b	ordered_tree;fact_key	
+l	s	proof_facts	bootstrap/proof_facts.b	native_rows;ordered_tree;fact_key	
 l	s	proof_origins	bootstrap/proof_origins.b	fact_key;ordered_tree	
-l	s	output_bindings	bootstrap/output_bindings.b	fact_key;proof_facts;proof_origins;ordered_tree	
+l	s	output_bindings	bootstrap/output_bindings.b	native_rows;fact_key;proof_facts;proof_origins;ordered_tree	
 l	s	condition_index	bootstrap/condition_index.b	proof_facts;clause_storage;fact_key;ordered_tree	
-l	s	clause_storage	bootstrap/clause_storage.b	proof_facts;fact_key;numeric_bounds;output_bindings;ordered_tree	
+l	s	clause_storage	bootstrap/clause_storage.b	native_rows;proof_facts;fact_key;numeric_bounds;output_bindings;ordered_tree	
 l	s	contract_codec	bootstrap/contract_codec.b	proof_origins;value_wire;fact_key;proof_facts;ordered_tree;proof_range_storage;clause_storage;condition_evaluation	
 l	s	condition_codec	bootstrap/condition_codec.b	value_wire;contract_codec;condition_index;clause_storage;proof_facts;ordered_tree	
 l	s	condition_order	bootstrap/condition_order.b	condition_index;condition_evaluation;contract_codec;clause_storage;fact_key;proof_facts;ordered_tree	
@@ -211,11 +211,11 @@ c	s	value_proof_capture	bootstrap/value_proof_capture.b	fact_key;ordered_tree;pr
 c	s	aggregate_positions	bootstrap/aggregate_positions.b	clause_storage;fact_key;proof_facts;ownership_position;builtin_type;ordered_tree	
 c	s	aggregate_proof	bootstrap/aggregate_proof.b	aggregate_positions;clause_storage;fact_key;proof_origins;ownership_position;ordered_tree	
 c	s	length_proof	bootstrap/length_proof.b	output_bindings;fact_key;proof_facts;scalar_fold;builtin_type;scalar_ranges;ordered_tree;proof_range_storage	
-c	s	condition_search	bootstrap/condition_search.b	condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
-c	s	condition_query_plan	bootstrap/condition_query_plan.b	condition_index;clause_storage;fact_key;names;ordered_tree;proof_facts	
-c	s	condition_topology	bootstrap/condition_topology.b	condition_search;condition_query_plan;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;names;scalar_fold;ordered_tree	
+c	s	condition_search	bootstrap/condition_search.b	native_rows;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
+c	s	condition_query_plan	bootstrap/condition_query_plan.b	native_rows;condition_index;clause_storage;fact_key;names;ordered_tree;proof_facts	
+c	s	condition_topology	bootstrap/condition_topology.b	native_rows;condition_search;condition_query_plan;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;names;scalar_fold;ordered_tree	
 c	s	condition_relation_expression	bootstrap/condition_relation_expression.b	proof_facts;fact_key;output_bindings;numeric_bounds;integer_ranges;scalar_ranges;builtin_type;ordered_tree;clause_storage	
-c	s	condition_relation_bounds	bootstrap/condition_relation_bounds.b	condition_relation_expression;builtin_type;fact_key;integer_ranges;numeric_bounds;ordered_tree;proof_facts	
+c	s	condition_relation_bounds	bootstrap/condition_relation_bounds.b	native_rows;condition_relation_expression;builtin_type;fact_key;integer_ranges;numeric_bounds;ordered_tree;proof_facts	
 c	s	condition_relation_source	bootstrap/condition_relation_source.b	condition_relation_expression;clause_storage;proof_facts;fact_key;numeric_bounds;integer_ranges;scalar_ranges;builtin_type;ordered_tree	
 c	s	device_graph_layout	bootstrap/device_graph_layout.b		
 c	s	device_batch	bootstrap/device_batch.b		
@@ -230,9 +230,9 @@ c	s	device_graph_results	bootstrap/device_graph_results.b	device_graph_members;d
 c	s	device_graph_rows	bootstrap/device_graph_rows.b	condition_index;device_condition_symbols;device_graph_members;ordered_tree;output_bindings	
 c	s	device_graph_source	bootstrap/device_graph_source.b	device_batch;device_graph_layout;device_graph_members;device_graph_rows	
 c	s	condition_required_facts	bootstrap/condition_required_facts.b	common_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree	
-c	s	condition_required	bootstrap/condition_required.b	condition_required_facts	
+c	s	condition_required	bootstrap/condition_required.b	native_rows;condition_required_facts;condition_index;output_bindings	
 c	s	condition_required_step	bootstrap/condition_required_step.b	clause_storage;condition_required;condition_required_facts;condition_index	
-c	s	condition_required_evaluate	bootstrap/condition_required_evaluate.b	condition_required;condition_required_facts;condition_required_step;condition_closure;condition_topology;clause_storage;proof_facts;ordered_tree;numeric_bounds;output_bindings;condition_index	
+c	s	condition_required_evaluate	bootstrap/condition_required_evaluate.b	native_rows;condition_required;condition_required_facts;condition_required_step;condition_closure;condition_topology;clause_storage;proof_facts;ordered_tree;numeric_bounds;output_bindings;condition_index	
 c	s	condition_closure	bootstrap/condition_closure.b	condition_required_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree;condition_relation_bounds	
 c	s	proof_projection	bootstrap/proof_projection.b	ordered_tree;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;proof_range_storage;proof_columns;proof_origins	
 c	s	proof_sources	bootstrap/proof_sources.b	proof_projection;proof_columns;value_proof_capture;fact_key;condition_slot_fields;clause_storage	

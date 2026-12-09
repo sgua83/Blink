@@ -319,26 +319,25 @@ void common_facts(CommonFactInputs input,address output) on cpu {
 }
 
 void append_common_facts(address output,address incoming) on cpu {
-    FactCursor cursor = fact_tree_cursor(incoming);
-    while (true) {
-        let key = fact_tree_next(incoming, address_of(cursor), 0);
-        if (key == address()) { break; }
-        fact_tree_insert(output, key);
-    }
+    let count = fact_tree_union_count(output, incoming);
+    fact_tree_extend_ordered(output, incoming, count);
 }
 
 struct PreparedCommonSide { FactSources facts; address roots; };
 
-PreparedCommonSide prepare_common_side(DisjunctionInput input,address facts,address new_roots,address projection) on cpu {
+PreparedCommonSide prepare_common_side(DisjunctionInput input,address facts,address new_roots,address projection,address members_buf,address projected_slot) on cpu {
+    ordered_tree_reset(projection);
     if (unsafe_position<OrderedTree>(facts).count == 0u64) {
         return PreparedCommonSide(FactSources(facts, projection), input.roots);
     }
-    let changed = additional_equality_roots(input.environment, input.roots, facts, new_roots) != 0;
+    let changed = additional_equality_roots_reuse(input.environment, input.roots, facts, new_roots) != 0;
     let roots = changed ? new_roots : input.roots;
-    let members = changed ? build_equality_members(roots) : input.members;
+    let members = changed ? fill_equality_members(roots, members_buf) : input.members;
     let previous = changed ? input.roots : address();
-    project_alias_facts(input.environment, facts, roots, members, previous, projection);
-    if (changed) { release_equality_members(members.records); }
+    unsafe_position<FactSlice>(projected_slot).count = 0u64;
+    project_alias_facts_slice(input.environment, facts, roots, members, previous, projected_slot);
+    fact_slice_sort_unique(projected_slot);
+    fact_tree_from_sorted_slice(projected_slot, projection);
     return PreparedCommonSide(FactSources(facts,projection),roots);
 }
 
@@ -383,9 +382,15 @@ extern "C" CommonResult fold_disjunction(DisjunctionInput input,address output) 
     OrderedTree right_roots = OrderedTree(address(), 0u64, 0u64, 0u64);
     OrderedTree left_projection = OrderedTree(address(), 0u64, 0u64, 0u64);
     OrderedTree right_projection = OrderedTree(address(), 0u64, 0u64, 0u64);
-    let left = prepare_common_side(input, input.left, address_of(left_roots), address_of(left_projection));
-    let right = prepare_common_side(input, input.right, address_of(right_roots), address_of(right_projection));
+    EqualityMemberBuffer members_buf = EqualityMemberBuffer(address(), 0u64, 0u64);
+    FactSlice scratch_slice = FactSlice(address(), 0u64, 0u64);
+    let members_slot = address_of(members_buf);
+    let slice_slot = address_of(scratch_slice);
+    let left = prepare_common_side(input, input.left, address_of(left_roots), address_of(left_projection), members_slot, slice_slot);
+    let right = prepare_common_side(input, input.right, address_of(right_roots), address_of(right_projection), members_slot, slice_slot);
     let result = fold_prepared_sides(input, left, right, output);
+    fact_slice_clear(slice_slot);
+    release_equality_members(unsafe_position<EqualityMemberBuffer>(members_slot).records);
     fact_tree_clear(address_of(left_projection));
     fact_tree_clear(address_of(right_projection));
     fact_tree_clear(address_of(left_roots));

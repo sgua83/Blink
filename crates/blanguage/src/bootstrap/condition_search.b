@@ -1,4 +1,5 @@
 module bootstrap.condition_search;
+import blink.windows.native_rows;
 import bootstrap.ordered_tree;
 
 const usize NO_QUERY_NODE=0xffffffffffffffffu64;
@@ -9,12 +10,6 @@ import bootstrap.numeric_bounds;
 import bootstrap.clause_storage;
 import bootstrap.fact_key;
 struct Span { address data; usize count; };
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
 address stack_slot(address records,u64 index,u64 stride) on cpu {
     return unsafe_address(address_bits(records)+index*stride);
@@ -47,9 +42,7 @@ address parent_address(address rows,usize index) on cpu {
 }
 
 address query_storage(u64 bytes) on cpu {
- address storage=HeapAlloc(GetProcessHeap(),8,bytes);
- if(storage==address()){abort();}
- return storage;
+ return alloc_zeroed(bytes);
 }
 
 void write_parent(Graph graph,usize child,usize parent) on cpu {
@@ -158,8 +151,8 @@ Graph connect_parents(ConditionNodes nodes) on cpu {
 }
 
 void drop_query_graph(Graph graph) on cpu {
- if(graph.parents!=address()){HeapFree(GetProcessHeap(),0,graph.parents);}
- HeapFree(GetProcessHeap(),0,graph.offsets);
+ free_bytes(graph.parents);
+ free_bytes(graph.offsets);
 }
 
 struct QueryAssignment { usize node; u32 truth; };
@@ -200,7 +193,7 @@ void query_add(inout QuerySearch search,address key) on cpu {
  bool aliases=query_changes_aliases(key);
  if(!aliases&&search.prepared&&prepared_insert_conflict_fact(address_of(search.conflicts),key)==0){return;}
  if(fact_tree_insert(address_of(search.facts),key)==0){return;}
- RtlMoveMemory(stack_append<FactKey>(search.additions),key,size_of<FactKey>());
+ copy_bytes(stack_append<FactKey>(search.additions),key,size_of<FactKey>());
  if(aliases){search.prepared=false;}
 }
 
@@ -349,7 +342,7 @@ extern "C" u32 search_numbered_conditions(ConditionNodes nodes,usize first,usize
     usize left=unsafe_position<usize>(parent_address(mapped,first));
     usize right=unsafe_position<usize>(parent_address(mapped,second));
     usize common=shared==NO_SHARED_CONDITION ? shared : unsafe_position<usize>(parent_address(mapped,shared));
-    HeapFree(GetProcessHeap(),0,mapped);
+    free_bytes(mapped);
     Graph graph=connect_parents(ConditionNodes(data.records,data.length));
     QuerySearch search=query_create();
     stack_push(search.pending,QueryAssignment(0u64,1));

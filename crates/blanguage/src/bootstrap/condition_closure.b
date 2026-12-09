@@ -8,48 +8,45 @@ import bootstrap.proof_facts;
 import bootstrap.ordered_tree;
 
 void append_required_facts(address environment,address source) on cpu {
-    FactCursor cursor=fact_tree_cursor(source);
-    let scan=address_of(cursor);
-    address key=fact_tree_next(source,scan,0);
-    while (key!=address()) {
-        fact_tree_insert(environment,key);
-        key=fact_tree_next(source,scan,0);
-    }
+    let count = fact_tree_union_count(environment, source);
+    fact_tree_extend_ordered(environment, source, count);
 }
 
 bool required_has_computed(address facts) on cpu {
-    FactCursor cursor = fact_tree_cursor(facts);
+    FactCursor cursor = fact_tree_kind_range(facts, u32(FactKind::Index), u32(FactKind::Index));
     while (true) {
         let fact = fact_tree_next(facts, address_of(cursor), 0);
         if (fact == address()) { return false; }
-        if (unsafe_position<FactKind>(fact) == FactKind::Index) {
-            let domain = read_fact_fields(fact).payload;
-            if (unsafe_position<DomainKind>(domain) == DomainKind::Computed) { return true; }
-        }
+        let domain = read_fact_fields(fact).payload;
+        if (unsafe_position<DomainKind>(domain) == DomainKind::Computed) { return true; }
     }
 }
 
 void project_required_facts(address environment,address roots,address source,address numeric) on cpu {
     if (unsafe_position<OrderedTree>(roots).count == 0u64) { return; }
-    let members=build_equality_members(roots);
-    OrderedTree projected = OrderedTree(address(), 0u64, 0u64, 0u64);
-    let projection=address_of(projected);
-    project_alias_facts(environment,source,roots,members,address(),projection);
-    if (source!=numeric) { project_alias_facts(environment,numeric,roots,members,address(),projection); }
+    let members = build_equality_members(roots);
+    FactSlice projected = FactSlice(address(), 0u64, 0u64);
+    let projection = address_of(projected);
+    project_alias_facts_slice(environment, source, roots, members, address(), projection);
+    if (numeric != address() && unsafe_position<OrderedTree>(numeric).count != 0u64) {
+        project_alias_facts_slice(environment, numeric, roots, members, address(), projection);
+    }
     release_equality_members(members.records);
-    append_required_facts(environment,projection);
-    fact_tree_clear(projection);
+    fact_slice_sort_unique(projection);
+    fact_tree_merge_sorted_slice(environment, projection);
+    fact_slice_clear(projection);
 }
 
 void start_required_closure(address input,address output,address roots) on cpu {
     fact_tree_copy(input,output);
-    project_required_facts(output,roots,output,output);
+    project_required_facts(output, roots, output, address());
 }
 
 RequiredClosureResult finish_required_round(address environment,address roots,RequiredEvaluation evaluation) on cpu {
     let value=evaluation.value;
     if (value.facts==address()) { return RequiredClosureResult::Impossible; }
 
+    let records = evaluation.records;
     let additions=value.facts;
     let added=unsafe_position<OrderedTree>(additions).count!=0u64;
     u32 changed=0;
@@ -69,30 +66,28 @@ RequiredClosureResult finish_required_round(address environment,address roots,Re
         if(close_roots){changed|=close_computed_facts(roots,environment,address());}
     }
 
-    let conflicts=address_of(unsafe_position<RequiredRecords>(evaluation.records).conflicts);
+    let conflicts=address_of(unsafe_position<RequiredRecords>(records).conflicts);
     RequiredClosureResult result=RequiredClosureResult::Impossible;
-    match (relation_facts(roots,environment)) {
+    match (relation_facts(roots, environment)) {
         RelationFactsResult::Impossible() {}
         RelationFactsResult::Facts(delta) {
-            OrderedTree numeric=delta;
-            let numeric_slot=address_of(numeric);
-            let numeric_added=numeric.count!=0u64;
-            if (numeric_added) {
-                append_required_facts(environment,numeric_slot);
-            }
-            if(!added&&!numeric_added){
-                result=RequiredClosureResult::Fixed;
-            }else if(conflict_with_roots_in(conflicts,environment,roots)==0){
-                if(changed!=0||transferred){
-                    project_required_facts(environment,roots,environment,environment);
-                }else{
-                    project_required_facts(environment,roots,additions,numeric_slot);
+            OrderedTree numeric = delta;
+            let numeric_owner = address_of(numeric);
+            let numeric_added = numeric.count != 0u64;
+            if (numeric_added) { append_required_facts(environment, numeric_owner); }
+            if (!added && !numeric_added) {
+                result = RequiredClosureResult::Fixed;
+            } else if (conflict_with_roots_in(conflicts, environment, roots) == 0) {
+                if (changed != 0 || transferred) {
+                    project_required_facts(environment, roots, environment, address());
+                } else {
+                    project_required_facts(environment, roots, additions, numeric_owner);
                 }
-                result=RequiredClosureResult::Continue;
+                result = RequiredClosureResult::Continue;
             }
-            fact_tree_clear(numeric_slot);
+            fact_tree_clear(numeric_owner);
         }
     }
-    release_required(evaluation.records,value);
+    release_required(records,value);
     return result;
 }
