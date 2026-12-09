@@ -5,40 +5,14 @@ import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-
-struct TraversalStack { address records; u64 length; u64 capacity; };
-
 struct PostorderFrame { address source; u32 expanded; };
 
-address stack_slot(address records,u64 index,u64 stride) on cpu {
-    return unsafe_address(address_bits(records)+index*stride);
-}
-
 void stack_push<T>(inout TraversalStack stack,T value) on cpu {
-    u64 stride=size_of<T>();
-    if(stack.length==stack.capacity){
-        u64 limit=9223372036854775807u64/stride;
-        if(stack.length==limit){abort();return;}
-        u64 capacity=stack.capacity==0u64?4u64:stack.length+min(stack.length,limit-stack.length);
-        address records=stack.capacity==0u64
-            ? HeapAlloc(GetProcessHeap(),0,capacity*stride)
-            : HeapReAlloc(GetProcessHeap(),0,stack.records,capacity*stride);
-        if(records==address()){abort();return;}
-        stack.records=records;
-        stack.capacity=capacity;
-    }
-    unsafe_position<T>(stack_slot(stack.records,stack.length,stride))=value;
-    stack.length+=1u64;
+    unsafe_position<T>(traversal_append(stack,size_of<T>()))=value;
 }
 
 T stack_pop<T>(inout TraversalStack stack) on cpu {
-    stack.length-=1u64;
-    return unsafe_position<T>(stack_slot(stack.records,stack.length,size_of<T>()));
+    return unsafe_position<T>(traversal_pop(stack,size_of<T>()));
 }
 
 address postorder_right(SourceNode node,bool visit_branch_case) on cpu {
@@ -65,11 +39,6 @@ address clause_postorder_step(inout TraversalStack stack,address table,bool visi
 
 u64 numbered_clause_key(address clause) on cpu {
     return address_bits(unsafe_position<address>(clause));
-}
-
-void traversal_stack_drop(inout TraversalStack stack) on cpu {
-    address records=stack.records;
-    if(records!=address()){HeapFree(GetProcessHeap(),0,records);}
 }
 
 struct EvaluationPlan {

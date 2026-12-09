@@ -33,7 +33,8 @@ extern "C" address open_required_device_clause(address source,address environmen
     let graph=address_of(unsafe_position<DeviceClause>(owner).graph);
     let query=open_required_clause(graph,source);
     unsafe_position<DeviceClause>(owner).query=query;
-    start_required_closure(environment,output,roots);
+    required_begin_closure(query);
+    start_required_closure(environment,output,roots,required_sync_members(query,roots));
     unsafe_position<DeviceClause>(owner).environment=output;
     unsafe_position<DeviceClause>(owner).roots=roots;
     return owner;
@@ -50,10 +51,15 @@ extern "C" bool required_device_clause_round(address owner,address output) on cp
 
 RequiredClosureResult finish_required_query_round(address query,address environment,address roots,RequiredDeviceOutcome outcome,address facts) on cpu {
     let records=required_work(query).records;
+    let members=required_sync_members(query,roots);
+    let conflicts=required_closure_conflicts(query);
+    let rel_dirty=required_relations_dirty(query);
+    let conf_valid=required_conflicts_valid(query);
     if (outcome==RequiredDeviceOutcome::Host) {
-        let members=fill_equality_members(roots,required_members(query));
         let evaluation=required_evaluate(query,RequiredInput(environment,roots,members));
-        return finish_required_round(environment,roots,evaluation);
+        let done=finish_required_round(environment,roots,evaluation,conflicts,members,rel_dirty,conf_valid);
+        required_apply_closure_state(query,done.roots_changed,done.relations_dirty,done.conflicts_valid);
+        return done.result;
     }
     RequiredValue value=RequiredValue(address(),address());
     if (outcome==RequiredDeviceOutcome::Facts) {
@@ -62,7 +68,9 @@ RequiredClosureResult finish_required_query_round(address query,address environm
         unsafe_position<OrderedTree>(value.facts)=unsafe_position<OrderedTree>(facts);
         unsafe_position<OrderedTree>(facts)=OrderedTree(address(),0u64,0u64,0u64);
     }
-    return finish_required_round(environment,roots,RequiredEvaluation(value,records));
+    let done=finish_required_round(environment,roots,RequiredEvaluation(value,records),conflicts,members,rel_dirty,conf_valid);
+    required_apply_closure_state(query,done.roots_changed,done.relations_dirty,done.conflicts_valid);
+    return done.result;
 }
 
 extern "C" RequiredClosureResult advance_required_device_clause(address owner,RequiredDeviceOutcome outcome,address facts) on cpu {
@@ -77,7 +85,8 @@ extern "C" void close_required_device_clause(address owner) on cpu {
 }
 
 RequiredAnswer required_fact_closure(address query,address input,address output,address roots) on cpu {
-    start_required_closure(input,output,roots);
+    required_begin_closure(query);
+    start_required_closure(input,output,roots,required_sync_members(query,roots));
     RequiredClosureResult result=RequiredClosureResult::Continue;
     while (result==RequiredClosureResult::Continue) {
         result=finish_required_query_round(query,output,roots,RequiredDeviceOutcome::Host,address());

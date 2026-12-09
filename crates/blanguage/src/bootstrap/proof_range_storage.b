@@ -1,12 +1,6 @@
 module bootstrap.proof_range_storage;
+import blink.windows.native_rows;
 import codec.scalar_ranges;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 
 address proof_range_address(address base, u64 bytes) on cpu {
     return unsafe_address(address_bits(base) + bytes);
@@ -49,15 +43,13 @@ extern "C" void proof_range_push(address storage, BitRange value) on cpu {
     address records = unsafe_address(current.payload.upper);
     if (count == 1u64) {
         capacity = 4u64;
-        records = HeapAlloc(GetProcessHeap(), 0, capacity * size_of<BitRange>());
-        if (records == address()) { abort(); return; }
+        records = alloc_bytes(capacity * size_of<BitRange>());
         unsafe_position<BitRange>(records) = current.payload;
     } else if (count == capacity) {
         u64 limit = 9223372036854775807u64 / size_of<BitRange>();
-        if (count == limit) { abort(); return; }
+        if (count == limit) { abort_memory(); }
         capacity = count + min(count, limit - count);
-        records = HeapReAlloc(GetProcessHeap(), 0, records, capacity * size_of<BitRange>());
-        if (records == address()) { abort(); return; }
+        records = realloc_bytes(records, capacity * size_of<BitRange>());
     }
     unsafe_position<BitRange>(proof_range_address(records, count * size_of<BitRange>())) = value;
     unsafe_position<ProofRangeStorage>(storage) = ProofRangeStorage(count + 1u64, BitRange(capacity, address_bits(records)));
@@ -73,7 +65,7 @@ extern "C" void proof_range_truncate(address storage, u64 count) on cpu {
     if (count <= 1u64 && current.count > 1u64) {
         address records = unsafe_address(current.payload.upper);
         current.payload = count == 1u64 ? unsafe_position<BitRange>(records) : BitRange(0u64, 0u64);
-        HeapFree(GetProcessHeap(), 0, records);
+        free_bytes(records);
     }
     current.count = count;
     unsafe_position<ProofRangeStorage>(storage) = current;
@@ -83,9 +75,8 @@ extern "C" void proof_range_clone(address storage, address output) on cpu {
     ProofRangeStorage current = unsafe_position<ProofRangeStorage>(storage);
     if (current.count > 1u64) {
         u64 bytes = current.count * size_of<BitRange>();
-        address copy = HeapAlloc(GetProcessHeap(), 0, bytes);
-        if (copy == address()) { abort(); return; }
-        RtlMoveMemory(copy, unsafe_address(current.payload.upper), bytes);
+        address copy = alloc_bytes(bytes);
+        copy_bytes(copy, unsafe_address(current.payload.upper), bytes);
         current.payload = BitRange(current.count, address_bits(copy));
     }
     unsafe_position<ProofRangeStorage>(output) = current;

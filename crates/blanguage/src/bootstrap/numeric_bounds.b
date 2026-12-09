@@ -25,12 +25,11 @@ address find_numeric_bound(address owner,FactView bound) on cpu {
 }
 
 extern "C" void numeric_bounds(address source,address roots,address output) on cpu {
-    FactCursor cursor=fact_tree_cursor(source);
+    FactCursor cursor=fact_tree_kind_range(source,u32(FactKind::Minimum),u32(FactKind::Maximum));
     while(true){
         address row=fact_tree_next(source,address_of(cursor),0);
         if(row==address()){return;}
         FactKind kind=unsafe_position<FactKind>(row);
-        if(kind!=FactKind::Minimum&&kind!=FactKind::Maximum){continue;}
         FactView bound=read_fact_fields(row);
         if(roots!=address()){
             address root=find_output_binding(roots,bound.first);
@@ -210,12 +209,44 @@ void prepare_conflict_roots(address roots,address facts) on cpu {
     close_computed_facts(roots,facts,address());
 }
 
+void alias_facts_append_tree(address aliases,address source,address roots) on cpu {
+    if(source==address()||unsafe_position<OrderedTree>(source).count==0u64){return;}
+    FactCursor cursor=fact_tree_cursor(source);
+    while(true){
+        address key=fact_tree_next(source,address_of(cursor),0);
+        if(key==address()){return;}
+        alias_facts_insert(aliases,key,roots,c_function(find_output_binding));
+    }
+}
+
 u32 conflict_with_roots_in(address owner,address facts,address roots) on cpu {
     if(unsafe_position<OrderedTree>(roots).count==0){return internal_conflict(facts,0);}
     let aliases=address_of(unsafe_position<PreparedConflicts>(owner).aliases);
     let changed=address_of(unsafe_position<PreparedConflicts>(owner).changed);
     alias_facts_build(aliases,changed,facts,roots,c_function(find_output_binding));
     return internal_conflict(aliases,1);
+}
+
+u32 conflict_delta_with_roots_in(address owner,address environment,address additions,address numeric,address roots) on cpu {
+    if(unsafe_position<OrderedTree>(roots).count==0){return internal_conflict(environment,0);}
+    let aliases=address_of(unsafe_position<PreparedConflicts>(owner).aliases);
+    alias_facts_append_tree(aliases,additions,roots);
+    alias_facts_append_tree(aliases,numeric,roots);
+    return internal_conflict(aliases,1);
+}
+
+void conflict_append_slice_in(address owner,address slice_owner,address roots) on cpu {
+    if(unsafe_position<OrderedTree>(roots).count==0){return;}
+    FactSlice slice=unsafe_position<FactSlice>(slice_owner);
+    if(slice.count==0u64){return;}
+    let aliases=address_of(unsafe_position<PreparedConflicts>(owner).aliases);
+    let stride=size_of<FactKey>();
+    u64 i=0u64;
+    while(i<slice.count){
+        alias_facts_insert(aliases,unsafe_address(address_bits(slice.keys)+i*stride),
+            roots,c_function(find_output_binding));
+        i+=1u64;
+    }
 }
 
 extern "C" u32 contradictory_with_roots(address facts,address roots) on cpu {

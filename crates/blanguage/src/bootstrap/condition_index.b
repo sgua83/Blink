@@ -1,13 +1,8 @@
 module bootstrap.condition_index;
+import blink.windows.native_rows;
 import bootstrap.clause_storage;
 import bootstrap.fact_key;
 import bootstrap.proof_facts;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 
 address graph_slot(address records,u64 stride,u64 index) on cpu {
     return unsafe_address(address_bits(records)+(index-1u64)*stride);
@@ -393,11 +388,9 @@ address decision_record_at(address records,usize zero_based) on cpu {
 
 extern "C" usize intern_contract_decision(address tree,ContractDecision value) on cpu {
     OrderedTree rows = unsafe_position<OrderedTree>(tree);
-    handle heap = GetProcessHeap();
     address hash_owner = rows.root == 0u64 ? address() : unsafe_address(rows.root);
     if (hash_owner == address()) {
-        hash_owner = HeapAlloc(heap, 8, size_of<HashTable>());
-        if (hash_owner == address()) { abort(); return 0u64; }
+        hash_owner = alloc_zeroed(size_of<HashTable>());
         unsafe_position<OrderedTree>(tree).root = address_bits(hash_owner);
     }
     HashTable table = unsafe_position<HashTable>(hash_owner);
@@ -413,22 +406,16 @@ extern "C" usize intern_contract_decision(address tree,ContractDecision value) o
         HashSlot slot = unsafe_position<HashSlot>(slot_addr);
         if (slot.value == 0u64) {
             let cells_bytes = value.count * size_of<ContractDecisionCell>();
-            address saved = HeapAlloc(heap, 0, size_of<OwnedContractDecision>() + cells_bytes);
-            if (saved == address()) { abort(); return 0u64; }
+            address saved = alloc_bytes(size_of<OwnedContractDecision>() + cells_bytes);
             address variable = address_of(unsafe_position<OwnedContractDecision>(saved).variable);
             address cells = unsafe_address(address_bits(saved) + size_of<OwnedContractDecision>());
-            RtlMoveMemory(variable, value.variable, size_of<ContractVariableKey>());
-            RtlMoveMemory(cells, value.cells, cells_bytes);
+            copy_bytes(variable, value.variable, size_of<ContractVariableKey>());
+            copy_bytes(cells, value.cells, cells_bytes);
             unsafe_position<OwnedContractDecision>(saved).decision = ContractDecision(variable, cells, value.count);
 
             if (rows.count == rows.capacity) {
                 u64 new_cap = rows.capacity == 0u64 ? 16u64 : rows.capacity * 2u64;
-                address grown = HeapAlloc(heap, 0, new_cap * size_of<address>());
-                if (grown == address()) { abort(); return 0u64; }
-                if (rows.records != address()) {
-                    RtlMoveMemory(grown, rows.records, rows.count * size_of<address>());
-                    HeapFree(heap, 0, rows.records);
-                }
+                address grown = realloc_bytes(rows.records, new_cap * size_of<address>());
                 rows.records = grown;
                 rows.capacity = new_cap;
                 unsafe_position<OrderedTree>(tree).records = grown;
@@ -458,17 +445,16 @@ extern "C" ContractDecision contract_decision_at(address tree,usize node) on cpu
 
 extern "C" void drop_contract_decisions(address tree) on cpu {
     let rows = unsafe_position<OrderedTree>(tree);
-    let heap = GetProcessHeap();
     usize index = 0u64;
     while (index < rows.count) {
-        HeapFree(heap, 0, decision_record_at(rows.records, index));
+        free_bytes(decision_record_at(rows.records, index));
         index += 1u64;
     }
-    if (rows.records != address()) { HeapFree(heap, 0, rows.records); }
+    free_bytes(rows.records);
     if (rows.root != 0u64) {
         address hash_owner = unsafe_address(rows.root);
         hash_table_drop(hash_owner);
-        HeapFree(heap, 0, hash_owner);
+        free_bytes(hash_owner);
     }
     unsafe_position<OrderedTree>(tree) = OrderedTree(address(), 0u64, 0u64, 0u64);
 }

@@ -2,20 +2,55 @@ module bootstrap.condition_required;
 import blink.windows.native_rows;
 import bootstrap.condition_required_facts;
 import bootstrap.condition_index;
+import bootstrap.numeric_bounds;
 import bootstrap.output_bindings;
 
 struct RequiredQuery {
     RequiredWork work;
     RequiredRecords records;
     EqualityMemberBuffer members;
+    PreparedConflicts closure_conflicts;
+    u32 members_valid;
+    u32 relations_dirty;
+    u32 conflicts_valid;
 };
 
 RequiredWork required_work(address query) on cpu {
     return unsafe_position<RequiredQuery>(query).work;
 }
 
-address required_members(address query) on cpu {
-    return address_of(unsafe_position<RequiredQuery>(query).members);
+void required_begin_closure(address query) on cpu {
+    unsafe_position<RequiredQuery>(query).members_valid=0;
+    unsafe_position<RequiredQuery>(query).relations_dirty=1;
+    unsafe_position<RequiredQuery>(query).conflicts_valid=0;
+}
+
+EqualityMembers required_sync_members(address query,address roots) on cpu {
+    if(unsafe_position<RequiredQuery>(query).members_valid!=0){
+        let buf=unsafe_position<RequiredQuery>(query).members;
+        return EqualityMembers(buf.records,buf.count);
+    }
+    let members=fill_equality_members(roots,address_of(unsafe_position<RequiredQuery>(query).members));
+    unsafe_position<RequiredQuery>(query).members_valid=1;
+    return members;
+}
+
+address required_closure_conflicts(address query) on cpu {
+    return address_of(unsafe_position<RequiredQuery>(query).closure_conflicts);
+}
+
+u32 required_relations_dirty(address query) on cpu {
+    return unsafe_position<RequiredQuery>(query).relations_dirty;
+}
+
+u32 required_conflicts_valid(address query) on cpu {
+    return unsafe_position<RequiredQuery>(query).conflicts_valid;
+}
+
+void required_apply_closure_state(address query,u32 roots_changed,u32 relations_dirty,u32 conflicts_valid) on cpu {
+    if(roots_changed!=0){unsafe_position<RequiredQuery>(query).members_valid=0;}
+    unsafe_position<RequiredQuery>(query).relations_dirty=relations_dirty;
+    unsafe_position<RequiredQuery>(query).conflicts_valid=conflicts_valid;
 }
 
 NodeFields required_node(ConditionNodes nodes,usize index) on compute {
@@ -48,6 +83,7 @@ extern "C" address required_create(ConditionNodes nodes) on cpu {
 
 extern "C" void required_drop(address query) on cpu {
     clear_required_records(address_of(unsafe_position<RequiredQuery>(query).records));
+    release_prepared_conflicts(address_of(unsafe_position<RequiredQuery>(query).closure_conflicts));
     release_equality_members(unsafe_position<RequiredQuery>(query).members.records);
     free_bytes(query);
 }

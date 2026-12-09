@@ -402,6 +402,33 @@ u32 query_both_subset_possible(address plan,Span left,Span right) on cpu {
 
 struct QueryRoots {usize first;usize second;usize shared;u32 directions;};
 
+u32 query_disjunction_absorbed(address plan,usize id,Span common) on cpu {
+    if(query_node(plan,id).kind!=NodeKind::Either){return 0;}
+    query_spine_terms(plan,id,NodeKind::Either,REQUIREMENTS);
+    Span disjuncts=query_list(plan,REQUIREMENTS);
+    usize i=0u64;
+    while(i<disjuncts.count){
+        if(query_contains(common,word_at(disjuncts,i))!=0){return 1;}
+        i+=1u64;
+    }
+    return 0;
+}
+
+void query_filter_absorbed(address plan,usize list,Span common) on cpu {
+    if(common.count==0u64){return;}
+    Span items=query_list(plan,list);
+    usize write=0u64;
+    usize read=0u64;
+    while(read<items.count){
+        usize id=word_at(items,read);
+        read+=1u64;
+        if(query_disjunction_absorbed(plan,id,common)!=0){continue;}
+        if(write!=read-1u64){set_word(items,write,id);}
+        write+=1u64;
+    }
+    unsafe_position<TraversalStack>(query_list_slot(plan,list)).length=write;
+}
+
 QueryRoots query_conjunctions(address plan, usize first, usize second) on cpu {
  query_spine_terms(plan,first,NodeKind::Both,LEFT_TERMS);
  query_spine_terms(plan,second,NodeKind::Both,RIGHT_TERMS);
@@ -427,14 +454,33 @@ QueryRoots query_conjunctions(address plan, usize first, usize second) on cpu {
    b+=1u64;
   }
  }
- let common=query_list(plan,COMMON);
- if(common.count==0u64){return QueryRoots(first,second,NO_QUERY_NODE,2);}
  while(a<left.count){query_list_push(plan,DELTA,word_at(left,a));a+=1u64;}
  while(b<right.count){query_list_push(plan,SUFFIX,word_at(right,b));b+=1u64;}
+ let common=query_list(plan,COMMON);
+ if(common.count!=0u64){
+  query_filter_absorbed(plan,DELTA,common);
+  query_filter_absorbed(plan,SUFFIX,common);
+ }
  let remaining_left=query_list(plan,DELTA);
  let remaining_right=query_list(plan,SUFFIX);
  if(remaining_left.count==0u64&&remaining_right.count==0u64){
   return QueryRoots(0u64,0u64,NO_QUERY_NODE,0);
+ }
+ u32 can_left=query_both_subset_possible(plan,left,right);
+ u32 can_right=query_both_subset_possible(plan,right,left);
+ bool left_sub=false;
+ bool right_sub=false;
+ if(can_left!=0||can_right!=0){
+  query_atoms(plan,left,LEFT_TERMS);
+  query_atoms(plan,right,RIGHT_TERMS);
+  left_sub=can_left!=0&&query_atoms_subset(plan,LEFT_TERMS,RIGHT_TERMS)!=0;
+  right_sub=can_right!=0&&query_atoms_subset(plan,RIGHT_TERMS,LEFT_TERMS)!=0;
+  if(left_sub&&right_sub){return QueryRoots(0u64,0u64,NO_QUERY_NODE,0);}
+ }
+ if(common.count==0u64){
+  if(left_sub){return QueryRoots(first,second,NO_QUERY_NODE,1);}
+  if(right_sub){return QueryRoots(second,first,NO_QUERY_NODE,1);}
+  return QueryRoots(first,second,NO_QUERY_NODE,2);
  }
  let context=query_join_terms(plan,NodeKind::Both,common);
  if(remaining_left.count==0u64){
@@ -443,8 +489,11 @@ QueryRoots query_conjunctions(address plan, usize first, usize second) on cpu {
  if(remaining_right.count==0u64){
   return QueryRoots(context,query_join_terms(plan,NodeKind::Both,remaining_left),NO_QUERY_NODE,1);
  }
- return QueryRoots(query_join_terms(plan,NodeKind::Both,remaining_left),
-  query_join_terms(plan,NodeKind::Both,remaining_right),context,2);
+ let rem_l=query_join_terms(plan,NodeKind::Both,remaining_left);
+ let rem_r=query_join_terms(plan,NodeKind::Both,remaining_right);
+ if(left_sub){return QueryRoots(rem_l,rem_r,context,1);}
+ if(right_sub){return QueryRoots(rem_r,rem_l,context,1);}
+ return QueryRoots(rem_l,rem_r,context,2);
 }
 
 QueryRoots query_comparison(address plan,usize first,usize second) on cpu {

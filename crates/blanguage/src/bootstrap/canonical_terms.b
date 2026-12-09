@@ -1,4 +1,5 @@
 module bootstrap.canonical_terms;
+import blink.windows.native_rows;
 import bootstrap.clause_storage;
 import bootstrap.condition_index;
 import bootstrap.fact_key;
@@ -6,12 +7,6 @@ import bootstrap.numeric_bounds;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import codec.builtin_type;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 size) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address records,u64 size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct Term {
     OrderedNode links;
@@ -207,11 +202,7 @@ address opposite_at(address records,usize index) on cpu {
 
 void reserve_opposites(inout OppositeBuffer buffer,usize count) on cpu {
     if(count<=buffer.capacity) { return; }
-    let bytes=count*size_of<OppositeKey>();
-    let heap=GetProcessHeap();
-    let records=buffer.records==address() ? HeapAlloc(heap,0,bytes) : HeapReAlloc(heap,0,buffer.records,bytes);
-    if(records==address()) { abort(); }
-    buffer.records=records;
+    buffer.records=realloc_bytes(buffer.records,count*size_of<OppositeKey>());
     buffer.capacity=count;
 }
 
@@ -273,7 +264,7 @@ void consensus_round(address terms,address additions) on cpu {
             }
         }
     }
-    if(buffer.records!=address()) { HeapFree(GetProcessHeap(),0,buffer.records); }
+    free_bytes(buffer.records);
 }
 
 void close_terms(address terms) on cpu {
@@ -331,8 +322,7 @@ extern "C" address canonical_clause(address root) on cpu {
     traversal_stack_drop(stack);
     let root_index=condition_node_index(owner,address_bits(unsafe_position<address>(root)));
     let count=graph.nodes.count;
-    let records=HeapAlloc(GetProcessHeap(),8,count*size_of<CanonicalRow>());
-    if(records==address()) { abort(); }
+    let records=alloc_zeroed(count*size_of<CanonicalRow>());
 
     usize index=0u64;
     while(index<count) {
@@ -365,7 +355,7 @@ extern "C" address canonical_clause(address root) on cpu {
     let root_terms=row_terms(evaluation_row(records,root_index));
     close_terms(root_terms);
     let result=fold_terms(root_terms);
-    HeapFree(GetProcessHeap(),0,records);
+    free_bytes(records);
     condition_graph_drop(owner);
     return result;
 }

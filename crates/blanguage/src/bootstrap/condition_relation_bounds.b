@@ -137,6 +137,11 @@ u32 relation_facts_in(address roots,address facts,address bounds,address memo_ow
 }
 
 RelationFactsResult relation_facts(address roots,address facts) on cpu {
+    let has_index=fact_tree_kind_range(facts,u32(FactKind::Index),u32(FactKind::Index)).front!=0u64;
+    let has_below=fact_tree_kind_range(facts,u32(FactKind::Below),u32(FactKind::Below)).front!=0u64;
+    if(!has_index&&!has_below){
+        return RelationFactsResult::Facts(OrderedTree(address(),0u64,0u64,0u64));
+    }
     OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
     OrderedTree memo=OrderedTree(address(),0u64,0u64,0u64);
     FactSlice slice=FactSlice(address(),0u64,0u64);

@@ -1,14 +1,8 @@
 module bootstrap.proof_columns;
 
+import blink.windows.native_rows;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
 
 address proof_column_position(address rows, usize component, usize stride) on cpu {
     return unsafe_address(address_bits(rows) + component * stride);
@@ -18,20 +12,17 @@ extern "C" void proof_column_reserve(address owner, usize width, usize stride) o
     let column = unsafe_position<ProofColumn>(owner);
     if (width <= column.capacity) { return; }
     let limit = 9223372036854775807u64 / stride;
-    if (width > limit) { abort(); return; }
+    if (width > limit) { abort_memory(); }
     let doubled = column.capacity + min(column.capacity, limit - column.capacity);
     let capacity = max(width, max(4u64, doubled));
-    let bytes = capacity * stride;
-    let heap = GetProcessHeap();
-    let rows = column.rows == address() ? HeapAlloc(heap, 0, bytes) : HeapReAlloc(heap, 0, column.rows, bytes);
-    if (rows == address()) { abort(); return; }
+    let rows = realloc_bytes(column.rows, capacity * stride);
     unsafe_position<ProofColumn>(owner) = ProofColumn(rows, column.count, capacity);
 }
 
 extern "C" address proof_column_tail(address owner, usize additional, usize stride) on cpu requires nonzero(stride) {
     let count = unsafe_position<ProofColumn>(owner).count;
     let width = count + additional;
-    if (width < count) { abort(); return address(); }
+    if (width < count) { abort_memory(); }
     proof_column_reserve(owner, width, stride);
     return proof_column_position(unsafe_position<ProofColumn>(owner).rows, count, stride);
 }
@@ -42,8 +33,7 @@ extern "C" void proof_column_commit(address owner, usize additional) on cpu {
 }
 
 void proof_column_release_storage(address owner) on cpu {
-    let rows = unsafe_position<ProofColumn>(owner).rows;
-    if (rows != address()) { HeapFree(GetProcessHeap(), 0, rows); }
+    free_bytes(unsafe_position<ProofColumn>(owner).rows);
     unsafe_position<ProofColumn>(owner) = ProofColumn(address(), 0u64, 0u64);
 }
 
@@ -96,7 +86,7 @@ extern "C" address proof_column_resize(address owner, ProofColumnKind kind, usiz
 
 extern "C" void proof_column_push(address owner, address source, usize stride) on cpu requires nonzero(stride) {
     let cell = proof_column_tail(owner, 1u64, stride);
-    RtlMoveMemory(cell, source, stride);
+    copy_bytes(cell, source, stride);
     proof_column_commit(owner, 1u64);
 }
 
@@ -198,7 +188,7 @@ void proof_owned_column_move_row(address owner, usize component, address output,
     rows.drop(output);
     if (component < column.count) {
         let original = proof_column_position(column.rows, component, rows.stride);
-        RtlMoveMemory(output, original, rows.stride);
+        copy_bytes(output, original, rows.stride);
         rows.empty(original);
     } else {
         rows.empty(output);
