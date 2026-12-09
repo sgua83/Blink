@@ -91,7 +91,7 @@ l	s	condition_order	bootstrap/condition_order.b	condition_index;condition_evalua
 l	s	canonical_terms	bootstrap/canonical_terms.b	condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
 l	s	numeric_bounds	bootstrap/numeric_bounds.b	fact_key;proof_facts;output_bindings;ordered_tree;scalar_values;float_ranges	
 l	s	condition_evaluation	bootstrap/condition_evaluation.b	clause_storage;proof_facts;fact_key;ordered_tree	
-l	s	condition_contract	bootstrap/condition_contract.b	clause_storage;fact_key;scalar_values	
+l	s	condition_contract	bootstrap/condition_contract.b	builtin_type;ordered_tree;proof_facts;clause_storage;fact_key;scalar_values;condition_index;contract_apply;contract_codec;condition_evaluation	
 l	s	borrow_storage	bootstrap/borrow_storage.b	ordered_tree;clause_storage	
 l	s	contract_apply	bootstrap/contract_apply.b	condition_index	
 l	s	condition_slot_fields	bootstrap/condition_slot_fields.b	ordered_tree;clause_storage	

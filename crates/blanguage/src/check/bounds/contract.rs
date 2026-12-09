@@ -1,20 +1,10 @@
 //! Temporary public-contract normalization. The resulting facts still belong
 //! to the original Clause/Condition; no decision state survives the encoder.
-use super::{Fact, ValueIdentity, conditions::{Clause, Condition}, tree::Facts};
-use crate::ir::Scalar;
-#[path = "contract/native.rs"]
-mod native;
+use super::conditions::{Clause, Condition};
 use std::{ffi::c_void, mem::MaybeUninit};
 
-// The B owner compares this C layout using the existing identity and fact keys.
-#[derive(Clone, Copy)]
-#[repr(C, u32)]
-enum Variable { Range(ValueIdentity, Scalar), Atom(Fact) }
-impl Variable {
-    fn end(self) -> u128 { match self { Self::Range(_, scalar) => u128::from(scalar.bit_mask())+1, Self::Atom(_) => 2 } }
-}
 #[repr(C)]
-struct DescriptionTree {
+struct StorageTree {
     records: *mut c_void,
     root: usize,
     count: usize,
@@ -22,24 +12,54 @@ struct DescriptionTree {
 }
 
 #[repr(C)]
+struct StorageTable {
+    entries: *mut c_void,
+    count: usize,
+    capacity: usize,
+}
+
+#[cfg(feature = "compiler")]
+impl StorageTable {
+    fn entries_storage(&self) -> crate::compiler::AnalysisStorage {
+        crate::compiler::AnalysisStorage::entries::<usize, usize>(self.count, Some(self.capacity))
+    }
+}
+
+#[repr(C)]
 struct Descriptions {
-    scalars: DescriptionTree,
-    lengths: DescriptionTree,
+    scalars: StorageTree,
+    lengths: StorageTree,
+}
+
+#[repr(C)]
+struct ClauseMemo {
+    imported: StorageTable,
+    emitted: StorageTable,
+    negatives: StorageTable,
 }
 
 // Storage layout shared with bootstrap.contract_codec::ContractNormalizer.
 #[repr(C)]
 pub(crate) struct Normalizer {
     descriptions: Descriptions,
-    decisions: native::DecisionTree,
-    operations: native::OperationMemo,
-    memo: native::ClauseMemo,
+    decisions: StorageTree,
+    operations: StorageTable,
+    memo: ClauseMemo,
 }
+
+// B exclusively owns all allocations inside Normalizer and mutates them only under &mut self.
+unsafe impl Send for Normalizer {}
+unsafe impl Sync for Normalizer {}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_codec::start_contract_normalizer"]
     fn start_normalizer(storage: *mut Normalizer);
     #[link_name = "bootstrap.contract_codec::drop_contract_normalizer"]
     fn drop_normalizer(storage: &mut Normalizer);
+    #[link_name = "bootstrap.condition_contract::contract_normalize_clause"]
+    fn normalize_clause(normal: &mut Normalizer, value: &Clause) -> Clause;
+    #[link_name = "bootstrap.condition_contract::contract_normalize_pair"]
+    fn normalize_pair(normal: &mut Normalizer, left: &Clause, right: &Clause, either: u32) -> Clause;
 }
 
 impl Drop for Normalizer {
@@ -61,13 +81,21 @@ impl Normalizer {
     pub(crate) fn storage(&self) -> crate::compiler::ConditionStorage {
         use crate::compiler::{AnalysisStorage, ConditionStorage};
         ConditionStorage {
-            decisions: self.decisions.storage(),
+            decisions: AnalysisStorage {
+                len: self.decisions.count,
+                capacity: Some(self.decisions.capacity),
+                element_bytes: std::mem::size_of::<[usize; 5]>(),
+            },
             // Numbered records also form the index, so there is no separate allocation.
             unique: AnalysisStorage::entries::<(), ()>(0, None),
-            operations: self.operations.storage(),
-            negatives: self.memo.negatives.storage(),
-            imported: self.memo.imported.storage(),
-            emitted: self.memo.emitted.storage(),
+            operations: AnalysisStorage {
+                len: self.operations.count,
+                capacity: Some(self.operations.capacity),
+                element_bytes: std::mem::size_of::<[usize; 4]>(),
+            },
+            negatives: self.memo.negatives.entries_storage(),
+            imported: self.memo.imported.entries_storage(),
+            emitted: self.memo.emitted.entries_storage(),
         }
     }
 
@@ -75,15 +103,26 @@ impl Normalizer {
         // The describe pass exclusively uses this subobject before normalizing anything.
         unsafe { (&raw mut (*owner).descriptions).cast() }
     }
-    fn node(&mut self,variable:Variable,cells:Vec<native::DecisionCell>)->usize {native::node(self,variable,cells)}
-    fn operation(&mut self,a:usize,b:usize,or:bool)->usize {native::operation(self,a,b,or)}
-    fn not(&mut self,root:usize)->usize {native::not(self,root)}
-    fn fact(&mut self,fact:Fact)->usize {native::fact(self,fact)}
-    fn import(&mut self,root:&Clause)->usize {native::import(self,root)}
-    fn emit(&mut self,root:usize)->Clause {native::emit(self,root)}
-    pub(crate) fn clause(&mut self,value:&Clause)->Clause { let root=self.import(value);self.emit(root) }
-    pub(crate) fn condition(&mut self,value:&Condition)->Condition { Condition {cases:value.cases.each_ref().map(|case|self.clause(case))} }
-    pub(crate) fn union(&mut self,a:&Condition,b:&Condition)->Condition {native::union(self,a,b)}
+
+    pub(crate) fn clause(&mut self, value: &Clause) -> Clause {
+        unsafe { normalize_clause(self, value) }
+    }
+
+    pub(crate) fn condition(&mut self, value: &Condition) -> Condition {
+        Condition { cases: value.cases.each_ref().map(|case| self.clause(case)) }
+    }
+
+    pub(crate) fn union(&mut self, a: &Condition, b: &Condition) -> Condition {
+        unsafe {
+            Condition {
+                cases: [
+                    normalize_pair(self, &a.cases[0], &b.cases[0], 0),
+                    normalize_pair(self, &a.cases[1], &b.cases[1], 1),
+                ],
+            }
+        }
+    }
+
     pub(crate) unsafe extern "C" fn normalize_borrowed_clause(
         normal: *mut Self, clause: std::mem::ManuallyDrop<Clause>,
     ) -> Clause {
