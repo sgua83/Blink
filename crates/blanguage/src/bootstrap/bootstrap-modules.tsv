@@ -113,7 +113,7 @@ c	s	source_call	bootstrap/source_call.b	names;ownership_projection;clause_storag
 c	s	call_aliases	bootstrap/call_aliases.b	fact_key	
 c	s	call_arguments	bootstrap/call_arguments.b	output_bindings;clause_storage;proof_origins;ordered_tree;borrow_storage;ast_storage;signatures;ir_dataflow;shared_ir_dataflow;names	
 c	s	call_execution	bootstrap/call_execution.b	ordered_tree	
-c	s	function_body	bootstrap/function_body.b	names;ordered_tree	
+c	s	function_body	bootstrap/function_body.b	names;ordered_tree;shared_ir_dataflow	
 c	s	return_exit	bootstrap/return_exit.b		
 c	s	written_output	bootstrap/written_output.b		
 c	s	object_emit	bootstrap/object_emit.b	bindings;unwind;x64_instruction	

@@ -3,6 +3,7 @@ import bootstrap.ownership_payload;
 import bootstrap.return_scope;
 import bootstrap.names;
 import bootstrap.ordered_tree;
+import codec.ir_dataflow;
 
 extern "C" u32 loop_terminal_paths(address context,usize edges,LoopTerminalHost host) on cpu
     requires nonzero(host.bounded) requires nonzero(host.project) {
@@ -172,7 +173,7 @@ extern "C" CheckedProgramStep checked_program_step(u32 phase) on cpu {
 }
 
 extern "C" void checked_prefixes(SignatureNode declaration,address context,
-    cfn<u32,address,PrefixPredicate,Span> bind) on cpu requires nonzero(bind) {
+    cfn<u32,address,PrefixPredicate,bootstrap.ast_storage::Span> bind) on cpu requires nonzero(bind) {
     address nodes = declaration.storage.nodes;
     Slice contracts = binding_node<FunctionNode>(nodes,declaration.offset).contracts;
     u64 index = 0u64;
@@ -1324,7 +1325,7 @@ extern "C" OwnedIndexStep owned_index_step(LocalCursor cursor,OwnedIndexFacts fa
 
 
 extern "C" SourceValueStep source_value_step(LocalCursor cursor,SignatureNode source,u32 present) on cpu {
- SourceValueStep result=SourceValueStep(cursor,SourceValueNeed::Empty,Text(0,Span(0u64,0u64)),0u64,0u64,0u64,Slice(0u64,0u64),0,0);
+ SourceValueStep result=SourceValueStep(cursor,SourceValueNeed::Empty,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0u64,0u64,0u64,Slice(0u64,0u64),0,0);
  if(cursor.phase==7){result.need=SourceValueNeed::FinishReturned;return result;}
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  match(expression.kind){
@@ -1390,7 +1391,7 @@ extern "C" ShortCircuitPlan short_circuit_plan(SeekName operation) on cpu {
 
 
 extern "C" SourcePlaceStep source_place_step(LocalCursor cursor,SignatureNode source,u32 present) on cpu {
- SourcePlaceStep result=SourcePlaceStep(cursor,SourcePlaceNeed::Bad,Text(0,Span(0u64,0u64)),0u64,0u64,Slice(0u64,0u64),Slice(0u64,0u64));
+ SourcePlaceStep result=SourcePlaceStep(cursor,SourcePlaceNeed::Bad,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0u64,0u64,Slice(0u64,0u64),Slice(0u64,0u64));
  if(cursor.phase==2&&present==0){result.need=SourcePlaceNeed::Empty;return result;}
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  match(expression.kind){
@@ -1423,7 +1424,7 @@ extern "C" NamePositionStep name_position_step(LocalCursor cursor,NamePositionFa
  return NamePositionStep(c,facts.arrays!=0 ? NamePositionNeed::MaterializeArray : NamePositionNeed::Bad);
 }
 extern "C" IndexPositionStep index_position_step(LocalCursor cursor,SignatureNode source,IndexPositionFacts facts) on cpu {
- IndexPositionStep r=IndexPositionStep(cursor,IndexPositionNeed::Empty,Text(0,Span(0u64,0u64)),0);
+ IndexPositionStep r=IndexPositionStep(cursor,IndexPositionNeed::Empty,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0);
  if(cursor.phase==0){r.cursor.phase=1;r.need=IndexPositionNeed::Application;return r;}
  if(cursor.phase==1){
   if(facts.present!=0){r.need=IndexPositionNeed::ApplicationIndex;return r;}
@@ -1483,7 +1484,7 @@ extern "C" LexicalStep lexical_block_step(Cursor cursor,u64 count,u32 continuing
  return LexicalStep(c,LexicalNeed::Complete);
 }
 extern "C" SourceStatementStep source_statement_step(LocalCursor cursor,SignatureNode source,SourceStatementFacts facts) on cpu {
- SourceStatementStep result=SourceStatementStep(cursor,SourceStatementNeed::Complete,Text(0,Span(0u64,0u64)),Text(0,Span(0u64,0u64)),0u64,0u64,Slice(0u64,0u64),Slice(0u64,0u64),0);
+ SourceStatementStep result=SourceStatementStep(cursor,SourceStatementNeed::Complete,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0u64,0u64,Slice(0u64,0u64),Slice(0u64,0u64),0);
  StmtNode statement=binding_node<StmtNode>(source.storage.nodes,source.offset);
  match(statement.kind){
   StmtKind::Declare(value){result.name=value.name;result.first=value.ty.offset;if(cursor.phase==0){result.cursor.phase=1;result.need=SourceStatementNeed::Bind;}else{result.need=SourceStatementNeed::Declare;}}
@@ -1762,7 +1763,7 @@ u32 ray_cull_mode(StorageView source,Text name) on cpu {
  return 0;
 }
 extern "C" RayQueryStep ray_query_step(LocalCursor cursor,StorageView source,Slice arguments,RayQueryFacts facts) on cpu {
- LocalCursor c=cursor;Text empty=Text(0,Span(0u64,0u64));
+ LocalCursor c=cursor;Text empty=Text(0,bootstrap.ast_storage::Span(0u64,0u64));
  if(c.phase==0){
   if(arguments.count!=5u64&&arguments.count!=6u64){return RayQueryStep(c,RayQueryNeed::BadArguments,empty,0);}
   let name=source_argument_name(source,arguments,0u64);
@@ -1800,7 +1801,7 @@ extern "C" RayQueryStep ray_query_step(LocalCursor cursor,StorageView source,Sli
 }
 
 extern "C" TextureArgumentStep texture_argument_step(Cursor cursor,SignatureNode source,TextureArgumentFacts facts) on cpu {
- Cursor c=cursor;TextureArgumentStep result=TextureArgumentStep(c,TextureArgumentNeed::BadSource,Text(0,Span(0u64,0u64)));
+ Cursor c=cursor;TextureArgumentStep result=TextureArgumentStep(c,TextureArgumentNeed::BadSource,Text(0,bootstrap.ast_storage::Span(0u64,0u64)));
  if(c.phase==0){
   ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
   match(expression.kind){
@@ -1889,11 +1890,11 @@ Optional<Text> source_argument_name(StorageView source,Slice arguments,usize ind
         ExprKind::Binary(unused) {}
         ExprKind::Select(unused) {}
     }
-    return Optional<Text>(0,Text(0,Span(0u64,0u64)));
+    return Optional<Text>(0,Text(0,bootstrap.ast_storage::Span(0u64,0u64)));
 }
 
 extern "C" PrefixOutput prefix_output(StorageView source,Slice arguments,usize count) on cpu {
-    if (arguments.count!=count) { return PrefixOutput(PrefixOutputKind::BadArguments,Text(0,Span(0u64,0u64))); }
+    if (arguments.count!=count) { return PrefixOutput(PrefixOutputKind::BadArguments,Text(0,bootstrap.ast_storage::Span(0u64,0u64))); }
     let name=source_argument_name(source,arguments,0u64);
     return PrefixOutput(name.present!=0 ? PrefixOutputKind::Name : PrefixOutputKind::BadOutput,name.value);
 }
@@ -1936,22 +1937,16 @@ extern "C" ClearPrefixPlan clear_prefix_plan(usize target,usize count,u32 target
     return ClearPrefixPlan(1,word+4,0u64,1);
 }
 
-bool atomic_order_name(StorageView source,Text name,read array<u8,7> expected) on cpu {
-    return binding_name(source.source,source.text,name,address_of(expected[0]),7u64);
-}
-
 extern "C" AtomicOrder atomic_argument_order(StorageView source,Slice arguments,usize index) on cpu {
     let name=source_argument_name(source,arguments,index);
-    if (name.present==0) { return AtomicOrder::Unknown; }
-    if (atomic_order_name(source,name.value,"relaxed")) { return AtomicOrder::Relaxed; }
-    if (atomic_order_name(source,name.value,"acquire")) { return AtomicOrder::Acquire; }
-    if (atomic_order_name(source,name.value,"release")) { return AtomicOrder::Release; }
-    if (atomic_order_name(source,name.value,"acq_rel")) { return AtomicOrder::AcquireRelease; }
-    return AtomicOrder::Unknown;
+    if(name.present==0){return AtomicOrder::Unknown;}
+    let text=name.value;
+    let bytes=binding_at(text.kind==0 ? source.source : source.text,text.range.start);
+    return AtomicOrder(codec.ir_dataflow::atomic_order_from_name(bytes,text.range.end-text.range.start));
 }
 
 extern "C" OrdinalStep ordinal_step(LocalCursor cursor,StorageView source,Slice arguments,OrdinalFacts facts) on cpu {
- OrdinalStep result=OrdinalStep(cursor,OrdinalNeed::BadCursor,Text(0,Span(0u64,0u64)),0,0);
+ OrdinalStep result=OrdinalStep(cursor,OrdinalNeed::BadCursor,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0,0);
  if(cursor.phase==0){
   if(arguments.count!=1u64){result.need=OrdinalNeed::BadArguments;return result;}
   ExprNode argument=binding_node<ExprNode>(source.nodes,binding_member(source.nodes,arguments,0u64));
@@ -2058,7 +2053,7 @@ extern "C" u32 dataset_element_words(u32 base,u64 count,u32 access,u32 requested
 
 extern "C" StageRootRequest route_stage_root(SignatureNode source, address context, cfn<u32,address,StageRootQuery,Text> query)
     on cpu requires nonzero(query) {
-    let empty = Text(0, Span(0u64,0u64));
+    let empty = Text(0, bootstrap.ast_storage::Span(0u64,0u64));
     ExprNode expression = binding_node<ExprNode>(source.storage.nodes,source.offset);
     match (expression.kind) {
         ExprKind::Name(name) {
@@ -2078,7 +2073,7 @@ extern "C" StageRootRequest route_stage_root(SignatureNode source, address conte
 }
 
 StageSyntax empty_stage_syntax() on cpu {
-    return StageSyntax(StageForm::Invalid,Text(0,Span(0u64,0u64)),0u64,
+    return StageSyntax(StageForm::Invalid,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0u64,
         Optional<u64>(0,0u64),Slice(0u64,0u64),Slice(0u64,0u64));
 }
 StageSyntax inspect_stage(SignatureNode source) on cpu {
@@ -2224,7 +2219,7 @@ extern "C" void materialize_stage_roots(inout RootEnvironmentFacts facts, addres
     }
 }
 extern "C" ParallelPrepareStep advance_parallel_prepare(u32 resumed, SignatureNode source, inout ParallelPrepareFacts facts, address context, cfn<u32,address,ParallelPrepareStep,inout<ParallelPrepareFacts>> apply) on cpu requires nonzero(apply) {
-    let empty = Text(0,Span(0u64,0u64));
+    let empty = Text(0,bootstrap.ast_storage::Span(0u64,0u64));
     if (resumed == 0) {
         ParallelNode syntax = binding_node<ParallelNode>(source.storage.nodes,source.offset);
         let spelling = syntax.dataset;
@@ -2569,7 +2564,7 @@ extern "C" StageExpressionNeed advance_stage_expression(inout StageExpressionSta
     address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)
     on cpu requires nonzero(apply) {
     let empty = Slice(0u64,0u64);
-    StageExpressionSyntax syntax = StageExpressionSyntax(Text(0,Span(0u64,0u64)),empty,Optional<Slice>(0,empty));
+    StageExpressionSyntax syntax = StageExpressionSyntax(Text(0,bootstrap.ast_storage::Span(0u64,0u64)),empty,Optional<Slice>(0,empty));
     if (state.phase == StageExpressionPhase::Custom) {
         apply(context,StageExpressionAction::ResetBoundary,syntax,CollectiveOperator::Sum);
         return StageExpressionNeed::Complete;
@@ -2647,7 +2642,7 @@ extern "C" StageExpressionNeed advance_stage_expression(inout StageExpressionSta
 }
 
 extern "C" ValueKernelSource value_kernel_source(SignatureNode source) on cpu {
- ValueKernelSource result=ValueKernelSource(ValueKernelError::Valid,0,source.offset,Text(0,Span(0u64,0u64)),Slice(0u64,0u64),Slice(0u64,0u64));
+ ValueKernelSource result=ValueKernelSource(ValueKernelError::Valid,0,source.offset,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),Slice(0u64,0u64),Slice(0u64,0u64));
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  match(expression.kind){
   ExprKind::Call(value){
@@ -2737,7 +2732,7 @@ extern "C" ValueKernelStep advance_value_kernel(inout ValueCursor cursor, inout 
 }
 
 extern "C" CollectiveFieldSyntax collective_field_syntax(SignatureNode source) on cpu {
- CollectiveFieldSyntax result=CollectiveFieldSyntax(0,0,Text(0,Span(0u64,0u64)));
+ CollectiveFieldSyntax result=CollectiveFieldSyntax(0,0,Text(0,bootstrap.ast_storage::Span(0u64,0u64)));
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  match(expression.kind){
  ExprKind::Name(value){result.named=1;result.name=value;}
@@ -2783,7 +2778,7 @@ extern "C" u32 collective_project(SignatureNode source,address context,Collectiv
  }
 }
 extern "C" CollectivePrefixInput collective_prefix_input(SignatureNode source) on cpu {
- CollectivePrefixInput result=CollectivePrefixInput(CollectivePrefixKind::Plain,source.offset,0u64,Text(0,Span(0u64,0u64)));
+ CollectivePrefixInput result=CollectivePrefixInput(CollectivePrefixKind::Plain,source.offset,0u64,Text(0,bootstrap.ast_storage::Span(0u64,0u64)));
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  match(expression.kind){
  ExprKind::Call(value){
@@ -3055,7 +3050,7 @@ extern "C" CustomStep advance_custom_collection(ValueKind kind, u32 map, inout L
 }
 
 extern "C" TileInputStep tile_input_step(TileCursor cursor,StorageView source,Slice body,TileInputFacts facts) on cpu {
- TileCursor c=cursor;TileInputStep result=TileInputStep(c,TileInputNeed::Complete,Text(0,Span(0u64,0u64)),0u64,0u64);
+ TileCursor c=cursor;TileInputStep result=TileInputStep(c,TileInputNeed::Complete,Text(0,bootstrap.ast_storage::Span(0u64,0u64)),0u64,0u64);
  if(c.phase==8){c.index+=1u64;c.phase=0;}
  if(c.phase==0){
   result.cursor=c;if(c.index>=body.count){return result;}

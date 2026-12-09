@@ -10,7 +10,7 @@ enum CheckedProgramNeed:u32 { Program=0; Prefixes=1; Builder=2; };
 struct CheckedProgramStep { u32 phase; CheckedProgramNeed need; };
 extern "C" CheckedProgramStep checked_program_step(u32 phase) on cpu;
 extern "C" void checked_prefixes(SignatureNode declaration,address context,
-    cfn<u32,address,PrefixPredicate,Span> bind) on cpu requires nonzero(bind);
+    cfn<u32,address,PrefixPredicate,bootstrap.ast_storage::Span> bind) on cpu requires nonzero(bind);
 
 enum CheckedBodyNeed:u32 {
     Context=0; Views=1; Parameters=2; Result=3; Layout=4; ReturnInputs=5; Body=6; Finish=7;
@@ -385,7 +385,7 @@ extern "C" AggregateResult pack_aggregate(AggregateInput input,address context,A
 
 enum DatasetProjectionUse:u32 {Reference=0;Field=1;Presence=2;};
 enum DatasetProjectionKind:u32 {Missing=0;Found=1;BadField=2;BadRoot=3;};
-struct DatasetProjection {DatasetProjectionKind kind;u32 offset;u64 binding;u64 fields;Span span;};
+struct DatasetProjection {DatasetProjectionKind kind;u32 offset;u64 binding;u64 fields;bootstrap.ast_storage::Span span;};
 struct DatasetField {u32 present;u32 offset;u64 fields;SeekName name;};
 struct DatasetProjectionHost {address context;cfn<DatasetProjection,address,Text,u32> root;cfn<DatasetField,address,u64> ensures memory(read) declared;cfn<DatasetField,address,Text> field;cfn<void,address,u64,u32> select;};
 extern "C" u32 dataset_layout(u64 count,address context,cfn<u32,address,u64> part) on cpu requires nonzero(part);

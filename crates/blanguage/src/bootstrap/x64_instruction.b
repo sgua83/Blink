@@ -3826,10 +3826,6 @@ u64 store_split_words(u64 at, MoveLocation low, MoveLocation high, u8 source) on
     return store_bits(cursor, high, source, 4);
 }
 
-enum AtomicOperation:u32 {
-    Load=0; Store=1; Add=2; Sub=3; Exchange=4; CompareExchange=5;
-    Min=6; Max=7; And=8; Or=9; Xor=10;
-};
 enum AtomicStorage:u32 { Shared=0; Private=1; Split=2; };
 struct AtomicSequence {
     MoveLocation low; MoveLocation high; MoveLocation first; MoveLocation second;

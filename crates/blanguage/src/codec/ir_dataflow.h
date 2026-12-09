@@ -49,6 +49,15 @@ struct View {
  u32 tag; usize a; usize b; usize c; usize d;
  Span first; Span second; Node left; Node right;
 };
+enum AtomicOperation:u32 {
+    Load=0; Store=1; Add=2; Sub=3; Exchange=4; CompareExchange=5;
+    Min=6; Max=7; And=8; Or=9; Xor=10;
+};
+
+extern "C" View inspect_atomic_operation(address operation) on cpu;
+extern "C" u32 atomic_effect(address operation) on cpu;
+extern "C" u32 atomic_order_from_name(address bytes,usize length) on cpu;
+
 struct Host { cfn<View,Node> ensures memory(read) inspect; };
 const u32 N_TILE_AT=44;const u32 N_SCALAR_AT=45;
 const u32 N_LENGTH_BUFFER=46;const u32 N_LENGTH_RELATION=47;

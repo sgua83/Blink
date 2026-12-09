@@ -168,6 +168,11 @@ pub(crate) fn result_origins<F: FnMut(Reg, ResultRole)>(value: &Inst, mut visit:
         ptr::from_mut(&mut visit).cast(), emit::<F>); }
 }
 
+unsafe extern "C" {
+    #[link_name = "codec.ir_dataflow::inspect_atomic_operation"]
+    fn inspect_atomic_operation(operation: *const c_void) -> View;
+}
+
 // Each Node points at the original concrete Rust field with the matching
 // Kind. The caller borrows that owner throughout the synchronous query or
 // lazy iterator. B receives only these views; it does not retain the owner.
@@ -257,20 +262,7 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             let mut view = View::tag(0); view.a = value.binding; view.first = Span::slice(value.parameter.as_slice());
             view.second = Span::slice(value.element.as_slice()); view
         }
-        Kind::AtomicOp => {
-            let value = unsafe { &*node.data.cast::<AtomicOp>() };
-            let (tag, a, b) = match value {
-                AtomicOp::Load => (0, 0, 0), AtomicOp::Store(a) => (1, *a, 0),
-                AtomicOp::Add(a) => (2, *a, 0), AtomicOp::Sub(a) => (3, *a, 0),
-                AtomicOp::Exchange(a) => (4, *a, 0),
-                AtomicOp::CompareExchange { expected, desired, .. } => (5, *expected, *desired),
-                AtomicOp::Min(a) => (6, *a, 0), AtomicOp::Max(a) => (7, *a, 0),
-                AtomicOp::And(a) => (8, *a, 0), AtomicOp::Or(a) => (9, *a, 0), AtomicOp::Xor(a) => (10, *a, 0),
-            };
-            let mut view = View::tag(tag); view.a = a; view.b = b;
-            if let AtomicOp::CompareExchange { failure, .. } = value { view.c = *failure as usize; }
-            view
-        }
+        Kind::AtomicOp => unsafe { inspect_atomic_operation(node.data) },
         Kind::Alias => match unsafe { &*node.data.cast::<MemoryAlias>() } {
             MemoryAlias::Local { base, len } => { let mut view = View::tag(0); view.a = *base; view.b = *len; view }
             MemoryAlias::Data(binding) => { let mut view = View::tag(1); view.a = *binding; view }

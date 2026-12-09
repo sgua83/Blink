@@ -1,5 +1,50 @@
 module codec.ir_dataflow;
 
+struct AtomicRegisterOperand { AtomicOperation kind; usize source; };
+struct AtomicCompareOperands { AtomicOperation kind; usize expected; usize desired; u32 failure; };
+
+extern "C" View inspect_atomic_operation(address operation) on cpu {
+    AtomicOperation kind=unsafe_position<AtomicOperation>(operation);
+    Span empty_span=Span(address(),0u64,0u64);
+    Node empty_node=Node(address(),0);
+    View output=View(u32(kind),0u64,0u64,0u64,0u64,empty_span,empty_span,empty_node,empty_node);
+    if(kind==AtomicOperation::CompareExchange){
+        address expected=address_of(unsafe_position<AtomicCompareOperands>(operation).expected);
+        address desired=address_of(unsafe_position<AtomicCompareOperands>(operation).desired);
+        address failure=address_of(unsafe_position<AtomicCompareOperands>(operation).failure);
+        output.a=unsafe_position<usize>(expected);
+        output.b=unsafe_position<usize>(desired);
+        output.c=usize(unsafe_position<u32>(failure));
+    }else if(kind!=AtomicOperation::Load){
+        address source=address_of(unsafe_position<AtomicRegisterOperand>(operation).source);
+        output.a=unsafe_position<usize>(source);
+    }
+    return output;
+}
+
+extern "C" u32 atomic_effect(address operation) on cpu {
+    AtomicOperation kind=unsafe_position<AtomicOperation>(operation);
+    if(kind==AtomicOperation::Load){return 1;}
+    if(kind==AtomicOperation::Store){return 2;}
+    return 3;
+}
+
+bool atomic_order_matches(address bytes,read array<u8,7> name) on cpu {
+    for(index in 0..7){
+        if(unsafe_position<u8>(unsafe_address(address_bits(bytes)+u64(index)))!=name[index]){return false;}
+    }
+    return true;
+}
+
+extern "C" u32 atomic_order_from_name(address bytes,usize length) on cpu {
+    if(length!=7u64){return 0;}
+    if(atomic_order_matches(bytes,"relaxed")){return 1;}
+    if(atomic_order_matches(bytes,"acquire")){return 2;}
+    if(atomic_order_matches(bytes,"release")){return 3;}
+    if(atomic_order_matches(bytes,"acq_rel")){return 4;}
+    return 0;
+}
+
 usize word_at(Span span,usize index) on cpu {
  return unsafe_position<usize>(unsafe_address(address_bits(span.data)+u64(index)*u64(span.stride)));
 }
@@ -104,9 +149,10 @@ extern "C" u32 visit_instruction(View value,Host host,address context,cfn<u32,ad
  else if(kind==OP_APPEND||kind==OP_TILE_PUBLISH){continued=visit_span(value.first,context,visit);}
  else if(kind==OP_ATOMIC){
   View op=host.inspect(value.right);
-  if(op.tag!=0){
+  let operation=AtomicOperation(op.tag);
+  if(operation!=AtomicOperation::Load){
    continued=visit(context,op.a);
-   if(continued!=0&&op.tag==5){continued=visit(context,op.b);}
+   if(continued!=0&&operation==AtomicOperation::CompareExchange){continued=visit(context,op.b);}
   }
   if(continued!=0){continued=visit_indexed(value.left,host,context,visit);}
   if(continued!=0){continued=visit_span(value.second,context,visit);}

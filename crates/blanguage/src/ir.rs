@@ -2994,8 +2994,69 @@ pub use execution::{
     DeviceRequirements, ElementRange, ElementFact, ExecutionPlan, ExecutionStage, ProgramInterface, ProgramLayout,
     ReductionLayout,
 };
-mod atomic;
-pub use atomic::{Atomic, AtomicOp, MemoryOrder};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MemoryOrder {
+    Relaxed,
+    Acquire,
+    Release,
+    AcquireRelease,
+}
+impl MemoryOrder {
+    pub fn from_source(name: &str) -> Option<Self> {
+        match unsafe { atomic_order_from_name(name.as_ptr(), name.len()) } {
+            1 => Some(Self::Relaxed),
+            2 => Some(Self::Acquire),
+            3 => Some(Self::Release),
+            4 => Some(Self::AcquireRelease),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+#[repr(C, u32)]
+pub enum AtomicOp {
+    Load,
+    Store(Reg),
+    Add(Reg),
+    Sub(Reg),
+    Exchange(Reg),
+    CompareExchange {
+        expected: Reg,
+        desired: Reg,
+        failure: MemoryOrder,
+    },
+    Min(Reg),
+    Max(Reg),
+    And(Reg),
+    Or(Reg),
+    Xor(Reg),
+}
+impl AtomicOp {
+    pub fn reads(&self) -> bool {
+        (unsafe { atomic_effect(self) } & 1) != 0
+    }
+    pub fn writes(&self) -> bool {
+        (unsafe { atomic_effect(self) } & 2) != 0
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Atomic {
+    pub result: Option<Reg>,
+    pub scalar: Scalar,
+    pub target: IndexedSource,
+    pub word: u32,
+    pub offset: Option<Reg>,
+    pub op: AtomicOp,
+    pub order: MemoryOrder,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.ir_dataflow::atomic_order_from_name"]
+    fn atomic_order_from_name(bytes: *const u8, length: usize) -> u32;
+    #[link_name = "codec.ir_dataflow::atomic_effect"]
+    fn atomic_effect(operation: &AtomicOp) -> u32;
+}
 
 pub type Reg = usize;
 pub type Bits = u64;

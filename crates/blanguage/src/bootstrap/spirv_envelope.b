@@ -2632,10 +2632,6 @@ void block_texture_sample(View sample, View texture, BlockValues values, Texture
     finish_scalar_words(values.scalars.streams, ScalarWords(at, annotated));
 }
 
-enum AtomicOperation:u32 {
-    Load=0; Store=1; Add=2; Sub=3; Exchange=4; CompareExchange=5;
-    Min=6; Max=7; And=8; Or=9; Xor=10;
-};
 struct AtomicEmission {
     AtomicOperation operation;
     BuiltinScalar scalar;
