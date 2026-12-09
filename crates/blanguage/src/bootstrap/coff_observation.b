@@ -3,6 +3,8 @@ import bootstrap.build_digest;
 import bootstrap.bindings;
 import bootstrap.coff_format;
 import bootstrap.coff_write;
+import bootstrap.source_observation_read;
+import bootstrap.operation_observation_read;
 import blink.windows.coff;
 
 const u64 COFF_OBSERVATION_FORMAT=0x0000000a46434c42u64;
@@ -16,11 +18,24 @@ enum CoffPdataRangeKind:u32 { Unresolved=0; CrossSection=1; Resolved=2; };
 struct CoffPdataAddress {
     EncodedBytes name; u64 section; u64 offset; u64 relocation; u32 addend; CoffPdataAddressKind kind;
 };
-struct CoffNameProbe { address context; cfn<bool,address,EncodedBytes> name; };
 struct CoffObservationSymbol { EncodedBytes name; i64 section; u64 value; };
 struct CoffLayoutRanges { u64 main_end; CoffMaterialStatus status; };
 struct CoffQuerySelection { u64 number; u64 symbol; u64 value; CoffReportStatus status; };
-struct CoffQueryInput { CoffObservationInput physical; CoffQuerySource source; EncodedBytes records; };
+struct CoffSavedSection {
+    u64 section;
+    address identity;
+    EncodedBytes tails;
+    SavedTailReferences references;
+    SavedSourceView sources;
+    u64 abi_largest_end;
+    u64 op_largest_end;
+    u32 abi_reversed;
+    u32 op_reversed;
+    CoffLayoutKind kind;
+    u32 scalar;
+};
+struct CoffSavedTable { address rows; u64 count; };
+struct CoffQueryInput { CoffObservationInput physical; CoffQuerySource source; EncodedBytes records; CoffSavedTable saved; };
 
 extern "C" address calloc(u64 count,u64 bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
@@ -57,17 +72,32 @@ struct CoffPdataRows { EncodedBytes records; EncodedBytes spans; };
 
 EncodedBytes encoded(ReadBytes bytes) on cpu { return EncodedBytes(bytes.bytes,bytes.length); }
 
+SavedSourceError empty_source_error(SavedSourceStatus status) on cpu {
+    return SavedSourceError(EncodedBytes(address(),0u64),status,
+        AbiReadStatus::Ready,SourceFactStatus::Ready,OperationReadStatus::Ready);
+}
+
 CoffReportResult outcome(CoffReportStatus status) on cpu {
-    return CoffReportResult(status,CoffMaterialStatus::Ready,0,CoffPdataStatus::Ready);
+    return CoffReportResult(empty_source_error(SavedSourceStatus::Ready),status,CoffMaterialStatus::Ready,0,CoffPdataStatus::Ready);
+}
+CoffReportResult utf8_error(EncodedBytes bad_text) on cpu {
+    return CoffReportResult(SavedSourceError(bad_text,SavedSourceStatus::Ready,
+        AbiReadStatus::Ready,SourceFactStatus::Ready,OperationReadStatus::Ready),
+        CoffReportStatus::Utf8,CoffMaterialStatus::Ready,0,CoffPdataStatus::Ready);
 }
 CoffReportResult format_error(u32 error) on cpu {
-    return CoffReportResult(CoffReportStatus::Physical,CoffMaterialStatus::Ready,error,CoffPdataStatus::Ready);
+    return CoffReportResult(empty_source_error(SavedSourceStatus::Ready),CoffReportStatus::Physical,CoffMaterialStatus::Ready,error,CoffPdataStatus::Ready);
 }
 CoffReportResult layout_error(CoffMaterialStatus error) on cpu {
-    return CoffReportResult(CoffReportStatus::Layout,error,0,CoffPdataStatus::Ready);
+    return CoffReportResult(empty_source_error(SavedSourceStatus::Ready),CoffReportStatus::Layout,error,0,CoffPdataStatus::Ready);
 }
-CoffReportResult pdata_error(CoffPdataStatus error) on cpu {
-    return CoffReportResult(CoffReportStatus::Pdata,CoffMaterialStatus::Ready,0,error);
+CoffReportResult source_layout_error(SavedSourceError error) on cpu {
+    return CoffReportResult(error,CoffReportStatus::Layout,CoffMaterialStatus::Source,0,CoffPdataStatus::Ready);
+}
+CoffReportResult pdata_error(CoffPdataStatus error,EncodedBytes bad_text) on cpu {
+    return CoffReportResult(SavedSourceError(bad_text,SavedSourceStatus::Ready,
+        AbiReadStatus::Ready,SourceFactStatus::Ready,OperationReadStatus::Ready),
+        CoffReportStatus::Pdata,CoffMaterialStatus::Ready,0,error);
 }
 
 CoffObservationInput empty_physical() on cpu {
@@ -371,6 +401,14 @@ u64 word(address input) on cpu {
     return value;
 }
 
+u32 word4(address input) on cpu {
+    u32 value=0;
+    for(i in 0..4){
+        value|=u32(unsafe_position<u8>(at(input,u64(i))))<<(i*8);
+    }
+    return value;
+}
+
 bool matches_identity(CoffObservationSection section,read CoffObservationInput input,address expected) on cpu {
     array<u8,32> identity;
     let raw=address_of(identity[0]);
@@ -381,23 +419,105 @@ bool matches_identity(CoffObservationSection section,read CoffObservationInput i
     return true;
 }
 
-CoffMaterialStatus read_material(EncodedBytes bytes,read CoffObservationInput input,CoffObservationReader reader) on cpu
-    requires nonzero(reader.decode)
-    requires nonzero(reader.row) requires nonzero(reader.verify) {
-    if(bytes.length<8u64||word(bytes.data)!=COFF_OBSERVATION_FORMAT){return CoffMaterialStatus::Unsupported;}
+CoffSavedSection missing_saved_section() on cpu {
+    let empty=EncodedBytes(address(),0u64);
+    return CoffSavedSection(0u64,address(),empty,SavedTailReferences(empty,0),SavedSourceView(empty,empty),
+        0u64,0u64,0,0,CoffLayoutKind::Missing,0);
+}
+
+void free_saved_table(CoffSavedTable table) on cpu {
+    u64 i=0u64;
+    while(i<table.count){
+        let row=unsafe_position<CoffSavedSection>(at(table.rows,i*size_of<CoffSavedSection>()));
+        free(row.tails.data);
+        free_saved_references(row.references);
+        i+=1u64;
+    }
+    free(table.rows);
+}
+
+CoffReportResult decode_saved_section(inout MaterialCursor cursor,u64 section,address identity,address slot) on cpu {
+    let tag_bytes=take(cursor,4u64);
+    if(tag_bytes==address()){return source_layout_error(empty_source_error(SavedSourceStatus::Truncated));}
+    let tag=word4(tag_bytes);
+    CoffSavedSection row=missing_saved_section();
+    row.section=section;
+    row.identity=identity;
+    if(tag==0){
+        row.kind=CoffLayoutKind::Function;
+        let tails=read_saved_tails(cursor.bytes,cursor.used);
+        if(tails.status!=SavedSourceStatus::Ready){return source_layout_error(empty_source_error(tails.status));}
+        cursor.used=tails.end;
+        let refs=read_saved_references(cursor.bytes,cursor.used);
+        if(refs.status!=SavedSourceStatus::Ready){
+            free(tails.tails.data);
+            return source_layout_error(empty_source_error(refs.status));
+        }
+        cursor.used=refs.end;
+        let sources=read_saved_sources(cursor.bytes,cursor.used);
+        if(sources.error.status!=SavedSourceStatus::Ready){
+            free(tails.tails.data);
+            free_saved_references(refs.references);
+            return source_layout_error(sources.error);
+        }
+        cursor.used=sources.end;
+        row.tails=tails.tails;
+        row.references=refs.references;
+        row.sources=sources.sources;
+        row.abi_largest_end=sources.abi_largest_end;
+        row.op_largest_end=sources.op_largest_end;
+        row.abi_reversed=sources.abi_reversed;
+        row.op_reversed=sources.op_reversed;
+    }else if(tag==1){
+        row.kind=CoffLayoutKind::Startup;
+    }else if(tag==2){
+        let scalar_bytes=take(cursor,4u64);
+        if(scalar_bytes==address()){return source_layout_error(empty_source_error(SavedSourceStatus::Truncated));}
+        let scalar=word4(scalar_bytes);
+        if(scalar>=11){return source_layout_error(empty_source_error(SavedSourceStatus::Scalar));}
+        row.kind=CoffLayoutKind::Print;
+        row.scalar=scalar;
+    }else if(tag==3){
+        row.kind=CoffLayoutKind::ImportThunk;
+    }else if(tag==4){
+        row.kind=CoffLayoutKind::ResourceFactory;
+    }else{
+        return source_layout_error(empty_source_error(SavedSourceStatus::LayoutKind));
+    }
+    unsafe_position<CoffSavedSection>(slot)=row;
+    return outcome(CoffReportStatus::Ready);
+}
+
+CoffReportResult read_material(EncodedBytes bytes,read CoffObservationInput input,inout CoffSavedTable table) on cpu {
+    if(bytes.length<8u64||word(bytes.data)!=COFF_OBSERVATION_FORMAT){return layout_error(CoffMaterialStatus::Unsupported);}
     MaterialCursor cursor=MaterialCursor(bytes,8u64);
     let count_address=take(cursor,8u64);
-    if(count_address==address()){return CoffMaterialStatus::Truncated;}
+    if(count_address==address()){return layout_error(CoffMaterialStatus::Truncated);}
     let count=word(count_address);
+    let max_rows=(bytes.length-cursor.used)/44u64;
+    let cap=count<max_rows ? count : max_rows;
+    address rows=cap==0u64 ? address() : calloc(cap,size_of<CoffSavedSection>());
+    if(cap!=0u64&&rows==address()){return outcome(CoffReportStatus::Memory);}
+    table=CoffSavedTable(rows,0u64);
     u64 index=0u64;
     while(index<count){
         let section=take(cursor,8u64);
         let identity=take(cursor,32u64);
-        if(section==address()||identity==address()){return CoffMaterialStatus::Truncated;}
-        if(!reader.decode(reader.context,word(section),identity,cursor.bytes,address_of(cursor.used))){return CoffMaterialStatus::Typed;}
+        if(section==address()||identity==address()){return layout_error(CoffMaterialStatus::Truncated);}
+        CoffSavedSection scratch=missing_saved_section();
+        let in_table=index<cap;
+        let slot=in_table ? at(rows,index*size_of<CoffSavedSection>()) : address_of(scratch);
+        let step=decode_saved_section(cursor,word(section),identity,slot);
+        if(step.status!=CoffReportStatus::Ready){return step;}
+        if(!in_table){
+            free(scratch.tails.data);
+            free_saved_references(scratch.references);
+            return layout_error(CoffMaterialStatus::Truncated);
+        }
+        table.count=index+1u64;
         index+=1u64;
     }
-    if(cursor.used!=bytes.length){return CoffMaterialStatus::Extra;}
+    if(cursor.used!=bytes.length){return layout_error(CoffMaterialStatus::Extra);}
     u64 physical_count=0u64;
     index=0u64;
     while(index<input.count){
@@ -405,22 +525,40 @@ CoffMaterialStatus read_material(EncodedBytes bytes,read CoffObservationInput in
         if((section.flags&32u64)!=0u64){physical_count+=1u64;}
         index+=1u64;
     }
-    if(physical_count!=count){return CoffMaterialStatus::Count;}
+    if(physical_count!=count){return layout_error(CoffMaterialStatus::Count);}
     index=0u64;
     u64 saved=0u64;
     while(index<input.count){
         let section=physical_section(input,index);
         if((section.flags&32u64)!=0u64){
-            let row=reader.row(reader.context,saved);
-            if(row.section!=index+1u64||!matches_identity(section,input,row.identity)){return CoffMaterialStatus::Identity;}
-            let ranges=coff_layout_ranges(row.layout,section.bytes.length,section.spans);
-            if(ranges.status!=CoffMaterialStatus::Ready){return ranges.status;}
-            if(!reader.verify(reader.context,saved,ranges.main_end,section.bytes)){return CoffMaterialStatus::Typed;}
+            let row=unsafe_position<CoffSavedSection>(at(table.rows,saved*size_of<CoffSavedSection>()));
+            if(row.section!=index+1u64||!matches_identity(section,input,row.identity)){return layout_error(CoffMaterialStatus::Identity);}
+            let ranges=coff_layout_ranges(CoffObservationLayout(row.tails,row.kind),section.bytes.length,section.spans);
+            if(ranges.status!=CoffMaterialStatus::Ready){return layout_error(ranges.status);}
+            if(row.kind==CoffLayoutKind::Function){
+                let checked=verify_saved_function_facts(section.bytes,ranges.main_end,row.references,
+                    row.abi_largest_end,row.abi_reversed,row.op_largest_end,row.op_reversed);
+                if(checked!=SavedSourceStatus::Ready){return source_layout_error(empty_source_error(checked));}
+            }
             saved+=1u64;
         }
         index+=1u64;
     }
-    return CoffMaterialStatus::Ready;
+    return outcome(CoffReportStatus::Ready);
+}
+
+CoffSavedSection find_saved_section(CoffSavedTable table,u64 index) on cpu {
+    let target=index+1u64;
+    u64 low=0u64;
+    u64 high=table.count;
+    while(low<high){
+        let middle=low+(high-low)/2u64;
+        let row=unsafe_position<CoffSavedSection>(at(table.rows,middle*size_of<CoffSavedSection>()));
+        if(row.section==target){return row;}
+        if(row.section<target){low=middle+1u64;}
+        else{high=middle;}
+    }
+    return missing_saved_section();
 }
 
 bool pdata_name(EncodedBytes name) on cpu {
@@ -440,26 +578,26 @@ u32 addend(address bytes) on cpu {
         (u32(unsafe_position<u8>(at(bytes,3u64)))<<24);
 }
 
-struct PdataResolution { CoffPdataAddress row; CoffPdataStatus status; };
+struct PdataResolution { CoffPdataAddress row; EncodedBytes bad_text; CoffPdataStatus status; };
 
-PdataResolution resolve_pdata(read CoffObservationInput input,CoffObservationSection original,u64 offset,CoffNameProbe consumer) on cpu
-    requires nonzero(consumer.name) {
+PdataResolution resolve_pdata(read CoffObservationInput input,CoffObservationSection original,u64 offset,bool check_names) on cpu {
+    let empty=EncodedBytes(address(),0u64);
     let value=addend(at(original.bytes.data,offset));
     u64 current=0u64;
     let none=0xffffffffffffffffu64;
     u64 found=none;
-    CoffPdataAddress row=CoffPdataAddress(EncodedBytes(address(),0u64),0u64,0u64,none,value,CoffPdataAddressKind::NoRelocation);
+    CoffPdataAddress row=CoffPdataAddress(empty,0u64,0u64,none,value,CoffPdataAddressKind::NoRelocation);
     CoffObservationRelocation selected=CoffObservationRelocation(0u64,0u64,0u64);
     while(current<original.relocation_count){
         let relocation=physical_relocation(input,original,current);
         if(relocation.offset==offset){
-            if(found!=none){return PdataResolution(row,CoffPdataStatus::Multiple);}
+            if(found!=none){return PdataResolution(row,empty,CoffPdataStatus::Multiple);}
             found=current;
             selected=relocation;
         }
         current+=1u64;
     }
-    if(found==none){return PdataResolution(row,CoffPdataStatus::Ready);}
+    if(found==none){return PdataResolution(row,empty,CoffPdataStatus::Ready);}
     let symbol=physical_symbol(input,selected.symbol);
     row.name=symbol.name;
     row.relocation=found;
@@ -467,38 +605,40 @@ PdataResolution resolve_pdata(read CoffObservationInput input,CoffObservationSec
     else if(symbol.section<=0){row.kind=CoffPdataAddressKind::SectionRelative;}
     else{
         let section=u64(symbol.section)-1u64;
-        if(section>=input.count){return PdataResolution(row,CoffPdataStatus::Target);}
+        if(section>=input.count){return PdataResolution(row,empty,CoffPdataStatus::Target);}
         let target=physical_section(input,section);
         let position=((symbol.value&0xffffffffu64)+u64(value))&0xffffffffu64;
-        if(position>target.length){return PdataResolution(row,CoffPdataStatus::Outside);}
+        if(position>target.length){return PdataResolution(row,empty,CoffPdataStatus::Outside);}
         row.section=section;
         row.offset=position;
         row.kind=CoffPdataAddressKind::Resolved;
     }
-    if(!consumer.name(consumer.context,symbol.name)){return PdataResolution(row,CoffPdataStatus::Name);}
-    return PdataResolution(row,CoffPdataStatus::Ready);
+    if(check_names&&!valid_source_utf8(symbol.name)){return PdataResolution(row,symbol.name,CoffPdataStatus::Name);}
+    return PdataResolution(row,empty,CoffPdataStatus::Ready);
 }
 
-CoffPdataStatus collect_pdata(read CoffObservationInput input,CoffNameProbe consumer,inout CoffPdataRows rows) on cpu
-    requires nonzero(consumer.name) {
+struct PdataCollection { EncodedBytes bad_text; CoffPdataStatus status; };
+
+PdataCollection collect_pdata(read CoffObservationInput input,bool check_names,inout CoffPdataRows rows) on cpu {
+    let empty=EncodedBytes(address(),0u64);
     u64 section=0u64;
     while(section<input.count){
         let field=physical_section(input,section);
         if(pdata_name(field.name)){
-            if(field.bytes.length%12u64!=0u64){return CoffPdataStatus::Incomplete;}
+            if(field.bytes.length%12u64!=0u64){return PdataCollection(empty,CoffPdataStatus::Incomplete);}
             u64 offset=0u64;
             while(offset<field.bytes.length){
-                let first=resolve_pdata(input,field,offset,consumer);
-                if(first.status!=CoffPdataStatus::Ready){return first.status;}
-                let last=resolve_pdata(input,field,offset+4u64,consumer);
-                if(last.status!=CoffPdataStatus::Ready){return last.status;}
-                let unwind=resolve_pdata(input,field,offset+8u64,consumer);
-                if(unwind.status!=CoffPdataStatus::Ready){return unwind.status;}
+                let first=resolve_pdata(input,field,offset,check_names);
+                if(first.status!=CoffPdataStatus::Ready){return PdataCollection(first.bad_text,first.status);}
+                let last=resolve_pdata(input,field,offset+4u64,check_names);
+                if(last.status!=CoffPdataStatus::Ready){return PdataCollection(last.bad_text,last.status);}
+                let unwind=resolve_pdata(input,field,offset+8u64,check_names);
+                if(unwind.status!=CoffPdataStatus::Ready){return PdataCollection(unwind.bad_text,unwind.status);}
                 CoffPdataRangeKind kind=CoffPdataRangeKind::Unresolved;
                 if(first.row.kind==CoffPdataAddressKind::Resolved&&last.row.kind==CoffPdataAddressKind::Resolved){
                     if(first.row.section!=last.row.section){kind=CoffPdataRangeKind::CrossSection;}
                     else{
-                        if(first.row.offset>last.row.offset){return CoffPdataStatus::Reversed;}
+                        if(first.row.offset>last.row.offset){return PdataCollection(empty,CoffPdataStatus::Reversed);}
                         kind=CoffPdataRangeKind::Resolved;
                     }
                 }
@@ -508,7 +648,7 @@ CoffPdataStatus collect_pdata(read CoffObservationInput input,CoffNameProbe cons
         }
         section+=1u64;
     }
-    return CoffPdataStatus::Ready;
+    return PdataCollection(empty,CoffPdataStatus::Ready);
 }
 
 void query_ascii<const N:u32>(ArtifactSink sink,read array<u8,N> text) on cpu
@@ -587,7 +727,7 @@ void query_relocation_row(ArtifactSink sink,CoffObservationRelocation row,CoffOb
     query_ascii(sink,"}");
 }
 void query_pdata_address(ArtifactSink sink,CoffObservationSection section,CoffObservationInput physical,CoffPdataAddress row) on cpu
-    requires nonzero(sink.append)  {
+    requires nonzero(sink.append) {
     query_ascii(sink,"{\"addend\":");decimal(sink,u64(row.addend));
     query_ascii(sink,",\"status\":");
     if(row.kind==CoffPdataAddressKind::NoRelocation){query_ascii(sink,"\"no_relocation\"");}
@@ -629,19 +769,20 @@ void write_coff_pdata_row(read CoffObservationInput physical,ArtifactSink sink,C
     query_ascii(sink,"}");
 }
 
-bool query_symbols(CoffQueryInput input,ArtifactSink sink) on cpu
-    requires nonzero(sink.append) requires nonzero(input.source.name) {
+CoffReportResult query_symbols(CoffQueryInput input,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) {
     u64 index=0u64;
     while(index<input.physical.symbols.count){
         let row=blink.windows.coff::symbol(input.physical.artifact,input.physical.symbols,index);
-        if(!input.source.name(input.source.context,encoded(row.name))){return false;}
+        let name=encoded(row.name);
+        if(!valid_source_utf8(name)){return utf8_error(name);}
         let begin=input.physical.symbols.offset+index*18u64;
         let end=input.physical.symbols.offset+row.next*18u64;
         if(index!=0u64){query_ascii(sink,",");}
         query_ascii(sink,"{\"symbol_index\":");decimal(sink,index);
         query_ascii(sink,",\"file_offset_bytes\":");decimal(sink,begin);
-        query_ascii(sink,",\"name\":");json_string(sink,encoded(row.name));
-        query_ascii(sink,",\"name_bytes\":");json_hex(sink,encoded(row.name));
+        query_ascii(sink,",\"name\":");json_string(sink,name);
+        query_ascii(sink,",\"name_bytes\":");json_hex(sink,name);
         query_ascii(sink,",\"section_number\":");query_number(sink,row.section);
         query_ascii(sink,",\"value\":");decimal(sink,row.value);
         query_ascii(sink,",\"storage_class\":");decimal(sink,row.storage);
@@ -652,7 +793,7 @@ bool query_symbols(CoffQueryInput input,ArtifactSink sink) on cpu
         query_ascii(sink,"}");
         index=row.next;
     }
-    return true;
+    return outcome(CoffReportStatus::Ready);
 }
 enum CoffQueryRegion:u32 { Runtime=0; Generated=1; StackProbe=2; Alignment=3; Literal=4; Unclassified=5; };
 void query_region_kind(ArtifactSink sink,CoffQueryRegion kind) on cpu requires nonzero(sink.append) {
@@ -691,25 +832,25 @@ bool query_region(CoffQueryInput input,ArtifactSink sink,u64 section,EncodedByte
     query_ascii(sink,"}");
     return true;
 }
-CoffReportResult query_regions(CoffQueryInput input,ArtifactSink sink,u64 index,CoffObservationSection section,CoffQueryLayout layout,
-    CoffQueryRange range) on cpu requires nonzero(sink.append) requires nonzero(input.source.decode) {
-    if(range.source!=0&&layout.view.kind==CoffLayoutKind::Missing){
+CoffReportResult query_regions(CoffQueryInput input,ArtifactSink sink,u64 index,CoffObservationSection section,
+    CoffSavedSection layout,CoffQueryRange range) on cpu requires nonzero(sink.append) requires nonzero(input.source.decode) {
+    if(range.source!=0&&layout.kind==CoffLayoutKind::Missing){
         query_ascii(sink,"null");return outcome(CoffReportStatus::Ready);
     }
     query_ascii(sink,"[");
     bool emitted=false;
     u64 end=0u64;
     u64 i=0u64;
-    if(layout.view.kind!=CoffLayoutKind::Missing){
-        let ranges=coff_layout_ranges(layout.view,section.bytes.length,section.spans);
+    if(layout.kind!=CoffLayoutKind::Missing){
+        let ranges=coff_layout_ranges(CoffObservationLayout(layout.tails,layout.kind),section.bytes.length,section.spans);
         if(ranges.status!=CoffMaterialStatus::Ready){return layout_error(ranges.status);}
-        let kind=layout.view.kind==CoffLayoutKind::Function ? CoffQueryRegion::Runtime : CoffQueryRegion::Generated;
+        let kind=layout.kind==CoffLayoutKind::Function ? CoffQueryRegion::Runtime : CoffQueryRegion::Generated;
         if(!query_region(input,sink,index,section.bytes,range,CoffQueryRegionRow(kind,0u64,ranges.main_end,0u64,0u64),emitted)){
             return outcome(CoffReportStatus::Typed);
         }
         end=ranges.main_end;
-        while(i<layout.view.tails.length){
-            let tail=unsafe_position<NativeTailRegion>(at(layout.view.tails.data,i*size_of<NativeTailRegion>()));
+        while(i<layout.tails.length){
+            let tail=unsafe_position<NativeTailRegion>(at(layout.tails.data,i*size_of<NativeTailRegion>()));
             CoffQueryRegion type=tail.kind==NativeTailKind::StackProbe ? CoffQueryRegion::StackProbe
                 : (tail.kind==NativeTailKind::Alignment ? CoffQueryRegion::Alignment : CoffQueryRegion::Literal);
             if(!query_region(input,sink,index,section.bytes,range,CoffQueryRegionRow(type,end,tail.end,0u64,0u64),emitted)){
@@ -738,22 +879,35 @@ CoffReportResult query_regions(CoffQueryInput input,ArtifactSink sink,u64 index,
     query_ascii(sink,"]");
     return outcome(CoffReportStatus::Ready);
 }
-void query_generation(ArtifactSink sink,CoffQueryLayout layout) on cpu requires nonzero(sink.append) {
-    if(layout.view.kind==CoffLayoutKind::Startup){query_ascii(sink,"{\"reason\":\"application_startup\"}");}
-    else if(layout.view.kind==CoffLayoutKind::ImportThunk){query_ascii(sink,"{\"reason\":\"import_thunk\"}");}
-    else if(layout.view.kind==CoffLayoutKind::ResourceFactory){query_ascii(sink,"{\"reason\":\"resource_factory\"}");}
-    else if(layout.view.kind==CoffLayoutKind::Print){
-        query_ascii(sink,"{\"reason\":\"scalar_output\",\"scalar\":");json_string(sink,layout.scalar);query_ascii(sink,"}");
+void query_scalar_name(ArtifactSink sink,u32 scalar) on cpu requires nonzero(sink.append) {
+    if(scalar==0){query_ascii(sink,"\"f32\"");}
+    else if(scalar==1){query_ascii(sink,"\"u32\"");}
+    else if(scalar==2){query_ascii(sink,"\"i32\"");}
+    else if(scalar==3){query_ascii(sink,"\"bool\"");}
+    else if(scalar==4){query_ascii(sink,"\"u64\"");}
+    else if(scalar==5){query_ascii(sink,"\"i64\"");}
+    else if(scalar==6){query_ascii(sink,"\"f64\"");}
+    else if(scalar==7){query_ascii(sink,"\"u8\"");}
+    else if(scalar==8){query_ascii(sink,"\"i8\"");}
+    else if(scalar==9){query_ascii(sink,"\"u16\"");}
+    else{query_ascii(sink,"\"i16\"");}
+}
+void query_generation(ArtifactSink sink,CoffSavedSection layout) on cpu requires nonzero(sink.append) {
+    if(layout.kind==CoffLayoutKind::Startup){query_ascii(sink,"{\"reason\":\"application_startup\"}");}
+    else if(layout.kind==CoffLayoutKind::ImportThunk){query_ascii(sink,"{\"reason\":\"import_thunk\"}");}
+    else if(layout.kind==CoffLayoutKind::ResourceFactory){query_ascii(sink,"{\"reason\":\"resource_factory\"}");}
+    else if(layout.kind==CoffLayoutKind::Print){
+        query_ascii(sink,"{\"reason\":\"scalar_output\",\"scalar\":");query_scalar_name(sink,layout.scalar);query_ascii(sink,"}");
     }else{query_ascii(sink,"null");}
 }
-void query_references(ArtifactSink sink,CoffQueryInput input,CoffQueryLayout layout) on cpu
-    requires nonzero(sink.append) requires nonzero(input.source.reference) {
-    if(layout.has_references==0){query_ascii(sink,"null");return;}
+void query_references(ArtifactSink sink,CoffSavedSection layout) on cpu
+    requires nonzero(sink.append) {
+    if(layout.references.present==0){query_ascii(sink,"null");return;}
     query_ascii(sink,"[");
     u64 index=0u64;
-    while(index<layout.references.length){
+    while(index<layout.references.items.length){
         if(index!=0u64){query_ascii(sink,",");}
-        let row=input.source.reference(layout.references.data,index);
+        let row=unsafe_position<NativeTailReference>(at(layout.references.items.data,index*size_of<NativeTailReference>()));
         query_ascii(sink,"{\"target_offset_bytes\":");decimal(sink,row.target);
         query_ascii(sink,",\"rel32_field_offsets_bytes\":[");
         u64 field=0u64;
@@ -768,9 +922,8 @@ void query_references(ArtifactSink sink,CoffQueryInput input,CoffQueryLayout lay
     query_ascii(sink,"]");
 }
 CoffReportResult query_section(CoffQueryInput input,ArtifactSink sink,CoffQueryRange range,u64 index,CoffObservationSection row,bool selected)
-    on cpu requires nonzero(sink.append) requires nonzero(input.source.name) requires nonzero(input.source.layout)
-    requires nonzero(input.source.decode) requires nonzero(input.source.reference) {
-    if(!input.source.name(input.source.context,row.name)){return outcome(CoffReportStatus::Typed);}
+    on cpu requires nonzero(sink.append) requires nonzero(input.source.decode) {
+    if(!valid_source_utf8(row.name)){return utf8_error(row.name);}
     query_ascii(sink,"{\"section_number\":");decimal(sink,index+1u64);
     query_ascii(sink,",\"name\":");json_string(sink,row.name);
     if(range.source==0){
@@ -786,7 +939,7 @@ CoffReportResult query_section(CoffQueryInput input,ArtifactSink sink,CoffQueryR
         if(!selected){query_ascii(sink,"}");return outcome(CoffReportStatus::Ready);}
         query_ascii(sink,",\"bytes\":");json_hex(sink,row.bytes);
     }else{query_ascii(sink,",\"byte_length\":");decimal(sink,row.bytes.length);}
-    let layout=input.source.layout(input.source.context,index);
+    let layout=find_saved_section(input.saved,index);
     query_ascii(sink,",\"regions\":");
     let regions=query_regions(input,sink,index,row,layout,range);
     if(regions.status!=CoffReportStatus::Ready){return regions;}
@@ -796,7 +949,7 @@ CoffReportResult query_section(CoffQueryInput input,ArtifactSink sink,CoffQueryR
         while(relocation<row.relocation_count){
             let entry=physical_relocation(input.physical,row,relocation);
             let symbol=physical_symbol(input.physical,entry.symbol);
-            if(!input.source.name(input.source.context,symbol.name)){return outcome(CoffReportStatus::Typed);}
+            if(!valid_source_utf8(symbol.name)){return utf8_error(symbol.name);}
             if(relocation!=0u64){query_ascii(sink,",");}
             query_relocation_row(sink,entry,symbol);
             relocation+=1u64;
@@ -806,14 +959,13 @@ CoffReportResult query_section(CoffQueryInput input,ArtifactSink sink,CoffQueryR
     query_ascii(sink,",\"generation\":");query_generation(sink,layout);
     query_ascii(sink,",\"function_abi\":");write_saved_source(layout.sources.abi,range.start,range.end,range.source,0,sink);
     query_ascii(sink,",\"operation_ranges\":");write_saved_source(layout.sources.operations,range.start,range.end,range.source,1,sink);
-    if(range.source==0){query_ascii(sink,",\"tail_references\":");query_references(sink,input,layout);}
+    if(range.source==0){query_ascii(sink,",\"tail_references\":");query_references(sink,layout);}
     query_ascii(sink,"}");
     return outcome(CoffReportStatus::Ready);
 }
 CoffReportResult render_report(CoffQueryInput input,CoffQueryRange range,CoffQueryTarget target,
     CoffQuerySelection selected,ArtifactSink sink) on cpu
-    requires nonzero(sink.append) requires nonzero(input.source.layout) requires nonzero(input.source.reference)
-    requires nonzero(input.source.name) requires nonzero(input.source.decode) {
+    requires nonzero(sink.append) requires nonzero(input.source.decode) {
     if(range.source==0){query_ascii(sink,"{\"kind\":\"coff_code\",\"artifact_sha256\":");}
     else{query_ascii(sink,"{\"kind\":\"coff_source_ranges\",\"artifact_sha256\":");}
     array<u8,32> digest;
@@ -833,7 +985,8 @@ CoffReportResult render_report(CoffQueryInput input,CoffQueryRange range,CoffQue
     if(range.source==0){
         query_ascii(sink,",\"symbol_record_count\":");decimal(sink,input.physical.symbols.count);
         query_ascii(sink,",\"symbols\":[");
-        if(!query_symbols(input,sink)){return outcome(CoffReportStatus::Typed);}
+        let symbols=query_symbols(input,sink);
+        if(symbols.status!=CoffReportStatus::Ready){return symbols;}
         query_ascii(sink,"],\"function_tables\":[");
         u64 row=0u64;
         while(row<input.records.length){
@@ -864,16 +1017,14 @@ CoffReportResult render_report(CoffQueryInput input,CoffQueryRange range,CoffQue
     return outcome(CoffReportStatus::Ready);
 }
 
-extern "C" bool known_plan_name(address context,EncodedBytes name) on cpu { return true; }
-
 CoffReportResult write_plan_material(inout CoffObservationInput input,CoffObservationWriter writer) on cpu
     requires nonzero(writer.layout) requires nonzero(writer.encode) requires nonzero(writer.output.append) {
     let spans=reserve_pdata(input.pdata_count,false);
     if(input.pdata_count!=0u64&&spans.spans.data==address()){return outcome(CoffReportStatus::Memory);}
     CoffPdataRows rows=spans;
-    let pdata=collect_pdata(input,CoffNameProbe(address(),c_function(known_plan_name)),rows);
-    CoffReportResult result=pdata_error(pdata);
-    if(pdata==CoffPdataStatus::Ready){
+    let pdata=collect_pdata(input,false,rows);
+    CoffReportResult result=pdata_error(pdata.status,pdata.bad_text);
+    if(pdata.status==CoffPdataStatus::Ready){
         if(rows.spans.length>1u64){qsort(rows.spans.data,rows.spans.length,size_of<CoffObservationSpan>(),c_function(compare_span_origin));}
         input.spans=rows.spans;
         let status=write_material(input,writer);
@@ -901,32 +1052,31 @@ extern "C" CoffReportResult write_coff_observations(address plan,CoffObservation
 
 CoffReportResult report_with_rows(inout CoffObservationInput physical,CoffQuerySource source,CoffQueryRange range,
     CoffQueryTarget target,CoffQuerySelection selected,inout CoffPdataRows rows,ArtifactSink sink) on cpu
-    requires nonzero(sink.append) requires nonzero(source.layout) requires nonzero(source.reference)
-    requires nonzero(source.name) requires nonzero(source.decode) requires nonzero(source.reader.decode)
-    requires nonzero(source.reader.row) requires nonzero(source.reader.verify) {
+    requires nonzero(sink.append) requires nonzero(source.decode) {
     if(physical.pdata_count!=0u64&&(rows.spans.data==address()||(range.source==0&&rows.records.data==address()))){
         return outcome(CoffReportStatus::Memory);
     }
-    let pdata=collect_pdata(physical,CoffNameProbe(source.context,source.name),rows);
-    if(pdata!=CoffPdataStatus::Ready){return pdata_error(pdata);}
+    let pdata=collect_pdata(physical,true,rows);
+    if(pdata.status!=CoffPdataStatus::Ready){return pdata_error(pdata.status,pdata.bad_text);}
     let matched=source.material.data!=address();
     if(rows.spans.length>1u64){
         if(matched){qsort(rows.spans.data,rows.spans.length,size_of<CoffObservationSpan>(),c_function(compare_span_origin));}
         else{qsort(rows.spans.data,rows.spans.length,size_of<CoffObservationSpan>(),c_function(compare_span_range));}
     }
     physical.spans=rows.spans;
-    if(matched){
-        let status=read_material(source.material,physical,source.reader);
-        if(status!=CoffMaterialStatus::Ready){return layout_error(status);}
+    CoffSavedTable saved=CoffSavedTable(address(),0u64);
+    CoffReportResult result=outcome(CoffReportStatus::Ready);
+    if(matched){result=read_material(source.material,physical,saved);}
+    if(result.status==CoffReportStatus::Ready){
+        // Preserve the source report's order. The retained .pdata rows contain only physical ranges and borrowed names.
+        result=render_report(CoffQueryInput(physical,source,rows.records,saved),range,target,selected,sink);
     }
-    // Preserve the source report's order. The retained .pdata rows contain only physical ranges and borrowed names.
-    return render_report(CoffQueryInput(physical,source,rows.records),range,target,selected,sink);
+    free_saved_table(saved);
+    return result;
 }
 
 extern "C" CoffReportResult write_coff_report(CoffQuerySource source,CoffQueryRange range,CoffQueryTarget target,
-    ArtifactSink sink) on cpu requires nonzero(sink.append) requires nonzero(source.layout) requires nonzero(source.reference)
-    requires nonzero(source.name) requires nonzero(source.decode) requires nonzero(source.reader.decode)
-    requires nonzero(source.reader.row) requires nonzero(source.reader.verify) {
+    ArtifactSink sink) on cpu requires nonzero(sink.append) requires nonzero(source.decode) {
     CoffObservationInput physical=empty_physical();
     physical.artifact=ReadBytes(source.artifact.data,source.artifact.length);
     let opened=validate_file(physical);

@@ -1,5 +1,5 @@
 //! Source-free encoding belongs to the original CPU facts, shared by BLCR and COFF.
-use crate::{codec::{Encode, Writer, record, variants}, native::{ArtifactSink, CodeSources, Region, RegionKind, TailReference}};
+use crate::{codec::{Encode, Writer}, native::{ArtifactSink, CodeSources, Region, RegionKind, TailReference}};
 type Result<T> = crate::codec::Result<T>;
 
 #[derive(Clone, Copy, Default)]
@@ -18,18 +18,57 @@ impl EncodedSource {
     fn bytes(value: &[u8]) -> Self {
         Self { data: value.as_ptr(), length: value.len() }
     }
+    unsafe fn borrowed<'a>(self) -> &'a [u8] {
+        if self.length == 0 { return &[]; }
+        unsafe { std::slice::from_raw_parts(self.data, self.length) }
+    }
+}
+
+#[repr(u32)]
+#[allow(dead_code)]
+pub(crate) enum SavedSourceStatus {
+    Ready, Truncated, Overflow, Boolean, Abi, Operations,
+    TailKind, LayoutKind, Scalar, Memory,
+    AbiBounds, OperationBounds,
+    ReferenceTarget, ReferenceField, ReferenceDisplacement,
 }
 
 #[repr(C)]
-pub(crate) struct SavedSourceView {
-    abi: EncodedSource,
-    operations: EncodedSource,
+pub(crate) struct SavedSourceError {
+    bad_text: EncodedSource,
+    status: SavedSourceStatus,
+    abi_status: abi::ReadStatus,
+    source_status: source::Status,
+    origin_status: operations::Status,
 }
 
-impl SavedSourceView {
-    pub(crate) fn empty() -> Self {
-        let empty = EncodedSource::bytes(&[]);
-        Self { abi: empty, operations: empty }
+impl SavedSourceError {
+    pub(crate) unsafe fn utf8_error(&self) -> Box<dyn std::error::Error> {
+        source::utf8_error(unsafe { self.bad_text.borrowed() })
+    }
+
+    pub(crate) unsafe fn check(self, memory_message: &'static str) -> Result<()> {
+        Err(match self.status {
+            SavedSourceStatus::Ready => return Ok(()),
+            SavedSourceStatus::Truncated => "模块接口被截断".into(),
+            SavedSourceStatus::Overflow => "模块接口长度溢出".into(),
+            SavedSourceStatus::Boolean => "模块布尔值编码错误".into(),
+            SavedSourceStatus::Abi => return unsafe {
+                self.abi_status.check(self.bad_text.data, self.bad_text.length, self.source_status, self.origin_status)
+            },
+            SavedSourceStatus::Operations => return unsafe {
+                self.origin_status.check(self.bad_text.data, self.bad_text.length, self.source_status)
+            },
+            SavedSourceStatus::TailKind => "模块枚举编码错误：RegionKind".into(),
+            SavedSourceStatus::LayoutKind => "模块枚举编码错误：Layout<S>".into(),
+            SavedSourceStatus::Scalar => "模块枚举编码错误：ir::Scalar".into(),
+            SavedSourceStatus::Memory => memory_message.into(),
+            SavedSourceStatus::AbiBounds => "CPU ABI range is outside its original main function".into(),
+            SavedSourceStatus::OperationBounds => "CPU operation range is outside its original main function".into(),
+            SavedSourceStatus::ReferenceTarget => "CPU tail reference target is outside its code image".into(),
+            SavedSourceStatus::ReferenceField => "CPU tail reference field is outside its code image".into(),
+            SavedSourceStatus::ReferenceDisplacement => "CPU tail reference does not match its original rel32 field".into(),
+        })
     }
 }
 
@@ -49,13 +88,26 @@ fn writer_sink(writer: *mut Writer) -> ArtifactSink {
 /// Decoded source facts contain identity and coordinates, never an invented Source or IR.
 #[derive(Clone, Debug)]
 pub struct SavedSources {
-    function_abi: Option<abi::FunctionAbi>,
-    operation_ranges: Option<operations::OperationRanges>,
+    abi: Vec<u8>,
+    operations: Vec<u8>,
 }
-record!(SavedSources { function_abi, operation_ranges });
-record!(TailReference { target, rel32_fields });
-variants!(RegionKind { 0=>StackProbe, 1=>Alignment, 2=>Literal });
-record!(Region { end, kind });
+impl Encode for SavedSources {
+    fn encode(&self, writer: &mut Writer) {
+        (!self.abi.is_empty()).encode(writer);
+        writer.0.extend_from_slice(&self.abi);
+        (!self.operations.is_empty()).encode(writer);
+        writer.0.extend_from_slice(&self.operations);
+    }
+}
+impl Encode for TailReference {
+    fn encode(&self, writer: &mut Writer) { self.target.encode(writer); self.rel32_fields.encode(writer); }
+}
+impl Encode for RegionKind {
+    fn encode(&self, writer: &mut Writer) { (*self as u32).encode(writer); }
+}
+impl Encode for Region {
+    fn encode(&self, writer: &mut Writer) { self.end.encode(writer); self.kind.encode(writer); }
+}
 impl Encode for CodeSources {
     fn encode(&self, writer: &mut Writer) {
         match self {
@@ -68,25 +120,9 @@ impl Encode for CodeSources {
     }
 }
 impl SavedSources {
-    pub(crate) fn view(&self) -> SavedSourceView {
-        SavedSourceView {
-            abi: EncodedSource::bytes(self.function_abi.as_ref().map_or(&[], abi::FunctionAbi::bytes)),
-            operations: EncodedSource::bytes(self.operation_ranges.as_ref().map_or(&[], operations::OperationRanges::bytes)),
-        }
-    }
-
     fn report(&self, selection: ObservationRange, kind: u32, output: ArtifactSink) {
-        let view = self.view();
-        unsafe { write_saved_source(if kind == 0 { view.abi } else { view.operations },
-            selection.start, selection.end, selection.selected, kind, output); }
-    }
-
-    pub(crate) fn validate(&self, main_end: usize) -> Result<()> {
-        if let Some(abi) = &self.function_abi { abi.validate(main_end)?; }
-        if let Some(operations) = &self.operation_ranges {
-            operations.validate(main_end)?;
-        }
-        Ok(())
+        let bytes = EncodedSource::bytes(if kind == 0 { &self.abi } else { &self.operations });
+        unsafe { write_saved_source(bytes, selection.start, selection.end, selection.selected, kind, output); }
     }
 }
 impl CodeSources {
@@ -100,55 +136,26 @@ impl CodeSources {
     }
 }
 
-#[repr(C)]
-struct ReferenceSlice { data: *const u8, length: usize }
-
-#[repr(C)]
-struct NativeReference { target: usize, fields: ReferenceSlice }
-
-#[repr(u32)]
-#[allow(dead_code)]
-enum ReferenceStatus { Ready, Target, Field, Displacement }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.artifact_encoding::cpu_observation_references"]
-    fn observe_references(code: ReferenceSlice, context: *const std::ffi::c_void, length: usize,
-        get: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> NativeReference) -> ReferenceStatus;
-}
-
-unsafe extern "C" fn borrow_tail_reference(context: *const std::ffi::c_void, index: usize) -> NativeReference {
-    let tail = unsafe { &*(*context.cast::<&[TailReference]>()).as_ptr().add(index) };
-    let fields = ReferenceSlice { data: tail.rel32_fields.as_ptr().cast(), length: tail.rel32_fields.len() };
-    NativeReference { target: tail.target, fields }
-}
-
-/// Checks the saved fields against their original, already patched bytes.
-pub(crate) fn references(code: &[u8], references: &[TailReference]) -> Result<()> {
-    let code = ReferenceSlice { data: code.as_ptr(), length: code.len() };
-    match unsafe { observe_references(code, (&raw const references).cast(), references.len(), borrow_tail_reference) } {
-        ReferenceStatus::Ready => Ok(()),
-        ReferenceStatus::Target => Err("CPU tail reference target is outside its code image".into()),
-        ReferenceStatus::Field => Err("CPU tail reference field is outside its code image".into()),
-        ReferenceStatus::Displacement => Err("CPU tail reference does not match its original rel32 field".into()),
-    }
-}
-
 pub(crate) mod cpu_ranges {
-    use super::{SavedSources, references};
+    use super::{EncodedSource, SavedSourceError, SavedSources};
     use crate::{
-        codec::{Decode, Encode, Reader, Writer},
-        native::{CodeSources, NativeCode, Region, RegionKind, TailReference},
+        codec::{Encode, Writer},
+        native::{CodeSources, NativeCode, Region, TailReference},
     };
     use std::{ffi::c_void, io, ptr, slice};
 
     type Outcome<T> = crate::build::Result<T>;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Bytes { data: *const u8, length: usize }
 
     impl Bytes {
         fn of<T>(values: &[T]) -> Self { Self { data: values.as_ptr().cast(), length: values.len() } }
+        unsafe fn slice<'a, T>(self) -> &'a [T] {
+            if self.length == 0 { return &[]; }
+            unsafe { slice::from_raw_parts(self.data.cast(), self.length) }
+        }
     }
 
     #[repr(C)]
@@ -160,8 +167,8 @@ pub(crate) mod cpu_ranges {
     #[repr(u32)]
     #[expect(dead_code, reason = "Blink returns the range codec status")]
     enum Status {
-        Ready, Unrecognized, NoImages, CountMismatch, TypedError, Truncated, Extra,
-        BadTailKind, MissingTail, Identity, Function, Region, Coverage,
+        Ready, Unrecognized, NoImages, CountMismatch, SourceError, Truncated, Extra,
+        BadTailKind, MissingTail, Identity, Function, Region, Coverage, Memory,
     }
 
     #[repr(u32)]
@@ -170,6 +177,7 @@ pub(crate) mod cpu_ranges {
     #[repr(C)]
     struct Code {
         encoded: Bytes,
+        raw: Bytes,
         tails: Bytes,
         length: usize,
         function_end: usize,
@@ -177,7 +185,26 @@ pub(crate) mod cpu_ranges {
     }
 
     #[repr(C)]
-    struct Saved { identity: *const u8, tails: Bytes }
+    struct NativeTailReference { target: usize, fields: Bytes }
+
+    #[repr(C)]
+    struct SavedTailReferences { items: Bytes, present: u32 }
+
+    #[repr(C)]
+    struct SavedSourceView { abi: EncodedSource, operations: EncodedSource }
+
+    #[repr(C)]
+    struct RestoredRange {
+        tails: Bytes,
+        references: SavedTailReferences,
+        sources: SavedSourceView,
+    }
+
+    #[repr(C)]
+    struct RestoreResult {
+        source: SavedSourceError,
+        status: Status,
+    }
 
     #[repr(C)]
     struct CaptureHost {
@@ -190,29 +217,28 @@ pub(crate) mod cpu_ranges {
     #[repr(C)]
     struct RestoreHost {
         context: *mut c_void,
-        start_row: unsafe extern "C" fn(*mut c_void, *const [u8; 32]),
-        append_tail: unsafe extern "C" fn(*mut c_void, usize, RegionKind),
-        read_source: unsafe extern "C" fn(*mut c_void, Bytes, &mut usize) -> bool,
         code: unsafe extern "C" fn(*mut c_void, usize) -> Code,
-        saved: unsafe extern "C" fn(*const c_void, usize) -> Saved,
-        validate_source: unsafe extern "C" fn(*mut c_void, usize, usize) -> bool,
-        apply: unsafe extern "C" fn(*mut c_void, usize),
+        apply: unsafe extern "C" fn(*mut c_void, usize, RestoredRange),
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.cpu_observation::capture_cpu_ranges"]
         fn capture_cpu_ranges(host: CaptureHost) -> Status;
         #[link_name = "bootstrap.cpu_observation::restore_cpu_ranges"]
-        fn restore_cpu_ranges(bytes: Bytes, images: usize, host: RestoreHost) -> Status;
+        fn restore_cpu_ranges(bytes: Bytes, images: usize, host: RestoreHost) -> RestoreResult;
     }
 
-    fn finish(status: Status, error: Option<Error>) -> Outcome<()> {
+    fn finish(status: Status, source: Option<SavedSourceError>) -> Outcome<()> {
         Err(match status {
             Status::Ready => return Ok(()),
             Status::Unrecognized => "unsupported CPU range observation material".into(),
             Status::NoImages => "no CPU code images for CPU range observation material".into(),
             Status::CountMismatch => "CPU observation code count does not match".into(),
-            Status::TypedError => error.unwrap(),
+            Status::SourceError => {
+                let error = unsafe { source.unwrap().check("CPU observation working memory allocation failed") }
+                    .unwrap_err();
+                io::Error::other(error.to_string()).into()
+            }
             Status::Truncated => io::Error::other("模块接口被截断").into(),
             Status::Extra => io::Error::other("模块接口有未消费内容").into(),
             Status::BadTailKind => io::Error::other("模块枚举编码错误：RegionKind").into(),
@@ -221,6 +247,7 @@ pub(crate) mod cpu_ranges {
             Status::Function => "CPU main function is outside its code image".into(),
             Status::Region => "CPU observation range is outside or out of order in its code image".into(),
             Status::Coverage => "CPU observation ranges do not cover the complete code image".into(),
+            Status::Memory => "CPU observation working memory allocation failed".into(),
         })
     }
 
@@ -248,6 +275,7 @@ pub(crate) mod cpu_ranges {
             };
             Code {
                 encoded: Bytes::of(&state.encoded.0),
+                raw: Bytes::of(code.map_or(&[][..], |code| &code.bytes)),
                 tails: Bytes::of(tails.unwrap_or(&[])),
                 length: code.map_or(0, |code| code.bytes.len()),
                 function_end: code.map_or(0, |code| code.function_end),
@@ -280,90 +308,49 @@ pub(crate) mod cpu_ranges {
         Ok(state.writer.0)
     }
 
-    struct Row {
-        identity: [u8; 32],
-        tails: Vec<Region>,
-        references: Option<Vec<TailReference>>,
-        sources: Option<SavedSources>,
-    }
-
     struct Restore<'a> {
         codes: Vec<&'a mut NativeCode>,
-        rows: Vec<Row>,
         encoded: Writer,
-        error: Option<Error>,
     }
 
     impl Restore<'_> {
-        unsafe extern "C" fn start_row(context: *mut c_void, identity: *const [u8; 32]) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.rows.push(Row { identity: unsafe { *identity }, tails: Vec::new(), references: None, sources: None });
-        }
-        unsafe extern "C" fn append_tail(context: *mut c_void, end: usize, kind: RegionKind) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.rows.last_mut().unwrap().tails.push(Region { end, kind });
-        }
-        unsafe extern "C" fn read_source(context: *mut c_void, input: Bytes, position: &mut usize) -> bool {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let bytes = unsafe { slice::from_raw_parts(input.data, input.length) };
-            let mut source = Reader::new(&bytes[*position..]);
-            let result = (|| -> crate::codec::Result<_> {
-                let references = Option::<Vec<TailReference>>::decode(&mut source)?;
-                let saved = SavedSources::decode(&mut source)?;
-                source.with_native_input(|_, used| Ok((references, saved, *used)))
-            })();
-            match result {
-                Ok((references, saved, used)) => {
-                    let row = state.rows.last_mut().unwrap();
-                    row.references = references;
-                    row.sources = Some(saved);
-                    *position += used;
-                    true
-                }
-                Err(error) => { state.error = Some(io::Error::other(error.to_string()).into()); false }
-            }
-        }
         unsafe extern "C" fn code(context: *mut c_void, index: usize) -> Code {
             let state = unsafe { &mut *context.cast::<Self>() };
             let code = &state.codes[index];
             state.encoded.clear();
             code.encode(&mut state.encoded);
-            Code { encoded: Bytes::of(&state.encoded.0), tails: Bytes::of(&[] as &[Region]),
-                length: code.bytes.len(), function_end: code.function_end, kind: Kind::Code }
+            Code {
+                encoded: Bytes::of(&state.encoded.0),
+                raw: Bytes::of(&code.bytes),
+                tails: Bytes::of(&[] as &[Region]),
+                length: code.bytes.len(),
+                function_end: code.function_end,
+                kind: Kind::Code,
+            }
         }
-        unsafe extern "C" fn saved(context: *const c_void, index: usize) -> Saved {
-            let state = unsafe { &*context.cast::<Self>() };
-            let row = &state.rows[index];
-            Saved { identity: row.identity.as_ptr(), tails: Bytes::of(&row.tails) }
-        }
-        unsafe extern "C" fn validate_source(context: *mut c_void, index: usize, main_end: usize) -> bool {
+        unsafe extern "C" fn apply(context: *mut c_void, index: usize, saved: RestoredRange) {
             let state = unsafe { &mut *context.cast::<Self>() };
-            let row = &state.rows[index];
-            let result = row.sources.as_ref().unwrap().validate(main_end).and_then(|_| {
-                if let Some(tails) = &row.references { references(&state.codes[index].bytes, tails)?; }
-                Ok(())
-            });
-            if let Err(error) = result { state.error = Some(io::Error::other(error.to_string()).into()); return false; }
-            true
-        }
-        unsafe extern "C" fn apply(context: *mut c_void, index: usize) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let row = &mut state.rows[index];
             let code = &mut state.codes[index];
-            code.tail_regions = Some(std::mem::take(&mut row.tails));
-            code.tail_references = row.references.take();
-            code.sources = CodeSources::Restored(Box::new(row.sources.take().unwrap()));
+            code.tail_regions = Some(unsafe { saved.tails.slice::<Region>() }.to_vec());
+            code.tail_references = (saved.references.present != 0).then(|| {
+                unsafe { saved.references.items.slice::<NativeTailReference>() }.iter().map(|row| TailReference {
+                    target: row.target,
+                    rel32_fields: unsafe { row.fields.slice::<usize>() }.to_vec(),
+                }).collect()
+            });
+            code.sources = CodeSources::Restored(Box::new(SavedSources {
+                abi: unsafe { saved.sources.abi.borrowed() }.to_vec(),
+                operations: unsafe { saved.sources.operations.borrowed() }.to_vec(),
+            }));
         }
     }
 
     pub(crate) fn restore<'a>(codes: impl Iterator<Item = &'a mut NativeCode>, material: &[u8]) -> Outcome<()> {
-        let mut state = Restore { codes: codes.collect(), rows: Vec::new(), encoded: Writer::default(), error: None };
-        let status = unsafe { restore_cpu_ranges(Bytes::of(material), state.codes.len(), RestoreHost {
-            context: ptr::from_mut(&mut state).cast(), start_row: Restore::start_row,
-            append_tail: Restore::append_tail, read_source: Restore::read_source, code: Restore::code,
-            saved: Restore::saved, validate_source: Restore::validate_source, apply: Restore::apply,
+        let mut state = Restore { codes: codes.collect(), encoded: Writer::default() };
+        let result = unsafe { restore_cpu_ranges(Bytes::of(material), state.codes.len(), RestoreHost {
+            context: ptr::from_mut(&mut state).cast(), code: Restore::code, apply: Restore::apply,
         }) };
-        finish(status, state.error)
+        finish(result.status, Some(result.source))
     }
 }
 
@@ -614,7 +601,7 @@ pub(super) mod source {
 pub(super) mod abi {
     use super::{operations, source};
     use crate::{
-        codec::{Decode, Encode, Reader, Result, Writer},
+        codec::{Encode, Result, Writer},
         ir,
         native::{AbiRangeKind, FunctionAbi as EmittedAbi, ParallelRangePart, TileCollectivePart},
     };
@@ -628,9 +615,6 @@ pub(super) mod abi {
 
     impl Bytes {
         fn from_slice(data: &[u8]) -> Self { Self { data: data.as_ptr(), length: data.len() } }
-        unsafe fn borrowed<'a>(self) -> &'a [u8] {
-            unsafe { slice::from_raw_parts(self.data, self.length) }
-        }
     }
     impl Default for Bytes {
         fn default() -> Self { Self::from_slice(&[]) }
@@ -687,20 +671,31 @@ pub(super) mod abi {
 
     #[repr(u32)]
     #[allow(dead_code)]
-    enum ReadStatus {
+    pub(super) enum ReadStatus {
         Ready, Truncated, Overflow, Boolean, Utf8, Kind, Parameter, Part, Collective,
         TileOperation, Scalar, Source, Origin,
     }
 
-    #[repr(C)]
-    struct ReadResult {
-        end: usize,
-        largest_end: usize,
-        bad_text: Bytes,
-        status: ReadStatus,
-        reversed: u32,
-        source_status: source::Status,
-        origin_status: operations::Status,
+    impl ReadStatus {
+        pub(super) unsafe fn check(
+            self, data: *const u8, length: usize, source_status: source::Status, origin_status: operations::Status,
+        ) -> Result<()> {
+            Err(match self {
+                Self::Ready => return Ok(()),
+                Self::Truncated => "模块接口被截断".into(),
+                Self::Overflow => "模块接口长度溢出".into(),
+                Self::Boolean => "模块布尔值编码错误".into(),
+                Self::Utf8 => source::utf8_error(unsafe { slice::from_raw_parts(data, length) }),
+                Self::Kind => "模块枚举编码错误：AbiRangeKind<O,P>".into(),
+                Self::Parameter => "模块枚举编码错误：Parameter".into(),
+                Self::Part => "模块枚举编码错误：crate::native::ParallelRangePart".into(),
+                Self::Collective => "模块枚举编码错误：crate::native::TileCollectivePart".into(),
+                Self::TileOperation => "模块枚举编码错误：ir::TileOp".into(),
+                Self::Scalar => "模块枚举编码错误：ir::Scalar".into(),
+                Self::Source => return unsafe { source_status.check(data, length) },
+                Self::Origin => return unsafe { origin_status.check(data, length, source_status) },
+            })
+        }
     }
 
     unsafe extern "C" {
@@ -708,9 +703,6 @@ pub(super) mod abi {
         fn capture_function_abi(input: Input, sink: Sink);
         #[link_name = "bootstrap.abi_observation::report_function_abi"]
         fn report_function_abi(input: Input, selection: Selection, sink: Sink);
-        #[link_name = "bootstrap.abi_observation_read::read_function_abi"]
-        fn read_function_abi(input: Bytes, start: usize, selection: Selection, sink: Sink, output: u32)
-            -> ReadResult;
     }
 
     fn input(abi: &EmittedAbi) -> Input {
@@ -954,74 +946,17 @@ pub(super) mod abi {
         }
     }
 
-    #[derive(Clone, Debug)]
-    pub(crate) struct FunctionAbi {
-        bytes: Vec<u8>,
-        largest_end: usize,
-        reversed: bool,
-    }
-
-    impl Encode for FunctionAbi {
-        fn encode(&self, writer: &mut Writer) { writer.0.extend_from_slice(&self.bytes); }
-    }
-
-    impl Decode for FunctionAbi {
-        fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-            reader.with_native_input(|input, position| {
-                let sink = writer_sink(ptr::null_mut());
-                let result = unsafe { read_function_abi(Bytes::from_slice(input), *position,
-                    Selection::default(), sink, 0) };
-                match result.status {
-                    ReadStatus::Ready => {}
-                    ReadStatus::Truncated => return Err("模块接口被截断".into()),
-                    ReadStatus::Overflow => return Err("模块接口长度溢出".into()),
-                    ReadStatus::Boolean => return Err("模块布尔值编码错误".into()),
-                    ReadStatus::Utf8 => return Err(source::utf8_error(unsafe { result.bad_text.borrowed() })),
-                    ReadStatus::Kind => return Err("模块枚举编码错误：AbiRangeKind<O,P>".into()),
-                    ReadStatus::Parameter => return Err("模块枚举编码错误：Parameter".into()),
-                    ReadStatus::Part => return Err("模块枚举编码错误：crate::native::ParallelRangePart".into()),
-                    ReadStatus::Collective => return Err("模块枚举编码错误：crate::native::TileCollectivePart".into()),
-                    ReadStatus::TileOperation => return Err("模块枚举编码错误：ir::TileOp".into()),
-                    ReadStatus::Scalar => return Err("模块枚举编码错误：ir::Scalar".into()),
-                    ReadStatus::Source => unsafe { result.source_status.check(result.bad_text.data, result.bad_text.length) }?,
-                    ReadStatus::Origin => unsafe {
-                        result.origin_status.check(result.bad_text.data, result.bad_text.length, result.source_status)
-                    }?,
-                }
-                let bytes = input[*position..result.end].to_vec();
-                *position = result.end;
-                Ok(Self { bytes, largest_end: result.largest_end, reversed: result.reversed != 0 })
-            })
-        }
-    }
-
-    impl FunctionAbi {
-        pub(super) fn validate(&self, main_end: usize) -> Result<()> {
-            if self.reversed || self.largest_end > main_end {
-                return Err("CPU ABI range is outside its original main function".into());
-            }
-            Ok(())
-        }
-
-        pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
-    }
 }
 
 // Blink owns operation records. Typed SDK fields are borrowed during capture.
 pub(super) mod operations {
     use super::source;
-    use crate::{codec::{Decode, Encode, Reader, Result, Writer}, ir, native::OperationRange};
+    use crate::{codec::{Encode, Result, Writer}, ir, native::OperationRange};
     use super::{ObservationRange as Selection, writer_sink};
     use crate::native::ArtifactSink as Sink;
     use std::{ffi::c_void, ptr, slice};
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Bytes { data: *const u8, length: usize }
 
-    impl Bytes {
-        fn new(bytes: &[u8]) -> Self { Self { data: bytes.as_ptr(), length: bytes.len() } }
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -1118,11 +1053,7 @@ pub(super) mod operations {
     #[allow(dead_code)]
     pub(super) enum Status { Ready, Truncated, Overflow, Boolean, Utf8, Source, Anchor, Eliminated, Scalar, Unary, Reuse, Role, Division, Partition, Uniform, Basis }
 
-    #[repr(C)]
-    struct Read {
-        end: usize, largest_end: usize, bad_text: Bytes,
-        status: Status, reversed: u32, source_status: source::Status,
-    }
+
 
     impl Status {
         pub(super) unsafe fn check(self, data: *const u8, length: usize, source_status: source::Status) -> Result<()> {
@@ -1171,8 +1102,7 @@ pub(super) mod operations {
         fn write_operation_material(node: *const c_void, kind: EncodedRoot, host: Host, sink: Sink);
         #[link_name = "bootstrap.operation_observation::report_original_operations"]
         fn report_original_operations(ranges: OriginalRanges, selection: Selection, host: Host, sink: Sink);
-        #[link_name = "bootstrap.operation_observation_read::read_operation_ranges"]
-        fn read_operation_ranges(input: Bytes, start: usize, selection: Selection, sink: Sink, output: u32) -> Read;
+
     }
 
     fn host() -> Host { Host { field, variant, item, source, json } }
@@ -1690,34 +1620,4 @@ pub(super) mod operations {
         unsafe { report_original_operations(input, selected, host(), sink); }
     }
 
-    #[derive(Clone, Debug)]
-    pub(crate) struct OperationRanges { bytes: Vec<u8>, largest_end: usize, reversed: bool }
-
-    impl Encode for OperationRanges {
-        fn encode(&self, writer: &mut Writer) { writer.0.extend_from_slice(&self.bytes); }
-    }
-
-    impl Decode for OperationRanges {
-        fn decode(reader: &mut Reader<'_>) -> Result<Self> {
-            reader.with_native_input(|input, position| {
-                let sink = writer_sink(ptr::null_mut());
-                let actual = unsafe { read_operation_ranges(Bytes::new(input), *position, Selection::default(), sink, 0) };
-                unsafe { actual.status.check(actual.bad_text.data, actual.bad_text.length, actual.source_status) }?;
-                let bytes = input[*position..actual.end].to_vec();
-                *position = actual.end;
-                Ok(Self { bytes, largest_end: actual.largest_end, reversed: actual.reversed != 0 })
-            })
-        }
-    }
-
-    impl OperationRanges {
-        pub(super) fn validate(&self, main_end: usize) -> Result<()> {
-            if self.reversed || self.largest_end > main_end {
-                return Err("CPU operation range is outside its original main function".into());
-            }
-            Ok(())
-        }
-
-        pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
-    }
 }

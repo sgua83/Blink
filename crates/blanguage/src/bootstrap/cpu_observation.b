@@ -1,7 +1,12 @@
 module bootstrap.cpu_observation;
 import bootstrap.build_digest;
+import bootstrap.source_observation_read;
+import bootstrap.operation_observation_read;
 
 const u64 CPU_OBSERVATION_FORMAT = 0x0000000752434c42u64;
+
+extern "C" address calloc(u64 count,u64 bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
 
 address at(address bytes,u64 offset) on cpu {
     return unsafe_address(address_bits(bytes)+offset);
@@ -52,6 +57,17 @@ extern "C" RangeStatus capture_cpu_ranges(RangeWriter writer) on cpu
 
 struct RangeCursor { EncodedBytes bytes; u64 used; };
 
+struct CpuSavedRow {
+    address identity;
+    EncodedBytes tails;
+    SavedTailReferences references;
+    SavedSourceView sources;
+    u64 abi_largest_end;
+    u64 op_largest_end;
+    u32 abi_reversed;
+    u32 op_reversed;
+};
+
 address take(inout RangeCursor cursor,u64 width) on cpu {
     if(width>cursor.bytes.length-cursor.used){return address();}
     let start=at(cursor.bytes.data,cursor.used);
@@ -67,29 +83,57 @@ u64 word<const N:u32 in {4,8}>(address input) on cpu {
     return value;
 }
 
-RangeStatus read_row(inout RangeCursor cursor,RangeReader reader) on cpu
-    requires nonzero(reader.start_row) requires nonzero(reader.append_tail) requires nonzero(reader.read_source) {
-    let id=take(cursor,32u64);
-    let width=take(cursor,8u64);
-    if(id==address()||width==address()){return RangeStatus::Truncated;}
-    reader.start_row(reader.context,id);
-    let count=word<8>(width);
-    u64 index=0u64;
-    while(index<count){
-        let end=take(cursor,8u64);
-        let kind=take(cursor,4u64);
-        if(end==address()||kind==address()){return RangeStatus::Truncated;}
-        let selected=word<4>(kind);
-        NativeTailKind tail;
-        if(selected==0u64){tail=NativeTailKind::StackProbe;}
-        else if(selected==1u64){tail=NativeTailKind::Alignment;}
-        else if(selected==2u64){tail=NativeTailKind::Literal;}
-        else{return RangeStatus::BadTailKind;}
-        reader.append_tail(reader.context,word<8>(end),tail);
-        index+=1u64;
+SavedSourceError empty_source_error(SavedSourceStatus reason) on cpu {
+    return SavedSourceError(EncodedBytes(address(),0u64),reason,
+        AbiReadStatus::Ready,SourceFactStatus::Ready,OperationReadStatus::Ready);
+}
+
+RestoreResult status_result(RangeStatus status) on cpu {
+    return RestoreResult(empty_source_error(SavedSourceStatus::Ready),status);
+}
+
+RestoreResult source_result(SavedSourceError error) on cpu {
+    return RestoreResult(error,RangeStatus::SourceError);
+}
+
+void free_saved_rows(address rows,u64 count) on cpu {
+    u64 i=0u64;
+    while(i<count){
+        let row=unsafe_position<CpuSavedRow>(at(rows,i*size_of<CpuSavedRow>()));
+        free(row.tails.data);
+        free_saved_references(row.references);
+        i+=1u64;
     }
-    if(!reader.read_source(reader.context,cursor.bytes,address_of(cursor.used))){return RangeStatus::TypedError;}
-    return RangeStatus::Ready;
+    free(rows);
+}
+
+RestoreResult read_row(inout RangeCursor cursor,address slot) on cpu {
+    let id=take(cursor,32u64);
+    if(id==address()){return status_result(RangeStatus::Truncated);}
+    let tails=read_saved_tails(cursor.bytes,cursor.used);
+    if(tails.status!=SavedSourceStatus::Ready){
+        if(tails.status==SavedSourceStatus::TailKind){return status_result(RangeStatus::BadTailKind);}
+        if(tails.status==SavedSourceStatus::Memory){return status_result(RangeStatus::Memory);}
+        return status_result(RangeStatus::Truncated);
+    }
+    cursor.used=tails.end;
+    let refs=read_saved_references(cursor.bytes,cursor.used);
+    if(refs.status!=SavedSourceStatus::Ready){
+        free(tails.tails.data);
+        if(refs.status==SavedSourceStatus::Memory){return status_result(RangeStatus::Memory);}
+        return source_result(empty_source_error(refs.status));
+    }
+    cursor.used=refs.end;
+    let sources=read_saved_sources(cursor.bytes,cursor.used);
+    if(sources.error.status!=SavedSourceStatus::Ready){
+        free(tails.tails.data);
+        free_saved_references(refs.references);
+        return source_result(sources.error);
+    }
+    cursor.used=sources.end;
+    unsafe_position<CpuSavedRow>(slot)=CpuSavedRow(id,tails.tails,refs.references,sources.sources,
+        sources.abi_largest_end,sources.op_largest_end,sources.abi_reversed,sources.op_reversed);
+    return status_result(RangeStatus::Ready);
 }
 
 bool same_identity(EncodedBytes code,address identity) on cpu {
@@ -102,38 +146,76 @@ bool same_identity(EncodedBytes code,address identity) on cpu {
     return true;
 }
 
-extern "C" RangeStatus restore_cpu_ranges(EncodedBytes bytes,u64 images,RangeReader reader) on cpu
-    requires nonzero(reader.start_row) requires nonzero(reader.append_tail) requires nonzero(reader.read_source)
-    requires nonzero(reader.code) requires nonzero(reader.saved)
-    requires nonzero(reader.validate_source) requires nonzero(reader.apply) {
-    if(bytes.length<8u64||word<8>(bytes.data)!=CPU_OBSERVATION_FORMAT){return RangeStatus::Unrecognized;}
+extern "C" RestoreResult restore_cpu_ranges(EncodedBytes bytes,u64 images,RangeReader reader) on cpu
+    requires nonzero(reader.code) requires nonzero(reader.apply) {
+    if(bytes.length<8u64||word<8>(bytes.data)!=CPU_OBSERVATION_FORMAT){return status_result(RangeStatus::Unrecognized);}
     RangeCursor cursor=RangeCursor(bytes,8u64);
     let width=take(cursor,8u64);
-    if(width==address()){return RangeStatus::Truncated;}
+    if(width==address()){return status_result(RangeStatus::Truncated);}
     let count=word<8>(width);
+    let max_rows=(bytes.length-cursor.used)/43u64;
+    let cap=count<max_rows ? count : max_rows;
+    address rows=cap==0u64 ? address() : calloc(cap,size_of<CpuSavedRow>());
+    if(cap!=0u64&&rows==address()){return status_result(RangeStatus::Memory);}
     u64 index=0u64;
     while(index<count){
-        let status=read_row(cursor,reader);
-        if(status!=RangeStatus::Ready){return status;}
+        let empty=EncodedBytes(address(),0u64);
+        CpuSavedRow scratch=CpuSavedRow(address(),empty,SavedTailReferences(empty,0),
+            SavedSourceView(empty,empty),0u64,0u64,0,0);
+        let in_table=index<cap;
+        let slot=in_table ? at(rows,index*size_of<CpuSavedRow>()) : address_of(scratch);
+        let step=read_row(cursor,slot);
+        if(step.status!=RangeStatus::Ready){
+            free_saved_rows(rows,index);
+            return step;
+        }
+        if(!in_table){
+            free(scratch.tails.data);
+            free_saved_references(scratch.references);
+            free_saved_rows(rows,index);
+            return status_result(RangeStatus::Truncated);
+        }
         index+=1u64;
     }
-    if(cursor.used!=bytes.length){return RangeStatus::Extra;}
-    if(images==0u64){return RangeStatus::NoImages;}
-    if(images!=count){return RangeStatus::CountMismatch;}
+    if(cursor.used!=bytes.length){
+        free_saved_rows(rows,count);
+        return status_result(RangeStatus::Extra);
+    }
+    if(images==0u64){
+        free_saved_rows(rows,count);
+        return status_result(RangeStatus::NoImages);
+    }
+    if(images!=count){
+        free_saved_rows(rows,count);
+        return status_result(RangeStatus::CountMismatch);
+    }
     index=0u64;
     while(index<images){
         let code=reader.code(reader.context,index);
-        let saved=reader.saved(reader.context,index);
-        if(!same_identity(code.encoded,saved.identity)){return RangeStatus::Identity;}
-        let status=check_tails(code,saved.tails);
-        if(status!=RangeStatus::Ready){return status;}
-        if(!reader.validate_source(reader.context,index,code.function_end)){return RangeStatus::TypedError;}
+        let row=unsafe_position<CpuSavedRow>(at(rows,index*size_of<CpuSavedRow>()));
+        if(!same_identity(code.encoded,row.identity)){
+            free_saved_rows(rows,count);
+            return status_result(RangeStatus::Identity);
+        }
+        let tstatus=check_tails(code,row.tails);
+        if(tstatus!=RangeStatus::Ready){
+            free_saved_rows(rows,count);
+            return status_result(tstatus);
+        }
+        let vstatus=verify_saved_function_facts(code.raw,code.function_end,row.references,
+            row.abi_largest_end,row.abi_reversed,row.op_largest_end,row.op_reversed);
+        if(vstatus!=SavedSourceStatus::Ready){
+            free_saved_rows(rows,count);
+            return source_result(empty_source_error(vstatus));
+        }
         index+=1u64;
     }
     index=0u64;
     while(index<images){
-        reader.apply(reader.context,index);
+        let row=unsafe_position<CpuSavedRow>(at(rows,index*size_of<CpuSavedRow>()));
+        reader.apply(reader.context,index,RestoredRange(row.tails,row.references,row.sources));
         index+=1u64;
     }
-    return RangeStatus::Ready;
+    free_saved_rows(rows,count);
+    return status_result(RangeStatus::Ready);
 }

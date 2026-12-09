@@ -2,6 +2,9 @@ module bootstrap.abi_observation_read;
 import bootstrap.source_observation;
 import bootstrap.operation_observation;
 
+extern "C" address calloc(u64 count,u64 bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
+
 address at(address data,u64 offset) on cpu {
     return unsafe_address(address_bits(data)+offset);
 }
@@ -197,4 +200,197 @@ extern "C" void write_saved_source(EncodedBytes bytes,u64 start,u64 end,u32 enab
     if(bytes.length==0u64){ascii(sink,"null");return;}
     if(kind==0){read_function_abi(bytes,0u64,AbiSelection(start,end,enabled),sink,1);}
     else{read_operation_ranges(bytes,0u64,OperationSelection(start,end,enabled),sink,1);}
+}
+
+u64 le_word(address base,u64 offset,u64 width) on cpu {
+    u64 value=0u64;
+    u64 i=0u64;
+    while(i<width){
+        value|=u64(unsafe_position<u8>(at(base,offset+i)))<<(i*8u64);
+        i+=1u64;
+    }
+    return value;
+}
+
+extern "C" void ignore_saved_output(address context,address bytes,u64 length) on cpu {}
+
+SavedSourceError empty_saved_error(SavedSourceStatus reason) on cpu {
+    return SavedSourceError(EncodedBytes(address(),0u64),reason,
+        AbiReadStatus::Ready,SourceFactStatus::Ready,OperationReadStatus::Ready);
+}
+
+extern "C" SavedSourceDecode read_saved_sources(EncodedBytes input,u64 start) on cpu {
+    let empty=EncodedBytes(address(),0u64);
+    SavedSourceDecode result=SavedSourceDecode(start,SavedSourceView(empty,empty),0u64,0u64,0,0,
+        empty_saved_error(SavedSourceStatus::Ready));
+    if(start>=input.length){
+        result.error.status=SavedSourceStatus::Truncated;
+        return result;
+    }
+    let has_abi=unsafe_position<u8>(at(input.data,start));
+    u64 pos=start+1u64;
+    let ignore=ArtifactSink(address(),c_function(ignore_saved_output));
+    if(has_abi==u8(1)){
+        let abi=read_function_abi(input,pos,AbiSelection(0u64,0u64,0),ignore,0);
+        if(abi.status!=AbiReadStatus::Ready){
+            result.end=abi.end;
+            result.error=SavedSourceError(abi.bad_text,SavedSourceStatus::Abi,
+                abi.status,abi.source_status,abi.origin_status);
+            return result;
+        }
+        result.sources.abi=EncodedBytes(at(input.data,pos),abi.end-pos);
+        result.abi_largest_end=abi.largest_end;
+        result.abi_reversed=abi.reversed;
+        pos=abi.end;
+    }else if(has_abi!=u8(0)){
+        result.end=pos;
+        result.error.status=SavedSourceStatus::Boolean;
+        return result;
+    }
+    if(pos>=input.length){
+        result.end=pos;
+        result.error.status=SavedSourceStatus::Truncated;
+        return result;
+    }
+    let has_ops=unsafe_position<u8>(at(input.data,pos));
+    pos+=1u64;
+    if(has_ops==u8(1)){
+        let ops=read_operation_ranges(input,pos,OperationSelection(0u64,0u64,0),ignore,0);
+        if(ops.status!=OperationReadStatus::Ready){
+            result.end=ops.end;
+            result.error=SavedSourceError(ops.bad_text,SavedSourceStatus::Operations,
+                AbiReadStatus::Ready,ops.source_status,ops.status);
+            return result;
+        }
+        result.sources.operations=EncodedBytes(at(input.data,pos),ops.end-pos);
+        result.op_largest_end=ops.largest_end;
+        result.op_reversed=ops.reversed;
+        pos=ops.end;
+    }else if(has_ops!=u8(0)){
+        result.end=pos;
+        result.error.status=SavedSourceStatus::Boolean;
+        return result;
+    }
+    result.end=pos;
+    return result;
+}
+
+extern "C" SavedTailsDecode read_saved_tails(EncodedBytes input,u64 start) on cpu {
+    let empty=EncodedBytes(address(),0u64);
+    if(start>input.length||input.length-start<8u64){
+        return SavedTailsDecode(start,empty,SavedSourceStatus::Truncated);
+    }
+    let count=le_word(input.data,start,8u64);
+    u64 pos=start+8u64;
+    let max_rows=(input.length-pos)/12u64;
+    let cap=count<max_rows ? count : max_rows;
+    address rows=cap==0u64 ? address() : calloc(cap,size_of<NativeTailRegion>());
+    if(cap!=0u64&&rows==address()){
+        return SavedTailsDecode(pos,empty,SavedSourceStatus::Memory);
+    }
+    u64 i=0u64;
+    while(i<count){
+        if(input.length-pos<12u64){
+            free(rows);
+            return SavedTailsDecode(pos,empty,SavedSourceStatus::Truncated);
+        }
+        let end=le_word(input.data,pos,8u64);
+        let selected=le_word(input.data,pos+8u64,4u64);
+        pos+=12u64;
+        NativeTailKind kind;
+        if(selected==0u64){kind=NativeTailKind::StackProbe;}
+        else if(selected==1u64){kind=NativeTailKind::Alignment;}
+        else if(selected==2u64){kind=NativeTailKind::Literal;}
+        else{
+            free(rows);
+            return SavedTailsDecode(pos,empty,SavedSourceStatus::TailKind);
+        }
+        unsafe_position<NativeTailRegion>(at(rows,i*size_of<NativeTailRegion>()))=NativeTailRegion(end,kind);
+        i+=1u64;
+    }
+    return SavedTailsDecode(pos,EncodedBytes(rows,count),SavedSourceStatus::Ready);
+}
+
+extern "C" void free_saved_references(SavedTailReferences references) on cpu {
+    u64 i=0u64;
+    while(i<references.items.length){
+        let row=unsafe_position<NativeTailReference>(at(references.items.data,i*size_of<NativeTailReference>()));
+        free(row.fields.data);
+        i+=1u64;
+    }
+    free(references.items.data);
+}
+
+extern "C" SavedReferencesDecode read_saved_references(EncodedBytes input,u64 start) on cpu {
+    let empty=SavedTailReferences(EncodedBytes(address(),0u64),0);
+    if(start>=input.length){
+        return SavedReferencesDecode(start,empty,SavedSourceStatus::Truncated);
+    }
+    let present=unsafe_position<u8>(at(input.data,start));
+    u64 pos=start+1u64;
+    if(present==u8(0)){
+        return SavedReferencesDecode(pos,empty,SavedSourceStatus::Ready);
+    }
+    if(present!=u8(1)){
+        return SavedReferencesDecode(pos,empty,SavedSourceStatus::Boolean);
+    }
+    if(input.length-pos<8u64){
+        return SavedReferencesDecode(pos,empty,SavedSourceStatus::Truncated);
+    }
+    let count=le_word(input.data,pos,8u64);
+    pos+=8u64;
+    let max_rows=(input.length-pos)/16u64;
+    let cap=count<max_rows ? count : max_rows;
+    address items=cap==0u64 ? address() : calloc(cap,size_of<NativeTailReference>());
+    if(cap!=0u64&&items==address()){
+        return SavedReferencesDecode(pos,empty,SavedSourceStatus::Memory);
+    }
+    u64 i=0u64;
+    while(i<count){
+        if(input.length-pos<16u64){
+            free_saved_references(SavedTailReferences(EncodedBytes(items,i),1));
+            return SavedReferencesDecode(pos,empty,SavedSourceStatus::Truncated);
+        }
+        let target=le_word(input.data,pos,8u64);
+        let field_count=le_word(input.data,pos+8u64,8u64);
+        pos+=16u64;
+        if(field_count>(input.length-pos)/8u64){
+            free_saved_references(SavedTailReferences(EncodedBytes(items,i),1));
+            return SavedReferencesDecode(pos,empty,SavedSourceStatus::Truncated);
+        }
+        address fields=field_count==0u64 ? address() : calloc(field_count,8u64);
+        if(field_count!=0u64&&fields==address()){
+            free_saved_references(SavedTailReferences(EncodedBytes(items,i),1));
+            return SavedReferencesDecode(pos,empty,SavedSourceStatus::Memory);
+        }
+        u64 j=0u64;
+        while(j<field_count){
+            unsafe_position<u64>(at(fields,j*8u64))=le_word(input.data,pos,8u64);
+            pos+=8u64;
+            j+=1u64;
+        }
+        unsafe_position<NativeTailReference>(at(items,i*size_of<NativeTailReference>()))=
+            NativeTailReference(target,EncodedBytes(fields,field_count));
+        i+=1u64;
+    }
+    return SavedReferencesDecode(pos,SavedTailReferences(EncodedBytes(items,count),1),SavedSourceStatus::Ready);
+}
+
+extern "C" NativeTailReference saved_tail_reference_at(address items,usize index) on cpu {
+    return unsafe_position<NativeTailReference>(at(items,index*size_of<NativeTailReference>()));
+}
+
+extern "C" SavedSourceStatus verify_saved_function_facts(EncodedBytes code,u64 main_end,
+    SavedTailReferences references,u64 abi_largest_end,u32 abi_reversed,
+    u64 op_largest_end,u32 op_reversed) on cpu {
+    if(abi_reversed!=0||abi_largest_end>main_end){return SavedSourceStatus::AbiBounds;}
+    if(op_reversed!=0||op_largest_end>main_end){return SavedSourceStatus::OperationBounds;}
+    if(references.present!=0){
+        let checked=cpu_observation_references(code,references.items.data,references.items.length,
+            c_function(saved_tail_reference_at));
+        if(checked==ObservationReference::Target){return SavedSourceStatus::ReferenceTarget;}
+        if(checked==ObservationReference::Field){return SavedSourceStatus::ReferenceField;}
+        if(checked==ObservationReference::Displacement){return SavedSourceStatus::ReferenceDisplacement;}
+    }
+    return SavedSourceStatus::Ready;
 }

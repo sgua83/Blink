@@ -1,6 +1,6 @@
 //! Borrowed physical COFF facts, using the existing B structural reader.
 use super::*;
-use crate::{codec::{Decode, Encode, variants}, native::{Region, TailReference}};
+use crate::{codec::{Encode, Writer}, native::{Region, TailReference}};
 use std::{ffi::c_void, ptr};
 
 #[repr(u32)]
@@ -22,15 +22,10 @@ enum QueryTargetKind { CodeSections, Section, Function }
 struct QueryTarget { name: ReadBytes, number: usize, kind: QueryTargetKind }
 
 #[repr(u32)]
+#[allow(dead_code)]
 enum ReportStatus {
-    Ready, Outside, Missing, Ambiguous, Undefined, Typed, Layout, Physical, Primary, Memory, Pdata,
+    Ready, Outside, Missing, Ambiguous, Undefined, Typed, Layout, Physical, Primary, Memory, Pdata, Utf8,
 }
-
-#[repr(C)]
-struct QueryLayout { view: LayoutView, scalar: ReadBytes, references: ReadBytes, sources: crate::native::material::SavedSourceView, has_references: u32 }
-
-#[repr(C)]
-struct QueryReference { target: usize, fields: ReadBytes }
 
 #[repr(C)]
 struct QueryRange { start: usize, end: usize, source: u32 }
@@ -40,15 +35,12 @@ struct QueryInput {
     artifact: ReadBytes,
     material: ReadBytes,
     context: *mut c_void,
-    reader: MaterialReader,
-    layout: unsafe extern "C" fn(*const c_void, usize) -> QueryLayout,
-    reference: unsafe extern "C" fn(*const TailReference, usize) -> QueryReference,
-    name: unsafe extern "C" fn(*mut c_void, ReadBytes) -> bool,
     decode: unsafe extern "C" fn(*mut c_void, usize, usize, ReadBytes, MaterialSink) -> bool,
 }
 
 #[repr(C)]
 struct QueryResult {
+    source: crate::native::material::SavedSourceError,
     status: ReportStatus,
     layout: MaterialStatus,
     format: ReadError,
@@ -69,10 +61,11 @@ impl QueryResult {
             ReportStatus::Ambiguous => Err("COFF function symbol is ambiguous; select its physical section".into()),
             ReportStatus::Undefined => Err("COFF function symbol has no defined section".into()),
             ReportStatus::Typed => Err(error.unwrap()),
-            ReportStatus::Layout => self.layout.result(error),
+            ReportStatus::Layout => self.layout.result(self.source),
             ReportStatus::Physical => self.format.check(),
             ReportStatus::Primary => Err("COFF relocation does not refer to a primary symbol record".into()),
             ReportStatus::Memory => Err("COFF observation working memory allocation failed".into()),
+            ReportStatus::Utf8 => Err(unsafe { self.source.utf8_error() }),
             ReportStatus::Pdata => match self.pdata {
                 PdataStatus::Ready => Ok(()),
                 PdataStatus::Incomplete => Err("COFF x64 .pdata contains an incomplete function record".into()),
@@ -80,7 +73,7 @@ impl QueryResult {
                 PdataStatus::Target => Err("COFF .pdata target section is outside the section table".into()),
                 PdataStatus::Outside => Err("COFF .pdata address is outside its target section".into()),
                 PdataStatus::Reversed => Err("COFF .pdata function range is reversed".into()),
-                PdataStatus::Name => Err(error.unwrap()),
+                PdataStatus::Name => Err(unsafe { self.source.utf8_error() }),
             },
         }
     }
@@ -94,68 +87,22 @@ impl MaterialSink {
     fn report(output: &mut Vec<u8>) -> Self {
         Self { context: ptr::from_mut(output).cast(), append: append_report }
     }
-
 }
 
-struct Report {
-    sections: Vec<SectionLayout>,
-    error: Option<Box<dyn std::error::Error>>,
-}
-
-impl Report {
-    fn layout_at(&self, index: usize) -> Option<&Layout<crate::native::SavedSources>> {
-        self.sections.binary_search_by_key(&(index + 1), |section| section.section)
-            .ok().map(|position| &self.sections[position].layout)
-    }
-
-    unsafe extern "C" fn layout(context: *const c_void, index: usize) -> QueryLayout {
-        let report = unsafe { &*context.cast::<Self>() };
-        let empty = ReadBytes::new(&[]);
-        match report.layout_at(index) {
-            Some(layout) => {
-                let scalar = match layout { Layout::Print(scalar) => ReadBytes::new(scalar.name().as_bytes()), _ => empty };
-                let (references, sources) = match layout {
-                    Layout::Function { references, sources, .. } => (references.as_deref(), sources.view()),
-                    _ => (None, crate::native::material::SavedSourceView::empty()),
-                };
-                QueryLayout { view: layout.view(), scalar, references: references.map_or(empty, rows), sources,
-                    has_references: u32::from(references.is_some()) }
-            }
-            None => QueryLayout { view: LayoutView { tails: empty, kind: LayoutKind::Missing },
-                scalar: empty, references: empty, sources: crate::native::material::SavedSourceView::empty(), has_references: 0 },
+unsafe extern "C" fn decode_instructions(
+    context: *mut c_void, section: usize, start: usize, raw: ReadBytes, sink: MaterialSink,
+) -> bool {
+    let error = unsafe { &mut *context.cast::<Option<Box<dyn std::error::Error>>>() };
+    let output = crate::native::ArtifactSink::borrowed(sink.context, sink.append);
+    match crate::native::append_instructions(unsafe { raw.borrowed() }, start as u64, output) {
+        Ok(()) => true,
+        Err(decoded) => {
+            *error = Some(format!("COFF section {}: {}", section + 1, crate::native::DecodeError {
+                offset: start + decoded.offset, ip: decoded.ip, reason: decoded.reason,
+            }).into());
+            false
         }
     }
-
-    unsafe extern "C" fn reference(references: *const TailReference, at: usize) -> QueryReference {
-        let row = unsafe { &*references.add(at) };
-        QueryReference { target: row.target, fields: rows(&row.rel32_fields) }
-    }
-
-    unsafe extern "C" fn name(context: *mut c_void, value: ReadBytes) -> bool {
-        let report = unsafe { &mut *context.cast::<Self>() };
-        if let Err(error) = std::str::from_utf8(unsafe { value.borrowed() }) {
-            report.error = Some(error.into());
-            return false;
-        }
-        true
-    }
-
-    unsafe extern "C" fn decode(context: *mut c_void, section: usize, start: usize, raw: ReadBytes,
-        sink: MaterialSink) -> bool {
-        let report = unsafe { &mut *context.cast::<Self>() };
-        let output = crate::native::ArtifactSink::borrowed(sink.context, sink.append);
-        match crate::native::append_instructions(unsafe { raw.borrowed() }, start as u64, output) {
-            Ok(()) => true,
-            Err(error) => {
-                report.error = Some(format!("COFF section {}: {}", section + 1, crate::native::DecodeError {
-                    offset: start + error.offset, ip: error.ip, reason: error.reason,
-                }).into());
-                false
-            }
-        }
-    }
-
-
 }
 
 /// Inspects original physical COFF records without source, compilation, loading, or execution.
@@ -182,47 +129,52 @@ fn query(bytes: &[u8], selection: CodeSelection<'_>, material: Option<&[u8]>, ra
         CodeSelection::Section(number) => QueryTarget { name: empty, number, kind: QueryTargetKind::Section },
         CodeSelection::Function(name) => QueryTarget { name: ReadBytes::new(name.as_bytes()), number: 0, kind: QueryTargetKind::Function },
     };
-    let mut report = Report { sections: Vec::new(), error: None };
-    let context = ptr::from_mut(&mut report).cast();
+    let mut decode_error: Option<Box<dyn std::error::Error>> = None;
     let mut output = Vec::new();
     let input = QueryInput {
         artifact: ReadBytes::new(bytes),
         material: material.map_or(ReadBytes { bytes: ptr::null(), length: 0 }, ReadBytes::new),
-        context,
-        reader: MaterialReader { context, decode: Report::decode_layout, row: Report::row, verify: Report::verify },
-        layout: Report::layout, reference: Report::reference, name: Report::name, decode: Report::decode,
+        context: ptr::from_mut(&mut decode_error).cast(),
+        decode: decode_instructions,
     };
     let range = range.map_or(QueryRange { start: 0, end: 0, source: 0 },
         |range| QueryRange { start: range.start, end: range.end, source: 1 });
     let result = unsafe { write_report(input, range, target, MaterialSink::report(&mut output)) };
-    result.result(report.error)?;
+    result.result(decode_error)?;
     Ok(String::from_utf8(output)?)
 }
 
-pub(crate) enum Layout<S = crate::native::CodeSources> {
+pub(crate) enum Layout {
     /// The original .pdata owns the main end; ABI facts and tails belong to this section.
-    Function { tails: Vec<Region>, references: Option<Vec<TailReference>>, sources: S },
+    Function { tails: Vec<Region>, references: Option<Vec<TailReference>>, sources: crate::native::CodeSources },
     /// Each original handwritten producer owns this entire code section.
     Startup,
     Print(crate::ir::Scalar),
     ImportThunk,
     ResourceFactory,
 }
-struct SectionLayout {
-    section: usize,
-    identity: [u8; 32],
-    layout: Layout<crate::native::SavedSources>,
+impl Encode for Layout {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::Function { tails, references, sources } => {
+                0u32.encode(w); tails.encode(w); references.encode(w); sources.encode(w);
+            }
+            Self::Startup => 1u32.encode(w),
+            Self::Print(scalar) => { 2u32.encode(w); scalar.encode(w); }
+            Self::ImportThunk => 3u32.encode(w),
+            Self::ResourceFactory => 4u32.encode(w),
+        }
+    }
 }
-variants!(@<S> Layout<S> { 0=>Function{tails,references,sources}, 1=>Startup, 2=>Print(scalar), 3=>ImportThunk, 4=>ResourceFactory });
 #[repr(u32)]
 #[allow(dead_code)]
 enum MaterialStatus {
     Ready, Unsupported, Truncated, Extra, Count, Identity, MissingLayout,
-    MissingMain, AmbiguousMain, Tail, Coverage, Typed,
+    MissingMain, AmbiguousMain, Tail, Coverage, Source,
 }
 
 impl MaterialStatus {
-    fn result(self, typed: Option<Box<dyn std::error::Error>>) -> Result<()> {
+    fn result(self, source: crate::native::material::SavedSourceError) -> Result<()> {
         Err(match self {
             Self::Ready => return Ok(()),
             Self::Unsupported => "unsupported COFF code observation material".into(),
@@ -235,7 +187,7 @@ impl MaterialStatus {
             Self::AmbiguousMain => "COFF original main range is ambiguous".into(),
             Self::Tail => "COFF generated tail is outside or out of order in its section".into(),
             Self::Coverage => "COFF generated ranges do not cover the complete section".into(),
-            Self::Typed => typed.unwrap(),
+            Self::Source => return unsafe { source.check("COFF observation working memory allocation failed") },
         })
     }
 }
@@ -250,7 +202,7 @@ enum LayoutKind { Function, Startup, Print, ImportThunk, ResourceFactory, Missin
 #[repr(C)]
 struct LayoutView { tails: ReadBytes, kind: LayoutKind }
 
-impl<S> Layout<S> {
+impl Layout {
     fn view(&self) -> LayoutView {
         let empty = ReadBytes::new(&[]);
         match self {
@@ -277,59 +229,9 @@ struct MaterialWriter {
     output: MaterialSink,
 }
 
-#[repr(C)]
-struct SavedLayout { section: usize, identity: *const u8, layout: LayoutView }
-
-#[repr(C)]
-struct MaterialReader {
-    context: *mut c_void,
-    decode: unsafe extern "C" fn(*mut c_void, usize, *const [u8; 32], ReadBytes, &mut usize) -> bool,
-    row: unsafe extern "C" fn(*const c_void, usize) -> SavedLayout,
-    verify: unsafe extern "C" fn(*mut c_void, usize, usize, ReadBytes) -> bool,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.coff_observation::write_coff_observations"]
     fn write_coff_observations(plan: *const c_void, writer: MaterialWriter) -> QueryResult;
-}
-
-impl Report {
-    unsafe extern "C" fn decode_layout(context: *mut c_void, section: usize, identity: *const [u8; 32],
-        input: ReadBytes, position: &mut usize) -> bool {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let bytes = unsafe { input.borrowed() };
-        let mut source = crate::codec::Reader::new(&bytes[*position..]);
-        let result = Layout::decode(&mut source)
-            .and_then(|layout| source.with_native_input(|_, used| Ok((layout, *used))));
-        match result {
-            Ok((layout, used)) => {
-                state.sections.push(SectionLayout { section, identity: unsafe { *identity }, layout });
-                *position += used;
-                true
-            }
-            Err(error) => { state.error = Some(error); false }
-        }
-    }
-
-    unsafe extern "C" fn row(context: *const c_void, index: usize) -> SavedLayout {
-        let state = unsafe { &*context.cast::<Self>() };
-        let row = &state.sections[index];
-        SavedLayout { section: row.section, identity: row.identity.as_ptr(), layout: row.layout.view() }
-    }
-
-    unsafe extern "C" fn verify(context: *mut c_void, index: usize, end: usize, bytes: ReadBytes) -> bool {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        if let Layout::Function { sources, references, .. } = &state.sections[index].layout {
-            let checked = sources.validate(end).and_then(|()| {
-                if let Some(references) = references {
-                    crate::native::material::references(unsafe { bytes.borrowed() }, references)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = checked { state.error = Some(error); return false; }
-        }
-        true
-    }
 }
 
 struct CapturedMaterial<'a> {
