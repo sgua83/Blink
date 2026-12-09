@@ -61,7 +61,7 @@ l	s	metadata_read	bootstrap/metadata_read.b	coff_read
 l	s	object_read	bootstrap/object_read.b	bindings;coff_read;metadata_read;names;build_digest;text_core;archive;coff;coff_format;coff_write	
 l	s	combine	bootstrap/combine.b		
 l	s	pe	bootstrap/pe.b	coff_read;combine	
-l	s	native_import	bootstrap/native_import.b	archive;bindings;names;coff;coff_format;coff_write;host_file;object_read;unicode_scalar	
+l	s	native_import	bootstrap/native_import.b	archive;bindings;names;coff;coff_format;coff_write;host_file;object_read;unicode_scalar;path_core	
 l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;coff_format;coff_write	
 l	s	artifact_buffer	bootstrap/artifact_buffer.b		
 l	s	artifact_encoding	bootstrap/artifact_encoding.b	artifact_buffer;bindings;text_core	

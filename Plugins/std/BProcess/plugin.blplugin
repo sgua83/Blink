@@ -1,0 +1,100 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BProcess",
+  "author": "BLEngine contributors",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BProcess.lib",
+      "requires": [
+        {
+          "name": "BMemory"
+        },
+        {
+          "name": "BSystem",
+          "version": "1.0"
+        },
+        {
+          "name": "BUnicode"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "blink/windows/process_core.b",
+          "object": "blink_compiler_process_core.obj"
+        },
+        {
+          "source": "bootstrap/command_arguments.b",
+          "sourceRoot": "crates/blanguage/src",
+          "object": "blink_compiler_command_arguments.obj",
+          "instances": [
+            "is_token<2>",
+            "is_token<3>",
+            "is_token<4>",
+            "is_token<5>",
+            "is_token<6>",
+            "is_token<7>",
+            "is_token<8>",
+            "is_token<9>",
+            "is_token<10>",
+            "is_token<14>",
+            "is_token<16>",
+            "is_token<21>"
+          ]
+        },
+        {
+          "source": "blink/windows/process.b"
+        },
+        {
+          "source": "blink/windows/environment.b"
+        },
+        {
+          "source": "blink/windows/process_extended.h"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BProcess-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BProcess.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/process.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/process_extended.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/environment.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/process_core.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/command_arguments.h",
+      "sourceRoot": "crates/blanguage/src",
+      "requires": []
+    }
+  ]
+}

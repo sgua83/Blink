@@ -1,0 +1,113 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BTypeLayout",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTypeLayout.lib",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        },
+        {
+          "name": "BText",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "codec/type_layout.b",
+          "object": "blink_compiler_shared_type_layout.obj"
+        },
+        {
+          "source": "bootstrap/active_types.b",
+          "object": "blink_compiler_active_types.obj"
+        },
+        {
+          "source": "bootstrap/type_layout.b",
+          "object": "blink_compiler_type_layout.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTypeLayout-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BTypeLayout.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/type_layout.h",
+      "requires": [
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BText",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/active_types.h",
+      "requires": [
+        {
+          "name": "BNames",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/type_layout.h",
+      "requires": [
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}

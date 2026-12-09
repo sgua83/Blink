@@ -1,0 +1,41 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BTime",
+  "author": "BLEngine contributors",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTime.lib",
+      "inputs": [
+        {
+          "source": "blink/windows/time.b",
+          "object": "blink_compiler_cpu_time.obj"
+        }
+      ],
+      "requires": [
+        {
+          "name": "BSystem",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTime-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BTime.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/time.h",
+      "requires": []
+    }
+  ]
+}

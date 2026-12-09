@@ -2,7 +2,7 @@
 mod selection;
 use selection::entry;
 pub(crate) use selection::{RootBindings, bind_root_contracts};
-pub use crate::object::static_library::host_archive;
+pub use crate::object::host_archive;
 use crate::{
     native::{CoffRelocationStatus, ModuleCode, ModuleName, ModuleRelocation, ModuleSection, ModuleTarget},
     object::{Archive, Kind, Relocation, Symbol, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadMode, ReadSection, Section, SectionData, stack},

@@ -1,0 +1,48 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BCoff",
+  "author": "Blink",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BCoff.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/windows/coff.b",
+          "object": "blink_compiler_coff_read.obj"
+        },
+        {
+          "source": "bootstrap/archive.b",
+          "object": "blink_compiler_archive.obj",
+          "sourceRoot": "crates/blanguage/src"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BCoff-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BCoff.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/coff.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/archive.h",
+      "requires": [],
+      "sourceRoot": "crates/blanguage/src"
+    }
+  ]
+}

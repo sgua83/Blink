@@ -54,6 +54,8 @@ CanonicalName canonical_name(handle file,address output,u32 capacity) on cpu;
 u32 close_canonical_source(handle file) on cpu;
 extern "C" NativePath canonicalize_path(address path,usize units,address scratch,u32 capacity) on cpu;
 // Parent length of a lexical file path. A root has no parent.
+struct DestinationLeaf { u64 parent; u64 first; u64 last; };
+DestinationLeaf destination_leaf(UnitSpan path,u64 root,bool literal) on cpu;
 u64 canonical_parent_length(UnitSpan path) on cpu;
 // The writable absolute input and both scratch buffers remain borrowed through
 // result consumption. Nonempty NativePath allocations are released by the caller.

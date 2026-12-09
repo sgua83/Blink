@@ -1,0 +1,50 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BWork",
+  "author": "Blink",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BWork.lib",
+      "requires": [
+        {
+          "name": "BTime",
+          "version": "1.0"
+        },
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "blink/windows/work.b",
+          "object": "blink_compiler_cpu_work.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BWork-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BWork.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/work.h",
+      "requires": [
+        {
+          "name": "BTime",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}

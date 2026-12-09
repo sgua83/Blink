@@ -1,0 +1,83 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BBuildGraph",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BBuildGraph.lib",
+      "requires": [
+        {
+          "name": "BFileSystem",
+          "version": "1.0"
+        },
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BProcess",
+          "version": "1.0"
+        },
+        {
+          "name": "BSystem",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/build_schedule.b",
+          "object": "blink_compiler_build_schedule.obj"
+        },
+        {
+          "source": "bootstrap/build_graph.b",
+          "object": "blink_compiler_build_graph.obj"
+        },
+        {
+          "source": "bootstrap/compiler_slots.b",
+          "object": "blink_compiler_compiler_slots.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BBuildGraph-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BBuildGraph.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/build_schedule.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/build_graph.h",
+      "requires": [
+        {
+          "name": "BNames",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/compiler_slots.h",
+      "requires": []
+    }
+  ]
+}

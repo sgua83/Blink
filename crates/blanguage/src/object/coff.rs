@@ -1411,7 +1411,7 @@ pub(super) mod stack_report {
 #[repr(C)]
 struct NativeArchiveWrite {
     bytes: crate::file_bytes::FileBytes,
-    archive: super::static_library::ArchiveError,
+    archive: super::ArchiveError,
     imports: u32,
     coff: CoffError,
 }
@@ -1467,12 +1467,6 @@ struct HostArchiveProduct {
 unsafe extern "C" {
     #[link_name = "bootstrap.native_import::write_native_archive"]
     fn write_native_archive(rows: *mut c_void, runtime: BindingBytes) -> NativeArchiveWrite;
-    #[link_name = "bootstrap.native_import::collect_host_archive"]
-    fn collect_host_archive(members: *const super::static_library::MemberRow, count: usize,
-        format: u64, runtime: BindingBytes) -> HostArchiveProduct;
-    #[link_name = "bootstrap.native_import::collect_module_archive"]
-    fn collect_module_archive(members: *const super::static_library::MemberRow, count: usize,
-        format: u64) -> HostArchiveProduct;
     #[link_name = "bootstrap.bindings::release_imports"]
     fn release_imports(rows: *mut c_void);
 }
@@ -1519,13 +1513,71 @@ fn finish_archive_product(product: HostArchiveProduct) -> Result<crate::file_byt
     Err(format!("{name} 不是独立模块产物").into())
 }
 
-pub(super) fn module_archive_bytes(members: &[super::static_library::MemberRow]) -> Result<crate::file_bytes::FileBytes> {
-    finish_archive_product(unsafe { collect_module_archive(members.as_ptr(), members.len(), u64::from(FORMAT)) })
+#[repr(u32)]
+enum ArchiveInputProblem { Read, Directory, Name, Allocation }
+
+#[repr(C)]
+struct ArchiveInputIssue {
+    problem: ArchiveInputProblem,
+    open_status: u32,
+    kind: u32,
+    native_code: u32,
+    directory: super::ArchiveReadResult,
+    bytes: ReadBytes,
 }
 
-pub(super) fn host_archive_bytes(members: &[super::static_library::MemberRow]) -> Result<crate::file_bytes::FileBytes> {
-    finish_archive_product(unsafe {
-        collect_host_archive(members.as_ptr(), members.len(), u64::from(FORMAT),
-            BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()))
-    })
+#[repr(C)]
+struct ArchivePathReport {
+    context: *mut c_void,
+    input: unsafe extern "C" fn(*mut c_void, ArchiveInputIssue),
+    member: unsafe extern "C" fn(*mut c_void, HostArchiveProduct),
+}
+
+#[repr(C, u32)]
+enum ArchivePathWrite { Rejected, Output(crate::file_bytes::HostWriteResult) }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_import::write_archive_paths"]
+    fn write_archive_paths(input: *const crate::file_bytes::UnitSpan, count: usize,
+        output: crate::file_bytes::UnitSpan, format: u64, runtime: BindingBytes,
+        native: bool, report: ArchivePathReport) -> ArchivePathWrite;
+}
+
+unsafe extern "C" fn archive_input_issue(context: *mut c_void, issue: ArchiveInputIssue) {
+    let output = unsafe { &mut *context.cast::<Result<()>>() };
+    *output = match issue.problem {
+        ArchiveInputProblem::Read => Err(crate::file_bytes::artifact_read_error(
+            issue.open_status, issue.kind, issue.native_code).into()),
+        ArchiveInputProblem::Directory => super::archive_read_result(unsafe { issue.bytes.borrowed() }, issue.directory),
+        ArchiveInputProblem::Name => Err("静态库输入名不是 UTF-8".into()),
+        ArchiveInputProblem::Allocation => Err("静态库输入内存分配失败".into()),
+    };
+}
+
+unsafe extern "C" fn archive_member_issue(context: *mut c_void, product: HostArchiveProduct) {
+    let output = unsafe { &mut *context.cast::<Result<()>>() };
+    *output = finish_archive_product(product).map(drop);
+}
+
+pub(super) fn file_archive(inputs: &[impl AsRef<std::path::Path>], output: &std::path::Path, native: bool) -> Result<()> {
+    use crate::file_bytes::{UnitSpan, host_path};
+
+    let inputs = inputs.iter().map(|path| host_path(path.as_ref())).collect::<std::io::Result<Vec<_>>>()?;
+    let paths = inputs.iter().map(|units| UnitSpan::terminated(units)).collect::<Vec<_>>();
+    let output = host_path(output)?;
+    let runtime = BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes());
+    let mut issue = Ok(());
+    let report = ArchivePathReport {
+        context: std::ptr::from_mut(&mut issue).cast(),
+        input: archive_input_issue,
+        member: archive_member_issue,
+    };
+    let result = unsafe {
+        write_archive_paths(paths.as_ptr(), paths.len(), UnitSpan::terminated(&output),
+            u64::from(FORMAT), runtime, native, report)
+    };
+    match result {
+        ArchivePathWrite::Rejected => issue,
+        ArchivePathWrite::Output(output) => Ok(output.into_result()?),
+    }
 }

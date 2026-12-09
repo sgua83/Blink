@@ -20,7 +20,7 @@ use crate::{
 use std::{borrow::Cow, cell::UnsafeCell, collections::{BTreeMap, BTreeSet}, path::Path, sync::{Arc, OnceLock}};
 
 pub(crate) use crate::object::Requirement;
-pub use crate::object::static_library::CompiledInterface;
+pub use crate::object::CompiledInterface;
 
 #[derive(Clone)]
 pub(crate) struct ModuleInterface {

@@ -549,7 +549,6 @@ extern "C" NativePath canonicalize_path(address path,usize units,address scratch
     return canonicalize_with_directory_mode(path,units,scratch,capacity,address(),false);
 }
 
-struct DestinationLeaf { u64 parent; u64 first; u64 last; };
 DestinationLeaf destination_leaf(UnitSpan path,u64 root,bool literal) on cpu {
     u64 end=path.length;
     while (end>root && lexical_separator(unit(path,end-1u64),literal)) { end-=1u64; }

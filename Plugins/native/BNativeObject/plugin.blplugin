@@ -1,0 +1,113 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BNativeObject",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BNativeObject.lib",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BObject",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        },
+        {
+          "name": "BX64Emit",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/object_emit.b",
+          "object": "blink_compiler_object_emit.obj"
+        },
+        {
+          "source": "bootstrap/resource_factory.b",
+          "object": "blink_compiler_resource_factory.obj"
+        },
+        {
+          "source": "bootstrap/dll_output.b",
+          "object": "blink_compiler_dll_output.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BNativeObject-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BNativeObject.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/object_emit.h",
+      "requires": [
+        {
+          "name": "BObject",
+          "version": "1.0"
+        },
+        {
+          "name": "BX64Emit",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/resource_factory.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BObject",
+          "version": "1.0"
+        },
+        {
+          "name": "BX64Emit",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/dll_output.h",
+      "requires": [
+        {
+          "name": "BObject",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}

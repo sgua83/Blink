@@ -7,6 +7,7 @@ import bootstrap.names;
 import bootstrap.archive;
 import bootstrap.object_read;
 import blink.unicode_scalar;
+import blink.windows.path_core;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -471,4 +472,161 @@ extern "C" HostArchiveProduct collect_module_archive(address source,u64 count,u6
     let written=NativeArchiveWrite(HostBytes(rows.output,result.length,HostReadError(0,0)),result.error,0,0);
     return HostArchiveProduct(rows.error.failed_member,rows.error.invalid_name,
         rows.error.headers_error,rows.error.content,written);
+}
+
+struct ArchiveFile {
+    HostBytes bytes;
+    ArchiveMemberList directory;
+    ReadBytes name;
+};
+
+struct ArchiveFiles { address files; u64 count; u64 members; };
+
+extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address text,i32 units,address output,i32 length,
+    address replacement,address substituted) on cpu from "KERNEL32.dll";
+
+address archive_file_at(address files,u64 index) on cpu {
+    return unsafe_address(address_bits(files)+index*size_of<ArchiveFile>());
+}
+
+void release_archive_files(ArchiveFiles files) on cpu {
+    u64 index=0u64;
+    while (index<files.count) {
+        let file=unsafe_position<ArchiveFile>(archive_file_at(files.files,index));
+        if (file.bytes.data!=address()) { release_host_bytes(file.bytes.data); }
+        release_member_list(file.directory.members);
+        if (file.name.bytes!=address()) { HeapFree(GetProcessHeap(),0,file.name.bytes); }
+        index+=1u64;
+    }
+    if (files.files!=address()) { HeapFree(GetProcessHeap(),0,files.files); }
+}
+
+ArchiveInputIssue archive_input_issue(ArchiveInputProblem problem) on cpu {
+    return ArchiveInputIssue(problem,0,HostReadError(0,0),
+        ArchiveReadResult(0,0u64,ArchiveRange(0u64,0u64)),ReadBytes(address(),0u64));
+}
+
+bool collect_archive_files(address paths,u64 count,inout ArchiveFiles files,ArchivePathReport report) on cpu
+    requires nonzero(report.input) {
+    if (count==0u64) { return true; }
+    files.files=HeapAlloc(GetProcessHeap(),0,count*size_of<ArchiveFile>());
+    if (files.files==address()) {
+        report.input(report.context,archive_input_issue(ArchiveInputProblem::Allocation));
+        return false;
+    }
+    u64 index=0u64;
+    while (index<count) {
+        let row=archive_file_at(files.files,index);
+        let path=unsafe_position<UnitSpan>(unsafe_address(address_bits(paths)+index*size_of<UnitSpan>()));
+        let read=read_host_file(path.data,path.length);
+        let bytes=ReadBytes(read.bytes.data,read.bytes.length);
+        let empty=ArchiveMemberList(address(),0u64,ArchiveReadResult(0,0u64,ArchiveRange(0u64,0u64)));
+        unsafe_position<ArchiveFile>(row)=ArchiveFile(read.bytes,empty,ReadBytes(address(),0u64));
+        files.count+=1u64;
+        if (read.open_status!=0 || read.bytes.error.kind!=0) {
+            report.input(report.context,ArchiveInputIssue(ArchiveInputProblem::Read,read.open_status,read.bytes.error,
+                empty.read,bytes));
+            return false;
+        }
+        if (has_signature(bytes.bytes,bytes.length)) {
+            let directory=list_members(bytes.bytes,bytes.length);
+            unsafe_position<ArchiveFile>(row).directory=directory;
+            if (directory.read.error!=0) {
+                report.input(report.context,ArchiveInputIssue(ArchiveInputProblem::Directory,0,read.bytes.error,
+                    directory.read,bytes));
+                return false;
+            }
+            files.members+=directory.count;
+        } else {
+            let prefix=lexical_prefix(path,false);
+            let leaf=destination_leaf(path,prefix.end,prefix.literal);
+            let text=unsafe_address(address_bits(path.data)+leaf.first*size_of<u16>());
+            let length=i32(leaf.last-leaf.first);
+            let utf8=WideCharToMultiByte(65001,128,text,length,address(),i32(0),address(),address());
+            if (utf8==i32(0)) {
+                report.input(report.context,archive_input_issue(ArchiveInputProblem::Name));
+                return false;
+            }
+            let name=HeapAlloc(GetProcessHeap(),0,u64(utf8));
+            if (name==address()) {
+                report.input(report.context,archive_input_issue(ArchiveInputProblem::Allocation));
+                return false;
+            }
+            WideCharToMultiByte(65001,128,text,length,name,utf8,address(),address());
+            unsafe_position<ArchiveFile>(row).name=ReadBytes(name,u64(utf8));
+            files.members+=1u64;
+        }
+        index+=1u64;
+    }
+    return true;
+}
+
+void archive_source_at(address rows,u64 index,ReadBytes name,ReadBytes input) on cpu {
+    let row=unsafe_address(address_bits(rows)+index*size_of<HostArchiveSource>());
+    unsafe_position<HostArchiveSource>(row)=HostArchiveSource(name,input);
+}
+
+address archive_file_sources(ArchiveFiles files) on cpu {
+    if (files.members==0u64) { return address(); }
+    let rows=HeapAlloc(GetProcessHeap(),0,files.members*size_of<HostArchiveSource>());
+    if (rows==address()) { return address(); }
+
+    u64 count=0u64;
+    u64 index=0u64;
+    while (index<files.count) {
+        let file=unsafe_position<ArchiveFile>(archive_file_at(files.files,index));
+        if (file.name.bytes!=address()) {
+            archive_source_at(rows,count,file.name,ReadBytes(file.bytes.data,file.bytes.length));
+            count+=1u64;
+        } else {
+            u64 index_in_file=0u64;
+            while (index_in_file<file.directory.count) {
+                let row=unsafe_address(address_bits(file.directory.members)+index_in_file*size_of<ArchiveReadMember>());
+                let member=unsafe_position<ArchiveReadMember>(row);
+                let name=ReadBytes(unsafe_address(address_bits(file.bytes.data)+member.name.start),member.name.length);
+                let bytes=ReadBytes(unsafe_address(address_bits(file.bytes.data)+member.body.start),member.body.length);
+                archive_source_at(rows,count,name,bytes);
+                count+=1u64;
+                index_in_file+=1u64;
+            }
+        }
+        index+=1u64;
+    }
+    return rows;
+}
+
+ArchivePathWrite publish_archive_files(ArchiveFiles files,UnitSpan output,u64 format,BindingBytes runtime,
+    bool host_archive,ArchivePathReport report) on cpu
+    requires nonzero(report.input) requires nonzero(report.member) {
+    let sources=archive_file_sources(files);
+    if (files.members!=0u64 && sources==address()) {
+        report.input(report.context,archive_input_issue(ArchiveInputProblem::Allocation));
+        return ArchivePathWrite::Rejected();
+    }
+    let product=host_archive ? collect_host_archive(sources,files.members,format,runtime)
+        : collect_module_archive(sources,files.members,format);
+    if (sources!=address()) { HeapFree(GetProcessHeap(),0,sources); }
+
+    let written=product.written;
+    if (product.failed_member.bytes!=address() || written.archive!=0 || written.imports!=0 || written.coff!=0) {
+        report.member(report.context,product);
+        return ArchivePathWrite::Rejected();
+    }
+    let parent=canonical_parent_length(output);
+    let status=parent==0u64 ? 0 : create_output_directories(output.data,parent);
+    let result=status!=0 ? HostWriteResult(HostWriteKind::OpenError,status)
+        : write_host_output(output.data,output.length,written.bytes.data,written.bytes.length);
+    release_host_bytes(written.bytes.data);
+    return ArchivePathWrite::Output(result);
+}
+
+extern "C" ArchivePathWrite write_archive_paths(address paths,u64 count,UnitSpan output,u64 format,BindingBytes runtime,
+    bool host_archive,ArchivePathReport report) on cpu
+    requires nonzero(report.input) requires nonzero(report.member) {
+    ArchiveFiles files=ArchiveFiles(address(),0u64,0u64);
+    let opened=collect_archive_files(paths,count,files,report);
+    let result=opened ? publish_archive_files(files,output,format,runtime,host_archive,report)
+        : ArchivePathWrite::Rejected();
+    release_archive_files(files);
+    return result;
 }
