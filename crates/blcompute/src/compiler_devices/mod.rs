@@ -1,5 +1,5 @@
 use crate::{
-    Dataset, DomainBindings, Result,
+    Dataset, DatasetWords, DomainBindings, Result,
     vulkan::{Device, GpuDataset, GpuProgram, Instance, Readback},
 };
 use blanguage::{ExecutableProgram, spirv::ProgramImage};
@@ -180,7 +180,7 @@ impl Backend {
             batch: batch.0,
             readback: Readback::new(&self.device),
             bindings: None,
-            words: Vec::new(),
+            words: None,
             error: None,
             publish: &mut publish,
         };
@@ -210,7 +210,7 @@ struct DeviceDispatch<'a> {
     batch: BatchView,
     readback: Readback<'a>,
     bindings: Option<DomainBindings<GpuDataset>>,
-    words: Vec<u32>,
+    words: Option<DatasetWords>,
     error: Option<Box<dyn std::error::Error + Send + Sync>>,
     publish: &'a mut PublishDevice<'a>,
 }
@@ -282,8 +282,7 @@ impl DeviceDispatch<'_> {
         let export = &state.bindings.as_ref().unwrap().datasets()[EXPORT_BINDING];
         let result = state.readback.download_plain_prefix(export, rows);
         if let Some(words) = state.status(result) {
-            state.words = words;
-            return DeviceDownloaded { words: state.words.as_ptr(), failed: 0 };
+            return DeviceDownloaded { words: state.words.insert(words).as_ptr(), failed: 0 };
         }
         DeviceDownloaded { words: std::ptr::null(), failed: 1 }
     }

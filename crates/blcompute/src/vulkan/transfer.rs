@@ -1,6 +1,6 @@
 //! 显式传输闭合资源图；一次操作内保留共享，不解析源平台地址或维护跨操作缓存。
 use super::*;
-use crate::cpu::CpuDataset;
+use crate::{DatasetWords, cpu::CpuDataset};
 use std::{collections::BTreeMap, ops::Range};
 
 impl Device {
@@ -286,7 +286,7 @@ pub(crate) struct Readback<'a> {
 struct ReadbackPayload {
     stride: u32,
     count: u32,
-    words: Vec<u32>,
+    words: DatasetWords,
     sources: Vec<crate::ReadDataset>,
 }
 
@@ -465,17 +465,9 @@ unsafe fn readback_words(
     byte_count: usize,
     instance_input: bool,
     write: impl FnOnce(*mut u8) -> Result<()>,
-) -> Result<Vec<u32>> {
-    let word_count = byte_count.div_ceil(4);
-    let mut words = Vec::<u32>::new();
-    words.try_reserve_exact(word_count)?;
-    let output = words.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-    write(output)?;
-    // A successful write initializes all logical bytes. Only the final word can need padding.
-    unsafe {
-        output.add(byte_count).write_bytes(0, word_count * 4 - byte_count);
-        words.set_len(word_count);
-    }
+) -> Result<DatasetWords> {
+    let mut words = unsafe { DatasetWords::allocate(byte_count, false) }?;
+    write(words.as_mut_ptr().cast())?;
     // Native instance metadata is not portable. The host receives the declared matrix.
     if instance_input {
         for record in words.chunks_exact_mut(16) {
@@ -547,7 +539,7 @@ impl<'a> Readback<'a> {
         }))
     }
 
-    pub(crate) fn download_plain_prefix(&mut self, data: &GpuDataset, count: u32) -> Result<Vec<u32>> {
+    pub(crate) fn download_plain_prefix(&mut self, data: &GpuDataset, count: u32) -> Result<DatasetWords> {
         if !Rc::ptr_eq(&self.device.inner, &data.allocation.inner) {
             return Err(error("数据集属于另一设备"));
         }
@@ -594,10 +586,10 @@ impl<'a> Readback<'a> {
         data: &GpuDataset,
         byte_count: u64,
         mut previous: Option<&Execution>,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<DatasetWords> {
         if byte_count == 0 {
             self.finish_source(previous)?;
-            return Ok(Vec::new());
+            return unsafe { DatasetWords::allocate(0, false) };
         }
         let staging_size = data.pages[0].size.min(byte_count.next_multiple_of(4));
         // The allocated pages cover the requested bytes in storage order.

@@ -522,11 +522,15 @@ extern "C" CompletionImage emit_completion(address fields, u32 count, Completion
     return CompletionImage(code, layout.interval_bytes, layout.frame, ResourceCallStatus::Complete);
 }
 
-LibraryEntryCode library_call(address output, u64 at, u32 frame, FrameEncoding prolog) on cpu {
-    put_byte(at, u8(0xe8));
-    write_word(at + 1u64, 0);
-    ResourceCallCode body = finish_resource_call(output, at + 5u64, frame, prolog);
-    return LibraryEntryCode(body.length, body.function_end, body.prolog, frame, at + 1u64 - address_bits(output));
+LibraryEntryCode library_call(address output, u64 at, u32 frame, FrameEncoding prolog, u64 host_slot) on cpu {
+    let start=address_bits(output);
+    let rip=MoveLocation(0u64,MOVE_IMMEDIATE,u8(0),NO_INDEX,u8(0));
+    let loaded=encode_operand_instruction(at,u16(0x8d),u8(0),true,u8(0),rip);
+    let call=store_bits(loaded,resource_stack(host_slot),u8(0),8);
+    put_byte(call,u8(0xe8));
+    write_word(call+1u64,0);
+    let body=finish_resource_call(output,call+5u64,frame,prolog);
+    return LibraryEntryCode(body.length,body.function_end,body.prolog,frame,call+1u64-start,loaded-start-4u64);
 }
 
 extern "C" LibraryCreateCode library_create_code(u32 has_cpu, u32 has_gpu, u32 has_factories, address output) on cpu {
@@ -566,14 +570,14 @@ extern "C" LibraryCreateCode library_create_code(u32 has_cpu, u32 has_gpu, u32 h
         cursor = register_instruction(cursor, u16(0x31), u8(0), false, u8(0), u8(0));
     }
     cursor = store_bits(cursor, resource_stack(32u64), u8(0), 8);
-    return LibraryCreateCode(library_call(output, cursor, frame, prolog), cpu, gpu, factories, count);
+    return LibraryCreateCode(library_call(output, cursor, frame, prolog, 64u64), cpu, gpu, factories, count);
 }
 
 struct LibraryBuffer { address data; u32 count; };
 
 extern "C" LibraryRunLayout library_run_layout(u32 datasets, u32 dataset_addresses, u32 uniforms) on cpu {
-    // Home slots and the fifth argument, followed by the two borrowed arrays.
-    u64 uniform_start = 40u64 + u64(datasets) * size_of<LibraryBuffer>();
+    // Home slots and two stack arguments, followed by the borrowed arrays.
+    u64 uniform_start = 48u64 + u64(datasets) * size_of<LibraryBuffer>();
     u64 end = uniform_start + u64(uniforms) * 8u64;
     u64 frame = ((end + 7u64) / 16u64) * 16u64 + 8u64;
     u64 arguments = 3u64 + u64(datasets) + u64(dataset_addresses) + u64(uniforms);
@@ -591,7 +595,7 @@ extern "C" LibraryEntryCode library_run_code(LibraryRunLayout layout, address da
     u64 cursor = start + prolog.length;
     u64 slot = 1u64;
     for (index in 0..datasets) {
-        u64 offset = 40u64 + u64(index) * size_of<LibraryBuffer>();
+        u64 offset = 48u64 + u64(index) * size_of<LibraryBuffer>();
         u8 has_address = unsafe_position<u8>(unsafe_address(address_bits(dataset_addresses) + u64(index)));
         if (has_address != u8(0)) {
             cursor = copy_bits(cursor, resource_stack(offset), program_argument(slot, layout.frame, false), 8);
@@ -610,15 +614,17 @@ extern "C" LibraryEntryCode library_run_code(LibraryRunLayout layout, address da
     }
     cursor = copy_bits(cursor, resource_stack(32u64), program_argument(slot + 1u64, layout.frame, false), 8);
     cursor = copy_bits(cursor, move_gpr(u8(9)), program_argument(slot, layout.frame, false), 8);
-    cursor = resource_stack_address(cursor, u8(2), 40);
+    cursor = resource_stack_address(cursor, u8(2), 48);
     cursor = resource_stack_address(cursor, u8(8), layout.uniforms);
-    return library_call(output, cursor, layout.frame, prolog);
+    return library_call(output, cursor, layout.frame, prolog, 40u64);
 }
 
-extern "C" SymbolEncoding library_destroy_code(address output) on cpu {
-    u64 start = address_bits(output);
-    u64 field = resource_tail_field(start) - start;
-    return SymbolEncoding(field + 4u64, field);
+extern "C" LibraryDestroyCode library_destroy_code(address output) on cpu {
+    let start=address_bits(output);
+    let rip=MoveLocation(0u64,MOVE_IMMEDIATE,u8(0),NO_INDEX,u8(0));
+    let loaded=encode_operand_instruction(start,u16(0x8d),u8(0),true,u8(2),rip);
+    let call=resource_tail_field(loaded)-start;
+    return LibraryDestroyCode(call+4u64,call,loaded-start-4u64);
 }
 
 MoveLocation output_stack(u64 offset) on cpu {

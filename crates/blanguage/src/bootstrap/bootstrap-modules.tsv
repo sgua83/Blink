@@ -5,14 +5,16 @@ s	s	builtin_type	codec/builtin_type.b
 s	s	value_wire	codec/value_wire.b		
 s	s	resource_plan	codec/resource_plan.b	value_wire	
 s	s	resource_image	codec/resource_image.b	value_wire	
+s	s	library_call	codec/library_call.b	native_rows;native_error	
 s	s	number_text	codec/number_text.b		
 s	s	ir_inspection	codec/ir_inspection.b	shared_ir_dataflow	
-s	s	shared_type_layout	codec/type_layout.b		
+s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error	
 s	s	shared_ir_dataflow	codec/ir_dataflow.b		
 s	s	condition_tree	codec/condition_tree.b		
 s	s	scalar_ranges	codec/scalar_ranges.b		
 s	s	scan_roles	spirv/scan_roles.b		
 s	l	native_rows	blink/windows/native_rows.b		
+s	l	owned_words	blink/windows/owned_words.b	native_rows	
 s	l	cpu_image	blink/windows/cpu_image.b	native_rows	
 s	l	gpu_dependencies	blink/windows/gpu_dependencies.b	native_rows	
 s	l	cpu_sort	blink/windows/cpu_sort.b	cpu_work	
@@ -35,7 +37,7 @@ s	l	vulkan_device_start	blink/windows/vulkan_device_start.b	vulkan_device_admiss
 s	l	path_core	blink/windows/path_core.b		
 s	l	text_core	blink/text_core.b		
 s	s	asset_file	codec/asset_file.b	path_core	
-s	s	asset_format	codec/asset_format.b	asset_file;shared_type_layout	
+s	s	asset_format	codec/asset_format.b	asset_file;shared_type_layout;owned_words;native_error	
 s	l	cpu_collective	blink/windows/cpu_collective.b	builtin_type	
 s	l	unicode_scalar	blink/unicode_scalar.b		
 s	s	names	bootstrap/names.b	native_rows	sort_rows<u64>;sort_rows<u32>;sort_rows<array<u64,3>>;sort_rows<array<u64,4>>;sort_rows<array<u64,5>>;sort_rows<address>;sort_rows<array<u32,7>>;sort_rows<array<f64,6>>

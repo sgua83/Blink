@@ -4881,7 +4881,7 @@ CPU 标量与四元素 SSE2 共用自研整数倒数参数。二次幂以右移�
 ..\BLEngine\target\release\blengine.exe compute gpu ..\BLEngine\Programs\simulation\statistics.b step_and_total ..\BLEngine\Programs Saved\Compute Saved\bodies.bldata :1 -- 0.008333333 0.2
 ```
 
-`BLDATA v1` 为小端：8 字节 `BLDATA\0\0`，随后 u32 version=1、记录数、记录步长、执行步数，再跟完整记录字节。它保存指定编译布局下的值，类型和字段含义来自 `.h`；文件本身不能证明相同步长的数据具有相同业务类型。读取先核对magic／version与实际绑定，再借用原绑定Ty的size／align核对记录步长；对磁盘文件，从同一已打开句柄取得的总字节数必须至少为24加记录数乘步长，否则在构造记录载荷前返回UnexpectedEof。Windows管道元数据的零长度不代表没有载荷，读取按实际句柄种类区分，其他可读来源仍沿同一read_exact消费。磁盘长度只是当次观察，不能替代实际读取：合法载荷沿同一read_exact直接填入最终已初始化字存储的逻辑字节区间，再原地按小端规范化；不建立独立载荷缓冲或逐字临时数组，末字未读填充保持零。完整读取和未声明尾部仍单独判断，读取期间变化产生的真实I/O错误照常返回。零记录和零步长允许零载荷，末字填充不成为记录；不增加记录数上限，执行绑定继续检查类型和形状。写出沿原字存储和BLDATA小端格式交接：小端目标直接借用逻辑载荷字节区间批量write_all，其他字节序保留必要的逐字小端编码；末字额外填充不进入文件。原写缓冲合并头部与小写入，实际write_all和flush错误继续返回，不另建整载荷副本。`simulate`与通用入口共用`Dataset::read_data/write_data`。
+`BLDATA v1` 为小端：8 字节 `BLDATA\0\0`，随后 u32 version=1、记录数、记录步长、执行步数，再跟完整记录字节。它保存指定编译布局下的值，类型和字段含义来自 `.h`；文件本身不能证明相同步长的数据具有相同业务类型。读取先核对magic／version与实际绑定，再借用原绑定Ty的size／align核对记录步长；对磁盘文件，从同一已打开句柄取得的总字节数必须至少为24加记录数乘步长，否则在构造记录载荷前返回UnexpectedEof。Windows管道元数据的零长度不代表没有载荷，读取按实际句柄种类区分，其他可读来源仍沿同一read_exact消费。磁盘长度只是当次观察，不能替代实际读取：合法载荷沿同一 read_exact 直接填入 BMemory 分配的最终字存储的逻辑字节区间，再原地按小端规范化；不建立独立载荷缓冲或逐字临时数组，末字未读填充保持零。完整读取和未声明尾部仍单独判断，读取期间变化产生的真实I/O错误照常返回。零记录和零步长允许零载荷，末字填充不成为记录；不增加记录数上限，执行绑定继续检查类型和形状。写出沿原字存储和BLDATA小端格式交接：小端目标直接借用逻辑载荷字节区间批量write_all，其他字节序保留必要的逐字小端编码；末字额外填充不进入文件。原写缓冲合并头部与小写入，实际write_all和flush错误继续返回，不另建整载荷副本。`simulate`与通用入口共用`Dataset::read_data/write_data`。
 
 Blink文件运行入口为`brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-directory> <binding.bldata|:count>... [texture.bltex...] [-- value...]`。默认GPU运行不创建／重置时间戳查询池，也不写入／读取时间戳；显式`brun --gpu-timestamps gpu ...`请求采集，此选项不用于CPU。成功执行但没有计时样本时输出`GPU_program_timestamps=not_collected`，不输出伪零；有样本时的`GPU_program_ms`只含设备程序和阶段依赖；CLI 的 `compute_elapsed_ms` 从程序编译结果与输入数据准备好之后开始，包含后端编译、执行和输出写盘，GPU 另含设备创建／上传／读回。两者不是相同口径，也不能与 CPU 原生运算时间直接相减计算加速比。
 
@@ -4892,12 +4892,12 @@ Rust SDK的`Dataset::memory()`直接读取该对象当前的原始字存储，�
 | 字段 | 字节口径 |
 |---|---|
 | `logical_bytes` | `count * stride`，包含类型布局与记录步长的填充，不是逐分量有效值之和 |
-| `stored_bytes` | 原`Vec<u32>`当前长度乘四，包含最后一个u32中的尾填充 |
-| `capacity_bytes` | 原`Vec<u32>`当前可用容量乘四，不含分配器管理开销；不表示OS承诺页、工作集或峰值 |
+| `stored_bytes` | 实际存储字数乘四，含末字的尾填充 |
+| `capacity_bytes` | 可用字容量乘四，不含分配器管理开销；不表示OS承诺页、工作集或峰值 |
 
 例如一百万零一条一字节记录的逻辑跨度为1,000,001字节，打包长度为1,000,004字节；生产者交入的Vec可以有更大容量。缩容只改变实际长度，当前Vec保留的容量仍如实报告。零记录也可能持有生产者预留的非零容量，不能据逻辑字节为零推断没有分配。
 
-`application::Frame::cpu_data_memory()`返回当前Frame可见CPU数据字存储的`Vec<FrameCpuDataMemory>`，各项的`handles`为原Frame句柄，`memory`为同一`DatasetMemory`快照。共享槽按同一实际Dataset分组；分组只属于本次查询，不建立新的资源身份。不同的空Dataset仍分别保留原句柄，不能用空Vec的悬垂指针把它们合并。已释放槽不再出现在新结果中；GPU驻留槽不在这份CPU范围中，查询不会等待或隐式download。
+`application::Frame::cpu_data_memory()`返回当前Frame可见CPU数据字存储的`Vec<FrameCpuDataMemory>`，各项的`handles`为原Frame句柄，`memory`为同一`DatasetMemory`快照。共享槽按同一实际Dataset分组；分组只属于本次查询，不建立新的资源身份。不同的空 Dataset 分别保留原句柄，共享关系以实际 Dataset 身份区分。已释放槽不再出现在新结果中；GPU驻留槽不在这份CPU范围中，查询不会等待或隐式download。
 
 ```rust
 let current = dataset.memory();

@@ -336,6 +336,7 @@ struct DllSymbols {
     LayoutText create;
     LayoutText run;
     LayoutText destroy;
+    LayoutText host;
     LayoutText factories;
     LayoutText count;
 };
@@ -454,10 +455,11 @@ void entry_code(address owner,DllEntryInput input,LibraryRunLayout layout,DllSym
     if(has_gpu){gpu=entry_image(owner,input,input.gpu,false);}
     let create_data=entry_data(owner,128u64);
     let create=library_create_code(u32(has_cpu),u32(has_gpu),u32(factories),create_data);
-    let create_count=1u64+u64(has_cpu)+u64(has_gpu)+2u64*u64(factories);
+    let create_count=2u64+u64(has_cpu)+u64(has_gpu)+2u64*u64(factories);
     let rows=entry_relocations(owner,create_count);
     entry_relocation(rows,0u64,create.entry.call,u16(4),0u64,symbols.create);
-    u64 used=1u64;
+    entry_relocation(rows,1u64,create.entry.host,u16(4),0u64,symbols.host);
+    u64 used=2u64;
     if(has_cpu){
         entry_relocation(rows,used,create.cpu,u16(4),cpu,empty);
         used+=1u64;
@@ -475,18 +477,20 @@ void entry_code(address owner,DllEntryInput input,LibraryRunLayout layout,DllSym
 
     let run_data=entry_data(owner,layout.capacity);
     let run=library_run_code(layout,input.dataset_flags,u32(input.datasets),input.uniforms,run_data);
-    let run_rows=entry_relocations(owner,1u64);
+    let run_rows=entry_relocations(owner,2u64);
     entry_relocation(run_rows,0u64,run.call,u16(4),0u64,symbols.run);
+    entry_relocation(run_rows,1u64,run.host,u16(4),0u64,symbols.host);
     array<u8,4> run_suffix="_run";
-    entry_call(owner,LayoutText(address_of(run_suffix[0]),4u64),run_data,run,run_rows,1u64);
+    entry_call(owner,LayoutText(address_of(run_suffix[0]),4u64),run_data,run,run_rows,2u64);
 
     let destroy_data=entry_data(owner,128u64);
     let destroy=library_destroy_code(destroy_data);
-    let destroy_rows=entry_relocations(owner,1u64);
-    entry_relocation(destroy_rows,0u64,destroy.field,u16(4),0u64,symbols.destroy);
+    let destroy_rows=entry_relocations(owner,2u64);
+    entry_relocation(destroy_rows,0u64,destroy.call,u16(4),0u64,symbols.destroy);
+    entry_relocation(destroy_rows,1u64,destroy.host,u16(4),0u64,symbols.host);
     let object=unsafe_position<DllObject>(owner);
     let plan=function_sections(object.count,0,0,address());
-    let section=entry_section(owner,object.text,LayoutText(destroy_data,destroy.length),plan.text_flags,destroy_rows,1u64);
+    let section=entry_section(owner,object.text,LayoutText(destroy_data,destroy.length),plan.text_flags,destroy_rows,2u64);
     array<u8,8> destroy_suffix="_destroy";
     entry_definition(owner,LayoutText(address_of(destroy_suffix[0]),8u64),section);
 }
@@ -527,10 +531,10 @@ DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
     // At most five image sections, two three-section calls and one leaf entry.
     let section_bytes=12u64*size_of<CoffSection>();
     let definitions=3u64*size_of<BindingDefinition>();
-    let relocations=(input.function_count+16u64)*size_of<BindingRelocation>();
+    let relocations=(input.function_count+19u64)*size_of<BindingRelocation>();
     let associated=32u64;
-    // The four section names and five runtime symbols use 125 bytes in this same allocation.
-    let bytes=2u64*size_of<NativeImageDescriptor>()+256u64+layout.capacity+48u64+3u64*input.prefix.length+19u64+125u64;
+    // The four section names and six runtime symbols use 192 bytes in this same allocation.
+    let bytes=2u64*size_of<NativeImageDescriptor>()+256u64+layout.capacity+48u64+3u64*input.prefix.length+19u64+192u64;
     let owner=calloc(1u64,size_of<DllObject>()+section_bytes+definitions+relocations+associated+bytes);
     if(owner==address()){abort();}
     let sections=advance_text(owner,size_of<DllObject>());
@@ -545,8 +549,9 @@ DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
     unsafe_position<DllObject>(owner).text=entry_name(owner,".text");
     unsafe_position<DllObject>(owner).pdata=entry_name(owner,".pdata");
     unsafe_position<DllObject>(owner).xdata=entry_name(owner,".xdata");
-    entry_code(owner,input,layout,DllSymbols(entry_name(owner,"blink_library_create"),
-        entry_name(owner,"blink_library_run"),entry_name(owner,"blink_library_destroy"),
+    entry_code(owner,input,layout,DllSymbols(entry_name(owner,"codec.library_call::create_library"),
+        entry_name(owner,"codec.library_call::run_library_packed"),entry_name(owner,"codec.library_call::destroy_library"),
+        entry_name(owner,"blink_library_host"),
         entry_name(owner,"__blink_module_factories"),entry_name(owner,"__blink_module_count")));
     let object=unsafe_position<DllObject>(owner);
     let input_rows=CoffSource(BindingBytes(input.prefix.bytes,input.prefix.length),object.sections,object.count,

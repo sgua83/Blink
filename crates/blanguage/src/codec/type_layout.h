@@ -84,7 +84,7 @@ extern "C" FieldPlacement task_completion(u32 size, u32 payload_alignment, u32 h
     on cpu requires nonzero(header_alignment);
 
 enum Property:u32 { Dataset=0; Resources=1; Arrays=3; Views=4; Borrows=5; Task=6; };
-enum Child:u32 { Variant=0; Array=1; Field=2; };
+enum Child:u32 { Variant=0; Array=1; Field=2; View=3; };
 struct TypeNode {
     u32 task; u32 cleanup; u32 dataset; u32 view; u32 array; u32 address;
     usize variants; usize fields; u32 count; u32 alignment;
@@ -127,10 +127,12 @@ extern "C" void task_output_owners(address value, u32 base, FieldHost host, addr
 
 struct Text { address bytes; usize length; };
 struct PathEntry { Text name; TypePart part; u32 discriminant; };
+struct ScalarFieldLayout { u32 size; u32 scalar; u32 offset; usize count; };
 struct PathHost {
     FieldHost fields;
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry;
     cfn<u32,address,u32> ensures memory(read) tag;
+    cfn<ScalarFieldLayout,address> ensures memory(read) scalar_layout;
 };
 extern "C" TypePart field(address value, Text path, address words, usize word_count,
     u32 active, PathHost host) on cpu
@@ -262,9 +264,14 @@ struct PackedValueLayout {
     address fields; usize count; cfn<PackedValueField,address,usize> ensures memory(read) field;
 };
 extern "C" ExecutionArgumentScalar read_execution_value(address value) on cpu;
+extern "C" address store_dataset_scalar(address layout,address data,u32 count,u32 stride,u32 record,
+    Text name,address input,PathHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.part)
+    requires nonzero(host.entry) requires nonzero(host.tag) requires nonzero(host.scalar_layout);
 extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, address output) on cpu
     requires nonzero(layout.field);
-extern "C" void copy_record_fields(address source, address target, usize records, usize stride,
+extern "C" void copy_record_fields(address source, address target, usize records,
+    usize source_stride, usize target_stride,
     PackedValueLayout layout) on cpu requires nonzero(layout.field);
 struct ExecutionArgumentHost {
     Host source;
@@ -292,29 +299,29 @@ struct ViewEdges { address data; usize count; };
 struct ViewWords { address data; usize count; };
 struct ViewHeader { u32 low; u32 high; u32 count; u32 stride; u32 region; u32 offset; };
 struct ViewRecords {
-    address context; usize words; usize stride; u32 contains;
-    cfn<u32,address,usize,usize,address,cfn<void,address,u32>> walk;
+    address context; address layout; address data; usize words; usize stride; u32 contains;
+    PathHost paths;
+    cfn<address,address,usize,usize,address,cfn<void,address,u32>> walk;
 };
-enum ViewBindingStatus:u32 {
-    Valid=0; Walk=1; Count=2; Record=3; Field=4; Source=5; Type=6; Duplicate=7; MissingEdge=8; Stride=9;
-};
-struct ViewBindingResult { ViewBindingStatus status; usize index; };
-struct ViewField { address element; u32 offset; u32 found; };
-struct ViewSource { address element; usize identity; u32 found; };
+struct ViewBindingError { address native; address source; };
+struct ViewSource { address element; usize identity; address error; };
 struct ViewBindingHost {
     address context;
     cfn<usize,address,usize> ensures memory(read) record;
-    cfn<ViewField,address,usize,usize> ensures memory(read) field;
+    cfn<Text,address,usize> ensures memory(read) name;
     cfn<ViewSource,address,usize> source;
     cfn<u32,address,address> ensures memory(read) compatible;
-    cfn<address,address,usize> allocate;
-    cfn<void,address,usize> retain;
+    cfn<void,address,address,usize> publish;
 };
-extern "C" ViewBindingResult bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
-    requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.field)
-    requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.allocate) requires nonzero(host.retain);
-extern "C" ViewBindingStatus require_unbound_dataset_views(ViewRecords records) on cpu requires nonzero(records.walk);
-extern "C" usize dataset_view_source(ViewEdges edges, usize word) on cpu;
+extern "C" ViewBindingError bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
+    requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.name)
+    requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.publish)
+    requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.types.child)
+    requires nonzero(records.paths.fields.part) requires nonzero(records.paths.entry) requires nonzero(records.paths.tag);
+extern "C" address require_unbound_dataset_views(ViewRecords records) on cpu requires nonzero(records.walk);
+extern "C" usize dataset_view_source(ViewRecords records, u32 count, u32 record, Text name, ViewEdges edges) on cpu
+    requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.part)
+    requires nonzero(records.paths.entry) requires nonzero(records.paths.tag);
 extern "C" u32 encode_dataset_views(ViewEdges edges, usize base, ViewWords words, address context,
     cfn<ViewHeader,address,usize> header) on cpu requires nonzero(header);
 
@@ -655,4 +662,5 @@ enum TextureMipStatus:u32 { Valid=0; EmptyExtent=1; Overflow=2; Extent=3; TooMan
 struct TextureMipResult { u64 bytes; TextureMipStatus status; };
 struct TextureMipLayout { u64 levels; MipExtent next; };
 
+extern "C" address texture_mip_failure(TextureMipStatus status,u32 dimensions) on cpu;
 extern "C" TextureMipResult texture_mip_accept(inout TextureMipLayout layout, MipExtent extent, u64 stride) on cpu;

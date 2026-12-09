@@ -8,7 +8,7 @@ mod native {
 
     unsafe extern "C" {
         #[link_name = "blink.windows.native_error::new_native_error"]
-        fn create_error(text: *const u8, length: usize) -> *mut c_void;
+        pub(crate) fn create_error(text: *const u8, length: usize) -> *mut c_void;
         #[link_name = "blink.windows.native_error::native_error_text"]
         fn error_text(error: *const c_void, length: *mut usize) -> *const u8;
         #[link_name = "blink.windows.native_error::drop_native_error"]
@@ -295,7 +295,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::{blink_error_destroy, blink_error_join, take_error};
+pub(crate) use native::{blink_error_destroy, blink_error_join, create_error, take_error};
 #[cfg(windows)]
 pub(super) use native::consumed;
 #[cfg(windows)]
@@ -303,3 +303,242 @@ pub(crate) use native::resource_symbol;
 
 #[cfg(windows)]
 pub(super) use native::{blink_error_consumed, into_error};
+
+pub(crate) fn store_host_error(error: crate::DataFileError) -> *mut std::ffi::c_void { Box::into_raw(Box::new(error)).cast() }
+pub(crate) unsafe fn take_host_error(error: *mut std::ffi::c_void) -> crate::DataFileError { unsafe { *Box::from_raw(error.cast::<crate::DataFileError>()) } }
+
+// The algorithm DLL borrows the linked layout and the existing execution owners.
+pub(crate) mod library {
+    use super::{store_host_error, take_error, take_host_error};
+    use crate::{DataFileError, Dataset, Result, Value, error};
+    use crate::{cpu::CpuProgram, vulkan::{Device, GpuProgram}};
+    use blanguage::{ExecutableProgram, ir::{ExecutionPlan, Ty}, resource::{ModuleFactory, ModuleImage}};
+    use std::{borrow::Borrow, ffi::{c_char, c_void}, ptr, slice};
+
+    pub use blanguage::resource::LibraryBuffer as Buffer;
+
+    pub enum LibraryProgram {
+        Cpu(CpuProgram),
+        Gpu { device: Device, program: GpuProgram },
+    }
+
+    impl LibraryProgram {
+        #[cfg(feature = "compiler")]
+        pub fn new(program: ExecutableProgram, backend: u32) -> Result<Self> {
+            match backend {
+                0 => Ok(Self::Cpu(CpuProgram::new(program)?)),
+                1 => load_gpu(blanguage::spirv::compile_program(program).map_err(error)?),
+                _ => Err(error("backend 必须为 CPU(0) 或 GPU(1)")),
+            }
+        }
+
+        pub fn program(&self) -> &ExecutionPlan {
+            match self {
+                Self::Cpu(program) => program.program(),
+                Self::Gpu { program, .. } => program.program(),
+            }
+        }
+
+        /// # Safety
+        /// The buffers contain the declared records and their nonempty inputs are initialized.
+        /// Writes are exclusive. The caller holds the program during this synchronous call.
+        pub unsafe fn run(&mut self, buffers: &[Buffer], values: &[Value]) -> Result<()> {
+            let result = unsafe {
+                run_values(ptr::from_mut(self).cast(), buffers.as_ptr(), buffers.len(), values.as_ptr(), values.len(), blink_library_host.0)
+            };
+            if !result.host.is_null() { return Err(unsafe { take_host_error(result.host) }); }
+            unsafe { take_error(result.native) }
+        }
+    }
+
+    fn load_gpu(image: blanguage::spirv::ProgramImage<ExecutableProgram>) -> Result<LibraryProgram> {
+        let device = Device::for_program(image.program())?;
+        let program = device.load(image)?;
+        Ok(LibraryProgram::Gpu { device, program })
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Text { data: *const u8, length: usize }
+    impl From<&str> for Text {
+        fn from(text: &str) -> Self { Self { data: text.as_ptr(), length: text.len() } }
+    }
+    #[repr(C)]
+    struct Shape { buffers: usize, uniforms: usize }
+    #[repr(C)]
+    struct Binding { layout: *const c_void, name: Text, bytes: u32, stride: u32, reads: u32, writes: u32 }
+    #[repr(C)]
+    struct Uniform { layout: *const c_void, name: Text, components: usize, bytes: u32 }
+    #[repr(C)]
+    struct Outcome { native: *mut c_void, host: *mut c_void }
+
+    #[repr(C)]
+    struct Span<T> { data: *const T, count: usize }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Invocation {
+        state: *const c_void,
+        binding: unsafe extern "C" fn(*const c_void, usize) -> Binding,
+        copy: unsafe extern "C" fn(*const c_void, usize, usize, *const u8, *mut u8),
+    }
+    #[repr(C)]
+    struct Inputs { buffers: Span<Buffer>, values: Span<Value>, outputs: Span<usize> }
+    #[repr(C)]
+    struct Storage { words: *mut u32, error: *mut c_void }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Host {
+        shape: unsafe extern "C" fn(*const c_void) -> Shape,
+        binding: unsafe extern "C" fn(*const c_void, usize) -> Binding,
+        uniform: unsafe extern "C" fn(*const c_void, usize) -> Uniform,
+        decode: unsafe extern "C" fn(*const c_void, *const c_void, *mut Value),
+        copy: unsafe extern "C" fn(*const c_void, usize, usize, *const u8, *mut u8),
+        execute: unsafe extern "C" fn(Invocation, *const c_void, Inputs) -> *mut c_void,
+        open: unsafe extern "C" fn(u32, &ModuleImage, *const ModuleFactory, usize, *mut *mut c_void) -> *mut c_void,
+        drop: unsafe extern "C" fn(*mut c_void),
+        report: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> i32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.library_call::run_library_values"]
+        fn run_values(loaded: *const c_void, buffers: *const Buffer, count: usize,
+            values: *const Value, value_count: usize, host: Host) -> Outcome;
+        #[link_name = "codec.library_call::read_library_page"]
+        fn read_page(call: Invocation, index: usize, start: usize, target: *mut u8, bytes: usize);
+        #[link_name = "codec.library_call::prepare_library_inputs"]
+        fn prepare(call: Invocation, context: *mut c_void,
+            allocate: unsafe extern "C" fn(*mut c_void, usize, u32) -> Storage) -> *mut c_void;
+        #[link_name = "codec.library_call::publish_library_outputs"]
+        fn publish(call: Invocation, context: *const c_void, compact: u32,
+            data: unsafe extern "C" fn(*const c_void, usize) -> *const u32);
+        #[link_name = "codec.library_call::library_status"]
+        fn write_status(text: Text, message: *mut c_char, capacity: usize, code: i32) -> i32;
+    }
+
+    unsafe fn borrowed<'a, T>(data: *const T, length: usize) -> &'a [T] {
+        if length == 0 { &[] } else { unsafe { slice::from_raw_parts(data, length) } }
+    }
+
+    unsafe extern "C" fn shape(loaded: *const c_void) -> Shape {
+        let layout = unsafe { &*loaded.cast::<LibraryProgram>() }.program();
+        Shape { buffers: layout.buffers().len(), uniforms: layout.uniforms().len() }
+    }
+    unsafe extern "C" fn binding(loaded: *const c_void, index: usize) -> Binding {
+        let row = &unsafe { &*loaded.cast::<LibraryProgram>() }.program().buffers()[index];
+        Binding { layout: ptr::from_ref(&row.ty).cast(), name: row.name.as_str().into(), bytes: row.ty.size, stride: row.stride,
+            reads: u32::from(row.access.reads()), writes: u32::from(row.access.writes()) }
+    }
+    unsafe extern "C" fn uniform(loaded: *const c_void, index: usize) -> Uniform {
+        let row = &unsafe { &*loaded.cast::<LibraryProgram>() }.program().uniforms()[index];
+        Uniform { layout: ptr::from_ref(&row.ty).cast(), name: row.name.as_str().into(), components: row.ty.components.len(), bytes: row.ty.size }
+    }
+    unsafe extern "C" fn decode(layout: *const c_void, input: *const c_void, output: *mut Value) {
+        unsafe { (&*layout.cast::<Ty>()).decode_packed_uniform(input, output); }
+    }
+    unsafe extern "C" fn copy(layout: *const c_void, count: usize, stride: usize, input: *const u8, output: *mut u8) {
+        unsafe { (&*layout.cast::<Ty>()).copy_initialized_fields(count, stride, input, output); }
+    }
+
+    // The generated Win64 entries pass this aligned aggregate indirectly.
+    #[repr(C, align(16))]
+    struct AlignedHost(Host);
+    #[unsafe(no_mangle)]
+    static blink_library_host: AlignedHost = AlignedHost(Host { shape, binding, uniform, decode, copy, execute,
+        open, drop: drop_program, report });
+
+    unsafe extern "C" fn execute(call: Invocation, loaded: *const c_void, inputs: Inputs) -> *mut c_void {
+        invoke(call, unsafe { &*loaded.cast::<LibraryProgram>() }, inputs).err().map_or(ptr::null_mut(), store_host_error)
+    }
+
+    type CpuInput<'a> = (&'a ExecutionPlan, Vec<Dataset>);
+
+    unsafe extern "C" fn allocate(context: *mut c_void, index: usize, count: u32) -> Storage {
+        let (layout, datasets) = unsafe { &mut *context.cast::<CpuInput<'_>>() };
+        match Dataset::new(*layout, index, count) {
+            Ok(mut dataset) => {
+                let words = dataset.words_mut().as_mut_ptr();
+                datasets.push(dataset);
+                Storage { words, error: ptr::null_mut() }
+            }
+            Err(error) => Storage { words: ptr::null_mut(), error: store_host_error(error) },
+        }
+    }
+
+    unsafe extern "C" fn output<T: Borrow<Dataset>>(context: *const c_void, index: usize) -> *const u32 {
+        let datasets = unsafe { &*context.cast::<&[T]>() };
+        datasets[index].borrow().words().as_ptr()
+    }
+
+    fn invoke(call: Invocation, loaded: &LibraryProgram, inputs: Inputs) -> Result<()> {
+        let buffers = unsafe { borrowed(inputs.buffers.data, inputs.buffers.count) };
+        let values = unsafe { borrowed(inputs.values.data, inputs.values.count) };
+        let outputs = unsafe { borrowed(inputs.outputs.data, inputs.outputs.count) };
+        match loaded {
+            LibraryProgram::Cpu(program) => {
+                let mut input = (program.program(), Vec::with_capacity(buffers.len()));
+                let failure = unsafe { prepare(call, ptr::from_mut(&mut input).cast(), allocate) };
+                if !failure.is_null() { return Err(unsafe { take_host_error(failure) }); }
+                program.run(&mut input.1, values)?;
+                unsafe { publish(call, ptr::from_ref(&input.1.as_slice()).cast(), 0, output::<Dataset>); }
+            }
+            LibraryProgram::Gpu { device, program } => {
+                let inputs = program.program().buffers().iter().zip(buffers.iter().map(|buffer| buffer.count));
+                let uploaded = device.upload_fields(inputs, |index, start, page| unsafe {
+                    read_page(call, index, start, page.as_mut_ptr(), page.len());
+                })?;
+                let completed = program.submit(uploaded, values)?.wait().map_err(|(error, _)| error)?;
+                let mut requested = outputs.iter().copied().peekable();
+                let downloads = completed.into_datasets().into_iter().enumerate()
+                    .filter_map(|(index, dataset)| requested.next_if_eq(&index).map(|_| dataset)).collect::<Vec<_>>();
+                let downloaded = device.download_domains(downloads.into())?;
+                unsafe { publish(call, ptr::from_ref(&downloaded.datasets().as_slice()).cast(), 1, output::<crate::cpu::CpuDataset>); }
+            }
+        }
+        Ok(())
+    }
+
+    unsafe extern "C" fn open(
+        backend: u32, image: &ModuleImage, factories: *const ModuleFactory, count: usize, output: *mut *mut c_void,
+    ) -> *mut c_void {
+        let open = || {
+            let bytes = unsafe { borrowed(image.data, image.bytes) };
+            if backend == 1 {
+                let image = unsafe { blanguage::spirv::ProgramImage::<ExecutableProgram>::from_compiler_output_bytes(bytes) }?;
+                return load_gpu(image);
+            }
+            let code = unsafe { borrowed(image.code, image.codes) };
+            let image = unsafe { blanguage::resource::decode_linked_program::<ExecutableProgram>(bytes) }?;
+            let factories = (!factories.is_null()).then(|| unsafe { borrowed(factories, count) });
+            Ok(LibraryProgram::Cpu(unsafe { CpuProgram::from_linked_indices(image, code, factories) }?))
+        };
+        match open() {
+            Ok(loaded) => { unsafe { output.write(Box::into_raw(Box::new(loaded)).cast()); } ptr::null_mut() }
+            Err(error) => store_host_error(error),
+        }
+    }
+    unsafe extern "C" fn drop_program(loaded: *mut c_void) {
+        drop(unsafe { Box::from_raw(loaded.cast::<LibraryProgram>()) });
+    }
+
+    /// # Safety
+    /// Data points to this uniform's initialized C fields.
+    pub unsafe fn uniform_values(data: *const c_void, ty: &Ty) -> Vec<Value> {
+        let mut values = Vec::with_capacity(ty.components.len());
+        unsafe {
+            ty.decode_packed_uniform(data, values.as_mut_ptr());
+            values.set_len(ty.components.len());
+        }
+        values
+    }
+
+    /// # Safety
+    /// Positive capacity means the caller owns that many writable bytes.
+    pub unsafe fn status(result: Result<()>, message: *mut c_char, capacity: usize) -> i32 {
+        let code = if result.is_ok() { 0 } else { -1 };
+        let text = if capacity > 1 { result.err().map(|error| error.to_string()).unwrap_or_default() } else { String::new() };
+        unsafe { write_status(text.as_str().into(), message, capacity, code) }
+    }
+    unsafe extern "C" fn report(error: *mut c_void, message: *mut c_char, capacity: usize) -> i32 {
+        unsafe { status(Err(take_host_error(error)), message, capacity) }
+    }
+}

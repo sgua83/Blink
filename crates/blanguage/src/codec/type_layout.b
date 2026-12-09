@@ -1,6 +1,8 @@
 module codec.type_layout;
 import codec.ir_dataflow;
 import codec.scalar_ranges;
+import blink.windows.native_error;
+import blink.windows.native_rows;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
@@ -1326,7 +1328,8 @@ extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, ad
     }
 }
 
-extern "C" void copy_record_fields(address source, address target, usize records, usize stride,
+extern "C" void copy_record_fields(address source, address target, usize records,
+    usize source_stride, usize target_stride,
     PackedValueLayout layout) on cpu requires nonzero(layout.field) {
     if (records == 0u64) { return; }
     usize index = 0u64;
@@ -1335,11 +1338,12 @@ extern "C" void copy_record_fields(address source, address target, usize records
         let width = scalar_storage_bits(field.scalar) / 8;
         usize record = 0u64;
         while (record < records) {
-            let position = record * stride + u64(field.offset);
+            let input_record = address_bits(source) + record * source_stride;
+            let output_record = address_bits(target) + record * target_stride;
             for (byte in 0..width) {
-                let offset = position + u64(byte);
-                let input = unsafe_address(address_bits(source) + offset);
-                let output = unsafe_address(address_bits(target) + offset);
+                let offset = u64(field.offset) + u64(byte);
+                let input = unsafe_address(input_record + offset);
+                let output = unsafe_address(output_record + offset);
                 unsafe_position<u8>(output) = unsafe_position<u8>(input);
             }
             record += 1u64;
@@ -1533,71 +1537,162 @@ extern "C" void discover_view_edge(address context, u32 offset) on cpu {
     unsafe_position<DiscoveredViewEdges>(context) = scan;
 }
 
-ViewBindingResult scan_dataset_views(ViewRecords records, ViewEdges output, bool require_empty) on cpu
+struct ViewScan { usize count; address error; };
+
+address layout_error<const N:u32>(array<u8,N> text) on cpu requires nonzero(N) {
+    return new_native_error(address_of(text[0]),u64(N));
+}
+
+ViewBindingError binding_error(address error) on cpu {
+    return ViewBindingError(error,address());
+}
+
+address layout_error_text(Text prefix,Text name,Text suffix) on cpu {
+    let length=prefix.length+name.length+suffix.length;
+    let text=alloc_bytes(length);
+    copy_bytes(text,prefix.bytes,prefix.length);
+    copy_bytes(unsafe_address(address_bits(text)+prefix.length),name.bytes,name.length);
+    copy_bytes(unsafe_address(address_bits(text)+prefix.length+name.length),suffix.bytes,suffix.length);
+    let error=new_native_error(text,length);
+    free_bytes(text);
+    return error;
+}
+
+address named_layout_error<const P:u32,const S:u32>(array<u8,P> prefix,Text name,array<u8,S> suffix) on cpu
+    requires nonzero(P) requires nonzero(S) {
+    return layout_error_text(Text(address_of(prefix[0]),u64(P)),name,Text(address_of(suffix[0]),u64(S)));
+}
+
+address prefixed_layout_error<const P:u32>(array<u8,P> prefix,Text name) on cpu requires nonzero(P) {
+    return layout_error_text(Text(address_of(prefix[0]),u64(P)),name,Text(address(),0u64));
+}
+
+extern "C" address store_dataset_scalar(address layout,address data,u32 count,u32 stride,u32 record,
+    Text name,address input,PathHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.part)
+    requires nonzero(host.entry) requires nonzero(host.tag) requires nonzero(host.scalar_layout) {
+    if(record>=count){return layout_error("数据集记录下标越界");}
+    let start=u64(record)*u64(stride);
+    let word=start/4u64;
+    let words=execution_argument_word(data,word);
+    let length=(start+u64(stride)+3u64)/4u64-word;
+    let selected=field(layout,name,words,length,1,host);
+    if(selected.value==address()){return prefixed_layout_error("未知或未激活的字段 ",name);}
+    let value=read_execution_value(input);
+    let actual=host.scalar_layout(selected.value);
+    if(actual.count!=1u64||actual.offset!=0||actual.scalar!=value.scalar||actual.size!=value.size){
+        return named_layout_error("字段 ",name," 的标量类型与值不匹配");
+    }
+    write_execution_scalar(data,start+u64(selected.offset),value);
+    return address();
+}
+
+
+ViewScan scan_dataset_views(ViewRecords records, ViewEdges output, bool require_empty) on cpu
     requires nonzero(records.walk) {
-    if (records.contains == 0) { return ViewBindingResult(ViewBindingStatus::Valid, 0u64); }
-    if (records.stride == 0u64) { return ViewBindingResult(ViewBindingStatus::Stride, 0u64); }
+    if (records.contains == 0) { return ViewScan(0u64,address()); }
+    let stride=records.stride/4u64;
+    if (stride == 0u64) { return ViewScan(0u64,layout_error("chunk size must be non-zero")); }
     DiscoveredViewEdges scan = DiscoveredViewEdges(output, 0u64, 0u64);
     while (scan.base < records.words) {
-        let words = min(records.stride, records.words - scan.base);
-        let status = records.walk(records.context, scan.base, words, address_of(scan), c_function(discover_view_edge));
-        if (status == 0) { return ViewBindingResult(ViewBindingStatus::Walk, 0u64); }
-        if (require_empty && scan.used != 0u64) { return ViewBindingResult(ViewBindingStatus::Count, 0u64); }
+        let words = min(stride, records.words - scan.base);
+        let error = records.walk(records.context, scan.base, words, address_of(scan), c_function(discover_view_edge));
+        if (error != address()) { return ViewScan(0u64,error); }
+        if (require_empty && scan.used != 0u64) {
+            return ViewScan(0u64,layout_error("CPU view数据缺少实际子资源所有权；原始字节不能代替with_views绑定"));
+        }
         scan.base += words;
     }
-    return ViewBindingResult(ViewBindingStatus::Valid, scan.used);
+    return ViewScan(scan.used,address());
 }
 
-extern "C" ViewBindingStatus require_unbound_dataset_views(ViewRecords records) on cpu requires nonzero(records.walk) {
-    return scan_dataset_views(records, ViewEdges(address(), 0u64), true).status;
+extern "C" address require_unbound_dataset_views(ViewRecords records) on cpu requires nonzero(records.walk) {
+    return scan_dataset_views(records, ViewEdges(address(), 0u64), true).error;
 }
 
-extern "C" ViewBindingResult bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
-    requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.field)
-    requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.allocate) requires nonzero(host.retain) {
-    let discovered = scan_dataset_views(records, edges, false);
-    if (discovered.status != ViewBindingStatus::Valid) { return discovered; }
-    if (discovered.index != edges.count) { return ViewBindingResult(ViewBindingStatus::Count, 0u64); }
-    if (edges.count == 0u64) { return discovered; }
+struct BoundViews { ViewBindingError failure; usize count; };
 
-    let slots = first_binding_slots(edges.count);
-    let words = slots * (size_of<FirstBinding>() / size_of<u64>());
-    let identities = FirstBindings(host.allocate(host.context, words), slots);
-    initialize_first_bindings(identities);
-    usize source_count = 0u64;
-    usize index = 0u64;
-    while (index < edges.count) {
-        let record = host.record(host.context, index);
-        if (record >= declared) { return ViewBindingResult(ViewBindingStatus::Record, index); }
-        let base = record * records.stride;
-        let field = host.field(host.context, index, base);
-        if (field.found == 0) { return ViewBindingResult(ViewBindingStatus::Field, index); }
-        let source = host.source(host.context, index);
-        if (source.found == 0) { return ViewBindingResult(ViewBindingStatus::Source, index); }
-        if (address_bits(field.element) == 0u64 || host.compatible(field.element, source.element) == 0) {
-            return ViewBindingResult(ViewBindingStatus::Type, index);
+BoundViews bind_view_sources(ViewRecords records,usize declared,ViewEdges edges,ViewBindingHost host,
+    FirstBindings identities,address selected) on cpu
+    requires nonzero(host.record) requires nonzero(host.name) requires nonzero(host.source)
+    requires nonzero(host.compatible) requires nonzero(records.paths.fields.types.inspect)
+    requires nonzero(records.paths.fields.types.child) requires nonzero(records.paths.fields.part)
+    requires nonzero(records.paths.entry) requires nonzero(records.paths.tag) {
+    let stride=records.stride/4u64;
+    usize sources=0u64;
+    usize index=0u64;
+    while(index<edges.count){
+        let record=host.record(host.context,index);
+        if(record>=declared){return BoundViews(binding_error(layout_error("view的记录范围与数据不一致")),0u64);}
+        let base=record*stride;
+        let name=host.name(host.context,index);
+        let words=unsafe_address(address_bits(records.data)+base*4u64);
+        let selected_field=field(records.layout,name,words,stride,1,records.paths);
+        if(selected_field.value==address()){
+            return BoundViews(binding_error(named_layout_error("view字段",name,"不属于该记录的实际活动载荷")),0u64);
         }
-        let selected = exact_view_edge(edges, base + u64(field.offset) / 4u64);
-        if (selected == edges.count) { return ViewBindingResult(ViewBindingStatus::MissingEdge, index); }
-        let entry = view_edge(edges, selected);
-        if (unsafe_position<ViewEdge>(entry).source != ~0u64) {
-            return ViewBindingResult(ViewBindingStatus::Duplicate, index);
+        let source=host.source(host.context,index);
+        if(source.error!=address()){return BoundViews(ViewBindingError(address(),source.error),0u64);}
+        let types=records.paths.fields.types;
+        if(types.inspect(selected_field.value).view==0
+          ||host.compatible(types.child(selected_field.value,Child::View,0u64),source.element)==0){
+            return BoundViews(binding_error(layout_error("view 的元素类型与绑定存储不一致")),0u64);
         }
-        let binding = first_binding(identities, source.identity, source_count);
-        if (binding == source_count) {
-            host.retain(host.context, index);
-            source_count += 1u64;
+        let position=exact_view_edge(edges,base+u64(selected_field.offset)/4u64);
+        if(position==edges.count){return BoundViews(binding_error(layout_error("view field has no active binding slot")),0u64);}
+        let entry=view_edge(edges,position);
+        if(unsafe_position<ViewEdge>(entry).source!=~0u64){
+            return BoundViews(binding_error(layout_error("view 字段重复绑定")),0u64);
         }
-        unsafe_position<ViewEdge>(entry).source = binding;
-        index += 1u64;
+        let binding=first_binding(identities,source.identity,sources);
+        if(binding==sources){
+            unsafe_position<usize>(unsafe_address(address_bits(selected)+sources*size_of<usize>()))=index;
+            sources+=1u64;
+        }
+        unsafe_position<ViewEdge>(entry).source=binding;
+        index+=1u64;
     }
-    return ViewBindingResult(ViewBindingStatus::Valid, source_count);
+    return BoundViews(binding_error(address()),sources);
 }
 
-extern "C" usize dataset_view_source(ViewEdges edges, usize word) on cpu {
-    let index = exact_view_edge(edges, word);
-    if (index == edges.count) { return ~0u64; }
-    return unsafe_position<ViewEdge>(view_edge(edges, index)).source;
+extern "C" ViewBindingError bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
+    requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.name)
+    requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.publish)
+    requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.types.child)
+    requires nonzero(records.paths.fields.part) requires nonzero(records.paths.entry) requires nonzero(records.paths.tag) {
+    let discovered=scan_dataset_views(records,edges,false);
+    if(discovered.error!=address()){return binding_error(discovered.error);}
+    if(discovered.count!=edges.count){
+        return binding_error(layout_error("view字段必须按各记录的实际活动载荷绑定真实不可变数据"));
+    }
+    if(edges.count==0u64){return binding_error(address());}
+    let slots=first_binding_slots(edges.count);
+    let bytes=slots*size_of<FirstBinding>();
+    let scratch=alloc_bytes(bytes+edges.count*size_of<usize>());
+    let selected=unsafe_address(address_bits(scratch)+bytes);
+    let identities=FirstBindings(scratch,slots);
+    initialize_first_bindings(identities);
+    let result=bind_view_sources(records,declared,edges,host,identities,selected);
+    if(result.failure.native==address()&&result.failure.source==address()){
+        host.publish(host.context,selected,result.count);
+    }
+    free_bytes(scratch);
+    return result.failure;
+}
+
+extern "C" usize dataset_view_source(ViewRecords records, u32 count, u32 record, Text name, ViewEdges edges) on cpu
+    requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.part)
+    requires nonzero(records.paths.entry) requires nonzero(records.paths.tag) {
+    if(record>=count||records.contains==0){return ~0u64;}
+    let begin=u64(record)*records.stride;
+    let start=begin/4u64;
+    let words=unsafe_address(address_bits(records.data)+start*4u64);
+    let length=(begin+records.stride+3u64)/4u64-start;
+    let selected=field(records.layout,name,words,length,1,records.paths);
+    if(selected.value==address()||records.paths.fields.types.inspect(selected.value).view==0){return ~0u64;}
+    let index=exact_view_edge(edges,(begin+u64(selected.offset))/4u64);
+    if(index==edges.count){return ~0u64;}
+    return unsafe_position<ViewEdge>(view_edge(edges,index)).source;
 }
 
 extern "C" u32 encode_dataset_views(ViewEdges edges, usize base, ViewWords words, address context,
@@ -3173,7 +3268,7 @@ extern "C" TaskBuffers create_task_buffers(address input_layout, address output_
     let aligned = unsafe_address((address_bits(allocation)+mask)&~mask);
     let output = task_payload_at(aligned,output_offset);
     clear_task_storage(aligned,used);
-    copy_record_fields(source,aligned,1u64,input_bytes,fields);
+    copy_record_fields(source,aligned,1u64,input_bytes,input_bytes,fields);
     let nested = initialize_task_completions(output_layout,output,words,host);
     return TaskBuffers(allocation,aligned,input_bytes,output,output_bytes,nested);
 }
@@ -3214,6 +3309,20 @@ extern "C" void apply_task_slots(address selection, address plan, TaskMoveHost h
         host.move_slot(host.context,row.source,row.destination);
         index += 1u64;
     }
+}
+
+extern "C" address texture_mip_failure(TextureMipStatus status,u32 dimensions) on cpu {
+    if(status==TextureMipStatus::EmptyExtent){
+        if(dimensions==2){return layout_error("纹理尺寸、格式或负载不满足原生采样ABI");}
+        return layout_error("三维纹理尺寸、格式或负载不满足原生图像布局");
+    }
+    if(status==TextureMipStatus::Overflow){return layout_error("纹理层大小溢出");}
+    if(status==TextureMipStatus::Extent){
+        if(dimensions==2){return layout_error("mip尺寸必须逐级减半并至少保留一个texel");}
+        return layout_error("mip尺寸必须逐轴减半并至少保留一个texel");
+    }
+    if(status==TextureMipStatus::TooMany){return layout_error("mip层数超过基础尺寸的完整链");}
+    return address();
 }
 
 extern "C" TextureMipResult texture_mip_accept(inout TextureMipLayout layout, MipExtent extent, u64 stride) on cpu {

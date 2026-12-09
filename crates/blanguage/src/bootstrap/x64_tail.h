@@ -148,6 +148,7 @@ struct LibraryEntryCode {
     u32 prolog;
     u32 frame;
     u64 call;
+    u64 host;
 };
 
 struct LibraryCreateCode {
@@ -157,6 +158,8 @@ struct LibraryCreateCode {
     u64 factories;
     u64 count;
 };
+
+struct LibraryDestroyCode { u64 length; u64 call; u64 host; };
 
 struct PrintEncoding {
     u32 length;
@@ -217,7 +220,7 @@ extern "C" LibraryRunLayout library_run_layout(u32 datasets, u32 dataset_address
 extern "C" LibraryEntryCode library_run_code(LibraryRunLayout layout, address dataset_addresses,
     u32 datasets, u32 uniforms, address output) on cpu;
 
-extern "C" SymbolEncoding library_destroy_code(address output) on cpu;
+extern "C" LibraryDestroyCode library_destroy_code(address output) on cpu;
 
 // The caller owns 224 code bytes and 12 unwind bytes. UCRT offsets are zero
 // for integer and boolean output. Other fields are relative to output.

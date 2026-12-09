@@ -11,7 +11,7 @@ use blanguage::{
     ir::{Buffer, ExecutionPlan, Ty},
 };
 
-mod abi;
+pub(crate) mod abi;
 mod task;
 #[cfg(windows)]
 pub(crate) use abi::{blink_error_destroy, blink_error_join, resource_symbol, take_error};
@@ -466,19 +466,10 @@ impl Frame {
             ResidentData::Gpu(_) => return Err(error("CPU 访问需要先显式 download 数据")),
         };
         let stride = data.stride as usize;
-        let words = (stride * count as usize).div_ceil(4);
-        if words > data.words.len() { data.words.try_reserve(words - data.words.len())?; }
-        data.words.resize(words, 0);
-        for row in data.count..count {
-            for (scalar, offset) in &data.ty.components {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        fill.cast::<u8>().add(*offset as usize),
-                        data.words.as_mut_ptr().cast::<u8>().add(row as usize * stride + *offset as usize),
-                        scalar.size() as usize,
-                    );
-                }
-            }
+        data.words.resize(stride * count as usize)?;
+        if count > data.count {
+            let first = unsafe { data.words.as_mut_ptr().cast::<u8>().add(data.count as usize * stride) };
+            unsafe { data.ty.fill_initialized_fields((count - data.count) as usize, stride, fill.cast(), first); }
         }
         let previous = std::mem::replace(&mut data.count, count);
         self.data.domains.retain(|relation| !relation.references(index)

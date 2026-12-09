@@ -743,6 +743,9 @@ pub(crate) mod layout {
             parts: std::sync::Arc<[(Scalar, u32)]>,
         });
 }
+#[doc(hidden)]
+pub use properties::{PathHost, path_host};
+
 pub(crate) mod properties {
     //! Synchronously borrow the original Ty containers for B layout queries.
     use super::{Scalar, TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty};
@@ -757,7 +760,7 @@ pub(crate) mod properties {
     #[derive(Clone, Copy)]
     #[repr(u32)]
     #[allow(dead_code)] // B supplies the child kind.
-    enum Child { Variant, Array, Field }
+    enum Child { Variant, Array, Field, View }
     #[repr(C)]
     struct Node {
         task: u32, cleanup: u32, dataset: u32, view: u32, array: u32, address: u32,
@@ -860,10 +863,13 @@ pub(crate) mod properties {
     #[repr(C)]
     struct PathEntry { name: Text, part: Part, discriminant: u32 }
     #[repr(C)]
-    pub(crate) struct PathHost {
+    struct ScalarFieldLayout { size: u32, scalar: u32, offset: u32, count: usize }
+    #[repr(C)]
+    pub struct PathHost {
         fields: FieldHost,
         entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry,
         tag: unsafe extern "C" fn(*const c_void, u32) -> u32,
+        scalar_layout: unsafe extern "C" fn(*const c_void) -> ScalarFieldLayout,
     }
     #[derive(Clone, Copy)]
     #[repr(u32)]
@@ -1105,6 +1111,7 @@ pub(crate) mod properties {
             Child::Variant => ty.variants[index].ty.as_ref(),
             Child::Array => ty.array.as_deref().unwrap(),
             Child::Field => ty.fields[index].2.as_ref(),
+            Child::View => ty.view.as_deref().unwrap(),
         })
     }
 
@@ -1243,8 +1250,18 @@ pub(crate) mod properties {
         unsafe { &*value.cast::<Ty>() }.variant_tag(bits)
     }
 
-    pub(crate) fn path_host() -> PathHost {
-        PathHost { fields: FieldHost { types: Host { inspect, child }, part }, entry, tag }
+    unsafe extern "C" fn scalar_layout(value: *const c_void) -> ScalarFieldLayout {
+        let ty = unsafe { &*value.cast::<Ty>() };
+        let mut layout = ScalarFieldLayout { size: ty.size, scalar: 0, offset: 0, count: ty.components.len() };
+        if let Some(&(scalar, offset)) = ty.components.first() {
+            layout.scalar = scalar as u32;
+            layout.offset = offset;
+        }
+        layout
+    }
+
+    pub fn path_host() -> PathHost {
+        PathHost { fields: FieldHost { types: Host { inspect, child }, part }, entry, tag, scalar_layout }
     }
 
     #[repr(C)]
@@ -1634,7 +1651,8 @@ pub(crate) mod properties {
         fn b_publish_task_completion(output: *mut u8, result: *const u8, count: usize,
             error: *const c_void, words: TaskCompletionWords);
         #[link_name = "codec.type_layout::copy_record_fields"]
-        fn b_copy_record_fields(source: *const u8, target: *mut u8, records: usize, stride: usize, layout: PackedValueLayout);
+        fn b_copy_record_fields(source: *const u8, target: *mut u8, records: usize,
+            source_stride: usize, target_stride: usize, layout: PackedValueLayout);
         #[link_name = "codec.type_layout::encode_packed_uniform"]
         fn b_encode_packed_uniform(source: *const c_void, layout: PackedValueLayout, target: *mut crate::resource::Value);
     }
@@ -1654,10 +1672,10 @@ pub(crate) mod properties {
     }
 
     pub(super) unsafe fn copy_initialized_fields(
-        layout: &Ty, records: usize, stride: usize, source: *const u8, target: *mut u8,
+        layout: &Ty, records: usize, source_stride: usize, target_stride: usize, source: *const u8, target: *mut u8,
     ) {
         let fields = PackedValueLayout::new(&layout.components);
-        unsafe { b_copy_record_fields(source,target,records,stride,fields); }
+        unsafe { b_copy_record_fields(source,target,records,source_stride,target_stride,fields); }
     }
 
     pub(super) unsafe fn decode_packed_uniform(layout: &Ty, source: *const c_void, target: *mut crate::resource::Value) {
@@ -1808,7 +1826,7 @@ pub(crate) mod properties {
     }
 }
 #[cfg(feature = "compiler")]
-pub(crate) use properties::{ReferenceNeed, ReferenceWalk, SourceMember, StorageMode, StorageNeed, StorageWalk, source_member, dataset_count, dataset_path, dataset_paths, dataset_indices, Host as DatasetPathTypeHost, DATASET_PATH_TYPES, PathHost, path_host, MemberHost, MemberIssue, member_host};
+pub(crate) use properties::{ReferenceNeed, ReferenceWalk, SourceMember, StorageMode, StorageNeed, StorageWalk, source_member, dataset_count, dataset_path, dataset_paths, dataset_indices, Host as DatasetPathTypeHost, DATASET_PATH_TYPES, MemberHost, MemberIssue, member_host};
 pub use layout::interface_layout_json;
 #[doc(hidden)]
 pub use layout::interface_layout_into;
@@ -4837,7 +4855,16 @@ impl Ty {
     pub unsafe fn copy_initialized_fields(
         &self, records: usize, stride: usize, source: *const u8, target: *mut u8,
     ) {
-        unsafe { properties::copy_initialized_fields(self,records,stride,source,target); }
+        unsafe { properties::copy_initialized_fields(self,records,stride,stride,source,target); }
+    }
+
+    /// # Safety
+    /// The source record is initialized and disjoint from all destination records.
+    #[doc(hidden)]
+    pub unsafe fn fill_initialized_fields(
+        &self, records: usize, stride: usize, source: *const u8, target: *mut u8,
+    ) {
+        unsafe { properties::copy_initialized_fields(self,records,0,stride,source,target); }
     }
 
     /// # Safety

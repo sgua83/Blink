@@ -1,9 +1,8 @@
 //! 不可变有类型纹理与独立资产；CPU描述只借用实际texel存储，不生成解码镜像。
 use crate::{Result, error};
-use crate::{AssetFailure, asset_path};
+use crate::{AssetFailure, asset_path, application::abi::{store_host_error, take_error, take_host_error}};
 use std::{
     ffi::c_void,
-    io::ErrorKind,
     path::Path,
     sync::Arc,
 };
@@ -245,22 +244,6 @@ struct TextureMipLayout { levels: usize, next: MipExtent }
 
 struct MipLayout<const D: usize>(TextureMipLayout);
 
-fn mip_layout_error(dimensions: u32) -> &'static str {
-    if dimensions == 2 { "纹理尺寸、格式或负载不满足原生采样ABI" }
-    else { "三维纹理尺寸、格式或负载不满足原生图像布局" }
-}
-
-fn mip_error(status: TextureMipStatus, dimensions: u32) -> crate::DataFileError {
-    error(match status {
-        TextureMipStatus::EmptyExtent => mip_layout_error(dimensions),
-        TextureMipStatus::Overflow => "纹理层大小溢出",
-        TextureMipStatus::Extent if dimensions == 2 => "mip尺寸必须逐级减半并至少保留一个texel",
-        TextureMipStatus::Extent => "mip尺寸必须逐轴减半并至少保留一个texel",
-        TextureMipStatus::TooMany => "mip层数超过基础尺寸的完整链",
-        TextureMipStatus::Valid => unreachable!(),
-    })
-}
-
 impl<const D: usize> MipLayout<D> {
     fn new(levels: usize) -> Result<Self> {
         if levels == 0 {
@@ -271,14 +254,14 @@ impl<const D: usize> MipLayout<D> {
 
     fn check(&mut self, dimensions: [u32; 3], format: TextureFormat, pixels: &TextureTexels) -> Result<()> {
         if pixels.format() != format {
-            return Err(error(mip_layout_error(D as u32)));
+            return unsafe { take_error(texture_mip_failure(TextureMipStatus::EmptyExtent,D as u32)) };
         }
         let mip = unsafe { texture_mip_accept(&mut self.0, MipExtent(dimensions), format.texel_bytes()) };
         if !matches!(mip.status, TextureMipStatus::Valid) {
-            return Err(mip_error(mip.status, D as u32));
+            return unsafe { take_error(texture_mip_failure(mip.status,D as u32)) };
         }
         if pixels.as_bytes().len() != mip.bytes {
-            return Err(error(mip_layout_error(D as u32)));
+            return unsafe { take_error(texture_mip_failure(TextureMipStatus::EmptyExtent,D as u32)) };
         }
         Ok(())
     }
@@ -324,16 +307,15 @@ impl Texture2D {
     }
 }
 
-#[allow(dead_code)] // Computed by the B file reader.
-#[repr(u32)]
-enum BltexStatus { Valid, Input, Magic, Version, Dimension, Empty, EmptyExtent, Overflow, Extent, TooMany, Short, Extra }
+#[repr(C)]
+struct BltexReservation { data: *mut u8, error: *mut c_void }
 
 #[repr(C)]
 struct BltexInput {
     context: *mut c_void,
     select_format: unsafe extern "C-unwind" fn(*mut c_void, u32) -> usize,
     begin: unsafe extern "C-unwind" fn(*mut c_void),
-    reserve: unsafe extern "C-unwind" fn(*mut c_void, usize) -> *mut u8,
+    reserve: unsafe extern "C-unwind" fn(*mut c_void, usize) -> BltexReservation,
     commit: unsafe extern "C-unwind" fn(*mut c_void, MipExtent),
 }
 
@@ -351,9 +333,12 @@ struct BltexSource {
 }
 
 #[repr(C)]
-struct BltexRead { status: BltexStatus, failure: AssetFailure }
+struct BltexRead { native: *mut c_void, host: *mut c_void, failure: AssetFailure }
 
 unsafe extern "C-unwind" {
+    #[link_name = "codec.type_layout::texture_mip_failure"]
+    fn texture_mip_failure(status: TextureMipStatus, dimensions: u32) -> *mut c_void;
+
     #[link_name = "codec.type_layout::texture_mip_accept"]
     fn texture_mip_accept(layout: &mut TextureMipLayout, extent: MipExtent, stride: usize) -> TextureMipResult;
 
@@ -390,13 +375,12 @@ struct TextureFile {
     levels: ReadMipLevels,
     format: Option<TextureFormat>,
     pending: Option<TextureTexels>,
-    failure: Option<crate::DataFileError>,
 }
 
 impl TextureFile {
     fn read(path: &Path, levels: ReadMipLevels) -> Result<ReadMipLevels> {
         let dimensions = match &levels { ReadMipLevels::Two(_) => 2, ReadMipLevels::Three(_) => 3 };
-        let mut source = Self { levels, format: None, pending: None, failure: None };
+        let mut source = Self { levels, format: None, pending: None };
         let input = BltexInput {
             context: std::ptr::from_mut(&mut source).cast(),
             select_format: select_bltex_format,
@@ -406,32 +390,16 @@ impl TextureFile {
         };
         let units = asset_path(path);
         let result = unsafe { read_bltex(units.as_ptr(), units.len() - 1, dimensions, input) };
-        match result.status {
-            BltexStatus::Valid => Ok(source.levels),
-            BltexStatus::Input => Err(source.failure.unwrap_or_else(|| {
-                let failure = result.failure.error();
-                if failure.kind() == ErrorKind::UnexpectedEof { error("纹理文件不完整") }
-                else { failure.into() }
-            })),
-            BltexStatus::Magic => Err(error("不是BLTEX资产")),
-            BltexStatus::Version if dimensions == 3 => Err(error("不支持的三维BLTEX版本")),
-            BltexStatus::Version => Err(error("不支持的BLTEX版本")),
-            BltexStatus::Dimension => Err(error("BLTEX体资产需要三维图像")),
-            BltexStatus::Empty => Err(error("纹理至少需要一个mip层")),
-            BltexStatus::Short => Err(error("纹理文件不完整")),
-            BltexStatus::Extra => Err(error("纹理文件有未声明的尾部数据")),
-            BltexStatus::EmptyExtent => Err(mip_error(TextureMipStatus::EmptyExtent, dimensions)),
-            BltexStatus::Overflow => Err(mip_error(TextureMipStatus::Overflow, dimensions)),
-            BltexStatus::Extent => Err(mip_error(TextureMipStatus::Extent, dimensions)),
-            BltexStatus::TooMany => Err(mip_error(TextureMipStatus::TooMany, dimensions)),
-        }
+        if !result.host.is_null() { return Err(unsafe { take_host_error(result.host) }); }
+        unsafe { take_error(result.native)?; }
+        result.failure.finish()?;
+        Ok(source.levels)
     }
 }
 
 unsafe extern "C-unwind" fn select_bltex_format(context: *mut c_void, code: u32) -> usize {
     let source = unsafe { &mut *context.cast::<TextureFile>() };
     let Some(format) = TextureFormat::from_code(code) else {
-        source.failure = Some(error("未知BLTEX texel格式"));
         return 0;
     };
     source.format = Some(format);
@@ -452,7 +420,7 @@ unsafe extern "C-unwind" fn begin_bltex_mip(context: *mut c_void) {
     });
 }
 
-unsafe extern "C-unwind" fn reserve_bltex_bytes(context: *mut c_void, bytes: usize) -> *mut u8 {
+unsafe extern "C-unwind" fn reserve_bltex_bytes(context: *mut c_void, bytes: usize) -> BltexReservation {
     fn extend<T: Copy + Default>(values: &mut Vec<T>, bytes: usize) -> Result<*mut u8> {
         let count = bytes / std::mem::size_of::<T>();
         let start = values.len();
@@ -471,11 +439,8 @@ unsafe extern "C-unwind" fn reserve_bltex_bytes(context: *mut c_void, bytes: usi
         TextureTexels::R16Float(values) => extend(values, bytes),
     };
     match destination {
-        Ok(span) => span,
-        Err(failure) => {
-            source.failure = Some(failure);
-            std::ptr::null_mut()
-        }
+        Ok(data) => BltexReservation { data, error: std::ptr::null_mut() },
+        Err(failure) => BltexReservation { data: std::ptr::null_mut(), error: store_host_error(failure) },
     }
 }
 

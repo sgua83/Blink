@@ -17,6 +17,10 @@
         {
           "source": "blink/windows/native_rows.b",
           "object": "blink_compiler_native_rows.obj"
+        },
+        {
+          "source": "blink/windows/owned_words.b",
+          "object": "blink_compiler_owned_words.obj"
         }
       ]
     },
@@ -39,6 +43,12 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/blink/windows/native_rows.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/owned_words.h",
       "requires": []
     }
   ]
