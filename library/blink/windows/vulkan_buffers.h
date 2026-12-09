@@ -45,3 +45,17 @@ extern "C" u64 buffer_device_address(address device, u64 buffer, cfn<u64,address
     on cpu requires nonzero(address_for);
 extern "C" void release_buffer(address pool, address device, u64 buffer, address range, BufferRelease release)
     on cpu requires nonzero(release.destroy_buffer) requires nonzero(release.free_memory) requires nonzero(release.unmap);
+
+struct TypeChoice { u32 index; bool found; };
+struct VkMemoryRequirements { u64 size; u64 alignment; u32 types; };
+struct VkMemoryAllocateInfo { u32 kind; address next; u64 bytes; u32 type_index; };
+
+// The logical device owns the Vulkan memory properties until its final consumer.
+extern "C" address capture_device_memory(address physical,cfn<void,address,address> query) on cpu requires nonzero(query);
+extern "C" void release_device_memory(address memory) on cpu;
+extern "C" TypeChoice select_memory_type(address memory,u32 mask,u32 properties,bool prefer_cache) on cpu;
+
+extern "C" void copy_buffer_region(address commands,
+    cfn<void,address,u64,u64,u32,address> copy_fn,
+    u64 src, u64 dst, u64 src_offset, u64 dst_offset, u64 size) on cpu
+    requires nonzero(copy_fn);

@@ -62,8 +62,3 @@ extern "C" void write_instance_record(address destination, address transform,
 
 extern "C" u64 write_page_instance_pointers(address destination, u64 page_base,
     u64 page_bytes) on cpu;
-
-extern "C" void copy_buffer_region(address commands,
-    cfn<void,address,u64,u64,u32,address> copy_fn,
-    u64 src, u64 dst, u64 src_offset, u64 dst_offset, u64 size) on cpu
-    requires nonzero(copy_fn);

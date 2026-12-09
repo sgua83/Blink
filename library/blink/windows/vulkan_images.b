@@ -1,4 +1,5 @@
 module blink.windows.vulkan_images;
+import blink.windows.vulkan_buffers;
 
 const u32 SAMPLED_TRANSFER_USAGE = 7;
 const u32 SAMPLED_TRANSFER_FEATURES = 0xd001;
@@ -25,9 +26,6 @@ struct VkImageCreateInfo {
     address families;
     u32 initial_layout;
 };
-struct VkMemoryRequirements { u64 bytes; u64 alignment; u32 types; };
-struct VkMemoryType { u32 flags; u32 heap; };
-struct VkMemoryAllocateInfo { u32 kind; address next; u64 size; u32 type_index; };
 struct VkComponentMapping { u32 red; u32 green; u32 blue; u32 alpha; };
 struct VkImageSubresourceRange { u32 aspect; u32 base_mip; u32 mips; u32 base_layer; u32 layers; };
 struct VkImageViewCreateInfo {
@@ -74,17 +72,6 @@ u32 vulkan_format(ImageFormat format) on cpu {
 
 bool fits(ImageExtent request, ImageExtent limit) on cpu {
     return request.width <= limit.width && request.height <= limit.height && request.depth <= limit.depth;
-}
-
-u32 image_memory_type(ImageMemoryTypes memory, u32 candidates) on cpu {
-    u32 index = 0;
-    while (index < memory.count) {
-        let slot = unsafe_address(address_bits(memory.records) + u64(index) * size_of<VkMemoryType>());
-        let flags = unsafe_position<VkMemoryType>(slot).flags;
-        if ((candidates & (1 << index)) != 0 && (flags & 1) != 0) { return index; }
-        index += 1;
-    }
-    return memory.count;
 }
 
 address sampler_slot(address samplers, u32 slot) on cpu {
@@ -138,7 +125,7 @@ ImageStart image_error(ImageFailure failure, i32 status) on cpu {
 }
 
 extern "C" ImageStart create_image(address physical, address device, address samplers, ImageRequest request,
-    ImageMemoryTypes memory, ImageDriver driver) on cpu
+    address memory, ImageDriver driver) on cpu
     requires nonzero(driver.format_properties) requires nonzero(driver.image_properties)
     requires nonzero(driver.create_image) requires nonzero(driver.memory_requirements)
     requires nonzero(driver.allocate) requires nonzero(driver.bind)
@@ -171,19 +158,19 @@ extern "C" ImageStart create_image(address physical, address device, address sam
 
     VkMemoryRequirements requirements = VkMemoryRequirements(0u64, 0u64, 0);
     driver.memory_requirements(device, image, address_of(requirements));
-    let memory_type = image_memory_type(memory, requirements.types);
-    if (memory_type == memory.count) {
+    let memory_type = select_memory_type(memory, requirements.types, 1, false);
+    if (!memory_type.found) {
         driver.image_release.destroy(device, image, address());
         return image_error(ImageFailure::MemoryType, i32(0));
     }
-    let allocation = VkMemoryAllocateInfo(5, address(), requirements.bytes, memory_type);
+    let allocation = VkMemoryAllocateInfo(5, address(), requirements.size, memory_type.index);
     u64 image_memory = 0u64;
     status = driver.allocate(device, address_of(allocation), address(), address_of(image_memory));
     if (status != 0) {
         driver.image_release.destroy(device, image, address());
         return image_error(ImageFailure::Allocate, status);
     }
-    let storage = ImageStorage(image, image_memory, requirements.bytes);
+    let storage = ImageStorage(image, image_memory, requirements.size);
     status = driver.bind(device, image, image_memory, 0u64);
     if (status != 0) {
         release_image_storage(device, storage, driver.image_release);

@@ -27,10 +27,10 @@ s	l	vulkan_commands	blink/windows/vulkan_commands.b
 s	l	vulkan_buffers	blink/windows/vulkan_buffers.b	native_rows	
 s	l	vulkan_descriptors	blink/windows/vulkan_descriptors.b	native_rows	
 s	l	vulkan_pipelines	blink/windows/vulkan_pipelines.b	native_rows	
-s	l	vulkan_images	blink/windows/vulkan_images.b		
+s	l	vulkan_images	blink/windows/vulkan_images.b	vulkan_buffers	
 s	l	vulkan_ray	blink/windows/vulkan_ray.b		
 s	l	vulkan_present	blink/windows/vulkan_present.b		
-s	l	vulkan_instances	blink/windows/vulkan_instances.b		
+s	l	vulkan_instances	blink/windows/vulkan_instances.b	vulkan_device_admission	
 s	l	vulkan_device_admission	blink/windows/vulkan_device_admission.b		
 s	l	vulkan_logical_devices	blink/windows/vulkan_logical_devices.b	vulkan_device_admission;native_rows	
 s	l	vulkan_device_start	blink/windows/vulkan_device_start.b	vulkan_device_admission;vulkan_logical_devices	

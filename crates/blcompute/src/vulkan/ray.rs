@@ -94,16 +94,6 @@ unsafe extern "C" {
     fn write_instance_record(destination: *mut c_void, transform: *const f32, blas_address: u64);
     #[link_name = "blink.windows.vulkan_ray::write_page_instance_pointers"]
     fn write_page_instance_pointers(destination: *mut c_void, page_base: u64, page_bytes: u64) -> u64;
-    #[link_name = "blink.windows.vulkan_ray::copy_buffer_region"]
-    fn copy_buffer_region(
-        commands: VkCommandBuffer,
-        copy_fn: unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy),
-        src: u64,
-        dst: u64,
-        src_offset: u64,
-        dst_offset: u64,
-        size: u64,
-    );
 }
 pub(super) struct RayDevice {
     functions: RayFunctions,

@@ -1,6 +1,15 @@
 //! 纹理图像、视图和采样器。复制及采样命令持有各自使用的原生资源。
 use super::*;
 use crate::texture::{mip_extent, mip_level_count};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkExtent3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct Subresource {
@@ -120,11 +129,6 @@ struct ImageRequest {
     usage: TextureUsage,
 }
 
-#[repr(C)]
-struct ImageMemoryTypes {
-    records: *const VkMemoryType,
-    count: u32,
-}
 
 #[repr(C)]
 struct ImageStorage {
@@ -183,7 +187,7 @@ struct ImageDriver {
     image_properties: ImageProperties,
     create_image: CreateVulkanObject,
     memory_requirements: ImageMemoryRequirements,
-    allocate: unsafe extern "system" fn(VkDevice, *const VkMemoryAllocateInfo, *const c_void, *mut VkDeviceMemory) -> i32,
+    allocate: unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut VkDeviceMemory) -> i32,
     bind: unsafe extern "system" fn(VkDevice, u64, VkDeviceMemory, u64) -> i32,
     create_view: CreateVulkanObject,
     create_sampler: CreateVulkanObject,
@@ -202,7 +206,7 @@ struct ImageStart {
 unsafe extern "C" {
     #[link_name = "blink.windows.vulkan_images::create_image"]
     fn create_image(physical: VkPhysicalDevice, device: VkDevice, samplers: *mut SamplerSlot,
-        request: ImageRequest, memory: ImageMemoryTypes, driver: ImageDriver) -> ImageStart;
+        request: ImageRequest, memory: *const c_void, driver: ImageDriver) -> ImageStart;
     #[link_name = "blink.windows.vulkan_images::create_sampled_view"]
     fn create_sampled_view(device: VkDevice, samplers: *mut SamplerSlot,
         request: SampledViewRequest, driver: SampledViewDriver) -> SampledViewStart;
@@ -639,10 +643,8 @@ impl Device {
             repeat_axes,
             usage,
         };
-        let memory = ImageMemoryTypes { records: inner.memory.memoryTypes.as_ptr(),
-            count: inner.memory.memoryTypeCount };
         let started = unsafe { create_image(inner.physical, inner.owner.device,
-            inner.samplers.borrow_mut().as_mut_ptr(), request, memory, driver) };
+            inner.samplers.borrow_mut().as_mut_ptr(), request, inner.owner.memory, driver) };
         match started.failure {
             0 => (),
             1 => {

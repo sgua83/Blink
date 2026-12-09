@@ -115,19 +115,9 @@ impl Device {
         }
         let source = Allocation::new(self.inner.clone(), bytes, 1, 6, 4)?;
         write(&source)?;
-        let copy = VkBufferCopy {
-            srcOffset: 0,
-            dstOffset: 0,
-            size: bytes.div_ceil(4) * 4,
-        };
         unsafe {
-            (self.inner.functions.vkCmdCopyBuffer)(
-                commands.raw(),
-                source.buffer,
-                target.buffer,
-                1,
-                &copy,
-            );
+            copy_buffer_region(commands.raw(), self.inner.functions.vkCmdCopyBuffer,
+                source.buffer, target.buffer, 0, 0, bytes.div_ceil(4) * 4);
         }
         staging.push(source);
         Ok(())
@@ -454,9 +444,9 @@ impl<'a> PendingReadback<'a> {
 }
 
 fn record_readback_page(commands: &Commands, source: &Allocation, target: &Allocation, bytes: u64) {
-    let copy = VkBufferCopy { srcOffset: 0, dstOffset: 0, size: bytes.div_ceil(4) * 4 };
     unsafe {
-        (commands.inner.functions.vkCmdCopyBuffer)(commands.raw(), source.buffer, target.buffer, 1, &copy);
+        copy_buffer_region(commands.raw(), commands.inner.functions.vkCmdCopyBuffer,
+            source.buffer, target.buffer, 0, 0, bytes.div_ceil(4) * 4);
     }
 }
 

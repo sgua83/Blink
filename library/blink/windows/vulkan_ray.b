@@ -97,12 +97,6 @@ struct VkDeviceAddressInfo {
     u64 structure;
 };
 
-struct VkBufferCopy {
-    u64 src_offset;
-    u64 dst_offset;
-    u64 size;
-};
-
 address resolve_ray_entry<const N:u32>(address device, read array<u8,N> name,
     cfn<address,address,address> resolve, address context,
     cfn<void,address,address,u64> label) on cpu
@@ -300,12 +294,4 @@ extern "C" u64 write_page_instance_pointers(address destination, u64 page_base,
         index += 1u64;
     }
     return index;
-}
-
-extern "C" void copy_buffer_region(address commands,
-    cfn<void,address,u64,u64,u32,address> copy_fn,
-    u64 src, u64 dst, u64 src_offset, u64 dst_offset, u64 size) on cpu
-    requires nonzero(copy_fn) {
-    let region = VkBufferCopy(src_offset, dst_offset, size);
-    copy_fn(commands, src, dst, 1, address_of(region));
 }

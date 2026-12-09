@@ -1,4 +1,6 @@
 module blink.windows.vulkan_instances;
+import blink.windows.vulkan_device_admission;
+import blink.windows.vulkan_device_properties;
 import blink.windows.native_rows;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
@@ -174,9 +176,21 @@ extern "C" void destroy_instance(address instance,cfn<void,address,address> dest
     FreeLibrary(library);
 }
 
+PhysicalDeviceInfo device_info(read VkPhysicalDeviceProperties device) on cpu {
+    let limits=Limits(device.apiVersion,device.limits.maxPushConstantsSize,
+        device.limits.maxPerStageDescriptorSamplers,device.limits.maxPerStageDescriptorSampledImages,
+        device.limits.maxDescriptorSetSamplers,device.limits.maxDescriptorSetSampledImages,
+        device.limits.maxPerStageDescriptorStorageImages,device.limits.maxDescriptorSetStorageImages,
+        device.limits.maxPerStageDescriptorStorageBuffers,device.limits.maxDescriptorSetStorageBuffers,
+        device.limits.maxPerStageResources,device.limits.maxComputeWorkGroupInvocations,
+        device.limits.maxComputeWorkGroupSize[0],device.limits.maxComputeSharedMemorySize);
+    return PhysicalDeviceInfo(limits,device.deviceName,device.deviceType,device.limits.timestampPeriod,
+        device.limits.minStorageBufferOffsetAlignment,device.limits.maxComputeWorkGroupCount[0],device.limits.maxComputeWorkGroupCount[1]);
+}
+
 extern "C" InstanceStatus physical_devices(cfn<address,address,address> resolve,address instance,
-    address context,cfn<address,address,address> slot) on cpu
-    requires nonzero(resolve) requires nonzero(slot)
+    address context,cfn<void,address,address,address> visit) on cpu
+    requires nonzero(resolve) requires nonzero(visit)
 {
     let enumerate_entry=entry(resolve,instance,"vkEnumeratePhysicalDevices\0");
     if (enumerate_entry == address()) { return InstanceStatus(InstanceStep::PhysicalEntry,i32(0)); }
@@ -188,14 +202,18 @@ extern "C" InstanceStatus physical_devices(cfn<address,address,address> resolve,
     i32 status=enumerate(instance,address_of(count),address());
     if (status != 0) { return InstanceStatus(InstanceStep::PhysicalCount,status); }
     if (count == 0) { return InstanceStatus(InstanceStep::Ready,i32(0)); }
-    let rows=HeapAlloc(GetProcessHeap(),0,u64(count)*size_of<address>());
+    let handles=u64(count)*size_of<address>();
+    let rows=HeapAlloc(GetProcessHeap(),0,handles+size_of<VkPhysicalDeviceProperties>());
     if (rows == address()) { return InstanceStatus(InstanceStep::Physical,OUT_OF_HOST_MEMORY); }
+    let record=unsafe_address(address_bits(rows)+handles);
     status=enumerate(instance,address_of(count),rows);
     if (status == 0) {
         u32 index=0;
         while (index < count) {
             let physical=unsafe_position<address>(unsafe_address(address_bits(rows)+u64(index)*size_of<address>()));
-            properties(physical,slot(context,physical));
+            properties(physical,record);
+            let info=device_info(unsafe_position<VkPhysicalDeviceProperties>(record));
+            visit(context,physical,address_of(info));
             index+=1;
         }
     }

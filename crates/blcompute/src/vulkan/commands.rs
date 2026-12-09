@@ -4,6 +4,14 @@ use super::texture::DescriptorImageInfo;
 use blanguage::ir::{TextureBinding, TextureBindingKind};
 use std::{marker::PhantomData, ptr::{NonNull, from_ref, null}};
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkDescriptorBufferInfo {
+    pub buffer: VkBuffer,
+    pub offset: u64,
+    pub range: u64,
+}
+
 pub(super) type AllocateDescriptorSet =
     unsafe extern "system" fn(VkDevice, *const c_void, *mut VkDescriptorSet) -> i32;
 pub(super) type UpdateDescriptors =
@@ -513,7 +521,8 @@ struct ScanRecording {
 impl CommandLoan<'_, '_> {
     fn host(&self, stage: Option<usize>, arguments: Option<&PagedBuffer>, partition: u32) -> ScanRecording {
         let c = self.compiled;
-        let [limit_x, limit_y, _] = c.inner.properties.limits.maxComputeWorkGroupCount;
+        let limit_x = c.inner.properties.workgroup_count_x;
+        let limit_y = c.inner.properties.workgroup_count_y;
         let (preparation, stage_width) = stage.map_or((0, 0), |index| {
             let pipeline = c.stages[index].dispatch.as_ref().map_or(0, |prepare| prepare.pipeline);
             (pipeline, c.program.stages()[index].workgroup_width())

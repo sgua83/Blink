@@ -2,7 +2,6 @@
 mod commands;
 mod execution;
 mod present;
-mod raw;
 mod ray;
 mod texture;
 mod transfer;
@@ -10,7 +9,7 @@ use crate::application::FrameArguments;
 use crate::bindings::{self, StorageSlots};
 use crate::views::{ViewEdge, Views};
 pub(crate) use transfer::Readback;
-use commands::{AllocateDescriptorSet, CommandBatch, Commands, DescriptorRequest, DescriptorStep, DescriptorWriter,
+use commands::{VkDescriptorBufferInfo, AllocateDescriptorSet, CommandBatch, Commands, DescriptorRequest, DescriptorStep, DescriptorWriter,
     TextureBindings, UpdateDescriptors, compact, prefix, scan, selection, sort};
 pub use transfer::GpuReadback;
 use crate::{Dataset, DomainBindings, Result, Value, arguments, error};
@@ -24,7 +23,20 @@ use execution::{Completion, CreateFence, CreateQueryPool, Dependencies, Dependen
     DestroyQueryPool, Execution, ExecutionResources, GetFenceStatus, GetQueryPoolResults, QueryPool,
     ResetFences, ResetQueryPool, TimestampQueries, WaitForFences, WriteTimestamp};
 pub use present::{PresentStatus, Swapchain};
-use raw::*;
+type VkInstance = *mut c_void;
+type VkPhysicalDevice = *mut c_void;
+type VkDevice = *mut c_void;
+type VkQueue = *mut c_void;
+type VkCommandBuffer = *mut c_void;
+type VkBuffer = u64;
+type VkDeviceMemory = u64;
+type VkDescriptorSetLayout = u64;
+type VkPipelineLayout = u64;
+type VkPipeline = u64;
+type VkDescriptorPool = u64;
+type VkDescriptorSet = u64;
+type VkFence = u64;
+type VkSemaphore = u64;
 pub use ray::{Acceleration, BottomLevel, RayInstance};
 use std::{borrow::BorrowMut, num::NonZeroU32};
 use std::{
@@ -32,11 +44,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, c_char, c_void},
     mem::{ManuallyDrop, MaybeUninit},
-    ptr::{NonNull, null, null_mut},
+    ptr::{NonNull, null},
     rc::Rc,
 };
 pub use texture::{Texture, TextureCopyLevel, TextureInput, TextureUsage};
-use texture::{BufferImageCopy, ImageBarrier, SubresourceRange};
+use texture::BufferImageCopy;
 
 type Gipa = unsafe extern "system" fn(VkInstance, *const c_char) -> *const c_void;
 type Gdpa = unsafe extern "system" fn(VkDevice, *const c_char) -> *const c_void;
@@ -120,7 +132,7 @@ unsafe extern "C" {
     fn destroy_instance(instance: VkInstance, destroy: DestroyInstance, library: *mut c_void);
     #[link_name = "blink.windows.vulkan_instances::physical_devices"]
     fn physical_devices(resolve: Gipa, instance: VkInstance, context: *mut c_void,
-        slot: unsafe extern "C" fn(*mut c_void, VkPhysicalDevice) -> *mut VkPhysicalDeviceProperties) -> InstanceStatus;
+        visit: unsafe extern "C" fn(*mut c_void, VkPhysicalDevice, *const PhysicalDeviceInfo)) -> InstanceStatus;
     #[link_name = "blink.windows.vulkan_instances::visit_device_candidates"]
     fn visit_device_candidates(count: usize, context: *mut c_void,
         discrete: unsafe extern "C" fn(*const c_void, usize) -> u32,
@@ -173,36 +185,29 @@ impl Instance {
     /// 返回本实例的真实物理句柄；保留驱动顺序，不筛去集成 GPU 或其他类型。
     pub fn physical_devices(&self) -> Result<Vec<PhysicalDevice>> {
         struct Collection<'a> { owner: &'a Rc<InstanceOwner>, devices: Vec<PhysicalDevice> }
-        unsafe extern "C" fn slot(context: *mut c_void, physical: VkPhysicalDevice) -> *mut VkPhysicalDeviceProperties {
+        unsafe extern "C" fn visit(context: *mut c_void, physical: VkPhysicalDevice, info: *const PhysicalDeviceInfo) {
             let collection = unsafe { &mut *context.cast::<Collection<'_>>() };
-            let index = collection.devices.len();
-            collection.devices.push(PhysicalDevice { owner: collection.owner.clone(), physical, properties: zero() });
-            std::ptr::from_mut(&mut collection.devices[index].properties)
+            collection.devices.push(PhysicalDevice { owner: collection.owner.clone(), physical, properties: unsafe { *info } });
         }
         let owner = &self.owner;
         let mut collection = Collection { owner, devices: Vec::new() };
         let status = unsafe {
-            physical_devices(owner.library.gipa, owner.instance, std::ptr::from_mut(&mut collection).cast(), slot)
+            physical_devices(owner.library.gipa, owner.instance, std::ptr::from_mut(&mut collection).cast(), visit)
         };
         status.result()?;
         Ok(collection.devices)
     }
-}
-#[repr(C)]
-struct ExtensionProperties {
-    name: [c_char; 256],
-    version: u32,
 }
 /// 从实际实例枚举取得的选择句柄；名称仅供显示，不用于重建或重选资源。
 #[derive(Clone)]
 pub struct PhysicalDevice {
     owner: Rc<InstanceOwner>,
     physical: VkPhysicalDevice,
-    properties: VkPhysicalDeviceProperties,
+    properties: PhysicalDeviceInfo,
 }
 impl PhysicalDevice {
     pub fn name(&self) -> String {
-        unsafe { CStr::from_ptr(self.properties.deviceName.as_ptr()) }
+        unsafe { CStr::from_ptr(self.properties.name.as_ptr()) }
             .to_string_lossy()
             .into_owned()
     }
@@ -220,10 +225,10 @@ impl PhysicalDevice {
     }
     /// 本物理句柄已查询的推送常量容量，单位为字节。
     pub fn max_push_constant_bytes(&self) -> u32 {
-        self.properties.limits.maxPushConstantsSize
+        self.properties.limits.push_constants
     }
     pub fn is_discrete(&self) -> bool {
-        self.properties.deviceType == 2
+        self.properties.device_type == 2
     }
     pub fn device(&self) -> Result<Device> {
         Device::create(std::iter::once(self.clone()), std::iter::empty::<&Program>())
@@ -242,11 +247,15 @@ impl PhysicalDevice {
 struct DeviceOwner {
     device: VkDevice,
     destroy: DestroyDevice,
+    memory: *mut c_void,
     _instance: Rc<InstanceOwner>,
 }
 impl Drop for DeviceOwner {
     fn drop(&mut self) {
-        unsafe { destroy_device(self.device, self.destroy) };
+        unsafe {
+            destroy_device(self.device, self.destroy);
+            release_device_memory(self.memory);
+        }
     }
 }
 
@@ -270,7 +279,7 @@ functions! { Functions {
     vkDestroyBuffer:unsafe extern "system" fn(VkDevice,VkBuffer,*const c_void),
     vkGetBufferMemoryRequirements2:BufferRequirements,
     vkGetBufferDeviceAddress:BufferAddressFor,
-    vkAllocateMemory:unsafe extern "system" fn(VkDevice,*const VkMemoryAllocateInfo,*const c_void,*mut VkDeviceMemory)->i32,
+    vkAllocateMemory:unsafe extern "system" fn(VkDevice,*const c_void,*const c_void,*mut VkDeviceMemory)->i32,
     vkFreeMemory:unsafe extern "system" fn(VkDevice,VkDeviceMemory,*const c_void),
     vkBindBufferMemory:unsafe extern "system" fn(VkDevice,VkBuffer,VkDeviceMemory,u64)->i32,
     vkMapMemory:unsafe extern "system" fn(VkDevice,VkDeviceMemory,u64,u64,u32,*mut *mut c_void)->i32,
@@ -292,7 +301,7 @@ functions! { Functions {
     vkAllocateCommandBuffers:commands::Allocate,
     vkBeginCommandBuffer:commands::Begin,
     vkEndCommandBuffer:unsafe extern "system" fn(VkCommandBuffer)->i32,
-    vkCmdCopyBuffer:unsafe extern "system" fn(VkCommandBuffer,VkBuffer,VkBuffer,u32,*const VkBufferCopy),
+    vkCmdCopyBuffer:unsafe extern "system" fn(VkCommandBuffer,VkBuffer,VkBuffer,u32,*const c_void),
     vkCmdFillBuffer:unsafe extern "system" fn(VkCommandBuffer,VkBuffer,u64,u64,u32),
     vkCmdPipelineBarrier:commands::Barrier,
     vkCmdBindPipeline:unsafe extern "system" fn(VkCommandBuffer,u32,VkPipeline),
@@ -329,12 +338,11 @@ struct Inner {
     queue: VkQueue,
     family: u32,
     present_fences: bool,
-    memory: VkPhysicalDeviceMemoryProperties,
     memory_budget: Option<QueryMemoryProperties>,
     buffer_memory: std::cell::UnsafeCell<BufferPool>,
     samplers: RefCell<texture::SamplerCache>,
     max_buffer_size: Option<u64>,
-    properties: VkPhysicalDeviceProperties,
+    properties: PhysicalDeviceInfo,
     timestamp_bits: u32,
     ray: Option<ray::RayDevice>,
     sorting: bool,
@@ -488,15 +496,16 @@ fn device_demand<'a, I: Iterator<Item = (&'a Program, usize)>>(programs: I) -> (
     (demand, state.requirements)
 }
 
-fn device_limits(properties: &VkPhysicalDeviceProperties) -> Limits {
-    let limits = &properties.limits;
-    Limits { api_version: properties.apiVersion, push_constants: limits.maxPushConstantsSize,
-        stage_samplers: limits.maxPerStageDescriptorSamplers, stage_sampled_images: limits.maxPerStageDescriptorSampledImages,
-        set_samplers: limits.maxDescriptorSetSamplers, set_sampled_images: limits.maxDescriptorSetSampledImages,
-        stage_storage_images: limits.maxPerStageDescriptorStorageImages, set_storage_images: limits.maxDescriptorSetStorageImages,
-        stage_storage: limits.maxPerStageDescriptorStorageBuffers, set_storage: limits.maxDescriptorSetStorageBuffers,
-        stage_resources: limits.maxPerStageResources, invocations: limits.maxComputeWorkGroupInvocations,
-        workgroup_width: limits.maxComputeWorkGroupSize[0], shared_bytes: limits.maxComputeSharedMemorySize }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PhysicalDeviceInfo {
+    limits: Limits,
+    name: [c_char; 256],
+    device_type: u32,
+    timestamp_period: f32,
+    storage_alignment: u64,
+    workgroup_count_x: u32,
+    workgroup_count_y: u32,
 }
 
 #[repr(C)]
@@ -650,7 +659,7 @@ impl Device {
         let owner = &candidate.owner;
         let physical = candidate.physical;
         let properties = candidate.properties;
-        let limits = device_limits(&properties);
+        let limits = properties.limits;
         let request = DeviceCandidate {
             instance: owner.instance, physical, limits, need, demand,
             presentation: owner.presentation.into(), maintenance: owner.present_maintenance,
@@ -664,17 +673,15 @@ impl Device {
             DeviceStep::Ready => {
                 let device = started.device;
                 let destroy = unsafe { std::mem::transmute::<*const c_void, DestroyDevice>(started.destroy) };
-                let device_owner = Rc::new(DeviceOwner { device, destroy, _instance: owner.clone() });
+                let query = unsafe { std::mem::transmute::<*const c_void, QueryMemoryProperties>(started.query_memory) };
+                let memory = unsafe { capture_device_memory(physical, query) };
+                let device_owner = Rc::new(DeviceOwner { device, destroy, memory, _instance: owner.clone() });
                 let get = unsafe { std::mem::transmute::<*const c_void, Gdpa>(started.get_device) };
                 let functions = unsafe { Functions::load(device, get) }?;
                 let ray = if requirements.ray_query {
                     Some(unsafe { ray::RayDevice::load(device, get, ray_properties) }?)
                 } else { None };
                 let queue = unsafe { device_queue(device, started.family, functions.vkGetDeviceQueue) };
-                type QueryMemory = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
-                let read_memory = unsafe { std::mem::transmute::<*const c_void, QueryMemory>(started.query_memory) };
-                let mut memory = zero();
-                unsafe { read_memory(physical, &mut memory) };
                 let memory_budget = unsafe {
                     std::mem::transmute::<*const c_void, Option<QueryMemoryProperties>>(started.query_budget)
                 };
@@ -686,7 +693,6 @@ impl Device {
                         queue,
                         family: started.family,
                         present_fences: started.present_fences != 0,
-                        memory,
                         memory_budget,
                         buffer_memory: std::cell::UnsafeCell::default(),
                         samplers: RefCell::default(),
@@ -730,7 +736,7 @@ impl Device {
         Ok(None)
     }
     pub fn name(&self) -> String {
-        unsafe { CStr::from_ptr(self.inner.properties.deviceName.as_ptr()) }
+        unsafe { CStr::from_ptr(self.inner.properties.name.as_ptr()) }
             .to_string_lossy()
             .into_owned()
     }
@@ -1316,7 +1322,7 @@ type CreateVkBuffer =
     unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut VkBuffer) -> i32;
 type BufferRequirements = unsafe extern "system" fn(VkDevice, *const c_void, *mut c_void);
 type BufferAddressFor = unsafe extern "system" fn(VkDevice, *const c_void) -> u64;
-type AllocateVkMemory = unsafe extern "system" fn(VkDevice, *const VkMemoryAllocateInfo, *const c_void, *mut VkDeviceMemory) -> i32;
+type AllocateVkMemory = unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut VkDeviceMemory) -> i32;
 type MapVkMemory = unsafe extern "system" fn(VkDevice, VkDeviceMemory, u64, u64, u32, *mut *mut c_void) -> i32;
 type BindVkBuffer = unsafe extern "system" fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> i32;
 type DestroyVkBufferMemory = unsafe extern "system" fn(VkDevice, u64, *const c_void);
@@ -1411,11 +1417,21 @@ struct BufferDriver {
 }
 
 unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_buffers::capture_device_memory"]
+    fn capture_device_memory(physical: VkPhysicalDevice, query: QueryMemoryProperties) -> *mut c_void;
+    #[link_name = "blink.windows.vulkan_buffers::release_device_memory"]
+    fn release_device_memory(memory: *mut c_void);
+    #[link_name = "blink.windows.vulkan_buffers::copy_buffer_region"]
+    fn copy_buffer_region(
+        commands: VkCommandBuffer,
+        copy: unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const c_void),
+        source: VkBuffer, target: VkBuffer, source_offset: u64, target_offset: u64, bytes: u64,
+    );
     #[link_name = "blink.windows.vulkan_buffers::create_buffer"]
     fn create_buffer(pool: *mut BufferPool, device: VkDevice, request: BufferRequest,
-        memory: *const VkPhysicalDeviceMemoryProperties, driver: BufferDriver) -> BufferStart;
+        memory: *const c_void, driver: BufferDriver) -> BufferStart;
     #[link_name = "blink.windows.vulkan_buffers::buffer_memory_info"]
-    fn buffer_memory_info(range: *const BufferRange, memory: *const VkPhysicalDeviceMemoryProperties) -> BufferMemoryInfo;
+    fn buffer_memory_info(range: *const BufferRange, memory: *const c_void) -> BufferMemoryInfo;
     #[link_name = "blink.windows.vulkan_buffers::buffer_mapping"]
     fn buffer_mapping(range: *const BufferRange) -> *mut u8;
     #[link_name = "blink.windows.vulkan_buffers::memory_heap_budget"]
@@ -1459,7 +1475,7 @@ struct Allocation {
 }
 impl Allocation {
     fn memory_info(&self, role: GpuBufferRole) -> GpuBufferMemory {
-        let memory = unsafe { buffer_memory_info(&self.memory, &self.inner.memory) };
+        let memory = unsafe { buffer_memory_info(&self.memory, self.inner.owner.memory) };
         GpuBufferMemory {
             role,
             buffer: self.buffer,
@@ -1488,7 +1504,7 @@ impl Allocation {
         let driver = BufferDriver { create_buffer: f.vkCreateBuffer, requirements: f.vkGetBufferMemoryRequirements2,
             allocate: f.vkAllocateMemory, map: f.vkMapMemory, bind: f.vkBindBufferMemory,
             release: BufferRelease::from_device(&inner) };
-        let value = unsafe { create_buffer(inner.buffer_memory.get(), inner.owner.device, request, &inner.memory, driver) };
+        let value = unsafe { create_buffer(inner.buffer_memory.get(), inner.owner.device, request, inner.owner.memory, driver) };
         match value.failure {
             BufferFailure::None => (),
             BufferFailure::Limit => return Err(error(format!(
@@ -1993,7 +2009,7 @@ impl GpuProgram {
         let auxiliary = program.auxiliary_buffers();
         if has_pipeline {
             let (demand, _) = device_demand(std::iter::once((program, auxiliary)));
-            let limits = device_limits(&inner.properties);
+            let limits = inner.properties.limits;
             let rejected = unsafe { reject_limits(demand, limits) };
             if rejected != 0 {
                 let mut reason = String::new();
@@ -2469,7 +2485,7 @@ impl GpuProgram {
                     let fields = arguments.projected_fields();
                     let field_count = fields.clone().count();
                     if field_count != 0 {
-                        let alignment = c.inner.properties.limits.minStorageBufferOffsetAlignment;
+                        let alignment = c.inner.properties.storage_alignment;
                         let step = bytes.div_ceil(alignment) * alignment;
                         let parameters = Allocation::new(c.inner.clone(), step * field_count as u64, 0x20, 6, 8)?;
                         let mapped = parameters.mapping()?;
@@ -2651,7 +2667,7 @@ impl GpuProgram {
                             commands.bind_pipeline(pipelines.main);
                             commands.bind_set(root_set.unwrap());
                             let width = stage.workgroup_width();
-                            let maximum = c.inner.properties.limits.maxComputeWorkGroupCount[0]
+                            let maximum = c.inner.properties.workgroup_count_x
                                 as u64
                                 * width as u64;
                             let requested = if stage.has_tile_scope() {

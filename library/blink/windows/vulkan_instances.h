@@ -1,4 +1,5 @@
 module blink.windows.vulkan_instances;
+import blink.windows.vulkan_device_admission;
 
 enum InstanceStep:u32 {
     Ready=0; CreateEntry=1; ExtensionsEntry=2; ExtensionsCount=3; Extensions=4;
@@ -18,10 +19,20 @@ extern "C" u32 create_instance(u32 presentation,write InstanceLoader loader,writ
 extern "C" void destroy_instance(address instance,cfn<void,address,address> destroy,handle library) on cpu
     requires nonzero(destroy);
 
-// Each slot lends the final typed property record for the synchronous driver write.
+struct PhysicalDeviceInfo {
+    Limits limits;
+    array<u8,256> name;
+    u32 device_type;
+    f32 timestamp_period;
+    u64 storage_alignment;
+    u32 workgroup_count_x;
+    u32 workgroup_count_y;
+};
+
+// The query owns the native driver record. The callback borrows only the properties used by consumers.
 extern "C" InstanceStatus physical_devices(cfn<address,address,address> resolve,address instance,
-    address context,cfn<address,address,address> slot) on cpu
-    requires nonzero(resolve) requires nonzero(slot);
+    address context,cfn<void,address,address,address> visit) on cpu
+    requires nonzero(resolve) requires nonzero(visit);
 
 // The original physical-device list remains in driver order. Stop immediately
 // when the consumer accepts a device or receives a terminal error.

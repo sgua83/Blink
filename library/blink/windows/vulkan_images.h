@@ -14,7 +14,6 @@ struct ImageRequest {
     u32 repeat_axes;
     ImageUsage usage;
 };
-struct ImageMemoryTypes { address records; u32 count; };
 struct ImageStorage { u64 image; u64 memory; u64 bytes; };
 struct ImageSampling { u64 view; u64 sampler; u32 slot; };
 struct SamplerSlot { u64 sampler; u64 users; };
@@ -71,7 +70,7 @@ extern "C" SampledViewStart create_sampled_view(address device, address samplers
     requires nonzero(driver.destroy_view);
 
 extern "C" ImageStart create_image(address physical, address device, address samplers, ImageRequest request,
-    ImageMemoryTypes memory, ImageDriver driver) on cpu
+    address memory, ImageDriver driver) on cpu
     requires nonzero(driver.format_properties) requires nonzero(driver.image_properties)
     requires nonzero(driver.create_image) requires nonzero(driver.memory_requirements)
     requires nonzero(driver.allocate) requires nonzero(driver.bind)

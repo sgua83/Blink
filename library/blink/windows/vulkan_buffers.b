@@ -19,7 +19,6 @@ struct VkPhysicalDeviceMemoryProperties {
 };
 struct VkMemoryProperties2 { u32 kind; address next; VkPhysicalDeviceMemoryProperties memory; };
 struct VkMemoryBudgetProperties { u32 kind; address next; array<u64,16> budget; array<u64,16> usage; };
-struct TypeChoice { u32 index; bool found; };
 struct MemoryLane {
     address previous;
     address next;
@@ -51,11 +50,9 @@ struct VkBufferCreateInfo {
 };
 struct VkBufferMemoryRequirementsInfo2 { u32 kind; address next; u64 buffer; };
 struct VkMemoryDedicatedRequirements { u32 kind; address next; u32 preferred; u32 required; };
-struct VkMemoryRequirements { u64 size; u64 alignment; u32 types; };
 struct VkMemoryRequirements2 { u32 kind; address next; VkMemoryRequirements requirements; };
 struct VkMemoryDedicatedAllocateInfo { u32 kind; address next; u64 image; u64 buffer; };
 struct VkMemoryAllocateFlagsInfo { u32 kind; address next; u32 flags; u32 mask; };
-struct VkMemoryAllocateInfo { u32 kind; address next; u64 bytes; u32 type_index; };
 struct VkBufferDeviceAddressInfo { u32 kind; address next; u64 buffer; };
 
 address byte_offset(address base, u64 bytes) on cpu { return unsafe_address(address_bits(base) + bytes); }
@@ -143,7 +140,17 @@ MemoryHeapInfo heap_info(address memory, u32 index) on cpu {
     return MemoryHeapInfo(kind.flags, kind.heap, heap.size);
 }
 
-TypeChoice select_memory_type(address memory, u32 mask, u32 properties, bool prefer_cache) on cpu {
+extern "C" address capture_device_memory(address physical,cfn<void,address,address> query) on cpu requires nonzero(query) {
+    let memory=alloc_bytes(size_of<VkPhysicalDeviceMemoryProperties>());
+    query(physical,memory);
+    return memory;
+}
+
+extern "C" void release_device_memory(address memory) on cpu {
+    free_bytes(memory);
+}
+
+extern "C" TypeChoice select_memory_type(address memory, u32 mask, u32 properties, bool prefer_cache) on cpu {
     TypeChoice choice = TypeChoice(0, false);
     u32 index = 0;
     let count = unsafe_position<VkPhysicalDeviceMemoryProperties>(memory).type_count;
@@ -385,4 +392,18 @@ extern "C" void release_buffer(address pool, address device, u64 buffer, address
     on cpu requires nonzero(release.destroy_buffer) requires nonzero(release.free_memory) requires nonzero(release.unmap) {
     release.destroy_buffer(device, buffer, address());
     release_range(pool, device, unsafe_position<BufferRange>(range), release);
+}
+
+struct VkBufferCopy {
+    u64 src_offset;
+    u64 dst_offset;
+    u64 size;
+};
+
+extern "C" void copy_buffer_region(address commands,
+    cfn<void,address,u64,u64,u32,address> copy_fn,
+    u64 src, u64 dst, u64 src_offset, u64 dst_offset, u64 size) on cpu
+    requires nonzero(copy_fn) {
+    let region = VkBufferCopy(src_offset, dst_offset, size);
+    copy_fn(commands, src, dst, 1, address_of(region));
 }

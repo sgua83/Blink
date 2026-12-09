@@ -307,7 +307,7 @@ impl QueryPool {
         Ok(GpuTimestamps {
             device: point.inner.owner.device as usize,
             sequence: point.sequence,
-            period_ns: self.inner.properties.limits.timestampPeriod,
+            period_ns: self.inner.properties.timestamp_period,
             valid_bits: self.inner.timestamp_bits,
             program: self.program.clone(),
             stamps: self.queries.read(&self.inner)?,
@@ -319,7 +319,7 @@ impl QueryPool {
         let mut stage_ms = vec![0.0; stamps.len() / 2];
         let elapsed_ms = unsafe {
             timestamp_milliseconds(stamps.as_ptr(), self.queries.count, self.inner.timestamp_bits,
-                self.inner.properties.limits.timestampPeriod, stage_ms.as_mut_ptr())
+                self.inner.properties.timestamp_period, stage_ms.as_mut_ptr())
         };
         Ok(GpuTimings { elapsed_ms, stage_ms })
     }
