@@ -679,7 +679,263 @@ mod task_callbacks {
         }
     }
 }
-mod model;
+mod model {
+    use super::*;
+    use crate::ir::properties::{FieldHost, FIELD_HOST};
+    use std::{ffi::c_void, mem::{offset_of, take}, ptr};
+
+    type Read = *const c_void;
+    type Write = *mut c_void;
+    type Payloads = Vec<Option<Box<Returned>>>;
+    type Owner = owned_values::OwnedValuePayload;
+    type Dataset = application::DataPayload;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Layout {
+        owner_value: usize,
+        owner_payloads: usize,
+        owner_place: usize,
+        data_root: usize,
+        data_length: usize,
+        data_place: usize,
+        data_initialization: usize,
+        data_residency: usize,
+        data_prefixes: usize,
+        data_count: usize,
+        data_elements: usize,
+        value_type: usize,
+        value_registers: usize,
+    }
+
+    const LAYOUT: Layout = Layout {
+        owner_value: offset_of!(Owner, value),
+        owner_payloads: offset_of!(Owner, payloads),
+        owner_place: offset_of!(Owner, place),
+        data_root: offset_of!(Dataset, root),
+        data_length: offset_of!(Dataset, length),
+        data_place: offset_of!(Dataset, place),
+        data_initialization: offset_of!(Dataset, initialization),
+        data_residency: offset_of!(Dataset, residency),
+        data_prefixes: offset_of!(Dataset, prefixes),
+        data_count: offset_of!(Dataset, count),
+        data_elements: offset_of!(Dataset, elements),
+        value_type: offset_of!(Value, ty),
+        value_registers: offset_of!(Value, regs),
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PayloadHost {
+        count: unsafe extern "C" fn(Read) -> usize,
+        child: unsafe extern "C" fn(Write, usize) -> Write,
+        clear: unsafe extern "C" fn(Write, usize),
+    }
+
+    unsafe extern "C" fn child_count(payloads: Read) -> usize {
+        unsafe { &*payloads.cast::<Payloads>() }.len()
+    }
+    unsafe extern "C" fn child(payloads: Write, index: usize) -> Write {
+        let payloads = unsafe { &mut *payloads.cast::<Payloads>() };
+        payloads[index].as_deref_mut().map_or(ptr::null_mut(), |value| ptr::from_mut(value).cast())
+    }
+    unsafe extern "C" fn source_child(payloads: Read, index: usize) -> Read {
+        let payloads = unsafe { &*payloads.cast::<Payloads>() };
+        payloads[index].as_deref().map_or(ptr::null(), |value| ptr::from_ref(value).cast())
+    }
+    unsafe extern "C" fn clear_child(payloads: Write, index: usize) {
+        let payloads = unsafe { &mut *payloads.cast::<Payloads>() };
+        payloads[index] = None;
+    }
+    const PAYLOADS: PayloadHost = PayloadHost { count: child_count, child, clear: clear_child };
+
+    #[repr(C)]
+    struct Component { word: u32, size: u32 }
+
+    #[repr(u32)]
+    enum Rebind { Projected, Moved, Storage }
+
+    #[repr(C)]
+    struct RebindHost {
+        layout: Layout,
+        payloads: PayloadHost,
+        fields: FieldHost,
+        component_count: unsafe extern "C" fn(Read) -> usize,
+        component: unsafe extern "C" fn(Read, usize) -> Component,
+        register: unsafe extern "C" fn(Read, usize) -> Reg,
+        take_registers: unsafe extern "C" fn(Write, Write),
+        clear_registers: unsafe extern "C" fn(Write),
+        push_register: unsafe extern "C" fn(Write, Reg),
+        set_register: unsafe extern "C" fn(Write, Reg),
+        clear_place: unsafe extern "C" fn(Write),
+        clear_initialization: unsafe extern "C" fn(Write),
+        move_root: unsafe extern "C" fn(Write, Reg),
+        capture_root: unsafe extern "C" fn(Write),
+        capture_length: unsafe extern "C" fn(Write, Read),
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Translation { bindings: Read, stored: u32, element_residency: u32 }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TranslateHost {
+        layout: Layout,
+        payloads: PayloadHost,
+        bind_value: unsafe extern "C" fn(Write, Read, Read) -> u32,
+        finish_value: unsafe extern "C" fn(Write, u32),
+        capture_root: unsafe extern "C" fn(Write),
+        capture_length: unsafe extern "C" fn(Write, Read),
+        residency: unsafe extern "C" fn(Write, Read, Read),
+        element_residency: unsafe extern "C" fn(Write, Read, Read),
+        prefixes: unsafe extern "C" fn(Write, Read, Read),
+        count: unsafe extern "C" fn(Write, Read),
+        source_child: unsafe extern "C" fn(Read, usize) -> Read,
+        elements: unsafe extern "C" fn(Write, Read, Translation, &TranslateHost),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.native_model::rebind_model"]
+        fn rebind(value: Write, registers: Write, mode: Rebind, host: RebindHost);
+        #[link_name = "bootstrap.native_model::translate_model"]
+        fn translate(value: Write, model: Read, context: Translation, host: TranslateHost);
+    }
+
+    unsafe extern "C" fn component_count(ty: Read) -> usize {
+        unsafe { &*ty.cast::<Ty>() }.components.len()
+    }
+    unsafe extern "C" fn component(ty: Read, index: usize) -> Component {
+        let (scalar, word) = unsafe { &*ty.cast::<Ty>() }.components[index];
+        Component { word, size: scalar.size() }
+    }
+    unsafe extern "C" fn register(registers: Read, index: usize) -> Reg {
+        (unsafe { &*registers.cast::<Vec<Reg>>() })[index]
+    }
+    unsafe extern "C" fn take_registers(value: Write, input: Write) {
+        unsafe { *value.cast::<Vec<Reg>>() = take(&mut *input.cast::<Vec<Reg>>()); }
+    }
+    unsafe extern "C" fn clear_registers(value: Write) {
+        unsafe { &mut *value.cast::<Vec<Reg>>() }.clear();
+    }
+    unsafe extern "C" fn push_register(value: Write, reg: Reg) {
+        unsafe { &mut *value.cast::<Vec<Reg>>() }.push(reg);
+    }
+    unsafe extern "C" fn set_register(value: Write, reg: Reg) {
+        let registers = unsafe { &mut *value.cast::<Vec<Reg>>() };
+        registers.clear();
+        registers.push(reg);
+    }
+    unsafe extern "C" fn clear<T>(value: Write) {
+        unsafe { *value.cast::<Option<T>>() = None; }
+    }
+    unsafe extern "C" fn move_root(value: Write, reg: Reg) {
+        let value = unsafe { &mut *value.cast::<Value>() };
+        let mut borrow = value.proof.view_borrow(0);
+        if borrow.empty() {
+            borrow.sources.insert(view::Source::Data(value.identity()));
+        }
+        unsafe { set_register(ptr::from_mut(&mut value.regs).cast(), reg); }
+        value.proof = bounds::Proof::default().with_identity(ValueIdentity::Register(reg));
+        value.proof.set_view_borrow(0, borrow);
+    }
+    unsafe extern "C" fn capture_root(value: Write) {
+        let value = unsafe { &mut *value.cast::<Value>() };
+        value.proof = bounds::Proof::capture(value);
+    }
+    unsafe extern "C" fn capture_length(length: Write, root: Read) {
+        let root = unsafe { &*root.cast::<Value>() };
+        let length = unsafe { &mut *length.cast::<Value>() };
+        length.proof = bounds::Proof::capture(length)
+            .with_domains(Domains::from([IndexDomain::ApplicationLength(root.identity())]));
+    }
+    const REBIND: RebindHost = RebindHost {
+        layout: LAYOUT, payloads: PAYLOADS, fields: FIELD_HOST, component_count, component, register,
+        take_registers, clear_registers, push_register, set_register, clear_place: clear::<Place>,
+        clear_initialization: clear::<Position>, move_root, capture_root, capture_length,
+    };
+
+    fn rebind_with(value: &mut Returned, mut registers: Vec<Reg>, mode: Rebind) {
+        unsafe { rebind(ptr::from_mut(value).cast(), ptr::from_mut(&mut registers).cast(), mode, REBIND); }
+    }
+
+    pub(in crate::check) fn rebind_model(value: &mut Returned, registers: Vec<Reg>) {
+        rebind_with(value, registers, Rebind::Projected);
+    }
+    pub(in crate::check) fn rebind_moved_model(value: &mut Returned, registers: Vec<Reg>) {
+        rebind_with(value, registers, Rebind::Moved);
+    }
+    pub(in crate::check) fn rebind_storage_value(value: &mut Returned, registers: Vec<Reg>) {
+        rebind_with(value, registers, Rebind::Storage);
+    }
+
+    unsafe extern "C" fn bind_value(value: Write, model: Read, bindings: Read) -> u32 {
+        let value = unsafe { &mut *value.cast::<Value>() };
+        let model = unsafe { model.cast::<Value>().as_ref() };
+        let proof = model.map_or(&value.proof, |original| &original.proof);
+        value.proof = proof.at_call(unsafe { &*bindings.cast::<Bindings>() });
+        if let Some(original) = model {
+            value.constant.clone_from(&original.constant);
+        }
+        u32::from(value.constant.is_some())
+    }
+    unsafe extern "C" fn finish_value(value: Write, infer_constant: u32) {
+        let value = unsafe { &mut *value.cast::<Value>() };
+        if infer_constant != 0 {
+            value.constant = value.proof.known_value(&value.ty);
+        }
+        value.uniform = false;
+    }
+    unsafe extern "C" fn at_call(value: Write, model: Read, bindings: Read) {
+        let original = unsafe { &*model.cast::<residency::Residency>() };
+        let next = original.at_call(unsafe { &*bindings.cast::<Bindings>() });
+        unsafe { *value.cast::<residency::Residency>() = next; }
+    }
+    unsafe extern "C" fn element_indices(value: Write, model: Read, bindings: Read) {
+        let original = unsafe { &*model.cast::<residency::Residency>() };
+        let next = original.element_indices(unsafe { &*bindings.cast::<Bindings>() });
+        unsafe { *value.cast::<residency::Residency>() = next; }
+    }
+    unsafe extern "C" fn translate_prefixes(value: Write, model: Read, bindings: Read) {
+        let original = unsafe { &*model.cast::<prefix::Fields>() };
+        let bindings = unsafe { &*bindings.cast::<Bindings>() };
+        let next = original.iter().map(|(&word, fact)| (word, fact.at_call(bindings))).collect();
+        unsafe { *value.cast::<prefix::Fields>() = next; }
+    }
+    unsafe extern "C" fn copy_count(value: Write, model: Read) {
+        unsafe { *value.cast::<Option<u32>>() = *model.cast::<Option<u32>>(); }
+    }
+    unsafe extern "C" fn translate_elements(value: Write, model: Read, context: Translation, host: &TranslateHost) {
+        let value = unsafe { &mut *value.cast::<application::ElementFacts>() };
+        let model = unsafe { model.cast::<application::ElementFacts>().as_ref() };
+        let bindings = unsafe { &*context.bindings.cast::<Bindings>() };
+        let elements = match model { Some(model) => model.clone(), None => take(value) };
+        *value = elements.map(
+            &mut |mut element| {
+                let scope = application::element_scope_bindings(bindings, element.register_count(), context.stored != 0);
+                let local = Translation { bindings: ptr::from_ref(&scope).cast(), stored: 1, ..context };
+                unsafe { translate(ptr::from_mut(element.as_mut()).cast(), ptr::null(), local, *host); }
+                element
+            },
+            &mut |condition| condition.at_call(bindings),
+        );
+    }
+
+    const TRANSLATE: TranslateHost = TranslateHost {
+        layout: LAYOUT, payloads: PAYLOADS, bind_value, finish_value, capture_root, capture_length,
+        residency: at_call, element_residency: element_indices, prefixes: translate_prefixes,
+        count: copy_count, source_child, elements: translate_elements,
+    };
+
+    pub(in crate::check) fn translate_returned(value: &mut Returned, model: &Returned, bindings: &Bindings, stored: bool) {
+        let context = Translation { bindings: ptr::from_ref(bindings).cast(), stored: u32::from(stored), element_residency: u32::from(stored) };
+        unsafe { translate(ptr::from_mut(value).cast(), ptr::from_ref(model).cast(), context, TRANSLATE); }
+    }
+    pub(in crate::check) fn translate_in_place(value: &mut Returned, bindings: &Bindings, stored: bool) {
+        let context = Translation { bindings: ptr::from_ref(bindings).cast(), stored: u32::from(stored), element_residency: 0 };
+        unsafe { translate(ptr::from_mut(value).cast(), ptr::null(), context, TRANSLATE); }
+    }
+}
 pub(super) use model::{rebind_model,rebind_moved_model,rebind_storage_value,translate_returned,translate_in_place};
 use view_contracts::ModelOutput;
 pub(crate) use view_contracts::ViewDependency;

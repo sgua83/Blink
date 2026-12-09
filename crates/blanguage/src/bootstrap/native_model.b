@@ -1,97 +1,185 @@
 module bootstrap.native_model;
 
-u64 projected_register(RegisterPart part,u64 index,RebindHost host) on cpu
-    requires nonzero(host.component_count) requires nonzero(host.component) requires nonzero(host.register) {
-    let word=part.offset+host.component(part.child_type,index).word;
-    let count=host.component_count(part.parent_type);
-    u64 selected=0u64;
-    while(selected<count){
-        let parent=host.component(part.parent_type,selected);
-        if(parent.word<=word&&word<parent.word+parent.size){break;}
-        selected+=1u64;
-    }
-    return host.register(part.parent_value,selected);
+address model_field(address value,usize offset) on cpu {
+    return unsafe_address(address_bits(value)+offset);
 }
 
-void rebind_children(address value,ModelView view,RebindHost host) on cpu
-    requires nonzero(host.view) requires nonzero(host.child) requires nonzero(host.component_count)
-    requires nonzero(host.component) requires nonzero(host.register)
-    requires nonzero(host.reset) requires nonzero(host.append) requires nonzero(host.dataset) {
-    u64 index=0u64;
-    while(index<view.children){
-        let part=host.child(value,index,view.variants);
-        if(address_bits(part.child)!=0u64){
-            let child=host.view(part.child);
-            if(child.kind==Kind::Data){
-                host.dataset(part.child,projected_register(part,0u64,host),projected_register(part,1u64,host));
-            }else if(child.kind!=Kind::Unit){
-                host.reset(part.child);
-                let count=host.component_count(part.child_type);
-                u64 field=0u64;
-                while(field<count){
-                    host.append(part.child,projected_register(part,field,host));
-                    field+=1u64;
+NativeModelKind model_kind(address model) on cpu {
+    return unsafe_position<NativeModelKind>(model);
+}
+
+address model_payload(address model) on cpu {
+    return unsafe_position<ContractReturned>(model).payload;
+}
+
+address model_scalar(address payload,NativeModelKind kind,ModelLayout layout) on cpu {
+    return kind==NativeModelKind::Owned ? model_field(payload,layout.owner_value) : payload;
+}
+
+void rebind_dataset(address payload,usize root_reg,usize length_reg,ModelRebind mode,RebindHost host) on cpu
+    requires nonzero(host.set_register) requires nonzero(host.clear_place)
+    requires nonzero(host.clear_initialization) requires nonzero(host.move_root)
+    requires nonzero(host.capture_root) requires nonzero(host.capture_length) {
+    let root=model_field(payload,host.layout.data_root);
+    let length=model_field(payload,host.layout.data_length);
+    host.set_register(model_field(length,host.layout.value_registers),length_reg);
+    if(mode==ModelRebind::Moved){
+        host.move_root(root,root_reg);
+        host.clear_place(model_field(payload,host.layout.data_place));
+        host.capture_length(length,root);
+        return;
+    }
+    host.set_register(model_field(root,host.layout.value_registers),root_reg);
+    if(mode==ModelRebind::Projected){
+        host.clear_place(model_field(payload,host.layout.data_place));
+        host.clear_initialization(model_field(payload,host.layout.data_initialization));
+    }else{
+        host.capture_root(root);
+        host.capture_length(length,root);
+    }
+}
+
+usize projected_register(TypePart part,address parent,address registers,usize index,RebindHost host) on cpu
+    requires nonzero(host.component_count) requires nonzero(host.component) requires nonzero(host.register) {
+    let word=part.offset+host.component(part.value,index).word;
+    let count=host.component_count(parent);
+    usize selected=0u64;
+    while(selected<count){
+        let component=host.component(parent,selected);
+        if(component.word<=word && word<component.word+component.size){break;}
+        selected+=1u64;
+    }
+    return host.register(registers,selected);
+}
+
+void rebind_children(address owner,ModelRebind mode,RebindHost host) on cpu
+    requires nonzero(host.payloads.count) requires nonzero(host.payloads.child)
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child) requires nonzero(host.fields.part)
+    requires nonzero(host.component_count) requires nonzero(host.component) requires nonzero(host.register)
+    requires nonzero(host.clear_registers) requires nonzero(host.push_register) requires nonzero(host.set_register)
+    requires nonzero(host.clear_place) requires nonzero(host.clear_initialization) requires nonzero(host.move_root)
+    requires nonzero(host.capture_root) requires nonzero(host.capture_length) {
+    let value=model_field(owner,host.layout.owner_value);
+    let parent=model_field(value,host.layout.value_type);
+    let shape=host.fields.types.inspect(parent);
+    let registers=model_field(value,host.layout.value_registers);
+    let payloads=model_field(owner,host.layout.owner_payloads);
+    let count=host.payloads.count(payloads);
+    usize index=0u64;
+    while(index<count){
+        let child=host.payloads.child(payloads,index);
+        if(child!=address()){
+            let kind=model_kind(child);
+            if(kind!=NativeModelKind::Unit){
+                let payload=model_payload(child);
+                let part=shape.variants!=0u64
+                    ? TypePart(host.fields.types.child(parent,Child::Variant,index),shape.alignment)
+                    : host.fields.part(parent,index);
+                if(kind==NativeModelKind::Dataset){
+                    rebind_dataset(payload,projected_register(part,parent,registers,0u64,host),
+                        projected_register(part,parent,registers,1u64,host),mode,host);
+                }else{
+                    let slot=model_field(model_scalar(payload,kind,host.layout),host.layout.value_registers);
+                    host.clear_registers(slot);
+                    if(kind==NativeModelKind::Owned){host.clear_place(model_field(payload,host.layout.owner_place));}
+                    let fields=host.component_count(part.value);
+                    usize field=0u64;
+                    while(field<fields){
+                        host.push_register(slot,projected_register(part,parent,registers,field,host));
+                        field+=1u64;
+                    }
+                    if(kind==NativeModelKind::Owned){rebind_children(payload,mode,host);}
                 }
-                if(child.kind==Kind::Owned){rebind_children(part.child,child,host);}
             }
         }
         index+=1u64;
     }
 }
 
-extern "C" void rebind_model(address value,address registers,u32 deep,RebindHost host) on cpu
-    requires nonzero(host.view) requires nonzero(host.child) requires nonzero(host.component_count)
-    requires nonzero(host.component) requires nonzero(host.register)
-    requires nonzero(host.root) requires nonzero(host.reset) requires nonzero(host.append)
-    requires nonzero(host.input) requires nonzero(host.dataset) {
-    let view=host.view(value);
-    if(view.kind==Kind::Data){
-        host.dataset(value,host.input(registers,0u64),host.input(registers,1u64));
-    }else if(view.kind!=Kind::Unit){
-        host.root(value,registers);
-        if(deep!=0&&view.kind==Kind::Owned){rebind_children(value,view,host);}
+extern "C" void rebind_model(address value,address registers,ModelRebind mode,RebindHost host) on cpu
+    requires nonzero(host.payloads.count) requires nonzero(host.payloads.child)
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child) requires nonzero(host.fields.part)
+    requires nonzero(host.component_count) requires nonzero(host.component) requires nonzero(host.register)
+    requires nonzero(host.take_registers) requires nonzero(host.clear_registers) requires nonzero(host.push_register)
+    requires nonzero(host.set_register) requires nonzero(host.clear_place) requires nonzero(host.clear_initialization)
+    requires nonzero(host.move_root) requires nonzero(host.capture_root) requires nonzero(host.capture_length) {
+    let kind=model_kind(value);
+    if(kind==NativeModelKind::Unit){return;}
+    let payload=model_payload(value);
+    if(kind==NativeModelKind::Dataset){
+        rebind_dataset(payload,host.register(registers,0u64),host.register(registers,1u64),mode,host);
+        return;
+    }
+    host.take_registers(model_field(model_scalar(payload,kind,host.layout),host.layout.value_registers),registers);
+    if(kind==NativeModelKind::Owned){
+        host.clear_place(model_field(payload,host.layout.owner_place));
+        if(mode!=ModelRebind::Storage){rebind_children(payload,mode,host);}
     }
 }
 
-void translate_value(Values values,Translation context,TranslateHost host) on cpu
+void translate_value(address value,address model,Translation context,TranslateHost host) on cpu
     requires nonzero(host.bind_value) requires nonzero(host.finish_value) {
-    let known=host.bind_value(values,context)==0 ? 1 : 0;
-    host.finish_value(values.value,known);
+    let constant=host.bind_value(value,model,context.bindings);
+    host.finish_value(value,constant==0 ? 1 : 0);
+}
+
+void translate_dataset(address value,address model,Translation context,TranslateHost host) on cpu
+    requires nonzero(host.bind_value) requires nonzero(host.finish_value)
+    requires nonzero(host.capture_root) requires nonzero(host.capture_length)
+    requires nonzero(host.residency) requires nonzero(host.element_residency)
+    requires nonzero(host.prefixes) requires nonzero(host.count) requires nonzero(host.elements) {
+    let has_model=model!=address();
+    let source=has_model ? model : value;
+    let root=model_field(value,host.layout.data_root);
+    let length=model_field(value,host.layout.data_length);
+    translate_value(root,has_model ? model_field(source,host.layout.data_root) : address(),context,host);
+    translate_value(length,has_model ? model_field(source,host.layout.data_length) : address(),context,host);
+    host.capture_root(root);
+    host.capture_length(length,root);
+    let residency=model_field(value,host.layout.data_residency);
+    let old_residency=model_field(source,host.layout.data_residency);
+    if(context.element_residency!=0){host.element_residency(residency,old_residency,context.bindings);}
+    else{host.residency(residency,old_residency,context.bindings);}
+    host.prefixes(model_field(value,host.layout.data_prefixes),model_field(source,host.layout.data_prefixes),context.bindings);
+    if(has_model){host.count(model_field(value,host.layout.data_count),model_field(source,host.layout.data_count));}
+    host.elements(model_field(value,host.layout.data_elements),
+        has_model ? model_field(source,host.layout.data_elements) : address(),context,address_of(host));
 }
 
 extern "C" void translate_model(address value,address model,Translation context,TranslateHost host) on cpu
-    requires nonzero(host.view) requires nonzero(host.values)
+    requires nonzero(host.payloads.count) requires nonzero(host.payloads.child) requires nonzero(host.payloads.clear)
     requires nonzero(host.bind_value) requires nonzero(host.finish_value)
-    requires nonzero(host.dataset) requires nonzero(host.children) requires nonzero(host.clear) {
-    let current=host.view(value);
-    let has_model=address_bits(model)!=0u64;
-    let source=has_model ? host.view(model) : current;
-    if(current.kind==Kind::Unit||current.kind!=source.kind){return;}
-    if(current.kind==Kind::Data){
-        translate_value(host.values(value,model,ValuePart::DatasetRoot),context,host);
-        translate_value(host.values(value,model,ValuePart::DatasetLength),context,host);
-        host.dataset(value,model,context,DatasetPart::OutputProofs);
-        host.dataset(value,model,context,DatasetPart::Residency);
-        host.dataset(value,model,context,DatasetPart::Prefixes);
-        if(has_model){host.dataset(value,model,context,DatasetPart::Count);}
-        host.dataset(value,model,context,DatasetPart::Elements);
+    requires nonzero(host.capture_root) requires nonzero(host.capture_length)
+    requires nonzero(host.residency) requires nonzero(host.element_residency)
+    requires nonzero(host.prefixes) requires nonzero(host.count)
+    requires nonzero(host.source_child) requires nonzero(host.elements) {
+    let kind=model_kind(value);
+    let has_model=model!=address();
+    if(kind==NativeModelKind::Unit || (has_model && model_kind(model)!=kind)){return;}
+    let payload=model_payload(value);
+    let source=has_model ? model_payload(model) : address();
+    if(kind==NativeModelKind::Dataset){
+        translate_dataset(payload,source,context,host);
         return;
     }
-
-    translate_value(host.values(value,model,ValuePart::Scalar),context,host);
-    if(current.kind!=Kind::Owned){return;}
-    let count=min(current.children,source.children);
-    u64 index=0u64;
+    translate_value(model_scalar(payload,kind,host.layout),
+        has_model ? model_scalar(source,kind,host.layout) : address(),context,host);
+    if(kind!=NativeModelKind::Owned){return;}
+    let payloads=model_field(payload,host.layout.owner_payloads);
+    let models=has_model ? model_field(source,host.layout.owner_payloads) : payloads;
+    let count=min(host.payloads.count(payloads),host.payloads.count(models));
+    usize index=0u64;
     while(index<count){
-        let pair=host.children(value,model,index);
-        if(address_bits(pair.value)!=0u64){
-            if(!has_model||address_bits(pair.model)!=0u64){
-                translate_model(pair.value,pair.model,context,host);
-            }else{host.clear(value,index);}
+        let child=host.payloads.child(payloads,index);
+        if(child!=address()){
+            let original=has_model ? host.source_child(models,index) : address();
+            if(!has_model || original!=address()){translate_model(child,original,context,host);}
+            else{host.payloads.clear(payloads,index);}
         }
         index+=1u64;
     }
 }
+
 bool public_type_name<const N:u32>(PublicParameter parameter,array<u8,N> pattern) on cpu {
     if(parameter.name_len!=u64(N)){return false;}
     u32 index=0;
