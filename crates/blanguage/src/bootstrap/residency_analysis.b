@@ -1,0 +1,1287 @@
+module bootstrap.residency_analysis;
+import blink.windows.native_rows;
+import bootstrap.clause_storage;
+import bootstrap.condition_order;
+
+struct ResidencyHeader { u32 tag; u32 pad; };
+struct ResidencySelectedLayout { u32 tag; u32 pad; address condition; address yes; address no; };
+struct BoxedPayloadLayout { u32 tag; u32 pad; address payload; };
+struct ResidencyNode { ResidencyBranch branch; address origins; };
+enum ResidencyOriginTag:u32 { Cpu=0; Gpu=1; Input=2; Output=3; TaskTransfer=4; };
+enum ReturnedTag:u32 { Unit=0; Value=1; Dataset=2; OwnedValue=3; };
+
+void write_part_tag(address dst, u32 tag) on cpu {
+    unsafe_position<u32>(dst) = tag;
+}
+
+void write_part_field(address dst, usize payload_offset, usize index) on cpu {
+    unsafe_position<u32>(dst) = 0;
+    unsafe_position<usize>(unsafe_address(address_bits(dst) + payload_offset)) = index;
+}
+
+ResidencyBranch residency_branch(address value) on cpu {
+    let selected = unsafe_position<ResidencySelectedLayout>(value);
+    if (selected.tag == 2) {
+        return ResidencyBranch(selected.condition, selected.yes, selected.no);
+    }
+    return ResidencyBranch(address(), address(), address());
+}
+
+ResidencyNode residency_node(address value) on cpu {
+    let selected = unsafe_position<ResidencySelectedLayout>(value);
+    if (selected.tag == 2) {
+        return ResidencyNode(ResidencyBranch(selected.condition, selected.yes, selected.no), address());
+    }
+    if (selected.tag == 1) {
+        return ResidencyNode(ResidencyBranch(address(), address(), address()),
+            unsafe_address(address_bits(value) + size_of<ResidencyHeader>()));
+    }
+    return ResidencyNode(ResidencyBranch(address(), address(), address()), address());
+}
+
+address origin_payload(address origin) on cpu {
+    return unsafe_address(address_bits(origin) + size_of<ResidencyHeader>());
+}
+
+address element_known(address data, usize elements_offset) on cpu {
+    let elements = unsafe_position<BoxedPayloadLayout>(unsafe_address(address_bits(data) + elements_offset));
+    return elements.tag == 1 ? elements.payload : address();
+}
+
+address condition_case_slot(address when, u32 truth) on cpu {
+    return truth != 0 ? unsafe_address(address_bits(when) + size_of<address>()) : when;
+}
+
+address assume_condition_clause(address condition, address path, u32 truth) on cpu {
+    return combine_clause_both(unsafe_position<address>(path),
+        unsafe_position<address>(condition_case_slot(condition, truth)));
+}
+
+ConditionOrderRoots condition_roots(address when) on cpu {
+    return ConditionOrderRoots(condition_case_slot(when, 0), condition_case_slot(when, 1));
+}
+
+bool condition_exclusive(address when, cfn<u32,address> possible) on cpu requires nonzero(possible) {
+    let both = combine_clause_both(unsafe_position<address>(condition_case_slot(when, 0)),
+        unsafe_position<address>(condition_case_slot(when, 1)));
+    let result = possible(address_of(both)) == 0;
+    clause_release(both);
+    return result;
+}
+
+address input_path_part(ResidencyInputPath path, usize index) on cpu {
+    return unsafe_address(address_bits(path.parts) + index * path.stride);
+}
+
+extern "C" usize residency_input_depth(ResidencyInputPath path) on cpu {
+    usize count = 0u64;
+    usize index = 0u64;
+    while (index < path.count) {
+        if (unsafe_position<ResidencyInputPart>(input_path_part(path, index)) != ResidencyInputPart::Field) {
+            count += 1u64;
+        }
+        index += 1u64;
+    }
+    return count;
+}
+
+extern "C" usize project_residency_input(ResidencyInputPath path, ResidencyInputMode mode, usize base,
+    address output, cfn<void,address,usize,usize> emit_model) on cpu
+    requires nonzero(emit_model) {
+    usize index = path.count;
+    usize ordinal = base;
+    // Number logical elements from the leaf; fields never consume an ordinal.
+    while (index != 0u64) {
+        index -= 1u64;
+        address part = input_path_part(path, index);
+        ResidencyInputPart kind = unsafe_position<ResidencyInputPart>(part);
+        u32 action = 0;
+        if (kind != ResidencyInputPart::Field) {
+            if (mode == ResidencyInputMode::Family) { action = 1; }
+            if (mode == ResidencyInputMode::FamilyModel || kind == ResidencyInputPart::Family &&
+                (mode == ResidencyInputMode::Model || mode == ResidencyInputMode::ScopedModel)) {
+                action = 2;
+            }
+        }
+        address dst = unsafe_address(address_bits(output) + index * path.stride);
+        if (action == 0) {
+            copy_bytes(dst, part, path.stride);
+        } else if (action == 1) {
+            zero_bytes(dst, path.stride);
+            write_part_tag(dst, u32(ResidencyInputPart::Family));
+        } else {
+            emit_model(output, index, ordinal);
+        }
+        if (kind != ResidencyInputPart::Field &&
+            (mode != ResidencyInputMode::ScopedModel || kind == ResidencyInputPart::Family)) {
+            ordinal += 1u64;
+        }
+    }
+    return ordinal - base;
+}
+
+extern "C" void select_residency_input(ResidencyInputPath path, address output,
+    cfn<void,address,address,usize> emit) on cpu requires nonzero(emit) {
+    usize index = path.count;
+    usize ordinal = 0u64;
+    while (index != 0u64) {
+        index -= 1u64;
+        address part = input_path_part(path, index);
+        if (unsafe_position<ResidencyInputPart>(part) != ResidencyInputPart::Field) {
+            emit(output, part, ordinal);
+            ordinal += 1u64;
+        }
+    }
+}
+
+struct PhysicalTargetState { cfn<address,address> next; };
+
+extern "C" u64 physical_target_body(address state_ptr, address iterator, usize count) on cpu {
+    let state = unsafe_position<PhysicalTargetState>(state_ptr);
+    let fn_next = state.next;
+    if (count == 0u64 || fn_next == cfn<address,address>()) { return 0u64; }
+    u32 seen = 0;
+    ResidencyTarget found = ResidencyTarget::Compute;
+    address origin = fn_next(iterator);
+    while (origin != address()) {
+        let tag = unsafe_position<ResidencyOriginTag>(origin);
+        ResidencyTarget cur = ResidencyTarget::Compute;
+        if (tag == ResidencyOriginTag::Cpu || tag == ResidencyOriginTag::TaskTransfer) {
+            cur = ResidencyTarget::Cpu;
+        } else if (tag == ResidencyOriginTag::Gpu) {
+            cur = ResidencyTarget::Gpu;
+        }
+        if (cur == ResidencyTarget::Compute) { return 0u64; }
+        if (seen == 0) {
+            found = cur;
+            seen = 1;
+        } else if (found != cur) {
+            return 0u64;
+        }
+        origin = fn_next(iterator);
+    }
+    return u64(u32(found));
+}
+
+ResidencyTarget physical_residency_target(address value,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next_origin) on cpu
+    requires nonzero(visit_origins) requires nonzero(next_origin) {
+    let node = residency_node(value);
+    if (node.origins == address()) { return ResidencyTarget::Compute; }
+    let state = PhysicalTargetState(next_origin);
+    u32 raw = u32(visit_origins(node.origins, address_of(state), c_function(physical_target_body)));
+    if (raw == u32(ResidencyTarget::Cpu)) { return ResidencyTarget::Cpu; }
+    if (raw == u32(ResidencyTarget::Gpu)) { return ResidencyTarget::Gpu; }
+    return ResidencyTarget::Compute;
+}
+
+bool equivalent_residency(address left, address right,
+    cfn<u32,address,address> equal,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next_origin) on cpu
+    requires nonzero(equal) requires nonzero(visit_origins) requires nonzero(next_origin) {
+    if (equal(left, right) != 0) { return true; }
+    ResidencyTarget lt = physical_residency_target(left, visit_origins, next_origin);
+    return lt != ResidencyTarget::Compute && physical_residency_target(right, visit_origins, next_origin) == lt;
+}
+
+struct CompareWalkFrame { address left; address right; address path; u32 owned; };
+struct CompareSplit { address cond; address yes_left; address yes_right; address no_left; address no_right; };
+
+CompareSplit compare_split_pair(address cur_left, address cur_right) on cpu {
+    ResidencyBranch lb = residency_branch(cur_left);
+    if (lb.condition != address()) {
+        return CompareSplit(lb.condition, lb.yes, cur_right, lb.no, cur_right);
+    }
+    ResidencyBranch rb = residency_branch(cur_right);
+    if (rb.condition != address()) {
+        return CompareSplit(rb.condition, cur_left, rb.yes, cur_left, rb.no);
+    }
+    return CompareSplit(address(), address(), address(), address(), address());
+}
+
+extern "C" u32 compare_residency(address context, address left, address right, address path,
+    cfn<u32,address> possible,
+    cfn<u32,address,address> equal,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next_origin,
+    cfn<u32,address,address,address,address> leaf) on cpu
+    requires nonzero(possible) requires nonzero(equal)
+    requires nonzero(visit_origins) requires nonzero(next_origin) requires nonzero(leaf) {
+    address stack = alloc_bytes(4u64 * size_of<CompareWalkFrame>());
+    u64 cap = 4u64;
+    u64 len = 1u64;
+    unsafe_position<CompareWalkFrame>(stack) = CompareWalkFrame(left, right, unsafe_position<address>(path), 0);
+    u32 same = 1;
+    while (len != 0u64) {
+        len -= 1u64;
+        CompareWalkFrame cur = unsafe_position<CompareWalkFrame>(unsafe_address(address_bits(stack) + len * size_of<CompareWalkFrame>()));
+        if (same != 0 && possible(address_of(cur.path)) != 0
+            && address_bits(cur.left) != address_bits(cur.right)
+            && !equivalent_residency(cur.left, cur.right, equal, visit_origins, next_origin)) {
+            CompareSplit split = compare_split_pair(cur.left, cur.right);
+            if (split.cond != address()) {
+                if (len + 2u64 > cap) {
+                    cap = cap * 2u64;
+                    stack = realloc_bytes(stack, cap * size_of<CompareWalkFrame>());
+                }
+                address no_path = combine_clause_both(cur.path, unsafe_position<address>(condition_case_slot(split.cond, 0)));
+                address yes_path = combine_clause_both(cur.path, unsafe_position<address>(condition_case_slot(split.cond, 1)));
+                unsafe_position<CompareWalkFrame>(unsafe_address(address_bits(stack) + len * size_of<CompareWalkFrame>())) = CompareWalkFrame(split.no_left, split.no_right, no_path, 1);
+                unsafe_position<CompareWalkFrame>(unsafe_address(address_bits(stack) + (len + 1u64) * size_of<CompareWalkFrame>())) = CompareWalkFrame(split.yes_left, split.yes_right, yes_path, 1);
+                len += 2u64;
+            } else if (leaf(context, cur.left, cur.right, address_of(cur.path)) == 0) {
+                same = 0;
+            }
+        }
+        if (cur.owned != 0) { clause_release(cur.path); }
+    }
+    free_bytes(stack);
+    return same;
+}
+
+struct ResidencyWalkFrame { address value; address path; u32 owned; };
+
+struct CheckOriginsState {
+    address context;
+    ResidencyVisit visit;
+    u32 accepted;
+    u32 deferred;
+    cfn<address,address> next;
+    cfn<u32,address> overlaps;
+    cfn<u32,address,address> same_input;
+    cfn<u32,address,address,ResidencyTarget,address> insert;
+};
+
+extern "C" u64 check_origins_body(address state_ptr, address iterator, usize count) on cpu {
+    let state = unsafe_position<CheckOriginsState>(state_ptr);
+    let fn_next = state.next;
+    let fn_overlaps = state.overlaps;
+    let fn_same_input = state.same_input;
+    let fn_insert = state.insert;
+    if (fn_next == cfn<address,address>()
+        || fn_overlaps == cfn<u32,address>()
+        || fn_same_input == cfn<u32,address,address>()
+        || fn_insert == cfn<u32,address,address,ResidencyTarget,address>()) {
+        return 0u64;
+    }
+    u32 deferred = state.deferred;
+    bool query = state.visit.mode == ResidencyCheckMode::Query;
+    if (count == 0u64) {
+        state.accepted = u32(query && fn_overlaps(state.visit.path) == 0);
+        state.deferred = deferred;
+        unsafe_position<CheckOriginsState>(state_ptr) = state;
+        return 0u64;
+    }
+    address origin = fn_next(iterator);
+    while (origin != address()) {
+        let tag = unsafe_position<ResidencyOriginTag>(origin);
+        u32 accepted = 1;
+        if (tag == ResidencyOriginTag::Cpu || tag == ResidencyOriginTag::TaskTransfer || tag == ResidencyOriginTag::Gpu) {
+            ResidencyTarget target = tag == ResidencyOriginTag::Gpu ? ResidencyTarget::Gpu : ResidencyTarget::Cpu;
+            accepted = u32(state.visit.target == target || (query && fn_overlaps(state.visit.path) == 0));
+        } else if (tag == ResidencyOriginTag::Output) {
+            accepted = u32(state.visit.mode == ResidencyCheckMode::Known || (query && fn_overlaps(state.visit.path) == 0));
+        } else if (state.visit.mode == ResidencyCheckMode::Require) {
+            accepted = fn_insert(state.context, origin_payload(origin), state.visit.target, state.visit.path);
+        } else if (query) {
+            address input = origin_payload(origin);
+            bool wanted = state.visit.wanted != address();
+            bool matches = wanted && fn_same_input(state.visit.wanted, input) != 0;
+            if ((deferred == 0 || matches) && (wanted || fn_overlaps(state.visit.path) != 0)) {
+                deferred = 1;
+                if (matches) { accepted = fn_insert(state.context, input, state.visit.target, state.visit.path); }
+            }
+        }
+        if (accepted == 0) {
+            state.accepted = 0;
+            state.deferred = deferred;
+            unsafe_position<CheckOriginsState>(state_ptr) = state;
+            return 0u64;
+        }
+        origin = fn_next(iterator);
+    }
+    state.accepted = 1;
+    state.deferred = deferred;
+    unsafe_position<CheckOriginsState>(state_ptr) = state;
+    return 1u64;
+}
+
+extern "C" ResidencyVisitResult check_residency(address context, ResidencyVisit visit,
+    cfn<u32,address> possible,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next,
+    cfn<u32,address> overlaps,
+    cfn<u32,address,address> same_input,
+    cfn<u32,address,address,ResidencyTarget,address> insert) on cpu
+    requires nonzero(possible) requires nonzero(visit_origins) requires nonzero(next)
+    requires nonzero(overlaps) requires nonzero(same_input) requires nonzero(insert) {
+    address stack = alloc_bytes(4u64 * size_of<ResidencyWalkFrame>());
+    u64 cap = 4u64;
+    u64 len = 1u64;
+    unsafe_position<ResidencyWalkFrame>(stack) = ResidencyWalkFrame(visit.value, unsafe_position<address>(visit.path), 0);
+    u32 deferred = visit.deferred;
+    u32 accepted = 1;
+    while (len != 0u64) {
+        len -= 1u64;
+        ResidencyWalkFrame cur = unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + len * size_of<ResidencyWalkFrame>()));
+        if (accepted != 0 && (visit.mode == ResidencyCheckMode::Query || possible(address_of(cur.path)) != 0)) {
+            let shape = residency_node(cur.value);
+            if (shape.branch.condition != address()) {
+                if (len + 2u64 > cap) {
+                    cap = cap * 2u64;
+                    stack = realloc_bytes(stack, cap * size_of<ResidencyWalkFrame>());
+                }
+                address no_path = combine_clause_both(cur.path, unsafe_position<address>(condition_case_slot(shape.branch.condition, 0)));
+                address yes_path = combine_clause_both(cur.path, unsafe_position<address>(condition_case_slot(shape.branch.condition, 1)));
+                unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + len * size_of<ResidencyWalkFrame>())) = ResidencyWalkFrame(shape.branch.no, no_path, 1);
+                unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + (len + 1u64) * size_of<ResidencyWalkFrame>())) = ResidencyWalkFrame(shape.branch.yes, yes_path, 1);
+                len += 2u64;
+            } else if (shape.origins != address()) {
+                ResidencyVisit leaf = visit;
+                leaf.value = cur.value;
+                leaf.path = address_of(cur.path);
+                leaf.deferred = deferred;
+                let state = CheckOriginsState(context, leaf, 1, deferred, next, overlaps, same_input, insert);
+                visit_origins(shape.origins, address_of(state), c_function(check_origins_body));
+                deferred = state.deferred;
+                if (state.accepted == 0) { accepted = 0; }
+            }
+        }
+        if (cur.owned != 0) { clause_release(cur.path); }
+    }
+    free_bytes(stack);
+    return ResidencyVisitResult(accepted, deferred);
+}
+
+extern "C" void bind_argument(address context, u64 prefix,
+    cfn<void,address> bind_root,
+    cfn<ArgumentDescendant,address> next_descendant,
+    cfn<u32,address,u64> declared_at,
+    cfn<void,address> bind_child) on cpu
+    requires nonzero(bind_root) requires nonzero(next_descendant)
+    requires nonzero(declared_at) requires nonzero(bind_child) {
+    bind_root(context);
+    ArgumentDescendant next = next_descendant(context);
+    while (next.fields != 0u64) {
+        if (next.bound == 0) {
+            u64 fields = next.fields;
+            while (fields > prefix && declared_at(context, fields) == 0) {
+                fields -= 1u64;
+            }
+            if (fields == prefix) { bind_child(context); }
+        }
+        next = next_descendant(context);
+    }
+}
+
+extern "C" void traverse_residency_query(address context,
+    cfn<u32,address> consume,
+    cfn<address,address> next_child,
+    cfn<u32,address> leave,
+    cfn<address,address,address> project,
+    cfn<u32,address> possible,
+    cfn<u32,address,address,address> enter) on cpu
+    requires nonzero(consume) requires nonzero(next_child) requires nonzero(leave)
+    requires nonzero(project) requires nonzero(possible) requires nonzero(enter) {
+    if (consume(context) == 0) { return; }
+    while (true) {
+        let child = next_child(context);
+        if (child == address()) {
+            if (leave(context) == 0) { return; }
+        } else {
+            address child_path = project(context, child);
+            if (possible(address_of(child_path)) == 0) {
+                clause_release(child_path);
+            } else if (enter(context, child, address_of(child_path)) != 0 && consume(context) == 0) {
+                return;
+            }
+        }
+    }
+}
+
+struct InferSameState {
+    address required;
+    cfn<u32,address> possible;
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins;
+    cfn<address,address> next;
+    cfn<u32,address> overlaps;
+    cfn<u32,address,address> same_input;
+    cfn<u32,address,address,ResidencyTarget,address> insert;
+};
+
+extern "C" u32 infer_same_leaf(address state_ptr, address left, address right, address path) on cpu {
+    let state = unsafe_position<InferSameState>(state_ptr);
+    let fn_possible = state.possible;
+    let fn_visit = state.visit_origins;
+    let fn_next = state.next;
+    let fn_overlaps = state.overlaps;
+    let fn_same = state.same_input;
+    let fn_insert = state.insert;
+    if (fn_possible == cfn<u32,address>()
+        || fn_visit == cfn<u64,address,address,cfn<u64,address,address,usize>>()
+        || fn_next == cfn<address,address>()
+        || fn_overlaps == cfn<u32,address>()
+        || fn_same == cfn<u32,address,address>()
+        || fn_insert == cfn<u32,address,address,ResidencyTarget,address>()) {
+        return 0;
+    }
+    ResidencyTarget lt = physical_residency_target(left, fn_visit, fn_next);
+    if (lt != ResidencyTarget::Compute) {
+        let visit = ResidencyVisit(right, path, address(), lt, ResidencyCheckMode::Require, 0);
+        return check_residency(state.required, visit, fn_possible, fn_visit, fn_next, fn_overlaps, fn_same, fn_insert).accepted;
+    }
+    ResidencyTarget rt = physical_residency_target(right, fn_visit, fn_next);
+    if (rt != ResidencyTarget::Compute) {
+        let visit = ResidencyVisit(left, path, address(), rt, ResidencyCheckMode::Require, 0);
+        return check_residency(state.required, visit, fn_possible, fn_visit, fn_next, fn_overlaps, fn_same, fn_insert).accepted;
+    }
+    return 1;
+}
+
+extern "C" address infer_residency_uses(address outputs, address required, address evaluated0, address evaluated1,
+    address uses, usize count, usize stride,
+    usize at_value_offset, usize at_path_offset, usize at_target_offset,
+    usize same_before_offset, usize same_after_offset, usize same_path_offset,
+    cfn<u32,address,address,address,address> evaluate,
+    cfn<u32,address> possible,
+    cfn<u32,address,address> equal,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next_origin,
+    cfn<u32,address> overlaps,
+    cfn<u32,address,address> same_input,
+    cfn<u32,address,address,ResidencyTarget,address> insert) on cpu
+    requires nonzero(evaluate) requires nonzero(possible) requires nonzero(equal)
+    requires nonzero(visit_origins) requires nonzero(next_origin)
+    requires nonzero(overlaps) requires nonzero(same_input) requires nonzero(insert) {
+    let same_state = InferSameState(required, possible, visit_origins, next_origin, overlaps, same_input, insert);
+    usize index = 0u64;
+    while (index < count) {
+        address item = unsafe_address(address_bits(uses) + index * stride);
+        u32 tag = unsafe_position<u32>(item);
+        if (tag == 0) {
+            address first = unsafe_address(address_bits(item) + at_value_offset);
+            address path = unsafe_address(address_bits(item) + at_path_offset);
+            ResidencyTarget target = unsafe_position<ResidencyTarget>(unsafe_address(address_bits(item) + at_target_offset));
+            if (evaluate(outputs, first, path, evaluated0) != 0) {
+                let visit = ResidencyVisit(evaluated0, path, address(), target, ResidencyCheckMode::Require, 0);
+                if (check_residency(required, visit, possible, visit_origins, next_origin, overlaps, same_input, insert).accepted == 0) {
+                    return item;
+                }
+            }
+        } else {
+            address first = unsafe_address(address_bits(item) + same_before_offset);
+            address second = unsafe_address(address_bits(item) + same_after_offset);
+            address path = unsafe_address(address_bits(item) + same_path_offset);
+            if (evaluate(outputs, first, path, evaluated0) != 0
+                && evaluate(outputs, second, path, evaluated1) != 0
+                && compare_residency(address_of(same_state), evaluated0, evaluated1, path,
+                    possible, equal, visit_origins, next_origin, c_function(infer_same_leaf)) == 0) {
+                return item;
+            }
+        }
+        index += 1u64;
+    }
+    return address();
+}
+
+struct SourceOriginsState {
+    address context;
+    address path;
+    address result;
+    cfn<address,address> next;
+    cfn<void,address> unknown;
+    cfn<void,address,address> append;
+    cfn<u32,address,address,address,address> output;
+};
+
+extern "C" u64 source_origins_body(address state_ptr, address iterator, usize count) on cpu {
+    let state = unsafe_position<SourceOriginsState>(state_ptr);
+    let fn_next = state.next;
+    let fn_unknown = state.unknown;
+    let fn_append = state.append;
+    let fn_output = state.output;
+    if (fn_next == cfn<address,address>()
+        || fn_unknown == cfn<void,address>()
+        || fn_append == cfn<void,address,address>()
+        || fn_output == cfn<u32,address,address,address,address>()) {
+        return 0u64;
+    }
+    bool collect = state.result != address();
+    if (count == 0u64) {
+        if (collect) { fn_unknown(state.result); }
+        return 1u64;
+    }
+    address origin = fn_next(iterator);
+    while (origin != address()) {
+        if (unsafe_position<ResidencyOriginTag>(origin) == ResidencyOriginTag::Output) {
+            if (fn_output(state.context, state.path, state.result, origin_payload(origin)) != 0 && !collect) {
+                return 1u64;
+            }
+        } else {
+            if (!collect) { return 1u64; }
+            fn_append(state.result, origin);
+        }
+        origin = fn_next(iterator);
+    }
+    return 0u64;
+}
+
+extern "C" u32 resolve_residency_source(address context, address value, address path, address result, u32 check_root,
+    cfn<u32,address> possible,
+    cfn<void,address,address,address,ResidencyBranch> both,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next,
+    cfn<void,address> unknown,
+    cfn<void,address,address> append,
+    cfn<u32,address,address,address,address> output) on cpu
+    requires nonzero(possible) requires nonzero(both) requires nonzero(visit_origins)
+    requires nonzero(next) requires nonzero(unknown) requires nonzero(append) requires nonzero(output) {
+    if (check_root != 0 && possible(path) == 0) { return 0; }
+    if (result != address()) {
+        address current = value;
+        while (true) {
+            let node = residency_node(current);
+            if (node.branch.condition == address()) {
+                if (node.origins == address()) { return 0; }
+                let state = SourceOriginsState(context, path, result, next, unknown, append, output);
+                return u32(visit_origins(node.origins, address_of(state), c_function(source_origins_body)));
+            }
+            let truth = condition_truth_in(node.branch.condition, path, possible);
+            if (truth == PathTruth::Unknown) {
+                both(context, path, result, node.branch);
+                return 0;
+            }
+            current = truth == PathTruth::True ? node.branch.yes : node.branch.no;
+        }
+    }
+    address stack = alloc_bytes(4u64 * size_of<ResidencyWalkFrame>());
+    u64 cap = 4u64;
+    u64 len = 1u64;
+    unsafe_position<ResidencyWalkFrame>(stack) = ResidencyWalkFrame(value, unsafe_position<address>(path), 0);
+    u32 found = 0;
+    while (len != 0u64) {
+        len -= 1u64;
+        ResidencyWalkFrame cur = unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + len * size_of<ResidencyWalkFrame>()));
+        if (found == 0 && (cur.owned == 0 || possible(address_of(cur.path)) != 0)) {
+            let node = residency_node(cur.value);
+            if (node.branch.condition != address()) {
+                if (len + 2u64 > cap) {
+                    cap = cap * 2u64;
+                    stack = realloc_bytes(stack, cap * size_of<ResidencyWalkFrame>());
+                }
+                address no_path = combine_clause_both(cur.path, unsafe_position<address>(condition_case_slot(node.branch.condition, 0)));
+                address yes_path = combine_clause_both(cur.path, unsafe_position<address>(condition_case_slot(node.branch.condition, 1)));
+                unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + len * size_of<ResidencyWalkFrame>())) = ResidencyWalkFrame(node.branch.no, no_path, 1);
+                unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + (len + 1u64) * size_of<ResidencyWalkFrame>())) = ResidencyWalkFrame(node.branch.yes, yes_path, 1);
+                len += 2u64;
+            } else if (node.origins != address()) {
+                let state = SourceOriginsState(context, address_of(cur.path), address(), next, unknown, append, output);
+                if (visit_origins(node.origins, address_of(state), c_function(source_origins_body)) != 0u64) {
+                    found = 1;
+                }
+            }
+        }
+        if (cur.owned != 0) { clause_release(cur.path); }
+    }
+    free_bytes(stack);
+    return found;
+}
+
+struct DepOriginsState {
+    address names;
+    usize output_fn_offset;
+    usize output_args_offset;
+    cfn<address,address> next_origin;
+    cfn<void,address,address> insert;
+    cfn<void,address,address> walk_arguments;
+};
+
+extern "C" u64 dep_origins_body(address state_ptr, address iterator, usize count) on cpu {
+    let state = unsafe_position<DepOriginsState>(state_ptr);
+    let fn_next_origin = state.next_origin;
+    let fn_insert = state.insert;
+    let fn_walk_arguments = state.walk_arguments;
+    if (count == 0u64
+        || fn_next_origin == cfn<address,address>()
+        || fn_insert == cfn<void,address,address>()
+        || fn_walk_arguments == cfn<void,address,address>()) {
+        return 0u64;
+    }
+    address origin = fn_next_origin(iterator);
+    while (origin != address()) {
+        if (unsafe_position<ResidencyOriginTag>(origin) == ResidencyOriginTag::Output) {
+            address out = origin_payload(origin);
+            fn_insert(state.names, unsafe_address(address_bits(out) + state.output_fn_offset));
+            fn_walk_arguments(state.names, unsafe_address(address_bits(out) + state.output_args_offset));
+        }
+        origin = fn_next_origin(iterator);
+    }
+    return 0u64;
+}
+
+void walk_residency_dependency(address names, address value,
+    usize output_fn_offset, usize output_args_offset,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next_origin,
+    cfn<void,address,address> insert,
+    cfn<void,address,address> walk_arguments) on cpu
+    requires nonzero(visit_origins) requires nonzero(next_origin)
+    requires nonzero(insert) requires nonzero(walk_arguments) {
+    address stack = alloc_bytes(4u64 * size_of<address>());
+    u64 cap = 4u64;
+    u64 len = 1u64;
+    unsafe_position<address>(stack) = value;
+    while (len != 0u64) {
+        len -= 1u64;
+        address cur = unsafe_position<address>(unsafe_address(address_bits(stack) + len * size_of<address>()));
+        let shape = residency_node(cur);
+        if (shape.branch.condition != address()) {
+            if (len + 2u64 > cap) {
+                cap = cap * 2u64;
+                stack = realloc_bytes(stack, cap * size_of<address>());
+            }
+            unsafe_position<address>(unsafe_address(address_bits(stack) + len * size_of<address>())) = shape.branch.no;
+            unsafe_position<address>(unsafe_address(address_bits(stack) + (len + 1u64) * size_of<address>())) = shape.branch.yes;
+            len += 2u64;
+        } else if (shape.origins != address()) {
+            let state = DepOriginsState(names, output_fn_offset, output_args_offset, next_origin, insert, walk_arguments);
+            visit_origins(shape.origins, address_of(state), c_function(dep_origins_body));
+        }
+    }
+    free_bytes(stack);
+}
+
+struct AddressStack { address data; u64 len; u64 cap; };
+
+void push_address(inout AddressStack stack, address item) on cpu {
+    if (stack.len + 1u64 > stack.cap) {
+        stack.cap = stack.cap * 2u64;
+        stack.data = realloc_bytes(stack.data, stack.cap * size_of<address>());
+    }
+    unsafe_position<address>(unsafe_address(address_bits(stack.data) + stack.len * size_of<address>())) = item;
+    stack.len += 1u64;
+}
+
+void walk_dependency_model(address names, address root,
+    usize residency_offset, usize elements_offset, usize output_fn_offset, usize output_args_offset,
+    cfn<u32,address> maximum,
+    cfn<AvailabilityNode,address> owned,
+    cfn<address,address,u64> field,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next_origin,
+    cfn<void,address,address> insert,
+    cfn<void,address,address> walk_arguments) on cpu
+    requires nonzero(maximum) requires nonzero(owned) requires nonzero(field)
+    requires nonzero(visit_origins) requires nonzero(next_origin)
+    requires nonzero(insert) requires nonzero(walk_arguments) {
+    AddressStack stack = AddressStack(alloc_bytes(4u64 * size_of<address>()), 1u64, 4u64);
+    unsafe_position<address>(stack.data) = root;
+    while (stack.len != 0u64) {
+        stack.len -= 1u64;
+        address value = unsafe_position<address>(unsafe_address(address_bits(stack.data) + stack.len * size_of<address>()));
+        let returned = unsafe_position<BoxedPayloadLayout>(value);
+        address slot = unsafe_address(address_bits(value) + size_of<ResidencyHeader>());
+        if (returned.tag == u32(ReturnedTag::Dataset)) {
+            walk_residency_dependency(names, unsafe_address(address_bits(returned.payload) + residency_offset),
+                output_fn_offset, output_args_offset, visit_origins, next_origin, insert, walk_arguments);
+            if (maximum(slot) != 0) {
+                let element = element_known(returned.payload, elements_offset);
+                if (element != address()) { push_address(stack, element); }
+            }
+        } else if (returned.tag == u32(ReturnedTag::OwnedValue)) {
+            let node = owned(slot);
+            u64 fi = node.fields;
+            while (fi != 0u64) {
+                fi -= 1u64;
+                address child = field(slot, fi);
+                if (child != address()) { push_address(stack, child); }
+            }
+        }
+    }
+    free_bytes(stack.data);
+}
+
+extern "C" void collect_residency_dependencies(address names, address cursor,
+    address calls, usize call_count, usize call_stride, usize call_fn_offset, usize call_args_offset,
+    usize residency_offset, usize elements_offset, usize output_fn_offset, usize output_args_offset,
+    cfn<DependencyItem,address> next,
+    cfn<void,address,address> insert,
+    cfn<u32,address> maximum,
+    cfn<AvailabilityNode,address> owned,
+    cfn<address,address,u64> field,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next_origin,
+    cfn<void,address,address> walk_arguments) on cpu
+    requires nonzero(next) requires nonzero(insert) requires nonzero(maximum)
+    requires nonzero(owned) requires nonzero(field) requires nonzero(visit_origins)
+    requires nonzero(next_origin) requires nonzero(walk_arguments) {
+    usize ci = 0u64;
+    while (ci < call_count) {
+        address call = unsafe_address(address_bits(calls) + ci * call_stride);
+        insert(names, unsafe_address(address_bits(call) + call_fn_offset));
+        walk_arguments(names, unsafe_address(address_bits(call) + call_args_offset));
+        ci += 1u64;
+    }
+    DependencyItem item = next(cursor);
+    while (item.kind != DependencyItemKind::End) {
+        if (item.kind == DependencyItemKind::Model) {
+            walk_dependency_model(names, item.value, residency_offset, elements_offset,
+                output_fn_offset, output_args_offset, maximum, owned, field,
+                visit_origins, next_origin, insert, walk_arguments);
+        } else if (item.kind == DependencyItemKind::Residency) {
+            walk_residency_dependency(names, item.value, output_fn_offset, output_args_offset,
+                visit_origins, next_origin, insert, walk_arguments);
+        }
+        item = next(cursor);
+    }
+}
+
+bool same_residency_condition(address a, address b) on cpu {
+    return a != address() && equal_condition_structure(condition_roots(a), condition_roots(b));
+}
+
+ChoiceAction choose_condition_action(address when, cfn<u32,address> possible) on cpu
+    requires nonzero(possible) {
+    let roots = condition_roots(when);
+    if (possible(roots.when_false) == 0 && possible(roots.when_true) == 0) { return ChoiceAction::Absent; }
+    let no_source = clause_source(roots.when_false);
+    let yes_source = clause_source(roots.when_true);
+    if (no_source.kind == 0 && yes_source.kind != 0) { return ChoiceAction::Yes; }
+    if (no_source.kind != 0 && yes_source.kind == 0) { return ChoiceAction::No; }
+    if (no_source.kind == 1 && no_source.empty != 0 && yes_source.kind == 1 && yes_source.empty != 0) {
+        return ChoiceAction::Join;
+    }
+    return ChoiceAction::Select;
+}
+
+bool earlier_exclusive(address candidate, address limit, cfn<u32,address> possible) on cpu
+    requires nonzero(possible) {
+    return candidate != address()
+        && compare_proof_condition(condition_roots(candidate), condition_roots(limit)) < 0
+        && condition_exclusive(candidate, possible);
+}
+
+u32 choose_split_mask(address when, address left_cond, address right_cond, cfn<u32,address> possible) on cpu
+    requires nonzero(possible) {
+    bool left_ok = earlier_exclusive(left_cond, when, possible);
+    bool right_ok = earlier_exclusive(right_cond, when, possible);
+    if (!left_ok && !right_ok) { return 0; }
+    if (left_ok && !right_ok) { return 1; }
+    if (!left_ok && right_ok) { return 2; }
+    i32 cmp = compare_proof_condition(condition_roots(left_cond), condition_roots(right_cond));
+    if (cmp < 0) { return 1; }
+    if (cmp > 0) { return 2; }
+    return 3;
+}
+
+extern "C" ChoicePlan choose_residency(address when, address yes, address no,
+    cfn<ResidencyBranch,address> selected, cfn<u32,address,address> equal, cfn<u32,address> possible) on cpu
+    requires nonzero(selected) requires nonzero(equal) requires nonzero(possible) {
+    let plan = ChoicePlan(choose_condition_action(when, possible), 0u64, 0u64, 0, 0);
+    if (plan.action != ChoiceAction::Select) { return plan; }
+
+    address left_value = yes;
+    address right_value = no;
+    ResidencyBranch left = selected(left_value);
+    ResidencyBranch right = selected(right_value);
+    while (true) {
+        if (same_residency_condition(right.condition, when) && equal(left_value, right.yes) != 0) {
+            right_value = right.no;
+            plan.no_depth += 1u64;
+            right = selected(right_value);
+        } else if (same_residency_condition(left.condition, when) && equal(right_value, left.no) != 0) {
+            left_value = left.yes;
+            plan.yes_depth += 1u64;
+            left = selected(left_value);
+        } else {
+            break;
+        }
+    }
+    bool exclusive = condition_exclusive(when, possible);
+    if (exclusive) {
+        if (same_residency_condition(left.condition, when)) {
+            left_value = left.yes;
+            plan.yes_depth += 1u64;
+            left = selected(left_value);
+        }
+        if (same_residency_condition(right.condition, when)) {
+            right_value = right.no;
+            plan.no_depth += 1u64;
+            right = selected(right_value);
+        }
+    }
+    if (equal(left_value, right_value) != 0) {
+        plan.action = ChoiceAction::Yes;
+        return plan;
+    }
+    if (!exclusive) { return plan; }
+
+    u32 mask = choose_split_mask(when, left.condition, right.condition, possible);
+    plan.split_yes = mask & 1;
+    plan.split_no = (mask >> 1) & 1;
+    return plan;
+}
+
+extern "C" JoinPlan join_residency(address left, address right,
+    cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty) on cpu
+    requires nonzero(equal) requires nonzero(possible) requires nonzero(empty) {
+    let plan = JoinPlan(JoinAction::Keep, 0, address(), right, right);
+    if (equal(left, right) != 0) { return plan; }
+    ResidencyNode a = residency_node(left);
+    ResidencyNode b = residency_node(right);
+    bool left_selected = a.branch.condition != address();
+    bool right_selected = b.branch.condition != address();
+    bool left_origins = a.origins != address();
+    bool right_origins = b.origins != address();
+    if (!right_selected && !right_origins) { return plan; }
+    if (!left_selected && !left_origins) { plan.action = JoinAction::Copy; return plan; }
+    if (left_origins && right_origins) {
+        plan.action = empty(a.origins) != 0 || empty(b.origins) != 0 ? JoinAction::Clear : JoinAction::Extend;
+        return plan;
+    }
+
+    plan.action = JoinAction::Select;
+    if (left_selected && (!right_selected || compare_proof_condition(condition_roots(a.branch.condition), condition_roots(b.branch.condition)) <= 0)) {
+        plan.split_left = 1;
+        plan.condition = a.branch.condition;
+        if (same_residency_condition(b.branch.condition, plan.condition) && condition_exclusive(plan.condition, possible)) {
+            plan.right_yes = b.branch.yes;
+            plan.right_no = b.branch.no;
+        }
+    } else {
+        plan.condition = b.branch.condition;
+        plan.right_yes = b.branch.yes;
+        plan.right_no = b.branch.no;
+    }
+    return plan;
+}
+
+extern "C" void collect_query_value_key(address context, address value, address path,
+    cfn<void,address,address,address> collect) on cpu
+    requires nonzero(collect) {
+    address stack = alloc_bytes(4u64 * size_of<ResidencyWalkFrame>());
+    u64 cap = 4u64;
+    u64 len = 1u64;
+    unsafe_position<ResidencyWalkFrame>(stack) = ResidencyWalkFrame(value, unsafe_position<address>(path), 0);
+    while (len != 0u64) {
+        len -= 1u64;
+        ResidencyWalkFrame cur = unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + len * size_of<ResidencyWalkFrame>()));
+        let node = residency_node(cur.value);
+        if (node.branch.condition != address()) {
+            if (len + 2u64 > cap) {
+                cap = cap * 2u64;
+                stack = realloc_bytes(stack, cap * size_of<ResidencyWalkFrame>());
+            }
+            address no_path = combine_clause_both(cur.path, unsafe_position<address>(condition_case_slot(node.branch.condition, 0)));
+            address yes_path = combine_clause_both(cur.path, unsafe_position<address>(condition_case_slot(node.branch.condition, 1)));
+            unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + len * size_of<ResidencyWalkFrame>())) = ResidencyWalkFrame(node.branch.no, no_path, 1);
+            unsafe_position<ResidencyWalkFrame>(unsafe_address(address_bits(stack) + (len + 1u64) * size_of<ResidencyWalkFrame>())) = ResidencyWalkFrame(node.branch.yes, yes_path, 1);
+            len += 2u64;
+        } else if (node.origins != address()) {
+            collect(context, node.origins, address_of(cur.path));
+        }
+        if (cur.owned != 0) { clause_release(cur.path); }
+    }
+    free_bytes(stack);
+}
+
+extern "C" void collect_query_origin_keys(address context, address cursor, address wanted,
+    cfn<address,address> next, cfn<u32,address,address> matches,
+    cfn<void,address,KeyOriginProjection,address> append) on cpu
+    requires nonzero(next) requires nonzero(matches) requires nonzero(append) {
+    address origin = next(cursor);
+    while (origin != address()) {
+        let tag = unsafe_position<ResidencyOriginTag>(origin);
+        if (tag == ResidencyOriginTag::Input) {
+            address input = origin_payload(origin);
+            address matched = wanted != address() && matches(wanted, input) != 0 ? input : address();
+            append(context, KeyOriginProjection::Input, matched);
+        } else if (tag == ResidencyOriginTag::Output) {
+            append(context, KeyOriginProjection::Output, origin_payload(origin));
+        } else {
+            append(context, KeyOriginProjection::Concrete, origin);
+        }
+        origin = next(cursor);
+    }
+}
+
+struct PathWalkFrame {
+    address value;
+    u32 is_owned;
+    u32 pushed_part;
+    u32 phase;
+    u64 next_field;
+    u64 field_count;
+};
+
+struct PathWalkBufs {
+    address frames;
+    u64 frame_cap;
+    u64 frame_len;
+    address parts;
+    u64 part_cap;
+    usize depth;
+};
+
+void push_walk_frame(inout PathWalkBufs bufs, PathWalkFrame frame) on cpu {
+    if (bufs.frame_len + 1u64 > bufs.frame_cap) {
+        bufs.frame_cap = bufs.frame_cap * 2u64;
+        bufs.frames = realloc_bytes(bufs.frames, bufs.frame_cap * size_of<PathWalkFrame>());
+    }
+    unsafe_position<PathWalkFrame>(unsafe_address(address_bits(bufs.frames) + bufs.frame_len * size_of<PathWalkFrame>())) = frame;
+    bufs.frame_len += 1u64;
+}
+
+address reserve_part_slot(inout PathWalkBufs bufs, usize part_stride) on cpu {
+    if (bufs.depth + 1u64 > bufs.part_cap) {
+        bufs.part_cap = bufs.part_cap * 2u64;
+        bufs.parts = realloc_bytes(bufs.parts, bufs.part_cap * part_stride);
+    }
+    return unsafe_address(address_bits(bufs.parts) + bufs.depth * part_stride);
+}
+
+extern "C" void walk_resource_paths(address context, address value, u32 is_owned,
+    usize residency_offset, usize elements_offset, usize part_stride, usize part_payload_offset,
+    EmptyElements empty,
+    cfn<void,address,address,address,usize> dataset,
+    cfn<u32,address> maximum,
+    cfn<AvailabilityNode,address> owned,
+    cfn<address,address,u64> field) on cpu
+    requires nonzero(dataset) requires nonzero(maximum) requires nonzero(owned) requires nonzero(field) {
+    PathWalkBufs bufs = PathWalkBufs(
+        alloc_bytes(4u64 * size_of<PathWalkFrame>()), 4u64, 1u64,
+        alloc_bytes(4u64 * part_stride), 4u64, 0u64
+    );
+    unsafe_position<PathWalkFrame>(bufs.frames) = PathWalkFrame(value, is_owned, 0, 0, 0u64, 0u64);
+    let absent = ResidencySelectedLayout(0, 0, address(), address(), address());
+
+    while (bufs.frame_len != 0u64) {
+        u64 top = bufs.frame_len - 1u64;
+        address top_slot = unsafe_address(address_bits(bufs.frames) + top * size_of<PathWalkFrame>());
+        PathWalkFrame cur = unsafe_position<PathWalkFrame>(top_slot);
+        if (cur.phase == 0) {
+            address owned_value = address();
+            if (cur.is_owned != 0) {
+                owned_value = cur.value;
+            } else {
+                let returned = unsafe_position<BoxedPayloadLayout>(cur.value);
+                address slot = unsafe_address(address_bits(cur.value) + size_of<ResidencyHeader>());
+                if (returned.tag == u32(ReturnedTag::Dataset)) {
+                    if (empty == EmptyElements::Skip) {
+                        dataset(context, slot, bufs.parts, bufs.depth);
+                    } else {
+                        dataset(context, unsafe_address(address_bits(returned.payload) + residency_offset), bufs.parts, bufs.depth);
+                    }
+                    if (maximum(slot) == 0) {
+                        if (empty == EmptyElements::Record) {
+                            address pdst = reserve_part_slot(bufs, part_stride);
+                            zero_bytes(pdst, part_stride);
+                            write_part_tag(pdst, u32(ResidencyInputPart::Family));
+                            dataset(context, address_of(absent), bufs.parts, bufs.depth + 1u64);
+                        }
+                        bufs.frame_len -= 1u64;
+                        if (cur.pushed_part != 0) { bufs.depth -= 1u64; }
+                    } else {
+                        address child = element_known(returned.payload, elements_offset);
+                        if (child != address()) {
+                            cur.phase = 2;
+                            unsafe_position<PathWalkFrame>(top_slot) = cur;
+                            address pdst = reserve_part_slot(bufs, part_stride);
+                            zero_bytes(pdst, part_stride);
+                            write_part_tag(pdst, u32(ResidencyInputPart::Family));
+                            bufs.depth += 1u64;
+                            push_walk_frame(bufs, PathWalkFrame(child, 0, 1, 0, 0u64, 0u64));
+                        } else {
+                            bufs.frame_len -= 1u64;
+                            if (cur.pushed_part != 0) { bufs.depth -= 1u64; }
+                        }
+                    }
+                } else if (returned.tag == u32(ReturnedTag::OwnedValue)) {
+                    owned_value = slot;
+                } else {
+                    bufs.frame_len -= 1u64;
+                    if (cur.pushed_part != 0) { bufs.depth -= 1u64; }
+                }
+            }
+            if (owned_value != address()) {
+                AvailabilityNode node = owned(owned_value);
+                cur.value = owned_value;
+                cur.is_owned = 1;
+                cur.phase = 1;
+                cur.next_field = 0u64;
+                cur.field_count = node.fields;
+                unsafe_position<PathWalkFrame>(top_slot) = cur;
+            }
+        } else if (cur.phase == 1) {
+            if (cur.next_field < cur.field_count) {
+                u64 fi = cur.next_field;
+                cur.next_field += 1u64;
+                unsafe_position<PathWalkFrame>(top_slot) = cur;
+                address child = field(cur.value, fi);
+                if (child != address()) {
+                    address pdst = reserve_part_slot(bufs, part_stride);
+                    zero_bytes(pdst, part_stride);
+                    write_part_field(pdst, part_payload_offset, fi);
+                    bufs.depth += 1u64;
+                    push_walk_frame(bufs, PathWalkFrame(child, 0, 1, 0, 0u64, 0u64));
+                }
+            } else {
+                bufs.frame_len -= 1u64;
+                if (cur.pushed_part != 0) { bufs.depth -= 1u64; }
+            }
+        } else {
+            bufs.frame_len -= 1u64;
+            if (cur.pushed_part != 0) { bufs.depth -= 1u64; }
+        }
+    }
+    free_bytes(bufs.parts);
+    free_bytes(bufs.frames);
+}
+
+extern "C" ResidencyPrefix find_residency_prefix(address context, u64 fields,
+    cfn<address,address,u64> lookup) on cpu
+    requires nonzero(lookup) {
+    u64 count = fields;
+    address residency = lookup(context, count);
+    while (residency == address() && count != 0u64) {
+        count -= 1u64;
+        residency = lookup(context, count);
+    }
+    return ResidencyPrefix(residency, count);
+}
+
+extern "C" u32 resolve_output_availability(address source, address value, usize elements_offset,
+    cfn<AvailabilityNode,address> owned,
+    cfn<u32,address,address> present,
+    cfn<u32,address> maximum,
+    cfn<address,address,u64> field,
+    cfn<void,address,u64> discard) on cpu
+    requires nonzero(owned) requires nonzero(present) requires nonzero(maximum)
+    requires nonzero(field) requires nonzero(discard) {
+    let returned = unsafe_position<BoxedPayloadLayout>(value);
+    address slot = unsafe_address(address_bits(value) + size_of<ResidencyHeader>());
+    if (returned.tag == u32(ReturnedTag::Dataset)) {
+        if (present(source, slot) == 0) { return 0; }
+        if (maximum(slot) != 0) {
+            address element = element_known(returned.payload, elements_offset);
+            if (element != address()) {
+                resolve_output_availability(source, element, elements_offset, owned, present, maximum, field, discard);
+            }
+        }
+        return 1;
+    }
+    if (returned.tag != u32(ReturnedTag::OwnedValue)) { return 1; }
+
+    AvailabilityNode node = owned(slot);
+    u32 available = 1;
+    u64 index = 0u64;
+    while (index < node.fields) {
+        address child = field(slot, index);
+        if (child != address()
+            && resolve_output_availability(source, child, elements_offset, owned, present, maximum, field, discard) == 0) {
+            if (node.kind == AvailabilityKind::Variant) { discard(slot, index); }
+            else { available = 0; }
+        }
+        index += 1u64;
+    }
+    return available;
+}
+
+struct BindOriginsState {
+    ResidencyBinding visit;
+    cfn<address,address> next;
+    cfn<void,address> unknown;
+    cfn<u32,ResidencyBinding,address> input;
+    cfn<void,ResidencyBinding,address> output;
+    cfn<void,address,address> concrete;
+};
+
+extern "C" u64 bind_origins_body(address state_ptr, address iterator, usize count) on cpu {
+    let state = unsafe_position<BindOriginsState>(state_ptr);
+    let fn_next = state.next;
+    let fn_unknown = state.unknown;
+    let fn_input = state.input;
+    let fn_output = state.output;
+    let fn_concrete = state.concrete;
+    if (fn_next == cfn<address,address>()
+        || fn_unknown == cfn<void,address>()
+        || fn_input == cfn<u32,ResidencyBinding,address>()
+        || fn_output == cfn<void,ResidencyBinding,address>()
+        || fn_concrete == cfn<void,address,address>()) {
+        return 0u64;
+    }
+    if (count == 0u64) {
+        if (state.visit.materialize != 0) { fn_unknown(state.visit.result); }
+        return 1u64;
+    }
+    address origin = fn_next(iterator);
+    if (state.visit.materialize == 0 && count == 1u64) {
+        if (origin != address() && unsafe_position<ResidencyOriginTag>(origin) == ResidencyOriginTag::Input) {
+            return u64(fn_input(state.visit, origin_payload(origin)));
+        }
+        return 1u64;
+    }
+    while (origin != address()) {
+        let tag = unsafe_position<ResidencyOriginTag>(origin);
+        if (tag == ResidencyOriginTag::Input) { fn_input(state.visit, origin_payload(origin)); }
+        else if (tag == ResidencyOriginTag::Output) { fn_output(state.visit, origin_payload(origin)); }
+        else { fn_concrete(state.visit.result, origin); }
+        origin = fn_next(iterator);
+    }
+    return u64(unsafe_position<ResidencySelectedLayout>(state.visit.result).tag != 0);
+}
+
+extern "C" u32 bind_residency(ResidencyBinding visit, address value,
+    cfn<u32,ResidencyBinding,ResidencyBranch> choice,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next,
+    cfn<void,address> unknown,
+    cfn<u32,ResidencyBinding,address> input,
+    cfn<void,ResidencyBinding,address> output,
+    cfn<void,address,address> concrete) on cpu
+    requires nonzero(choice) requires nonzero(visit_origins) requires nonzero(next)
+    requires nonzero(unknown) requires nonzero(input) requires nonzero(output) requires nonzero(concrete) {
+    ResidencyNode node = residency_node(value);
+    if (node.branch.condition != address()) { return choice(visit, node.branch); }
+    if (node.origins != address()) {
+        let state = BindOriginsState(visit, next, unknown, input, output, concrete);
+        return u32(visit_origins(node.origins, address_of(state), c_function(bind_origins_body)));
+    }
+    return 0;
+}
+
+extern "C" void check_loop_residency(address context, address uses, usize count, usize stride, usize payload_offset,
+    cfn<void,address> begin,
+    cfn<u32,address,address> collect,
+    cfn<u32,address,address> compare) on cpu
+    requires nonzero(begin) requires nonzero(collect) requires nonzero(compare) {
+    usize first = count;
+    usize index = 0u64;
+    while (index < count) {
+        address item = unsafe_address(address_bits(uses) + index * stride);
+        if (unsafe_position<u32>(item) == 1) {
+            first = index;
+            break;
+        }
+        index += 1u64;
+    }
+    if (first == count) { return; }
+
+    begin(context);
+    index = first;
+    while (index < count) {
+        address item = unsafe_address(address_bits(uses) + index * stride);
+        if (unsafe_position<u32>(item) == 1
+            && collect(context, unsafe_address(address_bits(item) + payload_offset)) == 0) {
+            return;
+        }
+        index += 1u64;
+    }
+
+    index = first;
+    while (index < count) {
+        address item = unsafe_address(address_bits(uses) + index * stride);
+        if (unsafe_position<u32>(item) == 1
+            && compare(context, unsafe_address(address_bits(item) + payload_offset)) == 0) {
+            return;
+        }
+        index += 1u64;
+    }
+}
+
+struct RefineOriginsState {
+    address required;
+    address result;
+    cfn<address,address> next;
+    cfn<void,address> unknown;
+    cfn<void,address,address,address> apply_input;
+    cfn<void,address,address> concrete;
+};
+
+extern "C" u64 refine_origins_body(address state_ptr, address iterator, usize count) on cpu {
+    let state = unsafe_position<RefineOriginsState>(state_ptr);
+    let fn_next = state.next;
+    let fn_unknown = state.unknown;
+    let fn_apply = state.apply_input;
+    let fn_concrete = state.concrete;
+    if (fn_next == cfn<address,address>()
+        || fn_unknown == cfn<void,address>()
+        || fn_apply == cfn<void,address,address,address>()
+        || fn_concrete == cfn<void,address,address>()) {
+        return 0u64;
+    }
+    if (count == 0u64) {
+        fn_unknown(state.result);
+        return 0u64;
+    }
+    address origin = fn_next(iterator);
+    while (origin != address()) {
+        if (unsafe_position<ResidencyOriginTag>(origin) == ResidencyOriginTag::Input) {
+            fn_apply(state.required, origin_payload(origin), state.result);
+        } else {
+            fn_concrete(state.result, origin);
+        }
+        origin = fn_next(iterator);
+    }
+    return 0u64;
+}
+
+extern "C" void refine_loop_residency(address required, address value, address result,
+    cfn<void,address,address,ResidencyBranch> branch,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next_origin,
+    cfn<void,address> unknown,
+    cfn<void,address,address,address> apply_input,
+    cfn<void,address,address> concrete) on cpu
+    requires nonzero(branch) requires nonzero(visit_origins) requires nonzero(next_origin)
+    requires nonzero(unknown) requires nonzero(apply_input) requires nonzero(concrete) {
+    ResidencyNode node = residency_node(value);
+    if (node.branch.condition != address()) {
+        branch(required, result, node.branch);
+    } else if (node.origins != address()) {
+        let state = RefineOriginsState(required, result, next_origin, unknown, apply_input, concrete);
+        visit_origins(node.origins, address_of(state), c_function(refine_origins_body));
+    }
+}
+
+extern "C" RequirementAdmission admit_residency_requirement(address path, ResidencyTarget target, address cursor,
+    cfn<u32,address> possible,
+    cfn<ResidencyGuard,address> next_guard,
+    cfn<u32,address> overlaps) on cpu
+    requires nonzero(possible) requires nonzero(next_guard) requires nonzero(overlaps) {
+    if (possible(path) == 0) { return RequirementAdmission::Inactive; }
+    ResidencyGuard guard = next_guard(cursor);
+    while (guard.condition != address()) {
+        if (guard.target != target) {
+            let assumed = assume_condition_clause(guard.condition, path, 1);
+            let conflict = overlaps(address_of(assumed)) != 0;
+            clause_release(assumed);
+            if (conflict) { return RequirementAdmission::Conflict; }
+        }
+        guard = next_guard(cursor);
+    }
+    return RequirementAdmission::Accept;
+}
+
+extern "C" u32 check_residency_query_guards(address context, address cursor, ResidencyGuard first,
+    cfn<ResidencyGuard,address> next, cfn<u32,address,ResidencyGuard> check) on cpu
+    requires nonzero(next) requires nonzero(check) {
+    ResidencyGuard guard = first;
+    while (true) {
+        if (check(context, guard) == 0) { return 0; }
+        guard = next(cursor);
+        if (guard.condition == address()) { return 1; }
+    }
+}
+
+extern "C" void refine_loop_guards(address value, address cursor,
+    cfn<ResidencyGuard,address> next, cfn<void,address,ResidencyGuard> select) on cpu
+    requires nonzero(next) requires nonzero(select) {
+    ResidencyGuard guard = next(cursor);
+    while (guard.condition != address()) {
+        select(value, guard);
+        guard = next(cursor);
+    }
+}

@@ -60,10 +60,6 @@ impl Part {
 #[repr(u32)]
 enum InputPathMode { Family, Model, FamilyModel, ScopedModel }
 
-#[allow(dead_code)] // Produced by the B projection.
-#[repr(u32)]
-enum InputPathWrite { Original, Family, Model }
-
 #[repr(C)]
 struct InputPath {
     parts: *const c_void,
@@ -78,26 +74,20 @@ impl InputPath {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::residency_input_depth"]
+    #[link_name = "bootstrap.residency_analysis::residency_input_depth"]
     fn input_depth(path: InputPath) -> usize;
-    #[link_name = "bootstrap.ownership_path::project_residency_input"]
+    #[link_name = "bootstrap.residency_analysis::project_residency_input"]
     fn project_input_path(path: InputPath, mode: InputPathMode, base: usize, output: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, usize, *const c_void, InputPathWrite, usize)) -> usize;
-    #[link_name = "bootstrap.ownership_path::select_residency_input"]
+        emit_model: unsafe extern "C" fn(*mut c_void, usize, usize)) -> usize;
+    #[link_name = "bootstrap.residency_analysis::select_residency_input"]
     fn select_input_path(path: InputPath, output: *mut c_void,
         emit: unsafe extern "C" fn(*mut c_void, *const c_void, usize));
 }
 
-unsafe extern "C" fn write_input_part(
-    output: *mut c_void, index: usize, part: *const c_void, action: InputPathWrite, ordinal: usize,
-) {
-    let part = match action {
-        InputPathWrite::Original => unsafe { (*part.cast::<Part>()).clone() },
-        InputPathWrite::Family => Part::Elements,
-        InputPathWrite::Model => Part::Selected(Some(bounds::Selector::Direct(bounds::Operand::Value(
-            ValueIdentity::ElementIndex(ordinal),
-        )))),
-    };
+unsafe extern "C" fn write_input_part(output: *mut c_void, index: usize, ordinal: usize) {
+    let part = Part::Selected(Some(bounds::Selector::Direct(bounds::Operand::Value(
+        ValueIdentity::ElementIndex(ordinal),
+    ))));
     unsafe { output.cast::<Part>().add(index).write(part) };
 }
 
@@ -398,7 +388,12 @@ impl Residency {
             result: ptr::from_mut(result).cast(),
             materialize: u32::from(materialize),
         };
-        unsafe { bind_residency(visit, ptr::from_ref(self).cast(), bound_choice, bound_origins) != 0 }
+        unsafe {
+            bind_residency(
+                visit, ptr::from_ref(self).cast(), bound_choice, visit_residency_origins,
+                visit_next_origin, set_bound_unknown, bind_input_origin, bind_output_origin, bind_concrete_origin,
+            ) != 0
+        }
     }
 
     pub(super) fn bind(&self, arguments: &Arguments) -> Option<Self> {
@@ -415,15 +410,11 @@ struct ResidencyBinding {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::bind_residency"]
+    #[link_name = "bootstrap.residency_analysis::bind_residency"]
     fn bind_residency(
         visit: ResidencyBinding, value: Borrowed,
         choice: unsafe extern "C" fn(ResidencyBinding, ResidencyBranch) -> u32,
-        origins: unsafe extern "C" fn(ResidencyBinding, Borrowed) -> u32,
-    ) -> u32;
-    #[link_name = "bootstrap.ownership_path::bind_residency_origins"]
-    fn bind_residency_origins(
-        visit: ResidencyBinding, iterator: Context, count: usize,
+        visit_origins: unsafe extern "C" fn(Borrowed, Context, unsafe extern "C" fn(Context, Context, usize) -> u64) -> u64,
         next: unsafe extern "C" fn(Context) -> Borrowed,
         unknown: unsafe extern "C" fn(Context),
         input: unsafe extern "C" fn(ResidencyBinding, Borrowed) -> u32,
@@ -445,17 +436,6 @@ unsafe extern "C" fn bound_choice(visit: ResidencyBinding, branch: ResidencyBran
         unsafe { *visit.result.cast::<Residency>() = value };
     }
     bound
-}
-
-unsafe extern "C" fn bound_origins(visit: ResidencyBinding, origins: Borrowed) -> u32 {
-    let origins = unsafe { &*origins.cast::<BTreeSet<Origin>>() };
-    let mut iterator = origins.iter();
-    unsafe {
-        bind_residency_origins(
-            visit, ptr::from_mut(&mut iterator).cast(), origins.len(),
-            visit_next_origin, set_bound_unknown, bind_input_origin, bind_output_origin, bind_concrete_origin,
-        )
-    }
 }
 
 unsafe extern "C" fn set_bound_unknown(result: Context) {
@@ -588,48 +568,25 @@ fn known(value: &Residency, target: Target, path: &bounds::Clause) -> bool {
 #[repr(u32)]
 enum RequirementAdmission { Inactive, Accept, Conflict }
 
-#[repr(C)]
-struct RequirementGroup { present: u32, target: Target }
-
-struct RequirementCursor<'a> {
-    targets: Option<std::collections::btree_map::Iter<'a, Target, BTreeSet<bounds::Condition>>>,
-    conditions: Option<std::collections::btree_set::Iter<'a, bounds::Condition>>,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::admit_residency_requirement"]
+    #[link_name = "bootstrap.residency_analysis::admit_residency_requirement"]
     fn admit_requirement(
         path: Borrowed, target: Target, cursor: Context,
         possible: unsafe extern "C" fn(Borrowed) -> u32,
-        next_group: unsafe extern "C" fn(Context) -> RequirementGroup,
-        next_condition: unsafe extern "C" fn(Context) -> Borrowed,
+        next_guard: unsafe extern "C" fn(Context) -> ResidencyGuard,
         overlaps: unsafe extern "C" fn(Borrowed) -> u32,
     ) -> RequirementAdmission;
-}
-
-unsafe extern "C" fn next_requirement_group(context: Context) -> RequirementGroup {
-    let cursor = unsafe { &mut *context.cast::<RequirementCursor<'_>>() };
-    let next = cursor.targets.as_mut().and_then(Iterator::next);
-    cursor.conditions = next.map(|(_, conditions)| conditions.iter());
-    next.map_or(RequirementGroup { present: 0, target: Target::Cpu }, |(&target, _)| {
-        RequirementGroup { present: 1, target }
-    })
-}
-
-unsafe extern "C" fn next_requirement_condition(context: Context) -> Borrowed {
-    let cursor = unsafe { &mut *context.cast::<RequirementCursor<'_>>() };
-    cursor.conditions.as_mut().and_then(Iterator::next)
-        .map_or(ptr::null(), |condition| ptr::from_ref(condition).cast())
 }
 
 fn insert(required: &mut Requirements, input: &Input, target: Target, path: Cow<'_, bounds::Clause>) -> bool {
     let existing = required.get_mut(input);
     let admission = {
-        let mut cursor = RequirementCursor { targets: existing.as_deref().map(BTreeMap::iter), conditions: None };
+        let mut guards = existing.iter().flat_map(|targets| guard_entries(targets));
+        let mut cursor = ResidencyGuardCursor(&mut guards);
         unsafe {
             admit_requirement(
                 ptr::from_ref(path.as_ref()).cast(), target, ptr::from_mut(&mut cursor).cast(),
-                compare_possible, next_requirement_group, next_requirement_condition, visit_path_overlaps,
+                compare_possible, next_residency_guard, visit_path_overlaps,
             )
         }
     };
@@ -647,10 +604,6 @@ fn insert(required: &mut Requirements, input: &Input, target: Target, path: Cow<
     }
 }
 
-fn consume(required: &mut Requirements, value: &Residency, target: Target, path: &bounds::Clause) -> bool {
-    let visit = ResidencyVisit::new(value, target, path, ResidencyCheckMode::Require);
-    unsafe { visit.run(ptr::from_mut(required).cast()) }.accepted != 0
-}
 pub(super) fn input_parameters(parameters:&bounds::OutputBindings,width:usize)->BTreeMap<ValueIdentity,bounds::Proof>{
     parameters.iter().filter(|(_,target)|match target{ValueIdentity::Register(n)=>*n<width,ValueIdentity::ParameterContent(..)|ValueIdentity::ResourceParameter(..)=>true,_=>false}).map(|(source,target)|(*source,bounds::Proof::default().with_identity(*target))).collect()
 }
@@ -705,113 +658,48 @@ fn project_loop_requirements(
     }
 }
 
-#[repr(u32)]
-enum ResidencyUseKind {
-    End,
-    At,
-    Same,
-}
-
-#[repr(C)]
-struct ResidencyUseRow {
-    kind: ResidencyUseKind,
-    original: Borrowed,
-    first: Borrowed,
-    second: Borrowed,
-    path: Borrowed,
-    target: Borrowed,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::infer_residency_uses"]
+    #[link_name = "bootstrap.residency_analysis::infer_residency_uses"]
     fn infer_residency_uses(
-        context: Context,
-        next: unsafe extern "C" fn(Context) -> ResidencyUseRow,
-        evaluate: unsafe extern "C" fn(Context, Borrowed, Borrowed, u32) -> u32,
-        require_at: unsafe extern "C" fn(Context, Borrowed, Borrowed) -> u32,
-        require_same: unsafe extern "C" fn(Context, Borrowed) -> u32,
+        outputs: Borrowed, required: Context, evaluated0: Context, evaluated1: Context,
+        uses: Borrowed, count: usize, stride: usize,
+        at_value_offset: usize, at_path_offset: usize, at_target_offset: usize,
+        same_before_offset: usize, same_after_offset: usize, same_path_offset: usize,
+        evaluate: unsafe extern "C" fn(Borrowed, Borrowed, Borrowed, Context) -> u32,
+        possible: unsafe extern "C" fn(Borrowed) -> u32,
+        equal: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+        visit_origins: unsafe extern "C" fn(Borrowed, Context, unsafe extern "C" fn(Context, Context, usize) -> u64) -> u64,
+        next_origin: unsafe extern "C" fn(Context) -> Borrowed,
+        overlaps: unsafe extern "C" fn(Borrowed) -> u32,
+        same_input: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+        insert: unsafe extern "C" fn(Context, Borrowed, Target, Borrowed) -> u32,
     ) -> *const Use;
 }
 
-struct ResidencyInference<'a> {
-    uses: std::slice::Iter<'a, Use>,
-    outputs: &'a Outputs,
-    evaluated: [Residency; 2],
-    required: Requirements,
-}
-
-unsafe extern "C" fn inference_next(context: Context) -> ResidencyUseRow {
-    let inference = unsafe { &mut *context.cast::<ResidencyInference<'_>>() };
-    match inference.uses.next() {
-        Some(item @ Use::At { value, path, target, .. }) => ResidencyUseRow {
-            kind: ResidencyUseKind::At,
-            original: ptr::from_ref(item).cast(),
-            first: ptr::from_ref(value).cast(),
-            second: ptr::null(),
-            path: ptr::from_ref(path).cast(),
-            target: ptr::from_ref(target).cast(),
-        },
-        Some(item @ Use::Same(edge)) => ResidencyUseRow {
-            kind: ResidencyUseKind::Same,
-            original: ptr::from_ref(item).cast(),
-            first: ptr::from_ref(&edge.before).cast(),
-            second: ptr::from_ref(&edge.after).cast(),
-            path: ptr::from_ref(&edge.path).cast(),
-            target: ptr::null(),
-        },
-        None => ResidencyUseRow {
-            kind: ResidencyUseKind::End,
-            original: ptr::null(),
-            first: ptr::null(),
-            second: ptr::null(),
-            path: ptr::null(),
-            target: ptr::null(),
-        },
-    }
-}
-
 unsafe extern "C" fn inference_evaluate(
-    context: Context, value: Borrowed, path: Borrowed, slot: u32,
+    outputs: Borrowed, value: Borrowed, path: Borrowed, slot: Context,
 ) -> u32 {
-    let inference = unsafe { &mut *context.cast::<ResidencyInference<'_>>() };
-    let value = unsafe { &*value.cast::<Residency>() };
-    let path = unsafe { &*path.cast::<bounds::Clause>() };
-    let evaluated = &mut inference.evaluated[slot as usize];
-    *evaluated = evaluate(value, inference.outputs, path);
+    let evaluated = unsafe { &mut *slot.cast::<Residency>() };
+    *evaluated = evaluate(unsafe { &*value.cast() }, unsafe { &*outputs.cast() }, unsafe { &*path.cast() });
     u32::from(!evaluated.absent())
 }
 
-unsafe extern "C" fn inference_require(context: Context, path: Borrowed, target: Borrowed) -> u32 {
-    let inference = unsafe { &mut *context.cast::<ResidencyInference<'_>>() };
-    let path = unsafe { &*path.cast::<bounds::Clause>() };
-    let target = unsafe { *target.cast::<Target>() };
-    u32::from(consume(&mut inference.required, &inference.evaluated[0], target, path))
-}
-
-unsafe extern "C" fn inference_same(context: Context, path: Borrowed) -> u32 {
-    let inference = unsafe { &mut *context.cast::<ResidencyInference<'_>>() };
-    let path = unsafe { &*path.cast::<bounds::Clause>() };
-    let [before, after] = &inference.evaluated;
-    u32::from(equal_under(before, after, path, &mut |left, right, path| {
-        if let Some(target) = physical_target(left) {
-            consume(&mut inference.required, right, target, path)
-        } else if let Some(target) = physical_target(right) {
-            consume(&mut inference.required, left, target, path)
-        } else {
-            true
-        }
-    }))
-}
-
 pub(super) fn infer(inputs:&Inputs,parameters:&BTreeMap<ValueIdentity,bounds::Proof>,outputs:&Outputs,source:&Source,span:Span)->Result<Contract>{
-    let mut inference = ResidencyInference {
-        uses: inputs.uses.iter(), outputs, evaluated: [Residency::Absent, Residency::Absent],
-        required: Requirements::new(),
-    };
+    let mut evaluated = [Residency::Absent, Residency::Absent];
+    let mut required = Requirements::new();
+    let payload = std::mem::align_of::<Use>();
     let rejected = unsafe {
         infer_residency_uses(
-            ptr::from_mut(&mut inference).cast(),
-            inference_next, inference_evaluate, inference_require, inference_same,
+            ptr::from_ref(outputs).cast(), ptr::from_mut(&mut required).cast(),
+            ptr::from_mut(&mut evaluated[0]).cast(), ptr::from_mut(&mut evaluated[1]).cast(),
+            inputs.uses.as_ptr().cast(), inputs.uses.len(), std::mem::size_of::<Use>(),
+            payload, payload + std::mem::size_of::<Residency>(),
+            payload + std::mem::size_of::<Residency>() + std::mem::size_of::<bounds::Clause>(),
+            payload + std::mem::offset_of!(LoopBackedge, before),
+            payload + std::mem::offset_of!(LoopBackedge, after),
+            payload + std::mem::offset_of!(LoopBackedge, path),
+            inference_evaluate, compare_possible, algebra_equal, visit_residency_origins,
+            visit_next_origin, visit_path_overlaps, visit_same_input, visit_insert_requirement,
         ).as_ref()
     };
     if let Some(rejected) = rejected {
@@ -820,7 +708,6 @@ pub(super) fn infer(inputs:&Inputs,parameters:&BTreeMap<ValueIdentity,bounds::Pr
             Use::Same(edge) => edge.source.fail(edge.span, "B266", "循环实际相等位置要求与资源存储位置不一致"),
         };
     }
-    let required = inference.required;
     let required=canonical(&required,parameters,source,span)?;
     let calls=inputs.calls.iter().map(|source|&source.call).map(|call|Call{
         function:call.function.clone(),
@@ -839,22 +726,16 @@ struct QueryValueKey<'a> {
     terms: BTreeMap<BTreeSet<Vec<u8>>, bounds::Clause>,
 }
 
-#[repr(C)]
-struct QueryValuePath {
-    value: Borrowed,
-    path: Borrowed,
-}
-
 #[repr(u32)]
 enum KeyOriginProjection { Concrete, Output, Input }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::collect_query_value_key"]
+    #[link_name = "bootstrap.residency_analysis::collect_query_value_key"]
     fn collect_query_value_key(
-        context: Context, visit: QueryValuePath,
+        context: Context, value: Borrowed, path: Borrowed,
         collect: unsafe extern "C" fn(Context, Borrowed, Borrowed),
     );
-    #[link_name = "bootstrap.ownership_path::collect_query_origin_keys"]
+    #[link_name = "bootstrap.residency_analysis::collect_query_origin_keys"]
     fn collect_query_origin_keys(
         context: Context, cursor: Context, wanted: Borrowed,
         next: unsafe extern "C" fn(Context) -> Borrowed,
@@ -920,8 +801,12 @@ fn query_value(value: &Residency, wanted: Option<&Input>, outputs: &Outputs, wri
     use crate::module::codec::Encode;
     let mut key = QueryValueKey { wanted, outputs, terms: BTreeMap::new() };
     let path = bounds::Clause::default();
-    let visit = QueryValuePath { value: ptr::from_ref(value).cast(), path: ptr::from_ref(&path).cast() };
-    unsafe { collect_query_value_key(ptr::from_mut(&mut key).cast(), visit, query_value_key_group) };
+    unsafe {
+        collect_query_value_key(
+            ptr::from_mut(&mut key).cast(), ptr::from_ref(value).cast(), ptr::from_ref(&path).cast(),
+            query_value_key_group,
+        );
+    }
     key.terms.len().encode(writer);
     for (origins, path) in key.terms {
         origins.encode(writer);
@@ -1032,7 +917,7 @@ struct ArgumentDescendant {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::bind_argument"]
+    #[link_name = "bootstrap.residency_analysis::bind_argument"]
     fn bind_argument(
         context: Context, prefix: u64,
         bind_root: unsafe extern "C" fn(Context),
@@ -1183,7 +1068,7 @@ unsafe extern "C" fn consume_query_guard(context: Context, guard: ResidencyGuard
     let bound = unsafe { &mut *context.cast::<BoundQueryInput<'_, '_>>() };
     let query = &mut *bound.query;
     let call = &query.current.call;
-    let target = unsafe { *guard.target.cast::<Target>() };
+    let target = guard.target;
     let condition = unsafe { &*guard.condition.cast::<bounds::Condition>() };
     let path = bounds::Clause::both(&call.path, &condition.projected_case(true, &bound.bindings));
     let value = evaluate(&bound.value, query.outputs, &path);
@@ -1199,27 +1084,22 @@ unsafe extern "C" fn consume_query_guard(context: Context, guard: ResidencyGuard
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::check_residency_query_guards"]
+    #[link_name = "bootstrap.residency_analysis::check_residency_query_guards"]
     fn check_residency_query_guards(
         context: Context, cursor: Context, first: ResidencyGuard,
         next: unsafe extern "C" fn(Context) -> ResidencyGuard,
         check: unsafe extern "C" fn(Context, ResidencyGuard) -> u32,
     ) -> u32;
-    #[link_name = "bootstrap.ownership_path::traverse_residency_query"]
+    #[link_name = "bootstrap.residency_analysis::traverse_residency_query"]
     fn traverse_residency_query(
         context: Context,
         consume: unsafe extern "C" fn(Context) -> u32,
         next_child: unsafe extern "C" fn(Context) -> Borrowed,
         leave: unsafe extern "C" fn(Context) -> u32,
-        project: unsafe extern "C" fn(Context, Borrowed) -> u32,
-    );
-    #[link_name = "bootstrap.ownership_path::enter_residency_query_child"]
-    fn enter_residency_query_child(
-        context: Context, child: Borrowed, path: Context,
+        project: unsafe extern "C" fn(Context, Borrowed) -> Context,
         possible: unsafe extern "C" fn(Borrowed) -> u32,
         enter: unsafe extern "C" fn(Context, Borrowed, Context) -> u32,
-        release: unsafe extern "C" fn(Context),
-    ) -> u32;
+    );
 }
 
 unsafe extern "C" fn consume_query_frame(context: Context) -> u32 {
@@ -1240,22 +1120,12 @@ unsafe extern "C" fn leave_query_frame(context: Context) -> u32 {
     1
 }
 
-unsafe extern "C" fn project_query_child(context: Context, child: Borrowed) -> u32 {
-    let path = {
-        let query = unsafe { &*context.cast::<ResidencyQuery<'_>>() };
-        let child = unsafe { &*child.cast::<Call>() };
-        let call = &query.current.call;
-        let condition = bounds::Condition::guard(child.path.clone());
-        bounds::Clause::both(&call.path, &condition.projected_case(true, &call.bindings))
-    };
-    let mut path = std::mem::ManuallyDrop::new(path);
-    // B either transfers this path to the attempted child or releases it.
-    unsafe {
-        enter_residency_query_child(
-            context, child, ptr::from_mut(&mut *path).cast(),
-            compare_possible, store_query_child, crate::codec::contracts::release_value::<bounds::Clause>,
-        )
-    }
+unsafe extern "C" fn project_query_child(context: Context, child: Borrowed) -> Context {
+    let query = unsafe { &*context.cast::<ResidencyQuery<'_>>() };
+    let child = unsafe { &*child.cast::<Call>() };
+    let call = &query.current.call;
+    let condition = bounds::Condition::guard(child.path.clone());
+    bounds::Clause::both(&call.path, &condition.projected_case(true, &call.bindings)).into_raw()
 }
 
 unsafe extern "C" fn store_query_child(context: Context, child: Borrowed, path: Context) -> u32 {
@@ -1293,7 +1163,8 @@ fn query(call: &Call, known: &super::native_function::ResidencyContracts<'_>, ou
     unsafe {
         traverse_residency_query(
             ptr::from_mut(&mut query).cast(),
-            consume_query_frame, next_query_child, leave_query_frame, project_query_child,
+            consume_query_frame, next_query_child, leave_query_frame,
+            project_query_child, compare_possible, store_query_child,
         );
     }
     match query.error {
@@ -1310,33 +1181,23 @@ pub(super) fn check_calls<'a>(calls:impl Iterator<Item=&'a SourceCall>,known:&su
 }
 
 #[repr(C)]
-struct LoopRefineOrigin {
-    present: u32,
-    requirements: Borrowed,
-}
-
-#[repr(C)]
 struct ResidencyGuard {
     condition: Borrowed,
-    target: Borrowed,
+    target: Target,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::refine_loop_residency"]
+    #[link_name = "bootstrap.residency_analysis::refine_loop_residency"]
     fn refine_loop_residency(
-        required: Borrowed, value: Context,
+        required: Borrowed, value: Context, result: Context,
         branch: unsafe extern "C" fn(Borrowed, Context, ResidencyBranch),
-        origins: unsafe extern "C" fn(Borrowed, Context, Context),
+        visit_origins: unsafe extern "C" fn(Borrowed, Context, unsafe extern "C" fn(Context, Context, usize) -> u64) -> u64,
+        next_origin: unsafe extern "C" fn(Context) -> Borrowed,
+        unknown: unsafe extern "C" fn(Context),
+        apply_input: unsafe extern "C" fn(Borrowed, Borrowed, Context),
+        concrete: unsafe extern "C" fn(Context, Borrowed),
     );
-    #[link_name = "bootstrap.ownership_path::refine_loop_origins"]
-    fn refine_loop_origins(
-        context: Context, result: Context,
-        next: unsafe extern "C" fn(Context) -> LoopRefineOrigin,
-        empty: unsafe extern "C" fn(Context),
-        apply: unsafe extern "C" fn(Context, Borrowed),
-        merge: unsafe extern "C" fn(Context),
-    );
-    #[link_name = "bootstrap.ownership_path::refine_loop_guards"]
+    #[link_name = "bootstrap.residency_analysis::refine_loop_guards"]
     fn refine_loop_guards(
         value: Context, cursor: Context,
         next: unsafe extern "C" fn(Context) -> ResidencyGuard,
@@ -1345,66 +1206,23 @@ unsafe extern "C" {
 }
 
 fn refine(mut value: Residency, required: &Requirements) -> Residency {
+    let mut result = Residency::Absent;
     unsafe {
         refine_loop_residency(
-            ptr::from_ref(required).cast(), ptr::from_mut(&mut value).cast(),
-            refine_loop_branch, refine_loop_origin_set,
+            ptr::from_ref(required).cast(), ptr::from_mut(&mut value).cast(), ptr::from_mut(&mut result).cast(),
+            refine_loop_branch, visit_residency_origins, visit_next_origin,
+            set_bound_unknown, apply_origin_requirements, bind_concrete_origin,
         );
     }
-    value
+    result
 }
 
-unsafe extern "C" fn refine_loop_branch(required: Borrowed, value: Context, node: ResidencyBranch) {
+unsafe extern "C" fn refine_loop_branch(required: Borrowed, result: Context, node: ResidencyBranch) {
     let required = unsafe { &*required.cast::<Requirements>() };
     let condition = std::mem::take(unsafe { &mut *node.condition.cast_mut().cast::<bounds::Condition>() });
     let yes = std::mem::replace(unsafe { &mut *node.yes.cast_mut().cast::<Residency>() }, Residency::Absent);
     let no = std::mem::replace(unsafe { &mut *node.no.cast_mut().cast::<Residency>() }, Residency::Absent);
-    unsafe { *value.cast::<Residency>() = Residency::conditional(condition, refine(yes, required), refine(no, required)) };
-}
-
-struct LoopRefinement<'a> {
-    required: &'a Requirements,
-    origins: std::collections::btree_set::IntoIter<Origin>,
-    current: Residency,
-    result: Residency,
-}
-
-unsafe extern "C" fn refine_loop_origin_set(required: Borrowed, value: Context, origins: Context) {
-    let required = unsafe { &*required.cast::<Requirements>() };
-    let origins = std::mem::take(unsafe { &mut *origins.cast::<BTreeSet<Origin>>() });
-    let mut state = LoopRefinement {
-        required,
-        origins: origins.into_iter(),
-        current: Residency::Absent,
-        result: Residency::Absent,
-    };
-    let result = ptr::from_mut(&mut state.result).cast();
-    unsafe {
-        refine_loop_origins(
-            ptr::from_mut(&mut state).cast(), result,
-            next_refinement_origin, set_bound_unknown, apply_origin_requirements, merge_refined_origin,
-        );
-    }
-    unsafe { *value.cast::<Residency>() = state.result };
-}
-
-unsafe extern "C" fn next_refinement_origin(context: Context) -> LoopRefineOrigin {
-    let state = unsafe { &mut *context.cast::<LoopRefinement<'_>>() };
-    let Some(origin) = state.origins.next() else {
-        return LoopRefineOrigin { present: 0, requirements: ptr::null() };
-    };
-    let requirements = match &origin {
-        Origin::Input(input) => state.required.get(input).map_or(ptr::null(), |entry| ptr::from_ref(entry).cast()),
-        _ => ptr::null(),
-    };
-    state.current = Residency::Origins(BTreeSet::from([origin]));
-    LoopRefineOrigin { present: 1, requirements }
-}
-
-unsafe extern "C" fn merge_refined_origin(context: Context) {
-    let state = unsafe { &mut *context.cast::<LoopRefinement<'_>>() };
-    let current = std::mem::replace(&mut state.current, Residency::Absent);
-    merge_bound_source(&mut state.result, current);
+    unsafe { *result.cast::<Residency>() = Residency::conditional(condition, refine(yes, required), refine(no, required)) };
 }
 
 fn guard_entries(targets: &TargetRequirements) -> impl Iterator<Item = (&Target, &bounds::Condition)> {
@@ -1413,23 +1231,25 @@ fn guard_entries(targets: &TargetRequirements) -> impl Iterator<Item = (&Target,
 
 struct ResidencyGuardCursor<'a, 'cursor>(&'cursor mut dyn Iterator<Item = (&'a Target, &'a bounds::Condition)>);
 
-unsafe extern "C" fn apply_origin_requirements(context: Context, requirements: Borrowed) {
-    let state = unsafe { &mut *context.cast::<LoopRefinement<'_>>() };
-    let requirements = unsafe { &*requirements.cast::<TargetRequirements>() };
-    let mut guards = guard_entries(requirements);
+unsafe extern "C" fn apply_origin_requirements(required: Borrowed, input: Borrowed, result: Context) {
+    let required = unsafe { &*required.cast::<Requirements>() };
+    let input = unsafe { &*input.cast::<Input>() };
+    let mut current = Residency::input(input.clone());
+    let mut guards = required.get(input).into_iter().flat_map(guard_entries);
     let mut cursor = ResidencyGuardCursor(&mut guards);
     unsafe {
         refine_loop_guards(
-            ptr::from_mut(&mut state.current).cast(), ptr::from_mut(&mut cursor).cast(),
+            ptr::from_mut(&mut current).cast(), ptr::from_mut(&mut cursor).cast(),
             next_residency_guard, apply_refinement_guard,
         );
     }
+    merge_bound_source(unsafe { &mut *result.cast::<Residency>() }, current);
 }
 
 impl ResidencyGuardCursor<'_, '_> {
     fn next(&mut self) -> ResidencyGuard {
-        self.0.next().map_or(ResidencyGuard { condition: ptr::null(), target: ptr::null() }, |(target, condition)| {
-            ResidencyGuard { condition: ptr::from_ref(condition).cast(), target: ptr::from_ref(target).cast() }
+        self.0.next().map_or(ResidencyGuard { condition: ptr::null(), target: Target::Cpu }, |(&target, condition)| {
+            ResidencyGuard { condition: ptr::from_ref(condition).cast(), target }
         })
     }
 }
@@ -1441,21 +1261,10 @@ unsafe extern "C" fn next_residency_guard(cursor: Context) -> ResidencyGuard {
 unsafe extern "C" fn apply_refinement_guard(value: Context, guard: ResidencyGuard) {
     let value = unsafe { &mut *value.cast::<Residency>() };
     let condition = unsafe { &*guard.condition.cast::<bounds::Condition>() };
-    let target = unsafe { *guard.target.cast::<Target>() };
-    let physical = if target == Target::Cpu { Residency::cpu() } else { Residency::gpu() };
+    let physical = if guard.target == Target::Cpu { Residency::cpu() } else { Residency::gpu() };
     *value = Residency::conditional(condition.clone(), physical, std::mem::take(value));
 }
 
-fn physical_target(value: &Residency) -> Option<Target> {
-    let Residency::Origins(origins) = value else { return None; };
-    let location = |origin: &Origin| match origin {
-        Origin::Cpu | Origin::TaskTransfer => Some(Target::Cpu),
-        Origin::Gpu => Some(Target::Gpu),
-        _ => None,
-    };
-    let first = origins.first().and_then(location)?;
-    origins.iter().all(|origin| location(origin) == Some(first)).then_some(first)
-}
 type Borrowed = *const c_void;
 type Context = *mut c_void;
 
@@ -1478,15 +1287,11 @@ struct ResidencyVisit {
 struct ResidencyVisitResult { accepted: u32, deferred: u32 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::check_residency"]
+    #[link_name = "bootstrap.residency_analysis::check_residency"]
     fn check_residency(
         context: Context, visit: ResidencyVisit,
         possible: unsafe extern "C" fn(Borrowed) -> u32,
-        origins: unsafe extern "C" fn(Context, ResidencyVisit, Borrowed) -> ResidencyVisitResult,
-    ) -> ResidencyVisitResult;
-    #[link_name = "bootstrap.ownership_path::check_residency_origins"]
-    fn check_residency_origins(
-        context: Context, visit: ResidencyVisit, iterator: Context,
+        visit_origins: unsafe extern "C" fn(Borrowed, Context, unsafe extern "C" fn(Context, Context, usize) -> u64) -> u64,
         next: unsafe extern "C" fn(Context) -> Borrowed,
         overlaps: unsafe extern "C" fn(Borrowed) -> u32,
         same_input: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
@@ -1514,14 +1319,13 @@ unsafe extern "C" fn visit_insert_requirement(context: Context, input: Borrowed,
     u32::from(insert(required, input, target, Cow::Borrowed(path)))
 }
 
-unsafe extern "C" fn visit_residency_origins(context: Context, visit: ResidencyVisit, origins: Borrowed) -> ResidencyVisitResult {
-    let mut iterator = unsafe { &*origins.cast::<BTreeSet<Origin>>() }.iter();
-    unsafe {
-        check_residency_origins(
-            context, visit, ptr::from_mut(&mut iterator).cast(),
-            visit_next_origin, visit_path_overlaps, visit_same_input, visit_insert_requirement,
-        )
-    }
+unsafe extern "C" fn visit_residency_origins(
+    origins: Borrowed, context: Context,
+    body: unsafe extern "C" fn(Context, Context, usize) -> u64,
+) -> u64 {
+    let origins = unsafe { &*origins.cast::<BTreeSet<Origin>>() };
+    let mut iterator = origins.iter();
+    unsafe { body(context, ptr::from_mut(&mut iterator).cast(), origins.len()) }
 }
 
 impl ResidencyVisit {
@@ -1537,16 +1341,13 @@ impl ResidencyVisit {
     }
 
     unsafe fn run(self, context: Context) -> ResidencyVisitResult {
-        unsafe { check_residency(context, self, compare_possible, visit_residency_origins) }
+        unsafe {
+            check_residency(
+                context, self, compare_possible, visit_residency_origins,
+                visit_next_origin, visit_path_overlaps, visit_same_input, visit_insert_requirement,
+            )
+        }
     }
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct ResidencyPair {
-    left: Borrowed,
-    right: Borrowed,
-    path: Borrowed,
 }
 
 #[repr(C)]
@@ -1580,14 +1381,14 @@ struct JoinPlan {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::choose_residency"]
+    #[link_name = "bootstrap.residency_analysis::choose_residency"]
     fn choose_residency(
         when: Borrowed, yes: Borrowed, no: Borrowed,
         selected: unsafe extern "C" fn(Borrowed) -> ResidencyBranch,
         equal: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
         possible: unsafe extern "C" fn(Borrowed) -> u32,
     ) -> ChoicePlan;
-    #[link_name = "bootstrap.ownership_path::join_residency"]
+    #[link_name = "bootstrap.residency_analysis::join_residency"]
     fn join_residency(
         left: Borrowed, right: Borrowed,
         equal: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
@@ -1604,29 +1405,20 @@ unsafe extern "C" fn algebra_empty(origins: Borrowed) -> u32 {
     u32::from(unsafe { &*origins.cast::<BTreeSet<Origin>>() }.is_empty())
 }
 
-#[repr(C)]
-struct ResidencyCompareHost {
-    possible: unsafe extern "C" fn(Borrowed) -> u32,
-    equivalent: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
-    project: unsafe extern "C" fn(Context, ResidencyPair) -> u32,
-    leaf: unsafe extern "C" fn(Context, ResidencyPair) -> u32,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::compare_residency"]
-    fn compare_residency(context: Context, pair: ResidencyPair, host: ResidencyCompareHost) -> u32;
-    #[link_name = "bootstrap.ownership_path::compare_projected_residency"]
-    fn compare_projected_residency(context: Context, pair: ResidencyPair, host: ResidencyCompareHost) -> u32;
+    #[link_name = "bootstrap.residency_analysis::compare_residency"]
+    fn compare_residency(
+        context: Context, left: Borrowed, right: Borrowed, path: Borrowed,
+        possible: unsafe extern "C" fn(Borrowed) -> u32,
+        equal: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+        visit_origins: unsafe extern "C" fn(Borrowed, Context, unsafe extern "C" fn(Context, Context, usize) -> u64) -> u64,
+        next_origin: unsafe extern "C" fn(Context) -> Borrowed,
+        leaf: unsafe extern "C" fn(Context, Borrowed, Borrowed, Borrowed) -> u32,
+    ) -> u32;
 }
 
 unsafe extern "C" fn compare_possible(path: Borrowed) -> u32 {
     u32::from(unsafe { &*path.cast::<bounds::Clause>() }.possible())
-}
-
-unsafe extern "C" fn compare_equivalent(left: Borrowed, right: Borrowed) -> u32 {
-    let left = unsafe { &*left.cast::<Residency>() };
-    let right = unsafe { &*right.cast::<Residency>() };
-    u32::from(left == right || physical_target(left).is_some_and(|target| physical_target(right) == Some(target)))
 }
 
 unsafe extern "C" fn compare_selected(value: Borrowed) -> ResidencyBranch {
@@ -1640,60 +1432,29 @@ unsafe extern "C" fn compare_selected(value: Borrowed) -> ResidencyBranch {
     }
 }
 
-unsafe extern "C" fn compare_project<F>(context: Context, pair: ResidencyPair) -> u32
-where
-    F: FnMut(&Residency, &Residency, &bounds::Clause) -> bool,
-{
-    fn under<'a>(value: &'a Residency, path: &bounds::Clause) -> Cow<'a, Residency> {
-        match value {
-            Residency::Selected(..) => Cow::Owned(value.under(path)),
-            _ => Cow::Borrowed(value),
-        }
-    }
-    let left = under(unsafe { &*pair.left.cast::<Residency>() }, unsafe { &*pair.path.cast() });
-    let right = under(unsafe { &*pair.right.cast::<Residency>() }, unsafe { &*pair.path.cast() });
-    let projected = ResidencyPair {
-        left: ptr::from_ref(left.as_ref()).cast(),
-        right: ptr::from_ref(right.as_ref()).cast(),
-        path: pair.path,
-    };
-    unsafe { compare_projected_residency(context, projected, compare_host::<F>()) }
-}
-
-unsafe extern "C" fn compare_leaf<F>(context: Context, pair: ResidencyPair) -> u32
+unsafe extern "C" fn compare_leaf<F>(context: Context, left: Borrowed, right: Borrowed, path: Borrowed) -> u32
 where
     F: FnMut(&Residency, &Residency, &bounds::Clause) -> bool,
 {
     let leaf = unsafe { &mut *context.cast::<F>() };
-    u32::from(leaf(unsafe { &*pair.left.cast() }, unsafe { &*pair.right.cast() }, unsafe { &*pair.path.cast() }))
-}
-
-fn compare_host<F>() -> ResidencyCompareHost
-where
-    F: FnMut(&Residency, &Residency, &bounds::Clause) -> bool,
-{
-    ResidencyCompareHost {
-        possible: compare_possible,
-        equivalent: compare_equivalent,
-        project: compare_project::<F>,
-        leaf: compare_leaf::<F>,
-    }
+    u32::from(leaf(unsafe { &*left.cast() }, unsafe { &*right.cast() }, unsafe { &*path.cast() }))
 }
 
 fn equal_under<F>(left: &Residency, right: &Residency, path: &bounds::Clause, leaf: &mut F) -> bool
 where
     F: FnMut(&Residency, &Residency, &bounds::Clause) -> bool,
 {
-    let pair = ResidencyPair {
-        left: ptr::from_ref(left).cast(),
-        right: ptr::from_ref(right).cast(),
-        path: ptr::from_ref(path).cast(),
-    };
-    unsafe { compare_residency(ptr::from_mut(leaf).cast(), pair, compare_host::<F>()) != 0 }
+    unsafe {
+        compare_residency(
+            ptr::from_mut(leaf).cast(),
+            ptr::from_ref(left).cast(), ptr::from_ref(right).cast(), ptr::from_ref(path).cast(),
+            compare_possible, algebra_equal, visit_residency_origins, visit_next_origin, compare_leaf::<F>,
+        ) != 0
+    }
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::check_loop_residency"]
+    #[link_name = "bootstrap.residency_analysis::check_loop_residency"]
     fn check_loop_residency(
         context: Context, uses: Borrowed, count: usize, stride: usize, payload_offset: usize,
         begin: unsafe extern "C" fn(Context),
@@ -1817,35 +1578,21 @@ fn visit_path(
     unsafe {
         walk_resource_paths(
             ptr::from_mut(&mut visit).cast(), root, is_owned,
-            std::mem::offset_of!(application::DataPayload, elements), EmptyElements::Skip, MUTABLE_PATH_HOST,
+            std::mem::offset_of!(application::DataPayload, residency),
+            std::mem::offset_of!(application::DataPayload, elements),
+            std::mem::size_of::<Part>(), std::mem::align_of::<Part>(),
+            EmptyElements::Skip,
+            visit_path_dataset, dataset_maximum, owned_availability, availability_field,
         );
     }
 }
 
-const MUTABLE_PATH_HOST: ResourcePathHost = ResourcePathHost {
-    dataset: visit_path_dataset,
-    maximum: dataset_maximum,
-    owned: owned_availability,
-    field: availability_field,
-    edge: visit_path_edge,
-};
-
-unsafe extern "C" fn visit_path_dataset(context: Context, model: Context) {
+unsafe extern "C" fn visit_path_dataset(context: Context, model: Context, parts: Borrowed, count: usize) {
     let visit = unsafe { &mut *context.cast::<PathVisit<'_>>() };
-    let data = unsafe { &mut *model.cast::<application::Data>() };
-    (visit.apply)(data, visit.input);
-}
-
-unsafe extern "C" fn visit_path_edge(context: Context, part: PathPart, index: usize, child: Context) {
-    let visit = unsafe { &mut *context.cast::<PathVisit<'_>>() };
-    visit.input.fields.push(part.at(index));
-    unsafe {
-        walk_resource_paths(
-            ptr::from_mut(visit).cast(), child, 0,
-            std::mem::offset_of!(application::DataPayload, elements), EmptyElements::Skip, MUTABLE_PATH_HOST,
-        );
-    }
-    visit.input.fields.pop();
+    let base = visit.input.fields.len();
+    visit.input.fields.extend_from_slice(unsafe { std::slice::from_raw_parts(parts.cast::<Part>(), count) });
+    (visit.apply)(unsafe { &mut *model.cast::<application::Data>() }, visit.input);
+    visit.input.fields.truncate(base);
 }
 
 // Only location facts are selected here; ordinary value and borrow joins remain owned by Returned.
@@ -1929,11 +1676,11 @@ unsafe extern "C" fn bound_dataset_available(arguments: Borrowed, model: Context
 pub(super) fn returned(value: &mut Returned, arguments: Option<&Arguments>) {
     let empty = Arguments::new();
     let arguments = arguments.unwrap_or(&empty);
-    let host = OutputAvailabilityHost { present: bound_dataset_available, ..OUTPUT_AVAILABILITY_HOST };
     unsafe {
         resolve_output_availability(
             ptr::from_ref(arguments).cast(), ptr::from_mut(value).cast(),
-            std::mem::offset_of!(application::DataPayload, elements), host,
+            std::mem::offset_of!(application::DataPayload, elements),
+            owned_availability, bound_dataset_available, dataset_maximum, availability_field, discard_field,
         );
     }
 }
@@ -1962,40 +1709,34 @@ pub(super) struct LoopBackedge {
 type OutputPaths = BTreeMap<Vec<Part>, Residency>;
 pub(super) type Outputs = BTreeMap<String, BTreeMap<OutputKind, OutputPaths>>;
 #[repr(u32)]
-enum DependencyItemKind { End, Reference, Model, Residency, Concrete }
+enum DependencyItemKind { End, Model, Residency }
 
 #[repr(C)]
 struct DependencyItem {
     kind: DependencyItemKind,
     value: Borrowed,
-    arguments: Borrowed,
 }
 
 impl DependencyItem {
     fn node<T>(kind: DependencyItemKind, value: &T) -> Self {
-        Self { kind, value: ptr::from_ref(value).cast(), arguments: ptr::null() }
-    }
-
-    fn reference(name: &String, arguments: &Arguments) -> Self {
-        Self {
-            kind: DependencyItemKind::Reference,
-            value: ptr::from_ref(name).cast(),
-            arguments: ptr::from_ref(arguments).cast(),
-        }
+        Self { kind, value: ptr::from_ref(value).cast() }
     }
 }
 
-#[repr(u32)]
-enum DependencyList { Arguments, Origins, Payloads }
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::collect_residency_dependencies"]
+    #[link_name = "bootstrap.residency_analysis::collect_residency_dependencies"]
     fn collect_residency_dependencies(
-        names: Context, cursor: Context, residency_offset: usize, elements_offset: usize,
+        names: Context, cursor: Context,
+        calls: Borrowed, call_count: usize, call_stride: usize, call_fn_offset: usize, call_args_offset: usize,
+        residency_offset: usize, elements_offset: usize, output_fn_offset: usize, output_args_offset: usize,
         next: unsafe extern "C" fn(Context) -> DependencyItem,
         insert: unsafe extern "C" fn(Context, Borrowed),
         maximum: unsafe extern "C" fn(Context) -> u32,
-        walk: unsafe extern "C" fn(Context, DependencyList, Borrowed),
+        owned: unsafe extern "C" fn(Borrowed) -> AvailabilityNode,
+        field: unsafe extern "C" fn(Context, usize) -> Context,
+        visit_origins: unsafe extern "C" fn(Borrowed, Context, unsafe extern "C" fn(Context, Context, usize) -> u64) -> u64,
+        next_origin: unsafe extern "C" fn(Context) -> Borrowed,
+        walk_arguments: unsafe extern "C" fn(Context, Borrowed),
     );
 }
 
@@ -2003,9 +1744,7 @@ type DependencyCursor<'a> = &'a mut dyn Iterator<Item = DependencyItem>;
 
 unsafe extern "C" fn next_dependency(cursor: Context) -> DependencyItem {
     let cursor = unsafe { &mut *cursor.cast::<DependencyCursor<'_>>() };
-    cursor.next().unwrap_or(DependencyItem {
-        kind: DependencyItemKind::End, value: ptr::null(), arguments: ptr::null(),
-    })
+    cursor.next().unwrap_or(DependencyItem { kind: DependencyItemKind::End, value: ptr::null() })
 }
 
 unsafe extern "C" fn insert_dependency(names: Context, name: Borrowed) {
@@ -2013,37 +1752,24 @@ unsafe extern "C" fn insert_dependency(names: Context, name: Borrowed) {
     names.insert(unsafe { &*name.cast::<String>() }.clone());
 }
 
-unsafe extern "C" fn walk_dependency_list(names: Context, list: DependencyList, value: Borrowed) {
-    match list {
-        DependencyList::Arguments => {
-            let arguments = unsafe { &*value.cast::<Arguments>() };
-            walk_dependencies(names, arguments.values().map(|value| DependencyItem::node(DependencyItemKind::Residency, value)));
-        }
-        DependencyList::Origins => {
-            let origins = unsafe { &*value.cast::<BTreeSet<Origin>>() };
-            walk_dependencies(names, origins.iter().map(|origin| match origin {
-                Origin::Output(output) => DependencyItem::reference(&output.function, &output.arguments),
-                _ => DependencyItem::node(DependencyItemKind::Concrete, origin),
-            }));
-        }
-        DependencyList::Payloads => {
-            let owned = unsafe { &*value.cast::<owned_values::OwnedValue>() };
-            walk_dependencies(names, owned.payloads.iter().filter_map(|payload| {
-                payload.as_deref().map(|model| DependencyItem::node(DependencyItemKind::Model, model))
-            }));
-        }
-    }
+unsafe extern "C" fn walk_dependency_list(names: Context, value: Borrowed) {
+    let arguments = unsafe { &*value.cast::<SharedArguments>() };
+    walk_dependencies(names, &[], arguments.values().map(|value| DependencyItem::node(DependencyItemKind::Residency, value)));
 }
 
-fn walk_dependencies(names: Context, mut items: impl Iterator<Item = DependencyItem>) {
+fn walk_dependencies(names: Context, calls: &[Call], mut items: impl Iterator<Item = DependencyItem>) {
     let mut cursor: DependencyCursor<'_> = &mut items;
     // The B walk completes while the typed iterators and original contracts are borrowed.
     unsafe {
         collect_residency_dependencies(
             names, ptr::from_mut(&mut cursor).cast(),
+            calls.as_ptr().cast(), calls.len(), std::mem::size_of::<Call>(),
+            std::mem::offset_of!(Call, function), std::mem::offset_of!(Call, arguments),
             std::mem::offset_of!(application::DataPayload, residency),
             std::mem::offset_of!(application::DataPayload, elements),
-            next_dependency, insert_dependency, dataset_maximum, walk_dependency_list,
+            std::mem::offset_of!(Output, function), std::mem::offset_of!(Output, arguments),
+            next_dependency, insert_dependency, dataset_maximum, owned_availability, availability_field,
+            visit_residency_origins, visit_next_origin, walk_dependency_list,
         );
     }
 }
@@ -2051,15 +1777,14 @@ fn walk_dependencies(names: Context, mut items: impl Iterator<Item = DependencyI
 pub(super) fn argument_dependencies(arguments: &Arguments) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let actual = arguments.values().map(|value| DependencyItem::node(DependencyItemKind::Residency, value));
-    walk_dependencies(ptr::from_mut(&mut names).cast(), actual);
+    walk_dependencies(ptr::from_mut(&mut names).cast(), &[], actual);
     names
 }
 
 pub(super) fn dependencies<'a>(contract: &Contract, models: impl Iterator<Item = &'a Returned>) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    let calls = contract.calls.iter().map(|call| DependencyItem::reference(&call.function, &call.arguments));
     let models = models.map(|model| DependencyItem::node(DependencyItemKind::Model, model));
-    walk_dependencies(ptr::from_mut(&mut names).cast(), calls.chain(models));
+    walk_dependencies(ptr::from_mut(&mut names).cast(), &contract.calls, models);
     names
 }
 #[repr(C)]
@@ -2074,7 +1799,7 @@ struct OutputLookup<'a> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::find_residency_prefix"]
+    #[link_name = "bootstrap.residency_analysis::find_residency_prefix"]
     fn find_residency_prefix(
         context: Context,
         fields: usize,
@@ -2165,95 +1890,46 @@ struct SourceResolution<'a> {
     active: BTreeSet<Vec<u8>>,
 }
 
-#[repr(C)]
-struct SourceVisit {
-    value: Borrowed,
-    path: Borrowed,
-    result: *mut Residency,
-}
-
-impl SourceVisit {
-    fn new(value: &Residency, path: &bounds::Clause, result: *mut Residency) -> Self {
-        Self { value: ptr::from_ref(value).cast(), path: ptr::from_ref(path).cast(), result }
-    }
-}
-
-#[repr(C)]
-struct ResidencySourceHost {
-    possible: unsafe extern "C" fn(Borrowed) -> u32,
-    both: unsafe extern "C" fn(Context, SourceVisit, ResidencyBranch),
-    origins: unsafe extern "C" fn(Context, SourceVisit) -> u32,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::resolve_residency_source"]
-    fn resolve_residency_source(context: Context, visit: SourceVisit, host: ResidencySourceHost) -> u32;
-    #[link_name = "bootstrap.ownership_path::resolve_viable_source"]
-    fn resolve_viable_source(context: Context, visit: SourceVisit, host: ResidencySourceHost) -> u32;
-    #[link_name = "bootstrap.ownership_path::resolve_resource_origins"]
-    fn resolve_resource_origins(
-        cursor: Context, iterator: Context, result: Context, collect: u32,
+    #[link_name = "bootstrap.residency_analysis::resolve_residency_source"]
+    fn resolve_residency_source(
+        context: Context, value: Borrowed, path: Borrowed, result: *mut Residency, check_root: u32,
+        possible: unsafe extern "C" fn(Borrowed) -> u32,
+        both: unsafe extern "C" fn(Context, Borrowed, *mut Residency, ResidencyBranch),
+        visit_origins: unsafe extern "C" fn(Borrowed, Context, unsafe extern "C" fn(Context, Context, usize) -> u64) -> u64,
         next: unsafe extern "C" fn(Context) -> Borrowed,
+        unknown: unsafe extern "C" fn(Context),
         append: unsafe extern "C" fn(Context, Borrowed),
-        output: unsafe extern "C" fn(Context, Borrowed) -> u32,
+        output: unsafe extern "C" fn(Context, Borrowed, *mut Residency, Borrowed) -> u32,
     ) -> u32;
 }
 
-const SOURCE_HOST: ResidencySourceHost = ResidencySourceHost {
-    possible: compare_possible,
-    both: source_choice,
-    origins: source_origins,
-};
-
-unsafe extern "C" fn source_choice(context: Context, visit: SourceVisit, branch: ResidencyBranch) {
+unsafe extern "C" fn source_choice(context: Context, path: Borrowed, result: *mut Residency, branch: ResidencyBranch) {
     let mut yes = Residency::Absent;
     let mut no = Residency::Absent;
     let condition = unsafe { &*branch.condition.cast::<bounds::Condition>() };
-    let path = unsafe { &*visit.path.cast::<bounds::Clause>() };
+    let path = unsafe { &*path.cast::<bounds::Clause>() };
     let (yes_path, no_path) = (condition.assume(path, true), condition.assume(path, false));
     unsafe {
-        resolve_residency_source(context, SourceVisit::new(&*branch.yes.cast(), &yes_path, &mut yes), SOURCE_HOST);
-        resolve_residency_source(context, SourceVisit::new(&*branch.no.cast(), &no_path, &mut no), SOURCE_HOST);
-        *visit.result = Residency::conditional(condition.clone(), yes, no);
+        resolve_residency_source(
+            context, branch.yes, ptr::from_ref(&yes_path).cast(), &mut yes, 1,
+            compare_possible, source_choice, visit_residency_origins,
+            visit_next_origin, set_bound_unknown, bind_concrete_origin, resolve_output_origin,
+        );
+        resolve_residency_source(
+            context, branch.no, ptr::from_ref(&no_path).cast(), &mut no, 1,
+            compare_possible, source_choice, visit_residency_origins,
+            visit_next_origin, set_bound_unknown, bind_concrete_origin, resolve_output_origin,
+        );
+        *result = Residency::conditional(condition.clone(), yes, no);
     }
 }
 
-struct SourceOrigins {
-    resolution: Context,
-    path: Borrowed,
-    result: *mut Residency,
-}
-
-unsafe extern "C" fn source_origins(context: Context, visit: SourceVisit) -> u32 {
-    let value = unsafe { &*visit.value.cast::<Residency>() };
-    let Residency::Origins(origins) = value else { return 0; };
-    if origins.is_empty() {
-        if let Some(result) = unsafe { visit.result.as_mut() } {
-            *result = Residency::default();
-        }
-        return 1;
-    }
-    if let Some(result) = unsafe { visit.result.as_mut() }
-        && !origins.iter().any(|origin| matches!(origin, Origin::Output(_)))
-    {
-        *result = value.clone();
-        return 1;
-    }
-    let mut iter = origins.iter();
-    let mut cursor = SourceOrigins { resolution: context, path: visit.path, result: visit.result };
-    unsafe {
-        resolve_resource_origins(
-            ptr::from_mut(&mut cursor).cast(), ptr::from_mut(&mut iter).cast(),
-            visit.result.cast(), u32::from(!visit.result.is_null()),
-            visit_next_origin, bind_concrete_origin, resolve_output_origin,
-        )
-    }
-}
-
-unsafe extern "C" fn resolve_output_origin(context: Context, output: Borrowed) -> u32 {
-    let cursor = unsafe { &mut *context.cast::<SourceOrigins>() };
+unsafe extern "C" fn resolve_output_origin(
+    context: Context, path: Borrowed, target: *mut Residency, output: Borrowed,
+) -> u32 {
     let output = unsafe { &*output.cast::<Output>() };
-    let resolution = unsafe { &mut *cursor.resolution.cast::<SourceResolution<'_>>() };
+    let resolution = unsafe { &mut *context.cast::<SourceResolution<'_>>() };
     let key = output_source_key(output);
     if !resolution.active.insert(key.clone()) {
         return 0;
@@ -2262,30 +1938,47 @@ unsafe extern "C" fn resolve_output_origin(context: Context, output: Borrowed) -
     let mut found = 0;
     if let Some(value) = value {
         let mut projected = Residency::Absent;
-        let result = if cursor.result.is_null() { ptr::null_mut() } else { ptr::from_mut(&mut projected) };
-        let visit = SourceVisit { value: ptr::from_ref(&value).cast(), path: cursor.path, result };
-        found = unsafe { resolve_viable_source(cursor.resolution, visit, SOURCE_HOST) };
-        if let Some(result) = unsafe { cursor.result.as_mut() } {
+        let result = if target.is_null() { ptr::null_mut() } else { ptr::from_mut(&mut projected) };
+        found = unsafe {
+            resolve_residency_source(
+                context, ptr::from_ref(&value).cast(), path, result, 0,
+                compare_possible, source_choice, visit_residency_origins,
+                visit_next_origin, set_bound_unknown, bind_concrete_origin, resolve_output_origin,
+            )
+        };
+        if let Some(result) = unsafe { target.as_mut() } {
             result.join(&projected);
         }
     }
-    unsafe { &mut *cursor.resolution.cast::<SourceResolution<'_>>() }.active.remove(&key);
+    unsafe { &mut *context.cast::<SourceResolution<'_>>() }.active.remove(&key);
     found
 }
 
 fn present(value: &Residency, outputs: &Outputs) -> bool {
     let mut resolution = SourceResolution { outputs, active: BTreeSet::new() };
     let path = bounds::Clause::default();
-    let visit = SourceVisit::new(value, &path, ptr::null_mut());
     // The empty path is viable; borrowed nodes, branches and active outputs live for this call.
-    unsafe { resolve_viable_source(ptr::from_mut(&mut resolution).cast(), visit, SOURCE_HOST) != 0 }
+    unsafe {
+        resolve_residency_source(
+            ptr::from_mut(&mut resolution).cast(),
+            ptr::from_ref(value).cast(), ptr::from_ref(&path).cast(), ptr::null_mut(), 0,
+            compare_possible, source_choice, visit_residency_origins,
+            visit_next_origin, set_bound_unknown, bind_concrete_origin, resolve_output_origin,
+        ) != 0
+    }
 }
 
 fn evaluate(value: &Residency, outputs: &Outputs, path: &bounds::Clause) -> Residency {
     let mut resolution = SourceResolution { outputs, active: BTreeSet::new() };
     let mut result = Residency::Absent;
-    let visit = SourceVisit::new(value, path, &mut result);
-    unsafe { resolve_residency_source(ptr::from_mut(&mut resolution).cast(), visit, SOURCE_HOST); }
+    unsafe {
+        resolve_residency_source(
+            ptr::from_mut(&mut resolution).cast(),
+            ptr::from_ref(value).cast(), ptr::from_ref(path).cast(), &mut result, 1,
+            compare_possible, source_choice, visit_residency_origins,
+            visit_next_origin, set_bound_unknown, bind_concrete_origin, resolve_output_origin,
+        );
+    }
     result
 }
 
@@ -2309,77 +2002,26 @@ pub(super) fn output(
     });
 }
 
-#[derive(Default)]
-struct OutputSnapshot {
-    fields: Vec<Part>,
-    paths: OutputPaths,
-}
-
-#[repr(u32)]
-enum PathPart { Elements, Field }
-
-impl PathPart {
-    fn at(self, index: usize) -> Part {
-        match self {
-            Self::Elements => Part::Elements,
-            Self::Field => Part::Field(index),
-        }
-    }
-}
-
 #[repr(u32)]
 enum EmptyElements { Skip, Record }
 
-#[repr(C)]
-struct ResourcePathHost {
-    dataset: unsafe extern "C" fn(Context, Context),
-    maximum: unsafe extern "C" fn(Context) -> u32,
-    owned: unsafe extern "C" fn(Borrowed) -> AvailabilityNode,
-    field: unsafe extern "C" fn(Context, usize) -> Context,
-    edge: unsafe extern "C" fn(Context, PathPart, usize, Context),
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::walk_resource_paths"]
+    #[link_name = "bootstrap.residency_analysis::walk_resource_paths"]
     fn walk_resource_paths(
-        context: Context, value: Context, is_owned: u32, elements_offset: usize,
-        empty: EmptyElements, host: ResourcePathHost,
+        context: Context, value: Context, is_owned: u32,
+        residency_offset: usize, elements_offset: usize, part_stride: usize, part_payload_offset: usize,
+        empty: EmptyElements,
+        dataset: unsafe extern "C" fn(Context, Context, Borrowed, usize),
+        maximum: unsafe extern "C" fn(Context) -> u32,
+        owned: unsafe extern "C" fn(Borrowed) -> AvailabilityNode,
+        field: unsafe extern "C" fn(Context, usize) -> Context,
     );
 }
 
-const SNAPSHOT_PATH_HOST: ResourcePathHost = ResourcePathHost {
-    dataset: snapshot_dataset,
-    maximum: dataset_maximum,
-    owned: owned_availability,
-    field: snapshot_field,
-    edge: snapshot_edge,
-};
-
-unsafe extern "C" fn snapshot_dataset(context: Context, model: Context) {
-    let snapshot = unsafe { &mut *context.cast::<OutputSnapshot>() };
-    let data = unsafe { &*model.cast::<application::Data>() };
-    snapshot.paths.insert(snapshot.fields.clone(), data.residency.clone());
-}
-
-unsafe extern "C" fn snapshot_field(model: Context, index: usize) -> Context {
-    let value = unsafe { &*model.cast::<owned_values::OwnedValue>() };
-    value.payloads[index].as_deref().map_or(ptr::null_mut(), |value| ptr::from_ref(value).cast_mut().cast())
-}
-
-unsafe extern "C" fn snapshot_edge(context: Context, part: PathPart, index: usize, child: Context) {
-    let snapshot = unsafe { &mut *context.cast::<OutputSnapshot>() };
-    snapshot.fields.push(part.at(index));
-    if !child.is_null() {
-        unsafe {
-            walk_resource_paths(
-                ptr::from_mut(snapshot).cast(), child, 0,
-                std::mem::offset_of!(application::DataPayload, elements), EmptyElements::Record, SNAPSHOT_PATH_HOST,
-            );
-        }
-    } else {
-        snapshot.paths.insert(snapshot.fields.clone(), Residency::Absent);
-    }
-    snapshot.fields.pop();
+unsafe extern "C" fn snapshot_dataset(context: Context, residency: Context, parts: Borrowed, count: usize) {
+    let paths = unsafe { &mut *context.cast::<OutputPaths>() };
+    let fields = unsafe { std::slice::from_raw_parts(parts.cast::<Part>(), count) }.to_vec();
+    paths.insert(fields, unsafe { &*residency.cast::<Residency>() }.clone());
 }
 
 pub(super) fn output_paths(returned: Option<&Returned>, written: &[Option<Returned>])
@@ -2390,15 +2032,19 @@ pub(super) fn output_paths(returned: Option<&Returned>, written: &[Option<Return
         value.as_ref().map(|value| (OutputKind::Written(index), value))
     });
     returned.chain(written).filter_map(|(kind, value)| {
-        let mut snapshot = OutputSnapshot::default();
+        let mut paths = OutputPaths::new();
         // Snapshot addresses are borrowed. Only the snapshot host reads through them.
         unsafe {
             walk_resource_paths(
-                ptr::from_mut(&mut snapshot).cast(), ptr::from_ref(value).cast_mut().cast(), 0,
-                std::mem::offset_of!(application::DataPayload, elements), EmptyElements::Record, SNAPSHOT_PATH_HOST,
+                ptr::from_mut(&mut paths).cast(), ptr::from_ref(value).cast_mut().cast(), 0,
+                std::mem::offset_of!(application::DataPayload, residency),
+                std::mem::offset_of!(application::DataPayload, elements),
+                std::mem::size_of::<Part>(), std::mem::align_of::<Part>(),
+                EmptyElements::Record,
+                snapshot_dataset, dataset_maximum, owned_availability, availability_field,
             );
         }
-        (!snapshot.paths.is_empty()).then_some((kind, snapshot.paths))
+        (!paths.is_empty()).then_some((kind, paths))
     }).collect()
 }
 
@@ -2411,19 +2057,15 @@ struct AvailabilityNode {
     fields: usize,
 }
 
-#[repr(C)]
-struct OutputAvailabilityHost {
-    owned: unsafe extern "C" fn(Borrowed) -> AvailabilityNode,
-    present: unsafe extern "C" fn(Borrowed, Context) -> u32,
-    maximum: unsafe extern "C" fn(Context) -> u32,
-    field: unsafe extern "C" fn(Context, usize) -> Context,
-    discard: unsafe extern "C" fn(Context, usize),
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::resolve_output_availability"]
+    #[link_name = "bootstrap.residency_analysis::resolve_output_availability"]
     fn resolve_output_availability(
-        source: Borrowed, value: Context, elements_offset: usize, host: OutputAvailabilityHost,
+        source: Borrowed, value: Context, elements_offset: usize,
+        owned: unsafe extern "C" fn(Borrowed) -> AvailabilityNode,
+        present: unsafe extern "C" fn(Borrowed, Context) -> u32,
+        maximum: unsafe extern "C" fn(Context) -> u32,
+        field: unsafe extern "C" fn(Context, usize) -> Context,
+        discard: unsafe extern "C" fn(Context, usize),
     ) -> u32;
 }
 
@@ -2455,20 +2097,13 @@ unsafe extern "C" fn discard_field(model: Context, index: usize) {
     value.payloads[index] = None;
 }
 
-const OUTPUT_AVAILABILITY_HOST: OutputAvailabilityHost = OutputAvailabilityHost {
-    owned: owned_availability,
-    present: dataset_available,
-    maximum: dataset_maximum,
-    field: availability_field,
-    discard: discard_field,
-};
-
 pub(super) fn resolve_returned(value: &mut Option<Returned>, outputs: &Outputs) {
     let Some(model) = value.as_mut() else { return; };
     let available = unsafe {
         resolve_output_availability(
             ptr::from_ref(outputs).cast(), ptr::from_mut(model).cast(),
-            std::mem::offset_of!(application::DataPayload, elements), OUTPUT_AVAILABILITY_HOST,
+            std::mem::offset_of!(application::DataPayload, elements),
+            owned_availability, dataset_available, dataset_maximum, availability_field, discard_field,
         )
     };
     if available == 0 {

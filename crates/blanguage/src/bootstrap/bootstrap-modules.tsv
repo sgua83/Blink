@@ -235,7 +235,8 @@ c	s	contract_condition	bootstrap/contract_condition.b	scalar_values
 c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
 c	s	ownership_presence	bootstrap/ownership_presence.b	ownership_position;fact_key;clause_storage;proof_facts;ordered_tree	
 c	s	ownership_output	bootstrap/ownership_output.b	native_rows;ownership_position	
-c	s	ownership_path	bootstrap/ownership_path.b	native_rows;clause_storage;condition_order	
+c	s	ownership_path	bootstrap/ownership_path.b	native_rows	
+c	s	residency_analysis	bootstrap/residency_analysis.b	native_rows;clause_storage;condition_order	
 c	s	ownership_projection	bootstrap/ownership_projection.b	numeric_literal	
 c	s	ownership_storage	bootstrap/ownership_storage.b	native_rows	
 c	s	ownership_release	bootstrap/ownership_release.b		

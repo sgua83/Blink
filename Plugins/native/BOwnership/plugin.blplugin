@@ -58,6 +58,10 @@
           "object": "blink_compiler_ownership_path.obj"
         },
         {
+          "source": "bootstrap/residency_analysis.b",
+          "object": "blink_compiler_residency_analysis.obj"
+        },
+        {
           "source": "bootstrap/ownership_projection.b",
           "object": "blink_compiler_ownership_projection.obj"
         },
@@ -141,6 +145,12 @@
           "version": "1.0"
         }
       ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/residency_analysis.h",
+      "requires": []
     },
     {
       "kind": "b-header",
