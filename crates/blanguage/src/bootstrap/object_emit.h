@@ -11,58 +11,117 @@ struct NativeFunctionPlan {
 };
 extern "C" NativeFunctionPlan function_sections(usize text,u32 end,u32 unwind,address record) on cpu;
 
-enum HelperKind:u32 { Print=0; Thunk=1; };
-enum HelperTarget:u32 { Section=0; Import=1; };
-struct HelperInput {
-    HelperKind kind; u32 scalar; usize section; BindingKey symbol;BindingBytes prefix;BindingBytes runtime;
-};
-struct HelperStorage { address code;address unwind;address record; };
-struct HelperPatch {
-    usize offset;u32 relocation;HelperTarget target;u32 tail;usize section;
-    BindingBytes dll;BindingBytes name;
-};
-struct HelperHost {
-    cfn<HelperStorage,address,u32,u32> reserve;
-    cfn<void,address,HelperPatch> patch;
-};
-struct HelperShape {u32 code;u32 unwind;u32 local;NativeFunctionPlan sections;};
-
-struct NativeObjectBody { usize section; usize frame; u32 stack_bytes; u32 end; u32 ready; };
-struct NativeObjectAssembly { usize first_factory_frame; u32 stack_bytes; u32 ready; };
-struct NativeObjectBodyHost {
-    cfn<void,address,address,HelperShape> startup;
-    cfn<NativeObjectBody,address,u32> inspect;
-    cfn<void,address,u32,address,NativeFunctionPlan> emit;
-    cfn<void,address,usize,u16,usize> factory;
-};
-extern "C" NativeObjectAssembly assemble_native_object(address context, usize functions, usize factories,
-    u32 application, address helper_output, HelperHost helper, NativeObjectBodyHost host) on cpu
-    requires nonzero(helper.reserve) requires nonzero(helper.patch)
-    requires nonzero(host.startup) requires nonzero(host.inspect) requires nonzero(host.emit)
-    requires nonzero(host.factory);
-
 enum NativeTargetKind:u32 { Print=0; External=1; Function=2; };
-enum NativeTargetBinding:u32 { Missing=0; Local=1; Import=2; };
-struct NativeObjectPlace { usize section; NativeTargetBinding binding; };
-struct NativeObjectImage { usize section; usize fields; usize frame; usize calls; address code; };
-struct NativeObjectCall { usize offset; bool direct; };
-struct NativeObjectField { usize offset; address target; BindingKey key; NativeTargetKind kind; };
-struct NativeObjectFixupHost {
-    cfn<NativeObjectImage,address,usize> image;
-    cfn<NativeObjectField,address,usize,usize> field;
-    cfn<NativeObjectCall,address,usize,usize> call_site;
-    cfn<void,address,usize,usize,bool> record_call;
-    HelperHost helper;
-    cfn<void,address,address,address,HelperShape> publish;
-    cfn<NativeObjectPlace,address,address> function;
-    cfn<void,address,usize,usize,u16,usize> section;
-    cfn<void,address,usize,usize,u16,address> symbol;
+struct EmittedInputRelocation {
+    usize offset;
+    NativeTargetKind kind;
+    u32 scalar;
+    BindingBytes first;
+    BindingBytes second;
 };
-extern "C" address bind_native_object_fixups(address context, usize images, usize section, address helper_output,
-    BindingBytes prefix, BindingBytes runtime,
-    NativeObjectFixupHost host) on cpu
-    requires nonzero(host.image) requires nonzero(host.field)
-    requires nonzero(host.call_site) requires nonzero(host.record_call)
-    requires nonzero(host.helper.reserve) requires nonzero(host.helper.patch)
-    requires nonzero(host.publish) requires nonzero(host.function)
-    requires nonzero(host.section) requires nonzero(host.symbol);
+struct EmittedInputCall {
+    usize offset;
+    u32 direct;
+    u32 reserved;
+};
+struct EmittedFunctionInput {
+    BindingBytes name;
+    address code;
+    u64 function_end;
+    u32 stack_bytes;
+    u32 entry;
+    usize reloc_start;
+    usize reloc_count;
+    usize call_start;
+    usize call_count;
+};
+struct EmitObjectInput {
+    address functions;
+    usize function_count;
+    usize factory_count;
+    u32 application;
+    u32 reserved;
+    address relocations;
+    address calls;
+    address imports;
+    usize import_count;
+    BindingBytes prefix;
+    BindingBytes runtime;
+};
+
+enum EmitObjectStatus:u32 { Ready=0; FunctionEndOverflow=1; MissingFunction=2; };
+enum EmittedSectionKind:u32 {
+    InputText=0;
+    InputXdata=1;
+    GeneratedText=2;
+    GeneratedPdata=3;
+    GeneratedXdata=4;
+};
+enum EmittedRelocTarget:u32 { Section=0; Symbol=1; Import=2; };
+struct EmittedRelocation {
+    usize section;
+    usize offset;
+    u16 kind;
+    u16 reserved;
+    EmittedRelocTarget target;
+    usize target_section;
+    BindingBytes dll;
+    BindingBytes name;
+};
+struct EmittedSection {
+    EmittedSectionKind kind;
+    u32 flags;
+    usize source_index;
+    address bytes;
+    usize length;
+    usize pdata;
+    usize xdata;
+    u32 has_associated;
+    u32 layout_kind;
+    u32 layout_scalar;
+    u32 reserved;
+};
+enum EmittedFrameKind:u32 { Startup=0; Entry=1; Defined=2; PrintHelper=3; ThunkHelper=4; };
+struct EmittedFrame {
+    EmittedFrameKind kind;
+    u32 local;
+    usize section;
+    usize source_index;
+    usize call_start;
+    usize call_count;
+};
+struct EmittedCall {
+    usize relocation;
+    u32 kind;
+    u32 reserved;
+};
+struct EmittedFactory {
+    usize offset;
+    u16 kind;
+    u16 reserved;
+    u32 pad;
+    usize section;
+};
+struct EmittedObject {
+    EmitObjectStatus status;
+    u32 stack_bytes;
+    usize first_factory_frame;
+    usize main_section;
+    u32 has_main;
+    u32 reserved;
+    BindingBytes missing_function;
+    address sections;
+    usize section_count;
+    address relocations;
+    usize relocation_count;
+    address frames;
+    usize frame_count;
+    address calls;
+    usize call_count;
+    address factories;
+    usize factory_count;
+    address owner;
+};
+
+extern "C" EmittedObject emit_native_object(EmitObjectInput input) on cpu;
+extern "C" void release_emitted_object(address owner) on cpu;
