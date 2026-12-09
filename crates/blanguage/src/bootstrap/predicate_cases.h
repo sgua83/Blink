@@ -33,40 +33,26 @@ extern "C" ComparisonCases compare_index_equal(address left,address right) on cp
 struct IndexConditionInput { address operand; address domains; RangeRecords ranges; u32 nonzero; };
 extern "C" ComparisonCases compare_index_below(IndexConditionInput left,IndexConditionInput right,u32 original_strict) on cpu;
 
-struct IndexBelowHost {cfn<IndexFields,address> next;cfn<void,address,IndexOutput,IndexFields> emit;};
-struct LengthRelationHost {
- cfn<IndexFields,address,u32> next;
- cfn<u32,address,u32,address> ensures memory(read) origin;
- cfn<u32,address,IndexFields> ensures memory(read) resource;
- cfn<u32,address,IndexOutput,IndexFields,u32,u32> ensures memory(read) range;
- cfn<u32,address,address,address> ensures memory(read) sum;
-};
-extern "C" u32 proof_length_relation(address context,u32 strict,LengthRelationHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.origin) requires nonzero(host.resource)
- requires nonzero(host.range) requires nonzero(host.sum);
+extern "C" u32 proof_length_relation(IdentityRecords index_origins,address index_domains,
+    IdentityRecords length_origins,address length_domains,u32 strict) on cpu;
 
 
 struct IndexConstant {u32 present;u64 bits;};
 struct ArithmeticIndexHost {
- cfn<void,address,u32> select;
- cfn<IndexFields,address> next;
- cfn<void,address,IndexOutput,IndexFields> emit;
  cfn<u32,address> ensures memory(read) same;
  cfn<BitRange,address,u32> ensures memory(read) bounds;
  cfn<IndexConstant,address,u32> ensures memory(read) constant;
  cfn<u32,address,u32> ensures memory(read) nonzero;
  cfn<u32,address> ensures memory(read) shift_zero;
  cfn<address,address,u32> identity;
- cfn<u32,address,u32,address> ensures memory(read) room;
- cfn<void,address,u32> scratch;
- cfn<u32,address,IndexOutput,IndexFields> ensures memory(read) contains;
 };
 struct ComparisonDomain {u32 present;u32 common;address original;};
 
-extern "C" void index_domains_below(address context,u32 strict,IndexBelowHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.emit);
-extern "C" void arithmetic_index_domains(address context,u32 operation,ArithmeticIndexHost host) on cpu
- requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.emit) requires nonzero(host.same) requires nonzero(host.bounds) requires nonzero(host.constant) requires nonzero(host.nonzero) requires nonzero(host.shift_zero) requires nonzero(host.identity) requires nonzero(host.room) requires nonzero(host.scratch) requires nonzero(host.contains);
+extern "C" void index_domains_below(address domains,address output,u32 strict) on cpu;
+extern "C" void arithmetic_index_domains(address left_domains,address right_domains,address output,
+    u32 operation,address context,ArithmeticIndexHost host) on cpu
+ requires nonzero(host.same) requires nonzero(host.bounds) requires nonzero(host.constant)
+ requires nonzero(host.nonzero) requires nonzero(host.shift_zero) requires nonzero(host.identity);
 
 // The original fact and input proofs stay borrowed for this synchronous call.
 struct CallFactInput {address original;address identity;u32 nonzero;};

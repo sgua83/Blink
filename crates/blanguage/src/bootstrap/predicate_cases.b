@@ -13,112 +13,205 @@ import bootstrap.value_conditions;
 import codec.builtin_type;
 import codec.scalar_ranges;
 
-struct IndexProjection {u32 present;IndexOutput output;IndexFields fields;};
-IndexProjection index_projection(IndexFields input,u32 strict) on cpu {
- IndexFields fields=input;
- if(input.kind==1||input.kind==2||input.kind==3||input.kind==4||input.kind==10){return IndexProjection(1,IndexOutput::Original,fields);}
- if(input.kind>=5&&input.kind<=8){
-  if(strict==0){return IndexProjection(0,IndexOutput::Original,fields);}
-  if(input.kind==5){return IndexProjection(1,IndexOutput::Data,fields);}
-  if(input.kind==6){return IndexProjection(1,IndexOutput::Tile,fields);}
-  if(input.kind==7){return IndexProjection(1,IndexOutput::View,fields);}
-  return IndexProjection(1,IndexOutput::ApplicationData,fields);
+address physical_key(address value) on cpu { return unsafe_address(address_bits(value)); }
+void write_domain_identity(address out,DomainKind kind,address id) on cpu {
+ unsafe_position<DomainKind>(out)=kind;
+ unsafe_position<IdentityKey>(domain_field(out,8u64))=unsafe_position<IdentityKey>(id);
+}
+void write_domain_pair(address out,DomainKind kind,address first,address second,u32 distance) on cpu {
+ unsafe_position<DomainKind>(out)=kind;
+ unsafe_position<IdentityKey>(domain_field(out,8u64))=unsafe_position<IdentityKey>(first);
+ unsafe_position<IdentityKey>(domain_field(out,40u64))=unsafe_position<IdentityKey>(second);
+ if(kind==DomainKind::Shifted){unsafe_position<u32>(domain_field(out,72u64))=distance;}
+}
+bool project_domain_key(address domain,u32 strict,address out) on cpu {
+ DomainKind kind=unsafe_position<DomainKind>(domain);
+ if(kind==DomainKind::Data||kind==DomainKind::Tile||kind==DomainKind::View
+  ||kind==DomainKind::ApplicationData||kind==DomainKind::Room){
+  unsafe_position<IndexDomainKey>(out)=unsafe_position<IndexDomainKey>(domain);
+  return true;
  }
- if(input.kind==9||input.kind==11){
-  fields.distance+=u64(strict);
-  if(fields.distance<=4294967295u64){return IndexProjection(1,input.kind==9 ? IndexOutput::Upper : IndexOutput::Shifted,fields);}
+ if(kind==DomainKind::DataLength||kind==DomainKind::TileLength
+  ||kind==DomainKind::ViewLength||kind==DomainKind::ApplicationLength){
+  if(strict==0){return false;}
+  unsafe_position<IndexDomainKey>(out)=unsafe_position<IndexDomainKey>(domain);
+  if(kind==DomainKind::DataLength){unsafe_position<DomainKind>(out)=DomainKind::Data;}
+  else if(kind==DomainKind::TileLength){unsafe_position<DomainKind>(out)=DomainKind::Tile;}
+  else if(kind==DomainKind::ViewLength){unsafe_position<DomainKind>(out)=DomainKind::View;}
+  else{unsafe_position<DomainKind>(out)=DomainKind::ApplicationData;}
+  return true;
  }
- return IndexProjection(0,IndexOutput::Original,fields);
+ if(kind==DomainKind::Upper||kind==DomainKind::Shifted){
+  u64 offset=kind==DomainKind::Upper ? 40u64 : 72u64;
+  u64 distance=u64(unsafe_position<u32>(domain_field(domain,offset)))+u64(strict);
+  if(distance<=4294967295u64){
+   unsafe_position<IndexDomainKey>(out)=unsafe_position<IndexDomainKey>(domain);
+   unsafe_position<u32>(domain_field(out,offset))=u32(distance);
+   return true;
+  }
+ }
+ return false;
 }
-extern "C" void index_domains_below(address context,u32 strict,IndexBelowHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.emit) {
- while(true){IndexFields fields=host.next(context);if(fields.present==0){break;}
-  IndexProjection projected=index_projection(fields,strict);if(projected.present!=0){host.emit(context,projected.output,projected.fields);}
+extern "C" void index_domains_below(address domains,address output,u32 strict) on cpu {
+ if(domains==address()){return;}
+ FactCursor cursor=domain_tree_cursor(domains);
+ IndexDomainKey key;
+ address out=physical_key(address_of(key));
+ while(true){
+  address domain=domain_tree_next(domains,address_of(cursor),0);
+  if(domain==address()){return;}
+  if(project_domain_key(domain,strict,out)){
+   domain_tree_insert(output,out);
+  }
  }
 }
-void arithmetic_index_project(address context,u32 side,u32 strict,
- cfn<void,address,u32> select,cfn<IndexFields,address> next,cfn<void,address,IndexOutput,IndexFields> emit) on cpu
- requires nonzero(select) requires nonzero(next) requires nonzero(emit) {
- select(context,side);index_domains_below(context,strict,IndexBelowHost(next,emit));
+void copy_domains(address source,address output) on cpu {
+ if(source==address()){return;}
+ FactCursor cursor=domain_tree_cursor(source);
+ while(true){
+  address domain=domain_tree_next(source,address_of(cursor),0);
+  if(domain==address()){return;}
+  domain_tree_insert(output,domain);
+ }
 }
-void arithmetic_index_copy(address context,u32 side,
- cfn<void,address,u32> select,cfn<IndexFields,address> next,cfn<void,address,IndexOutput,IndexFields> emit) on cpu
- requires nonzero(select) requires nonzero(next) requires nonzero(emit) {
- select(context,side);while(true){IndexFields fields=next(context);if(fields.present==0){break;}emit(context,IndexOutput::Original,fields);}
-}
-extern "C" void arithmetic_index_domains(address context,u32 operation,ArithmeticIndexHost host) on cpu
- requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.emit) requires nonzero(host.same) requires nonzero(host.bounds) requires nonzero(host.constant) requires nonzero(host.nonzero) requires nonzero(host.shift_zero) requires nonzero(host.identity) requires nonzero(host.room) requires nonzero(host.scratch) requires nonzero(host.contains) {
- if(operation==10||operation==11){
-  if(operation==11){host.scratch(context,1);}
-  arithmetic_index_project(context,0,0,host.select,host.next,host.emit);
-  if(operation==10){arithmetic_index_project(context,1,0,host.select,host.next,host.emit);}
-  else{
-   host.scratch(context,0);host.select(context,1);
-   while(true){IndexFields fields=host.next(context);if(fields.present==0){break;}IndexProjection p=index_projection(fields,0);
-    if(p.present!=0&&host.contains(context,p.output,p.fields)!=0){host.emit(context,p.output,p.fields);}
+void arithmetic_max_domains(address left_domains,address right_domains,address output) on cpu {
+ OrderedTree scratch=OrderedTree(address(),0u64,0u64,0u64);
+ index_domains_below(left_domains,address_of(scratch),0);
+ if(right_domains!=address()){
+  IndexDomainKey key;
+  address slot=physical_key(address_of(key));
+  FactCursor cursor=domain_tree_cursor(right_domains);
+  while(true){
+   address domain=domain_tree_next(right_domains,address_of(cursor),0);
+   if(domain==address()){break;}
+   if(project_domain_key(domain,0,slot)
+    &&domain_tree_contains(address_of(scratch),slot)!=0){
+    domain_tree_insert(output,slot);
    }
-  }return;
+  }
  }
+ fact_tree_clear(address_of(scratch));
+}
+void arithmetic_shift_upper(address source,address output,u64 amount,bool add) on cpu {
+ if(source==address()){return;}
+ IndexDomainKey key;
+ address slot=physical_key(address_of(key));
+ FactCursor cursor=domain_tree_cursor(source);
+ while(true){
+  address domain=domain_tree_next(source,address_of(cursor),0);
+  if(domain==address()){break;}
+  DomainKind kind=unsafe_position<DomainKind>(domain);
+  if(kind==DomainKind::Upper||kind==DomainKind::Shifted){
+   u64 offset=kind==DomainKind::Upper ? 40u64 : 72u64;
+   u64 current=u64(unsafe_position<u32>(domain_field(domain,offset)));
+   if(add){
+    u64 distance=current+amount;
+    if(distance<=4294967295u64){
+     unsafe_position<IndexDomainKey>(slot)=unsafe_position<IndexDomainKey>(domain);
+     unsafe_position<u32>(domain_field(slot,offset))=u32(distance);
+     domain_tree_insert(output,slot);
+    }
+   }else if(current>=amount){
+    unsafe_position<IndexDomainKey>(slot)=unsafe_position<IndexDomainKey>(domain);
+    unsafe_position<u32>(domain_field(slot,offset))=u32(current-amount);
+    domain_tree_insert(output,slot);
+   }
+  }
+ }
+}
+void arithmetic_add_shifted(address other,address base,address output) on cpu {
+ if(other==address()){return;}
+ IndexDomainKey key;
+ address slot=physical_key(address_of(key));
+ FactCursor cursor=domain_tree_cursor(other);
+ while(true){
+  address domain=domain_tree_next(other,address_of(cursor),0);
+  if(domain==address()){break;}
+  if(unsafe_position<DomainKind>(domain)==DomainKind::Upper){
+   write_domain_pair(slot,DomainKind::Shifted,base,domain_field(domain,8u64),
+    unsafe_position<u32>(domain_field(domain,40u64)));
+   domain_tree_insert(output,slot);
+  }
+ }
+}
+void arithmetic_add_offsets(address source,address base,address output,u64 amount) on cpu {
+ IndexDomainKey key;
+ address slot=physical_key(address_of(key));
+ write_domain_bound(slot,DomainKind::Offset,base,u32(amount));
+ domain_tree_insert(output,slot);
+ if(source==address()){return;}
+ FactCursor cursor=domain_tree_cursor(source);
+ while(true){
+  address domain=domain_tree_next(source,address_of(cursor),0);
+  if(domain==address()){break;}
+  if(unsafe_position<DomainKind>(domain)==DomainKind::Offset){
+   u64 distance=u64(unsafe_position<u32>(domain_field(domain,40u64)))+amount;
+   if(distance<=4294967295u64){
+    unsafe_position<IndexDomainKey>(slot)=unsafe_position<IndexDomainKey>(domain);
+    unsafe_position<u32>(domain_field(slot,40u64))=u32(distance);
+    domain_tree_insert(output,slot);
+   }
+  }
+ }
+}
+bool domains_have_room(address domains,address id) on cpu {
+ if(domains==address()){return false;}
+ IndexDomainKey key;
+ address slot=physical_key(address_of(key));
+ write_domain_identity(slot,DomainKind::Room,id);
+ return domain_tree_contains(domains,slot)!=0;
+}
+extern "C" void arithmetic_index_domains(address left_domains,address right_domains,address output,
+ u32 operation,address context,ArithmeticIndexHost host) on cpu
+ requires nonzero(host.same) requires nonzero(host.bounds) requires nonzero(host.constant)
+ requires nonzero(host.nonzero) requires nonzero(host.shift_zero) requires nonzero(host.identity) {
+ if(operation==10){index_domains_below(left_domains,output,0);index_domains_below(right_domains,output,0);return;}
+ if(operation==11){arithmetic_max_domains(left_domains,right_domains,output);return;}
  if((operation==5||operation==6)&&host.same(context)!=0){
-  arithmetic_index_copy(context,0,host.select,host.next,host.emit);arithmetic_index_copy(context,1,host.select,host.next,host.emit);return;
+  copy_domains(left_domains,output);copy_domains(right_domains,output);return;
  }
- if(operation==5){
-  arithmetic_index_project(context,0,0,host.select,host.next,host.emit);arithmetic_index_project(context,1,0,host.select,host.next,host.emit);return;
- }
+ if(operation==5){index_domains_below(left_domains,output,0);index_domains_below(right_domains,output,0);return;}
  if(operation==4||operation==3){
   BitRange right=host.bounds(context,1);if(right.lower==0u64){return;}
   u32 strict=operation==3&&host.nonzero(context,0)!=0&&right.lower>1u64 ? 1 : 0;
-  arithmetic_index_project(context,0,strict,host.select,host.next,host.emit);
-  if(operation==4){arithmetic_index_project(context,1,1,host.select,host.next,host.emit);}return;
+  index_domains_below(left_domains,output,strict);
+  if(operation==4){index_domains_below(right_domains,output,1);}return;
  }
  if(operation==9){
   u32 strict=host.nonzero(context,0)!=0&&host.shift_zero(context)==0 ? 1 : 0;
-  arithmetic_index_project(context,0,strict,host.select,host.next,host.emit);return;
+  index_domains_below(left_domains,output,strict);return;
  }
  if(operation!=0&&operation!=1){return;}
  BitRange left=host.bounds(context,0);BitRange right=host.bounds(context,1);IndexConstant second=host.constant(context,1);
  if(operation==1){
-  if(second.present!=0&&left.lower>=second.bits){arithmetic_index_project(context,0,second.bits!=0u64 ? 1 : 0,host.select,host.next,host.emit);}
+  if(second.present!=0&&left.lower>=second.bits){index_domains_below(left_domains,output,second.bits!=0u64 ? 1 : 0);}
   if(left.lower<right.upper){return;}
   address a=host.identity(context,0);address b=host.identity(context,1);
-  host.emit(context,IndexOutput::Upper,IndexFields(1,0,address(),address(),a,address(),u64(u32(right.lower))));
+  IndexDomainKey key;
+  address slot=physical_key(address_of(key));
+  write_domain_bound(slot,DomainKind::Upper,a,u32(right.lower));
+  domain_tree_insert(output,slot);
   IndexConstant first=host.constant(context,0);
-  if(first.present!=0&&first.bits==4294967295u64){host.emit(context,IndexOutput::Room,IndexFields(1,0,address(),address(),b,address(),0u64));}
-  if(second.present!=0){
-   u64 amount=u64(u32(second.bits));host.select(context,0);
-   while(true){IndexFields input=host.next(context);if(input.present==0){break;}
-    if(input.kind==9||input.kind==11){IndexFields fields=input;fields.distance+=amount;
-     if(fields.distance<=4294967295u64){host.emit(context,input.kind==9 ? IndexOutput::Upper : IndexOutput::Shifted,fields);}
-    }
-   }
-  }return;
+  if(first.present!=0&&first.bits==4294967295u64){
+   write_domain_identity(slot,DomainKind::Room,b);
+   domain_tree_insert(output,slot);
+  }
+  if(second.present!=0){arithmetic_shift_upper(left_domains,output,u64(u32(second.bits)),true);}
+  return;
  }
  address a=host.identity(context,0);address b=host.identity(context,1);IndexConstant first=host.constant(context,0);
- u32 side=0;
- while(side<2){address base=side==0 ? a : b;host.select(context,1-side);
-  while(true){IndexFields input=host.next(context);if(input.present==0){break;}
-   if(input.kind==9){IndexFields fields=input;fields.second=input.first;fields.first=base;host.emit(context,IndexOutput::Shifted,fields);}
-  }side+=1;
+ arithmetic_add_shifted(right_domains,a,output);
+ arithmetic_add_shifted(left_domains,b,output);
+ if(left.upper+right.upper<=4294967295u64||domains_have_room(left_domains,b)||domains_have_room(right_domains,a)){
+  IndexDomainKey sum_key;
+  address sum_slot=physical_key(address_of(sum_key));
+  write_domain_pair(sum_slot,DomainKind::Sum,a,b,0);
+  domain_tree_insert(output,sum_slot);
+  if(second.present!=0&&u64(u32(second.bits))!=0u64){arithmetic_add_offsets(left_domains,a,output,u64(u32(second.bits)));}
+  if(first.present!=0&&u64(u32(first.bits))!=0u64){arithmetic_add_offsets(right_domains,b,output,u64(u32(first.bits)));}
  }
- if(left.upper+right.upper<=4294967295u64||host.room(context,0,b)!=0||host.room(context,1,a)!=0){
-  host.emit(context,IndexOutput::Sum,IndexFields(1,0,address(),address(),a,b,0u64));side=0;
-  while(side<2){IndexConstant constant=side==0 ? second : first;address base=side==0 ? a : b;
-   if(constant.present!=0){u64 amount=u64(u32(constant.bits));if(amount!=0u64){
-    host.emit(context,IndexOutput::Offset,IndexFields(1,0,address(),address(),base,address(),amount));host.select(context,side);
-    while(true){IndexFields input=host.next(context);if(input.present==0){break;}
-     if(input.kind==12){IndexFields fields=input;fields.distance+=amount;if(fields.distance<=4294967295u64){host.emit(context,IndexOutput::Offset,fields);}}
-    }
-   }}side+=1;
-  }
- }
- side=0;
- while(side<2){IndexConstant constant=side==0 ? second : first;
-  if(constant.present!=0){u64 amount=u64(u32(constant.bits));host.select(context,side);
-   while(true){IndexFields input=host.next(context);if(input.present==0){break;}
-    if((input.kind==9||input.kind==11)&&input.distance>=amount){IndexFields fields=input;fields.distance-=amount;host.emit(context,input.kind==9 ? IndexOutput::Upper : IndexOutput::Shifted,fields);}
-   }
-  }side+=1;
- }
+ if(second.present!=0){arithmetic_shift_upper(left_domains,output,u64(u32(second.bits)),false);}
+ if(first.present!=0){arithmetic_shift_upper(right_domains,output,u64(u32(first.bits)),false);}
 }
 
 void insert_comparison_fact(address facts,FactView value) on cpu {
@@ -143,44 +236,17 @@ void comparison_domains(address facts,ComparisonSource target,address domains,bo
     }
 }
 
-IndexFields comparison_domain_fields(address domain) on cpu {
-    DomainKind kind=unsafe_position<DomainKind>(domain);
-    IndexFields fields=IndexFields(1,0,domain,address(),address(),address(),0u64);
-    if(kind==DomainKind::Data){fields.kind=1;}
-    else if(kind==DomainKind::Tile){fields.kind=2;}
-    else if(kind==DomainKind::View){fields.kind=3;}
-    else if(kind==DomainKind::ApplicationData){fields.kind=4;}
-    else if(kind==DomainKind::DataLength){fields.kind=5;}
-    else if(kind==DomainKind::TileLength){fields.kind=6;}
-    else if(kind==DomainKind::ViewLength){fields.kind=7;}
-    else if(kind==DomainKind::ApplicationLength){fields.kind=8;}
-    else if(kind==DomainKind::Upper){fields.kind=9;fields.distance=u64(unsafe_position<u32>(domain_field(domain,40u64)));}
-    else if(kind==DomainKind::Room){fields.kind=10;}
-    else if(kind==DomainKind::Shifted){fields.kind=11;fields.distance=u64(unsafe_position<u32>(domain_field(domain,72u64)));}
-    return fields;
-}
-
 void comparison_project_domains(address facts,ComparisonSource target,address domains,u32 strict) on cpu {
     if(domains==address()){return;}
     FactCursor cursor=domain_tree_cursor(domains);
+    IndexDomainKey key;
+    address out=physical_key(address_of(key));
     while(true){
         address domain=domain_tree_next(domains,address_of(cursor),0);
         if(domain==address()){return;}
-        IndexProjection projected=index_projection(comparison_domain_fields(domain),strict);
-        if(projected.present==0){continue;}
-        if(projected.output==IndexOutput::Original){
-            insert_comparison_domain(facts,target.identity,domain);
-            continue;
+        if(project_domain_key(domain,strict,out)){
+            insert_comparison_domain(facts,target.identity,out);
         }
-        IndexDomainKey key=unsafe_position<IndexDomainKey>(domain);
-        address output=unsafe_address(address_bits(address_of(key)));
-        if(projected.output==IndexOutput::Data){unsafe_position<DomainKind>(output)=DomainKind::Data;}
-        else if(projected.output==IndexOutput::Tile){unsafe_position<DomainKind>(output)=DomainKind::Tile;}
-        else if(projected.output==IndexOutput::View){unsafe_position<DomainKind>(output)=DomainKind::View;}
-        else if(projected.output==IndexOutput::ApplicationData){unsafe_position<DomainKind>(output)=DomainKind::ApplicationData;}
-        else if(projected.output==IndexOutput::Upper){unsafe_position<u32>(domain_field(output,40u64))=u32(projected.fields.distance);}
-        else if(projected.output==IndexOutput::Shifted){unsafe_position<u32>(domain_field(output,72u64))=u32(projected.fields.distance);}
-        insert_comparison_domain(facts,target.identity,output);
     }
 }
 
@@ -879,30 +945,83 @@ extern "C" void call_fact(address context,FactView fact,FactProjectionHost host)
  }
 }
 
-extern "C" u32 proof_length_relation(address context,u32 strict,LengthRelationHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.origin) requires nonzero(host.resource)
- requires nonzero(host.range) requires nonzero(host.sum) {
+bool origins_contain(IdentityRecords origins,address target) on cpu {
+ u64 i=0u64;
+ while(i<u64(origins.count)){
+  address item=unsafe_address(address_bits(origins.records)+i*size_of<IdentityKey>());
+  if(order_identity(item,target)==0){return true;}
+  i+=1u64;
+ }
+ return false;
+}
+
+u32 length_relation_index(address index_domains,IdentityRecords length_origins,address length_domains,u64 margin) on cpu {
+ if(index_domains==address()){return 0;}
+ IndexDomainKey sum_key;
+ address sum_slot=physical_key(address_of(sum_key));
+ FactCursor cursor=domain_tree_cursor(index_domains);
+ while(true){
+  address domain=domain_tree_next(index_domains,address_of(cursor),0);
+  if(domain==address()){return 0;}
+  DomainKind kind=unsafe_position<DomainKind>(domain);
+  if(kind==DomainKind::Data){
+   IdentityKey id=IdentityKey(IdentityKind::DataLength,0,unsafe_position<u64>(domain_field(domain,8u64)),0u64,0u64);
+   if(origins_contain(length_origins,physical_key(address_of(id)))){return 1;}
+  }else if(kind==DomainKind::Tile){
+   IdentityKey id=IdentityKey(IdentityKind::TileLength,0,0u64,0u64,0u64);
+   if(origins_contain(length_origins,physical_key(address_of(id)))){return 1;}
+  }else if(kind==DomainKind::View){
+   if(origins_contain(length_origins,domain_field(domain,72u64))){return 1;}
+  }else if(kind==DomainKind::Upper){
+   if(u64(unsafe_position<u32>(domain_field(domain,40u64)))>=margin
+    &&origins_contain(length_origins,domain_field(domain,8u64))){return 1;}
+  }else if(kind==DomainKind::Shifted){
+   if(u64(unsafe_position<u32>(domain_field(domain,72u64)))>=margin&&length_domains!=address()){
+    write_domain_pair(sum_slot,DomainKind::Sum,domain_field(domain,8u64),domain_field(domain,40u64),0);
+    if(domain_tree_contains(length_domains,sum_slot)!=0){return 1;}
+    write_domain_pair(sum_slot,DomainKind::Sum,domain_field(domain,40u64),domain_field(domain,8u64),0);
+    if(domain_tree_contains(length_domains,sum_slot)!=0){return 1;}
+   }
+  }
+ }
+}
+
+u32 length_relation_length(IdentityRecords index_origins,address index_domains,address length_domains,u64 margin) on cpu {
+ if(length_domains==address()){return 0;}
+ IndexDomainKey lo_key;
+ IndexDomainKey hi_key;
+ address lo=physical_key(address_of(lo_key));
+ address hi=physical_key(address_of(hi_key));
+ FactCursor cursor=domain_tree_cursor(length_domains);
+ while(true){
+  address domain=domain_tree_next(length_domains,address_of(cursor),0);
+  if(domain==address()){return 0;}
+  if(unsafe_position<DomainKind>(domain)==DomainKind::Offset){
+   u64 dist=u64(unsafe_position<u32>(domain_field(domain,40u64)));
+   address base=domain_field(domain,8u64);
+   if(dist>=margin){
+    if(origins_contain(index_origins,base)){return 1;}
+    if(index_domains!=address()){
+     write_domain_bound(lo,DomainKind::Offset,base,0);
+     write_domain_bound(hi,DomainKind::Offset,base,u32(dist-margin));
+     if(domain_tree_contains_range(index_domains,lo,hi)!=0){return 1;}
+    }
+   }
+   if(index_domains!=address()){
+    u32 minimum=dist>=margin ? 0 : 1;
+    write_domain_bound(lo,DomainKind::Upper,base,minimum);
+    write_domain_bound(hi,DomainKind::Upper,base,4294967295);
+    if(domain_tree_contains_range(index_domains,lo,hi)!=0){return 1;}
+   }
+  }
+ }
+}
+
+extern "C" u32 proof_length_relation(IdentityRecords index_origins,address index_domains,
+ IdentityRecords length_origins,address length_domains,u32 strict) on cpu {
  u64 margin=u64(strict);
- IndexFields index=host.next(context,0);
- while(index.present!=0) {
-  if((index.kind==1||index.kind==2||index.kind==3)&&host.resource(context,index)!=0){return 1;}
-  if(index.distance>=margin) {
-   if(index.kind==9&&host.origin(context,1,index.first)!=0){return 1;}
-   if(index.kind==11&&(host.sum(context,index.first,index.second)!=0||host.sum(context,index.second,index.first)!=0)){return 1;}
-  }
-  index=host.next(context,0);
- }
- IndexFields length=host.next(context,1);
- while(length.present!=0) {
-  if(length.kind==12) {
-   if(length.distance>=margin&&(host.origin(context,0,length.first)!=0
-    ||host.range(context,IndexOutput::Offset,length,0,u32(length.distance-margin))!=0)){return 1;}
-   u32 minimum=length.distance>=margin?0:1;
-   if(host.range(context,IndexOutput::Upper,length,minimum,4294967295)!=0){return 1;}
-  }
-  length=host.next(context,1);
- }
- return 0;
+ if(length_relation_index(index_domains,length_origins,length_domains,margin)!=0){return 1;}
+ return length_relation_length(index_origins,index_domains,length_domains,margin);
 }
 
 
