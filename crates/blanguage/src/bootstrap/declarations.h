@@ -21,3 +21,6 @@ extern "C" Resolution resolve(address catalog, NameBytes name, NameBytes module,
 
 extern "C" Resolution resolve_imports(address catalog,NameBytes name,NameBytes module,NameRows imports,
     cfn<u32,address> visible) on cpu requires nonzero(visible);
+
+enum ContractDelivery:u32 { Ready=0; Encode=1; Superseded=2; };
+extern "C" ContractDelivery contract_delivery(address catalog, NameBytes name, u32 compiled, u32 has_model) on cpu;

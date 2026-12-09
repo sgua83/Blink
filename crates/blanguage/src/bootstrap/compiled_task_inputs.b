@@ -142,3 +142,11 @@ extern "C" void clear_task_snapshots(address snapshots,cfn<void,address> drop_ty
     }
     fact_tree_clear(snapshots);
 }
+
+extern "C" usize worker_parameter_start(u32 frame, NameBytes first) on cpu {
+    array<u8,13> marker = "__blink_frame";
+    if (frame == 0 && compare_name(first, NameBytes(address_of(marker), size_of<array<u8,13>>())) == 0) {
+        return 1u64;
+    }
+    return 0u64;
+}

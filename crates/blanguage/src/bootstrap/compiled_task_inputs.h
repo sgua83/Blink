@@ -26,3 +26,5 @@ extern "C" FactCursor task_snapshot_cursor(address snapshots) on cpu;
 extern "C" address next_task_snapshot(address snapshots,address cursor) on cpu;
 
 address task_snapshot_word(address row,usize index) on cpu;
+
+extern "C" usize worker_parameter_start(u32 frame, NameBytes first) on cpu;

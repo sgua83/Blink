@@ -864,8 +864,139 @@ pub(crate) mod external {
         }
     }
 }
-#[path = "check/native_function/contract.rs"]
-mod compiled_contract;
+mod compiled_contract {
+    use super::{address, application, bounds, returns::Returned, view, view_contracts};
+    use crate::{
+        frontend::declarations::Directory,
+        ir::{CallParameter, CallParameterKind, Ty},
+        module::{ContractDefinitions, ContractSlot, ModuleContract, ModuleInterface},
+        names::Bytes,
+    };
+    use std::{cell::UnsafeCell, collections::BTreeMap, sync::{Arc, OnceLock}};
+
+    pub(super) mod domain {
+        pub(crate) use crate::codec::contracts::domain::Output;
+        pub(crate) type Interface = crate::codec::contracts::domain::Interface<super::bounds::Proof>;
+    }
+
+    pub(crate) type Contract = crate::codec::contracts::function::Contract<Returned, bounds::Proof, view_contracts::Access, address::Initialization>;
+
+    struct SourceContractModel;
+
+    impl crate::codec::contracts::function::Model for SourceContractModel {
+        type Borrow = view::Borrow;
+        type AddressPositions = super::ownership::SharedPositions;
+        type Ownership = application::Ownership;
+        type Place = super::Place;
+        type Position = super::Position;
+    }
+
+    impl crate::codec::Encode for Contract {
+        fn encode(&self, writer: &mut crate::codec::Writer) {
+            crate::codec::contracts::function::encode_contract::<SourceContractModel>(self, writer);
+        }
+    }
+
+    pub(crate) fn compiled_task_signature(bytes: &[u8]) -> std::result::Result<(Vec<CallParameter>, Option<Ty>, bool), &'static str> {
+        use crate::codec::Decode;
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.compiled_task_inputs::worker_parameter_start"]
+            fn worker_parameter_start(frame: u32, first: Bytes) -> usize;
+        }
+
+        let mut contract = Contract::from_bytes(bytes).map_err(|_| "invalid compiled ordinary worker contract")?;
+        let first = match contract.parameters.first().map(|parameter| &parameter.kind) {
+            Some(CallParameterKind::Value(ty)) => Bytes::new(&ty.name),
+            _ => Bytes::absent(),
+        };
+        let start = unsafe { worker_parameter_start(u32::from(contract.frame), first) };
+        contract.parameters.drain(..start);
+        Ok((contract.parameters, contract.result, contract.fallible))
+    }
+
+    pub(crate) struct ContractBuild {
+        pub(crate) contract: ModuleContract,
+        encodings: Vec<ContractEncoding>,
+    }
+
+    struct ContractEncoding {
+        value: UnsafeCell<Option<Contract>>,
+        output: ContractSlot,
+    }
+
+    // The build graph hands each contract input to a single encoder.
+    unsafe impl Sync for ContractEncoding {}
+
+    #[repr(u32)]
+    enum ContractDelivery { Ready, Encode, Superseded }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.declarations::contract_delivery"]
+        fn contract_delivery(table: &crate::frontend::declarations::Catalog, name: crate::names::Bytes,
+            compiled: u32, has_model: u32) -> ContractDelivery;
+    }
+
+    impl ContractBuild {
+        pub(in crate::check) fn new(
+            name: String,
+            interface: ModuleInterface,
+            imported: BTreeMap<String, Vec<u8>>,
+            imports: BTreeMap<String, Contract>,
+            exports: BTreeMap<String, Option<Contract>>,
+        ) -> Self {
+            let mut import_slots = Directory::default();
+            let mut export_slots = Directory::default();
+            let mut encodings = Vec::new();
+            let mut publish = |table: &mut Directory<ContractSlot>, key: String,
+                               model: Option<Contract>, bytes: Vec<u8>, compiled: bool| {
+                let delivery = unsafe { contract_delivery(table.catalog(), crate::names::Bytes::new(&key),
+                    u32::from(compiled), u32::from(model.is_some())) };
+                let output = match delivery {
+                    ContractDelivery::Ready => Arc::new(OnceLock::from(bytes)),
+                    ContractDelivery::Encode => {
+                        let output = Arc::new(OnceLock::new());
+                        encodings.push(ContractEncoding { value: UnsafeCell::new(model), output: output.clone() });
+                        output
+                    }
+                    ContractDelivery::Superseded => return,
+                };
+                table.insert(&key, output);
+            };
+            for (key, model) in imports { publish(&mut import_slots, key, Some(model), Vec::new(), false); }
+            for (key, bytes) in imported { publish(&mut import_slots, key, None, bytes, true); }
+            for (key, model) in exports { publish(&mut export_slots, key, model, Vec::new(), false); }
+            Self {
+                contract: ModuleContract {
+                    name, header: interface.header, requirements: interface.requirements,
+                    definitions: Arc::new(ContractDefinitions { imports: import_slots.publish(), exports: export_slots.publish() }),
+                },
+                encodings,
+            }
+        }
+
+        pub(crate) fn len(&self) -> usize { self.encodings.len() }
+
+        pub(crate) unsafe fn encode(&self, index: usize) {
+            use crate::codec::Encode;
+            let encoding = &self.encodings[index];
+            let value = unsafe { (&mut *encoding.value.get()).take().unwrap() };
+            encoding.output.get_or_init(|| value.bytes());
+        }
+
+        pub(crate) fn finish(&self, worker: &crate::compiler::Worker) -> std::io::Result<()> {
+            // The direct build lends these same disjoint slots to its original worker batch.
+            crate::parallel::try_map(worker, 0..self.len(), |_| (), |_, index| {
+                unsafe { self.encode(index) };
+                Ok::<_, std::convert::Infallible>(())
+            }).map_err(|error| match error {
+                crate::parallel::Error::Resource(error) => error,
+                crate::parallel::Error::Work(error) => match error {},
+            })?;
+            Ok(())
+        }
+    }
+}
 use compiled_contract::Contract as NativeContract;
 pub(crate) use compiled_contract::{ContractBuild, compiled_task_signature};
 mod native_function;

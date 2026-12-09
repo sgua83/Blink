@@ -233,3 +233,9 @@ extern "C" void release(address catalog, cfn<void,address> drop_value) on cpu re
     if (present(storage.ordered)) { HeapFree(heap, 0, storage.ordered); }
     if (present(storage.slots)) { HeapFree(heap, 0, storage.slots); }
 }
+
+// The checked definition takes precedence over its compiled contract.
+extern "C" ContractDelivery contract_delivery(address catalog, NameBytes name, u32 compiled, u32 has_model) on cpu {
+    if (compiled != 0 && present(find(catalog, name))) { return ContractDelivery::Superseded; }
+    return has_model != 0 ? ContractDelivery::Encode : ContractDelivery::Ready;
+}
