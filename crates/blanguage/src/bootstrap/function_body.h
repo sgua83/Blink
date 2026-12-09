@@ -635,37 +635,28 @@ extern "C" TilePlaceStep tile_place_step(LocalCursor cursor,TilePlaceFacts facts
 struct RecursiveModelCall {SeekName function;usize memory;address arguments;};
 struct RecursiveNativeCall {u32 defined;SeekName function;u32 memory_present;usize memory;address regs;usize count;};
 struct RecursiveValue {address node;usize count;};
-struct RecursiveForward {usize component;address arguments;};
 struct RecursiveDomain {address original;u32 kind;address origin;u32 origin_kind;};
 struct RecursiveHost {
  cfn<RecursiveModelCall,address,usize> model;
- cfn<void,address,usize,address> remember_argument;
- cfn<void,address> calls;
- cfn<address,address,usize> arguments;
- cfn<void,address,usize,usize,address> remember_forward;
+ cfn<void,address,address> calls;
  cfn<RecursiveValue,address,usize> exit;
  cfn<usize,address,usize> reg;
- cfn<RecursiveForward,address,usize> forwarded;
- cfn<void,address,address,usize> domains;
+ cfn<void,address,address,address,usize> domains;
  cfn<u32,address,usize,address> contains_domain;
  cfn<address,address,address,usize> origin;
  cfn<u32,address,address> same_origin;
- cfn<void,address,usize,address> inherit;
- cfn<void,address> apply;
- cfn<address,address,usize> inherited;
- cfn<void,address,usize,address> mark_domains;
+ cfn<void,address,address> apply;
+ cfn<void,address,usize,address> mark_domain;
 };
 extern "C" void recursive_ranges(address context,SeekName function,usize models,usize exits,RecursiveHost host) on cpu
- requires nonzero(host.model) requires nonzero(host.remember_argument) requires nonzero(host.calls)
- requires nonzero(host.exit) requires nonzero(host.reg) requires nonzero(host.forwarded)
- requires nonzero(host.domains) requires nonzero(host.apply);
-extern "C" void recursive_call(address context,SeekName function,RecursiveNativeCall call,RecursiveHost host) on cpu
- requires nonzero(host.arguments) requires nonzero(host.remember_forward);
-extern "C" void recursive_domain(address context,usize component,RecursiveDomain domain,usize exits,RecursiveHost host) on cpu
- requires nonzero(host.exit) requires nonzero(host.reg) requires nonzero(host.forwarded)
- requires nonzero(host.contains_domain) requires nonzero(host.origin) requires nonzero(host.same_origin) requires nonzero(host.inherit);
-extern "C" void recursive_apply(address context,RecursiveValue value,RecursiveHost host) on cpu
- requires nonzero(host.reg) requires nonzero(host.inherited) requires nonzero(host.mark_domains);
+ requires nonzero(host.model) requires nonzero(host.calls)
+ requires nonzero(host.exit) requires nonzero(host.reg)
+ requires nonzero(host.domains) requires nonzero(host.contains_domain)
+ requires nonzero(host.origin) requires nonzero(host.same_origin)
+ requires nonzero(host.apply) requires nonzero(host.mark_domain);
+extern "C" void recursive_call(address state,RecursiveNativeCall call) on cpu;
+extern "C" void recursive_domain(address state,usize component,RecursiveDomain domain) on cpu;
+extern "C" void recursive_apply(address state,RecursiveValue value) on cpu;
 
 struct LoopResource {address children;usize count;u32 variant;u32 owned;};
 struct LoopPayload {u32 present;LoopResource resource;};

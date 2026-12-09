@@ -234,53 +234,147 @@ extern "C" CheckedFinishStep checked_finish_step(u32 phase,usize index,u32 retur
     return CheckedFinishStep(phase,CheckedFinishNeed::Publish,index);
 }
 
+struct RecursiveArgumentRow { usize memory; address arguments; };
+struct RecursiveForwardRow { usize reg; usize component; address arguments; };
+struct RecursiveInheritedRow { usize reg; address domain; };
+struct RecursiveForward { usize component; address arguments; };
+struct RecursiveState {
+    address context;
+    SeekName function;
+    usize exits;
+    RecursiveHost host;
+    OrderedTree arguments;
+    OrderedTree forwarded;
+    OrderedTree inherited;
+};
+
+extern "C" i32 order_recursive_argument(address key, address entry) on cpu {
+    usize a = unsafe_position<usize>(key);
+    usize b = unsafe_position<RecursiveArgumentRow>(entry).memory;
+    return a < b ? i32(-1) : (a > b ? i32(1) : i32(0));
+}
+
+extern "C" i32 order_recursive_forward(address key, address entry) on cpu {
+    usize a = unsafe_position<usize>(key);
+    usize b = unsafe_position<RecursiveForwardRow>(entry).reg;
+    return a < b ? i32(-1) : (a > b ? i32(1) : i32(0));
+}
+
+extern "C" i32 order_recursive_inherited(address key, address entry) on cpu {
+    RecursiveInheritedRow a = unsafe_position<RecursiveInheritedRow>(key);
+    RecursiveInheritedRow b = unsafe_position<RecursiveInheritedRow>(entry);
+    if (a.reg != b.reg) { return a.reg < b.reg ? i32(-1) : i32(1); }
+    u64 da = address_bits(a.domain);
+    u64 db = address_bits(b.domain);
+    return da < db ? i32(-1) : (da > db ? i32(1) : i32(0));
+}
+
+void recursive_remember_argument(address tree, usize memory, address arguments) on cpu {
+    u64 stride = size_of<OrderedNode>() + size_of<RecursiveArgumentRow>();
+    OrderedPlace place = ordered_tree_seek(tree, stride, address_of(memory), c_function(order_recursive_argument));
+    address entry = place.entry != address() ? place.entry : ordered_tree_insert_slot(tree, stride, place.parent, place.order);
+    unsafe_position<RecursiveArgumentRow>(entry) = RecursiveArgumentRow(memory, arguments);
+}
+
+address recursive_find_argument(address tree, usize memory) on cpu {
+    u64 stride = size_of<OrderedNode>() + size_of<RecursiveArgumentRow>();
+    OrderedPlace place = ordered_tree_seek(tree, stride, address_of(memory), c_function(order_recursive_argument));
+    return place.entry != address() ? unsafe_position<RecursiveArgumentRow>(place.entry).arguments : address();
+}
+
+void recursive_remember_forward(address tree, usize reg, usize component, address arguments) on cpu {
+    u64 stride = size_of<OrderedNode>() + size_of<RecursiveForwardRow>();
+    OrderedPlace place = ordered_tree_seek(tree, stride, address_of(reg), c_function(order_recursive_forward));
+    address entry = place.entry != address() ? place.entry : ordered_tree_insert_slot(tree, stride, place.parent, place.order);
+    unsafe_position<RecursiveForwardRow>(entry) = RecursiveForwardRow(reg, component, arguments);
+}
+
+RecursiveForward recursive_find_forward(address tree, usize reg) on cpu {
+    u64 stride = size_of<OrderedNode>() + size_of<RecursiveForwardRow>();
+    OrderedPlace place = ordered_tree_seek(tree, stride, address_of(reg), c_function(order_recursive_forward));
+    if (place.entry == address()) { return RecursiveForward(0u64, address()); }
+    RecursiveForwardRow row = unsafe_position<RecursiveForwardRow>(place.entry);
+    return RecursiveForward(row.component, row.arguments);
+}
+
+void recursive_remember_inherited(address tree, usize reg, address domain) on cpu {
+    u64 stride = size_of<OrderedNode>() + size_of<RecursiveInheritedRow>();
+    RecursiveInheritedRow key = RecursiveInheritedRow(reg, domain);
+    OrderedPlace place = ordered_tree_seek(tree, stride, address_of(key), c_function(order_recursive_inherited));
+    if (place.entry == address()) {
+        address entry = ordered_tree_insert_slot(tree, stride, place.parent, place.order);
+        unsafe_position<RecursiveInheritedRow>(entry) = key;
+    }
+}
+
 extern "C" void recursive_ranges(address context,SeekName function,usize models,usize exits,RecursiveHost host) on cpu
- requires nonzero(host.model) requires nonzero(host.remember_argument) requires nonzero(host.calls)
- requires nonzero(host.exit) requires nonzero(host.reg) requires nonzero(host.forwarded)
- requires nonzero(host.domains) requires nonzero(host.apply) {
+ requires nonzero(host.model) requires nonzero(host.calls)
+ requires nonzero(host.exit) requires nonzero(host.reg)
+ requires nonzero(host.domains) requires nonzero(host.contains_domain)
+ requires nonzero(host.origin) requires nonzero(host.same_origin)
+ requires nonzero(host.apply) requires nonzero(host.mark_domain) {
+ OrderedTree empty_tree = OrderedTree(address(),0u64,0u64,0u64);
+ RecursiveState state = RecursiveState(context,function,exits,host,empty_tree,empty_tree,empty_tree);
  usize at=0u64;bool called=false;
  while(at<models){
   RecursiveModelCall call=host.model(context,at);at+=1u64;
-  if(seek_same_name(function,call.function)){host.remember_argument(context,call.memory,call.arguments);called=true;}
+  if(seek_same_name(function,call.function)){
+   recursive_remember_argument(address_of(state.arguments),call.memory,call.arguments);
+   called=true;
+  }
  }
  if(!called){return;}
- host.calls(context);
+ host.calls(context,address_of(state));
  usize components=0u64;bool returned=false;at=0u64;
  while(at<exits){RecursiveValue value=host.exit(context,at);at+=1u64;if(address_bits(value.node)!=0u64){components=value.count;returned=true;break;}}
- if(!returned){return;}
+ if(!returned){
+  fact_tree_clear(address_of(state.arguments));
+  fact_tree_clear(address_of(state.forwarded));
+  return;
+ }
  usize component=0u64;
  while(component<components){
   at=0u64;
   while(at<exits){
    RecursiveValue value=host.exit(context,at);at+=1u64;
    if(address_bits(value.node)!=0u64){
-    RecursiveForward forward=host.forwarded(context,host.reg(value.node,component));
-    if(address_bits(forward.arguments)==0u64||forward.component!=component){host.domains(context,value.node,component);break;}
+    RecursiveForward forward=recursive_find_forward(address_of(state.forwarded),host.reg(value.node,component));
+    if(address_bits(forward.arguments)==0u64||forward.component!=component){host.domains(context,address_of(state),value.node,component);break;}
    }
   }
   component+=1u64;
  }
- host.apply(context);
+ host.apply(context,address_of(state));
+ fact_tree_clear(address_of(state.arguments));
+ fact_tree_clear(address_of(state.forwarded));
+ fact_tree_clear(address_of(state.inherited));
 }
-extern "C" void recursive_call(address context,SeekName function,RecursiveNativeCall call,RecursiveHost host) on cpu
- requires nonzero(host.arguments) requires nonzero(host.remember_forward) {
+extern "C" void recursive_call(address state,RecursiveNativeCall call) on cpu {
+ SeekName function=unsafe_position<RecursiveState>(state).function;
  if(call.defined==0||!seek_same_name(function,call.function)||call.memory_present==0){return;}
- address arguments=host.arguments(context,call.memory);if(address_bits(arguments)==0u64){return;}
+ address arguments=recursive_find_argument(address_of(unsafe_position<RecursiveState>(state).arguments),call.memory);
+ if(address_bits(arguments)==0u64){return;}
+ address forwarded=address_of(unsafe_position<RecursiveState>(state).forwarded);
  usize component=0u64;
  while(component<call.count){
   usize reg=unsafe_position<usize>(unsafe_address(address_bits(call.regs)+u64(component)*8u64));
-  host.remember_forward(context,reg,component,arguments);component+=1u64;
+  recursive_remember_forward(forwarded,reg,component,arguments);component+=1u64;
  }
 }
-extern "C" void recursive_domain(address context,usize component,RecursiveDomain domain,usize exits,RecursiveHost host) on cpu
- requires nonzero(host.exit) requires nonzero(host.reg) requires nonzero(host.forwarded)
- requires nonzero(host.contains_domain) requires nonzero(host.origin) requires nonzero(host.same_origin) requires nonzero(host.inherit) {
+extern "C" void recursive_domain(address state,usize component,RecursiveDomain domain) on cpu {
  if(domain.kind!=1||domain.origin_kind!=1){return;}
+ address context=unsafe_position<RecursiveState>(state).context;
+ usize exits=unsafe_position<RecursiveState>(state).exits;
+ RecursiveHost host=unsafe_position<RecursiveState>(state).host;
+ address forwarded=address_of(unsafe_position<RecursiveState>(state).forwarded);
+ if(host.exit==cfn<RecursiveValue,address,usize>()||host.reg==cfn<usize,address,usize>()
+    ||host.contains_domain==cfn<u32,address,usize,address>()||host.origin==cfn<address,address,address,usize>()
+    ||host.same_origin==cfn<u32,address,address>()){return;}
  usize at=0u64;
  while(at<exits){
   RecursiveValue value=host.exit(context,at);at+=1u64;
   if(address_bits(value.node)!=0u64){
-   RecursiveForward forward=host.forwarded(context,host.reg(value.node,component));
+   RecursiveForward forward=recursive_find_forward(forwarded,host.reg(value.node,component));
    if(address_bits(forward.arguments)!=0u64&&forward.component==component){
     usize index=0u64;bool preserved=false;
     while(true){
@@ -291,21 +385,43 @@ extern "C" void recursive_domain(address context,usize component,RecursiveDomain
    }else if(host.contains_domain(value.node,component,domain.original)==0){return;}
   }
  }
+ address inherited=address_of(unsafe_position<RecursiveState>(state).inherited);
  at=0u64;
  while(at<exits){
   RecursiveValue value=host.exit(context,at);at+=1u64;
   if(address_bits(value.node)!=0u64){
-   usize reg=host.reg(value.node,component);RecursiveForward forward=host.forwarded(context,reg);
-   if(address_bits(forward.arguments)!=0u64&&forward.component==component){host.inherit(context,reg,domain.original);}
+   usize reg=host.reg(value.node,component);RecursiveForward forward=recursive_find_forward(forwarded,reg);
+   if(address_bits(forward.arguments)!=0u64&&forward.component==component){
+    recursive_remember_inherited(inherited,reg,domain.original);
+   }
   }
  }
 }
-extern "C" void recursive_apply(address context,RecursiveValue value,RecursiveHost host) on cpu
- requires nonzero(host.reg) requires nonzero(host.inherited) requires nonzero(host.mark_domains) {
+extern "C" void recursive_apply(address state,RecursiveValue value) on cpu {
+ RecursiveHost host=unsafe_position<RecursiveState>(state).host;
+ if(host.reg==cfn<usize,address,usize>()||host.mark_domain==cfn<void,address,usize,address>()){return;}
+ OrderedTree tree=unsafe_position<RecursiveState>(state).inherited;
+ u64 stride=size_of<OrderedNode>()+size_of<RecursiveInheritedRow>();
  usize component=0u64;
  while(component<value.count){
-  address domains=host.inherited(context,host.reg(value.node,component));
-  if(address_bits(domains)!=0u64){host.mark_domains(value.node,component,domains);}component+=1u64;
+  usize reg=host.reg(value.node,component);
+  u64 current=tree.root;
+  u64 best=0u64;
+  while(current!=0u64){
+   address node=unsafe_address(address_bits(tree.records)+(current-1u64)*stride);
+   RecursiveInheritedRow row=unsafe_position<RecursiveInheritedRow>(unsafe_address(address_bits(node)+size_of<OrderedNode>()));
+   OrderedNode links=unsafe_position<OrderedNode>(node);
+   if(row.reg>=reg){best=current;current=links.left;}
+   else{current=links.right;}
+  }
+  while(best!=0u64){
+   address node=unsafe_address(address_bits(tree.records)+(best-1u64)*stride);
+   RecursiveInheritedRow row=unsafe_position<RecursiveInheritedRow>(unsafe_address(address_bits(node)+size_of<OrderedNode>()));
+   if(row.reg!=reg){break;}
+   host.mark_domain(value.node,component,row.domain);
+   best=ordered_tree_next(tree,stride,best);
+  }
+  component+=1u64;
  }
 }
 extern "C" Cursor start() on cpu {return Cursor(0,0,0u64,0u64);}
