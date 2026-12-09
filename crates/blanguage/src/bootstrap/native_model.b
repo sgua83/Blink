@@ -234,7 +234,7 @@ void project_public_value(address value,address normal,PublicProjectionPhase pha
 }
 
 void public_model(address model,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
-    requires nonzero(host.owned_model) requires nonzero(host.dataset_model) requires nonzero(host.elements)
+    requires nonzero(host.owned_model) requires nonzero(host.dataset_model)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
@@ -270,24 +270,28 @@ void public_model(address model,address normal,PublicProjectionPhase phase,Publi
 }
 
 void public_elements(address elements,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
-    requires nonzero(host.owned_model) requires nonzero(host.dataset_model) requires nonzero(host.elements)
+    requires nonzero(host.owned_model) requires nonzero(host.dataset_model)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
-    PublicContractElements row=host.elements(elements);
-    if(address_bits(row.value)!=0u64){public_model(row.value,normal,phase,host);}
-    if(phase==PublicProjectionPhase::Normalize && address_bits(row.condition)!=0u64){
-        host.condition(normal,row.condition);
-    }
-    if(address_bits(row.left)!=0u64){
-        public_elements(row.left,normal,phase,host);
-        public_elements(row.right,normal,phase,host);
+    let tag=unsafe_position<u32>(elements);
+    let base=address_bits(elements);
+    if (tag == 1) {
+        public_model(unsafe_position<address>(unsafe_address(base+8u64)),normal,phase,host);
+    } else if (tag == 2 || tag == 5) {
+        if (phase==PublicProjectionPhase::Normalize) { host.condition(normal,unsafe_address(base+8u64)); }
+    } else if (tag == 3) {
+        public_elements(unsafe_position<address>(unsafe_address(base+8u64)),normal,phase,host);
+        public_elements(unsafe_position<address>(unsafe_address(base+16u64)),normal,phase,host);
+    } else if (tag == 4) {
+        if (phase==PublicProjectionPhase::Normalize) { host.condition(normal,unsafe_position<address>(unsafe_address(base+8u64))); }
+        public_elements(unsafe_position<address>(unsafe_address(base+16u64)),normal,phase,host);
+        public_elements(unsafe_position<address>(unsafe_address(base+24u64)),normal,phase,host);
     }
 }
 
 void project_public_models(address roots,u64 parameters,u64 count,address normal,PublicProjectionHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.owned_model) requires nonzero(host.dataset_model)
-    requires nonzero(host.elements)
     requires nonzero(host.parameter) requires nonzero(host.input_dataset)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
@@ -307,7 +311,6 @@ void project_public_models(address roots,u64 parameters,u64 count,address normal
 extern "C" void project_public_contract(address roots,u64 parameters,u64 count,address normal,
     PublicContractFields fields,PublicContractHost host) on cpu
     requires nonzero(host.models.root) requires nonzero(host.models.owned_model) requires nonzero(host.models.dataset_model)
-    requires nonzero(host.models.elements)
     requires nonzero(host.models.payload) requires nonzero(host.models.value) requires nonzero(host.models.dataset)
     requires nonzero(host.models.parameter) requires nonzero(host.models.input_dataset) requires nonzero(host.models.registers)
     requires nonzero(host.models.component) requires nonzero(host.models.scalar)
@@ -323,20 +326,21 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
 }
 
 extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins) {
-    let node = host.project(residency);
-    if (node.condition != address()) {
-        host.condition(normal,node.condition);
-        normalize_residency_value(normal,node.yes,host);
-        normalize_residency_value(normal,node.no,host);
-    } else if (node.origins != address()) {
-        host.origins(normal,node.origins);
+    requires nonzero(host.condition) requires nonzero(host.origins) {
+    let tag = unsafe_position<u32>(residency);
+    let base = address_bits(residency);
+    if (tag == 1) {
+        host.origins(normal,unsafe_address(base+8u64));
+    } else if (tag == 2) {
+        host.condition(normal,unsafe_position<address>(unsafe_address(base+8u64)));
+        normalize_residency_value(normal,unsafe_position<address>(unsafe_address(base+16u64)),host);
+        normalize_residency_value(normal,unsafe_position<address>(unsafe_address(base+24u64)),host);
     }
 }
 
 extern "C" void normalize_residency_arguments(address normal,address cursor,
     cfn<address,address> next,ResidencyNormalizationHost host) on cpu
-    requires nonzero(next) requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins) {
+    requires nonzero(next) requires nonzero(host.condition) requires nonzero(host.origins) {
     address value = next(cursor);
     while (value != address()) {
         normalize_residency_value(normal,value,host);

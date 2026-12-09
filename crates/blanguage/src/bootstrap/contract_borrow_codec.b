@@ -2,18 +2,25 @@ module bootstrap.contract_borrow_codec;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
-extern "C" void contract_write_address_root(address output,u32 tag,u64 first_u64,u64 second_u64,address first_payload,address second_payload,
-    cfn<void,address,address> write_first,cfn<void,address,address> write_second,cfn<void,address,address,u64> append) on cpu
-    requires nonzero(append) {
+extern "C" void contract_write_address_root(address source,u64 storage_size,address output,
+    cfn<void,address,address> write_storage,cfn<void,address,address> write_index,
+    cfn<void,address,address> write_identity,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_storage) requires nonzero(write_index) requires nonzero(write_identity) requires nonzero(append) {
+    let tag = unsafe_position<u32>(source);
+    let base = address_bits(source);
     word(tag,output,append);
     if (tag == 0) {
-        wide(first_u64,output,append);
-        wide(second_u64,output,append);
+        wide(unsafe_position<u64>(unsafe_address(base + 8u64)),output,append);
+        wide(unsafe_position<u64>(unsafe_address(base + 16u64)),output,append);
     } else if (tag == 1 || tag == 3) {
-        wide(first_u64,output,append);
+        wide(unsafe_position<u64>(unsafe_address(base + 8u64)),output,append);
+    } else if (tag == 2 || tag == 6) {
+        write_storage(unsafe_address(base + 8u64),output);
+        write_index(unsafe_address(base + 8u64 + storage_size),output);
+    } else if (tag == 4) {
+        write_storage(unsafe_address(base + 8u64),output);
     } else {
-        if (write_first != cfn<void,address,address>()) { write_first(first_payload,output); }
-        if (write_second != cfn<void,address,address>()) { write_second(second_payload,output); }
+        write_identity(unsafe_address(base + 8u64),output);
     }
 }
 
@@ -51,35 +58,44 @@ extern "C" ReadStatus contract_read_address_root(Bytes input,inout u64 position,
     return ReadStatus::Success;
 }
 
-extern "C" void contract_write_relation_op(address output,u32 tag,u32 word_value,u32 has_frame,u64 frame_value,address first_payload,address second_payload,
-    cfn<void,address,address> write_first,cfn<void,address,address> write_second,cfn<void,address,address,u64> append) on cpu
-    requires nonzero(append) {
+extern "C" void contract_write_relation_op(address source,u64 origin_size,u64 vec_size,address output,
+    cfn<void,address,address> write_origin,cfn<void,address,address> write_frame,
+    cfn<void,address,address> write_fields,cfn<void,address,address> write_index,
+    cfn<void,address,address> write_indices,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_origin) requires nonzero(write_frame) requires nonzero(write_fields)
+    requires nonzero(write_index) requires nonzero(write_indices) requires nonzero(append) {
+    let tag = unsafe_position<u32>(source);
+    let base = address_bits(source);
     word(tag,output,append);
-    if (tag == 2) {
-        word(word_value,output,append);
-        byte(has_frame != 0 ? u8(1) : u8(0),output,append);
-        if (has_frame != 0) { wide(frame_value,output,append); }
-        return;
-    }
-    if (write_first != cfn<void,address,address>()) { write_first(first_payload,output); }
-    if (tag == 8) {
-        byte(has_frame != 0 ? u8(1) : u8(0),output,append);
-        if (has_frame != 0) { wide(frame_value,output,append); }
-    } else if (write_second != cfn<void,address,address>()) {
-        write_second(second_payload,output);
+    if (tag == 1) {
+        write_origin(unsafe_address(base + 16u64),output);
+    } else if (tag == 2) {
+        word(unsafe_position<u32>(unsafe_address(base + 16u64)),output,append);
+        write_frame(unsafe_address(base + 24u64),output);
+    } else if (tag == 3) {
+        write_fields(unsafe_address(base + 16u64),output);
+        let index_offset = ((16u64 + vec_size + 15u64) / 16u64) * 16u64;
+        write_index(unsafe_address(base + index_offset),output);
+    } else if (tag == 4) {
+        write_fields(unsafe_address(base + 16u64),output);
+    } else if (tag == 7) {
+        write_indices(unsafe_address(base + 16u64),output);
+    } else if (tag == 8) {
+        write_origin(unsafe_address(base + 16u64),output);
+        write_frame(unsafe_address(base + 16u64 + origin_size),output);
     }
 }
 
-extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,address context,inout u32 tag,inout u32 word_value,inout u32 has_frame,inout u64 frame_value,
-    address origin,address fields,address index,address indices,
-    cfn<ReadStatus,address,address> read_origin,cfn<ReadStatus,address,address> read_fields,
-    cfn<ReadStatus,address,address> read_index,cfn<ReadStatus,address,address> read_indices) on cpu
-    requires nonzero(read_origin) requires nonzero(read_fields) requires nonzero(read_index) requires nonzero(read_indices) {
+extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,address context,inout u32 tag,inout u32 word_value,
+    address frame,address origin,address fields,address index,address indices,
+    cfn<ReadStatus,address,address> read_frame,cfn<ReadStatus,address,address> read_origin,
+    cfn<ReadStatus,address,address> read_fields,cfn<ReadStatus,address,address> read_index,
+    cfn<ReadStatus,address,address> read_indices) on cpu
+    requires nonzero(read_frame) requires nonzero(read_origin) requires nonzero(read_fields)
+    requires nonzero(read_index) requires nonzero(read_indices) {
     let raw_tag = fixed_value(input,position,4);
     if (raw_tag.status != ReadStatus::Success) { return raw_tag.status; }
     if (raw_tag.value > 8u64) { return ReadStatus::ContractRelationOp; }
-    has_frame = 0;
-    frame_value = 0u64;
     if (raw_tag.value == 1u64) {
         let s = read_origin(context,origin);
         if (s != ReadStatus::Success) { return s; }
@@ -87,14 +103,8 @@ extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,a
         let w = fixed_value(input,position,4);
         if (w.status != ReadStatus::Success) { return w.status; }
         word_value = u32(w.value);
-        let present = read_boolean(input,position);
-        if (present.status != ReadStatus::Success) { return present.status; }
-        if (present.value != 0u64) {
-            let f = fixed_value(input,position,8);
-            if (f.status != ReadStatus::Success) { return f.status; }
-            has_frame = 1;
-            frame_value = f.value;
-        }
+        let s = read_frame(context,frame);
+        if (s != ReadStatus::Success) { return s; }
     } else if (raw_tag.value == 3u64) {
         let s0 = read_fields(context,fields);
         if (s0 != ReadStatus::Success) { return s0; }
@@ -107,16 +117,10 @@ extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,a
         let s = read_indices(context,indices);
         if (s != ReadStatus::Success) { return s; }
     } else if (raw_tag.value == 8u64) {
-        let s = read_origin(context,origin);
-        if (s != ReadStatus::Success) { return s; }
-        let present = read_boolean(input,position);
-        if (present.status != ReadStatus::Success) { return present.status; }
-        if (present.value != 0u64) {
-            let f = fixed_value(input,position,8);
-            if (f.status != ReadStatus::Success) { return f.status; }
-            has_frame = 1;
-            frame_value = f.value;
-        }
+        let s0 = read_origin(context,origin);
+        if (s0 != ReadStatus::Success) { return s0; }
+        let s1 = read_frame(context,frame);
+        if (s1 != ReadStatus::Success) { return s1; }
     }
     tag = u32(raw_tag.value);
     return ReadStatus::Success;
@@ -158,23 +162,48 @@ extern "C" ReadStatus contract_read_address_identity(Bytes input,inout u64 posit
     tag = u32(raw_tag.value);
     return ReadStatus::Success;
 }
-extern "C" void contract_write_address_origin(address output,ContractAddressOriginFields fields,ContractAddressOriginWriter host) on cpu requires nonzero(host.root) requires nonzero(host.layout) requires nonzero(host.base) requires nonzero(host.words) requires nonzero(host.writable) requires nonzero(host.initialized){host.root(fields.root,output);host.layout(fields.layout,output);host.base(fields.base,output);host.words(fields.words,output);host.writable(fields.writable,output);host.initialized(fields.initialized,output);}
-extern "C" ReadStatus contract_read_address_origin(address context,ContractAddressOriginFields fields,ContractAddressOriginReader host) on cpu requires nonzero(host.root) requires nonzero(host.layout) requires nonzero(host.base) requires nonzero(host.words) requires nonzero(host.writable) requires nonzero(host.initialized){ReadStatus s0=host.root(context,fields.root);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.layout(context,fields.layout);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.base(context,fields.base);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.words(context,fields.words);if(s3!=ReadStatus::Success){return s3;}ReadStatus s4=host.writable(context,fields.writable);if(s4!=ReadStatus::Success){return s4;}ReadStatus s5=host.initialized(context,fields.initialized);if(s5!=ReadStatus::Success){return s5;}return ReadStatus::Success;}
-extern "C" void contract_write_borrow_source(address output,u32 tag,u32 word_value,
-    address p0,address p1,address p2,address p3,address p4,
-    cfn<void,address,address> w0,cfn<void,address,address> w1,cfn<void,address,address> w2,
-    cfn<void,address,address> w3,cfn<void,address,address> w4,
-    cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
+extern "C" void contract_write_borrow_source(address source,u64 id_size,u64 vec_size,address output,
+    cfn<void,address,address> write_id,cfn<void,address,address> write_indices,
+    cfn<void,address,address> write_origin,cfn<void,address,address> write_borrow,
+    cfn<void,address,address> write_fields,cfn<void,address,address> write_index,
+    cfn<void,address,address> write_outputs,cfn<void,address,address> write_guards,
+    cfn<void,address,address> write_completions,cfn<void,address,address> write_projection,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_id) requires nonzero(write_indices) requires nonzero(write_origin)
+    requires nonzero(write_borrow) requires nonzero(write_fields) requires nonzero(write_index)
+    requires nonzero(write_outputs) requires nonzero(write_guards) requires nonzero(write_completions)
+    requires nonzero(write_projection) requires nonzero(append) {
+    let tag = unsafe_position<u32>(source);
+    let base = address_bits(source);
     word(tag,output,append);
-    if (w0 != cfn<void,address,address>()) { w0(p0,output); }
-    if (tag == 8) {
-        word(word_value,output,append);
-        return;
+    if (tag == 0) {
+        write_id(unsafe_address(base + 16u64),output);
+    } else if (tag == 1) {
+        write_id(unsafe_address(base + 16u64),output);
+        write_indices(unsafe_address(base + 16u64 + id_size),output);
+    } else if (tag == 5) {
+        write_origin(unsafe_address(base + 16u64),output);
+    } else if (tag == 6) {
+        write_borrow(unsafe_address(base + 16u64),output);
+        write_fields(unsafe_address(base + 24u64),output);
+        let index_offset = ((24u64 + vec_size + 15u64) / 16u64) * 16u64;
+        write_index(unsafe_address(base + index_offset),output);
+    } else if (tag == 7) {
+        write_borrow(unsafe_address(base + 16u64),output);
+        write_fields(unsafe_address(base + 24u64),output);
+    } else if (tag == 8) {
+        write_origin(unsafe_address(base + 16u64),output);
+        word(unsafe_position<u32>(unsafe_address(base + 24u64)),output,append);
+    } else if (tag == 10) {
+        write_borrow(unsafe_address(base + 16u64),output);
+        write_outputs(unsafe_address(base + 24u64),output);
+        write_borrow(unsafe_address(base + 24u64 + vec_size),output);
+        write_guards(unsafe_address(base + 32u64 + vec_size),output);
+        write_completions(unsafe_address(base + 32u64 + vec_size + vec_size),output);
+    } else if (tag == 11) {
+        write_borrow(unsafe_address(base + 16u64),output);
+        write_projection(unsafe_address(base + 24u64),output);
     }
-    if (w1 != cfn<void,address,address>()) { w1(p1,output); }
-    if (w2 != cfn<void,address,address>()) { w2(p2,output); }
-    if (w3 != cfn<void,address,address>()) { w3(p3,output); }
-    if (w4 != cfn<void,address,address>()) { w4(p4,output); }
 }
 struct ContractRelationEntry { address graph; u64 reference; };
 struct ContractRelationRow { OrderedNode links; ContractRelationEntry relation; };
@@ -226,13 +255,15 @@ extern "C" void contract_clear_relations(address relations,u32 indexed,cfn<void,
     }
     fact_tree_clear(relations);
 }
-extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,inout u32 kind) on cpu {
+extern "C" ReadStatus contract_read_ownership(Bytes input,inout u64 position,address output) on cpu {
     let tag = fixed_value(input,position,4);
     if (tag.status != ReadStatus::Success) { return tag.status; }
+    u32 kind = 1;
     if (tag.value == 0u64) { kind = 1; }
     else if (tag.value == 1u64) { kind = 2; }
     else if (tag.value == 2u64) { kind = 0; }
     else { return ReadStatus::ContractOwnership; }
+    unsafe_position<u32>(output) = kind;
     return ReadStatus::Success;
 }
 extern "C" ReadStatus contract_read_borrow_source(Bytes input,inout u64 position,address context,address relations,

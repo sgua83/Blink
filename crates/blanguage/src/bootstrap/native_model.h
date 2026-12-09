@@ -84,8 +84,6 @@ struct PublicContractModel {
     address payloads;
     u64 payload_count;
 };
-struct PublicContractElements { address value; address condition; address left; address right; };
-
 struct PublicParameter {
     address ty;
     address name;
@@ -99,7 +97,6 @@ struct PublicProjectionHost {
     cfn<address,address,u64> root;
     cfn<PublicContractModel,address> owned_model;
     cfn<PublicContractModel,address> dataset_model;
-    cfn<PublicContractElements,address> elements;
     cfn<address,address,u64> payload;
     cfn<PublicParameter,address,u64> parameter;
     cfn<PublicValueRegisters,address> registers;
@@ -130,7 +127,6 @@ struct PublicContractHost {
 extern "C" void project_public_contract(address roots,u64 parameters,u64 count,address normal,
     PublicContractFields fields,PublicContractHost host) on cpu
     requires nonzero(host.models.root) requires nonzero(host.models.owned_model) requires nonzero(host.models.dataset_model)
-    requires nonzero(host.models.elements)
     requires nonzero(host.models.payload) requires nonzero(host.models.value) requires nonzero(host.models.dataset)
     requires nonzero(host.models.parameter) requires nonzero(host.models.input_dataset) requires nonzero(host.models.registers)
     requires nonzero(host.models.component) requires nonzero(host.models.scalar)
@@ -139,18 +135,11 @@ extern "C" void project_public_contract(address roots,u64 parameters,u64 count,a
     requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
     requires nonzero(host.residency) requires nonzero(host.accesses) requires nonzero(host.element_proof);
 
-struct ResidencyNormalization {
-    address condition;
-    address yes;
-    address no;
-    address origins;
-};
 struct ResidencyNormalizationModel { address arguments; address bindings; };
 struct ResidencyNormalizationOrigin { ResidencyNormalizationModel model; u32 present; };
 struct ResidencyCallLayout { u64 stride; u64 arguments; u64 bindings; u64 path; };
 
 struct ResidencyNormalizationHost {
-    cfn<ResidencyNormalization,address> project;
     cfn<void,address,address> condition;
     cfn<void,address,address> origins;
     cfn<void,address,address> arguments;
@@ -158,10 +147,10 @@ struct ResidencyNormalizationHost {
 };
 
 extern "C" void normalize_residency_value(address normal,address residency,ResidencyNormalizationHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins);
+    requires nonzero(host.condition) requires nonzero(host.origins);
 extern "C" void normalize_residency_arguments(address normal,address cursor,
     cfn<address,address> next,ResidencyNormalizationHost host) on cpu
-    requires nonzero(next) requires nonzero(host.project) requires nonzero(host.condition) requires nonzero(host.origins);
+    requires nonzero(next) requires nonzero(host.condition) requires nonzero(host.origins);
 extern "C" void normalize_residency_origins(address normal,address cursor,
     cfn<ResidencyNormalizationOrigin,address> next,cfn<void,address> publish,
     ResidencyNormalizationHost host) on cpu
