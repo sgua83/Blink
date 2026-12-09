@@ -135,17 +135,16 @@ SubgroupBuiltin impl_source_subgroup(address bytes, usize length) on cpu {
     if (source_spelling(bytes, length, "exclusive_bit_xor")) { return SubgroupBuiltin(SubgroupOperation::ExclusiveBitXor, 1, SubgroupRule::Bits); }
     return SubgroupBuiltin(SubgroupOperation::Lane, 0, SubgroupRule::Unknown);
 }
-SubgroupResult impl_subgroup_result(SubgroupRule rule, address ty, cfn<u32,address,SubgroupFact> fact) on cpu
-    requires nonzero(fact) {
+SubgroupResult impl_subgroup_result(SubgroupRule rule, u32 flags) on cpu {
     if (rule == SubgroupRule::Index) { return SubgroupResult::U32; }
     if (rule == SubgroupRule::Elect) { return SubgroupResult::Bool; }
     if (rule == SubgroupRule::Vote) { return SubgroupResult::PredicateBool; }
     if (rule == SubgroupRule::VoteCount) { return SubgroupResult::PredicateU32; }
     if (rule == SubgroupRule::Transfer) {
-        return fact(ty, SubgroupFact::Shape) != 0 ? SubgroupResult::Operand : SubgroupResult::BadShape;
+        return (flags & 1) != 0 ? SubgroupResult::Operand : SubgroupResult::BadShape;
     }
-    if (fact(ty, SubgroupFact::Numeric) == 0) { return SubgroupResult::BadShape; }
-    if (rule == SubgroupRule::Bits && fact(ty, SubgroupFact::Integer) == 0) { return SubgroupResult::BadBits; }
+    if ((flags & 2) == 0) { return SubgroupResult::BadShape; }
+    if (rule == SubgroupRule::Bits && (flags & 4) == 0) { return SubgroupResult::BadBits; }
     return SubgroupResult::Operand;
 }
 bool collective_prefix<const N:u32>(address bytes, usize length, read array<u8,N> expected, inout usize prefix) on cpu {

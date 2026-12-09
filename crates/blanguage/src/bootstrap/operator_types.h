@@ -10,31 +10,11 @@ import bootstrap.operator_types_builtins;
 import bootstrap.operator_types_values;
 
 extern "C" Plan numeric(Operand a,bool a_literal,Operand b,bool b_literal) on cpu;
-extern "C" Plan binary(address bytes,u64 length,Operand a,bool a_literal,Operand b,bool b_literal,Queries queries) on cpu
-    requires nonzero(queries.same)
-    requires nonzero(queries.builtin)
-    requires nonzero(queries.numeric)
-    requires nonzero(queries.views);
-extern "C" Plan unary(address bytes,u64 length,Operand value,Queries queries) on cpu
-    requires nonzero(queries.builtin)
-    requires nonzero(queries.numeric);
-extern "C" MathShape floating_math(usize count,MathQueries queries) on cpu
-    requires nonzero(queries.scalar) requires nonzero(queries.width);
+extern "C" Plan binary(address bytes,u64 length,Operand a,bool a_literal,Operand b,bool b_literal,u32 same) on cpu;
+extern "C" Plan unary(address bytes,u64 length,Operand value) on cpu;
 extern "C" GeometryBuiltin source_geometry(address bytes,usize length) on cpu;
-extern "C" GeometryPlan geometry_plan(GeometryBuiltin builtin,usize count,GeometryQueries queries) on cpu
-    requires nonzero(queries.values.numeric) requires nonzero(queries.values.scalar)
-    requires nonzero(queries.values.width) requires nonzero(queries.same) requires nonzero(queries.float3);
-extern "C" void expand_geometry(GeometryBuiltin builtin,usize width,GeometryEmitter emitter) on cpu
-    requires nonzero(emitter.emit) requires nonzero(emitter.output)
-    requires nonzero(emitter.copy_value) requires nonzero(emitter.move_value)
-    requires nonzero(emitter.project_component) requires nonzero(emitter.release_value);
-extern "C" GeometryOutcome geometry_value(GeometryBuiltin builtin,usize count,GeometryHost host) on cpu
-    requires nonzero(host.queries.values.numeric) requires nonzero(host.queries.values.scalar)
-    requires nonzero(host.queries.values.width) requires nonzero(host.queries.same) requires nonzero(host.queries.float3)
-    requires nonzero(host.emitter.emit) requires nonzero(host.emitter.output)
-    requires nonzero(host.emitter.copy_value) requires nonzero(host.emitter.move_value)
-    requires nonzero(host.emitter.project_component) requires nonzero(host.emitter.release_value)
-    requires nonzero(host.uniform) requires nonzero(host.inputs) requires nonzero(host.cross);
+extern "C" GeometryOutcome geometry_value(GeometryBuiltin builtin,address args,usize count,u32 same,
+    address context,cfn<void,address,GeometryStep> step) on cpu requires nonzero(step);
 extern "C" u32 fixed_index_holds_base(u32 value_borrows,u32 application_element) on cpu;
 extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, FixedIndexHost host) on cpu
     requires nonzero(host.in_bounds) requires nonzero(host.observe) requires nonzero(host.constant);
@@ -90,59 +70,43 @@ extern "C" ApplicationElementStride application_element_stride(u32 root_size, u3
     usize stride, usize offset) on cpu requires nonzero(alignment);
 extern "C" void application_field_words(u32 field, usize count, address layout, address output,
     cfn<u32,address,usize> ensures memory(read) word) on cpu requires nonzero(word);
-extern "C" void expand_square_matrix(u32 width, bool inverse, MatrixEmitter emitter) on cpu
-    requires nonzero(emitter.emit) requires nonzero(emitter.output) requires nonzero(emitter.constant);
-extern "C" void expand_matrix_binary(Plan plan,u32 left_count,u32 input_count,MatrixEmitter emitter) on cpu
-    requires nonzero(emitter.emit) requires nonzero(emitter.output);
 extern "C" MatrixBuiltin source_matrix_intrinsic(address bytes,usize length) on cpu;
-extern "C" MatrixIntrinsicPlan matrix_intrinsic(MatrixBuiltin builtin,usize count,address context,
-    cfn<MatrixIntrinsicInput,address> ensures memory(read) inspect) on cpu requires nonzero(inspect);
-extern "C" void expand_transpose(u32 rows,u32 columns,address context,
-    cfn<void,address,u32> output) on cpu requires nonzero(output);
-extern "C" AtomicBuiltin source_atomic(address bytes, usize length, bool statement) on cpu;
 extern "C" AtomicBuiltin source_atomic_name(address bytes, usize length, bool statement) on cpu;
 extern "C" u32 source_custom_reduce(address bytes, usize length) on cpu;
 extern "C" bool atomic_order_allowed(AtomicSourceKind kind, u32 order, u32 failure) on cpu;
-extern "C" SubgroupBuiltin source_subgroup(address bytes, usize length) on cpu;
-extern "C" SubgroupResult subgroup_result(SubgroupRule rule, address ty, cfn<u32,address,SubgroupFact> fact) on cpu
-    requires nonzero(fact);
+extern "C" SubgroupResult subgroup_result(SubgroupRule rule, u32 flags) on cpu;
 extern "C" CollectiveBuiltin source_collective(address bytes, usize length) on cpu;
 extern "C" bool collective_accepts(CollectiveOperator operation, bool numeric, bool integer) on cpu;
-extern "C" ConstructStatus construct_value(Operand target,usize count,ConstructHost host) on cpu
-    requires nonzero(host.queries.fact) requires nonzero(host.queries.same) requires nonzero(host.queries.scalar_identity)
-    requires nonzero(host.emitter.argument) requires nonzero(host.emitter.component) requires nonzero(host.emitter.splat)
-    requires nonzero(host.uniform) requires nonzero(host.action);
+extern "C" ConstructStatus construct_value(Operand target,address args,usize count,address context,
+    cfn<usize,address,ConstructStep> step) on cpu requires nonzero(step);
 extern "C" BitcastSignature source_bitcast(address bytes,usize length) on cpu;
-extern "C" BitcastPlan bitcast_plan(BitcastSignature signature,usize count,address context,
-    cfn<usize,address> ensures memory(read) width,
-    cfn<u32,address,u32,usize> ensures memory(read) builtin) on cpu requires nonzero(width) requires nonzero(builtin);
-extern "C" ConversionOutcome convert_value(ConversionInput input,ConversionEmitter emitter) on cpu
-    requires nonzero(emitter.source) requires nonzero(emitter.constant) requires nonzero(emitter.action);
-extern "C" MathPreparation prepare_math(usize arity,u32 extremum,usize count,MathQueries queries) on cpu
-    requires nonzero(queries.numeric) requires nonzero(queries.scalar);
-extern "C" MathShape math_shape(MathPath path,usize count,MathQueries queries) on cpu
-    requires nonzero(queries.scalar) requires nonzero(queries.width);
-extern "C" MathOutcome expand_math(MathPath path,u32 operation,usize count,usize width,MathEmitter emitter) on cpu
-    requires nonzero(emitter.value) requires nonzero(emitter.action);
-extern "C" ValueUnaryOutcome expand_unary_value(ValueUnaryInput input,ValueUnaryEmitter emitter) on cpu
-    requires nonzero(emitter.constant) requires nonzero(emitter.action);
-extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,ValueBinaryEmitter emitter) on cpu
-    requires nonzero(emitter.divisor)
-    requires nonzero(emitter.constant) requires nonzero(emitter.action);
-extern "C" u32 lower_source_binary(SourceBinaryInput input,SourceBinaryEmitter emitter) on cpu
-    requires nonzero(emitter.action) requires nonzero(emitter.reenter);
-extern "C" void lower_variant_component(u32 source,u32 target,usize index,WordEmitter emitter) on cpu
-    requires nonzero(emitter.action);
-extern "C" void lower_variant_word(WordInput input,WordEmitter emitter) on cpu
-    requires nonzero(emitter.component) requires nonzero(emitter.known) requires nonzero(emitter.action);
-extern "C" void build_variant_value(VariantInput input,VariantEmitter emitter) on cpu
-    requires nonzero(emitter.field) requires nonzero(emitter.load) requires nonzero(emitter.views)
-    requires nonzero(emitter.next) requires nonzero(emitter.active) requires nonzero(emitter.action);
-extern "C" void read_variant_payload(VariantInput input,VariantEmitter emitter) on cpu
-    requires nonzero(emitter.field) requires nonzero(emitter.load) requires nonzero(emitter.views)
-    requires nonzero(emitter.next) requires nonzero(emitter.action);
-extern "C" void test_variant_tag(VariantInput input,VariantEmitter emitter) on cpu
-    requires nonzero(emitter.load) requires nonzero(emitter.action);
+extern "C" BitcastPlan bitcast_plan(BitcastSignature signature,usize count,Operand input,usize width) on cpu;
+extern "C" ConversionOutcome convert_value(ConversionInput input,address context,
+    cfn<usize,address,ConversionAction,usize,u64> action) on cpu requires nonzero(action);
+extern "C" MathPreparation prepare_math(usize arity,u32 extremum,address args,usize count) on cpu;
+extern "C" MathShape math_shape(MathPath path,address args,usize count) on cpu;
+extern "C" MathOutcome expand_math(MathPath path,u32 operation,address args,usize count,usize width,
+    address context,cfn<usize,address,MathStep> action) on cpu requires nonzero(action);
+extern "C" ValueUnaryOutcome expand_unary_value(ValueUnaryInput input,address context,
+    cfn<usize,address,ValueUnaryAction,usize,u64> action) on cpu requires nonzero(action);
+extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,address context,
+    cfn<usize,address,ValueBinaryStep> action) on cpu requires nonzero(action);
+extern "C" u32 lower_source_binary(SourceBinaryInput input,address context,
+    cfn<u32,address,SourceBinaryAction,u32> action) on cpu requires nonzero(action);
+extern "C" void lower_variant_component(u32 source,u32 target,usize index,address context,
+    cfn<u32,address,WordStep> action) on cpu requires nonzero(action);
+extern "C" void lower_variant_word(WordInput input,address context,
+    cfn<WordConstants,address> ensures memory(read) known,
+    cfn<u32,address,WordStep> action) on cpu requires nonzero(known) requires nonzero(action);
+extern "C" void build_variant_value(VariantInput input,address context,
+    cfn<VariantWord,address,u32,u32> load,
+    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action);
+extern "C" void read_variant_payload(VariantInput input,address context,
+    cfn<VariantWord,address,u32,u32> load,
+    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action);
+extern "C" void test_variant_tag(VariantInput input,address context,
+    cfn<VariantWord,address,u32,u32> load,
+    cfn<void,address,VariantStep> action) on cpu requires nonzero(load) requires nonzero(action);
 extern "C" BuiltinValueCursor builtin_value_start(address bytes,u64 length) on cpu;
 extern "C" BuiltinValueStep builtin_value_step(BuiltinValueCursor cursor,BuiltinValueFacts facts,address bytes,u64 length) on cpu;
 extern "C" FunctionFromAddressStep function_from_address_step(FunctionFromAddressCursor cursor,FunctionFromAddressFacts facts) on cpu;
@@ -154,8 +118,9 @@ extern "C" SubgroupBuiltin source_subgroup_name(address bytes,usize length) on c
 extern "C" SubgroupInput subgroup_input(SubgroupBuiltin builtin,usize count,bool gpu) on cpu;
 extern "C" void subgroup_emit(address operands,usize count,address context,
     cfn<void,address,usize,usize,bool> emit) on cpu requires nonzero(emit);
-extern "C" void matrix_binary_value(Plan plan,MatrixHost host) on cpu
- requires nonzero(host.action) requires nonzero(host.emitter.emit) requires nonzero(host.emitter.output);
-extern "C" MatrixIntrinsicStatus matrix_intrinsic_value(MatrixBuiltin builtin,u64 count,MatrixHost host) on cpu
- requires nonzero(host.action) requires nonzero(host.inspect) requires nonzero(host.transpose)
- requires nonzero(host.emitter.emit) requires nonzero(host.emitter.output) requires nonzero(host.emitter.constant);
+extern "C" void matrix_binary_value(Plan plan,address context,
+    cfn<u64,address,MatrixCommand> action,cfn<void,address,MatrixStep> emit) on cpu
+    requires nonzero(action) requires nonzero(emit);
+extern "C" MatrixIntrinsicStatus matrix_intrinsic_value(MatrixBuiltin builtin,u64 count,MatrixIntrinsicInput input,
+    address context,cfn<u64,address,MatrixCommand> action,cfn<void,address,MatrixStep> emit) on cpu
+    requires nonzero(action) requires nonzero(emit);

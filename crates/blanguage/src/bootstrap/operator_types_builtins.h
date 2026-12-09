@@ -15,13 +15,11 @@ u32 impl_source_custom_reduce(address bytes, usize length) on cpu;
 bool impl_atomic_order_allowed(AtomicSourceKind kind, u32 order, u32 failure) on cpu;
 enum SubgroupRule:u32 { Unknown=0; Index=1; Elect=2; Vote=3; VoteCount=4; Transfer=5; Arithmetic=6; Bits=7; };
 struct SubgroupBuiltin { SubgroupOperation operation; u32 arity; SubgroupRule rule; };
-enum SubgroupFact:u32 { Shape=0; Numeric=1; Integer=2; };
 enum SubgroupResult:u32 {
     U32=0; Bool=1; PredicateU32=2; PredicateBool=3; Operand=4; BadShape=5; BadBits=6;
 };
 SubgroupBuiltin impl_source_subgroup(address bytes, usize length) on cpu;
-SubgroupResult impl_subgroup_result(SubgroupRule rule, address ty, cfn<u32,address,SubgroupFact> fact) on cpu
-    requires nonzero(fact);
+SubgroupResult impl_subgroup_result(SubgroupRule rule, u32 flags) on cpu;
 enum CollectiveForm:u32 { Unknown=0; TileReduce=1; TileScan=2; Reduce=3; SegmentedReduce=4; Scan=5; SegmentedScan=6; };
 enum CollectiveOperator:u32 { Sum=0; Min=1; Max=2; BitAnd=3; BitOr=4; BitXor=5; };
 struct CollectiveBuiltin { CollectiveForm form; CollectiveOperator operation; };
