@@ -116,7 +116,16 @@ c	s	source_call	bootstrap/source_call.b	names;ownership_projection;clause_storag
 c	s	call_aliases	bootstrap/call_aliases.b	fact_key	
 c	s	call_arguments	bootstrap/call_arguments.b	output_bindings;clause_storage;proof_origins;ordered_tree;borrow_storage;ast_storage;signatures;ir_dataflow;shared_ir_dataflow;names	
 c	s	call_execution	bootstrap/call_execution.b	ordered_tree	
-c	s	function_body	bootstrap/function_body.b	names;ordered_tree;shared_ir_dataflow	
+c	s	function_body_types	bootstrap/function_body_types.b		
+c	s	function_body_loops	bootstrap/function_body_loops.b	function_body_types	
+c	s	function_body_lifecycle	bootstrap/function_body_lifecycle.b	function_body_types;ordered_tree	
+c	s	function_body_bindings	bootstrap/function_body_bindings.b	function_body_types;names;ordered_tree	
+c	s	function_body_values	bootstrap/function_body_values.b	function_body_types	
+c	s	function_body_places	bootstrap/function_body_places.b	function_body_types;shared_ir_dataflow	
+c	s	function_body_parallel	bootstrap/function_body_parallel.b	function_body_types	
+c	s	function_body_collectives	bootstrap/function_body_collectives.b	function_body_types	
+c	s	function_body_tiles	bootstrap/function_body_tiles.b	function_body_types	
+c	s	function_body	bootstrap/function_body.b	function_body_types;function_body_loops;function_body_lifecycle;function_body_bindings;function_body_values;function_body_places;function_body_parallel;function_body_collectives;function_body_tiles	
 c	s	return_exit	bootstrap/return_exit.b		
 c	s	written_output	bootstrap/written_output.b		
 c	s	object_emit	bootstrap/object_emit.b	bindings;unwind;x64_encoding;x64_tail	
