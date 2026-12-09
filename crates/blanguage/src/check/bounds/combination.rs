@@ -13,18 +13,19 @@ type PathEnvironment = std::collections::BTreeMap<String, super::Binding>;
 
 #[repr(C)]
 struct ConditionType {
-    model: Borrowed,
+    records: *const super::Scalar,
     width: usize,
-    scalar: unsafe extern "C" fn(Borrowed, usize) -> u32,
+    stride: usize,
 }
 
 impl ConditionType {
     fn new(ty: Option<&Ty>) -> Self {
-        Self {
-            model: ty.map_or(ptr::null(), borrowed),
-            width: ty.map_or(0, |ty| ty.components.len()),
-            scalar: condition_scalar,
-        }
+        use std::mem::{offset_of, size_of};
+        let Some(ty) = ty else {
+            return Self { records: ptr::null(), width: 0, stride: 0 };
+        };
+        let records = ty.components.as_ptr().cast::<u8>().wrapping_add(offset_of!((super::Scalar, u32), 0));
+        Self { records: records.cast(), width: ty.components.len(), stride: size_of::<(super::Scalar, u32)>() }
     }
 }
 
@@ -44,11 +45,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.condition_slots::condition_slots_bind_path"]
     fn b_bind_proof_path(conditions: &mut ConditionSlots, path: Borrowed, source: PathSource,
         environment: Borrowed, capture: unsafe extern "C" fn(Borrowed) -> Slot);
-}
-
-unsafe extern "C" fn condition_scalar(model: Borrowed, index: usize) -> u32 {
-    let ty = unsafe { &*model.cast::<Ty>() };
-    ty.components[index].0 as u32
 }
 
 unsafe extern "C" fn capture_path_environment(environment: Borrowed) -> Slot {

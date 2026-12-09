@@ -161,57 +161,86 @@ bool domains_have_room(address domains,address id) on cpu {
  write_domain_identity(slot,DomainKind::Room,id);
  return domain_tree_contains(domains,slot)!=0;
 }
-extern "C" void arithmetic_index_domains(address left_domains,address right_domains,address output,
- u32 operation,address context,ArithmeticIndexHost host) on cpu
- requires nonzero(host.same) requires nonzero(host.bounds) requires nonzero(host.constant)
- requires nonzero(host.nonzero) requires nonzero(host.shift_zero) requires nonzero(host.identity) {
- if(operation==10){index_domains_below(left_domains,output,0);index_domains_below(right_domains,output,0);return;}
- if(operation==11){arithmetic_max_domains(left_domains,right_domains,output);return;}
- if((operation==5||operation==6)&&host.same(context)!=0){
-  copy_domains(left_domains,output);copy_domains(right_domains,output);return;
+BitRange arithmetic_side_bounds(ArithmeticIndexSide side) on cpu {
+ ProofRangeStorage storage=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+ address slot=address_of(storage);
+ proof_component_ranges(side.scalar,side.component,side.nonzero!=0,false,slot);
+ BitRange hull=proof_range_hull(RangeRecords(proof_range_records(slot),storage.count));
+ proof_range_drop(slot);
+ return hull;
+}
+bool arithmetic_side_nonzero(ArithmeticIndexSide side) on cpu {
+ u8 tag=u8(side.scalar);
+ FactScalarView info=inspect_fact_scalar(address_of(tag));
+ if(info.kind>=2){return false;}
+ return side.nonzero!=0
+  ||(side.component.constant!=0&&side.component.bits!=0u64)
+  ||!range_set_contains(RangeRecords(side.component.records,side.component.count),info.bias);
+}
+bool arithmetic_shift_contains_zero(ArithmeticIndexSide right) on cpu {
+ ProofRangeStorage ranges=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+ address range_slot=address_of(ranges);
+ proof_component_ranges(right.scalar,right.component,right.nonzero!=0,false,range_slot);
+ ProofRangeStorage counts=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+ address count_slot=address_of(counts);
+ range_set_counts(RangeRecords(proof_range_records(range_slot),ranges.count),count_slot,u32(BuiltinScalar::U32));
+ bool contains=range_set_contains(RangeRecords(proof_range_records(count_slot),counts.count),0u64);
+ proof_range_drop(count_slot);
+ proof_range_drop(range_slot);
+ return contains;
+}
+extern "C" void arithmetic_index_domains(ArithmeticIndexSide left,ArithmeticIndexSide right,
+ address output,u32 operation) on cpu {
+ if(operation==10){index_domains_below(left.domains,output,0);index_domains_below(right.domains,output,0);return;}
+ if(operation==11){arithmetic_max_domains(left.domains,right.domains,output);return;}
+ if((operation==5||operation==6)&&same_origin(left.origins,right.origins)){
+  copy_domains(left.domains,output);copy_domains(right.domains,output);return;
  }
- if(operation==5){index_domains_below(left_domains,output,0);index_domains_below(right_domains,output,0);return;}
+ if(operation==5){index_domains_below(left.domains,output,0);index_domains_below(right.domains,output,0);return;}
  if(operation==4||operation==3){
-  BitRange right=host.bounds(context,1);if(right.lower==0u64){return;}
-  u32 strict=operation==3&&host.nonzero(context,0)!=0&&right.lower>1u64 ? 1 : 0;
-  index_domains_below(left_domains,output,strict);
-  if(operation==4){index_domains_below(right_domains,output,1);}return;
+  BitRange rb=arithmetic_side_bounds(right);if(rb.lower==0u64){return;}
+  u32 strict=operation==3&&arithmetic_side_nonzero(left)&&rb.lower>1u64 ? 1 : 0;
+  index_domains_below(left.domains,output,strict);
+  if(operation==4){index_domains_below(right.domains,output,1);}return;
  }
  if(operation==9){
-  u32 strict=host.nonzero(context,0)!=0&&host.shift_zero(context)==0 ? 1 : 0;
-  index_domains_below(left_domains,output,strict);return;
+  u32 strict=arithmetic_side_nonzero(left)&&!arithmetic_shift_contains_zero(right) ? 1 : 0;
+  index_domains_below(left.domains,output,strict);return;
  }
  if(operation!=0&&operation!=1){return;}
- BitRange left=host.bounds(context,0);BitRange right=host.bounds(context,1);IndexConstant second=host.constant(context,1);
+ BitRange lb=arithmetic_side_bounds(left);BitRange rb=arithmetic_side_bounds(right);
  if(operation==1){
-  if(second.present!=0&&left.lower>=second.bits){index_domains_below(left_domains,output,second.bits!=0u64 ? 1 : 0);}
-  if(left.lower<right.upper){return;}
-  address a=host.identity(context,0);address b=host.identity(context,1);
+  if(right.component.constant!=0&&lb.lower>=right.component.bits){
+   index_domains_below(left.domains,output,right.component.bits!=0u64 ? 1 : 0);
+  }
+  if(lb.lower<rb.upper){return;}
   IndexDomainKey key;
   address slot=physical_key(address_of(key));
-  write_domain_bound(slot,DomainKind::Upper,a,u32(right.lower));
+  write_domain_bound(slot,DomainKind::Upper,left.identity,u32(rb.lower));
   domain_tree_insert(output,slot);
-  IndexConstant first=host.constant(context,0);
-  if(first.present!=0&&first.bits==4294967295u64){
-   write_domain_identity(slot,DomainKind::Room,b);
+  if(left.component.constant!=0&&left.component.bits==4294967295u64){
+   write_domain_identity(slot,DomainKind::Room,right.identity);
    domain_tree_insert(output,slot);
   }
-  if(second.present!=0){arithmetic_shift_upper(left_domains,output,u64(u32(second.bits)),true);}
+  if(right.component.constant!=0){arithmetic_shift_upper(left.domains,output,u64(u32(right.component.bits)),true);}
   return;
  }
- address a=host.identity(context,0);address b=host.identity(context,1);IndexConstant first=host.constant(context,0);
- arithmetic_add_shifted(right_domains,a,output);
- arithmetic_add_shifted(left_domains,b,output);
- if(left.upper+right.upper<=4294967295u64||domains_have_room(left_domains,b)||domains_have_room(right_domains,a)){
+ arithmetic_add_shifted(right.domains,left.identity,output);
+ arithmetic_add_shifted(left.domains,right.identity,output);
+ if(lb.upper+rb.upper<=4294967295u64||domains_have_room(left.domains,right.identity)||domains_have_room(right.domains,left.identity)){
   IndexDomainKey sum_key;
   address sum_slot=physical_key(address_of(sum_key));
-  write_domain_pair(sum_slot,DomainKind::Sum,a,b,0);
+  write_domain_pair(sum_slot,DomainKind::Sum,left.identity,right.identity,0);
   domain_tree_insert(output,sum_slot);
-  if(second.present!=0&&u64(u32(second.bits))!=0u64){arithmetic_add_offsets(left_domains,a,output,u64(u32(second.bits)));}
-  if(first.present!=0&&u64(u32(first.bits))!=0u64){arithmetic_add_offsets(right_domains,b,output,u64(u32(first.bits)));}
+  if(right.component.constant!=0&&u64(u32(right.component.bits))!=0u64){
+   arithmetic_add_offsets(left.domains,left.identity,output,u64(u32(right.component.bits)));
+  }
+  if(left.component.constant!=0&&u64(u32(left.component.bits))!=0u64){
+   arithmetic_add_offsets(right.domains,right.identity,output,u64(u32(left.component.bits)));
+  }
  }
- if(second.present!=0){arithmetic_shift_upper(left_domains,output,u64(u32(second.bits)),false);}
- if(first.present!=0){arithmetic_shift_upper(right_domains,output,u64(u32(first.bits)),false);}
+ if(right.component.constant!=0){arithmetic_shift_upper(left.domains,output,u64(u32(right.component.bits)),false);}
+ if(left.component.constant!=0){arithmetic_shift_upper(right.domains,output,u64(u32(left.component.bits)),false);}
 }
 
 void insert_comparison_fact(address facts,FactView value) on cpu {

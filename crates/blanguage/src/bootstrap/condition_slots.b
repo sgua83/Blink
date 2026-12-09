@@ -27,10 +27,14 @@ address first_condition_origin(address origins,usize index) on cpu {
     return row.count==0u64 ? address() : row.records;
 }
 
+u32 condition_type_scalar(ProofConditionType shape,usize index) on cpu {
+    return u32(unsafe_position<u8>(unsafe_address(address_bits(shape.records)+index*shape.stride)));
+}
+
 address path_condition_payload(address original,address path,address environment,PathConditionSource source,
-    usize index) on cpu requires nonzero(source.shape.scalar) {
+    usize index) on cpu {
     if(original!=address()){return condition_payload(constrain_condition_cases(original,path,path,environment));}
-    let scalar=scalar_encoding(source.shape.scalar(source.shape.model,index)).kind;
+    let scalar=scalar_encoding(condition_type_scalar(source.shape,index)).kind;
     if(scalar==ScalarKind::Float){return address();}
     let identity=first_condition_origin(source.origins,index);
     if(identity==address()){return condition_payload(constrain_condition_cases(address(),path,path,address()));}
@@ -44,7 +48,7 @@ address path_condition_payload(address original,address path,address environment
 
 extern "C" void condition_slots_bind_path(address owner,address path,PathConditionSource source,
     address backing,cfn<address,address> capture) on cpu
-    requires nonzero(source.shape.scalar) requires nonzero(capture) {
+    requires nonzero(capture) {
     let width=source.shape.width;
     if(unsafe_position<OrderedTree>(owner).count<width){condition_slots_resize(owner,width);}
     address environment=address();
@@ -337,10 +341,10 @@ void bind_common_value_condition(CommonConditionOperand operand,usize component,
 }
 
 extern "C" void bind_common_value_conditions(ProofConditionType shape,CommonConditionOperand left,
-    CommonConditionOperand right,address outputs) on cpu requires nonzero(shape.scalar) {
+    CommonConditionOperand right,address outputs) on cpu {
     usize component=0u64;
     while(component<shape.width){
-        let kind=scalar_encoding(shape.scalar(shape.model,component)).kind;
+        let kind=scalar_encoding(condition_type_scalar(shape,component)).kind;
         if(kind==ScalarKind::Signed || kind==ScalarKind::Unsigned){
             bind_common_value_condition(left,component,outputs);
             bind_common_value_condition(right,component,outputs);
@@ -394,15 +398,13 @@ extern "C" ProofConditionCases read_condition_cases(ProofConditionOperand operan
     return cases;
 }
 
-address modeled_condition_field(ModeledConditionOperand operand,usize component,address original) on cpu
-    requires nonzero(operand.source.shape.scalar) {
+address modeled_condition_field(ModeledConditionOperand operand,usize component,address original) on cpu {
     if(operand.path==address() || component>=operand.source.shape.width){return original;}
     return path_condition_payload(original,operand.path,address(),operand.source,component);
 }
 
 extern "C" void join_condition_slots(address output,usize width,ModeledConditionOperand left,
-    ModeledConditionOperand right,ProofConditionCases branch) on cpu
-    requires nonzero(left.source.shape.scalar) requires nonzero(right.source.shape.scalar) {
+    ModeledConditionOperand right,ProofConditionCases branch) on cpu {
     address selected=address();
     usize at=0u64;
     while(at<width){

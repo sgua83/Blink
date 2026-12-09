@@ -37,22 +37,19 @@ extern "C" u32 proof_length_relation(IdentityRecords index_origins,address index
     IdentityRecords length_origins,address length_domains,u32 strict) on cpu;
 
 
-struct IndexConstant {u32 present;u64 bits;};
-struct ArithmeticIndexHost {
- cfn<u32,address> ensures memory(read) same;
- cfn<BitRange,address,u32> ensures memory(read) bounds;
- cfn<IndexConstant,address,u32> ensures memory(read) constant;
- cfn<u32,address,u32> ensures memory(read) nonzero;
- cfn<u32,address> ensures memory(read) shift_zero;
- cfn<address,address,u32> identity;
+struct ArithmeticIndexSide {
+    address domains;
+    address identity;
+    IdentityRecords origins;
+    ProofComponentInput component;
+    u32 scalar;
+    u32 nonzero;
 };
 struct ComparisonDomain {u32 present;u32 common;address original;};
 
 extern "C" void index_domains_below(address domains,address output,u32 strict) on cpu;
-extern "C" void arithmetic_index_domains(address left_domains,address right_domains,address output,
-    u32 operation,address context,ArithmeticIndexHost host) on cpu
- requires nonzero(host.same) requires nonzero(host.bounds) requires nonzero(host.constant)
- requires nonzero(host.nonzero) requires nonzero(host.shift_zero) requires nonzero(host.identity);
+extern "C" void arithmetic_index_domains(ArithmeticIndexSide left,ArithmeticIndexSide right,
+    address output,u32 operation) on cpu;
 
 // The original fact and input proofs stay borrowed for this synchronous call.
 struct CallFactInput {address original;address identity;u32 nonzero;};

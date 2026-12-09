@@ -378,3 +378,66 @@ RelationExpression binary_relation_expression(address domain) on cpu {
         definition!=address()&&unsafe_position<ComputedRelationBinary>(definition).kind==0 ? definition : address(),
         address());
 }
+
+struct TileRemainder { u32 present; address result; address source; u64 period; };
+
+TileRemainder tile_remainder_fact(address fact) on cpu {
+    FactView view = read_fact_fields(fact);
+    if (view.kind != FactKind::Index) {
+        return TileRemainder(0, address(), address(), 0u64);
+    }
+    RelationExpression expr = binary_relation_expression(view.payload);
+    if (expr.present == 0 || expr.operation != 4
+        || fact_scalar_tag(expr.scalar) != BuiltinScalar::U32
+        || expr.left.is_constant != 0 || expr.right.is_constant == 0
+        || fact_scalar_tag(expr.right.scalar) != BuiltinScalar::U32
+        || expr.right.bits == 0u64) {
+        return TileRemainder(0, address(), address(), 0u64);
+    }
+    return TileRemainder(1, view.first, expr.left.identity, expr.right.bits);
+}
+
+extern "C" TileNonzeroBound tile_nonzero_bound(address facts, RelationBoundStore store,
+    address index, u32 width, u32 maximum) on cpu {
+    u64 limit = u64(min(width, maximum)) - 1u64;
+    TileNonzeroBound bound = TileNonzeroBound(0, maximum);
+    u8 scalar_tag = u8(u32(BuiltinScalar::U32));
+    address scalar = address_of(scalar_tag);
+    InternalScalar info = relation_scalar_info(scalar);
+    address global_root = relation_root(store, index);
+    FactCursor lanes = fact_tree_cursor(facts);
+    while (true) {
+        address lane_fact = fact_tree_next(facts, address_of(lanes), 0);
+        if (lane_fact == address()) { return bound; }
+        TileRemainder lane = tile_remainder_fact(lane_fact);
+        if (lane.present == 0 || lane.period != u64(width)
+            || order_identity(relation_root(store, lane.source), global_root) != i32(0)) {
+            continue;
+        }
+        RelationRange lane_range = relation_bounds(store, lane.result, scalar, info);
+        u64 lower = lane_range.lower.low;
+        u64 upper = min(lane_range.upper.low, limit);
+        if (lower > upper) { return TileNonzeroBound(1, 0); }
+        u32 population = u32(upper - lower + 1u64);
+        address lane_root = relation_root(store, lane.result);
+        FactCursor residues = fact_tree_cursor(facts);
+        while (true) {
+            address res_fact = fact_tree_next(facts, address_of(residues), 0);
+            if (res_fact == address()) { break; }
+            TileRemainder residue = tile_remainder_fact(res_fact);
+            if (residue.present == 0 || residue.period == 0u64
+                || order_identity(relation_root(store, residue.source), lane_root) != i32(0)) {
+                continue;
+            }
+            RelationRange res_range = relation_bounds(store, residue.result, scalar, info);
+            u64 first = res_range.lower.low;
+            u64 last = min(res_range.upper.low, residue.period - 1u64);
+            if (first > last) { return TileNonzeroBound(1, 0); }
+            u64 selected = tile_residue_prefix(upper + 1u64, residue.period, first, last)
+                - tile_residue_prefix(lower, residue.period, first, last);
+            population = min(population, u32(selected));
+            if (population == 0) { return TileNonzeroBound(1, 0); }
+        }
+        bound = TileNonzeroBound(1, min(bound.value, population));
+    }
+}

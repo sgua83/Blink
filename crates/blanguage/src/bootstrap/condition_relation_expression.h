@@ -16,6 +16,7 @@ extern "C" RelationSelector relation_selector(RelationOperandInput input,Interna
 extern "C" RelationSelector relation_selector_prefix(RelationOperandInput input,address selector) on cpu;
 enum RelationEquality:u32 { Unknown=0; Unequal=1; Equal=2; };
 extern "C" RelationEquality relation_selector_equality(RelationOperandInput input,address left,address right) on cpu;
+extern "C" TileNonzeroBound tile_nonzero_bound(address facts,RelationBoundStore store,address index,u32 width,u32 maximum) on cpu;
 
 bool relation_wide_equal(IntegerWide a,IntegerWide b) on cpu;
 IntegerWide relation_zero() on cpu;

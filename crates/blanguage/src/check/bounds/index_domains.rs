@@ -1,7 +1,7 @@
 //! B selects index-domain projections and arithmetic relations. Inputs borrow
 //! the original immutable Proof; only the actual result and max lookup are owned.
 use super::*;
-use std::{ffi::c_void, mem::MaybeUninit, ptr};
+use std::{ffi::c_void, ptr};
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
 fn borrow<T>(value: &T) -> Borrowed {
@@ -296,8 +296,7 @@ unsafe extern "C" {
     fn b_below(domains: Borrowed, output: Slot, strict: u32);
     #[link_name = "bootstrap.predicate_cases::arithmetic_index_domains"]
     fn b_arithmetic(
-        left_domains: Borrowed, right_domains: Borrowed, output: Slot,
-        operation: u32, context: Slot, host: ArithmeticHost,
+        left: ArithmeticSide, right: ArithmeticSide, output: Slot, operation: u32,
     );
 }
 
@@ -321,76 +320,42 @@ pub(super) fn below(domains: &Domains, strict: bool) -> Domains {
 }
 
 #[repr(C)]
-struct Bounds { lower: u64, upper: u64 }
-#[repr(C)]
-struct Constant { present: u32, bits: u64 }
-struct Arithmetic<'a> {
-    values: [&'a Value; 2],
-    components: [usize; 2],
-    identities: [*mut ValueIdentity; 2],
+struct ArithmeticSide {
+    domains: Borrowed,
+    identity: Borrowed,
+    origins: IdentityRecords,
+    component: range_sets::ProofComponentInput,
+    scalar: u32,
+    nonzero: u32,
 }
-unsafe extern "C" fn same(s: Slot) -> u32 {
-    let c = unsafe { frame::<Arithmetic<'_>>(s) };
-    u32::from(c.values[0].same_component(c.components[0], c.values[1], c.components[1]))
-}
-unsafe extern "C" fn bounds(s: Slot, side: u32) -> Bounds {
-    let c = unsafe { frame::<Arithmetic<'_>>(s) };
-    let side = side as usize;
-    let (lower, upper) = c.values[side].component_range(c.components[side]);
-    Bounds { lower, upper }
-}
-unsafe extern "C" fn constant(s: Slot, side: u32) -> Constant {
-    let c = unsafe { frame::<Arithmetic<'_>>(s) };
-    let side = side as usize;
-    match &c.values[side].constant {
-        Some(v) => Constant { present: 1, bits: v[c.components[side]] },
-        None => Constant { present: 0, bits: 0 },
-    }
-}
-unsafe extern "C" fn nonzero(s: Slot, side: u32) -> u32 {
-    let c = unsafe { frame::<Arithmetic<'_>>(s) };
-    let side = side as usize;
-    u32::from(c.values[side].component_nonzero(c.components[side]))
-}
-unsafe extern "C" fn shift_zero(s: Slot) -> u32 {
-    let c = unsafe { frame::<Arithmetic<'_>>(s) };
-    u32::from(c.values[1].component_ranges(c.components[1]).shift_counts(Scalar::U32).contains(0))
-}
-unsafe extern "C" fn identity(s: Slot, side: u32) -> Borrowed {
-    let c = unsafe { frame::<Arithmetic<'_>>(s) };
-    let side = side as usize;
-    let out = c.identities[side];
-    unsafe { out.write(c.values[side].component_identity(c.components[side])) };
-    out.cast()
-}
-#[repr(C)]
-struct ArithmeticHost {
-    same: unsafe extern "C" fn(Slot) -> u32,
-    bounds: unsafe extern "C" fn(Slot, u32) -> Bounds,
-    constant: unsafe extern "C" fn(Slot, u32) -> Constant,
-    nonzero: unsafe extern "C" fn(Slot, u32) -> u32,
-    shift_zero: unsafe extern "C" fn(Slot) -> u32,
-    identity: unsafe extern "C" fn(Slot, u32) -> Borrowed,
-}
+
 pub(super) fn arithmetic(op: &str, a: &Value, b: &Value, component: usize) -> Domains {
     let ai = component % a.regs.len();
     let bi = component % b.regs.len();
-    let left_domains = a.proof.domains.get(ai).map_or(ptr::null(), borrow);
-    let right_domains = b.proof.domains.get(bi).map_or(ptr::null(), borrow);
-    let mut first = MaybeUninit::<ValueIdentity>::uninit();
-    let mut second = MaybeUninit::<ValueIdentity>::uninit();
-    let mut c = Arithmetic { values: [a, b], components: [ai, bi], identities: [first.as_mut_ptr(), second.as_mut_ptr()] };
+    let left_id = a.component_identity(ai);
+    let right_id = b.component_identity(bi);
+    let left_reg = [ValueIdentity::Register(a.regs[ai])];
+    let right_reg = [ValueIdentity::Register(b.regs[bi])];
+    let side = |value: &Value, index: usize, id: &ValueIdentity, fallback: &[ValueIdentity; 1]| {
+        let origins = value.proof.origins.get(index).filter(|o| !o.is_empty())
+            .map_or(&fallback[..], OriginList::as_slice);
+        ArithmeticSide {
+            domains: value.proof.domains.get(index).map_or(ptr::null(), borrow),
+            identity: borrow(id),
+            origins: IdentityRecords::borrow(origins),
+            component: range_sets::ProofComponentInput::value(value, index),
+            scalar: value.ty.components[index].0 as u32,
+            nonzero: u32::from(value.proof.nonzero.get(index) == Some(&true)),
+        }
+    };
     let mut output = Domains::new();
     let operation = match op {
         "+" => 0, "-" => 1, "*" => 2, "/" => 3, "%" => 4, "&" => 5, "|" => 6,
         "^" => 7, "<<" => 8, ">>" => 9, "min" => 10, "max" => 11, _ => 12,
     };
     unsafe {
-        b_arithmetic(
-            left_domains, right_domains, ptr::from_mut(&mut output).cast(), operation,
-            ptr::from_mut(&mut c).cast(),
-            ArithmeticHost { same, bounds, constant, nonzero, shift_zero, identity },
-        );
+        b_arithmetic(side(a, ai, &left_id, &left_reg), side(b, bi, &right_id, &right_reg),
+            ptr::from_mut(&mut output).cast(), operation);
     }
     output
 }

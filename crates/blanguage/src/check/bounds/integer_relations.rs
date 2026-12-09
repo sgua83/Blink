@@ -23,7 +23,7 @@ struct Range {
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct RelationBoundStore<'a> {
+pub(super) struct RelationBoundStore<'a> {
     limits: &'a Facts,
     roots: &'a EqualityRoots,
 }
