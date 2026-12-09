@@ -436,12 +436,6 @@ struct ContractOrdinaryContractReader {
     cfn<address,address,u64> reserve_inputs;
 };
 
-struct ContractProofFields {address origins;address conditions;address ranges;address nonzero;address domains;address views;address addresses;};
-
-struct ContractProofWriter {cfn<void,address,address> origins;cfn<void,address,address> conditions;cfn<void,address,address> ranges;cfn<void,address,address> nonzero;cfn<void,address,address> domains;cfn<void,address,address> views;cfn<void,address,address> addresses;};
-
-struct ContractProofReader {cfn<ReadStatus,address,address> origins;cfn<ReadStatus,address,address> conditions;cfn<ReadStatus,address,address> ranges;cfn<ReadStatus,address,address> nonzero;cfn<ReadStatus,address,address> domains;cfn<ReadStatus,address,address> views;cfn<ReadStatus,address,address> addresses;};
-
 struct ContractAddressRootVariants{cfn<ReadStatus,address,address> local;cfn<ReadStatus,address,address> parameter;cfn<ReadStatus,address,address> resource;cfn<ReadStatus,address,address> buffer;cfn<ReadStatus,address,address> derived;cfn<ReadStatus,address,address> external;cfn<ReadStatus,address,address> dataset;};
 
 struct ContractInitializationSourceVariants{cfn<ReadStatus,address,address> position;cfn<ReadStatus,address,address> task;};
@@ -805,10 +799,6 @@ extern "C" ReadStatus contract_read_ordinary_contract(address context, Bytes inp
     requires nonzero(host.returned) requires nonzero(host.written) requires nonzero(host.requires)
     requires nonzero(host.domain) requires nonzero(host.residency) requires nonzero(host.view_access)
     requires nonzero(host.initialization) requires nonzero(host.reserve_inputs);
-
-extern "C" void contract_write_proof(address output,ContractProofFields fields,ContractProofWriter host) on cpu requires nonzero(host.origins) requires nonzero(host.conditions) requires nonzero(host.ranges) requires nonzero(host.nonzero) requires nonzero(host.domains) requires nonzero(host.views) requires nonzero(host.addresses);
-
-extern "C" ReadStatus contract_read_proof(address context,ContractProofFields fields,ContractProofReader host) on cpu requires nonzero(host.origins) requires nonzero(host.conditions) requires nonzero(host.ranges) requires nonzero(host.nonzero) requires nonzero(host.domains) requires nonzero(host.views) requires nonzero(host.addresses);
 
 extern "C" ReadStatus contract_read_address_root(Bytes input,inout u64 position,address context,address output,ContractAddressRootVariants host) on cpu requires nonzero(host.local) requires nonzero(host.parameter) requires nonzero(host.resource) requires nonzero(host.buffer) requires nonzero(host.derived) requires nonzero(host.external) requires nonzero(host.dataset);
 

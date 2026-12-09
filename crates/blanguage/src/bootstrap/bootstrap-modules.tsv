@@ -95,7 +95,7 @@ l	s	condition_contract	bootstrap/condition_contract.b	clause_storage;fact_key;sc
 l	s	borrow_storage	bootstrap/borrow_storage.b	ordered_tree;clause_storage	
 l	s	contract_apply	bootstrap/contract_apply.b	condition_index	
 l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_index;output_bindings;proof_origins;scalar_values	
-l	s	element_proofs	bootstrap/element_proofs.b	ordered_tree;value_wire;proof_columns;proof_origins;proof_ranges;clause_storage	
+l	s	element_proofs	bootstrap/element_proofs.b	ordered_tree;value_wire;proof_columns;proof_origins;proof_ranges;clause_storage;proof_range_storage;proof_facts;contract_codec;condition_codec;scalar_ranges	
 c	s	lexer	bootstrap/lexer.b		
 c	s	ast_storage	bootstrap/ast_storage.b		
 c	s	parser	bootstrap/parser.b	unicode_scalar;lexer;ast_storage	

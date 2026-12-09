@@ -2,6 +2,11 @@ module bootstrap.element_proofs;
 import bootstrap.clause_storage;
 import bootstrap.proof_origins;
 import bootstrap.proof_ranges;
+import bootstrap.proof_range_storage;
+import bootstrap.proof_facts;
+import bootstrap.contract_codec;
+import bootstrap.condition_codec;
+import codec.scalar_ranges;
 
 address prefix_field_row(PrefixFieldTree fields, OrderedTree tree, usize position) on cpu {
     return unsafe_address(address_bits(tree.records) + (position - 1u64) * fields.stride + size_of<OrderedNode>());
@@ -148,4 +153,129 @@ extern "C" void copy_proof_fields(address result,address source,ProofStorageRows
 
 extern "C" void copy_numeric_proof_fields(address result,address source) on cpu {
     copy_proof_numeric(proof_record_columns(result),proof_record_columns(source));
+}
+
+void write_proof_ranges(address owner,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    let ranges=unsafe_position<ProofColumn>(owner);
+    wide(ranges.count,output,append);
+    u64 row=0u64;
+    while(row<ranges.count){
+        let range=proof_range_column_row(owner,row);
+        numeric_write_ranges(proof_range_records(range),unsafe_position<ProofRangeStorage>(range).count,output,append);
+        row+=1u64;
+    }
+}
+
+void write_proof_domains(address owner,address output,cfn<void,address,address,u64> append) on cpu
+    requires nonzero(append) {
+    let column=unsafe_position<ProofColumn>(owner);
+    wide(column.count,output,append);
+    u64 row=0u64;
+    while(row<column.count){
+        let domains=unsafe_address(address_bits(column.rows)+row*size_of<OrderedTree>());
+        let count=unsafe_position<OrderedTree>(domains).count;
+        wide(count,output,append);
+        FactCursor cursor=domain_tree_cursor(domains);
+        u64 index=0u64;
+        while(index<count){
+            numeric_write_domain(domain_tree_next(domains,address_of(cursor),0),output,append);
+            index+=1u64;
+        }
+        row+=1u64;
+    }
+}
+
+extern "C" void contract_write_proof(address output,address proof,ContractProofWriter host,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.views) requires nonzero(host.addresses) requires nonzero(append) {
+    let columns=proof_record_columns(proof);
+    write_origin_rows(columns.origins,output,append);
+    let conditions=unsafe_position<OrderedTree>(columns.conditions);
+    encode_conditions(ConditionView(conditions.records,conditions.count,1),output,append);
+    write_proof_ranges(columns.ranges,output,append);
+    let nonzero=unsafe_position<ProofColumn>(columns.nonzero);
+    wide(nonzero.count,output,append);
+    if(nonzero.count!=0u64){append(output,nonzero.rows,nonzero.count);}
+    write_proof_domains(columns.domains,output,append);
+    host.views(columns.views,output);
+    host.addresses(columns.addresses,output);
+}
+
+ReadStatus read_proof_ranges(Bytes input,inout u64 position,address owner) on cpu {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    u64 row=0u64;
+    while(row<count.value){
+        ProofRangeStorage range=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+        let target=address_of(range);
+        let status=numeric_read_ranges(input,position,target);
+        if(status!=ReadStatus::Success){proof_range_drop(target);return status;}
+        proof_range_column_push(owner,target);
+        row+=1u64;
+    }
+    return ReadStatus::Success;
+}
+
+ReadStatus read_proof_nonzero(Bytes input,inout u64 position,address owner) on cpu {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    u64 row=0u64;
+    while(row<count.value){
+        let truth=read_boolean(input,position);
+        if(truth.status!=ReadStatus::Success){return truth.status;}
+        let value=u8(truth.value);
+        proof_column_push(owner,address_of(value),1u64);
+        row+=1u64;
+    }
+    return ReadStatus::Success;
+}
+
+ReadStatus read_domain_row(Bytes input,inout u64 position,address owner) on cpu {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    u64 index=0u64;
+    while(index<count.value){
+        let key=domain_tree_key_slot(owner);
+        let status=numeric_read_domain(input,position,key);
+        if(status!=ReadStatus::Success){return status;}
+        domain_tree_insert(owner,key);
+        index+=1u64;
+    }
+    return ReadStatus::Success;
+}
+
+ReadStatus read_proof_domains(Bytes input,inout u64 position,address owner) on cpu {
+    let count=fixed_value(input,position,8);
+    if(count.status!=ReadStatus::Success){return count.status;}
+    u64 row=0u64;
+    while(row<count.value){
+        OrderedTree domains=OrderedTree(address(),0u64,0u64,0u64);
+        let target=address_of(domains);
+        let status=read_domain_row(input,position,target);
+        if(status!=ReadStatus::Success){fact_tree_clear(target);return status;}
+        proof_column_push(owner,target,size_of<OrderedTree>());
+        row+=1u64;
+    }
+    return ReadStatus::Success;
+}
+
+extern "C" ReadStatus contract_read_proof(Bytes input,address position,address context,address proof,
+    ContractProofReader host,cfn<ReadStatus,address> invalid_reference) on cpu
+    requires nonzero(host.views) requires nonzero(host.addresses) requires nonzero(invalid_reference) {
+    let columns=proof_record_columns(proof);
+    let origins=read_origin_rows(input,unsafe_position<u64>(position),columns.origins);
+    if(origins!=ReadStatus::Success){return origins;}
+    let conditions=decode_conditions(input,unsafe_position<u64>(position),columns.conditions);
+    if(conditions.wire!=ReadStatus::Success){return conditions.wire;}
+    if(conditions.invalid_reference!=0){return invalid_reference(context);}
+    let ranges=read_proof_ranges(input,unsafe_position<u64>(position),columns.ranges);
+    if(ranges!=ReadStatus::Success){return ranges;}
+    let nonzero=read_proof_nonzero(input,unsafe_position<u64>(position),columns.nonzero);
+    if(nonzero!=ReadStatus::Success){return nonzero;}
+    let domains=read_proof_domains(input,unsafe_position<u64>(position),columns.domains);
+    if(domains!=ReadStatus::Success){return domains;}
+    let views=host.views(context,columns.views);
+    if(views!=ReadStatus::Success){return views;}
+    return host.addresses(context,columns.addresses);
 }

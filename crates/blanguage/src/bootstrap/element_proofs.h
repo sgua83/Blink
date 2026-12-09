@@ -35,3 +35,15 @@ extern "C" void copy_proof_fields(address result,address source,ProofStorageRows
     requires nonzero(host.views.stride) requires nonzero(host.views.drop) requires nonzero(host.views.empty) requires nonzero(host.views.copy)
     requires nonzero(host.addresses.stride) requires nonzero(host.addresses.drop) requires nonzero(host.addresses.empty) requires nonzero(host.addresses.copy);
 extern "C" void copy_numeric_proof_fields(address result,address source) on cpu;
+
+struct ContractProofWriter {cfn<void,address,address> views;cfn<void,address,address> addresses;};
+
+struct ContractProofReader {cfn<ReadStatus,address,address> views;cfn<ReadStatus,address,address> addresses;};
+
+extern "C" void contract_write_proof(address output,address proof,ContractProofWriter host,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.views) requires nonzero(host.addresses) requires nonzero(append);
+
+extern "C" ReadStatus contract_read_proof(Bytes input,address position,address context,address proof,
+    ContractProofReader host,cfn<ReadStatus,address> invalid_reference) on cpu
+    requires nonzero(host.views) requires nonzero(host.addresses) requires nonzero(invalid_reference);

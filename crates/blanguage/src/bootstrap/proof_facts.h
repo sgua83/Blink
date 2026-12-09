@@ -42,6 +42,7 @@ extern "C" void fact_tree_extend_ordered(address output,address source,u64 count
 extern "C" u32 fact_tree_relation(address left, address right, u32 subset) on cpu;
 
 extern "C" void domain_tree_copy(address original,address output) on cpu;
+extern "C" address domain_tree_key_slot(address owner) on cpu;
 extern "C" u32 domain_tree_insert(address owner,address key) on cpu;
 extern "C" u32 domain_tree_contains(address owner,address key) on cpu;
 extern "C" u32 domain_tree_contains_range(address owner,address start,address end) on cpu;

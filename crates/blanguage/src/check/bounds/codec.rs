@@ -46,13 +46,6 @@ pub(crate) struct CanonicalGraph<'a> {
 }
 
 #[repr(C)]
-struct ConditionView {
-    records: Address,
-    width: usize,
-    slots: u32,
-}
-
-#[repr(C)]
 struct ConditionRead {
     wire: ReadStatus,
     invalid_reference: u32,
@@ -90,12 +83,8 @@ unsafe extern "C" {
     fn canonical_seal(graph: Slot) -> ConditionNodes;
     #[link_name = "bootstrap.condition_index::condition_graph_drop"]
     fn canonical_drop(graph: Slot);
-    #[link_name = "bootstrap.condition_codec::encode_conditions"]
-    fn encode_conditions(source: ConditionView, output: Slot, append: Append);
     #[link_name = "bootstrap.condition_codec::write_proof_condition"]
     fn write_proof_condition(cases: &[Clause; 2], output: Slot, append: Append);
-    #[link_name = "bootstrap.condition_codec::decode_conditions"]
-    fn decode_conditions(input: Bytes, position: *mut usize, output: Slot) -> ConditionRead;
     #[link_name = "bootstrap.condition_codec::read_proof_condition"]
     fn read_proof_condition(input: Bytes, position: *mut usize, output: *mut Condition) -> ConditionRead;
     #[link_name = "bootstrap.condition_order::equal_condition_structure"]
@@ -164,24 +153,14 @@ pub(crate) fn order_relation(left: &RelationPath, right: &RelationPath) -> std::
     unsafe { compare_relation(ConditionOrderRoots::relation(left), ConditionOrderRoots::relation(right)) }.cmp(&0)
 }
 
-pub(crate) fn write_conditions(conditions: &ConditionSlots, output: Slot) {
-    let source = ConditionView {
-        records: conditions.as_ptr().cast(),
-        width: conditions.len(),
-        slots: 1,
-    };
-    unsafe { encode_conditions(source, output, append) };
-}
-
 pub(crate) fn write_condition(condition: &Condition, output: Slot) {
     unsafe { write_proof_condition(&condition.cases, output, append) };
 }
 
-pub(crate) unsafe fn read_conditions(context: Slot) -> crate::codec::Result<ConditionSlots> {
-    let (bytes, position) = unsafe { contracts::input(context) };
-    let mut output = ConditionSlots::new();
-    unsafe { decode_conditions(bytes, position, slot(&mut output)) }.check()?;
-    Ok(output)
+const INVALID_REFERENCE: &str = "模块条件节点引用无效";
+
+pub(crate) unsafe extern "C" fn invalid_reference(context: Slot) -> ReadStatus {
+    unsafe { contracts::fail(context, INVALID_REFERENCE) }
 }
 
 impl ConditionRead {
@@ -190,7 +169,7 @@ impl ConditionRead {
             return Err(message.into());
         }
         if self.invalid_reference != 0 {
-            return Err("模块条件节点引用无效".into());
+            return Err(INVALID_REFERENCE.into());
         }
         Ok(())
     }

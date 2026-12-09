@@ -82,11 +82,15 @@ address fact_tree_prepare_key(address owner) on cpu {
     return offset(ordered_tree_prepare(owner,size_of<FactCell>()),size_of<OrderedNode>());
 }
 
+address prepare_tree_key<const DOMAIN:u32 in {0,1}>(address owner) on cpu {
+    return offset(ordered_tree_prepare(owner,tree_stride<DOMAIN>()),size_of<OrderedNode>());
+}
+
 u32 insert_key<const DOMAIN:u32 in {0,1}>(address owner,address key) on cpu {
     OrderedTree tree=unsafe_position<OrderedTree>(owner);
     Search place=locate<0,DOMAIN>(tree.records,tree.root,key);
     if(place.exact!=0u64){return 0;}
-    address destination=offset(ordered_tree_prepare(owner,tree_stride<DOMAIN>()),size_of<OrderedNode>());
+    address destination=prepare_tree_key<DOMAIN>(owner);
     if(destination!=key){RtlMoveMemory(destination,key,tree_key_bytes<DOMAIN>());}
     ordered_tree_publish(owner,tree_stride<DOMAIN>(),place.parent,place.order);
     return 1;
@@ -608,6 +612,10 @@ extern "C" u32 fact_tree_relation(address left, address right, u32 subset) on cp
 
 extern "C" void domain_tree_copy(address original,address output) on cpu {
     ordered_tree_copy(original,output,tree_stride<1>());
+}
+
+extern "C" address domain_tree_key_slot(address owner) on cpu {
+    return prepare_tree_key<1>(owner);
 }
 
 extern "C" u32 domain_tree_insert(address owner,address key) on cpu {
