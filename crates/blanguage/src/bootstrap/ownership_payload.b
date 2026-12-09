@@ -20,13 +20,49 @@ extern "C" Item returned_item(address value) on cpu {
     return Item(unsafe_position<address>(slot),tag+1);
 }
 
+address owner_value(address owner, PayloadOffsets offsets) on cpu {
+    return unsafe_address(address_bits(owner) + offsets.value);
+}
+address owner_ty(address owner, PayloadOffsets offsets) on cpu {
+    return unsafe_address(address_bits(owner) + offsets.value + offsets.value_ty);
+}
+address owner_ownership(address owner, PayloadOffsets offsets) on cpu {
+    return unsafe_address(address_bits(owner) + offsets.ownership);
+}
+address data_root_at(address data, PayloadOffsets offsets) on cpu {
+    return unsafe_address(address_bits(unsafe_position<address>(data)) + offsets.data_root);
+}
+address data_length_at(address data, PayloadOffsets offsets) on cpu {
+    return unsafe_address(address_bits(unsafe_position<address>(data)) + offsets.data_length);
+}
+address data_ownership_at(address data, PayloadOffsets offsets) on cpu {
+    return unsafe_address(address_bits(unsafe_position<address>(data)) + offsets.data_ownership);
+}
+address value_ty_at(address value, PayloadOffsets offsets) on cpu {
+    return unsafe_address(address_bits(value) + offsets.value_ty);
+}
+u32 read_uniform(address value, PayloadOffsets offsets) on cpu {
+    return u32(unsafe_position<u8>(unsafe_address(address_bits(value) + offsets.value_uniform)));
+}
+void write_uniform(address value, u32 uniform, PayloadOffsets offsets) on cpu {
+    unsafe_position<u8>(unsafe_address(address_bits(value) + offsets.value_uniform)) = u8(uniform != 0 ? 1 : 0);
+}
+void set_data_read(address data, PayloadOffsets offsets) on cpu {
+    unsafe_position<u32>(unsafe_address(address_bits(unsafe_position<address>(data)) + offsets.data_access)) = 1;
+}
+u64 find_component_index(address value, u32 word, Host host) on cpu requires nonzero(host.component_word) {
+    address ty = value_ty_at(value, host.offsets);
+    u64 at = 0u64;
+    while (host.component_word(ty, at) != word) { at += 1u64; }
+    return at;
+}
+
 extern "C" void visit_values(Item item,address context,cfn<void,address,address> visit,Host host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.value) requires nonzero(host.child)
- requires nonzero(host.data_length) requires nonzero(visit) {
+ requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(visit) {
  if(item.kind==2){visit(item.node,context);}
- else if(item.kind==3){visit(host.data_length(item.node),context);}
+ else if(item.kind==3){visit(data_length_at(item.node,host.offsets),context);}
  else if(item.kind==4){
-  visit(host.value(item.node),context);
+  visit(owner_value(item.node,host.offsets),context);
   u64 count=host.inspect(item.node).count;u64 at=0u64;
   while(at<count){visit_values(returned_item(host.child(item.node,at)),context,visit,host);at+=1u64;}
  }
@@ -47,19 +83,17 @@ void push_join_pair(inout JoinStack stack, PayloadPair pair) on cpu {
 
 void join_value(address left,address right,JoinStorage stored,address choice,Host host) on cpu
     requires nonzero(host.proof_join_stored) requires nonzero(host.proof_join_common)
-    requires nonzero(host.uniform) requires nonzero(host.set_uniform)
     requires nonzero(host.constant_equal) requires nonzero(host.clear_constant) {
     if(stored!=JoinStorage::Current){host.proof_join_stored(left,right,choice);}else{host.proof_join_common(left,right,choice);}
-    host.set_uniform(left,host.uniform(left)&host.uniform(right));
+    write_uniform(left,read_uniform(left,host.offsets)&read_uniform(right,host.offsets),host.offsets);
     if(host.constant_equal(left,right)==0){host.clear_constant(left);}
 }
 void dataset_presence(address left,address right,address presence,u32 take_right,address choice,
     DataPresenceHost host,bootstrap.ownership_presence::Host presence_host) on cpu
-    requires nonzero(host.ownership_slot)
     requires nonzero(host.ownership_either)
     requires nonzero(host.initialization) requires nonzero(host.residency) {
-    address left_own=host.ownership_slot(left);
-    address right_own=host.ownership_slot(right);
+    address left_own=data_ownership_at(left,host.offsets);
+    address right_own=data_ownership_at(right,host.offsets);
     u32 first=unsafe_position<u32>(left_own)==0 ? 1 : 0;
     u32 second=0;
     if(first==0){second=unsafe_position<u32>(right_own)==0 ? 1 : 0;}
@@ -77,14 +111,10 @@ void dataset_presence(address left,address right,address presence,u32 take_right
 }
 extern "C" void join_returned(Item left,Item right,JoinStorage stored,address choice,address presence,
     u32 merge_metadata,ReturnedHost host,bootstrap.ownership_presence::Host presence_host) on cpu
-    requires nonzero(host.values.inspect) requires nonzero(host.values.value)
-    requires nonzero(host.values.ownership) requires nonzero(host.values.child)
+    requires nonzero(host.values.inspect) requires nonzero(host.values.child)
     requires nonzero(host.values.proof_join_stored) requires nonzero(host.values.proof_join_common)
-    requires nonzero(host.values.uniform) requires nonzero(host.values.set_uniform)
     requires nonzero(host.values.constant_equal) requires nonzero(host.values.clear_constant)
     requires nonzero(host.values.move_child)
-    requires nonzero(host.values.data_root) requires nonzero(host.values.data_length) requires nonzero(host.values.data_ownership)
-    requires nonzero(host.data.ownership_slot)
     requires nonzero(host.data.ownership_either)
     requires nonzero(host.data.initialization) requires nonzero(host.data.residency)
     requires nonzero(host.save) requires nonzero(host.restore) requires nonzero(host.maximum)
@@ -96,13 +126,13 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
     while (true) {
         if (cur_left.kind == 4) {
             if(merge_metadata!=0){
-                address a=host.values.ownership(cur_left.node);address b=host.values.ownership(cur_right.node);
+                address a=owner_ownership(cur_left.node,host.values.offsets);address b=owner_ownership(cur_right.node,host.values.offsets);
                 if(address_bits(presence)!=0u64){host.data.ownership_either(a,a,b,presence,1,presence_host);}
                 else if(same_ownership(a,b,presence_host.layout)==0){
                     write_ownership_constant(a,0,presence_host.layout,presence_host.drop_payload);
                 }
             }
-            join_value(host.values.value(cur_left.node),host.values.value(cur_right.node),stored,choice,host.values);
+            join_value(owner_value(cur_left.node,host.values.offsets),owner_value(cur_right.node,host.values.offsets),stored,choice,host.values);
             u64 count=host.values.inspect(cur_left.node).count;u64 other=host.values.inspect(cur_right.node).count;
             if(other<count){count=other;}
             u64 rem=count;
@@ -117,21 +147,21 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
             }
         } else if (cur_left.kind == 2) {
             address value=cur_right.node;
-            if(cur_right.kind==3){value=host.values.data_length(cur_right.node);}
+            if(cur_right.kind==3){value=data_length_at(cur_right.node,host.values.offsets);}
             join_value(cur_left.node,value,stored,choice,host.values);
         } else if (cur_left.kind != 1) {
             if(address_bits(choice)!=0u64){host.save(host.context,cur_left.node,cur_right.node);}
             if(merge_metadata!=0){
                 if(address_bits(presence)!=0u64){dataset_presence(cur_left.node,cur_right.node,presence,0,choice,host.data,presence_host);}
                 else{
-                    address first=host.values.data_ownership(cur_left.node);address second=host.values.data_ownership(cur_right.node);
+                    address first=data_ownership_at(cur_left.node,host.values.offsets);address second=data_ownership_at(cur_right.node,host.values.offsets);
                     if(same_ownership(first,second,presence_host.layout)==0){
                         write_ownership_constant(first,0,presence_host.layout,presence_host.drop_payload);
                     }
                     host.data.residency(cur_left.node,cur_right.node,address_bits(choice)!=0u64?DataJoin::Selected:DataJoin::Common,choice,0);
                 }
             }
-            address first=host.values.data_root(cur_left.node);address second=host.values.data_root(cur_right.node);
+            address first=data_root_at(cur_left.node,host.values.offsets);address second=data_root_at(cur_right.node,host.values.offsets);
             if(stored!=JoinStorage::Current){host.values.proof_join_stored(first,second,address());}
             else{host.values.proof_join_common(first,second,address());}
             if(address_bits(choice)!=0u64){host.restore(host.context,cur_left.node,choice);}
@@ -141,7 +171,7 @@ extern "C" void join_returned(Item left,Item right,JoinStorage stored,address ch
             else if(address_bits(choice)!=0u64){elements=DataJoin::Selected;}
             host.elements(cur_left.node,cur_right.node,elements,choice,presence,stored);
             host.prefixes(cur_left.node,cur_right.node,choice);
-            join_value(host.values.data_length(cur_left.node),host.values.data_length(cur_right.node),stored,choice,host.values);
+            join_value(data_length_at(cur_left.node,host.values.offsets),data_length_at(cur_right.node,host.values.offsets),stored,choice,host.values);
         }
         if (stack.count == 0u64) { break; }
         stack.count -= 1u64;
@@ -158,98 +188,86 @@ bool usable(PayloadState state) on cpu {
 
 u32 available_children(address value,Info shape,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
-    requires nonzero(host.field)
-    requires nonzero(host.state)
-    requires nonzero(host.data_ownership) {
+    requires nonzero(host.ty_field)
+    requires nonzero(host.state) {
+    address ty=owner_ty(value,host.offsets);
     u64 i=0u64;
     while(i<shape.count){
-        if((shape.flags&1)==0&&host.field(value,i).owns==0){i+=1u64;continue;}
+        if((shape.flags&1)==0&&host.ty_field(ty,i).owns==0){i+=1u64;continue;}
         Item item=returned_item(host.child(value,i));
         if(item.kind==0){if((shape.flags&1)==0){return 0;}}
-        else if(item.kind==3){if(!usable(read_state(host.data_ownership(item.node),host))){return 0;}}
+        else if(item.kind==3){if(!usable(read_state(data_ownership_at(item.node,host.offsets),host))){return 0;}}
         else if(item.kind==4){if(available(item.node,host)==0){return 0;}}
         i+=1u64;
     }
     return 1;
 }
 extern "C" u32 available(address value,Host host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.ownership) requires nonzero(host.child)
-    requires nonzero(host.field) requires nonzero(host.state) requires nonzero(host.data_ownership) {
-    if(!usable(read_state(host.ownership(value),host))){return 0;}
+    requires nonzero(host.inspect) requires nonzero(host.child)
+    requires nonzero(host.ty_field) requires nonzero(host.state) {
+    if(!usable(read_state(owner_ownership(value,host.offsets),host))){return 0;}
     return available_children(value,host.inspect(value),host);
 }
 extern "C" u32 all_available(address value,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
-    requires nonzero(host.field)
-    requires nonzero(host.state)
-    requires nonzero(host.data_ownership) {
-    if(read_state(host.ownership(value),host)!=PayloadState::Owned){return 0;}
+    requires nonzero(host.ty_field)
+    requires nonzero(host.state) {
+    if(read_state(owner_ownership(value,host.offsets),host)!=PayloadState::Owned){return 0;}
     return available_children(value,host.inspect(value),host);
 }
 void borrow_value(address value,Host host,address layout,cfn<void,address,SharedNodeKind> drop_payload) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
     requires nonzero(host.view_empty)
     requires nonzero(host.install_source)
-    requires nonzero(host.data_root)
-    requires nonzero(host.data_ownership)
-    requires nonzero(host.data_read)
     requires nonzero(drop_payload) {
-    write_ownership_constant(host.ownership(value),2,layout,drop_payload);
+    write_ownership_constant(owner_ownership(value,host.offsets),2,layout,drop_payload);
     Info shape=host.inspect(value);u64 i=0u64;
     while(i<shape.count){
         Item item=returned_item(host.child(value,i));
         if(item.kind==3){
-            write_ownership_constant(host.data_ownership(item.node),2,layout,drop_payload);
-            host.data_read(item.node);
-            address root=host.data_root(item.node);if(host.view_empty(root)!=0){host.install_source(root);}
+            write_ownership_constant(data_ownership_at(item.node,host.offsets),2,layout,drop_payload);
+            set_data_read(item.node,host.offsets);
+            address root=data_root_at(item.node,host.offsets);if(host.view_empty(root)!=0){host.install_source(root);}
         }else if(item.kind==4){borrow_value(item.node,host,layout,drop_payload);}
         i+=1u64;
     }
 }
 extern "C" void borrow(address value,Host host,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
     requires nonzero(host.view_empty)
     requires nonzero(host.install_source)
-    requires nonzero(host.data_root)
-    requires nonzero(host.data_ownership)
-    requires nonzero(host.data_read)
     requires nonzero(presence.drop_payload) {
     borrow_value(value,host,presence.layout,presence.drop_payload);
 }
 extern "C" u32 incomplete(address value,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.child)
-    requires nonzero(host.field)
-    requires nonzero(host.state)
-    requires nonzero(host.data_ownership) {
-    Info shape=host.inspect(value);u64 i=0u64;
+    requires nonzero(host.ty_field)
+    requires nonzero(host.state) {
+    Info shape=host.inspect(value);address ty=owner_ty(value,host.offsets);u64 i=0u64;
     while(i<shape.count){
-        if((shape.flags&1)==0&&host.field(value,i).owns==0){i+=1u64;continue;}
+        if((shape.flags&1)==0&&host.ty_field(ty,i).owns==0){i+=1u64;continue;}
         Item item=returned_item(host.child(value,i));
         if(item.kind==0){return 1;}
         if(item.kind==4&&incomplete(item.node,host)!=0){return 1;}
-        if(item.kind==3&&read_state(host.data_ownership(item.node),host)==PayloadState::Moved){return 1;}
+        if(item.kind==3&&read_state(data_ownership_at(item.node,host.offsets),host)==PayloadState::Moved){return 1;}
         i+=1u64;
     }
     return 0;
 }
 extern "C" InitialWrite initial_write(Item item,u32 shape,Host host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.ownership) requires nonzero(host.child)
-    requires nonzero(host.field) requires nonzero(host.state) requires nonzero(host.data_ownership) {
+    requires nonzero(host.inspect) requires nonzero(host.child)
+    requires nonzero(host.ty_field) requires nonzero(host.state) {
     if(item.kind==3){
-        return usable(read_state(host.data_ownership(item.node),host))
+        return usable(read_state(data_ownership_at(item.node,host.offsets),host))
             ? InitialWrite::Ready : InitialWrite::Unavailable;
     }
     if(item.kind==4){
-        if(!usable(read_state(host.ownership(item.node),host))){return InitialWrite::Unavailable;}
+        if(!usable(read_state(owner_ownership(item.node,host.offsets),host))){return InitialWrite::Unavailable;}
         Info layout=host.inspect(item.node);
         if((layout.flags&1)!=0){
             if(shape!=0&&incomplete(item.node,host)!=0){return InitialWrite::IncompleteShape;}
@@ -258,11 +276,11 @@ extern "C" InitialWrite initial_write(Item item,u32 shape,Host host) on cpu
     return InitialWrite::Ready;
 }
 extern "C" u32 initial_root_incomplete(Item item,Host host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.ownership) requires nonzero(host.child)
-    requires nonzero(host.field) requires nonzero(host.state) requires nonzero(host.data_ownership) {
-    if(item.kind==3){return read_state(host.data_ownership(item.node),host)==PayloadState::Moved ? 1 : 0;}
+    requires nonzero(host.inspect) requires nonzero(host.child)
+    requires nonzero(host.ty_field) requires nonzero(host.state) {
+    if(item.kind==3){return read_state(data_ownership_at(item.node,host.offsets),host)==PayloadState::Moved ? 1 : 0;}
     if(item.kind==4){
-        return (read_state(host.ownership(item.node),host)==PayloadState::Moved || incomplete(item.node,host)!=0) ? 1 : 0;
+        return (read_state(owner_ownership(item.node,host.offsets),host)==PayloadState::Moved || incomplete(item.node,host)!=0) ? 1 : 0;
     }
     return 0;
 }
@@ -294,11 +312,10 @@ LoopPresence loop_presence(address before,address after,address inputs,address c
 extern "C" LoopNeed loop_start(address state,address before,address after,address inputs,address context,
     address path,Host host,LoopOwnerHost owner,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
     requires nonzero(owner.compatible)
     requires nonzero(owner.active_path) {
-    LoopPresence state_presence=loop_presence(host.ownership(before),host.ownership(after),inputs,context,path,owner,presence);
+    LoopPresence state_presence=loop_presence(owner_ownership(before,host.offsets),owner_ownership(after,host.offsets),inputs,context,path,owner,presence);
     if(state_presence!=LoopPresence::Active){
         return LoopNeed(0,u32(state_presence==LoopPresence::Inactive),unsafe_address(0u64),unsafe_address(0u64));
     }
@@ -324,39 +341,31 @@ extern "C" LoopNeed loop_dataset_child(Item before,Item after) on cpu {
     return LoopNeed(kind,u32(kind==0),before.node,after.node);
 }
 void clear_value(address value,u32 keep_view,Host host) on cpu
-    requires nonzero(host.set_uniform)
     requires nonzero(host.clear_constant)
     requires nonzero(host.proof_borrow)
     requires nonzero(host.proof_clear) {
-    host.clear_constant(value);host.set_uniform(value,0);
+    host.clear_constant(value);write_uniform(value,0,host.offsets);
     if(keep_view!=0){host.proof_borrow(value);}else{host.proof_clear(value);}
 }
 void reset_data(address data,Host host) on cpu
-    requires nonzero(host.set_uniform)
     requires nonzero(host.clear_constant)
     requires nonzero(host.proof_borrow)
     requires nonzero(host.proof_clear)
     requires nonzero(host.length_constant)
-    requires nonzero(host.data_root)
-    requires nonzero(host.data_length)
     requires nonzero(host.data_count) {
-    host.proof_borrow(host.data_root(data));address length=host.data_length(data);Count count=host.data_count(data);
+    host.proof_borrow(data_root_at(data,host.offsets));address length=data_length_at(data,host.offsets);Count count=host.data_count(data);
     if(count.known!=0){host.length_constant(length,count.value);}else{host.proof_clear(length);}
-    host.clear_constant(length);host.set_uniform(length,0);
+    host.clear_constant(length);write_uniform(length,0,host.offsets);
 }
 extern "C" void invalidate(address value,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.value)
     requires nonzero(host.child)
-    requires nonzero(host.set_uniform)
     requires nonzero(host.clear_constant)
     requires nonzero(host.proof_borrow)
     requires nonzero(host.proof_clear)
     requires nonzero(host.length_constant)
-    requires nonzero(host.data_root)
-    requires nonzero(host.data_length)
     requires nonzero(host.data_count) {
-    clear_value(host.value(value),1,host);u64 count=host.inspect(value).count;u64 i=0u64;
+    clear_value(owner_value(value,host.offsets),1,host);u64 count=host.inspect(value).count;u64 i=0u64;
     while(i<count){
         Item item=returned_item(host.child(value,i));
         if(item.kind==3){reset_data(item.node,host);}
@@ -370,22 +379,20 @@ bool selected(Indices components,u64 at) on cpu {
 }
 bool overlaps(address parent,Field field,Indices components,Host host) on cpu
     requires nonzero(host.component_count)
-    requires nonzero(host.component_word)
-    requires nonzero(host.component_index) {
+    requires nonzero(host.component_word) {
     u64 count=host.component_count(field.ty);u64 i=0u64;
-    while(i<count){u64 at=host.component_index(parent,field.offset+host.component_word(field.ty,i));if(selected(components,at)){return true;}i+=1u64;}
+    while(i<count){u64 at=find_component_index(parent,field.offset+host.component_word(field.ty,i),host);if(selected(components,at)){return true;}i+=1u64;}
     return false;
 }
 Indices projection(address parent,Field field,Indices components,Host host) on cpu
     requires nonzero(host.component_count)
-    requires nonzero(host.component_word)
-    requires nonzero(host.component_index) {
+    requires nonzero(host.component_word) {
     u64 count=host.component_count(field.ty);
     address values=address();
     u64 length=0u64;
     u64 i=0u64;
     while(i<count){
-        u64 at=host.component_index(parent,field.offset+host.component_word(field.ty,i));
+        u64 at=find_component_index(parent,field.offset+host.component_word(field.ty,i),host);
         if(selected(components,at)){
             if(address_bits(values)==0u64){values=alloc_bytes(count*size_of<u64>());}
             unsafe_position<u64>(unsafe_address(address_bits(values)+length*size_of<u64>()))=i;
@@ -397,28 +404,24 @@ Indices projection(address parent,Field field,Indices components,Host host) on c
 }
 extern "C" void invalidate_components(address value,Indices components,address borrowed,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.value)
     requires nonzero(host.child)
-    requires nonzero(host.field)
-    requires nonzero(host.aggregate_count)
+    requires nonzero(host.ty_shape)
+    requires nonzero(host.ty_field)
     requires nonzero(host.component_count)
     requires nonzero(host.component_word)
-    requires nonzero(host.component_index)
-    requires nonzero(host.set_uniform)
     requires nonzero(host.clear_constant)
     requires nonzero(host.proof_borrow)
     requires nonzero(host.proof_clear)
     requires nonzero(host.proof_assign)
     requires nonzero(host.length_constant)
-    requires nonzero(host.data_root)
-    requires nonzero(host.data_length)
     requires nonzero(host.data_count)
     requires nonzero(host.data_identity) {
     Info shape=host.inspect(value);if((shape.flags&1)!=0){invalidate(value,host);return;}
-    address scalar=host.value(value);host.proof_assign(scalar,components);host.clear_constant(scalar);host.set_uniform(scalar,0);
-    u64 count=host.aggregate_count(value);u64 i=0u64;
+    address scalar=owner_value(value,host.offsets);host.proof_assign(scalar,components);host.clear_constant(scalar);write_uniform(scalar,0,host.offsets);
+    address ty=value_ty_at(scalar,host.offsets);
+    u64 count=host.ty_shape(ty).count;u64 i=0u64;
     while(i<count){
-        Field field=host.field(value,i);if(field.owns==0){i+=1u64;continue;}
+        Field field=host.ty_field(ty,i);if(field.owns==0){i+=1u64;continue;}
         if(!overlaps(scalar,field,components,host)){i+=1u64;continue;}
         Item item=returned_item(host.child(value,i));if(item.kind==0){i+=1u64;continue;}
         if(item.kind==3){
@@ -438,21 +441,19 @@ extern "C" void invalidate_components(address value,Indices components,address b
 }
 void mark_moved_value(address value,Host host,address layout,cfn<void,address,SharedNodeKind> drop_payload) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
-    requires nonzero(host.data_ownership)
     requires nonzero(host.data_clear_residency)
     requires nonzero(drop_payload) {
     if((host.inspect(value).flags&2)!=0){
-        write_ownership_constant(host.ownership(value),0,layout,drop_payload);
+        write_ownership_constant(owner_ownership(value,host.offsets),0,layout,drop_payload);
         return;
     }
-    write_ownership_constant(host.ownership(value),1,layout,drop_payload);
+    write_ownership_constant(owner_ownership(value,host.offsets),1,layout,drop_payload);
     u64 count=host.inspect(value).count;u64 i=0u64;
     while(i<count){
         Item item=returned_item(host.child(value,i));
         if(item.kind==3){
-            write_ownership_constant(host.data_ownership(item.node),0,layout,drop_payload);
+            write_ownership_constant(data_ownership_at(item.node,host.offsets),0,layout,drop_payload);
             host.data_clear_residency(item.node);
         }else if(item.kind==4){mark_moved_value(item.node,host,layout,drop_payload);}
         i+=1u64;
@@ -460,34 +461,29 @@ void mark_moved_value(address value,Host host,address layout,cfn<void,address,Sh
 }
 extern "C" void mark_moved(address value,Host host,bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
-    requires nonzero(host.data_ownership)
     requires nonzero(host.data_clear_residency)
     requires nonzero(presence.drop_payload) {
     mark_moved_value(value,host,presence.layout,presence.drop_payload);
 }
-u32 item_moved(Item item, cfn<address,address> own, cfn<address,address> data_own) on cpu
-    requires nonzero(own) requires nonzero(data_own) {
-    address slot = item.kind == 3 ? data_own(item.node) : own(item.node);
+u32 item_moved(Item item, PayloadOffsets offsets) on cpu {
+    address slot = item.kind == 3 ? data_ownership_at(item.node, offsets) : owner_ownership(item.node, offsets);
     return unsafe_position<u32>(slot) == 0 ? 1 : 0;
 }
 
-extern "C" address data_at(address value, Indices path, u32 live, DataPathHost host) on cpu
-    requires nonzero(host.child)
-    requires nonzero(host.ownership)
-    requires nonzero(host.data_ownership) {
+extern "C" address data_at(address value, Indices path, u32 live, cfn<address,address,u64> child, PayloadOffsets offsets) on cpu
+    requires nonzero(child) {
     address absent = unsafe_address(0u64);
     Item item = Item(value, 4);
     u64 at = 0u64;
     while (at < path.count) {
-        if (item.kind != 4 || (live != 0 && item_moved(item, host.ownership, host.data_ownership) != 0)) {
+        if (item.kind != 4 || (live != 0 && item_moved(item, offsets) != 0)) {
             return absent;
         }
-        item = returned_item(host.child(item.node, index_at_value(path, at)));
+        item = returned_item(child(item.node, index_at_value(path, at)));
         at += 1u64;
     }
-    if (item.kind != 3 || (live != 0 && item_moved(item, host.ownership, host.data_ownership) != 0)) {
+    if (item.kind != 3 || (live != 0 && item_moved(item, offsets) != 0)) {
         return absent;
     }
     return item.node;
@@ -495,11 +491,10 @@ extern "C" address data_at(address value, Indices path, u32 live, DataPathHost h
 
 u32 walk(address value,u32 retain_moved,address context,cfn<u32,address,address> visit,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
     requires nonzero(host.state)
     requires nonzero(visit) {
-    if(retain_moved==0&&read_state(host.ownership(value),host)==PayloadState::Moved){return 0;}
+    if(retain_moved==0&&read_state(owner_ownership(value,host.offsets),host)==PayloadState::Moved){return 0;}
     u64 count=host.inspect(value).count;
     u64 i=0u64;
     while(i<count){
@@ -514,13 +509,11 @@ u32 walk(address value,u32 retain_moved,address context,cfn<u32,address,address>
 }
 extern "C" void handles(address value,address context,cfn<u32,address,address> visit,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
     requires nonzero(host.state)
     requires nonzero(visit) { walk(value,1,context,visit,host);}
 extern "C" u32 resources(Item item,address context,cfn<u32,address,address> visit,Host host) on cpu
     requires nonzero(host.inspect)
-    requires nonzero(host.ownership)
     requires nonzero(host.child)
     requires nonzero(host.state)
     requires nonzero(visit) {
@@ -544,11 +537,9 @@ void push_path_index(inout PathStack stack, u64 index) on cpu {
 u32 walk_resource_paths(Item item, u32 live, u32 independent, address context, inout PathStack stack, LivePathHost host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.child)
-    requires nonzero(host.ownership)
-    requires nonzero(host.data_ownership)
     requires nonzero(host.visit) {
     if(item.kind==3||item.kind==4){
-        if(live!=0&&item_moved(item,host.ownership,host.data_ownership)!=0){return 0;}
+        if(live!=0&&item_moved(item,host.offsets)!=0){return 0;}
     }
     if(item.kind==3){
         address path_ptr=stack.count==0u64 ? address_of(stack) : stack.data;
@@ -574,8 +565,6 @@ u32 walk_resource_paths(Item item, u32 live, u32 independent, address context, i
 extern "C" u32 resource_paths(Item item, u32 live, u32 independent, address context, LivePathHost host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.child)
-    requires nonzero(host.ownership)
-    requires nonzero(host.data_ownership)
     requires nonzero(host.visit) {
     PathStack stack = PathStack(address(), 0u64, 0u64);
     u32 stop = walk_resource_paths(item, live, independent, context, stack, host);
@@ -599,8 +588,6 @@ void free_presence_scratch(address slot, address layout, cfn<void,address,Shared
 extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHost host,
     bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(host.alternative)
-    requires nonzero(host.ownership)
-    requires nonzero(host.data_ownership)
     requires nonzero(host.ownership_presence)
     requires nonzero(host.ownership_from_presence)
     requires nonzero(host.clone_presence)
@@ -623,7 +610,7 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
         if(unsafe_position<u32>(owner)==2){borrowed=1;}
         at+=1u64;
     }
-    address dest=target.kind==3 ? host.data_ownership(target.node) : host.ownership(target.node);
+    address dest=target.kind==3 ? data_ownership_at(target.node,host.offsets) : owner_ownership(target.node,host.offsets);
     if(same!=0){
         clone_ownership(dest,first,presence.layout,presence.drop_payload);
     }else if(borrowed!=0){
@@ -692,7 +679,7 @@ extern "C" PayloadLeaf payload_leaf(address root,address ty,Indices path,address
     return leaf;
 }
 
-extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,LookupHost host) on cpu
+extern "C" u32 collect_owned_places_in(address context,LookupNode node,LookupMode mode,address stack_ptr,LookupHost host) on cpu
     requires nonzero(host.matches_place)
     requires nonzero(host.capture)
     requires nonzero(host.inspect)
@@ -701,7 +688,13 @@ extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode m
     bool task=mode==LookupMode::TaskWrite;
     if(task&&node.item.kind!=4){return 0;}
     if(address_bits(node.place)!=0u64&&host.matches_place(context,node.place)!=0){
-        host.capture(context,node);
+        if(!task){
+            let stack=unsafe_position<PathStack>(stack_ptr);
+            address path_ptr=stack.count==0u64 ? stack_ptr : stack.data;
+            host.capture(context,node,Indices(path_ptr,stack.count));
+        } else {
+            host.capture(context,node,Indices(address(),0u64));
+        }
         return u32(task);
     }
     if(node.item.kind!=4){return 0;}
@@ -711,10 +704,27 @@ extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode m
     u64 i=0u64;
     while(i<shape.count){
         Field field=host.field(node.ty,i);
-        if(field.owns!=0&&host.visit_child(context,node,i,field,node.offset+field.offset,mode)!=0){return 1;}
+        if(field.owns!=0){
+            if(!task){push_path_index(unsafe_position<PathStack>(stack_ptr),i);}
+            u32 stop=host.visit_child(context,node,i,field,node.offset+field.offset,mode,stack_ptr,host);
+            if(!task){unsafe_position<PathStack>(stack_ptr).count-=1u64;}
+            if(stop!=0){return 1;}
+        }
         i+=1u64;
     }
     return 0;
+}
+
+extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,LookupHost host) on cpu
+    requires nonzero(host.matches_place)
+    requires nonzero(host.capture)
+    requires nonzero(host.inspect)
+    requires nonzero(host.field)
+    requires nonzero(host.visit_child) {
+    PathStack stack=PathStack(address(),0u64,0u64);
+    u32 stop=collect_owned_places_in(context,node,mode,address_of(stack),host);
+    if(address_bits(stack.data)!=0u64){free_bytes(stack.data);}
+    return stop;
 }
 
 extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode,address,usize> owner,
@@ -723,7 +733,7 @@ extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode
     requires nonzero(host.inspect) requires nonzero(host.field) requires nonzero(host.visit_child) {
     usize index=0u64;
     while(index<count) {
-        if(collect_owned_places(context,owner(context,index),LookupMode::TaskWrite,host)!=0){return;}
+        if(collect_owned_places_in(context,owner(context,index),LookupMode::TaskWrite,address(),host)!=0){return;}
         index+=1u64;
     }
 }
@@ -733,9 +743,7 @@ extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right
     bootstrap.ownership_presence::Host presence_host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.child)
-    requires nonzero(host.ownership_slot)
     requires nonzero(host.dataset)
-    requires nonzero(host.data.ownership_slot)
     requires nonzero(host.data.ownership_either)
     requires nonzero(host.data.initialization) requires nonzero(host.data.residency)
     requires nonzero(presence_host.drop_payload) requires nonzero(presence_host.clone_input) {
@@ -745,8 +753,8 @@ extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right
         PayloadPair child=host.dataset(pair);
         retain_presence(child,presence,take_right,host,presence_host);
     }else if(pair.left.kind==4){
-        address left_own=host.ownership_slot(pair.left.node);
-        address right_own=host.ownership_slot(pair.right.node);
+        address left_own=owner_ownership(pair.left.node,host.data.offsets);
+        address right_own=owner_ownership(pair.right.node,host.data.offsets);
         host.data.ownership_either(take_right!=0 ? right_own : left_own,left_own,right_own,presence,1,presence_host);
         address retained=take_right!=0 ? pair.right.node : pair.left.node;
         u64 count=host.inspect(retained).count;

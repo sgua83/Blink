@@ -210,11 +210,10 @@ pub(super) mod position {
         match item{Some(value)=>Item{node:pointer(value),present:1},None=>Item{node:std::ptr::null_mut(),present:0}}
     }
     unsafe extern "C" fn drop_iterator(value:Address){drop(unsafe{Box::from_raw(value.cast::<Iter>())});}
-    unsafe extern "C" fn fresh_vector()->Address {Box::into_raw(Box::new(Vec::<Position>::new())).cast()}
     unsafe extern "C" fn push_vector(vector:Address,value:Address) {unsafe{&mut *vector.cast::<Vec<Position>>()}.push(*unsafe{Box::from_raw(value.cast::<Position>())});}
     #[allow(dead_code)] // The B position writer selects the storage operation.
     #[repr(u32)]
-    enum PositionTransfer { Allocate, MoveBox, ShareVector, SharePresence }
+    enum PositionTransfer { Allocate, MoveBox, SharePresence }
 
     unsafe extern "C" fn transfer_position(kind: PositionTransfer, source: Address, output: Address) -> Address {
         match kind {
@@ -223,10 +222,6 @@ pub(super) mod position {
             }
             PositionTransfer::MoveBox => unsafe {
                 output.cast::<Position>().write(*Box::from_raw(source.cast::<Position>()));
-            },
-            PositionTransfer::ShareVector => unsafe {
-                let values = *Box::from_raw(source.cast::<Vec<Position>>());
-                output.cast::<SharedPositions>().write(values.into());
             },
             PositionTransfer::SharePresence => unsafe {
                 let value = (&*source.cast::<Presence>()).clone();
@@ -238,6 +233,9 @@ pub(super) mod position {
     unsafe extern "C" fn clone_position(value:Address)->Address {Box::into_raw(Box::new(unsafe{&*value.cast::<Position>()}.clone())).cast()}
     unsafe extern "C" fn fresh_set()->Address {Box::into_raw(Box::new(BTreeSet::<Position>::new())).cast()}
     unsafe extern "C" fn insert_set(set:Address,value:Address) {unsafe{&mut *set.cast::<BTreeSet<Position>>()}.insert(unsafe{&*value.cast::<Position>()}.clone());}
+    unsafe extern "C" fn insert_boxed_position(output: Address, value: Address) {
+        unsafe { &mut *output.cast::<BTreeSet<Position>>() }.insert(*unsafe { Box::from_raw(value.cast::<Position>()) });
+    }
     #[repr(C)]
     #[derive(Clone,Copy)]
     struct Host {
@@ -252,22 +250,14 @@ pub(super) mod position {
         iterate:unsafe extern "C" fn(Address,Address)->Address,
         next:unsafe extern "C" fn(Address)->Item,
         drop_iterator:unsafe extern "C" fn(Address),
-        fresh_vector:unsafe extern "C" fn()->Address,
-        push_vector:unsafe extern "C" fn(Address,Address),
         transfer:unsafe extern "C" fn(PositionTransfer,Address,Address)->Address,
         clone_position:unsafe extern "C" fn(Address)->Address,
         fresh_set:unsafe extern "C" fn()->Address,
         insert_set:unsafe extern "C" fn(Address,Address),
     }
-    const HOST:Host=Host{positions:POSITION_VIEW,presence_layout:&PRESENCE_VIEW,equal,presence_equal:source_same_presence,input_mentions,presence_uses_index:source_uses_index_direct,contains,field_coverage,iterate,next,drop_iterator,fresh_vector,push_vector,transfer:transfer_position,clone_position,fresh_set,insert_set};
-    #[repr(C)]
-    struct DatasetPositionCleanup {
-        position: unsafe extern "C" fn(Address),
-        vector: unsafe extern "C" fn(Address),
-    }
+    const HOST:Host=Host{positions:POSITION_VIEW,presence_layout:&PRESENCE_VIEW,equal,presence_equal:source_same_presence,input_mentions,presence_uses_index:source_uses_index_direct,contains,field_coverage,iterate,next,drop_iterator,transfer:transfer_position,clone_position,fresh_set,insert_set};
 
     unsafe extern "C" fn drop_position(value: Address) { drop(unsafe { Box::from_raw(value.cast::<Position>()) }); }
-    unsafe extern "C" fn drop_position_vector(value: Address) { drop(unsafe { Box::from_raw(value.cast::<Vec<Position>>()) }); }
 
     #[repr(C)]
     struct OutputInitializationParts {
@@ -293,6 +283,7 @@ pub(super) mod position {
     #[repr(C)]
     struct OutputInitializationHost {
         context: Address,
+        output: Address,
         positions: Host,
         presence_ops: PresenceOps,
         compare: unsafe extern "C" fn(Address, PositionIndex, PositionIndex, Address) -> u32,
@@ -384,18 +375,16 @@ pub(super) mod position {
         unsafe extern "C" fn release_part(owner: Address) {
             drop(unsafe { Box::from_raw(owner.cast::<OutputPart>()) });
         }
-
-        unsafe extern "C" fn publish_position(context: Address, value: Address) {
-            let output = unsafe { &mut *context.cast::<Self>() };
-            output.builder.initialized.insert(unsafe { Self::take(value) });
-        }
     }
 
     pub(in crate::check) fn forget_output_positions(builder: &mut Builder<'_>, writes: &[Position], span: Span) -> Result<()> {
         let previous = std::mem::take(&mut builder.initialized);
+        let mut initialized = BTreeSet::new();
         let mut output = OutputInitialization { builder, span, error: None };
         let host = OutputInitializationHost {
-            context: std::ptr::from_mut(&mut output).cast(), positions: HOST,
+            context: std::ptr::from_mut(&mut output).cast(),
+            output: std::ptr::from_mut(&mut initialized).cast(),
+            positions: HOST,
             presence_ops: PresenceOps {
                 clone_presence: source_clone_presence, relation: source_relation,
                 combine: source_combine, negate: source_negate,
@@ -403,10 +392,11 @@ pub(super) mod position {
             compare: OutputInitialization::compare,
             release_position: drop_position, parts: OutputInitialization::parts, part: OutputInitialization::part,
             publish_part: OutputInitialization::publish_part, release_part: OutputInitialization::release_part,
-            publish_position: OutputInitialization::publish_position,
+            publish_position: insert_boxed_position,
         };
         let writes = SharedPositionSpan { positions: writes.as_ptr().cast_mut().cast(), count: writes.len() };
         unsafe { source_forget_output_initialization(pointer(&previous), writes, host, PRESENCE_HOST) };
+        output.builder.initialized = initialized;
         output.error.map_or(Ok(()), Err)
     }
 
@@ -419,18 +409,18 @@ pub(super) mod position {
         fn source_compare_index(a: PositionIndex, b: PositionIndex) -> i32;
         #[link_name="bootstrap.ownership_position::select"] fn source_select(when:Address,a:Address,b:Address,equal:EqualPosition)->u32;
         #[link_name="bootstrap.ownership_position::both"] fn source_both(a:Address,b:Address,equal:EqualPosition)->u32;
-        #[link_name="bootstrap.ownership_position::index"] fn source_index(values:SharedPositionSpan,index:PositionIndex,width:u64,host:Host)->Address;
+        #[link_name="bootstrap.ownership_position::index"] fn source_index(values:SharedPositionSpan,index:PositionIndex,width:u64,output:Address,push:unsafe extern "C" fn(Address,Address),host:Host);
         #[link_name="bootstrap.ownership_position::word"] fn source_word(value:Address,index:PositionIndex,word:u32,host:Host)->Address;
         #[link_name = "bootstrap.ownership_position::dataset_position"]
-        fn source_dataset_position(value: Address, selected: PositionIndex, host: Host, cleanup: DatasetPositionCleanup) -> Address;
+        fn source_dataset_position(value: Address, selected: PositionIndex, host: Host, release_position: unsafe extern "C" fn(Address)) -> Address;
         #[link_name="bootstrap.ownership_position::ready"] fn source_ready(value:Address,known:Address,host:Host)->u32;
         #[link_name="bootstrap.ownership_position::word_ready"] fn source_word_ready(value:Address,at:PositionIndex,word:u32,known:Address,host:Host)->u32;
         #[link_name="bootstrap.ownership_position::prefix_ready"] fn source_prefix(value:Address,length:u32,word:u32,known:Address,host:Host)->u32;
         #[link_name="bootstrap.ownership_position::uses_scope"] fn source_scope(value:Address,owner:u64,host:Host)->u32;
         #[link_name = "bootstrap.ownership_position::merge_initialization"]
         fn source_merge_initialization(
-            exits: Address, count: usize, condition_count: usize, host: Host,
-            initialization: InitializationHost,
+            exits: Address, count: usize, conditions: Address, condition_count: usize, condition_stride: usize,
+            host: Host, initialization: InitializationHost,
         ) -> Address;
     }
     pub(super) fn compare_index(a: &ApplicationIndex, b: &ApplicationIndex) -> std::cmp::Ordering {
@@ -443,7 +433,9 @@ pub(super) mod position {
     pub(super) fn both(a:Position,b:Position)->Position {match unsafe{source_both(pointer(&a),pointer(&b),equal)} {0=>a,1=>b,_=>Position::Both(PositionChild::new(a),PositionChild::new(b))}}
     pub(super) fn indexed(values:Vec<Position>,at:ApplicationIndex,width:usize)->Vec<Position> {
         let span = SharedPositionSpan { positions: values.as_ptr().cast_mut().cast(), count: values.len() };
-        *unsafe{Box::from_raw(source_index(span,position_index(Some(&at)),width as u64,HOST).cast::<Vec<Position>>())}
+        let mut output = Vec::new();
+        unsafe { source_index(span, position_index(Some(&at)), width as u64, std::ptr::from_mut(&mut output).cast(), push_vector, HOST); }
+        output
     }
     pub(super) fn word(value:&Position,at:Option<ApplicationIndex>,word:u32)->Position {*unsafe{Box::from_raw(source_word(pointer(value),position_index(at.as_ref()),word,HOST).cast::<Position>())}}
     pub(super) fn dataset_position(value: &Position, operand: bounds::Operand) -> Option<Position> {
@@ -452,8 +444,7 @@ pub(super) mod position {
             bounds::Operand::Value(id @ ValueIdentity::Register(reg)) => Some(ApplicationIndex::Value(id, reg)),
             _ => None,
         };
-        let cleanup = DatasetPositionCleanup { position: drop_position, vector: drop_position_vector };
-        let result = unsafe { source_dataset_position(pointer(value), position_index(selected.as_ref()), HOST, cleanup) };
+        let result = unsafe { source_dataset_position(pointer(value), position_index(selected.as_ref()), HOST, drop_position) };
         (!result.is_null()).then(|| *unsafe { Box::from_raw(result.cast::<Position>()) })
     }
     #[repr(C)]
@@ -469,7 +460,7 @@ pub(super) mod position {
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_position::dataset_output_position"]
         fn source_dataset_output_position(value: Address, output: DatasetOutputMapping, host: Host,
-            cleanup: DatasetPositionCleanup) -> Address;
+            release_position: unsafe extern "C" fn(Address)) -> Address;
     }
 
     pub(in crate::check) fn project_dataset_output(
@@ -486,8 +477,7 @@ pub(super) mod position {
         }
 
         let mapping = DatasetOutputMapping { context: pointer(output), scope: scope as u64, field: make_field };
-        let cleanup = DatasetPositionCleanup { position: drop_position, vector: drop_position_vector };
-        let result = unsafe { source_dataset_output_position(pointer(&value), mapping, HOST, cleanup) };
+        let result = unsafe { source_dataset_output_position(pointer(&value), mapping, HOST, drop_position) };
         if result.is_null() { value } else { *unsafe { Box::from_raw(result.cast::<Position>()) } }
     }
 
@@ -585,61 +575,44 @@ pub(super) mod position {
     pub(super) fn scope(value:&Position,owner:usize)->bool {unsafe{source_scope(pointer(value),owner as u64,HOST)!=0}}
     #[repr(C)]
     struct InitializationHost {
-        positions: unsafe extern "C" fn(Address, usize) -> Address,
-        retain_conditional: unsafe extern "C" fn(Address, usize, Address),
-        append_conditional: unsafe extern "C" fn(Address, usize, Address),
+        retain_conditional: unsafe extern "C" fn(Address, Address),
+        append_conditional: unsafe extern "C" fn(Address, Address, Address),
         drop_positions: unsafe extern "C" fn(Address),
     }
 
-    struct InitializationExits<'a, T> {
-        states: *mut T,
-        conditions: &'a [owned_presence::Presence],
-        positions: fn(&mut T) -> &mut BTreeSet<Position>,
+    unsafe extern "C" fn retain_conditional(exit: Address, common: Address) {
+        let common = unsafe { &*common.cast::<BTreeSet<Position>>() };
+        unsafe { &mut *exit.cast::<BTreeSet<Position>>() }.retain(|position| !common.contains(position));
     }
 
-    impl<T> InitializationExits<'_, T> {
-        unsafe fn positions(&self, index: usize) -> &mut BTreeSet<Position> {
-            // B borrows distinct exits during each intersection and ends those
-            // borrows before retaining or moving any exit's positions.
-            (self.positions)(unsafe { &mut *self.states.add(index) })
-        }
+    unsafe extern "C" fn append_conditional(exit: Address, when: Address, common: Address) {
+        let common = unsafe { &mut *common.cast::<BTreeSet<Position>>() };
+        let positions = std::mem::take(unsafe { &mut *exit.cast::<BTreeSet<Position>>() });
+        let when = unsafe { &*when.cast::<owned_presence::Presence>() };
+        common.extend(positions.into_iter().map(|position| {
+            Position::selected(when.clone(), position, Position::Initialized)
+        }));
     }
+
+    unsafe extern "C" fn drop_position_set(positions: Address) {
+        drop(unsafe { Box::from_raw(positions.cast::<BTreeSet<Position>>()) });
+    }
+
+    const INITIALIZATION_HOST: InitializationHost = InitializationHost {
+        retain_conditional, append_conditional, drop_positions: drop_position_set,
+    };
 
     pub(in crate::check) fn merge_initialization<T>(
         states: &mut [T],
         conditions: &[owned_presence::Presence],
         positions: fn(&mut T) -> &mut BTreeSet<Position>,
     ) -> BTreeSet<Position> {
-        unsafe extern "C" fn get<T>(exits: Address, index: usize) -> Address {
-            let exits = unsafe { &*exits.cast::<InitializationExits<'_, T>>() };
-            pointer(unsafe { exits.positions(index) })
-        }
-        unsafe extern "C" fn retain<T>(exits: Address, index: usize, common: Address) {
-            let exits = unsafe { &*exits.cast::<InitializationExits<'_, T>>() };
-            let common = unsafe { &*common.cast::<BTreeSet<Position>>() };
-            unsafe { exits.positions(index) }.retain(|position| !common.contains(position));
-        }
-        unsafe extern "C" fn append<T>(exits: Address, index: usize, common: Address) {
-            let exits = unsafe { &*exits.cast::<InitializationExits<'_, T>>() };
-            let common = unsafe { &mut *common.cast::<BTreeSet<Position>>() };
-            let positions = std::mem::take(unsafe { exits.positions(index) });
-            let when = &exits.conditions[index];
-            common.extend(positions.into_iter().map(|position| {
-                Position::selected(when.clone(), position, Position::Initialized)
-            }));
-        }
-        unsafe extern "C" fn release(positions: Address) {
-            drop(unsafe { Box::from_raw(positions.cast::<BTreeSet<Position>>()) });
-        }
-
-        let exits = InitializationExits { states: states.as_mut_ptr(), conditions, positions };
-        let host = InitializationHost {
-            positions: get::<T>, retain_conditional: retain::<T>, append_conditional: append::<T>,
-            drop_positions: release,
-        };
+        let exits: Vec<Address> = states.iter_mut().map(|state| std::ptr::from_mut(positions(state)).cast()).collect();
         let result = unsafe {
             source_merge_initialization(
-                pointer(&exits), states.len(), conditions.len().min(states.len()), HOST, host,
+                exits.as_ptr().cast_mut().cast(), exits.len(),
+                conditions.as_ptr().cast_mut().cast(), conditions.len().min(exits.len()),
+                size_of::<owned_presence::Presence>(), HOST, INITIALIZATION_HOST,
             )
         };
         *unsafe { Box::from_raw(result.cast::<BTreeSet<Position>>()) }
@@ -651,46 +624,11 @@ pub(super) mod position {
     #[repr(C)]
     struct LoopFieldState { known: Address, path: Address, effects: Address }
 
-    #[repr(C)]
-    struct LoopFieldHost {
-        row: unsafe extern "C" fn(Address, usize) -> LoopFieldRow,
-        edge: unsafe extern "C" fn(Address, usize) -> LoopFieldState,
-        publish: unsafe extern "C" fn(Address, Address),
-    }
-
-    struct LoopFieldExit<'a, R, T> {
-        rows: &'a [R],
-        fields: fn(&R) -> (&Position, &[u32]),
-        states: &'a [T],
-        edge: fn(&T) -> (&BTreeSet<Position>, &bounds::Clause, Option<&view_contracts::InitializedEffects>),
-    }
-
-    unsafe extern "C" fn loop_field_row<R, T>(context: Address, at: usize) -> LoopFieldRow {
-        let context = unsafe { &*context.cast::<LoopFieldExit<'_, R, T>>() };
-        let (position, words) = (context.fields)(&context.rows[at]);
-        LoopFieldRow { position: pointer(position), words: words.as_ptr(), count: words.len() }
-    }
-
-    unsafe extern "C" fn loop_field_state<R, T>(context: Address, at: usize) -> LoopFieldState {
-        let context = unsafe { &*context.cast::<LoopFieldExit<'_, R, T>>() };
-        let (known, path, effects) = (context.edge)(&context.states[at]);
-        LoopFieldState {
-            known: pointer(known),
-            path: pointer(path),
-            effects: effects.map_or(std::ptr::null_mut(), pointer),
-        }
-    }
-
-    unsafe extern "C" fn publish_loop_field(output: Address, value: Address) {
-        let position = *unsafe { Box::from_raw(value.cast::<Position>()) };
-        unsafe { &mut *output.cast::<BTreeSet<Position>>() }.insert(position);
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_position::loop_field_initialization"]
         fn source_loop_fields(
-            context: Address, output: Address, rows: usize, states: usize,
-            selected: PositionIndex, host: Host, exit: LoopFieldHost,
+            rows: Address, row_count: usize, states: Address, state_count: usize, output: Address,
+            selected: PositionIndex, host: Host, publish: unsafe extern "C" fn(Address, Address),
         );
     }
 
@@ -700,27 +638,12 @@ pub(super) mod position {
     #[repr(C)]
     struct ArrayState { known: Address, ready: u32 }
 
-    #[repr(C)]
-    struct ArrayExitHost {
-        next: unsafe extern "C" fn(Address) -> Item,
-        state: unsafe extern "C" fn(Address, usize, Address) -> ArrayState,
-    }
-
     type LivePosition<'a, T> = dyn Fn(&T, &Position) -> bool + 'a;
 
     struct ArrayExit<'a, T> {
         states: &'a [T],
         positions: fn(&T) -> &BTreeSet<Position>,
         live: Option<&'a LivePosition<'a, T>>,
-        candidates: btree_set::IntoIter<&'a Position>,
-    }
-
-    unsafe extern "C" fn next_array_position<T>(context: Address) -> Item {
-        let exit = unsafe { &mut *context.cast::<ArrayExit<'_, T>>() };
-        match exit.candidates.next() {
-            Some(value) => Item { node: pointer(value), present: 1 },
-            None => Item { node: std::ptr::null_mut(), present: 0 },
-        }
     }
 
     unsafe extern "C" fn array_state<T>(context: Address, at: usize, item: Address) -> ArrayState {
@@ -735,12 +658,12 @@ pub(super) mod position {
         }
     }
 
-
     unsafe extern "C" {
         #[link_name = "bootstrap.ownership_position::array_initialization"]
         fn source_array_initialization(
-            context: Address, output: Address, count: usize, range: ArrayRange,
-            index: PositionIndex, host: Host, exits: ArrayExitHost,
+            candidates: Address, candidate_count: usize, context: Address, output: Address,
+            count: usize, range: ArrayRange, index: PositionIndex, host: Host,
+            state: unsafe extern "C" fn(Address, usize, Address) -> ArrayState,
         );
     }
 
@@ -753,16 +676,22 @@ pub(super) mod position {
             output: &mut BTreeSet<Self>,
             at: ApplicationIndex,
         ) {
-            let context = LoopFieldExit { rows, fields, states, edge };
-            let exit = LoopFieldHost {
-                row: loop_field_row::<R, T>,
-                edge: loop_field_state::<R, T>,
-                publish: publish_loop_field,
-            };
+            let rows: Vec<LoopFieldRow> = rows.iter().map(|row| {
+                let (position, words) = fields(row);
+                LoopFieldRow { position: pointer(position), words: words.as_ptr(), count: words.len() }
+            }).collect();
+            let states: Vec<LoopFieldState> = states.iter().map(|state| {
+                let (known, path, effects) = edge(state);
+                LoopFieldState {
+                    known: pointer(known), path: pointer(path),
+                    effects: effects.map_or(std::ptr::null_mut(), pointer),
+                }
+            }).collect();
             unsafe {
                 source_loop_fields(
-                    pointer(&context), std::ptr::from_mut(output).cast(),
-                    rows.len(), states.len(), position_index(Some(&at)), HOST, exit,
+                    rows.as_ptr().cast_mut().cast(), rows.len(),
+                    states.as_ptr().cast_mut().cast(), states.len(),
+                    std::ptr::from_mut(output).cast(), position_index(Some(&at)), HOST, insert_boxed_position,
                 );
             }
         }
@@ -778,15 +707,16 @@ pub(super) mod position {
         ) {
             // Keep the original union's order and duplicate elimination while
             // lending the keys. Only facts published to the exit own a value.
-            let candidates: BTreeSet<_> = states.iter().flat_map(positions).collect();
-            let mut context = ArrayExit { states, positions, live, candidates: candidates.into_iter() };
+            let candidates: Vec<Address> = states.iter().flat_map(positions).collect::<BTreeSet<_>>()
+                .into_iter().map(pointer).collect();
+            let context = ArrayExit { states, positions, live };
             let (begin, limit) = range.unwrap_or((0, 0));
             let range = ArrayRange { begin, limit, nonempty: u32::from(nonempty) };
             unsafe {
                 source_array_initialization(
-                    std::ptr::from_mut(&mut context).cast(), std::ptr::from_mut(output).cast(),
-                    states.len(), range, position_index(Some(&at)), HOST,
-                    ArrayExitHost { next: next_array_position::<T>, state: array_state::<T> },
+                    candidates.as_ptr().cast_mut().cast(), candidates.len(),
+                    pointer(&context), std::ptr::from_mut(output).cast(),
+                    states.len(), range, position_index(Some(&at)), HOST, array_state::<T>,
                 );
             }
         }
@@ -1064,7 +994,6 @@ mod place {
      let offset = unsafe { *words.cast::<u32>().add(index as usize) };
      ReferenceWord { offset, size: scalar.size() }
     }
-    unsafe extern "C" fn storage(value:Address)->Address{pointer(unsafe{&*value.cast::<Place>()}.storage())}
     #[repr(C)]
     struct ViewPositionFields {
         source: [ValueIdentity; 3],
@@ -1127,7 +1056,6 @@ mod place {
      inspect:unsafe extern "C" fn(Address)->Node,
      equal:unsafe extern "C" fn(u32,Address,Address)->u32,
      reference_word:unsafe extern "C" fn(Address,Address,u64)->ReferenceWord,
-     storage:unsafe extern "C" fn(Address)->Address,
      append_component:unsafe extern "C" fn(Address,u64),
      push_position:unsafe extern "C" fn(Address,Address),
      append_existing:unsafe extern "C" fn(Address,Address,u64),
@@ -1140,7 +1068,7 @@ mod place {
     }
     const HOST: Host = Host {
         scratch: std::ptr::null_mut(), position_layout: POSITION_LAYOUT,
-        inspect, equal, reference_word, storage, append_component, push_position,
+        inspect, equal, reference_word, append_component, push_position,
         append_existing, append_application, borrow_scope, append_borrowed,
         reference_positions, owned_scope, position_equal: position::equal,
     };

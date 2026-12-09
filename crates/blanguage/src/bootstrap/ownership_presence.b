@@ -814,16 +814,17 @@ void add_task_control(address rows,u64 stride,TaskControlRow row) on cpu require
     unsafe_position<TaskControlRow>(slot)=row;
 }
 
-extern "C" void task_source_controls(u64 sources,address context,TaskControlHost host) on cpu
-    requires nonzero(host.environment) requires nonzero(host.required)
+extern "C" void task_source_controls(u64 sources,address env_values,u64 env_count,address context,TaskControlHost host) on cpu
+    requires nonzero(host.required)
     requires nonzero(host.add_case) requires nonzero(host.append) {
     OrderedTree controls=OrderedTree(address(),0u64,0u64,0u64);
     let rows=address_of(controls);
     let stride=size_of<TaskControlCell>();
-    while(true) {
-        let value=host.environment(context);
-        if(value.value==address()) { break; }
+    u64 env_index=0u64;
+    while(env_index<env_count) {
+        let value=unsafe_position<TaskControlValue>(unsafe_address(address_bits(env_values)+env_index*size_of<TaskControlValue>()));
         add_task_control(rows,stride,TaskControlRow(value.register,TASK_ENVIRONMENT_CONTROL,0,value.value));
+        env_index+=1u64;
     }
     u64 valid=0u64;
     u64 source=0u64;

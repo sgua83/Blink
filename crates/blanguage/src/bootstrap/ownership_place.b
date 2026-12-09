@@ -205,18 +205,26 @@ u32 reference_overlap(Node a, Node b, Host host) on cpu
  return 0;
 }
 
+address place_storage(address value, Host host) on cpu requires nonzero(host.inspect) {
+ address cur = value;
+ while (true) {
+  Node node = host.inspect(cur);
+  if (node.kind != 7) { return cur; }
+  cur = node.primary;
+ }
+}
+
 extern "C" u32 overlaps(address a,address b,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.equal)
-    requires nonzero(host.reference_word)
-    requires nonzero(host.storage) {
+    requires nonzero(host.reference_word) {
  Node left=host.inspect(a);Node right=host.inspect(b);
  if(left.kind==0&&right.kind==0){return reference_overlap(left,right,host);}
  if(left.kind==1&&right.kind==1){
   return common_sources(left,right)!=0&&left.high>=right.low&&right.high>=left.low&&common_words(left,right)!=0 ? 1 : 0;
  }
- if(left.kind==7){return overlaps(left.primary,host.storage(b),host);}
- if(right.kind==7){return overlaps(host.storage(a),right.primary,host);}
+ if(left.kind==7){return overlaps(left.primary,place_storage(b,host),host);}
+ if(right.kind==7){return overlaps(place_storage(a,host),right.primary,host);}
  if(left.kind==5&&right.kind==5){return common_words(left,right);}
  if(left.kind==8&&right.kind==8){return left.first==right.first&&left.second==right.second&&common_words(left,right)!=0 ? 1 : 0;}
  return 0;

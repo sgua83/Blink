@@ -18,7 +18,7 @@ struct PositionNode { u32 kind; u64 owner; u64 member; u64 word; PositionIndex i
 extern "C" PositionNode inspect_position(address value, PositionView view) on cpu;
 extern "C" address position_child(address value, u64 at, PositionView view) on cpu;
 
-enum PositionTransfer:u32 { Allocate=0; MoveBox=1; ShareVector=2; SharePresence=3; };
+enum PositionTransfer:u32 { Allocate=0; MoveBox=1; SharePresence=2; };
 struct PlacePosition {
     u32 kind; u64 owner; u64 member; u32 word; address identities; address stride;
 };
@@ -45,8 +45,6 @@ struct Host {
     cfn<address,address,address> iterate;
     cfn<PositionItem,address> next;
     cfn<void,address> drop_iterator;
-    cfn<address> fresh_vector;
-    cfn<void,address,address> push_vector;
     cfn<address,PositionTransfer,address,address> transfer;
     cfn<address,address> clone_position;
     cfn<address> fresh_set;
@@ -57,16 +55,14 @@ extern "C" u32 select(address when,address a,address b,cfn<u32,address,address> 
     requires nonzero(equal);
 extern "C" u32 both(address a,address b,cfn<u32,address,address> equal) on cpu
     requires nonzero(equal);
-extern "C" address index(SharedPositionSpan values,PositionIndex selected,u64 width,Host host) on cpu
-    requires nonzero(host.fresh_vector)
-    requires nonzero(host.push_vector)
+extern "C" void index(SharedPositionSpan values,PositionIndex selected,u64 width,address output,
+    cfn<void,address,address> push,Host host) on cpu
+    requires nonzero(push)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position);
 extern "C" address word(address value,PositionIndex selected,u32 field,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
-    requires nonzero(host.fresh_vector)
-    requires nonzero(host.push_vector)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position);
 address position_payload(address value, PositionView view) on cpu;
@@ -121,16 +117,11 @@ extern "C" void conditional_ownership(address output, address value, address lay
 extern "C" void write_ownership_constant(address output, u32 kind, address layout,
     cfn<void,address,SharedNodeKind> drop_payload) on cpu requires nonzero(drop_payload);
 
-struct DatasetPositionCleanup {
-    cfn<void,address> position;
-    cfn<void,address> vector;
-};
 extern "C" address dataset_position(address value, PositionIndex selected, Host host,
-    DatasetPositionCleanup cleanup) on cpu
+    cfn<void,address> release_position) on cpu
     requires nonzero(host.equal)
-    requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
     requires nonzero(host.transfer) requires nonzero(host.clone_position)
-    requires nonzero(cleanup.position) requires nonzero(cleanup.vector);
+    requires nonzero(release_position);
 enum DatasetLeafAction:u32 { Unchanged=0; Rejected=1; Rewrite=2; Materialized=3; };
 struct DatasetMappedLeaf { PositionNode shape; address position; DatasetLeafAction action; };
 struct DatasetOutputMapping {
@@ -139,11 +130,10 @@ struct DatasetOutputMapping {
     cfn<DatasetMappedLeaf,address,PositionNode> field;
 };
 extern "C" address dataset_output_position(address value, DatasetOutputMapping output, Host host,
-    DatasetPositionCleanup cleanup) on cpu
+    cfn<void,address> release_position) on cpu
     requires nonzero(host.equal)
-    requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
     requires nonzero(host.transfer) requires nonzero(host.clone_position)
-    requires nonzero(cleanup.position) requires nonzero(cleanup.vector)
+    requires nonzero(release_position)
     requires nonzero(output.field);
 
 extern "C" u32 ready(address value,address known,Host host) on cpu
@@ -188,13 +178,12 @@ extern "C" u32 prefix_ready(address value,u32 length,u32 field,address known,Hos
 extern "C" u32 uses_scope(address value,u64 owner,Host host) on cpu
     ;
 struct InitializationHost {
-    cfn<address,address,usize> positions;
-    cfn<void,address,usize,address> retain_conditional;
-    cfn<void,address,usize,address> append_conditional;
+    cfn<void,address,address> retain_conditional;
+    cfn<void,address,address,address> append_conditional;
     cfn<void,address> drop_positions;
 };
-extern "C" address merge_initialization(address exits, usize count, usize condition_count,
-    Host host, InitializationHost initialization) on cpu
+extern "C" address merge_initialization(address exits, usize count, address conditions, usize condition_count,
+    usize condition_stride, Host host, InitializationHost initialization) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
@@ -204,19 +193,13 @@ extern "C" address merge_initialization(address exits, usize count, usize condit
     requires nonzero(host.drop_iterator)
     requires nonzero(host.fresh_set)
     requires nonzero(host.insert_set)
-    requires nonzero(initialization.positions)
     requires nonzero(initialization.retain_conditional)
     requires nonzero(initialization.append_conditional)
     requires nonzero(initialization.drop_positions);
 
 struct LoopFieldRow { address position; address words; usize count; };
-struct LoopFieldHost {
-    cfn<LoopFieldRow,address,usize> ensures memory(read) row;
-    cfn<LoopFieldState,address,usize> ensures memory(read) edge;
-    cfn<void,address,address> publish;
-};
-extern "C" void loop_field_initialization(address context, address output, usize rows, usize states,
-    PositionIndex selected, Host host, LoopFieldHost exit) on cpu
+extern "C" void loop_field_initialization(address rows, usize row_count, address states, usize state_count,
+    address output, PositionIndex selected, Host host, cfn<void,address,address> publish) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
@@ -224,22 +207,15 @@ extern "C" void loop_field_initialization(address context, address output, usize
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator)
-    requires nonzero(host.fresh_vector)
-    requires nonzero(host.push_vector)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position)
-    requires nonzero(exit.row)
-    requires nonzero(exit.edge)
-    requires nonzero(exit.publish);
+    requires nonzero(publish);
 
 struct ArrayRange { u32 begin; u32 limit; u32 nonempty; };
 struct ArrayState { address known; u32 ready; };
-struct ArrayExitHost {
-    cfn<PositionItem,address> next;
-    cfn<ArrayState,address,usize,address> ensures memory(read) state;
-};
-extern "C" void array_initialization(address context, address output, usize count, ArrayRange range,
-    PositionIndex selected, Host host, ArrayExitHost exits) on cpu
+extern "C" void array_initialization(address candidates, usize candidate_count, address context, address output,
+    usize count, ArrayRange range, PositionIndex selected, Host host,
+    cfn<ArrayState,address,usize,address> state_fn) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.input_mentions)
@@ -249,8 +225,7 @@ extern "C" void array_initialization(address context, address output, usize coun
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator)
-    requires nonzero(exits.next)
-    requires nonzero(exits.state)
+    requires nonzero(state_fn)
     requires nonzero(host.insert_set);
 
 

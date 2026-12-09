@@ -15,11 +15,10 @@ struct ViewHost {
 };
 
 struct CleanupHost {
+    PayloadOffsets offsets;
     usize borrow_size;
     usize borrow_align;
     cfn<CleanupInfo,address> owner;
-    cfn<address,address> ownership;
-    cfn<address,address> data_ownership;
     cfn<u32,address> data_maximum;
     cfn<void,address,address,CleanupInfo> owner_views;
     cfn<address,address,u64> child;
@@ -31,11 +30,10 @@ struct CleanupHost {
     cfn<void,address,address> merge;
 };
 extern "C" address cleanup_begin(Item subject,address output,CleanupHost host) on cpu
-    requires nonzero(host.owner) requires nonzero(host.data_ownership) requires nonzero(host.data_maximum)
+    requires nonzero(host.owner) requires nonzero(host.data_maximum)
     requires nonzero(host.owner_views) requires nonzero(host.initialize);
 extern "C" address cleanup_advance(address top,bool stored,CleanupHost host) on cpu
-    requires nonzero(host.owner) requires nonzero(host.ownership) requires nonzero(host.data_ownership)
-    requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
+    requires nonzero(host.owner) requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
     requires nonzero(host.child) requires nonzero(host.element) requires nonzero(host.initialize)
     requires nonzero(host.drop_borrow) requires nonzero(host.restrict)
     requires nonzero(host.unresolved) requires nonzero(host.merge);

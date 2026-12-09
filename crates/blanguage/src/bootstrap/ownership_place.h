@@ -16,7 +16,6 @@ struct Host {
  cfn<Node,address> inspect;
  cfn<u32,u32,address,address> equal;
  cfn<ReferenceWord,address,address,u64> reference_word;
- cfn<address,address> storage;
  cfn<void,address,u64> append_component;
  cfn<void,address,address> push_position;
  cfn<void,address,address,u64> append_existing;
@@ -57,5 +56,4 @@ extern "C" u32 components(address output,address place,address owner,Host host) 
 extern "C" u32 overlaps(address a,address b,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.equal)
-    requires nonzero(host.reference_word)
-    requires nonzero(host.storage);
+    requires nonzero(host.reference_word);

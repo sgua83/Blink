@@ -250,7 +250,7 @@ extern "C" void forget_output_initialization(address previous, SharedPositionSpa
         if (item.present == 0) { break; }
         let position = revoke_output_position(item.node,writes,host,presence);
         if (position == address()) { break; }
-        host.publish_position(host.context,position);
+        host.publish_position(host.output,position);
     }
     host.positions.drop_iterator(iterator);
 }
@@ -262,8 +262,6 @@ address slot_ptr(address array, u64 index) on cpu {
 extern "C" address resolve_position(address value, address context, ResolutionHost resolver,
     bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(resolver.positions.equal)
-    requires nonzero(resolver.positions.fresh_vector)
-    requires nonzero(resolver.positions.push_vector)
     requires nonzero(resolver.positions.transfer)
     requires nonzero(resolver.positions.clone_position)
     requires nonzero(resolver.release_position)
@@ -367,13 +365,8 @@ extern "C" address resolve_position(address value, address context, ResolutionHo
         free_bytes(items);
         return first;
     }
-    let vec = resolver.positions.fresh_vector();
-    at = 0u64;
-    while (at < shape.count) {
-        resolver.positions.push_vector(vec, unsafe_position<address>(slot_ptr(items, at)));
-        at += 1u64;
-    }
+    let built = make_position(PositionNode(10, 0u64, 0u64, 0u64, shape.index, address(), shape.count),
+        address(), address(), items, resolver.positions);
     free_bytes(items);
-    return make_position(PositionNode(10, 0u64, 0u64, 0u64, shape.index, address(), shape.count),
-        address(), address(), vec, resolver.positions);
+    return built;
 }

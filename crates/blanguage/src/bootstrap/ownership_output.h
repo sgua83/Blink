@@ -12,6 +12,7 @@ struct PresenceOps {
 };
 struct OutputInitializationHost {
     address context;
+    address output;
     bootstrap.ownership_position::Host positions;
     PresenceOps presence_ops;
     cfn<u32,address,PositionIndex,PositionIndex,address> compare;
@@ -45,8 +46,6 @@ struct ResolutionHost {
 extern "C" address resolve_position(address value, address context, ResolutionHost resolver,
     bootstrap.ownership_presence::Host presence) on cpu
     requires nonzero(resolver.positions.equal)
-    requires nonzero(resolver.positions.fresh_vector)
-    requires nonzero(resolver.positions.push_vector)
     requires nonzero(resolver.positions.transfer)
     requires nonzero(resolver.positions.clone_position)
     requires nonzero(resolver.release_position)

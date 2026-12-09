@@ -251,7 +251,18 @@ address make_position(PositionNode value,address first,address second,address ch
     if(value.kind==7||value.kind==8||value.kind==9){
         write_scalar_position(output,value,view);
     }else if(value.kind==10){
-        host.transfer(PositionTransfer::ShareVector,choices,payload);
+        if(value.count==0u64){
+            unsafe_position<SharedPositionSpan>(payload)=SharedPositionSpan(unsafe_address(16u64),0u64);
+        }else{
+            address storage=allocate_shared_positions(value.count*view.stride);
+            u64 i=0u64;
+            while(i<value.count){
+                address item=unsafe_position<address>(unsafe_address(address_bits(choices)+i*size_of<address>()));
+                host.transfer(PositionTransfer::MoveBox,item,position_frame(storage,i,view.stride));
+                i+=1u64;
+            }
+            unsafe_position<SharedPositionSpan>(payload)=SharedPositionSpan(storage,value.count);
+        }
         write_index(unsafe_address(address_bits(payload)+size_of<SharedPositionSpan>()),value.index,view);
     }else if(value.kind==11||value.kind==12){
         usize branches=address_bits(payload);
@@ -290,16 +301,20 @@ extern "C" void write_place_position(address output,PlacePosition value,PlacePos
 address materialize(Projection value,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
-    requires nonzero(host.fresh_vector)
-    requires nonzero(host.push_vector)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position) { 
     Projection actual=value;actual.node=normalized(value,host);PositionNode shape=node(actual,host);
     if(actual.mode==0){return host.clone_position(actual.node);}
     if(shape.kind==10){
-        address choices=host.fresh_vector();
-        u64 i=0u64;while(i<shape.count){host.push_vector(choices,materialize(child(actual,i,host),host));i+=1u64;}
-        return make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices,host);
+        address choices=shape.count==0u64 ? address() : alloc_bytes(shape.count*size_of<address>());
+        u64 i=0u64;
+        while(i<shape.count){
+            unsafe_position<address>(unsafe_address(address_bits(choices)+i*size_of<address>()))=materialize(child(actual,i,host),host);
+            i+=1u64;
+        }
+        address built=make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices,host);
+        if(choices!=address()){free_bytes(choices);}
+        return built;
     }
     if(shape.kind==11||shape.kind==12){return make_position(shape,materialize(child(actual,0u64,host),host),materialize(child(actual,1u64,host),host),unsafe_address(0u64),host);}
     return make_position(shape,unsafe_address(0u64),unsafe_address(0u64),unsafe_address(0u64),host);
@@ -367,27 +382,31 @@ extern "C" u32 both(address a,address b,cfn<u32,address,address> equal) on cpu
     if(position_kind(b)==0){return 0;}
     return 2;
 }
-extern "C" address index(SharedPositionSpan values,PositionIndex selected,u64 width,Host host) on cpu
-    requires nonzero(host.fresh_vector)
-    requires nonzero(host.push_vector)
+extern "C" void index(SharedPositionSpan values,PositionIndex selected,u64 width,address output,
+    cfn<void,address,address> push,Host host) on cpu
+    requires nonzero(push)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position) { 
-    address result=host.fresh_vector();u64 count=values.count;if(count==0u64){return result;}
+    u64 count=values.count;if(count==0u64||width==0u64){return;}
+    u64 rows=count/width;
+    address choices=(selected.kind!=1&&rows!=0u64) ? alloc_bytes(rows*size_of<address>()) : address();
     u64 component=0u64;while(component<width){
-        if(selected.kind==1){host.push_vector(result,host.clone_position(position_frame(values.positions,u64(selected.value)*width+component,host.positions.stride)));}
+        if(selected.kind==1){push(output,host.clone_position(position_frame(values.positions,u64(selected.value)*width+component,host.positions.stride)));}
         else{
-            address choices=host.fresh_vector();u64 i=0u64;while(i<count/width){host.push_vector(choices,host.clone_position(position_frame(values.positions,i*width+component,host.positions.stride)));i+=1u64;}
-            PositionNode shape=PositionNode(10,0u64,0u64,0u64,selected,unsafe_address(0u64),count/width);
-            host.push_vector(result,make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices,host));
+            u64 i=0u64;while(i<rows){
+                unsafe_position<address>(unsafe_address(address_bits(choices)+i*size_of<address>()))=host.clone_position(position_frame(values.positions,i*width+component,host.positions.stride));
+                i+=1u64;
+            }
+            PositionNode shape=PositionNode(10,0u64,0u64,0u64,selected,unsafe_address(0u64),rows);
+            push(output,make_position(shape,unsafe_address(0u64),unsafe_address(0u64),choices,host));
         }
-    component+=1u64;}
-    return result;
+        component+=1u64;
+    }
+    if(choices!=address()){free_bytes(choices);}
 }
 extern "C" address word(address value,PositionIndex selected,u32 field,Host host) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
-    requires nonzero(host.fresh_vector)
-    requires nonzero(host.push_vector)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position) { return materialize(Projection(value,2,selected,field),host);}
 
@@ -748,11 +767,10 @@ extern "C" DatasetMappedLeaf dataset_element_leaf(address context, PositionNode 
 }
 
 address map_dataset_positions(address value, DatasetPositionMapping mapping, Host host,
-    DatasetPositionCleanup cleanup) on cpu
+    cfn<void,address> release_position) on cpu
     requires nonzero(host.equal)
-    requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
     requires nonzero(host.transfer) requires nonzero(host.clone_position)
-    requires nonzero(cleanup.position) requires nonzero(cleanup.vector)
+    requires nonzero(release_position)
     requires nonzero(mapping.terminal) {
     let absent = address();
     PositionFrames frames = PositionFrames(absent, 0u64);
@@ -762,10 +780,10 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
     while (true) {
         PositionNode shape = inspect_position(current,host.positions);
         if (mapping.descend && (shape.kind == 10 || shape.kind == 11 || shape.kind == 12)) {
-            address partial = shape.kind == 10 ? host.fresh_vector() : absent;
             if (shape.kind == 10 && shape.count == 0u64) {
-                result = make_position(shape, absent, absent, partial,host);
+                result = make_position(shape, absent, absent, absent, host);
             } else {
+                address partial = shape.kind == 10 ? alloc_bytes(shape.count * size_of<address>()) : absent;
                 push_dataset_frame(frames, depth, DatasetFrame(current, shape, 0u64, partial));
                 depth += 1u64;
                 current = position_child(current, 0u64,host.positions);
@@ -792,17 +810,24 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
             address top = position_frame(frames.data, depth - 1u64, size_of<DatasetFrame>());
             DatasetFrame frame = unsafe_position<DatasetFrame>(top);
             if (result == absent) {
-                if (frame.shape.kind == 10) { cleanup.vector(frame.partial); }
-                else if (frame.child != 0u64) { cleanup.position(frame.partial); }
+                if (frame.shape.kind == 10) {
+                    usize j = 0u64;
+                    while (j < frame.child) {
+                        release_position(unsafe_position<address>(unsafe_address(address_bits(frame.partial) + j * size_of<address>())));
+                        j += 1u64;
+                    }
+                    free_bytes(frame.partial);
+                } else if (frame.child != 0u64) { release_position(frame.partial); }
             } else if (frame.shape.kind == 10) {
-                host.push_vector(frame.partial, result);
+                unsafe_position<address>(unsafe_address(address_bits(frame.partial) + frame.child * size_of<address>())) = result;
                 usize next = frame.child + 1u64;
                 if (next < frame.shape.count) {
                     unsafe_position<DatasetFrame>(top).child = next;
                     current = position_child(frame.source, next,host.positions);
                     break;
                 }
-                result = make_position(frame.shape, absent, absent, frame.partial,host);
+                result = make_position(frame.shape, absent, absent, frame.partial, host);
+                free_bytes(frame.partial);
             } else if (frame.child == 0u64) {
                 unsafe_position<DatasetFrame>(top).partial = result;
                 unsafe_position<DatasetFrame>(top).child = 1u64;
@@ -815,10 +840,10 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
                     ? select(frame.shape.condition, left, right, host.equal)
                     : both(left, right, host.equal);
                 if (choice == 0) {
-                    cleanup.position(right);
+                    release_position(right);
                     result = left;
                 } else if (choice == 1) {
-                    cleanup.position(left);
+                    release_position(left);
                 } else {
                     result = make_position(frame.shape, left, right, absent,host);
                 }
@@ -832,25 +857,23 @@ address map_dataset_positions(address value, DatasetPositionMapping mapping, Hos
 }
 
 extern "C" address dataset_position(address value, PositionIndex selected, Host host,
-    DatasetPositionCleanup cleanup) on cpu
+    cfn<void,address> release_position) on cpu
     requires nonzero(host.equal)
-    requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
     requires nonzero(host.transfer) requires nonzero(host.clone_position)
-    requires nonzero(cleanup.position) requires nonzero(cleanup.vector) {
+    requires nonzero(release_position) {
     let mapping = DatasetPositionMapping(address_of(selected), 0u64, false, selected.kind != 0,
         c_function(dataset_element_leaf));
-    return map_dataset_positions(value, mapping, host, cleanup);
+    return map_dataset_positions(value, mapping, host, release_position);
 }
 
 extern "C" address dataset_output_position(address value, DatasetOutputMapping output, Host host,
-    DatasetPositionCleanup cleanup) on cpu
+    cfn<void,address> release_position) on cpu
     requires nonzero(host.equal)
-    requires nonzero(host.fresh_vector) requires nonzero(host.push_vector)
     requires nonzero(host.transfer) requires nonzero(host.clone_position)
-    requires nonzero(cleanup.position) requires nonzero(cleanup.vector)
+    requires nonzero(release_position)
     requires nonzero(output.field) {
     let mapping = DatasetPositionMapping(output.context, output.scope, true, true, output.field);
-    return map_dataset_positions(value, mapping, host, cleanup);
+    return map_dataset_positions(value, mapping, host, release_position);
 }
 
 extern "C" u32 ready(address value,address known,Host host) on cpu
@@ -958,8 +981,8 @@ address intersect(address a, address b, Host host) on cpu
     return result;
 }
 
-extern "C" address merge_initialization(address exits, usize count, usize condition_count,
-    Host host, InitializationHost initialization) on cpu
+extern "C" address merge_initialization(address exits, usize count, address conditions, usize condition_count,
+    usize condition_stride, Host host, InitializationHost initialization) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
@@ -969,16 +992,18 @@ extern "C" address merge_initialization(address exits, usize count, usize condit
     requires nonzero(host.drop_iterator)
     requires nonzero(host.fresh_set)
     requires nonzero(host.insert_set)
-    requires nonzero(initialization.positions)
     requires nonzero(initialization.retain_conditional)
     requires nonzero(initialization.append_conditional)
     requires nonzero(initialization.drop_positions) {
-    address common = intersect(initialization.positions(exits, 0u64),
-        initialization.positions(exits, 1u64), host);
+    address common = intersect(
+        unsafe_position<address>(exits),
+        unsafe_position<address>(unsafe_address(address_bits(exits) + size_of<address>())),
+        host);
     usize i = 2u64;
     while (i < count) {
         address previous = common;
-        common = intersect(previous, initialization.positions(exits, i), host);
+        address exit_set = unsafe_position<address>(unsafe_address(address_bits(exits) + i * size_of<address>()));
+        common = intersect(previous, exit_set, host);
         initialization.drop_positions(previous);
         i += 1u64;
     }
@@ -987,19 +1012,22 @@ extern "C" address merge_initialization(address exits, usize count, usize condit
     // conditional positions are added to it.
     i = 0u64;
     while (i < condition_count) {
-        initialization.retain_conditional(exits, i, common);
+        address exit_set = unsafe_position<address>(unsafe_address(address_bits(exits) + i * size_of<address>()));
+        initialization.retain_conditional(exit_set, common);
         i += 1u64;
     }
     i = 0u64;
     while (i < condition_count) {
-        initialization.append_conditional(exits, i, common);
+        address exit_set = unsafe_position<address>(unsafe_address(address_bits(exits) + i * size_of<address>()));
+        address when = unsafe_address(address_bits(conditions) + i * condition_stride);
+        initialization.append_conditional(exit_set, when, common);
         i += 1u64;
     }
     return common;
 }
 
-extern "C" void loop_field_initialization(address context, address output, usize rows, usize states,
-    PositionIndex selected, Host host, LoopFieldHost exit) on cpu
+extern "C" void loop_field_initialization(address rows, usize row_count, address states, usize state_count,
+    address output, PositionIndex selected, Host host, cfn<void,address,address> publish) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.contains)
@@ -1007,28 +1035,24 @@ extern "C" void loop_field_initialization(address context, address output, usize
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator)
-    requires nonzero(host.fresh_vector)
-    requires nonzero(host.push_vector)
     requires nonzero(host.transfer)
     requires nonzero(host.clone_position)
-    requires nonzero(exit.row)
-    requires nonzero(exit.edge)
-    requires nonzero(exit.publish) {
+    requires nonzero(publish) {
     PositionIndex whole = absent_index();
     usize row_index = 0u64;
-    while (row_index < rows) {
-        LoopFieldRow row = exit.row(context, row_index);
+    while (row_index < row_count) {
+        LoopFieldRow row = unsafe_position<LoopFieldRow>(unsafe_address(address_bits(rows) + row_index * size_of<LoopFieldRow>()));
         usize field = 0u64;
         while (field < row.count) {
             u32 offset = unsafe_position<u32>(unsafe_address(address_bits(row.words) + field * 4u64));
             usize edge = 0u64;
-            while (edge < states) {
-                LoopFieldState state = exit.edge(context, edge);
+            while (edge < state_count) {
+                LoopFieldState state = unsafe_position<LoopFieldState>(unsafe_address(address_bits(states) + edge * size_of<LoopFieldState>()));
                 if (!initialized(Projection(row.position,2,selected,offset),state,host)) { break; }
                 edge += 1u64;
             }
-            if (edge == states) {
-                exit.publish(output, materialize(Projection(row.position,2,whole, offset), host));
+            if (edge == state_count) {
+                publish(output, materialize(Projection(row.position,2,whole, offset), host));
             }
             field += 1u64;
         }
@@ -1036,8 +1060,9 @@ extern "C" void loop_field_initialization(address context, address output, usize
     }
 }
 
-extern "C" void array_initialization(address context, address output, usize count, ArrayRange range,
-    PositionIndex selected, Host host, ArrayExitHost exits) on cpu
+extern "C" void array_initialization(address candidates, usize candidate_count, address context, address output,
+    usize count, ArrayRange range, PositionIndex selected, Host host,
+    cfn<ArrayState,address,usize,address> state_fn) on cpu
     requires nonzero(host.equal)
     requires nonzero(host.presence_equal)
     requires nonzero(host.input_mentions)
@@ -1047,31 +1072,31 @@ extern "C" void array_initialization(address context, address output, usize coun
     requires nonzero(host.iterate)
     requires nonzero(host.next)
     requires nonzero(host.drop_iterator)
-    requires nonzero(exits.next)
-    requires nonzero(exits.state)
+    requires nonzero(state_fn)
     requires nonzero(host.insert_set) {
-    while (true) {
-        PositionItem item = exits.next(context);
-        if (item.present == 0) { break; }
-        PositionNode shape = inspect_position(item.node,host.positions);
-        bool whole = range.nonempty != 0 && !uses_index(item.node, selected, host);
+    usize cand = 0u64;
+    while (cand < candidate_count) {
+        address node = unsafe_position<address>(unsafe_address(address_bits(candidates) + cand * size_of<address>()));
+        cand += 1u64;
+        PositionNode shape = inspect_position(node,host.positions);
+        bool whole = range.nonempty != 0 && !uses_index(node, selected, host);
         bool elements = range.begin < range.limit && shape.kind == 10
             && u64(range.limit) <= shape.count && compare_position_index(shape.index, selected) == 0;
         if (!whole && !elements) { continue; }
 
         usize at = 0u64;
         while (at < count) {
-            ArrayState state = exits.state(context, at, item.node);
+            ArrayState state = state_fn(context, at, node);
             bool ready = address_bits(state.known) == 0u64 ? state.ready != 0
-                : initialized(original(item.node),unconditional(state.known),host);
+                : initialized(original(node),unconditional(state.known),host);
             if (!ready) { break; }
             at += 1u64;
         }
         if (at != count) { continue; }
-        if (whole) { host.insert_set(output, item.node); }
+        if (whole) { host.insert_set(output, node); }
         if (elements) {
             for (index in range.begin..range.limit) {
-                host.insert_set(output, position_child(item.node, u64(index), host.positions));
+                host.insert_set(output, position_child(node, u64(index), host.positions));
             }
         }
     }
