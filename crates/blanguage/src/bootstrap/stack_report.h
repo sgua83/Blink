@@ -59,6 +59,6 @@ extern "C" StackReportOutput report(StackSource source,StackReport input,StackHo
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
     requires nonzero(host.section) requires nonzero(host.relocation);
 
-extern "C" StackReportOutput combined_report(CombineSource source,StackReport input,StackHost host) on cpu
+extern "C" StackReportOutput selected_report(CombineSource source,StackReport input,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
     requires nonzero(host.section) requires nonzero(host.relocation);

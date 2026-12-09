@@ -1,4 +1,6 @@
 module bootstrap.combine;
+import bootstrap.native_select;
+import bootstrap.coff_write;
 struct CombineObject {
     u64 section_start;u64 section_count;u64 symbol_start;u64 symbol_count;
     u64 frame_start;u64 frame_count;
@@ -59,3 +61,9 @@ struct CombinedModule {
 };
 extern "C" CombinedModule module_image(CombineSource source,address local,u64 local_count) on cpu;
 extern "C" void release_module_image(address storage,address pool) on cpu;
+
+struct LinkProjection {address storage;CombineSource source;};
+
+extern "C" void retain_selection(inout SelectView view) on cpu;
+extern "C" LinkProjection project_selection(read SelectProduct product) on cpu;
+extern "C" CoffEncoded encode_selected_coff(read SelectView view,u64 index,address imports) on cpu;

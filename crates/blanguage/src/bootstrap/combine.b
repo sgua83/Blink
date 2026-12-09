@@ -1,4 +1,10 @@
 module bootstrap.combine;
+import bootstrap.native_select;
+import bootstrap.coff_write;
+import bootstrap.coff_format;
+import bootstrap.coff;
+import bootstrap.bindings;
+import bootstrap.host_file;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -285,4 +291,203 @@ extern "C" CombinedModule module_image(CombineSource source,address local,u64 lo
 extern "C" void release_module_image(address storage,address pool) on cpu {
     release(pool);
     release(storage);
+}
+
+address selected_row<T>(address rows,u64 index) on cpu {
+    return unsafe_address(address_bits(rows)+index*size_of<T>());
+}
+SelectObject selected_object(SelectView view,u64 index) on cpu {
+    return unsafe_position<SelectObject>(selected_row<SelectObject>(view.objects,index));
+}
+SelectSection selected_section(SelectView view,u64 index) on cpu {
+    return unsafe_position<SelectSection>(selected_row<SelectSection>(view.sections,index));
+}
+
+// Preserve selection order, including the entry already placed first by choose.
+extern "C" void retain_selection(inout SelectView view) on cpu {
+    u64 input=0u64;u64 output=0u64;
+    while(input<view.object_count){
+        let object=selected_object(view,input);
+        input+=1u64;
+        if(object.selected==0u64){continue;}
+        u64 retained=0u64;
+        if(object.keep_archive!=0u64){
+            u64 index=0u64;
+            while(index<object.export_count){
+                let row=unsafe_position<SelectExport>(selected_row<SelectExport>(view.exports,object.export_start+index));
+                if(row.keep!=0u64){
+                    unsafe_position<SelectExport>(selected_row<SelectExport>(view.exports,object.export_start+retained))=row;
+                    retained+=1u64;
+                }
+                index+=1u64;
+            }
+        }
+        object.export_count=retained;
+        unsafe_position<SelectObject>(selected_row<SelectObject>(view.objects,output))=object;
+        output+=1u64;
+    }
+    view.object_count=output;
+}
+
+struct ProjectionCounts {u64 sections;u64 symbols;u64 relocations;u64 frames;u64 associations;};
+
+ProjectionCounts projection_counts(SelectView view,SelectObject object) on cpu {
+    ProjectionCounts counts=ProjectionCounts(0u64,0u64,0u64,0u64,0u64);
+    u64 at=0u64;
+    while(at<object.section_count){
+        let section=selected_section(view,object.section_start+at);
+        if(section.live!=0u64){
+            counts.sections+=1u64;
+            counts.relocations+=section.relocation_count;
+            counts.associations+=section.associated_count;
+        }
+        at+=1u64;
+    }
+    at=0u64;
+    while(at<object.symbol_count){
+        counts.symbols+=unsafe_position<SelectSymbol>(selected_row<SelectSymbol>(view.symbols,object.symbol_start+at)).keep;
+        at+=1u64;
+    }
+    at=0u64;
+    while(at<object.frame_count){
+        counts.frames+=unsafe_position<SelectFrame>(selected_row<SelectFrame>(view.frames,object.frame_start+at)).keep;
+        at+=1u64;
+    }
+    return counts;
+}
+
+void project_object(SelectView view,SelectObject object,SelectSlots slots,u64 owner,inout CombineSource out) on cpu {
+    let projected=CombineObject(out.section_count,0u64,out.symbol_count,0u64,out.frame_count,0u64);
+    u64 index=0u64;
+    while(index<object.section_count){
+        let row=selected_section(view,object.section_start+index);
+        index+=1u64;
+        if(row.live==0u64){continue;}
+        let section=CombineSection(row.name.bytes,row.name.length,row.body,row.length,row.flags,owner,
+            0u64,0u64,0u64,out.relocation_count,0u64);
+        unsafe_position<CombineSection>(selected_row<CombineSection>(out.sections,out.section_count))=section;
+        u64 slot=0u64;
+        while(slot<row.relocation_count){
+            let source=unsafe_position<SelectRelocation>(selected_row<SelectRelocation>(view.relocations,row.relocation_start+slot));
+            BindingBytes name=source.name;
+            u64 kind=source.kind==1u64 ? 2u64 : (source.kind==2u64 ? 1u64 : 0u64);
+            if(source.rewrite!=0u64){
+                name=unsafe_position<SelectLocal>(selected_row<SelectLocal>(slots.rows,source.rewrite-1u64)).slot;
+                kind=2u64;
+            }
+            BindingBytes dll=kind==1u64 ? source.dll : BindingBytes(address(),0u64);
+            unsafe_position<CombineRelocation>(selected_row<CombineRelocation>(out.relocations,out.relocation_count))=
+                CombineRelocation(out.section_count,slot,source.offset,kind,source.section,source.value,
+                    name.bytes,name.length,source.coff_kind,dll.bytes,dll.length);
+            out.relocation_count+=1u64;
+            slot+=1u64;
+        }
+        out.section_count+=1u64;
+    }
+    index=0u64;
+    while(index<object.symbol_count){
+        let row=unsafe_position<SelectSymbol>(selected_row<SelectSymbol>(view.symbols,object.symbol_start+index));
+        if(row.keep!=0u64){
+            unsafe_position<CombineSymbol>(selected_row<CombineSymbol>(out.symbols,out.symbol_count))=
+                CombineSymbol(row.name.bytes,row.name.length,row.section,row.value);
+            out.symbol_count+=1u64;
+        }
+        index+=1u64;
+    }
+    index=0u64;
+    while(index<object.frame_count){
+        let row=unsafe_position<SelectFrame>(selected_row<SelectFrame>(view.frames,object.frame_start+index));
+        if(row.keep!=0u64){
+            u64 relocation=0u64;
+            if(row.present!=0u64){relocation=section_at(out.sections,projected.section_start+row.mapping).relocation_start;}
+            unsafe_position<CombineFrame>(selected_row<CombineFrame>(out.frames,out.frame_count))=
+                CombineFrame(row.mapping,row.start,row.present,relocation,row.original);
+            out.frame_count+=1u64;
+        }
+        index+=1u64;
+    }
+    projected.section_count=out.section_count-projected.section_start;
+    projected.symbol_count=out.symbol_count-projected.symbol_start;
+    projected.frame_count=out.frame_count-projected.frame_start;
+    unsafe_position<CombineObject>(selected_row<CombineObject>(out.objects,owner))=projected;
+}
+
+extern "C" LinkProjection project_selection(read SelectProduct product) on cpu {
+    let view=product.view;
+    let out=CombineSource(address(),view.object_count,address(),0u64,address(),0u64,address(),0u64,address(),0u64);
+    if(view.object_count==0u64){return LinkProjection(address(),out);}
+    u64 object_bytes=view.object_count*size_of<CombineObject>();
+    u64 section_bytes=0u64;u64 symbol_bytes=0u64;u64 relocation_bytes=0u64;u64 frame_bytes=0u64;
+    u64 index=0u64;
+    while(index<view.object_count){
+        let counts=projection_counts(view,selected_object(view,index));
+        section_bytes+=counts.sections*size_of<CombineSection>();
+        symbol_bytes+=counts.symbols*size_of<CombineSymbol>();
+        relocation_bytes+=counts.relocations*size_of<CombineRelocation>();
+        frame_bytes+=counts.frames*size_of<CombineFrame>();
+        index+=1u64;
+    }
+    let storage=HeapAlloc(GetProcessHeap(),0,object_bytes+section_bytes+symbol_bytes+relocation_bytes+frame_bytes);
+    if(storage==address()){return LinkProjection(storage,out);}
+    out.objects=storage;
+    out.sections=unsafe_address(address_bits(storage)+object_bytes);
+    out.symbols=unsafe_address(address_bits(out.sections)+section_bytes);
+    out.relocations=unsafe_address(address_bits(out.symbols)+symbol_bytes);
+    out.frames=unsafe_address(address_bits(out.relocations)+relocation_bytes);
+    index=0u64;
+    while(index<view.object_count){
+        project_object(view,selected_object(view,index),product.result.slots,index,out);
+        index+=1u64;
+    }
+    return LinkProjection(storage,out);
+}
+
+extern "C" BindingRelocation selected_coff_relocation(address rows,u64 index) on cpu {
+    let row=unsafe_position<SelectRelocation>(selected_row<SelectRelocation>(rows,index));
+    return BindingRelocation(row.offset,u16(row.coff_kind),u16(row.kind),u32(row.value),row.section,row.name,row.dll);
+}
+
+extern "C" CoffEncoded encode_selected_coff(read SelectView view,u64 index,address imports) on cpu {
+    let object=selected_object(view,index);
+    let counts=projection_counts(view,object);
+    u64 section_bytes=counts.sections*size_of<CoffSection>();
+    u64 definition_bytes=counts.symbols*size_of<BindingDefinition>();
+    let storage=HeapAlloc(GetProcessHeap(),0,section_bytes+definition_bytes+counts.associations*size_of<u64>());
+    if(storage==address()){return CoffEncoded(HostBytes(address(),0u64,HostReadError(0,0)),9);}
+    let definitions=unsafe_address(address_bits(storage)+section_bytes);
+    u64 association=address_bits(definitions)+definition_bytes;
+    u64 at=0u64;
+    while(at<object.section_count){
+        let section=selected_section(view,object.section_start+at);
+        at+=1u64;
+        if(section.live==0u64){continue;}
+        let edges=unsafe_address(association);
+        u64 edge=0u64;
+        while(edge<section.associated_count){
+            let source=unsafe_position<u64>(selected_row<u64>(section.associated,edge));
+            unsafe_position<u64>(selected_row<u64>(edges,edge))=selected_section(view,object.section_start+source).mapping;
+            edge+=1u64;
+        }
+        association+=section.associated_count*size_of<u64>();
+        let relocations=selected_row<SelectRelocation>(view.relocations,section.relocation_start);
+        unsafe_position<CoffSection>(selected_row<CoffSection>(storage,section.mapping))=
+            CoffSection(section.name.bytes,section.name.length,section.length,section.flags,
+                section.relocation_count,section.zero_fill,0u64,0u64,relocations,edges,section.associated_count,
+                0u64,0u64,section.body,0u64);
+    }
+    u64 kept=0u64;
+    at=0u64;
+    while(at<object.symbol_count){
+        let row=unsafe_position<SelectSymbol>(selected_row<SelectSymbol>(view.symbols,object.symbol_start+at));
+        if(row.keep!=0u64){
+            unsafe_position<BindingDefinition>(selected_row<BindingDefinition>(definitions,kept))=
+                BindingDefinition(row.name,row.section,row.value,row.function);
+            kept+=1u64;
+        }
+        at+=1u64;
+    }
+    let encoded=encode_coff_bytes(object.name,storage,counts.sections,counts.sections,definitions,counts.symbols,
+        c_function(selected_coff_relocation),imports);
+    release(storage);
+    return encoded;
 }

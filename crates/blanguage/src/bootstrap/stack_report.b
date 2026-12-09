@@ -235,6 +235,9 @@ StackCall report_call(StackSource source,StackFrame frame,u64 index,u64 ordinal,
         if(target.target_kind==0u64){
             call.section=target.section;
             call.start=u32(target.value);
+        }else if(target.target_kind==2u64){
+            call.target=StackTarget::Symbol;
+            call.name=StackName(target.name,target.name_length);
         }else{
             call.target=StackTarget::Import;
             call.name=StackName(target.name,target.name_length);
@@ -572,9 +575,21 @@ extern "C" StackReportOutput report(StackSource source,StackReport input,StackHo
     return render_report(source,source.frames.count,source.symbols.count,StackMap(address(),address()),logical,host);
 }
 
-extern "C" StackReportOutput combined_report(CombineSource source,StackReport input,StackHost host) on cpu
+extern "C" BindingDefinition selected_symbol(address row) on cpu {
+    let symbol=unsafe_position<CombineSymbol>(row);
+    return BindingDefinition(BindingBytes(symbol.name,symbol.name_length),symbol.section,symbol.value,0u64);
+}
+
+extern "C" StackReportOutput selected_report(CombineSource source,StackReport input,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
     requires nonzero(host.section) requires nonzero(host.relocation) {
+    if(source.object_count==1u64){
+        let empty=StackSpan(address(),0u64,0u64);
+        let symbols=StackSpan(source.symbols,source.symbol_count,size_of<CombineSymbol>());
+        let selected=StackHost(host.frame,host.call,c_function(selected_symbol),host.section,host.relocation);
+        return render_report(StackSource(empty,symbols,empty),source.frame_count,source.symbol_count,
+            StackMap(source.frames,source.relocations),input,selected);
+    }
     let workspace=bootstrap.combine::prepare(source,address(),0u64,0);
     let issue=bootstrap.combine::combine_issue(workspace);
     StackReportOutput result=StackReportOutput(HostBytes(address(),0u64,HostReadError(0,0)),issue);

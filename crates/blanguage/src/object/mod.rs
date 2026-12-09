@@ -1,8 +1,8 @@
 //! 编译完成的 Windows x64 COFF 目标文件；机器码、重定位及运行库依赖在编译阶段确定。
 mod coff;
-pub(crate) use coff::{CoffError, NativeImports, encode_native, encode_native_with_imports};
+pub(crate) use coff::{CoffEncoded, CoffError, NativeImports, encode_native};
 pub(crate) mod stack {
-    pub(crate) use super::coff::stack_report::{report, report_combined};
+    pub(crate) use super::coff::stack_report::{report, report_selected};
 
     pub(crate) struct Frame {
         pub name: String,

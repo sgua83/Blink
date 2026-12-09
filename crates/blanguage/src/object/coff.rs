@@ -25,9 +25,9 @@ pub(crate) enum CoffError {
 }
 type ReadRelocationView = unsafe extern "C" fn(*const c_void, usize) -> BindingRelocation;
 #[repr(C)]
-struct CoffEncoded {
-    bytes: crate::file_bytes::FileBytes,
-    error: CoffError,
+pub(crate) struct CoffEncoded {
+    pub(crate) bytes: crate::file_bytes::FileBytes,
+    pub(crate) error: CoffError,
 }
 
 unsafe extern "C" {
@@ -522,16 +522,6 @@ pub(crate) fn encode_native(name: &str, source: &[Section], declared: &[Definiti
         .map(|s| CoffSectionView::from_section(s, CoffPayload::Borrowed(&s.bytes))).collect();
     let definitions: Vec<BindingDefinition> = declared.iter().map(BindingDefinition::from).collect();
     encode_flat_coff(name, &mut sections, source.len(), &definitions, None)
-}
-
-pub(crate) fn encode_native_with_imports<'a>(
-    name: &str, source: &'a [Section<SectionData<LinkSectionBytes<'_>>>], declared: &'a [Definition],
-    imports: &mut NativeImports<'a>,
-) -> Result<Vec<u8>> {
-    let mut sections: Vec<CoffSectionView> = source.iter()
-        .map(|s| CoffSectionView::from_section(s, coff_payload(&s.bytes))).collect();
-    let definitions: Vec<BindingDefinition> = declared.iter().map(BindingDefinition::from).collect();
-    encode_flat_coff(name, &mut sections, source.len(), &definitions, Some(imports))
 }
 
 enum CoffPayload<'a> {
@@ -1353,8 +1343,8 @@ pub(super) mod stack_report {
     unsafe extern "C" {
         #[link_name = "bootstrap.stack_report::report"]
         fn write_report(source: StackSource, report: Report, host: Host) -> StackReportOutput;
-        #[link_name = "bootstrap.stack_report::combined_report"]
-        fn write_combined_report(source: CombineSource, report: Report, host: Host) -> StackReportOutput;
+        #[link_name = "bootstrap.stack_report::selected_report"]
+        fn write_selected_report(source: CombineSource, report: Report, host: Host) -> StackReportOutput;
     }
 
     unsafe extern "C" fn frame(value: *const Frame) -> FrameInfo {
@@ -1401,9 +1391,9 @@ pub(super) mod stack_report {
         unsafe { std::str::from_utf8_unchecked(&output.bytes) }.to_owned()
     }
 
-    pub(crate) fn report_combined(source: CombineSource, name: &str, budget: Option<u64>, reserve: Option<u64>,
+    pub(crate) fn report_selected(source: CombineSource, name: &str, budget: Option<u64>, reserve: Option<u64>,
         runtime: bool) -> crate::linker::Result<String> {
-        let output = unsafe { write_combined_report(source, request(name, budget, reserve, runtime, ""), host::<usize>()) };
+        let output = unsafe { write_selected_report(source, request(name, budget, reserve, runtime, ""), host::<usize>()) };
         output.issue.result()?;
         Ok(unsafe { std::str::from_utf8_unchecked(&output.bytes) }.to_owned())
     }
@@ -1481,7 +1471,7 @@ pub(crate) struct NativeImports<'a> {
 impl<'a> NativeImports<'a> {
     pub(crate) fn is_empty(&self) -> bool { self.rows.is_null() }
 
-    fn slot(&mut self) -> *mut c_void {
+    pub(crate) fn slot(&mut self) -> *mut c_void {
         std::ptr::from_mut(&mut self.rows).cast()
     }
 
