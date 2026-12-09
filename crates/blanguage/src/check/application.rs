@@ -670,7 +670,368 @@ impl CapturedLengths<'_, '_> {
 
 
 
-mod sdk_resources;
+mod sdk_resources {
+    use super::*;
+    use crate::application::{ElementCompletion, Resources};
+    use crate::ir::dataflow::{self, Host, Node, Span as IrSpan};
+    use std::{ffi::c_void, mem::{self, MaybeUninit}, ptr};
+
+    #[repr(C)]
+    struct Input {
+        functions: IrSpan,
+        root: IrSpan,
+        programs: *mut c_void,
+        program_count: usize,
+        completions: *const c_void,
+    }
+
+    #[repr(C)]
+    struct Body {
+        registers: *mut c_void,
+        locals: *mut c_void,
+        code: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct StageBodies {
+        main: Body,
+        project: Body,
+        identity: Body,
+        combine: Body,
+    }
+
+    #[repr(C)]
+    struct Layout {
+        uniforms: IrSpan,
+        datasets: usize,
+        textures: usize,
+    }
+
+    #[repr(C)]
+    struct Completion {
+        offset: u32,
+        mask: u64,
+        bits: u64,
+        lower: IrSpan,
+        upper: IrSpan,
+        parameters: IrSpan,
+        distances: IrSpan,
+    }
+
+    struct Block<'a> {
+        remaining: std::vec::IntoIter<Inst>,
+        code: &'a mut Vec<Inst>,
+        current: Option<Inst>,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct ResourceHost {
+        ir: Host,
+        function: unsafe extern "C" fn(*mut c_void) -> Body,
+        stages: unsafe extern "C" fn(*mut c_void, usize) -> IrSpan,
+        stage: unsafe extern "C" fn(*mut c_void) -> StageBodies,
+        layout: unsafe extern "C" fn(*mut c_void, usize) -> Layout,
+        completions: unsafe extern "C" fn(*const c_void, usize) -> IrSpan,
+        completion: unsafe extern "C" fn(*const c_void) -> Completion,
+        last_local: unsafe extern "C" fn(*mut c_void) -> usize,
+        block: unsafe extern "C" fn(*mut c_void, *mut c_void, *const Input, ResourceHost),
+        next: unsafe extern "C" fn(*mut c_void) -> Node,
+        child: unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void,
+        keep: unsafe extern "C" fn(*mut c_void),
+        register: unsafe extern "C" fn(*mut c_void, Scalar) -> Reg,
+        emit: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        call: unsafe extern "C" fn(*mut c_void, *mut c_void, IrSpan, u32, *const c_void, usize),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ir_sdk_resources::sdk_call_arguments"]
+        fn arguments(source: *const c_void, count: usize, sink: ArgumentSink);
+        #[link_name = "bootstrap.ir_sdk_resources::lower_sdk_resources"]
+        fn lower(input: *const Input, host: ResourceHost);
+        #[link_name = "bootstrap.ir_sdk_resources::sdk_resource_block"]
+        fn lower_block(state: *mut c_void, input: *const Input, host: ResourceHost, block: *mut c_void, output: *mut c_void);
+    }
+
+    pub(in crate::check) fn lower_sdk_resources(
+        program: &mut Program, functions: &mut [FunctionBody], resources: &mut Resources,
+    ) {
+        let input = Input {
+            functions: IrSpan::mutable(functions),
+            root: stages(program),
+            programs: resources.programs.as_mut_ptr().cast(),
+            program_count: resources.programs.len(),
+            completions: resources.completions.as_ptr().cast(),
+        };
+        unsafe { lower(&input, HOST); }
+    }
+
+    impl Body {
+        const NONE: Self = Self {
+            registers: ptr::null_mut(), locals: ptr::null_mut(), code: ptr::null_mut(),
+        };
+
+        fn value(body: &mut ValueCode) -> Self {
+            Self {
+                registers: ptr::from_mut(&mut body.registers).cast(),
+                locals: ptr::from_mut(&mut body.locals).cast(),
+                code: ptr::from_mut(&mut body.code).cast(),
+            }
+        }
+    }
+
+    fn stages(program: &mut Program) -> IrSpan {
+        if program.native_frame.is_some() {
+            IrSpan::mutable(&mut program.stages)
+        } else {
+            IrSpan::EMPTY
+        }
+    }
+
+    unsafe extern "C" fn function_body(function: *mut c_void) -> Body {
+        Body::value(unsafe { &mut (*function.cast::<FunctionBody>()).body })
+    }
+
+    unsafe extern "C" fn program_stages(programs: *mut c_void, index: usize) -> IrSpan {
+        stages(unsafe { &mut (*programs.cast::<(Target, Program)>().add(index)).1 })
+    }
+
+    unsafe extern "C" fn stage_bodies(stage: *mut c_void) -> StageBodies {
+        let stage = unsafe { &mut *stage.cast::<Stage>() };
+        let main = Body {
+            registers: ptr::from_mut(&mut stage.registers).cast(),
+            locals: ptr::from_mut(&mut stage.locals).cast(),
+            code: ptr::from_mut(&mut stage.code).cast(),
+        };
+        let values = match &mut stage.operation {
+            Operation::CustomReduce(values) => values,
+            Operation::CustomScan(scan) => &mut scan.values,
+            Operation::CustomSegmentedReduce(reduction) => &mut reduction.values,
+            _ => return StageBodies { main, project: Body::NONE, identity: Body::NONE, combine: Body::NONE },
+        };
+        StageBodies {
+            main,
+            project: values.project.as_mut().map_or(Body::NONE, Body::value),
+            identity: Body::value(&mut values.identity),
+            combine: Body::value(&mut values.combine),
+        }
+    }
+
+    // Only borrow layout fields. A nested stage can be lowered while its own
+    // program's layout is read to form an outgoing call.
+    unsafe extern "C" fn layout(programs: *mut c_void, index: usize) -> Layout {
+        let program = unsafe { ptr::addr_of!((*programs.cast::<(Target, Program)>().add(index)).1) };
+        unsafe {
+            Layout {
+                uniforms: IrSpan::slice(&(*program).uniforms),
+                datasets: (*program).buffers.len(),
+                textures: (*program).textures.len(),
+            }
+        }
+    }
+
+    unsafe extern "C" fn completions(entries: *const c_void, index: usize) -> IrSpan {
+        IrSpan::slice(unsafe { &*entries.cast::<Vec<ElementCompletion>>().add(index) })
+    }
+
+    unsafe extern "C" fn completion(field: *const c_void) -> Completion {
+        let field = unsafe { &*field.cast::<ElementCompletion>() };
+        Completion {
+            offset: field.offset, mask: field.known_bits.0, bits: field.known_bits.1,
+            lower: IrSpan::field(&field.intervals, |row| &row.lower),
+            upper: IrSpan::field(&field.intervals, |row| &row.upper),
+            parameters: IrSpan::field(&field.limits, |row| &row.parameter),
+            distances: IrSpan::field(&field.limits, |row| &row.distance),
+        }
+    }
+
+    unsafe extern "C" fn last_local(locals: *mut c_void) -> usize {
+        unsafe { &*locals.cast::<BTreeMap<usize, Ty>>() }.last_key_value().map_or(0, |(&end, _)| end)
+    }
+
+    unsafe extern "C" fn block(
+        code: *mut c_void, state: *mut c_void, input: *const Input, host: ResourceHost,
+    ) {
+        let code = unsafe { &mut *code.cast::<Vec<Inst>>() };
+        let remaining = mem::take(code).into_iter();
+        let mut block = Block { remaining, code, current: None };
+        let mut output = MaybeUninit::<InstKind>::uninit();
+        unsafe { lower_block(state, input, host, ptr::from_mut(&mut block).cast(), output.as_mut_ptr().cast()); }
+    }
+
+    unsafe extern "C" fn next(block: *mut c_void) -> Node {
+        let block = unsafe { &mut *block.cast::<Block<'_>>() };
+        block.current = block.remaining.next();
+        block.current.as_ref().map_or(Node::EMPTY, Node::instruction)
+    }
+
+    unsafe extern "C" fn child(block: *mut c_void, index: u32) -> *mut c_void {
+        let kind = &mut unsafe { &mut *block.cast::<Block<'_>>() }.current.as_mut().unwrap().kind;
+        let code = match kind {
+            InstKind::Scope(code) => code,
+            InstKind::If { yes, no, .. } => if index == 0 { yes } else { no },
+            InstKind::Loop { condition, body, .. } => if index == 0 { condition } else { body },
+            _ => unreachable!("SDK lowering borrows a child of the selected IR block"),
+        };
+        ptr::from_mut(code).cast()
+    }
+
+    unsafe extern "C" fn keep(block: *mut c_void) {
+        let block = unsafe { &mut *block.cast::<Block<'_>>() };
+        block.code.push(block.current.take().unwrap());
+    }
+
+    fn instruction(original: &Inst, kind: InstKind) -> Inst {
+        Inst {
+            source_site: original.source_site.clone(),
+            generated_origin: original.generated_origin.clone(),
+            ..Inst::new(kind)
+        }
+    }
+
+    unsafe extern "C" fn register(registers: *mut c_void, scalar: Scalar) -> Reg {
+        let registers = unsafe { &mut *registers.cast::<Vec<Scalar>>() };
+        let index = registers.len();
+        registers.push(scalar);
+        index
+    }
+
+    unsafe extern "C" fn emit(block: *mut c_void, output: *mut c_void) {
+        let block = unsafe { &mut *block.cast::<Block<'_>>() };
+        let kind = unsafe { output.cast::<InstKind>().read() };
+        block.code.push(instruction(block.current.as_ref().unwrap(), kind));
+    }
+
+    #[repr(C)]
+    struct PacketName { length: u32, text: [u8; 22] }
+
+    impl PacketName {
+        fn owned(&self) -> String {
+            let bytes = &self.text[..self.length as usize];
+            unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
+        }
+    }
+
+    #[repr(C)]
+    struct PacketField { name: PacketName, scalar: Scalar, offset: u32 }
+
+    #[repr(C)]
+    struct PacketLayout {
+        name: PacketName,
+        scalar: Scalar,
+        size: u32,
+        alignment: u32,
+        fields: u32,
+        members: [PacketField; 2],
+    }
+
+    #[repr(C)]
+    struct PacketType { element: PacketLayout, count: u32, size: u32, components: usize }
+
+    #[repr(C)]
+    struct ArgumentSink {
+        context: *mut c_void,
+        original: unsafe extern "C" fn(*mut c_void, usize),
+        scalar: unsafe extern "C" fn(*mut c_void, Scalar, Reg),
+        packet: unsafe extern "C" fn(*mut c_void, usize, PacketType),
+    }
+
+    struct Arguments<'a> {
+        source: &'a [CallArgument],
+        locals: &'a mut BTreeMap<usize, Ty>,
+        values: Vec<CallArgument>,
+    }
+
+    unsafe extern "C" fn original_argument(context: *mut c_void, index: usize) {
+        let context = unsafe { &mut *context.cast::<Arguments<'_>>() };
+        context.values.push(context.source[index].clone());
+    }
+
+    unsafe extern "C" fn scalar_argument(context: *mut c_void, scalar: Scalar, value: Reg) {
+        let context = unsafe { &mut *context.cast::<Arguments<'_>>() };
+        context.values.push(CallArgument::Value {
+            origin: None, dataset_borrow: None, ty: Ty::scalar(scalar), values: vec![value],
+        });
+    }
+
+    fn packet_element(layout: PacketLayout) -> Ty {
+        if layout.fields == 0 { return Ty::scalar(layout.scalar); }
+        let mut ty = Ty::unit();
+        ty.name = layout.name.owned();
+        ty.size = layout.size;
+        ty.align = layout.alignment;
+        ty.fields = layout.members.into_iter().take(layout.fields as usize).map(|field| {
+            (field.name.owned(), field.offset, Box::new(Ty::scalar(field.scalar)))
+        }).collect();
+        ty.fill_components();
+        ty
+    }
+
+    unsafe extern "C" fn packet_argument(context: *mut c_void, base: usize, packet: PacketType) {
+        let context = unsafe { &mut *context.cast::<Arguments<'_>>() };
+        let element = packet_element(packet.element);
+        let mut ty = Ty::unit();
+        ty.name = format!("array<{},{}>", element.name, packet.count);
+        ty.size = packet.size;
+        ty.align = element.align;
+        ty.values = vec![packet.count];
+        ty.arguments = vec![element.clone()];
+        ty.array = Some(Box::new(element));
+        ty.fill_components();
+        let len = packet.components;
+        if len != 0 {
+            context.locals.insert(base + len, ty.clone());
+        }
+        context.values.push(CallArgument::Reference {
+            origin: None, ty, access: Access::Read,
+            address: CallReference { storage: CallStorage::Local { base, len }, offset: None, word: 0 },
+        });
+    }
+
+    unsafe extern "C" fn call(
+        locals: *mut c_void, block: *mut c_void, symbol: IrSpan, retain_source: u32,
+        rows: *const c_void, count: usize,
+    ) {
+        let block = unsafe { &mut *block.cast::<Block<'_>>() };
+        let original = block.current.as_ref().unwrap();
+        let InstKind::Call(source) = &original.kind else { unreachable!() };
+        let mut output = Arguments {
+            source: &source.arguments,
+            locals: unsafe { &mut *locals.cast::<BTreeMap<usize, Ty>>() },
+            values: Vec::with_capacity(count),
+        };
+        let sink = ArgumentSink {
+            context: ptr::from_mut(&mut output).cast(),
+            original: original_argument, scalar: scalar_argument, packet: packet_argument,
+        };
+        unsafe { arguments(rows, count, sink); }
+        let values = output.values;
+        let target = CallTarget::External(ExternalName {
+            library: crate::resource::RUNTIME_LIBRARY.into(),
+            symbol: unsafe { std::str::from_utf8_unchecked(symbol.as_slice::<u8>()) }.into(),
+        });
+        if retain_source != 0 {
+            let call = Call {
+                target, arguments: values, failure: source.failure.clone(), error: source.error,
+                memory: source.memory.clone(), memory_use: source.memory_use,
+                result: source.result.clone(), values: source.values.clone(),
+            };
+            block.code.push(instruction(original, InstKind::Call(call)));
+        } else {
+            let mut original = block.current.take().unwrap();
+            let InstKind::Call(source) = &mut original.kind else { unreachable!() };
+            source.target = target;
+            source.arguments = values;
+            block.code.push(original);
+        }
+    }
+
+    const HOST: ResourceHost = ResourceHost {
+        ir: dataflow::HOST, function: function_body, stages: program_stages, stage: stage_bodies,
+        layout, completions, completion, last_local, block, next, child, keep,
+        register, emit, call,
+    };
+}
 pub(super) use sdk_resources::lower_sdk_resources;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

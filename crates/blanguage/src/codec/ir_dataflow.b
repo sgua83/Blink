@@ -186,6 +186,7 @@ extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fi
 
 struct NativeRegister { u32 tag; usize register; };
 struct NativeLocal { u32 tag; usize first; usize second; };
+struct NativeLocalIndexedStore { u32 tag; usize base; usize length; usize index; u32 word; usize value; };
 struct NativeConstant { u32 tag; usize dst; u8 scalar; u64 bits; };
 struct NativeBinary { u32 tag; usize dst; u32 operation; u8 comparison; usize left; usize right; };
 struct NativeUnary { u32 tag; usize dst; u8 operation; usize source; };
@@ -232,6 +233,14 @@ void write_scope(address output,address body,cfn<void,address,address> take) on 
 void write_local(address output,u32 operation,usize first,usize second) on cpu {
     unsafe_position<NativeLocal>(output)=NativeLocal(operation,first,second);
 }
+void write_cast(address output,usize dst,usize source) on cpu {
+    unsafe_position<NativeLocal>(output)=NativeLocal(OP_CAST,dst,source);
+}
+
+void write_local_indexed_store(address output,usize base,usize length,usize index,u32 word,usize value) on cpu {
+    unsafe_position<NativeLocalIndexedStore>(output)=NativeLocalIndexedStore(OP_STORE_LOCAL_INDEXED,base,length,index,word,value);
+}
+
 void write_constant(address output,usize dst,u8 scalar,u64 bits) on cpu {
     unsafe_position<NativeConstant>(output)=NativeConstant(OP_CONSTANT,dst,scalar,bits);
 }

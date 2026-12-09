@@ -4,7 +4,7 @@ import codec.type_layout;
 import codec.builtin_type;
 import bootstrap.ir_dataflow;
 
-struct SdkResourceEmission { address state; address block; };
+struct SdkResourceEmission { address state; address block; address instruction; };
 
 u8 sdk_symbol_byte(Span text, usize index) on cpu {
     return unsafe_position<u8>(unsafe_address(address_bits(text.data) + index));
@@ -57,22 +57,49 @@ usize sdk_operand(Span arguments, usize index, Host ir) on cpu requires nonzero(
     return word_at(ir.inspect(node_at(arguments, index, N_ARGUMENT)).first, 0u64);
 }
 
-usize sdk_emit(SdkResourceEmission out, SdkResourceHost host, SdkResourceOp op,
-    u32 scalar, u64 a, usize b, usize c) on cpu requires nonzero(host.emit) {
-    usize dst = unsafe_position<SdkResourceState>(out.state).slots.register;
-    unsafe_position<SdkResourceState>(out.state).slots.register = dst + 1u64;
-    host.emit(out.state, out.block, op, scalar, dst, a, b, c);
+usize sdk_register(SdkResourceEmission out,SdkResourceHost host,u32 scalar) on cpu
+    requires nonzero(host.register) {
+    return host.register(unsafe_position<SdkResourceState>(out.state).registers,u8(scalar));
+}
+
+usize sdk_constant(SdkResourceEmission out,SdkResourceHost host,u32 scalar,u64 bits) on cpu
+    requires nonzero(host.register) requires nonzero(host.emit) {
+    let dst=sdk_register(out,host,scalar);
+    write_constant(out.instruction,dst,u8(scalar),bits);
+    host.emit(out.block,out.instruction);
     return dst;
 }
 
-usize sdk_constant(SdkResourceEmission out, SdkResourceHost host, u32 scalar, u64 bits) on cpu
-    requires nonzero(host.emit) {
-    return sdk_emit(out, host, SdkResourceOp::Constant, scalar, bits, 0u64, 0u64);
+usize sdk_binary(SdkResourceEmission out,SdkResourceHost host,u32 operation,u8 comparison,
+    u32 scalar,usize left,usize right) on cpu requires nonzero(host.register) requires nonzero(host.emit) {
+    let dst=sdk_register(out,host,scalar);
+    write_binary(out.instruction,dst,operation,comparison,left,right);
+    host.emit(out.block,out.instruction);
+    return dst;
 }
 
-usize sdk_binary(SdkResourceEmission out, SdkResourceHost host, SdkResourceOp op,
-    u32 scalar, usize left, usize right) on cpu requires nonzero(host.emit) {
-    return sdk_emit(out, host, op, scalar, left, right, 0u64);
+usize sdk_cast(SdkResourceEmission out,SdkResourceHost host,u32 scalar,usize source) on cpu
+    requires nonzero(host.register) requires nonzero(host.emit) {
+    let dst=sdk_register(out,host,scalar);
+    write_cast(out.instruction,dst,source);
+    host.emit(out.block,out.instruction);
+    return dst;
+}
+
+usize sdk_bitcast(SdkResourceEmission out,SdkResourceHost host,u32 scalar,usize source) on cpu
+    requires nonzero(host.register) requires nonzero(host.emit) {
+    let dst=sdk_register(out,host,scalar);
+    write_unary(out.instruction,dst,NATIVE_BITCAST,source);
+    host.emit(out.block,out.instruction);
+    return dst;
+}
+
+usize sdk_select(SdkResourceEmission out,SdkResourceHost host,usize condition,usize yes,usize no) on cpu
+    requires nonzero(host.register) requires nonzero(host.emit) {
+    let dst=sdk_register(out,host,u32(BuiltinScalar::U32));
+    write_select(out.instruction,dst,condition,yes,no);
+    host.emit(out.block,out.instruction);
+    return dst;
 }
 
 SdkPacketName sdk_packet_name<const N:u32 in {4,5,6,19,21,22}>(read array<u8,N> text) on cpu {
@@ -81,68 +108,92 @@ SdkPacketName sdk_packet_name<const N:u32 in {4,5,6,19,21,22}>(read array<u8,N> 
     return SdkPacketName(N,name);
 }
 
-extern "C" SdkPacketLayout sdk_packet_layout(SdkArgumentKind kind) on cpu {
-    u32 word = u32(BuiltinScalar::U32);
-    u32 wide = u32(BuiltinScalar::U64);
+SdkPacketLayout sdk_packet_layout(SdkArgumentKind kind) on cpu {
+    u8 word=NATIVE_U32;
+    u8 wide=NATIVE_U64;
     if (kind == SdkArgumentKind::Datasets) {
-        return SdkPacketLayout(sdk_packet_name("@blink.DatasetBinding"),0,8,4,2,
+        return SdkPacketLayout(sdk_packet_name("@blink.DatasetBinding"),u8(0),8,4,2,
             array<SdkPacketField,2>(SdkPacketField(sdk_packet_name("handle"),word,0),
                 SdkPacketField(sdk_packet_name("offset"),word,4)));
     }
     if (kind == SdkArgumentKind::Uniforms) {
-        return SdkPacketLayout(sdk_packet_name("@blink.UniformValue"),0,16,8,2,
+        return SdkPacketLayout(sdk_packet_name("@blink.UniformValue"),u8(0),16,8,2,
             array<SdkPacketField,2>(SdkPacketField(sdk_packet_name("kind"),word,0),
                 SdkPacketField(sdk_packet_name("bits"),wide,8)));
     }
     if (kind == SdkArgumentKind::Intervals) {
-        return SdkPacketLayout(sdk_packet_name("@blink.ElementInterval"),0,16,8,2,
+        return SdkPacketLayout(sdk_packet_name("@blink.ElementInterval"),u8(0),16,8,2,
             array<SdkPacketField,2>(SdkPacketField(sdk_packet_name("lower"),wide,0),
                 SdkPacketField(sdk_packet_name("upper"),wide,8)));
     }
     SdkPacketName empty = SdkPacketName(0,array<u8,22>(u8(0)));
-    return SdkPacketLayout(empty,kind == SdkArgumentKind::Textures ? wide : word,0,0,0,
-        array<SdkPacketField,2>(SdkPacketField(empty,0,0)));
+    let bytes=kind==SdkArgumentKind::Textures ? 8 : 4;
+    return SdkPacketLayout(empty,kind == SdkArgumentKind::Textures ? wide : word,bytes,bytes,0,
+        array<SdkPacketField,2>(SdkPacketField(empty,u8(0),0)));
+}
+
+extern "C" void sdk_call_arguments(address arguments,usize count,SdkArgumentSink sink) on cpu
+    requires nonzero(sink.original) requires nonzero(sink.scalar) requires nonzero(sink.packet) {
+    usize at=0u64;
+    while(at<count){
+        let item=unsafe_position<SdkArgument>(unsafe_address(address_bits(arguments)+at*size_of<SdkArgument>()));
+        if(item.kind==SdkArgumentKind::Original){sink.original(sink.context,item.value);}
+        else if(item.kind==SdkArgumentKind::U32 || item.kind==SdkArgumentKind::U64){
+            let scalar=item.kind==SdkArgumentKind::U32 ? NATIVE_U32 : NATIVE_U64;
+            sink.scalar(sink.context,scalar,item.value);
+        }else{
+            let layout=sdk_packet_layout(item.kind);
+            let length=u32(item.count);
+            let bytes=u32(fixed_array(layout.size,layout.alignment,length).size);
+            let components=u64(length)*max(1u64,u64(layout.fields));
+            sink.packet(sink.context,item.value,SdkPacketType(layout,length,bytes,components));
+        }
+        at+=1u64;
+    }
 }
 
 SdkArgument sdk_packet(SdkResourceEmission out, SdkArgumentKind kind, usize count) on cpu {
-    usize base = unsafe_position<SdkResourceState>(out.state).slots.local;
+    usize base = unsafe_position<SdkResourceState>(out.state).local;
     usize fields = usize(sdk_packet_layout(kind).fields);
-    unsafe_position<SdkResourceState>(out.state).slots.local = base + count * max(1u64,fields);
+    unsafe_position<SdkResourceState>(out.state).local = base + count * max(1u64,fields);
     return SdkArgument(kind, base, count);
 }
 
 void sdk_store(SdkResourceEmission out, SdkResourceHost host, usize slot, usize reg) on cpu
     requires nonzero(host.emit) {
-    host.emit(out.state, out.block, SdkResourceOp::Store, 0, slot, reg, 0u64, 0u64);
+    write_local(out.instruction,OP_STORE_LOCAL,slot,reg);
+    host.emit(out.block,out.instruction);
 }
 
 usize sdk_bits(SdkResourceEmission out, SdkResourceHost host, u32 scalar, usize value) on cpu
-    requires nonzero(host.emit) {
+    requires nonzero(host.emit) requires nonzero(host.register) {
     u32 bits_type = scalar;
     usize bits = value;
     if (scalar == u32(BuiltinScalar::F32) || scalar == u32(BuiltinScalar::F64)) {
         bits_type = scalar == u32(BuiltinScalar::F32) ? u32(BuiltinScalar::U32) : u32(BuiltinScalar::U64);
-        bits = sdk_emit(out, host, SdkResourceOp::Bitcast, bits_type, bits, 0u64, 0u64);
+        bits = sdk_bitcast(out,host,bits_type,bits);
     }
     if (bits_type != u32(BuiltinScalar::U64)) {
-        bits = sdk_emit(out, host, SdkResourceOp::Cast, u32(BuiltinScalar::U64), bits, 0u64, 0u64);
+        bits = sdk_cast(out,host,u32(BuiltinScalar::U64),bits);
     }
     return bits;
 }
 
 void sdk_allocate(SdkResourceEmission out, SdkResourceHost host, usize index) on cpu
-    requires nonzero(host.emit) requires nonzero(host.call) {
+    requires nonzero(host.emit) requires nonzero(host.call) requires nonzero(host.register) {
     usize value = sdk_constant(out, host, u32(BuiltinScalar::U32), index);
     let arguments = array<SdkArgument,3>(
         SdkArgument(SdkArgumentKind::Original, 0u64, 0u64),
         SdkArgument(SdkArgumentKind::U32, value, 0u64),
         SdkArgument(SdkArgumentKind::Original, 1u64, 0u64));
-    host.call(out.state, out.block, SdkResourceCall::Allocate, address_of(arguments[0]), 3u64);
+    let symbol="blink_allocate";
+    host.call(unsafe_position<SdkResourceState>(out.state).locals,out.block,
+        Span(address_of(symbol[0]),14u64,1u64),0,address_of(arguments[0]),3u64);
 }
 
 void sdk_run(SdkResourceEmission out, SdkResourceHost host, SdkResourceLayout layout,
     Span source, usize index) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.emit) requires nonzero(host.call) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.emit) requires nonzero(host.call) requires nonzero(host.register) {
     usize at = 1u64;
     SdkArgument data = sdk_packet(out, SdkArgumentKind::Datasets, layout.datasets);
     usize dataset_slot = 0u64;
@@ -153,7 +204,7 @@ void sdk_run(SdkResourceEmission out, SdkResourceHost host, SdkResourceLayout la
     }
 
     // The producer's scalar argument order is the original uniform layout order.
-    usize words_base = unsafe_position<SdkResourceState>(out.state).slots.local;
+    usize words_base = unsafe_position<SdkResourceState>(out.state).local;
     usize words = 0u64;
     usize uniform = 0u64;
     while (uniform < layout.uniforms.count) {
@@ -184,31 +235,33 @@ void sdk_run(SdkResourceEmission out, SdkResourceHost host, SdkResourceLayout la
     let arguments = array<SdkArgument,5>(
         SdkArgument(SdkArgumentKind::Original, 0u64, 0u64),
         SdkArgument(SdkArgumentKind::U32, program_id, 0u64), data, values, textures);
-    host.call(out.state, out.block, SdkResourceCall::Run, address_of(arguments[0]), 5u64);
+    let symbol="blink_run";
+    host.call(unsafe_position<SdkResourceState>(out.state).locals,out.block,
+        Span(address_of(symbol[0]),9u64,1u64),0,address_of(arguments[0]),5u64);
 }
 
 struct SdkLimit { usize value; usize count; };
 
 SdkLimit sdk_limit(SdkResourceEmission out, SdkResourceHost host, usize source,
-    u32 distance, usize one) on cpu requires nonzero(host.emit) {
+    u32 distance, usize one) on cpu requires nonzero(host.emit) requires nonzero(host.register) {
     if (distance == 0) {
         // A strict upper bound of UINT32_MAX + 1 carries no new fact.
         usize maximum = sdk_constant(out, host, u32(BuiltinScalar::U32), 4294967295u64);
-        usize valid = sdk_binary(out, host, SdkResourceOp::NotEqual, u32(BuiltinScalar::Bool), source, maximum);
-        usize count = sdk_emit(out, host, SdkResourceOp::Cast, u32(BuiltinScalar::U32), valid, 0u64, 0u64);
-        usize value = sdk_binary(out, host, SdkResourceOp::Add, u32(BuiltinScalar::U32), source, one);
+        usize valid = sdk_binary(out, host, NATIVE_COMPARE,COMPARE_NOT_EQUAL, u32(BuiltinScalar::Bool), source, maximum);
+        usize count = sdk_cast(out,host,u32(BuiltinScalar::U32),valid);
+        usize value = sdk_binary(out, host, NATIVE_ADD,u8(0), u32(BuiltinScalar::U32), source, one);
         return SdkLimit(value, count);
     }
     if (distance == 1) { return SdkLimit(source, one); }
     usize removed = sdk_constant(out, host, u32(BuiltinScalar::U32), u64(distance - 1));
-    usize small = sdk_binary(out, host, SdkResourceOp::Less, u32(BuiltinScalar::Bool), source, removed);
-    usize clipped = sdk_emit(out, host, SdkResourceOp::Select, u32(BuiltinScalar::U32), small, source, removed);
-    return SdkLimit(sdk_binary(out, host, SdkResourceOp::Subtract, u32(BuiltinScalar::U32), source, clipped), one);
+    usize small = sdk_binary(out, host, NATIVE_COMPARE,u8(COMPARE_LESS), u32(BuiltinScalar::Bool), source, removed);
+    usize clipped = sdk_select(out,host,small,source,removed);
+    return SdkLimit(sdk_binary(out, host, NATIVE_SUBTRACT,u8(0), u32(BuiltinScalar::U32), source, clipped), one);
 }
 
 void sdk_complete_field(SdkResourceEmission out, SdkResourceHost host, SdkCompletion field,
     Span source) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.emit) requires nonzero(host.call) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.emit) requires nonzero(host.call) requires nonzero(host.register) {
     SdkArgument ranges = sdk_packet(out, SdkArgumentKind::Intervals, field.lower.count);
     usize range_row = 0u64;
     while (range_row < field.lower.count) {
@@ -227,20 +280,20 @@ void sdk_complete_field(SdkResourceEmission out, SdkResourceHost host, SdkComple
         usize source_value = sdk_operand(source, 3u64 + word_at(field.parameters, limit_row), host.ir);
         address at = node_at(field.distances, limit_row, N_INSTRUCTION).data;
         SdkLimit limit = sdk_limit(out, host, source_value, unsafe_position<u32>(at), one);
-        usize offset = sdk_binary(out, host, SdkResourceOp::Multiply, u32(BuiltinScalar::U32), count, stride);
-        host.emit(out.state, out.block, SdkResourceOp::StoreIndexed, 0,
-            bounds.value, bounds.count, offset, limit.value);
-        count = sdk_binary(out, host, SdkResourceOp::Add, u32(BuiltinScalar::U32), count, limit.count);
+        usize offset = sdk_binary(out, host, NATIVE_MULTIPLY,u8(0), u32(BuiltinScalar::U32), count, stride);
+        write_local_indexed_store(out.instruction,bounds.value,bounds.count,offset,0,limit.value);
+        host.emit(out.block,out.instruction);
+        count = sdk_binary(out, host, NATIVE_ADD,u8(0), u32(BuiltinScalar::U32), count, limit.count);
         limit_row += 1u64;
     }
 
     usize field_offset = sdk_constant(out, host, u32(BuiltinScalar::U32), u64(field.offset));
-    usize offset = sdk_binary(out, host, SdkResourceOp::Add, u32(BuiltinScalar::U32),
+    usize offset = sdk_binary(out, host, NATIVE_ADD,u8(0), u32(BuiltinScalar::U32),
         sdk_operand(source, 2u64, host.ir), field_offset);
     usize mask = sdk_constant(out, host, u32(BuiltinScalar::U64), field.mask);
     usize bits = sdk_constant(out, host, u32(BuiltinScalar::U64), field.bits);
     usize range_count = sdk_constant(out, host, u32(BuiltinScalar::U64), field.lower.count);
-    usize limit_count = sdk_emit(out, host, SdkResourceOp::Cast, u32(BuiltinScalar::U64), count, 0u64, 0u64);
+    usize limit_count = sdk_cast(out,host,u32(BuiltinScalar::U64),count);
     let arguments = array<SdkArgument,9>(
         SdkArgument(SdkArgumentKind::Original, 0u64, 0u64),
         SdkArgument(SdkArgumentKind::Original, 1u64, 0u64),
@@ -249,13 +302,15 @@ void sdk_complete_field(SdkResourceEmission out, SdkResourceHost host, SdkComple
         SdkArgument(SdkArgumentKind::U64, limit_count, 0u64),
         SdkArgument(SdkArgumentKind::U64, mask, 0u64),
         SdkArgument(SdkArgumentKind::U64, bits, 0u64));
-    host.call(out.state, out.block, SdkResourceCall::Complete, address_of(arguments[0]), 9u64);
+    let symbol="blink_complete_field";
+    host.call(unsafe_position<SdkResourceState>(out.state).locals,out.block,
+        Span(address_of(symbol[0]),20u64,1u64),1,address_of(arguments[0]),9u64);
 }
 
 bool sdk_resource_call(SdkResourceEmission out, read SdkResourceInput input,
     SdkResourceHost host, Node call) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.emit) requires nonzero(host.call)
-    requires nonzero(host.layout) requires nonzero(host.completions) requires nonzero(host.completion) {
+    requires nonzero(host.layout) requires nonzero(host.completions) requires nonzero(host.completion) requires nonzero(host.register) {
     View invocation = host.ir.inspect(call);
     View target = host.ir.inspect(invocation.left);
     if(target.tag!=0){return false;}
@@ -280,12 +335,13 @@ bool sdk_resource_call(SdkResourceEmission out, read SdkResourceInput input,
 }
 
 extern "C" void sdk_resource_block(address state, read SdkResourceInput input,
-    SdkResourceHost host, address block) on cpu
+    SdkResourceHost host,address block,address instruction_slot) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.child)
-    requires nonzero(host.block) requires nonzero(host.keep) requires nonzero(host.emit)
+    requires nonzero(host.block) requires nonzero(host.keep)
+    requires nonzero(host.emit)
     requires nonzero(host.call) requires nonzero(host.layout)
-    requires nonzero(host.completions) requires nonzero(host.completion) {
-    SdkResourceEmission out = SdkResourceEmission(state, block);
+    requires nonzero(host.completions) requires nonzero(host.completion) requires nonzero(host.register) {
+    SdkResourceEmission out = SdkResourceEmission(state,block,instruction_slot);
     Node current = host.next(block);
     while (address_bits(current.data) != 0u64) {
         View instruction = host.ir.inspect(current);
@@ -304,14 +360,14 @@ extern "C" void sdk_resource_block(address state, read SdkResourceInput input,
 }
 
 void sdk_resource_body(SdkResourceBody body, read SdkResourceInput input, SdkResourceHost host) on cpu
-    requires nonzero(host.slots) requires nonzero(host.block) {
+    requires nonzero(host.last_local) requires nonzero(host.block) {
     SdkResourceState state = SdkResourceState(body.registers, body.locals,
-        host.slots(body.registers, body.locals));
+        host.last_local(body.locals));
     host.block(body.code, address_of(state), address_of(input), host);
 }
 
 void sdk_resource_stages(Span stages, read SdkResourceInput input, SdkResourceHost host) on cpu
-    requires nonzero(host.stage) requires nonzero(host.slots) requires nonzero(host.block) {
+    requires nonzero(host.stage) requires nonzero(host.last_local) requires nonzero(host.block) {
     usize index = 0u64;
     while (index < stages.count) {
         SdkResourceStage stage = host.stage(node_at(stages, index, N_STAGE).data);
@@ -327,7 +383,7 @@ void sdk_resource_stages(Span stages, read SdkResourceInput input, SdkResourceHo
 
 extern "C" void lower_sdk_resources(read SdkResourceInput input, SdkResourceHost host) on cpu
     requires nonzero(host.function) requires nonzero(host.stages) requires nonzero(host.stage)
-    requires nonzero(host.slots) requires nonzero(host.block) {
+    requires nonzero(host.last_local) requires nonzero(host.block) {
     usize function_index = 0u64;
     while (function_index < input.functions.count) {
         SdkResourceBody body = host.function(node_at(input.functions, function_index, N_INSTRUCTION).data);
