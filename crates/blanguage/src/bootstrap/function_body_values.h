@@ -16,7 +16,7 @@ struct MatchArmStep {LocalCursor cursor;MatchArmNeed need;};
 extern "C" MatchArmStep impl_match_arm_step(LocalCursor cursor,MatchArmFacts facts) on cpu;
 struct PatternLabel {u32 qualified;u64 owner;u64 start;};
 extern "C" PatternLabel impl_pattern_label(SeekName spelling) on cpu;
-extern "C" u64 impl_pattern_find(SeekName name,u64 count,address context,cfn<SeekName,address,u64> variant) on cpu requires nonzero(variant);
+extern "C" u64 impl_pattern_find(SeekName name,address variants,u64 count) on cpu;
 struct PatternFacts {u32 eligible;u32 owner;u32 found;u32 duplicate;u32 unit;u32 binding;u32 named;u32 present;u64 arms;u64 variants;};
 enum PatternNeed:u32 {InvalidType=0;Arm=1;Owner=2;Find=3;Unknown=4;Select=5;Duplicate=6;Inspect=7;MissingBinding=8;UnitBinding=9;Coverage=10;Incomplete=11;Complete=12;};
 struct PatternStep {ValueCursor cursor;PatternNeed need;};
@@ -69,17 +69,14 @@ struct AggregateInput {usize arguments;usize fields;AggregateKind kind;u32 empty
 struct AggregateField {u32 accepted;u32 uniform;u32 constant;};
 enum AggregateStatus:u32 {Value=0;BadCount=1;BadType=2;};
 struct AggregateResult {AggregateStatus status;u32 flags;};
-struct AggregateHost {
-    cfn<AggregateField,address,usize,AggregateKind> field;
-    cfn<void,address,usize,bool,u32> append;
-};
-extern "C" AggregateResult impl_pack_aggregate(AggregateInput input,address context,AggregateHost host)
-    on cpu requires nonzero(host.field) requires nonzero(host.append);
+extern "C" AggregateResult impl_pack_aggregate(AggregateInput input,address context,
+    cfn<AggregateField,address,u32,usize,u32,u32> action) on cpu requires nonzero(action);
 enum DatasetProjectionUse:u32 {Reference=0;Field=1;Presence=2;};
 enum DatasetProjectionKind:u32 {Missing=0;Found=1;BadField=2;BadRoot=3;};
+enum DatasetProjectionAction:u32 {Root=0;Declared=1;Selected=2;Append=3;};
 struct DatasetProjection {DatasetProjectionKind kind;u32 offset;u64 binding;u64 fields;bootstrap.ast_storage::Span span;};
-struct DatasetField {u32 present;u32 offset;u64 fields;SeekName name;};
-struct DatasetProjectionHost {address context;cfn<DatasetProjection,address,Text,u32> root;cfn<DatasetField,address,u64> ensures memory(read) declared;cfn<DatasetField,address,Text> field;cfn<void,address,u64,u32> select;};
+struct DatasetStep {DatasetProjectionKind kind;u32 offset;u64 binding;u64 fields;SeekName name;};
 extern "C" u32 impl_dataset_layout(u64 count,address context,cfn<u32,address,u64> part) on cpu requires nonzero(part);
-extern "C" DatasetProjection impl_dataset_projection(SignatureNode source,DatasetProjectionUse usage,DatasetProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.declared) requires nonzero(host.field) requires nonzero(host.select);
-extern "C" u32 impl_dataset_element_words(u32 base,u64 count,u32 access,u32 requested,address context,cfn<u32,address,u64> ensures memory(read) component,cfn<void,address,u32> append) on cpu requires nonzero(component) requires nonzero(append);
+extern "C" DatasetProjection impl_dataset_projection(SignatureNode source,DatasetProjectionUse usage,address context,
+    cfn<DatasetStep,address,DatasetProjectionAction,Text,u64,u32> step) on cpu requires nonzero(step);
+extern "C" u32 impl_dataset_element_words(u32 base,address components,u64 count,usize stride,usize byte_offset,address output,u32 access,u32 requested) on cpu;

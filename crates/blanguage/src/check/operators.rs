@@ -1712,7 +1712,7 @@ pub(super) mod results {
                 PatternNeed::InvalidType=>return self.fail(span,"B269","match需要带载荷变体或result值"),
                 PatternNeed::Arm=>{let current=arms.at(cursor.index);let spelling=current.variant();label=unsafe {pattern_label(PatternName::of(spelling))};facts.owner=label.qualified;arm=Some(current);},
                 PatternNeed::Owner=>{let arm=arm.as_ref().unwrap();let mut syntax=ty.syntax();syntax.name=arm.variant()[..label.owner].into();syntax.canonical=false;let expected=unsafe {self.world.call(self.expected_storage(&syntax,arm.span())).await}?;self.require_same(ty,&expected,arm.span())?;},
-                PatternNeed::Find=>{let name=&arm.as_ref().unwrap().variant()[label.start..];index=unsafe {pattern_find(PatternName::of(name),ty.variants.len(),ty,pattern_variant_name)};facts.found=u32::from(index<ty.variants.len());},
+                PatternNeed::Find=>{let name=&arm.as_ref().unwrap().variant()[label.start..];let variants:Vec<PatternName>=ty.variants.iter().map(|v|PatternName::of(&v.name)).collect();index=unsafe {pattern_find(PatternName::of(name),variants.as_ptr(),variants.len())};facts.found=u32::from(index<ty.variants.len());},
                 PatternNeed::Unknown=>return self.fail(arm.as_ref().unwrap().span(),"B269",format!("{}没有变体分支{}",ty.name,&arm.as_ref().unwrap().variant()[label.start..])),
                 PatternNeed::Select=>{facts.duplicate=u32::from(selected[index].replace(arm.as_ref().unwrap().clone()).is_some());},
                 PatternNeed::Duplicate=>return self.fail(arm.as_ref().unwrap().span(),"B269","同一变体分支不能重复"),
@@ -1892,11 +1892,10 @@ pub(super) mod results {
     #[repr(C)]struct PatternStep {cursor:PatternCursor,need:PatternNeed}
     unsafe extern "C" {
      #[link_name="bootstrap.function_body::pattern_label"]fn pattern_label(spelling:PatternName)->PatternLabel;
-     #[link_name="bootstrap.function_body::pattern_find"]fn pattern_find(name:PatternName,count:usize,context:*const Ty,variant:unsafe extern "C" fn(*const Ty,usize)->PatternName)->usize;
+     #[link_name="bootstrap.function_body::pattern_find"]fn pattern_find(name:PatternName,variants:*const PatternName,count:usize)->usize;
      #[link_name="bootstrap.function_body::match_binding"]fn pattern_binding(present:u32,data:*const u8,length:usize)->u32;
      #[link_name="bootstrap.function_body::pattern_step"]fn pattern_step(cursor:PatternCursor,facts:PatternFacts)->PatternStep;
     }
-    unsafe extern "C" fn pattern_variant_name(context:*const Ty,index:usize)->PatternName {PatternName::of(&unsafe {&*context}.variants[index].name)}
 
     #[repr(C)]#[derive(Clone,Copy)]pub(in crate::check) struct VariantBuildFacts {pub owned:u32,pub cpu:u32,pub application:u32,pub unit:u32,pub arguments:usize,pub continuing:u32,pub present:u32}
     #[repr(u32)]pub(in crate::check) enum VariantBuildNeed {InvalidTarget,Payload,VoidArguments,PayloadArguments,Unit,Evaluate,Missing,Check,Storage,Build,Complete}
@@ -1916,7 +1915,7 @@ pub(super) mod records {
         }
         fn dataset_projection<'a>(&'a self,expr:&Expr,usage:DatasetProjectionUse)->Result<(DatasetProjection,Option<DatasetView>,Option<&'a Ty>)> {
             let mut context=DatasetProjectionContext {builder:self,source:expr.source_view(),view:None,ty:None};
-            let result=unsafe {dataset_projection(expr.signature_node(),usage,DatasetProjectionHost {context:std::ptr::from_mut(&mut context).cast(),root:dataset_projection_root,declared:dataset_declared_field,field:dataset_selected_field,select:dataset_projection_append})};
+            let result=unsafe {dataset_projection(expr.signature_node(),usage,std::ptr::from_mut(&mut context).cast(),dataset_projection_step)};
             let span=Span {start:result.span.start as usize,end:result.span.end as usize};
             match result.kind {DatasetProjectionKind::BadField=>return self.fail(span,"B141","dataset 字段不存在"),DatasetProjectionKind::BadRoot=>return self.fail(span,"B200","需要命名 dataset 或其字段"),_=>{}}
             Ok((result,context.view,context.ty))
@@ -1995,9 +1994,7 @@ pub(super) mod records {
                 builder: self, ty: &ty, span, values: &mut values,
                 proof: bounds::Proof::default(), registers: Vec::new(), constant: Some(Vec::new()), error: None,
             };
-            let result = unsafe { pack_aggregate(input, std::ptr::from_mut(&mut context).cast(), AggregateHost {
-                field: aggregate_field, append: append_aggregate_field,
-            }) };
+            let result = unsafe { pack_aggregate(input, std::ptr::from_mut(&mut context).cast(), aggregate_action) };
             let AggregateContext { proof, registers, constant, error, .. } = context;
             match result.status {
                 AggregateStatus::BadCount => self.fail(span,"B157",match kind {
@@ -2022,15 +2019,10 @@ pub(super) mod records {
     #[repr(C)]struct AggregateField {accepted:u32,uniform:u32,constant:u32}
     #[repr(u32)]enum AggregateStatus {Value,BadCount,BadType}
     #[repr(C)]struct AggregateResult {status:AggregateStatus,flags:u32}
-    #[repr(C)]
-    struct AggregateHost {
-        field: unsafe extern "C" fn(*mut std::ffi::c_void,usize,AggregateKind)->AggregateField,
-        append: unsafe extern "C" fn(*mut std::ffi::c_void,usize,u32,u32),
-    }
     unsafe extern "C" {
         #[link_name="bootstrap.function_body::record_construct_step"]fn record_construct_step(cursor:LexicalCursor,facts:RecordConstructFacts)->RecordConstructStep;
         #[link_name="bootstrap.function_body::pack_aggregate"]
-        fn pack_aggregate(input:AggregateInput,context:*mut std::ffi::c_void,host:AggregateHost)->AggregateResult;
+        fn pack_aggregate(input:AggregateInput,context:*mut std::ffi::c_void,action:unsafe extern "C" fn(*mut std::ffi::c_void,u32,usize,u32,u32)->AggregateField)->AggregateResult;
     }
 
     struct AggregateContext<'a,'w> {
@@ -2044,20 +2036,6 @@ pub(super) mod records {
         error: Option<Diagnostic>,
     }
 
-    unsafe extern "C" fn aggregate_field(context:*mut std::ffi::c_void,index:usize,kind:AggregateKind)->AggregateField {
-        let context = unsafe { &mut *context.cast::<AggregateContext<'_, '_>>() };
-        let expected = match kind {
-            AggregateKind::Record => context.ty.aggregate_part(index).1,
-            AggregateKind::Array => context.ty.array.as_deref().unwrap(),
-        };
-        let value = &context.values[index];
-        context.error = context.builder.require_same(expected,&value.ty,context.span).err();
-        AggregateField {
-            accepted: u32::from(context.error.is_none()),
-            uniform: u32::from(value.uniform), constant: u32::from(value.constant.is_some()),
-        }
-    }
-
     fn move_field<T>(output: &mut Vec<T>, input: Vec<T>) {
         if output.is_empty() {
             *output = input;
@@ -2066,70 +2044,82 @@ pub(super) mod records {
         }
     }
 
-    unsafe extern "C" fn append_aggregate_field(
-        context: *mut std::ffi::c_void, index: usize, last: u32, constant: u32,
-    ) {
+    unsafe extern "C" fn aggregate_action(
+        context: *mut std::ffi::c_void, is_append: u32, index: usize, flag1: u32, flag2: u32,
+    ) -> AggregateField {
         let context = unsafe { &mut *context.cast::<AggregateContext<'_, '_>>() };
+        if is_append == 0 {
+            let expected = if flag1 == 0 { context.ty.aggregate_part(index).1 } else { context.ty.array.as_deref().unwrap() };
+            let value = &context.values[index];
+            context.error = context.builder.require_same(expected, &value.ty, context.span).err();
+            return AggregateField {
+                accepted: u32::from(context.error.is_none()),
+                uniform: u32::from(value.uniform), constant: u32::from(value.constant.is_some()),
+            };
+        }
         let value = &mut context.values[index];
         context.proof.append(value);
-        if last != 0 {
+        if flag1 != 0 {
             move_field(&mut context.registers, std::mem::take(&mut value.regs));
             let source = value.constant.take();
-            if constant != 0 {
+            if flag2 != 0 {
                 move_field(context.constant.as_mut().unwrap(), source.unwrap());
             }
         } else {
             context.registers.extend_from_slice(&value.regs);
-            if constant != 0 {
+            if flag2 != 0 {
                 context.constant.as_mut().unwrap().extend_from_slice(value.constant.as_deref().unwrap());
             }
         }
-        if constant == 0 {
+        if flag2 == 0 {
             context.constant = None;
         }
+        AggregateField { accepted: 0, uniform: 0, constant: 0 }
     }
 
     #[repr(u32)]enum DatasetProjectionUse {Reference,Field,Presence}
     #[derive(Clone,Copy)]#[repr(u32)]enum DatasetProjectionKind {Missing,Found,BadField,BadRoot}
+    #[repr(u32)]#[allow(dead_code)]enum DatasetProjectionAction {Root,Declared,Selected,Append}
     #[repr(C)]struct DatasetProjection {kind:DatasetProjectionKind,offset:u32,binding:u64,fields:u64,span:crate::syntax::wire::Span}
-    #[repr(C)]struct DatasetField {present:u32,offset:u32,fields:u64,name:SourceOperation}
-    #[repr(C)]struct DatasetProjectionHost {context:*mut std::ffi::c_void,root:unsafe extern "C" fn(*mut std::ffi::c_void,crate::syntax::wire::Text,u32)->DatasetProjection,declared:unsafe extern "C" fn(*mut std::ffi::c_void,u64)->DatasetField,field:unsafe extern "C" fn(*mut std::ffi::c_void,crate::syntax::wire::Text)->DatasetField,select:unsafe extern "C" fn(*mut std::ffi::c_void,u64,u32)}
+    #[repr(C)]struct DatasetStep {kind:DatasetProjectionKind,offset:u32,binding:u64,fields:u64,name:SourceOperation}
     struct DatasetProjectionContext<'a,'b,'c> {builder:&'a Builder<'b>,source:crate::syntax::SourceView<'c>,view:Option<DatasetView>,ty:Option<&'a Ty>}
     struct DatasetLayoutContext<'a,'b> {ty:&'a Ty,view:&'b DatasetView}
     pub(in crate::check) fn element_at(ty:&Ty,binding:usize,index:Reg,offset:u32,access:Access,writable:bool)->Place {
-        let mut output=DatasetWords {ty,words:Vec::with_capacity(ty.components.len())};
-        let writable=unsafe {dataset_element_words(offset,ty.components.len()as u64,access as u32,u32::from(writable),std::ptr::from_mut(&mut output).cast(),dataset_component,append_dataset_word)}!=0;
-        Place::Element {ty:ty.clone(),binding,index,words:output.words,writable}
+        let mut words=vec![0u32;ty.components.len()];
+        let writable=unsafe {dataset_element_words(offset,ty.components.as_ptr().cast(),ty.components.len()as u64,std::mem::size_of::<(Scalar,u32)>(),std::mem::offset_of!((Scalar,u32),1),words.as_mut_ptr(),access as u32,u32::from(writable))}!=0;
+        Place::Element {ty:ty.clone(),binding,index,words,writable}
     }
-    struct DatasetWords<'a> {ty:&'a Ty,words:Vec<u32>}
     unsafe extern "C" fn dataset_projection_part(context:*mut std::ffi::c_void,index:u64)->u32 {
         let context=unsafe {&mut *context.cast::<DatasetLayoutContext<'_,'_>>()};let ty=context.ty;let (_,offset,field)=&ty.fields[context.view.projection[index as usize]];
         context.ty=field;*offset
     }
-    unsafe extern "C" fn dataset_projection_root(context:*mut std::ffi::c_void,name:crate::syntax::wire::Text,collect:u32)->DatasetProjection {
+    unsafe extern "C" fn dataset_projection_step(context:*mut std::ffi::c_void,action:DatasetProjectionAction,name:crate::syntax::wire::Text,index:u64,collect:u32)->DatasetStep {
         let context=unsafe {&mut *context.cast::<DatasetProjectionContext<'_,'_,'_>>()};
-        match context.builder.env.get(context.source.text(name)) {
-            Some(Binding::Data(view))=>{let (offset,ty)=context.builder.dataset_layout(view);context.ty=Some(ty);if collect!=0 {context.view=Some(view.clone());}DatasetProjection {kind:DatasetProjectionKind::Found,offset,binding:view.binding as u64,fields:ty.fields.len()as u64,span:Default::default()}},
-            _=>DatasetProjection {kind:DatasetProjectionKind::Missing,offset:0,binding:0,fields:0,span:Default::default()},
+        let empty=||SourceOperation {data:std::ptr::null(),length:0};
+        let missing=DatasetStep {kind:DatasetProjectionKind::Missing,offset:0,binding:0,fields:0,name:empty()};
+        match action {
+            DatasetProjectionAction::Root=>match context.builder.env.get(context.source.text(name)) {
+                Some(Binding::Data(view))=>{let (offset,ty)=context.builder.dataset_layout(view);context.ty=Some(ty);if collect!=0 {context.view=Some(view.clone());}DatasetStep {kind:DatasetProjectionKind::Found,offset,binding:view.binding as u64,fields:ty.fields.len()as u64,name:empty()}},
+                _=>missing,
+            },
+            DatasetProjectionAction::Declared=>{
+                let (name,offset,field)=&context.ty.unwrap().fields[index as usize];
+                DatasetStep {kind:DatasetProjectionKind::Found,offset:*offset,binding:0,fields:field.fields.len()as u64,name:SourceOperation {data:name.as_ptr(),length:name.len()as u64}}
+            },
+            DatasetProjectionAction::Selected=>{
+                let ty=context.ty.unwrap();
+                match ty.field(context.source.text(name)) {Some((offset,field))=>{context.ty=Some(field);DatasetStep {kind:DatasetProjectionKind::Found,offset,binding:0,fields:field.fields.len()as u64,name:empty()}},None=>missing}
+            },
+            DatasetProjectionAction::Append=>{
+                let ty=context.ty.unwrap();context.ty=Some(&ty.fields[index as usize].2);
+                if collect!=0 {context.view.as_mut().unwrap().projection.push(index as usize);}
+                missing
+            },
         }
     }
-    unsafe extern "C" fn dataset_declared_field(context:*mut std::ffi::c_void,index:u64)->DatasetField {
-        let context=unsafe {&*context.cast::<DatasetProjectionContext<'_,'_,'_>>()};let (name,offset,field)=&context.ty.unwrap().fields[index as usize];
-        DatasetField {present:1,offset:*offset,fields:field.fields.len()as u64,name:SourceOperation {data:name.as_ptr(),length:name.len()as u64}}
-    }
-    unsafe extern "C" fn dataset_selected_field(context:*mut std::ffi::c_void,name:crate::syntax::wire::Text)->DatasetField {
-        let context=unsafe {&mut *context.cast::<DatasetProjectionContext<'_,'_,'_>>()};let ty=context.ty.unwrap();
-        match ty.field(context.source.text(name)) {Some((offset,field))=>{context.ty=Some(field);DatasetField {present:1,offset,fields:field.fields.len()as u64,name:SourceOperation {data:std::ptr::null(),length:0}}},None=>DatasetField {present:0,offset:0,fields:0,name:SourceOperation {data:std::ptr::null(),length:0}}}
-    }
-    unsafe extern "C" fn dataset_projection_append(context:*mut std::ffi::c_void,index:u64,collect:u32) {
-        let context=unsafe {&mut *context.cast::<DatasetProjectionContext<'_,'_,'_>>()};let ty=context.ty.unwrap();context.ty=Some(&ty.fields[index as usize].2);
-        if collect!=0 {context.view.as_mut().unwrap().projection.push(index as usize);}
-    }
-    unsafe extern "C" fn dataset_component(context:*mut std::ffi::c_void,index:u64)->u32 {unsafe {&*context.cast::<DatasetWords<'_>>()}.ty.components[index as usize].1}
-    unsafe extern "C" fn append_dataset_word(context:*mut std::ffi::c_void,word:u32) {unsafe {&mut *context.cast::<DatasetWords<'_>>()}.words.push(word);}
     unsafe extern "C" {
         #[link_name="bootstrap.function_body::dataset_layout"]fn dataset_layout(count:u64,context:*mut std::ffi::c_void,part:unsafe extern "C" fn(*mut std::ffi::c_void,u64)->u32)->u32;
-        #[link_name="bootstrap.function_body::dataset_projection"]fn dataset_projection(source:crate::syntax::wire::SignatureNode,usage:DatasetProjectionUse,host:DatasetProjectionHost)->DatasetProjection;
-        #[link_name="bootstrap.function_body::dataset_element_words"]fn dataset_element_words(base:u32,count:u64,access:u32,requested:u32,context:*mut std::ffi::c_void,component:unsafe extern "C" fn(*mut std::ffi::c_void,u64)->u32,append:unsafe extern "C" fn(*mut std::ffi::c_void,u32))->u32;
+        #[link_name="bootstrap.function_body::dataset_projection"]fn dataset_projection(source:crate::syntax::wire::SignatureNode,usage:DatasetProjectionUse,context:*mut std::ffi::c_void,step:unsafe extern "C" fn(*mut std::ffi::c_void,DatasetProjectionAction,crate::syntax::wire::Text,u64,u32)->DatasetStep)->DatasetProjection;
+        #[link_name="bootstrap.function_body::dataset_element_words"]fn dataset_element_words(base:u32,components:*const std::ffi::c_void,count:u64,stride:usize,byte_offset:usize,output:*mut u32,access:u32,requested:u32)->u32;
     }
 }

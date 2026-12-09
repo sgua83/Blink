@@ -35,24 +35,21 @@ extern "C" void iteration_interference(Span code,address context,InterferenceHos
  requires nonzero(host.ir.inspect) requires nonzero(host.branch) requires nonzero(host.nested) requires nonzero(host.write);
 
 struct LoopPaths { address live; address exited; };
+enum LoopPathOp:u32 { RecordBreak=0; Clear=1; Union=2; };
 struct LoopPathHost {
  Host ir;
  address context;
- cfn<void,address,address> record_break;
- cfn<void,address> clear;
- cfn<void,address,address,address> union_paths;
- cfn<void,usize,Span,Span,LoopPaths,LoopPathHost> with_branch;
- cfn<void,Span,LoopPaths,LoopPathHost> with_scope;
+ cfn<void,address,LoopPathOp,address,address,address> op;
+ cfn<void,u32,usize,Span,Span,LoopPaths,LoopPathHost> enter;
 };
 struct InitialLoopEdit { address block; usize index; };
 struct InitialLoopBodies { address first; address second; };
+enum InitialLoopStackAction:u32 { Push=0; Pop=1; RecordBreak=2; };
 struct InitialLoopEditor {
  Host ir; address context;
  cfn<Span,address> block;
  cfn<InitialLoopBodies,address,usize> bodies;
- cfn<void,address,InitialLoopEdit> push;
- cfn<InitialLoopEdit,address> pop;
- cfn<void,address> record_break;
+ cfn<InitialLoopEdit,address,InitialLoopStackAction,InitialLoopEdit> stack;
 };
 enum InitialLoopPhase:u32 { Begin=0; Scan=1; Explicit=2; Natural=3; Replace=4; Append=5; Done=6; };
 struct InitialLoopCursor { InitialLoopEdit edit; InitialLoopPhase phase; u32 flow; u32 natural; };
@@ -60,17 +57,14 @@ enum InitialLoopNeed:u32 { Reserve=0; Explicit=1; Natural=2; RecordExit=3; Repla
 struct InitialLoopStep { InitialLoopCursor cursor; InitialLoopNeed need; };
 extern "C" InitialLoopStep initial_loop_step(InitialLoopCursor cursor,u32 produced,usize inserted,InitialLoopEditor host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.bodies)
- requires nonzero(host.push) requires nonzero(host.pop) requires nonzero(host.record_break);
+ requires nonzero(host.stack);
 extern "C" void loop_exit_paths(Span code,LoopPaths paths,LoopPathHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.record_break) requires nonzero(host.clear)
- requires nonzero(host.union_paths) requires nonzero(host.with_branch) requires nonzero(host.with_scope);
+ requires nonzero(host.ir.inspect) requires nonzero(host.op) requires nonzero(host.enter);
 extern "C" void loop_path_branch(Span yes_code,Span no_code,LoopPaths parent,
  LoopPaths yes,LoopPaths no,LoopPathHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.record_break) requires nonzero(host.clear)
- requires nonzero(host.union_paths) requires nonzero(host.with_branch) requires nonzero(host.with_scope);
+ requires nonzero(host.ir.inspect) requires nonzero(host.op) requires nonzero(host.enter);
 extern "C" void loop_path_scope(Span code,LoopPaths parent,LoopPaths child,LoopPathHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.record_break) requires nonzero(host.clear)
- requires nonzero(host.union_paths) requires nonzero(host.with_branch) requires nonzero(host.with_scope);
+ requires nonzero(host.ir.inspect) requires nonzero(host.op) requires nonzero(host.enter);
 struct LoopBorrowEdge { usize level; usize input; u32 present; };
 struct LoopBorrowHost {
  cfn<LoopBorrowEdge,address> inspect;

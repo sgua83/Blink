@@ -27,8 +27,8 @@ extern "C" void move_owners(u64 count,OwnerNamesHost host) on cpu
 extern "C" WhileStep while_step(WhileCursor cursor,WhileFacts facts) on cpu { return impl_while_step(cursor, facts); }
 extern "C" ForStep for_step(ForCursor cursor,ForFacts facts) on cpu { return impl_for_step(cursor, facts); }
 extern "C" ForInputStep for_input_step(ForInputCursor cursor,ForInputFacts facts) on cpu { return impl_for_input_step(cursor, facts); }
-extern "C" u32 for_written(u32 unknown,u64 count,ForWrittenHost host) on cpu
- requires nonzero(host.storage) requires nonzero(host.locals) requires nonzero(host.local) { return impl_for_written(unknown, count, host); }
+extern "C" u32 for_written(u32 unknown,u64 storage_count,u64 local_count,address context,cfn<u32,address,u32,u64> check) on cpu
+ requires nonzero(check) { return impl_for_written(unknown, storage_count, local_count, context, check); }
 extern "C" u32 local_publish(address bytes,u64 length) on cpu { return impl_local_publish(bytes, length); }
 extern "C" LetStep let_step(LocalCursor cursor,LetFacts facts) on cpu { return impl_let_step(cursor, facts); }
 extern "C" DeclareStep declare_step(LocalCursor cursor,DeclareFacts facts) on cpu { return impl_declare_step(cursor, facts); }
@@ -49,7 +49,7 @@ extern "C" MatchBranch match_branch(u64 index,u64 count,u32 kind) on cpu { retur
 extern "C" u32 match_binding(u32 present,address data,u64 length) on cpu { return impl_match_binding(present, data, length); }
 extern "C" MatchArmStep match_arm_step(LocalCursor cursor,MatchArmFacts facts) on cpu { return impl_match_arm_step(cursor, facts); }
 extern "C" PatternLabel pattern_label(SeekName spelling) on cpu { return impl_pattern_label(spelling); }
-extern "C" u64 pattern_find(SeekName name,u64 count,address context,cfn<SeekName,address,u64> variant) on cpu requires nonzero(variant) { return impl_pattern_find(name, count, context, variant); }
+extern "C" u64 pattern_find(SeekName name,address variants,u64 count) on cpu { return impl_pattern_find(name, variants, count); }
 extern "C" PatternStep pattern_step(ValueCursor cursor,PatternFacts facts) on cpu { return impl_pattern_step(cursor, facts); }
 extern "C" TryStep try_step(LocalCursor cursor,TryFacts facts) on cpu { return impl_try_step(cursor, facts); }
 extern "C" TryErrorStep try_error_step(LocalCursor cursor,TryErrorFacts facts) on cpu { return impl_try_error_step(cursor, facts); }
@@ -96,11 +96,12 @@ extern "C" ClearPrefixPlan clear_prefix_plan(usize target,usize count,u32 target
 extern "C" AtomicOrder atomic_argument_order(StorageView source,Slice arguments,usize index) on cpu { return impl_atomic_argument_order(source, arguments, index); }
 extern "C" OrdinalStep ordinal_step(LocalCursor cursor,StorageView source,Slice arguments,OrdinalFacts facts) on cpu { return impl_ordinal_step(cursor, source, arguments, facts); }
 extern "C" RecordConstructStep record_construct_step(Cursor cursor,RecordConstructFacts facts) on cpu { return impl_record_construct_step(cursor, facts); }
-extern "C" AggregateResult pack_aggregate(AggregateInput input,address context,AggregateHost host)
-    on cpu requires nonzero(host.field) requires nonzero(host.append) { return impl_pack_aggregate(input, context, host); }
+extern "C" AggregateResult pack_aggregate(AggregateInput input,address context,
+    cfn<AggregateField,address,u32,usize,u32,u32> action) on cpu requires nonzero(action) { return impl_pack_aggregate(input, context, action); }
 extern "C" u32 dataset_layout(u64 count,address context,cfn<u32,address,u64> part) on cpu requires nonzero(part) { return impl_dataset_layout(count, context, part); }
-extern "C" DatasetProjection dataset_projection(SignatureNode source,DatasetProjectionUse usage,DatasetProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.declared) requires nonzero(host.field) requires nonzero(host.select) { return impl_dataset_projection(source, usage, host); }
-extern "C" u32 dataset_element_words(u32 base,u64 count,u32 access,u32 requested,address context,cfn<u32,address,u64> ensures memory(read) component,cfn<void,address,u32> append) on cpu requires nonzero(component) requires nonzero(append) { return impl_dataset_element_words(base, count, access, requested, context, component, append); }
+extern "C" DatasetProjection dataset_projection(SignatureNode source,DatasetProjectionUse usage,address context,
+    cfn<DatasetStep,address,DatasetProjectionAction,Text,u64,u32> step) on cpu requires nonzero(step) { return impl_dataset_projection(source, usage, context, step); }
+extern "C" u32 dataset_element_words(u32 base,address components,u64 count,usize stride,usize byte_offset,address output,u32 access,u32 requested) on cpu { return impl_dataset_element_words(base, components, count, stride, byte_offset, output, access, requested); }
 extern "C" StageRootRequest route_stage_root(SignatureNode source, address context, cfn<u32,address,StageRootQuery,Text> query)
     on cpu requires nonzero(query) { return impl_route_stage_root(source, context, query); }
 extern "C" StageDispatch advance_stage_sequence(inout u32 started, u32 returned, address context, StageSequenceHost host)
@@ -176,29 +177,22 @@ extern "C" InitialLoopChoice initial_loop_writes(InitialLoopStart start, u32 rep
     address context, cfn<u32,address,usize,u32> classify) on cpu requires nonzero(classify) { return impl_initial_loop_writes(start, repeated, count, context, classify); }
 extern "C" u32 initial_loop_progress(address context, LoopProgressHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.boolean_at) requires nonzero(host.payload) { return impl_initial_loop_progress(context, host); }
-extern "C" u32 loop_terminal_paths(address context,usize edges,LoopTerminalHost host) on cpu
-    requires nonzero(host.bounded) requires nonzero(host.project) { return impl_loop_terminal_paths(context, edges, host); }
-extern "C" LoopElementExit loop_elements(address context,usize repeated,usize broken,u32 complete,u32 direct,LoopElementHost host) on cpu
-    requires nonzero(host.seed_partial) requires nonzero(host.join_partial) requires nonzero(host.finish_partial)
-    requires nonzero(host.add_natural) requires nonzero(host.finish_natural) { return impl_loop_elements(context, repeated, broken, complete, direct, host); }
-extern "C" void loop_natural_dataset(address context,usize edges,u32 written,u32 terminal,NaturalDatasetHost host) on cpu
-    requires nonzero(host.terminal) requires nonzero(host.repeated)
-    requires nonzero(host.publish_terminal) requires nonzero(host.publish_repeated) { impl_loop_natural_dataset(context, edges, written, terminal, host); }
-extern "C" void loop_natural_scalar(address context,usize components,usize edges,NaturalScalarHost host) on cpu
-    requires nonzero(host.header_identity) requires nonzero(host.header_write)
-    requires nonzero(host.repeated) requires nonzero(host.publish) { impl_loop_natural_scalar(context, components, edges, host); }
-extern "C" u32 loop_exit_join(address context,LoopExitInput input,LoopExitHost host) on cpu
-    requires nonzero(host.terminal) requires nonzero(host.history) requires nonzero(host.reconcile)
-    requires nonzero(host.close) requires nonzero(host.guards) requires nonzero(host.initialize)
-    requires nonzero(host.adopt) requires nonzero(host.merge) requires nonzero(host.publish) { return impl_loop_exit_join(context, input, host); }
-extern "C" void loop_entry_dataset(address context,usize index,u32 independent,u32 zero_valid,LoopEntryDatasetHost host) on cpu
-    requires nonzero(host.independent) requires nonzero(host.root) requires nonzero(host.elements) { impl_loop_entry_dataset(context, index, independent, zero_valid, host); }
+extern "C" u32 loop_terminal_paths(address context,address bounded,usize edges,cfn<u32,address,usize,u32> project) on cpu
+    requires nonzero(project) { return impl_loop_terminal_paths(context, bounded, edges, project); }
+extern "C" LoopElementExit loop_elements(address context,usize repeated,usize broken,u32 complete,u32 direct,
+    cfn<u32,address,LoopElementAction,usize> action) on cpu requires nonzero(action) { return impl_loop_elements(context, repeated, broken, complete, direct, action); }
+extern "C" void loop_natural_dataset(address context,usize edges,u32 written,u32 terminal,
+    cfn<void,address,NaturalDatasetAction,usize> action) on cpu requires nonzero(action) { impl_loop_natural_dataset(context, edges, written, terminal, action); }
+extern "C" void loop_natural_scalar(address context,usize components,usize edges,
+    cfn<u32,address,NaturalScalarAction,usize,usize> action) on cpu requires nonzero(action) { impl_loop_natural_scalar(context, components, edges, action); }
+extern "C" u32 loop_exit_join(address context,LoopExitInput input,
+    cfn<usize,address,LoopExitAction,usize,u32> action) on cpu requires nonzero(action) { return impl_loop_exit_join(context, input, action); }
+extern "C" void loop_entry_dataset(address context,usize index,u32 independent,u32 zero_valid,
+    cfn<void,address,LoopEntryAction,usize,u32> action) on cpu requires nonzero(action) { impl_loop_entry_dataset(context, index, independent, zero_valid, action); }
 extern "C" LoopBackedgeNeed loop_backedge_next(address context,cfn<LoopBackedgeFacts,address> next) on cpu
     requires nonzero(next) { return impl_loop_backedge_next(context, next); }
-extern "C" void close_loop_sources(address context,usize inputs,usize edges,usize exits,LoopSourceHost host) on cpu
-    requires nonzero(host.seed) requires nonzero(host.add_edge) requires nonzero(host.classify)
-    requires nonzero(host.seal) requires nonzero(host.publish)
-    requires nonzero(host.write_value) requires nonzero(host.write_resources) { impl_close_loop_sources(context, inputs, edges, exits, host); }
+extern "C" void close_loop_sources(address context,usize inputs,usize edges,usize exits,
+    cfn<void,address,LoopSourceAction,usize,usize> action) on cpu requires nonzero(action) { impl_close_loop_sources(context, inputs, edges, exits, action); }
 extern "C" StageWrites write_numeric_stage(ValueOperation operation,u32 operator,StageReductionFields fields,StageCollectiveEnd end,StageValueStorage storage) on cpu
  requires nonzero(storage.move_value) requires nonzero(end.move_head) { return impl_write_numeric_stage(operation, operator, fields, end, storage); }
 extern "C" StageWrites write_custom_stage(ValueOperation operation,usize target,StageCollectiveEnd end,StageValueStorage storage) on cpu

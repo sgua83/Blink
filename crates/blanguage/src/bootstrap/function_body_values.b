@@ -32,8 +32,11 @@ extern "C" PatternLabel impl_pattern_label(SeekName spelling) on cpu {
   if(unsafe_position<u8>(unsafe_address(address_bits(spelling.data)+index-2u64))==58&&unsafe_position<u8>(unsafe_address(address_bits(spelling.data)+index-1u64))==58){return PatternLabel(1,index-2u64,index);}index-=1u64;
  }return PatternLabel(0,0u64,0u64);
 }
-extern "C" u64 impl_pattern_find(SeekName name,u64 count,address context,cfn<SeekName,address,u64> variant) on cpu requires nonzero(variant) {
- u64 index=0u64;while(index<count){if(seek_same_name(name,variant(context,index))){return index;}index+=1u64;}return count;
+extern "C" u64 impl_pattern_find(SeekName name,address variants,u64 count) on cpu {
+ u64 index=0u64;while(index<count){
+  SeekName item=unsafe_position<SeekName>(unsafe_address(address_bits(variants)+index*size_of<SeekName>()));
+  if(seek_same_name(name,item)){return index;}index+=1u64;
+ }return count;
 }
 extern "C" PatternStep impl_pattern_step(ValueCursor cursor,PatternFacts facts) on cpu {
  ValueCursor c=cursor;
@@ -259,8 +262,8 @@ extern "C" RecordConstructStep impl_record_construct_step(Cursor cursor,RecordCo
   if(c.phase==10){return RecordConstructStep(c,facts.same!=0?RecordConstructNeed::Single:RecordConstructNeed::Array,0);}
  }
 }
-extern "C" AggregateResult impl_pack_aggregate(AggregateInput input,address context,AggregateHost host)
-    on cpu requires nonzero(host.field) requires nonzero(host.append) {
+extern "C" AggregateResult impl_pack_aggregate(AggregateInput input,address context,
+    cfn<AggregateField,address,u32,usize,u32,u32> action) on cpu requires nonzero(action) {
     bool record=input.kind==AggregateKind::Record;
     if(record && input.arguments!=input.fields) {
         return AggregateResult(AggregateStatus::BadCount,0);
@@ -268,10 +271,10 @@ extern "C" AggregateResult impl_pack_aggregate(AggregateInput input,address cont
     u32 flags=3;
     usize index=0u64;
     while(index<input.arguments) {
-        AggregateField field=host.field(context,index,input.kind);
+        AggregateField field=action(context,0,index,u32(input.kind),0);
         if(field.accepted==0) { return AggregateResult(AggregateStatus::BadType,0); }
         flags=record_properties(flags,field.uniform,field.constant);
-        if(record) { host.append(context,index,true,flags&2); }
+        if(record) { action(context,1,index,1,flags&2); }
         index+=1u64;
     }
     if(record) { return AggregateResult(AggregateStatus::Value,flags); }
@@ -282,7 +285,7 @@ extern "C" AggregateResult impl_pack_aggregate(AggregateInput input,address cont
         usize part=0u64;
         while(part<input.fields) {
             let fill=input.arguments==1u64;
-            host.append(context,fill ? 0u64 : part,!fill || part+1u64==input.fields,flags&2);
+            action(context,1,fill ? 0u64 : part,u32(!fill || part+1u64==input.fields),flags&2);
             part+=1u64;
         }
     }
@@ -291,23 +294,44 @@ extern "C" AggregateResult impl_pack_aggregate(AggregateInput input,address cont
 extern "C" u32 impl_dataset_layout(u64 count,address context,cfn<u32,address,u64> part) on cpu requires nonzero(part) {
  u32 offset=0;u64 index=0u64;while(index<count){offset+=part(context,index);index+=1u64;}return offset;
 }
-extern "C" DatasetProjection impl_dataset_projection(SignatureNode source,DatasetProjectionUse usage,DatasetProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.declared) requires nonzero(host.field) requires nonzero(host.select) {
+extern "C" DatasetProjection impl_dataset_projection(SignatureNode source,DatasetProjectionUse usage,address context,
+    cfn<DatasetStep,address,DatasetProjectionAction,Text,u64,u32> step) on cpu requires nonzero(step) {
  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
  DatasetProjection result=DatasetProjection(usage==DatasetProjectionUse::Field?DatasetProjectionKind::BadRoot:DatasetProjectionKind::Missing,0,0u64,0u64,expression.span);
+ Text empty=Text(0,bootstrap.ast_storage::Span(0u64,0u64));
  match(expression.kind){
-  ExprKind::Name(name){result=host.root(host.context,name,usage==DatasetProjectionUse::Reference?1:0);result.span=expression.span;if(result.kind==DatasetProjectionKind::Missing&&usage==DatasetProjectionUse::Field){result.kind=DatasetProjectionKind::BadRoot;}return result;}
+  ExprKind::Name(name){
+   DatasetStep root=step(context,DatasetProjectionAction::Root,name,0u64,usage==DatasetProjectionUse::Reference?1:0);
+   result=DatasetProjection(root.kind,root.offset,root.binding,root.fields,expression.span);
+   if(result.kind==DatasetProjectionKind::Missing&&usage==DatasetProjectionUse::Field){result.kind=DatasetProjectionKind::BadRoot;}
+   return result;
+  }
   ExprKind::Member(member){
-   result=impl_dataset_projection(SignatureNode(source.storage,member.base.offset),usage,host);if(result.kind!=DatasetProjectionKind::Found){return result;}
-   DatasetField field=DatasetField(0,0,0u64,SeekName(unsafe_address(0u64),0u64));u64 index=0u64;
-   if(usage==DatasetProjectionUse::Field){field=host.field(host.context,member.field);}else{
-    while(index<result.fields){field=host.declared(host.context,index);if(binding_name(source.storage.source,source.storage.text,member.field,field.name.data,field.name.length)){break;}field.present=0;index+=1u64;}
+   result=impl_dataset_projection(SignatureNode(source.storage,member.base.offset),usage,context,step);
+   if(result.kind!=DatasetProjectionKind::Found){return result;}
+   DatasetStep field=DatasetStep(DatasetProjectionKind::Missing,0,0u64,0u64,SeekName(unsafe_address(0u64),0u64));
+   u64 index=0u64;
+   if(usage==DatasetProjectionUse::Field){field=step(context,DatasetProjectionAction::Selected,member.field,0u64,0);}
+   else{
+    while(index<result.fields){
+     field=step(context,DatasetProjectionAction::Declared,empty,index,0);
+     if(binding_name(source.storage.source,source.storage.text,member.field,field.name.data,field.name.length)){break;}
+     field.kind=DatasetProjectionKind::Missing;index+=1u64;
+    }
    }
-   if(field.present==0){result.kind=DatasetProjectionKind::BadField;result.span=expression.span;return result;}
-   if(usage!=DatasetProjectionUse::Field){host.select(host.context,index,usage==DatasetProjectionUse::Reference?1:0);}result.offset+=field.offset;result.fields=field.fields;return result;
+   if(field.kind!=DatasetProjectionKind::Found){result.kind=DatasetProjectionKind::BadField;result.span=expression.span;return result;}
+   if(usage!=DatasetProjectionUse::Field){step(context,DatasetProjectionAction::Append,empty,index,usage==DatasetProjectionUse::Reference?1:0);}
+   result.offset+=field.offset;result.fields=field.fields;return result;
   }
   ExprKind::Number(unused){}ExprKind::StaticU32(unused){}ExprKind::Bool(unused){}ExprKind::Index(unused){}ExprKind::Call(unused){}ExprKind::Invoke(unused){}ExprKind::Construct(unused){}ExprKind::Specialize(unused){}ExprKind::FunctionRef(unused){}ExprKind::Cooperate(unused){}ExprKind::Target(unused){}ExprKind::Unary(unused){}ExprKind::Binary(unused){}ExprKind::Select(unused){}
  }return result;
 }
-extern "C" u32 impl_dataset_element_words(u32 base,u64 count,u32 access,u32 requested,address context,cfn<u32,address,u64> ensures memory(read) component,cfn<void,address,u32> append) on cpu requires nonzero(component) requires nonzero(append) {
- u64 index=0u64;while(index<count){u32 word=component(context,index);append(context,base+word);index+=1u64;}return requested!=0&&(access==2||access==3||access==4)?1:0;
+extern "C" u32 impl_dataset_element_words(u32 base,address components,u64 count,usize stride,usize byte_offset,address output,u32 access,u32 requested) on cpu {
+ u64 index=0u64;
+ while(index<count){
+  u32 word=unsafe_position<u32>(unsafe_address(address_bits(components)+index*u64(stride)+u64(byte_offset)));
+  unsafe_position<u32>(unsafe_address(address_bits(output)+index*4u64))=base+word;
+  index+=1u64;
+ }
+ return requested!=0&&(access==2||access==3||access==4)?1:0;
 }

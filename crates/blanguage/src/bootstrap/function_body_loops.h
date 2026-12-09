@@ -17,9 +17,8 @@ struct ForInputFacts {u32 collision;u32 range;u32 present;u32 name;u32 kind;u32 
 enum ForInputNeed:u32 {Collision=0;RangeBegin=1;RangeEnd=2;BeginType=3;EndType=4;ApplicationReference=5;SourceKind=6;NameBinding=7;DatasetReference=8;Zero=9;Classify=10;Application=11;Dataset=12;Tile=13;ViewExpression=14;InvalidAccess=15;InvalidSource=16;View=17;Bounds=18;Borrowed=19;Initial=20;Slot=21;Initialization=22;BindApplication=23;Loop=24;CompleteWrites=25;Complete=26;};
 struct ForInputStep {ForInputCursor cursor;ForInputNeed need;};
 extern "C" ForInputStep impl_for_input_step(ForInputCursor cursor,ForInputFacts facts) on cpu;
-struct ForWrittenHost {address context;cfn<u32,address,u64> storage;cfn<u64,address> locals;cfn<u32,address,u64> local;};
-extern "C" u32 impl_for_written(u32 unknown,u64 count,ForWrittenHost host) on cpu
- requires nonzero(host.storage) requires nonzero(host.locals) requires nonzero(host.local);
+extern "C" u32 impl_for_written(u32 unknown,u64 storage_count,u64 local_count,address context,cfn<u32,address,u32,u64> check) on cpu
+ requires nonzero(check);
 struct JumpFacts {u32 local;u32 breaking;u32 iterator;};
 enum JumpNeed:u32 {Outside=0;Release=1;Break=2;Iterator=3;Advance=4;Backedge=5;Continue=6;};
 struct JumpStep {LocalCursor cursor;JumpNeed need;};
@@ -44,83 +43,33 @@ extern "C" InitialLoopChoice impl_initial_loop_writes(InitialLoopStart start, u3
     address context, cfn<u32,address,usize,u32> classify) on cpu requires nonzero(classify);
 extern "C" u32 impl_initial_loop_progress(address context, LoopProgressHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.boolean_at) requires nonzero(host.payload);
-struct LoopTerminalHost {
-    cfn<u32,address,usize> bounded;
-    cfn<u32,address,usize,u32> project;
-};
-extern "C" u32 impl_loop_terminal_paths(address context,usize edges,LoopTerminalHost host) on cpu
-    requires nonzero(host.bounded) requires nonzero(host.project);
-enum LoopElementEdge:u32 { Repeated=0; Broken=1; };
+extern "C" u32 impl_loop_terminal_paths(address context,address bounded,usize edges,cfn<u32,address,usize,u32> project) on cpu
+    requires nonzero(project);
+enum LoopElementAction:u32 { SeedPartial=0; JoinRepeated=1; JoinBroken=2; FinishPartial=3; AddNatural=4; FinishNatural=5; };
 enum LoopElementExit:u32 { Skip=0; Partial=1; Natural=2; };
-struct LoopElementHost {
-    cfn<void,address> seed_partial;
-    cfn<void,address,LoopElementEdge> join_partial;
-    cfn<void,address> finish_partial;
-    cfn<u32,address,usize> add_natural;
-    cfn<void,address,u32> finish_natural;
-};
-extern "C" LoopElementExit impl_loop_elements(address context,usize repeated,usize broken,u32 complete,u32 direct,LoopElementHost host) on cpu
-    requires nonzero(host.seed_partial) requires nonzero(host.join_partial) requires nonzero(host.finish_partial)
-    requires nonzero(host.add_natural) requires nonzero(host.finish_natural);
-struct NaturalDatasetHost {
-    cfn<void,address,usize> terminal;
-    cfn<void,address,usize> repeated;
-    cfn<void,address> publish_terminal;
-    cfn<void,address,u32> publish_repeated;
-};
-extern "C" void impl_loop_natural_dataset(address context,usize edges,u32 written,u32 terminal,NaturalDatasetHost host) on cpu
-    requires nonzero(host.terminal) requires nonzero(host.repeated)
-    requires nonzero(host.publish_terminal) requires nonzero(host.publish_repeated);
-struct NaturalScalarHost {
-    cfn<u32,address,usize> header_identity;
-    cfn<u32,address,usize> header_write;
-    cfn<u32,address,usize,usize> repeated;
-    cfn<void,address,usize> publish;
-};
-extern "C" void impl_loop_natural_scalar(address context,usize components,usize edges,NaturalScalarHost host) on cpu
-    requires nonzero(host.header_identity) requires nonzero(host.header_write)
-    requires nonzero(host.repeated) requires nonzero(host.publish);
+extern "C" LoopElementExit impl_loop_elements(address context,usize repeated,usize broken,u32 complete,u32 direct,
+    cfn<u32,address,LoopElementAction,usize> action) on cpu requires nonzero(action);
+enum NaturalDatasetAction:u32 { Terminal=0; Repeated=1; PublishTerminal=2; PublishRepeated=3; };
+extern "C" void impl_loop_natural_dataset(address context,usize edges,u32 written,u32 terminal,
+    cfn<void,address,NaturalDatasetAction,usize> action) on cpu requires nonzero(action);
+enum NaturalScalarAction:u32 { HeaderIdentity=0; HeaderWrite=1; Repeated=2; Publish=3; };
+extern "C" void impl_loop_natural_scalar(address context,usize components,usize edges,
+    cfn<u32,address,NaturalScalarAction,usize,usize> action) on cpu requires nonzero(action);
 enum LoopExitGuard:u32 { Body=0; Terminal=1; };
 enum LoopTerminal:u32 { None=0; Unreachable=1; Reachable=2; };
+enum LoopExitAction:u32 { Terminal=0; History=1; Reconcile=2; Close=3; Guards=4; Initialize=5; Adopt=6; Merge=7; Publish=8; };
 struct LoopExitInput { usize broken; u32 natural; u32 initial; u32 range; u32 view_scope; };
-struct LoopExitHost {
-    cfn<LoopTerminal,address> terminal;
-    cfn<void,address> history;
-    cfn<void,address,LoopExitGuard> reconcile;
-    cfn<void,address> close;
-    cfn<usize,address,LoopExitGuard,u32> guards;
-    cfn<void,address> initialize;
-    cfn<void,address,u32> adopt;
-    cfn<void,address,usize> merge;
-    cfn<void,address,u32> publish;
-};
-extern "C" u32 impl_loop_exit_join(address context,LoopExitInput input,LoopExitHost host) on cpu
-    requires nonzero(host.terminal) requires nonzero(host.history) requires nonzero(host.reconcile)
-    requires nonzero(host.close) requires nonzero(host.guards) requires nonzero(host.initialize)
-    requires nonzero(host.adopt) requires nonzero(host.merge) requires nonzero(host.publish);
-struct LoopEntryDatasetHost {
-    cfn<void,address,usize> independent;
-    cfn<void,address,usize,u32> root;
-    cfn<void,address> elements;
-};
-extern "C" void impl_loop_entry_dataset(address context,usize index,u32 independent,u32 zero_valid,LoopEntryDatasetHost host) on cpu
-    requires nonzero(host.independent) requires nonzero(host.root) requires nonzero(host.elements);
+extern "C" u32 impl_loop_exit_join(address context,LoopExitInput input,
+    cfn<usize,address,LoopExitAction,usize,u32> action) on cpu requires nonzero(action);
+enum LoopEntryAction:u32 { Independent=0; Root=1; Elements=2; };
+extern "C" void impl_loop_entry_dataset(address context,usize index,u32 independent,u32 zero_valid,
+    cfn<void,address,LoopEntryAction,usize,u32> action) on cpu requires nonzero(action);
 enum LoopBackedgeKind:u32 { End=0; Other=1; Aggregate=2; Dataset=3; };
 enum LoopBackedgeOwnership:u32 { Owned=0; Moved=1; Other=2; };
 struct LoopBackedgeFacts { LoopBackedgeKind kind; LoopBackedgeOwnership entry; u32 same; };
 enum LoopBackedgeNeed:u32 { Done=0; Compare=1; AggregateOwnership=2; DatasetOwnership=3; };
 extern "C" LoopBackedgeNeed impl_loop_backedge_next(address context,cfn<LoopBackedgeFacts,address> next) on cpu
     requires nonzero(next);
-struct LoopSourceHost {
-    cfn<void,address,usize> seed;
-    cfn<void,address,usize,usize> add_edge;
-    cfn<void,address,usize> classify;
-    cfn<void,address> seal;
-    cfn<void,address,usize> publish;
-    cfn<void,address,usize,usize> write_value;
-    cfn<void,address,usize> write_resources;
-};
-extern "C" void impl_close_loop_sources(address context,usize inputs,usize edges,usize exits,LoopSourceHost host) on cpu
-    requires nonzero(host.seed) requires nonzero(host.add_edge) requires nonzero(host.classify)
-    requires nonzero(host.seal) requires nonzero(host.publish)
-    requires nonzero(host.write_value) requires nonzero(host.write_resources);
+enum LoopSourceAction:u32 { Seed=0; AddEdge=1; Classify=2; Seal=3; Publish=4; WriteValue=5; WriteResources=6; };
+extern "C" void impl_close_loop_sources(address context,usize inputs,usize edges,usize exits,
+    cfn<void,address,LoopSourceAction,usize,usize> action) on cpu requires nonzero(action);

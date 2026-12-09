@@ -2,109 +2,106 @@ module bootstrap.function_body_loops;
 import bootstrap.ownership_payload;
 import bootstrap.return_scope;
 
-extern "C" u32 impl_loop_terminal_paths(address context,usize edges,LoopTerminalHost host) on cpu
-    requires nonzero(host.bounded) requires nonzero(host.project) {
+extern "C" u32 impl_loop_terminal_paths(address context,address bounded,usize edges,cfn<u32,address,usize,u32> project) on cpu
+    requires nonzero(project) {
     u32 reachable=0;
     usize edge=0u64;
     while(edge<edges) {
-        reachable|=host.project(context,edge,host.bounded(context,edge));
+        u32 equal=unsafe_position<u32>(unsafe_address(address_bits(bounded)+u64(edge)*4u64));
+        reachable|=project(context,edge,equal);
         edge+=1u64;
     }
     return reachable;
 }
-extern "C" LoopElementExit impl_loop_elements(address context,usize repeated,usize broken,u32 complete,u32 direct,LoopElementHost host) on cpu
-    requires nonzero(host.seed_partial) requires nonzero(host.join_partial) requires nonzero(host.finish_partial)
-    requires nonzero(host.add_natural) requires nonzero(host.finish_natural) {
+extern "C" LoopElementExit impl_loop_elements(address context,usize repeated,usize broken,u32 complete,u32 direct,
+    cfn<u32,address,LoopElementAction,usize> action) on cpu requires nonzero(action) {
     if(complete==0||broken!=0u64) {
-        host.seed_partial(context);
-        if(repeated!=0u64){host.join_partial(context,LoopElementEdge::Repeated);}
-        if(broken!=0u64){host.join_partial(context,LoopElementEdge::Broken);}
-        host.finish_partial(context);
+        action(context,LoopElementAction::SeedPartial,0u64);
+        if(repeated!=0u64){action(context,LoopElementAction::JoinRepeated,0u64);}
+        if(broken!=0u64){action(context,LoopElementAction::JoinBroken,0u64);}
+        action(context,LoopElementAction::FinishPartial,0u64);
     }
     if(complete==0){return LoopElementExit::Partial;}
 
     if(direct!=0) {
         usize edge=0u64;
         while(edge<repeated) {
-            if(host.add_natural(context,edge)==0){return LoopElementExit::Skip;}
+            if(action(context,LoopElementAction::AddNatural,edge)==0){return LoopElementExit::Skip;}
             edge+=1u64;
         }
         if(repeated==0u64){return LoopElementExit::Natural;}
     }
-    host.finish_natural(context,direct);
+    action(context,LoopElementAction::FinishNatural,usize(direct));
     return LoopElementExit::Natural;
 }
-extern "C" void impl_loop_natural_dataset(address context,usize edges,u32 written,u32 terminal,NaturalDatasetHost host) on cpu
-    requires nonzero(host.terminal) requires nonzero(host.repeated)
-    requires nonzero(host.publish_terminal) requires nonzero(host.publish_repeated) {
+extern "C" void impl_loop_natural_dataset(address context,usize edges,u32 written,u32 terminal,
+    cfn<void,address,NaturalDatasetAction,usize> action) on cpu requires nonzero(action) {
     if(written!=0||terminal!=0) {
         usize edge=0u64;
         while(edge<edges) {
-            if(terminal!=0){host.terminal(context,edge);}
-            if(written!=0){host.repeated(context,edge);}
+            if(terminal!=0){action(context,NaturalDatasetAction::Terminal,edge);}
+            if(written!=0){action(context,NaturalDatasetAction::Repeated,edge);}
             edge+=1u64;
         }
-        if(terminal!=0){host.publish_terminal(context);}
-        if(written!=0&&edges!=0u64){host.publish_repeated(context,terminal);}
+        if(terminal!=0){action(context,NaturalDatasetAction::PublishTerminal,0u64);}
+        if(written!=0&&edges!=0u64){action(context,NaturalDatasetAction::PublishRepeated,usize(terminal));}
     }
 }
-extern "C" void impl_loop_natural_scalar(address context,usize components,usize edges,NaturalScalarHost host) on cpu
-    requires nonzero(host.header_identity) requires nonzero(host.header_write)
-    requires nonzero(host.repeated) requires nonzero(host.publish) {
+extern "C" void impl_loop_natural_scalar(address context,usize components,usize edges,
+    cfn<u32,address,NaturalScalarAction,usize,usize> action) on cpu requires nonzero(action) {
     usize component=0u64;
     while(component<components) {
-        if(host.header_identity(context,component)==0&&host.header_write(context,component)==0) {
+        if(action(context,NaturalScalarAction::HeaderIdentity,component,0u64)==0
+            &&action(context,NaturalScalarAction::HeaderWrite,component,0u64)==0) {
             u32 repeated=0;
             usize edge=0u64;
             while(edge<edges) {
-                repeated|=host.repeated(context,component,edge);
+                repeated|=action(context,NaturalScalarAction::Repeated,component,edge);
                 edge+=1u64;
             }
-            if(repeated!=0){host.publish(context,component);}
+            if(repeated!=0){action(context,NaturalScalarAction::Publish,component,0u64);}
         }
         component+=1u64;
     }
 }
-extern "C" u32 impl_loop_exit_join(address context,LoopExitInput input,LoopExitHost host) on cpu
-    requires nonzero(host.terminal) requires nonzero(host.history) requires nonzero(host.reconcile)
-    requires nonzero(host.close) requires nonzero(host.guards) requires nonzero(host.initialize)
-    requires nonzero(host.adopt) requires nonzero(host.merge) requires nonzero(host.publish) {
+extern "C" u32 impl_loop_exit_join(address context,LoopExitInput input,
+    cfn<usize,address,LoopExitAction,usize,u32> action) on cpu requires nonzero(action) {
     LoopExitGuard source=LoopExitGuard::Body;
     if(input.initial==0&&input.natural!=0&&input.range!=0) {
-        LoopTerminal terminal=host.terminal(context);
-        if(input.broken==1u64&&terminal==LoopTerminal::Unreachable) {
+        usize terminal=action(context,LoopExitAction::Terminal,0u64,0);
+        if(input.broken==1u64&&terminal==usize(u32(LoopTerminal::Unreachable))) {
             source=LoopExitGuard::Terminal;
         }
     }
-    if(input.view_scope!=0){host.history(context);}
-    if(input.initial==0&&input.natural!=0){host.reconcile(context,source);}
-    host.close(context);
+    if(input.view_scope!=0){action(context,LoopExitAction::History,0u64,0);}
+    if(input.initial==0&&input.natural!=0){action(context,LoopExitAction::Reconcile,usize(u32(source)),0);}
+    action(context,LoopExitAction::Close,0u64,0);
 
     usize exits=input.broken+usize(input.natural);
     if(exits>1u64) {
-        usize guard=host.guards(context,source,input.natural);
-        host.initialize(context);
-        host.adopt(context,0);
+        usize guard=action(context,LoopExitAction::Guards,usize(u32(source)),input.natural);
+        action(context,LoopExitAction::Initialize,0u64,0);
+        action(context,LoopExitAction::Adopt,0u64,0);
         usize remaining=exits-1u64;
         // The last exit supplies the seed. Earlier edges use their own guards.
         guard-=1u64;
         while(remaining!=0u64) {
             guard-=1u64;
-            host.merge(context,guard);
+            action(context,LoopExitAction::Merge,guard,0);
             remaining-=1u64;
         }
     }else if(exits==1u64) {
-        host.adopt(context,1);
+        action(context,LoopExitAction::Adopt,0u64,1);
     }
     u32 reachable=u32(exits!=0u64);
-    host.publish(context,reachable);
+    action(context,LoopExitAction::Publish,0u64,reachable);
     return reachable;
 }
-extern "C" void impl_loop_entry_dataset(address context,usize index,u32 independent,u32 zero_valid,LoopEntryDatasetHost host) on cpu
-    requires nonzero(host.independent) requires nonzero(host.root) requires nonzero(host.elements) {
-    if(independent!=0){host.independent(context,index);}
-    host.root(context,index,u32(zero_valid==0));
-    host.elements(context);
+extern "C" void impl_loop_entry_dataset(address context,usize index,u32 independent,u32 zero_valid,
+    cfn<void,address,LoopEntryAction,usize,u32> action) on cpu requires nonzero(action) {
+    if(independent!=0){action(context,LoopEntryAction::Independent,index,0);}
+    action(context,LoopEntryAction::Root,index,u32(zero_valid==0));
+    action(context,LoopEntryAction::Elements,0u64,0);
 }
 extern "C" LoopBackedgeNeed impl_loop_backedge_next(address context,cfn<LoopBackedgeFacts,address> next) on cpu
     requires nonzero(next) {
@@ -121,30 +118,28 @@ extern "C" LoopBackedgeNeed impl_loop_backedge_next(address context,cfn<LoopBack
     }
     return LoopBackedgeNeed::Done;
 }
-extern "C" void impl_close_loop_sources(address context,usize inputs,usize edges,usize exits,LoopSourceHost host) on cpu
-    requires nonzero(host.seed) requires nonzero(host.add_edge) requires nonzero(host.classify)
-    requires nonzero(host.seal) requires nonzero(host.publish)
-    requires nonzero(host.write_value) requires nonzero(host.write_resources) {
+extern "C" void impl_close_loop_sources(address context,usize inputs,usize edges,usize exits,
+    cfn<void,address,LoopSourceAction,usize,usize> action) on cpu requires nonzero(action) {
     usize slot=0u64;
     if(inputs!=0u64) {
-        while(slot<inputs){host.seed(context,slot);slot+=1u64;}
+        while(slot<inputs){action(context,LoopSourceAction::Seed,slot,0u64);slot+=1u64;}
         usize edge=0u64;
         while(edge<edges) {
             slot=0u64;
-            while(slot<inputs){host.add_edge(context,slot,edge);slot+=1u64;}
+            while(slot<inputs){action(context,LoopSourceAction::AddEdge,slot,edge);slot+=1u64;}
             edge+=1u64;
         }
         slot=0u64;
-        while(slot<inputs){host.classify(context,slot);slot+=1u64;}
-        host.seal(context);
+        while(slot<inputs){action(context,LoopSourceAction::Classify,slot,0u64);slot+=1u64;}
+        action(context,LoopSourceAction::Seal,0u64,0u64);
         slot=0u64;
-        while(slot<inputs){host.publish(context,slot);slot+=1u64;}
+        while(slot<inputs){action(context,LoopSourceAction::Publish,slot,0u64);slot+=1u64;}
     }
     usize environment=0u64;
     while(environment<=exits) {
         slot=0u64;
-        while(slot<inputs){host.write_value(context,environment,slot);slot+=1u64;}
-        host.write_resources(context,environment);
+        while(slot<inputs){action(context,LoopSourceAction::WriteValue,environment,slot);slot+=1u64;}
+        action(context,LoopSourceAction::WriteResources,environment,0u64);
         environment+=1u64;
     }
 }
@@ -237,12 +232,12 @@ extern "C" ForInputStep impl_for_input_step(ForInputCursor cursor,ForInputFacts 
  if(c.phase==27){c.phase=28;if(facts.continuing!=0){return ForInputStep(c,ForInputNeed::CompleteWrites);}}
  return ForInputStep(c,ForInputNeed::Complete);
 }
-extern "C" u32 impl_for_written(u32 unknown,u64 count,ForWrittenHost host) on cpu
- requires nonzero(host.storage) requires nonzero(host.locals) requires nonzero(host.local) {
+extern "C" u32 impl_for_written(u32 unknown,u64 storage_count,u64 local_count,address context,cfn<u32,address,u32,u64> check) on cpu
+ requires nonzero(check) {
  if(unknown!=0){return 1;}u64 index=0u64;
- while(index<count){if(host.storage(host.context,index)!=0){return 1;}index+=1u64;}
- u64 locals=host.locals(host.context);index=0u64;
- while(index<locals){if(host.local(host.context,index)!=0){return 1;}index+=1u64;}return 0;
+ while(index<storage_count){if(check(context,0,index)!=0){return 1;}index+=1u64;}
+ index=0u64;
+ while(index<local_count){if(check(context,1,index)!=0){return 1;}index+=1u64;}return 0;
 }
 extern "C" JumpStep impl_jump_step(LocalCursor cursor,JumpFacts facts) on cpu {
  LocalCursor c=cursor;

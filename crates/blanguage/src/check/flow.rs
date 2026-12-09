@@ -266,7 +266,7 @@ impl Builder<'_> {
                 unsafe {
                     source_loop_entry_dataset(
                         ptr::from_mut(&mut dataset).cast(), index,
-                        u32::from(independent), u32::from(zero_valid), LOOP_ENTRY_DATASET_HOST,
+                        u32::from(independent), u32::from(zero_valid), loop_entry_dataset_action,
                     );
                 }
             });
@@ -290,10 +290,7 @@ impl Builder<'_> {
             sources: Vec::with_capacity(inputs.len()),
         };
         let exits = close.exits.len();
-        unsafe { source_close_loop(ptr::from_mut(&mut close).cast(), inputs.len(), edges, exits, LoopSourceHost {
-            seed: seed_loop_source, add_edge: add_loop_source, classify: classify_loop_source, seal: seal_loop_control,
-            publish: publish_loop_source, write_value: write_loop_value, write_resources: write_loop_resources,
-        }); }
+        unsafe { source_close_loop(ptr::from_mut(&mut close).cast(), inputs.len(), edges, exits, loop_source_action); }
     }
     fn finish_view_condition(&mut self) {
         let mut context = self.loop_contexts.pop().unwrap();
@@ -324,7 +321,7 @@ impl Builder<'_> {
             let route = unsafe {
                 source_loop_elements(
                     ptr::from_mut(&mut proofs).cast(), context.continues.len(), context.exits.len(),
-                    u32::from(complete), u32::from(source.is_some()), LOOP_ELEMENT_HOST,
+                    u32::from(complete), u32::from(source.is_some()), loop_element_action,
                 )
             };
             let LoopElementProofs { partial, natural, .. } = proofs;
@@ -646,8 +643,7 @@ impl Builder<'_> {
             let step = unsafe {
                 initial_loop_step(cursor, produced, inserted, InitialLoopEditor {
                     ir: dataflow::HOST, context: std::ptr::from_mut(&mut state).cast(),
-                    block: initial_loop_block, bodies: initial_loop_bodies,
-                    push: push_initial_loop, pop: pop_initial_loop, record_break: record_initial_break,
+                    block: initial_loop_block, bodies: initial_loop_bodies, stack: initial_loop_stack,
                 })
             };
             cursor = step.cursor;
@@ -713,18 +709,7 @@ impl Builder<'_> {
             builder: self, context, natural, test, condition, body, span, nonempty, range,
             terminal: None, terminal_entry: None, guards: Vec::new(), initialized: BTreeSet::new(),
         };
-        let host = LoopExitHost {
-            terminal: prepare_terminal_paths,
-            history: record_loop_history,
-            reconcile: reconcile_loop_exit,
-            close: close_loop_exit,
-            guards: collect_exit_guards,
-            initialize: merge_exit_initialization,
-            adopt: adopt_loop_exit,
-            merge: merge_loop_exit,
-            publish: publish_loop_exit,
-        };
-        let reachable = unsafe { source_loop_exit_join(ptr::from_mut(&mut merge).cast(), input, host) };
+        let reachable = unsafe { source_loop_exit_join(ptr::from_mut(&mut merge).cast(), input, loop_exit_action) };
         (reachable != 0, merge.context.writes)
     }
 }
@@ -831,45 +816,41 @@ struct LoopEntryDataset<'a, 'path, 'output> {
     current: &'a mut application::Data,
 }
 
-#[repr(C)]
-struct LoopEntryDatasetHost {
-    independent: unsafe extern "C" fn(*mut c_void, usize),
-    root: unsafe extern "C" fn(*mut c_void, usize, u32),
-    elements: unsafe extern "C" fn(*mut c_void),
-}
-
-const LOOP_ENTRY_DATASET_HOST: LoopEntryDatasetHost = LoopEntryDatasetHost {
-    independent: mark_loop_entry_independent, root: write_loop_entry_root, elements: write_loop_entry_elements,
-};
+#[repr(u32)]
+#[allow(dead_code)] // B dispatches loop entry dataset actions.
+enum LoopEntryAction { Independent, Root, Elements }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.function_body::loop_entry_dataset"]
     fn source_loop_entry_dataset(
-        context: *mut c_void, index: usize, independent: u32, zero_valid: u32, host: LoopEntryDatasetHost,
+        context: *mut c_void, index: usize, independent: u32, zero_valid: u32,
+        action: unsafe extern "C" fn(*mut c_void, LoopEntryAction, usize, u32),
     );
 }
 
-unsafe extern "C" fn mark_loop_entry_independent(context: *mut c_void, index: usize) {
+unsafe extern "C" fn loop_entry_dataset_action(
+    context: *mut c_void, action: LoopEntryAction, index: usize, flag: u32,
+) {
     let entry = unsafe { &mut *context.cast::<LoopEntryDataset<'_, '_, '_>>() };
-    entry.slots.independent.insert(LoopInput { level: entry.slots.scope, index });
-}
-
-unsafe extern "C" fn write_loop_entry_root(context: *mut c_void, index: usize, initialize: u32) {
-    let entry = unsafe { &mut *context.cast::<LoopEntryDataset<'_, '_, '_>>() };
-    let input = LoopInput { level: entry.slots.scope, index };
-    entry.slots.inputs.push(InputSlot::Data { name: entry.name.to_owned(), path: entry.path.to_vec() });
-    // The current and saved entry bindings have the same root before loop writes.
-    entry.slots.resources.entry(entry.current.root.identity()).or_default().inputs.insert(input);
-    if initialize != 0 {
-        entry.current.initialization = Some(Position::application_input(input, None, 0));
-    }
-    entry.current.root.proof.set_view_borrow(0, Borrow { inputs: view::Edges::from([input]), ..Borrow::default() });
-}
-
-unsafe extern "C" fn write_loop_entry_elements(context: *mut c_void) {
-    let entry = unsafe { &mut *context.cast::<LoopEntryDataset<'_, '_, '_>>() };
-    if let Some(value) = entry.current.elements.known_mut().and_then(returns::Returned::view_value_mut) {
-        entry.slots.write_views(entry.name, Some(entry.path), &value.ty, &mut value.proof);
+    match action {
+        LoopEntryAction::Independent => {
+            entry.slots.independent.insert(LoopInput { level: entry.slots.scope, index });
+        }
+        LoopEntryAction::Root => {
+            let input = LoopInput { level: entry.slots.scope, index };
+            entry.slots.inputs.push(InputSlot::Data { name: entry.name.to_owned(), path: entry.path.to_vec() });
+            // The current and saved entry bindings have the same root before loop writes.
+            entry.slots.resources.entry(entry.current.root.identity()).or_default().inputs.insert(input);
+            if flag != 0 {
+                entry.current.initialization = Some(Position::application_input(input, None, 0));
+            }
+            entry.current.root.proof.set_view_borrow(0, Borrow { inputs: view::Edges::from([input]), ..Borrow::default() });
+        }
+        LoopEntryAction::Elements => {
+            if let Some(value) = entry.current.elements.known_mut().and_then(returns::Returned::view_value_mut) {
+                entry.slots.write_views(entry.name, Some(entry.path), &value.ty, &mut value.proof);
+            }
+        }
     }
 }
 
@@ -884,20 +865,16 @@ struct LoopSourceClose<'a, 'world, 'producer> {
     sources: Vec<LoopSource<'producer>>,
 }
 
-#[repr(C)]
-struct LoopSourceHost {
-    seed: unsafe extern "C" fn(*mut c_void, usize),
-    add_edge: unsafe extern "C" fn(*mut c_void, usize, usize),
-    classify: unsafe extern "C" fn(*mut c_void, usize),
-    seal: unsafe extern "C" fn(*mut c_void),
-    publish: unsafe extern "C" fn(*mut c_void, usize),
-    write_value: unsafe extern "C" fn(*mut c_void, usize, usize),
-    write_resources: unsafe extern "C" fn(*mut c_void, usize),
-}
+#[repr(u32)]
+#[allow(dead_code)] // B dispatches loop source closure actions.
+enum LoopSourceAction { Seed, AddEdge, Classify, Seal, Publish, WriteValue, WriteResources }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.function_body::close_loop_sources"]
-    fn source_close_loop(context: *mut c_void, inputs: usize, edges: usize, exits: usize, host: LoopSourceHost);
+    fn source_close_loop(
+        context: *mut c_void, inputs: usize, edges: usize, exits: usize,
+        action: unsafe extern "C" fn(*mut c_void, LoopSourceAction, usize, usize),
+    );
 }
 
 fn slot_borrow<'a>(slot: &InputSlot, environment: &'a BTreeMap<String, Binding>) -> Option<Cow<'a, Borrow>> {
@@ -910,38 +887,6 @@ fn slot_borrow<'a>(slot: &InputSlot, environment: &'a BTreeMap<String, Binding>)
     }
 }
 
-unsafe extern "C" fn seed_loop_source(context: *mut c_void, index: usize) {
-    let state = unsafe { &mut *context.cast::<LoopSourceClose<'_, '_, '_>>() };
-    let entry = slot_borrow(&state.inputs[index], &state.producers.unwrap()[0].env).unwrap();
-    let definition = entry.as_ref().clone();
-    state.sources.push(LoopSource { entry, definition, direct: false });
-}
-
-unsafe extern "C" fn add_loop_source(context: *mut c_void, index: usize, edge: usize) {
-    let state = unsafe { &mut *context.cast::<LoopSourceClose<'_, '_, '_>>() };
-    if let Some(source) = slot_borrow(&state.inputs[index], &state.producers.unwrap()[edge + 1].env) {
-        state.sources[index].definition.union(&source);
-    }
-}
-
-unsafe extern "C" fn classify_loop_source(context: *mut c_void, index: usize) {
-    let state = unsafe { &mut *context.cast::<LoopSourceClose<'_, '_, '_>>() };
-    let source = &mut state.sources[index];
-    // A direct self edge adds no source to the loop's least fixed point.
-    source.definition.inputs.remove(&LoopInput { level: state.scope, index });
-    source.direct = source.definition == *source.entry;
-    if let InputSlot::Value { name, contents, component, identity: Some((id, _)) } = &state.inputs[index] {
-        state.control.inputs.insert(*id, view_contracts::ControlInput::Value {
-            name: name.clone(), contents: contents.clone(), component: *component,
-        });
-    }
-}
-
-unsafe extern "C" fn seal_loop_control(context: *mut c_void) {
-    let state = unsafe { &mut *context.cast::<LoopSourceClose<'_, '_, '_>>() };
-    state.shared_control = Some(Arc::new(std::mem::take(&mut state.control)));
-}
-
 fn resolve_loop_source(value: Borrow, scope: usize, sources: &[LoopSource<'_>]) -> Borrow {
     value.project_loop_inputs(scope, |index| {
         let source = &sources[index];
@@ -949,44 +894,70 @@ fn resolve_loop_source(value: Borrow, scope: usize, sources: &[LoopSource<'_>]) 
     })
 }
 
-unsafe extern "C" fn publish_loop_source(context: *mut c_void, index: usize) {
-    let state = unsafe { &mut *context.cast::<LoopSourceClose<'_, '_, '_>>() };
-    let definition = std::mem::take(&mut state.sources[index].definition);
-    let borrow = resolve_loop_source(definition, state.scope, &state.sources);
-    state.sources[index].direct = borrow == *state.sources[index].entry;
-    let (resource, value) = match &state.inputs[index] {
-        InputSlot::Data { name, path, .. } => (Some(view_contracts::LoopResource { name: name.clone(), path: path.clone() }), None),
-        InputSlot::Value { identity, .. } => (None, *identity),
-    };
-    let input = LoopInput { level: state.scope, index };
-    state.builder.view_model.loops.insert(input, view_contracts::LoopDefinition {
-        borrow, resource, value, states: state.producers.unwrap().clone(),
-        control: state.shared_control.as_ref().unwrap().clone(),
-    });
-}
-
 fn loop_source_environment<'a>(builder: &'a mut Builder<'_>, exits: &'a mut [LoopState], index: usize) -> &'a mut BTreeMap<String, Binding> {
     if index == exits.len() { &mut builder.env } else { &mut exits[index].env }
 }
 
-unsafe extern "C" fn write_loop_value(context: *mut c_void, environment: usize, index: usize) {
+unsafe extern "C" fn loop_source_action(
+    context: *mut c_void, action: LoopSourceAction, first: usize, second: usize,
+) {
     let state = unsafe { &mut *context.cast::<LoopSourceClose<'_, '_, '_>>() };
-    let slot = &state.inputs[index];
-    if let InputSlot::Value { component, .. } = slot
-        && let Some(proof) = slot.value_proof_mut(loop_source_environment(state.builder, state.exits, environment))
-    {
-        let borrow = resolve_loop_source(proof.take_view_borrow(*component), state.scope, &state.sources);
-        proof.set_view_borrow(*component, borrow);
-    }
-}
-
-unsafe extern "C" fn write_loop_resources(context: *mut c_void, environment: usize) {
-    let state = unsafe { &mut *context.cast::<LoopSourceClose<'_, '_, '_>>() };
-    for binding in loop_source_environment(state.builder, state.exits, environment).values_mut() {
-        view::visit_data_mut(binding, |data| {
-            let borrow = resolve_loop_source(view::take_resource_borrow(data), state.scope, &state.sources);
-            data.root.proof.set_view_borrow(0, borrow);
-        });
+    match action {
+        LoopSourceAction::Seed => {
+            let entry = slot_borrow(&state.inputs[first], &state.producers.unwrap()[0].env).unwrap();
+            let definition = entry.as_ref().clone();
+            state.sources.push(LoopSource { entry, definition, direct: false });
+        }
+        LoopSourceAction::AddEdge => {
+            if let Some(source) = slot_borrow(&state.inputs[first], &state.producers.unwrap()[second + 1].env) {
+                state.sources[first].definition.union(&source);
+            }
+        }
+        LoopSourceAction::Classify => {
+            let source = &mut state.sources[first];
+            // A direct self edge adds no source to the loop's least fixed point.
+            source.definition.inputs.remove(&LoopInput { level: state.scope, index: first });
+            source.direct = source.definition == *source.entry;
+            if let InputSlot::Value { name, contents, component, identity: Some((id, _)) } = &state.inputs[first] {
+                state.control.inputs.insert(*id, view_contracts::ControlInput::Value {
+                    name: name.clone(), contents: contents.clone(), component: *component,
+                });
+            }
+        }
+        LoopSourceAction::Seal => {
+            state.shared_control = Some(Arc::new(std::mem::take(&mut state.control)));
+        }
+        LoopSourceAction::Publish => {
+            let definition = std::mem::take(&mut state.sources[first].definition);
+            let borrow = resolve_loop_source(definition, state.scope, &state.sources);
+            state.sources[first].direct = borrow == *state.sources[first].entry;
+            let (resource, value) = match &state.inputs[first] {
+                InputSlot::Data { name, path, .. } => (Some(view_contracts::LoopResource { name: name.clone(), path: path.clone() }), None),
+                InputSlot::Value { identity, .. } => (None, *identity),
+            };
+            let input = LoopInput { level: state.scope, index: first };
+            state.builder.view_model.loops.insert(input, view_contracts::LoopDefinition {
+                borrow, resource, value, states: state.producers.unwrap().clone(),
+                control: state.shared_control.as_ref().unwrap().clone(),
+            });
+        }
+        LoopSourceAction::WriteValue => {
+            let slot = &state.inputs[second];
+            if let InputSlot::Value { component, .. } = slot
+                && let Some(proof) = slot.value_proof_mut(loop_source_environment(state.builder, state.exits, first))
+            {
+                let borrow = resolve_loop_source(proof.take_view_borrow(*component), state.scope, &state.sources);
+                proof.set_view_borrow(*component, borrow);
+            }
+        }
+        LoopSourceAction::WriteResources => {
+            for binding in loop_source_environment(state.builder, state.exits, first).values_mut() {
+                view::visit_data_mut(binding, |data| {
+                    let borrow = resolve_loop_source(view::take_resource_borrow(data), state.scope, &state.sources);
+                    data.root.proof.set_view_borrow(0, borrow);
+                });
+            }
+        }
     }
 }
 
@@ -999,18 +970,6 @@ struct TerminalPaths<'a> {
     limit: &'a Value,
     edges: &'a [LoopState],
     paths: Vec<Option<bounds::Clause>>,
-}
-
-#[repr(C)]
-struct TerminalHost {
-    bounded: unsafe extern "C" fn(*const c_void, usize) -> u32,
-    project: unsafe extern "C" fn(*mut c_void, usize, u32) -> u32,
-}
-
-unsafe extern "C" fn bounded_terminal(context: *const c_void, index: usize) -> u32 {
-    let state = unsafe { &*context.cast::<TerminalPaths<'_>>() };
-    let next = state.edges[index].cursor.as_ref().unwrap();
-    u32::from(next.proof.domains(0).contains(&IndexDomain::Upper(state.limit.identity(), 0)))
 }
 
 unsafe extern "C" fn project_terminal(context: *mut c_void, index: usize, equal: u32) -> u32 {
@@ -1054,127 +1013,116 @@ struct LoopExitMerge<'a, 'world> {
 }
 
 #[repr(u32)]
-#[allow(dead_code)] // Produced by the native loop exit control.
-enum LoopExitGuard { Body, Terminal }
-
-#[repr(C)]
-struct LoopExitHost {
-    terminal: unsafe extern "C" fn(*mut c_void) -> LoopTerminal,
-    history: unsafe extern "C" fn(*mut c_void),
-    reconcile: unsafe extern "C" fn(*mut c_void, LoopExitGuard),
-    close: unsafe extern "C" fn(*mut c_void),
-    guards: unsafe extern "C" fn(*mut c_void, LoopExitGuard, u32) -> usize,
-    initialize: unsafe extern "C" fn(*mut c_void),
-    adopt: unsafe extern "C" fn(*mut c_void, u32),
-    merge: unsafe extern "C" fn(*mut c_void, usize),
-    publish: unsafe extern "C" fn(*mut c_void, u32),
-}
+#[allow(dead_code)] // B dispatches loop exit join actions.
+enum LoopExitAction { Terminal, History, Reconcile, Close, Guards, Initialize, Adopt, Merge, Publish }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.function_body::loop_exit_join"]
-    fn source_loop_exit_join(context: *mut c_void, input: LoopExitInput, host: LoopExitHost) -> u32;
+    fn source_loop_exit_join(
+        context: *mut c_void, input: LoopExitInput,
+        action: unsafe extern "C" fn(*mut c_void, LoopExitAction, usize, u32) -> usize,
+    ) -> u32;
 }
 
-unsafe extern "C" fn prepare_terminal_paths(context: *mut c_void) -> LoopTerminal {
+unsafe extern "C" fn loop_exit_action(
+    context: *mut c_void, action: LoopExitAction, arg: usize, flag: u32,
+) -> usize {
     let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    if !state.context.entry.env.values().any(|binding| matches!(binding, Binding::ApplicationData(_))) {
-        return LoopTerminal::None;
-    }
-    let (begin, limit) = state.range.unwrap();
-    let entered = bounds::Condition::comparison(Comparison::Less, begin, limit);
-    let edges = &state.context.continues;
-    let mut paths = TerminalPaths { limit, edges, paths: Vec::with_capacity(edges.len()) };
-    let host = TerminalHost { bounded: bounded_terminal, project: project_terminal };
-    let reachable = unsafe { natural_terminal_paths(ptr::from_mut(&mut paths).cast(), edges.len(), host) };
-    state.terminal = Some(Terminal { entered, paths: paths.paths });
-    if reachable != 0 { LoopTerminal::Reachable } else { LoopTerminal::Unreachable }
-}
-
-unsafe extern "C" fn record_loop_history(context: *mut c_void) {
-    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    let backedge = state.context.continues.iter().map(|edge| edge.path.clone())
-        .reduce(|left, right| bounds::Clause::either(&left, &right));
-    let scope = state.context.view_scope.unwrap();
-    state.builder.view_model.history.insert(scope, view_contracts::LoopHistory {
-        registers: state.context.first_register..state.builder.registers.len(),
-        uses: state.context.first_use..state.builder.view_model.uses.len(),
-        backedge,
-    });
-}
-
-unsafe extern "C" fn reconcile_loop_exit(context: *mut c_void, source: LoopExitGuard) {
-    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    let terminal = state.terminal.take();
-    reconcile_natural(
-        state.builder, &state.context, state.natural.as_mut().unwrap(),
-        terminal.as_ref(), state.condition, state.nonempty, bounds::proof_scope,
-    );
-    if matches!(source, LoopExitGuard::Terminal) {
-        state.terminal_entry = Some(terminal.unwrap().entered);
-    }
-}
-
-unsafe extern "C" fn close_loop_exit(context: *mut c_void) {
-    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    state.context.exits.extend(state.natural.take());
-    state.builder.close_view_context(&mut state.context);
-}
-
-unsafe extern "C" fn collect_exit_guards(context: *mut c_void, source: LoopExitGuard, natural: u32) -> usize {
-    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    state.guards = match source {
-        LoopExitGuard::Terminal => {
-            let mut test = state.test.clone();
-            test.proof = bounds::Proof::condition(state.terminal_entry.take().unwrap());
-            let test = Presence::input(&test);
-            vec![test.clone(), test.not()]
+    match action {
+        LoopExitAction::Terminal => {
+            if !state.context.entry.env.values().any(|binding| matches!(binding, Binding::ApplicationData(_))) {
+                return LoopTerminal::None as usize;
+            }
+            let (begin, limit) = state.range.unwrap();
+            let entered = bounds::Condition::comparison(Comparison::Less, begin, limit);
+            let edges = &state.context.continues;
+            let bounded: Vec<u32> = edges.iter().map(|edge| {
+                let next = edge.cursor.as_ref().unwrap();
+                u32::from(next.proof.domains(0).contains(&IndexDomain::Upper(limit.identity(), 0)))
+            }).collect();
+            let mut paths = TerminalPaths { limit, edges, paths: Vec::with_capacity(edges.len()) };
+            let reachable = unsafe {
+                natural_terminal_paths(ptr::from_mut(&mut paths).cast(), bounded.as_ptr(), edges.len(), project_terminal)
+            };
+            state.terminal = Some(Terminal { entered, paths: paths.paths });
+            (if reachable != 0 { LoopTerminal::Reachable } else { LoopTerminal::Unreachable }) as usize
         }
-        LoopExitGuard::Body => {
-            let test = Presence::input(state.test);
-            let mut guards = loop_exit_paths(state.body, &state.context.controls, &test);
-            if natural != 0 { guards.push(test.not()); }
-            guards
+        LoopExitAction::History => {
+            let backedge = state.context.continues.iter().map(|edge| edge.path.clone())
+                .reduce(|left, right| bounds::Clause::either(&left, &right));
+            let scope = state.context.view_scope.unwrap();
+            state.builder.view_model.history.insert(scope, view_contracts::LoopHistory {
+                registers: state.context.first_register..state.builder.registers.len(),
+                uses: state.context.first_use..state.builder.view_model.uses.len(),
+                backedge,
+            });
+            0
         }
-    };
-    state.guards.len()
-}
-
-unsafe extern "C" fn merge_exit_initialization(context: *mut c_void) {
-    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    state.initialized = ownership::merge_initialization(&mut state.context.exits, &state.guards, |exit| &mut exit.initialized);
-}
-
-unsafe extern "C" fn adopt_loop_exit(context: *mut c_void, sole: u32) {
-    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    let exit = state.context.exits.pop().unwrap();
-    state.builder.env = exit.env;
-    state.builder.path = exit.path;
-    if sole != 0 { state.initialized = exit.initialized; }
-}
-
-unsafe extern "C" fn merge_loop_exit(context: *mut c_void, guard: usize) {
-    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    let exit = state.context.exits.pop().unwrap();
-    let when = &state.guards[guard];
-    let previous = std::mem::replace(&mut state.builder.env, exit.env);
-    state.builder.path = bounds::Clause::either(&state.builder.path, &exit.path);
-    state.builder.join_environment_selected(previous, when, &when.condition());
-}
-
-unsafe extern "C" fn publish_loop_exit(context: *mut c_void, reachable: u32) {
-    let state = unsafe { &mut *context.cast::<LoopExitMerge<'_, '_>>() };
-    state.builder.env.retain(|name, _| state.context.names.contains(name));
-    if reachable != 0 {
-        state.builder.initialized = std::mem::take(&mut state.initialized);
-        state.builder.view_uses.after(state.span);
-    } else {
-        state.builder.path = bounds::Clause::impossible();
+        LoopExitAction::Reconcile => {
+            let terminal = state.terminal.take();
+            reconcile_natural(
+                state.builder, &state.context, state.natural.as_mut().unwrap(),
+                terminal.as_ref(), state.condition, state.nonempty, bounds::proof_scope,
+            );
+            if arg != 0 {
+                state.terminal_entry = Some(terminal.unwrap().entered);
+            }
+            0
+        }
+        LoopExitAction::Close => {
+            state.context.exits.extend(state.natural.take());
+            state.builder.close_view_context(&mut state.context);
+            0
+        }
+        LoopExitAction::Guards => {
+            state.guards = if arg != 0 {
+                let mut test = state.test.clone();
+                test.proof = bounds::Proof::condition(state.terminal_entry.take().unwrap());
+                let test = Presence::input(&test);
+                vec![test.clone(), test.not()]
+            } else {
+                let test = Presence::input(state.test);
+                let mut guards = loop_exit_paths(state.body, &state.context.controls, &test);
+                if flag != 0 { guards.push(test.not()); }
+                guards
+            };
+            state.guards.len()
+        }
+        LoopExitAction::Initialize => {
+            state.initialized = ownership::merge_initialization(&mut state.context.exits, &state.guards, |exit| &mut exit.initialized);
+            0
+        }
+        LoopExitAction::Adopt => {
+            let exit = state.context.exits.pop().unwrap();
+            state.builder.env = exit.env;
+            state.builder.path = exit.path;
+            if flag != 0 { state.initialized = exit.initialized; }
+            0
+        }
+        LoopExitAction::Merge => {
+            let exit = state.context.exits.pop().unwrap();
+            let when = &state.guards[arg];
+            let previous = std::mem::replace(&mut state.builder.env, exit.env);
+            state.builder.path = bounds::Clause::either(&state.builder.path, &exit.path);
+            state.builder.join_environment_selected(previous, when, &when.condition());
+            0
+        }
+        LoopExitAction::Publish => {
+            state.builder.env.retain(|name, _| state.context.names.contains(name));
+            if flag != 0 {
+                state.builder.initialized = std::mem::take(&mut state.initialized);
+                state.builder.view_uses.after(state.span);
+            } else {
+                state.builder.path = bounds::Clause::impossible();
+            }
+            0
+        }
     }
 }
 
 #[repr(u32)]
-#[allow(dead_code)] // B supplies the edge for each join.
-enum LoopElementEdge { Repeated, Broken }
+#[allow(dead_code)] // B dispatches loop element proof actions.
+enum LoopElementAction { SeedPartial, JoinRepeated, JoinBroken, FinishPartial, AddNatural, FinishNatural }
 
 #[repr(u32)]
 #[allow(dead_code)] // B returns the active publication route.
@@ -1193,108 +1141,96 @@ struct LoopElementProofs<'a, 'world> {
     natural: Option<bounds::Proof>,
 }
 
-#[repr(C)]
-struct LoopElementHost {
-    seed_partial: unsafe extern "C" fn(*mut c_void),
-    join_partial: unsafe extern "C" fn(*mut c_void, LoopElementEdge),
-    finish_partial: unsafe extern "C" fn(*mut c_void),
-    add_natural: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-    finish_natural: unsafe extern "C" fn(*mut c_void, u32),
-}
-
-const LOOP_ELEMENT_HOST: LoopElementHost = LoopElementHost {
-    seed_partial: seed_partial_elements,
-    join_partial: join_partial_elements,
-    finish_partial: finish_partial_elements,
-    add_natural: add_natural_elements,
-    finish_natural: finish_natural_elements,
-};
-
 unsafe extern "C" {
     #[link_name = "bootstrap.function_body::loop_elements"]
     fn source_loop_elements(
-        context: *mut c_void, repeated: usize, broken: usize, complete: u32, direct: u32, host: LoopElementHost,
+        context: *mut c_void, repeated: usize, broken: usize, complete: u32, direct: u32,
+        action: unsafe extern "C" fn(*mut c_void, LoopElementAction, usize) -> u32,
     ) -> LoopElementExit;
 }
 
-unsafe extern "C" fn seed_partial_elements(context: *mut c_void) {
+unsafe extern "C" fn loop_element_action(
+    context: *mut c_void, action: LoopElementAction, arg: usize,
+) -> u32 {
     let state = unsafe { &mut *context.cast::<LoopElementProofs<'_, '_>>() };
-    state.partial = Some(bounds::Proof::capture_selected(state.initial, state.components, state.data.ty.components.len()));
-}
-
-unsafe extern "C" fn join_partial_elements(context: *mut c_void, edge: LoopElementEdge) {
-    let state = unsafe { &mut *context.cast::<LoopElementProofs<'_, '_>>() };
-    let width = state.data.element_layout().1.components.len();
-    let partial = state.partial.as_mut().unwrap();
-    match edge {
-        LoopElementEdge::Repeated => partial.join_condition(state.normal.as_ref().unwrap(), width, None),
-        LoopElementEdge::Broken => partial.join_condition(
-            &state.broken.project(state.components, state.data.ty.components.len()), width, None,
-        ),
+    match action {
+        LoopElementAction::SeedPartial => {
+            state.partial = Some(bounds::Proof::capture_selected(state.initial, state.components, state.data.ty.components.len()));
+            0
+        }
+        LoopElementAction::JoinRepeated => {
+            let width = state.data.element_layout().1.components.len();
+            state.partial.as_mut().unwrap().join_condition(state.normal.as_ref().unwrap(), width, None);
+            0
+        }
+        LoopElementAction::JoinBroken => {
+            let width = state.data.element_layout().1.components.len();
+            state.partial.as_mut().unwrap().join_condition(
+                &state.broken.project(state.components, state.data.ty.components.len()), width, None,
+            );
+            0
+        }
+        LoopElementAction::FinishPartial => {
+            let edges = state.context.continues.iter().chain(&state.context.exits);
+            state.builder.application_iteration_interference(
+                state.data, state.cursor, state.partial.as_mut().unwrap(), edges, &state.context.controls, &state.context.writes,
+            );
+            0
+        }
+        LoopElementAction::AddNatural => {
+            let (name, _) = state.context.iterator.as_ref().unwrap();
+            let edge = &state.context.continues[arg];
+            let Some(Binding::Owned(owner)) = edge.env.get(name) else { return 0; };
+            let ty = state.data.element_layout().1;
+            let incoming = bounds::scoped_proof(ty, owner.proof.clone(), &edge.path, &edge.env);
+            if let Some(proof) = &mut state.natural {
+                proof.join_condition(&incoming, ty.components.len(), None);
+            } else {
+                state.natural = Some(incoming);
+            }
+            1
+        }
+        LoopElementAction::FinishNatural => {
+            let normal = state.normal.take().unwrap();
+            if arg != 0 {
+                let width = state.data.element_layout().1.components.len();
+                state.natural.as_mut().unwrap().constrain_common_ranges(&normal, width);
+            } else {
+                state.natural = Some(normal);
+            }
+            state.builder.application_iteration_interference(
+                state.data, state.cursor, state.natural.as_mut().unwrap(), state.context.continues.iter(),
+                &state.context.controls, &state.context.writes,
+            );
+            0
+        }
     }
 }
 
-unsafe extern "C" fn finish_partial_elements(context: *mut c_void) {
-    let state = unsafe { &mut *context.cast::<LoopElementProofs<'_, '_>>() };
-    let edges = state.context.continues.iter().chain(&state.context.exits);
-    state.builder.application_iteration_interference(
-        state.data, state.cursor, state.partial.as_mut().unwrap(), edges, &state.context.controls, &state.context.writes,
-    );
-}
+#[repr(u32)]
+#[allow(dead_code)] // B dispatches natural loop dataset actions.
+enum NaturalDatasetAction { Terminal, Repeated, PublishTerminal, PublishRepeated }
 
-unsafe extern "C" fn add_natural_elements(context: *mut c_void, index: usize) -> u32 {
-    let state = unsafe { &mut *context.cast::<LoopElementProofs<'_, '_>>() };
-    let (name, _) = state.context.iterator.as_ref().unwrap();
-    let edge = &state.context.continues[index];
-    let Some(Binding::Owned(owner)) = edge.env.get(name) else { return 0; };
-    let ty = state.data.element_layout().1;
-    let incoming = bounds::scoped_proof(ty, owner.proof.clone(), &edge.path, &edge.env);
-    if let Some(proof) = &mut state.natural {
-        proof.join_condition(&incoming, ty.components.len(), None);
-    } else {
-        state.natural = Some(incoming);
-    }
-    1
-}
-
-unsafe extern "C" fn finish_natural_elements(context: *mut c_void, direct: u32) {
-    let state = unsafe { &mut *context.cast::<LoopElementProofs<'_, '_>>() };
-    let normal = state.normal.take().unwrap();
-    if direct != 0 {
-        let width = state.data.element_layout().1.components.len();
-        state.natural.as_mut().unwrap().constrain_common_ranges(&normal, width);
-    } else {
-        state.natural = Some(normal);
-    }
-    state.builder.application_iteration_interference(
-        state.data, state.cursor, state.natural.as_mut().unwrap(), state.context.continues.iter(),
-        &state.context.controls, &state.context.writes,
-    );
-}
-
-#[repr(C)]
-struct NaturalDatasetHost {
-    terminal: unsafe extern "C" fn(*mut c_void, usize),
-    repeated: unsafe extern "C" fn(*mut c_void, usize),
-    publish_terminal: unsafe extern "C" fn(*mut c_void),
-    publish_repeated: unsafe extern "C" fn(*mut c_void, u32),
-}
-
-#[repr(C)]
-struct NaturalScalarHost {
-    header_identity: unsafe extern "C" fn(*const c_void, usize) -> u32,
-    header_write: unsafe extern "C" fn(*const c_void, usize) -> u32,
-    repeated: unsafe extern "C" fn(*mut c_void, usize, usize) -> u32,
-    publish: unsafe extern "C" fn(*mut c_void, usize),
-}
+#[repr(u32)]
+#[allow(dead_code)] // B dispatches natural loop scalar actions.
+enum NaturalScalarAction { HeaderIdentity, HeaderWrite, Repeated, Publish }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.function_body::loop_terminal_paths"]
-    fn natural_terminal_paths(context: *mut c_void, edges: usize, host: TerminalHost) -> u32;
+    fn natural_terminal_paths(
+        context: *mut c_void, bounded: *const u32, edges: usize,
+        project: unsafe extern "C" fn(*mut c_void, usize, u32) -> u32,
+    ) -> u32;
     #[link_name = "bootstrap.function_body::loop_natural_dataset"]
-    fn natural_loop_dataset(context: *mut c_void, edges: usize, written: u32, terminal: u32, host: NaturalDatasetHost);
+    fn natural_loop_dataset(
+        context: *mut c_void, edges: usize, written: u32, terminal: u32,
+        action: unsafe extern "C" fn(*mut c_void, NaturalDatasetAction, usize),
+    );
     #[link_name = "bootstrap.function_body::loop_natural_scalar"]
-    fn natural_loop_scalar(context: *mut c_void, components: usize, edges: usize, host: NaturalScalarHost);
+    fn natural_loop_scalar(
+        context: *mut c_void, components: usize, edges: usize,
+        action: unsafe extern "C" fn(*mut c_void, NaturalScalarAction, usize, usize) -> u32,
+    );
 }
 
 struct NaturalDataset<'a> {
@@ -1338,122 +1274,123 @@ fn loop_storage(binding: &Binding) -> Option<(&bounds::Proof, bool)> {
     }
 }
 
-unsafe extern "C" fn merge_terminal_dataset(context: *mut c_void, index: usize) {
+unsafe extern "C" fn natural_dataset_action(
+    context: *mut c_void, action: NaturalDatasetAction, arg: usize,
+) {
     let state = unsafe { &mut *context.cast::<NaturalDataset<'_>>() };
-    if let Some(path) = &state.terminal.unwrap().paths[index]
-        && let Binding::ApplicationData(next) = &state.context.continues[index].env[state.name]
-    {
-        state.location.join(&next.residency.under(path));
-    }
-}
-
-unsafe extern "C" fn merge_repeated_dataset(context: *mut c_void, index: usize) {
-    let state = unsafe { &mut *context.cast::<NaturalDataset<'_>>() };
-    let next = returns::Returned::Dataset(data_at(&state.context.continues[index].env[state.name], &[]).unwrap().clone());
-    if let Some(common) = state.repeated.as_mut() { common.join(next, true, None); }
-    else { state.repeated = Some(next); }
-}
-
-unsafe extern "C" fn publish_terminal_dataset(context: *mut c_void) {
-    let state = unsafe { &mut *context.cast::<NaturalDataset<'_>>() };
-    if !matches!(state.location, residency::Residency::Absent) {
-        state.data.residency = residency::Residency::conditional(
-            state.terminal.unwrap().entered.clone(), std::mem::take(&mut state.location),
-            std::mem::take(&mut state.data.residency),
-        );
-    }
-}
-
-unsafe extern "C" fn publish_repeated_dataset(context: *mut c_void, terminal: u32) {
-    let state = unsafe { &mut *context.cast::<NaturalDataset<'_>>() };
-    if let Some(returns::Returned::Dataset(repeated)) = state.repeated.take() {
-        let data = &mut state.data;
-        let empty = state.empty.get_or_insert_with(|| empty_loop(state.context));
-        if data.ownership != repeated.ownership { data.ownership = application::Ownership::Moved; }
-        if terminal == 0 {
-            data.residency = residency::Residency::conditional(
-                empty.clone(), std::mem::take(&mut data.residency), repeated.residency,
-            );
+    match action {
+        NaturalDatasetAction::Terminal => {
+            if let Some(path) = &state.terminal.unwrap().paths[arg]
+                && let Binding::ApplicationData(next) = &state.context.continues[arg].env[state.name]
+            {
+                state.location.join(&next.residency.under(path));
+            }
         }
-        data.elements = std::mem::take(&mut data.elements).selected(repeated.elements, empty);
-        data.prefixes = prefix::join_fields(&data.prefixes, &repeated.prefixes, Some(empty));
+        NaturalDatasetAction::Repeated => {
+            let next = returns::Returned::Dataset(data_at(&state.context.continues[arg].env[state.name], &[]).unwrap().clone());
+            if let Some(common) = state.repeated.as_mut() { common.join(next, true, None); }
+            else { state.repeated = Some(next); }
+        }
+        NaturalDatasetAction::PublishTerminal => {
+            if !matches!(state.location, residency::Residency::Absent) {
+                state.data.residency = residency::Residency::conditional(
+                    state.terminal.unwrap().entered.clone(), std::mem::take(&mut state.location),
+                    std::mem::take(&mut state.data.residency),
+                );
+            }
+        }
+        NaturalDatasetAction::PublishRepeated => {
+            if let Some(returns::Returned::Dataset(repeated)) = state.repeated.take() {
+                let data = &mut state.data;
+                let empty = state.empty.get_or_insert_with(|| empty_loop(state.context));
+                if data.ownership != repeated.ownership { data.ownership = application::Ownership::Moved; }
+                if arg == 0 {
+                    data.residency = residency::Residency::conditional(
+                        empty.clone(), std::mem::take(&mut data.residency), repeated.residency,
+                    );
+                }
+                data.elements = std::mem::take(&mut data.elements).selected(repeated.elements, empty);
+                data.prefixes = prefix::join_fields(&data.prefixes, &repeated.prefixes, Some(empty));
+            }
+        }
     }
 }
 
-unsafe extern "C" fn current_header_identity<Scope>(context: *const c_void, component: usize) -> u32 {
-    let state = unsafe { &*context.cast::<NaturalScalar<'_, '_, Scope>>() };
-    u32::from(state.proof.known_identity(component).is_some_and(|id| state.entry.known_identity(component) != Some(id)))
-}
-
-unsafe extern "C" fn current_header_write<Scope>(context: *const c_void, component: usize) -> u32 {
-    let state = unsafe { &*context.cast::<NaturalScalar<'_, '_, Scope>>() };
-    u32::from(state.builder.application_condition_writes(state.condition, &state.place, component))
-}
-
-unsafe extern "C" fn merge_repeated_scalar<Scope>(context: *mut c_void, component: usize, index: usize) -> u32
+unsafe extern "C" fn natural_scalar_action<Scope>(
+    context: *mut c_void, action: NaturalScalarAction, component: usize, index: usize,
+) -> u32
 where Scope: Fn(&Ty, bounds::Proof) -> bounds::Proof,
 {
     let state = unsafe { &mut *context.cast::<NaturalScalar<'_, '_, Scope>>() };
-    let edge = &state.context.continues[index];
-    let Some((next, next_uniform)) = edge.env.get(state.name).and_then(loop_storage) else { return 0; };
-    let (scalar, _) = state.place.ty().components[component];
-    let next = next.project(&[component], state.place.ty().components.len());
-    *state.uniform &= next_uniform;
-    let scope = state.scopes[index].get_or_init(|| (state.scope)(&edge.path, &edge.env));
-    let next = scope(&Ty::scalar(scalar), next);
-    // A carried value describes a completed iteration. Its local identities
-    // cannot constrain the iteration whose test leads to this exit.
-    let registers = state.context.first_register..state.builder.registers.len();
-    let uses = state.context.first_use..state.builder.view_model.uses.len();
-    let bindings = next.scalar_identities().into_iter()
-        .filter(|identity| !match identity {
-            ValueIdentity::Register(reg) | ValueIdentity::TaskControl(reg)
-            | ValueIdentity::TaskCompletion(reg, _) => registers.contains(reg),
-            ValueIdentity::MemoryValue(memory, _) => uses.contains(memory),
-            ValueIdentity::LoopValue(scope, _) => state.context.view_scope == Some(*scope)
-                || state.builder.view_model.history.get(scope).is_some_and(|inner|
-                    inner.registers.start >= registers.start && inner.registers.end <= registers.end),
-            _ => false,
-        })
-        .map(|identity| (identity, bounds::Proof::default().with_identity(identity)))
-        .collect();
-    let mut carried = next.numeric_at_call(&bindings);
-    if let Some(borrow) = next.view_borrow_ref(0) {
-        carried.set_view_borrow(0, borrow.clone());
-    }
-    carried.addresses = next.addresses;
-    let next = carried;
-    if let Some((common, aliases, reg)) = state.repeated.as_mut() {
-        *aliases = bounds::Clause::either(aliases, &next.output_aliases(&[*reg], &state.builder.registers, &bounds::OutputBindings::new()));
-        common.join(&next, 1, None);
-    } else {
-        let reg = state.builder.reg(scalar);
-        let aliases = next.output_aliases(&[reg], &state.builder.registers, &bounds::OutputBindings::new());
-        state.repeated = Some((next, aliases, reg));
-    }
-    1
-}
-
-unsafe extern "C" fn publish_repeated_scalar<Scope>(context: *mut c_void, component: usize) {
-    let state = unsafe { &mut *context.cast::<NaturalScalar<'_, '_, Scope>>() };
-    if let Some((repeated, alias, reg)) = state.repeated.take() {
-        let empty = state.scalar_empty.get_or_insert_with(|| {
-            if state.nonempty { return bounds::Condition::constant(false); }
-            let condition = state.empty.get_or_insert_with(|| empty_loop(state.context));
-            match condition.truth_in(&state.context.entry.path) {
-                Some(truth) => bounds::Condition::constant(truth),
-                None => condition.clone(),
+    match action {
+        NaturalScalarAction::HeaderIdentity => {
+            u32::from(state.proof.known_identity(component).is_some_and(|id| state.entry.known_identity(component) != Some(id)))
+        }
+        NaturalScalarAction::HeaderWrite => {
+            u32::from(state.builder.application_condition_writes(state.condition, &state.place, component))
+        }
+        NaturalScalarAction::Repeated => {
+            let edge = &state.context.continues[index];
+            let Some((next, next_uniform)) = edge.env.get(state.name).and_then(loop_storage) else { return 0; };
+            let (scalar, _) = state.place.ty().components[component];
+            let next = next.project(&[component], state.place.ty().components.len());
+            *state.uniform &= next_uniform;
+            let scope = state.scopes[index].get_or_init(|| (state.scope)(&edge.path, &edge.env));
+            let next = scope(&Ty::scalar(scalar), next);
+            // A carried value describes a completed iteration. Its local identities
+            // cannot constrain the iteration whose test leads to this exit.
+            let registers = state.context.first_register..state.builder.registers.len();
+            let uses = state.context.first_use..state.builder.view_model.uses.len();
+            let bindings = next.scalar_identities().into_iter()
+                .filter(|identity| !match identity {
+                    ValueIdentity::Register(reg) | ValueIdentity::TaskControl(reg)
+                    | ValueIdentity::TaskCompletion(reg, _) => registers.contains(reg),
+                    ValueIdentity::MemoryValue(memory, _) => uses.contains(memory),
+                    ValueIdentity::LoopValue(scope, _) => state.context.view_scope == Some(*scope)
+                        || state.builder.view_model.history.get(scope).is_some_and(|inner|
+                            inner.registers.start >= registers.start && inner.registers.end <= registers.end),
+                    _ => false,
+                })
+                .map(|identity| (identity, bounds::Proof::default().with_identity(identity)))
+                .collect();
+            let mut carried = next.numeric_at_call(&bindings);
+            if let Some(borrow) = next.view_borrow_ref(0) {
+                carried.set_view_borrow(0, borrow.clone());
             }
-        });
-        let width = state.place.ty().components.len();
-        let proof = &mut state.proof;
-        let mut common = proof.project(&[component], width);
-        let entry = common.output_aliases(&[reg], &state.builder.registers, &bounds::OutputBindings::new());
-        *state.path = bounds::Clause::both(state.path, &bounds::Clause::either(&empty.assume(&entry, true), &empty.assume(&alias, false)));
-        common.join_condition(&repeated, 1, Some(empty));
-        let mut common = common.with_identity(ValueIdentity::Register(reg));
-        common.set_view_borrow(0, proof.view_borrow(component));
-        proof.assign(&[component], width, common);
+            carried.addresses = next.addresses;
+            let next = carried;
+            if let Some((common, aliases, reg)) = state.repeated.as_mut() {
+                *aliases = bounds::Clause::either(aliases, &next.output_aliases(&[*reg], &state.builder.registers, &bounds::OutputBindings::new()));
+                common.join(&next, 1, None);
+            } else {
+                let reg = state.builder.reg(scalar);
+                let aliases = next.output_aliases(&[reg], &state.builder.registers, &bounds::OutputBindings::new());
+                state.repeated = Some((next, aliases, reg));
+            }
+            1
+        }
+        NaturalScalarAction::Publish => {
+            if let Some((repeated, alias, reg)) = state.repeated.take() {
+                let empty = state.scalar_empty.get_or_insert_with(|| {
+                    if state.nonempty { return bounds::Condition::constant(false); }
+                    let condition = state.empty.get_or_insert_with(|| empty_loop(state.context));
+                    match condition.truth_in(&state.context.entry.path) {
+                        Some(truth) => bounds::Condition::constant(truth),
+                        None => condition.clone(),
+                    }
+                });
+                let width = state.place.ty().components.len();
+                let proof = &mut state.proof;
+                let mut common = proof.project(&[component], width);
+                let entry = common.output_aliases(&[reg], &state.builder.registers, &bounds::OutputBindings::new());
+                *state.path = bounds::Clause::both(state.path, &bounds::Clause::either(&empty.assume(&entry, true), &empty.assume(&alias, false)));
+                common.join_condition(&repeated, 1, Some(empty));
+                let mut common = common.with_identity(ValueIdentity::Register(reg));
+                common.set_view_borrow(0, proof.view_borrow(component));
+                proof.assign(&[component], width, common);
+            }
+            0
+        }
     }
 }
 
@@ -1476,10 +1413,7 @@ fn reconcile_natural<Scope>(
                 location: residency::Residency::Absent, repeated: None,
             };
             unsafe { natural_loop_dataset(ptr::from_mut(&mut state).cast(), edges, u32::from(written),
-                u32::from(terminal.is_some()), NaturalDatasetHost {
-                    terminal: merge_terminal_dataset, repeated: merge_repeated_dataset,
-                    publish_terminal: publish_terminal_dataset, publish_repeated: publish_repeated_dataset,
-                },
+                u32::from(terminal.is_some()), natural_dataset_action,
             ); }
         } else if let Some((proof, uniform, place)) = binding.proof_storage()
             && let Some((entry, _)) = context.entry.env.get(name).and_then(loop_storage)
@@ -1489,10 +1423,7 @@ fn reconcile_natural<Scope>(
                 builder, context, condition, name, path: &mut exit.path, proof, uniform, place, entry,
                 repeated: None, empty: &mut empty, scalar_empty: &mut scalar_empty, nonempty, scopes: &scopes, scope,
             };
-            unsafe { natural_loop_scalar(ptr::from_mut(&mut state).cast(), components, edges, NaturalScalarHost {
-                header_identity: current_header_identity::<Scope>, header_write: current_header_write::<Scope>,
-                repeated: merge_repeated_scalar::<Scope>, publish: publish_repeated_scalar::<Scope>,
-            }); }
+            unsafe { natural_loop_scalar(ptr::from_mut(&mut state).cast(), components, edges, natural_scalar_action::<Scope>); }
         }
     }
 }
@@ -1504,16 +1435,17 @@ struct LoopPaths {
     exited: *mut Presence,
 }
 
+#[repr(u32)]
+#[allow(dead_code)] // B dispatches loop path set operations.
+enum LoopPathOp { RecordBreak, Clear, Union }
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct LoopPathHost {
     ir: dataflow::Host,
     context: *mut c_void,
-    record_break: unsafe extern "C" fn(*mut c_void, *mut Presence),
-    clear: unsafe extern "C" fn(*mut Presence),
-    union_paths: unsafe extern "C" fn(*mut Presence, *mut Presence, *mut Presence),
-    with_branch: unsafe extern "C" fn(Reg, dataflow::Span, dataflow::Span, LoopPaths, LoopPathHost),
-    with_scope: unsafe extern "C" fn(dataflow::Span, LoopPaths, LoopPathHost),
+    op: unsafe extern "C" fn(*mut c_void, LoopPathOp, *mut Presence, *mut Presence, *mut Presence),
+    enter: unsafe extern "C" fn(u32, Reg, dataflow::Span, dataflow::Span, LoopPaths, LoopPathHost),
 }
 
 unsafe extern "C" {
@@ -1537,41 +1469,43 @@ unsafe fn take_presence(slot: *mut Presence) -> Presence {
     std::mem::replace(unsafe { &mut *slot }, Presence::None)
 }
 
-unsafe extern "C" fn record_break(context: *mut c_void, live: *mut Presence) {
-    let context = unsafe { &mut *context.cast::<ExitConditions<'_>>() };
-    context.guards.push(context.test.clone().and(unsafe { take_presence(live) }));
-}
-
-unsafe extern "C" fn clear_loop_path(slot: *mut Presence) {
-    unsafe { *slot = Presence::None; }
-}
-
-unsafe extern "C" fn union_loop_paths(output: *mut Presence, left: *mut Presence, right: *mut Presence) {
-    let left = unsafe { take_presence(left) };
-    let right = unsafe { take_presence(right) };
-    unsafe { *output = left.or(right); }
-}
-
-unsafe extern "C" fn with_loop_branch(
-    condition: Reg, yes: dataflow::Span, no: dataflow::Span, parent: LoopPaths, host: LoopPathHost,
+unsafe extern "C" fn loop_path_op(
+    context: *mut c_void, op: LoopPathOp, first: *mut Presence, second: *mut Presence, third: *mut Presence,
 ) {
-    let context = unsafe { &*host.context.cast::<ExitConditions<'_>>() };
-    let selected = Presence::input(&context.controls[&condition]);
-    let live = unsafe { take_presence(parent.live) };
-    let mut yes_live = live.clone().and(selected.clone());
-    let mut no_live = live.and(selected.not());
-    let mut yes_exited = Presence::None;
-    let mut no_exited = Presence::None;
-    unsafe { source_loop_branch(yes, no, parent,
-        LoopPaths { live: &mut yes_live, exited: &mut yes_exited },
-        LoopPaths { live: &mut no_live, exited: &mut no_exited },
-        host,
-    ); }
+    match op {
+        LoopPathOp::RecordBreak => {
+            let context = unsafe { &mut *context.cast::<ExitConditions<'_>>() };
+            context.guards.push(context.test.clone().and(unsafe { take_presence(first) }));
+        }
+        LoopPathOp::Clear => unsafe { *first = Presence::None; },
+        LoopPathOp::Union => {
+            let left = unsafe { take_presence(second) };
+            let right = unsafe { take_presence(third) };
+            unsafe { *first = left.or(right); }
+        }
+    }
 }
 
-unsafe extern "C" fn with_loop_scope(code: dataflow::Span, parent: LoopPaths, host: LoopPathHost) {
-    let mut exited = Presence::None;
-    unsafe { source_loop_scope(code, parent, LoopPaths { live: parent.live, exited: &mut exited }, host); }
+unsafe extern "C" fn with_loop_node(
+    is_branch: u32, condition: Reg, yes: dataflow::Span, no: dataflow::Span, parent: LoopPaths, host: LoopPathHost,
+) {
+    if is_branch != 0 {
+        let context = unsafe { &*host.context.cast::<ExitConditions<'_>>() };
+        let selected = Presence::input(&context.controls[&condition]);
+        let live = unsafe { take_presence(parent.live) };
+        let mut yes_live = live.clone().and(selected.clone());
+        let mut no_live = live.and(selected.not());
+        let mut yes_exited = Presence::None;
+        let mut no_exited = Presence::None;
+        unsafe { source_loop_branch(yes, no, parent,
+            LoopPaths { live: &mut yes_live, exited: &mut yes_exited },
+            LoopPaths { live: &mut no_live, exited: &mut no_exited },
+            host,
+        ); }
+    } else {
+        let mut exited = Presence::None;
+        unsafe { source_loop_scope(yes, parent, LoopPaths { live: parent.live, exited: &mut exited }, host); }
+    }
 }
 
 unsafe extern "C" {
@@ -1591,9 +1525,8 @@ fn loop_exit_paths(code: &[Inst], controls: &BTreeMap<Reg, Value>, test: &Presen
     let mut exited = Presence::None;
     let paths = LoopPaths { live: &mut live, exited: &mut exited };
     let host = LoopPathHost {
-        ir: dataflow::HOST, context: std::ptr::from_mut(&mut context).cast(), record_break,
-        clear: clear_loop_path, union_paths: union_loop_paths,
-        with_branch: with_loop_branch, with_scope: with_loop_scope,
+        ir: dataflow::HOST, context: std::ptr::from_mut(&mut context).cast(),
+        op: loop_path_op, enter: with_loop_node,
     };
     unsafe { source_loop_exit_paths(dataflow::Span::slice(code), paths, host); }
     guards
@@ -1612,15 +1545,17 @@ struct InitialLoopBodies {
     second: *mut std::ffi::c_void,
 }
 
+#[repr(u32)]
+#[allow(dead_code)] // B dispatches initial loop stack actions.
+enum InitialLoopStackAction { Push, Pop, RecordBreak }
+
 #[repr(C)]
 struct InitialLoopEditor {
     ir: dataflow::Host,
     context: *mut std::ffi::c_void,
     block: unsafe extern "C" fn(*const std::ffi::c_void) -> dataflow::Span,
     bodies: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> InitialLoopBodies,
-    push: unsafe extern "C" fn(*mut std::ffi::c_void, InitialLoopEdit),
-    pop: unsafe extern "C" fn(*mut std::ffi::c_void) -> InitialLoopEdit,
-    record_break: unsafe extern "C" fn(*mut std::ffi::c_void),
+    stack: unsafe extern "C" fn(*mut std::ffi::c_void, InitialLoopStackAction, InitialLoopEdit) -> InitialLoopEdit,
 }
 
 struct InitialLoopState {
@@ -1671,18 +1606,16 @@ unsafe extern "C" fn initial_loop_bodies(block: *mut std::ffi::c_void, index: us
     }
 }
 
-unsafe extern "C" fn push_initial_loop(context: *mut std::ffi::c_void, edit: InitialLoopEdit) {
-    unsafe { &mut *context.cast::<InitialLoopState>() }.pending.push(edit);
-}
-
-unsafe extern "C" fn pop_initial_loop(context: *mut std::ffi::c_void) -> InitialLoopEdit {
-    unsafe { &mut *context.cast::<InitialLoopState>() }.pending.pop()
-        .unwrap_or(InitialLoopEdit { block: std::ptr::null_mut(), index: 0 })
-}
-
-unsafe extern "C" fn record_initial_break(context: *mut std::ffi::c_void) {
+unsafe extern "C" fn initial_loop_stack(
+    context: *mut std::ffi::c_void, action: InitialLoopStackAction, edit: InitialLoopEdit,
+) -> InitialLoopEdit {
     let state = unsafe { &mut *context.cast::<InitialLoopState>() };
-    state.exits.push(state.breaks.next().unwrap());
+    let empty = InitialLoopEdit { block: std::ptr::null_mut(), index: 0 };
+    match action {
+        InitialLoopStackAction::Push => { state.pending.push(edit); empty }
+        InitialLoopStackAction::Pop => state.pending.pop().unwrap_or(empty),
+        InitialLoopStackAction::RecordBreak => { state.exits.push(state.breaks.next().unwrap()); empty }
+    }
 }
 
 
@@ -1919,21 +1852,15 @@ struct ForInputFacts {collision:u32,range:u32,present:u32,name:u32,kind:u32,acce
 enum ForInputNeed {Collision,RangeBegin,RangeEnd,BeginType,EndType,ApplicationReference,SourceKind,NameBinding,DatasetReference,Zero,Classify,Application,Dataset,Tile,ViewExpression,InvalidAccess,InvalidSource,View,Bounds,Borrowed,Initial,Slot,Initialization,BindApplication,Loop,CompleteWrites,Complete}
 #[repr(C)]
 struct ForInputStep {cursor:ForInputCursor,need:ForInputNeed}
-#[repr(C)]
-struct ForWrittenHost<'a,'w> {context:*mut ForWritten<'a,'w>,storage:unsafe extern "C" fn(*mut ForWritten<'a,'w>,usize)->u32,locals:unsafe extern "C" fn(*mut ForWritten<'a,'w>)->usize,local:unsafe extern "C" fn(*mut ForWritten<'a,'w>,usize)->u32}
 unsafe extern "C" {
  #[link_name="bootstrap.function_body::for_input_step"] fn for_input_step(cursor:ForInputCursor,facts:ForInputFacts)->ForInputStep;
- #[link_name="bootstrap.function_body::for_written"] fn for_written(unknown:u32,count:usize,host:ForWrittenHost<'_,'_>)->u32;
+ #[link_name="bootstrap.function_body::for_written"] fn for_written(unknown:u32,storage_count:usize,local_count:usize,context:*const ForWritten<'_,'_>,check:unsafe extern "C" fn(*const ForWritten<'_,'_>,u32,usize)->u32)->u32;
 }
 struct ForWritten<'a,'w> {builder:&'a Builder<'w>,writes:&'a effects::LoopWrites,data:&'a application::Data,slots:&'a [usize]}
-unsafe extern "C" fn for_written_storage(context:*mut ForWritten<'_,'_>,index:usize)->u32 {
- let v=unsafe {&*context};u32::from(v.writes.storage[index].includes_root(v.builder,v.data.root.regs[0]))
-}
-unsafe extern "C" fn for_written_locals(context:*mut ForWritten<'_,'_>)->usize {
- let v=unsafe {&mut *context};v.slots=match v.data.place.as_ref().map(Place::storage) {Some(Place::Local(_,slots,_))=>slots.as_slice(),_=>&[]};v.slots.len()
-}
-unsafe extern "C" fn for_written_local(context:*mut ForWritten<'_,'_>,index:usize)->u32 {
- let v=unsafe {&*context};u32::from(v.writes.locals.contains(&v.slots[index]))
+unsafe extern "C" fn for_written_check(context:*const ForWritten<'_,'_>,is_local:u32,index:usize)->u32 {
+ let v=unsafe {&*context};
+ if is_local!=0 {u32::from(v.writes.locals.contains(&v.slots[index]))}
+ else {u32::from(v.writes.storage[index].includes_root(v.builder,v.data.root.regs[0]))}
 }
 impl Builder<'_> {
  #[inline(never)]
@@ -1984,8 +1911,9 @@ impl Builder<'_> {
     },
     ForInputNeed::CompleteWrites=>{
      let writes=writes.as_ref().unwrap();unsafe {self.world.call(self.complete_application_writes(|builder,data|{
-      let mut context=ForWritten {builder,writes,data,slots:&[]};
-      (unsafe {for_written(u32::from(writes.unknown_storage),writes.storage.len(),ForWrittenHost {context:&mut context,storage:for_written_storage,locals:for_written_locals,local:for_written_local})})!=0
+      let slots=match data.place.as_ref().map(Place::storage) {Some(Place::Local(_,slots,_))=>slots.as_slice(),_=>&[]};
+      let context=ForWritten {builder,writes,data,slots};
+      (unsafe {for_written(u32::from(writes.unknown_storage),writes.storage.len(),slots.len(),&context,for_written_check)})!=0
      },span)).await}?;
     },
     ForInputNeed::Complete=>return Ok(()),
