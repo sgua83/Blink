@@ -53,6 +53,7 @@ s	s	gpu_plugin	bootstrap/gpu_plugin.b	host_file;plugin_dependencies;plugin_json;
 s	s	artifact_buffer	bootstrap/artifact_buffer.b		
 s	s	module_code_store	codec/module_code_store.b	native_rows;value_wire;unicode_scalar	
 s	s	native_code_store	codec/native_code_store.b	native_rows;value_wire;unicode_scalar	
+s	s	resource_pod_wire	codec/resource_pod_wire.b	value_wire	
 l	l	process_core	blink/windows/process_core.b	unicode_scalar	
 l	s	compiled_task_inputs	bootstrap/compiled_task_inputs.b	native_rows;names;ordered_tree	
 l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree;native_rows	

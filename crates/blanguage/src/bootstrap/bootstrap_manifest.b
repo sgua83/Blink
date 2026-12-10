@@ -27,7 +27,7 @@ JobBytes manifest_field(inout JobBytes input,u8 delimiter) on cpu {
 
 ManifestLine manifest_row(JobBytes line) on cpu {
     JobBytes fields=line;
-    if(fields.length!=0u64&&manifest_byte(fields,fields.length-1u64)==u8(13)){fields.length-=1u64;}
+    while(fields.length!=0u64&&manifest_byte(fields,fields.length-1u64)==u8(13)){fields.length-=1u64;}
     let role_name=manifest_field(fields,u8(9));
     let root_name=manifest_field(fields,u8(9));
     let name=manifest_field(fields,u8(9));

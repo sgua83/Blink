@@ -113,9 +113,10 @@ pub enum Target {
     Gpu,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
 pub enum TextureDimension {
-    D2,
-    D3,
+    D2 = 2,
+    D3 = 3,
 }
 impl TextureDimension {
     pub fn components(self) -> usize {
