@@ -43,25 +43,17 @@ enum LoopIndexBinding:u32 { Missing=0; Value=1; Stored=2; };
 enum LoopIndexWrite:u32 { Unchanged()=0; External()=1; Memory(u32)=2; Position(Source)=3; };
 struct LoopIndexLiteral { Text token; Literal literal; };
 enum LoopIndexSelection:u32 { Missing()=0; Constant(u32)=1; Invalid(LoopIndexLiteral)=2; Bound()=3; Operand()=4; };
-struct LoopIndexHost {
-    address context;
-    cfn<LoopIndexBinding,address,Bytes> bind;
-    cfn<LoopIndexWrite,address,u64> write;
-};
-extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, LoopIndexHost host, u64 count) on cpu
-    requires nonzero(host.bind) requires nonzero(host.write);
+extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, address context,
+    cfn<LoopIndexBinding,address,Bytes> bind, cfn<LoopIndexWrite,address,u64> write, u64 count) on cpu
+    requires nonzero(bind) requires nonzero(write);
 struct WriteProjectionIndex { ExprRef expression; ExprRef index; };
 struct WriteProjectionMember { ExprRef expression; Text field; };
 struct WriteProjectionAddress { ExprRef expression; Slice types; };
 enum WriteProjectionStep:u32 { Member(WriteProjectionMember)=0; Index(WriteProjectionIndex)=1; };
 enum WriteProjectionHead:u32 { Missing()=0; Name(Text)=1; Anchor(ExprRef)=2; Address(WriteProjectionAddress)=3; };
-struct WriteProjectionHost {
-    address context;
-    cfn<bool,address,ExprRef,Optional<Text>> anchor;
-    cfn<void,address,WriteProjectionStep> push;
-};
-extern "C" WriteProjectionHead write_projection_path(Source source, bool address_projection,
-    WriteProjectionHost host) on cpu requires nonzero(host.anchor) requires nonzero(host.push);
+extern "C" WriteProjectionHead write_projection_path(Source source, bool address_projection, address context,
+    cfn<bool,address,ExprRef,Optional<Text>> anchor, cfn<void,address,WriteProjectionStep> push) on cpu
+    requires nonzero(anchor) requires nonzero(push);
 extern "C" Part field_layout(address root,address fields,u64 count,Host host) on cpu
     requires nonzero(host.element);
 extern "C" void components(address root,address selected,u32 offset,address output,Host host) on cpu

@@ -213,16 +213,13 @@ enum LoopIndexSelection {
     Operand,
 }
 
-#[repr(C)]
-struct LoopIndexHost {
-    context: *mut std::ffi::c_void,
-    bind: unsafe extern "C" fn(*mut std::ffi::c_void, ProjectionBytes) -> LoopIndexBinding,
-    write: unsafe extern "C" fn(*const std::ffi::c_void, u64) -> LoopIndexWrite,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.ownership_projection::loop_index"]
-    fn b_loop_index(source: ProjectionSource, preserve_value: u32, host: LoopIndexHost, count: u64) -> LoopIndexSelection;
+    fn b_loop_index(
+        source: ProjectionSource, preserve_value: u32, context: *mut std::ffi::c_void,
+        bind: unsafe extern "C" fn(*mut std::ffi::c_void, ProjectionBytes) -> LoopIndexBinding,
+        write: unsafe extern "C" fn(*const std::ffi::c_void, u64) -> LoopIndexWrite, count: u64,
+    ) -> LoopIndexSelection;
 }
 
 struct LoopIndexQuery<'a, 'w> {
@@ -283,16 +280,13 @@ enum WriteProjectionHead {
     Address(WriteProjectionAddress),
 }
 
-#[repr(C)]
-struct WriteProjectionHost {
-    context: *mut std::ffi::c_void,
-    anchor: unsafe extern "C" fn(*mut std::ffi::c_void, ExprRef, Optional<Text>) -> u32,
-    push: unsafe extern "C" fn(*mut std::ffi::c_void, WriteProjectionStep),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.ownership_projection::write_projection_path"]
-    fn b_write_projection_path(source: ProjectionSource, address_projection: u32, host: WriteProjectionHost) -> WriteProjectionHead;
+    fn b_write_projection_path(
+        source: ProjectionSource, address_projection: u32, context: *mut std::ffi::c_void,
+        anchor: unsafe extern "C" fn(*mut std::ffi::c_void, ExprRef, Optional<Text>) -> u32,
+        push: unsafe extern "C" fn(*mut std::ffi::c_void, WriteProjectionStep),
+    ) -> WriteProjectionHead;
 }
 
 struct WriteProjectionWalk<'a, F> {
@@ -314,12 +308,10 @@ impl<F: FnMut(&Expr, Option<&str>) -> bool> WriteProjectionWalk<'_, F> {
     }
 
     fn path(mut self, address_projection: bool) -> (WriteProjectionHead, Vec<WriteProjectionStep>) {
-        let host = WriteProjectionHost {
-            context: std::ptr::from_mut(&mut self).cast(),
-            anchor: Self::anchor,
-            push: Self::push,
+        let head = unsafe {
+            b_write_projection_path(projection_source(self.source), address_projection.into(),
+                std::ptr::from_mut(&mut self).cast(), Self::anchor, Self::push)
         };
-        let head = unsafe { b_write_projection_path(projection_source(self.source), address_projection.into(), host) };
         (head, self.steps)
     }
 }
@@ -580,12 +572,10 @@ impl Builder<'_> {
 
     fn query_loop_index(&self, index: &Expr, writes: &[Write], preserve_value: bool) -> Result<Option<bounds::Operand>> {
         let mut query = LoopIndexQuery { builder: self, writes, binding: None };
-        let host = LoopIndexHost {
-            context: std::ptr::from_mut(&mut query).cast(),
-            bind: LoopIndexQuery::bind,
-            write: LoopIndexQuery::write,
+        let selected = unsafe {
+            b_loop_index(projection_source(index), preserve_value.into(), std::ptr::from_mut(&mut query).cast(),
+                LoopIndexQuery::bind, LoopIndexQuery::write, writes.len() as u64)
         };
-        let selected = unsafe { b_loop_index(projection_source(index), preserve_value.into(), host, writes.len() as u64) };
         let constant = |value| bounds::Operand::Constant(Scalar::U32, value);
         Ok(match (selected, query.binding) {
             (LoopIndexSelection::Constant(value), _) => Some(constant(Bits::from(value))),

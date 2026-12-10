@@ -46,27 +46,35 @@ extern "C" void insert_loop_slot(inout OrderedTree slots, usize slot) on cpu { i
 extern "C" void drop_loop_storage(inout LoopStorage storage) on cpu { impl_drop_loop_storage(storage); }
 extern "C" void forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
     ApplicationWriteHost host) on cpu requires nonzero(host.next) requires nonzero(host.forget) { impl_forget_application_writes(sources, changed, host); }
-extern "C" void project_loop_storage(inout LoopStorage output, LoopStorageHost host, usize count, u32 constant_index, u32 index) on cpu
-    requires nonzero(host.site) requires nonzero(host.start_parts) requires nonzero(host.next_part) { impl_project_loop_storage(output, host, count, constant_index, index); }
-extern "C" void loop_field_rows(address indices, usize count, LoopRowsOutput output) on cpu
-    requires nonzero(output.append) { impl_loop_field_rows(indices, count, output); }
-extern "C" void loop_array_rows(u32 length, usize width, u32 exact, u32 index, LoopRowsOutput output) on cpu
-    requires nonzero(output.append) { impl_loop_array_rows(length, width, exact, index, output); }
-extern "C" void loop_layout_rows(LoopLayoutInput layout, u32 offset, LoopRowsOutput output) on cpu
-    requires nonzero(layout.part) requires nonzero(output.append) { impl_loop_layout_rows(layout, offset, output); }
-extern "C" u32 loop_layout_covers(LoopLayoutInput layout, u32 offset, LoopRowsInput rows) on cpu
-    requires nonzero(layout.part) requires nonzero(rows.read) { return impl_loop_layout_covers(layout, offset, rows); }
+extern "C" void project_loop_storage(inout LoopStorage output, address locations, usize count,
+    cfn<LoopStorageSite,address,usize> ensures memory(read) site,
+    cfn<u32,address,usize> ensures memory(read) stride,
+    address parts, usize part_count, u32 constant_index, u32 index) on cpu
+    requires nonzero(site) requires nonzero(stride) { impl_project_loop_storage(output, locations, count, site, stride, parts, part_count, constant_index, index); }
+extern "C" void loop_field_rows(address indices, usize count, address context,
+    cfn<void,address,usize,usize> append) on cpu requires nonzero(append) { impl_loop_field_rows(indices, count, context, append); }
+extern "C" void loop_array_rows(u32 length, usize width, u32 exact, u32 index, address context,
+    cfn<void,address,usize,usize> append) on cpu requires nonzero(append) { impl_loop_array_rows(length, width, exact, index, context, append); }
+extern "C" void loop_layout_rows(address source, address target, usize count, u32 offset, address context,
+    cfn<void,address,usize,usize> append) on cpu requires nonzero(append) { impl_loop_layout_rows(source, target, count, offset, context, append); }
+extern "C" u32 loop_layout_covers(address source, address target, usize count, u32 offset,
+    address rows, usize row_count, cfn<LoopRowInput,address,usize> read) on cpu requires nonzero(read) { return impl_loop_layout_covers(source, target, count, offset, rows, row_count, read); }
 extern "C" LoopProjectionRequest advance_loop_projection(inout LoopProjectionCursor cursor,
-    inout LoopStorage storage, usize count, LoopProjectionHost host) on cpu
-    requires nonzero(host.write) requires nonzero(host.contents) { return impl_advance_loop_projection(cursor, storage, count, host); }
+    inout LoopStorage storage, usize count, address context,
+    cfn<LoopWriteInfo,address,usize> write,
+    cfn<LoopContentsInfo,address,usize> ensures memory(read) contents) on cpu
+    requires nonzero(write) requires nonzero(contents) { return impl_advance_loop_projection(cursor, storage, count, context, write, contents); }
 extern "C" LoopMemoryRequest advance_loop_memory(inout LoopMemoryCursor cursor, inout LoopProjectionCursor projection,
-    inout OrderedTree locals, usize origins, LoopMemoryHost host, u32 resolved, u32 located) on cpu
-    requires nonzero(host.origin) requires nonzero(host.resource) requires nonzero(host.owner) { return impl_advance_loop_memory(cursor, projection, locals, origins, host, resolved, located); }
+    inout OrderedTree locals, usize origins, address context,
+    cfn<LoopMemoryOrigin,address,usize> ensures memory(read) origin,
+    cfn<address,address,u32> resource, cfn<LoopMemoryOwner,address> owner,
+    u32 resolved, u32 located) on cpu
+    requires nonzero(origin) requires nonzero(resource) requires nonzero(owner) { return impl_advance_loop_memory(cursor, projection, locals, origins, context, origin, resource, owner, resolved, located); }
 extern "C" void record_loop_resource(inout LoopProjectionCursor cursor, u32 located) on cpu { impl_record_loop_resource(cursor, located); }
 extern "C" void record_loop_position(inout LoopProjectionCursor cursor, LoopPosition position,
     u32 written, u32 has_binding, u32 direct) on cpu { impl_record_loop_position(cursor, position, written, has_binding, direct); }
 extern "C" LoopElementRequest advance_loop_elements(inout LoopElementCursor cursor, usize count,
-    LoopElementInput input) on cpu requires nonzero(input.write) { return impl_advance_loop_elements(cursor, count, input); }
+    address context, cfn<LoopElementInfo,address,usize> write) on cpu requires nonzero(write) { return impl_advance_loop_elements(cursor, count, context, write); }
 extern "C" WriteIndexRange write_index_range(u32 constant, u32 index) on cpu { return impl_write_index_range(constant, index); }
 extern "C" AddressElementStep advance_address_element(AddressElementHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.possible) { return impl_advance_address_element(host); }
@@ -74,23 +82,23 @@ extern "C" void select_write_components(usize count, address words, usize word_c
     WriteComponentHost host) on cpu
     requires nonzero(host.word) requires nonzero(host.written) requires nonzero(host.emit) { impl_select_write_components(count, words, word_count, memory, host); }
 extern "C" LoopRebind select_loop_rebind(LoopResourceBorrow borrowed, bootstrap.c_function::Text name,
-    usize count, LoopRebindInput input) on cpu requires nonzero(input.target) { return impl_select_loop_rebind(borrowed, name, count, input); }
+    usize count, address context, cfn<bootstrap.c_function::Text,address,usize> ensures memory(read) read_target) on cpu
+    requires nonzero(read_target) { return impl_select_loop_rebind(borrowed, name, count, context, read_target); }
 extern "C" LoopComponentRequest advance_loop_components(inout LoopComponentCursor cursor,
-    read LoopComponentOwner owner, usize count, LoopComponentInput writes, u32 same_element) on cpu
-    requires nonzero(writes.kind) { return impl_advance_loop_components(cursor, owner, count, writes, same_element); }
+    read LoopComponentOwner owner, usize count, address context,
+    cfn<LoopWriteKind,address,usize> kind, u32 same_element) on cpu requires nonzero(kind) { return impl_advance_loop_components(cursor, owner, count, context, kind, same_element); }
 extern "C" void bind_element_origins(address registers, usize width, address writes, usize count,
     ElementOriginHost host) on cpu
     requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) requires nonzero(host.discard) { impl_bind_element_origins(registers, width, writes, count, host); }
-extern "C" void apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry,
-    usize count, LoopProofHost host) on cpu
-    requires nonzero(host.deferred) requires nonzero(host.external) requires nonzero(host.forget) { impl_apply_loop_proof(raw, deferred, scoped, entry, count, host); }
-extern "C" void loop_deferred_components(LoopProofWords layout, LoopProofMetadata metadata, LoopProofOutput output) on cpu
-    requires nonzero(layout.word) requires nonzero(metadata.range) requires nonzero(output.apply) { impl_loop_deferred_components(layout, metadata, output); }
-extern "C" void loop_external_components(address selected, usize count, LoopProofWords layout,
-    LoopProofFields fields, LoopProofOutput output) on cpu
-    requires nonzero(layout.word) requires nonzero(fields.field) requires nonzero(output.apply) { impl_loop_external_components(selected, count, layout, fields, output); }
+extern "C" void apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry, usize count, address context,
+    cfn<void,address> on_deferred, cfn<void,address> on_external, cfn<void,address,u32> on_forget) on cpu
+    requires nonzero(on_deferred) requires nonzero(on_external) requires nonzero(on_forget) { impl_apply_loop_proof(raw, deferred, scoped, entry, count, context, on_deferred, on_external, on_forget); }
+extern "C" void loop_deferred_components(address words, usize word_count, address ranges, usize range_count,
+    address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) { impl_loop_deferred_components(words, word_count, ranges, range_count, context, apply); }
+extern "C" void loop_external_components(address selected, usize count, address words,
+    address fields, usize field_count, address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) { impl_loop_external_components(selected, count, words, fields, field_count, context, apply); }
 extern "C" void loop_local_inputs(address selected, usize count, address slots, read OrderedTree locals,
-    LoopProofOutput output) on cpu requires nonzero(output.apply) { impl_loop_local_inputs(selected, count, slots, locals, output); }
+    address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) { impl_loop_local_inputs(selected, count, slots, locals, context, apply); }
 extern "C" bool numeric_contains_expression(SignatureNode root, SignatureNode selected) on cpu { return impl_numeric_contains_expression(root, selected); }
 extern "C" bool numeric_contains_statement(SignatureNode root, SignatureNode selected) on cpu { return impl_numeric_contains_statement(root, selected); }
 extern "C" bool numeric_loop_control(StorageView storage, Slice body, u32 seek) on cpu { return impl_numeric_loop_control(storage, body, seek); }

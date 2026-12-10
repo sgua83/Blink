@@ -40,8 +40,9 @@ bool same(Bytes left,Bytes right) on cpu {
     while(i<left.count){if(byte(left,i)!=byte(right,i)){return false;}i+=1u64;}
     return true;
 }
-extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, LoopIndexHost host, u64 count) on cpu
-    requires nonzero(host.bind) requires nonzero(host.write) {
+extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, address context,
+    cfn<LoopIndexBinding,address,Bytes> bind, cfn<LoopIndexWrite,address,u64> write, u64 count) on cpu
+    requires nonzero(bind) requires nonzero(write) {
     match (expression(source, source.expression).kind) {
         ExprKind::StaticU32(value) { return LoopIndexSelection::Constant(value); }
         ExprKind::Number(value) {
@@ -55,12 +56,12 @@ extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, Loo
         }
         ExprKind::Name(value) {
             Bytes name = text(source, value);
-            LoopIndexBinding binding = host.bind(host.context, name);
+            LoopIndexBinding binding = bind(context, name);
             if (binding == LoopIndexBinding::Missing) { return LoopIndexSelection::Missing(); }
             if (preserve_value && binding == LoopIndexBinding::Value) { return LoopIndexSelection::Operand(); }
             u64 i = 0u64;
             while (i < count) {
-                match (host.write(host.context, i)) {
+                match (write(context, i)) {
                     LoopIndexWrite::Unchanged() {}
                     LoopIndexWrite::External() { return LoopIndexSelection::Missing(); }
                     LoopIndexWrite::Memory(changed) {
@@ -95,15 +96,16 @@ extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, Loo
     return LoopIndexSelection::Missing();
 }
 
-extern "C" WriteProjectionHead write_projection_path(Source source, bool address_projection,
-    WriteProjectionHost host) on cpu requires nonzero(host.anchor) requires nonzero(host.push) {
+extern "C" WriteProjectionHead write_projection_path(Source source, bool address_projection, address context,
+    cfn<bool,address,ExprRef,Optional<Text>> anchor, cfn<void,address,WriteProjectionStep> push) on cpu
+    requires nonzero(anchor) requires nonzero(push) {
     ExprRef current = source.expression;
     ExprNode node = expression(source, current);
     while (true) {
         match (node.kind) {
             ExprKind::Name(name) { return WriteProjectionHead::Name(name); }
             ExprKind::Member(value) {
-                host.push(host.context, WriteProjectionStep::Member(WriteProjectionMember(current, value.field)));
+                push(context, WriteProjectionStep::Member(WriteProjectionMember(current, value.field)));
                 current = value.base;
                 node = expression(source, current);
             }
@@ -128,10 +130,10 @@ extern "C" WriteProjectionHead write_projection_path(Source source, bool address
                     ExprKind::StaticU32(unused) {}
                     ExprKind::Number(unused) {}
                 }
-                if (host.anchor(host.context, value.base, name)) {
+                if (anchor(context, value.base, name)) {
                     return WriteProjectionHead::Anchor(value.index);
                 }
-                host.push(host.context, WriteProjectionStep::Index(WriteProjectionIndex(current, value.index)));
+                push(context, WriteProjectionStep::Index(WriteProjectionIndex(current, value.index)));
                 current = value.base;
                 node = base;
             }

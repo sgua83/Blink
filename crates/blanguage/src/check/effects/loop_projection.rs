@@ -23,58 +23,20 @@ struct LoopBytes { begin: u64, end: u64 }
 struct LoopStorageSite { root: Reg, descendants: u32, declared: u32 }
 
 #[repr(C)]
-struct LoopStoragePart { present: u32, word: u32, width: u32 }
+struct LoopStoragePart { word: u32, width: u32 }
 
-#[repr(C)]
-struct LoopStorageHost {
-    context: *mut std::ffi::c_void,
-    site: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> LoopStorageSite,
-    start_parts: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> u32,
-    next_part: unsafe extern "C" fn(*mut std::ffi::c_void) -> LoopStoragePart,
+unsafe extern "C" fn loop_storage_site(locations: *const (StorageWrite, Ty, application::DataLayout), index: usize) -> LoopStorageSite {
+    let (location, _, layout) = unsafe { &*locations.add(index) };
+    LoopStorageSite {
+        root: location.root,
+        descendants: (location.kind == StorageWriteKind::Descendants).into(),
+        declared: matches!(layout, application::DataLayout::Declared).into(),
+    }
 }
 
-struct LoopStorageProjection<'a, I> {
-    locations: &'a [(StorageWrite, Ty, application::DataLayout)],
-    parts: I,
-    current: Option<I>,
-}
-
-impl<I: Iterator<Item = (Scalar, u32)> + Clone> LoopStorageProjection<'_, I> {
-    unsafe extern "C" fn site(context: *mut std::ffi::c_void, index: usize) -> LoopStorageSite {
-        let projection = unsafe { &*context.cast::<Self>() };
-        let (location, _, layout) = &projection.locations[index];
-        LoopStorageSite {
-            root: location.root,
-            descendants: (location.kind == StorageWriteKind::Descendants).into(),
-            declared: matches!(layout, application::DataLayout::Declared).into(),
-        }
-    }
-
-    unsafe extern "C" fn start_parts(context: *mut std::ffi::c_void, index: usize) -> u32 {
-        let projection = unsafe { &mut *context.cast::<Self>() };
-        let (_, ty, _) = &projection.locations[index];
-        projection.current = Some(projection.parts.clone());
-        ir::align_up(ty.size, ty.align)
-    }
-
-    unsafe extern "C" fn next_part(context: *mut std::ffi::c_void) -> LoopStoragePart {
-        let projection = unsafe { &mut *context.cast::<Self>() };
-        match projection.current.as_mut().and_then(Iterator::next) {
-            Some((scalar, word)) => LoopStoragePart { present: 1, word, width: scalar.size() },
-            None => LoopStoragePart { present: 0, word: 0, width: 0 },
-        }
-    }
-
-    fn project(&mut self, output: &mut LoopStorage, constant: bool, index: u32) {
-        let count = self.locations.len();
-        let host = LoopStorageHost {
-            context: (self as *mut Self).cast(),
-            site: Self::site,
-            start_parts: Self::start_parts,
-            next_part: Self::next_part,
-        };
-        unsafe { project_loop_storage(output, host, count, constant.into(), index) };
-    }
+unsafe extern "C" fn loop_storage_stride(locations: *const (StorageWrite, Ty, application::DataLayout), index: usize) -> u32 {
+    let (_, ty, _) = unsafe { &*locations.add(index) };
+    ir::align_up(ty.size, ty.align)
 }
 
 #[repr(u32)]
@@ -110,13 +72,6 @@ struct LoopWriteInfo { kind: LoopWriteKind, address_write: u32, iterator: u32 }
 #[repr(C)]
 struct LoopContentsInfo { root: Reg, found: u32, owns_resources: u32 }
 
-#[repr(C)]
-struct LoopProjectionHost {
-    context: *mut std::ffi::c_void,
-    write: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> LoopWriteInfo,
-    contents: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopContentsInfo,
-}
-
 struct LoopProjectionInput<'a, 'w> {
     builder: &'a Builder<'w>,
     writes: &'a [Write],
@@ -148,12 +103,7 @@ impl LoopProjectionInput<'_, '_> {
 
     fn advance(&mut self, cursor: &mut LoopProjectionCursor, storage: &mut LoopStorage) -> LoopProjectionRequest {
         let count = self.writes.len();
-        let host = LoopProjectionHost {
-            context: (self as *mut Self).cast(),
-            write: Self::write,
-            contents: Self::contents,
-        };
-        unsafe { advance_loop_projection(cursor, storage, count, host) }
+        unsafe { advance_loop_projection(cursor, storage, count, (self as *mut Self).cast(), Self::write, Self::contents) }
     }
 }
 
@@ -175,14 +125,6 @@ struct LoopMemoryOwner {
 
 #[repr(C)]
 struct LoopMemoryRequest { origin: *const address::Origin, resource: *const application::Data }
-
-#[repr(C)]
-struct LoopMemoryHost {
-    context: *mut std::ffi::c_void,
-    origin: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopMemoryOrigin,
-    resource: unsafe extern "C" fn(*mut std::ffi::c_void, u32) -> *const application::Data,
-    owner: unsafe extern "C" fn(*mut std::ffi::c_void) -> LoopMemoryOwner,
-}
 
 struct LoopMemoryInputs<'a, 'w, R, O> {
     builder: &'a Builder<'w>,
@@ -237,13 +179,10 @@ where
         locals: &mut LoopSlots, resolved: bool, located: bool,
     ) -> LoopMemoryRequest {
         let count = self.origins.len();
-        let host = LoopMemoryHost {
-            context: (self as *mut Self).cast(),
-            origin: Self::origin,
-            resource: Self::resource,
-            owner: Self::owner,
-        };
-        unsafe { advance_loop_memory(cursor, projection, locals, count, host, resolved.into(), located.into()) }
+        unsafe {
+            advance_loop_memory(cursor, projection, locals, count, (self as *mut Self).cast(),
+                Self::origin, Self::resource, Self::owner, resolved.into(), located.into())
+        }
     }
 }
 
@@ -273,12 +212,6 @@ struct LoopElementRequest {
     memory: *const address::MemoryEffect,
 }
 
-#[repr(C)]
-struct LoopElementInput {
-    context: *const std::ffi::c_void,
-    write: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopElementInfo,
-}
-
 impl LoopElementCursor {
     fn advance<'a>(&mut self, writes: &'a [Write]) -> (usize, LoopElementWrite, Option<&'a address::MemoryEffect>) {
         unsafe extern "C" fn write(context: *const std::ffi::c_void, index: usize) -> LoopElementInfo {
@@ -292,8 +225,7 @@ impl LoopElementCursor {
             }
         }
 
-        let input = LoopElementInput { context: std::ptr::from_ref(&writes).cast(), write };
-        let request = unsafe { advance_loop_elements(self, writes.len(), input) };
+        let request = unsafe { advance_loop_elements(self, writes.len(), std::ptr::from_ref(&writes).cast(), write) };
         (request.index, request.action, unsafe { request.memory.as_ref() })
     }
 }
@@ -317,27 +249,18 @@ impl From<&str> for LoopName {
     }
 }
 
-#[repr(C)]
-struct LoopRebindInput {
-    context: *const std::ffi::c_void,
-    target: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopName,
-}
-
-impl LoopRebindInput {
-    fn select(writes: &[Write], name: &str, borrowed: LoopResourceBorrow) -> LoopRebind {
-        unsafe extern "C" fn target(context: *const std::ffi::c_void, index: usize) -> LoopName {
-            let writes = unsafe { &*context.cast::<&[Write]>() };
-            if let Write::Position { contents: false, place, .. } = &writes[index]
-                && let ExprKind::Name(name) = place.kind()
-            {
-                return name.into();
-            }
-            LoopName { bytes: std::ptr::null(), length: 0 }
+fn select_rebind(writes: &[Write], name: &str, borrowed: LoopResourceBorrow) -> LoopRebind {
+    unsafe extern "C" fn target(context: *const std::ffi::c_void, index: usize) -> LoopName {
+        let writes = unsafe { &*context.cast::<&[Write]>() };
+        if let Write::Position { contents: false, place, .. } = &writes[index]
+            && let ExprKind::Name(name) = place.kind()
+        {
+            return name.into();
         }
-
-        let input = LoopRebindInput { context: std::ptr::from_ref(&writes).cast(), target };
-        unsafe { select_loop_rebind(borrowed, name.into(), writes.len(), input) }
+        LoopName { bytes: std::ptr::null(), length: 0 }
     }
+
+    unsafe { select_loop_rebind(borrowed, name.into(), writes.len(), std::ptr::from_ref(&writes).cast(), target) }
 }
 
 #[repr(u32)]
@@ -363,12 +286,6 @@ struct LoopComponentOwner {
 #[repr(C)]
 struct LoopComponentRequest { index: usize, action: LoopComponentWrite }
 
-#[repr(C)]
-struct LoopComponentInput {
-    context: *const std::ffi::c_void,
-    kind: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopWriteKind,
-}
-
 unsafe extern "C" fn loop_component_kind(context: *const std::ffi::c_void, index: usize) -> LoopWriteKind {
     let writes = unsafe { &*context.cast::<&[Write]>() };
     writes[index].loop_kind()
@@ -387,79 +304,15 @@ fn record_components(
 }
 
 #[repr(C)]
-struct LoopProofHost {
-    context: *mut std::ffi::c_void,
-    deferred: unsafe extern "C" fn(*mut std::ffi::c_void),
-    external: unsafe extern "C" fn(*mut std::ffi::c_void),
-    forget: unsafe extern "C" fn(*mut std::ffi::c_void, u32),
-}
-
-#[repr(C)]
-struct LoopProofWords {
-    context: *const Ty,
-    count: usize,
-    word: unsafe extern "C" fn(*const Ty, usize) -> u32,
-}
-
-impl LoopProofWords {
-    fn new(ty: &Ty) -> Self {
-        unsafe extern "C" fn word(ty: *const Ty, component: usize) -> u32 {
-            let ty = unsafe { &*ty };
-            ty.components[component].1
-        }
-        Self { context: ty, count: ty.components.len(), word }
-    }
-}
-
-#[repr(C)]
-struct LoopProofMetadata {
-    context: *const std::ffi::c_void,
-    count: usize,
-    range: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopBytes,
-}
-
-impl LoopProofMetadata {
-    fn new(ranges: &&[std::ops::Range<u32>]) -> Self {
-        unsafe extern "C" fn range(context: *const std::ffi::c_void, index: usize) -> LoopBytes {
-            let ranges = unsafe { &*context.cast::<&[std::ops::Range<u32>]>() };
-            LoopBytes { begin: ranges[index].start.into(), end: ranges[index].end.into() }
-        }
-        Self { context: std::ptr::from_ref(ranges).cast(), count: ranges.len(), range }
-    }
-}
-
-#[repr(C)]
 struct LoopProofField { word: u32, present: u32 }
 
-#[repr(C)]
-struct LoopProofFields {
-    context: *const std::ffi::c_void,
-    count: usize,
-    field: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopProofField,
-}
-
-impl LoopProofFields {
-    fn new(fields: &&[(u32, &Ty)]) -> Self {
-        unsafe extern "C" fn field(context: *const std::ffi::c_void, index: usize) -> LoopProofField {
-            let fields = unsafe { &*context.cast::<&[(u32, &Ty)]>() };
-            let (word, field) = fields[index];
-            LoopProofField { word, present: field.is_address().into() }
-        }
-        Self { context: std::ptr::from_ref(fields).cast(), count: fields.len(), field }
-    }
-}
-
-#[repr(C)]
-struct LoopProofOutput {
-    context: *mut std::ffi::c_void,
-    apply: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-}
-
-fn project_loop_proof<F: FnMut(usize)>(mut apply: F, project: impl FnOnce(LoopProofOutput)) {
+fn project_loop_proof<F: FnMut(usize)>(
+    mut apply: F, project: impl FnOnce(*mut std::ffi::c_void, unsafe extern "C" fn(*mut std::ffi::c_void, usize)),
+) {
     unsafe extern "C" fn write<F: FnMut(usize)>(context: *mut std::ffi::c_void, component: usize) {
         unsafe { (&mut *context.cast::<F>())(component) };
     }
-    project(LoopProofOutput { context: std::ptr::from_mut(&mut apply).cast(), apply: write::<F> });
+    project(std::ptr::from_mut(&mut apply).cast(), write::<F>);
 }
 
 struct LoopProofApply<'a> {
@@ -483,15 +336,17 @@ impl LoopProofApply<'_> {
                 .and_then(returns::Returned::view_value_mut) else { return; };
             let metadata = address::resource_metadata(&value.ty, view::resource_paths(&value.ty).into_iter()
                 .filter(|fields| application::model_data(data.elements.known(), fields).is_some()).collect());
-            let ranges = metadata.as_slice();
+            let words: Vec<u32> = value.ty.components.iter().map(|&(_, word)| word).collect();
+            let ranges: Vec<LoopBytes> = metadata.iter()
+                .map(|r| LoopBytes { begin: r.start.into(), end: r.end.into() }).collect();
             project_loop_proof(|component| {
                 let scalar = value.ty.components[component].0;
                 target.proof.forget_value(&[component], target.ty.components.len());
                 let id = flow::LoopContext::write_value_input(host.inputs, host.scope, host.name,
                     Some(path.to_vec()), component, scalar);
                 target.proof = std::mem::take(&mut target.proof).with_component_identity(component, id);
-            }, |output| unsafe {
-                loop_deferred_components(LoopProofWords::new(&value.ty), LoopProofMetadata::new(&ranges), output);
+            }, |context, apply| unsafe {
+                loop_deferred_components(words.as_ptr(), words.len(), ranges.as_ptr(), ranges.len(), context, apply);
             });
             target.constant = None;
             target.uniform = false;
@@ -502,11 +357,12 @@ impl LoopProofApply<'_> {
         let host = unsafe { &mut *context.cast::<Self>() };
         let Some((proof, _, storage)) = host.binding.proof_storage() else { return; };
         let ty = storage.ty();
-        let fields = ty.borrow_fields();
-        let fields = fields.as_slice();
-        project_loop_proof(|component| proof.mark_external_borrow(component), |output| unsafe {
-            loop_external_components(host.parts.as_ptr(), host.parts.len(), LoopProofWords::new(ty),
-                LoopProofFields::new(&fields), output);
+        let words: Vec<u32> = ty.components.iter().map(|&(_, word)| word).collect();
+        let fields: Vec<LoopProofField> = ty.borrow_fields().into_iter()
+            .map(|(word, field)| LoopProofField { word, present: field.is_address().into() }).collect();
+        project_loop_proof(|component| proof.mark_external_borrow(component), |context, apply| unsafe {
+            loop_external_components(host.parts.as_ptr(), host.parts.len(), words.as_ptr(),
+                fields.as_ptr(), fields.len(), context, apply);
         });
     }
 
@@ -523,8 +379,8 @@ impl LoopProofApply<'_> {
                         let id = flow::LoopContext::write_value_input(host.inputs, host.scope, host.name,
                             None, component, scalar);
                         owner.proof = std::mem::take(&mut owner.proof).with_component_identity(component, id);
-                    }, |output| unsafe {
-                        loop_local_inputs(host.parts.as_ptr(), host.parts.len(), slots.as_ptr(), host.locals, output);
+                    }, |context, apply| unsafe {
+                        loop_local_inputs(host.parts.as_ptr(), host.parts.len(), slots.as_ptr(), host.locals, context, apply);
                     });
                 }
             }
@@ -536,44 +392,66 @@ impl LoopProofApply<'_> {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::advance_loop_projection"]
-    fn advance_loop_projection(cursor: &mut LoopProjectionCursor, storage: &mut LoopStorage,
-        count: usize, host: LoopProjectionHost) -> LoopProjectionRequest;
+    fn advance_loop_projection(cursor: &mut LoopProjectionCursor, storage: &mut LoopStorage, count: usize,
+        context: *mut std::ffi::c_void,
+        write: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> LoopWriteInfo,
+        contents: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopContentsInfo) -> LoopProjectionRequest;
     #[link_name = "bootstrap.source_writes::project_loop_storage"]
-    fn project_loop_storage(output: &mut LoopStorage, host: LoopStorageHost, count: usize, constant_index: u32, index: u32);
+    fn project_loop_storage(output: &mut LoopStorage, locations: *const (StorageWrite, Ty, application::DataLayout), count: usize,
+        site: unsafe extern "C" fn(*const (StorageWrite, Ty, application::DataLayout), usize) -> LoopStorageSite,
+        stride: unsafe extern "C" fn(*const (StorageWrite, Ty, application::DataLayout), usize) -> u32,
+        parts: *const LoopStoragePart, part_count: usize, constant_index: u32, index: u32);
     #[link_name = "bootstrap.source_writes::loop_field_rows"]
-    fn loop_field_rows(indices: *const usize, count: usize, output: LoopRowsOutput);
+    fn loop_field_rows(indices: *const usize, count: usize, context: *mut std::ffi::c_void,
+        append: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize));
     #[link_name = "bootstrap.source_writes::loop_array_rows"]
-    fn loop_array_rows(length: u32, width: usize, exact: u32, index: u32, output: LoopRowsOutput);
+    fn loop_array_rows(length: u32, width: usize, exact: u32, index: u32, context: *mut std::ffi::c_void,
+        append: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize));
     #[link_name = "bootstrap.source_writes::loop_layout_rows"]
-    fn loop_layout_rows(layout: LoopLayoutInput, offset: u32, output: LoopRowsOutput);
+    fn loop_layout_rows(source: *const LoopLayoutPart, target: *const LoopLayoutPart, count: usize, offset: u32,
+        context: *mut std::ffi::c_void, append: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize));
     #[link_name = "bootstrap.source_writes::loop_layout_covers"]
-    fn loop_layout_covers(layout: LoopLayoutInput, offset: u32, rows: LoopRowsInput) -> u32;
+    fn loop_layout_covers(source: *const LoopLayoutPart, target: *const LoopLayoutPart, count: usize, offset: u32,
+        rows: *const std::ffi::c_void, row_count: usize,
+        read: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopRowInput) -> u32;
     #[link_name = "bootstrap.source_writes::advance_loop_memory"]
     fn advance_loop_memory(cursor: &mut LoopMemoryCursor, projection: &mut LoopProjectionCursor,
-        locals: &mut LoopSlots, origins: usize, host: LoopMemoryHost, resolved: u32, located: u32) -> LoopMemoryRequest;
+        locals: &mut LoopSlots, origins: usize, context: *mut std::ffi::c_void,
+        origin: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopMemoryOrigin,
+        resource: unsafe extern "C" fn(*mut std::ffi::c_void, u32) -> *const application::Data,
+        owner: unsafe extern "C" fn(*mut std::ffi::c_void) -> LoopMemoryOwner,
+        resolved: u32, located: u32) -> LoopMemoryRequest;
     #[link_name = "bootstrap.source_writes::record_loop_resource"]
     fn record_loop_resource(cursor: &mut LoopProjectionCursor, located: u32);
     #[link_name = "bootstrap.source_writes::record_loop_position"]
     fn record_loop_position(cursor: &mut LoopProjectionCursor, position: LoopPosition, written: u32, has_binding: u32, direct: u32);
     #[link_name = "bootstrap.source_writes::advance_loop_elements"]
-    fn advance_loop_elements(cursor: &mut LoopElementCursor, count: usize, input: LoopElementInput) -> LoopElementRequest;
+    fn advance_loop_elements(cursor: &mut LoopElementCursor, count: usize, context: *const std::ffi::c_void,
+        write: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopElementInfo) -> LoopElementRequest;
     #[link_name = "bootstrap.source_writes::write_index_range"]
     fn write_index_range(constant: u32, index: u32) -> address::WriteIndexRange;
     #[link_name = "bootstrap.source_writes::select_loop_rebind"]
-    fn select_loop_rebind(borrowed: LoopResourceBorrow, name: LoopName, count: usize, input: LoopRebindInput) -> LoopRebind;
+    fn select_loop_rebind(borrowed: LoopResourceBorrow, name: LoopName, count: usize, context: *const std::ffi::c_void,
+        target: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopName) -> LoopRebind;
     #[link_name = "bootstrap.source_writes::advance_loop_components"]
-    fn advance_loop_components(cursor: &mut LoopComponentCursor, owner: &LoopComponentOwner,
-        count: usize, writes: LoopComponentInput, same_element: u32) -> LoopComponentRequest;
+    fn advance_loop_components(cursor: &mut LoopComponentCursor, owner: &LoopComponentOwner, count: usize,
+        context: *const std::ffi::c_void, kind: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopWriteKind,
+        same_element: u32) -> LoopComponentRequest;
     #[link_name = "bootstrap.source_writes::apply_loop_proof"]
-    fn apply_loop_proof(raw: u32, deferred: u32, scoped: u32, entry: u32, count: usize, host: LoopProofHost);
+    fn apply_loop_proof(raw: u32, deferred: u32, scoped: u32, entry: u32, count: usize, context: *mut std::ffi::c_void,
+        on_deferred: unsafe extern "C" fn(*mut std::ffi::c_void),
+        on_external: unsafe extern "C" fn(*mut std::ffi::c_void),
+        on_forget: unsafe extern "C" fn(*mut std::ffi::c_void, u32));
     #[link_name = "bootstrap.source_writes::loop_deferred_components"]
-    fn loop_deferred_components(layout: LoopProofWords, metadata: LoopProofMetadata, output: LoopProofOutput);
+    fn loop_deferred_components(words: *const u32, word_count: usize, ranges: *const LoopBytes, range_count: usize,
+        context: *mut std::ffi::c_void, apply: unsafe extern "C" fn(*mut std::ffi::c_void, usize));
     #[link_name = "bootstrap.source_writes::loop_external_components"]
-    fn loop_external_components(selected: *const usize, count: usize, layout: LoopProofWords,
-        fields: LoopProofFields, output: LoopProofOutput);
+    fn loop_external_components(selected: *const usize, count: usize, words: *const u32,
+        fields: *const LoopProofField, field_count: usize,
+        context: *mut std::ffi::c_void, apply: unsafe extern "C" fn(*mut std::ffi::c_void, usize));
     #[link_name = "bootstrap.source_writes::loop_local_inputs"]
     fn loop_local_inputs(selected: *const usize, count: usize, slots: *const usize, locals: &LoopSlots,
-        output: LoopProofOutput);
+        context: *mut std::ffi::c_void, apply: unsafe extern "C" fn(*mut std::ffi::c_void, usize));
 }
 
 impl Builder<'_> {
@@ -583,7 +461,7 @@ impl Builder<'_> {
         input: &application::Data,
         resource: &view::Borrow,
         index: Option<bounds::Operand>,
-        parts: impl Iterator<Item = (Scalar, u32)> + Clone,
+        parts: impl Iterator<Item = (Scalar, u32)>,
     ) -> Result<bool> {
         let Some(locations) = (unsafe { self.world.call(self.application_resource_storage(input, resource)).await })? else {
             return Ok(false);
@@ -592,11 +470,11 @@ impl Builder<'_> {
             Some(bounds::Operand::Constant(Scalar::U32, value)) => (true, value as u32),
             _ => (false, 0),
         };
-        LoopStorageProjection {
-            locations: &locations,
-            parts,
-            current: None,
-        }.project(&mut effect.storage, constant, index);
+        let parts: Vec<LoopStoragePart> = parts.map(|(scalar, word)| LoopStoragePart { word, width: scalar.size() }).collect();
+        unsafe {
+            project_loop_storage(&mut effect.storage, locations.as_ptr(), locations.len(),
+                loop_storage_site, loop_storage_stride, parts.as_ptr(), parts.len(), constant.into(), index);
+        }
         Ok(true)
     }
 
@@ -766,14 +644,14 @@ impl Builder<'_> {
             } else {
                 LoopResourceBorrow::Free
             };
-            let mut action = LoopRebindInput::select(writes, name, borrowed);
+            let mut action = select_rebind(writes, name, borrowed);
             if let (LoopRebind::Borrow, Some(identity)) = (&action, identity) {
                 let borrowed = if unsafe { self.world.call(self.application_borrowed(identity)).await }? {
                     LoopResourceBorrow::Held
                 } else {
                     LoopResourceBorrow::Free
                 };
-                action = LoopRebindInput::select(writes, name, borrowed);
+                action = select_rebind(writes, name, borrowed);
             }
             if let LoopRebind::Forget = action {
                 resources.push(name.clone());
@@ -814,10 +692,8 @@ impl Builder<'_> {
             let mut same_element = 0;
             loop {
                 let request = unsafe {
-                    advance_loop_components(&mut scan, &input, writes.len(), LoopComponentInput {
-                        context: std::ptr::from_ref(&writes).cast(),
-                        kind: loop_component_kind,
-                    }, same_element)
+                    advance_loop_components(&mut scan, &input, writes.len(), std::ptr::from_ref(&writes).cast(),
+                        loop_component_kind, same_element)
                 };
                 match request.action {
                     LoopComponentWrite::Done => break,
@@ -882,13 +758,11 @@ impl Builder<'_> {
                 name, binding, entry, scope, inputs: &mut context.view_inputs,
                 borrowed: borrowed_data, parts: &parts, locals: &effect.locals,
             };
-            let host = LoopProofHost {
-                context: std::ptr::from_mut(&mut apply).cast(),
-                deferred: LoopProofApply::deferred,
-                external: LoopProofApply::external,
-                forget: LoopProofApply::forget,
-            };
-            unsafe { apply_loop_proof(memory.raw, memory.deferred, scoped, entry.is_some().into(), parts.len(), host) };
+            unsafe {
+                apply_loop_proof(memory.raw, memory.deferred, scoped, entry.is_some().into(), parts.len(),
+                    std::ptr::from_mut(&mut apply).cast(),
+                    LoopProofApply::deferred, LoopProofApply::external, LoopProofApply::forget);
+            }
         }
     }
 }
@@ -903,30 +777,10 @@ fn element_index_range(index: bounds::Operand) -> (bounds::Operand, (u32, u32)) 
 }
 
 #[repr(C)]
-struct LoopRowsOutput {
-    context: *mut std::ffi::c_void,
-    append: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
-}
-
-#[repr(C)]
 struct LoopLayoutPart { scalar: u32, word: u32 }
 
 #[repr(C)]
-struct LoopLayoutInput {
-    context: *const std::ffi::c_void,
-    count: usize,
-    part: unsafe extern "C" fn(*const std::ffi::c_void, u32, usize) -> LoopLayoutPart,
-}
-
-#[repr(C)]
 struct LoopRowInput { values: *const usize, count: usize }
-
-#[repr(C)]
-struct LoopRowsInput {
-    context: *const std::ffi::c_void,
-    count: usize,
-    read: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopRowInput,
-}
 
 struct RowProjection<'a> {
     source: &'a [Vec<usize>],
@@ -943,62 +797,44 @@ unsafe extern "C" fn push_part(context: *mut std::ffi::c_void, row: usize, selec
     target[row].push(selected);
 }
 
-type LayoutParts<'a> = [&'a [(Scalar, u32)]; 2];
-
-unsafe extern "C" fn read_part(context: *const std::ffi::c_void, side: u32, index: usize) -> LoopLayoutPart {
-    let layouts = unsafe { &*context.cast::<LayoutParts<'_>>() };
-    let (scalar, word) = layouts[side as usize][index];
-    LoopLayoutPart { scalar: scalar as u32, word }
-}
-
 unsafe extern "C" fn read_row(context: *const std::ffi::c_void, index: usize) -> LoopRowInput {
     let rows = unsafe { &*context.cast::<&[Vec<usize>]>() };
     let row = &rows[index];
     LoopRowInput { values: row.as_ptr(), count: row.len() }
 }
 
-fn project_rows(source: &[Vec<usize>], count: usize, emit: impl FnOnce(LoopRowsOutput)) -> Vec<Vec<usize>> {
+fn project_rows(
+    source: &[Vec<usize>], count: usize,
+    emit: impl FnOnce(*mut std::ffi::c_void, unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize)),
+) -> Vec<Vec<usize>> {
     let mut target = vec![Vec::new(); count];
     let mut projection = RowProjection { source, target: &mut target };
-    emit(LoopRowsOutput {
-        context: std::ptr::from_mut(&mut projection).cast(),
-        append: append_row,
-    });
+    emit(std::ptr::from_mut(&mut projection).cast(), append_row);
     target
 }
 
 pub(super) fn field_rows(source: &[Vec<usize>], selected: &[usize]) -> Vec<Vec<usize>> {
-    project_rows(source, selected.len(), |output| unsafe {
-        loop_field_rows(selected.as_ptr(), selected.len(), output)
+    project_rows(source, selected.len(), |context, append| unsafe {
+        loop_field_rows(selected.as_ptr(), selected.len(), context, append)
     })
 }
 
 pub(super) fn array_rows(source: &[Vec<usize>], length: u32, width: usize, index: Option<u32>) -> Vec<Vec<usize>> {
-    project_rows(source, width, |output| unsafe {
-        loop_array_rows(length, width, index.is_some().into(), index.unwrap_or_default(), output)
+    project_rows(source, width, |context, append| unsafe {
+        loop_array_rows(length, width, index.is_some().into(), index.unwrap_or_default(), context, append)
     })
 }
 
 pub(super) fn layout_rows(source: &Ty, target: &Ty, offset: u32) -> Vec<Vec<usize>> {
-    let layouts: LayoutParts<'_> = [&source.components, &target.components];
-    let layout = LoopLayoutInput {
-        context: std::ptr::from_ref(&layouts).cast(),
-        count: target.components.len(),
-        part: read_part,
-    };
-    let mut rows = vec![Vec::new(); layout.count];
-    let output = LoopRowsOutput { context: std::ptr::from_mut(&mut rows).cast(), append: push_part };
-    unsafe { loop_layout_rows(layout, offset, output) };
+    let src: Vec<LoopLayoutPart> = source.components.iter().map(|&(scalar, word)| LoopLayoutPart { scalar: scalar as u32, word }).collect();
+    let dst: Vec<LoopLayoutPart> = target.components.iter().map(|&(scalar, word)| LoopLayoutPart { scalar: scalar as u32, word }).collect();
+    let mut rows = vec![Vec::new(); dst.len()];
+    unsafe { loop_layout_rows(src.as_ptr(), dst.as_ptr(), dst.len(), offset, std::ptr::from_mut(&mut rows).cast(), push_part) };
     rows
 }
 
 pub(super) fn layout_covers(source: &Ty, target: &Ty, offset: u32, rows: &[Vec<usize>]) -> bool {
-    let layouts: LayoutParts<'_> = [&source.components, &target.components];
-    let layout = LoopLayoutInput {
-        context: std::ptr::from_ref(&layouts).cast(),
-        count: target.components.len(),
-        part: read_part,
-    };
-    let input = LoopRowsInput { context: std::ptr::from_ref(&rows).cast(), count: rows.len(), read: read_row };
-    unsafe { loop_layout_covers(layout, offset, input) != 0 }
+    let src: Vec<LoopLayoutPart> = source.components.iter().map(|&(scalar, word)| LoopLayoutPart { scalar: scalar as u32, word }).collect();
+    let dst: Vec<LoopLayoutPart> = target.components.iter().map(|&(scalar, word)| LoopLayoutPart { scalar: scalar as u32, word }).collect();
+    unsafe { loop_layout_covers(src.as_ptr(), dst.as_ptr(), dst.len(), offset, std::ptr::from_ref(&rows).cast(), rows.len(), read_row) != 0 }
 }
