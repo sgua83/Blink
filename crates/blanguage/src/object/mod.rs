@@ -358,7 +358,7 @@ pub(crate) use emission::{BuildIdentity, BuiltObject, build_emitted};
 #[cfg(feature = "compiler")]
 mod emission {
     use super::*;
-    use crate::{ir::Scalar, native::{NativeCode, NativeSymbol}};
+    use crate::{ir::Scalar, native::NativeCode};
 
     pub(crate) enum BuildIdentity<'a> {
         Application,
@@ -380,49 +380,25 @@ mod emission {
         pub(crate) factory_entry_count: u64,
     }
 
-    #[repr(u32)]
-    enum NativeTargetKind { Print = 0, External = 1, Function = 2 }
-
     #[repr(C)]
-    struct EmittedInputRelocation {
-        offset: usize,
-        kind: NativeTargetKind,
-        scalar: u32,
-        first: BindingBytes,
-        second: BindingBytes,
-    }
-
-    #[repr(C)]
-    struct EmittedInputCall {
-        offset: usize,
-        direct: u32,
-        reserved: u32,
-    }
-
-    #[repr(C)]
-    struct EmittedFunctionInput {
+    struct NativeCodeEntry {
         name: BindingBytes,
-        code: *mut u8,
-        function_end: u64,
-        stack_bytes: u32,
-        entry: u32,
-        reloc_start: usize,
-        reloc_count: usize,
-        call_start: usize,
-        call_count: usize,
+        code: *mut c_void,
     }
 
     #[repr(C)]
-    struct EmitObjectInput {
-        functions: *const EmittedFunctionInput,
-        function_count: usize,
-        factory_count: usize,
+    struct NativeBuildRequest {
+        entries: *const NativeCodeEntry,
+        entry_count: u64,
+        factory_count: u64,
         application: u32,
-        reserved: u32,
-        relocations: *const EmittedInputRelocation,
-        calls: *const EmittedInputCall,
-        imports: *const BindingBytes,
-        import_count: usize,
+        add_defined_symbols: u32,
+        import_names: *const BindingBytes,
+        import_contracts: *const BindingBytes,
+        import_count: u64,
+        export_names: *const BindingBytes,
+        export_contracts: *const BindingBytes,
+        export_count: u64,
         prefix: BindingBytes,
         runtime: BindingBytes,
     }
@@ -445,19 +421,6 @@ mod emission {
     }
 
     #[repr(C)]
-    struct ObjectBuildExtra {
-        code_lens: *const u64,
-        unwind_ptrs: *const *const u8,
-        unwind_lens: *const u64,
-        export_names: *const BindingBytes,
-        export_contracts: *const BindingBytes,
-        export_count: u64,
-        import_contracts: *const BindingBytes,
-        add_defined_symbols: u32,
-        reserved: u32,
-    }
-
-    #[repr(C)]
     struct EmittedLayoutInfo {
         kind: u32,
         scalar: u32,
@@ -477,11 +440,10 @@ mod emission {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.object_build::object_build_emitted"]
-        fn object_build_emitted(
-            emit_input: EmitObjectInput,
+        #[link_name = "bootstrap.native_code_bridge::object_build_from_native_codes"]
+        fn object_build_from_native_codes(
+            req: NativeBuildRequest,
             identity: ObjectBuildIdentity,
-            extra: ObjectBuildExtra,
         ) -> EmittedObjectBuild;
     }
 
@@ -507,47 +469,9 @@ mod emission {
         if let Some(entry) = native { all.push(entry); }
         all.extend(defined);
 
-        let mut input_funcs = Vec::with_capacity(all.len());
-        let mut code_lens = Vec::with_capacity(all.len());
-        let mut unwind_ptrs = Vec::with_capacity(all.len());
-        let mut unwind_lens = Vec::with_capacity(all.len());
-        let mut input_relocs = Vec::new();
-        let mut input_calls = Vec::new();
-        for (func_index, (fname, code)) in all.iter_mut().enumerate() {
-            let reloc_start = input_relocs.len();
-            for rel in &code.relocations {
-                let (kind, scalar, first, second) = match &rel.target {
-                    NativeSymbol::Print(s) => (NativeTargetKind::Print, *s as u32, BindingBytes::EMPTY, BindingBytes::EMPTY),
-                    NativeSymbol::External(ext) => (
-                        NativeTargetKind::External, 0,
-                        BindingBytes::from_str(&ext.library), BindingBytes::from_str(&ext.symbol),
-                    ),
-                    NativeSymbol::Function(target) => (
-                        NativeTargetKind::Function, 0, BindingBytes::from_str(target), BindingBytes::EMPTY,
-                    ),
-                };
-                input_relocs.push(EmittedInputRelocation { offset: rel.offset, kind, scalar, first, second });
-            }
-            let call_start = input_calls.len();
-            for call in &code.calls {
-                let (offset, direct) = match *call { Some(offset) => (offset, 1), None => (0, 0) };
-                input_calls.push(EmittedInputCall { offset, direct, reserved: 0 });
-            }
-            code_lens.push(code.bytes.len() as u64);
-            unwind_ptrs.push(code.unwind.as_ptr());
-            unwind_lens.push(code.unwind.len() as u64);
-            input_funcs.push(EmittedFunctionInput {
-                name: BindingBytes::from_str(fname),
-                code: code.bytes.as_mut_ptr(),
-                function_end: code.function_end as u64,
-                stack_bytes: code.stack_bytes,
-                entry: u32::from(application != 0 && func_index == 0),
-                reloc_start,
-                reloc_count: code.relocations.len(),
-                call_start,
-                call_count: code.calls.len(),
-            });
-        }
+        let entries: Vec<NativeCodeEntry> = all.iter()
+            .map(|(fname, code)| NativeCodeEntry { name: BindingBytes::from_str(fname), code: code.handle() })
+            .collect();
         let import_names: Vec<BindingBytes> = imports.keys().map(|s| BindingBytes::from_str(s)).collect();
         let import_contracts: Vec<BindingBytes> = imports.values().map(|v| BindingBytes::from_slice(v)).collect();
 
@@ -569,16 +493,18 @@ mod emission {
             }
         };
 
-        let emit_input = EmitObjectInput {
-            functions: input_funcs.as_ptr(),
-            function_count: input_funcs.len(),
-            factory_count: factory_entry_count,
+        let req = NativeBuildRequest {
+            entries: entries.as_ptr(),
+            entry_count: entries.len() as u64,
+            factory_count: factory_entry_count as u64,
             application,
-            reserved: 0,
-            relocations: input_relocs.as_ptr(),
-            calls: input_calls.as_ptr(),
-            imports: import_names.as_ptr(),
-            import_count: import_names.len(),
+            add_defined_symbols,
+            import_names: import_names.as_ptr(),
+            import_contracts: import_contracts.as_ptr(),
+            import_count: import_names.len() as u64,
+            export_names: export_names.as_ptr(),
+            export_contracts: export_contracts.as_ptr(),
+            export_count: export_names.len() as u64,
             prefix: BindingBytes::from_str(prefix),
             runtime: BindingBytes::from_str(crate::resource::RUNTIME_LIBRARY),
         };
@@ -593,19 +519,8 @@ mod emission {
             requirements: req_rows.as_ptr(),
             requirement_count: req_rows.len() as u64,
         };
-        let extra = ObjectBuildExtra {
-            code_lens: code_lens.as_ptr(),
-            unwind_ptrs: unwind_ptrs.as_ptr(),
-            unwind_lens: unwind_lens.as_ptr(),
-            export_names: export_names.as_ptr(),
-            export_contracts: export_contracts.as_ptr(),
-            export_count: export_names.len() as u64,
-            import_contracts: import_contracts.as_ptr(),
-            add_defined_symbols,
-            reserved: 0,
-        };
 
-        let built = unsafe { object_build_emitted(emit_input, build_id, extra) };
+        let built = unsafe { object_build_from_native_codes(req, build_id) };
         match built.status {
             EmitObjectStatus::Ready => {}
             EmitObjectStatus::FunctionEndOverflow => return Err(u32::try_from(u64::MAX).unwrap_err().into()),
@@ -622,14 +537,7 @@ mod emission {
             unsafe { slice::from_raw_parts(built.section_layouts, built.section_count as usize) }
         };
         object.layouts = layout_rows.iter().map(|info| match info.kind {
-            1 => {
-                let code = &mut all[info.source_index as usize].1;
-                code.tail_regions.take().map(|tails| CodeLayout::Function {
-                    tails,
-                    references: std::mem::take(&mut code.tail_references),
-                    sources: std::mem::replace(&mut code.sources, crate::native::CodeSources::Unavailable),
-                })
-            }
+            1 => all[info.source_index as usize].1.take_layout().map(CodeLayout::Function),
             2 => Some(CodeLayout::Startup),
             3 => Some(CodeLayout::Print(scalar_from_code(info.scalar))),
             4 => Some(CodeLayout::ImportThunk),

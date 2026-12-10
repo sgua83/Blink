@@ -716,7 +716,7 @@ impl Reader<'_, super::ObjectBytes> {
 #[cfg(feature = "compiler")]
 pub(super) mod facts {
     use super::*;
-    use crate::{codec::{Encode, Writer}, native::{Region, TailReference}};
+    use crate::{codec::Writer, native::NativeCode};
     use std::{ffi::c_void, ptr};
 
     #[derive(Clone, Copy, Debug)]
@@ -835,15 +835,12 @@ pub(super) mod facts {
 
     pub(crate) enum Layout {
         /// The original .pdata owns the main end; ABI facts and tails belong to this section.
-        Function { tails: Vec<Region>, references: Option<Vec<TailReference>>, sources: crate::native::CodeSources },
+        Function(NativeCode),
         /// Each original handwritten producer owns this entire code section.
         Startup,
         Print(crate::ir::Scalar),
         ImportThunk,
         ResourceFactory,
-    }
-    fn rows<T>(rows: &[T]) -> ReadBytes {
-        ReadBytes { bytes: rows.as_ptr().cast(), length: rows.len() }
     }
 
     #[repr(u32)]
@@ -862,27 +859,34 @@ pub(super) mod facts {
     struct MaterialWriter {
         context: *mut c_void,
         layout: unsafe extern "C" fn(*mut c_void, usize, *mut ReadBytes,
-            *mut *const crate::native::CodeSources, *mut u32) -> LayoutView,
-        encode_sources: unsafe extern "C" fn(*mut c_void, *const crate::native::CodeSources, MaterialSink),
+            *mut *const NativeCode, *mut u32) -> LayoutView,
+        encode_sources: unsafe extern "C" fn(*mut c_void, *const NativeCode, MaterialSink),
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.coff_observation::write_coff_observations"]
         fn write_coff_observations(plan: *const c_void, writer: MaterialWriter,
-            reference: unsafe extern "C" fn(*const TailReference, usize, *mut usize) -> ReadBytes) -> ObservationOutput;
+            reference: unsafe extern "C" fn(*const c_void, usize, *mut usize) -> ReadBytes) -> ObservationOutput;
+        #[link_name = "bootstrap.native_code_bridge::native_code_coff_tail_ref"]
+        fn native_code_coff_tail_ref(handle: *const c_void, index: usize, target: *mut usize) -> ReadBytes;
     }
 
     unsafe extern "C" fn layout_view(context: *mut c_void, index: usize, references: *mut ReadBytes,
-        sources: *mut *const crate::native::CodeSources, scalar: *mut u32) -> LayoutView {
+        sources: *mut *const NativeCode, scalar: *mut u32) -> LayoutView {
         let object = unsafe { &*context.cast::<Object>() };
         let empty = ReadBytes::new(&[]);
         match object.layout(index) {
-            Some(Layout::Function { tails, references: captured, sources: captured_sources }) => {
+            Some(Layout::Function(code)) => {
+                let s = code.summary();
                 unsafe {
-                    *references = captured.as_deref().map_or(ReadBytes { bytes: ptr::null(), length: 0 }, rows);
-                    *sources = captured_sources;
+                    *references = if s.has_refs != 0 {
+                        ReadBytes { bytes: code.handle().cast(), length: s.ref_count }
+                    } else {
+                        ReadBytes { bytes: ptr::null(), length: 0 }
+                    };
+                    *sources = code;
                 }
-                LayoutView { tails: rows(tails), kind: LayoutKind::Function }
+                LayoutView { tails: ReadBytes { bytes: s.tails.data, length: s.tails.length }, kind: LayoutKind::Function }
             }
             Some(Layout::Startup) => LayoutView { tails: empty, kind: LayoutKind::Startup },
             Some(Layout::Print(value)) => {
@@ -895,15 +899,9 @@ pub(super) mod facts {
         }
     }
 
-    unsafe extern "C" fn tail_reference(input: *const TailReference, index: usize, target: *mut usize) -> ReadBytes {
-        let reference = unsafe { &*input.add(index) };
-        unsafe { *target = reference.target; }
-        rows(&reference.rel32_fields)
-    }
-
-    unsafe extern "C" fn encode_sources(_context: *mut c_void, sources: *const crate::native::CodeSources, sink: MaterialSink) {
+    unsafe extern "C" fn encode_sources(_context: *mut c_void, code: *const NativeCode, sink: MaterialSink) {
         let mut writer = Writer::default();
-        unsafe { &*sources }.encode(&mut writer);
+        unsafe { &*code }.encode_sources(&mut writer);
         unsafe { (sink.append)(sink.context, writer.0.as_ptr(), writer.0.len()) };
     }
 
@@ -912,7 +910,7 @@ pub(super) mod facts {
             context: ptr::from_ref(object).cast_mut().cast(),
             layout: layout_view,
             encode_sources,
-        }, tail_reference) };
+        }, native_code_coff_tail_ref) };
         output.error.result(output.diagnostic, None)?;
         Ok(output.bytes.to_vec())
     }

@@ -2,7 +2,7 @@
 use std::marker::PhantomData;
 pub use crate::object::host_archive;
 use crate::{
-    native::{CoffRelocationStatus, ModuleCode, ModuleName, ModuleRelocation, ModuleSection, ModuleTarget},
+    native::{CoffRelocationStatus, ModuleCode, ModuleName},
     object::{CoffEncoded, Input, Library, NativeImports, Object, ObjectBytes, ReadMode, stack},
 };
 use std::{collections::BTreeMap, ffi::c_void, path::Path, ptr::NonNull};
@@ -683,18 +683,9 @@ impl CombineIssue {
 }
 
 #[repr(C)]
-struct CombinedModuleSection {
-    name: CombineName, byte_offset: u64, byte_length: u64, relocation_count: u64, flags: u64,
-}
-#[repr(C)]
-struct CombinedModule {
-    issue: CombineIssue, storage: *mut c_void, pool: *mut c_void,
-    sections: *const CombinedModuleSection, section_count: u64, bytes: *const u8,
-    symbols: *const CombineSymbol, symbol_count: u64,
-    relocations: *const CombineRelocation, relocation_count: u64,
-}
-impl Drop for CombinedModule {
-    fn drop(&mut self) { unsafe { release_module_image(self.storage, self.pool); } }
+struct CombinedModuleCode {
+    issue: CombineIssue,
+    module_code: *mut c_void,
 }
 
 #[repr(C)]
@@ -708,12 +699,10 @@ struct PeWriteResult {
 struct PeCombination { issue: CombineIssue, written: PeWriteResult }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.combine::module_image"]
-    fn module_image(source: CombineSource, local: *const ModuleName<'_>, count: usize) -> CombinedModule;
+    #[link_name = "bootstrap.module_code_link::module_code_combine"]
+    fn module_code_combine(source: CombineSource, local: *const ModuleName<'_>, count: usize) -> CombinedModuleCode;
     #[link_name = "bootstrap.combine::release"]
     fn release_projection(storage: *mut c_void);
-    #[link_name = "bootstrap.combine::release_module_image"]
-    fn release_module_image(storage: *mut c_void, pool: *mut c_void);
     #[link_name = "bootstrap.pe::link_objects"]
     fn write_pe(source: CombineSource, stack_reserve: u64) -> PeCombination;
 }
@@ -729,43 +718,10 @@ impl Drop for LinkProjection {
 }
 
 fn combine_module(source: CombineSource, local: &[ModuleName<'_>]) -> Result<ModuleCode> {
-    let owned = unsafe { module_image(source, local.as_ptr(), local.len()) };
+    let owned = unsafe { module_code_combine(source, local.as_ptr(), local.len()) };
     owned.issue.result()?;
-    let sections_slice = if owned.section_count == 0 { &[] } else {
-        unsafe { std::slice::from_raw_parts(owned.sections, owned.section_count as usize) }
-    };
-    let mut sections: Vec<ModuleSection> = sections_slice.iter().map(|row| ModuleSection {
-        name: row.name.text().to_owned(),
-        bytes: if row.byte_length == 0 { Vec::new() } else {
-            unsafe { std::slice::from_raw_parts(owned.bytes.add(row.byte_offset as usize), row.byte_length as usize) }.to_vec()
-        },
-        flags: row.flags as u32,
-        relocations: Vec::with_capacity(row.relocation_count as usize),
-    }).collect();
-    let symbols_slice = if owned.symbol_count == 0 { &[] } else {
-        unsafe { std::slice::from_raw_parts(owned.symbols, owned.symbol_count as usize) }
-    };
-    let symbols = symbols_slice.iter().map(|row| {
-        let name = CombineName { data: row.name, length: row.name_length as usize }.text().to_owned();
-        (name, (row.section as usize, row.value as u32))
-    }).collect::<BTreeMap<_, _>>();
-    let relocations_slice = if owned.relocation_count == 0 { &[] } else {
-        unsafe { std::slice::from_raw_parts(owned.relocations, owned.relocation_count as usize) }
-    };
-    for row in relocations_slice {
-        let target = if row.target_kind == 0 {
-            ModuleTarget::Section { section: row.section as usize, value: row.value as u32 }
-        } else {
-            ModuleTarget::Import(crate::ast::ExternalName {
-                library: CombineName { data: row.library, length: row.library_length as usize }.text().to_owned(),
-                symbol: CombineName { data: row.name, length: row.name_length as usize }.text().to_owned(),
-            })
-        };
-        sections[row.source as usize].relocations.push(ModuleRelocation {
-            offset: row.offset as usize, kind: row.kind as u16, target,
-        });
-    }
-    Ok(ModuleCode { sections, symbols })
+    let handle = std::ptr::NonNull::new(owned.module_code).expect("B module_code_combine returned null");
+    Ok(unsafe { ModuleCode::from_handle(handle) })
 }
 
 fn link_pe_image(source: CombineSource, stack_reserve: u64) -> Result<crate::file_bytes::FileBytes> {

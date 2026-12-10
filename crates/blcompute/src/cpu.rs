@@ -1187,10 +1187,7 @@ mod image {
     //! Typed input borrows and runtime handles for the CPU SDK.
     use super::{CpuCode, CpuCodeMemory, CpuTemplate};
     use crate::{Result, application::Definitions, error};
-    use blanguage::{
-        ast::ExternalName,
-        native::{ModuleCode, ModuleTarget, NativeCode, NativeSymbol, ProgramImage},
-    };
+    use blanguage::native::{ModuleCode, NativeCode, ProgramImage};
     use std::{ffi::{CString, c_void}, io, ptr::{self, NonNull}, slice, str, sync::Arc};
 
     #[derive(Clone, Copy, Default)]
@@ -1226,9 +1223,7 @@ mod image {
     impl Name {
         const NONE: Self = Self { library: Bytes::EMPTY, symbol: Bytes::EMPTY };
 
-        fn external(name: &ExternalName) -> Self {
-            Self { library: Bytes::new(name.library.as_bytes()), symbol: Bytes::new(name.symbol.as_bytes()) }
-        }
+        fn raw(library: Bytes, symbol: Bytes) -> Self { Self { library, symbol } }
     }
 
     #[repr(u32)]
@@ -1378,13 +1373,16 @@ mod image {
     unsafe extern "C" fn next_code(context: *mut c_void) -> Code {
         let image = unsafe { &mut *context.cast::<Image<'_, '_>>() };
         match image.code.next() {
-            Some(code) => Code {
-                original: ptr::from_ref(code).cast(),
-                bytes: Bytes::new(&code.bytes),
-                unwind: Bytes::new(&code.unwind),
-                function_end: code.function_end,
-                patch_count: code.relocations.len(),
-            },
+            Some(code) => {
+                let s = code.summary();
+                Code {
+                    original: ptr::from_ref(code).cast(),
+                    bytes: Bytes { data: s.bytes.data, length: s.bytes.length },
+                    unwind: Bytes { data: s.unwind.data, length: s.unwind.length },
+                    function_end: s.function_end,
+                    patch_count: s.reloc_count,
+                }
+            }
             None => Code::default(),
         }
     }
@@ -1395,42 +1393,47 @@ mod image {
     }
 
     unsafe extern "C" fn code_patch(original: *const c_void, patch: usize) -> CodePatch {
-        let relocation = &unsafe { &*original.cast::<NativeCode>() }.relocations[patch];
-        let (target, name, scalar) = match &relocation.target {
-            NativeSymbol::Function(name) => (
-                Target::Root, Name { library: Bytes::EMPTY, symbol: Bytes::new(name.as_bytes()) }, 0,
-            ),
-            NativeSymbol::External(name) => (Target::External, Name::external(name), 0),
-            NativeSymbol::Print(scalar) => (Target::Print, Name::NONE, *scalar as u32),
+        let r = unsafe { &*original.cast::<NativeCode>() }.reloc_view(patch);
+        let first = Bytes { data: r.first.data, length: r.first.length };
+        let second = Bytes { data: r.second.data, length: r.second.length };
+        let (target, name, scalar) = match r.kind {
+            0 => (Target::Print, Name::NONE, r.scalar),
+            1 => (Target::External, Name::raw(first, second), 0),
+            _ => (Target::Root, Name::raw(Bytes::EMPTY, first), 0),
         };
-        CodePatch { offset: relocation.offset, target, scalar, name }
+        CodePatch { offset: r.offset, target, scalar, name }
     }
 
     unsafe extern "C" fn section(context: *const c_void, index: usize) -> Section {
         let image = unsafe { &*context.cast::<Image<'_, '_>>() };
-        let section = &image.module.unwrap().sections[index];
+        let s = image.module.unwrap().section_view(index);
         Section {
-            bytes: Bytes::new(&section.bytes),
-            patch_count: section.relocations.len(),
-            flags: section.flags,
-            name: Bytes::new(section.name.as_bytes()),
+            bytes: Bytes { data: s.bytes.data, length: s.bytes.length },
+            patch_count: s.reloc_count,
+            flags: s.flags,
+            name: Bytes { data: s.name.data, length: s.name.length },
         }
     }
 
     unsafe extern "C" fn section_patch(context: *const c_void, index: usize, patch: usize) -> SectionPatch {
         let image = unsafe { &*context.cast::<Image<'_, '_>>() };
-        let relocation = &image.module.unwrap().sections[index].relocations[patch];
-        let (section_index, section_value, external, name) = match &relocation.target {
-            ModuleTarget::Section { section, value } => (*section, *value as usize, 0, Name::NONE),
-            ModuleTarget::Import(name) => (0, 0, 1, Name::external(name)),
+        let r = image.module.unwrap().reloc_view(index, patch);
+        let name = if r.is_import != 0 {
+            Name::raw(Bytes { data: r.library.data, length: r.library.length },
+                Bytes { data: r.symbol.data, length: r.symbol.length })
+        } else {
+            Name::NONE
         };
-        SectionPatch { offset: relocation.offset, section_index, section_value, kind: relocation.kind.into(), external, name }
+        SectionPatch {
+            offset: r.offset, section_index: r.section, section_value: r.value as usize,
+            kind: r.kind, external: r.is_import, name,
+        }
     }
 
     unsafe extern "C" fn module_symbol(context: *const c_void, name: Bytes) -> SymbolPosition {
         let image = unsafe { &*context.cast::<Image<'_, '_>>() };
-        match image.module.unwrap().symbols.get(unsafe { name.text() }) {
-            Some(&(index, value)) => SymbolPosition { index, value: value as usize, target: Target::Section },
+        match image.module.unwrap().lookup_symbol(unsafe { name.text() }.as_bytes()) {
+            Some((index, value)) => SymbolPosition { index, value: value as usize, target: Target::Section },
             None => SymbolPosition { index: 0, value: 0, target: Target::Missing },
         }
     }
@@ -1466,7 +1469,7 @@ mod image {
         let input = Input {
             function_start: image.stage_code_count(),
             function_count: context.functions.len(),
-            section_count: context.module.map_or(0, |module| module.sections.len()),
+            section_count: context.module.map_or(0, ModuleCode::section_count),
             has_module: u32::from(context.module.is_some()),
             runtime_library: Bytes::new(blanguage::resource::RUNTIME_LIBRARY.as_bytes()),
             next_code, function_name, code_patch, section, section_patch, module_symbol, resource,

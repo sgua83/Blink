@@ -1,5 +1,5 @@
 //! Source-free encoding belongs to the original CPU facts, shared by BLCR and COFF.
-use crate::{codec::{Encode, Writer}, native::{ArtifactSink, CodeSources, Region, RegionKind, TailReference}};
+use crate::{codec::Writer, native::ArtifactSink};
 type Result<T> = crate::codec::Result<T>;
 
 #[derive(Clone, Copy, Default)]
@@ -85,62 +85,21 @@ fn writer_sink(writer: *mut Writer) -> ArtifactSink {
     ArtifactSink::borrowed(writer.cast(), append)
 }
 
-/// Decoded source facts contain identity and coordinates, never an invented Source or IR.
-#[derive(Clone, Debug)]
-pub struct SavedSources {
-    abi: Vec<u8>,
-    operations: Vec<u8>,
+pub(crate) fn write_saved_origin(data: *const u8, length: usize, selection: ObservationRange, kind: u32, output: ArtifactSink) {
+    unsafe { write_saved_source(EncodedSource { data, length }, selection.start, selection.end, selection.selected, kind, output); }
 }
-impl Encode for SavedSources {
-    fn encode(&self, writer: &mut Writer) {
-        (!self.abi.is_empty()).encode(writer);
-        writer.0.extend_from_slice(&self.abi);
-        (!self.operations.is_empty()).encode(writer);
-        writer.0.extend_from_slice(&self.operations);
-    }
+pub(crate) fn write_emitted_abi(abi: &crate::native::FunctionAbi, selection: ObservationRange, output: ArtifactSink) {
+    abi::write_report(abi, selection, output);
 }
-impl Encode for TailReference {
-    fn encode(&self, writer: &mut Writer) { self.target.encode(writer); self.rel32_fields.encode(writer); }
-}
-impl Encode for RegionKind {
-    fn encode(&self, writer: &mut Writer) { (*self as u32).encode(writer); }
-}
-impl Encode for Region {
-    fn encode(&self, writer: &mut Writer) { self.end.encode(writer); self.kind.encode(writer); }
-}
-impl Encode for CodeSources {
-    fn encode(&self, writer: &mut Writer) {
-        match self {
-            Self::Emitted { function_abi, operation_ranges } => {
-                function_abi.encode(writer); operation_ranges.encode(writer);
-            }
-            Self::Restored(saved) => saved.encode(writer),
-            Self::Unavailable => { false.encode(writer); false.encode(writer); }
-        }
-    }
-}
-impl SavedSources {
-    fn report(&self, selection: ObservationRange, kind: u32, output: ArtifactSink) {
-        let bytes = EncodedSource::bytes(if kind == 0 { &self.abi } else { &self.operations });
-        unsafe { write_saved_source(bytes, selection.start, selection.end, selection.selected, kind, output); }
-    }
-}
-impl CodeSources {
-    pub(crate) fn write_origin(&self, selection: ObservationRange, kind: u32, output: ArtifactSink) {
-        match (self, kind) {
-            (Self::Emitted { function_abi: Some(abi), .. }, 0) => abi::write_report(abi, selection, output),
-            (Self::Emitted { operation_ranges: Some(ranges), .. }, 1) => operations::write_report(ranges, selection, output),
-            (Self::Restored(sources), _) => sources.report(selection, kind, output),
-            _ => output.append("null"),
-        }
-    }
+pub(crate) fn write_emitted_operations(ranges: &[crate::native::OperationRange], selection: ObservationRange, output: ArtifactSink) {
+    operations::write_report(ranges, selection, output);
 }
 
 pub(crate) mod cpu_ranges {
-    use super::{EncodedSource, SavedSourceError, SavedSources};
+    use super::{EncodedSource, SavedSourceError};
     use crate::{
         codec::{Encode, Writer},
-        native::{CodeSources, NativeCode, Region, TailReference},
+        native::{NativeCode, NcBytes},
     };
     use std::{ffi::c_void, io, ptr, slice};
 
@@ -152,10 +111,6 @@ pub(crate) mod cpu_ranges {
 
     impl Bytes {
         fn of<T>(values: &[T]) -> Self { Self { data: values.as_ptr().cast(), length: values.len() } }
-        unsafe fn slice<'a, T>(self) -> &'a [T] {
-            if self.length == 0 { return &[]; }
-            unsafe { slice::from_raw_parts(self.data.cast(), self.length) }
-        }
     }
 
     use crate::codec::ArtifactSink as Sink;
@@ -179,9 +134,6 @@ pub(crate) mod cpu_ranges {
         function_end: usize,
         kind: Kind,
     }
-
-    #[repr(C)]
-    struct NativeTailReference { target: usize, fields: Bytes }
 
     #[repr(C)]
     struct SavedTailReferences { items: Bytes, present: u32 }
@@ -258,31 +210,37 @@ pub(crate) mod cpu_ranges {
         unsafe extern "C" fn next(context: *mut c_void) -> Code {
             let state = unsafe { &mut *context.cast::<Self>() };
             let code = state.codes.next();
-            let tails = code.and_then(|code| code.tail_regions.as_deref());
             state.current = code;
-            let kind = match (code, tails) {
-                (None, _) => Kind::End,
-                (Some(_), None) => Kind::Missing,
-                (Some(code), Some(_)) => {
-                    state.encoded.clear();
-                    code.encode(&mut state.encoded);
-                    Kind::Code
-                }
+            let Some(code) = code else {
+                return Code {
+                    encoded: Bytes::of(&state.encoded.0),
+                    raw: Bytes { data: ptr::null(), length: 0 },
+                    tails: Bytes { data: ptr::null(), length: 0 },
+                    length: 0, function_end: 0, kind: Kind::End,
+                };
+            };
+            let s = code.summary();
+            let kind = if s.has_tails == 0 {
+                Kind::Missing
+            } else {
+                state.encoded.clear();
+                code.encode(&mut state.encoded);
+                Kind::Code
             };
             Code {
                 encoded: Bytes::of(&state.encoded.0),
-                raw: Bytes::of(code.map_or(&[][..], |code| &code.bytes)),
-                tails: Bytes::of(tails.unwrap_or(&[])),
-                length: code.map_or(0, |code| code.bytes.len()),
-                function_end: code.map_or(0, |code| code.function_end),
+                raw: Bytes { data: s.bytes.data, length: s.bytes.length },
+                tails: Bytes { data: s.tails.data, length: s.tails.length },
+                length: s.bytes.length,
+                function_end: s.function_end,
                 kind,
             }
         }
         unsafe extern "C" fn write_source(context: *mut c_void) {
             let state = unsafe { &mut *context.cast::<Self>() };
             let code = state.current.unwrap();
-            code.tail_references.encode(&mut state.writer);
-            code.sources.encode(&mut state.writer);
+            code.encode_tail_refs(&mut state.writer);
+            code.encode_sources(&mut state.writer);
         }
         unsafe extern "C" fn append(context: *mut c_void, bytes: *const u8, length: usize) {
             let state = unsafe { &mut *context.cast::<Self>() };
@@ -313,31 +271,27 @@ pub(crate) mod cpu_ranges {
         unsafe extern "C" fn code(context: *mut c_void, index: usize) -> Code {
             let state = unsafe { &mut *context.cast::<Self>() };
             let code = &state.codes[index];
+            let s = code.summary();
             state.encoded.clear();
             code.encode(&mut state.encoded);
             Code {
                 encoded: Bytes::of(&state.encoded.0),
-                raw: Bytes::of(&code.bytes),
-                tails: Bytes::of(&[] as &[Region]),
-                length: code.bytes.len(),
-                function_end: code.function_end,
+                raw: Bytes { data: s.bytes.data, length: s.bytes.length },
+                tails: Bytes { data: ptr::null(), length: 0 },
+                length: s.bytes.length,
+                function_end: s.function_end,
                 kind: Kind::Code,
             }
         }
         unsafe extern "C" fn apply(context: *mut c_void, index: usize, saved: RestoredRange) {
             let state = unsafe { &mut *context.cast::<Self>() };
-            let code = &mut state.codes[index];
-            code.tail_regions = Some(unsafe { saved.tails.slice::<Region>() }.to_vec());
-            code.tail_references = (saved.references.present != 0).then(|| {
-                unsafe { saved.references.items.slice::<NativeTailReference>() }.iter().map(|row| TailReference {
-                    target: row.target,
-                    rel32_fields: unsafe { row.fields.slice::<usize>() }.to_vec(),
-                }).collect()
-            });
-            code.sources = CodeSources::Restored(Box::new(SavedSources {
-                abi: unsafe { saved.sources.abi.borrowed() }.to_vec(),
-                operations: unsafe { saved.sources.operations.borrowed() }.to_vec(),
-            }));
+            state.codes[index].apply_restored(
+                NcBytes { data: saved.tails.data, length: saved.tails.length },
+                saved.references.present,
+                NcBytes { data: saved.references.items.data, length: saved.references.items.length },
+                NcBytes { data: saved.sources.abi.data, length: saved.sources.abi.length },
+                NcBytes { data: saved.sources.operations.data, length: saved.sources.operations.length },
+            );
         }
     }
 

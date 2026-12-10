@@ -149,37 +149,59 @@ mod image_codec {
     library:String,
     symbol:String,
     },{});
-    projected_record!(@ [],native::ModuleCode,"codec.resource_image::resource_write_module_code","codec.resource_image::resource_read_module_code",{
-    sections:Vec<native::ModuleSection>,
-    symbols:BTreeMap<String,(usize,u32)>,
-    },{});
-    projected_record!(@ [],native::ModuleSection,"codec.resource_image::resource_write_module_section","codec.resource_image::resource_read_module_section",{
-    name:String,
-    bytes:Vec<u8>,
-    flags:u32,
-    relocations:Vec<native::ModuleRelocation>,
-    },{});
-    projected_record!(@ [],native::ModuleRelocation,"codec.resource_image::resource_write_module_relocation","codec.resource_image::resource_read_module_relocation",{
-    offset:usize,
-    kind:u16,
-    target:native::ModuleTarget,
-    },{});
-    projected_record!(@ [],native::Relocation,"codec.resource_image::resource_write_native_relocation","codec.resource_image::resource_read_native_relocation",{
-    offset:usize,
-    target:native::NativeSymbol,
-    },{});
-    projected_record!(@ [],native::NativeCode,"codec.resource_image::resource_write_native_code","codec.resource_image::resource_read_native_code",{
-    bytes:Vec<u8>,
-    relocations:Vec<native::Relocation>,
-    stack_bytes:u32,
-    calls:Vec<Option<usize>>,
-    function_end:usize,
-    unwind:Vec<u8>,
-    },{
-    #[cfg(feature = "compiler")] tail_regions: None,
-    #[cfg(feature = "compiler")] tail_references: None,
-    #[cfg(feature = "compiler")] sources: native::CodeSources::Unavailable,
-    });
+    unsafe extern "C" fn fail_utf8(context: Slot, data: *const u8, length: usize) -> ReadStatus {
+        let bytes = if length == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data, length) } };
+        let err = std::str::from_utf8(bytes).unwrap_err();
+        unsafe { contracts::fail(context, err) }
+    }
+    impl Native for native::ModuleCode {
+        fn empty() -> Self { Self::empty() }
+        unsafe fn write(&self, output: Slot) {
+            unsafe extern "C" {
+                #[link_name = "codec.module_code_store::module_code_write"]
+                fn write(handle: Slot, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+            }
+            unsafe { write(self.handle(), output, contracts::append) }
+        }
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            unsafe extern "C" {
+                #[link_name = "codec.module_code_store::module_code_read"]
+                fn read(
+                    input: contracts::Bytes, position: *mut usize, handle: *mut Slot,
+                    fail_context: Slot, fail_utf8: unsafe extern "C" fn(Slot, *const u8, usize) -> ReadStatus,
+                ) -> ReadStatus;
+            }
+            let (input, position) = unsafe { contracts::input(context) };
+            unsafe { read(input, position, output.handle_slot(), context, fail_utf8) }
+        }
+    }
+    contracts::codec!(native::ModuleCode);
+    impl Native for native::NativeCode {
+        fn empty() -> Self { Self::empty() }
+        unsafe fn write(&self, output: Slot) {
+            unsafe extern "C" {
+                #[link_name = "codec.native_code_store::native_code_write"]
+                fn write(handle: Slot, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+            }
+            unsafe { write(self.handle(), output, contracts::append) }
+        }
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            unsafe extern "C" {
+                #[link_name = "codec.native_code_store::native_code_read"]
+                fn read(
+                    input: contracts::Bytes, position: *mut usize, handle: *mut Slot,
+                    fail_context: Slot, fail_utf8: unsafe extern "C" fn(Slot, *const u8, usize) -> ReadStatus,
+                ) -> ReadStatus;
+            }
+            let (input, position) = unsafe { contracts::input(context) };
+            let status = unsafe { read(input, position, output.handle_slot(), context, fail_utf8) };
+            if status == ReadStatus::Success {
+                output.clear_emitted();
+            }
+            status
+        }
+    }
+    contracts::codec!(native::NativeCode);
     projected_record!(@ [C],native::SortCode<C>,"codec.resource_image::resource_write_sort_code","codec.resource_image::resource_read_sort_code",{
     source:usize,
     target:usize,
@@ -490,236 +512,6 @@ mod image_codec {
         }
     };
 
-    const _: () = {
-        type Value = native::ModuleTarget;
-        #[repr(C)]
-        struct Variants {
-            section: Read,
-            import: Read,
-        }
-        unsafe extern "C" {
-            #[link_name = "codec.resource_image::resource_read_module_target"]
-            fn read(
-                input: contracts::Bytes,
-                position: *mut usize,
-                context: Slot,
-                output: Slot,
-                host: Variants,
-            ) -> ReadStatus;
-        }
-        unsafe extern "C" fn section(context: Slot, output: Slot) -> ReadStatus {
-            #[repr(C)]
-            struct Fields {
-                section: Slot,
-                value: Slot,
-            }
-            #[repr(C)]
-            struct Reader {
-                section: Read,
-                value: Read,
-            }
-            unsafe extern "C" {
-                #[link_name = "codec.resource_image::resource_read_module_target_section_fields"]
-                fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
-            }
-            let mut section = <usize as Native>::empty();
-            let mut value = <u32 as Native>::empty();
-            let status = unsafe {
-                read(
-                    context,
-                    Fields {
-                        section: contracts::slot(&mut section),
-                        value: contracts::slot(&mut value),
-                    },
-                    Reader {
-                        section: contracts::read_value::<usize>,
-                        value: contracts::read_value::<u32>,
-                    },
-                )
-            };
-            if status == ReadStatus::Success {
-                unsafe {
-                    *output.cast::<native::ModuleTarget>() = Value::Section { section, value };
-                }
-            }
-            status
-        }
-        unsafe extern "C" fn import(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<crate::ast::ExternalName, native::ModuleTarget>(
-                    context,
-                    output,
-                    Value::Import,
-                )
-            }
-        }
-        impl Native for native::ModuleTarget {
-            fn empty() -> Self {
-                Self::Section {
-                    section: <usize as Native>::empty(),
-                    value: <u32 as Native>::empty(),
-                }
-            }
-            unsafe fn write(&self, output: Slot) {
-                match self {
-                    Self::Section { section, value } => {
-                        #[repr(C)]
-                        struct Fields {
-                            section: Slot,
-                            value: Slot,
-                        }
-                        #[repr(C)]
-                        struct Writer {
-                            section: Write,
-                            value: Write,
-                        }
-                        unsafe extern "C" {
-                            #[link_name = "codec.resource_image::resource_write_module_target_section"]
-                            fn write(
-                                output: Slot,
-                                fields: Fields,
-                                host: Writer,
-                                append: unsafe extern "C" fn(Slot, *const u8, usize),
-                            );
-                        }
-                        unsafe {
-                            write(
-                                output,
-                                Fields {
-                                    section: contracts::address(section).cast_mut(),
-                                    value: contracts::address(value).cast_mut(),
-                                },
-                                Writer {
-                                    section: contracts::write_value::<usize>,
-                                    value: contracts::write_value::<u32>,
-                                },
-                                contracts::append,
-                            );
-                        }
-                    }
-                    Self::Import(value) => write_variant!(
-                        value,
-                        output,
-                        crate::ast::ExternalName,
-                        "codec.resource_image::resource_write_module_target_import"
-                    ),
-                }
-            }
-            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-                let (input, position) = unsafe { contracts::input(context) };
-                unsafe {
-                    read(
-                        input,
-                        position,
-                        context,
-                        contracts::slot(output),
-                        Variants {
-                            section: section,
-                            import: import,
-                        },
-                    )
-                }
-            }
-        }
-        impl crate::codec::Encode for native::ModuleTarget {
-            fn encode(&self, w: &mut crate::codec::Writer) {
-                contracts::encode(self, w)
-            }
-        }
-        impl crate::codec::Decode for native::ModuleTarget {
-            fn decode(r: &mut crate::codec::Reader<'_>) -> codec::Result<Self> {
-                contracts::decode(r)
-            }
-        }
-    };
-
-    const _: () = {
-        type Value = native::NativeSymbol;
-        #[repr(C)]
-        struct Variants {
-            print: Read,
-            external: Read,
-            function: Read,
-        }
-        unsafe extern "C" {
-            #[link_name = "codec.resource_image::resource_read_native_symbol"]
-            fn read(
-                input: contracts::Bytes,
-                position: *mut usize,
-                context: Slot,
-                output: Slot,
-                host: Variants,
-            ) -> ReadStatus;
-        }
-        unsafe extern "C" fn print(context: Slot, output: Slot) -> ReadStatus {
-            unsafe { read_variant::<Scalar, native::NativeSymbol>(context, output, Value::Print) }
-        }
-        unsafe extern "C" fn external(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<crate::ast::ExternalName, native::NativeSymbol>(
-                    context,
-                    output,
-                    Value::External,
-                )
-            }
-        }
-        unsafe extern "C" fn function(context: Slot, output: Slot) -> ReadStatus {
-            unsafe { read_variant::<String, native::NativeSymbol>(context, output, Value::Function) }
-        }
-        impl Native for native::NativeSymbol {
-            fn empty() -> Self {
-                Self::Print(<Scalar as Native>::empty())
-            }
-            unsafe fn write(&self, output: Slot) {
-                match self {
-                    Self::Print(value) => write_variant!(
-                        value,
-                        output,
-                        Scalar,
-                        "codec.resource_image::resource_write_native_symbol_print"
-                    ),
-                    Self::External(value) => write_variant!(
-                        value,
-                        output,
-                        crate::ast::ExternalName,
-                        "codec.resource_image::resource_write_native_symbol_external"
-                    ),
-                    Self::Function(value) => write_variant!(
-                        value,
-                        output,
-                        String,
-                        "codec.resource_image::resource_write_native_symbol_function"
-                    ),
-                }
-            }
-            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-                let (input, position) = unsafe { contracts::input(context) };
-                unsafe {
-                    read(
-                        input,
-                        position,
-                        context,
-                        contracts::slot(output),
-                        Variants {
-                            print: print,
-                            external: external,
-                            function: function,
-                        },
-                    )
-                }
-            }
-        }
-        impl crate::codec::Encode for native::NativeSymbol {
-            fn encode(&self, w: &mut crate::codec::Writer) {
-                contracts::encode(self, w)
-            }
-        }
-        impl crate::codec::Decode for native::NativeSymbol {
-            fn decode(r: &mut crate::codec::Reader<'_>) -> codec::Result<Self> {
-                contracts::decode(r)
-            }
-        }
-    };
 
     const _: () = {
         type Value = native::RangeResult;
