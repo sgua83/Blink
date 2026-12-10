@@ -14,9 +14,9 @@ address at(address base,u64 offset) on cpu {
 DigestField missing_reference() on cpu { return DigestField(unsafe_address(0u64), 0u64); }
 
 void digest_symbol(inout DigestState state, DigestField name, u32 imported, ReferenceHost host) on cpu
-    requires nonzero(host.symbol) requires nonzero(host.requirement) {
+    requires nonzero(host.symbol) {
     digest_field(state, name);
-    CompiledSymbol symbol = CompiledSymbol(missing_reference(), missing_reference(), missing_reference(), missing_reference());
+    CompiledSymbol symbol = CompiledSymbol(missing_reference(), missing_reference(), 0);
     if (imported != 0) { symbol = host.symbol(host.context, name); }
     u8 bound = u8(address_bits(symbol.contract.bytes) != 0u64);
     digest_field(state, DigestField(address_of(bound), 1u64));
@@ -24,7 +24,7 @@ void digest_symbol(inout DigestState state, DigestField name, u32 imported, Refe
 
     digest_field(state, symbol.contract);
     digest_field(state, symbol.declaration);
-    u32 selected = host.requirement(host.context, symbol.provider, symbol.name);
+    u32 selected = symbol.requirement;
     u16 requirement = u16(0);
     u64 length = 1u64;
     if (selected != 0) {
@@ -139,8 +139,7 @@ void digest_reference_result(inout DigestState state, ReferenceKey key, u32 impo
 }
 
 void digest_dependency_prefix(inout DigestState state, u64 declaration_count, u32 imported, ReferenceHost host) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(host.symbol)
-    requires nonzero(host.requirement) {
+    requires nonzero(host.next_symbol) requires nonzero(host.symbol) {
     DigestField symbol = host.next_symbol(host.symbol_stream);
     while (address_bits(symbol.bytes) != 0u64) {
         digest_symbol(state, symbol, imported, host);
@@ -152,7 +151,7 @@ void digest_dependency_prefix(inout DigestState state, u64 declaration_count, u3
 extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host,
     ReferenceEntries entries, address output) on cpu
     requires nonzero(host.next_symbol) requires nonzero(entries.next) requires nonzero(entries.name)
-    requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
+    requires nonzero(host.symbol) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible) {
@@ -190,7 +189,7 @@ extern "C" NameBytes cached_import_name(address context, u64 index) on cpu {
 extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u32 imported,
     ReferenceHost host, address expected) on cpu
     requires nonzero(host.next_symbol)
-    requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
+    requires nonzero(host.symbol) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible) {

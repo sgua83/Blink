@@ -199,33 +199,11 @@ void capture_owners(GraphPlan graph,CaptureSource source,address entries) on cpu
 
 struct ProviderName { NameBytes name; u64 input; };
 
-ProviderName provider_name_at(address rows,u64 index) on cpu {
-    return unsafe_position<ProviderName>(offset(rows,index*size_of<ProviderName>()));
-}
-
 extern "C" bool capture_provider_before(address left,address right,address context) on cpu {
     ProviderName first=unsafe_position<ProviderName>(left);
     ProviderName second=unsafe_position<ProviderName>(right);
     i32 order=compare_name(first.name,second.name);
     return order==i32(0) ? first.input<second.input : order<i32(0);
-}
-
-extern "C" u64 lookup_capture_provider(ProviderNames providers,NameBytes name) on cpu {
-    u64 first=0u64;
-    u64 end=providers.count;
-    while (first<end) {
-        u64 middle=first+(end-first)/2u64;
-        if (compare_name(provider_name_at(providers.rows,middle).name,name)<i32(0)) {
-            first=middle+1u64;
-        } else {
-            end=middle;
-        }
-    }
-    if (first<providers.count) {
-        ProviderName selected=provider_name_at(providers.rows,first);
-        if (compare_name(selected.name,name)==i32(0)) { return word(providers.ids,selected.input); }
-    }
-    return 18446744073709551615u64;
 }
 
 i32 capture_with_providers(address owner,GraphPlan graph,CaptureSource source,u64 unit,bool shared) on cpu
@@ -347,7 +325,7 @@ GraphShape read_dependencies(GraphSource source,GraphInput input,GraphStorage ou
             GraphUnit(GraphRange(at,row.count),row.kind);
         u64 index=0u64;
         while (index<row.count) {
-            GraphEdge edge=source.edge(row.dependencies,index);
+            GraphEdge edge=row.dependencies==address() ? GraphEdge(index,1u64) : source.edge(row.dependencies,index);
             put_edge(input,at,edge);
             if (edge.external!=0u64) {
                 put_word(external_order,external_count,at);

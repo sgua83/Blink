@@ -586,10 +586,9 @@ mod identity {
     }
     #[repr(C)]
     struct CompiledSymbol {
-        name: ByteField,
-        provider: ByteField,
         contract: ByteField,
         declaration: ByteField,
+        requirement: u32,
     }
 
     #[repr(C)]
@@ -616,7 +615,6 @@ mod identity {
         context: *const c_void,
         next_symbol: unsafe extern "C" fn(*mut c_void) -> ByteField,
         symbol: unsafe extern "C" fn(*const c_void, ByteField) -> CompiledSymbol,
-        requirement: unsafe extern "C" fn(*const c_void, ByteField, ByteField) -> u32,
         function: unsafe extern "C" fn(*const c_void, ByteField) -> FunctionReference,
         record: unsafe extern "C" fn(*const c_void, ByteField) -> ByteField,
         type_set: unsafe extern "C" fn(*const c_void, ByteField) -> ByteField,
@@ -680,23 +678,18 @@ mod identity {
         match source.declarations.compiled_function(symbol) {
             Some((name, definition, contract)) => {
                 let span = definition.function.span();
+                let requirement = source.imported
+                    .and_then(|imports| imports.get(&definition.module))
+                    .and_then(|module| module.interface.requirements.get(name))
+                    .map_or(0, |requirement| *requirement as u32 + 1);
                 CompiledSymbol {
-                    name: name.as_bytes().into(),
-                    provider: definition.module.as_bytes().into(),
                     contract: contract.into(),
                     declaration: definition.source.text[span.start..span.end].as_bytes().into(),
+                    requirement,
                 }
             }
-            None => CompiledSymbol { name: ABSENT, provider: ABSENT, contract: ABSENT, declaration: ABSENT },
+            None => CompiledSymbol { contract: ABSENT, declaration: ABSENT, requirement: 0 },
         }
-    }
-
-    unsafe extern "C" fn reference_requirement(context: *const c_void, provider: ByteField, name: ByteField) -> u32 {
-        let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
-        let (provider, name) = unsafe { (reference_text(&provider), reference_text(&name)) };
-        source.imported.and_then(|imports| imports.get(provider))
-            .and_then(|module| module.interface.requirements.get(name))
-            .map_or(0, |requirement| *requirement as u32 + 1)
     }
 
     unsafe extern "C" fn reference_function(context: *const c_void, name: ByteField) -> FunctionReference {
@@ -755,7 +748,6 @@ mod identity {
             context: ptr::from_ref(sources).cast(),
             next_symbol: next_symbol::<S>,
             symbol: reference_symbol,
-            requirement: reference_requirement,
             function: reference_function,
             record: reference_record,
             type_set: reference_type_set,
@@ -1710,7 +1702,6 @@ mod inputs {
             &mut self, path: &PathBuf, root: &Path, providers: ProviderBindings<'_, '_>,
             requests: &[String], share_checks: bool,
         ) -> Result<CapturedUnit, i32> {
-            let has_providers = !providers.is_empty();
             let mut state = CaptureState {
                 files: &mut self.sources.files, selected: &self.sources.selected, parsed: &mut self.interfaces,
                 path, root, library: self.sources.library.as_deref(), providers, requests,
@@ -1719,7 +1710,7 @@ mod inputs {
             let context = std::ptr::from_mut(&mut state).cast();
             // Capture can stop at a failed read. The original loader consumes that
             // result from the snapshot when it reaches this path or provider.
-            let result = unsafe { capture_build_inputs(capture_host(context), requests.len(), has_providers) };
+            let result = unsafe { capture_build_inputs(capture_host(context), requests.len()) };
             if result.status != 0 { return Err(result.status); }
             Ok(CapturedUnit {
                 interfaces: state.interfaces, exports: result.exports.then_some(state.exports),
@@ -1753,23 +1744,22 @@ mod inputs {
     }
 
     #[repr(u32)]
-    enum CaptureStatus { Failed = 0, Source = 2, Provider = 3 }
+    enum CaptureStatus { Failed = 0, Ignored = 1, Source = 2, Provider = 3 }
 
     #[repr(C)]
     struct CaptureOpened {
         name: CaptureName,
-        // The row can move on the next open. The traversal consumes this borrow before then.
-        value: *const c_void,
+        imports: CaptureImports,
         status: CaptureStatus,
     }
 
     impl CaptureOpened {
-        fn failed(name: CaptureName) -> Self {
-            Self { name, value: ptr::null(), status: CaptureStatus::Failed }
+        fn empty(name: CaptureName, status: CaptureStatus) -> Self {
+            Self { name, imports: CaptureImports::EMPTY, status }
         }
 
         fn from_module(module: &Arc<ModuleSource>, status: CaptureStatus) -> Self {
-            Self { name: CaptureName::from_str(module.interface.name()), value: ptr::from_ref(module).cast(), status }
+            Self { name: CaptureName::from_str(module.interface.name()), imports: module.imports.view(), status }
         }
     }
 
@@ -1804,12 +1794,6 @@ mod inputs {
         };
     }
 
-    #[repr(u32)]
-    enum ProviderKind { Unsupported, Source, Compiled }
-
-    #[repr(C)]
-    struct CaptureProvider { input: *const c_void, kind: ProviderKind }
-
     #[repr(C)]
     struct CaptureHost {
         context: *mut std::ffi::c_void,
@@ -1817,13 +1801,9 @@ mod inputs {
         sources: *const Catalog,
         root: *const c_void,
         library: *const c_void,
+        providers: super::ProviderNames,
         source: unsafe extern "C" fn(*mut c_void, CaptureName, CapturePath) -> CaptureOpened,
-        provider_input: unsafe extern "C" fn(*mut c_void, usize) -> CaptureProvider,
-        open_provider_source: unsafe extern "C" fn(*mut c_void, CaptureName, *const PathBuf) -> CaptureOpened,
-        open_provider_text: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void) -> CaptureOpened,
-        module_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
-        bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void),
-        provider: unsafe extern "C" fn(*const c_void, CaptureName) -> usize,
+        open_provider: unsafe extern "C" fn(*mut c_void, CaptureName, usize) -> CaptureOpened,
         export: unsafe extern "C" fn(*mut c_void, usize) -> CaptureExport,
         export_owner: unsafe extern "C" fn(*mut Vec<String>, CaptureName),
     }
@@ -1839,7 +1819,7 @@ mod inputs {
         #[link_name = "bootstrap.capture_inputs::capture_import_path"]
         fn capture_import_path(sources: &Catalog, root: *const c_void, library: *const c_void, name: CaptureName) -> CapturePath;
         #[link_name = "bootstrap.capture_inputs::capture_build_inputs"]
-        fn capture_build_inputs(host: CaptureHost, requests: usize, providers: bool) -> CaptureResult;
+        fn capture_build_inputs(host: CaptureHost, requests: usize) -> CaptureResult;
     }
 
     struct CaptureState<'a, 'provider> {
@@ -1868,71 +1848,45 @@ mod inputs {
         CaptureHost { context, entry: state.path, sources: state.selected.catalog(),
             root: ptr::from_ref(&state.root).cast(),
             library: state.library.as_ref().map_or(ptr::null(), |path| ptr::from_ref(path).cast()),
-            source: capture_open_source, provider_input: capture_provider_input,
-            open_provider_source: capture_provider_source, open_provider_text: capture_provider_text,
-            module_imports: capture_module_imports,
-            bind_provider: capture_bind_provider, provider: capture_provider,
-            export: capture_export, export_owner: capture_export_owner }
+            providers: state.providers.names, source: capture_open_source,
+            open_provider: capture_open_provider, export: capture_export, export_owner: capture_export_owner }
     }
 
     unsafe extern "C" fn capture_open_source(context: *mut c_void, name: CaptureName, path: CapturePath) -> CaptureOpened {
         let path = unsafe { path.source(name) };
         let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-        state.source(&path).unwrap_or_else(|| CaptureOpened::failed(name))
-    }
-    unsafe extern "C" fn capture_provider_input(context: *mut c_void, provider: usize) -> CaptureProvider {
-        let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
-        match state.providers.interface(provider) {
-            ProviderInterface::Unit(path) => CaptureProvider {
-                input: ptr::from_ref(path).cast(), kind: ProviderKind::Source,
-            },
-            ProviderInterface::Object(object) if object.is_module() => CaptureProvider {
-                input: (provider + 1) as *const c_void, kind: ProviderKind::Compiled,
-            },
-            ProviderInterface::Interface(_) => CaptureProvider {
-                input: (provider + 1) as *const c_void, kind: ProviderKind::Compiled,
-            },
-            ProviderInterface::Object(_) => CaptureProvider { input: ptr::null(), kind: ProviderKind::Unsupported },
-        }
+        state.source(&path).unwrap_or_else(|| CaptureOpened::empty(name, CaptureStatus::Failed))
     }
 
-    unsafe extern "C" fn capture_provider_source(context: *mut c_void, name: CaptureName, path: *const PathBuf) -> CaptureOpened {
+    unsafe extern "C" fn capture_open_provider(context: *mut c_void, name: CaptureName, provider: usize) -> CaptureOpened {
         let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-        let Ok(input) = state.files.open_source(unsafe { &*path }) else { return CaptureOpened::failed(name); };
-        let module = input.open_provider();
-        CaptureOpened::from_module(module, CaptureStatus::Provider)
-    }
-
-    unsafe extern "C" fn capture_provider_text(context: *mut c_void, name: CaptureName, header: *const c_void) -> CaptureOpened {
-        let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-        let header: Cow<'_, Arc<str>> = match state.providers.interface((header as usize) - 1) {
-            ProviderInterface::Object(object) => Cow::Owned(Arc::from(object.module_interface().unwrap())),
-            ProviderInterface::Interface(interface) => Cow::Borrowed(interface),
-            ProviderInterface::Unit(_) => unreachable!(),
-        };
         let requested = unsafe { name.text() };
-        match state.parsed.parse_interface(requested, &header) {
-            Ok(module) => CaptureOpened::from_module(module, CaptureStatus::Provider),
-            Err(error) => {
-                state.interfaces.put(requested, header.into_owned(), Err(error));
-                CaptureOpened::failed(name)
+        let module = match state.providers.interface(provider) {
+            ProviderInterface::Unit(path) => match state.files.open_source(path) {
+                Ok(input) => input.open_provider().clone(),
+                Err(_) => return CaptureOpened::empty(name, CaptureStatus::Failed),
+            },
+            ProviderInterface::Object(object) if !object.is_module() => {
+                return CaptureOpened::empty(name, CaptureStatus::Ignored);
             }
-        }
-    }
-
-    unsafe extern "C" fn capture_module_imports(value: *const c_void) -> CaptureImports {
-        unsafe { &*value.cast::<Arc<ModuleSource>>() }.imports.view()
-    }
-    unsafe extern "C" fn capture_bind_provider(
-        context: *mut c_void, name: CaptureName, value: *const c_void,
-    ) {
-        let source = unsafe { &*value.cast::<Arc<ModuleSource>>() }.clone();
-        let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-        state.interfaces.put(unsafe { name.text() }, source.interface.source.text.clone(), Ok(source));
-    }
-    unsafe extern "C" fn capture_provider(context: *const c_void, name: CaptureName) -> usize {
-        let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
-        state.providers.lookup(unsafe { name.text() })
+            interface => {
+                let header: Cow<'_, Arc<str>> = match interface {
+                    ProviderInterface::Object(object) => Cow::Owned(Arc::from(object.module_interface().unwrap())),
+                    ProviderInterface::Interface(header) => Cow::Borrowed(header),
+                    ProviderInterface::Unit(_) => unreachable!(),
+                };
+                match state.parsed.parse_interface(requested, &header) {
+                    Ok(module) => module.clone(),
+                    Err(error) => {
+                        state.interfaces.put(requested, header.into_owned(), Err(error));
+                        return CaptureOpened::empty(name, CaptureStatus::Failed);
+                    }
+                }
+            }
+        };
+        let opened = CaptureOpened::from_module(&module, CaptureStatus::Provider);
+        state.interfaces.put(requested, module.interface.source.text.clone(), Ok(module));
+        opened
     }
     unsafe extern "C" fn capture_export(context: *mut c_void, index: usize) -> CaptureExport {
         let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
@@ -2786,7 +2740,7 @@ unsafe extern "C" fn graph_row(units: *const c_void, index: usize) -> GraphRow {
     let requests = unsafe { &*units.cast::<GraphRequests<'_, '_>>() };
     let unit = &requests.units[index];
     let (dependencies, count) = match requests.interfaces {
-        Some(interfaces) => (ptr::from_ref(interfaces).cast(), interfaces.len()),
+        Some(interfaces) => (ptr::null(), interfaces.len()),
         None => (unit.dependencies.as_ptr().cast(), unit.dependencies.len()),
     };
     GraphRow {
@@ -2808,10 +2762,6 @@ unsafe extern "C" fn graph_edge(dependencies: *const c_void, index: usize) -> Gr
         Dependency::Unit(index) => GraphEdge { index, external: 0 },
         Dependency::Object(object) => GraphEdge { index: ptr::from_ref(object).expose_provenance(), external: 1 },
     }
-}
-
-unsafe extern "C" fn interface_edge(_: *const c_void, index: usize) -> GraphEdge {
-    GraphEdge { index, external: 1 }
 }
 
 #[repr(C)]
@@ -2847,8 +2797,6 @@ unsafe extern "C" {
     fn prepare_graph<'object>(source: GraphSource<'object>, host: GraphPreparation) -> GraphPlan<'object>;
     #[link_name = "bootstrap.build_graph::release_plan"]
     fn release_dependency_plan(ids: *const usize, storage: GraphStorage);
-    #[link_name = "bootstrap.build_graph::lookup_capture_provider"]
-    fn lookup_capture_provider(providers: ProviderNames, name: ByteField) -> usize;
     #[link_name = "bootstrap.build_schedule::run_worker"]
     fn run_worker(owner: *mut c_void, context: *const c_void, error: *mut c_void,
         semaphore: *mut c_void, host: WorkHost);
@@ -3514,20 +3462,13 @@ unsafe extern "C" fn prepare_graph_header(context: *mut c_void, index: usize) ->
 }
 
 pub(super) struct ProviderBindings<'graph, 'source> {
-    names: ProviderNames,
+    pub(super) names: ProviderNames,
     plan: &'graph GraphPlan<'source>,
     prepared: &'graph [Prepared<'source>],
     interfaces: Option<&'source crate::module::Imports>,
 }
 
 impl ProviderBindings<'_, '_> {
-    pub(super) fn is_empty(&self) -> bool { self.names.count == 0 }
-
-    pub(super) fn lookup(&self, name: &str) -> usize {
-        // The B rows and their borrowed names stay live through this capture.
-        unsafe { lookup_capture_provider(self.names, name.as_bytes().into()) }
-    }
-
     pub(super) fn interface(&self, id: usize) -> ProviderInterface<'_> {
         match self.plan.provider(id, self.interfaces) {
             GraphProvider::Unit(index) => ProviderInterface::Unit(&self.prepared[index].source.path),
@@ -3650,7 +3591,7 @@ impl Compiler {
             };
             let plan = unsafe { prepare_graph(GraphSource {
                 units: ptr::from_ref(&requests).cast(), count, row: graph_row,
-                edge: if requests.interfaces.is_some() { interface_edge } else { graph_edge }, objects: PhantomData,
+                edge: graph_edge, objects: PhantomData,
             }, GraphPreparation {
                 capture: CaptureSource {
                     context: ptr::from_mut(&mut capture).cast(),
@@ -3693,28 +3634,13 @@ impl Compiler {
 }
 
 mod code_observation {
-    use super::{Compilation, FileBytes, Result, sha256_text};
-    use crate::{native::{NativeCode, material::cpu_ranges::{capture, restore}}, resource};
+    use super::{ByteField, Compilation, FileBytes, Result, sha256_text};
+    use crate::{codec::{ArtifactBuffer, ArtifactSink}, native::{NativeCode, material::cpu_ranges::{capture, restore}}, resource};
     use std::{ffi::c_void, ops::Range, path::Path, ptr};
 
     #[repr(C)]
-    struct Bytes { data: *const u8, length: usize }
-
-    impl Bytes {
-        fn from_slice<T>(values: &[T]) -> Self {
-            Self { data: values.as_ptr().cast(), length: values.len() }
-        }
-    }
-
-    #[repr(C)]
-    struct Sink {
-        context: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    }
-
-    #[repr(C)]
     struct QueryInput {
-        digest: Bytes,
+        digest: ByteField,
         programs: usize,
         templates: usize,
         start: usize,
@@ -3727,7 +3653,7 @@ mod code_observation {
     enum ImageKind { Cpu, Gpu, Failed }
 
     #[repr(C)]
-    struct ImageOutput { code: Bytes, kind: ImageKind }
+    struct ImageOutput { code: ByteField, kind: ImageKind }
 
     #[repr(u32)]
     #[allow(dead_code)]
@@ -3737,7 +3663,7 @@ mod code_observation {
     struct QueryHost {
         context: *mut c_void,
         image: unsafe extern "C" fn(*mut c_void, usize, u32) -> ImageOutput,
-        sink: Sink,
+        sink: ArtifactSink,
     }
 
     unsafe extern "C" {
@@ -3816,18 +3742,13 @@ mod code_observation {
             match image {
                 Ok((kind, value)) => {
                     state.current = value;
-                    ImageOutput { code: Bytes::from_slice(state.current.as_bytes()), kind }
+                    ImageOutput { code: state.current.as_bytes().into(), kind }
                 }
                 Err(error) => {
                     state.error = Some(error);
-                    ImageOutput { code: Bytes::from_slice(&[] as &[u8]), kind: ImageKind::Failed }
+                    ImageOutput { code: (&[] as &[u8]).into(), kind: ImageKind::Failed }
                 }
             }
-        }
-
-        unsafe extern "C" fn append(context: *mut c_void, bytes: *const u8, length: usize) {
-            let output = unsafe { &mut *context.cast::<Vec<u8>>() };
-            output.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, length) });
         }
 
         fn write(mut self, digest: &str) -> Result<String> {
@@ -3837,16 +3758,16 @@ mod code_observation {
             };
             let (start, end) = self.selected.as_ref().map_or((0, 0), |range| (range.start, range.end));
             let input = QueryInput {
-                digest: Bytes::from_slice(digest.as_bytes()), programs, templates, start, end,
+                digest: digest.as_bytes().into(), programs, templates, start, end,
                 execution_image: u32::from(execution_image), selected: u32::from(self.selected.is_some()),
             };
-            let mut output = Vec::new();
+            let mut output = ArtifactBuffer::default();
             let status = unsafe { b_query(input, QueryHost {
                 context: ptr::from_mut(&mut self).cast(), image: Self::image,
-                sink: Sink { context: ptr::from_mut(&mut output).cast(), append: Self::append },
+                sink: output.sink(),
             }) };
             match status {
-                QueryStatus::Ready => Ok(unsafe { String::from_utf8_unchecked(output) }),
+                QueryStatus::Ready => Ok(output.into_text()),
                 QueryStatus::Reversed => Err("CPU source query range is reversed".into()),
                 QueryStatus::Failed => Err(self.error.unwrap()),
             }

@@ -3,24 +3,19 @@ import bootstrap.names;
 import bootstrap.ast_storage;
 
 enum CaptureStatus:u32 { Failed=0; Ignored=1; Source=2; Provider=3; };
-struct CaptureOpened { NameBytes name; address value; CaptureStatus status; };
+struct CaptureOpened { NameBytes name; NameRows imports; CaptureStatus status; };
 struct CapturePath { address value; u32 selected; };
 struct CaptureExport { address owners; StorageView storage; Slice arguments; };
-enum ProviderKind:u32 { Unsupported=0; Source=1; Compiled=2; };
-struct CaptureProvider { address input; ProviderKind kind; };
+struct CaptureProviders { address rows; u64 count; address ids; };
 struct CaptureHost {
     address context;
     address entry;
     address sources;
     address root;
     address library;
+    CaptureProviders providers;
     cfn<CaptureOpened,address,NameBytes,CapturePath> source;
-    cfn<CaptureProvider,address,u64> provider_input;
-    cfn<CaptureOpened,address,NameBytes,address> open_provider_source;
-    cfn<CaptureOpened,address,NameBytes,address> open_provider_text;
-    cfn<NameRows,address> module_imports;
-    cfn<void,address,NameBytes,address> bind_provider;
-    cfn<u64,address,NameBytes> provider;
+    cfn<CaptureOpened,address,NameBytes,u64> open_provider;
     cfn<CaptureExport,address,usize> export;
     cfn<void,address,NameBytes> export_owner;
 };
@@ -29,10 +24,8 @@ extern "C" address select_capture_source(address sources,NameBytes name,address 
     requires nonzero(same) requires nonzero(retain);
 extern "C" CapturePath capture_import_path(address sources,address root,address library,NameBytes name) on cpu;
 struct CaptureResult { i32 status; bool exports; };
-extern "C" CaptureResult capture_build_inputs(CaptureHost host, usize requests, bool providers) on cpu
-    requires nonzero(host.source) requires nonzero(host.provider_input)
-    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
-    requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
+extern "C" CaptureResult capture_build_inputs(CaptureHost host, usize requests) on cpu
+    requires nonzero(host.source) requires nonzero(host.open_provider)
     requires nonzero(host.export) requires nonzero(host.export_owner);
 
 extern "C" address capture_row(address owner, address key, address data, u32 bytes,

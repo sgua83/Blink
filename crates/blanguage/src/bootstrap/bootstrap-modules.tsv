@@ -294,7 +294,7 @@ c	s	device_batch	bootstrap/device_batch.b	native_rows
 c	s	device_readback	bootstrap/device_readback.b	native_rows;device_batch	
 c	s	device_grants	bootstrap/device_grants.b	native_rows	
 c	s	device_reply	bootstrap/device_reply.b	native_rows	
-c	s	device_pool	bootstrap/device_pool.b	native_rows;names	
+c	s	device_pool	bootstrap/device_pool.b	native_rows;names;cpu_time	
 c	s	device_dispatch	bootstrap/device_dispatch.b	device_batch;device_readback	
 c	s	device_condition_symbols	bootstrap/device_condition_symbols.b	condition_relation_expression;fact_key;names;ordered_tree;proof_facts;builtin_type	
 c	s	device_graph_members	bootstrap/device_graph_members.b	native_rows;condition_index;device_condition_symbols;ordered_tree;output_bindings	

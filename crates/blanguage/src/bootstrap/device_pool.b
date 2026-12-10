@@ -2,6 +2,7 @@ module bootstrap.device_pool;
 import bootstrap.names;
 import blink.windows.native_rows;
 import blink.windows.system;
+import blink.windows.time;
 
 T device_table_row<T>(address data,u64 index) on cpu {
  return unsafe_position<T>(unsafe_address(address_bits(data)+index*size_of<T>()));
@@ -282,11 +283,6 @@ DeviceSelection select_ready_device_work(inout DevicePending pending,DeviceCapac
 }
 
 
-extern "C" void WakeConditionVariable(address condition) on cpu from "KERNEL32.dll";
-extern "C" void WakeAllConditionVariable(address condition) on cpu from "KERNEL32.dll";
-extern "C" i32 QueryPerformanceCounter(address value) on cpu from "KERNEL32.dll";
-extern "C" i32 QueryPerformanceFrequency(address value) on cpu from "KERNEL32.dll";
-
 struct DevicePhase {
  DeviceCapacity ceiling;
  DeviceCapacity capacity;
@@ -315,9 +311,8 @@ address device_heap(u64 bytes,u32 zero) on cpu {
  return zero!=0 ? alloc_zeroed(bytes) : alloc_bytes(bytes);
 }
 u64 device_ticks() on cpu {
- u64 ticks=0u64;
- QueryPerformanceCounter(address_of(ticks));
- return ticks;
+ i64 ticks;
+ return QueryPerformanceCounter(ticks)!=i32(0) ? u64(ticks) : 0u64;
 }
 address device_pool_lock(address pool) on cpu {
  return address_of(unsafe_position<DevicePool>(pool).mutex);
@@ -379,11 +374,11 @@ address pool_device(address pool,u64 index) on cpu {
 extern "C" address create_device_pool(address ceilings,u64 count) on cpu {
  let pool=device_heap(size_of<DevicePool>(),8);
  let devices=device_heap(count*size_of<DevicePhase>(),8);
- u64 frequency=0u64;
- QueryPerformanceFrequency(address_of(frequency));
+ i64 frequency;
+ u64 ticks_per_second=QueryPerformanceFrequency(frequency)!=i32(0) ? u64(frequency) : 0u64;
  unsafe_position<DevicePool>(pool).devices=devices;
  unsafe_position<DevicePool>(pool).count=count;
- unsafe_position<DevicePool>(pool).frequency=frequency;
+ unsafe_position<DevicePool>(pool).frequency=ticks_per_second;
  u64 peer_stride=count*(size_of<DevicePeer>()+size_of<DeviceCapacity>());
  address scratch=peer_stride!=0u64 ? device_heap(count*peer_stride,0) : address();
  u64 index=0u64;

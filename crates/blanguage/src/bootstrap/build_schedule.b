@@ -5,9 +5,6 @@ import blink.windows.system;
 import blink.windows.error;
 import blink.windows.environment;
 
-extern "C" void WakeConditionVariable(address condition) on cpu from "KERNEL32.dll";
-extern "C" void WakeAllConditionVariable(address condition) on cpu from "KERNEL32.dll";
-
 address schedule_realloc(address storage,u64 bytes) on cpu {
     let heap=GetProcessHeap();
     return storage==address() ? HeapAlloc(heap,0,bytes) : HeapReAlloc(heap,0,storage,bytes);
@@ -682,12 +679,6 @@ extern "C" void release_batch_outputs(BatchValues values,u64 count,cfn<void,addr
         ordinal+=1u64;
     }
 }
-
-extern "C" handle OpenSemaphoreW(u32 access,i32 inherit,address name) on cpu from "KERNEL32.dll";
-extern "C" i32 ReleaseSemaphore(handle semaphore,i32 amount,address previous) on cpu from "KERNEL32.dll";
-extern "C" handle CreateEventW(address attributes,i32 manual_reset,i32 initial,address name) on cpu from "KERNEL32.dll";
-extern "C" i32 SetEvent(handle event) on cpu from "KERNEL32.dll";
-extern "C" u32 WaitForMultipleObjects(u32 count,address objects,i32 wait_all,u32 milliseconds) on cpu from "KERNEL32.dll";
 
 const u32 JOBSERVER_ACCESS=0x00100002;
 

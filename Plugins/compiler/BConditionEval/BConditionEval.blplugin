@@ -35,6 +35,10 @@
           "version": "1.0"
         },
         {
+          "name": "BTime",
+          "version": "1.0"
+        },
+        {
           "name": "BTypeInfo",
           "version": "1.0"
         }

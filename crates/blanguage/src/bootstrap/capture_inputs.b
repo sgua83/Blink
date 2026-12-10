@@ -1,16 +1,11 @@
 module bootstrap.capture_inputs;
 import blink.windows.memory;
 import blink.windows.native_rows;
+import blink.windows.system;
 import bootstrap.names;
 import bootstrap.declarations;
 import bootstrap.ordered_tree;
 import bootstrap.module_load;
-
-extern "C" void AcquireSRWLockExclusive(address lock) on cpu from "KERNEL32.dll";
-extern "C" void ReleaseSRWLockExclusive(address lock) on cpu from "KERNEL32.dll";
-extern "C" void AcquireSRWLockShared(address lock) on cpu from "KERNEL32.dll";
-extern "C" void ReleaseSRWLockShared(address lock) on cpu from "KERNEL32.dll";
-extern "C" u8 TryAcquireSRWLockShared(address lock) on cpu from "KERNEL32.dll";
 
 const u32 CAPTURE_OUT_OF_MEMORY=8;
 const u64 NO_CAPTURE_PROVIDER=18446744073709551615u64;
@@ -45,26 +40,41 @@ extern "C" CapturePath capture_import_path(address sources,address root,address 
     return CapturePath(base,0);
 }
 
-CaptureOpened open_capture_provider(CaptureHost host,NameBytes name,u64 provider) on cpu
-    requires nonzero(host.provider_input) requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) {
-    let input=host.provider_input(host.context,provider);
-    if (input.kind==ProviderKind::Source) { return host.open_provider_source(host.context,name,input.input); }
-    if (input.kind==ProviderKind::Compiled) { return host.open_provider_text(host.context,name,input.input); }
-    return CaptureOpened(name,address(),CaptureStatus::Ignored);
+struct CaptureProviderRow { NameBytes name; u64 input; };
+
+u64 lookup_provider(CaptureProviders providers,NameBytes name) on cpu {
+    u64 first=0u64;
+    u64 end=providers.count;
+    while (first<end) {
+        u64 middle=first+(end-first)/2u64;
+        CaptureProviderRow row=unsafe_position<CaptureProviderRow>(
+            unsafe_address(address_bits(providers.rows)+middle*size_of<CaptureProviderRow>()));
+        if (compare_name(row.name,name)<i32(0)) {
+            first=middle+1u64;
+        } else {
+            end=middle;
+        }
+    }
+    if (first<providers.count) {
+        CaptureProviderRow selected=unsafe_position<CaptureProviderRow>(
+            unsafe_address(address_bits(providers.rows)+first*size_of<CaptureProviderRow>()));
+        if (compare_name(selected.name,name)==i32(0)) {
+            return unsafe_position<u64>(unsafe_address(address_bits(providers.ids)+selected.input*8u64));
+        }
+    }
+    return NO_CAPTURE_PROVIDER;
 }
 
 CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.source) requires nonzero(host.provider_input)
-    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
-    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
+    requires nonzero(host.source) requires nonzero(host.open_provider) {
     CaptureOpened opened;
     if (name.bytes==address()) {
         opened=host.source(host.context,name,CapturePath(host.entry,1));
     } else {
-        u64 provider=host.provider(host.context,name);
+        u64 provider=lookup_provider(host.providers,name);
         opened=provider==NO_CAPTURE_PROVIDER ?
             host.source(host.context,name,capture_import_path(host.sources,host.root,host.library,name)) :
-            open_capture_provider(host,name,provider);
+            host.open_provider(host.context,name,provider);
     }
     NameRows empty=NameRows(address(),0u64);
     if (opened.status == CaptureStatus::Failed) { return CaptureStep(empty,0); }
@@ -72,8 +82,7 @@ CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on c
     // The catalog owner is a nonzero marker for every present module name.
     Insertion added=insert(visited,opened.name,visited);
     if (added.success==0) { return CaptureStep(empty,CAPTURE_OUT_OF_MEMORY); }
-    if (opened.status == CaptureStatus::Provider) { host.bind_provider(host.context, name, opened.value); }
-    return CaptureStep(added.replaced == address() ? retain_name_rows(host.module_imports(opened.value)) : empty, 1);
+    return CaptureStep(added.replaced == address() ? retain_name_rows(opened.imports) : empty, 1);
 }
 
 struct CaptureFrame { NameRows imports; usize next; };
@@ -109,9 +118,7 @@ void release_capture(inout CaptureStack stack,handle heap) on cpu {
 }
 
 u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.source) requires nonzero(host.provider_input)
-    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
-    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
+    requires nonzero(host.source) requires nonzero(host.open_provider) {
     CaptureStep step=open_capture(host,visited,name);
     NameRows imports=step.imports;
     if (imports.count == 0u64) { return step.status; }
@@ -148,16 +155,14 @@ u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
 
 u32 capture_export(CaptureHost host,address visited,usize index) on cpu
     requires nonzero(host.export) requires nonzero(host.export_owner)
-    requires nonzero(host.source) requires nonzero(host.provider_input)
-    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
-    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
+    requires nonzero(host.source) requires nonzero(host.open_provider) {
     let view=host.export(host.context,index);
     if (view.owners==address()) { return 0; }
     ExportWalk walk=export_walk(view.storage,view.arguments);
     NameBytes name=next_export_owner(walk);
     u32 status=1;
     while (name.bytes!=address()) {
-        if (find(visited,name)==address() && host.provider(host.context,name)!=NO_CAPTURE_PROVIDER) {
+        if (find(visited,name)==address() && lookup_provider(host.providers,name)!=NO_CAPTURE_PROVIDER) {
             status=capture_branch(host,visited,name);
             if (status==CAPTURE_OUT_OF_MEMORY) { break; }
             host.export_owner(view.owners,name);
@@ -169,16 +174,14 @@ u32 capture_export(CaptureHost host,address visited,usize index) on cpu
     return status;
 }
 
-extern "C" CaptureResult capture_build_inputs(CaptureHost host, usize requests, bool providers) on cpu
-    requires nonzero(host.source) requires nonzero(host.provider_input)
-    requires nonzero(host.open_provider_source) requires nonzero(host.open_provider_text) requires nonzero(host.provider)
-    requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
+extern "C" CaptureResult capture_build_inputs(CaptureHost host, usize requests) on cpu
+    requires nonzero(host.source) requires nonzero(host.open_provider)
     requires nonzero(host.export) requires nonzero(host.export_owner) {
     Catalog visited=Catalog(address(),0u64,0u64,address());
     // The export ABI borrows the catalog only for synchronous re-entry.
     address names=unsafe_address(address_bits(address_of(visited)));
     u32 complete=capture_branch(host,names,NameBytes(address(),0u64));
-    bool exports=providers && requests!=0u64;
+    bool exports=host.providers.count!=0u64 && requests!=0u64;
     usize index = 0u64;
     while (exports && index<requests && complete==1) {
         complete=capture_export(host,names,index);

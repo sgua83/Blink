@@ -38,6 +38,10 @@
         {
           "name": "BObject",
           "version": "1.0"
+        },
+        {
+          "name": "BSystem",
+          "version": "1.0"
         }
       ],
       "inputs": [

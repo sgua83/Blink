@@ -63,9 +63,6 @@ extern "C" GraphPlan prepare_graph(GraphSource source,GraphPreparation host) on 
     requires nonzero(host.capture.key) requires nonzero(host.capture.provider) requires nonzero(host.capture.capture)
     requires nonzero(host.prepare) requires nonzero(host.header);
 
-// The returned ID names the first original provider, or the maximum u64 if absent.
-extern "C" u64 lookup_capture_provider(ProviderNames providers,NameBytes name) on cpu;
-
 enum ArtifactReuse : u32 { Missing = 0; Retain = 1; Failed = 2; };
 enum BuiltArtifact : u32 { Fresh = 0; Reused = 1; Failed = 2; };
 

@@ -4,10 +4,9 @@ import bootstrap.declarations;
 import bootstrap.names;
 
 struct CompiledSymbol {
-    DigestField name;
-    DigestField provider;
     DigestField contract;
     DigestField declaration;
+    u32 requirement;
 };
 
 struct ReferenceKey {
@@ -33,7 +32,6 @@ struct ReferenceHost {
     address context;
     cfn<DigestField,address> next_symbol;
     cfn<CompiledSymbol,address,DigestField> ensures memory(read) symbol;
-    cfn<u32,address,DigestField,DigestField> ensures memory(read) requirement;
     cfn<FunctionReference,address,DigestField> ensures memory(read) function;
     cfn<DigestField,address,DigestField> ensures memory(read) record;
     cfn<DigestField,address,DigestField> ensures memory(read) type_set;
@@ -51,14 +49,14 @@ struct ReferenceEntries {
 
 extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host, ReferenceEntries entries, address output) on cpu
     requires nonzero(host.next_symbol) requires nonzero(entries.next) requires nonzero(entries.name)
-    requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
+    requires nonzero(host.symbol) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible);
 
 extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u32 imported, ReferenceHost host, address expected) on cpu
     requires nonzero(host.next_symbol)
-    requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
+    requires nonzero(host.symbol) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible);

@@ -26,8 +26,18 @@ const u32 STILL_ACTIVE=259;
 
 extern "C" u32 WaitForSingleObject(handle object,u32 milliseconds) on cpu
     from "KERNEL32.dll";
+extern "C" u32 WaitForMultipleObjects(u32 count,address objects,i32 wait_all,u32 milliseconds) on cpu
+    from "KERNEL32.dll";
 
 extern "C" i32 CloseHandle(handle object) on cpu
+    from "KERNEL32.dll";
+extern "C" handle OpenSemaphoreW(u32 access,i32 inherit,address name) on cpu
+    from "KERNEL32.dll";
+extern "C" i32 ReleaseSemaphore(handle semaphore,i32 amount,address previous) on cpu
+    from "KERNEL32.dll";
+extern "C" handle CreateEventW(address attributes,i32 manual_reset,i32 initial,address name) on cpu
+    from "KERNEL32.dll";
+extern "C" i32 SetEvent(handle event) on cpu
     from "KERNEL32.dll";
 
 struct SRWLock { address state; };
@@ -38,6 +48,12 @@ extern "C" void AcquireSRWLockExclusive(address lock) on cpu
     from "KERNEL32.dll";
 extern "C" void ReleaseSRWLockExclusive(address lock) on cpu
     from "KERNEL32.dll";
+extern "C" void AcquireSRWLockShared(address lock) on cpu
+    from "KERNEL32.dll";
+extern "C" void ReleaseSRWLockShared(address lock) on cpu
+    from "KERNEL32.dll";
+extern "C" u8 TryAcquireSRWLockShared(address lock) on cpu
+    from "KERNEL32.dll";
 
 struct ConditionVariable { address state; };
 
@@ -46,6 +62,8 @@ extern "C" void InitializeConditionVariable(write ConditionVariable condition) o
 extern "C" i32 SleepConditionVariableSRW(address condition,address lock,u32 milliseconds,u32 flags) on cpu
     from "KERNEL32.dll";
 extern "C" void WakeConditionVariable(address condition) on cpu
+    from "KERNEL32.dll";
+extern "C" void WakeAllConditionVariable(address condition) on cpu
     from "KERNEL32.dll";
 
 struct SystemMemoryCounters {
