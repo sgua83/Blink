@@ -1,23 +1,10 @@
 //! Project the compiler's sparse proof columns and source bindings.
 use super::{Binding, EqualityRoots, Place, RequiredFacts, Clause, Domains, Fact, IndexDomain,
-    Proof, Scalar, ProofRanges, Ty, ValueIdentity, Facts, ConditionSlots};
+    Proof, Scalar, Ty, Facts};
 pub(super) use crate::compiled_facts::fact_projections::*;
 use std::{collections::{BTreeMap, btree_map}, ffi::c_void, ptr};
 
-type Borrowed = *const c_void;
 type Slot = *mut c_void;
-
-#[repr(C)]
-struct ProofColumnSpan {
-    records: Slot,
-    width: usize,
-}
-
-impl ProofColumnSpan {
-    fn borrow<T>(column: &mut [T]) -> Self {
-        Self { records: column.as_mut_ptr().cast(), width: column.len() }
-    }
-}
 
 #[repr(C)]
 struct ProofScalarRows {
@@ -33,91 +20,27 @@ impl ProofScalarRows {
     }
 }
 
-#[allow(dead_code)] // Column codes originate in Blink.
-#[repr(u32)]
-enum SparseProofColumn { Nonzero, Domains }
-
-#[repr(C)]
-struct SparseProofColumns {
-    owner: Slot,
-    ranges: *mut ProofRanges,
-    nonzero: ProofColumnSpan,
-    domains: ProofColumnSpan,
-    conditions: *mut ConditionSlots,
-}
-
-type GrowProofColumn = unsafe extern "C" fn(Slot, SparseProofColumn, usize) -> ProofColumnSpan;
-
-struct ProofColumns<'a> {
-    ranges: &'a mut ProofRanges,
-    nonzero: &'a mut super::ProofNonzero,
-    domains: &'a mut super::ProofDomains,
-    conditions: &'a mut ConditionSlots,
-}
-
-impl ProofColumns<'_> {
-    fn borrow(proof: &mut Proof) -> (&mut super::OriginRows, ProofColumns<'_>) {
-        (&mut proof.origins, ProofColumns {
-            ranges: &mut proof.ranges,
-            nonzero: &mut proof.nonzero,
-            domains: &mut proof.domains,
-            conditions: &mut proof.conditions,
-        })
-    }
-
-    fn columns(&mut self) -> SparseProofColumns {
-        SparseProofColumns {
-            owner: ptr::from_mut(self).cast(),
-            ranges: self.ranges,
-            nonzero: ProofColumnSpan::borrow(self.nonzero),
-            domains: ProofColumnSpan::borrow(self.domains),
-            conditions: self.conditions,
-        }
-    }
-}
-
-unsafe extern "C" fn grow_proof_column(context: Slot, column: SparseProofColumn, width: usize) -> ProofColumnSpan {
-    let owner = unsafe { &mut *context.cast::<ProofColumns<'_>>() };
-    match column {
-        SparseProofColumn::Nonzero => {
-            owner.nonzero.resize_empty(width);
-            ProofColumnSpan::borrow(owner.nonzero)
-        }
-        SparseProofColumn::Domains => {
-            owner.domains.resize_empty(width);
-            ProofColumnSpan::borrow(owner.domains)
-        }
-    }
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.sparse_proof_columns::extend_numeric_proof_domains"]
     pub(super) fn extend_numeric_domains(output: &mut Domains, source: &Domains);
     #[link_name = "bootstrap.sparse_proof_columns::bind_sparse_proof_domain"]
-    fn bind_sparse_domain(columns: &mut SparseProofColumns, component: usize, domain: &IndexDomain, grow: GrowProofColumn);
+    fn bind_sparse_domain(proof: &mut Proof, component: usize, domain: &IndexDomain);
     #[link_name = "bootstrap.sparse_proof_columns::refine_sparse_proof_fact"]
-    fn refine_sparse_fact(columns: &mut SparseProofColumns, component: usize, scalar: u32, fact: Fields, grow: GrowProofColumn);
+    fn refine_sparse_fact(proof: &mut Proof, component: usize, scalar: u32, fact: Fields);
     #[link_name = "bootstrap.prefix_facts::apply_scope_proof"]
-    fn apply_scope_proof(scalars: ProofScalarRows, width: usize, origins: Borrowed, origin_count: usize,
-        facts: &Facts, columns: &mut SparseProofColumns, grow: GrowProofColumn);
+    fn apply_scope_proof(scalars: ProofScalarRows, width: usize, facts: &Facts, proof: &mut Proof);
 }
 
 pub(super) fn bind_domain(proof: &mut Proof, component: usize, domain: &IndexDomain) {
-    let (_, mut owner) = ProofColumns::borrow(proof);
-    unsafe { bind_sparse_domain(&mut owner.columns(), component, domain, grow_proof_column) };
+    unsafe { bind_sparse_domain(proof, component, domain) };
 }
 
 pub(super) fn refine(proof: &mut Proof, component: usize, scalar: Scalar, fact: &Fact) {
-    let (_, mut owner) = ProofColumns::borrow(proof);
-    unsafe { refine_sparse_fact(&mut owner.columns(), component, scalar as u32, Fields::from(fact), grow_proof_column) };
+    unsafe { refine_sparse_fact(proof, component, scalar as u32, Fields::from(fact)) };
 }
 
 pub(super) fn apply_scope(proof: &mut Proof, ty: &Ty, facts: &Facts) {
-    let (origins, mut owner) = ProofColumns::borrow(proof);
-    unsafe {
-        apply_scope_proof(ProofScalarRows::borrow(ty), ty.components.len(), ptr::from_ref(origins).cast(),
-            origins.len(), facts, &mut owner.columns(), grow_proof_column);
-    }
+    unsafe { apply_scope_proof(ProofScalarRows::borrow(ty), ty.components.len(), facts, proof) };
 }
 
 #[repr(u32)]
@@ -167,7 +90,6 @@ enum BranchProofMode { Existing, Registers, Length }
 
 #[repr(C)]
 struct BranchProofInput {
-    origins: *mut super::OriginRows,
     registers: *const usize,
     width: usize,
     mode: BranchProofMode,
@@ -181,8 +103,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.branch_refinement::refine_branch_bindings"]
     fn b_refine_branch_bindings(input: BranchInputs, host: BranchBindingHost);
     #[link_name = "bootstrap.branch_refinement::refine_branch_proof"]
-    fn b_refine_branch_proof(input: BranchProofInput, solution: BranchSolution,
-        columns: &mut SparseProofColumns, grow: GrowProofColumn);
+    fn b_refine_branch_proof(input: BranchProofInput, solution: BranchSolution, proof: &mut Proof);
     #[link_name = "bootstrap.branch_refinement::refine_branch_position"]
     fn b_refine_branch_position(solution: BranchSolution, register: usize,
         prior: BranchIndexRange) -> BranchIndexRange;
@@ -233,9 +154,8 @@ pub(super) fn refine_selected(proof: &mut Proof, ty: &Ty, required: &RequiredFac
 
 fn apply_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], width: usize, mode: BranchProofMode,
     solution: BranchSolution) {
-    let (origins, mut owner) = ProofColumns::borrow(proof);
-    let input = BranchProofInput { origins, registers: registers.as_ptr(), width, mode, scalars: ProofScalarRows::borrow(ty) };
-    unsafe { b_refine_branch_proof(input, solution, &mut owner.columns(), grow_proof_column); }
+    let input = BranchProofInput { registers: registers.as_ptr(), width, mode, scalars: ProofScalarRows::borrow(ty) };
+    unsafe { b_refine_branch_proof(input, solution, proof); }
 }
 
 unsafe extern "C" fn apply_branch_binding(context: Slot, solution: BranchSolution) {

@@ -4,6 +4,7 @@ import bootstrap.condition_required_evaluate;
 import bootstrap.fact_key;
 import bootstrap.output_bindings;
 import bootstrap.ordered_tree;
+import bootstrap.proof_columns;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.scalar_values;
@@ -82,12 +83,12 @@ bool has_branch_identity(FactView fact) on cpu {
         && fact.kind != FactKind::Below && fact.kind != FactKind::Predicate;
 }
 
-extern "C" void refine_branch_proof(BranchProofInput input,BranchSolution solution,address columns,
-    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow) {
+extern "C" void refine_branch_proof(BranchProofInput input,BranchSolution solution,address proof) on cpu {
+    address origins = proof_record_columns(proof).origins;
     if (input.mode == BranchProofMode::Registers) {
-        origin_rows_bind_registers(input.origins, input.registers, input.width, input.width, RegisterOriginOrder::Missing);
+        origin_rows_bind_registers(origins, input.registers, input.width, input.width, RegisterOriginOrder::Missing);
     }
-    extend_proof_origins(solution.roots, input.origins);
+    extend_proof_origins(solution.roots, origins);
     FactCursor cursor = fact_tree_cursor(solution.facts);
     while (true) {
         let entry = fact_tree_next(solution.facts, address_of(cursor), 0);
@@ -96,9 +97,9 @@ extern "C" void refine_branch_proof(BranchProofInput input,BranchSolution soluti
         if (!has_branch_identity(fact)) { continue; }
         usize component = 0u64;
         while (component < input.width) {
-            if (origin_list_contains(origin_row(input.origins, component), fact.first)) {
+            if (origin_list_contains(origin_row(origins, component), fact.first)) {
                 let target = input.mode == BranchProofMode::Length ? 0u64 : component;
-                refine_sparse_proof_fact(columns,target,sparse_proof_scalar(input.scalars,target),fact,grow);
+                refine_sparse_proof_fact(proof,target,sparse_proof_scalar(input.scalars,target),fact);
                 if (input.mode == BranchProofMode::Length) { break; }
             }
             component += 1u64;

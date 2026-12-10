@@ -274,9 +274,8 @@ bool integer_scope_scalar(address scalar) on cpu {
     let kind = inspect_fact_scalar(scalar).kind;
     return kind == 0 || kind == 1;
 }
-void narrow_scope_casts(address columns,usize component,address facts,
-    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow) {
-    let domains=sparse_proof_domain(columns,component);
+void narrow_scope_casts(address proof,usize component,address facts) on cpu {
+    let domains=sparse_proof_domain(proof,component);
     if(domains==address()){return;}
     OrderedTree selected = OrderedTree(address(), 0u64, 0u64, 0u64);
     address result = address_of(selected);
@@ -304,18 +303,18 @@ void narrow_scope_casts(address columns,usize component,address facts,
     while (true) {
         let domain = domain_tree_next(result, address_of(cursor), 0);
         if (domain == address()) { break; }
-        bind_sparse_proof_domain(columns,component,domain,grow);
+        bind_sparse_proof_domain(proof,component,domain);
     }
     fact_tree_clear(result);
 }
-void impl_apply_scope_proof(ProofScalarRows scalars,usize width,address origins,usize origin_count,
-    address facts,address columns,cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu
-    requires nonzero(grow) {
+void impl_apply_scope_proof(ProofScalarRows scalars,usize width,address facts,address proof) on cpu {
+    address origins = proof_record_columns(proof).origins;
+    usize origin_count = origin_storage_view(origins).count;
     usize index = 0u64;
     while (index < width) {
         let i = index;
         index += 1u64;
-        narrow_scope_casts(columns,i,facts,grow);
+        narrow_scope_casts(proof,i,facts);
         if (i >= origin_count) { continue; }
         let row = origin_row(origins, i);
         FactCursor cursor = fact_tree_cursor(facts);
@@ -326,7 +325,7 @@ void impl_apply_scope_proof(ProofScalarRows scalars,usize width,address origins,
             if (fact.kind == FactKind::Equal || fact.kind == FactKind::NotEqual
                 || fact.kind == FactKind::Below || fact.kind == FactKind::Predicate) { continue; }
             if (origin_list_contains(row, fact.first)) {
-                refine_sparse_proof_fact(columns,i,sparse_proof_scalar(scalars,i),fact,grow);
+                refine_sparse_proof_fact(proof,i,sparse_proof_scalar(scalars,i),fact);
             }
         }
     }

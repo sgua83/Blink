@@ -8,8 +8,7 @@ use fact_fields::map_domain;
 pub(super) use crate::compiled_facts::origins as origin_store;
 use origin_store::{OriginList, OriginRows};
 use crate::compiled_facts::conditions::ConditionSlots;
-mod equality;
-use equality::Roots as EqualityRoots;
+type EqualityRoots = OutputBindings;
 mod integer_relations;
 mod index_domains;
 mod output_bindings;
@@ -110,7 +109,13 @@ unsafe extern "C" {
     fn b_proof_project_facts(facts: &mut Facts, source: ValueProofSource, first: usize, count: usize, primary: *const ValueIdentity, mode: u32, numeric_only: u32);
     #[link_name = "bootstrap.output_proof_aliases::output_aliases"]
     fn b_output_aliases(input: OutputAliasInput<'_>) -> NonNull<std::ffi::c_void>;
+    #[link_name = "bootstrap.length_proof::build_equality_roots"]
+    fn b_build_equality_roots(facts: &Facts, roots: &mut OutputBindings);
+    #[link_name = "bootstrap.length_proof::equal_length_proof_records"]
+    fn b_equal_length_proof_records(left: &Proof, right: &Proof, context: *mut std::ffi::c_void, required: unsafe extern "C" fn(*mut std::ffi::c_void) -> LengthProofPath) -> bool;
 }
+#[repr(C)]
+struct LengthProofPath { facts: *const Facts, roots: *const OutputBindings }
 pub(super) use integer::Wide as IntegerWide;
 use crate::compiled_facts::conditions as codec;
 pub(super) use codec::{Clause, Condition, RelationPath, SharedCondition};
@@ -1134,7 +1139,7 @@ impl Fact {
         }
     }
 }
-fn equality_roots(facts: &Facts) -> EqualityRoots { equality::roots(facts) }
+fn equality_roots(facts: &Facts) -> EqualityRoots { let mut r = OutputBindings::new(); unsafe { b_build_equality_roots(facts, &mut r); } r }
 impl Proof {
     fn extend_equalities(&mut self, roots: &EqualityRoots) {
         roots.extend_proof_origins(&mut self.origins);
@@ -1961,13 +1966,19 @@ pub(super) fn unary(op: UnaryOp, value: &Value) -> Proof {
 pub(super) fn indices_below(domains:&Domains,strict:bool)->Domains {index_domains::below(domains,strict)}
 impl Builder<'_> {
     pub(super) fn length_proofs_equal(&self, a: &Proof, b: &Proof) -> bool {
-        equality::length_proofs_equal(a, b, || {
+        struct Ctx<'a, 'w> { builder: &'a Builder<'w>, a: &'a Proof, b: &'a Proof, path: Option<RequiredFacts> }
+        unsafe extern "C" fn req(ctx: *mut std::ffi::c_void) -> LengthProofPath {
+            let s = unsafe { &mut *ctx.cast::<Ctx<'_, '_>>() };
             let ty = Ty::scalar(Scalar::U32);
-            let mut environment = environment_facts(&self.env);
-            environment.extend(a.facts(&ty));
-            environment.extend(b.facts(&ty));
-            self.path.required_in(&environment)
-        })
+            let mut env = environment_facts(&s.builder.env);
+            env.extend(s.a.facts(&ty));
+            env.extend(s.b.facts(&ty));
+            s.path = s.builder.path.required_in(&env);
+            s.path.as_ref().map_or(LengthProofPath { facts: ptr::null(), roots: ptr::null() },
+                |p| LengthProofPath { facts: &p.facts, roots: &p.roots })
+        }
+        let mut ctx = Ctx { builder: self, a, b, path: None };
+        unsafe { b_equal_length_proof_records(a, b, ptr::from_mut(&mut ctx).cast(), req) }
     }
 
     pub(super) fn lengths_equal(&self, a: &Value, b: &Value) -> bool {

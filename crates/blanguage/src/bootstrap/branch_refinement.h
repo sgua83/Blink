@@ -15,14 +15,12 @@ extern "C" void refine_branch_bindings(BranchInputs input, BranchBindingHost hos
 
 enum BranchProofMode:u32 { Existing=0; Registers=1; Length=2; };
 struct BranchProofInput {
-    address origins;
     address registers;
     usize width;
     BranchProofMode mode;
     ProofScalarRows scalars;
 };
-extern "C" void refine_branch_proof(BranchProofInput input,BranchSolution solution,address columns,
-    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow);
+extern "C" void refine_branch_proof(BranchProofInput input,BranchSolution solution,address proof) on cpu;
 
 struct BranchIndexRange { u32 lower; u32 upper; };
 extern "C" BranchIndexRange refine_branch_position(BranchSolution solution, usize register,

@@ -155,6 +155,4 @@ extern "C" u32 scoped_index(ScopedIndexInput input, address environment, address
 extern "C" u32 resource_length_query(address target, ResourceLengthMode mode, u32 initial, address selected,
     address context, ResourceLengthHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.measure) requires nonzero(host.emit);
-extern "C" void apply_scope_proof(ProofScalarRows scalars,usize width,address origins,usize origin_count,
-    address facts,address columns,cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu
-    requires nonzero(grow);
+extern "C" void apply_scope_proof(ProofScalarRows scalars,usize width,address facts,address proof) on cpu;

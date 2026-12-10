@@ -2,7 +2,10 @@ module bootstrap.length_proof;
 import bootstrap.output_bindings;
 import bootstrap.fact_key;
 import bootstrap.ordered_tree;
+import bootstrap.proof_columns;
 import bootstrap.proof_facts;
+import bootstrap.proof_origins;
+import bootstrap.proof_ranges;
 import bootstrap.proof_range_storage;
 import bootstrap.scalar_fold;
 import codec.builtin_type;
@@ -102,4 +105,41 @@ extern "C" bool equal_length_proofs(LengthProofInput left,LengthProofInput right
     }
 
     return same_length_point(length_projected_hull(left,a,left_bounds),length_projected_hull(right,b,right_bounds));
+}
+
+LengthProofInput length_input_from_proof(address proof, address full_range) on cpu {
+    ProofRecordColumns cols = proof_record_columns(proof);
+    OriginStorageView rows = origin_storage_view(cols.origins);
+    address orig_ptr = address();
+    usize orig_cnt = 0u64;
+    if (rows.count > 0u64) {
+        OriginStorageView r0 = origin_storage_view(origin_row(cols.origins, 0u64));
+        orig_ptr = r0.records;
+        orig_cnt = r0.count;
+    }
+    ProofRangeColumn rcol = unsafe_position<ProofRangeColumn>(cols.ranges);
+    address rng_ptr = full_range;
+    usize rng_cnt = 1u64;
+    if (rcol.count > 0u64) {
+        address st = proof_range_column_row(cols.ranges, 0u64);
+        rng_ptr = proof_range_records(st);
+        rng_cnt = unsafe_position<ProofRangeStorage>(st).count;
+    }
+    return LengthProofInput(orig_ptr, orig_cnt, rng_ptr, rng_cnt);
+}
+
+extern "C" bool equal_length_proof_records(address left_proof, address right_proof, address context,
+        cfn<LengthProofPath, address> required) on cpu requires nonzero(required) {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    return equal_length_proofs(
+        length_input_from_proof(left_proof, full_addr),
+        length_input_from_proof(right_proof, full_addr),
+        context, required
+    );
+}
+
+extern "C" void build_equality_roots(address facts, address roots) on cpu {
+    extend_equality_roots(roots, facts);
+    close_computed_facts(roots, facts, address());
 }

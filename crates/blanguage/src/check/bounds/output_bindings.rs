@@ -32,6 +32,8 @@ unsafe extern "C" {
     pub(super) fn find(owner: &OutputBindings, source: &ValueIdentity) -> *const ValueIdentity;
     #[link_name = "bootstrap.output_bindings::next_output_binding"]
     fn next(owner: &OutputBindings, cursor: &mut usize) -> Entry;
+    #[link_name = "bootstrap.output_bindings::extend_proof_origins"]
+    fn b_extend_proof_origins(roots: &OutputBindings, rows: &mut OriginRows);
 }
 
 impl OutputBindings {
@@ -53,6 +55,10 @@ impl OutputBindings {
         unsafe { collect(self, origins, registers.as_ptr(), registers.len(), entry); }
     }
 
+    pub(super) fn extend_proof_origins(&self, rows: &mut OriginRows) {
+        unsafe { b_extend_proof_origins(self, rows) };
+    }
+
     pub(in crate::check) fn iter(&self) -> Entries<'_> {
         Entries { owner: self, remaining: self.count, cursor: 0 }
     }
@@ -70,6 +76,12 @@ pub(in crate::check) struct Entries<'a> {
     owner: &'a OutputBindings,
     remaining: usize,
     cursor: usize,
+}
+
+impl<'a> IntoIterator for &'a OutputBindings {
+    type Item = (&'a ValueIdentity, &'a ValueIdentity);
+    type IntoIter = Entries<'a>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
 }
 
 impl<'a> Iterator for Entries<'a> {
