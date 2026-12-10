@@ -167,8 +167,12 @@ c	s	spirv_control	bootstrap/spirv_control.b	private_slots;spirv_words;spirv_memo
 c	s	spirv_custom_collective	bootstrap/spirv_custom_collective.b	spirv_words;spirv_memory;spirv_ops;spirv_collective;spirv_control	
 c	s	spirv_envelope	bootstrap/spirv_envelope.b	spirv_words;spirv_memory;spirv_ops;spirv_sort;spirv_collective;spirv_tile;spirv_control;spirv_custom_collective;scan_roles	
 c	s	spirv_stage	bootstrap/spirv_stage.b	spirv_envelope;scan_roles	
-c	s	spirv_observation	bootstrap/spirv_observation.b	bindings;scan_roles	
-c	s	spirv_reports	bootstrap/spirv_reports.b	artifact_buffer;spirv_observation	
+c	s	spirv_observation_catalog	bootstrap/spirv_observation_catalog.b		
+c	s	spirv_observation_format	bootstrap/spirv_observation_format.b	spirv_observation_catalog;bindings	
+c	s	spirv_observation_decode	bootstrap/spirv_observation_decode.b	spirv_observation_catalog;spirv_observation_format;bindings;native_rows	
+c	s	spirv_observation_image	bootstrap/spirv_observation_image.b	spirv_observation_catalog;spirv_observation_format;spirv_observation_decode;scan_roles;native_rows	
+c	s	spirv_observation	bootstrap/spirv_observation.b	spirv_observation_catalog;spirv_observation_format;spirv_observation_decode;spirv_observation_image;scan_roles	
+c	s	spirv_reports	bootstrap/spirv_reports.b	artifact_buffer;spirv_observation_catalog;spirv_observation_image;spirv_observation	
 c	s	cpu_observation	bootstrap/cpu_observation.b	artifact_encoding;build_digest	
 c	s	coff_observation	bootstrap/coff_observation.b	artifact_encoding;build_digest;abi_observation_read;bindings;coff_format;coff_read;coff_write	
 c	s	source_observation	bootstrap/source_observation.b	artifact_encoding;build_digest;text_core	
@@ -186,7 +190,7 @@ c	s	ir_dataflow	bootstrap/ir_dataflow.b	shared_ir_dataflow
 c	s	ir_control	bootstrap/ir_control.b	ir_dataflow;shared_ir_dataflow	
 c	s	ir_rewrite	bootstrap/ir_rewrite.b	ir_dataflow;shared_ir_dataflow	
 c	s	ir_reduction	bootstrap/ir_reduction.b	ir_dataflow;ir_rewrite;shared_ir_dataflow	
-c	s	ir_pipeline	bootstrap/ir_pipeline.b	ir_dataflow;ir_rewrite;ir_tiles;shared_ir_dataflow;stage_fusion;builtin_type	
+c	s	ir_pipeline	bootstrap/ir_pipeline.b	ir_dataflow;ir_rewrite;ir_tiles;shared_ir_dataflow;stage_fusion_tiles;stage_fusion_state;stage_fusion;builtin_type	
 c	s	ir_call_effects	bootstrap/ir_call_effects.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
 c	s	ir_failure	bootstrap/ir_failure.b	ir_call_effects;shared_ir_dataflow	
 c	s	ir_tiles	bootstrap/ir_tiles.b	ir_rewrite;shared_ir_dataflow;native_rows	
@@ -200,7 +204,11 @@ c	s	application_snapshot	bootstrap/application_snapshot.b	ir_dataflow;source_wri
 c	s	private_slots	bootstrap/private_slots.b	ordered_tree	
 c	s	private_liveness	bootstrap/private_liveness.b	ir_dataflow;private_slots	
 c	s	tile_liveness	bootstrap/tile_liveness.b	shared_ir_dataflow;private_slots;private_liveness	
-c	s	stage_fusion	bootstrap/stage_fusion.b	ordered_tree;ir_reduction;native_rows	
+c	s	stage_fusion_tiles	bootstrap/stage_fusion_tiles.b	ir_dataflow;ir_tiles;ordered_tree;native_rows;names;shared_ir_dataflow;builtin_type	
+c	s	stage_fusion_state	bootstrap/stage_fusion_state.b	ir_dataflow;ir_rewrite;shared_ir_dataflow;native_rows	
+c	s	stage_fusion_tables	bootstrap/stage_fusion_tables.b	stage_fusion_state;ir_dataflow;ir_rewrite;shared_ir_dataflow;names	
+c	s	stage_fusion_value	bootstrap/stage_fusion_value.b	stage_fusion_state;stage_fusion_tables;ir_reduction;ir_dataflow;ir_rewrite;shared_ir_dataflow	
+c	s	stage_fusion	bootstrap/stage_fusion.b	stage_fusion_tiles;stage_fusion_state;stage_fusion_value;ir_reduction;native_rows	
 c	s	source_bind	bootstrap/source_bind.b		
 c	s	generic_bindings	bootstrap/generic_bindings.b		
 c	s	declarations	bootstrap/declarations.b	build_digest	
@@ -211,7 +219,7 @@ c	s	type_value	bootstrap/type_value.b	active_types;ordered_tree;instance_domain;
 c	s	generic_instance	bootstrap/generic_instance.b	native_rows	
 c	s	participation	bootstrap/participation.b	native_rows	
 c	s	program_description	bootstrap/program_description.b		
-c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	
+c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	
 c	s	numeric_literal	bootstrap/numeric_literal.b		
 c	s	build_graph	bootstrap/build_graph.b	ordered_tree	
 c	s	build_schedule	bootstrap/build_schedule.b	native_rows	

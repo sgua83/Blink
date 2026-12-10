@@ -4,6 +4,8 @@ import bootstrap.artifact_encoding;
 import bootstrap.metadata_read;
 import bootstrap.spirv_reports;
 import bootstrap.spirv_observation;
+import bootstrap.spirv_observation_catalog;
+import bootstrap.spirv_observation_image;
 
 enum RunnerProgramStatus:u32 { Failed=0; Ready=1; Missing=2; Conditional=3; NativeBindings=4; };
 enum RunnerInput:u32 { DataFile=0; DataCount=1; Texture=2; Value=3; };

@@ -1,5 +1,7 @@
 module bootstrap.spirv_reports;
 import bootstrap.spirv_observation;
+import bootstrap.spirv_observation_catalog;
+import bootstrap.spirv_observation_image;
 
 enum EncodeStatus:u32 { Ready=0; FormatError=1; NoMemory=2; };
 struct Encoding {

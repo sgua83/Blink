@@ -1,6 +1,7 @@
 module bootstrap.dead_values;
 import codec.ir_dataflow;
 import bootstrap.stage_fusion;
+import bootstrap.stage_fusion_state;
 
 enum DceRemovalKind:u32 { Values=0; Division=1; DirectWrite=2; IndexedWrite=3; };
 struct DceResults { u32 present; u32 needed; };

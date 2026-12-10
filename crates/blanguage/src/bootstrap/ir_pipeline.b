@@ -4,6 +4,8 @@ import bootstrap.ir_dataflow;
 import bootstrap.ir_rewrite;
 import bootstrap.ir_tiles;
 import bootstrap.stage_fusion;
+import bootstrap.stage_fusion_tiles;
+import bootstrap.stage_fusion_state;
 import codec.builtin_type;
 import codec.type_layout;
 

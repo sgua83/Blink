@@ -58,6 +58,22 @@
           "object": "blink_compiler_ir_tiles.obj"
         },
         {
+          "source": "bootstrap/stage_fusion_tiles.b",
+          "object": "blink_compiler_stage_fusion_tiles.obj"
+        },
+        {
+          "source": "bootstrap/stage_fusion_state.b",
+          "object": "blink_compiler_stage_fusion_state.obj"
+        },
+        {
+          "source": "bootstrap/stage_fusion_tables.b",
+          "object": "blink_compiler_stage_fusion_tables.obj"
+        },
+        {
+          "source": "bootstrap/stage_fusion_value.b",
+          "object": "blink_compiler_stage_fusion_value.obj"
+        },
+        {
           "source": "bootstrap/stage_fusion.b",
           "object": "blink_compiler_stage_fusion.obj"
         },
@@ -121,6 +137,70 @@
         },
         {
           "name": "BTypeInfo",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/stage_fusion_tiles.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRAnalysis",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/stage_fusion_state.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRAnalysis",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/stage_fusion_tables.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRAnalysis",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/stage_fusion_value.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRAnalysis",
           "version": "1.0"
         }
       ]

@@ -5,6 +5,9 @@ import bootstrap.ir_rewrite;
 import codec.ir_dataflow;
 import codec.type_layout;
 import bootstrap.proof_facts;
+import bootstrap.stage_fusion_tiles;
+import bootstrap.stage_fusion_state;
+import bootstrap.stage_fusion_value;
 
 struct BindingSpan {
     address data;
@@ -14,32 +17,13 @@ struct BindingSpan {
 // The returned index starts the sorted union in that same output buffer.
 extern "C" u64 merge_bindings(address output, u64 left_count, BindingSpan right) on cpu;
 
-struct TileUsageInput {
-    Span code;
-    StorageHost source;
-    address publication_phases;
-    i64 first_phase;
-};
-struct TileUsageResult { StorageFacts storage; address uses; usize count; };
 extern "C" TileUsageResult collect_tile_usage(TileUsageInput input) on cpu
     requires nonzero(input.source.fields.inspect);
 extern "C" void release_tile_uses(address uses) on cpu;
 
-struct TileExtents { u64 narrow; u64 wide; };
-struct TileLayoutResult { TileExtents extents; address words; u64 count; };
-struct TileLayoutInput {
-    Span tiles;
-    Span groups;
-    Span publication_phases;
-    address uses;
-    u64 use_count;
-    u32 wide;
-    u32 publish;
-};
 extern "C" TileLayoutResult place_tile(TileLayoutInput input, Host ir) on cpu
     requires nonzero(ir.inspect);
 extern "C" void release_placed_words(address words) on cpu;
-
 
 struct WriteEnd { u32 end; u32 present; };
 struct StageGuarantee {
@@ -63,56 +47,9 @@ extern "C" GuaranteeCounts retain_stage_guarantees(address writes, GuaranteeCoun
     requires nonzero(host.field) requires nonzero(host.swap_slots)
     requires nonzero(host.seek) requires nonzero(host.next);
 
-struct LocalValue { u64 slot; u64 value; };
-
-
-
-struct InstructionStorage { address first_code; address second_code; address payload; };
-
-enum VfRegMap:u32 { Aliases=0; Locals=1; };
-enum VfAction:u32 { Discard=0; Keep=1; Stop=2; };
-enum VfReuseKind:u32 { Expression=0; LocalRead=1; IndexedStoreRead=2; IndexedRead=3; };
-enum VfRole:u32 { Value=0; Quotient=1; Remainder=2; };
-struct VfExpression { u32 kind; u32 operation; u64 first; u64 second; u64 third; u64 count; };
-struct VfOptional { u64 value; u32 present; };
-struct VfDivision { u64 instruction; u64 quotient; u64 remainder; u32 mask; };
-struct VfMemory { u64 value; address producer; u32 present; };
-struct VfReuse { address producer; VfReuseKind kind; VfRole role; u32 paired; };
-struct VfResultLocation { u64 index; u64 count; ResultRole role; };
-struct VfOriginHost {
-    u64 stride;
-    cfn<void,address,u64,address,VfReuse> capture;
-    cfn<void,address> discard;
-};
-struct VfOriginWriter {
-    address sink;
-    cfn<void,address,address,VfResultLocation> collect;
-    cfn<void,address,address,VfReuseKind> attach;
-};
-struct VfBlockInput { address code; Span registers; Span inputs; RewriteSpan outputs; };
-struct VfReductionRows { Span registers; array<RewriteSpan,6> roots; };
-enum ReductionConsumer:u32 { Packed=0; CpuRange=1; Shader=2; };
-struct ReductionEnds { usize invariant_end; usize initialize_end; usize project_end; };
-struct VfInputOrigins {
-    address reads;
-    address inputs;
-    cfn<void,address,address> accept;
-    cfn<void,address,address,u32,u64> finish_input;
-};
-struct VfRows { usize data; u64 count; u64 capacity; };
-struct VfRegisters { VfRows aliases; VfRows locals; };
-struct VfHost {
-    Host values;
-    cfn<InstructionStorage,address> storage;
-    RewriteHost rewrite;
-    cfn<Span,address> instruction_span;
-    cfn<void,address,u64> truncate;
-    cfn<void,address,address,address> pair_origin;
-    VfOriginHost origin;
-};
 // All pointers borrow this invocation's actual nodes or native owning containers.
-extern "C" u64 value_root(address values,u64 reg) on cpu;
-extern "C" void value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
+extern "C" u64 value_root(address values, u64 reg) on cpu;
+extern "C" void value_block(VfBlockInput input, VfHost host, VfOriginWriter writer, VfInputOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
@@ -121,9 +58,9 @@ extern "C" void value_block(VfBlockInput input,VfHost host,VfOriginWriter writer
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input);
 
-extern "C" ReductionEnds prepare_reduction(ReductionInput input,ReductionHost kernel,ReductionConsumer consumer,
-    cfn<VfReductionRows,address> ensures memory(read) flow_rows,cfn<void,address,address> move_part,
-    VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
+extern "C" ReductionEnds prepare_reduction(ReductionInput input, ReductionHost kernel, ReductionConsumer consumer,
+    cfn<VfReductionRows,address> ensures memory(read) flow_rows, cfn<void,address,address> move_part,
+    VfHost host, VfOriginWriter writer, VfInputOrigins origins) on cpu
     requires nonzero(move_part) requires nonzero(kernel.ir.inspect) requires nonzero(kernel.header) requires nonzero(kernel.clone)
     requires nonzero(kernel.rewrite.inspect) requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
@@ -131,7 +68,6 @@ extern "C" ReductionEnds prepare_reduction(ReductionInput input,ReductionHost ke
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
-
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input);

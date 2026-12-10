@@ -3,6 +3,7 @@ import bootstrap.private_slots;
 import bootstrap.ir_rewrite;
 import bootstrap.private_liveness;
 import bootstrap.ir_dataflow;
+import bootstrap.stage_fusion_state;
 import bootstrap.ordered_tree;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";

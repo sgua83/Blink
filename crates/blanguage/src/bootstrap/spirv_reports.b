@@ -1,6 +1,8 @@
 module bootstrap.spirv_reports;
 import bootstrap.artifact_buffer;
 import bootstrap.spirv_observation;
+import bootstrap.spirv_observation_catalog;
+import bootstrap.spirv_observation_image;
 
 struct SpirvBuffers {
     ArtifactBuffer summary;

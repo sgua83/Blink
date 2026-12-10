@@ -4,6 +4,8 @@ import bootstrap.command_arguments;
 import bootstrap.artifact_buffer;
 import bootstrap.spirv_reports;
 import bootstrap.spirv_observation;
+import bootstrap.spirv_observation_catalog;
+import bootstrap.spirv_observation_image;
 import spirv.scan_roles;
 import bootstrap.artifact_encoding;
 import bootstrap.build_digest;

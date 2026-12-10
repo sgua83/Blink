@@ -20,6 +20,10 @@
           "version": "1.0"
         },
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BObject",
           "version": "1.0"
         },
@@ -29,6 +33,22 @@
         }
       ],
       "inputs": [
+        {
+          "source": "bootstrap/spirv_observation_catalog.b",
+          "object": "blink_compiler_spirv_observation_catalog.obj"
+        },
+        {
+          "source": "bootstrap/spirv_observation_format.b",
+          "object": "blink_compiler_spirv_observation_format.obj"
+        },
+        {
+          "source": "bootstrap/spirv_observation_decode.b",
+          "object": "blink_compiler_spirv_observation_decode.obj"
+        },
+        {
+          "source": "bootstrap/spirv_observation_image.b",
+          "object": "blink_compiler_spirv_observation_image.obj"
+        },
         {
           "source": "bootstrap/spirv_observation.b",
           "object": "blink_compiler_spirv_observation.obj"
@@ -51,6 +71,40 @@
       "input": {
         "archive": "Binaries/windows-x64/BSpirv.lib"
       }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/spirv_observation_catalog.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/spirv_observation_format.h",
+      "requires": [
+        {
+          "name": "BObject",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/spirv_observation_decode.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/spirv_observation_image.h",
+      "requires": [
+        {
+          "name": "BParallel",
+          "version": "1.0"
+        }
+      ]
     },
     {
       "kind": "b-header",
