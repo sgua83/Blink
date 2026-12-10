@@ -269,7 +269,7 @@ c	s	dataset_drop	bootstrap/dataset_drop.b
 c	s	task_completion	bootstrap/task_completion.b		
 c	s	task_callbacks	bootstrap/task_callbacks.b	shared_ir_dataflow	
 c	s	task_lower	bootstrap/task_lower.b	native_rows	
-c	s	native_canonical	bootstrap/native_canonical.b		
+c	s	native_canonical	bootstrap/native_canonical.b	borrow_storage;ordered_tree	
 c	s	function_inputs	bootstrap/function_inputs.b	native_rows	
 c	s	task_parameters	bootstrap/task_parameters.b	native_rows;compiled_task_inputs;type_layout;shared_type_layout;ordered_tree;names;fact_key;output_bindings;integer_ranges	
 c	s	ownership_payload	bootstrap/ownership_payload.b	native_rows	

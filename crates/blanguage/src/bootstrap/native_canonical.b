@@ -1,147 +1,100 @@
 module bootstrap.native_canonical;
-
-enum OutputMode:u32 { Sources = 0; Capture = 1; Models = 2; };
+import bootstrap.ordered_tree;
 
 struct CanonicalReturned { u32 tag; address payload; };
 
-void visit_element_facts(address elements, address context, CanonicalModelHost host) on cpu
-    requires nonzero(host.payloads) requires nonzero(host.prefixes)
+extern "C" void visit_borrow_sources(BorrowEdgeGroup sources, address context,
+    cfn<void,address,address> visit) on cpu
+    requires nonzero(sources.stride) requires nonzero(visit)
+{
+    FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
+    while (true) {
+        address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
+        if (edge == address()) { return; }
+        visit(context, edge);
+    }
+}
+
+void visit_element_facts(address elements, address context, usize owner_payloads, usize data_elements,
+    cfn<address,address,address> payloads, cfn<void,address,address> prefixes) on cpu
+    requires nonzero(payloads) requires nonzero(prefixes)
 {
     u32 tag = unsafe_position<u32>(elements);
     u64 base = address_bits(elements);
     if (tag == 1) {
-        visit_prefix_model(unsafe_position<address>(unsafe_address(base + 8u64)), context, host);
+        visit_prefix_model(unsafe_position<address>(unsafe_address(base + 8u64)), context,
+            owner_payloads, data_elements, payloads, prefixes);
     } else if (tag == 3) {
-        visit_element_facts(unsafe_position<address>(unsafe_address(base + 8u64)), context, host);
-        visit_element_facts(unsafe_position<address>(unsafe_address(base + 16u64)), context, host);
+        visit_element_facts(unsafe_position<address>(unsafe_address(base + 8u64)), context,
+            owner_payloads, data_elements, payloads, prefixes);
+        visit_element_facts(unsafe_position<address>(unsafe_address(base + 16u64)), context,
+            owner_payloads, data_elements, payloads, prefixes);
     } else if (tag == 4) {
-        visit_element_facts(unsafe_position<address>(unsafe_address(base + 16u64)), context, host);
-        visit_element_facts(unsafe_position<address>(unsafe_address(base + 24u64)), context, host);
+        visit_element_facts(unsafe_position<address>(unsafe_address(base + 16u64)), context,
+            owner_payloads, data_elements, payloads, prefixes);
+        visit_element_facts(unsafe_position<address>(unsafe_address(base + 24u64)), context,
+            owner_payloads, data_elements, payloads, prefixes);
     }
 }
 
-void visit_source_model(address model, address context, CanonicalModelHost host) on cpu
-    requires nonzero(host.payloads) requires nonzero(host.sources)
+void visit_source_model(address model, address context, usize owner_payloads, usize data_elements,
+    cfn<address,address,address> payloads, cfn<void,address,address> sources) on cpu
+    requires nonzero(payloads) requires nonzero(sources)
 {
     CanonicalReturned entry = unsafe_position<CanonicalReturned>(model);
     if (entry.tag == 1 || entry.tag == 3) {
-        host.sources(context, model);
+        sources(context, model);
     }
     if (entry.tag == 2) {
-        address elements = unsafe_address(address_bits(entry.payload) + host.data_elements);
+        address elements = unsafe_address(address_bits(entry.payload) + data_elements);
         if (unsafe_position<u32>(elements) == 1) {
             address element = unsafe_position<address>(unsafe_address(address_bits(elements) + 8u64));
-            visit_source_model(element, context, host);
+            visit_source_model(element, context, owner_payloads, data_elements, payloads, sources);
         }
         return;
     }
     if (entry.tag == 3) {
         usize count = 0u64;
-        address list = host.payloads(unsafe_address(address_bits(entry.payload) + host.owner_payloads),
+        address list = payloads(unsafe_address(address_bits(entry.payload) + owner_payloads),
             address_of(count));
         usize index = 0u64;
         while (index < count) {
             address child = unsafe_position<address>(unsafe_address(address_bits(list) + index * size_of<address>()));
-            if (child != address()) { visit_source_model(child, context, host); }
+            if (child != address()) {
+                visit_source_model(child, context, owner_payloads, data_elements, payloads, sources);
+            }
             index += 1u64;
         }
     }
 }
 
-void visit_prefix_model(address model, address context, CanonicalModelHost host) on cpu
-    requires nonzero(host.payloads) requires nonzero(host.prefixes)
+void visit_prefix_model(address model, address context, usize owner_payloads, usize data_elements,
+    cfn<address,address,address> payloads, cfn<void,address,address> prefixes) on cpu
+    requires nonzero(payloads) requires nonzero(prefixes)
 {
     CanonicalReturned entry = unsafe_position<CanonicalReturned>(model);
     if (entry.tag == 2) {
-        host.prefixes(context, model);
-        visit_element_facts(unsafe_address(address_bits(entry.payload) + host.data_elements), context, host);
+        prefixes(context, model);
+        visit_element_facts(unsafe_address(address_bits(entry.payload) + data_elements), context,
+            owner_payloads, data_elements, payloads, prefixes);
         return;
     }
     if (entry.tag == 3) {
         usize count = 0u64;
-        address list = host.payloads(unsafe_address(address_bits(entry.payload) + host.owner_payloads),
+        address list = payloads(unsafe_address(address_bits(entry.payload) + owner_payloads),
             address_of(count));
         usize index = 0u64;
         while (index < count) {
             address child = unsafe_position<address>(unsafe_address(address_bits(list) + index * size_of<address>()));
-            if (child != address()) { visit_prefix_model(child, context, host); }
+            if (child != address()) {
+                visit_prefix_model(child, context, owner_payloads, data_elements, payloads, prefixes);
+            }
             index += 1u64;
         }
     }
 }
 
-void visit_outputs(address context, usize count, OutputMode mode, CanonicalOutputsHost outputs,
-    CanonicalModelHost model) on cpu
-    requires nonzero(outputs.output) requires nonzero(outputs.capture) requires nonzero(outputs.model)
-    requires nonzero(model.payloads) requires nonzero(model.sources)
-{
-    usize index = 0u64;
-    while (index < count) {
-        if (mode == OutputMode::Models) {
-            outputs.model(context, index);
-        } else {
-            address entry = outputs.output(context, index, 0);
-            if (entry != address()) {
-                if (mode == OutputMode::Sources) { visit_source_model(entry, context, model); }
-                else if (mode == OutputMode::Capture) { outputs.capture(context, index, entry); }
-            }
-        }
-        index += 1u64;
-    }
-}
-
-extern "C" void canonical_body(address context, usize count,
-    cfn<void,address> bind_sources, cfn<void,address> memory,
-    CanonicalOutputsHost outputs, CanonicalModelHost model) on cpu
-    requires nonzero(bind_sources) requires nonzero(memory)
-    requires nonzero(outputs.output) requires nonzero(outputs.capture) requires nonzero(outputs.model)
-    requires nonzero(model.payloads) requires nonzero(model.sources)
-{
-    visit_outputs(context, count, OutputMode::Sources, outputs, model);
-    bind_sources(context);
-    visit_outputs(context, count, OutputMode::Capture, outputs, model);
-    memory(context);
-    visit_outputs(context, count, OutputMode::Models, outputs, model);
-}
-
-extern "C" void translate_canonical_outputs(address context, usize count,
-    CanonicalOutputsHost outputs, CanonicalModelHost model) on cpu
-    requires nonzero(outputs.output) requires nonzero(outputs.translate)
-    requires nonzero(model.payloads) requires nonzero(model.prefixes)
-{
-    usize index = 0u64;
-    while (index < count) {
-        address entry = outputs.output(context, index, 1);
-        if (entry != address()) {
-            outputs.translate(context, entry);
-            visit_prefix_model(entry, context, model);
-        }
-        index += 1u64;
-    }
-}
-
-extern "C" void bind_canonical_source(address context, usize index, BoundSourceFacts facts,
-    BoundSourceHost host) on cpu
-    requires nonzero(host.storage) requires nonzero(host.content) requires nonzero(host.resource)
-{
-    if (facts.access != SourceAccess::Value && facts.dataset == 0 && facts.tile == 0) {
-        host.storage(context, index);
-    }
-    if (facts.access == SourceAccess::Read || facts.access == SourceAccess::InOut) {
-        usize part = 0u64;
-        while (part < facts.content_width) {
-            host.content(context, index, part);
-            part += 1u64;
-        }
-    }
-    usize part = 0u64;
-    while (part < facts.resources) {
-        host.resource(context, index, part);
-        part += 1u64;
-    }
-}
-
-extern "C" void bind_canonical_memory(address context, usize count,
+void bind_canonical_memory(address context, usize count,
     cfn<usize,address,usize> width, cfn<void,address,usize,usize> bind) on cpu
     requires nonzero(width) requires nonzero(bind)
 {
@@ -154,6 +107,86 @@ extern "C" void bind_canonical_memory(address context, usize count,
             part += 1u64;
         }
         index += 1u64;
+    }
+}
+
+extern "C" void canonical_body(address context, usize count, usize use_count,
+    usize owner_payloads, usize data_elements,
+    cfn<address,address,address> payloads,
+    cfn<address,address,usize,u32> output,
+    cfn<void,address,usize,address> capture,
+    cfn<void,address,address> sources,
+    cfn<void,address> bind_sources,
+    cfn<usize,address,usize> memory_width,
+    cfn<void,address,usize,usize> bind_memory,
+    cfn<void,address,usize> model) on cpu
+    requires nonzero(payloads) requires nonzero(output) requires nonzero(capture)
+    requires nonzero(sources) requires nonzero(bind_sources)
+    requires nonzero(memory_width) requires nonzero(bind_memory) requires nonzero(model)
+{
+    usize index = 0u64;
+    while (index < count) {
+        address entry = output(context, index, 0);
+        if (entry != address()) {
+            visit_source_model(entry, context, owner_payloads, data_elements, payloads, sources);
+        }
+        index += 1u64;
+    }
+    bind_sources(context);
+    index = 0u64;
+    while (index < count) {
+        address entry = output(context, index, 0);
+        if (entry != address()) { capture(context, index, entry); }
+        index += 1u64;
+    }
+    bind_canonical_memory(context, use_count, memory_width, bind_memory);
+    index = 0u64;
+    while (index < count) {
+        model(context, index);
+        index += 1u64;
+    }
+}
+
+extern "C" void translate_canonical_outputs(address context, usize count,
+    usize owner_payloads, usize data_elements,
+    cfn<address,address,address> payloads,
+    cfn<address,address,usize,u32> output,
+    cfn<void,address,address> translate,
+    cfn<void,address,address> prefixes) on cpu
+    requires nonzero(payloads) requires nonzero(output)
+    requires nonzero(translate) requires nonzero(prefixes)
+{
+    usize index = 0u64;
+    while (index < count) {
+        address entry = output(context, index, 1);
+        if (entry != address()) {
+            translate(context, entry);
+            visit_prefix_model(entry, context, owner_payloads, data_elements, payloads, prefixes);
+        }
+        index += 1u64;
+    }
+}
+
+extern "C" void bind_canonical_source(address context, usize index, BoundSourceFacts facts,
+    cfn<void,address,usize> storage,
+    cfn<void,address,usize,usize> content,
+    cfn<void,address,usize,usize> resource) on cpu
+    requires nonzero(storage) requires nonzero(content) requires nonzero(resource)
+{
+    if (facts.access != SourceAccess::Value && facts.dataset == 0 && facts.tile == 0) {
+        storage(context, index);
+    }
+    if (facts.access == SourceAccess::Read || facts.access == SourceAccess::InOut) {
+        usize part = 0u64;
+        while (part < facts.content_width) {
+            content(context, index, part);
+            part += 1u64;
+        }
+    }
+    usize part = 0u64;
+    while (part < facts.resources) {
+        resource(context, index, part);
+        part += 1u64;
     }
 }
 
@@ -189,56 +222,72 @@ extern "C" usize bind_canonical_prefix(address context, usize slot, PrefixParame
     return slot + (layout.reference != 0 ? 2u64 : layout.width);
 }
 
-extern "C" usize bind_return_model(address context, usize base, ReturnModelHost host) on cpu
-    requires nonzero(host.capture) requires nonzero(host.rebind)
-    requires nonzero(host.register_binding) requires nonzero(host.identity) requires nonzero(host.resources)
+extern "C" usize bind_return_model(address context, usize base,
+    cfn<usize,address> capture,
+    cfn<void,address,usize,usize> rebind,
+    cfn<u32,address,usize,usize> register_binding,
+    cfn<void,address,usize> identity,
+    cfn<void,address> resources) on cpu
+    requires nonzero(capture) requires nonzero(rebind)
+    requires nonzero(register_binding) requires nonzero(identity) requires nonzero(resources)
 {
-    usize width = host.capture(context);
-    host.rebind(context, base, width);
+    usize width = capture(context);
+    rebind(context, base, width);
     usize component = 0u64;
     while (component < width) {
         usize target = base + component;
-        if (host.register_binding(context, component, target) != 0) { host.identity(context, target); }
+        if (register_binding(context, component, target) != 0) { identity(context, target); }
         component += 1u64;
     }
-    host.resources(context);
+    resources(context);
     return base + width;
 }
 
 extern "C" void bind_return_resource(address context, usize depth, usize model, u32 borrowed,
-    ReturnResourceHost host) on cpu
-    requires nonzero(host.borrowed) requires nonzero(host.owned) requires nonzero(host.element)
-    requires nonzero(host.nested) requires nonzero(host.root)
-    requires nonzero(host.returned) requires nonzero(host.written)
+    BorrowEdgeGroup nested_sources,
+    cfn<void,address> borrowed_name,
+    cfn<void,address> owned_name,
+    cfn<void,address,usize,usize> element,
+    cfn<void,address,address> nested,
+    cfn<void,address> root,
+    cfn<void,address> returned,
+    cfn<void,address,usize> written) on cpu
+    requires nonzero(nested_sources.stride)
+    requires nonzero(borrowed_name) requires nonzero(owned_name) requires nonzero(element)
+    requires nonzero(nested) requires nonzero(root)
+    requires nonzero(returned) requires nonzero(written)
 {
-    if (borrowed != 0) { host.borrowed(context); }
-    else { host.owned(context); }
+    if (borrowed != 0) { borrowed_name(context); }
+    else { owned_name(context); }
     usize field = 0u64;
     while (field < depth) {
-        host.element(context, field, depth - 1u64 - field);
+        element(context, field, depth - 1u64 - field);
         field += 1u64;
     }
-    if (depth == 0u64) { host.root(context); }
-    else { host.nested(context); }
-    if (model == 0u64) { host.returned(context); }
-    else { host.written(context, model - 1u64); }
+    if (depth == 0u64) { root(context); }
+    else { visit_borrow_sources(nested_sources, context, nested); }
+    if (model == 0u64) { returned(context); }
+    else { written(context, model - 1u64); }
 }
 
 extern "C" void seed(address context, address inputs, u64 input_count,
-    address returns, u64 return_count, address completions, u64 completion_count, SeedHost host) on cpu
-    requires nonzero(host.input_binding)
-    requires nonzero(host.return_binding) requires nonzero(host.completion_binding)
+    address returns, u64 return_count, address completions, u64 completion_count,
+    cfn<void,address,u64,u64> input_binding,
+    cfn<void,address,u64> return_binding,
+    cfn<void,address,u64,u64,u64> completion_binding) on cpu
+    requires nonzero(input_binding)
+    requires nonzero(return_binding) requires nonzero(completion_binding)
 {
     u64 index = 0u64;
     while (index < input_count) {
         u64 source = unsafe_position<u64>(unsafe_address(address_bits(inputs) + index * size_of<u64>()));
-        host.input_binding(context, source, index);
+        input_binding(context, source, index);
         index += 1u64;
     }
     u64 ret = 0u64;
     while (ret < return_count) {
         u64 component = unsafe_position<u64>(unsafe_address(address_bits(returns) + ret * size_of<u64>()));
-        host.return_binding(context, component);
+        return_binding(context, component);
         ret += 1u64;
     }
     u64 item = 0u64;
@@ -252,19 +301,19 @@ extern "C" void seed(address context, address inputs, u64 input_count,
         }
         u64 component = 0u64;
         while (component < completion.count) {
-            host.completion_binding(context, completion.address, component, input);
+            completion_binding(context, completion.address, component, input);
             component += 1u64;
         }
         item += 1u64;
     }
 }
 
-extern "C" void apply_known(address context, BindingHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.apply)
+extern "C" void apply_known(address context, cfn<Known,address> next, cfn<void,address> apply) on cpu
+    requires nonzero(next) requires nonzero(apply)
 {
-    Known item = host.next(context);
+    Known item = next(context);
     while (item.present != 0) {
-        if (item.known != 0) { host.apply(context); }
-        item = host.next(context);
+        if (item.known != 0) { apply(context); }
+        item = next(context);
     }
 }

@@ -12,6 +12,14 @@
       "path": "Binaries/windows-x64/BOutputContract.lib",
       "requires": [
         {
+          "name": "BBorrow",
+          "version": "1.0"
+        },
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
           "name": "BMemory",
           "version": "1.0"
         },
@@ -114,7 +122,12 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/bootstrap/native_canonical.h",
-      "requires": []
+      "requires": [
+        {
+          "name": "BBorrow",
+          "version": "1.0"
+        }
+      ]
     }
   ]
 }
