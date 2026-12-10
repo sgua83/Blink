@@ -6,12 +6,6 @@ use super::integer_relations::RelationBoundStore;
 use std::ffi::c_void;
 
 #[derive(Clone, Copy)]
-#[repr(u32)]
-pub(super) enum Unary {
-    BitNot,
-    Negate,
-}
-#[derive(Clone, Copy)]
 #[repr(C)]
 struct Range {
     lower: Bits,
@@ -126,24 +120,12 @@ fn decoded(value: Pieces) -> ScalarRanges {
     )
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.integer_ranges::integer_range_unary"]
-    fn evaluate_unary(operation: Unary, width: u32, signed: u32, value: Range) -> Pieces;
     #[link_name = "bootstrap.condition_relation_expression::tile_nonzero_bound"]
     fn nonzero_bound(
         facts: &Facts, store: RelationBoundStore<'_>, index: &ValueIdentity, width: u32, maximum: u32,
     ) -> TileNonzeroBound;
     #[link_name = "bootstrap.integer_ranges::integer_range_tile_sum"]
     fn evaluate_tile_sum(width: u32, signed: u32, values: Range, lanes: TileSumLanes) -> Pieces;
-}
-pub(super) fn unary(operation: Unary, scalar: Scalar, value: (Bits, Bits)) -> ScalarRanges {
-    decoded(unsafe {
-        evaluate_unary(
-            operation,
-            scalar.bit_width(),
-            u32::from(scalar.is_signed()),
-            value.into(),
-        )
-    })
 }
 pub(super) fn tile_nonzero_count<'a>(
     facts: &'a Facts, query: IntegerQuery<'a>, index: ValueIdentity, width: u32, maximum: u32,

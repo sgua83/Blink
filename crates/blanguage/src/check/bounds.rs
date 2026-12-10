@@ -36,9 +36,39 @@ use super::*;
 use crate::compiled_facts::{Fact, FloatingForm, IndexSelection, ScalarPredicate};
 pub(super) use crate::compiled_facts::{FloatingBound, IntegerExpression, IntegerOperation, Operand, Selector};
 use crate::ir::scalar_ranges::{BitRange, RangeInput};
-mod floating;
-mod known_bits;
 mod integer;
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.float_ranges::float_order"]
+    fn float_order_bits(width: u32, value: Bits) -> Bits;
+    #[link_name = "bootstrap.proof_arithmetic::proof_math"]
+    fn b_proof_math(op: u32, left: ValueProofSource, has_right: u32, right: ValueProofSource, output: *mut Proof);
+    #[link_name = "bootstrap.proof_arithmetic::proof_unary"]
+    fn b_proof_unary(op: u32, value: ValueProofSource, output: *mut Proof);
+    #[link_name = "bootstrap.proof_arithmetic::proof_texture_sample"]
+    fn b_proof_texture_sample(has_format: u32, format: u32, coordinate: ValueProofSource, lod: ValueProofSource, output: *mut Proof);
+    #[link_name = "bootstrap.proof_arithmetic::proof_float_preserve_value"]
+    fn b_proof_float_preserve_value(value: ValueProofSource, component: usize) -> bool;
+    #[link_name = "bootstrap.proof_arithmetic::proof_float_preserve_result"]
+    fn b_proof_float_preserve_result(proof: *const Proof, scalar: u32, component: usize) -> bool;
+    #[link_name = "bootstrap.proof_arithmetic::proof_written_integer_bits"]
+    fn b_proof_written_integer_bits(proof: *const Proof, component: usize, scalar: u32, mask: u64, kept: u64, ordered: u64, output: *mut Proof);
+    #[link_name = "bootstrap.proof_arithmetic::proof_float_arithmetic"]
+    fn b_proof_float_arithmetic(
+        op_code: u32, scalar: u32, count: usize, left: ValueProofSource, right: ValueProofSource,
+        below_ctx: *const std::ffi::c_void,
+        below_fn: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void) -> bool,
+        output: *mut Proof,
+    );
+    #[link_name = "bootstrap.proof_arithmetic::proof_float_sum_range"]
+    fn b_proof_float_sum_range(input: *const Proof, component: usize, scalar: u32, maximum: u64, output: *mut std::ffi::c_void);
+    #[link_name = "bootstrap.proof_arithmetic::proof_shift_known_bits"]
+    fn b_proof_shift_known_bits(left: ValueProofSource, right: ValueProofSource, scalar: u32, is_left: u32, count: usize, output: *mut Proof);
+    #[link_name = "bootstrap.proof_arithmetic::proof_bitwise_known_bits"]
+    fn b_proof_bitwise_known_bits(bw_code: u32, left: ValueProofSource, right: ValueProofSource, scalar: u32, count: usize, output: *mut Proof);
+    #[link_name = "bootstrap.proof_arithmetic::proof_observe_integer_binary"]
+    fn b_proof_observe_integer_binary(op_code: u32, left: ValueProofSource, right: ValueProofSource, result: ValueProofSource, result_proof: *mut Proof, facts_out: *mut Facts);
+}
 pub(super) use integer::Wide as IntegerWide;
 use crate::compiled_facts::conditions as codec;
 pub(super) use codec::{Clause, Condition, RelationPath, SharedCondition};
@@ -283,7 +313,7 @@ pub(super) fn numeric_intervals(scalar: Scalar, intervals: impl IntoIterator<Ite
             }
             let lower = if number(lower) == 0.0 { 1 << (scalar.bit_width() - 1) } else { lower };
             let upper = if number(upper) == 0.0 { 0 } else { upper };
-            (floating::order(scalar, lower), floating::order(scalar, upper))
+            unsafe { (float_order_bits(scalar.bit_width(), lower), float_order_bits(scalar.bit_width(), upper)) }
         } else { (lower ^ scalar.order_bias(), upper ^ scalar.order_bias()) };
         if lower > upper { return source.fail(span, "B225", "range闭区间下端点不能大于上端点"); }
         Ok((lower, upper))
@@ -301,18 +331,6 @@ impl ScalarRanges {
     fn intersection(&self, other: &Self) -> Self { range_sets::intersection(&self.0, &other.0) }
     fn restrict(&self,lower:Bits,upper:Bits)->Self {range_sets::restrict(&self.0,lower,upper)}
     fn without(&self,value:Bits)->Self {range_sets::without(&self.0,value)}
-    fn map(&self,operation:impl FnMut((Bits,Bits))->Self)->Self {range_sets::map(&self.0,operation)}
-    fn shift_counts(&self,scalar:Scalar)->Self {range_sets::shift_counts(&self.0,scalar)}
-}
-#[derive(Clone,Copy,PartialEq,Eq)]
-struct KnownBits { scalar:Scalar, mask:Bits, value:Bits }
-impl KnownBits {
-    fn domain(self)->IndexDomain {IndexDomain::KnownBits(self.scalar,self.mask,self.value)}
-    fn bitwise(operation:IntegerOperation,scalar:Scalar,a:Option<Self>,b:Option<Self>)->Option<Self> {
-        let operation=match operation {IntegerOperation::And=>known_bits::Operation::And,IntegerOperation::Or=>known_bits::Operation::Or,IntegerOperation::Xor=>known_bits::Operation::Xor,_=>return None};
-        known_bits::bitwise(scalar,operation,a,b)
-    }
-    fn shifted(self,left:bool,counts:ScalarRanges)->Option<Self> {known_bits::shifted(self,left,&counts.0)}
 }
 pub(crate) type Proof = crate::compiled_facts::columns::ProofRecord<view::Borrow, Option<address::Identity>>;
 
@@ -631,16 +649,33 @@ impl Proof {
         combination::retain_loop_bounds(self, initial, component, lower, upper);
     }
 
-    fn known_bits(&self, component: usize, scalar: Scalar) -> Option<KnownBits> {
-        let ranges = self.interval_source(component);
-        known_bits::from_proof(scalar, ranges, self.domains.get(component))
+    pub(in crate::check) fn binary_requires_float_preserve(
+        &self, scalar: Scalar, component: usize, a: &Value, b: &Value, comparison: bool,
+    ) -> bool {
+        a.requires_float_preserve(component) || b.requires_float_preserve(component)
+            || (!comparison && self.result_requires_float_preserve(scalar, component))
     }
-    pub(super) fn written_integer_bits(&self,component:usize,scalar:Scalar,mask:u64,kept:u64,ordered:u64)->Self {
-        let range=arithmetic_ranges("&",scalar,&self.range_set(component).restrict(0,scalar.bit_mask()),&ScalarRanges::interval(ordered,ordered));
-        let changed=ScalarRanges::interval(0,mask).cast(Scalar::U64,scalar,false);
-        let mut proof=Self{ranges:[arithmetic_ranges("|",scalar,&range,&changed)].into(),..Self::default()};
-        if let Some(mut bits)=self.known_bits(component,scalar){bits.mask&=kept;bits.value&=bits.mask;if bits.mask!=0{proof.mark_domain(0,bits.domain());}}
-        proof
+    pub(in crate::check) fn result_requires_float_preserve(&self, scalar: Scalar, component: usize) -> bool {
+        unsafe { b_proof_float_preserve_result(self, scalar as u32, component) }
+    }
+    pub(in crate::check) fn texture_sample(
+        format: Option<crate::ast::TextureFormat>, coordinate: &Value, lod: &Value,
+    ) -> Self {
+        let mut out = std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            b_proof_texture_sample(
+                u32::from(format.is_some()), format.map_or(0, |f| f as u32),
+                ValueProofSource::borrow(coordinate), ValueProofSource::borrow(lod), out.as_mut_ptr(),
+            );
+            out.assume_init()
+        }
+    }
+    pub(super) fn written_integer_bits(&self, component: usize, scalar: Scalar, mask: u64, kept: u64, ordered: u64) -> Self {
+        let mut out = std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            b_proof_written_integer_bits(self, component, scalar as u32, mask, kept, ordered, out.as_mut_ptr());
+            out.assume_init()
+        }
     }
     pub(super) fn forget_value(&mut self, components: &[usize], width: usize) {
         unsafe { prefix::forget_proof_fields(self, components.as_ptr(), components.len(), width, PROOF_FIELD_HOST) };
@@ -1845,17 +1880,43 @@ impl<'a> IntegerQuery<'a> {
 }
 
 /// 数值区间逐分量计算；资源索引域只沿已证明的无符号关系传递。
+impl Value {
+    pub(in crate::check) fn requires_float_preserve(&self, component: usize) -> bool {
+        unsafe { b_proof_float_preserve_value(ValueProofSource::borrow(self), component) }
+    }
+}
+
+unsafe extern "C" fn float_arithmetic_origin_below(
+    context: *const std::ffi::c_void, left: *const std::ffi::c_void, right: *const std::ffi::c_void, scalar: *const std::ffi::c_void,
+) -> bool {
+    let builder = unsafe { &*context.cast::<Builder<'_>>() };
+    unsafe { builder.integer_below(*left.cast::<ValueIdentity>(), *right.cast::<ValueIdentity>(), *scalar.cast::<Scalar>()) }
+}
+
 pub(super) fn math(op: MathOp, args: &[Value]) -> Proof {
-    let width = args.iter().map(|value| value.regs.len()).max().unwrap();
-    Proof {
-        ranges: (0..width).map(|i| floating::math(op, args, i)).collect(),
-        ..Proof::default()
+    let left = ValueProofSource::borrow(&args[0]);
+    let right = ValueProofSource::borrow(args.get(1).unwrap_or(&args[0]));
+    let mut out = std::mem::MaybeUninit::<Proof>::uninit();
+    unsafe {
+        b_proof_math(op as u32, left, u32::from(args.len() > 1), right, out.as_mut_ptr());
+        out.assume_init()
     }
 }
 pub(super) fn arithmetic(builder: &Builder<'_>, op: &str, a: &Value, b: &Value) -> Proof {
     let count = a.regs.len().max(b.regs.len());
     let scalar = a.ty.components[0].0;
-    if scalar.is_float() { return floating::arithmetic(builder, op, a, b, count, scalar); }
+    if scalar.is_float() {
+        let op_code = match op { "+" => 0, "-" => 1, "*" => 2, "/" => 3, _ => 4 };
+        let mut out = std::mem::MaybeUninit::<Proof>::uninit();
+        unsafe {
+            b_proof_float_arithmetic(
+                op_code, scalar as u32, count,
+                ValueProofSource::borrow(a), ValueProofSource::borrow(b),
+                std::ptr::from_ref(builder).cast(), float_arithmetic_origin_below, out.as_mut_ptr(),
+            );
+            return out.assume_init();
+        }
+    }
     let (ranges, origins): (ProofRanges, Vec<_>) = if scalar.is_integer() {
         (0..count).map(|i| {
             let ai = i % a.regs.len();
@@ -1895,16 +1956,15 @@ pub(super) fn arithmetic(builder: &Builder<'_>, op: &str, a: &Value, b: &Value) 
         ..Proof::default()
     };
     if scalar.is_integer() {
-        let shift_input = matches!(op, "<<" | ">>").then(|| Proof::capture(a));
-        for (component, origin) in origins.into_iter().enumerate() {
-            if let Some(input) = &shift_input {
-                let source = input.known_bits(component % a.regs.len(), scalar)
-                    .unwrap_or(KnownBits { scalar, mask: 0, value: 0 });
-                let counts = b.component_ranges(component % b.regs.len()).shift_counts(scalar);
-                if let Some(bits) = source.shifted(op == "<<", counts) {
-                    proof.mark_domain(component, bits.domain());
-                }
+        if matches!(op, "<<" | ">>") {
+            unsafe {
+                b_proof_shift_known_bits(
+                    ValueProofSource::borrow(a), ValueProofSource::borrow(b),
+                    scalar as u32, u32::from(op == "<<"), count, &mut proof,
+                );
             }
+        }
+        for (component, origin) in origins.into_iter().enumerate() {
             if let Some((value, source)) = origin {
                 let mut exact = value.projected_proof(&[source]);
                 // 继承操作数身份，但仍与运算的可达片段相交，保留空路径。
@@ -1917,9 +1977,6 @@ pub(super) fn arithmetic(builder: &Builder<'_>, op: &str, a: &Value, b: &Value) 
         }
     }
     proof
-}
-fn arithmetic_ranges(op: &str, scalar: Scalar, left: &ScalarRanges, right: &ScalarRanges) -> ScalarRanges {
-    range_sets::binary(op, scalar, left, right, None).0
 }
 fn binary_evidence(
     op: &str, scalar: Scalar, a: &Value, b: &Value, ai: usize, bi: usize,
@@ -1953,23 +2010,11 @@ fn binary_evidence(
 }
 fn arithmetic_domains(op:&str,a:&Value,b:&Value,component:usize)->Domains {index_domains::arithmetic(op,a,b,component)}
 pub(super) fn unary(op: UnaryOp, value: &Value) -> Proof {
-    if op == UnaryOp::LogicalNot {
-        return Proof::condition(Condition::of(value).negate());
+    let mut out = std::mem::MaybeUninit::<Proof>::uninit();
+    unsafe {
+        b_proof_unary(op as u32, ValueProofSource::borrow(value), out.as_mut_ptr());
+        out.assume_init()
     }
-    let mut proof = Proof::default();
-    let scalar = value.ty.components[0].0;
-    if op == UnaryOp::FloatNegate {
-        proof.ranges = (0..value.regs.len()).map(|i| floating::negate(value, i)).collect();
-    } else if scalar.is_integer() {
-        let operation=match op {
-            UnaryOp::BitNot=>Some(integer::Unary::BitNot),
-            UnaryOp::UnsignedNegate|UnaryOp::SignedNegate=>Some(integer::Unary::Negate),
-            _=>None,
-        };
-        proof.ranges=(0..value.regs.len()).map(|i|value.component_ranges(i).map(|range|
-            operation.map_or_else(ScalarRanges::default,|operation|integer::unary(operation,scalar,range)))).collect();
-    }
-    proof
 }
 pub(super) fn indices_below(domains:&Domains,strict:bool)->Domains {index_domains::below(domains,strict)}
 impl Builder<'_> {
@@ -1997,25 +2042,29 @@ impl Builder<'_> {
             "<<" => IntegerOperation::ShiftLeft, ">>" => IntegerOperation::ShiftRight,
             _ => return,
         };
-        if matches!(operation,IntegerOperation::And|IntegerOperation::Or|IntegerOperation::Xor) {
-            let inputs=[Proof::capture(a),Proof::capture(b)];
-            for component in 0..result.regs.len() {
-                if let Some(bits)=KnownBits::bitwise(operation,scalar,
-                    inputs[0].known_bits(component%a.regs.len(),scalar),
-                    inputs[1].known_bits(component%b.regs.len(),scalar)) {
-                    result.proof.mark_domain(component,bits.domain());
-                }
+        if let Some(bw_code) = match operation {
+            IntegerOperation::And => Some(0u32),
+            IntegerOperation::Or => Some(1u32),
+            IntegerOperation::Xor => Some(2u32),
+            _ => None,
+        } {
+            unsafe {
+                b_proof_bitwise_known_bits(
+                    bw_code, ValueProofSource::borrow(a), ValueProofSource::borrow(b),
+                    scalar as u32, result.regs.len(), &mut result.proof,
+                );
             }
         }
-        let mut facts: Facts = (0..result.regs.len()).map(|component| {
-            let left = Operand::of(a, component % a.regs.len());
-            let right = Operand::of(b, component % b.regs.len());
-            let domain = IndexDomain::Computed(IntegerExpression::Binary(operation, scalar, left, right));
-            result.proof.mark_domain(component, domain);
-            Fact::Index(result.component_identity(component), domain)
-        }).collect();
-        proof_facts::append_value(&mut facts,result,true);
-        self.path = Clause::observed(&self.path,facts);
+        let mut facts = Facts::new();
+        let result_src = ValueProofSource::borrow(result);
+        let result_proof: *mut Proof = &mut result.proof;
+        unsafe {
+            b_proof_observe_integer_binary(
+                operation as u32, ValueProofSource::borrow(a), ValueProofSource::borrow(b),
+                result_src, result_proof, &mut facts,
+            );
+        }
+        self.path = Clause::observed(&self.path, facts);
     }
     fn integer_below(&self, left: ValueIdentity, right: ValueIdentity, scalar: Scalar) -> bool {
         let environment = environment_facts(&self.env);
@@ -2387,7 +2436,11 @@ impl Builder<'_> {
         Proof {
             ranges: ty.components.iter().enumerate().map(|(component, (scalar, _))| {
                 if minimum > maximum { return ScalarRanges::empty(); }
-                if scalar.is_float() { return floating::sum(input, component, *scalar, maximum); }
+                if scalar.is_float() {
+                    let mut out = range_sets::RangeStorage::empty();
+                    unsafe { b_proof_float_sum_range(input, component, *scalar as u32, maximum, out.slot()); }
+                    return ScalarRanges(out);
+                }
                 if !scalar.is_integer() { return ScalarRanges::default(); }
                 let (lower, upper) = input.element_hull(component, *scalar);
                 if lower > upper { return ScalarRanges::empty(); }

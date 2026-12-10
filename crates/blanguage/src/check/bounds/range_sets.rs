@@ -9,7 +9,6 @@ type Slot = *mut c_void;
 type Borrowed = *const c_void;
 type Push = unsafe extern "C" fn(Slot, Range);
 type Pull = unsafe extern "C" fn(Slot) -> Next;
-type Invoke = unsafe extern "C" fn(Slot, Range, Slot) -> usize;
 type Possible = unsafe extern "C" fn(Borrowed, u32) -> bool;
 
 #[repr(C)]
@@ -102,10 +101,6 @@ impl Projection {
 unsafe extern "C" fn pull<I:Iterator<Item=Pair>>(slot:Slot)->Next {
     unsafe{&mut *slot.cast::<I>()}.next().map(|v|Next{value:v.into(),present:1}).unwrap_or(Next{value:Range::default(),present:0})
 }
-unsafe extern "C" fn invoke<F: FnMut(Pair) -> ScalarRanges>(slot: Slot, input: Range, output: Slot) -> usize {
-    let value = unsafe { &mut *slot.cast::<F>() }(input.into());
-    unsafe { append_ranges(output, ptr::from_ref(&value.0).cast()) }
-}
 
 fn output(run: impl FnOnce(Slot)) -> ScalarRanges {
     let mut values = RangeStorage::empty();
@@ -114,8 +109,6 @@ fn output(run: impl FnOnce(Slot)) -> ScalarRanges {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.proof_range_storage::proof_range_append"]
-    fn append_ranges(storage: Slot, source: Borrowed) -> usize;
     #[link_name = "bootstrap.proof_range_storage::proof_range_collect"]
     fn collect_ranges(input: Slot, pull: Pull, output: Slot);
     #[link_name = "bootstrap.proof_range_storage::range_set_sorted"]
@@ -142,10 +135,6 @@ unsafe extern "C" {
     fn excluded(input: RangeRecords, output: Slot, value: u64);
     #[link_name = "bootstrap.scalar_fold::range_set_cast"]
     fn converted(input: RangeRecords, output: Slot, chain: CastChain);
-    #[link_name = "bootstrap.scalar_fold::range_set_counts"]
-    fn counts(input: RangeRecords, output: Slot, scalar: u32);
-    #[link_name = "bootstrap.scalar_fold::range_set_map"]
-    fn mapped(input: RangeRecords, operation: Slot, invoke: Invoke, output: Slot);
     #[link_name = "bootstrap.scalar_fold::loop_shift_ranges"]
     fn shift_loop_u32(input: RangeRecords, output: Slot, lower: Wide, upper: Wide, nonzero: u32);
     #[link_name = "bootstrap.scalar_fold::loop_reflect_ranges"]
@@ -263,10 +252,6 @@ pub(super) fn cast_chain(values: &[Range], chain: [Scalar; 4], nonzero: bool) ->
     output(|dest| unsafe { converted(RangeRecords::borrow(values), dest, CastChain::new(chain, nonzero)) })
 }
 
-pub(super) fn shift_counts(values: &[Range], scalar: Scalar) -> ScalarRanges {
-    output(|dest| unsafe { counts(RangeRecords::borrow(values), dest, scalar as u32) })
-}
-
 pub(super) fn binary(
     op: &str, scalar: Scalar, left: &ScalarRanges, right: &ScalarRanges, evidence: Option<BinaryEvidence>,
 ) -> (ScalarRanges, Origin) {
@@ -289,8 +274,3 @@ pub(super) fn binary(
     (ScalarRanges(ranges), origin)
 }
 
-pub(super) fn map<F: FnMut(Pair) -> ScalarRanges>(values: &[Range], mut operation: F) -> ScalarRanges {
-    output(|dest| unsafe {
-        mapped(RangeRecords::borrow(values), ptr::from_mut(&mut operation).cast(), invoke::<F>, dest)
-    })
-}
