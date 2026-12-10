@@ -634,7 +634,10 @@ unsafe extern "C" {
         query: unsafe extern "C" fn(&bounds::Clause) -> u32,
     ) -> ReadFrameResult;
     #[link_name = "bootstrap.relation_order::finish_read_frame"]
-    fn finish_read_frame(state: Slot, context: Slot, expand: ExpandKey);
+    fn finish_read_frame(
+        state: Slot, context: Slot, target: usize, carried: u32,
+        expand: ExpandKey, mark_variable: unsafe extern "C" fn(Slot, usize),
+    );
 }
 
 #[repr(C)]
@@ -1176,10 +1179,9 @@ impl Builder<'_> {
     fn empty(&mut self)->usize{let id=self.graph.nodes.len();self.graph.nodes.push(Node::default());id}
     fn edge(&mut self,to:usize,from:usize,op:Op,when:bounds::Clause){self.graph.nodes[to].edges.push(Edge{from,op,when:RelationPath::Guard(when)})}
     fn borrow(&mut self,value:&Borrow,epoch:&Epoch)->usize{let id=self.empty();self.fill(id,value,epoch);id}
-    fn read(&mut self, to: usize, from: usize, word: u32, mut epoch: Epoch, when: RelationPath) -> bool {
-        let (frame, carried) = self.read_frame(&mut epoch);
+    fn read(&mut self, to: usize, from: usize, word: u32, mut epoch: Epoch, when: RelationPath) {
+        let frame = self.read_frame(to, &mut epoch);
         self.graph.nodes[to].edges.push(Edge { from, op: Op::Read { word, epoch, frame }, when });
-        carried
     }
     fn fill(&mut self,id:usize,value:&Borrow,epoch:&Epoch){
         self.fill_with_seeds(id, value, epoch, |seeds, source, when| {
@@ -1318,8 +1320,12 @@ impl Builder<'_> {
         builder.intern_frame((parent != usize::MAX).then_some(parent), writes)
     }
 
-    fn read_frame(&mut self, epoch: &mut Epoch) -> (Option<usize>, bool) {
-        let Epoch::Local { memory, snapshots, captures } = epoch else { return (None, false); };
+    unsafe extern "C" fn mark_variable(context: Slot, node: usize) {
+        unsafe { &mut *context.cast::<Self>() }.graph.variables.insert(node);
+    }
+
+    fn read_frame(&mut self, target: usize, epoch: &mut Epoch) -> Option<usize> {
+        let Epoch::Local { memory, snapshots, captures } = epoch else { return None; };
         let memory = *memory;
         let state = self.build.0;
         let function = self.function;
@@ -1346,8 +1352,8 @@ impl Builder<'_> {
             let value = AddressCaptures::before_replay(snapshot, replayed_events);
             ReadCapture { position, value: self.borrow(&value, &Epoch::Input) }
         }).collect();
-        unsafe { finish_read_frame(state, ptr::from_mut(self).cast(), Self::expand_key) };
-        ((result.parent != usize::MAX).then_some(result.parent), result.carried != 0)
+        unsafe { finish_read_frame(state, ptr::from_mut(self).cast(), target, result.carried, Self::expand_key, Self::mark_variable) };
+        (result.parent != usize::MAX).then_some(result.parent)
     }
 
     unsafe extern "C" fn expand_key(context: Slot, id: usize, key: Slot) {
@@ -1358,23 +1364,19 @@ impl Builder<'_> {
             Key::Loop(input)=>{builder.graph.inputs.insert(input,id);builder.graph.variables.insert(id);builder.fill(id,&builder.function.loops[&input].borrow.clone(),&Epoch::Input)},
             Key::Read(ContentRead::Relation { memory, graph, root, snapshots }) => {
                 let mut epoch = Epoch::local(memory, snapshots);
-                let (prefix, _) = builder.read_frame(&mut epoch);
+                let prefix = builder.read_frame(id, &mut epoch);
                 let from = builder.import(&graph, root, prefix, &epoch);
                 builder.edge(id, from, Op::Identity, bounds::Clause::default());
             },
             Key::Read(ContentRead::Value { memory, word, borrow, snapshots }) => {
                 let from = builder.borrow(&borrow, &Epoch::Input);
                 let when = RelationPath::Cases(bounds::Condition::execution(&builder.function.uses[memory].path));
-                if builder.read(id, from, word, Epoch::local(memory, Some(snapshots)), when) {
-                    builder.graph.variables.insert(id);
-                }
+                builder.read(id, from, word, Epoch::local(memory, Some(snapshots)), when);
             },
             Key::Read(ContentRead::Call { memory, origin, word, snapshots }) => {
                 let from = builder.position(&origin, &Epoch::Input);
                 let when = RelationPath::Cases(bounds::Condition::execution(&builder.function.uses[memory].path));
-                if builder.read(id, from, word, Epoch::local(memory, snapshots), when) {
-                    builder.graph.variables.insert(id);
-                }
+                builder.read(id, from, word, Epoch::local(memory, snapshots), when);
             },
             Key::Read(ContentRead::Snapshot{memory,position:Position::Local(slot),initial,..})=>{
                 let from=builder.borrow(&initial.view_borrow(0),&Epoch::Input);
@@ -1780,7 +1782,7 @@ impl Graph {
     ) -> (Arc<Self>, usize) {
         let mut builder = Self::builder_with_cache(function, state, known, write_cache);
         let mut epoch = Epoch::local(memory, snapshots);
-        let (prefix, _) = builder.read_frame(&mut epoch);
+        let prefix = builder.read_frame(usize::MAX, &mut epoch);
         let root = builder.import(self, root, prefix, &epoch);
         (Arc::new(builder.graph), root)
     }
