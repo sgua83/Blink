@@ -225,6 +225,10 @@ void impl_merge_borrow_output(inout address remaining, ReadWritePaths paths,
         BorrowEdgeMerge(host.clauses,host.reads.compare,host.reads.key,address()));
     finish_read_write(remaining,paths,visible);
 }
+bool borrow_clause_is_always(address clause) on cpu {
+    if (unsafe_position<StoredClause>(clause).kind != StoredClauseKind::Facts) { return false; }
+    return unsafe_position<OrderedTree>(query_facts_read(clause)).count == 0u64;
+}
 void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
     BorrowEdgeMerge host,cfn<void,address> release_key) on cpu
     requires nonzero(output.stride)
@@ -232,10 +236,19 @@ void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized) requires nonzero(release_key)
 {
+    if (unsafe_position<OrderedTree>(owner).count == 0u64) {
+        fact_tree_clear(owner);
+        return;
+    }
+    address condition = address();
+    if (path != address()) {
+        address candidate = unsafe_position<address>(path);
+        if (!borrow_clause_is_always(candidate)) { condition = candidate; }
+    }
     if (unsafe_position<OrderedTree>(output.tree).count == 0u64) {
-        if (path != address()) {
+        if (condition != address()) {
             let group = BorrowEdgeGroup(owner,output.stride,output.condition);
-            restrict_borrow_edges(group,unsafe_position<address>(path),host.clauses.both);
+            restrict_borrow_edges(group,condition,host.clauses.both);
         }
         fact_tree_clear(output.tree);
         unsafe_position<OrderedTree>(output.tree) = unsafe_position<OrderedTree>(owner);
@@ -249,8 +262,8 @@ void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
         address edge = ordered_tree_step(owner,output.stride,address_of(rows),0);
         if (edge == address()) { break; }
         address incoming = unsafe_position<address>(borrow_edge_condition(output,edge));
-        if (path != address()) {
-            address matched = host.clauses.both(incoming,unsafe_position<address>(path));
+        if (condition != address() && incoming != condition) {
+            address matched = host.clauses.both(incoming,condition);
             clause_release(incoming);
             incoming = matched;
         }
@@ -303,19 +316,23 @@ void impl_merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,addres
 }
 void restrict_borrow_edges(BorrowEdgeGroup group,address condition,cfn<address,address,address> both) on cpu
     requires nonzero(both) {
+    if (unsafe_position<OrderedTree>(group.tree).count == 0u64 || borrow_clause_is_always(condition)) { return; }
     FactCursor cursor = ordered_tree_cursor(group.tree,group.stride);
     while (true) {
         address edge = ordered_tree_step(group.tree,group.stride,address_of(cursor),0);
         if (edge == address()) { return; }
         address current = borrow_edge_condition(group,edge);
         address previous = unsafe_position<address>(current);
-        unsafe_position<address>(current) = both(previous,condition);
-        clause_release(previous);
+        if (previous != condition) {
+            unsafe_position<address>(current) = both(previous,condition);
+            clause_release(previous);
+        }
     }
 }
 void impl_restrict_borrow_output(BorrowOutputShape output,address path,cfn<address,address,address> both) on cpu
     requires nonzero(both) {
     address condition = unsafe_position<address>(path);
+    if (borrow_clause_is_always(condition)) { return; }
     restrict_borrow_edges(output.sources,condition,both);
     restrict_borrow_edges(output.inputs,condition,both);
     restrict_borrow_edges(output.calls,condition,both);

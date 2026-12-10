@@ -51,11 +51,33 @@ address borrow_edge_condition(BorrowEdgeGroup group,address edge) on cpu {
     return unsafe_address(address_bits(edge)+group.condition);
 }
 
+bool clause_is_always(address clause) on cpu {
+    if (unsafe_position<StoredClause>(clause).kind != StoredClauseKind::Facts) { return false; }
+    return unsafe_position<OrderedTree>(query_facts_read(clause)).count == 0u64;
+}
+
+bool clause_is_impossible(address clause) on cpu {
+    return unsafe_position<StoredClause>(clause).kind == StoredClauseKind::Impossible;
+}
+
 u32 write_borrow_edge(BorrowEdgeGroup group,OrderedPlace place,address key,address incoming,BorrowEdgeMode mode,
     BorrowEdgeMerge host) on cpu requires nonzero(group.stride)
     requires nonzero(host.key)
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized) {
+    if (mode == BorrowEdgeMode::Union && place.entry != address()) {
+        address current = borrow_edge_condition(group,place.entry);
+        address existing = unsafe_position<address>(current);
+        if (existing == incoming || clause_is_always(existing) || clause_is_impossible(incoming)) {
+            clause_release(incoming);
+            return 0;
+        }
+        if (clause_is_always(incoming) || clause_is_impossible(existing)) {
+            clause_release(existing);
+            unsafe_position<address>(current) = incoming;
+            return 0;
+        }
+    }
     address value = incoming;
     if (place.entry != address()) {
         address current = borrow_edge_condition(group,place.entry);
@@ -136,21 +158,54 @@ extern "C" void normalize_borrow_contract(address owner,usize stride,usize condi
     fact_tree_clear(original);
 }
 
+struct BorrowEdgeUnionClone {
+    usize source_condition;
+    usize group_condition;
+    address path;
+    cfn<void,address,address> key;
+    cfn<address,address,address> both;
+};
+
+extern "C" void clone_union_borrow_edge_payload(address context,address source,address output) on cpu {
+    let clone = unsafe_position<BorrowEdgeUnionClone>(context);
+    if (clone.key != cfn<void,address,address>()) { clone.key(source,output); }
+    address incoming = unsafe_position<address>(unsafe_address(address_bits(source)+clone.source_condition));
+    if (clone.path != address() && clone.both != cfn<address,address,address>() && incoming != clone.path) {
+        incoming = clone.both(incoming,clone.path);
+    } else {
+        clause_retain(incoming);
+    }
+    unsafe_position<address>(unsafe_address(address_bits(output)+clone.group_condition)) = incoming;
+}
+
 extern "C" void union_borrow_edges(BorrowEdgeGroup group,BorrowEdgeGroup source,address path,BorrowEdgeMerge host) on cpu
     requires nonzero(group.stride)
     requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized) {
+    if (unsafe_position<OrderedTree>(source.tree).count == 0u64) { return; }
+    address condition = address();
+    if (path != address()) {
+        address candidate = unsafe_position<address>(path);
+        if (!clause_is_always(candidate)) { condition = candidate; }
+    }
+    if (unsafe_position<OrderedTree>(group.tree).count == 0u64 && group.stride == source.stride) {
+        fact_tree_clear(group.tree);
+        let clone = BorrowEdgeUnionClone(source.condition,group.condition,condition,host.key,host.clauses.both);
+        ordered_tree_clone_owned(source.tree,group.tree,source.stride,address_of(clone),
+            c_function(clone_union_borrow_edge_payload));
+        return;
+    }
     FactCursor cursor = ordered_tree_cursor(source.tree,source.stride);
     u64 position = 0u64;
     while (true) {
         address edge = ordered_tree_step(source.tree,source.stride,address_of(cursor),0);
         if (edge == address()) { return; }
         address incoming = unsafe_position<address>(borrow_edge_condition(source,edge));
-        if (path == address()) {
+        if (condition == address() || incoming == condition) {
             clause_retain(incoming);
         } else {
-            incoming = host.clauses.both(incoming,unsafe_position<address>(path));
+            incoming = host.clauses.both(incoming,condition);
         }
         OrderedPlace place = ordered_tree_seek_next(group.tree,group.stride,edge,position,host.compare);
         write_borrow_edge(group,place,edge,incoming,BorrowEdgeMode::Union,host);

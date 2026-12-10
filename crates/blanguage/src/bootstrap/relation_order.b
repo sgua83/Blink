@@ -143,6 +143,28 @@ extern "C" u32 replay_writes(address graph, address context, usize frame,
     return 1;
 }
 
+bool clause_is_always(address clause) on cpu {
+    if (unsafe_position<StoredClause>(clause).kind != StoredClauseKind::Facts) { return false; }
+    return unsafe_position<OrderedTree>(query_facts_read(clause)).count == 0u64;
+}
+
+bool clause_is_impossible(address clause) on cpu {
+    return unsafe_position<StoredClause>(clause).kind == StoredClauseKind::Impossible;
+}
+
+void merge_replay_clause(inout address total, address selected) on cpu {
+    if (total == selected || clause_is_always(total)) { return; }
+    if (clause_is_impossible(total) || clause_is_always(selected)) {
+        clause_retain(selected);
+        clause_release(total);
+        total = selected;
+        return;
+    }
+    let combined = combine_clause_either(total, selected);
+    clause_release(total);
+    total = combined;
+}
+
 extern "C" u32 replay_initial_write(address context, address path, RelationTargets targets, WalkSlice fields,
     address when, u32 publish, cfn<u32,address,address,u32> match_target,
     cfn<ReadReplayField,address,address,usize,address> field_at, cfn<void,address,usize,address> emit,
@@ -158,53 +180,55 @@ extern "C" u32 replay_initial_write(address context, address path, RelationTarge
     address miss = clause_impossible();
     bool stopped = false;
 
-    FactCursor rows = ordered_tree_cursor(targets.tree, targets.stride);
-    while (true) {
-        let entry = ordered_tree_step(targets.tree, targets.stride, address_of(rows), 0);
-        if (entry == address()) { break; }
-        let entry_when = read_addr(entry, targets.condition);
-        let active = combine_clause_both(path_clause, entry_when);
-        let selected = combine_clause_both(active, yes_clause);
-        clause_release(active);
-
-        if (clause_possible(address_of(selected), query) == 0) {
-            clause_release(selected);
-            continue;
-        }
-
-        u32 tag = read_u32(entry, 0u64);
-        bool covered = false;
-        if (tag == ORIGIN_EXTERNAL_TAG) {
-            if (publishes) { emit(context, WALK_END, address_of(selected)); }
-            else { stopped = true; }
-        } else if (tag == ORIGIN_POSITION_TAG && match_target(context, entry, u32(opaque)) != 0) {
-            if (opaque) {
-                if (publishes) { emit(context, WALK_END, address_of(selected)); }
-                else { stopped = true; }
-            } else {
-                usize field = 0u64;
-                while (field < fields.count) {
-                    let current = field_at(context, fields.data, field, address_of(selected));
-                    if (current.coverage != ReadReplayCoverage::Disjoint) {
-                        if (!publishes) { stopped = true; break; }
-                        let value = current.coverage == ReadReplayCoverage::Complete ? current.value : WALK_END;
-                        emit(context, value, address_of(selected));
-                        let combined = combine_clause_either(hit, selected);
-                        clause_release(hit);
-                        hit = combined;
-                        covered = covered || current.coverage == ReadReplayCoverage::Complete;
-                    }
-                    field += 1u64;
+    if (unsafe_position<OrderedTree>(targets.tree).count != 0u64) {
+        let base = combine_clause_both(path_clause, yes_clause);
+        if (clause_possible(address_of(base), query) != 0) {
+            FactCursor rows = ordered_tree_cursor(targets.tree, targets.stride);
+            while (true) {
+                let entry = ordered_tree_step(targets.tree, targets.stride, address_of(rows), 0);
+                if (entry == address()) { break; }
+                u32 tag = read_u32(entry, 0u64);
+                if ((!publishes || opaque) && tag != ORIGIN_EXTERNAL_TAG && tag != ORIGIN_POSITION_TAG) {
+                    continue;
                 }
+                let entry_when = read_addr(entry, targets.condition);
+                let selected = combine_clause_both(base, entry_when);
+                if (selected != base && clause_possible(address_of(selected), query) == 0) {
+                    clause_release(selected);
+                    continue;
+                }
+
+                bool covered = false;
+                if (tag == ORIGIN_EXTERNAL_TAG) {
+                    if (publishes) { emit(context, WALK_END, address_of(selected)); }
+                    else { stopped = true; }
+                } else if (tag == ORIGIN_POSITION_TAG && match_target(context, entry, u32(opaque)) != 0) {
+                    if (opaque) {
+                        if (publishes) { emit(context, WALK_END, address_of(selected)); }
+                        else { stopped = true; }
+                    } else {
+                        usize field = 0u64;
+                        while (field < fields.count) {
+                            let current = field_at(context, fields.data, field, address_of(selected));
+                            if (current.coverage != ReadReplayCoverage::Disjoint) {
+                                if (!publishes) { stopped = true; break; }
+                                let value = current.coverage == ReadReplayCoverage::Complete ? current.value : WALK_END;
+                                emit(context, value, address_of(selected));
+                                merge_replay_clause(hit, selected);
+                                covered = covered || current.coverage == ReadReplayCoverage::Complete;
+                            }
+                            field += 1u64;
+                        }
+                    }
+                }
+                if (publishes && !opaque && !covered) {
+                    merge_replay_clause(miss, selected);
+                }
+                clause_release(selected);
+                if (stopped) { break; }
             }
         }
-        if (publishes && !opaque && !covered) {
-            let combined = combine_clause_either(miss, selected);
-            clause_release(miss);
-            miss = combined;
-        }
-        clause_release(selected);
-        if (stopped) { break; }
+        clause_release(base);
     }
 
     if (publishes && !opaque) { advance(context, when, address_of(hit), address_of(miss)); }
@@ -281,9 +305,7 @@ u32 replay_selected_content_write(address context, address yes, WalkSlice fields
             }
         }
         if (!covered) {
-            let combined = combine_clause_either(miss, selected);
-            clause_release(miss);
-            miss = combined;
+            merge_replay_clause(miss, selected);
         }
         clause_release(selected);
     }

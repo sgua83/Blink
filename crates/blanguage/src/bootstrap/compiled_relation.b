@@ -97,8 +97,6 @@ struct State {
     usize pending;
     usize users_start;
     usize users_count;
-    usize feedback_pending;
-    u64 changes;
 };
 
 address relation_cell(address data, usize index, u64 stride) on cpu {
@@ -527,26 +525,25 @@ void initialize(Input input, Workspace work) on cpu {
         usize id = index;
         index += 1u64;
         Dependencies source = input_row(input, id);
-        if (!ordinary(source)) { continue; }
+        if ((source.flags & REACHABLE) == 0u64) { continue; }
+        bool is_ordinary = ordinary(source);
         usize pending = 0u64;
-        u64 changes = (source.flags & READS) == 0u64 ? 0u64 : 1u64;
         usize edge = source.first;
         while (edge < source.end) {
             usize producer = dependency(input, edge);
             edge += 1u64;
-            if ((input_row(input, producer).flags & VARIABLE) != 0u64) {
-                changes = 1u64;
-            } else {
+            State upstream = state(work, producer);
+            upstream.users_count += 1u64;
+            store_state(work, producer, upstream);
+            if (is_ordinary && (input_row(input, producer).flags & VARIABLE) == 0u64) {
                 pending += 1u64;
-                State upstream = state(work, producer);
-                upstream.users_count += 1u64;
-                store_state(work, producer, upstream);
             }
         }
-        State row = state(work, id);
-        row.pending = pending;
-        row.changes = changes;
-        store_state(work, id, row);
+        if (is_ordinary) {
+            State row = state(work, id);
+            row.pending = pending;
+            store_state(work, id, row);
+        }
     }
 
     usize start = 0u64;
@@ -568,8 +565,8 @@ usize connect(Input input, Workspace work) on cpu {
         usize id = index;
         index += 1u64;
         Dependencies source = input_row(input, id);
-        if (!ordinary(source)) { continue; }
-        if (state(work, id).pending == 0u64) {
+        if ((source.flags & REACHABLE) == 0u64) { continue; }
+        if (ordinary(source) && state(work, id).pending == 0u64) {
             unsafe_position<usize>(relation_cell(work.ready, ready, 8u64)) = id;
             ready += 1u64;
         }
@@ -577,12 +574,10 @@ usize connect(Input input, Workspace work) on cpu {
         while (edge < source.end) {
             usize producer = dependency(input, edge);
             edge += 1u64;
-            if ((input_row(input, producer).flags & VARIABLE) == 0u64) {
-                State upstream = state(work, producer);
-                unsafe_position<usize>(relation_cell(work.users, upstream.users_start + upstream.users_count, 8u64)) = id;
-                upstream.users_count += 1u64;
-                store_state(work, producer, upstream);
-            }
+            State upstream = state(work, producer);
+            unsafe_position<usize>(relation_cell(work.users, upstream.users_start + upstream.users_count, 8u64)) = id;
+            upstream.users_count += 1u64;
+            store_state(work, producer, upstream);
         }
     }
     return ready;
@@ -699,10 +694,10 @@ void mark_read_feedback(Input input) on cpu {
     free_bytes(walk.marks);
 }
 
-const u8 FIXED_INPUT = u8(1);
 const u8 DIRECT_READ = u8(2);
 const u8 RESOLVED_NODE = u8(4);
 const u8 BOUND_NODE = u8(8);
+const u8 DIRTY_NODE = u8(32);
 
 usize collect_inputs(Input input, address flags, address inputs) on cpu {
     usize count = 0u64;
@@ -722,43 +717,19 @@ usize collect_inputs(Input input, address flags, address inputs) on cpu {
     return count;
 }
 
-void fixed_inputs(Input input, Workspace work, address flags, WalkSlice inputs) on cpu {
-    usize index = 0u64;
-    while (index < inputs.count) {
-        usize id = unsafe_position<usize>(relation_cell(inputs.data,index,8u64));
-        index += 1u64;
-        Dependencies source = input_row(input,id);
-        if ((source.flags & READS) != 0u64) { continue; }
-        usize edge = source.first;
-        while (edge < source.end) {
-            usize producer = dependency(input,edge);
-            State prerequisite = state(work,producer);
-            if (!ordinary(input_row(input,producer)) || prerequisite.pending != 0u64 || prerequisite.changes != 0u64) {
-                break;
-            }
-            edge += 1u64;
-        }
-        if (edge == source.end) { unsafe_position<u8>(relation_cell(flags,id,1u64)) |= FIXED_INPUT; }
-    }
-}
-
-// The same edge storage serves graph validation and execution. During feedback
-// only ordinary producers that read the previous epoch can re-open an edge.
-void publish(Workspace work, usize id, inout usize ready, address flags, bool first) on cpu {
+// The same reverse user table serves acyclic validation and incremental feedback rounds.
+void publish(Input input, Workspace work, usize id, inout usize ready, address flags, bool dirty_only) on cpu {
     State row = state(work,id);
     usize edge = row.users_start;
     usize end = edge + row.users_count;
     while (edge < end) {
         usize user = unsafe_position<usize>(relation_cell(work.users,edge,8u64));
         edge += 1u64;
-        if (!first && flags != address() && (unsafe_position<u8>(relation_cell(flags,user,1u64)) & RESOLVED_NODE) == u8(0)) {
+        if (!ordinary(input_row(input,user))) { continue; }
+        if (dirty_only && (unsafe_position<u8>(relation_cell(flags,user,1u64)) & DIRTY_NODE) == u8(0)) {
             continue;
         }
         State next = state(work,user);
-        if (first && row.changes != 0u64) {
-            next.changes = 1u64;
-            next.feedback_pending += 1u64;
-        }
         next.pending -= 1u64;
         store_state(work,user,next);
         if (next.pending == 0u64) {
@@ -774,7 +745,7 @@ extern "C" usize count_acyclic(Input input, Workspace work) on cpu {
     usize completed = 0u64;
     while (ready != 0u64) {
         ready -= 1u64;
-        publish(work,unsafe_position<usize>(relation_cell(work.ready,ready,8u64)),ready,address(),false);
+        publish(input,work,unsafe_position<usize>(relation_cell(work.ready,ready,8u64)),ready,address(),false);
         completed += 1u64;
     }
     return completed;
@@ -880,28 +851,89 @@ address job_value(EvaluationPlan plan,usize id) on cpu {
     return relation_cell(plan.values,input_row(plan.graph,id).slot,plan.stride);
 }
 
-bool round_unchanged(EvaluationPlan plan, WalkSlice inputs, address output, usize source_stride,
-    usize source_condition, inout RoundPaths paths, cfn<u32,address,address> same_source,
-    cfn<u32,address,address> equivalent_path) on cpu
+bool variable_unchanged(address previous, address replacement, usize source_stride, usize source_condition,
+    inout RoundPaths paths, cfn<u32,address,address> same_source, cfn<u32,address,address> equivalent_path) on cpu
     requires nonzero(same_source) requires nonzero(equivalent_path)
 {
     paths.count = 0u64;
+    let edges = RoundEdges(previous, replacement, source_stride, source_condition);
+    if (!collect_round_paths(edges, paths, same_source)) { return false; }
     usize index = 0u64;
-    while (index < inputs.count) {
-        let id = unsafe_position<usize>(relation_cell(inputs.data,index,size_of<usize>()));
-        let edges = RoundEdges(job_value(plan,id), relation_cell(output,index,plan.stride),
-            source_stride, source_condition);
-        if (!collect_round_paths(edges,paths,same_source)) { return false; }
-        index += 1u64;
-    }
-
-    index = 0u64;
     while (index < paths.count) {
-        let pair = unsafe_position<RoundPathPair>(relation_cell(paths.pairs,index,size_of<RoundPathPair>()));
-        if (equivalent_path(pair.before,pair.after) == 0) { return false; }
+        let pair = unsafe_position<RoundPathPair>(relation_cell(paths.pairs, index, size_of<RoundPathPair>()));
+        if (equivalent_path(pair.before, pair.after) == 0) { return false; }
         index += 1u64;
     }
     return true;
+}
+
+usize enqueue_dirty_cone(Input input, Workspace work, address flags, address dirty_queue, usize dirty_tail,
+    address dirty_ordinary, address next_active_vars, inout usize next_active_count,
+    EvaluationPlan plan, inout usize resolved, cfn<void,address> release) on cpu
+    requires nonzero(release)
+{
+    usize dirty_head = 0u64;
+    usize queue_tail = dirty_tail;
+    usize dirty_ord_count = 0u64;
+    while (dirty_head < queue_tail) {
+        usize producer = unsafe_position<usize>(relation_cell(dirty_queue, dirty_head, size_of<usize>()));
+        dirty_head += 1u64;
+        State row = state(work, producer);
+        usize edge = row.users_start;
+        usize end = edge + row.users_count;
+        while (edge < end) {
+            usize user = unsafe_position<usize>(relation_cell(work.users, edge, 8u64));
+            edge += 1u64;
+            address user_flag = relation_cell(flags, user, 1u64);
+            u8 current_flag = unsafe_position<u8>(user_flag);
+            if ((current_flag & DIRTY_NODE) != u8(0)) { continue; }
+            if (ordinary(input_row(input, user))) {
+                if ((current_flag & RESOLVED_NODE) == u8(0)) { continue; }
+                unsafe_position<u8>(user_flag) = current_flag | DIRTY_NODE;
+                unsafe_position<usize>(relation_cell(dirty_ordinary, dirty_ord_count, size_of<usize>())) = user;
+                dirty_ord_count += 1u64;
+                unsafe_position<usize>(relation_cell(dirty_queue, queue_tail, size_of<usize>())) = user;
+                queue_tail += 1u64;
+            } else {
+                unsafe_position<u8>(user_flag) = current_flag | DIRTY_NODE;
+                unsafe_position<usize>(relation_cell(next_active_vars, next_active_count, size_of<usize>())) = user;
+                next_active_count += 1u64;
+            }
+        }
+    }
+
+    usize ready = 0u64;
+    usize index = 0u64;
+    while (index < dirty_ord_count) {
+        usize id = unsafe_position<usize>(relation_cell(dirty_ordinary, index, size_of<usize>()));
+        index += 1u64;
+        address flag = relation_cell(flags, id, 1u64);
+        if ((unsafe_position<u8>(flag) & VALUE_LIVE) != u8(0)) {
+            release(job_value(plan, id));
+            unsafe_position<u8>(flag) &= ~VALUE_LIVE;
+            resolved -= 1u64;
+        }
+        Dependencies source = input_row(input, id);
+        usize pending = 0u64;
+        usize edge = source.first;
+        while (edge < source.end) {
+            usize producer = dependency(input, edge);
+            edge += 1u64;
+            if (ordinary(input_row(input, producer))
+                && (unsafe_position<u8>(relation_cell(flags, producer, 1u64)) & DIRTY_NODE) != u8(0))
+            {
+                pending += 1u64;
+            }
+        }
+        State row = state(work, id);
+        row.pending = pending;
+        store_state(work, id, row);
+        if (pending == 0u64) {
+            unsafe_position<usize>(relation_cell(work.ready, ready, 8u64)) = id;
+            ready += 1u64;
+        }
+    }
+    return ready;
 }
 
 extern "C" void solve_relation(address context, EvaluationPlan plan, usize source_stride, usize source_condition,
@@ -920,6 +952,9 @@ extern "C" void solve_relation(address context, EvaluationPlan plan, usize sourc
     let inputs = WalkSlice(plan.inputs,collect_inputs(input,flags,plan.inputs));
     let next_ids = plan_cells(inputs.count,size_of<usize>());
     let next_values = plan_cells(inputs.count,plan.stride);
+    let dirty_queue = inputs.count == 0u64 ? address() : plan_cells(plan.value_count,size_of<usize>());
+    let dirty_ordinary = inputs.count == 0u64 ? address() : plan_cells(plan.ordinary,size_of<usize>());
+    let next_active_vars = plan_cells(inputs.count,size_of<usize>());
     usize index = 0u64;
     while (index < inputs.count) {
         let id = unsafe_position<usize>(relation_cell(inputs.data,index,size_of<usize>()));
@@ -930,70 +965,72 @@ extern "C" void solve_relation(address context, EvaluationPlan plan, usize sourc
 
     RoundPaths paths = RoundPaths(address(),0u64,0u64);
     usize resolved = 0u64;
+    usize next_active_count = 0u64;
     bool initial = true;
     while (true) {
         while (ready != 0u64) {
             ready -= 1u64;
             let id = unsafe_position<usize>(relation_cell(work.ready,ready,8u64));
             evaluate(context,id,0,job_value(plan,id));
-            unsafe_position<u8>(relation_cell(flags,id,1u64)) |= RESOLVED_NODE | VALUE_LIVE;
+            address flag = relation_cell(flags,id,1u64);
+            unsafe_position<u8>(flag) = (unsafe_position<u8>(flag) & ~DIRTY_NODE) | RESOLVED_NODE | VALUE_LIVE;
             resolved += 1u64;
-            publish(work,id,ready,flags,initial);
+            publish(input,work,id,ready,flags,!initial);
         }
-        if (initial) { fixed_inputs(input,work,flags,inputs); }
 
         usize active = 0u64;
-        index = 0u64;
-        while (index < inputs.count) {
-            let variable = unsafe_position<usize>(relation_cell(inputs.data,index,size_of<usize>()));
-            index += 1u64;
-            if (initial || (unsafe_position<u8>(relation_cell(flags,variable,1u64)) & FIXED_INPUT) == u8(0)) {
+        if (initial) {
+            index = 0u64;
+            while (index < inputs.count) {
+                let variable = unsafe_position<usize>(relation_cell(inputs.data,index,size_of<usize>()));
+                index += 1u64;
                 evaluate(context,variable,1,relation_cell(next_values,active,plan.stride));
                 unsafe_position<usize>(relation_cell(next_ids,active,size_of<usize>())) = variable;
                 active += 1u64;
             }
+        } else {
+            index = 0u64;
+            while (index < next_active_count) {
+                let variable = unsafe_position<usize>(relation_cell(next_active_vars,index,size_of<usize>()));
+                index += 1u64;
+                unsafe_position<u8>(relation_cell(flags,variable,1u64)) &= ~DIRTY_NODE;
+                evaluate(context,variable,1,relation_cell(next_values,active,plan.stride));
+                unsafe_position<usize>(relation_cell(next_ids,active,size_of<usize>())) = variable;
+                active += 1u64;
+            }
+            next_active_count = 0u64;
         }
 
         observe(context,resolved,inputs.count,active);
-        if (round_unchanged(plan,WalkSlice(next_ids,active),next_values,source_stride,source_condition,
-            paths,same_source,equivalent_path))
-        {
-            index = 0u64;
-            while (index < active) {
-                release(relation_cell(next_values,index,plan.stride));
-                index += 1u64;
-            }
-            free_bytes(next_values);
-            free_bytes(next_ids);
-            free_bytes(paths.pairs);
-            return;
-        }
-        index = 0u64;
-        while (index < input.count) {
-            let id = index;
-            index += 1u64;
-            State row = state(work,id);
-            let flag = relation_cell(flags,id,1u64);
-            if (row.changes == 0u64 || (unsafe_position<u8>(flag) & VALUE_LIVE) == u8(0)) { continue; }
-            release(job_value(plan,id));
-            unsafe_position<u8>(flag) &= ~VALUE_LIVE;
-            resolved -= 1u64;
-            row.pending = row.feedback_pending;
-            store_state(work,id,row);
-            if (row.pending == 0u64) {
-                unsafe_position<usize>(relation_cell(work.ready,ready,8u64)) = id;
-                ready += 1u64;
-            }
-        }
+        usize dirty_tail = 0u64;
         index = 0u64;
         while (index < active) {
             let id = unsafe_position<usize>(relation_cell(next_ids,index,size_of<usize>()));
             address previous = job_value(plan,id);
             address replacement = relation_cell(next_values,index,plan.stride);
-            release(previous);
-            copy_bytes(previous, replacement, plan.stride);
+            if (variable_unchanged(previous,replacement,source_stride,source_condition,
+                paths,same_source,equivalent_path))
+            {
+                release(replacement);
+            } else {
+                release(previous);
+                copy_bytes(previous,replacement,plan.stride);
+                unsafe_position<usize>(relation_cell(dirty_queue,dirty_tail,size_of<usize>())) = id;
+                dirty_tail += 1u64;
+            }
             index += 1u64;
         }
+        if (dirty_tail == 0u64) {
+            free_bytes(next_active_vars);
+            free_bytes(dirty_ordinary);
+            free_bytes(dirty_queue);
+            free_bytes(next_values);
+            free_bytes(next_ids);
+            free_bytes(paths.pairs);
+            return;
+        }
+        ready = enqueue_dirty_cone(input,work,flags,dirty_queue,dirty_tail,dirty_ordinary,
+            next_active_vars,next_active_count,plan,resolved,release);
         initial = false;
     }
 }
