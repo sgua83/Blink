@@ -50,18 +50,19 @@ extern "C" void visit_fields(address value, FieldHost host, FieldSelection selec
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.part) requires nonzero(emit);
 
-struct MetadataRange { u32 start; u32 end; };
-struct SnapshotColumnHost {
-    cfn<u32,address,usize> ensures memory(read) word;
-    cfn<MetadataRange,address,usize> ensures memory(read) metadata;
+struct MetadataRanges {
+    address data;
+    usize count;
+    usize stride;
+    usize start_offset;
+    usize end_offset;
 };
-extern "C" void select_snapshot_columns(address columns, usize count, usize ranges, u32 write,
-    address context, SnapshotColumnHost host) on cpu
-    requires nonzero(host.word) requires nonzero(host.metadata);
+extern "C" void select_snapshot_columns(address columns, usize count, PackedValueLayout words,
+    MetadataRanges ranges, u32 write) on cpu;
 
 extern "C" u32 zero_valid(address value, TypeHost host,
-    cfn<u32,address,usize> ensures memory(read) discriminant) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(discriminant);
+    cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(entry);
 
 enum MemberKind:u32 {
     Missing=0;
@@ -77,26 +78,20 @@ struct MemberSelection { MemberKind kind; u32 count; TypePart part; array<u32,4>
 struct MemberHost {
     cfn<TypeNode,address> ensures memory(read) inspect;
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry;
-    cfn<usize,address> ensures memory(read) swizzle_width;
 };
 extern "C" MemberSelection source_member(address value, Text name, MemberHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.entry) requires nonzero(host.swizzle_width);
+    requires nonzero(host.inspect) requires nonzero(host.entry);
 
 extern "C" PathEntry declared_variant(address value, Text name, usize count,
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu requires nonzero(entry);
 
-struct DllComponent { BuiltinScalar scalar; u32 offset; u32 size; };
 struct DllLayoutHost {
     LayoutOutput c;
     LayoutOutput rust;
-    cfn<LayoutMatchNode,address> shape;
+    cfn<LayoutNode,address> shape;
     cfn<LayoutField,address,u64> field;
-    cfn<address,address> array_element;
-    cfn<u32,address,u64> value;
-    cfn<DllComponent,address,u64> component;
 };
 extern "C" bool dll_identifier(LayoutText name) on cpu;
 extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHost host) on cpu
     requires nonzero(host.c.append) requires nonzero(host.rust.append)
-    requires nonzero(host.shape) requires nonzero(host.field) requires nonzero(host.array_element)
-    requires nonzero(host.value) requires nonzero(host.component);
+    requires nonzero(host.shape) requires nonzero(host.field);

@@ -268,21 +268,22 @@ void walk_fields(address value, u32 base, FieldHost host, FieldSelection selecti
         index+=1u64;
     }
 }
-extern "C" void select_snapshot_columns(address columns, usize count, usize ranges, u32 write,
-    address context, SnapshotColumnHost host) on cpu
-    requires nonzero(host.word) requires nonzero(host.metadata) {
+extern "C" void select_snapshot_columns(address columns, usize count, PackedValueLayout words,
+    MetadataRanges ranges, u32 write) on cpu {
     usize at=0u64;
     while (at<count) {
         address slot=unsafe_address(address_bits(columns)+at);
         u8 kind=unsafe_position<u8>(slot);
         if (kind!=u8(0) || write!=0) {
             u8 selected=kind!=u8(0) ? u8(2) : u8(1);
-            if (ranges!=0u64) {
-                u32 word=host.word(context,at);
+            if (ranges.count!=0u64) {
+                u32 word=packed_value_field(words,at).offset;
                 usize i=0u64;
-                while (i<ranges) {
-                    MetadataRange metadata=host.metadata(context,i);
-                    if (metadata.start<=word && word<metadata.end) {
+                while (i<ranges.count) {
+                    u64 base=address_bits(ranges.data)+i*ranges.stride;
+                    u32 start=unsafe_position<u32>(unsafe_address(base+ranges.start_offset));
+                    u32 end=unsafe_position<u32>(unsafe_address(base+ranges.end_offset));
+                    if (start<=word && word<end) {
                         selected=u8(0);
                         break;
                     }
@@ -296,14 +297,15 @@ extern "C" void select_snapshot_columns(address columns, usize count, usize rang
 }
 
 extern "C" u32 zero_valid(address value, TypeHost host,
-    cfn<u32,address,usize> ensures memory(read) discriminant) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(discriminant) {
+    cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(entry) {
     TypeNode node=host.inspect(value);
     if (node.task!=0 || node.cleanup!=0 || node.dataset!=0 || node.view!=0) { return 0; }
     usize i=0u64;
     if (node.variants!=0u64) {
         while (i<node.variants) {
-            if (discriminant(value,i)==0 && zero_valid(host.child(value,Child::Variant,i),host,discriminant)!=0) {
+            PathEntry variant=entry(value,Child::Variant,i);
+            if (variant.discriminant==0 && zero_valid(variant.part.value,host,entry)!=0) {
                 return 1;
             }
             i+=1u64;
@@ -311,16 +313,16 @@ extern "C" u32 zero_valid(address value, TypeHost host,
         return 0;
     }
     if (node.array!=0 && node.count!=0
-        && zero_valid(host.child(value,Child::Array,0u64),host,discriminant)==0) { return 0; }
+        && zero_valid(host.child(value,Child::Array,0u64),host,entry)==0) { return 0; }
     while (i<node.fields) {
-        if (zero_valid(host.child(value,Child::Field,i),host,discriminant)==0) { return 0; }
+        if (zero_valid(host.child(value,Child::Field,i),host,entry)==0) { return 0; }
         i+=1u64;
     }
     return 1;
 }
 
 extern "C" MemberSelection source_member(address value, Text name, MemberHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.entry) requires nonzero(host.swizzle_width) {
+    requires nonzero(host.inspect) requires nonzero(host.entry) {
     MemberSelection selected;
     selected.kind=MemberKind::Missing;
     selected.count=0;
@@ -346,7 +348,7 @@ extern "C" MemberSelection source_member(address value, Text name, MemberHost ho
         return selected;
     }
     if (node.array!=0 || name.length>4u64) { return selected; }
-    usize width=host.swizzle_width(value);
+    usize width=usize(node.swizzle_width);
     if (width<=1u64) { return selected; }
     for (index in 0..4) {
         if (usize(index)==name.length) { break; }
@@ -446,24 +448,32 @@ void dll_write_name(LayoutOutput out, address position) on cpu requires nonzero(
     }
 }
 
-void dll_scalar(LayoutOutput out, BuiltinScalar scalar, bool rust) on cpu requires nonzero(out.append) {
-    if (scalar == BuiltinScalar::F32) {
+u32 dll_scalar_size(u32 scalar) on cpu {
+    if (scalar == u32(BuiltinScalar::U8) || scalar == u32(BuiltinScalar::I8)) { return 1; }
+    if (scalar == u32(BuiltinScalar::U16) || scalar == u32(BuiltinScalar::I16)) { return 2; }
+    if (scalar == u32(BuiltinScalar::U64) || scalar == u32(BuiltinScalar::I64)
+        || scalar == u32(BuiltinScalar::F64)) { return 8; }
+    return 4;
+}
+
+void dll_scalar(LayoutOutput out, u32 scalar, bool rust) on cpu requires nonzero(out.append) {
+    if (scalar == u32(BuiltinScalar::F32)) {
         if (rust) { dll_text(out, "f32"); } else { dll_text(out, "float"); }
-    } else if (scalar == BuiltinScalar::F64) {
+    } else if (scalar == u32(BuiltinScalar::F64)) {
         if (rust) { dll_text(out, "f64"); } else { dll_text(out, "double"); }
-    } else if (scalar == BuiltinScalar::I32) {
+    } else if (scalar == u32(BuiltinScalar::I32)) {
         if (rust) { dll_text(out, "i32"); } else { dll_text(out, "int32_t"); }
-    } else if (scalar == BuiltinScalar::U64) {
+    } else if (scalar == u32(BuiltinScalar::U64)) {
         if (rust) { dll_text(out, "u64"); } else { dll_text(out, "uint64_t"); }
-    } else if (scalar == BuiltinScalar::I64) {
+    } else if (scalar == u32(BuiltinScalar::I64)) {
         if (rust) { dll_text(out, "i64"); } else { dll_text(out, "int64_t"); }
-    } else if (scalar == BuiltinScalar::U8) {
+    } else if (scalar == u32(BuiltinScalar::U8)) {
         if (rust) { dll_text(out, "u8"); } else { dll_text(out, "uint8_t"); }
-    } else if (scalar == BuiltinScalar::I8) {
+    } else if (scalar == u32(BuiltinScalar::I8)) {
         if (rust) { dll_text(out, "i8"); } else { dll_text(out, "int8_t"); }
-    } else if (scalar == BuiltinScalar::U16) {
+    } else if (scalar == u32(BuiltinScalar::U16)) {
         if (rust) { dll_text(out, "u16"); } else { dll_text(out, "uint16_t"); }
-    } else if (scalar == BuiltinScalar::I16) {
+    } else if (scalar == u32(BuiltinScalar::I16)) {
         if (rust) { dll_text(out, "i16"); } else { dll_text(out, "int16_t"); }
     } else {
         if (rust) { dll_text(out, "u32"); } else { dll_text(out, "uint32_t"); }
@@ -487,7 +497,7 @@ void dll_padding(DllLayoutHost host, u32 start, u32 end) on cpu
     }
 }
 
-u32 dll_member(DllLayoutHost host, address path, bool handle, BuiltinScalar scalar, u32 offset, u32 size, u32 end) on cpu
+u32 dll_member(DllLayoutHost host, address path, bool handle, u32 scalar, u32 offset, u32 size, u32 end) on cpu
     requires nonzero(host.c.append) requires nonzero(host.rust.append) {
     dll_padding(host, end, offset);
     dll_text(host.c, "    ");
@@ -522,14 +532,13 @@ struct DllFields { u32 end; LayoutText invalid; };
 
 DllFields dll_fields(address ty, address path, u32 base, DllLayoutHost host, u32 occupied) on cpu
     requires nonzero(host.c.append) requires nonzero(host.rust.append)
-    requires nonzero(host.shape) requires nonzero(host.field) requires nonzero(host.array_element)
-    requires nonzero(host.value) requires nonzero(host.component) {
-    LayoutMatchNode shape = host.shape(ty);
+    requires nonzero(host.shape) requires nonzero(host.field) {
+    LayoutNode shape = host.shape(ty);
     LayoutText empty = LayoutText(address(), 0u64);
     u32 end = occupied;
-    if (shape.layout.size == 0) { return DllFields(end, empty); }
-    if (dll_handle(shape.layout)) {
-        end = dll_member(host, path, true, BuiltinScalar::U64, base, 8, end);
+    if (shape.size == 0) { return DllFields(end, empty); }
+    if (dll_handle(shape)) {
+        end = dll_member(host, path, true, u32(BuiltinScalar::U64), base, 8, end);
     } else if (shape.fields != 0u64) {
         u64 index = 0u64;
         while (index < shape.fields) {
@@ -541,10 +550,10 @@ DllFields dll_fields(address ty, address path, u32 base, DllLayoutHost host, u32
             end = child.end;
             index += 1u64;
         }
-    } else if ((shape.layout.flags & LAYOUT_ARRAY) != 0) {
-        address element = host.array_element(ty);
-        u32 stride = dll_stride(host.shape(element).layout);
-        u32 count = host.value(ty, 0u64);
+    } else if ((shape.flags & LAYOUT_ARRAY) != 0) {
+        address element = shape.array;
+        u32 stride = dll_stride(host.shape(element));
+        u32 count = layout_value(shape, 0u64);
         for (index in 0..count) {
             DllPath next = DllPath(DllPathKind::Element, path, empty, u64(index));
             DllFields child = dll_fields(element, address_of(next), base + index * stride, host, end);
@@ -552,10 +561,10 @@ DllFields dll_fields(address ty, address path, u32 base, DllLayoutHost host, u32
             end = child.end;
         }
     } else {
-        bool variant = (shape.layout.flags & LAYOUT_VARIANT) != 0;
+        bool variant = (shape.flags & LAYOUT_VARIANT) != 0;
         u64 index = 0u64;
-        while (index < shape.layout.components) {
-            DllComponent value = host.component(ty, index);
+        while (index < shape.components.count) {
+            LayoutSlot value = layout_slot(shape.components, index);
             address member_path = path;
             DllPath next = DllPath(DllPathKind::Vector, path, empty, index);
             if (variant) {
@@ -565,10 +574,11 @@ DllFields dll_fields(address ty, address path, u32 base, DllLayoutHost host, u32
                     next.index = index - 1u64;
                 }
                 member_path = address_of(next);
-            } else if (shape.layout.components != 1u64) {
+            } else if (shape.components.count != 1u64) {
                 member_path = address_of(next);
             }
-            end = dll_member(host, member_path, false, value.scalar, base + value.offset, value.size, end);
+            end = dll_member(host, member_path, false, value.scalar, base + value.offset,
+                dll_scalar_size(value.scalar), end);
             index += 1u64;
         }
     }
@@ -577,11 +587,10 @@ DllFields dll_fields(address ty, address path, u32 base, DllLayoutHost host, u32
 
 extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHost host) on cpu
     requires nonzero(host.c.append) requires nonzero(host.rust.append)
-    requires nonzero(host.shape) requires nonzero(host.field) requires nonzero(host.array_element)
-    requires nonzero(host.value) requires nonzero(host.component) {
-    LayoutMatchNode shape = host.shape(ty);
+    requires nonzero(host.shape) requires nonzero(host.field) {
+    LayoutNode shape = host.shape(ty);
     LayoutText empty = LayoutText(address(), 0u64);
-    if (dll_handle(shape.layout)) {
+    if (dll_handle(shape)) {
         dll_text(host.c, "typedef void *");
         host.c.append(host.c.context, name.bytes, name.length);
         dll_text(host.c, ";\n");
@@ -590,9 +599,10 @@ extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHos
         dll_text(host.rust, " = *mut core::ffi::c_void;\n");
         return empty;
     }
-    if (shape.layout.components == 1u64 && shape.fields == 0u64) {
-        DllComponent value = host.component(ty, 0u64);
-        if (shape.layout.size == value.size && shape.layout.align == value.size) {
+    if (shape.components.count == 1u64 && shape.fields == 0u64) {
+        LayoutSlot value = layout_slot(shape.components, 0u64);
+        u32 bytes = dll_scalar_size(value.scalar);
+        if (shape.size == bytes && shape.align == bytes) {
             dll_text(host.c, "typedef ");
             dll_scalar(host.c, value.scalar, false);
             dll_text(host.c, " ");
@@ -607,12 +617,12 @@ extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHos
         }
     }
     dll_text(host.c, "typedef struct __declspec(align(");
-    dll_decimal(host.c, u64(shape.layout.align));
+    dll_decimal(host.c, u64(shape.align));
     dll_text(host.c, ")) ");
     host.c.append(host.c.context, name.bytes, name.length);
     dll_text(host.c, " {\n");
     dll_text(host.rust, "#[repr(C, align(");
-    dll_decimal(host.rust, u64(shape.layout.align));
+    dll_decimal(host.rust, u64(shape.align));
     dll_text(host.rust, "))]\n#[derive(Clone, Copy, Default)]\npub struct ");
     host.rust.append(host.rust.context, name.bytes, name.length);
     dll_text(host.rust, " {\n");
@@ -620,7 +630,7 @@ extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHos
     DllPath root = DllPath(DllPathKind::Root, address(), empty, 0u64);
     DllFields written = dll_fields(ty, address_of(root), 0, host, 0);
     if (written.invalid.bytes != address()) { return written.invalid; }
-    dll_padding(host, written.end, dll_stride(shape.layout));
+    dll_padding(host, written.end, dll_stride(shape));
     dll_text(host.c, "} ");
     host.c.append(host.c.context, name.bytes, name.length);
     dll_text(host.c, ";\n");

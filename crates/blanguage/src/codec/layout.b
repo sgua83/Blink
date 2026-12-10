@@ -12,6 +12,38 @@ u8 layout_hex_digit(u32 nibble) on cpu {
     return u8(nibble < 10 ? 48 + nibble : 87 + nibble);
 }
 
+LayoutSlot layout_slot(LayoutComponents components, u64 index) on cpu {
+    u64 base = address_bits(components.data) + index * components.stride;
+    u32 scalar = u32(unsafe_position<u8>(unsafe_address(base + components.scalar_offset)));
+    u32 offset = unsafe_position<u32>(unsafe_address(base + components.offset_offset));
+    return LayoutSlot(scalar, offset);
+}
+
+u32 layout_value(LayoutNode node, u64 index) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(node.values_data) + index * 4u64));
+}
+
+u32 layout_scalar_size(u32 scalar) on cpu {
+    if (scalar == 7 || scalar == 8) { return 1; }
+    if (scalar == 9 || scalar == 10) { return 2; }
+    if (scalar == 4 || scalar == 5 || scalar == 6) { return 8; }
+    return 4;
+}
+
+void put_scalar_name(LayoutOutput output, u32 scalar) on cpu requires nonzero(output.append) {
+    if (scalar == 0) { put(output, "\"f32\""); }
+    else if (scalar == 1) { put(output, "\"u32\""); }
+    else if (scalar == 2) { put(output, "\"i32\""); }
+    else if (scalar == 3) { put(output, "\"bool\""); }
+    else if (scalar == 4) { put(output, "\"u64\""); }
+    else if (scalar == 5) { put(output, "\"i64\""); }
+    else if (scalar == 6) { put(output, "\"f64\""); }
+    else if (scalar == 7) { put(output, "\"u8\""); }
+    else if (scalar == 8) { put(output, "\"i8\""); }
+    else if (scalar == 9) { put(output, "\"u16\""); }
+    else { put(output, "\"i16\""); }
+}
+
 void put<const N:u32>(LayoutOutput output, array<u8,N> value) on cpu
     requires nonzero(output.append) {
     output.append(output.context, address_of(value[0]), u64(N));
@@ -69,8 +101,7 @@ void put_string(LayoutOutput output, LayoutText text) on cpu requires nonzero(ou
 
 void emit_header(LayoutOutput output, address value, LayoutSource source) on cpu
     requires nonzero(output.append)
-    requires nonzero(source.node) requires nonzero(source.argument) requires nonzero(source.value)
-    requires nonzero(source.component) {
+    requires nonzero(source.node) requires nonzero(source.argument) {
     LayoutNode node = source.node(value);
     put(output, "{\"name\":");
     put_string(output, node.name);
@@ -99,41 +130,42 @@ void emit_header(LayoutOutput output, address value, LayoutSource source) on cpu
     u64 i = 0u64;
     while (i < node.arguments) {
         if (i != 0u64) { put(output, ","); }
-        put_string(output, source.argument(value, i));
+        put_string(output, source.node(source.argument(value, i)).name);
         i += 1u64;
     }
     put(output, "],\"const_arguments\":[");
     i = 0u64;
     while (i < node.values) {
         if (i != 0u64) { put(output, ","); }
-        put_number(output, u64(source.value(value, i)));
+        put_number(output, u64(layout_value(node, i)));
         i += 1u64;
     }
     put(output, "],\"components\":[");
     i = 0u64;
-    while (i < node.components) {
+    while (i < node.components.count) {
         if (i != 0u64) { put(output, ","); }
-        LayoutComponent c = source.component(value, i);
+        LayoutSlot c = layout_slot(node.components, i);
+        u32 bytes = layout_scalar_size(c.scalar);
         put(output, "{\"scalar\":");
-        put_string(output, c.scalar);
+        put_scalar_name(output, c.scalar);
         put(output, ",\"offset_bytes\":");
         put_number(output, u64(c.offset));
         put(output, ",\"size_bytes\":");
-        put_number(output, u64(c.size));
+        put_number(output, u64(bytes));
         put(output, ",\"bit_width\":");
-        put_number(output, u64(c.bit_width));
+        put_number(output, u64(bytes * 8));
         put(output, ",\"first_resource_word\":");
         put_number(output, u64(c.offset / 4));
         put(output, ",\"byte_in_word\":");
         put_number(output, u64(c.offset % 4));
         put(output, ",\"resource_word_count\":");
-        put_number(output, u64((c.offset % 4 + c.size + 3) / 4));
+        put_number(output, u64((c.offset % 4 + bytes + 3) / 4));
         put(output, "}");
         i += 1u64;
     }
     put(output, "]");
-    if ((node.components == 0u64 && ((node.flags & LAYOUT_ARRAY) != 0 || (node.flags & LAYOUT_RECORD) != 0))
-        || ((node.flags & LAYOUT_VARIANT) != 0 && node.components == 1u64 && node.size > node.align)) {
+    if ((node.components.count == 0u64 && ((node.flags & LAYOUT_ARRAY) != 0 || (node.flags & LAYOUT_RECORD) != 0))
+        || ((node.flags & LAYOUT_VARIANT) != 0 && node.components.count == 1u64 && node.size > node.align)) {
         put(output, ",\"component_layout\":\"structural\"");
     }
     put(output, ",\"fields\":[");
@@ -142,10 +174,9 @@ void emit_header(LayoutOutput output, address value, LayoutSource source) on cpu
 LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink, LayoutSource source) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument) requires nonzero(source.value)
-    requires nonzero(source.component) requires nonzero(source.field) requires nonzero(source.variant)
-    requires nonzero(source.array) requires nonzero(source.view) requires nonzero(source.dataset_name)
-    requires nonzero(source.cleanup) {
+    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.field) requires nonzero(source.variant)
+    requires nonzero(source.dataset_name) {
     while (true) {
         LayoutPart part = sink.pop(out);
         address value = part.value;
@@ -192,11 +223,12 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
             }
         } else if (part.kind == LayoutPartKind::Array) {
             sink.push(out, LayoutPart(LayoutPartKind::View, value, 0u64));
-            address element = source.array(value);
+            LayoutNode node = source.node(value);
+            address element = node.array;
             if (address_bits(element) != 0u64) {
                 LayoutNode child = source.node(element);
                 put(output, "{\"count\":");
-                put_number(output, u64(source.value(value, 0u64)));
+                put_number(output, u64(layout_value(node, 0u64)));
                 put(output, ",\"element_stride_bytes\":");
                 put_number(output, u64(up(child.size, child.align)));
                 put(output, ",\"element\":");
@@ -206,7 +238,7 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
         } else if (part.kind == LayoutPartKind::View) {
             sink.push(out, LayoutPart(LayoutPartKind::Dataset, value, 0u64));
             put(output, ",\"view\":");
-            address element = source.view(value);
+            address element = source.node(value).view;
             if (address_bits(element) != 0u64) {
                 LayoutNode child = source.node(element);
                 put(output, "{\"element_stride_bytes\":");
@@ -221,7 +253,7 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
             LayoutNode node = source.node(value);
             if ((node.flags & LAYOUT_DATASET) != 0) {
                 put(output, "{\"fixed_count\":");
-                if (node.values != 0u64) { put_number(output, u64(source.value(value, 0u64))); }
+                if (node.values != 0u64) { put_number(output, u64(layout_value(node, 0u64))); }
                 else { put(output, "null"); }
                 put(output, ",\"element_reference\":");
                 source.dataset_name(address_of(output), value);
@@ -231,7 +263,7 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
         } else if (part.kind == LayoutPartKind::End) {
             put(output, ",\"cleanup\":");
             LayoutNode node = source.node(value);
-            if ((node.flags & LAYOUT_CLEANUP) != 0) { put_string(output, source.cleanup(value)); }
+            if ((node.flags & LAYOUT_CLEANUP) != 0) { put_string(output, node.cleanup); }
             else { put(output, "null"); }
             put(output, "}");
         } else if (part.kind == LayoutPartKind::Close) {
@@ -245,10 +277,9 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
 extern "C" void write_value(LayoutOutput output, address out, address value, LayoutSink sink, LayoutSource source) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument) requires nonzero(source.value)
-    requires nonzero(source.component) requires nonzero(source.field) requires nonzero(source.variant)
-    requires nonzero(source.array) requires nonzero(source.view) requires nonzero(source.dataset_name)
-    requires nonzero(source.cleanup) {
+    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.field) requires nonzero(source.variant)
+    requires nonzero(source.dataset_name) {
     sink.push(out, LayoutPart(LayoutPartKind::Value, value, 0u64));
     walk(output, out, 0, sink, source);
 }
@@ -256,10 +287,9 @@ extern "C" void write_value(LayoutOutput output, address out, address value, Lay
 extern "C" LayoutRequest next_reference(LayoutOutput output, address out, LayoutSink sink, LayoutSource source) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument) requires nonzero(source.value)
-    requires nonzero(source.component) requires nonzero(source.field) requires nonzero(source.variant)
-    requires nonzero(source.array) requires nonzero(source.view) requires nonzero(source.dataset_name)
-    requires nonzero(source.cleanup) {
+    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.field) requires nonzero(source.variant)
+    requires nonzero(source.dataset_name) {
     return walk(output, out, 1, sink, source);
 }
 
@@ -284,10 +314,9 @@ extern "C" void write_interface(LayoutOutput output, address out, address owner,
     LayoutInterface declaration) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument) requires nonzero(source.value)
-    requires nonzero(source.component) requires nonzero(source.field) requires nonzero(source.variant)
-    requires nonzero(source.array) requires nonzero(source.view) requires nonzero(source.dataset_name)
-    requires nonzero(source.cleanup) requires nonzero(declaration.owner)
+    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.field) requires nonzero(source.variant)
+    requires nonzero(source.dataset_name) requires nonzero(declaration.owner)
     requires nonzero(declaration.buffer) requires nonzero(declaration.uniform) {
     LayoutProgram header = declaration.owner(owner);
     put(output, "{\"kind\":\"interface_layout\",\"program\":");
@@ -407,27 +436,26 @@ bool same_layout_name(LayoutText left, LayoutText right) on cpu {
 }
 
 extern "C" u32 same_layout(address left, address right, LayoutMatchSource source) on cpu
-    requires nonzero(source.shape) requires nonzero(source.argument) requires nonzero(source.value)
+    requires nonzero(source.shape) requires nonzero(source.argument)
     requires nonzero(source.field) requires nonzero(source.variant)
-    requires nonzero(source.array_element) requires nonzero(source.view_element)
-    requires nonzero(source.contracts_match) requires nonzero(source.slot) {
-    LayoutMatchNode a = source.shape(left);
-    LayoutMatchNode b = source.shape(right);
-    if (a.layout.flags != b.layout.flags || a.layout.size != b.layout.size
-        || a.layout.align != b.layout.align || a.layout.values != b.layout.values
-        || a.layout.arguments != b.layout.arguments || a.fields != b.fields
-        || a.variants != b.variants || !same_layout_name(a.layout.name, b.layout.name)
+    requires nonzero(source.contracts_match) {
+    LayoutNode a = source.shape(left);
+    LayoutNode b = source.shape(right);
+    if (a.flags != b.flags || a.size != b.size
+        || a.align != b.align || a.values != b.values
+        || a.arguments != b.arguments || a.fields != b.fields
+        || a.variants != b.variants || !same_layout_name(a.name, b.name)
         || source.contracts_match(left, right) == 0) {
         return 0;
     }
 
     usize index = 0u64;
-    while (index < a.layout.values) {
-        if (source.value(left, index) != source.value(right, index)) { return 0; }
+    while (index < a.values) {
+        if (layout_value(a, index) != layout_value(b, index)) { return 0; }
         index += 1u64;
     }
     index = 0u64;
-    while (index < a.layout.arguments) {
+    while (index < a.arguments) {
         if (same_layout(source.argument(left, index), source.argument(right, index), source) == 0) {
             return 0;
         }
@@ -453,22 +481,22 @@ extern "C" u32 same_layout(address left, address right, LayoutMatchSource source
         }
         index += 1u64;
     }
-    if ((a.layout.flags & LAYOUT_ARRAY) != 0
-        && same_layout(source.array_element(left), source.array_element(right), source) == 0) {
+    if ((a.flags & LAYOUT_ARRAY) != 0
+        && same_layout(a.array, b.array, source) == 0) {
         return 0;
     }
-    if ((a.layout.flags & LAYOUT_VIEW) != 0
-        && same_layout(source.view_element(left), source.view_element(right), source) == 0) {
+    if ((a.flags & LAYOUT_VIEW) != 0
+        && same_layout(a.view, b.view, source) == 0) {
         return 0;
     }
 
-    usize x = a.layout.components;
-    usize y = b.layout.components;
+    usize x = a.components.count;
+    usize y = b.components.count;
     if (x == y) {
         index = 0u64;
         while (index < x) {
-            LayoutSlot l = source.slot(left, index);
-            LayoutSlot r = source.slot(right, index);
+            LayoutSlot l = layout_slot(a.components, index);
+            LayoutSlot r = layout_slot(b.components, index);
             if (l.scalar != r.scalar || l.offset != r.offset) { return 0; }
             index += 1u64;
         }
@@ -476,9 +504,9 @@ extern "C" u32 same_layout(address left, address right, LayoutMatchSource source
     }
     if (a.variants != 0u64) {
         if (min(x, y) != 1u64) { return 0; }
-        LayoutSlot l = source.slot(left, 0u64);
-        LayoutSlot r = source.slot(right, 0u64);
+        LayoutSlot l = layout_slot(a.components, 0u64);
+        LayoutSlot r = layout_slot(b.components, 0u64);
         return u32(l.scalar == r.scalar && l.offset == r.offset);
     }
-    return u32(((a.layout.flags & LAYOUT_ARRAY) != 0 || a.fields != 0u64) && (x == 0u64 || y == 0u64));
+    return u32(((a.flags & LAYOUT_ARRAY) != 0 || a.fields != 0u64) && (x == 0u64 || y == 0u64));
 }

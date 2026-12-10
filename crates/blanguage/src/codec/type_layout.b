@@ -4,23 +4,6 @@ import codec.scalar_ranges;
 import blink.windows.native_error;
 import blink.windows.native_rows;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-const u32 LAYOUT_HEAP_EXCEPTIONS = 4;
-
-address layout_heap_resize(address current, usize bytes) on cpu {
-    handle heap = GetProcessHeap();
-    return current == address()
-        ? HeapAlloc(heap, LAYOUT_HEAP_EXCEPTIONS, bytes)
-        : HeapReAlloc(heap, LAYOUT_HEAP_EXCEPTIONS, current, bytes);
-}
-
-void layout_heap_release(address data) on cpu {
-    if (data != address()) { HeapFree(GetProcessHeap(), 0, data); }
-}
-
 extern "C" u32 mip_level_count(MipExtent base) on cpu {
     u32 side = max(base.width, max(base.height, base.depth));
     u32 levels = 0;
@@ -475,8 +458,7 @@ void emit_vector(address value, BuiltinScalar scalar, usize count, ValueLayoutSi
 }
 
 void emit_matrix(address value, usize rows, usize columns, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
-    requires nonzero(sink.finish) {
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field) {
     array<u8,48> label = array<u8,48>(u8(0));
     address name = address_of(label[0]);
     store_label(name, "float");
@@ -495,13 +477,11 @@ void emit_matrix(address value, usize rows, usize columns, ValueLayoutSink sink)
         emit_vector(field, BuiltinScalar::F32, columns, sink);
         index += 1u64;
     }
-    sink.finish(value);
 }
 
 void ray_field<const N:u32 in {6,7,8,9,11,15}>(address value, ValueLayoutSink sink,
     read array<u8,N> name, u32 offset, BuiltinScalar scalar, u32 rows, u32 columns) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
-    requires nonzero(sink.finish) {
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field) {
     address field = sink.field(value, Text(address_of(name[0]), u64(N)), offset);
     if (rows == 1) {
         emit_vector(field, scalar, u64(columns), sink);
@@ -511,8 +491,7 @@ void ray_field<const N:u32 in {6,7,8,9,11,15}>(address value, ValueLayoutSink si
 }
 
 void emit_ray_hit(address value, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
-    requires nonzero(sink.finish) {
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field) {
     array<u8,6> label = "RayHit";
     sink.begin(value, Text(address_of(label[0]), 6u64), 176, 16);
     ray_field(value, sink, "exists", 0, BuiltinScalar::Bool, 1, 1);
@@ -525,13 +504,11 @@ void emit_ray_hit(address value, ValueLayoutSink sink) on cpu
     ray_field(value, sink, "vertex2", 64, BuiltinScalar::F32, 1, 3);
     ray_field(value, sink, "object_to_world", 80, BuiltinScalar::F32, 3, 4);
     ray_field(value, sink, "world_to_object", 128, BuiltinScalar::F32, 3, 4);
-    sink.finish(value);
 }
 
 extern "C" u32 intrinsic_value(BuiltinLayout layout, BuiltinScalar scalar, usize rows, usize columns,
     address value, ValueLayoutSink sink) on cpu
-    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field)
-    requires nonzero(sink.finish) {
+    requires nonzero(sink.begin) requires nonzero(sink.scalar) requires nonzero(sink.field) {
     if (layout == BuiltinLayout::None) { return 0; }
     if (layout == BuiltinLayout::Matrix) {
         emit_matrix(value, rows, columns, sink);
@@ -668,7 +645,7 @@ extern "C" u32 same_length(LengthQuery query, Host source) on cpu
     let endpoints = min(query.buffers.count, 2u64 * (query.relations.count + 1u64));
     let slots = first_binding_slots(endpoints);
     let bucket_words = size_of<FirstBinding>() / size_of<u64>();
-    let parents = layout_heap_resize(address(), (query.buffers.count + slots * bucket_words) * size_of<u64>());
+    let parents = realloc_bytes(address(), (query.buffers.count + slots * bucket_words) * size_of<u64>());
     let fixed = FirstBindings(parent_slot(parents, query.buffers.count), slots);
     usize index = 0u64;
     while (index < query.buffers.count) {
@@ -688,7 +665,7 @@ extern "C" u32 same_length(LengthQuery query, Host source) on cpu
         index += 1u64;
     }
     let result = u32(length_root(parents, first) == length_root(parents, second));
-    layout_heap_release(parents);
+    free_bytes(parents);
     return result;
 }
 
@@ -918,7 +895,7 @@ void add_ray_row(inout RayRows rows, Span fields, bool closest) on cpu {
     let stride=size_of<RayQuery>();
     if (index==rows.capacity) {
         let capacity=max(8u64,rows.capacity*2u64);
-        rows.span.data=layout_heap_resize(rows.span.data,capacity*stride);
+        rows.span.data=realloc_bytes(rows.span.data,capacity*stride);
         rows.capacity=capacity;
     }
     unsafe_position<RayQuery>(span_item(rows.span,index))=RayQuery(fields,span_word(fields,0u64),u32(index),0);
@@ -988,7 +965,7 @@ RayRegisterSet build_ray_registers(RayRows rows) on cpu {
     while (slots/2u64<fields) {
         slots*=2u64;
     }
-    let list=RayRegisterSet(layout_heap_resize(address(),ray_registry_bytes(slots)),slots);
+    let list=RayRegisterSet(realloc_bytes(address(),ray_registry_bytes(slots)),slots);
     usize slot=0u64;
     while (slot<slots) {
         unsafe_position<u8>(ray_register_state(list,slot))=u8(0);
@@ -1076,20 +1053,20 @@ extern "C" RayUsage shader_ray_usage(RayCode code, Host source) on cpu
     if (rows.closest==0u64) { return RayUsage(rows.span,0); }
     let registers=ray_register_usage(code,rows,source);
     let position_fetch=shader_ray_fields(rows.span,registers);
-    layout_heap_release(registers.data);
+    free_bytes(registers.data);
     return RayUsage(rows.span,position_fetch);
 }
 
-u32 select_ray_results(Span rows, Span ranges, RayRegisterSet registers,
-    cfn<RayResultRange,Span,usize> ensures memory(read) range_at, address context, cfn<u32,address,usize,usize> visit) on cpu requires nonzero(range_at) requires nonzero(visit) {
+u32 select_ray_results(Span rows, RayResultRanges ranges, RayRegisterSet registers,
+    address context, cfn<u32,address,usize,usize> visit) on cpu requires nonzero(visit) {
     usize index=0u64;
     while (index<rows.count) {
         let row=unsafe_position<RayQuery>(span_item(rows,index));
         usize group=0u64;
-        while (group<ranges.count) {
-            let range=range_at(ranges,group);
-            let start=range.start;
-            let end=range.end;
+        while (group<ranges.ranges.count) {
+            u64 item=address_bits(span_item(ranges.ranges,group));
+            let start=unsafe_position<usize>(unsafe_address(item+ranges.start_offset));
+            let end=unsafe_position<usize>(unsafe_address(item+ranges.end_offset));
             if (start>end || end>row.fields.count) { return 2; }
             if (ray_fields_used(row.fields,start,end,registers) && visit(context,group,row.result)==0) { return 0; }
             group+=1u64;
@@ -1099,16 +1076,15 @@ u32 select_ray_results(Span rows, Span ranges, RayRegisterSet registers,
     return 1;
 }
 
-extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source,
-    cfn<RayResultRange,Span,usize> ensures memory(read) range_at, address context, cfn<u32,address,usize,usize> visit) on cpu
-    requires nonzero(source.inspect)
-    requires nonzero(range_at) requires nonzero(visit) {
+extern "C" u32 visit_ray_results(RayCode code, RayResultRanges ranges, Host source,
+    address context, cfn<u32,address,usize,usize> visit) on cpu
+    requires nonzero(source.inspect) requires nonzero(visit) {
     let rows=collect_ray_rows(code,source,true);
     if (rows.span.count==0u64) { return 1; }
     let registers=ray_register_usage(code,rows,source);
-    let result=select_ray_results(rows.span,ranges,registers,range_at,context,visit);
-    layout_heap_release(registers.data);
-    layout_heap_release(rows.span.data);
+    let result=select_ray_results(rows.span,ranges,registers,context,visit);
+    free_bytes(registers.data);
+    free_bytes(rows.span.data);
     return result;
 }
 
@@ -1162,7 +1138,7 @@ void add_tile_group(inout TileGroupBuffer groups,TileGroup next) on cpu {
  }
  if(kept==groups.capacity) {
   groups.capacity=max(8u64,groups.capacity*2u64);
-  groups.data=layout_heap_resize(groups.data,groups.capacity*size_of<TileGroup>());
+  groups.data=realloc_bytes(groups.data,groups.capacity*size_of<TileGroup>());
  }
  unsafe_position<TileGroup>(tile_group_at(groups.data,kept))=current;
  groups.count=kept+1u64;
@@ -1262,7 +1238,7 @@ extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, St
     return StorageFacts(preserve, groups.data, groups.count);
 }
 
-extern "C" void release_tile_groups(address groups) on cpu { layout_heap_release(groups); }
+extern "C" void release_tile_groups(address groups) on cpu { free_bytes(groups); }
 
 address execution_argument_word(address words, usize index) on cpu {
     return unsafe_address(address_bits(words) + index * 4u64);
@@ -1302,11 +1278,17 @@ u64 read_packed_value(address data, u32 width) on cpu {
     return bits;
 }
 
-extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, address output) on cpu
-    requires nonzero(layout.field) {
+PackedValueField packed_value_field(PackedValueLayout layout, usize index) on cpu {
+    u64 base = address_bits(layout.fields) + index * layout.stride;
+    u32 scalar = u32(unsafe_position<u8>(unsafe_address(base + layout.scalar_offset)));
+    u32 offset = unsafe_position<u32>(unsafe_address(base + layout.offset_offset));
+    return PackedValueField(scalar, offset);
+}
+
+extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, address output) on cpu {
     usize index = 0u64;
     while (index < layout.count) {
-        let field = layout.field(layout.fields, index);
+        let field = packed_value_field(layout, index);
         let target = unsafe_address(address_bits(output) + index * size_of<ResourceValue>());
         let source = unsafe_address(address_bits(data) + u64(field.offset));
         let width = scalar_storage_bits(field.scalar) / 8;
@@ -1330,11 +1312,11 @@ extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, ad
 
 extern "C" void copy_record_fields(address source, address target, usize records,
     usize source_stride, usize target_stride,
-    PackedValueLayout layout) on cpu requires nonzero(layout.field) {
+    PackedValueLayout layout) on cpu {
     if (records == 0u64) { return; }
     usize index = 0u64;
     while (index < layout.count) {
-        let field = layout.field(layout.fields, index);
+        let field = packed_value_field(layout, index);
         let width = scalar_storage_bits(field.scalar) / 8;
         usize record = 0u64;
         while (record < records) {
@@ -1404,12 +1386,13 @@ u64 runtime_uniform_bias(ExecutionArgumentScalar value) on cpu {
     return 0u64;
 }
 
-bool runtime_uniform_contains(ExecutionArgumentRange requirement, u64 bits,
-    cfn<ExecutionArgumentInterval,address> ensures memory(read) interval) on cpu requires nonzero(interval) {
+bool runtime_uniform_contains(ExecutionArgumentRange requirement, u64 bits) on cpu {
     usize i = 0u64;
     while (i < requirement.intervals.count) {
-        let range = interval(span_item(requirement.intervals, i));
-        if (range.lower <= bits && bits <= range.upper) { return true; }
+        u64 item = address_bits(span_item(requirement.intervals, i));
+        u64 lower = unsafe_position<u64>(unsafe_address(item + requirement.lower_offset));
+        u64 upper = unsafe_position<u64>(unsafe_address(item + requirement.upper_offset));
+        if (lower <= bits && bits <= upper) { return true; }
         i += 1u64;
     }
     return false;
@@ -1420,7 +1403,7 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
     requires nonzero(host.source.inspect) requires nonzero(host.fields.fields.types.inspect)
     requires nonzero(host.fields.entry) requires nonzero(host.equal) requires nonzero(host.allocate)
     requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input)
-    requires nonzero(host.range) requires nonzero(host.interval) {
+    requires nonzero(host.range) {
     if (shapes != layout.buffers.count) { return ExecutionArgumentResult(ExecutionArgumentStatus::DatasetCount, 0u64); }
     let words = host.allocate(context, u64(layout.bytes) / 4u64);
     usize index = 0u64;
@@ -1479,7 +1462,7 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
     while (index < layout.uniforms.count) {
         let uniform = host.source.inspect(Node(span_item(layout.uniforms, index), N_UNIFORM));
         usize requested = 0u64;
-        ExecutionArgumentRange requirement = ExecutionArgumentRange(0u64, Span(address(), 0u64, 0u64));
+        ExecutionArgumentRange requirement = ExecutionArgumentRange(0u64, Span(address(), 0u64, 0u64), 0u64, 0u64);
         if (uniform.second.count != 0u64) { requirement = host.range(span_item(uniform.second, requested)); }
         usize component = 0u64;
         while (component < uniform.first.count) {
@@ -1487,7 +1470,7 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
             let actual = read_execution_value(span_item(values, value));
             if (u64(actual.scalar) != field.c) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformType, index); }
             while (requested < uniform.second.count && requirement.component == component) {
-                if (!runtime_uniform_contains(requirement, actual.bits ^ runtime_uniform_bias(actual), host.interval)) {
+                if (!runtime_uniform_contains(requirement, actual.bits ^ runtime_uniform_bias(actual))) {
                     return ExecutionArgumentResult(ExecutionArgumentStatus::UniformRange, index);
                 }
                 requested += 1u64;
@@ -2517,12 +2500,11 @@ bool task_borrowed_field(Text name, Text marker) on cpu {
 
 TaskPayloadStatus visit_task_payload(address value, TaskPayloadPosition position, usize base, inout TaskSelection state, TaskPayloadHost host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
-    requires nonzero(host.paths.entry) requires nonzero(host.shape)
+    requires nonzero(host.paths.entry)
     requires nonzero(host.consumed) requires nonzero(host.dataset) {
     let here = task_payload_at(position.data, base);
-    let shape = host.shape(value);
-    if (host.consumed(host.context, here, shape.size) != 0) { return TaskPayloadStatus::Complete; }
     let node = host.paths.fields.types.inspect(value);
+    if (host.consumed(host.context, here, node.size) != 0) { return TaskPayloadStatus::Complete; }
     if (node.dataset != 0) {
         let slot = read_packed_value(here, 4);
         if (host.shared == 0) {
@@ -2547,14 +2529,14 @@ TaskPayloadStatus visit_task_payload(address value, TaskPayloadPosition position
     } else if (node.array != 0) {
         let element = host.paths.fields.types.child(value, Child::Array, 0u64);
         let inner = host.paths.fields.types.inspect(element);
-        let stride = task_payload_alignment(host.shape(element).size, inner.alignment);
+        let stride = task_payload_alignment(inner.size, inner.alignment);
         for (index in 0..node.count) {
             let byte = base + u64(index) * u64(stride);
             let status = visit_task_payload(element,position,byte,state,host);
             if (status != TaskPayloadStatus::Complete) { return status; }
         }
     } else if (node.variants != 0u64) {
-        let tag = read_packed_value(here, shape.tag_bytes);
+        let tag = read_packed_value(here, node.tag_bytes);
         usize index = 0u64;
         while (index < node.variants) {
             let variant = host.paths.entry(value, Child::Variant, index);
@@ -2582,7 +2564,7 @@ TaskPayloadStatus visit_task_payload(address value, TaskPayloadPosition position
 
 extern "C" TaskPayloadStatus select_task_payload(address value, address data, TaskPayloadHost host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
-    requires nonzero(host.paths.entry) requires nonzero(host.shape)
+    requires nonzero(host.paths.entry)
     requires nonzero(host.consumed) requires nonzero(host.dataset) {
     if (contains(value, Property::Dataset, host.paths.fields.types) == 0) { return TaskPayloadStatus::Complete; }
     let root = TaskPayloadPosition(data, ~0u64, 0u64);
@@ -2738,17 +2720,7 @@ TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host)
         0,0,TaskPacketStatus::End);
 }
 
-extern "C" address realloc(address memory, usize bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address memory) on cpu from "ucrtbase.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
 struct TaskWord { usize parent; usize byte; usize slot; };
-
-address resize_task_storage(address memory, usize bytes) on cpu {
-    let updated = realloc(memory,bytes);
-    if (updated == address()) { abort(); }
-    return updated;
-}
 
 struct ReadyTaskParts { address parts; usize count; usize capacity; };
 
@@ -2756,7 +2728,7 @@ extern "C" void append_ready_task_part(address context, u32 offset, address valu
     ReadyTaskParts parts = unsafe_position<ReadyTaskParts>(context);
     if (parts.count == parts.capacity) {
         parts.capacity = max(4u64, parts.capacity * 2u64);
-        parts.parts = resize_task_storage(parts.parts, parts.capacity * 16u64);
+        parts.parts = realloc_bytes(parts.parts, parts.capacity * 16u64);
     }
     unsafe_position<TypePart>(task_payload_at(parts.parts, parts.count * 16u64)) = TypePart(value,offset);
     parts.count += 1u64;
@@ -2780,8 +2752,8 @@ u32 visit_task_result(address layout, address data, bool remember, TypeHost type
 u32 task_result_position(TaskResultPacket packet, TaskPacketLoan loan, u32 success, bool remember,
     TaskResultLayout host, TaskResultSink sink) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.type_at) requires nonzero(sink.visit) {
-    let layout = host.type_at(packet.types,loan.layout);
+    requires nonzero(host.packet.paths.fields.part) requires nonzero(sink.visit) {
+    let layout = span_item(packet.types,loan.layout);
     let base = unsafe_address(loan.root);
     if (success == 0) {
         return sink.visit(sink.context,TaskResultPosition(layout,base),TaskResultAction::Consume);
@@ -2796,7 +2768,7 @@ u32 task_result_position(TaskResultPacket packet, TaskPacketLoan loan, u32 succe
         status = visit_task_result(part.value,task_payload_at(base,u64(part.offset)),remember,types,sink);
         index += 1u64;
     }
-    free(parts.parts);
+    free_bytes(parts.parts);
     return status;
 }
 
@@ -2804,7 +2776,7 @@ u32 task_result_positions(TaskResultPacket packet, u32 success, bool remember,
     TaskResultLayout host, TaskResultSink sink) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(host.type_at) requires nonzero(sink.visit) {
+    requires nonzero(host.packet.cell) requires nonzero(sink.visit) {
     TaskPacketInput input = TaskPacketInput(packet.layout,packet.input,packet.position_prefix,0u64,TaskPacketKind::Position);
     while (true) {
         let loan = next_task_packet_loan(input,host.packet);
@@ -2854,7 +2826,7 @@ u32 task_result_dataset(TaskResultPacket packet, TaskPacketLoan loan, u32 succes
         let first = loan.pointer == 0 ? storage.writable_base(sink.context,loan.root) : unsafe_address(loan.root);
         status = task_result_rows(first,loan,layout,parts,sink);
     }
-    free(parts.parts);
+    free_bytes(parts.parts);
     return status;
 }
 
@@ -2879,7 +2851,7 @@ extern "C" u32 capture_task_results(TaskResultPacket packet, address result, u32
     address nested, usize nested_count, TaskResultLayout host, TaskResultSink sink, TaskResultStorage storage) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(host.type_at) requires nonzero(host.argument)
+    requires nonzero(host.packet.cell) requires nonzero(host.argument)
     requires nonzero(sink.visit) requires nonzero(storage.check) requires nonzero(storage.writable_base) {
     if (success != 0) {
         let position = TaskResultPosition(result,packet.flags.bytes);
@@ -2902,7 +2874,7 @@ void reserve_task_result_positions(inout TaskResultPositions positions, usize ad
     let required = positions.count+additional;
     if (required <= positions.capacity) { return; }
     positions.capacity = max(required,max(4u64,positions.capacity*2u64));
-    positions.rows = resize_task_storage(positions.rows,positions.capacity*size_of<TaskResultPosition>());
+    positions.rows = realloc_bytes(positions.rows,positions.capacity*size_of<TaskResultPosition>());
 }
 
 extern "C" u32 append_task_result_position(address destination, TaskResultPosition position, TaskResultAction action) on cpu {
@@ -2918,7 +2890,7 @@ extern "C" u32 append_task_result_position(address destination, TaskResultPositi
 extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout host, address positions) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(host.type_at) {
+    requires nonzero(host.packet.cell) {
     let sink = TaskResultSink(positions,c_function(append_task_result_position));
     return task_result_positions(packet,1,true,host,sink);
 }
@@ -2928,21 +2900,21 @@ extern "C" void merge_task_result_positions(address parent, address nested) on c
     if (incoming.count == 0u64) { return; }
     TaskResultPositions retained = unsafe_position<TaskResultPositions>(parent);
     if (retained.count == 0u64) {
-        free(retained.rows);
+        free_bytes(retained.rows);
         retained = incoming;
     } else {
         reserve_task_result_positions(retained,incoming.count);
         let begin = task_payload_at(retained.rows,retained.count*size_of<TaskResultPosition>());
-        memcpy(begin,incoming.rows,incoming.count*size_of<TaskResultPosition>());
+        copy_bytes(begin,incoming.rows,incoming.count*size_of<TaskResultPosition>());
         retained.count += incoming.count;
-        free(incoming.rows);
+        free_bytes(incoming.rows);
     }
     unsafe_position<TaskResultPositions>(parent) = retained;
     unsafe_position<TaskResultPositions>(nested) = TaskResultPositions(address(),0u64,0u64);
 }
 
 extern "C" void release_task_result_positions(address positions) on cpu {
-    free(unsafe_position<TaskResultPositions>(positions).rows);
+    free_bytes(unsafe_position<TaskResultPositions>(positions).rows);
 }
 
 extern "C" u32 matches_task_completion(address layout, address output, address completion, PathHost host) on cpu
@@ -2998,13 +2970,13 @@ u32 visit_task_input_references(TaskResultPacket packet, TaskResultLayout host,
     TaskInputValues values, bool retiring) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
-    requires nonzero(host.type_at) requires nonzero(values.visit) {
+    requires nonzero(values.visit) {
     TaskPacketInput input = TaskPacketInput(packet.layout,packet.input,packet.position_prefix,0u64,TaskPacketKind::Position);
     while (true) {
         let loan = next_task_packet_loan(input,host.packet);
         if (loan.status == TaskPacketStatus::End) { return 1; }
         if (loan.status == TaskPacketStatus::Invalid) { return 2; }
-        let layout = host.type_at(packet.types,loan.layout);
+        let layout = span_item(packet.types,loan.layout);
         let collect = retiring ? contains(layout,Property::Dataset,host.packet.paths.fields.types) != 0
             : loan.access == TaskPacketAccess::InOut;
         if (collect) {
@@ -3019,7 +2991,7 @@ extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, TaskR
     TaskInputValues values, TaskInputStorage storage) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
-    requires nonzero(host.type_at) requires nonzero(host.argument)
+    requires nonzero(host.argument)
     requires nonzero(values.visit) requires nonzero(storage.lend)
     requires nonzero(storage.row_base) requires nonzero(storage.install) {
     let status = bind_task_dataset_inputs(packet,host,values,storage);
@@ -3042,7 +3014,7 @@ extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, TaskR
 extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host, TaskInputValues values) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
-    requires nonzero(host.type_at) requires nonzero(values.visit) {
+    requires nonzero(values.visit) {
     return visit_task_input_references(packet,host,values,true);
 }
 
@@ -3060,7 +3032,7 @@ extern "C" void consume_task_result_positions(address positions, TaskInputValues
 u32 select_task_member(inout TaskSelection state, usize slot, u32 writable) on cpu {
     if (slot >= state.capacity) {
         let capacity = max(slot+1u64,max(64u64,state.capacity*2u64));
-        state.members = resize_task_storage(state.members,capacity);
+        state.members = realloc_bytes(state.members,capacity);
         usize index = state.capacity;
         while (index < capacity) {
             unsafe_position<u8>(task_payload_at(state.members,index)) = u8(0);
@@ -3116,7 +3088,7 @@ extern "C" void install_task_borrows(address selection, TaskBorrowHost host) on 
 void remember_task_word(inout TaskSelection state, address root, usize parent, usize byte, usize slot) on cpu {
     if (state.words_count == state.words_capacity) {
         state.words_capacity = max(8u64,state.words_capacity*2u64);
-        state.words = resize_task_storage(state.words,state.words_capacity*size_of<TaskWord>());
+        state.words = realloc_bytes(state.words,state.words_capacity*size_of<TaskWord>());
     }
     let position = task_payload_at(state.words,state.words_count*size_of<TaskWord>());
     let location = parent == ~0u64 ? address_bits(root) : byte;
@@ -3126,8 +3098,8 @@ void remember_task_word(inout TaskSelection state, address root, usize parent, u
 
 extern "C" void release_task_selection(address selection) on cpu {
     let state = unsafe_position<TaskSelection>(selection);
-    free(state.words);
-    free(state.members);
+    free_bytes(state.words);
+    free_bytes(state.members);
 }
 
 extern "C" void execute_task_outcome(address outcome,TaskOutcomeExecution host) on cpu
@@ -3169,7 +3141,7 @@ extern "C" TaskSlotPlan plan_task_slots(address selection, usize existing, addre
     let state = unsafe_position<TaskSelection>(selection);
     let count = state.selected;
     if (count == 0u64) { return TaskSlotPlan(address(),0u64,0u64,0u64); }
-    let rows = resize_task_storage(address(),count*size_of<TaskSlotMove>());
+    let rows = realloc_bytes(address(),count*size_of<TaskSlotMove>());
     usize first = 0u64;
     usize target = 0u64;
     usize index = 0u64;
@@ -3205,7 +3177,7 @@ extern "C" TaskRelationTarget task_slot_destination(address plan, usize source) 
 }
 
 extern "C" void release_task_slot_plan(address plan) on cpu {
-    free(unsafe_position<TaskSlotPlan>(plan).rows);
+    free_bytes(unsafe_position<TaskSlotPlan>(plan).rows);
 }
 
 void write_task_bits(address location, u64 value, u32 width) on cpu {
@@ -3220,7 +3192,7 @@ void rewrite_task_words(TaskSelection state, TaskSlotPlan plan, TaskMoveHost hos
     while (index < state.words_count) {
         let word = unsafe_position<TaskWord>(task_payload_at(state.words,index*size_of<TaskWord>()));
         let target = find_task_destination(plan,word.slot);
-        if (target.present == 0) { abort(); }
+        if (target.present == 0) { abort_memory(); }
         let location = word.parent == ~0u64 ? unsafe_address(word.byte)
             : host.location(host.context,word.parent,word.byte);
         write_task_bits(location,target.binding,4);
@@ -3228,20 +3200,16 @@ void rewrite_task_words(TaskSelection state, TaskSlotPlan plan, TaskMoveHost hos
     }
 }
 
-extern "C" address memset(address output, i32 value, usize bytes) on cpu from "ucrtbase.dll";
-extern "C" address memcpy(address output, address source, usize bytes) on cpu from "ucrtbase.dll";
-
 u32 initialize_task_completions(address layout, address output,
-    TaskCompletionWords words, TaskCompletionLayout host) on cpu
-    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
-    requires nonzero(host.shape) {
-    let count = host.paths.fields.types.inspect(layout).fields;
+    TaskCompletionWords words, PathHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) {
+    let count = host.fields.types.inspect(layout).fields;
     usize index = 0u64;
     while (index < count) {
-        let completion = host.paths.entry(layout,Child::Field,index).part;
-        let ready = host.paths.entry(completion.value,Child::Field,0u64).part;
+        let completion = host.entry(layout,Child::Field,index).part;
+        let ready = host.entry(completion.value,Child::Field,0u64).part;
         let base = task_payload_at(output,u64(completion.offset));
-        write_task_bits(task_payload_at(base,u64(words.extent)),u64(host.shape(ready.value).size),4);
+        write_task_bits(task_payload_at(base,u64(words.extent)),u64(host.fields.types.inspect(ready.value).size),4);
         write_task_bits(task_payload_at(base,u64(words.payload)),u64(ready.offset),4);
         index += 1u64;
     }
@@ -3249,22 +3217,23 @@ u32 initialize_task_completions(address layout, address output,
 }
 
 extern "C" void clear_task_storage(address output, usize bytes) on cpu {
-    memset(output,i32(0),bytes);
+    zero_bytes(output,bytes);
 }
 
 extern "C" TaskBuffers create_task_buffers(address input_layout, address output_layout, address source,
-    PackedValueLayout fields, TaskCompletionWords words, TaskCompletionLayout host) on cpu
-    requires nonzero(fields.field) requires nonzero(host.paths.fields.types.inspect)
-    requires nonzero(host.paths.entry) requires nonzero(host.shape) {
-    let input_bytes = u64(host.shape(input_layout).size);
-    let output_bytes = u64(host.shape(output_layout).size);
-    let input_alignment = u64(host.paths.fields.types.inspect(input_layout).alignment);
-    let output_alignment = u64(host.paths.fields.types.inspect(output_layout).alignment);
+    PackedValueLayout fields, TaskCompletionWords words, PathHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) {
+    let input_node = host.fields.types.inspect(input_layout);
+    let output_node = host.fields.types.inspect(output_layout);
+    let input_bytes = u64(input_node.size);
+    let output_bytes = u64(output_node.size);
+    let input_alignment = u64(input_node.alignment);
+    let output_alignment = u64(output_node.alignment);
     let mask = max(input_alignment,output_alignment)-1u64;
     let output_mask = output_alignment-1u64;
     let output_offset = (input_bytes+output_mask)&~output_mask;
     let used = output_offset+output_bytes;
-    let allocation = resize_task_storage(address(),max(used,1u64)+mask);
+    let allocation = realloc_bytes(address(),max(used,1u64)+mask);
     let aligned = unsafe_address((address_bits(allocation)+mask)&~mask);
     let output = task_payload_at(aligned,output_offset);
     clear_task_storage(aligned,used);
@@ -3273,7 +3242,7 @@ extern "C" TaskBuffers create_task_buffers(address input_layout, address output_
     return TaskBuffers(allocation,aligned,input_bytes,output,output_bytes,nested);
 }
 
-extern "C" void release_task_buffers(address allocation) on cpu { free(allocation); }
+extern "C" void release_task_buffers(address allocation) on cpu { free_bytes(allocation); }
 
 extern "C" void publish_task_start(address layout, address output, u32 success, u64 value, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) {
@@ -3294,7 +3263,7 @@ extern "C" void publish_task_completion(address output, address result, usize co
     let extent = read_packed_value(task_payload_at(output,u64(words.extent)),4);
     let payload = read_packed_value(task_payload_at(output,u64(words.payload)),4);
     let bytes = min(extent,count);
-    if (bytes != 0u64) { memcpy(task_payload_at(output,payload),result,bytes); }
+    if (bytes != 0u64) { copy_bytes(task_payload_at(output,payload),result,bytes); }
     let state = error == address() ? words.success : words.failed;
     write_task_bits(task_payload_at(output,u64(words.state)),u64(state),4);
 }

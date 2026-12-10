@@ -27,14 +27,14 @@ struct DllArgument { address ty; LayoutText name; u32 size; u32 count; bool fixe
 DllArgument dataset_at(InterfaceHost host,usize index) on cpu
     requires nonzero(host.values.buffer) requires nonzero(host.layout.shape) {
     let buffer=host.values.buffer(host.source,index);
-    let size=host.layout.shape(buffer.element).layout.size;
+    let size=host.layout.shape(buffer.element).size;
     return DllArgument(buffer.element,buffer.name,size,buffer.count,buffer.count_present!=0,buffer.access>=2);
 }
 
 DllArgument uniform_at(InterfaceHost host,usize index) on cpu
     requires nonzero(host.values.uniform) requires nonzero(host.layout.shape) {
     let uniform=host.values.uniform(host.source,index);
-    let size=host.layout.shape(uniform.value).layout.size;
+    let size=host.layout.shape(uniform.value).size;
     return DllArgument(uniform.value,uniform.name,size,0,false,false);
 }
 
@@ -117,8 +117,7 @@ LayoutText type_name(LayoutText prefix,DllArgument row,bool uniform) on cpu {
 
 LayoutText append_layout(DllLayoutHost host,LayoutText prefix,DllArgument row,bool uniform) on cpu
     requires nonzero(host.c.append) requires nonzero(host.rust.append)
-    requires nonzero(host.shape) requires nonzero(host.field) requires nonzero(host.array_element)
-    requires nonzero(host.value) requires nonzero(host.component) {
+    requires nonzero(host.shape) requires nonzero(host.field) {
     let name=type_name(prefix,row,uniform);
     let invalid=dll_write_layout(row.ty,name,host);
     free(name.bytes);
@@ -247,8 +246,7 @@ void render(LayoutOutput out,LayoutText template,InterfaceInput input,InterfaceH
 
 InterfaceResult write_interface(InterfaceInput input,InterfaceHost host) on cpu
     requires nonzero(host.layout.c.append) requires nonzero(host.layout.rust.append)
-    requires nonzero(host.layout.shape) requires nonzero(host.layout.field) requires nonzero(host.layout.array_element)
-    requires nonzero(host.layout.value) requires nonzero(host.layout.component)
+    requires nonzero(host.layout.shape) requires nonzero(host.layout.field)
     requires nonzero(host.values.buffer) requires nonzero(host.values.uniform)
     requires nonzero(host.types.inspect) requires nonzero(host.types.child) {
     let empty=absent_text();
@@ -571,8 +569,7 @@ DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
 extern "C" DllProduct compile_product(InterfaceInput input,DllTarget target,DllProductHost host) on cpu
     requires nonzero(host.interface.layout.c.append) requires nonzero(host.interface.layout.rust.append)
     requires nonzero(host.interface.layout.shape) requires nonzero(host.interface.layout.field)
-    requires nonzero(host.interface.layout.array_element) requires nonzero(host.interface.layout.value)
-    requires nonzero(host.interface.layout.component) requires nonzero(host.interface.values.buffer)
+    requires nonzero(host.interface.values.buffer)
     requires nonzero(host.interface.values.uniform) requires nonzero(host.interface.types.inspect)
     requires nonzero(host.interface.types.child) requires nonzero(host.cpu) requires nonzero(host.gpu)
     requires nonzero(host.build_factory) requires nonzero(host.function_name) requires nonzero(host.export_name) {

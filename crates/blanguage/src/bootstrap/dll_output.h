@@ -48,8 +48,7 @@ struct DllProduct {
 extern "C" DllProduct compile_product(InterfaceInput input,DllTarget target,DllProductHost host) on cpu
     requires nonzero(host.interface.layout.c.append) requires nonzero(host.interface.layout.rust.append)
     requires nonzero(host.interface.layout.shape) requires nonzero(host.interface.layout.field)
-    requires nonzero(host.interface.layout.array_element) requires nonzero(host.interface.layout.value)
-    requires nonzero(host.interface.layout.component) requires nonzero(host.interface.values.buffer)
+    requires nonzero(host.interface.values.buffer)
     requires nonzero(host.interface.values.uniform) requires nonzero(host.interface.types.inspect)
     requires nonzero(host.interface.types.child) requires nonzero(host.cpu) requires nonzero(host.gpu)
     requires nonzero(host.build_factory) requires nonzero(host.function_name) requires nonzero(host.export_name);

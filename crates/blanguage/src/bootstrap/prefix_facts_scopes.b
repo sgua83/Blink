@@ -36,8 +36,7 @@ CallPrefix call_prefix_status(CallPrefixKind kind) on cpu {
 CallPrefix impl_bind_call_prefix(Text domain, Text count, Text field, address context, CallPrefixHost host) on cpu
     requires nonzero(host.layout) requires nonzero(host.component_offset)
     requires nonzero(host.materialize) requires nonzero(host.counter_type)
-    requires nonzero(host.members.inspect) requires nonzero(host.members.entry)
-    requires nonzero(host.members.swizzle_width) {
+    requires nonzero(host.members.inspect) requires nonzero(host.members.entry) {
     if (compare_name(NameBytes(domain.bytes,domain.length),NameBytes(count.bytes,count.length)) == 0) {
         return call_prefix_status(CallPrefixKind::Alias);
     }
