@@ -1,4 +1,5 @@
 module bootstrap.prefix_facts_elements;
+import blink.windows.native_rows;
 import bootstrap.proof_origins;
 import bootstrap.fact_key;
 import bootstrap.proof_range_storage;
@@ -10,10 +11,6 @@ import bootstrap.proof_facts;
 import bootstrap.names;
 import bootstrap.prefix_facts_proof;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 u8 element_path_byte(Text path,u64 at) on cpu {
     return unsafe_position<u8>(unsafe_address(address_bits(path.bytes)+at));
 }
@@ -95,18 +92,18 @@ ElementDeclaration impl_bind_element_declaration(address rows, u64 count, u64 fi
     }
     return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::End);
 }
-u64 impl_order_element_requirements(address facts,u64 count,ElementOrderHost host) on cpu
-    requires nonzero(host.before) requires nonzero(host.swap) {
+u64 impl_order_element_requirements(address facts,u64 count,
+    cfn<bool,address,address,address> before,cfn<void,address,u64,u64> swap) on cpu
+    requires nonzero(before) requires nonzero(swap) {
     if (count < 2u64) { return count; }
-    let heap = GetProcessHeap();
-    let indices = HeapAlloc(heap,0,count*size_of<u64>());
-    if (indices == address()) { abort(); }
+    let indices = alloc_bytes(count*size_of<u64>());
+    if (indices == address()) { abort_memory(); }
     u64 at = 0u64;
     while (at < count) {
         unsafe_position<u64>(unsafe_address(address_bits(indices)+at*size_of<u64>())) = at;
         at += 1u64;
     }
-    sort_rows<u64>(indices,count,facts,host.before);
+    sort_rows<u64>(indices,count,facts,before);
 
     at = 0u64;
     while (at < count) {
@@ -114,7 +111,7 @@ u64 impl_order_element_requirements(address facts,u64 count,ElementOrderHost hos
         address entry = unsafe_address(address_bits(indices)+slot*size_of<u64>());
         u64 next = unsafe_position<u64>(entry);
         while (next != at) {
-            host.swap(facts,slot,next);
+            swap(facts,slot,next);
             unsafe_position<u64>(entry) = slot;
             slot = next;
             entry = unsafe_address(address_bits(indices)+slot*size_of<u64>());
@@ -123,14 +120,14 @@ u64 impl_order_element_requirements(address facts,u64 count,ElementOrderHost hos
         unsafe_position<u64>(entry) = slot;
         at += 1u64;
     }
-    HeapFree(heap,0,indices);
+    free_bytes(indices);
 
     u64 unique = 1u64;
     u64 read = 1u64;
     while (read < count) {
         u64 prior = unique - 1u64;
-        if (host.before(address_of(prior),address_of(read),facts)) {
-            if (unique != read) { host.swap(facts,unique,read); }
+        if (before(address_of(prior),address_of(read),facts)) {
+            if (unique != read) { swap(facts,unique,read); }
             unique += 1u64;
         }
         read += 1u64;
@@ -274,15 +271,16 @@ u32 impl_prove_element_contracts(PrefixFieldTree proofs,address required,usize c
     return 1;
 }
 ApplicationElementStep impl_next_application_element_requirement(address requirements,usize count,usize start,
-    ApplicationElementInput input) on cpu
-    requires nonzero(input.source) requires nonzero(input.field) requires nonzero(input.requirement) {
+    address data,cfn<ApplicationElementSource,address,usize> source,
+    cfn<ElementContractField,address,usize> field,cfn<ElementContractFact,address,usize> requirement) on cpu
+    requires nonzero(source) requires nonzero(field) requires nonzero(requirement) {
     usize at=start;
     while(at<count){
-        let fact=input.requirement(requirements,at);
-        let source=input.source(input.data,fact.binding);
+        let fact=requirement(requirements,at);
+        let item=source(data,fact.binding);
         at+=1u64;
-        if(source.empty==0){
-            let component=element_contract_component(input.field,source.layout,source.root_offset+fact.word);
+        if(item.empty==0){
+            let component=element_contract_component(field,item.layout,item.root_offset+fact.word);
             return ApplicationElementStep(at,fact.binding,component,1);
         }
     }
@@ -306,8 +304,9 @@ void project_element_view_ranges(ElementProofView value,address scalar,address o
     range_set_project(address_of(records),value.count,c_function(proof_range_side),output,c_function(proof_range_push),
         element_numeric_projection(inspect_fact_scalar(scalar),value.nonzero));
 }
-void emit_element_range(usize binding,ElementContractField field,ElementProofView proof,ElementContractOutput output) on cpu
-    requires nonzero(output.emit) {
+void emit_element_range(usize binding,ElementContractField field,ElementProofView proof,
+    address output,cfn<void,address,ElementContractFact> emit) on cpu
+    requires nonzero(emit) {
     let scalar=inspect_fact_scalar(field.scalar);
     let known=element_numeric_bits(proof,scalar);
     ProofRangeStorage result=ProofRangeStorage(0u64,BitRange(0u64,0u64));
@@ -316,30 +315,34 @@ void emit_element_range(usize binding,ElementContractField field,ElementProofVie
     let ranges=proof_range_records(storage);
     let count=unsafe_position<ProofRangeStorage>(storage).count;
     if(visible_element_range(scalar,RangeInput(ranges,count,c_function(proof_range_record)),known)){
-        output.emit(output.context,ElementContractFact(binding,field.span.word,0,0u64,field.scalar,known,ranges,count));
+        emit(output,ElementContractFact(binding,field.span.word,0,0u64,field.scalar,known,ranges,count));
     }
     proof_range_drop(storage);
 }
 void impl_emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
-    cfn<ElementContractField,address,usize> field,ElementContractOutput output) on cpu
-    requires nonzero(field) requires nonzero(output.next)
-    requires nonzero(output.emit) {
+    cfn<ElementContractField,address,usize> field,u32 filtered,address writes,usize write_count,
+    address output,cfn<void,address,ElementContractFact> emit) on cpu
+    requires nonzero(field) requires nonzero(emit) {
     // Whole dataset fields and write intervals are in physical byte order.
     let fields=proof_record_columns(proof);
     let full=BitRange(0u64,18446744073709551615u64);
-    let filtered=output.writes!=address();
-    PrefixWrite written=PrefixWrite(0,0,0);
-    if(filtered){written=output.next(output.writes);}
+    let by_write=filtered!=0;
+    usize write_index=0u64;
     usize at=0u64;
     while(at<layout.width){
         let selected=field(layout.layout,at);
-        if(filtered){
-            while(written.present!=0 && written.end<=selected.span.word){written=output.next(output.writes);}
-            if(written.present==0){return;}
+        ElementWriteSpan written=ElementWriteSpan(0,0);
+        if(by_write){
+            while(write_index<write_count){
+                written=unsafe_position<ElementWriteSpan>(unsafe_address(address_bits(writes)+write_index*size_of<ElementWriteSpan>()));
+                if(written.last>selected.span.word){break;}
+                write_index+=1u64;
+            }
+            if(write_index>=write_count){return;}
         }
-        if(!filtered || element_write_overlaps(ElementWriteSpan(written.start,written.end),selected.span)){
+        if(!by_write || element_write_overlaps(written,selected.span)){
             let value=borrowed_element_proof(fields,at,address_of(full));
-            emit_element_range(binding,selected,value,output);
+            emit_element_range(binding,selected,value,output,emit);
             if(indices!=0 && u32(unsafe_position<u8>(selected.scalar))==u32(BuiltinScalar::U32) && value.domains!=address()){
                 FactCursor cursor=domain_tree_cursor(value.domains);
                 while(true){
@@ -347,7 +350,7 @@ void impl_emit_element_contracts(address proof,usize binding,ElementContractBuff
                     if(key==address()){break;}
                     if(unsafe_position<DomainKind>(key)==DomainKind::Data){
                         let target=unsafe_position<u64>(unsafe_address(address_bits(key)+8u64));
-                        output.emit(output.context,ElementContractFact(binding,selected.span.word,1,target,address(),
+                        emit(output,ElementContractFact(binding,selected.span.word,1,target,address(),
                             BitPattern(0u64,0u64),address(),0u64));
                     }
                 }

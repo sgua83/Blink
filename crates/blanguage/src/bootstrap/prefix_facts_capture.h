@@ -27,16 +27,12 @@ struct CapturedElementLayout {
     usize targets;
     u32 base;
 };
-struct CapturedElementHost {
-    cfn<ElementContractField,address,usize> field;
-    cfn<address,address,usize,address> observe;
-    cfn<u32,address,usize,usize,u64,u32> index_known;
-    cfn<void,address,ElementContractFact> emit;
-};
 void impl_collect_captured_elements(CapturedElementLayout layout, address model, address context,
-    address output, CapturedElementHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.observe)
-    requires nonzero(host.index_known) requires nonzero(host.emit);
+    address output, cfn<ElementContractField,address,usize> field,
+    cfn<address,address,usize,address> observe, cfn<u32,address,usize,usize,u64,u32> index_known,
+    cfn<void,address,ElementContractFact> emit) on cpu
+    requires nonzero(field) requires nonzero(observe)
+    requires nonzero(index_known) requires nonzero(emit);
 struct CapturedUniformRangeInput { u64 mask; u64 zero; u32 nonzero; };
 void impl_capture_uniform_range(CapturedUniformRangeInput input, RangeInput observed, address output,
     cfn<void,address,BitRange> append) on cpu requires nonzero(observed.get) requires nonzero(append);

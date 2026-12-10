@@ -1,13 +1,9 @@
 module bootstrap.prefix_facts_scopes;
+import blink.windows.native_rows;
 import bootstrap.ordered_tree;
 import bootstrap.names;
 import bootstrap.clause_storage;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 BoundPrefix bind_problem(BindProblem problem) on cpu {
     return BoundPrefix(PrefixRow(0u64, 0u64, 0, 0, 0, 0), problem);
 }
@@ -129,8 +125,8 @@ address relations(address scope) on cpu {
 }
 address impl_push_scope(address parent, u64 outputs, address rows, u64 count,
     cfn<PrefixRow,address,u64> read_row) on cpu requires nonzero(read_row) {
-    let scope = HeapAlloc(GetProcessHeap(), 0, size_of<PrefixScope>());
-    if (scope == address()) { abort(); }
+    let scope = alloc_bytes(size_of<PrefixScope>());
+    if (scope == address()) { abort_memory(); }
     unsafe_position<PrefixScope>(scope) = PrefixScope(parent, OrderedTree(address(),0u64,0u64,0u64), outputs);
     let tree = relations(scope);
     u64 index = 0u64;
@@ -143,7 +139,7 @@ address impl_push_scope(address parent, u64 outputs, address rows, u64 count,
 address impl_pop_scope(address scope) on cpu {
     let parent = unsafe_position<PrefixScope>(scope).parent;
     fact_tree_clear(relations(scope));
-    HeapFree(GetProcessHeap(), 0, scope);
+    free_bytes(scope);
     return parent;
 }
 void impl_release_scopes(address scope) on cpu {
@@ -249,7 +245,7 @@ bool field_prefix(CoverageSource known, CoverageSource required) on cpu {
 bool source_covers(address known, address required, address path, CoverageHost host) on cpu
     requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
     requires nonzero(host.input_order) requires nonzero(host.call_order)
-    requires nonzero(host.unconditional) requires nonzero(host.implied) {
+    requires nonzero(host.implied) {
     let left = host.source(known);
     let right = host.source(required);
     if (left.kind == CoverageKind::Excluded || right.kind == CoverageKind::Excluded) { return false; }
@@ -263,7 +259,7 @@ bool source_covers(address known, address required, address path, CoverageHost h
 address covering_sources(BorrowEdgeGroup group, address required, address path, CoverageHost host) on cpu
     requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
     requires nonzero(host.input_order) requires nonzero(host.call_order)
-    requires nonzero(host.unconditional) requires nonzero(host.implied) {
+    requires nonzero(host.implied) {
     address available = clause_impossible();
     FactCursor cursor = ordered_tree_cursor(group.tree, group.stride);
     address entry = ordered_tree_step(group.tree, group.stride, address_of(cursor), 0);
@@ -303,7 +299,7 @@ bool cover_keys(BorrowEdgeGroup known, BorrowEdgeGroup required, address path,
 bool cover_borrow(address known, u32 single, address required, address path, CoverageHost host) on cpu
     requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
     requires nonzero(host.input_order) requires nonzero(host.call_order)
-    requires nonzero(host.unconditional) requires nonzero(host.implied) {
+    requires nonzero(host.implied) {
     let right = host.borrow_edges(required);
     if (right.empty != 0) { return false; }
     let empty = BorrowEdgeGroup(address(), 0u64, 0u64);
@@ -314,8 +310,11 @@ bool cover_borrow(address known, u32 single, address required, address path, Cov
         address available;
         if (single == 0) {
             available = covering_sources(left.sources, entry, path, host);
+        } else if (source_covers(known, entry, path, host)) {
+            OrderedTree unconditional = OrderedTree(address(), 0u64, 0u64, 0u64);
+            available = clause_facts(address_of(unconditional));
         } else {
-            available = source_covers(known, entry, path, host) ? host.unconditional() : clause_impossible();
+            available = clause_impossible();
         }
         let holds = host.implied(available, edge_clause(right.sources, entry), path);
         clause_release(available);
@@ -328,19 +327,20 @@ bool cover_borrow(address known, u32 single, address required, address path, Cov
 u32 impl_covers_application(address known, address required, address path, CoverageHost host) on cpu
     requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
     requires nonzero(host.input_order) requires nonzero(host.call_order)
-    requires nonzero(host.unconditional) requires nonzero(host.implied) {
+    requires nonzero(host.implied) {
     return u32(cover_borrow(known, 0, required, path, host));
 }
 u32 impl_proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
-    PrefixRow required, u32 domain_bytes, address writes, cfn<PrefixWrite,address> next_write) on cpu
-    requires nonzero(read_row) requires nonzero(next_write) {
+    PrefixRow required, u32 domain_bytes, address writes, usize write_count) on cpu
+    requires nonzero(read_row) {
     let available = scope == address() ? covers_input(rows, count, read_row, required, domain_bytes)
         : impl_holds(scope, required, domain_bytes);
     if (available == 0) { return 0; }
-    PrefixWrite write = next_write(writes);
-    while (write.present != 0) {
-        if (!counter_disjoint(required, CountWrite(required.counter, write.start, write.end))) { return 0; }
-        write = next_write(writes);
+    usize at = 0u64;
+    while (at < write_count) {
+        let write = unsafe_position<ElementWriteSpan>(unsafe_address(address_bits(writes) + at * size_of<ElementWriteSpan>()));
+        if (!counter_disjoint(required, CountWrite(required.counter, write.first, write.last))) { return 0; }
+        at += 1u64;
     }
     return 1;
 }
@@ -426,25 +426,16 @@ void impl_common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape left,
     common_prefix_edges(output.calls, left.calls, right.calls, calls, possible);
 }
 struct CapturedCounter { usize binding; address fact; u32 word; };
-struct CapturedCounters { address entries; usize count; usize capacity; };
 address captured_counter_at(address counters, usize index) on cpu {
     return unsafe_address(address_bits(counters) + index * size_of<CapturedCounter>());
 }
-void add_captured_counter(inout CapturedCounters counters, CapturedCounter counter) on cpu {
-    if (counters.count == counters.capacity) {
-        let capacity = counters.capacity == 0u64 ? 8u64 : counters.capacity * 2u64;
-        let bytes = capacity * size_of<CapturedCounter>();
-        let entries = counters.entries == address() ? HeapAlloc(GetProcessHeap(), 0, bytes)
-            : HeapReAlloc(GetProcessHeap(), 0, counters.entries, bytes);
-        if (entries == address()) { abort(); }
-        counters.entries = entries;
-        counters.capacity = capacity;
-    }
-    unsafe_position<CapturedCounter>(captured_counter_at(counters.entries, counters.count)) = counter;
+void add_captured_counter(inout Rows counters, CapturedCounter counter) on cpu {
+    if (!reserve_one(counters, size_of<CapturedCounter>())) { abort_memory(); }
+    unsafe_position<CapturedCounter>(captured_counter_at(counters.data, counters.count)) = counter;
     counters.count += 1u64;
 }
 void capture_counter_fields(usize binding, address ty, PrefixFieldTree facts, u32 base, u32 start,
-    inout CapturedCounters counters, CapturedHost host) on cpu
+    inout Rows counters, CapturedHost host) on cpu
     requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.counter_type)
     {
     let shape = host.type_layout(ty);
@@ -470,11 +461,11 @@ void finish_captured_counter(address entries, usize index, inout usize active) o
     unsafe_position<CapturedCounter>(current) = unsafe_position<CapturedCounter>(last);
     unsafe_position<CapturedCounter>(last) = finished;
 }
-void impl_collect_captured_prefixes(address context, usize count, CapturedHost host) on cpu
-    requires nonzero(host.capture) requires nonzero(host.type_layout) requires nonzero(host.field)
-    requires nonzero(host.counter_type)
-    requires nonzero(host.project) requires nonzero(host.emit) {
-    CapturedCounters counters = CapturedCounters(address(), 0u64, 0u64);
+void impl_collect_captured_prefixes(address context, usize count, address output,
+    cfn<void,address,PrefixRow> emit, CapturedHost host) on cpu
+    requires nonzero(emit) requires nonzero(host.capture) requires nonzero(host.type_layout)
+    requires nonzero(host.field) requires nonzero(host.counter_type) requires nonzero(host.project) {
+    Rows counters = empty_rows();
     usize binding = 0u64;
     while (binding < count) {
         let parameter = host.capture(context, binding);
@@ -490,9 +481,9 @@ void impl_collect_captured_prefixes(address context, usize count, CapturedHost h
         usize active = counters.count;
         usize index = 0u64;
         while (index < active) {
-            let item = unsafe_position<CapturedCounter>(captured_counter_at(counters.entries, index));
+            let item = unsafe_position<CapturedCounter>(captured_counter_at(counters.data, index));
             if (item.binding == domain) {
-                finish_captured_counter(counters.entries, index, active);
+                finish_captured_counter(counters.data, index, active);
             } else {
                 index += 1u64;
             }
@@ -500,20 +491,20 @@ void impl_collect_captured_prefixes(address context, usize count, CapturedHost h
         if (active != 0u64) {
             let layout = host.capture(context, domain);
             let region = CapturedRegion(domain, layout.ty, 0, 0);
-            host.project(context, address(), 0u64, CapturedVisit(region, counters.entries, active, address_of(rows)));
+            host.project(context, address(), 0u64, CapturedVisit(region, counters.data, active, address_of(rows)));
         }
         domain += 1u64;
     }
-    HeapFree(GetProcessHeap(), 0, counters.entries);
-    emit_relation_rows(address_of(rows), context, host.emit);
+    free_bytes(counters.data);
+    emit_relation_rows(address_of(rows), output, emit);
     fact_tree_clear(address_of(rows));
 }
 void impl_collect_captured_region(address context, address resource, address path, CapturedVisit visit,
     CapturedHost host, CoverageHost coverage) on cpu
-    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.project) requires nonzero(host.emit)
+    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.project)
     requires nonzero(coverage.borrow_edges) requires nonzero(coverage.source) requires nonzero(coverage.same_source)
     requires nonzero(coverage.input_order) requires nonzero(coverage.call_order)
-    requires nonzero(coverage.unconditional) requires nonzero(coverage.implied) {
+    requires nonzero(coverage.implied) {
     let region = visit.region;
     let shape = host.type_layout(region.ty);
     usize active = visit.count;
@@ -544,12 +535,13 @@ address publication_next(address links, usize row) on cpu {
     return unsafe_address(address_bits(links) + (row - 1u64) * size_of<usize>());
 }
 void impl_group_prefix_publications(address rows, usize count, usize bindings,
-    cfn<PrefixRow,address,u64> read_row, address context, PrefixPublicationHost host) on cpu
-    requires nonzero(read_row) requires nonzero(host.begin) requires nonzero(host.emit) {
+    cfn<PrefixRow,address,u64> read_row, address context,
+    cfn<PrefixPublicationBatch,address,u64> begin, cfn<void,address,u64,u32> emit) on cpu
+    requires nonzero(read_row) requires nonzero(begin) requires nonzero(emit) {
     if (count == 0u64) { return; }
     let head_bytes = bindings * size_of<PrefixPublicationHead>();
-    let heads = HeapAlloc(GetProcessHeap(), 8, head_bytes + count * size_of<usize>());
-    if (heads == address()) { abort(); }
+    let heads = alloc_zeroed(head_bytes + count * size_of<usize>());
+    if (heads == address()) { abort_memory(); }
     let links = unsafe_address(address_bits(heads) + head_bytes);
 
     usize index = 0u64;
@@ -572,18 +564,18 @@ void impl_group_prefix_publications(address rows, usize count, usize bindings,
         let row = read_row(rows, index);
         let head = publication_head(heads, row.counter);
         if (unsafe_position<PrefixPublicationHead>(head).first == index + 1u64) {
-            let batch = host.begin(context, row.counter);
-            host.emit(batch.output, row.domain, batch.base + row.word);
+            let batch = begin(context, row.counter);
+            emit(batch.output, row.domain, batch.base + row.word);
             usize next = unsafe_position<usize>(publication_next(links, index + 1u64));
             while (next != 0u64) {
                 let related = read_row(rows, next - 1u64);
-                host.emit(batch.output, related.domain, batch.base + related.word);
+                emit(batch.output, related.domain, batch.base + related.word);
                 next = unsafe_position<usize>(publication_next(links, next));
             }
         }
         index += 1u64;
     }
-    HeapFree(GetProcessHeap(), 0, heads);
+    free_bytes(heads);
 }
 PrefixDeclarationProblem impl_select_prefix_declarations(address rows, u64 count, PrefixDeclarationMode mode,
     address binding, address layouts, address scope, address relations, address bound, PrefixDeclarationHost host) on cpu

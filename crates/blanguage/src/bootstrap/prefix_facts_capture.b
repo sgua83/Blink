@@ -1,4 +1,5 @@
 module bootstrap.prefix_facts_capture;
+import blink.windows.native_rows;
 import bootstrap.fact_key;
 import bootstrap.scalar_values;
 import bootstrap.proof_range_storage;
@@ -10,10 +11,6 @@ import bootstrap.proof_facts;
 import bootstrap.clause_storage;
 import bootstrap.prefix_facts_proof;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
 struct ElementObservedBits { BitPattern known; u32 visible; };
 ElementObservedBits observed_element_range(address scalar,RangeInput ranges,address domains) on cpu
     requires nonzero(ranges.get) {
@@ -31,9 +28,8 @@ address captured_length_row(address rows, usize index) on cpu {
 void impl_collect_captured_lengths(address context, usize count, CapturedLengthHost host) on cpu
     requires nonzero(host.same) requires nonzero(host.emit) {
     if (count < 2u64) { return; }
-    let heap = GetProcessHeap();
-    let rows = HeapAlloc(heap, 0, count * size_of<CapturedLengthRow>());
-    if (rows == address()) { abort(); }
+    let rows = alloc_bytes(count * size_of<CapturedLengthRow>());
+    if (rows == address()) { abort_memory(); }
     usize first = count;
     usize last = count;
     usize binding = 0u64;
@@ -64,7 +60,7 @@ void impl_collect_captured_lengths(address context, usize count, CapturedLengthH
         }
         group = row.next_group;
     }
-    HeapFree(heap, 0, rows);
+    free_bytes(rows);
 }
 u32 impl_capture_elements_from(CallAccess access) on cpu {
     return (access == CallAccess::Read || access == CallAccess::InOut) ? 1 : 0;
@@ -82,26 +78,28 @@ usize captured_element_component(read CapturedElementLayout layout, ElementContr
     }
 }
 void impl_collect_captured_elements(CapturedElementLayout layout, address model, address context,
-    address output, CapturedElementHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.observe)
-    requires nonzero(host.index_known) requires nonzero(host.emit) {
-    usize field = 0u64;
-    while (field < layout.width) {
-        let projected = host.field(layout.projected, field);
+    address output, cfn<ElementContractField,address,usize> field,
+    cfn<address,address,usize,address> observe, cfn<u32,address,usize,usize,u64,u32> index_known,
+    cfn<void,address,ElementContractFact> emit) on cpu
+    requires nonzero(field) requires nonzero(observe)
+    requires nonzero(index_known) requires nonzero(emit) {
+    usize index = 0u64;
+    while (index < layout.width) {
+        let projected = field(layout.projected, index);
         let scalar = u32(unsafe_position<u8>(projected.scalar));
         if (scalar != u32(BuiltinScalar::Bool)) {
-            let component = captured_element_component(layout, projected, scalar, host.field);
+            let component = captured_element_component(layout, projected, scalar, field);
             ProofRangeStorage observed = ProofRangeStorage(0u64, BitRange(0u64, 0u64));
             let storage = unsafe_address(address_bits(address_of(observed)));
-            let domains = host.observe(model, component, storage);
+            let domains = observe(model, component, storage);
             let records = proof_range_records(storage);
             let count = unsafe_position<ProofRangeStorage>(storage).count;
             if (scalar == u32(BuiltinScalar::U32)) {
                 let upper = count == 0u64 ? 0u64 : proof_range_record(records, count - 1u64).upper;
                 usize target = 0u64;
                 while (target < layout.targets) {
-                    if (host.index_known(context, component, target, upper, u32(count != 0u64)) != 0) {
-                        host.emit(output, ElementContractFact(layout.binding, projected.span.word, 1,
+                    if (index_known(context, component, target, upper, u32(count != 0u64)) != 0) {
+                        emit(output, ElementContractFact(layout.binding, projected.span.word, 1,
                             target, address(), BitPattern(0u64, 0u64), address(), 0u64));
                     }
                     target += 1u64;
@@ -110,12 +108,12 @@ void impl_collect_captured_elements(CapturedElementLayout layout, address model,
             let range = observed_element_range(projected.scalar,
                 RangeInput(records, count, c_function(proof_range_record)), domains);
             if (range.visible != 0) {
-                host.emit(output, ElementContractFact(layout.binding, projected.span.word, 0,
+                emit(output, ElementContractFact(layout.binding, projected.span.word, 0,
                     0u64, projected.scalar, range.known, records, count));
             }
             proof_range_drop(storage);
         }
-        field += 1u64;
+        index += 1u64;
     }
 }
 void impl_capture_uniform_range(CapturedUniformRangeInput input, RangeInput observed, address output,
@@ -212,7 +210,6 @@ u32 impl_scoped_index(ScopedIndexInput input, address environment, address conte
     clause_release(known);
     return u32(overlaps == 0);
 }
-extern "C" void RtlMoveMemory(address output, address input, usize bytes) on cpu from "KERNEL32.dll";
 bool resource_length_key(address key, address target) on cpu {
     let requested = unsafe_position<DomainKind>(target);
     DomainKind length;
@@ -233,7 +230,7 @@ bool resource_length_key(address key, address target) on cpu {
     }
     unsafe_position<DomainKind>(key) = length;
     if (bytes != 0u64) {
-        RtlMoveMemory(unsafe_address(address_bits(key) + 8u64),
+        copy_bytes(unsafe_address(address_bits(key) + 8u64),
             unsafe_address(address_bits(target) + 8u64), bytes);
     }
     return true;
