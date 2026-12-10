@@ -1,326 +1,326 @@
-s	s	value_format	codec/value_format.b	value_wire	
-s	l	coff_read	blink/windows/coff.b		
-s	s	layout	codec/layout.b		
-s	s	builtin_type	codec/builtin_type.b		
-s	s	value_wire	codec/value_wire.b		
-s	s	resource_plan	codec/resource_plan.b	value_wire	
-s	s	resource_image	codec/resource_image.b	value_wire	
-s	s	library_call	codec/library_call.b	native_rows;native_error	
-s	s	number_text	codec/number_text.b		
-s	s	ir_inspection	codec/ir_inspection.b	shared_ir_dataflow	
-s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error	
-s	s	shared_ir_dataflow	codec/ir_dataflow.b		
-s	s	condition_tree	codec/condition_tree.b		
-s	s	scalar_ranges	codec/scalar_ranges.b		
-s	s	scan_roles	spirv/scan_roles.b		
-s	l	native_rows	blink/windows/native_rows.b		
-s	l	owned_words	blink/windows/owned_words.b	native_rows	
-s	l	cpu_image	blink/windows/cpu_image.b	native_rows	
-s	l	gpu_dependencies	blink/windows/gpu_dependencies.b	native_rows;vulkan_fence	
-s	l	cpu_sort	blink/windows/cpu_sort.b	cpu_work	
-s	l	cpu_work	blink/windows/work.b	cpu_time	
-s	l	native_error	blink/windows/native_error.b		
-s	l	cpu_time	blink/windows/time.b		
-s	l	vulkan_query	blink/windows/vulkan_query.b		
-s	l	vulkan_fence	blink/windows/vulkan_fence.b		
-s	l	vulkan_commands	blink/windows/vulkan_commands.b		
-s	l	vulkan_buffers	blink/windows/vulkan_buffers.b	native_rows	
-s	l	vulkan_descriptors	blink/windows/vulkan_descriptors.b	native_rows	
-s	l	vulkan_pipelines	blink/windows/vulkan_pipelines.b	native_rows	
-s	l	vulkan_images	blink/windows/vulkan_images.b	vulkan_buffers	
-s	l	vulkan_ray	blink/windows/vulkan_ray.b		
-s	l	vulkan_present	blink/windows/vulkan_present.b		
-s	l	vulkan_instances	blink/windows/vulkan_instances.b	vulkan_device_admission	
-s	l	vulkan_device_admission	blink/windows/vulkan_device_admission.b		
-s	l	vulkan_logical_devices	blink/windows/vulkan_logical_devices.b	vulkan_device_admission;native_rows	
-s	l	vulkan_device_start	blink/windows/vulkan_device_start.b	vulkan_device_admission;vulkan_logical_devices	
-s	l	path_core	blink/windows/path_core.b		
-s	l	text_core	blink/text_core.b		
-s	s	asset_file	codec/asset_file.b	path_core	
-s	s	asset_format	codec/asset_format.b	asset_file;shared_type_layout;owned_words;native_error	
-s	l	cpu_collective	blink/windows/cpu_collective.b	builtin_type	
-s	l	unicode_scalar	blink/unicode_scalar.b		
-s	s	names	bootstrap/names.b	native_rows	sort_rows<u64>;sort_rows<u32>;sort_rows<array<u64,3>>;sort_rows<array<u64,4>>;sort_rows<array<u64,5>>;sort_rows<address>;sort_rows<array<u32,7>>;sort_rows<array<f64,6>>
-s	s	ordered_tree	bootstrap/ordered_tree.b	native_rows	
-s	s	host_file	bootstrap/host_file.b	path_core	
-s	s	host_sdk	bootstrap/host_sdk.b	host_file;path_core	
-s	s	plugin_json	bootstrap/plugin_json.b	unicode_scalar	equal_ascii<2>;equal_ascii<3>;equal_ascii<4>;equal_ascii<5>;equal_ascii<6>;equal_ascii<7>;equal_ascii<8>;equal_ascii<9>;equal_ascii<11>;equal_ascii<12>;equal_ascii<14>;equal_ascii<18>;equal_ascii<23>;equal_ascii<25>
-s	s	plugin_package	bootstrap/plugin_package.b	plugin_json;path_core	select_artifact<12,11>;select_artifact<14,11>;select_artifact<18,11>;next_artifact<14,11>;next_artifact<9,6>
-s	s	plugin_paths	bootstrap/plugin_paths.b	plugin_json;plugin_package;path_core;host_file	join_ascii<1>;join_ascii<32>;join_ascii<42>
-s	s	plugin_dependencies	bootstrap/plugin_dependencies.b	plugin_json;plugin_package;plugin_paths;path_core	
-s	s	plugin_inputs	bootstrap/plugin_inputs.b	host_file;ordered_tree;plugin_json;plugin_package;plugin_paths;plugin_dependencies;path_core	
-s	s	gpu_plugin	bootstrap/gpu_plugin.b	host_file;plugin_dependencies;plugin_json;plugin_package;plugin_paths	
-s	s	artifact_buffer	bootstrap/artifact_buffer.b		
-s	s	module_code_store	codec/module_code_store.b	native_rows;value_wire;unicode_scalar	
-s	s	native_code_store	codec/native_code_store.b	native_rows;value_wire;unicode_scalar	
-l	l	process_core	blink/windows/process_core.b	unicode_scalar	
-l	s	compiled_task_inputs	bootstrap/compiled_task_inputs.b	native_rows;names;ordered_tree	
-l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree;native_rows	
-l	s	archive	bootstrap/archive.b		
-l	s	coff_format	bootstrap/coff_format.b	bindings	
-l	s	coff	bootstrap/coff.b	bindings;coff_format	
-l	s	coff_write	bootstrap/coff_write.b	bindings;coff;coff_format;host_file	
-l	s	metadata	bootstrap/metadata.b	host_file;names	
-l	s	bindings	bootstrap/bindings.b	names	
-l	s	metadata_read	bootstrap/metadata_read.b	coff_read	
-l	s	object_read	bootstrap/object_read.b	bindings;coff_read;metadata_read;names;build_digest;text_core;archive;coff;coff_format;coff_write	
-l	s	combine	bootstrap/combine.b	native_select;coff_write;coff_format;coff;bindings;host_file	
-l	s	pe	bootstrap/pe.b	coff_read;combine	
-l	s	native_import	bootstrap/native_import.b	archive;bindings;names;coff;coff_format;coff_write;host_file;object_read;unicode_scalar;path_core	
-l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;coff_format;coff_write	
-l	s	artifact_encoding	bootstrap/artifact_encoding.b	artifact_buffer;bindings;text_core	
-l	s	native_select	bootstrap/native_select.b	build_digest	
-l	s	entry_contracts	bootstrap/entry_contracts.b	bindings;native_select;ordered_tree;value_wire	
-l	s	runtime_report	bootstrap/runtime_report.b		
-l	s	msvc_link	bootstrap/msvc_link.b	artifact_encoding;bindings;export_output;host_file;host_sdk;metadata;names;native_select;native_resources;path_core	
-l	s	export_output	bootstrap/export_output.b	host_file;path_core	
-l	s	command_arguments	bootstrap/command_arguments.b	process_core	is_token<2>;is_token<3>;is_token<4>;is_token<5>;is_token<6>;is_token<7>;is_token<8>;is_token<9>;is_token<10>;is_token<14>;is_token<16>;is_token<21>
-l	s	build_digest	bootstrap/build_digest.b	text_core	
-l	s	stack_report	bootstrap/stack_report.b	names;bindings;combine	
-l	s	scalar_values	bootstrap/scalar_values.b	builtin_type	
-l	s	proof_range_storage	bootstrap/proof_range_storage.b	native_rows;scalar_ranges	
-l	s	proof_columns	bootstrap/proof_columns.b	native_rows;proof_facts;ordered_tree	
-l	s	proof_ranges	bootstrap/proof_ranges.b	scalar_ranges;proof_columns;proof_range_storage	
-l	s	float_ranges	bootstrap/float_ranges.b	scalar_values;scalar_ranges;builtin_type;fact_key	
-l	s	native_model	bootstrap/native_model.b	contract_codec;element_proofs	
-l	s	fact_key	bootstrap/fact_key.b	native_rows;builtin_type;scalar_values	order_fact<0>;order_fact<1>
-l	s	proof_facts	bootstrap/proof_facts.b	native_rows;ordered_tree;fact_key	
-l	s	proof_origins	bootstrap/proof_origins.b	fact_key;ordered_tree	
-l	s	output_bindings	bootstrap/output_bindings.b	native_rows;fact_key;proof_facts;proof_origins;ordered_tree	
-l	s	condition_index	bootstrap/condition_index.b	native_rows;proof_facts;clause_storage;fact_key;ordered_tree	
-l	s	clause_storage	bootstrap/clause_storage.b	native_rows;proof_facts;fact_key;numeric_bounds;output_bindings;ordered_tree	
-l	s	contract_codec	bootstrap/contract_codec.b	proof_origins;value_wire;fact_key;proof_facts;ordered_tree;proof_range_storage;clause_storage;condition_evaluation	
-l	s	contract_borrow_codec	bootstrap/contract_borrow_codec.b	value_wire;ordered_tree;proof_facts	
-l	s	contract_value_codec	bootstrap/contract_value_codec.b	value_wire;contract_codec	
-l	s	contract_ordinary_codec	bootstrap/contract_ordinary_codec.b	builtin_type;value_wire;value_format;contract_codec;ordered_tree;proof_facts;proof_columns;proof_origins;proof_ranges;clause_storage;condition_evaluation	
-l	s	condition_codec	bootstrap/condition_codec.b	value_wire;contract_codec;condition_index;clause_storage;proof_facts;ordered_tree	
-l	s	condition_order	bootstrap/condition_order.b	condition_index;condition_evaluation;contract_codec;clause_storage;fact_key;proof_facts;ordered_tree	
-l	s	canonical_terms	bootstrap/canonical_terms.b	native_rows;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
-l	s	numeric_bounds	bootstrap/numeric_bounds.b	fact_key;proof_facts;output_bindings;ordered_tree;scalar_values;float_ranges	
-l	s	condition_evaluation	bootstrap/condition_evaluation.b	clause_storage;proof_facts;fact_key;ordered_tree	
-l	s	condition_contract	bootstrap/condition_contract.b	builtin_type;ordered_tree;proof_facts;clause_storage;fact_key;scalar_values;condition_index;contract_apply;contract_codec;condition_evaluation	
-l	s	borrow_storage	bootstrap/borrow_storage.b	native_rows;ordered_tree;clause_storage	
-l	s	contract_apply	bootstrap/contract_apply.b	native_rows;condition_index	
-l	s	condition_slot_fields	bootstrap/condition_slot_fields.b	ordered_tree;clause_storage	
-l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_slot_fields;condition_index;output_bindings;proof_origins;scalar_values	
-l	s	element_proofs	bootstrap/element_proofs.b	native_rows;ordered_tree;value_wire;proof_columns;proof_origins;proof_ranges;clause_storage;proof_range_storage;proof_facts;contract_codec;condition_codec;scalar_ranges	
-l	s	object_store	bootstrap/object_store.b	native_rows;bindings;coff_format;metadata;native_resources	
-l	s	object_encode	bootstrap/object_encode.b	native_rows;bindings;coff_format;coff;coff_write;metadata;host_file;object_store	
-l	s	object_restore	bootstrap/object_restore.b	native_rows;bindings;coff_read;metadata_read;object_read;object_store	
-l	s	object_link	bootstrap/object_link.b	native_rows;bindings;coff;native_select;native_resources;combine;stack_report;object_store	
-l	s	module_code_link	bootstrap/module_code_link.b	combine;module_code_store	
-c	s	lexer	bootstrap/lexer.b		
-c	s	ast_storage	bootstrap/ast_storage.b		
-c	s	parser	bootstrap/parser.b	unicode_scalar;lexer;ast_storage	
-c	s	source_parse	bootstrap/source_parse.b	parser;lexer;ast_storage	
-c	s	signatures	bootstrap/signatures.b	native_rows	
-c	s	type_families	bootstrap/type_families.b	active_types	
-c	s	type_layout	bootstrap/type_layout.b	native_rows	
-c	s	integer_ranges	bootstrap/integer_ranges.b	scalar_values;scalar_ranges;known_bits	
-c	s	known_bits	bootstrap/known_bits.b	scalar_values;scalar_ranges;builtin_type;fact_key;proof_facts	
-c	s	float_proofs	bootstrap/float_proofs.b	scalar_values;scalar_ranges;builtin_type;float_ranges;scalar_fold;fact_key;proof_facts;proof_range_storage;integer_ranges;known_bits	
-c	s	scalar_fold	bootstrap/scalar_fold.b	builtin_type;scalar_ranges;fact_key;proof_facts;ordered_tree;proof_range_storage;scalar_values;integer_ranges;known_bits;float_ranges	
-c	s	constant_evaluation	bootstrap/constant_evaluation.b		
-c	s	source_call	bootstrap/source_call.b	names;ownership_projection;clause_storage	
-c	s	call_aliases	bootstrap/call_aliases.b	fact_key	
-c	s	call_arguments_types	bootstrap/call_arguments_types.b	borrow_storage;ast_storage;signatures	
-c	s	call_arguments_inputs	bootstrap/call_arguments_inputs.b	call_arguments_types;ast_storage;signatures;shared_ir_dataflow	
-c	s	call_arguments_address	bootstrap/call_arguments_address.b	call_arguments_types;borrow_storage;shared_ir_dataflow;ordered_tree;proof_origins	
-c	s	call_arguments_borrows	bootstrap/call_arguments_borrows.b	call_arguments_types;borrow_storage;ordered_tree;proof_origins;clause_storage;output_bindings	
-c	s	call_arguments_reach	bootstrap/call_arguments_reach.b	native_rows;call_arguments_types;borrow_storage;ordered_tree;clause_storage;proof_origins	
-c	s	call_arguments_memory	bootstrap/call_arguments_memory.b	native_rows;call_arguments_types;borrow_storage;ordered_tree;ir_dataflow;shared_ir_dataflow;names	
-c	s	call_arguments	bootstrap/call_arguments.b	borrow_storage;ast_storage;signatures;shared_ir_dataflow;ordered_tree;call_arguments_types;call_arguments_inputs;call_arguments_address;call_arguments_borrows;call_arguments_reach;call_arguments_memory	
-c	s	call_execution	bootstrap/call_execution.b	ordered_tree	
-c	s	function_body_types	bootstrap/function_body_types.b		
-c	s	function_body_loops	bootstrap/function_body_loops.b	function_body_types	
-c	s	function_body_lifecycle	bootstrap/function_body_lifecycle.b	function_body_types;ordered_tree	
-c	s	function_body_bindings	bootstrap/function_body_bindings.b	function_body_types;names;ordered_tree	
-c	s	function_body_values	bootstrap/function_body_values.b	function_body_types	
-c	s	function_body_places	bootstrap/function_body_places.b	function_body_types;shared_ir_dataflow	
-c	s	function_body_parallel	bootstrap/function_body_parallel.b	function_body_types	
-c	s	function_body_collectives	bootstrap/function_body_collectives.b	function_body_types	
-c	s	function_body_tiles	bootstrap/function_body_tiles.b	function_body_types	
-c	s	function_body	bootstrap/function_body.b	function_body_types;function_body_loops;function_body_lifecycle;function_body_bindings;function_body_values;function_body_places;function_body_parallel;function_body_collectives;function_body_tiles	
-c	s	return_exit	bootstrap/return_exit.b	native_rows	
-c	s	written_output	bootstrap/written_output.b		
-c	s	object_emit	bootstrap/object_emit.b	bindings;unwind;x64_encoding;x64_tail	
-c	s	dll_output	bootstrap/dll_output.b	coff;type_layout;object_emit;unwind;x64_tail;coff_write	
-c	s	resource_factory	bootstrap/resource_factory.b	coff;object_emit;unwind;x64_tail;coff_write	
-c	s	instance_domain	bootstrap/instance_domain.b		
-c	s	unwind	bootstrap/unwind.b		
-c	s	frame_layout	bootstrap/frame_layout.b	private_slots;x64_encoding	
-c	s	world_evaluation	bootstrap/world_evaluation.b		
-c	s	x64_encoding	bootstrap/x64_encoding.b	scalar_values	
-c	s	x64_tail	bootstrap/x64_tail.b	shared_ir_dataflow;scalar_values;unwind;x64_encoding	
-c	s	x64_scalar	bootstrap/x64_scalar.b	scalar_values;x64_encoding	
-c	s	x64_texture	bootstrap/x64_texture.b	shared_ir_dataflow;x64_encoding	
-c	s	x64_tile	bootstrap/x64_tile.b	scalar_values;private_slots;frame_layout;x64_encoding	
-c	s	x64_packet	bootstrap/x64_packet.b	shared_ir_dataflow;x64_encoding;x64_scalar	
-c	s	x64_collective	bootstrap/x64_collective.b	unwind;x64_encoding;x64_tail	
-c	s	x64_instruction	bootstrap/x64_instruction.b	scalar_values;frame_layout;x64_encoding;x64_tail;x64_scalar;x64_texture;x64_tile;x64_packet;x64_collective	
-c	s	dead_values	bootstrap/dead_values.b	ir_dataflow;private_slots	
-c	s	coloring	bootstrap/coloring.b	scalar_values;private_slots;x64_encoding;x64_scalar;x64_packet	
-c	s	spirv_words	bootstrap/spirv_words.b		
-c	s	spirv_memory	bootstrap/spirv_memory.b	spirv_words	
-c	s	spirv_ops	bootstrap/spirv_ops.b	spirv_words;spirv_memory	
-c	s	spirv_sort	bootstrap/spirv_sort.b	spirv_words;spirv_memory	
-c	s	spirv_collective	bootstrap/spirv_collective.b	spirv_words;spirv_memory;spirv_ops	
-c	s	spirv_tile	bootstrap/spirv_tile.b	spirv_words;spirv_memory;spirv_ops;spirv_collective	
-c	s	spirv_control	bootstrap/spirv_control.b	private_slots;spirv_words;spirv_memory;spirv_ops;spirv_tile	
-c	s	spirv_custom_collective	bootstrap/spirv_custom_collective.b	spirv_words;spirv_memory;spirv_ops;spirv_collective;spirv_control	
-c	s	spirv_envelope	bootstrap/spirv_envelope.b	spirv_words;spirv_memory;spirv_ops;spirv_sort;spirv_collective;spirv_tile;spirv_control;spirv_custom_collective;scan_roles	
-c	s	spirv_stage	bootstrap/spirv_stage.b	spirv_envelope;scan_roles	
-c	s	spirv_observation_catalog	bootstrap/spirv_observation_catalog.b		
-c	s	spirv_observation_format	bootstrap/spirv_observation_format.b	spirv_observation_catalog;bindings	
-c	s	spirv_observation_decode	bootstrap/spirv_observation_decode.b	spirv_observation_catalog;spirv_observation_format;bindings;native_rows	
-c	s	spirv_observation_image	bootstrap/spirv_observation_image.b	spirv_observation_catalog;spirv_observation_format;spirv_observation_decode;scan_roles;native_rows	
-c	s	spirv_observation	bootstrap/spirv_observation.b	spirv_observation_catalog;spirv_observation_format;spirv_observation_decode;spirv_observation_image;scan_roles	
-c	s	spirv_reports	bootstrap/spirv_reports.b	artifact_buffer;spirv_observation_catalog;spirv_observation_image;spirv_observation	
-c	s	cpu_observation	bootstrap/cpu_observation.b	artifact_encoding;build_digest	
-c	s	coff_observation	bootstrap/coff_observation.b	artifact_encoding;build_digest;abi_observation_read;bindings;coff_format;coff_read;coff_write	
-c	s	source_observation	bootstrap/source_observation.b	artifact_encoding;build_digest;text_core	
-c	s	source_observation_read	bootstrap/source_observation_read.b	source_observation;artifact_encoding	
-c	s	abi_observation	bootstrap/abi_observation.b	artifact_encoding	
-c	s	operation_observation	bootstrap/operation_observation.b	artifact_encoding;ir_inspection	
-c	s	operation_observation_read	bootstrap/operation_observation_read.b	operation_observation;source_observation_read;source_observation;artifact_encoding	
-c	s	abi_observation_read	bootstrap/abi_observation_read.b	abi_observation;operation_observation_read;operation_observation;source_observation_read;source_observation;artifact_encoding	
-c	s	spirv_file	bootstrap/spirv_file.b	spirv_reports;host_file	
-c	s	static_uses	bootstrap/static_uses.b		
-c	s	compiler_slots	bootstrap/compiler_slots.b	names	
-c	s	artifact_publish	bootstrap/artifact_publish.b	path_core;host_file;metadata;names	
-c	s	module_load	bootstrap/module_load.b	native_rows	
-c	s	ir_dataflow	bootstrap/ir_dataflow.b	shared_ir_dataflow	
-c	s	ir_control	bootstrap/ir_control.b	ir_dataflow;shared_ir_dataflow	
-c	s	ir_rewrite	bootstrap/ir_rewrite.b	ir_dataflow;shared_ir_dataflow	
-c	s	ir_reduction	bootstrap/ir_reduction.b	ir_dataflow;ir_rewrite;shared_ir_dataflow	
-c	s	ir_pipeline	bootstrap/ir_pipeline.b	ir_dataflow;ir_rewrite;ir_tiles;shared_ir_dataflow;stage_fusion_tiles;stage_fusion_state;stage_fusion;builtin_type	
-c	s	ir_call_effects	bootstrap/ir_call_effects.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
-c	s	ir_failure	bootstrap/ir_failure.b	ir_call_effects;shared_ir_dataflow	
-c	s	ir_tiles	bootstrap/ir_tiles.b	ir_rewrite;shared_ir_dataflow;native_rows	
-c	s	ir_reads	bootstrap/ir_reads.b	ir_dataflow;shared_ir_dataflow	
-c	s	ir_sdk_resources	bootstrap/ir_sdk_resources.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
-c	s	ir_return_alias	bootstrap/ir_return_alias.b	ir_dataflow;shared_ir_dataflow	
-c	s	shader_requirements	bootstrap/shader_requirements.b	shared_type_layout;shared_ir_dataflow;names	
-c	s	cpu_range	bootstrap/cpu_range.b	shared_ir_dataflow	
-c	s	native_entries	bootstrap/native_entries.b	coloring;cpu_range;frame_layout;private_liveness;private_slots;x64_instruction;x64_packet	
-c	s	application_snapshot	bootstrap/application_snapshot.b	ir_dataflow;source_writes;scalar_values	
-c	s	private_slots	bootstrap/private_slots.b	ordered_tree	
-c	s	private_liveness	bootstrap/private_liveness.b	ir_dataflow;private_slots	
-c	s	tile_liveness	bootstrap/tile_liveness.b	shared_ir_dataflow;private_slots;private_liveness	
-c	s	stage_fusion_tiles	bootstrap/stage_fusion_tiles.b	ir_dataflow;ir_tiles;ordered_tree;native_rows;names;shared_ir_dataflow;builtin_type	
-c	s	stage_fusion_state	bootstrap/stage_fusion_state.b	ir_dataflow;ir_rewrite;shared_ir_dataflow;native_rows	
-c	s	stage_fusion_tables	bootstrap/stage_fusion_tables.b	stage_fusion_state;ir_dataflow;ir_rewrite;shared_ir_dataflow;names	
-c	s	stage_fusion_value	bootstrap/stage_fusion_value.b	stage_fusion_state;stage_fusion_tables;ir_reduction;ir_dataflow;ir_rewrite;shared_ir_dataflow	
-c	s	stage_fusion	bootstrap/stage_fusion.b	stage_fusion_tiles;stage_fusion_state;stage_fusion_value;ir_reduction;native_rows	
-c	s	source_bind	bootstrap/source_bind.b		
-c	s	generic_bindings	bootstrap/generic_bindings.b		
-c	s	declarations	bootstrap/declarations.b	build_digest	
-c	s	capture_inputs	bootstrap/capture_inputs.b	native_rows;declarations;ordered_tree;module_load	
-c	s	type_reference	bootstrap/type_reference.b	signatures;source_bind;clause_storage	
-c	s	c_function	bootstrap/c_function.b	value_format	
-c	s	type_value	bootstrap/type_value.b	active_types;ordered_tree;instance_domain;shared_type_layout;clause_storage	
-c	s	generic_instance	bootstrap/generic_instance.b	native_rows	
-c	s	participation	bootstrap/participation.b	native_rows	
-c	s	program_description	bootstrap/program_description.b		
-c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	
-c	s	numeric_literal	bootstrap/numeric_literal.b		
-c	s	build_graph	bootstrap/build_graph.b	ordered_tree	
-c	s	build_schedule	bootstrap/build_schedule.b	native_rows	
-c	s	build_dependencies	bootstrap/build_dependencies.b	native_rows;build_digest;declarations;names;metadata_read;coff_read;ordered_tree	
-c	s	view_liveness_store	bootstrap/view_liveness_store.b	native_rows;ordered_tree	
-c	s	view_liveness_expression	bootstrap/view_liveness_expression.b	native_rows;view_liveness_store	
-c	s	view_liveness	bootstrap/view_liveness.b	native_rows;view_liveness_store;view_liveness_expression	
-c	s	call_projection	bootstrap/call_projection.b	native_rows;clause_storage;proof_facts;ordered_tree	
-c	s	relation_order	bootstrap/relation_order.b	compiled_relation;clause_storage;ordered_tree;call_projection;native_rows;fact_key;output_bindings;predicate_cases;predicate_cases_types	
-c	s	view_call_topology	bootstrap/view_call_topology.b		
-c	s	return_scope	bootstrap/return_scope.b		
-c	s	source_writes_core	bootstrap/source_writes_core.b	native_rows;ordered_tree;clause_storage;signatures;names	
-c	s	source_writes_loop	bootstrap/source_writes_loop.b	source_writes_core;native_rows;ordered_tree;integer_ranges;ownership_projection;clause_storage;signatures;fact_key;proof_facts;names	
-c	s	source_writes_walk	bootstrap/source_writes_walk.b	source_writes_core;ordered_tree;ownership_projection;clause_storage;signatures;names	
-c	s	source_writes_calls	bootstrap/source_writes_calls.b	source_writes_core;signatures;names;builtin_type	
-c	s	source_writes_numeric	bootstrap/source_writes_numeric.b	source_writes_core;ordered_tree;integer_ranges;clause_storage;signatures;names;fact_key;proof_facts;builtin_type	
-c	s	source_writes	bootstrap/source_writes.b	ordered_tree;integer_ranges;ownership_projection;signatures;names;source_writes_core;source_writes_loop;source_writes_walk;source_writes_calls;source_writes_numeric	
-c	s	operator_types_core	bootstrap/operator_types_core.b	ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
-c	s	operator_types_dataset	bootstrap/operator_types_dataset.b	operator_types_core;ir_dataflow;shared_ir_dataflow;builtin_type;shared_type_layout	
-c	s	operator_types_matrix	bootstrap/operator_types_matrix.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
-c	s	operator_types_builtins	bootstrap/operator_types_builtins.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
-c	s	operator_types_values	bootstrap/operator_types_values.b	operator_types_core;ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
-c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;scalar_fold;operator_types_core;operator_types_dataset;operator_types_matrix;operator_types_builtins;operator_types_values	
-c	s	contract_condition	bootstrap/contract_condition.b	scalar_values	
-c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
-c	s	ownership_presence	bootstrap/ownership_presence.b	ownership_position;fact_key;clause_storage;proof_facts;ordered_tree	
-c	s	ownership_output	bootstrap/ownership_output.b	native_rows;ownership_position	
-c	s	ownership_path	bootstrap/ownership_path.b	native_rows	
-c	s	residency_analysis	bootstrap/residency_analysis.b	native_rows;clause_storage;condition_order	
-c	s	ownership_projection	bootstrap/ownership_projection.b	numeric_literal	
-c	s	ownership_storage	bootstrap/ownership_storage.b	native_rows	
-c	s	ownership_release	bootstrap/ownership_release.b		
-c	s	ownership_cleanup	bootstrap/ownership_cleanup.b	native_rows	
-c	s	dataset_drop	bootstrap/dataset_drop.b		
-c	s	task_completion	bootstrap/task_completion.b		
-c	s	task_callbacks	bootstrap/task_callbacks.b	shared_ir_dataflow	
-c	s	task_lower	bootstrap/task_lower.b		
-c	s	native_canonical	bootstrap/native_canonical.b		
-c	s	function_inputs	bootstrap/function_inputs.b		
-c	s	task_parameters	bootstrap/task_parameters.b	native_rows;compiled_task_inputs;type_layout;shared_type_layout;ordered_tree;names;fact_key;output_bindings;integer_ranges	
-c	s	ownership_payload	bootstrap/ownership_payload.b	native_rows	
-c	s	ownership_place	bootstrap/ownership_place.b	ownership_position;fact_key	
-c	s	active_types	bootstrap/active_types.b	native_rows;names;ordered_tree	
-c	s	sparse_proof_columns	bootstrap/sparse_proof_columns.b	clause_storage;condition_slot_fields;fact_key;ordered_tree;proof_facts;proof_ranges;scalar_values;proof_range_storage;scalar_fold	
-c	s	prefix_facts_types	bootstrap/prefix_facts_types.b	shared_type_layout;scalar_ranges	
-c	s	prefix_facts_proof	bootstrap/prefix_facts_proof.b	prefix_facts_types;scalar_ranges;builtin_type;proof_columns;element_proofs;proof_range_storage;proof_ranges;known_bits;scalar_fold;proof_facts;ordered_tree;fact_key	
-c	s	prefix_facts_scopes	bootstrap/prefix_facts_scopes.b	prefix_facts_types;shared_type_layout;type_layout;call_arguments_types;borrow_storage;element_proofs;ordered_tree;names;clause_storage	
-c	s	prefix_facts_elements	bootstrap/prefix_facts_elements.b	prefix_facts_types;prefix_facts_proof;scalar_ranges;builtin_type;shared_type_layout;type_layout;proof_columns;element_proofs;proof_origins;fact_key;proof_range_storage;proof_ranges;known_bits;scalar_fold;ordered_tree;proof_facts;names	
-c	s	prefix_facts_fields	bootstrap/prefix_facts_fields.b	prefix_facts_types;prefix_facts_proof;shared_type_layout;type_layout;proof_columns;element_proofs;proof_origins;condition_slot_fields;fact_key;proof_range_storage;proof_ranges;scalar_ranges;ordered_tree;proof_facts;clause_storage	
-c	s	prefix_facts_capture	bootstrap/prefix_facts_capture.b	prefix_facts_types;prefix_facts_proof;call_arguments_types;scalar_ranges;builtin_type;shared_type_layout;type_layout;sparse_proof_columns;common_facts;proof_origins;proof_columns;element_proofs;fact_key;scalar_values;proof_range_storage;proof_ranges;known_bits;scalar_fold;ordered_tree;proof_facts;clause_storage	
-c	s	prefix_facts	bootstrap/prefix_facts.b	scalar_ranges;builtin_type;shared_type_layout;type_layout;call_arguments_types;borrow_storage;sparse_proof_columns;common_facts;proof_origins;proof_columns;element_proofs;prefix_facts_types;prefix_facts_scopes;prefix_facts_elements;prefix_facts_fields;prefix_facts_capture	
-c	s	branch_refinement	bootstrap/branch_refinement.b	proof_facts;proof_origins;fact_key;output_bindings;clause_storage;ordered_tree;scalar_values;sparse_proof_columns;condition_required_evaluate	
-c	s	value_proof_capture	bootstrap/value_proof_capture.b	fact_key;ordered_tree;proof_facts;proof_origins;proof_columns;proof_ranges;proof_range_storage;known_bits;scalar_fold;condition_slot_fields;clause_storage;value_conditions;sparse_proof_columns	
-c	s	aggregate_positions	bootstrap/aggregate_positions.b	clause_storage;fact_key;proof_facts;ownership_position;builtin_type;ordered_tree	
-c	s	aggregate_proof	bootstrap/aggregate_proof.b	aggregate_positions;clause_storage;fact_key;proof_origins;ownership_position;ordered_tree	
-c	s	length_proof	bootstrap/length_proof.b	output_bindings;fact_key;proof_facts;scalar_fold;builtin_type;scalar_ranges;ordered_tree;proof_range_storage	
-c	s	condition_search	bootstrap/condition_search.b	native_rows;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
-c	s	condition_query_plan	bootstrap/condition_query_plan.b	native_rows;condition_index;clause_storage;fact_key;names;ordered_tree;proof_facts	
-c	s	condition_topology	bootstrap/condition_topology.b	native_rows;condition_search;condition_query_plan;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;names;scalar_fold;ordered_tree	
-c	s	condition_relation_expression	bootstrap/condition_relation_expression.b	proof_facts;fact_key;output_bindings;numeric_bounds;integer_ranges;scalar_ranges;builtin_type;ordered_tree;clause_storage	
-c	s	condition_relation_bounds	bootstrap/condition_relation_bounds.b	native_rows;condition_relation_expression;builtin_type;fact_key;integer_ranges;numeric_bounds;ordered_tree;proof_facts	
-c	s	condition_relation_source	bootstrap/condition_relation_source.b	condition_relation_expression;clause_storage;proof_facts;fact_key;numeric_bounds;integer_ranges;scalar_ranges;builtin_type;ordered_tree	
-c	s	device_graph_layout	bootstrap/device_graph_layout.b	native_rows;names	
-c	s	device_batch	bootstrap/device_batch.b	native_rows	
-c	s	device_readback	bootstrap/device_readback.b	native_rows;device_batch	
-c	s	device_grants	bootstrap/device_grants.b	native_rows	
-c	s	device_reply	bootstrap/device_reply.b	native_rows	
-c	s	device_pool	bootstrap/device_pool.b	native_rows;names	
-c	s	device_dispatch	bootstrap/device_dispatch.b	device_batch;device_readback	
-c	s	device_condition_symbols	bootstrap/device_condition_symbols.b	condition_relation_expression;fact_key;names;ordered_tree;proof_facts;builtin_type	
-c	s	device_graph_members	bootstrap/device_graph_members.b	native_rows;condition_index;device_condition_symbols;ordered_tree;output_bindings	
-c	s	device_graph_results	bootstrap/device_graph_results.b	native_rows;device_graph_members;device_condition_symbols;fact_key;ordered_tree;proof_facts	
-c	s	device_graph_rows	bootstrap/device_graph_rows.b	condition_index;device_condition_symbols;device_graph_members;ordered_tree;output_bindings	
-c	s	device_graph_source	bootstrap/device_graph_source.b	native_rows;device_batch;device_graph_layout;device_graph_members;device_graph_rows	
-c	s	condition_required_facts	bootstrap/condition_required_facts.b	common_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree	
-c	s	condition_required	bootstrap/condition_required.b	native_rows;condition_required_facts;condition_index;numeric_bounds;output_bindings	
-c	s	condition_required_step	bootstrap/condition_required_step.b	clause_storage;condition_required;condition_required_facts;condition_index	
-c	s	condition_required_evaluate	bootstrap/condition_required_evaluate.b	native_rows;condition_required;condition_required_facts;condition_required_step;condition_closure;condition_topology;clause_storage;proof_facts;ordered_tree;numeric_bounds;output_bindings;condition_index	
-c	s	condition_closure	bootstrap/condition_closure.b	condition_required_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree;condition_relation_bounds	
-c	s	proof_projection	bootstrap/proof_projection.b	ordered_tree;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;proof_range_storage;proof_columns;proof_origins	
-c	s	proof_sources	bootstrap/proof_sources.b	proof_projection;proof_columns;value_proof_capture;fact_key;condition_slot_fields;clause_storage	
-c	s	output_proof_aliases	bootstrap/output_proof_aliases.b	ordered_tree;condition_slots;condition_slot_fields;clause_storage;fact_key;proof_projection;proof_columns	
-c	s	value_conditions	bootstrap/value_conditions.b	fact_key;scalar_fold;proof_facts;scalar_ranges;clause_storage;numeric_bounds;ordered_tree	
-c	s	predicate_cases_types	bootstrap/predicate_cases_types.b	fact_key;scalar_fold;proof_range_storage	
-c	s	predicate_cases_domains	bootstrap/predicate_cases_domains.b	predicate_cases_types;fact_key;ordered_tree;proof_facts;proof_range_storage;scalar_fold;builtin_type;scalar_ranges	
-c	s	predicate_cases_core	bootstrap/predicate_cases_core.b	predicate_cases_types;clause_storage;fact_key;ordered_tree;proof_facts;proof_range_storage;float_ranges;scalar_fold;scalar_ranges;builtin_type	
-c	s	predicate_cases_scalar	bootstrap/predicate_cases_scalar.b	predicate_cases_types;predicate_cases_core;value_conditions;scalar_fold;proof_range_storage;clause_storage;ordered_tree;fact_key;proof_facts;scalar_ranges	
-c	s	predicate_cases_index	bootstrap/predicate_cases_index.b	predicate_cases_types;predicate_cases_core;condition_evaluation;clause_storage;fact_key;ordered_tree;proof_facts;proof_range_storage;scalar_fold;builtin_type;scalar_ranges	
-c	s	predicate_cases	bootstrap/predicate_cases.b	predicate_cases_types;predicate_cases_domains;predicate_cases_core;predicate_cases_scalar;predicate_cases_index;fact_key;scalar_fold;value_conditions	
-c	s	task_sources	bootstrap/task_sources.b	native_rows;clause_storage;proof_facts;fact_key;condition_index;ordered_tree;proof_range_storage;scalar_fold	
-c	s	common_facts	bootstrap/common_facts.b	fact_key;proof_facts;output_bindings;ordered_tree;known_bits	
-c	s	proof_domain_join	bootstrap/proof_domain_join.b	proof_facts;fact_key;scalar_fold;proof_origins;ordered_tree;proof_range_storage;known_bits	
-c	s	call_domain	bootstrap/call_domain.b	builtin_type;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;proof_columns;proof_origins;proof_range_storage;scalar_values;integer_ranges;float_ranges;float_proofs;known_bits;scalar_fold	
-c	s	call_fact_common	bootstrap/call_fact_common.b	native_rows;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;call_domain;proof_range_storage;float_ranges;known_bits;scalar_fold;scalar_ranges	
-c	s	call_fact_domains	bootstrap/call_fact_domains.b	call_fact_common;call_domain;ordered_tree;fact_key;clause_storage;proof_range_storage;scalar_ranges;scalar_fold	
-c	s	call_fact_relations	bootstrap/call_fact_relations.b	call_fact_common;call_domain;ordered_tree;fact_key;clause_storage;condition_slot_fields;builtin_type;scalar_ranges;predicate_cases_types;predicate_cases_core	
-c	s	call_fact_clauses	bootstrap/call_fact_clauses.b	native_rows;call_fact_common;call_fact_domains;call_fact_relations;call_domain;ordered_tree;fact_key;proof_facts;clause_storage;condition_evaluation;condition_topology	
-c	s	call_fact	bootstrap/call_fact.b	call_domain;call_fact_common;call_fact_clauses	
-c	s	call_proof	bootstrap/call_proof.b	native_rows;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;call_domain;proof_columns;proof_origins;proof_range_storage;proof_ranges;known_bits;scalar_fold	
-c	s	object_build	bootstrap/object_build.b	native_rows;bindings;object_store;object_emit;resource_factory	
-c	s	native_code_bridge	bootstrap/native_code_bridge.b	native_rows;bindings;native_code_store;module_code_store;object_store;object_emit;object_build;artifact_encoding	
+s	s	value_format	codec/value_format.b	value_wire	
+s	l	coff_read	blink/windows/coff.b		
+s	s	layout	codec/layout.b		
+s	s	builtin_type	codec/builtin_type.b		
+s	s	value_wire	codec/value_wire.b		
+s	s	resource_plan	codec/resource_plan.b	value_wire	
+s	s	resource_image	codec/resource_image.b	value_wire	
+s	s	library_call	codec/library_call.b	native_rows;native_error	
+s	s	number_text	codec/number_text.b		
+s	s	ir_inspection	codec/ir_inspection.b	shared_ir_dataflow	
+s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error	
+s	s	shared_ir_dataflow	codec/ir_dataflow.b		
+s	s	condition_tree	codec/condition_tree.b		
+s	s	scalar_ranges	codec/scalar_ranges.b		
+s	s	scan_roles	spirv/scan_roles.b		
+s	l	native_rows	blink/windows/native_rows.b		
+s	l	owned_words	blink/windows/owned_words.b	native_rows	
+s	l	cpu_image	blink/windows/cpu_image.b	native_rows	
+s	l	gpu_dependencies	blink/windows/gpu_dependencies.b	native_rows;vulkan_fence	
+s	l	cpu_sort	blink/windows/cpu_sort.b	cpu_work	
+s	l	cpu_work	blink/windows/work.b	cpu_time	
+s	l	native_error	blink/windows/native_error.b		
+s	l	cpu_time	blink/windows/time.b		
+s	l	vulkan_query	blink/windows/vulkan_query.b		
+s	l	vulkan_fence	blink/windows/vulkan_fence.b		
+s	l	vulkan_commands	blink/windows/vulkan_commands.b		
+s	l	vulkan_buffers	blink/windows/vulkan_buffers.b	native_rows	
+s	l	vulkan_descriptors	blink/windows/vulkan_descriptors.b	native_rows	
+s	l	vulkan_pipelines	blink/windows/vulkan_pipelines.b	native_rows	
+s	l	vulkan_images	blink/windows/vulkan_images.b	vulkan_buffers	
+s	l	vulkan_ray	blink/windows/vulkan_ray.b		
+s	l	vulkan_present	blink/windows/vulkan_present.b		
+s	l	vulkan_instances	blink/windows/vulkan_instances.b	vulkan_device_admission	
+s	l	vulkan_device_admission	blink/windows/vulkan_device_admission.b		
+s	l	vulkan_logical_devices	blink/windows/vulkan_logical_devices.b	vulkan_device_admission;native_rows	
+s	l	vulkan_device_start	blink/windows/vulkan_device_start.b	vulkan_device_admission;vulkan_logical_devices	
+s	l	path_core	blink/windows/path_core.b		
+s	l	text_core	blink/text_core.b		
+s	s	asset_file	codec/asset_file.b	path_core	
+s	s	asset_format	codec/asset_format.b	asset_file;shared_type_layout;owned_words;native_error	
+s	l	cpu_collective	blink/windows/cpu_collective.b	builtin_type	
+s	l	unicode_scalar	blink/unicode_scalar.b		
+s	s	names	bootstrap/names.b	native_rows	sort_rows<u64>;sort_rows<u32>;sort_rows<array<u64,3>>;sort_rows<array<u64,4>>;sort_rows<array<u64,5>>;sort_rows<address>;sort_rows<array<u32,7>>;sort_rows<array<f64,6>>
+s	s	ordered_tree	bootstrap/ordered_tree.b	native_rows	
+s	s	host_file	bootstrap/host_file.b	path_core	
+s	s	host_sdk	bootstrap/host_sdk.b	host_file;path_core	
+s	s	plugin_json	bootstrap/plugin_json.b	unicode_scalar	equal_ascii<2>;equal_ascii<3>;equal_ascii<4>;equal_ascii<5>;equal_ascii<6>;equal_ascii<7>;equal_ascii<8>;equal_ascii<9>;equal_ascii<11>;equal_ascii<12>;equal_ascii<14>;equal_ascii<18>;equal_ascii<23>;equal_ascii<25>
+s	s	plugin_package	bootstrap/plugin_package.b	plugin_json;path_core	select_artifact<12,11>;select_artifact<14,11>;select_artifact<18,11>;next_artifact<14,11>;next_artifact<9,6>
+s	s	plugin_paths	bootstrap/plugin_paths.b	plugin_json;plugin_package;path_core;host_file	join_ascii<1>;join_ascii<32>;join_ascii<42>
+s	s	plugin_dependencies	bootstrap/plugin_dependencies.b	plugin_json;plugin_package;plugin_paths;path_core	
+s	s	plugin_inputs	bootstrap/plugin_inputs.b	host_file;ordered_tree;plugin_json;plugin_package;plugin_paths;plugin_dependencies;path_core	
+s	s	gpu_plugin	bootstrap/gpu_plugin.b	host_file;plugin_dependencies;plugin_json;plugin_package;plugin_paths	
+s	s	artifact_buffer	bootstrap/artifact_buffer.b		
+s	s	module_code_store	codec/module_code_store.b	native_rows;value_wire;unicode_scalar	
+s	s	native_code_store	codec/native_code_store.b	native_rows;value_wire;unicode_scalar	
+l	l	process_core	blink/windows/process_core.b	unicode_scalar	
+l	s	compiled_task_inputs	bootstrap/compiled_task_inputs.b	native_rows;names;ordered_tree	
+l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree;native_rows	
+l	s	archive	bootstrap/archive.b		
+l	s	coff_format	bootstrap/coff_format.b	bindings	
+l	s	coff	bootstrap/coff.b	bindings;coff_format	
+l	s	coff_write	bootstrap/coff_write.b	bindings;coff;coff_format;host_file	
+l	s	metadata	bootstrap/metadata.b	host_file;names	
+l	s	bindings	bootstrap/bindings.b	names	
+l	s	metadata_read	bootstrap/metadata_read.b	coff_read	
+l	s	object_read	bootstrap/object_read.b	bindings;coff_read;metadata_read;names;build_digest;text_core;archive;coff;coff_format;coff_write	
+l	s	combine	bootstrap/combine.b	native_select;coff_write;coff_format;coff;bindings;host_file	
+l	s	pe	bootstrap/pe.b	coff_read;combine	
+l	s	native_import	bootstrap/native_import.b	archive;bindings;names;coff;coff_format;coff_write;host_file;object_read;unicode_scalar;path_core	
+l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;coff_format;coff_write	
+l	s	artifact_encoding	bootstrap/artifact_encoding.b	artifact_buffer;bindings;text_core	
+l	s	native_select	bootstrap/native_select.b	build_digest	
+l	s	entry_contracts	bootstrap/entry_contracts.b	bindings;native_select;ordered_tree;value_wire	
+l	s	runtime_report	bootstrap/runtime_report.b		
+l	s	msvc_link	bootstrap/msvc_link.b	artifact_encoding;bindings;export_output;host_file;host_sdk;metadata;names;native_select;native_resources;path_core	
+l	s	export_output	bootstrap/export_output.b	host_file;path_core	
+l	s	command_arguments	bootstrap/command_arguments.b	process_core	is_token<2>;is_token<3>;is_token<4>;is_token<5>;is_token<6>;is_token<7>;is_token<8>;is_token<9>;is_token<10>;is_token<14>;is_token<16>;is_token<21>
+l	s	build_digest	bootstrap/build_digest.b	text_core	
+l	s	stack_report	bootstrap/stack_report.b	names;bindings;combine	
+l	s	scalar_values	bootstrap/scalar_values.b	builtin_type	
+l	s	proof_range_storage	bootstrap/proof_range_storage.b	native_rows;scalar_ranges	
+l	s	proof_columns	bootstrap/proof_columns.b	native_rows;proof_facts;ordered_tree	
+l	s	proof_ranges	bootstrap/proof_ranges.b	scalar_ranges;proof_columns;proof_range_storage	
+l	s	float_ranges	bootstrap/float_ranges.b	scalar_values;scalar_ranges;builtin_type;fact_key	
+l	s	native_model	bootstrap/native_model.b	contract_codec;element_proofs	
+l	s	fact_key	bootstrap/fact_key.b	native_rows;builtin_type;scalar_values	order_fact<0>;order_fact<1>
+l	s	proof_facts	bootstrap/proof_facts.b	native_rows;ordered_tree;fact_key	
+l	s	proof_origins	bootstrap/proof_origins.b	fact_key;ordered_tree	
+l	s	output_bindings	bootstrap/output_bindings.b	native_rows;fact_key;proof_facts;proof_origins;ordered_tree	
+l	s	condition_index	bootstrap/condition_index.b	native_rows;proof_facts;clause_storage;fact_key;ordered_tree	
+l	s	clause_storage	bootstrap/clause_storage.b	native_rows;proof_facts;fact_key;numeric_bounds;output_bindings;ordered_tree	
+l	s	contract_codec	bootstrap/contract_codec.b	proof_origins;value_wire;fact_key;proof_facts;ordered_tree;proof_range_storage;clause_storage;condition_evaluation	
+l	s	contract_borrow_codec	bootstrap/contract_borrow_codec.b	value_wire;ordered_tree;proof_facts	
+l	s	contract_value_codec	bootstrap/contract_value_codec.b	value_wire;contract_codec	
+l	s	contract_ordinary_codec	bootstrap/contract_ordinary_codec.b	builtin_type;value_wire;value_format;contract_codec;ordered_tree;proof_facts;proof_columns;proof_origins;proof_ranges;clause_storage;condition_evaluation	
+l	s	condition_codec	bootstrap/condition_codec.b	value_wire;contract_codec;condition_index;clause_storage;proof_facts;ordered_tree	
+l	s	condition_order	bootstrap/condition_order.b	condition_index;condition_evaluation;contract_codec;clause_storage;fact_key;proof_facts;ordered_tree	
+l	s	canonical_terms	bootstrap/canonical_terms.b	native_rows;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
+l	s	numeric_bounds	bootstrap/numeric_bounds.b	fact_key;proof_facts;output_bindings;ordered_tree;scalar_values;float_ranges	
+l	s	condition_evaluation	bootstrap/condition_evaluation.b	clause_storage;proof_facts;fact_key;ordered_tree	
+l	s	condition_contract	bootstrap/condition_contract.b	builtin_type;ordered_tree;proof_facts;clause_storage;fact_key;scalar_values;condition_index;contract_apply;contract_codec;condition_evaluation	
+l	s	borrow_storage	bootstrap/borrow_storage.b	native_rows;ordered_tree;clause_storage	
+l	s	contract_apply	bootstrap/contract_apply.b	native_rows;condition_index	
+l	s	condition_slot_fields	bootstrap/condition_slot_fields.b	ordered_tree;clause_storage	
+l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_slot_fields;condition_index;output_bindings;proof_origins;scalar_values	
+l	s	element_proofs	bootstrap/element_proofs.b	native_rows;ordered_tree;value_wire;proof_columns;proof_origins;proof_ranges;clause_storage;proof_range_storage;proof_facts;contract_codec;condition_codec;scalar_ranges	
+l	s	object_store	bootstrap/object_store.b	native_rows;bindings;coff_format;metadata;native_resources	
+l	s	object_encode	bootstrap/object_encode.b	native_rows;bindings;coff_format;coff;coff_write;metadata;host_file;object_store	
+l	s	object_restore	bootstrap/object_restore.b	native_rows;bindings;coff_read;metadata_read;object_read;object_store	
+l	s	object_link	bootstrap/object_link.b	native_rows;bindings;coff;native_select;native_resources;combine;stack_report;object_store	
+l	s	module_code_link	bootstrap/module_code_link.b	combine;module_code_store	
+c	s	lexer	bootstrap/lexer.b		
+c	s	ast_storage	bootstrap/ast_storage.b		
+c	s	parser	bootstrap/parser.b	unicode_scalar;lexer;ast_storage	
+c	s	source_parse	bootstrap/source_parse.b	parser;lexer;ast_storage	
+c	s	signatures	bootstrap/signatures.b	native_rows	
+c	s	type_families	bootstrap/type_families.b	active_types	
+c	s	type_layout	bootstrap/type_layout.b	native_rows	
+c	s	integer_ranges	bootstrap/integer_ranges.b	scalar_values;scalar_ranges;known_bits	
+c	s	known_bits	bootstrap/known_bits.b	scalar_values;scalar_ranges;builtin_type;fact_key;proof_facts	
+c	s	float_proofs	bootstrap/float_proofs.b	scalar_values;scalar_ranges;builtin_type;float_ranges;scalar_fold;fact_key;proof_facts;proof_range_storage;integer_ranges;known_bits	
+c	s	scalar_fold	bootstrap/scalar_fold.b	builtin_type;scalar_ranges;fact_key;proof_facts;ordered_tree;proof_range_storage;scalar_values;integer_ranges;known_bits;float_ranges	
+c	s	constant_evaluation	bootstrap/constant_evaluation.b		
+c	s	source_call	bootstrap/source_call.b	names;ownership_projection;clause_storage	
+c	s	call_aliases	bootstrap/call_aliases.b	fact_key	
+c	s	call_arguments_types	bootstrap/call_arguments_types.b	borrow_storage;ast_storage;signatures	
+c	s	call_arguments_inputs	bootstrap/call_arguments_inputs.b	call_arguments_types;ast_storage;signatures;shared_ir_dataflow	
+c	s	call_arguments_address	bootstrap/call_arguments_address.b	call_arguments_types;borrow_storage;shared_ir_dataflow;ordered_tree;proof_origins	
+c	s	call_arguments_borrows	bootstrap/call_arguments_borrows.b	call_arguments_types;borrow_storage;ordered_tree;proof_origins;clause_storage;output_bindings	
+c	s	call_arguments_reach	bootstrap/call_arguments_reach.b	native_rows;call_arguments_types;borrow_storage;ordered_tree;clause_storage;proof_origins	
+c	s	call_arguments_memory	bootstrap/call_arguments_memory.b	native_rows;call_arguments_types;borrow_storage;ordered_tree;ir_dataflow;shared_ir_dataflow;names	
+c	s	call_arguments	bootstrap/call_arguments.b	borrow_storage;ast_storage;signatures;shared_ir_dataflow;ordered_tree;call_arguments_types;call_arguments_inputs;call_arguments_address;call_arguments_borrows;call_arguments_reach;call_arguments_memory	
+c	s	call_execution	bootstrap/call_execution.b	ordered_tree	
+c	s	function_body_types	bootstrap/function_body_types.b		
+c	s	function_body_loops	bootstrap/function_body_loops.b	function_body_types	
+c	s	function_body_lifecycle	bootstrap/function_body_lifecycle.b	function_body_types;ordered_tree	
+c	s	function_body_bindings	bootstrap/function_body_bindings.b	function_body_types;names;ordered_tree	
+c	s	function_body_values	bootstrap/function_body_values.b	function_body_types	
+c	s	function_body_places	bootstrap/function_body_places.b	function_body_types;shared_ir_dataflow	
+c	s	function_body_parallel	bootstrap/function_body_parallel.b	function_body_types	
+c	s	function_body_collectives	bootstrap/function_body_collectives.b	function_body_types	
+c	s	function_body_tiles	bootstrap/function_body_tiles.b	function_body_types	
+c	s	function_body	bootstrap/function_body.b	function_body_types;function_body_loops;function_body_lifecycle;function_body_bindings;function_body_values;function_body_places;function_body_parallel;function_body_collectives;function_body_tiles	
+c	s	return_exit	bootstrap/return_exit.b	native_rows	
+c	s	written_output	bootstrap/written_output.b		
+c	s	object_emit	bootstrap/object_emit.b	bindings;unwind;x64_encoding;x64_tail	
+c	s	dll_output	bootstrap/dll_output.b	coff;type_layout;object_emit;unwind;x64_tail;coff_write	
+c	s	resource_factory	bootstrap/resource_factory.b	coff;object_emit;unwind;x64_tail;coff_write	
+c	s	instance_domain	bootstrap/instance_domain.b		
+c	s	unwind	bootstrap/unwind.b		
+c	s	frame_layout	bootstrap/frame_layout.b	private_slots;x64_encoding	
+c	s	world_evaluation	bootstrap/world_evaluation.b		
+c	s	x64_encoding	bootstrap/x64_encoding.b	scalar_values	
+c	s	x64_tail	bootstrap/x64_tail.b	shared_ir_dataflow;scalar_values;unwind;x64_encoding	
+c	s	x64_scalar	bootstrap/x64_scalar.b	scalar_values;x64_encoding	
+c	s	x64_texture	bootstrap/x64_texture.b	shared_ir_dataflow;x64_encoding	
+c	s	x64_tile	bootstrap/x64_tile.b	scalar_values;private_slots;frame_layout;x64_encoding	
+c	s	x64_packet	bootstrap/x64_packet.b	shared_ir_dataflow;x64_encoding;x64_scalar	
+c	s	x64_collective	bootstrap/x64_collective.b	unwind;x64_encoding;x64_tail	
+c	s	x64_instruction	bootstrap/x64_instruction.b	scalar_values;frame_layout;x64_encoding;x64_tail;x64_scalar;x64_texture;x64_tile;x64_packet;x64_collective	
+c	s	dead_values	bootstrap/dead_values.b	ir_dataflow;private_slots	
+c	s	coloring	bootstrap/coloring.b	scalar_values;private_slots;x64_encoding;x64_scalar;x64_packet	
+c	s	spirv_words	bootstrap/spirv_words.b		
+c	s	spirv_memory	bootstrap/spirv_memory.b	spirv_words	
+c	s	spirv_ops	bootstrap/spirv_ops.b	spirv_words;spirv_memory	
+c	s	spirv_sort	bootstrap/spirv_sort.b	spirv_words;spirv_memory	
+c	s	spirv_collective	bootstrap/spirv_collective.b	spirv_words;spirv_memory;spirv_ops	
+c	s	spirv_tile	bootstrap/spirv_tile.b	spirv_words;spirv_memory;spirv_ops;spirv_collective	
+c	s	spirv_control	bootstrap/spirv_control.b	private_slots;spirv_words;spirv_memory;spirv_ops;spirv_tile	
+c	s	spirv_custom_collective	bootstrap/spirv_custom_collective.b	spirv_words;spirv_memory;spirv_ops;spirv_collective;spirv_control	
+c	s	spirv_envelope	bootstrap/spirv_envelope.b	spirv_words;spirv_memory;spirv_ops;spirv_sort;spirv_collective;spirv_tile;spirv_control;spirv_custom_collective;scan_roles	
+c	s	spirv_stage	bootstrap/spirv_stage.b	spirv_envelope;scan_roles	
+c	s	spirv_observation_catalog	bootstrap/spirv_observation_catalog.b		
+c	s	spirv_observation_format	bootstrap/spirv_observation_format.b	spirv_observation_catalog;bindings	
+c	s	spirv_observation_decode	bootstrap/spirv_observation_decode.b	spirv_observation_catalog;spirv_observation_format;bindings;native_rows	
+c	s	spirv_observation_image	bootstrap/spirv_observation_image.b	spirv_observation_catalog;spirv_observation_format;spirv_observation_decode;scan_roles;native_rows	
+c	s	spirv_observation	bootstrap/spirv_observation.b	spirv_observation_catalog;spirv_observation_format;spirv_observation_decode;spirv_observation_image;scan_roles	
+c	s	spirv_reports	bootstrap/spirv_reports.b	artifact_buffer;spirv_observation_catalog;spirv_observation_image;spirv_observation	
+c	s	cpu_observation	bootstrap/cpu_observation.b	artifact_encoding;build_digest	
+c	s	coff_observation	bootstrap/coff_observation.b	artifact_encoding;build_digest;abi_observation_read;bindings;coff_format;coff_read;coff_write	
+c	s	source_observation	bootstrap/source_observation.b	artifact_encoding;build_digest;text_core	
+c	s	source_observation_read	bootstrap/source_observation_read.b	source_observation;artifact_encoding	
+c	s	abi_observation	bootstrap/abi_observation.b	artifact_encoding	
+c	s	operation_observation	bootstrap/operation_observation.b	artifact_encoding;ir_inspection	
+c	s	operation_observation_read	bootstrap/operation_observation_read.b	operation_observation;source_observation_read;source_observation;artifact_encoding	
+c	s	abi_observation_read	bootstrap/abi_observation_read.b	abi_observation;operation_observation_read;operation_observation;source_observation_read;source_observation;artifact_encoding	
+c	s	spirv_file	bootstrap/spirv_file.b	spirv_reports;host_file	
+c	s	static_uses	bootstrap/static_uses.b		
+c	s	compiler_slots	bootstrap/compiler_slots.b	names	
+c	s	artifact_publish	bootstrap/artifact_publish.b	path_core;host_file;metadata;names	
+c	s	module_load	bootstrap/module_load.b	native_rows	
+c	s	ir_dataflow	bootstrap/ir_dataflow.b	shared_ir_dataflow	
+c	s	ir_control	bootstrap/ir_control.b	ir_dataflow;shared_ir_dataflow	
+c	s	ir_rewrite	bootstrap/ir_rewrite.b	ir_dataflow;shared_ir_dataflow	
+c	s	ir_reduction	bootstrap/ir_reduction.b	ir_dataflow;ir_rewrite;shared_ir_dataflow	
+c	s	ir_pipeline	bootstrap/ir_pipeline.b	ir_dataflow;ir_rewrite;ir_tiles;shared_ir_dataflow;stage_fusion_tiles;stage_fusion_state;stage_fusion;builtin_type	
+c	s	ir_call_effects	bootstrap/ir_call_effects.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
+c	s	ir_failure	bootstrap/ir_failure.b	ir_call_effects;shared_ir_dataflow	
+c	s	ir_tiles	bootstrap/ir_tiles.b	ir_rewrite;shared_ir_dataflow;native_rows	
+c	s	ir_reads	bootstrap/ir_reads.b	ir_dataflow;shared_ir_dataflow	
+c	s	ir_sdk_resources	bootstrap/ir_sdk_resources.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
+c	s	ir_return_alias	bootstrap/ir_return_alias.b	ir_dataflow;shared_ir_dataflow	
+c	s	shader_requirements	bootstrap/shader_requirements.b	shared_type_layout;shared_ir_dataflow;names	
+c	s	cpu_range	bootstrap/cpu_range.b	shared_ir_dataflow	
+c	s	native_entries	bootstrap/native_entries.b	coloring;cpu_range;frame_layout;private_liveness;private_slots;x64_instruction;x64_packet	
+c	s	application_snapshot	bootstrap/application_snapshot.b	ir_dataflow;source_writes;scalar_values	
+c	s	private_slots	bootstrap/private_slots.b	ordered_tree	
+c	s	private_liveness	bootstrap/private_liveness.b	ir_dataflow;private_slots	
+c	s	tile_liveness	bootstrap/tile_liveness.b	shared_ir_dataflow;private_slots;private_liveness	
+c	s	stage_fusion_tiles	bootstrap/stage_fusion_tiles.b	ir_dataflow;ir_tiles;ordered_tree;native_rows;names;shared_ir_dataflow;builtin_type	
+c	s	stage_fusion_state	bootstrap/stage_fusion_state.b	ir_dataflow;ir_rewrite;shared_ir_dataflow;native_rows	
+c	s	stage_fusion_tables	bootstrap/stage_fusion_tables.b	stage_fusion_state;ir_dataflow;ir_rewrite;shared_ir_dataflow;names	
+c	s	stage_fusion_value	bootstrap/stage_fusion_value.b	stage_fusion_state;stage_fusion_tables;ir_reduction;ir_dataflow;ir_rewrite;shared_ir_dataflow	
+c	s	stage_fusion	bootstrap/stage_fusion.b	stage_fusion_tiles;stage_fusion_state;stage_fusion_value;ir_reduction;native_rows	
+c	s	source_bind	bootstrap/source_bind.b		
+c	s	generic_bindings	bootstrap/generic_bindings.b		
+c	s	declarations	bootstrap/declarations.b	build_digest	
+c	s	capture_inputs	bootstrap/capture_inputs.b	native_rows;declarations;ordered_tree;module_load	
+c	s	type_reference	bootstrap/type_reference.b	signatures;source_bind;clause_storage	
+c	s	c_function	bootstrap/c_function.b	value_format	
+c	s	type_value	bootstrap/type_value.b	active_types;ordered_tree;instance_domain;shared_type_layout;clause_storage	
+c	s	generic_instance	bootstrap/generic_instance.b	native_rows	
+c	s	participation	bootstrap/participation.b	native_rows	
+c	s	program_description	bootstrap/program_description.b		
+c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	
+c	s	numeric_literal	bootstrap/numeric_literal.b		
+c	s	build_graph	bootstrap/build_graph.b	ordered_tree	
+c	s	build_schedule	bootstrap/build_schedule.b	native_rows	
+c	s	build_dependencies	bootstrap/build_dependencies.b	native_rows;build_digest;declarations;names;metadata_read;coff_read;ordered_tree	
+c	s	view_liveness_store	bootstrap/view_liveness_store.b	native_rows;ordered_tree	
+c	s	view_liveness_expression	bootstrap/view_liveness_expression.b	native_rows;view_liveness_store	
+c	s	view_liveness	bootstrap/view_liveness.b	native_rows;view_liveness_store;view_liveness_expression	
+c	s	call_projection	bootstrap/call_projection.b	native_rows;clause_storage;proof_facts;ordered_tree	
+c	s	relation_order	bootstrap/relation_order.b	compiled_relation;clause_storage;ordered_tree;call_projection;native_rows;fact_key;output_bindings;predicate_cases;predicate_cases_types	
+c	s	view_call_topology	bootstrap/view_call_topology.b		
+c	s	return_scope	bootstrap/return_scope.b		
+c	s	source_writes_core	bootstrap/source_writes_core.b	native_rows;ordered_tree;clause_storage;signatures;names	
+c	s	source_writes_loop	bootstrap/source_writes_loop.b	source_writes_core;native_rows;ordered_tree;integer_ranges;ownership_projection;clause_storage;signatures;fact_key;proof_facts;names	
+c	s	source_writes_walk	bootstrap/source_writes_walk.b	source_writes_core;ordered_tree;ownership_projection;clause_storage;signatures;names	
+c	s	source_writes_calls	bootstrap/source_writes_calls.b	source_writes_core;signatures;names;builtin_type	
+c	s	source_writes_numeric	bootstrap/source_writes_numeric.b	source_writes_core;ordered_tree;integer_ranges;clause_storage;signatures;names;fact_key;proof_facts;builtin_type	
+c	s	source_writes	bootstrap/source_writes.b	ordered_tree;integer_ranges;ownership_projection;signatures;names;source_writes_core;source_writes_loop;source_writes_walk;source_writes_calls;source_writes_numeric	
+c	s	operator_types_core	bootstrap/operator_types_core.b	ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
+c	s	operator_types_dataset	bootstrap/operator_types_dataset.b	operator_types_core;ir_dataflow;shared_ir_dataflow;builtin_type;shared_type_layout	
+c	s	operator_types_matrix	bootstrap/operator_types_matrix.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
+c	s	operator_types_builtins	bootstrap/operator_types_builtins.b	operator_types_core;ir_dataflow;shared_ir_dataflow	
+c	s	operator_types_values	bootstrap/operator_types_values.b	operator_types_core;ir_dataflow;shared_ir_dataflow;scalar_fold;scalar_values;builtin_type;shared_type_layout	
+c	s	operator_types	bootstrap/operator_types.b	ir_dataflow;shared_ir_dataflow;scalar_fold;operator_types_core;operator_types_dataset;operator_types_matrix;operator_types_builtins;operator_types_values	
+c	s	contract_condition	bootstrap/contract_condition.b	native_rows;scalar_values	
+c	s	ownership_position	bootstrap/ownership_position.b	native_rows;fact_key	
+c	s	ownership_presence	bootstrap/ownership_presence.b	ownership_position;fact_key;clause_storage;proof_facts;ordered_tree	
+c	s	ownership_output	bootstrap/ownership_output.b	native_rows;ownership_position	
+c	s	ownership_path	bootstrap/ownership_path.b	native_rows	
+c	s	residency_analysis	bootstrap/residency_analysis.b	native_rows;clause_storage;condition_order	
+c	s	ownership_projection	bootstrap/ownership_projection.b	numeric_literal	
+c	s	ownership_storage	bootstrap/ownership_storage.b	native_rows	
+c	s	ownership_release	bootstrap/ownership_release.b		
+c	s	ownership_cleanup	bootstrap/ownership_cleanup.b	native_rows	
+c	s	dataset_drop	bootstrap/dataset_drop.b		
+c	s	task_completion	bootstrap/task_completion.b		
+c	s	task_callbacks	bootstrap/task_callbacks.b	shared_ir_dataflow	
+c	s	task_lower	bootstrap/task_lower.b		
+c	s	native_canonical	bootstrap/native_canonical.b		
+c	s	function_inputs	bootstrap/function_inputs.b		
+c	s	task_parameters	bootstrap/task_parameters.b	native_rows;compiled_task_inputs;type_layout;shared_type_layout;ordered_tree;names;fact_key;output_bindings;integer_ranges	
+c	s	ownership_payload	bootstrap/ownership_payload.b	native_rows	
+c	s	ownership_place	bootstrap/ownership_place.b	ownership_position;fact_key	
+c	s	active_types	bootstrap/active_types.b	native_rows;names;ordered_tree	
+c	s	sparse_proof_columns	bootstrap/sparse_proof_columns.b	clause_storage;condition_slot_fields;fact_key;ordered_tree;proof_facts;proof_ranges;scalar_values;proof_range_storage;scalar_fold	
+c	s	prefix_facts_types	bootstrap/prefix_facts_types.b	shared_type_layout;scalar_ranges	
+c	s	prefix_facts_proof	bootstrap/prefix_facts_proof.b	prefix_facts_types;scalar_ranges;builtin_type;proof_columns;element_proofs;proof_range_storage;proof_ranges;known_bits;scalar_fold;proof_facts;ordered_tree;fact_key	
+c	s	prefix_facts_scopes	bootstrap/prefix_facts_scopes.b	prefix_facts_types;shared_type_layout;type_layout;call_arguments_types;borrow_storage;element_proofs;ordered_tree;names;clause_storage	
+c	s	prefix_facts_elements	bootstrap/prefix_facts_elements.b	prefix_facts_types;prefix_facts_proof;scalar_ranges;builtin_type;shared_type_layout;type_layout;proof_columns;element_proofs;proof_origins;fact_key;proof_range_storage;proof_ranges;known_bits;scalar_fold;ordered_tree;proof_facts;names	
+c	s	prefix_facts_fields	bootstrap/prefix_facts_fields.b	prefix_facts_types;prefix_facts_proof;shared_type_layout;type_layout;proof_columns;element_proofs;proof_origins;condition_slot_fields;fact_key;proof_range_storage;proof_ranges;scalar_ranges;ordered_tree;proof_facts;clause_storage	
+c	s	prefix_facts_capture	bootstrap/prefix_facts_capture.b	prefix_facts_types;prefix_facts_proof;call_arguments_types;scalar_ranges;builtin_type;shared_type_layout;type_layout;sparse_proof_columns;common_facts;proof_origins;proof_columns;element_proofs;fact_key;scalar_values;proof_range_storage;proof_ranges;known_bits;scalar_fold;ordered_tree;proof_facts;clause_storage	
+c	s	prefix_facts	bootstrap/prefix_facts.b	scalar_ranges;builtin_type;shared_type_layout;type_layout;call_arguments_types;borrow_storage;sparse_proof_columns;common_facts;proof_origins;proof_columns;element_proofs;prefix_facts_types;prefix_facts_scopes;prefix_facts_elements;prefix_facts_fields;prefix_facts_capture	
+c	s	branch_refinement	bootstrap/branch_refinement.b	proof_facts;proof_origins;fact_key;output_bindings;clause_storage;ordered_tree;scalar_values;sparse_proof_columns;condition_required_evaluate	
+c	s	value_proof_capture	bootstrap/value_proof_capture.b	fact_key;ordered_tree;proof_facts;proof_origins;proof_columns;proof_ranges;proof_range_storage;known_bits;scalar_fold;condition_slot_fields;clause_storage;value_conditions;sparse_proof_columns	
+c	s	aggregate_positions	bootstrap/aggregate_positions.b	clause_storage;fact_key;proof_facts;ownership_position;builtin_type;ordered_tree	
+c	s	aggregate_proof	bootstrap/aggregate_proof.b	aggregate_positions;clause_storage;fact_key;proof_origins;ownership_position;ordered_tree	
+c	s	length_proof	bootstrap/length_proof.b	output_bindings;fact_key;proof_facts;scalar_fold;builtin_type;scalar_ranges;ordered_tree;proof_range_storage	
+c	s	condition_search	bootstrap/condition_search.b	native_rows;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;ordered_tree	
+c	s	condition_query_plan	bootstrap/condition_query_plan.b	native_rows;condition_index;clause_storage;fact_key;names;ordered_tree;proof_facts	
+c	s	condition_topology	bootstrap/condition_topology.b	native_rows;condition_search;condition_query_plan;condition_index;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;names;scalar_fold;ordered_tree	
+c	s	condition_relation_expression	bootstrap/condition_relation_expression.b	proof_facts;fact_key;output_bindings;numeric_bounds;integer_ranges;scalar_ranges;builtin_type;ordered_tree;clause_storage	
+c	s	condition_relation_bounds	bootstrap/condition_relation_bounds.b	native_rows;condition_relation_expression;builtin_type;fact_key;integer_ranges;numeric_bounds;ordered_tree;proof_facts	
+c	s	condition_relation_source	bootstrap/condition_relation_source.b	condition_relation_expression;clause_storage;proof_facts;fact_key;numeric_bounds;integer_ranges;scalar_ranges;builtin_type;ordered_tree	
+c	s	device_graph_layout	bootstrap/device_graph_layout.b	native_rows;names	
+c	s	device_batch	bootstrap/device_batch.b	native_rows	
+c	s	device_readback	bootstrap/device_readback.b	native_rows;device_batch	
+c	s	device_grants	bootstrap/device_grants.b	native_rows	
+c	s	device_reply	bootstrap/device_reply.b	native_rows	
+c	s	device_pool	bootstrap/device_pool.b	native_rows;names	
+c	s	device_dispatch	bootstrap/device_dispatch.b	device_batch;device_readback	
+c	s	device_condition_symbols	bootstrap/device_condition_symbols.b	condition_relation_expression;fact_key;names;ordered_tree;proof_facts;builtin_type	
+c	s	device_graph_members	bootstrap/device_graph_members.b	native_rows;condition_index;device_condition_symbols;ordered_tree;output_bindings	
+c	s	device_graph_results	bootstrap/device_graph_results.b	native_rows;device_graph_members;device_condition_symbols;fact_key;ordered_tree;proof_facts	
+c	s	device_graph_rows	bootstrap/device_graph_rows.b	condition_index;device_condition_symbols;device_graph_members;ordered_tree;output_bindings	
+c	s	device_graph_source	bootstrap/device_graph_source.b	native_rows;device_batch;device_graph_layout;device_graph_members;device_graph_rows	
+c	s	condition_required_facts	bootstrap/condition_required_facts.b	common_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree	
+c	s	condition_required	bootstrap/condition_required.b	native_rows;condition_required_facts;condition_index;numeric_bounds;output_bindings	
+c	s	condition_required_step	bootstrap/condition_required_step.b	clause_storage;condition_required;condition_required_facts;condition_index	
+c	s	condition_required_evaluate	bootstrap/condition_required_evaluate.b	native_rows;condition_required;condition_required_facts;condition_required_step;condition_closure;condition_topology;clause_storage;proof_facts;ordered_tree;numeric_bounds;output_bindings;condition_index	
+c	s	condition_closure	bootstrap/condition_closure.b	condition_required_facts;fact_key;numeric_bounds;output_bindings;proof_facts;ordered_tree;condition_relation_bounds	
+c	s	proof_projection	bootstrap/proof_projection.b	ordered_tree;clause_storage;proof_facts;fact_key;numeric_bounds;output_bindings;proof_range_storage;proof_columns;proof_origins	
+c	s	proof_sources	bootstrap/proof_sources.b	proof_projection;proof_columns;value_proof_capture;fact_key;condition_slot_fields;clause_storage	
+c	s	output_proof_aliases	bootstrap/output_proof_aliases.b	ordered_tree;condition_slots;condition_slot_fields;clause_storage;fact_key;proof_projection;proof_columns	
+c	s	value_conditions	bootstrap/value_conditions.b	fact_key;scalar_fold;proof_facts;scalar_ranges;clause_storage;numeric_bounds;ordered_tree	
+c	s	predicate_cases_types	bootstrap/predicate_cases_types.b	fact_key;scalar_fold;proof_range_storage	
+c	s	predicate_cases_domains	bootstrap/predicate_cases_domains.b	predicate_cases_types;fact_key;ordered_tree;proof_facts;proof_range_storage;scalar_fold;builtin_type;scalar_ranges	
+c	s	predicate_cases_core	bootstrap/predicate_cases_core.b	predicate_cases_types;clause_storage;fact_key;ordered_tree;proof_facts;proof_range_storage;float_ranges;scalar_fold;scalar_ranges;builtin_type	
+c	s	predicate_cases_scalar	bootstrap/predicate_cases_scalar.b	predicate_cases_types;predicate_cases_core;value_conditions;scalar_fold;proof_range_storage;clause_storage;ordered_tree;fact_key;proof_facts;scalar_ranges	
+c	s	predicate_cases_index	bootstrap/predicate_cases_index.b	predicate_cases_types;predicate_cases_core;condition_evaluation;clause_storage;fact_key;ordered_tree;proof_facts;proof_range_storage;scalar_fold;builtin_type;scalar_ranges	
+c	s	predicate_cases	bootstrap/predicate_cases.b	predicate_cases_types;predicate_cases_domains;predicate_cases_core;predicate_cases_scalar;predicate_cases_index;fact_key;scalar_fold;value_conditions	
+c	s	task_sources	bootstrap/task_sources.b	native_rows;clause_storage;proof_facts;fact_key;condition_index;ordered_tree;proof_range_storage;scalar_fold	
+c	s	common_facts	bootstrap/common_facts.b	fact_key;proof_facts;output_bindings;ordered_tree;known_bits	
+c	s	proof_domain_join	bootstrap/proof_domain_join.b	proof_facts;fact_key;scalar_fold;proof_origins;ordered_tree;proof_range_storage;known_bits	
+c	s	call_domain	bootstrap/call_domain.b	builtin_type;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;proof_columns;proof_origins;proof_range_storage;scalar_values;integer_ranges;float_ranges;float_proofs;known_bits;scalar_fold	
+c	s	call_fact_common	bootstrap/call_fact_common.b	native_rows;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;call_domain;proof_range_storage;float_ranges;known_bits;scalar_fold;scalar_ranges	
+c	s	call_fact_domains	bootstrap/call_fact_domains.b	call_fact_common;call_domain;ordered_tree;fact_key;clause_storage;proof_range_storage;scalar_ranges;scalar_fold	
+c	s	call_fact_relations	bootstrap/call_fact_relations.b	call_fact_common;call_domain;ordered_tree;fact_key;clause_storage;condition_slot_fields;builtin_type;scalar_ranges;predicate_cases_types;predicate_cases_core	
+c	s	call_fact_clauses	bootstrap/call_fact_clauses.b	native_rows;call_fact_common;call_fact_domains;call_fact_relations;call_domain;ordered_tree;fact_key;proof_facts;clause_storage;condition_evaluation;condition_topology	
+c	s	call_fact	bootstrap/call_fact.b	call_domain;call_fact_common;call_fact_clauses	
+c	s	call_proof	bootstrap/call_proof.b	native_rows;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;call_domain;proof_columns;proof_origins;proof_range_storage;proof_ranges;known_bits;scalar_fold	
+c	s	object_build	bootstrap/object_build.b	native_rows;bindings;object_store;object_emit;resource_factory	
+c	s	native_code_bridge	bootstrap/native_code_bridge.b	native_rows;bindings;native_code_store;module_code_store;object_store;object_emit;object_build;artifact_encoding	

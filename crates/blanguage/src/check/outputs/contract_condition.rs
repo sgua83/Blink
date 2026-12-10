@@ -20,14 +20,7 @@ struct TypeResult { ty: Address, literal: u32, ok: u32 }
 #[repr(C)]
 struct Constant { ty: Address, bits: Address, count: u64 }
 #[repr(C)]
-struct ConstantBits { data: Address, count: u64 }
-impl ConstantBits {
-    unsafe fn take(self) -> Box<[MaybeUninit<Bits>]> {
-        unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(self.data.cast(), self.count as usize)) }
-    }
-}
-#[repr(C)]
-struct TypeInfo { scalar: u32, width: u32, is_array: u32, is_variant: u32, components: u64, length: u64 }
+struct TypeInfo { scalar: u32, is_array: u32, is_variant: u32, components: u64, length: u64 }
 #[repr(C)]
 struct Lookup { key: Bytes, found: u32, constant: u32, is_public: u32 }
 #[repr(C)]
@@ -45,16 +38,13 @@ struct Term { value: Address, original: Address, ty: Address, literal: u32, ok: 
 struct Host {
     node: unsafe extern "C" fn(*const c_void) -> Condition,
     constant: unsafe extern "C" fn(Address) -> Constant,
-    broadcast_bit: unsafe extern "C" fn(Address, u64) -> u64,
     type_info: unsafe extern "C" fn(Address) -> TypeInfo,
     copy_node: unsafe extern "C" fn(Address) -> Address,
     copy_type: unsafe extern "C" fn(Address) -> Address,
     drop_node: unsafe extern "C" fn(Address),
     drop_type: unsafe extern "C" fn(Address),
-    scalar_type: unsafe extern "C" fn(u32, u64) -> Address,
-    allocate_bits: unsafe extern "C" fn(u64) -> Address,
-    drop_bits: unsafe extern "C" fn(ConstantBits),
-    make_constant: unsafe extern "C" fn(Address, ConstantBits, Address) -> Address,
+    scalar_type: unsafe extern "C" fn(Scalar, u64) -> Address,
+    make_constant: unsafe extern "C" fn(Address, *const Bits, u64, Address) -> Address,
     make_member: unsafe extern "C" fn(Address, Bytes) -> Address,
     make_unary: unsafe extern "C" fn(Bytes, Address) -> Address,
     make_binary: unsafe extern "C" fn(Bytes, Address, Address) -> Address,
@@ -113,17 +103,6 @@ struct BindingSlots {
     nodes: [Address; 2],
 }
 
-impl BindingSlots {
-    fn receive(&mut self, node: Box<OutputCondition>) {
-        unsafe { b_put_bound(self, 0, Box::into_raw(node).cast(), drop_node) };
-    }
-
-    fn finish(&mut self) -> Box<OutputCondition> {
-        let value = unsafe { b_take_bound(self, 0) };
-        unsafe { Box::from_raw(ptr::NonNull::new(value.cast()).unwrap().as_ptr()) }
-    }
-}
-
 impl Drop for BindingSlots {
     fn drop(&mut self) {
         unsafe { b_drop_bound_slots(self, drop_node) };
@@ -145,44 +124,32 @@ struct TypeSlot {
     owned: u32,
 }
 
+impl<'a> TypeSlot {
+    fn from_condition(condition: ConditionType<'a>) -> Self {
+        let (ty, owned) = match condition.layout {
+            Layout::Borrowed(ty) => (address(ty), 0),
+            Layout::Owned(ty) => (Box::into_raw(ty).cast(), 1),
+        };
+        Self { value: TypeResult { ty, literal: u32::from(condition.literal), ok: 1 }, owned }
+    }
+
+    fn into_condition(self) -> ConditionType<'a> {
+        let ty = ptr::NonNull::new(self.value.ty.cast::<Ty>()).unwrap();
+        let layout = if self.owned == 0 {
+            Layout::Borrowed(unsafe { ty.as_ref() })
+        } else {
+            Layout::Owned(unsafe { Box::from_raw(ty.as_ptr()) })
+        };
+        ConditionType { layout, literal: self.value.literal != 0 }
+    }
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct QuerySlots<'a> {
     terms: [Term; 2],
     types: [TypeSlot; 2],
     borrowed: PhantomData<&'a Ty>,
-}
-
-impl<'a> QuerySlots<'a> {
-    fn receive_term(&mut self, index: u32, term: OwnedTerm) {
-        unsafe { b_put_term(self, index, term.into_raw(), SLOT_DROPS) };
-    }
-
-    fn finish_term(&mut self) -> OwnedTerm {
-        let term = unsafe { b_take_term(self, 0) };
-        assert!(!term.value.is_null(), "missing condition term");
-        OwnedTerm(term)
-    }
-
-    fn receive_type(&mut self, index: u32, condition: ConditionType<'a>) {
-        let (ty, owned) = match condition.layout {
-            Layout::Borrowed(ty) => (address(ty), 0),
-            Layout::Owned(ty) => (Box::into_raw(ty).cast(), 1),
-        };
-        let value = TypeResult { ty, literal: u32::from(condition.literal), ok: 1 };
-        unsafe { b_put_type(self, index, TypeSlot { value, owned }, drop_type) };
-    }
-
-    fn finish_type(&mut self) -> ConditionType<'a> {
-        let slot = unsafe { b_take_type(self, 0) };
-        let ty = ptr::NonNull::new(slot.value.ty.cast::<Ty>()).unwrap();
-        let layout = if slot.owned == 0 {
-            Layout::Borrowed(unsafe { ty.as_ref() })
-        } else {
-            Layout::Owned(unsafe { Box::from_raw(ty.as_ptr()) })
-        };
-        ConditionType { layout, literal: slot.value.literal != 0 }
-    }
 }
 
 impl Drop for QuerySlots<'_> {
@@ -209,32 +176,23 @@ unsafe extern "C" fn constant(value: Address) -> Constant {
 unsafe extern "C" fn type_info(value: Address) -> TypeInfo {
     let ty = unsafe { borrowed::<Ty>(value) };
     let scalar = ty.components.first().map(|value| value.0);
-    TypeInfo { scalar: scalar.map_or(u32::MAX, |scalar| scalar as u32), width: scalar.map_or(0, Scalar::bit_width),
+    TypeInfo { scalar: scalar.map_or(u32::MAX, |scalar| scalar as u32),
         is_array: u32::from(ty.array.is_some()), is_variant: u32::from(ty.has_variants()),
         components: ty.components.len() as u64, length: ty.values.first().copied().unwrap_or(0) as u64 }
-}
-unsafe extern "C" fn broadcast_bit(value: Address, index: u64) -> u64 {
-    let value = unsafe { borrowed::<OutputConstant>(value) };
-    value.bits[index as usize % value.bits.len()]
 }
 unsafe extern "C" fn copy_node(value: Address) -> Address { own(unsafe { borrowed::<OutputCondition>(value) }.clone()) }
 unsafe extern "C" fn copy_type(value: Address) -> Address { own(unsafe { borrowed::<Ty>(value) }.clone()) }
 unsafe extern "C" fn drop_node(value: Address) { drop(unsafe { take::<OutputCondition>(value) }); }
 unsafe extern "C" fn drop_type(value: Address) { drop(unsafe { take::<Ty>(value) }); }
-unsafe extern "C" fn scalar_type(scalar: u32, count: u64) -> Address { own(Ty::vector(SCALARS[scalar as usize], count as usize)) }
-unsafe extern "C" fn allocate_bits(count: u64) -> Address {
-    Box::into_raw(Box::<[Bits]>::new_uninit_slice(count as usize)).cast()
-}
-unsafe extern "C" fn drop_bits(bits: ConstantBits) { drop(unsafe { bits.take() }); }
-// Consumes the original result containers. Origin only borrows the source
-// constant until the newly owned result has its original GeneratedOrigin.
-unsafe extern "C" fn make_constant(ty: Address, bits: ConstantBits, origin: Address) -> Address {
+unsafe extern "C" fn scalar_type(scalar: Scalar, count: u64) -> Address { own(Ty::vector(scalar, count as usize)) }
+// Consumes the original type container. Bits and origin remain borrowed by B
+// for this synchronous call only.
+unsafe extern "C" fn make_constant(ty: Address, bits: *const Bits, count: u64, origin: Address) -> Address {
     let generated_origin = if origin.is_null() { None } else {
         let value = unsafe { borrowed::<OutputConstant>(origin) };
         value.generated_origin.clone()
     };
-    // B supplies a fully written sequence, or releases the uninitialized buffer.
-    let bits = unsafe { bits.take().assume_init() }.into_vec();
+    let bits = unsafe { std::slice::from_raw_parts(bits, count as usize) }.to_vec();
     own(OutputCondition::Constant(OutputConstant { ty: unsafe { take(ty) }, bits, generated_origin }))
 }
 unsafe extern "C" fn make_member(base: Address, field: Bytes) -> Address {
@@ -281,11 +239,7 @@ unsafe extern "C" fn drop_indices(value: Address) { drop(unsafe { take::<Vec<usi
 unsafe extern "C" fn unary_type(ctx: Address, op: Bytes, ty: Address) -> UnaryRule {
     let ctx = unsafe { context(ctx) };
     match operators::unary(unsafe { op.text() }, unsafe { borrowed(ty) }, ctx.source, ctx.span) {
-        Ok(operation) => UnaryRule { operation: match operation {
-            None => 0, Some(UnaryOp::FloatNegate) => 1, Some(UnaryOp::SignedNegate) => 2,
-            Some(UnaryOp::UnsignedNegate) => 3, Some(UnaryOp::LogicalNot) => 4,
-            Some(UnaryOp::BitNot) => 5, Some(UnaryOp::Bitcast) => 0,
-        }, ok: 1 },
+        Ok(operation) => UnaryRule { operation: operation.map_or(6, |op| op as u32), ok: 1 },
         Err(error) => { ctx.error = Some(error); UnaryRule { operation: 0, ok: 0 } }
     }
 }
@@ -350,14 +304,15 @@ unsafe extern "C" fn fail(ctx: Address, kind: u32, text: Bytes) {
     };
     ctx.error = Some(Diagnostic { source: ctx.source.clone(), span: ctx.span, code, message });
 }
-fn host() -> Host {
-    Host { node, constant, broadcast_bit, type_info, copy_node, copy_type, drop_node, drop_type, scalar_type,
-        allocate_bits, drop_bits, make_constant, make_member, make_unary, make_binary,
-        parameter, lookup, variant, member, drop_indices, unary_type, binary_type, same_type, fail }
-}
+const HOST: Host = Host {
+    node, constant, type_info, copy_node, copy_type, drop_node, drop_type, scalar_type,
+    make_constant, make_member, make_unary, make_binary,
+    parameter, lookup, variant, member, drop_indices, unary_type, binary_type, same_type, fail,
+};
 #[repr(C)]
 struct BindingCursor { source: Address, request: Address, constant_name: Bytes, stage: u32, is_public: u32 }
 #[repr(C)]
+#[derive(Default)]
 struct QueryCursor { source: Address, request: Address, stage: u32, slot: u32 }
 #[repr(u32)]
 enum BindingNeed { Done, Child, Constant }
@@ -366,20 +321,8 @@ enum IdentityNeed { Done, Child, Type }
 #[repr(u32)]
 enum TypeNeed { Done, Child, Path }
 unsafe extern "C" {
-    #[link_name = "bootstrap.contract_condition::put_bound"]
-    fn b_put_bound(slots: &mut BindingSlots, index: u32, value: Address, drop_node: unsafe extern "C" fn(Address));
-    #[link_name = "bootstrap.contract_condition::take_bound"]
-    fn b_take_bound(slots: &mut BindingSlots, index: u32) -> Address;
     #[link_name = "bootstrap.contract_condition::drop_bound_slots"]
     fn b_drop_bound_slots(slots: &mut BindingSlots, drop_node: unsafe extern "C" fn(Address));
-    #[link_name = "bootstrap.contract_condition::put_term"]
-    fn b_put_term(slots: &mut QuerySlots<'_>, index: u32, value: Term, drops: SlotDrops);
-    #[link_name = "bootstrap.contract_condition::take_term"]
-    fn b_take_term(slots: &mut QuerySlots<'_>, index: u32) -> Term;
-    #[link_name = "bootstrap.contract_condition::put_type"]
-    fn b_put_type(slots: &mut QuerySlots<'_>, index: u32, value: TypeSlot, drop_type: unsafe extern "C" fn(Address));
-    #[link_name = "bootstrap.contract_condition::take_type"]
-    fn b_take_type(slots: &mut QuerySlots<'_>, index: u32) -> TypeSlot;
     #[link_name = "bootstrap.contract_condition::drop_query_slots"]
     fn b_drop_query_slots(slots: &mut QuerySlots<'_>, drops: SlotDrops);
     #[link_name = "bootstrap.contract_condition::input_names"]
@@ -388,18 +331,14 @@ unsafe extern "C" {
         emit: unsafe extern "C" fn(Address, Bytes));
     #[link_name = "bootstrap.source_bind::positional_index"]
     fn b_positional_index(bytes: *const u8, length: u64) -> u64;
-    #[link_name="bootstrap.contract_condition::bind_start"]
-    fn bind_start(value: Address, is_public: u32) -> BindingCursor;
-    #[link_name="bootstrap.contract_condition::bind_step"]
-    fn bind_step(state: *mut BindingCursor, slots: &mut BindingSlots, ctx: Address, host: Host) -> BindingNeed;
-    #[link_name="bootstrap.contract_condition::identity_start"]
-    fn identity_start(value: Address) -> QueryCursor;
-    #[link_name="bootstrap.contract_condition::identity_step"]
-    fn identity_step(state: *mut QueryCursor, slots: &mut QuerySlots<'_>, ctx: Address, host: Host) -> IdentityNeed;
-    #[link_name="bootstrap.contract_condition::type_start"]
-    fn type_start(value: Address) -> QueryCursor;
-    #[link_name="bootstrap.contract_condition::type_step"]
-    fn type_step(state: *mut QueryCursor, slots: &mut QuerySlots<'_>, ctx: Address, host: Host) -> TypeNeed;
+    #[link_name = "bootstrap.contract_condition::bind_step"]
+    fn bind_step(state: &mut BindingCursor, slots: &mut BindingSlots, received: Address, ctx: Address, host: Host) -> BindingNeed;
+    #[link_name = "bootstrap.contract_condition::identity_step"]
+    fn identity_step(state: &mut QueryCursor, slots: &mut QuerySlots<'_>, received_term: Term, received_type: TypeSlot,
+        out: &mut Term, ctx: Address, host: Host) -> IdentityNeed;
+    #[link_name = "bootstrap.contract_condition::type_step"]
+    fn type_step(state: &mut QueryCursor, slots: &mut QuerySlots<'_>, received: TypeSlot,
+        out: &mut TypeSlot, ctx: Address, host: Host) -> TypeNeed;
 }
 pub(super) fn add_input_names(condition: &OutputCondition, names: &mut BTreeSet<String>) {
     unsafe extern "C" fn emit(context: Address, name: Bytes) {
@@ -499,8 +438,7 @@ struct GuardDeclaration { target: Bytes, present: u32 }
 
 #[repr(C)]
 struct GuardProjection {
-    previous: *const usize,
-    selected: *mut usize,
+    selected: *const usize,
     count: usize,
     ok: u32,
 }
@@ -508,9 +446,8 @@ struct GuardProjection {
 #[repr(C)]
 struct GuardSelection {
     next: unsafe extern "C" fn(Address) -> GuardDeclaration,
-    whole: unsafe extern "C" fn(Address) -> *mut usize,
     member: unsafe extern "C" fn(Address, Bytes) -> GuardProjection,
-    finish: unsafe extern "C" fn(Address),
+    finish: unsafe extern "C" fn(Address, *const usize, usize),
 }
 
 unsafe extern "C" {
@@ -526,7 +463,6 @@ where I: Iterator<Item = FunctionContract> {
         clauses: I,
         current: Option<(String, OutputCondition, Span)>,
         layout: Option<Ty>,
-        previous: Vec<usize>,
         selected: Vec<usize>,
         error: Option<Diagnostic>,
         output: Vec<GuardClause>,
@@ -547,37 +483,31 @@ where I: Iterator<Item = FunctionContract> {
         }
     }
 
-    unsafe extern "C" fn whole<I>(context: Address) -> *mut usize {
-        let state = unsafe { &mut *context.cast::<Selection<'_, I>>() };
-        state.selected.resize(state.root.components.len(), 0);
-        state.selected.as_mut_ptr()
-    }
-
     unsafe extern "C" fn member<I>(context: Address, field: Bytes) -> GuardProjection {
         let state = unsafe { &mut *context.cast::<Selection<'_, I>>() };
         let layout = state.layout.as_ref().unwrap_or(state.root);
         let (_, _, span) = state.current.as_ref().unwrap();
         match member_type(layout, unsafe { field.text() }, state.source, *span) {
             Ok((layout, selected)) => {
-                state.previous = std::mem::replace(&mut state.selected, selected);
-                let previous = state.layout.replace(layout).map_or(ptr::null(), |_| state.previous.as_ptr());
-                GuardProjection { previous, selected: state.selected.as_mut_ptr(), count: state.selected.len(), ok: 1 }
+                state.selected = selected;
+                state.layout = Some(layout);
+                GuardProjection { selected: state.selected.as_ptr(), count: state.selected.len(), ok: 1 }
             }
             Err(error) => {
                 state.error = Some(error);
-                GuardProjection { previous: ptr::null(), selected: ptr::null_mut(), count: 0, ok: 0 }
+                GuardProjection { selected: ptr::null(), count: 0, ok: 0 }
             }
         }
     }
 
-    unsafe extern "C" fn finish<I>(context: Address) {
+    unsafe extern "C" fn finish<I>(context: Address, selected: *const usize, count: usize) {
         let state = unsafe { &mut *context.cast::<Selection<'_, I>>() };
         let (_, condition, span) = state.current.take().unwrap();
-        state.output.push((std::mem::take(&mut state.selected), condition, span));
+        state.output.push((unsafe { std::slice::from_raw_parts(selected, count) }.to_vec(), condition, span));
     }
 
-    let host = GuardSelection { next: next::<I>, whole: whole::<I>, member: member::<I>, finish: finish::<I> };
-    let mut state = Selection { source, root, clauses, current: None, layout: None, previous: Vec::new(),
+    let host = GuardSelection { next: next::<I>, member: member::<I>, finish: finish::<I> };
+    let mut state = Selection { source, root, clauses, current: None, layout: None,
         selected: Vec::new(), error: None, output: Vec::new() };
     unsafe { b_select_guard_clauses(Bytes::of(name), root.components.len(), ptr::from_mut(&mut state).cast(), host) };
     if let Some(error) = state.error { return Err(error); }
@@ -596,9 +526,9 @@ async fn path(
     let Some(path) = ConditionPath::new(value) else {
         return builder.fail(span, "B225", "输出条件的字段选择来自输入或 returned 的声明布局");
     };
+    #[repr(C)]
     struct Roots<'a> {
-        world: &'a World,
-        definition: ConditionScope<'a>,
+        binding: BindingContext<'a>,
         inputs: ConditionInputs<'a>,
     }
     unsafe extern "C" fn input(ctx: Address, name: Bytes, captured_length: u32) -> Address {
@@ -611,16 +541,15 @@ async fn path(
         };
         value.map_or(ptr::null_mut(), address)
     }
-    unsafe extern "C" fn parameter(ctx: Address, name: Bytes) -> u32 {
-        let roots = unsafe { borrowed::<Roots<'_>>(ctx) };
-        u32::from(roots.definition.has_parameter(unsafe { name.text() }))
-    }
-    unsafe extern "C" fn lookup(ctx: Address, name: Bytes) -> Lookup {
-        let roots = unsafe { borrowed::<Roots<'_>>(ctx) };
-        find_condition_constant(roots.world, roots.definition, unsafe { name.text() })
-    }
 
-    let roots = Roots { world: builder.world, definition: definition.condition_scope(), inputs };
+    let roots = Roots {
+        binding: BindingContext {
+            common: Context { source: definition.source, span, error: None },
+            world: builder.world,
+            definition: definition.condition_scope(),
+        },
+        inputs,
+    };
     let root = unsafe { path_value_root(path.start, returned.map_or(ptr::null_mut(), address),
         u32::from(definition.public), address(&roots), PathValueHost { input, parameter, lookup }) };
     let value = match root.kind {
@@ -821,31 +750,36 @@ pub(super) fn positional_index(name: &str) -> usize {
 }
 
 async fn bind_node(world: &World, definition: ConditionScope<'_>, value: &OutputCondition, span: Span) -> Result<Box<OutputCondition>> {
-    let mut ctx=BindingContext {
+    let mut ctx = BindingContext {
         common: Context { source: definition.source, span, error: None }, world, definition,
     };
     let mut slots = BindingSlots::default();
-    let mut cursor=unsafe { bind_start(address(value),u32::from(definition.public)) };
+    let mut cursor = BindingCursor {
+        source: address(value), request: ptr::null_mut(), constant_name: Bytes::of(""),
+        stage: 0, is_public: u32::from(definition.public),
+    };
+    let mut received = ptr::null_mut();
     loop {
-        let need=unsafe { bind_step(&mut cursor,&mut slots,ptr::from_mut(&mut ctx).cast(),host()) };
-        if let Some(error)=ctx.common.error.take() { return Err(error); }
+        let need = unsafe { bind_step(&mut cursor, &mut slots, received, ptr::from_mut(&mut ctx).cast(), HOST) };
+        received = ptr::null_mut();
+        if let Some(error) = ctx.common.error.take() { return Err(error); }
         match need {
-            BindingNeed::Done => return Ok(slots.finish()),
+            BindingNeed::Done => return Ok(unsafe { Box::from_raw(ptr::NonNull::new(cursor.request.cast()).unwrap().as_ptr()) }),
             BindingNeed::Child => {
-                let input=unsafe { borrowed(cursor.request) };
-                slots.receive(unsafe { world.call(bind_node(world,definition,input,span)).await }?);
+                let input = unsafe { borrowed(cursor.request) };
+                received = Box::into_raw(unsafe { world.call(bind_node(world, definition, input, span)).await }?).cast();
             }
             BindingNeed::Constant => {
-                let key=unsafe { cursor.constant_name.text() };
-                let constant=unsafe { world.call(constant::evaluate(world,key,&[])).await }?;
-                let (ty,bits,generated_origin)=constant.value.clone();
-                slots.receive(Box::new(OutputCondition::Constant(OutputConstant { ty,bits,generated_origin })));
+                let key = unsafe { cursor.constant_name.text() };
+                let constant = unsafe { world.call(constant::evaluate(world, key, &[])).await }?;
+                let (ty, bits, generated_origin) = constant.value.clone();
+                received = own(OutputCondition::Constant(OutputConstant { ty, bits, generated_origin }));
             }
         }
     }
 }
 pub(super) async fn bind_constants(world: &World, definition: ConditionScope<'_>, value: &OutputCondition, span: Span) -> Result<OutputCondition> {
-    Ok(*unsafe { world.call(bind_node(world,definition,value,span)).await }?)
+    Ok(*unsafe { world.call(bind_node(world, definition, value, span)).await }?)
 }
 async fn identity_term<'a>(
     world: &World, value: &OutputCondition,
@@ -854,19 +788,26 @@ async fn identity_term<'a>(
 ) -> Result<OwnedTerm> {
     let mut ctx = Context { source, span, error: None };
     let mut slots = QuerySlots::default();
-    let mut cursor=unsafe { identity_start(address(value)) };
+    let mut cursor = QueryCursor { source: address(value), ..Default::default() };
+    let mut received_term = Term::default();
+    let mut received_type = TypeSlot::default();
+    let mut out = Term::default();
     loop {
-        let need=unsafe { identity_step(&mut cursor,&mut slots,ptr::from_mut(&mut ctx).cast(),host()) };
-        if let Some(error)=ctx.error.take() { return Err(error); }
+        let need = unsafe {
+            identity_step(&mut cursor, &mut slots, received_term, received_type, &mut out, ptr::from_mut(&mut ctx).cast(), HOST)
+        };
+        received_term = Term::default();
+        received_type = TypeSlot::default();
+        if let Some(error) = ctx.error.take() { return Err(error); }
         match need {
-            IdentityNeed::Done => return Ok(slots.finish_term()),
+            IdentityNeed::Done => return Ok(OwnedTerm(out)),
             IdentityNeed::Child => {
-                let input=unsafe { borrowed(cursor.request) };
-                slots.receive_term(cursor.slot, unsafe { world.call(identity_term(world,input,path,source,span)).await }?);
+                let input = unsafe { borrowed(cursor.request) };
+                received_term = unsafe { world.call(identity_term(world, input, path, source, span)).await }?.into_raw();
             }
             IdentityNeed::Type => {
-                let input=unsafe { borrowed(cursor.request) };
-                slots.receive_type(cursor.slot, unsafe { world.call(type_value(world,input,path,source,span)).await }?);
+                let input = unsafe { borrowed(cursor.request) };
+                received_type = TypeSlot::from_condition(unsafe { world.call(type_value(world, input, path, source, span)).await }?);
             }
         }
     }
@@ -876,7 +817,7 @@ pub(super) async fn identity<'a>(
     path: &impl std::ops::AsyncFn(&OutputCondition) -> Result<Cow<'a, Ty>>,
     source: &'a Source, span: Span,
 ) -> Result<OutputCondition> {
-    Ok(unsafe { world.call(identity_term(world,value,path,source,span)).await }?.condition())
+    Ok(unsafe { world.call(identity_term(world, value, path, source, span)).await }?.condition())
 }
 async fn type_value<'a>(
     world: &World, value: &OutputCondition,
@@ -885,24 +826,27 @@ async fn type_value<'a>(
 ) -> Result<ConditionType<'a>> {
     let mut ctx = Context { source, span, error: None };
     let mut slots = QuerySlots::default();
-    let mut cursor=unsafe { type_start(address(value)) };
+    let mut cursor = QueryCursor { source: address(value), ..Default::default() };
+    let mut received = TypeSlot::default();
+    let mut out = TypeSlot::default();
     loop {
-        let need=unsafe { type_step(&mut cursor,&mut slots,ptr::from_mut(&mut ctx).cast(),host()) };
-        if let Some(error)=ctx.error.take() { return Err(error); }
+        let need = unsafe { type_step(&mut cursor, &mut slots, received, &mut out, ptr::from_mut(&mut ctx).cast(), HOST) };
+        received = TypeSlot::default();
+        if let Some(error) = ctx.error.take() { return Err(error); }
         match need {
-            TypeNeed::Done => return Ok(slots.finish_type()),
+            TypeNeed::Done => return Ok(out.into_condition()),
             TypeNeed::Child => {
-                let input=unsafe { borrowed(cursor.request) };
-                slots.receive_type(cursor.slot, unsafe { world.call(type_value(world,input,path,source,span)).await }?);
+                let input = unsafe { borrowed(cursor.request) };
+                received = TypeSlot::from_condition(unsafe { world.call(type_value(world, input, path, source, span)).await }?);
             }
             TypeNeed::Path => {
-                let input=unsafe { borrowed(cursor.request) };
-                let ty=unsafe { world.call(path(input)).await }?;
+                let input = unsafe { borrowed(cursor.request) };
+                let ty = unsafe { world.call(path(input)).await }?;
                 let layout = match ty {
                     Cow::Borrowed(ty) => Layout::Borrowed(ty),
                     Cow::Owned(ty) => Layout::Owned(Box::new(ty)),
                 };
-                slots.receive_type(cursor.slot, ConditionType { layout, literal:false });
+                received = TypeSlot::from_condition(ConditionType { layout, literal: false });
             }
         }
     }
@@ -969,10 +913,6 @@ impl<T> TaskWordOutput<'_, '_, T> {
     unsafe extern "C" fn append(context: Address, register: Reg) {
         unsafe { &mut *context.cast::<Self>() }.registers.push(register);
     }
-
-    fn host(word: unsafe extern "C" fn(Address, usize) -> TaskWord) -> TaskWordHost {
-        TaskWordHost { word, constant: Self::constant, append: Self::append }
-    }
 }
 
 pub(super) fn materialize_task_result(builder: &mut Builder<'_>, result: &Ty,
@@ -994,7 +934,8 @@ pub(super) fn materialize_task_result(builder: &mut Builder<'_>, result: &Ty,
 
     let mut output = TaskWordOutput { builder, registers: Vec::with_capacity(result.components.len()),
         input: ResultInput { ty: result, sources, bindings } };
-    let host = TaskWordOutput::<ResultInput<'_>>::host(word);
+    let host = TaskWordHost { word, constant: TaskWordOutput::<ResultInput<'_>>::constant,
+        append: TaskWordOutput::<ResultInput<'_>>::append };
     let complete = unsafe {
         b_materialize_task_result(result.components.len(), sources.len(), ptr::from_mut(&mut output).cast(), host)
     };
