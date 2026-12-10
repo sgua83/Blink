@@ -1,0 +1,107 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BSyntax",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BSyntax.lib",
+      "requires": [
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BText",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BUnicode",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/lexer.b",
+          "object": "blink_compiler_lexer.obj"
+        },
+        {
+          "source": "bootstrap/ast_storage.b",
+          "object": "blink_compiler_ast_storage.obj"
+        },
+        {
+          "source": "bootstrap/parser.b",
+          "object": "blink_compiler_parser.obj"
+        },
+        {
+          "source": "bootstrap/source_parse.b",
+          "object": "blink_compiler_source_parse.obj"
+        },
+        {
+          "source": "bootstrap/numeric_literal.b",
+          "object": "blink_compiler_numeric_literal.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BSyntax-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BSyntax.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/lexer.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ast_storage.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/parser.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/source_parse.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/numeric_literal.h",
+      "requires": [
+        {
+          "name": "BText",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}

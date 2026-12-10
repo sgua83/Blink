@@ -1,0 +1,47 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BTypeInfo",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTypeInfo.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "codec/builtin_type.b",
+          "object": "blink_compiler_builtin_type.obj"
+        },
+        {
+          "source": "codec/layout.b",
+          "object": "blink_compiler_layout.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTypeInfo-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BTypeInfo.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/builtin_type.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/layout.h",
+      "requires": []
+    }
+  ]
+}

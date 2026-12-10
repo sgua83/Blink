@@ -480,77 +480,77 @@ extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,
     }
     let left_count=first_tree.count;
     let right_count=second_tree.count;
-    if(left_count==1u64 && right_count==1u64){
+    if(left_count!=right_count){return left_count<right_count ? -i32(1) : i32(1);}
+    if(left_count==0u64){return i32(0);}
+    if(left_count==1u64){
         u64 hdr=size_of<OrderedNode>();
         return compare(
             unsafe_address(address_bits(first_tree.records)+(first_tree.root-1u64)*stride+hdr),
             unsafe_address(address_bits(second_tree.records)+(second_tree.root-1u64)*stride+hdr));
     }
-    u64 remaining=min(left_count,right_count);
-    if(remaining!=0u64){
-        u64 first_base=address_bits(first_tree.records);
-        u64 second_base=address_bits(second_tree.records);
-        u64 hdr=size_of<OrderedNode>();
-        u64 first=first_tree.root;
-        while(true){
-            u64 next=unsafe_position<OrderedNode>(unsafe_address(first_base+(first-1u64)*stride)).left;
-            if(next==0u64){break;}
-            first=next;
-        }
-        u64 second=second_tree.root;
-        while(true){
-            u64 next=unsafe_position<OrderedNode>(unsafe_address(second_base+(second-1u64)*stride)).left;
-            if(next==0u64){break;}
-            second=next;
-        }
-        while(true){
-            u64 a_cell=first_base+(first-1u64)*stride;
-            u64 b_cell=second_base+(second-1u64)*stride;
-            let order=compare(unsafe_address(a_cell+hdr),unsafe_address(b_cell+hdr));
-            if(order!=i32(0)){return order;}
-            remaining-=1u64;
-            if(remaining==0u64){break;}
-            OrderedNode fa=unsafe_position<OrderedNode>(unsafe_address(a_cell));
-            if(fa.right!=0u64){
-                first=fa.right;
-                while(true){
-                    u64 next=unsafe_position<OrderedNode>(unsafe_address(first_base+(first-1u64)*stride)).left;
-                    if(next==0u64){break;}
-                    first=next;
-                }
-            }else{
-                u64 child=first;
-                u64 parent=fa.parent;
-                while(parent!=0u64){
-                    OrderedNode p=unsafe_position<OrderedNode>(unsafe_address(first_base+(parent-1u64)*stride));
-                    if(p.left==child){break;}
-                    child=parent;
-                    parent=p.parent;
-                }
-                first=parent;
+    u64 remaining=left_count;
+    u64 first_base=address_bits(first_tree.records);
+    u64 second_base=address_bits(second_tree.records);
+    u64 hdr=size_of<OrderedNode>();
+    u64 first=first_tree.root;
+    while(true){
+        u64 next=unsafe_position<OrderedNode>(unsafe_address(first_base+(first-1u64)*stride)).left;
+        if(next==0u64){break;}
+        first=next;
+    }
+    u64 second=second_tree.root;
+    while(true){
+        u64 next=unsafe_position<OrderedNode>(unsafe_address(second_base+(second-1u64)*stride)).left;
+        if(next==0u64){break;}
+        second=next;
+    }
+    while(true){
+        u64 a_cell=first_base+(first-1u64)*stride;
+        u64 b_cell=second_base+(second-1u64)*stride;
+        let order=compare(unsafe_address(a_cell+hdr),unsafe_address(b_cell+hdr));
+        if(order!=i32(0)){return order;}
+        remaining-=1u64;
+        if(remaining==0u64){break;}
+        OrderedNode fa=unsafe_position<OrderedNode>(unsafe_address(a_cell));
+        if(fa.right!=0u64){
+            first=fa.right;
+            while(true){
+                u64 next=unsafe_position<OrderedNode>(unsafe_address(first_base+(first-1u64)*stride)).left;
+                if(next==0u64){break;}
+                first=next;
             }
-            OrderedNode fb=unsafe_position<OrderedNode>(unsafe_address(b_cell));
-            if(fb.right!=0u64){
-                second=fb.right;
-                while(true){
-                    u64 next=unsafe_position<OrderedNode>(unsafe_address(second_base+(second-1u64)*stride)).left;
-                    if(next==0u64){break;}
-                    second=next;
-                }
-            }else{
-                u64 child=second;
-                u64 parent=fb.parent;
-                while(parent!=0u64){
-                    OrderedNode p=unsafe_position<OrderedNode>(unsafe_address(second_base+(parent-1u64)*stride));
-                    if(p.left==child){break;}
-                    child=parent;
-                    parent=p.parent;
-                }
-                second=parent;
+        }else{
+            u64 child=first;
+            u64 parent=fa.parent;
+            while(parent!=0u64){
+                OrderedNode p=unsafe_position<OrderedNode>(unsafe_address(first_base+(parent-1u64)*stride));
+                if(p.left==child){break;}
+                child=parent;
+                parent=p.parent;
             }
+            first=parent;
+        }
+        OrderedNode fb=unsafe_position<OrderedNode>(unsafe_address(b_cell));
+        if(fb.right!=0u64){
+            second=fb.right;
+            while(true){
+                u64 next=unsafe_position<OrderedNode>(unsafe_address(second_base+(second-1u64)*stride)).left;
+                if(next==0u64){break;}
+                second=next;
+            }
+        }else{
+            u64 child=second;
+            u64 parent=fb.parent;
+            while(parent!=0u64){
+                OrderedNode p=unsafe_position<OrderedNode>(unsafe_address(second_base+(parent-1u64)*stride));
+                if(p.left==child){break;}
+                child=parent;
+                parent=p.parent;
+            }
+            second=parent;
         }
     }
-    return left_count<right_count ? -i32(1) : i32(left_count>right_count);
+    return i32(0);
 }
 
 address hash_slot_at(address entries,u64 index) on cpu {

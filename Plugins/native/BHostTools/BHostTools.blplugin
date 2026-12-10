@@ -1,0 +1,64 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BHostTools",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BHostTools.lib",
+      "requires": [
+        {
+          "name": "BFileIO",
+          "version": "1.0"
+        },
+        {
+          "name": "BFileSystem"
+        },
+        {
+          "name": "BProcess",
+          "version": "1.0"
+        },
+        {
+          "name": "BSystem",
+          "version": "1.0"
+        },
+        {
+          "name": "BMemory"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/host_sdk.b",
+          "object": "blink_compiler_host_sdk.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BHostTools-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BHostTools.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/host_sdk.h",
+      "requires": [
+        {
+          "name": "BFileIO",
+          "version": "1.0"
+        },
+        {
+          "name": "BFileSystem"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BUnicode",
+  "author": "BLEngine contributors",
+  "version": "1.0",
+  "sourceRoot": "Plugins/std/BUnicode/SDK",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BUnicode.lib",
+      "requires": [
+        {
+          "name": "BSequence"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "blink/unicode_scalar.b",
+          "object": "blink_compiler_unicode_scalar.obj",
+          "sourceRoot": "library"
+        },
+        {
+          "source": "blink/unicode.b"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BUnicode-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BUnicode.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/unicode.h",
+      "requires": [
+        {
+          "name": "BSequence"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/unicode_scalar.h",
+      "requires": [],
+      "sourceRoot": "library"
+    },
+    {
+      "kind": "b-source",
+      "target": "portable",
+      "path": "SDK/blink/unicode.b",
+      "requires": [
+        {
+          "name": "BSequence"
+        }
+      ]
+    }
+  ]
+}

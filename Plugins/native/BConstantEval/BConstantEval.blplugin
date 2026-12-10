@@ -1,0 +1,83 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BConstantEval",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BConstantEval.lib",
+      "requires": [
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
+          "name": "BGenerics",
+          "version": "1.0"
+        },
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BModuleInterface",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/constant_evaluation.b",
+          "object": "blink_compiler_constant_evaluation.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BConstantEval-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BConstantEval.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/constant_evaluation.h",
+      "requires": [
+        {
+          "name": "BGenerics",
+          "version": "1.0"
+        },
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BModuleInterface",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}

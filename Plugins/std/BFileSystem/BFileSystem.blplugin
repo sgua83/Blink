@@ -1,0 +1,78 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BFileSystem",
+  "author": "BLEngine contributors",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BFileSystem.lib",
+      "requires": [
+        {
+          "name": "BMemory"
+        },
+        {
+          "name": "BSystem"
+        },
+        {
+          "name": "BTime"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "blink/windows/file_native.h"
+        },
+        {
+          "source": "blink/windows/path_core.b",
+          "object": "blink_compiler_path_core.obj"
+        },
+        {
+          "source": "blink/windows/path.b"
+        },
+        {
+          "source": "blink/windows/directory.h"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BFileSystem-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BFileSystem.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/path.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/directory.h",
+      "requires": [
+        {
+          "name": "BTime",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/path_core.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/file_native.h",
+      "requires": []
+    }
+  ]
+}

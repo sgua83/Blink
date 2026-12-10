@@ -1,0 +1,215 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BOwnership",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BOwnership.lib",
+      "requires": [
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BProof",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/ownership_position.b",
+          "object": "blink_compiler_ownership_position.obj"
+        },
+        {
+          "source": "bootstrap/ownership_presence.b",
+          "object": "blink_compiler_ownership_presence.obj"
+        },
+        {
+          "source": "bootstrap/ownership_output.b",
+          "object": "blink_compiler_ownership_output.obj"
+        },
+        {
+          "source": "bootstrap/ownership_path.b",
+          "object": "blink_compiler_ownership_path.obj"
+        },
+        {
+          "source": "bootstrap/residency_analysis.b",
+          "object": "blink_compiler_residency_analysis.obj"
+        },
+        {
+          "source": "bootstrap/ownership_projection.b",
+          "object": "blink_compiler_ownership_projection.obj"
+        },
+        {
+          "source": "bootstrap/ownership_storage.b",
+          "object": "blink_compiler_ownership_storage.obj"
+        },
+        {
+          "source": "bootstrap/ownership_release.b",
+          "object": "blink_compiler_ownership_release.obj"
+        },
+        {
+          "source": "bootstrap/ownership_cleanup.b",
+          "object": "blink_compiler_ownership_cleanup.obj"
+        },
+        {
+          "source": "bootstrap/dataset_drop.b",
+          "object": "blink_compiler_dataset_drop.obj"
+        },
+        {
+          "source": "bootstrap/ownership_payload.b",
+          "object": "blink_compiler_ownership_payload.obj"
+        },
+        {
+          "source": "bootstrap/ownership_place.b",
+          "object": "blink_compiler_ownership_place.obj"
+        },
+        {
+          "source": "bootstrap/aggregate_positions.b",
+          "object": "blink_compiler_aggregate_positions.obj"
+        },
+        {
+          "source": "bootstrap/aggregate_proof.b",
+          "object": "blink_compiler_aggregate_proof.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BOwnership-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BOwnership.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_position.h",
+      "requires": [
+        {
+          "name": "BProof",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_presence.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_output.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_path.h",
+      "requires": [
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/residency_analysis.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_projection.h",
+      "requires": [
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_storage.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_release.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_cleanup.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/dataset_drop.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_payload.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/ownership_place.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/aggregate_positions.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/aggregate_proof.h",
+      "requires": []
+    }
+  ]
+}

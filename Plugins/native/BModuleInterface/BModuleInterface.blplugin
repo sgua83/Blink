@@ -1,0 +1,97 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BModuleInterface",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BModuleInterface.lib",
+      "requires": [
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
+          "name": "BHash",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/declarations.b",
+          "object": "blink_compiler_declarations.obj"
+        },
+        {
+          "source": "bootstrap/signatures.b",
+          "object": "blink_compiler_signatures.obj"
+        },
+        {
+          "source": "bootstrap/module_load.b",
+          "object": "blink_compiler_module_load.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BModuleInterface-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BModuleInterface.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/declarations.h",
+      "requires": [
+        {
+          "name": "BNames",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/signatures.h",
+      "requires": [
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/module_load.h",
+      "requires": [
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BSyntax",
+          "version": "1.0"
+        }
+      ]
+    }
+  ]
+}

@@ -2,18 +2,17 @@ module bootstrap.compiled_relation;
 import blink.windows.native_rows;
 import bootstrap.ordered_tree;
 
-i32 compare_graph_rows(address left, address right, usize left_count, usize right_count,
+i32 compare_graph_rows_reverse(address left, address right, usize count,
     GraphOrderPart part, cfn<i32,address,address,GraphOrderPart,usize> item) on cpu
     requires nonzero(item)
 {
-    let count = left_count < right_count ? left_count : right_count;
-    usize index = 0u64;
-    while (index < count) {
+    usize index = count;
+    while (index != 0u64) {
+        index -= 1u64;
         let order = item(left,right,part,index);
         if (order != i32(0)) { return order; }
-        index += 1u64;
     }
-    return left_count < right_count ? i32(-1) : i32(left_count > right_count);
+    return i32(0);
 }
 
 extern "C" i32 compare_graph(GraphOrderOperand left, GraphOrderOperand right, GraphOrderMode mode,
@@ -22,19 +21,23 @@ extern "C" i32 compare_graph(GraphOrderOperand left, GraphOrderOperand right, Gr
 {
     if (left.graph == right.graph) { return i32(0); }
     let prefix = mode == GraphOrderMode::Prefix;
-    if (prefix && left.nodes > right.nodes) { return i32(1); }
+    if (prefix) {
+        if (left.nodes > right.nodes || left.frames != right.frames) { return i32(1); }
+    } else {
+        if (left.nodes != right.nodes) { return left.nodes < right.nodes ? i32(-1) : i32(1); }
+        if (left.frames != right.frames) { return left.frames < right.frames ? i32(-1) : i32(1); }
+    }
 
-    let right_nodes = prefix ? left.nodes : right.nodes;
-    i32 order = compare_graph_rows(left.graph,right.graph,left.nodes,right_nodes,GraphOrderPart::Node,item);
+    i32 order = item(left.graph,right.graph,GraphOrderPart::Variables,0u64);
     if (order != i32(0)) { return order; }
 
-    order = item(left.graph,right.graph,GraphOrderPart::Variables,0u64);
+    order = item(left.graph,right.graph,GraphOrderPart::Inputs,0u64);
     if (order != i32(0)) { return order; }
 
-    order = compare_graph_rows(left.graph,right.graph,left.frames,right.frames,GraphOrderPart::Frame,item);
+    order = compare_graph_rows_reverse(left.graph,right.graph,left.frames,GraphOrderPart::Frame,item);
     if (order != i32(0)) { return order; }
 
-    return item(left.graph,right.graph,GraphOrderPart::Inputs,0u64);
+    return compare_graph_rows_reverse(left.graph,right.graph,left.nodes,GraphOrderPart::Node,item);
 }
 
 const u8 VALUE_LIVE = u8(16);

@@ -1,0 +1,55 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BMemory",
+  "author": "Blink",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BMemory.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/windows/memory.h"
+        },
+        {
+          "source": "blink/windows/native_rows.b",
+          "object": "blink_compiler_native_rows.obj"
+        },
+        {
+          "source": "blink/windows/owned_words.b",
+          "object": "blink_compiler_owned_words.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BMemory-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BMemory.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/memory.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/native_rows.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/windows/owned_words.h",
+      "requires": []
+    }
+  ]
+}

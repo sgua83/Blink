@@ -1,0 +1,297 @@
+{
+    "format":  "blink.plugin",
+    "schema":  2,
+    "name":  "BTypeRules",
+    "author":  "Blink",
+    "version":  "1.0",
+    "sourceRoot":  "crates/blanguage/src",
+    "artifacts":  [
+                      {
+                          "kind":  "module-library",
+                          "target":  "windows-x64",
+                          "path":  "Binaries/windows-x64/BTypeRules.lib",
+                          "requires":  [
+                                           {
+                                               "name":  "BCallContract",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIRAnalysis",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BNames",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BProof",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BScalar",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BTypeInfo",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BTypeLayout",
+                                               "version":  "1.0"
+                                           }
+                                       ],
+                          "inputs":  [
+                                         {
+                                             "source":  "bootstrap/type_families.b",
+                                             "object":  "blink_compiler_type_families.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/type_reference.b",
+                                             "object":  "blink_compiler_type_reference.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/type_value.b",
+                                             "object":  "blink_compiler_type_value.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/operator_types_core.b",
+                                             "object":  "blink_compiler_operator_types_core.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/operator_types_dataset.b",
+                                             "object":  "blink_compiler_operator_types_dataset.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/operator_types_matrix.b",
+                                             "object":  "blink_compiler_operator_types_matrix.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/operator_types_builtins.b",
+                                             "object":  "blink_compiler_operator_types_builtins.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/operator_types_values.b",
+                                             "object":  "blink_compiler_operator_types_values.obj"
+                                         },
+                                         {
+                                             "source":  "bootstrap/operator_types.b",
+                                             "object":  "blink_compiler_operator_types.obj"
+                                         }
+                                     ]
+                      },
+                      {
+                          "kind":  "native-host-library",
+                          "target":  "windows-x64",
+                          "path":  "Binaries/windows-x64/BTypeRules-host.lib",
+                          "requires":  [
+
+                                       ],
+                          "input":  {
+                                        "archive":  "Binaries/windows-x64/BTypeRules.lib"
+                                    }
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/type_families.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BNames",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BTypeInfo",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/type_reference.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BTypeInfo",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/type_value.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BNames",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BTypeInfo",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/operator_types_core.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BCallContract",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIRAnalysis",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BProof",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/operator_types_dataset.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BCallContract",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIRAnalysis",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BProof",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/operator_types_matrix.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BCallContract",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIRAnalysis",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BProof",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/operator_types_builtins.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BCallContract",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIRAnalysis",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BProof",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/operator_types_values.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BCallContract",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIRAnalysis",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BProof",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/operator_types.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BCallContract",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIRAnalysis",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BProof",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      }
+                  ]
+}

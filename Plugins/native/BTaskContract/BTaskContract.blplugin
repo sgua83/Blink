@@ -1,0 +1,158 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BTaskContract",
+  "author": "Blink",
+  "version": "1.0",
+  "sourceRoot": "crates/blanguage/src",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTaskContract.lib",
+      "requires": [
+        {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRAnalysis",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRTransform",
+          "version": "1.0"
+        },
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BProof",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeInfo",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ],
+      "inputs": [
+        {
+          "source": "bootstrap/task_parameters.b",
+          "object": "blink_compiler_task_parameters.obj"
+        },
+        {
+          "source": "bootstrap/task_callbacks.b",
+          "object": "blink_compiler_task_callbacks.obj"
+        },
+        {
+          "source": "bootstrap/task_lower.b",
+          "object": "blink_compiler_task_lower.obj"
+        },
+        {
+          "source": "bootstrap/task_sources.b",
+          "object": "blink_compiler_task_sources.obj"
+        },
+        {
+          "source": "bootstrap/task_completion.b",
+          "object": "blink_compiler_task_completion.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BTaskContract-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BTaskContract.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/task_parameters.h",
+      "requires": [
+        {
+          "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BNames",
+          "version": "1.0"
+        },
+        {
+          "name": "BProof",
+          "version": "1.0"
+        },
+        {
+          "name": "BTypeLayout",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/task_callbacks.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/task_lower.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BIRTransform",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/task_sources.h",
+      "requires": [
+        {
+          "name": "BProof",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/task_completion.h",
+      "requires": []
+    }
+  ]
+}

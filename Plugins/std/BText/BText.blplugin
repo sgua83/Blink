@@ -1,0 +1,60 @@
+{
+  "format": "blink.plugin",
+  "schema": 2,
+  "name": "BText",
+  "author": "BLEngine contributors",
+  "version": "1.0",
+  "artifacts": [
+    {
+      "kind": "module-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BText.lib",
+      "requires": [],
+      "inputs": [
+        {
+          "source": "blink/text_core.b",
+          "object": "blink_compiler_text_core.obj"
+        },
+        {
+          "source": "blink/text.b",
+          "sourceRoot": "Plugins/std/BText/SDK"
+        },
+        {
+          "source": "codec/number_text.b",
+          "sourceRoot": "crates/blanguage/src",
+          "object": "blink_compiler_number_text.obj"
+        }
+      ]
+    },
+    {
+      "kind": "native-host-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/BText-host.lib",
+      "requires": [],
+      "input": {
+        "archive": "Binaries/windows-x64/BText.lib"
+      }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/blink/text.h",
+      "sourceRoot": "Plugins/std/BText/SDK",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/number_text.h",
+      "sourceRoot": "crates/blanguage/src",
+      "requires": []
+    },
+    {
+      "kind": "b-source",
+      "target": "portable",
+      "path": "SDK/blink/text.b",
+      "requires": [],
+      "sourceRoot": "Plugins/std/BText/SDK"
+    }
+  ]
+}
