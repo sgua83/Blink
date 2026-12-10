@@ -202,38 +202,34 @@ extern "C" u32 contains(address value, Property property, TypeHost host) on cpu
     return 0;
 }
 
-u32 numeric_node(address value,NumericNode node,NumericHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.inspect) requires nonzero(host.scalar) {
+u32 numeric_node(address value,TypeNode node,TypeHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) {
     if(node.function!=0){return 0;}
-    BuiltinType name=recognize(node.name,u64(node.length));
+    BuiltinType name=recognize(node.name.bytes,u64(node.name.length));
     if(name.kind==BuiltinKind::Handle||name.kind==BuiltinKind::Address){return 0;}
     if(node.enumeration!=0||node.variants!=0u64||node.view!=0||node.array!=0
-        ||node.fields!=0u64||node.components==0u64){return 0;}
+        ||node.fields!=0u64||node.components.count==0u64){return 0;}
     usize index=0u64;
-    while(index<node.components){
-        if(host.scalar(value,index)==u32(BuiltinScalar::Bool)){return 0;}
+    while(index<node.components.count){
+        if(packed_value_field(node.components,index).scalar==u32(BuiltinScalar::Bool)){return 0;}
         index+=1u64;
     }
-    return contains(value,Property::Resources,host.types)==0 ? 1 : 0;
+    return contains(value,Property::Resources,host)==0 ? 1 : 0;
 }
 
-extern "C" u32 numeric(address value,NumericHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.inspect) requires nonzero(host.scalar) {
+extern "C" u32 numeric(address value,TypeHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) {
     return numeric_node(value,host.inspect(value),host);
 }
 
-extern "C" IndexedType indexed_type(address value,NumericHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.inspect) requires nonzero(host.scalar) {
-    NumericNode node=host.inspect(value);
+extern "C" IndexedType indexed_type(address value,TypeHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) {
+    TypeNode node=host.inspect(value);
     if(node.array!=0){
-        TypeNode array=host.types.inspect(value);
-        return IndexedType(host.types.child(value,Child::Array,0u64),array.count,IndexedKind::Array);
+        return IndexedType(host.child(value,Child::Array,0u64),node.count,IndexedKind::Array);
     }
-    if(node.components>1u64 && numeric_node(value,node,host)!=0){
-        return IndexedType(address(),u32(node.components),IndexedKind::Vector);
+    if(node.components.count>1u64 && numeric_node(value,node,host)!=0){
+        return IndexedType(address(),u32(node.components.count),IndexedKind::Vector);
     }
     return IndexedType(address(),0,IndexedKind::None);
 }
@@ -310,10 +306,18 @@ PathEntry named_entry(address value, Text name, Child kind, usize count,
     return PathEntry(Text(address(),0u64),TypePart(address(),0),0);
 }
 
+u32 variant_tag_value(TypeNode node, u32 bits) on cpu {
+    if (node.components.count != 0u64
+        && packed_value_field(node.components, 0u64).scalar == u32(BuiltinScalar::Bool)) {
+        return bits != 0 ? 1 : 0;
+    }
+    return bits;
+}
+
 extern "C" TypePart field(address value, Text path, address words, usize word_count,
     u32 active, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.part)
-    requires nonzero(host.entry) requires nonzero(host.tag) {
+    requires nonzero(host.entry) {
     TypePart missing=TypePart(unsafe_address(0u64),0);
     address current=value;
     u32 offset=0;
@@ -334,7 +338,7 @@ extern "C" TypePart field(address value, Text path, address words, usize word_co
                 usize at=usize(offset/4);
                 if (at>=word_count) { return missing; }
                 u32 bits=unsafe_position<u32>(unsafe_address(address_bits(words)+u64(at)*4u64));
-                if (host.tag(current,bits)!=selected.discriminant) { return missing; }
+                if (variant_tag_value(node,bits)!=selected.discriminant) { return missing; }
             }
             offset+=selected.part.offset;
             current=selected.part.value;
@@ -1401,11 +1405,11 @@ bool runtime_uniform_contains(ExecutionArgumentRange requirement, u64 bits) on c
 extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, Span values,
     address context, ExecutionArgumentHost host) on cpu
     requires nonzero(host.source.inspect) requires nonzero(host.fields.fields.types.inspect)
-    requires nonzero(host.fields.entry) requires nonzero(host.equal) requires nonzero(host.allocate)
+    requires nonzero(host.fields.entry) requires nonzero(host.equal)
     requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input)
     requires nonzero(host.range) {
     if (shapes != layout.buffers.count) { return ExecutionArgumentResult(ExecutionArgumentStatus::DatasetCount, 0u64); }
-    let words = host.allocate(context, u64(layout.bytes) / 4u64);
+    let words = layout.words;
     usize index = 0u64;
     while (index < layout.buffers.count) {
         let shape = host.shape(context);
@@ -1553,7 +1557,7 @@ address prefixed_layout_error<const P:u32>(array<u8,P> prefix,Text name) on cpu 
 extern "C" address store_dataset_scalar(address layout,address data,u32 count,u32 stride,u32 record,
     Text name,address input,PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.part)
-    requires nonzero(host.entry) requires nonzero(host.tag) requires nonzero(host.scalar_layout) {
+    requires nonzero(host.entry) {
     if(record>=count){return layout_error("数据集记录下标越界");}
     let start=u64(record)*u64(stride);
     let word=start/4u64;
@@ -1562,8 +1566,12 @@ extern "C" address store_dataset_scalar(address layout,address data,u32 count,u3
     let selected=field(layout,name,words,length,1,host);
     if(selected.value==address()){return prefixed_layout_error("未知或未激活的字段 ",name);}
     let value=read_execution_value(input);
-    let actual=host.scalar_layout(selected.value);
-    if(actual.count!=1u64||actual.offset!=0||actual.scalar!=value.scalar||actual.size!=value.size){
+    let actual=host.fields.types.inspect(selected.value);
+    if(actual.components.count!=1u64||actual.size!=value.size){
+        return named_layout_error("字段 ",name," 的标量类型与值不匹配");
+    }
+    let first=packed_value_field(actual.components,0u64);
+    if(first.offset!=0||first.scalar!=value.scalar){
         return named_layout_error("字段 ",name," 的标量类型与值不匹配");
     }
     write_execution_scalar(data,start+u64(selected.offset),value);
@@ -1600,7 +1608,7 @@ BoundViews bind_view_sources(ViewRecords records,usize declared,ViewEdges edges,
     requires nonzero(host.record) requires nonzero(host.name) requires nonzero(host.source)
     requires nonzero(host.compatible) requires nonzero(records.paths.fields.types.inspect)
     requires nonzero(records.paths.fields.types.child) requires nonzero(records.paths.fields.part)
-    requires nonzero(records.paths.entry) requires nonzero(records.paths.tag) {
+    requires nonzero(records.paths.entry) {
     let stride=records.stride/4u64;
     usize sources=0u64;
     usize index=0u64;
@@ -1642,7 +1650,7 @@ extern "C" ViewBindingError bind_dataset_views(ViewRecords records, usize declar
     requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.name)
     requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.publish)
     requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.types.child)
-    requires nonzero(records.paths.fields.part) requires nonzero(records.paths.entry) requires nonzero(records.paths.tag) {
+    requires nonzero(records.paths.fields.part) requires nonzero(records.paths.entry) {
     let discovered=scan_dataset_views(records,edges,false);
     if(discovered.error!=address()){return binding_error(discovered.error);}
     if(discovered.count!=edges.count){
@@ -1665,7 +1673,7 @@ extern "C" ViewBindingError bind_dataset_views(ViewRecords records, usize declar
 
 extern "C" usize dataset_view_source(ViewRecords records, u32 count, u32 record, Text name, ViewEdges edges) on cpu
     requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.part)
-    requires nonzero(records.paths.entry) requires nonzero(records.paths.tag) {
+    requires nonzero(records.paths.entry) {
     if(record>=count||records.contains==0){return ~0u64;}
     let begin=u64(record)*records.stride;
     let start=begin/4u64;
@@ -2666,8 +2674,8 @@ usize task_packet_value(Text bytes, usize offset, u32 size, inout TaskPacketStat
     return read_packed_value(task_payload_at(bytes.bytes,offset),size);
 }
 
-TaskPacketLoan task_packet_loan(TaskPacketInput input, PathEntry entry, usize next, TaskPacketHost host) on cpu
-    requires nonzero(host.cell) {
+TaskPacketLoan task_packet_loan(TaskPacketInput input, PathEntry entry, usize next, PathHost host) on cpu
+    requires nonzero(host.fields.types.inspect) {
     TaskPacketLoan loan = TaskPacketLoan(next,0u64,0u64,0u64,0u64,0u64,0u64,
         TaskPacketAccess::Read,0,0,TaskPacketStatus::Invalid);
     let name = entry.name;
@@ -2690,27 +2698,27 @@ TaskPacketLoan task_packet_loan(TaskPacketInput input, PathEntry entry, usize ne
         loan.root = task_packet_value(input.bytes,start,8,status);
         loan.pointer = 1;
     } else {
-        let root = host.cell(entry.part.value,0u64);
-        let count = host.cell(entry.part.value,1u64);
-        let stride = host.cell(entry.part.value,2u64);
-        let offset = host.cell(entry.part.value,3u64);
-        loan.root = task_packet_value(input.bytes,start+u64(root.offset),root.size,status);
-        loan.count = task_packet_value(input.bytes,start+u64(count.offset),count.size,status);
-        loan.stride = task_packet_value(input.bytes,start+u64(stride.offset),stride.size,status);
-        loan.offset = task_packet_value(input.bytes,start+u64(offset.offset),offset.size,status);
-        loan.pointer = root.pointer;
+        let cells = host.fields.types.inspect(entry.part.value).components;
+        let root = packed_value_field(cells,0u64);
+        let count = packed_value_field(cells,1u64);
+        let stride = packed_value_field(cells,2u64);
+        let offset = packed_value_field(cells,3u64);
+        loan.root = task_packet_value(input.bytes,start+u64(root.offset),scalar_storage_bits(root.scalar)/8,status);
+        loan.count = task_packet_value(input.bytes,start+u64(count.offset),scalar_storage_bits(count.scalar)/8,status);
+        loan.stride = task_packet_value(input.bytes,start+u64(stride.offset),scalar_storage_bits(stride.scalar)/8,status);
+        loan.offset = task_packet_value(input.bytes,start+u64(offset.offset),scalar_storage_bits(offset.scalar)/8,status);
+        loan.pointer = u32(root.scalar == u32(BuiltinScalar::U64));
     }
     loan.status = status;
     return loan;
 }
 
-TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host) on cpu
-    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
-    requires nonzero(host.cell) {
-    let count = host.paths.fields.types.inspect(input.layout).fields;
+TaskPacketLoan next_task_packet_loan(TaskPacketInput input, PathHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) {
+    let count = host.fields.types.inspect(input.layout).fields;
     usize index = input.index;
     while (index < count) {
-        let entry = host.paths.entry(input.layout,Child::Field,index);
+        let entry = host.entry(input.layout,Child::Field,index);
         index += 1u64;
         if (task_borrowed_field(entry.name,input.prefix)) {
             return task_packet_loan(input,entry,index,host);
@@ -2750,18 +2758,18 @@ u32 visit_task_result(address layout, address data, bool remember, TypeHost type
 }
 
 u32 task_result_position(TaskResultPacket packet, TaskPacketLoan loan, u32 success, bool remember,
-    TaskResultLayout host, TaskResultSink sink) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(sink.visit) {
+    PathHost host, TaskResultSink sink) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(sink.visit) {
     let layout = span_item(packet.types,loan.layout);
     let base = unsafe_address(loan.root);
     if (success == 0) {
         return sink.visit(sink.context,TaskResultPosition(layout,base),TaskResultAction::Consume);
     }
-    let types = host.packet.paths.fields.types;
+    let types = host.fields.types;
     if (loan.has_ready == 0) { return visit_task_result(layout,base,remember,types,sink); }
     ReadyTaskParts parts = ReadyTaskParts(address(),0u64,0u64);
-    u32 status = task_result_parts(layout,loan,packet,host.packet.paths.fields,parts);
+    u32 status = task_result_parts(layout,loan,packet,host.fields,parts);
     usize index = 0u64;
     while (status == 1 && index < parts.count) {
         let part = unsafe_position<TypePart>(task_payload_at(parts.parts,index*16u64));
@@ -2773,13 +2781,13 @@ u32 task_result_position(TaskResultPacket packet, TaskPacketLoan loan, u32 succe
 }
 
 u32 task_result_positions(TaskResultPacket packet, u32 success, bool remember,
-    TaskResultLayout host, TaskResultSink sink) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(sink.visit) {
+    PathHost host, TaskResultSink sink) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.entry)
+    requires nonzero(sink.visit) {
     TaskPacketInput input = TaskPacketInput(packet.layout,packet.input,packet.position_prefix,0u64,TaskPacketKind::Position);
     while (true) {
-        let loan = next_task_packet_loan(input,host.packet);
+        let loan = next_task_packet_loan(input,host);
         if (loan.status == TaskPacketStatus::End) { return 1; }
         if (loan.status == TaskPacketStatus::Invalid) { return 2; }
         let status = task_result_position(packet,loan,success,remember,host,sink);
@@ -2811,17 +2819,17 @@ u32 task_result_rows(address first, TaskPacketLoan loan, address layout, ReadyTa
 }
 
 u32 task_result_dataset(TaskResultPacket packet, TaskPacketLoan loan, u32 success,
-    TaskResultLayout host, TaskResultSink sink, TaskResultStorage storage) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.argument) requires nonzero(sink.visit)
+    PathHost host, TaskResultSink sink, TaskResultStorage storage) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(sink.visit)
     requires nonzero(storage.check) requires nonzero(storage.writable_base) {
-    let layout = host.argument(packet.layout,loan.layout);
+    let layout = span_item(host.fields.types.inspect(packet.layout).arguments,loan.layout);
     if (loan.access == TaskPacketAccess::Read || (success == 0 && loan.access != TaskPacketAccess::InOut)
-        || contains(layout,Property::Dataset,host.packet.paths.fields.types) == 0) { return 1; }
+        || contains(layout,Property::Dataset,host.fields.types) == 0) { return 1; }
     if (loan.pointer == 0 && storage.check(sink.context,loan.root) == 0) { return 0; }
     if (loan.count == 0u64) { return 1; }
     ReadyTaskParts parts = ReadyTaskParts(address(),0u64,0u64);
-    u32 status = loan.has_ready == 0 ? 1 : task_result_parts(layout,loan,packet,host.packet.paths.fields,parts);
+    u32 status = loan.has_ready == 0 ? 1 : task_result_parts(layout,loan,packet,host.fields,parts);
     if (status == 1 && (loan.has_ready == 0 || parts.count != 0u64)) {
         let first = loan.pointer == 0 ? storage.writable_base(sink.context,loan.root) : unsafe_address(loan.root);
         status = task_result_rows(first,loan,layout,parts,sink);
@@ -2830,15 +2838,15 @@ u32 task_result_dataset(TaskResultPacket packet, TaskPacketLoan loan, u32 succes
     return status;
 }
 
-u32 task_result_datasets(TaskResultPacket packet, u32 success, TaskResultLayout host,
+u32 task_result_datasets(TaskResultPacket packet, u32 success, PathHost host,
     TaskResultSink sink, TaskResultStorage storage) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(host.argument) requires nonzero(sink.visit)
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.entry)
+    requires nonzero(sink.visit)
     requires nonzero(storage.check) requires nonzero(storage.writable_base) {
     TaskPacketInput input = TaskPacketInput(packet.layout,packet.input,packet.dataset_prefix,0u64,TaskPacketKind::Dataset);
     while (true) {
-        let loan = next_task_packet_loan(input,host.packet);
+        let loan = next_task_packet_loan(input,host);
         if (loan.status == TaskPacketStatus::End) { return 1; }
         if (loan.status == TaskPacketStatus::Invalid) { return 2; }
         let status = task_result_dataset(packet,loan,success,host,sink,storage);
@@ -2848,10 +2856,9 @@ u32 task_result_datasets(TaskResultPacket packet, u32 success, TaskResultLayout 
 }
 
 extern "C" u32 capture_task_results(TaskResultPacket packet, address result, u32 success,
-    address nested, usize nested_count, TaskResultLayout host, TaskResultSink sink, TaskResultStorage storage) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(host.argument)
+    address nested, usize nested_count, PathHost host, TaskResultSink sink, TaskResultStorage storage) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.entry)
     requires nonzero(sink.visit) requires nonzero(storage.check) requires nonzero(storage.writable_base) {
     if (success != 0) {
         let position = TaskResultPosition(result,packet.flags.bytes);
@@ -2887,10 +2894,9 @@ extern "C" u32 append_task_result_position(address destination, TaskResultPositi
     return 1;
 }
 
-extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout host, address positions) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) {
+extern "C" u32 record_task_results(TaskResultPacket packet, PathHost host, address positions) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.entry) {
     let sink = TaskResultSink(positions,c_function(append_task_result_position));
     return task_result_positions(packet,1,true,host,sink);
 }
@@ -2929,16 +2935,16 @@ extern "C" u32 matches_task_completion(address layout, address output, address c
     return 0;
 }
 
-u32 bind_task_dataset_input(TaskResultPacket packet, TaskPacketLoan loan, TaskResultLayout host,
+u32 bind_task_dataset_input(TaskResultPacket packet, TaskPacketLoan loan, PathHost host,
     TaskInputValues values, TaskInputStorage storage) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.argument) requires nonzero(values.visit)
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(values.visit)
     requires nonzero(storage.lend) requires nonzero(storage.row_base) {
-    let layout = host.argument(packet.layout,loan.layout);
+    let layout = span_item(host.fields.types.inspect(packet.layout).arguments,loan.layout);
     let shared = loan.access == TaskPacketAccess::Read;
     if (loan.pointer == 0 && storage.lend(values.context,loan.root,u32(!shared)) == 0) { return 0; }
     if (loan.access == TaskPacketAccess::Write || loan.count == 0u64
-        || contains(layout,Property::Dataset,host.packet.paths.fields.types) == 0) { return 1; }
+        || contains(layout,Property::Dataset,host.fields.types) == 0) { return 1; }
     let base = loan.pointer == 0 ? storage.row_base(values.context,loan.root,u32(!shared)) : unsafe_address(loan.root);
     let action = shared ? TaskInputAction::Shared : TaskInputAction::Owned;
     usize index = 0u64;
@@ -2950,15 +2956,15 @@ u32 bind_task_dataset_input(TaskResultPacket packet, TaskPacketLoan loan, TaskRe
     return 1;
 }
 
-u32 bind_task_dataset_inputs(TaskResultPacket packet, TaskResultLayout host,
+u32 bind_task_dataset_inputs(TaskResultPacket packet, PathHost host,
     TaskInputValues values, TaskInputStorage storage) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
-    requires nonzero(host.argument) requires nonzero(values.visit)
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.entry)
+    requires nonzero(values.visit)
     requires nonzero(storage.lend) requires nonzero(storage.row_base) {
     TaskPacketInput input = TaskPacketInput(packet.layout,packet.input,packet.dataset_prefix,0u64,TaskPacketKind::Dataset);
     while (true) {
-        let loan = next_task_packet_loan(input,host.packet);
+        let loan = next_task_packet_loan(input,host);
         if (loan.status == TaskPacketStatus::End) { return 1; }
         if (loan.status == TaskPacketStatus::Invalid) { return 2; }
         if (bind_task_dataset_input(packet,loan,host,values,storage) == 0) { return 0; }
@@ -2966,18 +2972,18 @@ u32 bind_task_dataset_inputs(TaskResultPacket packet, TaskResultLayout host,
     }
 }
 
-u32 visit_task_input_references(TaskResultPacket packet, TaskResultLayout host,
+u32 visit_task_input_references(TaskResultPacket packet, PathHost host,
     TaskInputValues values, bool retiring) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.entry)
     requires nonzero(values.visit) {
     TaskPacketInput input = TaskPacketInput(packet.layout,packet.input,packet.position_prefix,0u64,TaskPacketKind::Position);
     while (true) {
-        let loan = next_task_packet_loan(input,host.packet);
+        let loan = next_task_packet_loan(input,host);
         if (loan.status == TaskPacketStatus::End) { return 1; }
         if (loan.status == TaskPacketStatus::Invalid) { return 2; }
         let layout = span_item(packet.types,loan.layout);
-        let collect = retiring ? contains(layout,Property::Dataset,host.packet.paths.fields.types) != 0
+        let collect = retiring ? contains(layout,Property::Dataset,host.fields.types) != 0
             : loan.access == TaskPacketAccess::InOut;
         if (collect) {
             let action = retiring ? TaskInputAction::Consumed : TaskInputAction::Owned;
@@ -2987,19 +2993,18 @@ u32 visit_task_input_references(TaskResultPacket packet, TaskResultLayout host,
     }
 }
 
-extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, TaskResultLayout host,
+extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, PathHost host,
     TaskInputValues values, TaskInputStorage storage) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
-    requires nonzero(host.argument)
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.entry)
     requires nonzero(values.visit) requires nonzero(storage.lend)
     requires nonzero(storage.row_base) requires nonzero(storage.install) {
     let status = bind_task_dataset_inputs(packet,host,values,storage);
     if (status != 1) { return status; }
-    let count = host.packet.paths.fields.types.inspect(packet.layout).fields;
+    let count = host.fields.types.inspect(packet.layout).fields;
     usize index = 0u64;
     while (index < count) {
-        let field = host.packet.paths.entry(packet.layout,Child::Field,index);
+        let field = host.entry(packet.layout,Child::Field,index);
         if (task_borrowed_field(field.name,read_prefix)) {
             let position = TaskResultPosition(field.part.value,task_payload_at(packet.input.bytes,u64(field.part.offset)));
             if (values.visit(values.context,position,TaskInputAction::Shared) == 0) { return 0; }
@@ -3011,9 +3016,9 @@ extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, TaskR
     return visit_task_input_references(packet,host,values,false);
 }
 
-extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host, TaskInputValues values) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+extern "C" u32 retire_task_inputs(TaskResultPacket packet, PathHost host, TaskInputValues values) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.entry)
     requires nonzero(values.visit) {
     return visit_task_input_references(packet,host,values,true);
 }

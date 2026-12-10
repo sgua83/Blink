@@ -162,9 +162,8 @@ extern "C" Optional<u64> module_initializer(SignatureNode source, Name result, u
 
 extern "C" SyntaxCursor syntax_start() on cpu {return SyntaxCursor(0);}
 extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expression,u32 present,
- address first_type,ExpressionHost host,NumericHost types) on cpu
- requires nonzero(host.inspect) requires nonzero(types.types.inspect) requires nonzero(types.types.child)
- requires nonzero(types.inspect) requires nonzero(types.scalar) {
+ address first_type,ExpressionHost host,TypeHost types) on cpu
+ requires nonzero(host.inspect) requires nonzero(types.inspect) requires nonzero(types.child) {
  if(cursor.phase==0){
   cursor.phase=1;
   if(expression.kind==ExpressionKind::Number){return SyntaxNeed::Number;}
@@ -237,9 +236,8 @@ extern "C" u32 is_place(address expression,address context,PlaceHost host) on cp
 }
 extern "C" PlaceCursor place_start() on cpu {return PlaceCursor(0);}
 extern "C" PlaceNeed place_step(inout PlaceCursor cursor,ExpressionView expression,address base_type,
- address context,PlaceHost host,NumericHost types) on cpu
- requires nonzero(host.inspect) requires nonzero(host.binding) requires nonzero(types.types.inspect) requires nonzero(types.types.child)
- requires nonzero(types.inspect) requires nonzero(types.scalar) {
+ address context,PlaceHost host,TypeHost types) on cpu
+ requires nonzero(host.inspect) requires nonzero(host.binding) requires nonzero(types.inspect) requires nonzero(types.child) {
  if(cursor.phase==0){
   if(expression.kind==ExpressionKind::Name){return PlaceNeed::Name;}
   if(expression.kind==ExpressionKind::Specialize&&unsafe_position_name(expression.text)){return PlaceNeed::External;}

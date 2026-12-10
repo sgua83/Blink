@@ -23,6 +23,10 @@ u32 layout_value(LayoutNode node, u64 index) on cpu {
     return unsafe_position<u32>(unsafe_address(address_bits(node.values_data) + index * 4u64));
 }
 
+address layout_argument(LayoutNode node, u64 index) on cpu {
+    return unsafe_address(address_bits(node.arguments_data) + index * node.argument_stride);
+}
+
 u32 layout_scalar_size(u32 scalar) on cpu {
     if (scalar == 7 || scalar == 8) { return 1; }
     if (scalar == 9 || scalar == 10) { return 2; }
@@ -101,7 +105,7 @@ void put_string(LayoutOutput output, LayoutText text) on cpu requires nonzero(ou
 
 void emit_header(LayoutOutput output, address value, LayoutSource source) on cpu
     requires nonzero(output.append)
-    requires nonzero(source.node) requires nonzero(source.argument) {
+    requires nonzero(source.node) {
     LayoutNode node = source.node(value);
     put(output, "{\"name\":");
     put_string(output, node.name);
@@ -130,7 +134,7 @@ void emit_header(LayoutOutput output, address value, LayoutSource source) on cpu
     u64 i = 0u64;
     while (i < node.arguments) {
         if (i != 0u64) { put(output, ","); }
-        put_string(output, source.node(source.argument(value, i)).name);
+        put_string(output, source.node(layout_argument(node, i)).name);
         i += 1u64;
     }
     put(output, "],\"const_arguments\":[");
@@ -174,7 +178,7 @@ void emit_header(LayoutOutput output, address value, LayoutSource source) on cpu
 LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink, LayoutSource source) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.node)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.dataset_name) {
     while (true) {
@@ -277,7 +281,7 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
 extern "C" void write_value(LayoutOutput output, address out, address value, LayoutSink sink, LayoutSource source) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.node)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.dataset_name) {
     sink.push(out, LayoutPart(LayoutPartKind::Value, value, 0u64));
@@ -287,7 +291,7 @@ extern "C" void write_value(LayoutOutput output, address out, address value, Lay
 extern "C" LayoutRequest next_reference(LayoutOutput output, address out, LayoutSink sink, LayoutSource source) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.node)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.dataset_name) {
     return walk(output, out, 1, sink, source);
@@ -314,7 +318,7 @@ extern "C" void write_interface(LayoutOutput output, address out, address owner,
     LayoutInterface declaration) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.node)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.dataset_name) requires nonzero(declaration.owner)
     requires nonzero(declaration.buffer) requires nonzero(declaration.uniform) {
@@ -372,7 +376,7 @@ extern "C" void write_interface(LayoutOutput output, address out, address owner,
 extern "C" void fill_value_slots(address value, u32 complete, SlotHost host) on cpu
     requires nonzero(host.shape) requires nonzero(host.child) requires nonzero(host.prepare)
     requires nonzero(host.copy) requires nonzero(host.payload_word) {
-    SlotType ty = host.shape(value);
+    LayoutNode ty = host.shape(value);
     if (complete != 0) {
         usize i = 0u64;
         while (i < ty.arguments) {
@@ -391,23 +395,24 @@ extern "C" void fill_value_slots(address value, u32 complete, SlotHost host) on 
         }
     }
 
-    if (ty.array != 0) {
+    if ((ty.flags & LAYOUT_ARRAY) != 0) {
+        u32 count = layout_value(ty, 0u64);
         address item = host.child(value, SlotChildKind::Element, 0u64).value;
         if (complete != 0) { fill_value_slots(item, complete, host); }
-        SlotType element = host.shape(item);
-        host.prepare(value, 0u64, usize(ty.count) * element.components);
-        if (element.components != 0u64) {
-            u32 mask = element.alignment - 1;
+        LayoutNode element = host.shape(item);
+        host.prepare(value, 0u64, usize(count) * element.components.count);
+        if (element.components.count != 0u64) {
+            u32 mask = element.align - 1;
             u32 stride = (element.size + mask) & ~mask;
             u32 i = 0;
-            while (i < ty.count) {
+            while (i < count) {
                 host.copy(value, item, i * stride);
                 i += 1;
             }
         }
     } else if (ty.variants != 0u64) {
         host.prepare(value, 1u64, 0u64);
-        usize offset = usize(ty.alignment);
+        usize offset = usize(ty.align);
         while (offset < usize(ty.size)) {
             host.payload_word(value, u32(offset));
             offset += 4u64;
@@ -436,7 +441,7 @@ bool same_layout_name(LayoutText left, LayoutText right) on cpu {
 }
 
 extern "C" u32 same_layout(address left, address right, LayoutMatchSource source) on cpu
-    requires nonzero(source.shape) requires nonzero(source.argument)
+    requires nonzero(source.shape)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.contracts_match) {
     LayoutNode a = source.shape(left);
@@ -456,7 +461,7 @@ extern "C" u32 same_layout(address left, address right, LayoutMatchSource source
     }
     index = 0u64;
     while (index < a.arguments) {
-        if (same_layout(source.argument(left, index), source.argument(right, index), source) == 0) {
+        if (same_layout(layout_argument(a, index), layout_argument(b, index), source) == 0) {
             return 0;
         }
         index += 1u64;

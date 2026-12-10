@@ -83,12 +83,23 @@ extern "C" u64 task_wait_size(u32 size, u32 alignment, usize sources) on cpu req
 extern "C" FieldPlacement task_completion(u32 size, u32 payload_alignment, u32 header_size, u32 header_alignment)
     on cpu requires nonzero(header_alignment);
 
+struct Text { address bytes; usize length; };
+struct PackedValueField { u32 scalar; u32 offset; };
+struct PackedValueLayout {
+    address fields; usize count; usize stride; usize scalar_offset; usize offset_offset;
+};
+PackedValueField packed_value_field(PackedValueLayout layout, usize index) on cpu;
+
 enum Property:u32 { Dataset=0; Resources=1; Arrays=3; Views=4; Borrows=5; Task=6; };
 enum Child:u32 { Variant=0; Array=1; Field=2; View=3; };
 struct TypeNode {
+    Text name;
     u32 task; u32 cleanup; u32 dataset; u32 view; u32 array; u32 address;
+    u32 function; u32 enumeration;
     usize variants; usize fields; u32 count; u32 alignment;
     u32 size; u32 tag_bytes; u32 swizzle_width;
+    PackedValueLayout components;
+    Span arguments;
 };
 struct TypeHost {
     cfn<TypeNode,address> ensures memory(read) inspect;
@@ -97,24 +108,13 @@ struct TypeHost {
 extern "C" u32 contains(address value, Property property, TypeHost host) on cpu
     requires nonzero(host.inspect) requires nonzero(host.child);
 
-struct NumericNode {
-    address name;usize length;u32 function;u32 enumeration;usize variants;
-    u32 view;u32 array;usize fields;usize components;
-};
-struct NumericHost {
-    TypeHost types;
-    cfn<NumericNode,address> ensures memory(read) inspect;
-    cfn<u32,address,usize> ensures memory(read) scalar;
-};
-extern "C" u32 numeric(address value,NumericHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.inspect) requires nonzero(host.scalar);
+extern "C" u32 numeric(address value,TypeHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child);
 
 enum IndexedKind:u32 { None=0; Array=1; Vector=2; };
 struct IndexedType { address element; u32 count; IndexedKind kind; };
-extern "C" IndexedType indexed_type(address value,NumericHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.inspect) requires nonzero(host.scalar);
+extern "C" IndexedType indexed_type(address value,TypeHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child);
 
 struct TypePart { address value; u32 offset; };
 struct FieldHost {
@@ -126,19 +126,15 @@ extern "C" void task_output_owners(address value, u32 base, FieldHost host, addr
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.part) requires nonzero(emit);
 
-struct Text { address bytes; usize length; };
 struct PathEntry { Text name; TypePart part; u32 discriminant; };
-struct ScalarFieldLayout { u32 size; u32 scalar; u32 offset; usize count; };
 struct PathHost {
     FieldHost fields;
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry;
-    cfn<u32,address,u32> ensures memory(read) tag;
-    cfn<ScalarFieldLayout,address> ensures memory(read) scalar_layout;
 };
 extern "C" TypePart field(address value, Text path, address words, usize word_count,
     u32 active, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.part)
-    requires nonzero(host.entry) requires nonzero(host.tag);
+    requires nonzero(host.entry);
 
 
 u8 path_byte(Text text, usize index) on cpu;
@@ -245,7 +241,7 @@ extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, St
 extern "C" void release_tile_groups(address groups) on cpu;
 
 // Typed consumers lend the selected plan, input iterator and one output storage to this call.
-struct ExecutionArgumentLayout { Span buffers; Span relations; Span uniforms; usize stages; u32 bytes; };
+struct ExecutionArgumentLayout { Span buffers; Span relations; Span uniforms; usize stages; address words; };
 struct ExecutionArgumentShape { address ty; u32 count; u32 byte_offset; u32 projected; };
 struct ExecutionArgumentInput { usize binding; u32 present; };
 enum ExecutionArgumentStatus:u32 {
@@ -256,16 +252,11 @@ enum ExecutionArgumentStatus:u32 {
 struct ExecutionArgumentStage { usize domain; usize selection; u32 has_selection; u32 has_prefix; Node operation; };
 struct ExecutionArgumentRange { usize component; Span intervals; usize lower_offset; usize upper_offset; };
 struct ExecutionArgumentScalar { u64 bits; u32 scalar; u32 size; };
-struct PackedValueField { u32 scalar; u32 offset; };
-struct PackedValueLayout {
-    address fields; usize count; usize stride; usize scalar_offset; usize offset_offset;
-};
-PackedValueField packed_value_field(PackedValueLayout layout, usize index) on cpu;
 extern "C" ExecutionArgumentScalar read_execution_value(address value) on cpu;
 extern "C" address store_dataset_scalar(address layout,address data,u32 count,u32 stride,u32 record,
     Text name,address input,PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.part)
-    requires nonzero(host.entry) requires nonzero(host.tag) requires nonzero(host.scalar_layout);
+    requires nonzero(host.entry);
 extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, address output) on cpu;
 extern "C" void copy_record_fields(address source, address target, usize records,
     usize source_stride, usize target_stride,
@@ -274,7 +265,6 @@ struct ExecutionArgumentHost {
     Host source;
     PathHost fields;
     cfn<u32,address,address> ensures memory(read) equal;
-    cfn<address,address,usize> allocate;
     cfn<ExecutionArgumentShape,address> shape;
     cfn<ExecutionArgumentStage,address,usize> stage;
     cfn<ExecutionArgumentInput,address> input;
@@ -284,7 +274,7 @@ struct ExecutionArgumentResult { ExecutionArgumentStatus status; usize index; };
 extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, Span values,
     address context, ExecutionArgumentHost host) on cpu
     requires nonzero(host.source.inspect) requires nonzero(host.fields.fields.types.inspect)
-    requires nonzero(host.fields.entry) requires nonzero(host.equal) requires nonzero(host.allocate)
+    requires nonzero(host.fields.entry) requires nonzero(host.equal)
     requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input)
     requires nonzero(host.range);
 extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu;
@@ -313,11 +303,11 @@ extern "C" ViewBindingError bind_dataset_views(ViewRecords records, usize declar
     requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.name)
     requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.publish)
     requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.types.child)
-    requires nonzero(records.paths.fields.part) requires nonzero(records.paths.entry) requires nonzero(records.paths.tag);
+    requires nonzero(records.paths.fields.part) requires nonzero(records.paths.entry);
 extern "C" address require_unbound_dataset_views(ViewRecords records) on cpu requires nonzero(records.walk);
 extern "C" usize dataset_view_source(ViewRecords records, u32 count, u32 record, Text name, ViewEdges edges) on cpu
     requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.part)
-    requires nonzero(records.paths.entry) requires nonzero(records.paths.tag);
+    requires nonzero(records.paths.entry);
 extern "C" u32 encode_dataset_views(ViewEdges edges, usize base, ViewWords words, address context,
     cfn<ViewHeader,address,usize> header) on cpu requires nonzero(header);
 
@@ -505,12 +495,6 @@ extern "C" TaskPayloadStatus select_task_payload(address value, address data, Ta
     requires nonzero(host.paths.entry)
     requires nonzero(host.consumed) requires nonzero(host.dataset);
 
-struct TaskPacketCell { u32 offset; u32 size; u32 pointer; };
-struct TaskPacketHost {
-    PathHost paths;
-    cfn<TaskPacketCell,address,usize> ensures memory(read) cell;
-};
-
 struct LinkedTaskType { address value; Text name; usize fields; };
 struct LinkedTaskTypes {
     cfn<LinkedTaskType,address,usize> inspect;
@@ -527,10 +511,6 @@ struct TaskResultPacket {
     address layout; Span types; Text input; Text flags;
     Text position_prefix; Text dataset_prefix; usize flag_stride;
 };
-struct TaskResultLayout {
-    TaskPacketHost packet;
-    cfn<address,address,usize> ensures memory(read) argument;
-};
 struct TaskResultSink {
     address context;
     cfn<u32,address,TaskResultPosition,TaskResultAction> visit;
@@ -540,15 +520,13 @@ struct TaskResultStorage {
     cfn<address,address,usize> writable_base;
 };
 extern "C" u32 capture_task_results(TaskResultPacket packet, address result, u32 success,
-    address nested, usize nested_count, TaskResultLayout host, TaskResultSink sink, TaskResultStorage storage) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(host.argument)
+    address nested, usize nested_count, PathHost host, TaskResultSink sink, TaskResultStorage storage) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.entry)
     requires nonzero(sink.visit) requires nonzero(storage.check) requires nonzero(storage.writable_base);
-extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout host, address positions) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell);
+extern "C" u32 record_task_results(TaskResultPacket packet, PathHost host, address positions) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.entry);
 extern "C" void merge_task_result_positions(address parent, address nested) on cpu;
 extern "C" void release_task_result_positions(address positions) on cpu;
 extern "C" u32 matches_task_completion(address layout, address output, address completion, PathHost host) on cpu
@@ -564,16 +542,15 @@ struct TaskInputStorage {
     cfn<address,address,usize,u32> row_base;
     cfn<u32,address> install;
 };
-extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, TaskResultLayout host,
+extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, PathHost host,
     TaskInputValues values, TaskInputStorage storage) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
-    requires nonzero(host.argument)
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.entry)
     requires nonzero(values.visit) requires nonzero(storage.lend)
     requires nonzero(storage.row_base) requires nonzero(storage.install);
-extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host, TaskInputValues values) on cpu
-    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
-    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+extern "C" u32 retire_task_inputs(TaskResultPacket packet, PathHost host, TaskInputValues values) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.entry)
     requires nonzero(values.visit);
 extern "C" void consume_task_result_positions(address positions, TaskInputValues values) on cpu
     requires nonzero(values.visit);

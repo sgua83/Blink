@@ -6,11 +6,7 @@ import bootstrap.ir_tiles;
 import codec.ir_dataflow;
 import bootstrap.stage_fusion;
 import bootstrap.scalar_values;
-
-extern "C" never abort() on cpu from "ucrtbase.dll";
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
+import blink.windows.native_rows;
 
 u64 preserve_registers(SavedLayout saved, u64 offset, address operations, address output) on cpu {
     u64 start = address_bits(output);
@@ -99,8 +95,7 @@ extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, Tile
     while (phase < source.phases) {
         Span live = source.live(source.context, phase);
         if (live.count != 0u64 && used == address()) {
-            used = HeapAlloc(GetProcessHeap(), 8, words * size_of<u64>());
-            if (used == address()) { abort(); }
+            used = alloc_zeroed(words * size_of<u64>());
         }
         index = 0u64;
         while (index < live.count) {
@@ -120,8 +115,7 @@ extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, Tile
     if (count == 0u64) { return TileFrameLayout(end, Span(address(), 0u64, 0u64)); }
 
     usize row_size = size_of<TileFramePrivateSlot>();
-    address rows = HeapAlloc(GetProcessHeap(), 0, count * row_size);
-    if (rows == address()) { abort(); }
+    address rows = alloc_bytes(count * row_size);
     usize placed = 0u64;
     index = 0u64;
     while (index < words) {
@@ -142,12 +136,12 @@ extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, Tile
         }
         index += 1u64;
     }
-    HeapFree(GetProcessHeap(), 0, used);
+    free_bytes(used);
     return TileFrameLayout(end, Span(rows, count, row_size));
 }
 
 extern "C" void drop_tile_private(Span placed) on cpu {
-    if (placed.data != address()) { HeapFree(GetProcessHeap(), 0, placed.data); }
+    if (placed.data != address()) { free_bytes(placed.data); }
 }
 
 TileFramePrivateSlot tile_private_slot(Span placed, TilePrivateKey key) on cpu {
@@ -161,7 +155,7 @@ TileFramePrivateSlot tile_private_slot(Span placed, TilePrivateKey key) on cpu {
         bool before = row.key.space == key.space ? row.key.index < key.index : u64(row.key.space) < u64(key.space);
         if (before) { first = middle + 1u64; } else { end = middle; }
     }
-    abort();
+    abort_memory();
 }
 
 const u32 RANGE_SAVE_COUNT = 5;

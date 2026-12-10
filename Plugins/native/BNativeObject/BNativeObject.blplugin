@@ -12,6 +12,10 @@
       "path": "Binaries/windows-x64/BNativeObject.lib",
       "requires": [
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BIR",
           "version": "1.0"
         },

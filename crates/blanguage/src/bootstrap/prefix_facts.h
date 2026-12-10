@@ -20,7 +20,7 @@ extern "C" BoundPrefix bind_prefix(Text data, Text count, Text counter_path, u32
     address context, BindHost host) on cpu
     requires nonzero(host.buffer) requires nonzero(host.counter_type)
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.part)
-    requires nonzero(host.paths.entry) requires nonzero(host.paths.tag);
+    requires nonzero(host.paths.entry);
 extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, address context, CallPrefixHost host) on cpu
     requires nonzero(host.layout) requires nonzero(host.component_offset)
     requires nonzero(host.materialize) requires nonzero(host.counter_type)
@@ -67,7 +67,7 @@ extern "C" PrefixDeclarationProblem select_prefix_declarations(address rows, u64
     address binding, address layouts, address scope, address relations, address bound, PrefixDeclarationHost host) on cpu
     requires nonzero(host.bind.buffer) requires nonzero(host.bind.counter_type)
     requires nonzero(host.bind.paths.fields.types.inspect) requires nonzero(host.bind.paths.fields.part)
-    requires nonzero(host.bind.paths.entry) requires nonzero(host.bind.paths.tag)
+    requires nonzero(host.bind.paths.entry)
     requires nonzero(host.read) requires nonzero(host.bytes) requires nonzero(host.emit) requires nonzero(host.emit_bound);
 extern "C" PrefixDeclarationProblem prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
     address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,

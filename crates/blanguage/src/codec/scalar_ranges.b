@@ -1,4 +1,5 @@
 module codec.scalar_ranges;
+import blink.windows.native_rows;
 
 u32 conflict_width(u64 bits) on cpu {
     u64 value = bits;
@@ -144,11 +145,6 @@ void sort_ranges(address values, u64 count, cfn<BitRange,address,u64> get,
     }
 }
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
 address range_location(address values, u64 index) on cpu {
     return unsafe_address(address_bits(values) + index * size_of<BitRange>());
 }
@@ -176,8 +172,7 @@ bool range_input_ordered(RangeInput input) on cpu requires nonzero(input.get) {
 
 address sort_range_input(RangeInput input) on cpu requires nonzero(input.get) {
     if (range_input_ordered(input)) { return address(); }
-    let storage = HeapAlloc(GetProcessHeap(), 0, input.count * size_of<BitRange>());
-    if (storage == address()) { abort(); }
+    let storage = alloc_bytes(input.count * size_of<BitRange>());
     u64 index = 0u64;
     while (index < input.count) {
         write_range_buffer(storage, index, input.get(input.values, index));
@@ -246,8 +241,8 @@ extern "C" BitPattern intersect_element_ranges(RangeInput left, RangeInput right
     let first = a == address() ? left : RangeInput(a, left.count, c_function(read_range_buffer));
     let second = b == address() ? right : RangeInput(b, right.count, c_function(read_range_buffer));
     intersect<1>(first, second, output, push);
-    if (a != address()) { HeapFree(GetProcessHeap(), 0, a); }
-    if (b != address()) { HeapFree(GetProcessHeap(), 0, b); }
+    if (a != address()) { free_bytes(a); }
+    if (b != address()) { free_bytes(b); }
     return combined;
 }
 

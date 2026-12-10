@@ -32,6 +32,8 @@ struct LayoutNode {
     u32 flags;
     u32 size;
     u32 align;
+    address arguments_data;
+    u64 argument_stride;
     u64 arguments;
     u64 values;
     LayoutComponents components;
@@ -41,6 +43,7 @@ struct LayoutNode {
 
 LayoutSlot layout_slot(LayoutComponents components, u64 index) on cpu;
 u32 layout_value(LayoutNode node, u64 index) on cpu;
+address layout_argument(LayoutNode node, u64 index) on cpu;
 
 struct LayoutField { LayoutText name; u32 offset; address value; };
 struct LayoutVariant { LayoutText name; u32 discriminant; u32 offset; address value; };
@@ -65,7 +68,6 @@ struct LayoutSink {
 
 struct LayoutSource {
     cfn<LayoutNode,address> node;
-    cfn<address,address,u64> argument;
     cfn<LayoutField,address,u64> field;
     cfn<LayoutVariant,address,u64> variant;
     cfn<void,address,address> dataset_name;
@@ -83,14 +85,14 @@ struct LayoutInterface {
 extern "C" void write_value(LayoutOutput output, address out, address value, LayoutSink sink, LayoutSource source) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.node)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.dataset_name);
 
 extern "C" LayoutRequest next_reference(LayoutOutput output, address out, LayoutSink sink, LayoutSource source) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.node)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.dataset_name);
 
@@ -102,19 +104,15 @@ extern "C" void write_interface(LayoutOutput output, address out, address owner,
     LayoutInterface declaration) on cpu
     requires nonzero(output.append)
     requires nonzero(sink.push) requires nonzero(sink.pop)
-    requires nonzero(source.node) requires nonzero(source.argument)
+    requires nonzero(source.node)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.dataset_name) requires nonzero(declaration.owner)
     requires nonzero(declaration.buffer) requires nonzero(declaration.uniform);
 
 enum SlotChildKind : u32 { Argument=0; Field=1; Variant=2; Element=3; };
 struct SlotChild { address value; u32 offset; };
-struct SlotType {
-    usize arguments; usize fields; usize variants; usize components;
-    u32 array; u32 count; u32 size; u32 alignment;
-};
 struct SlotHost {
-    cfn<SlotType,address> shape;
+    cfn<LayoutNode,address> shape;
     cfn<SlotChild,address,SlotChildKind,usize> child;
     cfn<void,address,usize,usize> prepare;
     cfn<void,address,address,u32> copy;
@@ -127,13 +125,12 @@ extern "C" void fill_value_slots(address value, u32 complete, SlotHost host) on 
 
 struct LayoutMatchSource {
     cfn<LayoutNode,address> shape;
-    cfn<address,address,usize> argument;
     cfn<LayoutField,address,usize> field;
     cfn<LayoutVariant,address,usize> variant;
     cfn<u32,address,address> contracts_match;
 };
 
 extern "C" u32 same_layout(address left, address right, LayoutMatchSource source) on cpu
-    requires nonzero(source.shape) requires nonzero(source.argument)
+    requires nonzero(source.shape)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.contracts_match);

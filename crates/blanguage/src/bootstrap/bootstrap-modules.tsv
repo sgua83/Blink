@@ -11,7 +11,7 @@ s	s	ir_inspection	codec/ir_inspection.b	shared_ir_dataflow
 s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error	
 s	s	shared_ir_dataflow	codec/ir_dataflow.b		
 s	s	condition_tree	codec/condition_tree.b		
-s	s	scalar_ranges	codec/scalar_ranges.b		
+s	s	scalar_ranges	codec/scalar_ranges.b	native_rows	
 s	s	scan_roles	spirv/scan_roles.b		
 s	l	native_rows	blink/windows/native_rows.b		
 s	l	owned_words	blink/windows/owned_words.b	native_rows	
@@ -145,11 +145,11 @@ c	s	function_body	bootstrap/function_body.b	function_body_types;function_body_lo
 c	s	return_exit	bootstrap/return_exit.b	native_rows	
 c	s	written_output	bootstrap/written_output.b		
 c	s	object_emit	bootstrap/object_emit.b	bindings;unwind;x64_encoding;x64_tail	
-c	s	dll_output	bootstrap/dll_output.b	coff;type_layout;object_emit;unwind;x64_tail;coff_write	
+c	s	dll_output	bootstrap/dll_output.b	native_rows;coff;type_layout;object_emit;unwind;x64_tail;coff_write	
 c	s	resource_factory	bootstrap/resource_factory.b	coff;object_emit;unwind;x64_tail;coff_write	
 c	s	instance_domain	bootstrap/instance_domain.b		
 c	s	unwind	bootstrap/unwind.b		
-c	s	frame_layout	bootstrap/frame_layout.b	private_slots;x64_encoding	
+c	s	frame_layout	bootstrap/frame_layout.b	native_rows;private_slots;x64_encoding	
 c	s	world_evaluation	bootstrap/world_evaluation.b		
 c	s	x64_encoding	bootstrap/x64_encoding.b	scalar_values	
 c	s	x64_tail	bootstrap/x64_tail.b	shared_ir_dataflow;scalar_values;unwind;x64_encoding	

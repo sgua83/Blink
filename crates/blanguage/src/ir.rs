@@ -60,6 +60,8 @@ pub(crate) mod layout {
         flags: u32,
         size: u32,
         align: u32,
+        arguments_data: *const c_void,
+        argument_stride: usize,
         arguments: usize,
         values: usize,
         components: LayoutComponents,
@@ -116,7 +118,6 @@ pub(crate) mod layout {
     #[derive(Clone, Copy)]
     struct LayoutSource {
         node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
-        argument: unsafe extern "C" fn(*const c_void, usize) -> *const c_void,
         field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
         variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
         dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void),
@@ -172,7 +173,7 @@ pub(crate) mod layout {
 
     const SINK: LayoutSink = LayoutSink { push: push_part, pop: pop_part };
     const SOURCE: LayoutSource = LayoutSource {
-        node, argument: argument_type, field, variant, dataset_name,
+        node, field, variant, dataset_name,
     };
 
 
@@ -291,6 +292,8 @@ pub(crate) mod layout {
             view: ty.view.as_deref().map_or(ptr::null(), |element| ptr::from_ref(element).cast()),
             values_data: ty.values.as_ptr(),
             flags, size: ty.size, align: ty.align,
+            arguments_data: ty.arguments.as_ptr().cast(),
+            argument_stride: std::mem::size_of::<Ty>(),
             arguments: ty.arguments.len(), values: ty.values.len(),
             components: LayoutComponents {
                 data: ty.components.as_ptr().cast(),
@@ -362,20 +365,8 @@ pub(crate) mod layout {
     struct SlotChild { value: *mut c_void, offset: u32 }
 
     #[repr(C)]
-    struct SlotType {
-        arguments: usize,
-        fields: usize,
-        variants: usize,
-        components: usize,
-        array: u32,
-        count: u32,
-        size: u32,
-        alignment: u32,
-    }
-
-    #[repr(C)]
     struct SlotHost {
-        shape: unsafe extern "C" fn(*const c_void) -> SlotType,
+        shape: unsafe extern "C" fn(*const c_void) -> LayoutNode,
         child: unsafe extern "C" fn(*mut c_void, SlotChildKind, usize) -> SlotChild,
         prepare: unsafe extern "C" fn(*mut c_void, usize, usize),
         copy: unsafe extern "C" fn(*mut c_void, *const c_void, u32),
@@ -389,28 +380,13 @@ pub(crate) mod layout {
 
     pub(super) fn fill_value_slots(value: &mut Ty, complete: bool) {
         let host = SlotHost {
-            shape: slot_type,
+            shape: node,
             child: slot_child,
             prepare: prepare_slots,
             copy: copy_slots,
             payload_word: append_payload_word,
         };
         unsafe { b_fill_value_slots(ptr::from_mut(value).cast(), u32::from(complete), host) };
-    }
-
-    unsafe extern "C" fn slot_type(value: *const c_void) -> SlotType {
-        let ty = unsafe { &*value.cast::<Ty>() };
-        let array = ty.array.is_some();
-        SlotType {
-            arguments: ty.arguments.len(),
-            fields: ty.fields.len(),
-            variants: ty.variants.len(),
-            components: ty.components.len(),
-            array: u32::from(array),
-            count: if array { ty.values[0] } else { 0 },
-            size: ty.size,
-            alignment: ty.align,
-        }
     }
 
     unsafe extern "C" fn slot_child(value: *mut c_void, kind: SlotChildKind, index: usize) -> SlotChild {
@@ -445,7 +421,6 @@ pub(crate) mod layout {
     #[repr(C)]
     struct LayoutMatchSource {
         shape: unsafe extern "C" fn(*const c_void) -> LayoutNode,
-        argument: unsafe extern "C" fn(*const c_void, usize) -> *const c_void,
         field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
         variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
         contracts_match: unsafe extern "C" fn(*const c_void, *const c_void) -> u32,
@@ -459,7 +434,6 @@ pub(crate) mod layout {
     pub(super) fn same_layout(left: &Ty, right: &Ty) -> bool {
         let source = LayoutMatchSource {
             shape: node,
-            argument: argument_type,
             field,
             variant,
             contracts_match,
@@ -491,11 +465,6 @@ pub(crate) mod layout {
                 field,
             }
         }
-    }
-
-    unsafe extern "C" fn argument_type(value: *const c_void, index: usize) -> *const c_void {
-        let ty = unsafe { &*value.cast::<Ty>() };
-        ptr::from_ref(&ty.arguments[index]).cast()
     }
 
     unsafe extern "C" fn contracts_match(left: *const c_void, right: *const c_void) -> u32 {
@@ -684,6 +653,29 @@ pub(crate) mod properties {
 
     fn address(value: &Ty) -> *const c_void { ptr::from_ref(value).cast() }
 
+    #[repr(C)]
+    struct Text { bytes: *const u8, length: usize }
+    #[repr(C)]
+    struct PackedValueLayout {
+        fields: *const c_void,
+        count: usize,
+        stride: usize,
+        scalar_offset: usize,
+        offset_offset: usize,
+    }
+
+    impl PackedValueLayout {
+        fn new(fields: &[(Scalar, u32)]) -> Self {
+            Self {
+                fields: fields.as_ptr().cast(),
+                count: fields.len(),
+                stride: std::mem::size_of::<(Scalar, u32)>(),
+                scalar_offset: std::mem::offset_of!((Scalar, u32), 0),
+                offset_offset: std::mem::offset_of!((Scalar, u32), 1),
+            }
+        }
+    }
+
     #[derive(Clone, Copy)]
     #[repr(u32)]
     pub(super) enum Query { Dataset=0, Resources=1, Arrays=3, Views=4, Borrows=5 }
@@ -693,9 +685,13 @@ pub(crate) mod properties {
     enum Child { Variant, Array, Field, View }
     #[repr(C)]
     struct Node {
+        name: Text,
         task: u32, cleanup: u32, dataset: u32, view: u32, array: u32, address: u32,
+        function: u32, enumeration: u32,
         variants: usize, fields: usize, count: u32, alignment: u32,
         size: u32, tag_bytes: u32, swizzle_width: u32,
+        components: PackedValueLayout,
+        arguments: super::dataflow::Span,
     }
     #[repr(C)]
     pub(crate) struct Host {
@@ -706,19 +702,8 @@ pub(crate) mod properties {
     #[cfg(feature = "compiler")]
     pub(crate) const DATASET_PATH_TYPES: Host = Host { inspect, child };
 
-    #[repr(C)]
-    struct NumericNode {
-        name:*const u8,length:usize,function:u32,enumeration:u32,variants:usize,
-        view:u32,array:u32,fields:usize,components:usize,
-    }
-    #[repr(C)]
-    pub(crate) struct NumericHost {
-        types:Host,
-        inspect:unsafe extern "C" fn(*const c_void)->NumericNode,
-        scalar:unsafe extern "C" fn(*const c_void,usize)->u32,
-    }
-    pub(crate) const NUMERIC_HOST: NumericHost =
-        NumericHost { types: Host { inspect, child }, inspect: numeric_node, scalar: numeric_scalar };
+    pub(crate) type NumericHost = Host;
+    pub(crate) const NUMERIC_HOST: NumericHost = Host { inspect, child };
 
     #[allow(dead_code)]
     #[repr(u32)]
@@ -790,17 +775,11 @@ pub(crate) mod properties {
     #[cfg(feature = "compiler")]
     type DatasetPathEmit = unsafe extern "C" fn(*mut c_void, *const usize, usize);
     #[repr(C)]
-    struct Text { bytes: *const u8, length: usize }
-    #[repr(C)]
     struct PathEntry { name: Text, part: Part, discriminant: u32 }
-    #[repr(C)]
-    struct ScalarFieldLayout { size: u32, scalar: u32, offset: u32, count: usize }
     #[repr(C)]
     pub struct PathHost {
         fields: FieldHost,
         entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry,
-        tag: unsafe extern "C" fn(*const c_void, u32) -> u32,
-        scalar_layout: unsafe extern "C" fn(*const c_void) -> ScalarFieldLayout,
     }
     #[derive(Clone, Copy)]
     #[repr(u32)]
@@ -1014,29 +993,25 @@ pub(crate) mod properties {
     pub(super) fn indexed_type(value: &Ty) -> IndexedType {
         unsafe { b_indexed_type(address(value), NUMERIC_HOST) }
     }
-    unsafe extern "C" fn numeric_node(value:*const c_void)->NumericNode {
-        let ty=unsafe { &*value.cast::<Ty>() };
-        NumericNode {name:ty.name.as_ptr(),length:ty.name.len(),function:u32::from(ty.function.is_some()),
-            enumeration:u32::from(ty.enumeration),variants:ty.variants.len(),view:u32::from(ty.view.is_some()),
-            array:u32::from(ty.array.is_some()),fields:ty.fields.len(),components:ty.components.len()}
-    }
-    unsafe extern "C" fn numeric_scalar(value:*const c_void,index:usize)->u32 {
-        unsafe { &*value.cast::<Ty>() }.components[index].0 as u32
-    }
     unsafe extern "C" fn inspect(value: *const c_void) -> Node {
         let ty = unsafe { &*value.cast::<Ty>() };
         Node {
+            name: Text { bytes: ty.name.as_ptr(), length: ty.name.len() },
             task: u32::from(ty.task_result().is_some()),
             cleanup: u32::from(ty.cleanup.is_some()),
             dataset: u32::from(ty.dataset.is_some()),
             view: u32::from(ty.view.is_some()),
             array: u32::from(ty.array.is_some()),
             address: u32::from(ty.is_address()),
+            function: u32::from(ty.function.is_some()),
+            enumeration: u32::from(ty.enumeration),
             variants: ty.variants.len(), fields: ty.fields.len(),
             count: if ty.array.is_some() { ty.values[0] } else { 0 }, alignment: ty.align,
             size: ty.size,
             tag_bytes: ty.variants.first().and(ty.components.first()).map_or(0, |(s, _)| s.size()),
             swizzle_width: if ty.is_handle() { 0 } else { ty.components.len() as u32 },
+            components: PackedValueLayout::new(&ty.components),
+            arguments: super::dataflow::Span::slice(&ty.arguments),
         }
     }
     unsafe extern "C" fn child(value: *const c_void, kind: Child, index: usize) -> *const c_void {
@@ -1173,22 +1148,9 @@ pub(crate) mod properties {
         PathEntry { name: Text { bytes: name.as_ptr(), length: name.len() },
             part: Part { value: address(value), offset }, discriminant }
     }
-    unsafe extern "C" fn tag(value: *const c_void, bits: u32) -> u32 {
-        unsafe { &*value.cast::<Ty>() }.variant_tag(bits)
-    }
-
-    unsafe extern "C" fn scalar_layout(value: *const c_void) -> ScalarFieldLayout {
-        let ty = unsafe { &*value.cast::<Ty>() };
-        let mut layout = ScalarFieldLayout { size: ty.size, scalar: 0, offset: 0, count: ty.components.len() };
-        if let Some(&(scalar, offset)) = ty.components.first() {
-            layout.scalar = scalar as u32;
-            layout.offset = offset;
-        }
-        layout
-    }
 
     pub fn path_host() -> PathHost {
-        PathHost { fields: FieldHost { types: Host { inspect, child }, part }, entry, tag, scalar_layout }
+        PathHost { fields: FieldHost { types: Host { inspect, child }, part }, entry }
     }
 
     #[repr(C)]
@@ -1270,19 +1232,6 @@ pub(crate) mod properties {
     }
 
     #[repr(C)]
-    struct TaskPacketCell { offset: u32, size: u32, pointer: u32 }
-    #[repr(C)]
-    struct TaskPacketHost {
-        paths: PathHost,
-        cell: unsafe extern "C" fn(*const c_void, usize) -> TaskPacketCell,
-    }
-    unsafe extern "C" fn task_packet_cell(ty: *const c_void, index: usize) -> TaskPacketCell {
-        let value = unsafe { &*ty.cast::<Ty>() };
-        let (scalar, offset) = value.components[index];
-        TaskPacketCell { offset, size: scalar.size(), pointer: u32::from(scalar == Scalar::U64) }
-    }
-
-    #[repr(C)]
     struct TaskResultInput {
         layout: *const c_void,
         types: super::dataflow::Span,
@@ -1291,12 +1240,6 @@ pub(crate) mod properties {
         position_prefix: Text,
         dataset_prefix: Text,
         flag_stride: usize,
-    }
-
-    #[repr(C)]
-    struct TaskResultLayout {
-        packet: TaskPacketHost,
-        argument: unsafe extern "C" fn(*const c_void, usize) -> *const c_void,
     }
 
     #[repr(C)]
@@ -1330,18 +1273,18 @@ pub(crate) mod properties {
 
     unsafe extern "C" {
         #[link_name = "codec.type_layout::bind_task_inputs"]
-        fn b_bind_task_inputs(input: TaskResultInput, read_prefix: Text, host: TaskResultLayout,
+        fn b_bind_task_inputs(input: TaskResultInput, read_prefix: Text, host: PathHost,
             values: TaskInputValues, storage: TaskInputStorage) -> u32;
         #[link_name = "codec.type_layout::retire_task_inputs"]
-        fn b_retire_task_inputs(input: TaskResultInput, host: TaskResultLayout, values: TaskInputValues) -> u32;
+        fn b_retire_task_inputs(input: TaskResultInput, host: PathHost, values: TaskInputValues) -> u32;
         #[link_name = "codec.type_layout::consume_task_result_positions"]
         fn b_consume_task_result_positions(positions: &TaskResultPositions, values: TaskInputValues);
         #[link_name = "codec.type_layout::capture_task_results"]
         fn b_capture_task_results(input: TaskResultInput, result: *const c_void, success: u32,
             nested: *const TaskResultPosition, nested_count: usize,
-            host: TaskResultLayout, sink: TaskResultSink, storage: TaskResultStorage) -> u32;
+            host: PathHost, sink: TaskResultSink, storage: TaskResultStorage) -> u32;
         #[link_name = "codec.type_layout::record_task_results"]
-        fn b_record_task_results(input: TaskResultInput, host: TaskResultLayout, positions: &mut TaskResultPositions) -> u32;
+        fn b_record_task_results(input: TaskResultInput, host: PathHost, positions: &mut TaskResultPositions) -> u32;
         #[link_name = "codec.type_layout::merge_task_result_positions"]
         fn b_merge_task_result_positions(parent: &mut TaskResultPositions, nested: &mut TaskResultPositions);
         #[link_name = "codec.type_layout::release_task_result_positions"]
@@ -1349,16 +1292,6 @@ pub(crate) mod properties {
         #[link_name = "codec.type_layout::matches_task_completion"]
         fn b_matches_task_completion(layout: *const c_void, output: *const u8, completion: *const u8,
             host: PathHost) -> u32;
-    }
-
-    unsafe extern "C" fn task_result_argument(ty: *const c_void, index: usize) -> *const c_void {
-        let ty = unsafe { &*ty.cast::<Ty>() };
-        address(&ty.arguments[index])
-    }
-
-    fn task_result_layout() -> TaskResultLayout {
-        TaskResultLayout { packet: TaskPacketHost { paths: path_host(), cell: task_packet_cell },
-            argument: task_result_argument }
     }
 
     fn task_bytes(bytes: &[u8]) -> Text { Text { bytes: bytes.as_ptr(), length: bytes.len() } }
@@ -1414,7 +1347,7 @@ pub(crate) mod properties {
         let storage = TaskInputStorage { lend: TaskBinding::<A>::lend, row_base: TaskBinding::<A>::row_base,
             install: TaskBinding::<A>::install };
         let status = unsafe {
-            b_bind_task_inputs(input,task_bytes(Ty::TASK_READ_FIELD_PREFIX.as_bytes()),task_result_layout(),values,storage)
+            b_bind_task_inputs(input,task_bytes(Ty::TASK_READ_FIELD_PREFIX.as_bytes()),path_host(),values,storage)
         };
         match status {
             1 => Ok(()),
@@ -1435,7 +1368,7 @@ pub(crate) mod properties {
     pub(super) unsafe fn retire_task_inputs<F: FnMut(&Ty,*mut u8)>(packet: TaskPacket<'_>, mut consumed: F) {
         let input = task_packet_input(packet.types,packet.input_type,task_bytes(packet.input),task_bytes(&[]));
         let values = TaskInputValues { context: ptr::from_mut(&mut consumed).cast(), visit: consume_task_position::<F> };
-        assert_eq!(unsafe { b_retire_task_inputs(input,task_result_layout(),values) },1,
+        assert_eq!(unsafe { b_retire_task_inputs(input,path_host(),values) },1,
             "retired task descriptors must match the generated packet");
     }
 
@@ -1485,7 +1418,7 @@ pub(crate) mod properties {
         let (positions,count) = nested.map_or((ptr::null(),0), |nested| (nested.rows.cast_const(),nested.count));
         let status = unsafe {
             b_capture_task_results(input, result, u32::from(success), positions, count,
-                task_result_layout(), sink, storage)
+                path_host(), sink, storage)
         };
         match status {
             1 => Ok(()),
@@ -1498,7 +1431,7 @@ pub(crate) mod properties {
         packet: TaskPacket<'_>, output: &[u8], positions: &mut TaskResultPositions,
     ) {
         let input = task_packet_input(packet.types,packet.input_type,task_bytes(packet.input),task_bytes(output));
-        let status = unsafe { b_record_task_results(input,task_result_layout(),positions) };
+        let status = unsafe { b_record_task_results(input,path_host(),positions) };
         assert_eq!(status, 1, "task result descriptors must match the generated output");
     }
 
@@ -1521,27 +1454,6 @@ pub(crate) mod properties {
         payload: Ty::TASK_COMPLETION_PAYLOAD, success: Ty::TASK_COMPLETION_SUCCESS,
         failed: Ty::TASK_COMPLETION_FAILED,
     };
-
-    #[repr(C)]
-    struct PackedValueLayout {
-        fields: *const c_void,
-        count: usize,
-        stride: usize,
-        scalar_offset: usize,
-        offset_offset: usize,
-    }
-
-    impl PackedValueLayout {
-        fn new(fields: &[(Scalar, u32)]) -> Self {
-            Self {
-                fields: fields.as_ptr().cast(),
-                count: fields.len(),
-                stride: std::mem::size_of::<(Scalar, u32)>(),
-                scalar_offset: std::mem::offset_of!((Scalar, u32), 0),
-                offset_offset: std::mem::offset_of!((Scalar, u32), 1),
-            }
-        }
-    }
 
     unsafe extern "C" {
         #[link_name = "codec.type_layout::create_task_buffers"]
@@ -2413,7 +2325,7 @@ pub(crate) mod execution {
         relations: Span,
         uniforms: Span,
         stages: usize,
-        bytes: u32,
+        words: *mut u32,
     }
 
     #[repr(C)]
@@ -2444,7 +2356,6 @@ pub(crate) mod execution {
         inspect: Host,
         fields: properties::PathHost,
         equal: unsafe extern "C" fn(*const c_void, *const c_void) -> u32,
-        allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u32,
         shape: unsafe extern "C" fn(*mut c_void) -> ArgumentShape,
         stage: unsafe extern "C" fn(*mut c_void, usize) -> ArgumentStage,
         input: unsafe extern "C" fn(*mut c_void) -> ArgumentInput,
@@ -2470,7 +2381,6 @@ pub(crate) mod execution {
     struct ExecutionArguments<'p, I> {
         program: &'p ExecutionPlan,
         shapes: I,
-        words: Vec<u32>,
         inputs: Option<std::collections::btree_set::Iter<'p, (usize, u32)>>,
     }
 
@@ -2478,15 +2388,9 @@ pub(crate) mod execution {
         fn host() -> ArgumentHost {
             ArgumentHost {
                 inspect: HOST, fields: properties::path_host(), equal: properties::layout_equal,
-                allocate: Self::allocate, shape: Self::shape, stage: Self::stage, input: Self::input,
+                shape: Self::shape, stage: Self::stage, input: Self::input,
                 range: Self::range,
             }
-        }
-
-        unsafe extern "C" fn allocate(context: *mut c_void, count: usize) -> *mut u32 {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.words.resize(count, 0);
-            state.words.as_mut_ptr()
         }
 
         unsafe extern "C" fn shape(context: *mut c_void) -> ArgumentShape {
@@ -2536,22 +2440,23 @@ pub(crate) mod execution {
             use ExecutionArgumentStatus as Status;
 
             let program = self;
+            let count = shapes.len();
+            let mut words = vec![0u32; if count == program.buffers().len() { (program.uniform_bytes() / 4) as usize } else { 0 }];
             let layout = ArgumentLayout {
                 buffers: Span::slice(program.buffers()),
                 relations: Span::slice(program.length_requirements()),
                 uniforms: Span::slice(program.uniforms()),
                 stages: program.stages().len(),
-                bytes: program.uniform_bytes(),
+                words: words.as_mut_ptr(),
             };
-            let count = shapes.len();
-            let mut input = ExecutionArguments { program, shapes, words: Vec::new(), inputs: None };
+            let mut input = ExecutionArguments { program, shapes, inputs: None };
             let result = unsafe {
                 b_prepare_arguments(layout, count, Span::slice(values), ptr::from_mut(&mut input).cast(),
                     ExecutionArguments::<I>::host())
             };
             let index = result.index;
             let message = match result.status {
-                Status::Valid => return Ok(input.words),
+                Status::Valid => return Ok(words),
                 Status::DatasetCount => "设备调用的数据集数量不匹配".into(),
                 Status::Layout => format!("绑定 {} 的数据布局与程序不一致", program.buffers()[index].name),
                 Status::FixedCount => {
@@ -2562,7 +2467,7 @@ pub(crate) mod execution {
                     let (left, right) = program.length_requirements()[index];
                     format!("程序 {} 的 same_length({}, {}) 不满足：实际元素数 {} 与 {}",
                         program.name(), program.buffers()[left].name, program.buffers()[right].name,
-                        input.words[2 + left], input.words[2 + right])
+                        words[2 + left], words[2 + right])
                 }
                 Status::Selection => "where 实际谓词容量不能小于原始域容量".into(),
                 Status::Tile => "tile 实际源容量不能小于阶段域容量".into(),

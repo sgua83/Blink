@@ -47,9 +47,8 @@ enum SyntaxNeed:u32 {Number=0;StaticU32=1;Bool=2;Name=3;First=4;Second=5;Member=
 struct SyntaxCursor {u32 phase;};
 extern "C" SyntaxCursor syntax_start() on cpu;
 extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expression,u32 present,
- address first_type,ExpressionHost host,NumericHost types) on cpu
- requires nonzero(host.inspect) requires nonzero(types.types.inspect) requires nonzero(types.types.child)
- requires nonzero(types.inspect) requires nonzero(types.scalar);
+ address first_type,ExpressionHost host,TypeHost types) on cpu
+ requires nonzero(host.inspect) requires nonzero(types.inspect) requires nonzero(types.child);
 enum ValueNeed:u32 {Expected=0;Read=1;Validate=2;Reject=3;Sources=4;Literal=5;Reference=6;};
 struct ValueCursor {u32 phase;u32 flags;};
 extern "C" ValueCursor value_start(u32 flags) on cpu;
@@ -66,9 +65,8 @@ enum PlaceNeed:u32 {Name=0;External=1;Parent=2;Member=3;BaseValue=5;Materialize=
 struct PlaceCursor {u32 phase;};
 extern "C" PlaceCursor place_start() on cpu;
 extern "C" PlaceNeed place_step(inout PlaceCursor cursor,ExpressionView expression,address base_type,
- address context,PlaceHost host,NumericHost types) on cpu
- requires nonzero(host.inspect) requires nonzero(host.binding) requires nonzero(types.types.inspect) requires nonzero(types.types.child)
- requires nonzero(types.inspect) requires nonzero(types.scalar);
+ address context,PlaceHost host,TypeHost types) on cpu
+ requires nonzero(host.inspect) requires nonzero(host.binding) requires nonzero(types.inspect) requires nonzero(types.child);
 enum ArgumentNeed:u32 {Place=1;AtomicPlace=2;MutablePlace=3;Expected=4;Read=5;MutableReturned=7;AtomicError=8;Resource=9;Empty=10;};
 struct ArgumentCursor {u32 phase;Access access;};
 extern "C" ArgumentNeed argument_step(inout ArgumentCursor cursor,address expression,address context,

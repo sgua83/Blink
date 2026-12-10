@@ -9,12 +9,7 @@ import bootstrap.coff;
 import bootstrap.coff_format;
 import bootstrap.coff_write;
 import bootstrap.bindings;
-
-extern "C" address calloc(u64 count, u64 size) on cpu from "ucrtbase.dll";
-extern "C" address malloc(u64 length) on cpu from "ucrtbase.dll";
-extern "C" void free(address buffer) on cpu from "ucrtbase.dll";
-extern "C" void abort() on cpu from "ucrtbase.dll";
-extern "C" address memcpy(address destination,address source,u64 length) on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 LayoutText absent_text() on cpu { return LayoutText(address(),0u64); }
 
@@ -107,11 +102,10 @@ LayoutText type_name(LayoutText prefix,DllArgument row,bool uniform) on cpu {
     array<u8,9> parameter="_uniform_";
     let join=uniform ? LayoutText(address_of(parameter[0]),9u64) : LayoutText(address_of(data[0]),6u64);
     let length=prefix.length+join.length+row.name.length;
-    let buffer=malloc(length);
-    if(address_bits(buffer)==0u64){abort();}
-    memcpy(buffer,prefix.bytes,prefix.length);
-    memcpy(advance_text(buffer,prefix.length),join.bytes,join.length);
-    memcpy(advance_text(buffer,prefix.length+join.length),row.name.bytes,row.name.length);
+    let buffer=alloc_bytes(length);
+    copy_bytes(buffer,prefix.bytes,prefix.length);
+    copy_bytes(advance_text(buffer,prefix.length),join.bytes,join.length);
+    copy_bytes(advance_text(buffer,prefix.length+join.length),row.name.bytes,row.name.length);
     return LayoutText(buffer,length);
 }
 
@@ -120,7 +114,7 @@ LayoutText append_layout(DllLayoutHost host,LayoutText prefix,DllArgument row,bo
     requires nonzero(host.shape) requires nonzero(host.field) {
     let name=type_name(prefix,row,uniform);
     let invalid=dll_write_layout(row.ty,name,host);
-    free(name.bytes);
+    free_bytes(name.bytes);
     return invalid;
 }
 
@@ -347,7 +341,7 @@ address entry_data(address owner,u64 length) on cpu {
 
 LayoutText entry_name<const N:u32>(address owner,array<u8,N> value) on cpu {
     let bytes=entry_data(owner,u64(N));
-    memcpy(bytes,address_of(value[0]),u64(N));
+    copy_bytes(bytes,address_of(value[0]),u64(N));
     return LayoutText(bytes,u64(N));
 }
 
@@ -378,8 +372,8 @@ void entry_definition(address owner,LayoutText suffix,u64 section) on cpu {
     let prefix=unsafe_position<DllObject>(owner).prefix;
     let length=prefix.length+suffix.length;
     let name=entry_data(owner,length);
-    memcpy(name,prefix.bytes,prefix.length);
-    memcpy(advance_text(name,prefix.length),suffix.bytes,suffix.length);
+    copy_bytes(name,prefix.bytes,prefix.length);
+    copy_bytes(advance_text(name,prefix.length),suffix.bytes,suffix.length);
     let index=unsafe_position<DllObject>(owner).defined;
     let rows=unsafe_position<DllObject>(owner).definitions;
     unsafe_position<BindingDefinition>(advance_text(rows,index*size_of<BindingDefinition>()))=
@@ -533,8 +527,7 @@ DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
     let associated=32u64;
     // The four section names and six runtime symbols use 192 bytes in this same allocation.
     let bytes=2u64*size_of<NativeImageDescriptor>()+256u64+layout.capacity+48u64+3u64*input.prefix.length+19u64+192u64;
-    let owner=calloc(1u64,size_of<DllObject>()+section_bytes+definitions+relocations+associated+bytes);
-    if(owner==address()){abort();}
+    let owner=alloc_zeroed(size_of<DllObject>()+section_bytes+definitions+relocations+associated+bytes);
     let sections=advance_text(owner,size_of<DllObject>());
     let symbols=advance_text(sections,section_bytes);
     let patches=advance_text(symbols,definitions);
@@ -562,7 +555,7 @@ DllEntryResult encode_entries(DllEntryInput input,DllEntrySink sink) on cpu
         sink.export_name(sink.context,dll_export(owner,2u64));
         if(input.factory.bytes!=address()){sink.export_name(sink.context,input.factory);}
     }
-    free(owner);
+    free_bytes(owner);
     return DllEntryResult(entry,EntryStatus::Complete,coff);
 }
 

@@ -15,7 +15,7 @@ BoundPrefix impl_bind_prefix(Text data, Text count, Text counter_path, u32 requi
     address context, BindHost host) on cpu
     requires nonzero(host.buffer) requires nonzero(host.counter_type)
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.part)
-    requires nonzero(host.paths.entry) requires nonzero(host.paths.tag) {
+    requires nonzero(host.paths.entry) {
     ContractBuffer domain = host.buffer(context, data);
     if (domain.value == address()) { return bind_problem(BindProblem::Domain); }
 
@@ -589,7 +589,7 @@ PrefixDeclarationProblem impl_select_prefix_declarations(address rows, u64 count
     address binding, address layouts, address scope, address relations, address bound, PrefixDeclarationHost host) on cpu
     requires nonzero(host.bind.buffer) requires nonzero(host.bind.counter_type)
     requires nonzero(host.bind.paths.fields.types.inspect) requires nonzero(host.bind.paths.fields.part)
-    requires nonzero(host.bind.paths.entry) requires nonzero(host.bind.paths.tag)
+    requires nonzero(host.bind.paths.entry)
     requires nonzero(host.read) requires nonzero(host.bytes) requires nonzero(host.emit) requires nonzero(host.emit_bound) {
     let required = mode == PrefixDeclarationMode::Require;
     let kind = required ? 0 : 1;
