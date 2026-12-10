@@ -6,13 +6,7 @@ import bootstrap.stage_fusion;
 import codec.ir_dataflow;
 import codec.builtin_type;
 import bootstrap.call_execution;
-
-extern "C" address calloc(usize count,usize bytes) on cpu from "ucrtbase.dll";
-extern "C" address malloc(usize bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address data) on cpu from "ucrtbase.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-extern "C" address memcpy(address destination,address source,usize bytes) on cpu from "ucrtbase.dll";
-extern "C" i32 memcmp(address first,address second,usize bytes) on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 const usize NO_REGISTER=18446744073709551615u64;
 const usize WORKER_ARGUMENT=2u64;
@@ -46,48 +40,53 @@ address advance(address data,usize size) on cpu {
     return unsafe_address(address_bits(data)+size);
 }
 
-address allocate(usize bytes) on cpu {
-    address data=malloc(bytes);
-    if(data==address()){abort();}
-    return data;
-}
-
-void copy_text(address destination,TaskText source) on cpu {
-    if(source.count!=0u64){memcpy(destination,source.data,source.count);}
-}
-
-TaskText join(TaskText first,TaskText second) on cpu {
-    address bytes=allocate(first.count+second.count);
-    copy_text(bytes,first);
-    copy_text(advance(bytes,first.count),second);
-    return TaskText(bytes,first.count+second.count);
-}
-
-TaskText numbered(TaskText prefix,TaskText mode,usize number,TaskText tail) on cpu {
-    array<u8,20> digits=array<u8,20>(u8(0));
-    u32 at=19;
-    usize remaining=number;
-    for(index in 0..20){
-        at=19-index;
-        digits[at]=u8(48u64+remaining%10u64);
-        remaining/=10u64;
-        if(remaining==0u64){break;}
+bool same_bytes(address first, address second, usize count) on cpu {
+    usize index = 0u64;
+    while (index < count) {
+        if (unsafe_position<u8>(advance(first, index)) != unsafe_position<u8>(advance(second, index))) {
+            return false;
+        }
+        index += 1u64;
     }
-    usize digit_count=20u64-u64(at);
-    usize stem=prefix.count+mode.count;
-    usize length=stem+digit_count+tail.count;
-    address bytes=allocate(length);
-    copy_text(bytes,prefix);
-    copy_text(advance(bytes,prefix.count),mode);
-    copy_text(advance(bytes,stem),TaskText(advance(address_of(digits[0]),u64(at)),digit_count));
-    copy_text(advance(bytes,stem+digit_count),tail);
-    return TaskText(bytes,length);
+    return true;
+}
+
+void copy_text(address destination, TaskText source) on cpu {
+    copy_bytes(destination, source.data, source.count);
+}
+
+TaskText join(TaskText first, TaskText second) on cpu {
+    address bytes = alloc_bytes(first.count + second.count);
+    copy_text(bytes, first);
+    copy_text(advance(bytes, first.count), second);
+    return TaskText(bytes, first.count + second.count);
+}
+
+TaskText numbered(TaskText prefix, TaskText mode, usize number, TaskText tail) on cpu {
+    array<u8, 20> digits = array<u8, 20>(u8(0));
+    u32 at = 19;
+    usize remaining = number;
+    for (index in 0..20) {
+        at = 19 - index;
+        digits[at] = u8(48u64 + remaining % 10u64);
+        remaining /= 10u64;
+        if (remaining == 0u64) { break; }
+    }
+    usize digit_count = 20u64 - u64(at);
+    usize stem = prefix.count + mode.count;
+    usize length = stem + digit_count + tail.count;
+    address bytes = alloc_bytes(length);
+    copy_text(bytes, prefix);
+    copy_text(advance(bytes, prefix.count), mode);
+    copy_text(advance(bytes, stem), TaskText(advance(address_of(digits[0]), u64(at)), digit_count));
+    copy_text(advance(bytes, stem + digit_count), tail);
+    return TaskText(bytes, length);
 }
 
 bool is_start(TaskText target) on cpu {
-    array<u8,16> spelling_bytes="blink_task_start";
-    TaskText spelling=TaskText(address_of(spelling_bytes[0]),16u64);
-    return target.count==spelling.count && memcmp(target.data,spelling.data,spelling.count)==0;
+    array<u8, 16> spelling_bytes = "blink_task_start";
+    TaskText spelling = TaskText(address_of(spelling_bytes[0]), 16u64);
+    return target.count == spelling.count && same_bytes(target.data, spelling.data, spelling.count);
 }
 
 struct BoundTask {
@@ -121,11 +120,11 @@ extern "C" u32 bind(address context,u32 root,usize functions,TaskText prefix,Bin
         let task=unsafe_position<BoundTask>(read_row(bindings.storage,index,size_of<BoundTask>()));
         if(status==0){host.publish(context,task.name,task.entry);}
         else{release_entry(task.entry);}
-        free(task.name.data);
+        free_bytes(task.name.data);
         index+=1u64;
     }
     release_reads(bindings.storage);
-    free(symbol.data);
+    free_bytes(symbol.data);
     return status;
 }
 
@@ -145,8 +144,7 @@ void scan_starts(Span code,inout AddressScan scan,u32 rewrite,Host ir) on cpu re
             let target=ir.inspect(inst.left);
             if(target.tag==1){
                 if(scan.rows==address()){
-                    scan.rows=calloc(scan.registers,size_of<TaskText>());
-                    if(scan.rows==address()){abort();}
+                    scan.rows=alloc_zeroed(scan.registers*size_of<TaskText>());
                 }
                 unsafe_position<TaskText>(row_at(scan.rows,inst.a))=task_text(target.first);
             }
@@ -173,7 +171,7 @@ AddressBook collect_addresses(Span code,usize registers,Host ir) on cpu
 }
 
 void release_addresses(AddressBook book) on cpu {
-    free(book.rows);
+    free_bytes(book.rows);
 }
 
 TaskText lookup(AddressBook book,usize index) on cpu {
@@ -189,7 +187,7 @@ u32 reject(address context,StartError error,RewriteHost host) on cpu requires no
 bool same_task_text(TaskText left,TaskText right) on cpu {
     if(left.count!=right.count){return false;}
     if(left.count==0u64){return (left.data==address())==(right.data==address());}
-    return memcmp(left.data,right.data,left.count)==0;
+    return same_bytes(left.data,right.data,left.count);
 }
 
 bool same_task_key(TaskKey left,TaskKey right,RewriteHost host) on cpu
@@ -287,7 +285,7 @@ extern "C" u32 rewrite_block(address block,Span original,address context,Address
 bool publish_position(address context,usize field,usize parameter,TaskText original,
     TaskText prefix,usize position,CallAccess access,EntryHost host) on cpu
     requires nonzero(host.publish_position) {
-    if(original.count<prefix.count || memcmp(original.data,prefix.data,prefix.count)!=0){return false;}
+    if(original.count<prefix.count || !same_bytes(original.data,prefix.data,prefix.count)){return false;}
     usize split=prefix.count;
     while(split<original.count && unsafe_position<u8>(advance(original.data,split))!=u8(58)){split+=1u64;}
     let tail=TaskText(advance(original.data,split),original.count-split);
@@ -298,7 +296,7 @@ bool publish_position(address context,usize field,usize parameter,TaskText origi
         : TaskText(address_of(write_mode[0]),6u64);
     let name=numbered(prefix,mode,position,tail);
     host.publish_position(context,field,parameter,name);
-    free(name.data);
+    free_bytes(name.data);
     return true;
 }
 
@@ -379,7 +377,7 @@ void entry_store(inout EntryBody body,EntryAddress base,u32 word,usize value) on
 Node entry_type(inout EntryBody body,View layout,Host ir) on cpu requires nonzero(ir.inspect) {
  let stride=size_of<EntryComponent>();
  let bytes=layout.second.count*stride;
- let record=allocate(size_of<EntryType>()+bytes+layout.first.count);
+ let record=alloc_bytes(size_of<EntryType>()+bytes+layout.first.count);
  let parts=advance(record,size_of<EntryType>());
  let name=advance(parts,bytes);
  copy_text(name,TaskText(layout.first.data,layout.first.count));
@@ -396,7 +394,7 @@ Node entry_type(inout EntryBody body,View layout,Host ir) on cpu requires nonzer
 }
 
 TaskText entry_name(TaskText original) on cpu {
- let name=allocate(original.count);
+ let name=alloc_bytes(original.count);
  copy_text(name,original);
  return TaskText(name,original.count);
 }
@@ -441,7 +439,7 @@ Span entry_ids(address ids,usize first,usize count) on cpu {
 }
 
 void finish_entry(inout EntryBody body) on cpu {
- let ids=allocate(body.registers.count*size_of<usize>());
+ let ids=alloc_bytes(body.registers.count*size_of<usize>());
  body.ids=ids;
  usize at=0u64;
  while(at<body.registers.count){
@@ -468,17 +466,17 @@ extern "C" void release_entry(usize owner) on cpu {
  let body=unsafe_position<EntryBody>(storage);
  usize at=0u64;
  while(at<body.layouts.count){
-  free(unsafe_position<address>(read_row(body.layouts.storage,at,size_of<address>())));
+  free_bytes(unsafe_position<address>(read_row(body.layouts.storage,at,size_of<address>())));
   at+=1u64;
  }
  release_reads(body.layouts.storage);
  release_reads(body.code.storage);
  release_reads(body.registers.storage);
  release_reads(body.arguments.storage);
- free(body.worker.target.name.data);
- free(body.selector.target.name.data);
- free(body.ids);
- free(storage);
+ free_bytes(body.worker.target.name.data);
+ free_bytes(body.selector.target.name.data);
+ free_bytes(body.ids);
+ free_bytes(storage);
 }
 
 extern "C" View inspect_entry(Node node) on cpu {
@@ -684,7 +682,7 @@ EntryStatus build_entry(inout EntryBody body,address context,EntrySpec spec,Entr
 extern "C" EntryCreate emit_entry(address context,EntrySpec spec,EntryNames names,EntryHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.field) requires nonzero(host.valid)
  requires nonzero(host.publish_position) {
- let owner=allocate(size_of<EntryBody>());
+ let owner=alloc_bytes(size_of<EntryBody>());
  let storage=ReadList(ReadStorage(address(),0u64),0u64);
  let empty_call=EntryInvoke(EntryTarget(TaskText(address(),0u64)),empty_span(),empty_span(),empty_node(),0u64,0u64,0);
  unsafe_position<EntryBody>(owner)=EntryBody(storage,storage,storage,storage,address(),empty_call,empty_call,

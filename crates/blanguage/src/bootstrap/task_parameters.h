@@ -155,19 +155,14 @@ struct ReplaySource { usize input; usize component; ReplaySourceKind kind; };
 struct ReplaySlot { ReplaySource source; usize input; u32 read; u32 covered; };
 struct ReplayGuard { ReplaySource source; address words; usize count; };
 struct ReplayWord { usize input; u32 local; };
-struct ReplayHost {
-    cfn<ReplayGuard,address> next;
-    cfn<ReplayWord,address,usize> word;
-    cfn<void,address,usize> select;
-};
-extern "C" void plan_call_replays(address slots,usize slot_count,address context,ReplayHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.select);
+extern "C" void plan_call_replays(address slots, usize slot_count, address guards, usize guard_count,
+    address selected, cfn<ReplayWord, address, usize> word) on cpu
+    requires nonzero(word);
 
 struct CompletionAddress { usize low; usize high; };
-enum DestinationCandidateKind:u32 { End=0; Ready=1; Unavailable=2; };
 enum DestinationKind:u32 { Missing=0; Single=1; Selected=2; };
-struct DestinationCandidate { ReplaySource source; CompletionAddress location; DestinationCandidateKind kind; };
+struct DestinationCandidate { ReplaySource source; CompletionAddress location; u32 ready; };
 struct CompletionDestination { CompletionAddress location; DestinationKind kind; };
-extern "C" CompletionDestination choose_task_completion(address context,usize task,NativeEmitter code,
-    cfn<DestinationCandidate,address> next) on cpu
-    requires nonzero(next) requires nonzero(code.reg) requires nonzero(code.emit);
+extern "C" CompletionDestination choose_task_completion(address candidates, usize count, usize task,
+    NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit);

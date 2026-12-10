@@ -1390,14 +1390,13 @@ mod completion_sources {
     use crate::ir::scalar_ranges::BitRange;
 
     #[repr(C)]
-    struct SourceRanges {
+    struct ReturnSource {
         records: *const BitRange,
         count: usize,
+        active: u32,
     }
     #[repr(C)]
     struct ReturnHost {
-        ranges: unsafe extern "C" fn(*const c_void, usize) -> SourceRanges,
-        active: unsafe extern "C" fn(*const c_void, usize) -> u32,
         begin: unsafe extern "C" fn(*mut c_void, usize),
         restrict: unsafe extern "C" fn(*mut c_void, Reg, u32),
         publish: unsafe extern "C" fn(*mut c_void),
@@ -1405,7 +1404,10 @@ mod completion_sources {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.task_sources::select_task_return_groups"]
-        fn b_select_task_return_groups(count: usize, context: *mut c_void, origin: Reg, host: ReturnHost, code: NativeEmitter) -> u32;
+        fn b_select_task_return_groups(
+            sources: *const ReturnSource, count: usize, context: *mut c_void,
+            origin: Reg, host: ReturnHost, code: NativeEmitter,
+        ) -> u32;
     }
 
     pub(super) fn select_task_return_groups(builder: &mut Builder<'_>, origin: Reg,
@@ -1414,15 +1416,6 @@ mod completion_sources {
             alternatives: &'a [(view::Borrow, bounds::ScalarRanges)],
             candidate: view::Borrow,
             selected: view::Borrow,
-        }
-        unsafe extern "C" fn ranges(context: *const c_void, index: usize) -> SourceRanges {
-            let state = unsafe { &*context.cast::<Selection<'_>>() };
-            let values = state.alternatives[index].1.records();
-            SourceRanges { records: values.as_ptr(), count: values.len() }
-        }
-        unsafe extern "C" fn active(context: *const c_void, index: usize) -> u32 {
-            let state = unsafe { &*context.cast::<Selection<'_>>() };
-            u32::from(state.alternatives[index].0.active())
         }
         unsafe extern "C" fn begin(context: *mut c_void, index: usize) {
             let state = unsafe { &mut *context.cast::<Selection<'_>>() };
@@ -1437,13 +1430,17 @@ mod completion_sources {
             let candidate = std::mem::take(&mut state.candidate);
             state.selected.merge_paths(std::borrow::Cow::Owned(candidate), None, None, &mut None);
         }
+        let sources: Vec<_> = alternatives.iter().map(|(borrow, ranges)| {
+            let values = ranges.records();
+            ReturnSource { records: values.as_ptr(), count: values.len(), active: u32::from(borrow.active()) }
+        }).collect();
         let mut state = Selection { alternatives: &alternatives,
             candidate: view::Borrow::default(), selected: view::Borrow::default() };
         let mut output = std::mem::MaybeUninit::uninit();
         let code = NativeEmitter::new(builder, output.as_mut_ptr());
-        let host = ReturnHost { ranges, active, begin, restrict, publish };
+        let host = ReturnHost { begin, restrict, publish };
         let selected = unsafe {
-            b_select_task_return_groups(alternatives.len(), ptr::from_mut(&mut state).cast(), origin, host, code)
+            b_select_task_return_groups(sources.as_ptr(), sources.len(), ptr::from_mut(&mut state).cast(), origin, host, code)
         };
         (selected != 0).then_some(state.selected)
     }
@@ -1552,49 +1549,37 @@ mod completion_sources {
         pub(super) guards: Vec<usize>,
     }
 
-    #[repr(C)]
-    struct ReplayHost {
-        next: unsafe extern "C" fn(*mut c_void) -> ReplayGuard,
-        word: unsafe extern "C" fn(*const c_void, usize) -> ReplayWord,
-        select: unsafe extern "C" fn(*mut c_void, usize),
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::plan_call_replays"]
-        fn b_plan_call_replays(slots: *mut ReplaySlot, slot_count: usize, context: *mut c_void, host: ReplayHost);
+        fn b_plan_call_replays(
+            slots: *mut ReplaySlot, slot_count: usize, guards: *const ReplayGuard,
+            guard_count: usize, selected: *mut usize,
+            word: unsafe extern "C" fn(*const c_void, usize) -> ReplayWord,
+        );
     }
 
     pub(super) fn plan_call_replays<'a, I>(
         slots: &BTreeMap<usize,(Arc<TaskCompletionOutput>,TaskCompletionSource)>, guards: I,
     ) -> CallReplays
     where I: Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)> {
-        struct Guards<I> { iter: I, selected: Vec<usize> }
-        unsafe extern "C" fn next<'a, I>(context: *mut c_void) -> ReplayGuard
-        where I: Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)> {
-            let state = unsafe { &mut *context.cast::<Guards<I>>() };
-            match state.iter.next() {
-                Some((words, source)) => ReplayGuard { source: source.into(), words: words.as_ptr().cast(), count: words.len() },
-                None => ReplayGuard { source: None.into(), words: ptr::null(), count: 0 },
-            }
-        }
         unsafe extern "C" fn word(words: *const c_void, index: usize) -> ReplayWord {
             match unsafe { *words.cast::<Option<ValueIdentity>>().add(index) } {
                 Some(ValueIdentity::TaskCompletion(input, _)) => ReplayWord { input, local: 1 },
                 _ => ReplayWord { input: 0, local: 0 },
             }
         }
-        unsafe extern "C" fn select<I>(context: *mut c_void, slot: usize) {
-            unsafe { &mut *context.cast::<Guards<I>>() }.selected.push(slot);
-        }
         let mut slots: Vec<_> = slots.iter().map(|(&input, (_, source))| ReplaySlot {
             source: Some(*source).into(), input, read: 0, covered: 0,
         }).collect();
-        let mut guards = Guards { iter: guards, selected: Vec::new() };
+        let guards: Vec<_> = guards.map(|(words, source)| ReplayGuard {
+            source: source.into(), words: words.as_ptr().cast(), count: words.len(),
+        }).collect();
+        let mut selected = vec![0usize; guards.len()];
         unsafe {
-            b_plan_call_replays(slots.as_mut_ptr(), slots.len(), ptr::from_mut(&mut guards).cast(),
-                ReplayHost { next: next::<I>, word, select: select::<I> });
+            b_plan_call_replays(slots.as_mut_ptr(), slots.len(), guards.as_ptr(), guards.len(),
+                selected.as_mut_ptr(), word);
         }
-        CallReplays { slots, guards: guards.selected }
+        CallReplays { slots, guards: selected }
     }
 
     #[repr(C)]
@@ -1608,23 +1593,19 @@ mod completion_sources {
     }
 
     #[repr(u32)]
-    enum DestinationCandidateKind { End, Ready, Unavailable }
-
-    #[repr(u32)]
     enum DestinationKind { Missing, Single, Selected }
 
     #[repr(C)]
-    struct DestinationCandidate { source: ReplaySource, location: CompletionAddress, kind: DestinationCandidateKind }
+    struct DestinationCandidate { source: ReplaySource, location: CompletionAddress, ready: u32 }
 
     #[repr(C)]
     struct CompletionDestination { location: CompletionAddress, kind: DestinationKind }
 
-
-
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::choose_task_completion"]
-        fn choose_task_completion(context: *mut c_void, task: Reg, code: NativeEmitter,
-            next: unsafe extern "C" fn(*mut c_void) -> DestinationCandidate) -> CompletionDestination;
+        fn choose_task_completion(
+            candidates: *const DestinationCandidate, count: usize, task: Reg, code: NativeEmitter,
+        ) -> CompletionDestination;
     }
 
     impl Builder<'_> {
@@ -1635,36 +1616,21 @@ mod completion_sources {
                 || sources.reads.entries().any(|(_, when)| self.path.overlaps(&when)) {
                 return None;
             }
-
-            struct Selection<'a, 'b, I> { builder: *mut Builder<'b>, result: &'a Ty, sources: I }
-
-            unsafe extern "C" fn next<'a, I>(context: *mut c_void) -> DestinationCandidate
-            where I: Iterator<Item=(&'a view::Source, bounds::Clause)> {
-                let state = unsafe { &mut *context.cast::<Selection<'_, '_, I>>() };
-                let builder = unsafe { &mut *state.builder };
-                let mut candidate = DestinationCandidate { source: None.into(), location: CompletionAddress::EMPTY,
-                    kind: DestinationCandidateKind::End };
-                let Some((source, _)) = state.sources.find(|(_, when)| builder.path.overlaps(when)) else {
-                    return candidate;
-                };
-                candidate.kind = DestinationCandidateKind::Unavailable;
-                if let Some(identity) = completion_source(source)
-                    && let Some([low, high]) = builder.task_completion(identity, state.result) {
-                    candidate.source = Some(identity).into();
-                    candidate.location = CompletionAddress { low, high };
-                    candidate.kind = DestinationCandidateKind::Ready;
-                }
-                candidate
-            }
-
-            fn select_destination<'a, I>(mut state: Selection<'_, '_, I>, task: Reg) -> CompletionDestination
-            where I: Iterator<Item=(&'a view::Source, bounds::Clause)> {
-                let mut instruction = std::mem::MaybeUninit::uninit();
-                let code = NativeEmitter::new(state.builder, instruction.as_mut_ptr());
-                unsafe { choose_task_completion(ptr::from_mut(&mut state).cast(), task, code, next::<I>) }
-            }
-
-            let output = select_destination(Selection { builder: self, result, sources: sources.sources.entries() }, task);
+            let candidates: Vec<_> = sources.sources.entries()
+                .filter(|(_, when)| self.path.overlaps(when))
+                .map(|(source, _)| match completion_source(source)
+                    .and_then(|identity| self.task_completion(identity, result).map(|[low, high]| (identity, low, high)))
+                {
+                    Some((identity, low, high)) => DestinationCandidate {
+                        source: Some(identity).into(), location: CompletionAddress { low, high }, ready: 1,
+                    },
+                    None => DestinationCandidate {
+                        source: None.into(), location: CompletionAddress::EMPTY, ready: 0,
+                    },
+                }).collect();
+            let mut instruction = std::mem::MaybeUninit::uninit();
+            let code = NativeEmitter::new(self, instruction.as_mut_ptr());
+            let output = unsafe { choose_task_completion(candidates.as_ptr(), candidates.len(), task, code) };
             match output.kind {
                 DestinationKind::Missing => None,
                 DestinationKind::Single => Some((output.location.words(), Some(output.location.low))),

@@ -607,87 +607,92 @@ usize find_replay_source(address slots,usize count,ReplaySource source) on cpu {
     return found;
 }
 
-extern "C" void plan_call_replays(address slots,usize slot_count,address context,ReplayHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.select) {
-    ReplayGuard guard=host.next(context);
-    while(guard.words!=address()) {
-        usize completion=find_replay_source(slots,slot_count,guard.source);
-        usize index=0u64;
-        while(index<guard.count) {
-            let result=host.word(guard.words,index);
-            if(result.local!=0) {
-                let slot=find_replay_slot(slots,slot_count,result.input);
-                if(slot!=slot_count) {
-                    unsafe_position<ReplaySlot>(replay_slot(slots,slot)).read=1;
-                    if(completion==slot_count) { completion=slot; }
+extern "C" void plan_call_replays(address slots, usize slot_count, address guards, usize guard_count,
+    address selected, cfn<ReplayWord, address, usize> word) on cpu
+    requires nonzero(word) {
+    usize guard_index = 0u64;
+    while (guard_index < guard_count) {
+        let guard = unsafe_position<ReplayGuard>(
+            unsafe_address(address_bits(guards) + guard_index * size_of<ReplayGuard>()));
+        usize completion = find_replay_source(slots, slot_count, guard.source);
+        usize index = 0u64;
+        while (index < guard.count) {
+            let result = word(guard.words, index);
+            if (result.local != 0) {
+                let slot = find_replay_slot(slots, slot_count, result.input);
+                if (slot != slot_count) {
+                    unsafe_position<ReplaySlot>(replay_slot(slots, slot)).read = 1;
+                    if (completion == slot_count) { completion = slot; }
                 }
             }
-            index+=1u64;
+            index += 1u64;
         }
-        usize input=0xffffffffffffffffu64;
-        if(completion!=slot_count) {
-            let slot=replay_slot(slots,completion);
-            unsafe_position<ReplaySlot>(slot).covered=1;
-            input=unsafe_position<ReplaySlot>(slot).input;
+        usize input = 0xffffffffffffffffu64;
+        if (completion != slot_count) {
+            let slot = replay_slot(slots, completion);
+            unsafe_position<ReplaySlot>(slot).covered = 1;
+            input = unsafe_position<ReplaySlot>(slot).input;
         }
-        host.select(context,input);
-        guard=host.next(context);
+        unsafe_position<usize>(unsafe_address(address_bits(selected) + guard_index * size_of<usize>())) = input;
+        guard_index += 1u64;
     }
 }
 
 struct DestinationRow { OrderedNode links; DestinationCandidate value; };
 
-extern "C" i32 compare_completion_keys(address left,address right) on cpu {
-    let a=unsafe_position<ReplaySource>(left);
-    let b=unsafe_position<ReplaySource>(right);
-    if(a.kind!=b.kind) { return u32(a.kind)<u32(b.kind) ? i32(-1) : i32(1); }
-    if(a.input!=b.input) { return a.input<b.input ? i32(-1) : i32(1); }
-    if(a.component!=b.component) { return a.component<b.component ? i32(-1) : i32(1); }
+extern "C" i32 compare_completion_keys(address left, address right) on cpu {
+    let a = unsafe_position<ReplaySource>(left);
+    let b = unsafe_position<ReplaySource>(right);
+    if (a.kind != b.kind) { return u32(a.kind) < u32(b.kind) ? i32(-1) : i32(1); }
+    if (a.input != b.input) { return a.input < b.input ? i32(-1) : i32(1); }
+    if (a.component != b.component) { return a.component < b.component ? i32(-1) : i32(1); }
     return i32(0);
 }
 
-extern "C" CompletionDestination choose_task_completion(address context,usize task,NativeEmitter code,
-    cfn<DestinationCandidate,address> next) on cpu
-    requires nonzero(next) requires nonzero(code.reg) requires nonzero(code.emit) {
-    OrderedTree destinations=OrderedTree(address(),0u64,0u64,0u64);
-    let tree=address_of(destinations);
-    let stride=size_of<DestinationRow>();
-    let missing=CompletionDestination(CompletionAddress(0u64,0u64),DestinationKind::Missing);
-    while(true) {
-        let candidate=next(context);
-        if(candidate.kind==DestinationCandidateKind::End) { break; }
-        if(candidate.kind==DestinationCandidateKind::Unavailable) {
+extern "C" CompletionDestination choose_task_completion(address candidates, usize count, usize task,
+    NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) {
+    OrderedTree destinations = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let tree = address_of(destinations);
+    let stride = size_of<DestinationRow>();
+    let missing = CompletionDestination(CompletionAddress(0u64, 0u64), DestinationKind::Missing);
+    usize index = 0u64;
+    while (index < count) {
+        let candidate = unsafe_position<DestinationCandidate>(
+            unsafe_address(address_bits(candidates) + index * size_of<DestinationCandidate>()));
+        if (candidate.ready == 0) {
             fact_tree_clear(tree);
             return missing;
         }
-        let found=ordered_tree_seek(tree,stride,address_of(candidate.source),c_function(compare_completion_keys));
-        let row=found.entry==address()
-            ? ordered_tree_insert_slot(tree,stride,found.parent,found.order) : found.entry;
-        unsafe_position<DestinationCandidate>(row)=candidate;
+        let found = ordered_tree_seek(tree, stride, address_of(candidate.source), c_function(compare_completion_keys));
+        let row = found.entry == address()
+            ? ordered_tree_insert_slot(tree, stride, found.parent, found.order) : found.entry;
+        unsafe_position<DestinationCandidate>(row) = candidate;
+        index += 1u64;
     }
-    if(destinations.count==0u64) { return missing; }
+    if (destinations.count == 0u64) { return missing; }
 
-    FactCursor cursor=ordered_tree_cursor(tree,stride);
-    let last=unsafe_position<DestinationCandidate>(ordered_tree_step(tree,stride,address_of(cursor),1));
-    if(destinations.count==1u64) {
+    FactCursor cursor = ordered_tree_cursor(tree, stride);
+    let last = unsafe_position<DestinationCandidate>(ordered_tree_step(tree, stride, address_of(cursor), 1));
+    if (destinations.count == 1u64) {
         fact_tree_clear(tree);
-        return CompletionDestination(last.location,DestinationKind::Single);
+        return CompletionDestination(last.location, DestinationKind::Single);
     }
-    if(last.source.kind!=ReplaySourceKind::Input) {
+    if (last.source.kind != ReplaySourceKind::Input) {
         fact_tree_clear(tree);
         return missing;
     }
 
-    CompletionAddress result=last.location;
-    let row=ordered_tree_step(tree,stride,address_of(cursor),0);
-    while(row!=address()) {
-        let candidate=unsafe_position<DestinationCandidate>(row);
-        let condition=emit_comparison(code,u8(u32(ComparisonKind::Equal)),task,candidate.source.input);
-        let low=emit_select_word(code,condition,candidate.location.low,result.low);
-        let high=emit_select_word(code,condition,candidate.location.high,result.high);
-        result=CompletionAddress(low,high);
-        row=ordered_tree_step(tree,stride,address_of(cursor),0);
+    CompletionAddress result = last.location;
+    let row = ordered_tree_step(tree, stride, address_of(cursor), 0);
+    while (row != address()) {
+        let candidate = unsafe_position<DestinationCandidate>(row);
+        let condition = emit_comparison(code, u8(u32(ComparisonKind::Equal)), task, candidate.source.input);
+        let low = emit_select_word(code, condition, candidate.location.low, result.low);
+        let high = emit_select_word(code, condition, candidate.location.high, result.high);
+        result = CompletionAddress(low, high);
+        row = ordered_tree_step(tree, stride, address_of(cursor), 0);
     }
     fact_tree_clear(tree);
-    return CompletionDestination(result,DestinationKind::Selected);
+    return CompletionDestination(result, DestinationKind::Selected);
 }

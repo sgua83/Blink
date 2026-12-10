@@ -5,15 +5,18 @@ import codec.ir_dataflow;
 
 extern "C" u32 task_return_sources(address root,address identity,address output) on cpu;
 
-struct TaskReturnHost {
-    cfn<RangeRecords,address,usize> ranges;
-    cfn<u32,address,usize> active;
-    cfn<void,address,usize> begin;
-    cfn<void,address,usize,u32> restrict;
-    cfn<void,address> publish;
+struct TaskReturnSource {
+    RangeRecords ranges;
+    u32 active;
 };
-extern "C" u32 select_task_return_groups(usize count,address context,usize origin,TaskReturnHost host,NativeEmitter code) on cpu
-    requires nonzero(host.ranges) requires nonzero(host.active) requires nonzero(code.reg) requires nonzero(code.emit)
+struct TaskReturnHost {
+    cfn<void, address, usize> begin;
+    cfn<void, address, usize, u32> restrict;
+    cfn<void, address> publish;
+};
+extern "C" u32 select_task_return_groups(address sources, usize count, address context, usize origin,
+    TaskReturnHost host, NativeEmitter code) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit)
     requires nonzero(host.begin) requires nonzero(host.restrict) requires nonzero(host.publish);
 
 struct TaskCompletionParent { address output; usize component; };
