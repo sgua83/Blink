@@ -62,29 +62,34 @@ extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitio
  }
 }
 
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part) {
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part) {
  View source=host.ir.inspect(input.source);
+ usize base_registers=0u64;
+ usize base_locals=0u64;
  if(input.identity!=0){
-  host.clone(host.context,host.parts[0],source.left,0u64);
+  ReductionClone cloned=host.clone(host.context,host.parts[0],source.left,0u64);
+  base_registers=cloned.registers;
+  base_locals=cloned.locals;
   View identity=host.ir.inspect(source.left);
   reduction_copy_roots(host.ir.inspect(identity.right).first,0u64,host.roots[2],host);
  }
  bool project=input.project!=0&&source.first.count!=0u64;
  if(project){
-  Node value=node_at(source.first,0u64,N_VALUE_CODE);ReductionHeader base=host.header(host.context);
-  RewriteSpan part=host.clone(host.context,host.parts[1],value,base.locals);
-  rewrite_offsets(part,host.rewrite,RewriteOffsets(base.registers,base.locals));
+  Node value=node_at(source.first,0u64,N_VALUE_CODE);
+  ReductionClone cloned=host.clone(host.context,host.parts[1],value,base_locals);
+  rewrite_offsets(cloned.code,host.rewrite,RewriteOffsets(base_registers,base_locals));
   View code=host.ir.inspect(value);
-  reduction_copy_roots(host.ir.inspect(code.left).first,base.registers,host.roots[0],host);
-  reduction_copy_roots(host.ir.inspect(code.right).first,base.registers,host.roots[1],host);
+  reduction_copy_roots(host.ir.inspect(code.left).first,base_registers,host.roots[0],host);
+  reduction_copy_roots(host.ir.inspect(code.right).first,base_registers,host.roots[1],host);
+  base_registers=cloned.registers;
+  base_locals=cloned.locals;
  }
- ReductionHeader base=host.header(host.context);
- RewriteSpan part=host.clone(host.context,host.parts[2],source.right,base.locals);
- rewrite_offsets(part,host.rewrite,RewriteOffsets(base.registers,base.locals));
+ ReductionClone combined=host.clone(host.context,host.parts[2],source.right,base_locals);
+ rewrite_offsets(combined.code,host.rewrite,RewriteOffsets(base_registers,base_locals));
  View combine=host.ir.inspect(source.right);Span inputs=host.ir.inspect(combine.left).first;
  usize index=0u64;
  while(index<inputs.count){
-  usize reg=word_at(inputs,index)+base.registers;
+  usize reg=word_at(inputs,index)+base_registers;
   if(index<source.a){host.push_root(host.roots[3],reg);}
   else{
    host.push_root(host.roots[4],reg);
@@ -92,9 +97,9 @@ extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu
   }
   index+=1u64;
  }
- reduction_copy_roots(host.ir.inspect(combine.right).first,base.registers,host.roots[5],host);
+ reduction_copy_roots(host.ir.inspect(combine.right).first,base_registers,host.roots[5],host);
  ReadStorage uniform=ReadStorage(address(),0u64);
- reserve_reads(uniform,host.header(host.context).registers,size_of<u8>(),READ_HEAP_ZERO);
+ reserve_reads(uniform,combined.registers,size_of<u8>(),READ_HEAP_ZERO);
  u32 partition=0;
  while(partition<3){reduction_extract_part(u64(partition)+1u64,host.parts[partition],uniform.data,host);partition+=1;}
  release_reads(uniform);

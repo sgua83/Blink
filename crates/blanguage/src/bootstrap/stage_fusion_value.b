@@ -430,7 +430,7 @@ void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfInput
 ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHost kernel,ReductionConsumer consumer,
     cfn<VfReductionRows,address> ensures memory(read) flow_rows,cfn<void,address,address> move_part,
     VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
-    requires nonzero(move_part) requires nonzero(kernel.ir.inspect) requires nonzero(kernel.header) requires nonzero(kernel.clone)
+    requires nonzero(move_part) requires nonzero(kernel.ir.inspect) requires nonzero(kernel.clone)
     requires nonzero(kernel.rewrite.inspect) requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)

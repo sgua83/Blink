@@ -46,7 +46,7 @@ bool selection_allowed(View value,SelectionInput input,address indices,address s
  return kind==OP_CONSTANT||kind==OP_INDEX_VALUE||kind==OP_UNIFORM||kind==OP_BUFFER_STRIDE
   ||kind==OP_SELECT_VALUE||kind==OP_UNARY||kind==OP_STORE_LOCAL;
 }
-SelectionPlan selection_plan(Span yes,Span no,Span following,address work,SelectionHost host) on cpu requires nonzero(host.ir.inspect) {
+SelectionPlan selection_plan(Span yes,Span no,Span following,address work,Host ir) on cpu requires nonzero(ir.inspect) {
  SelectionPlan empty=SelectionPlan(address(),0u64);
  if(yes.count==0u64||no.count==0u64||following.count==0u64){return empty;}
  SelectionInput input=unsafe_position<SelectionScratch>(work).input;
@@ -56,8 +56,8 @@ SelectionPlan selection_plan(Span yes,Span no,Span following,address work,Select
  while(index<input.local_count){unsafe_position<SelectionSlot>(selection_slot(slots,index))=SelectionSlot(0u64,0u64);index+=1u64;}
  usize count=0u64;index=0u64;
  while(index<yes.count){
-  View value=host.ir.inspect(node_at(yes,index,N_INSTRUCTION));
-  if(!selection_allowed(value,input,indices,slots,host.ir)){return empty;}
+  View value=ir.inspect(node_at(yes,index,N_INSTRUCTION));
+  if(!selection_allowed(value,input,indices,slots,ir)){return empty;}
   if(value.tag==OP_LOAD_LOCAL){unsafe_position<SelectionSlot>(selection_slot(slots,value.b))=SelectionSlot(0u64,1u64);}
   else if(value.tag==OP_STORE_LOCAL){
    address at=selection_slot(slots,value.a);SelectionSlot slot=unsafe_position<SelectionSlot>(at);
@@ -70,8 +70,8 @@ SelectionPlan selection_plan(Span yes,Span no,Span following,address work,Select
  if(count==0u64||count>no.count||count>following.count){return empty;}
  usize matched=0u64;index=0u64;
  while(index<no.count){
-  View value=host.ir.inspect(node_at(no,index,N_INSTRUCTION));
-  if(!selection_allowed(value,input,indices,slots,host.ir)){return empty;}
+  View value=ir.inspect(node_at(no,index,N_INSTRUCTION));
+  if(!selection_allowed(value,input,indices,slots,ir)){return empty;}
   if(value.tag==OP_STORE_LOCAL){
    address at=selection_slot(slots,value.a);SelectionSlot slot=unsafe_position<SelectionSlot>(at);
    if(slot.yes==0u64){return empty;}
@@ -85,7 +85,7 @@ SelectionPlan selection_plan(Span yes,Span no,Span following,address work,Select
  address values=unsafe_position<SelectionScratch>(work).values.data;
  index=0u64;
  while(index<count){
-  View value=host.ir.inspect(node_at(following,index,N_INSTRUCTION));
+  View value=ir.inspect(node_at(following,index,N_INSTRUCTION));
   if(value.tag!=OP_LOAD_LOCAL){return empty;}
   address at=selection_slot(slots,value.b);SelectionSlot slot=unsafe_position<SelectionSlot>(at);
   if(slot.yes==0u64){return empty;}
@@ -97,43 +97,43 @@ SelectionPlan selection_plan(Span yes,Span no,Span following,address work,Select
 struct SelectionInspection {
  SelectionPlan plan; InstructionStorage arms; usize condition; u32 changed;
 };
-SelectionInspection selection_inspect(address instruction,Span following,address work,SelectionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.empty) requires nonzero(host.release) {
- View value=host.ir.inspect(Node(instruction,N_INSTRUCTION));u32 changed=0;
+SelectionInspection selection_inspect(address instruction,Span following,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) requires nonzero(host.release) {
+ View value=ir.inspect(Node(instruction,N_INSTRUCTION));u32 changed=0;
  if(value.tag==OP_SCOPE||value.tag==OP_BRANCH||value.tag==OP_LOOP_VALUE){
   InstructionStorage children=host.storage(instruction);
-  changed=selection_block(children.first_code,work,host);
-  if(value.tag==OP_BRANCH||value.tag==OP_LOOP_VALUE){changed=selection_block(children.second_code,work,host)|changed;}
+  changed=selection_block(children.first_code,work,ir,host);
+  if(value.tag==OP_BRANCH||value.tag==OP_LOOP_VALUE){changed=selection_block(children.second_code,work,ir,host)|changed;}
   if(value.tag==OP_BRANCH){
-   SelectionPlan plan=selection_plan(host.block(children.first_code),host.block(children.second_code),following,work,host);
+   SelectionPlan plan=selection_plan(host.block(children.first_code),host.block(children.second_code),following,work,ir);
    return SelectionInspection(plan,children,value.a,changed);
   }
  }
  return SelectionInspection(SelectionPlan(address(),0u64),InstructionStorage(address(),address(),address()),0u64,changed);
 }
-SelectionInspection selection_at(Span code,usize index,address work,SelectionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.empty) requires nonzero(host.release) {
+SelectionInspection selection_at(Span code,usize index,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) requires nonzero(host.release) {
  address next=unsafe_address(address_bits(code.data)+u64(index+1u64)*u64(code.stride));
  Span following=Span(next,code.count-index-1u64,code.stride);
- return selection_inspect(node_at(code,index,N_INSTRUCTION).data,following,work,host);
+ return selection_inspect(node_at(code,index,N_INSTRUCTION).data,following,work,ir,host);
 }
 // All arm slots move to the output or are destroyed before B empties the arm.
-void selection_move_arm(address owner,address arm,SelectionHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.block)
- requires nonzero(host.keep) requires nonzero(host.discard) requires nonzero(host.empty) {
+void selection_move_arm(address owner,address arm,Host ir,SelectionHost host) on cpu
+ requires nonzero(ir.inspect) requires nonzero(host.block)
+ requires nonzero(host.keep) requires nonzero(host.discard) requires nonzero(host.set_len) {
  Span code=host.block(arm);
  usize index=0u64;
  while(index<code.count){
   Node instruction=node_at(code,index,N_INSTRUCTION);
-  if(host.ir.inspect(instruction).tag==OP_STORE_LOCAL){host.discard(instruction.data,1u64);}
+  if(ir.inspect(instruction).tag==OP_STORE_LOCAL){host.discard(instruction.data,1u64);}
   else{host.keep(owner,instruction.data);}
   index+=1u64;
  }
- host.empty(arm);
+ host.set_len(arm,0u64);
 }
-void selection_apply(address owner,address instruction,SelectionInspection edit,SelectionHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.block)
- requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.empty) {
- selection_move_arm(owner,edit.arms.first_code,host);
- selection_move_arm(owner,edit.arms.second_code,host);
+void selection_apply(address owner,address instruction,SelectionInspection edit,Host ir,SelectionHost host) on cpu
+ requires nonzero(ir.inspect) requires nonzero(host.block)
+ requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) {
+ selection_move_arm(owner,edit.arms.first_code,ir,host);
+ selection_move_arm(owner,edit.arms.second_code,ir,host);
  usize index=0u64;
  while(index<edit.plan.count){
   SelectionValue value=unsafe_position<SelectionValue>(selection_value(edit.plan.values,index));
@@ -142,20 +142,20 @@ void selection_apply(address owner,address instruction,SelectionInspection edit,
  }
  host.discard(instruction,edit.plan.count+1u64);
 }
-u32 selection_block(address owner,address work,SelectionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.empty) requires nonzero(host.release) {
+u32 selection_block(address owner,address work,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) requires nonzero(host.release) {
  Span code=host.block(owner);usize index=0u64;u32 changed=0;
  while(index<code.count){
-  SelectionInspection result=selection_at(code,index,work,host);
+  SelectionInspection result=selection_at(code,index,work,ir,host);
   changed=changed|result.changed;
   if(result.plan.count!=0u64){
    SelectionTail tail=host.start(owner,index);
-   selection_apply(owner,node_at(tail.code,index,N_INSTRUCTION).data,result,host);
+   selection_apply(owner,node_at(tail.code,index,N_INSTRUCTION).data,result,ir,host);
    index+=result.plan.count+1u64;
    while(index<tail.code.count){
-    SelectionInspection next=selection_at(tail.code,index,work,host);
+    SelectionInspection next=selection_at(tail.code,index,work,ir,host);
     address instruction=node_at(tail.code,index,N_INSTRUCTION).data;
     if(next.plan.count!=0u64){
-     selection_apply(owner,instruction,next,host);
+     selection_apply(owner,instruction,next,ir,host);
     }else{host.keep(owner,instruction);}
     index+=next.plan.count+1u64;
    }
@@ -166,14 +166,14 @@ u32 selection_block(address owner,address work,SelectionHost host) on cpu requir
  }
  return changed;
 }
-u32 selection_run(address code,SelectionInput input,SelectionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.empty) requires nonzero(host.release) {
+u32 selection_run(address code,SelectionInput input,Host ir,SelectionHost host) on cpu requires nonzero(ir.inspect) requires nonzero(host.block) requires nonzero(host.storage) requires nonzero(host.start) requires nonzero(host.keep) requires nonzero(host.emit) requires nonzero(host.discard) requires nonzero(host.set_len) requires nonzero(host.release) {
  ReadStorage indices=ReadStorage(address(),0u64);
  ReadStorage slots=ReadStorage(address(),0u64);
  reserve_reads(indices,input.registers.count,size_of<u8>(),READ_HEAP_ZERO);
  reserve_reads(slots,input.local_count,size_of<SelectionSlot>(),0);
  SelectionScratch work=SelectionScratch(input,indices.data,slots.data,ReadStorage(address(),0u64));
- selection_indices(host.block(code),indices.data,host.ir);
- u32 changed=selection_block(code,address_of(work),host);
+ selection_indices(host.block(code),indices.data,ir);
+ u32 changed=selection_block(code,address_of(work),ir,host);
  release_reads(work.values);
  release_reads(slots);
  release_reads(indices);
@@ -259,40 +259,37 @@ bool pipeline_fusible(address previous,address current,inout StageOrder previous
      &&!(previous_order.texture_write&&(current_order.texture_read||current_order.texture_write))
      &&!(previous_order.texture_read&&current_order.texture_write);
 }
-usize pipeline_fuse(usize count,u32 record,PipelineFusion host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.at) requires nonzero(host.access)
- requires nonzero(host.swap) requires nonzero(host.truncate) requires nonzero(host.rewrite.inspect)
- requires nonzero(host.layout) requires nonzero(host.origin) requires nonzero(host.retain)
- requires nonzero(host.commit) requires nonzero(host.joined) {
+usize pipeline_fuse(Span stages,u32 record,inout ReadList joined,PipelineFusion host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.access)
+ requires nonzero(host.truncate) requires nonzero(host.rewrite.inspect)
+ requires nonzero(host.layout) requires nonzero(host.commit) {
  usize index=0u64;
  usize kept=0u64;
  usize last_join=0u64;
  StageOrder previous_order=StageOrder(false,false,false,false);
- while(index<count){
+ while(index<stages.count){
   bool merged=false;
   StageOrder current_order=StageOrder(false,false,false,false);
   if(kept!=0u64){
    usize target=kept-1u64;
-   address previous=host.at(host.context,target);
-   address current=host.at(host.context,index);
+   address previous=node_at(stages,target,N_STAGE).data;
+   address current=node_at(stages,index,N_STAGE).data;
    if(pipeline_fusible(previous,current,previous_order,current_order,host)){
-    host.origin(previous,current);
     FusionLayout layout=host.layout(previous,current);
     RewriteOffsets offsets=layout.offsets;
     rewrite_offsets(layout.code,host.rewrite,offsets);
-    host.retain(previous,current);
     host.commit(host.context,target,index,offsets.locals);
     previous_order.texture_read=previous_order.texture_read||current_order.texture_read;
     previous_order.texture_write=previous_order.texture_write||current_order.texture_write;
     if(record!=0&&last_join!=kept){
-     host.joined(host.context,target);
+     unsafe_position<usize>(append_read(joined,size_of<usize>()))=target;
      last_join=kept;
     }
     merged=true;
    }
   }
   if(!merged){
-   if(index!=kept){host.swap(host.context,kept,index);}
+   if(index!=kept){swap_ir_rows(stages,kept,index);}
    kept+=1u64;
    previous_order=current_order;
   }
@@ -301,24 +298,25 @@ usize pipeline_fuse(usize count,u32 record,PipelineFusion host) on cpu
  host.truncate(host.context,kept);
  return kept;
 }
-usize pipeline_remove_empty(usize count,PipelineProgram host) on cpu
- requires nonzero(host.fusion.at) requires nonzero(host.fusion.ir.inspect)
- requires nonzero(host.fusion.access) requires nonzero(host.fusion.swap)
- requires nonzero(host.fusion.truncate) requires nonzero(host.removed) requires nonzero(host.boundary) {
+usize pipeline_remove_empty(Span stages,PipelineProgram host) on cpu
+ requires nonzero(host.fusion.ir.inspect) requires nonzero(host.fusion.access)
+ requires nonzero(host.fusion.truncate) requires nonzero(host.removed) {
  PipelineFusion fusion=host.fusion;
  usize index=0u64;
  usize kept=0u64;
  u32 carry=0;
- while(index<count){
-  address owner=fusion.at(fusion.context,index);
+ while(index<stages.count){
+  address owner=node_at(stages,index,N_STAGE).data;
   View stage=fusion.ir.inspect(Node(owner,N_STAGE));
   if(stage.first.count==0u64&&fusion.ir.inspect(stage.left).tag==0){
    carry=carry|fusion.access(owner).boundary;
    host.removed(fusion.context,index);
   }else{
-   if(carry!=0&&fusion.access(owner).boundary==0){host.boundary(fusion.context,index);}
+   if(carry!=0&&fusion.access(owner).boundary==0){
+    unsafe_position<u8>(unsafe_address(address_bits(owner)+u64(host.boundary_offset)))=u8(1);
+   }
    carry=0;
-   if(index!=kept){fusion.swap(fusion.context,kept,index);}
+   if(index!=kept){swap_ir_rows(stages,kept,index);}
    kept+=1u64;
   }
   index+=1u64;
@@ -326,41 +324,43 @@ usize pipeline_remove_empty(usize count,PipelineProgram host) on cpu
  fusion.truncate(fusion.context,kept);
  return kept;
 }
-extern "C" void optimize_program(usize count,PipelineProgram host) on cpu
- requires nonzero(host.fusion.ir.inspect) requires nonzero(host.fusion.at)
- requires nonzero(host.fusion.access) requires nonzero(host.fusion.swap) requires nonzero(host.fusion.truncate)
+extern "C" void optimize_program(Span stages,PipelineProgram host) on cpu
+ requires nonzero(host.fusion.ir.inspect)
+ requires nonzero(host.fusion.access) requires nonzero(host.fusion.truncate)
  requires nonzero(host.fusion.rewrite.inspect) requires nonzero(host.fusion.layout)
- requires nonzero(host.fusion.origin) requires nonzero(host.fusion.retain) requires nonzero(host.fusion.commit)
- requires nonzero(host.fusion.joined) requires nonzero(host.batch) requires nonzero(host.removed)
- requires nonzero(host.boundary) requires nonzero(host.origin) {
- usize fused=pipeline_fuse(count,0,host.fusion);
- if(host.batch(host.fusion.context,0)==0){return;}
- usize retained=pipeline_remove_empty(fused,host);
+ requires nonzero(host.fusion.commit) requires nonzero(host.batch) requires nonzero(host.removed)
+ requires nonzero(host.origin) {
+ usize empty_word=0u64;
+ Span empty=Span(address_of(empty_word),0u64,size_of<usize>());
+ ReadList joined=ReadList(ReadStorage(address(),0u64),0u64);
+ usize fused=pipeline_fuse(stages,0,joined,host.fusion);
+ if(host.batch(host.fusion.context,0,empty)==0){release_reads(joined.storage);return;}
+ usize retained=pipeline_remove_empty(Span(stages.data,fused,stages.stride),host);
  if(retained!=fused){
   host.origin(host.fusion.context);
-  pipeline_fuse(retained,1,host.fusion);
-  host.batch(host.fusion.context,1);
+  pipeline_fuse(Span(stages.data,retained,stages.stride),1,joined,host.fusion);
+  address joined_data=joined.count==0u64 ? address_of(empty_word) : joined.storage.data;
+  host.batch(host.fusion.context,1,Span(joined_data,joined.count,size_of<usize>()));
  }
-}
-extern "C" void optimize_value(address value,PipelineValue host) on cpu
- requires nonzero(host.flow) requires nonzero(host.eliminate) requires nonzero(host.compact) {
- host.flow(value);host.eliminate(value);host.compact(value);
+ release_reads(joined.storage);
 }
 extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.custom)
- requires nonzero(host.values.flow) requires nonzero(host.values.eliminate) requires nonzero(host.values.compact)
+ requires nonzero(host.optimize_value)
  requires nonzero(host.flow) requires nonzero(host.eliminate)
- requires nonzero(host.swap_root) requires nonzero(host.resize_root) requires nonzero(host.trim_publication)
- requires nonzero(host.rewrite.inspect) requires nonzero(host.bindings) requires nonzero(host.select_source)
- requires nonzero(host.selection.ir.inspect) requires nonzero(host.selection.block) requires nonzero(host.selection.storage)
- requires nonzero(host.selection.start) requires nonzero(host.selection.keep) requires nonzero(host.selection.emit) requires nonzero(host.selection.discard) requires nonzero(host.selection.empty) requires nonzero(host.selection.release)
+ requires nonzero(host.resize_root) requires nonzero(host.trim_publication)
+ requires nonzero(host.rewrite.inspect) requires nonzero(host.access) requires nonzero(host.commit_bindings)
+ requires nonzero(host.select_source)
+ requires nonzero(host.selection.block) requires nonzero(host.selection.storage)
+ requires nonzero(host.selection.start) requires nonzero(host.selection.keep) requires nonzero(host.selection.emit)
+ requires nonzero(host.selection.discard) requires nonzero(host.selection.set_len) requires nonzero(host.selection.release)
  requires nonzero(host.compact) {
  View stage=host.ir.inspect(Node(host.context,N_STAGE));
  u32 operation=host.ir.inspect(stage.left).tag;
  if(operation==2||operation==3||operation==4){
   PipelineValues values=host.custom(host.context);
-  if(address_bits(values.project)!=0u64){optimize_value(values.project,host.values);}
-  optimize_value(values.identity,host.values);optimize_value(values.combine,host.values);return;
+  if(address_bits(values.project)!=0u64){host.optimize_value(values.project);}
+  host.optimize_value(values.identity);host.optimize_value(values.combine);return;
  }
  host.flow(host.context);
  Span words=Span(address(),0u64,size_of<TileUse>());
@@ -376,10 +376,13 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
    words=Span(usage.uses,usage.count,size_of<TileUse>());
    changed=pipeline_prune(source,words,usage.storage.preserve,host);
   }
-  if(selection_run(source.code,source.input,host.selection)!=0){changed=1;host.flow(host.context);}
+  if(selection_run(source.code,source.input,host.ir,host.selection)!=0){changed=1;host.flow(host.context);}
   if(changed==0){break;}
  }
- if(operation==0){host.bindings(host.context,words);}
+ if(operation==0){
+  StageCode final_source=host.select_source(host.context);
+  pipeline_commit_bindings(final_source,words,host);
+ }
  release_tile_uses(words.data);
  host.compact(host.context);
 }
@@ -419,7 +422,7 @@ PipelineRootEdit optimize_root(address instruction,u32 preserve_scope,Span words
 
 u32 pipeline_prune(StageCode source,Span words,u32 preserve,PipelineStageHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.rewrite.inspect) requires nonzero(host.selection.block)
- requires nonzero(host.swap_root) requires nonzero(host.resize_root) requires nonzero(host.trim_publication) {
+ requires nonzero(host.resize_root) requires nonzero(host.trim_publication) {
  Span code=host.selection.block(source.code);
  usize read=0u64;usize kept=0u64;u32 changed=0;
  while(read<code.count){
@@ -427,7 +430,7 @@ u32 pipeline_prune(StageCode source,Span words,u32 preserve,PipelineStageHost ho
   PipelineRootEdit edit=optimize_root(instruction,preserve,words,source.input.registers,host.ir,host.rewrite);
   if(edit.action==PipelineRootAction::Trim){host.trim_publication(instruction,edit.count);}
   if(edit.action!=PipelineRootAction::Drop){
-   if(read!=kept){host.swap_root(source.code,read,kept);}
+   if(read!=kept){swap_ir_rows(code,read,kept);}
    kept+=1u64;
   }
   if(edit.action!=PipelineRootAction::Keep){changed=1;}
@@ -515,39 +518,50 @@ void pipeline_tile_access(Span tiles,address flags,Host ir,Span words) on cpu
   index+=1u64;
  }
 }
-extern "C" usize optimize_bindings(PipelineMap input,Host ir,Span words) on cpu
- requires nonzero(ir.inspect) requires nonzero(input.append) {
+void pipeline_commit_bindings(StageCode source,Span words,PipelineStageHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.selection.block)
+ requires nonzero(host.access) requires nonzero(host.commit_bindings) {
+ PipelineAccess info=host.access(host.context);
  ReadStorage access=ReadStorage(address(),0u64);
  address owner=address_of(access);
- pipeline_code_access(input.code,owner,ir);
- pipeline_tile_access(input.tiles,owner,ir,words);
- if(input.prefix.present!=0){pipeline_mark(owner,input.prefix.binding,u8(1));}
- if(input.selection.present!=0){pipeline_mark(owner,input.selection.binding,u8(1));}
+ pipeline_code_access(host.selection.block(source.code),owner,host.ir);
+ pipeline_tile_access(source.tiles,owner,host.ir,words);
+ if(info.prefix.present!=0){pipeline_mark(owner,info.prefix.binding,u8(1));}
+ if(info.selection.present!=0){pipeline_mark(owner,info.selection.binding,u8(1));}
+ ReadList reads=ReadList(ReadStorage(address(),0u64),0u64);
+ ReadList writes=ReadList(ReadStorage(address(),0u64),0u64);
+ ReadList cross=ReadList(ReadStorage(address(),0u64),0u64);
  usize word=0u64;
  while(word<access.capacity){
   u64 flags=unsafe_position<u64>(read_row(access,word,size_of<u64>()));
   usize binding=word*PIPELINE_BINDINGS_PER_WORD;
   while(flags!=0u64){
-   if((flags&1u64)!=0u64){input.append(input.output,binding,false);}
-   if((flags&2u64)!=0u64){input.append(input.output,binding,true);}
+   if((flags&1u64)!=0u64){unsafe_position<usize>(append_read(reads,size_of<usize>()))=binding;}
+   if((flags&2u64)!=0u64){unsafe_position<usize>(append_read(writes,size_of<usize>()))=binding;}
    flags=flags>>2;
    binding+=1u64;
   }
   word+=1u64;
  }
- usize cross=0u64;usize at=0u64;
- while(at<input.cross_count){
-  usize binding=unsafe_position<usize>(unsafe_address(address_bits(input.cross)+u64(at)*size_of<usize>()));
+ usize at=0u64;
+ while(at<info.cross.count){
+  usize binding=word_at(info.cross,at);
   usize cross_word=binding/PIPELINE_BINDINGS_PER_WORD;
   if(cross_word<access.capacity){
    u64 flags=unsafe_position<u64>(read_row(access,cross_word,size_of<u64>()));
    if(((flags>>pipeline_flag_shift(binding))&3u64)!=0u64){
-    unsafe_position<usize>(unsafe_address(address_bits(input.cross)+u64(cross)*size_of<usize>()))=binding;
-    cross+=1u64;
+    unsafe_position<usize>(append_read(cross,size_of<usize>()))=binding;
    }
   }
   at+=1u64;
  }
+ usize empty_word=0u64;
+ Span reads_span=Span(reads.count==0u64 ? address_of(empty_word) : reads.storage.data,reads.count,size_of<usize>());
+ Span writes_span=Span(writes.count==0u64 ? address_of(empty_word) : writes.storage.data,writes.count,size_of<usize>());
+ Span cross_span=Span(cross.count==0u64 ? address_of(empty_word) : cross.storage.data,cross.count,size_of<usize>());
+ host.commit_bindings(host.context,reads_span,writes_span,cross_span);
+ release_reads(cross.storage);
+ release_reads(writes.storage);
+ release_reads(reads.storage);
  release_reads(access);
- return cross;
 }

@@ -53,8 +53,6 @@ TileInputFragment tile_input_fragment(Span fragments, usize index) on cpu {
  return unsafe_position<TileInputFragment>(node_at(fragments,index,0).data);
 }
 
-extern "C" void abort() on cpu from "ucrtbase.dll";
-
 bool input_fragment_less(TileInputFragment a, TileInputFragment b) on cpu {
  if(a.binding!=b.binding) { return a.binding<b.binding; }
  if(a.byte!=b.byte) { return a.byte<b.byte; }
@@ -70,7 +68,7 @@ void insert_input_fragment(inout Rows rows, TileInputFragment item) on cpu {
   if(!input_fragment_less(prior,item)) { return; }
   pos+=1u64;
  }
- if(!reserve_one(rows,stride)) { abort(); }
+ if(!reserve_one(rows,stride)) { abort_memory(); }
  shift_rows(rows,pos,stride);
  unsafe_position<TileInputFragment>(unsafe_address(address_bits(rows.data)+pos*stride))=item;
  rows.count+=1u64;

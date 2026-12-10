@@ -57,15 +57,14 @@ bool overwrites_stage_guarantee(address writes, StageGuarantee guarantee, Guaran
     return false;
 }
 
-u64 retain_guarantee_kind(address writes, GuaranteeKind kind, u64 count, GuaranteeHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.swap_slots)
-    requires nonzero(host.seek) requires nonzero(host.next) {
+u64 retain_guarantee_kind(address writes, GuaranteeKind kind, Span items, GuaranteeHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.seek) requires nonzero(host.next) {
     u64 retained = 0u64;
     u64 index = 0u64;
-    while (index < count) {
-        let guarantee = host.field(host.context, kind, index);
+    while (index < items.count) {
+        let guarantee = host.field(span_item_at(items, index), kind);
         if (!overwrites_stage_guarantee(writes, guarantee, host)) {
-            if (index != retained) { host.swap_slots(host.context, kind, index, retained); }
+            if (index != retained) { swap_ir_rows(items, index, retained); }
             retained += 1u64;
         }
         index += 1u64;
@@ -73,12 +72,11 @@ u64 retain_guarantee_kind(address writes, GuaranteeKind kind, u64 count, Guarant
     return retained;
 }
 
-extern "C" GuaranteeCounts retain_stage_guarantees(address writes, GuaranteeCounts counts, GuaranteeHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.swap_slots)
-    requires nonzero(host.seek) requires nonzero(host.next) {
-    let prefix = retain_guarantee_kind(writes, GuaranteeKind::Prefix, counts.prefix, host);
-    let element = retain_guarantee_kind(writes, GuaranteeKind::Element, counts.element, host);
-    return GuaranteeCounts(prefix, element);
+extern "C" GuaranteeCounts retain_stage_guarantees(address writes, Span prefix, Span element, GuaranteeHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.seek) requires nonzero(host.next) {
+    let kept_prefix = retain_guarantee_kind(writes, GuaranteeKind::Prefix, prefix, host);
+    let kept_element = retain_guarantee_kind(writes, GuaranteeKind::Element, element, host);
+    return GuaranteeCounts(kept_prefix, kept_element);
 }
 
 extern "C" TileUsageResult collect_tile_usage(TileUsageInput input) on cpu
@@ -117,7 +115,7 @@ extern "C" void value_block(VfBlockInput input, VfHost host, VfOriginWriter writ
 extern "C" ReductionEnds prepare_reduction(ReductionInput input, ReductionHost kernel, ReductionConsumer consumer,
     cfn<VfReductionRows,address> ensures memory(read) flow_rows, cfn<void,address,address> move_part,
     VfHost host, VfOriginWriter writer, VfInputOrigins origins) on cpu
-    requires nonzero(move_part) requires nonzero(kernel.ir.inspect) requires nonzero(kernel.header) requires nonzero(kernel.clone)
+    requires nonzero(move_part) requires nonzero(kernel.ir.inspect) requires nonzero(kernel.clone)
     requires nonzero(kernel.rewrite.inspect) requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
     requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)

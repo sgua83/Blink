@@ -6,37 +6,22 @@ import bootstrap.ir_dataflow;
 import bootstrap.stage_fusion_state;
 import bootstrap.ordered_tree;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,u64 size) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-
-struct DceStack { address rows; u64 count; u64 capacity; };
+struct DceStack { ReadStorage storage; u64 count; };
 
 void push_dce<T>(inout DceStack stack,T value) on cpu {
-    if(stack.count==stack.capacity){
-        let heap=GetProcessHeap();
-        u64 capacity=stack.capacity==0u64 ? 8u64 : stack.capacity*2u64;
-        u64 size=capacity*size_of<T>();
-        stack.rows=stack.capacity==0u64 ? HeapAlloc(heap,4,size) : HeapReAlloc(heap,4,stack.rows,size);
-        stack.capacity=capacity;
-    }
-    address row=unsafe_address(address_bits(stack.rows)+stack.count*size_of<T>());
-    unsafe_position<T>(row)=value;
+    reserve_reads(stack.storage,stack.count+1u64,size_of<T>(),0);
+    unsafe_position<T>(read_row(stack.storage,stack.count,size_of<T>()))=value;
     stack.count+=1u64;
 }
 
 T pop_dce<T>(inout DceStack stack) on cpu {
     stack.count-=1u64;
-    address row=unsafe_address(address_bits(stack.rows)+stack.count*size_of<T>());
-    return unsafe_position<T>(row);
+    return unsafe_position<T>(read_row(stack.storage,stack.count,size_of<T>()));
 }
 
 void free_dce(DceStack stack) on cpu {
-    if(stack.rows!=address()){HeapFree(GetProcessHeap(),0,stack.rows);}
+    release_reads(stack.storage);
 }
-
-extern "C" void RtlMoveMemory(address output,address input,usize bytes) on cpu from "KERNEL32.dll";
 
 void retain_collective(address output,address needed,DceHost host) on cpu
     requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
@@ -47,7 +32,7 @@ void retain_collective(address output,address needed,DceHost host) on cpu
         let row=span_item_at(value.rows,input);
         let reg=unsafe_position<usize>(unsafe_address(address_bits(row)+value.register_offset));
         if(live_has(needed,TilePrivateSpace::Register,reg)){
-            if(kept!=input){RtlMoveMemory(span_item_at(value.rows,kept),row,value.rows.stride);}
+            if(kept!=input){move_ir_row(value.rows,kept,input);}
             kept+=1u64;
         }
         input+=1u64;
@@ -141,7 +126,7 @@ u32 scope_observation(View value,address after,DceHost host) on cpu requires non
 
 bool scope_observable(Span source,address after,DceHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block) {
-    DceStack pending=DceStack(address(),0u64,0u64);
+    DceStack pending=DceStack(ReadStorage(address(),0u64),0u64);
     push_dce(pending,source);
     while(pending.count!=0u64){
         Span code=pop_dce<Span>(pending);
@@ -291,16 +276,13 @@ void eliminate_code(address source,DceLive live,address empty,address context,Dc
     requires nonzero(host.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
     requires nonzero(host.discard_prefix) requires nonzero(host.record)
     requires nonzero(host.prune_origin) requires nonzero(host.collective_rows) requires nonzero(host.resize_collective) {
-    handle heap=GetProcessHeap();
-    address owner=HeapAlloc(heap,4,size_of<DceStack>());
-    unsafe_position<DceStack>(owner)=DceStack(address(),0u64,0u64);
-    push_dce(unsafe_position<DceStack>(owner),DceWork::Begin(DceBlock(source,live)));
-    while(unsafe_position<DceStack>(owner).count!=0u64){
-        DceWork work=pop_dce<DceWork>(unsafe_position<DceStack>(owner));
-        advance_elimination(unsafe_position<DceStack>(owner),work,empty,context,host);
+    DceStack pending=DceStack(ReadStorage(address(),0u64),0u64);
+    push_dce(pending,DceWork::Begin(DceBlock(source,live)));
+    while(pending.count!=0u64){
+        DceWork work=pop_dce<DceWork>(pending);
+        advance_elimination(pending,work,empty,context,host);
     }
-    free_dce(unsafe_position<DceStack>(owner));
-    HeapFree(heap,0,owner);
+    free_dce(pending);
 }
 
 extern "C" void eliminate_values(address block,Span roots,address context,DceHost host) on cpu
