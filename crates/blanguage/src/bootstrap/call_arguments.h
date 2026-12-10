@@ -44,26 +44,39 @@ extern "C" u32 physical_contiguous(u32 first,u32 alignment,u64 count,address con
  requires nonzero(alignment) requires nonzero(next);
 extern "C" FunctionValueStep function_value_step(Phase cursor,FunctionValueFacts facts) on cpu;
 extern "C" TakeAddressStep take_address_step(Phase cursor,TakeAddressFacts facts) on cpu;
-extern "C" u32 walk_address_sources(u32 unavailable, AddressSourceWalk walk, address context,
-    cfn<AddressSourceEntry,address> next, cfn<u32,address> projection) on cpu
-    requires nonzero(next) requires nonzero(projection);
+extern "C" u32 walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, AddressSourceWalk walk,
+    address path, address context,
+    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    cfn<u32,address,address,address> visit) on cpu
+    requires nonzero(sources.stride) requires nonzero(classify)
+    requires nonzero(possible) requires nonzero(visit);
 extern "C" usize normalize_address_origin(u32 derived, u32 pending, address sources, usize count, address out_actions) on cpu;
 extern "C" OriginProjectionResult project_address_origin(OriginProjectionInput input) on cpu;
 extern "C" AddressPositionResult address_position_at(u32 word, PartSlice parts, address initialized,
     u32 stored, u32 pending, AddressPositionRoot root, address sources,
-    cfn<AddressSourceEntry,address> next, address context, cfn<u32,address,address,usize,u32> resolve) on cpu
-    requires nonzero(next) requires nonzero(resolve);
+    cfn<u32,address> possible, address context, cfn<u32,address,address,usize,u32> resolve) on cpu
+    requires nonzero(possible) requires nonzero(resolve);
 extern "C" ContentWriteCoverage classify_content_write(ContentStorageKind storage, u32 has_position,
     ContentWriteHost host) on cpu requires nonzero(host.same_index) requires nonzero(host.same_word)
     requires nonzero(host.same_position) requires nonzero(host.may_write);
-extern "C" u32 borrowed_address_positions(usize fields, address sources,
-    cfn<AddressSourceEntry,address> next, address context, cfn<u32,address,address,usize,u32> field) on cpu
-    requires nonzero(next) requires nonzero(field);
-extern "C" u32 address_layout_valid(address context, cfn<AddressLayoutEntry,address> next,
-    cfn<u32,address> validate) on cpu requires nonzero(next) requires nonzero(validate);
+extern "C" u32 borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
+    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    address context, cfn<u32,address,address,usize,u32> field) on cpu
+    requires nonzero(sources.stride) requires nonzero(classify)
+    requires nonzero(possible) requires nonzero(field);
+extern "C" u32 address_layout_valid(BorrowEdgeGroup sources, address base,
+    cfn<AddressLayoutKind,address,address> classify,
+    cfn<u32,address> validate) on cpu
+    requires nonzero(sources.stride) requires nonzero(classify) requires nonzero(validate);
 extern "C" AddressOriginResult query_address_origin(AddressOriginRoot root, AddressOriginQuery query,
-    address context, cfn<AddressOriginSource,address> next, cfn<u32,address> check) on cpu
-    requires nonzero(next) requires nonzero(check);
+    address sources, address path,
+    cfn<AddressOriginSource,address> classify, cfn<u32,address,address> check) on cpu
+    requires nonzero(classify) requires nonzero(check);
+extern "C" void collect_address_elements(BorrowEdgeGroup sources, address context,
+    cfn<AddressElementOrigin,address> inspect, cfn<u32,address> possible,
+    cfn<void,address,AddressElementKind,address,address,address,u32,u32> emit) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect)
+    requires nonzero(possible) requires nonzero(emit);
 extern "C" OriginBindPlan bind_address_origin(AddressOriginRoot root, AddressOriginBindingMode mode) on cpu;
 extern "C" address bind_address_identity_values(address original,address output,
     AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
@@ -308,8 +321,11 @@ extern "C" void project_memory_aliases(MemoryAliasOrigin origin, cfn<void,addres
 extern "C" usize materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, address out_rows) on cpu;
 extern "C" void publish_ir_memory(codec.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.pointer) requires nonzero(host.child);
-extern "C" u32 same_position_resource(address left, address right, ResourceIdentityHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.equal);
+extern "C" u32 same_position_resource(address left, address right, usize sources_stride, usize inputs_stride,
+    cfn<ResourceIdentityView,address> ensures memory(read) inspect,
+    cfn<u32,ResourceIdentityKind,address,address> ensures memory(read) equal) on cpu
+    requires nonzero(sources_stride) requires nonzero(inputs_stride)
+    requires nonzero(inspect) requires nonzero(equal);
 extern "C" u32 memory_access_conflicts(CallAccess access, RegionLayout region_layout, address context,
     cfn<ConflictStep,address> next, cfn<u32,address,usize> descendant,
     cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu

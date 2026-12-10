@@ -1,4 +1,5 @@
 module bootstrap.call_arguments_memory;
+import bootstrap.call_arguments_borrows;
 import bootstrap.ir_dataflow;
 import bootstrap.names;
 import blink.windows.native_rows;
@@ -405,16 +406,36 @@ void impl_publish_ir_memory(codec.ir_dataflow::Span code, address context, Memor
         at += 1u64;
     }
 }
-u32 impl_same_position_resource(address left, address right, ResourceIdentityHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.equal) {
+address single_tree_entry(address tree_ptr, usize stride) on cpu requires nonzero(stride) {
+    FactCursor cursor = ordered_tree_cursor(tree_ptr, stride);
+    return ordered_tree_step(tree_ptr, stride, address_of(cursor), 0);
+}
+u32 impl_same_position_resource(address left, address right, usize sources_stride, usize inputs_stride,
+    cfn<ResourceIdentityView,address> ensures memory(read) inspect,
+    cfn<u32,ResourceIdentityKind,address,address> ensures memory(read) equal) on cpu
+    requires nonzero(sources_stride) requires nonzero(inputs_stride)
+    requires nonzero(inspect) requires nonzero(equal) {
     address a = left;
     address b = right;
     while (true) {
-        let x = host.inspect(a);
-        let y = host.inspect(b);
+        let ta = unsafe_position<ProjectedBorrowTrees>(a);
+        let tb = unsafe_position<ProjectedBorrowTrees>(b);
+        if (ta.calls.count != 0u64 || ta.reads.count != 0u64 ||
+            tb.calls.count != 0u64 || tb.reads.count != 0u64) { return 0; }
+        if (ta.sources.count == 0u64 || tb.sources.count == 0u64) {
+            if (ta.sources.count != 0u64 || tb.sources.count != 0u64 ||
+                ta.inputs.count != 1u64 || tb.inputs.count != 1u64) { return 0; }
+            address ia = single_tree_entry(unsafe_address(address_bits(a) + size_of<OrderedTree>()), inputs_stride);
+            address ib = single_tree_entry(unsafe_address(address_bits(b) + size_of<OrderedTree>()), inputs_stride);
+            return impl_compare_loop_borrow_key(ia, ib) == i32(0) ? 1 : 0;
+        }
+        if (ta.inputs.count != 0u64 || tb.inputs.count != 0u64 ||
+            ta.sources.count != 1u64 || tb.sources.count != 1u64) { return 0; }
+        let x = inspect(single_tree_entry(a, sources_stride));
+        let y = inspect(single_tree_entry(b, sources_stride));
         if (x.kind == ResourceIdentityKind::Unknown || x.kind != y.kind ||
-            host.equal(x.kind, x.key, y.key) == 0) { return 0; }
-        if (x.kind == ResourceIdentityKind::Input || x.kind == ResourceIdentityKind::Data) { return 1; }
+            equal(x.kind, x.key, y.key) == 0) { return 0; }
+        if (x.kind == ResourceIdentityKind::Data) { return 1; }
         a = x.parent;
         b = y.parent;
     }

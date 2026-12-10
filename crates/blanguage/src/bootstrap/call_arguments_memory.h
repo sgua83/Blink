@@ -83,14 +83,13 @@ struct MemoryIrHost {
 };
 void impl_publish_ir_memory(codec.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.pointer) requires nonzero(host.child);
-enum ResourceIdentityKind:u32 { Unknown=0; Input=1; Data=2; Element=3; Projection=4; };
+enum ResourceIdentityKind:u32 { Unknown=0; Data=1; Element=2; Projection=3; };
 struct ResourceIdentityView { ResourceIdentityKind kind; address key; address parent; };
-struct ResourceIdentityHost {
-    cfn<ResourceIdentityView,address> ensures memory(read) inspect;
-    cfn<u32,ResourceIdentityKind,address,address> ensures memory(read) equal;
-};
-u32 impl_same_position_resource(address left, address right, ResourceIdentityHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.equal);
+u32 impl_same_position_resource(address left, address right, usize sources_stride, usize inputs_stride,
+    cfn<ResourceIdentityView,address> ensures memory(read) inspect,
+    cfn<u32,ResourceIdentityKind,address,address> ensures memory(read) equal) on cpu
+    requires nonzero(sources_stride) requires nonzero(inputs_stride)
+    requires nonzero(inspect) requires nonzero(equal);
 struct ConflictStep { KnownSlice held; u32 present; };
 u32 impl_memory_access_conflicts(CallAccess access, RegionLayout region_layout, address context,
     cfn<ConflictStep,address> next, cfn<u32,address,usize> descendant,

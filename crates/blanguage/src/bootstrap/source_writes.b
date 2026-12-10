@@ -77,11 +77,12 @@ extern "C" void record_loop_position(inout LoopProjectionCursor cursor, LoopPosi
 extern "C" LoopElementRequest advance_loop_elements(inout LoopElementCursor cursor, usize count,
     address context, cfn<LoopElementInfo,address,usize> write) on cpu requires nonzero(write) { return impl_advance_loop_elements(cursor, count, context, write); }
 extern "C" WriteIndexRange write_index_range(u32 constant, u32 index) on cpu { return impl_write_index_range(constant, index); }
-extern "C" AddressElementStep advance_address_element(AddressElementHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.possible) { return impl_advance_address_element(host); }
-extern "C" void select_write_components(usize count, address words, usize word_count, u32 memory,
-    WriteComponentHost host) on cpu
-    requires nonzero(host.word) requires nonzero(host.written) requires nonzero(host.emit) { impl_select_write_components(count, words, word_count, memory, host); }
+extern "C" usize select_write_components(address components, usize count, usize stride, usize word_offset,
+    address words, usize word_count, u32 memory, address context,
+    cfn<u32,address,usize> written, address out_components) on cpu
+    requires nonzero(written) {
+    return impl_select_write_components(components, count, stride, word_offset, words, word_count, memory, context, written, out_components);
+}
 extern "C" LoopRebind select_loop_rebind(LoopResourceBorrow borrowed, bootstrap.c_function::Text name,
     usize count, address context, cfn<bootstrap.c_function::Text,address,usize> ensures memory(read) read_target) on cpu
     requires nonzero(read_target) { return impl_select_loop_rebind(borrowed, name, count, context, read_target); }

@@ -312,28 +312,21 @@ WriteIndexRange impl_write_index_range(u32 constant, u32 index) on cpu {
     if (constant != 0) { return WriteIndexRange(index, index); }
     return WriteIndexRange(0, 0xffffffff);
 }
-AddressElementStep impl_advance_address_element(AddressElementHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.possible) {
-    AddressElementOrigin source = host.next(host.context);
-    while (source.kind != AddressElementKind::End) {
-        if (source.kind != AddressElementKind::Ignore && source.writable != 0
-            && host.possible(source.condition) != 0) {
-            return AddressElementStep(source, impl_write_index_range(source.constant, source.index));
-        }
-        source = host.next(host.context);
-    }
-    return AddressElementStep(source, WriteIndexRange(0, 0));
-}
-void impl_select_write_components(usize count, address words, usize word_count, u32 memory,
-    WriteComponentHost host) on cpu
-    requires nonzero(host.word) requires nonzero(host.written) requires nonzero(host.emit) {
+usize impl_select_write_components(address components, usize count, usize stride, usize word_offset,
+    address words, usize word_count, u32 memory, address context,
+    cfn<u32,address,usize> written, address out_components) on cpu
+    requires nonzero(written) {
+    usize output_count = 0u64;
     if (memory != 0) {
         usize component = 0u64;
         while (component < count) {
-            if (host.written(host.context, component) != 0) { host.emit(host.context, component); }
+            if (written(context, component) != 0) {
+                unsafe_position<usize>(unsafe_address(address_bits(out_components) + output_count * size_of<usize>())) = component;
+                output_count += 1u64;
+            }
             component += 1u64;
         }
-        return;
+        return output_count;
     }
 
     usize index = 0u64;
@@ -341,14 +334,17 @@ void impl_select_write_components(usize count, address words, usize word_count, 
         let word = unsafe_position<u32>(unsafe_address(address_bits(words) + index * size_of<u32>()));
         usize component = 0u64;
         while (component < count) {
-            if (host.word(host.context, component) == word) {
-                host.emit(host.context, component);
+            let component_word = unsafe_position<u32>(unsafe_address(address_bits(components) + component * stride + word_offset));
+            if (component_word == word) {
+                unsafe_position<usize>(unsafe_address(address_bits(out_components) + output_count * size_of<usize>())) = component;
+                output_count += 1u64;
                 break;
             }
             component += 1u64;
         }
         index += 1u64;
     }
+    return output_count;
 }
 bool same_loop_name(bootstrap.c_function::Text left, bootstrap.c_function::Text right) on cpu {
     if (right.bytes == address() || left.length != right.length) { return false; }

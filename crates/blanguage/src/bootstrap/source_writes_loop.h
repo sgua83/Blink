@@ -78,33 +78,10 @@ LoopElementRequest impl_advance_loop_elements(inout LoopElementCursor cursor, us
     address context, cfn<LoopElementInfo,address,usize> write) on cpu requires nonzero(write);
 struct WriteIndexRange { u32 low; u32 high; };
 WriteIndexRange impl_write_index_range(u32 constant, u32 index) on cpu;
-enum AddressElementKind:u32 { End=0; Ignore=1; Direct=2; External=3; };
-struct AddressElementOrigin {
-    address resource;
-    address condition;
-    address operand;
-    AddressElementKind kind;
-    u32 writable;
-    u32 constant;
-    u32 index;
-};
-struct AddressElementStep { AddressElementOrigin origin; WriteIndexRange range; };
-struct AddressElementHost {
-    address context;
-    cfn<AddressElementOrigin,address> next;
-    cfn<u32,address> possible;
-};
-AddressElementStep impl_advance_address_element(AddressElementHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.possible);
-struct WriteComponentHost {
-    address context;
-    cfn<u32,address,usize> ensures memory(read) word;
-    cfn<u32,address,usize> written;
-    cfn<void,address,usize> emit;
-};
-void impl_select_write_components(usize count, address words, usize word_count, u32 memory,
-    WriteComponentHost host) on cpu
-    requires nonzero(host.word) requires nonzero(host.written) requires nonzero(host.emit);
+usize impl_select_write_components(address components, usize count, usize stride, usize word_offset,
+    address words, usize word_count, u32 memory, address context,
+    cfn<u32,address,usize> written, address out_components) on cpu
+    requires nonzero(written);
 enum LoopResourceBorrow:u32 { Free=0; Held=1; Check=2; };
 enum LoopRebind:u32 { Keep=0; Borrow=1; Forget=2; };
 LoopRebind impl_select_loop_rebind(LoopResourceBorrow borrowed, bootstrap.c_function::Text name,
