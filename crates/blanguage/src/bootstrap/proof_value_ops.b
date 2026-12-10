@@ -265,7 +265,7 @@ extern "C" void proof_retain_payload_nonzero(ValueProofSource target, address ta
         }
         component += 1u64;
     }
-    SourceNode sn = clause_source(required);
+    SourceNode sn = clause_source(address_of(required));
     if (sn.kind == u32(StoredClauseKind::Facts) && sn.empty != 0) {
         clause_release(required);
         return;
