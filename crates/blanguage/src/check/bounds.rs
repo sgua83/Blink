@@ -62,8 +62,6 @@ unsafe extern "C" {
     fn b_proof_float_sum_range(input: *const Proof, component: usize, scalar: u32, maximum: u64, output: *mut std::ffi::c_void);
     #[link_name = "bootstrap.proof_integer_ops::proof_same_component"]
     fn b_proof_same_component(left: ValueProofSource, left_index: usize, right: ValueProofSource, right_index: usize) -> bool;
-    #[link_name = "bootstrap.proof_integer_ops::proof_component_nonzero"]
-    fn b_proof_component_nonzero(value: ValueProofSource, component: usize) -> bool;
     #[link_name = "bootstrap.proof_integer_ops::proof_integer_arithmetic"]
     fn b_proof_integer_arithmetic(op_code: u32, op_ptr: *const u8, op_len: usize, left: ValueProofSource, right: ValueProofSource, count: usize, origins_out: *mut u8, output: *mut Proof);
     #[link_name = "bootstrap.proof_integer_ops::proof_tile_sum_integer"]
@@ -74,6 +72,26 @@ unsafe extern "C" {
     fn b_proof_bitwise_known_bits(bw_code: u32, left: ValueProofSource, right: ValueProofSource, scalar: u32, count: usize, output: *mut Proof);
     #[link_name = "bootstrap.proof_arithmetic::proof_observe_integer_binary"]
     fn b_proof_observe_integer_binary(op_code: u32, left: ValueProofSource, right: ValueProofSource, result: ValueProofSource, result_proof: *mut Proof, facts_out: *mut Facts);
+    #[link_name = "bootstrap.proof_value_ops::proof_is_nonzero"]
+    fn b_proof_is_nonzero(value: ValueProofSource, is_numeric_or_cfn: u32) -> bool;
+    #[link_name = "bootstrap.proof_value_ops::proof_nonzero_bytes"]
+    fn b_proof_nonzero_bytes(value: ValueProofSource, offsets: *const u32, offset: u32, size: u32, path: *const std::ffi::c_void, query: unsafe extern "C" fn(&Clause) -> u32) -> bool;
+    #[link_name = "bootstrap.proof_value_ops::proof_retain_payload_nonzero"]
+    fn b_proof_retain_payload_nonzero(target: ValueProofSource, target_offsets: *const u32, payload: ValueProofSource, payload_offsets: *const u32, offset: u32);
+    #[link_name = "bootstrap.proof_value_ops::proof_unsigned_bounds"]
+    fn b_proof_unsigned_bounds(proof: *const Proof, component: usize, out_min: *mut u32, out_max: *mut u32);
+    #[link_name = "bootstrap.proof_value_ops::proof_value_u32_bound"]
+    fn b_proof_value_u32_bound(value: ValueProofSource, is_u32: u32, upper: u32) -> u32;
+    #[link_name = "bootstrap.proof_value_ops::proof_merge_missing_origins"]
+    fn b_proof_merge_missing_origins(dest_proof: *mut Proof, src_proof: *const Proof, width: usize);
+    #[link_name = "bootstrap.proof_value_ops::proof_bound_value"]
+    fn b_proof_bound_value(target: ValueProofSource, env_sources: *const ValueProofSource, env_count: usize, has_global: u32, global_proof: *const Proof, global_reg: usize);
+    #[link_name = "bootstrap.proof_value_ops::proof_integer_below_ranges"]
+    fn b_proof_integer_below_ranges(roots: *const EqualityRoots, source_id: *const ValueIdentity, scalar: u32, env_sources: *const ValueProofSource, env_count: usize, out_ranges: *mut std::ffi::c_void) -> bool;
+    #[link_name = "bootstrap.proof_value_ops::proof_element_operand"]
+    fn b_proof_element_operand(is_constant: u32, id: *const ValueIdentity, bits: u64, lower: u32, upper: u32, output: *mut Proof);
+    #[link_name = "bootstrap.proof_value_ops::proof_common_tile_published"]
+    fn b_proof_common_tile_published(value: ValueProofSource, comp_indices: *const usize, count: usize, host: prefix::ElementProjectionHost, output: *mut Proof);
 }
 pub(super) use integer::Wide as IntegerWide;
 use crate::compiled_facts::conditions as codec;
@@ -376,14 +394,16 @@ impl Proof {
         facts
     }
 
-    fn apply_element_domains<F: Fn(usize) -> Self>(&mut self, component: usize, domains: &Domains, target: F) {
+    fn published_tile_proof<F: Fn(usize) -> Self>(value: &Value, indices: &[usize], target: F) -> Self {
         let mut input = ElementTargetInput { resolve: target, current: Self::default() };
-        let proof = std::ptr::from_mut(self);
+        let mut out = MaybeUninit::<Self>::uninit();
         unsafe {
-            prefix::project_element_domains(proof, component, domains, prefix::ElementProjectionHost {
-                context: std::ptr::from_mut(&mut input).cast(),
-                target: resolve_element_target::<F>,
-            });
+            b_proof_common_tile_published(
+                ValueProofSource::borrow(value), indices.as_ptr(), indices.len(),
+                prefix::ElementProjectionHost { context: ptr::from_mut(&mut input).cast(), target: resolve_element_target::<F> },
+                out.as_mut_ptr(),
+            );
+            out.assume_init()
         }
     }
 
@@ -398,14 +418,6 @@ impl Proof {
 
     pub(super) fn element_hull(&self, component: usize, scalar: Scalar) -> (Bits, Bits) {
         prefix::element_hull(self, component, scalar)
-    }
-
-    fn element_range(&self, component: usize, scalar: Scalar) -> ScalarRanges {
-        let mut ranges = ScalarRanges::empty();
-        unsafe {
-            prefix::proof_element_ranges(self, component, &scalar, std::ptr::from_mut(&mut ranges).cast());
-        }
-        ranges
     }
 
     pub(super) fn element_ranges(&self, binding: usize, ty: &Ty) -> Vec<ElementRange> {
@@ -891,10 +903,9 @@ impl Proof {
         fact_fields::bind_domain(self, component, &domain);
     }
     pub(super) fn unsigned_bounds(&self, component: usize) -> (u32, u32) {
-        let (lower, upper) = range_sets::restricted_hull(
-            self.interval_source(component), (0, Bits::from(u32::MAX)), None,
-        );
-        (lower.max(Bits::from(self.nonzero.get(component) == Some(&true))) as u32, upper as u32)
+        let (mut lo, mut hi) = (0u32, 0u32);
+        unsafe { b_proof_unsigned_bounds(self, component, &mut lo, &mut hi); }
+        (lo, hi)
     }
     pub(super) fn unsigned_maximum(&self, component: usize) -> u32 {
         self.unsigned_bounds(component).1
@@ -1094,59 +1105,24 @@ pub(super) fn integer_divisors(value:&Value,path:&Clause)->Option<Vec<IntegerDiv
     None
 }
 impl Value {
-    pub(super) fn is_nonzero(&self) -> bool {
-        (self.ty.is_numeric() || self.ty.is_c_function())
-            && self.ty.components.first().is_some_and(|(scalar, _)| scalar.is_integer())
-            && (0..self.regs.len()).all(|i| self.component_nonzero(i))
+    fn component_offsets(&self) -> *const u32 {
+        self.ty.components.as_ptr().cast::<u8>().wrapping_add(offset_of!((Scalar, u32), 1)).cast()
     }
-    fn component_nonzero(&self, component: usize) -> bool {
-        unsafe { b_proof_component_nonzero(ValueProofSource::borrow(self), component) }
+    pub(super) fn is_nonzero(&self) -> bool {
+        unsafe { b_proof_is_nonzero(ValueProofSource::borrow(self), u32::from(self.ty.is_numeric() || self.ty.is_c_function())) }
     }
     // A complete byte range is nonzero when its contained integer words cannot all be zero.
     pub(super) fn nonzero_bytes(&self, offset: u32, size: u32, path: &Clause) -> bool {
-        let mut zero = Facts::new();
-        let mut path = path.clone();
-        for (component, (scalar, at)) in self.ty.components.iter().enumerate() {
-            if !scalar.is_integer() || *at < offset || at + scalar.size() > offset + size { continue; }
-            if self.component_nonzero(component) { return true; }
-            if let Some(condition) = self.proof.component_condition(component) { path = condition.assume(&path, false); }
-            zero.extend(self.component_origins(component).into_iter().map(Fact::Zero));
-            zero.insert(Fact::Zero(ValueIdentity::Register(self.regs[component])));
-        }
-        !zero.is_empty() && !Clause::both(&path, &Clause::facts(zero)).possible()
+        unsafe { b_proof_nonzero_bytes(ValueProofSource::borrow(self), self.component_offsets(), offset, size, path.raw(), condition_query) }
     }
     pub(super) fn retain_payload_nonzero(&mut self, payload: &Value, offset: u32) {
-        let mut required = Clause::default();
-        for (component, (scalar, at)) in payload.ty.components.iter().enumerate() {
-            if !scalar.is_integer() || scalar.size() <= 4 || !payload.component_nonzero(component) { continue; }
-            let mut either = Clause::impossible();
-            for (word, (part, position)) in self.ty.components.iter().enumerate().skip(1) {
-                if *position < offset + at || position + part.size() > offset + at + scalar.size() { continue; }
-                either = Clause::either(&either, &Clause::facts(
-                    [Fact::NonZero(ValueIdentity::Register(self.regs[word]))].into()));
-            }
-            required = Clause::both(&required, &either);
-        }
-        if matches!(required.view(), ClauseNode::Facts(facts) if facts.is_empty()) { return; }
-        let mut condition = Condition::component(self, 0);
-        for case in &mut condition.cases { *case = Clause::both(case, &required); }
-        self.proof.conditions.resize(self.regs.len());
-        self.proof.conditions.set(0, Some(condition.shared()));
+        unsafe { b_proof_retain_payload_nonzero(ValueProofSource::borrow(self), self.component_offsets(), ValueProofSource::borrow(payload), payload.component_offsets(), offset); }
     }
     pub(super) fn minimum(&self) -> u32 {
-        if self.ty != Ty::scalar(Scalar::U32) {
-            return 0;
-        }
-        self.component_range(0).0 as u32
+        unsafe { b_proof_value_u32_bound(ValueProofSource::borrow(self), u32::from(self.ty == Ty::scalar(Scalar::U32)), 0) }
     }
     pub(super) fn maximum(&self) -> u32 {
-        if self.ty != Ty::scalar(Scalar::U32) {
-            return u32::MAX;
-        }
-        self.component_range(0).1 as u32
-    }
-    fn component_range(&self, component: usize) -> (Bits, Bits) {
-        self.component_ranges(component).hull()
+        unsafe { b_proof_value_u32_bound(ValueProofSource::borrow(self), u32::from(self.ty == Ty::scalar(Scalar::U32)), 1) }
     }
     pub(super) fn component_range_intervals(&self, component: usize) -> Vec<(Bits, Bits)> {
         range_sets::component_observation(self, component)
@@ -1636,15 +1612,12 @@ impl Proof{
         })
     }
     pub(super) fn element_operand(index:Operand,range:(u32,u32))->Self{
-        let mut proof=match index{
-            Operand::Value(id)=>Self::unsigned(range.0,range.1).with_identity(id),
-            Operand::Constant(_,bits)=>Self::unsigned(bits as u32,bits as u32),
-        };
-        let condition=match index{
-            Operand::Value(id)=>Condition::guard(Clause::facts([Fact::NonZero(id)].into())),
-            Operand::Constant(_,bits)=>Condition::constant(bits!=0),
-        };
-        proof.conditions=[Some(condition.shared())].into();proof
+        let mut out = MaybeUninit::<Self>::uninit();
+        match index {
+            Operand::Value(id) => unsafe { b_proof_element_operand(0, &id, 0, range.0, range.1, out.as_mut_ptr()); },
+            Operand::Constant(_, bits) => unsafe { b_proof_element_operand(1, ptr::null(), bits, range.0, range.1, out.as_mut_ptr()); },
+        }
+        unsafe { out.assume_init() }
     }
     pub(super) fn scope_element_indices(&self,depth:usize)->Self{
         let shifts=self.scalar_identities().iter().filter_map(|id|if let ValueIdentity::ElementIndex(index)=id{Some((*id,ValueIdentity::ElementIndex(index+depth)))}else{None}).collect();
@@ -1995,35 +1968,17 @@ impl Builder<'_> {
         let plan = integer_relations::source_plan(&query, left, right, scalar);
         if plan.proves_below() { return true; }
         let Some(source) = plan.source() else { return false; };
-        let mut ranges: Option<ScalarRanges> = None;
-        for binding in self.env.values() {
-            let (proof, ty, value) = match binding {
-                Binding::Value(value) => (&value.proof, &value.ty, Some(value)),
-                Binding::OwnedValue(owner) => (&owner.value.proof, &owner.value.ty, Some(&owner.value)),
-                Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => (&owner.proof, owner.place.ty(), None),
-                _ => continue,
-            };
-            let component_count = value.map_or(ty.components.len(), |value| value.regs.len());
-            for (component, &(actual, _)) in ty.components.iter().take(component_count).enumerate() {
-                if actual != scalar { continue; }
-                let matches = match proof.origins.get(component) {
-                    Some(origins) if !origins.is_empty() => origins.iter().any(|id| query.root(*id) == source),
-                    _ => value.is_some_and(|value| query.root(value.component_identity(component)) == source),
-                };
-                if !matches { continue; }
-
-                let incoming = match value {
-                    Some(value) => value.component_ranges(component),
-                    None => proof.element_range(component, scalar),
-                };
-                ranges = Some(match ranges.take() {
-                    Some(previous) => previous.intersection(&incoming),
-                    None => incoming,
-                });
-            }
+        let env_sources: Vec<ValueProofSource> = self.env.values().filter_map(|binding| match binding {
+            Binding::Value(value) => Some(ValueProofSource::borrow(value)),
+            Binding::OwnedValue(owner) => Some(ValueProofSource::borrow(&owner.value)),
+            Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => Some(ValueProofSource::proof(&owner.proof, owner.place.ty())),
+            _ => None,
+        }).collect();
+        let mut ranges = range_sets::RangeStorage::empty();
+        if !unsafe { b_proof_integer_below_ranges(&roots, &source, scalar as u32, env_sources.as_ptr(), env_sources.len(), ranges.slot()) } {
+            return false;
         }
-        let Some(ranges) = ranges else { return false; };
-        integer_relations::below_in(&query, left, right, scalar, ranges.0.as_slice(), &plan)
+        integer_relations::below_in(&query, left, right, scalar, ranges.as_slice(), &plan)
     }
     pub(super) fn observe_bounds(&mut self, value: &Value) {
         self.path = Clause::observed(&self.path,proof_facts::value(value));
@@ -2127,33 +2082,20 @@ impl Builder<'_> {
         }
     }
     pub(super) fn bound_value(&self, value: &mut Value) {
-        for (component, &(scalar, _)) in value.ty.components.iter().enumerate() {
-            if scalar != Scalar::U32 { continue; }
-            let maximum = value.component_range(component).1;
-            let mut below = |source: &Proof, at: usize, minimum: Bits, identity| {
-                if maximum <= minimum {
-                    let distance = (minimum - maximum) as u32;
-                    value.proof.mark_domain(component, IndexDomain::Upper(identity, distance));
-                    for domain in indices_below(&source.domains(at), distance != 0) {
-                        value.proof.mark_domain(component, domain);
-                    }
-                }
-            };
-            for binding in self.env.values() {
-                if let Binding::Value(source) = binding {
-                    for (at, &(word, _)) in source.ty.components.iter().enumerate() {
-                        if word == Scalar::U32 {
-                            below(&source.proof, at, source.component_range(at).0, source.component_identity(at));
-                        }
-                    }
-                }
-            }
-            if !self.in_function && self.global_index != usize::MAX {
-                let index = self.path_proof(&Ty::scalar(Scalar::U32), self.data_index_proof(self.domain)
-                    .with_domains(Domains::from([IndexDomain::Data(self.domain)]))
-                    .with_identity(ValueIdentity::Register(self.global_index)));
-                below(&index, 0, Bits::from(index.unsigned_minimum(0)), ValueIdentity::Register(self.global_index));
-            }
+        let env_sources: Vec<ValueProofSource> = self.env.values().filter_map(|binding| match binding {
+            Binding::Value(source) => Some(ValueProofSource::borrow(source)),
+            _ => None,
+        }).collect();
+        let global = (!self.in_function && self.global_index != usize::MAX).then(|| {
+            self.path_proof(&Ty::scalar(Scalar::U32), self.data_index_proof(self.domain)
+                .with_domains(Domains::from([IndexDomain::Data(self.domain)]))
+                .with_identity(ValueIdentity::Register(self.global_index)))
+        });
+        unsafe {
+            b_proof_bound_value(
+                ValueProofSource::borrow(value), env_sources.as_ptr(), env_sources.len(),
+                u32::from(global.is_some()), global.as_ref().map_or(ptr::null(), ptr::from_ref), self.global_index,
+            );
         }
     }
     pub(super) fn normalized_element_index(&self, value: &Value) -> Option<IntegerExpression> {
@@ -2213,37 +2155,12 @@ impl Builder<'_> {
             if let Binding::OwnedValue(owner) = binding
                 && let Some(Binding::OwnedValue(current)) = self.env.get(name)
             {
-                owner
-                    .value
-                    .proof
-                    .origins
-                    .resize(owner.value.ty.components.len());
-                for (origin, now) in owner
-                    .value
-                    .proof
-                    .origins
-                    .iter_mut()
-                    .zip(&current.value.proof.origins)
-                {
-                    if origin.is_empty() {
-                        origin.extend(now.iter().take(1).copied());
-                    }
-                }
+                unsafe { b_proof_merge_missing_origins(&mut owner.value.proof, &current.value.proof, owner.value.ty.components.len()); }
             }
-            if let Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } = binding {
-                if let Some(Binding::Owned(current) | Binding::ViewElement { element: current, .. }) = self.env.get(name) {
-                    owner
-                        .proof
-                        .origins
-                        .resize(owner.place.ty().components.len());
-                    for (origin, current) in
-                        owner.proof.origins.iter_mut().zip(&current.proof.origins)
-                    {
-                        if origin.is_empty() {
-                            origin.extend(current.iter().take(1).copied());
-                        }
-                    }
-                }
+            if let Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } = binding
+                && let Some(Binding::Owned(current) | Binding::ViewElement { element: current, .. }) = self.env.get(name)
+            {
+                unsafe { b_proof_merge_missing_origins(&mut owner.proof, &current.proof, owner.place.ty().components.len()); }
             }
         }
         self.env = environment;
@@ -2392,21 +2309,10 @@ impl Builder<'_> {
             TileOrigin::Input { binding, word, .. } =>
                 self.common_element_proof((*binding, *word), words, None),
             TileOrigin::Published(value) if self.tiles[tile].access == Access::Value => {
-                let target = |binding| self.data_index_proof(binding)
-                    .with_domains(Domains::from([IndexDomain::Data(binding)]));
-                let mut facts = Proof {
-                    ranges: ProofRanges::with_capacity(words.len()),
-                    domains: ProofDomains::repeated(&Domains::new(), words.len()),
-                    ..Proof::default()
-                };
-                for (component, word) in words.iter().enumerate() {
-                    let source = value.ty.components.iter().position(|(_, byte)| byte == word).unwrap();
-                    facts.ranges.push(value.component_ranges(source));
-                    if let Some(domains) = value.proof.domains.get(source) {
-                        facts.apply_element_domains(component, domains, &target);
-                    }
-                }
-                Some(facts)
+                let indices: Vec<usize> = words.iter().map(|word| value.ty.components.iter().position(|(_, byte)| byte == word).unwrap()).collect();
+                Some(Proof::published_tile_proof(value, &indices, |binding| {
+                    self.data_index_proof(binding).with_domains(Domains::from([IndexDomain::Data(binding)]))
+                }))
             }
             _ => None,
         }

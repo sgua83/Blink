@@ -1,0 +1,516 @@
+module bootstrap.proof_value_ops;
+import codec.builtin_type;
+import codec.scalar_ranges;
+import bootstrap.scalar_values;
+import bootstrap.ordered_tree;
+import bootstrap.fact_key;
+import bootstrap.proof_facts;
+import bootstrap.proof_origins;
+import bootstrap.proof_columns;
+import bootstrap.proof_range_storage;
+import bootstrap.proof_ranges;
+import bootstrap.clause_storage;
+import bootstrap.condition_slot_fields;
+import bootstrap.value_conditions;
+import bootstrap.value_proof_capture;
+import bootstrap.scalar_fold;
+import bootstrap.proof_projection;
+import bootstrap.output_bindings;
+import bootstrap.predicate_cases_domains;
+import bootstrap.prefix_facts_types;
+import bootstrap.prefix_facts_proof;
+import bootstrap.prefix_facts_fields;
+
+ProofRangeStorage empty_range_storage() on cpu {
+    return ProofRangeStorage(0u64, BitRange(0u64, 0u64));
+}
+
+address slot_ptr(address base, usize index, usize stride) on cpu {
+    return unsafe_address(address_bits(base) + index * stride);
+}
+
+u8 scalar_u8_at(ValueProofSource value, usize component) on cpu {
+    return unsafe_position<u8>(slot_ptr(value.scalar_fields, component, value.scalar_stride));
+}
+
+u32 scalar_at(ValueProofSource value, usize component) on cpu {
+    return u32(scalar_u8_at(value, component));
+}
+
+u32 offset_at(address offsets, usize component, usize stride) on cpu {
+    return unsafe_position<u32>(slot_ptr(offsets, component, stride));
+}
+
+bool scalar_is_integer(u32 scalar) on cpu {
+    return scalar != u32(BuiltinScalar::F32) && scalar != u32(BuiltinScalar::F64) && scalar != u32(BuiltinScalar::Bool);
+}
+
+u32 scalar_byte_size(u32 scalar) on cpu {
+    if (scalar == u32(BuiltinScalar::I8) || scalar == u32(BuiltinScalar::U8) || scalar == u32(BuiltinScalar::Bool)) {
+        return 1;
+    }
+    if (scalar == u32(BuiltinScalar::I16) || scalar == u32(BuiltinScalar::U16)) {
+        return 2;
+    }
+    if (scalar == u32(BuiltinScalar::I64) || scalar == u32(BuiltinScalar::U64) || scalar == u32(BuiltinScalar::F64)) {
+        return 8;
+    }
+    return 4;
+}
+
+bool nonzero_flag_at(address proof, usize component) on cpu {
+    ProofRecordColumns cols = proof_record_columns(proof);
+    ProofColumn col = unsafe_position<ProofColumn>(cols.nonzero);
+    if (component >= col.count) { return false; }
+    return unsafe_position<u8>(slot_ptr(col.rows, component, size_of<u8>())) != u8(0);
+}
+
+address domain_row_at(address proof, usize component) on cpu {
+    ProofRecordColumns cols = proof_record_columns(proof);
+    ProofColumn col = unsafe_position<ProofColumn>(cols.domains);
+    if (component >= col.count) { return address(); }
+    return slot_ptr(col.rows, component, size_of<OrderedTree>());
+}
+
+ProofComponentInput value_component_input(ValueProofSource value, usize component, address full_addr) on cpu {
+    ProofRecordColumns cols = proof_record_columns(value.proof);
+    ProofRangeColumn ranges = unsafe_position<ProofRangeColumn>(cols.ranges);
+    address records = full_addr;
+    u64 count = 1u64;
+    if (component < ranges.count) {
+        address storage = proof_range_column_row(cols.ranges, component);
+        ProofRangeStorage st = unsafe_position<ProofRangeStorage>(storage);
+        records = proof_range_records(storage);
+        count = st.count;
+    }
+    u32 is_const = value.constants != address() ? 1 : 0;
+    u64 bits = is_const != 0 ? unsafe_position<u64>(slot_ptr(value.constants, component, size_of<u64>())) : 0u64;
+    return ProofComponentInput(records, count, bits, is_const);
+}
+
+bool component_nonzero_local(ValueProofSource value, usize component, address full_addr) on cpu {
+    if (value.constants != address()) {
+        return unsafe_position<u64>(slot_ptr(value.constants, component, size_of<u64>())) != 0u64;
+    }
+    if (nonzero_flag_at(value.proof, component)) { return true; }
+    ProofRangeStorage tmp = empty_range_storage();
+    address tmp_addr = unsafe_address(address_bits(address_of(tmp)));
+    bool nz = proof_component_ranges(
+        scalar_at(value, component),
+        value_component_input(value, component, full_addr),
+        false,
+        true,
+        tmp_addr
+    );
+    proof_range_drop(tmp_addr);
+    return nz;
+}
+
+IdentityKey register_identity(ValueProofSource value, usize component) on cpu {
+    usize reg = unsafe_position<usize>(slot_ptr(value.registers, component, size_of<usize>()));
+    return make_key_identity(NumericIdentity(IdentityKind::Register, u64(reg), 0u64, 0u64));
+}
+
+IdentityKey value_component_identity(ValueProofSource value, usize component) on cpu {
+    ProofRecordColumns cols = proof_record_columns(value.proof);
+    OriginStorageView rows = origin_storage_view(cols.origins);
+    if (component < rows.count) {
+        address entry = origin_list_get(origin_row(cols.origins, component), 0u64);
+        if (entry != address()) {
+            return unsafe_position<IdentityKey>(entry);
+        }
+    }
+    return register_identity(value, component);
+}
+
+BitRange component_hull_local(ValueProofSource value, usize component, address full_addr) on cpu {
+    ProofRangeStorage tmp = empty_range_storage();
+    address tmp_addr = unsafe_address(address_bits(address_of(tmp)));
+    proof_component_ranges(
+        scalar_at(value, component),
+        value_component_input(value, component, full_addr),
+        nonzero_flag_at(value.proof, component),
+        false,
+        tmp_addr
+    );
+    ProofRangeStorage st = unsafe_position<ProofRangeStorage>(tmp_addr);
+    BitRange hull = proof_range_hull(RangeRecords(proof_range_records(tmp_addr), st.count));
+    proof_range_drop(tmp_addr);
+    return hull;
+}
+
+void mark_proof_domain(address proof, usize component, address domain_key) on cpu {
+    ProofRecordColumns cols = proof_record_columns(proof);
+    ProofColumn col = unsafe_position<ProofColumn>(cols.domains);
+    if (component >= col.count) {
+        proof_column_resize(cols.domains, ProofColumnKind::Domains, component + 1u64);
+    }
+    address cell = domain_row_at(proof, component);
+    domain_tree_insert(cell, domain_key);
+}
+
+address ensure_proof_domain_cell(address proof, usize component) on cpu {
+    ProofRecordColumns cols = proof_record_columns(proof);
+    ProofColumn col = unsafe_position<ProofColumn>(cols.domains);
+    if (component >= col.count) {
+        proof_column_resize(cols.domains, ProofColumnKind::Domains, component + 1u64);
+    }
+    return domain_row_at(proof, component);
+}
+
+extern "C" bool proof_is_nonzero(ValueProofSource value, u32 is_numeric_or_cfn) on cpu {
+    if (is_numeric_or_cfn == 0 || value.registers_count == 0u64) { return false; }
+    if (!scalar_is_integer(scalar_at(value, 0u64))) { return false; }
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    usize i = 0u64;
+    while (i < value.registers_count) {
+        if (!component_nonzero_local(value, i, full_addr)) { return false; }
+        i += 1u64;
+    }
+    return true;
+}
+
+extern "C" bool proof_nonzero_bytes(ValueProofSource value, address offsets, u32 offset, u32 size,
+    address path, cfn<u32, address> query) on cpu requires nonzero(query) {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    ProofRecordColumns cols = proof_record_columns(value.proof);
+    OriginStorageView origin_rows = origin_storage_view(cols.origins);
+    OrderedTree zero = OrderedTree(address(), 0u64, 0u64, 0u64);
+    address zero_addr = unsafe_address(address_bits(address_of(zero)));
+    clause_retain(path);
+    address cur_path = path;
+    usize component = 0u64;
+    while (component < value.registers_count) {
+        u32 sc = scalar_at(value, component);
+        u32 at = offset_at(offsets, component, value.scalar_stride);
+        u32 sb = scalar_byte_size(sc);
+        if (scalar_is_integer(sc) && at >= offset && at + sb <= offset + size) {
+            if (component_nonzero_local(value, component, full_addr)) {
+                clause_release(cur_path);
+                fact_tree_clear(zero_addr);
+                return true;
+            }
+            address cond = condition_field(cols.conditions, component);
+            if (cond != address()) {
+                ProofConditionCases cc = borrowed_condition_cases(cond);
+                address next_path = combine_clause_both(cur_path, cc.no);
+                clause_release(cur_path);
+                cur_path = next_path;
+            }
+            if (component < origin_rows.count) {
+                address row = origin_row(cols.origins, component);
+                OrderedTree row_tree = unsafe_position<OrderedTree>(row);
+                usize j = 0u64;
+                while (j < row_tree.count) {
+                    address id = origin_list_get(row, j);
+                    append_proof_fact(zero_addr, FactView(1, FactKind::Zero, id, address(), address(), address(), 0u64, 0u64, 0, 0));
+                    j += 1u64;
+                }
+            }
+            IdentityKey reg_id = register_identity(value, component);
+            append_proof_fact(zero_addr, FactView(1, FactKind::Zero, unsafe_address(address_bits(address_of(reg_id))), address(), address(), address(), 0u64, 0u64, 0, 0));
+        }
+        component += 1u64;
+    }
+    if (unsafe_position<OrderedTree>(zero_addr).count == 0u64) {
+        clause_release(cur_path);
+        return false;
+    }
+    address f_clause = clause_facts(zero_addr);
+    address combined = combine_clause_both(cur_path, f_clause);
+    clause_release(cur_path);
+    clause_release(f_clause);
+    u32 poss = clause_possible(address_of(combined), query);
+    clause_release(combined);
+    return poss == 0;
+}
+
+extern "C" void proof_retain_payload_nonzero(ValueProofSource target, address target_offsets,
+    ValueProofSource payload, address payload_offsets, u32 offset) on cpu {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    OrderedTree empty_t = OrderedTree(address(), 0u64, 0u64, 0u64);
+    address required = clause_facts(unsafe_address(address_bits(address_of(empty_t))));
+    usize component = 0u64;
+    while (component < payload.registers_count) {
+        u32 sc = scalar_at(payload, component);
+        u32 at = offset_at(payload_offsets, component, payload.scalar_stride);
+        u32 sb = scalar_byte_size(sc);
+        if (scalar_is_integer(sc) && sb > 4 && component_nonzero_local(payload, component, full_addr)) {
+            address either = clause_impossible();
+            usize word = 1u64;
+            while (word < target.registers_count) {
+                u32 part_s = scalar_at(target, word);
+                u32 pos = offset_at(target_offsets, word, target.scalar_stride);
+                u32 pb = scalar_byte_size(part_s);
+                if (pos >= offset + at && pos + pb <= offset + at + sb) {
+                    OrderedTree one = OrderedTree(address(), 0u64, 0u64, 0u64);
+                    address one_addr = unsafe_address(address_bits(address_of(one)));
+                    IdentityKey reg_id = register_identity(target, word);
+                    append_proof_fact(one_addr, FactView(1, FactKind::NonZero, unsafe_address(address_bits(address_of(reg_id))), address(), address(), address(), 0u64, 0u64, 0, 0));
+                    address fc = clause_facts(one_addr);
+                    address ne = combine_clause_either(either, fc);
+                    clause_release(either);
+                    clause_release(fc);
+                    either = ne;
+                }
+                word += 1u64;
+            }
+            address nr = combine_clause_both(required, either);
+            clause_release(required);
+            clause_release(either);
+            required = nr;
+        }
+        component += 1u64;
+    }
+    SourceNode sn = clause_source(required);
+    if (sn.kind == u32(StoredClauseKind::Facts) && sn.empty != 0) {
+        clause_release(required);
+        return;
+    }
+    ProjectionCases cases = capture_value_cases(target, 0u64);
+    address c0 = combine_clause_both(cases.no, required);
+    address c1 = combine_clause_both(cases.yes, required);
+    clause_release(cases.no);
+    clause_release(cases.yes);
+    clause_release(required);
+    ProofRecordColumns t_cols = proof_record_columns(target.proof);
+    condition_slots_resize(t_cols.conditions, target.registers_count);
+    condition_slots_set(t_cols.conditions, 0u64, condition_payload(ProofConditionCases(c0, c1)));
+}
+
+extern "C" void proof_unsigned_bounds(address proof, usize component, address out_min, address out_max) on cpu {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    ProofRecordColumns cols = proof_record_columns(proof);
+    ProofRangeColumn ranges = unsafe_position<ProofRangeColumn>(cols.ranges);
+    RangeRecords rr = RangeRecords(unsafe_address(address_bits(address_of(full))), 1u64);
+    if (component < ranges.count) {
+        address storage = proof_range_column_row(cols.ranges, component);
+        ProofRangeStorage st = unsafe_position<ProofRangeStorage>(storage);
+        rr = RangeRecords(proof_range_records(storage), st.count);
+    }
+    BitRange hull = proof_range_projected_hull(rr, RangeSetProjection(0u64, 4294967295u64, 0u64, 0));
+    u64 lo = hull.lower;
+    if (nonzero_flag_at(proof, component) && lo == 0u64) { lo = 1u64; }
+    unsafe_position<u32>(out_min) = u32(lo);
+    unsafe_position<u32>(out_max) = u32(hull.upper);
+}
+
+extern "C" u32 proof_value_u32_bound(ValueProofSource value, u32 is_u32, u32 upper) on cpu {
+    if (is_u32 == 0) { return upper != 0 ? 4294967295 : 0; }
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    BitRange hull = component_hull_local(value, 0u64, unsafe_address(address_bits(address_of(full))));
+    return upper != 0 ? u32(hull.upper) : u32(hull.lower);
+}
+
+extern "C" void proof_merge_missing_origins(address dest_proof, address src_proof, usize width) on cpu {
+    ProofRecordColumns d_cols = proof_record_columns(dest_proof);
+    ProofRecordColumns s_cols = proof_record_columns(src_proof);
+    origin_rows_resize(d_cols.origins, width);
+    OriginStorageView s_rows = origin_storage_view(s_cols.origins);
+    usize n = width < s_rows.count ? width : s_rows.count;
+    usize i = 0u64;
+    while (i < n) {
+        address d_row = origin_row(d_cols.origins, i);
+        if (origin_list_get(d_row, 0u64) == address()) {
+            address first = origin_list_get(origin_row(s_cols.origins, i), 0u64);
+            if (first != address()) {
+                origin_list_insert(d_row, 0u64, first);
+            }
+        }
+        i += 1u64;
+    }
+}
+
+void bound_below_source(address target_proof, usize component, u64 maximum,
+    address src_proof, usize src_at, u64 minimum, address identity_addr) on cpu {
+    if (maximum <= minimum) {
+        u32 distance = u32(minimum - maximum);
+        IndexDomainKey dk;
+        address dk_addr = unsafe_address(address_bits(address_of(dk)));
+        write_domain_bound(dk_addr, DomainKind::Upper, identity_addr, distance);
+        address cell = ensure_proof_domain_cell(target_proof, component);
+        domain_tree_insert(cell, dk_addr);
+        address src_dom = domain_row_at(src_proof, src_at);
+        if (src_dom != address()) {
+            impl_index_domains_below(src_dom, cell, distance != 0 ? 1 : 0);
+        }
+    }
+}
+
+extern "C" void proof_bound_value(ValueProofSource target, address env_sources, usize env_count,
+    u32 has_global, address global_proof, usize global_reg) on cpu {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    usize component = 0u64;
+    while (component < target.registers_count) {
+        if (scalar_at(target, component) == u32(BuiltinScalar::U32)) {
+            u64 maximum = component_hull_local(target, component, full_addr).upper;
+            usize s = 0u64;
+            while (s < env_count) {
+                ValueProofSource src = unsafe_position<ValueProofSource>(slot_ptr(env_sources, s, size_of<ValueProofSource>()));
+                usize at = 0u64;
+                while (at < src.registers_count) {
+                    if (scalar_at(src, at) == u32(BuiltinScalar::U32)) {
+                        u64 minimum = component_hull_local(src, at, full_addr).lower;
+                        IdentityKey id = value_component_identity(src, at);
+                        bound_below_source(target.proof, component, maximum, src.proof, at, minimum, unsafe_address(address_bits(address_of(id))));
+                    }
+                    at += 1u64;
+                }
+                s += 1u64;
+            }
+            if (has_global != 0) {
+                u32 g_min = 0;
+                u32 g_max = 0;
+                address g_min_addr = unsafe_address(address_bits(address_of(g_min)));
+                proof_unsigned_bounds(global_proof, 0u64, g_min_addr, unsafe_address(address_bits(address_of(g_max))));
+                IdentityKey g_id = make_key_identity(NumericIdentity(IdentityKind::Register, u64(global_reg), 0u64, 0u64));
+                bound_below_source(target.proof, component, maximum, global_proof, 0u64, u64(unsafe_position<u32>(g_min_addr)), unsafe_address(address_bits(address_of(g_id))));
+            }
+        }
+        component += 1u64;
+    }
+}
+
+address root_of_identity(address roots, address id) on cpu {
+    address mapped = find_output_binding(roots, id);
+    return mapped != address() ? mapped : id;
+}
+
+extern "C" bool proof_integer_below_ranges(address roots, address source_id, u32 scalar,
+    address env_sources, usize env_count, address out_ranges) on cpu {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    bool found = false;
+    usize s = 0u64;
+    while (s < env_count) {
+        ValueProofSource src = unsafe_position<ValueProofSource>(slot_ptr(env_sources, s, size_of<ValueProofSource>()));
+        ProofRecordColumns cols = proof_record_columns(src.proof);
+        OriginStorageView origin_rows = origin_storage_view(cols.origins);
+        usize component = 0u64;
+        while (component < src.registers_count) {
+            if (scalar_at(src, component) == scalar) {
+                bool matches = false;
+                bool has_origins = false;
+                if (component < origin_rows.count) {
+                    address row = origin_row(cols.origins, component);
+                    OrderedTree row_tree = unsafe_position<OrderedTree>(row);
+                    if (row_tree.count > 0u64) {
+                        has_origins = true;
+                        usize j = 0u64;
+                        while (j < row_tree.count) {
+                            address entry = origin_list_get(row, j);
+                            if (order_identity(root_of_identity(roots, entry), source_id) == 0) {
+                                matches = true;
+                                break;
+                            }
+                            j += 1u64;
+                        }
+                    }
+                }
+                if (!has_origins && src.registers != address()) {
+                    IdentityKey id = value_component_identity(src, component);
+                    if (order_identity(root_of_identity(roots, unsafe_address(address_bits(address_of(id)))), source_id) == 0) {
+                        matches = true;
+                    }
+                }
+                if (matches) {
+                    ProofRangeStorage inc = empty_range_storage();
+                    address inc_addr = unsafe_address(address_bits(address_of(inc)));
+                    if (src.registers != address()) {
+                        proof_component_ranges(scalar, value_component_input(src, component, full_addr), nonzero_flag_at(src.proof, component), false, inc_addr);
+                    } else {
+                        ElementProofView ev = borrowed_element_proof(cols, component, full_addr);
+                        proof_component_ranges(scalar, ProofComponentInput(ev.ranges, ev.count, 0u64, 0), ev.nonzero != 0, false, inc_addr);
+                    }
+                    if (!found) {
+                        unsafe_position<ProofRangeStorage>(out_ranges) = unsafe_position<ProofRangeStorage>(inc_addr);
+                        found = true;
+                    } else {
+                        ProofRangeStorage merged = empty_range_storage();
+                        address merged_addr = unsafe_address(address_bits(address_of(merged)));
+                        ProofRangeStorage cur_st = unsafe_position<ProofRangeStorage>(out_ranges);
+                        ProofRangeStorage inc_st = unsafe_position<ProofRangeStorage>(inc_addr);
+                        range_set_intersection(
+                            RangeRecords(proof_range_records(out_ranges), cur_st.count),
+                            RangeRecords(proof_range_records(inc_addr), inc_st.count),
+                            merged_addr
+                        );
+                        proof_range_drop(out_ranges);
+                        proof_range_drop(inc_addr);
+                        unsafe_position<ProofRangeStorage>(out_ranges) = unsafe_position<ProofRangeStorage>(merged_addr);
+                    }
+                }
+            }
+            component += 1u64;
+        }
+        s += 1u64;
+    }
+    return found;
+}
+
+extern "C" void proof_element_operand(u32 is_constant, address id, u64 bits, u32 lower, u32 upper,
+    address output) on cpu {
+    initialize_proof_record(output);
+    ProofRecordColumns cols = proof_record_columns(output);
+    u64 lo = is_constant != 0 ? u64(u32(bits)) : u64(lower);
+    u64 hi = is_constant != 0 ? u64(u32(bits)) : u64(upper);
+    ProofRangeStorage st = empty_range_storage();
+    address st_addr = unsafe_address(address_bits(address_of(st)));
+    range_set_interval(st_addr, lo, hi);
+    proof_range_column_push(cols.ranges, st_addr);
+    if (is_constant == 0) {
+        origin_rows_resize(cols.origins, 1u64);
+        origin_list_insert(origin_row(cols.origins, 0u64), 0u64, id);
+        OrderedTree nz_tree = OrderedTree(address(), 0u64, 0u64, 0u64);
+        address nz_addr = unsafe_address(address_bits(address_of(nz_tree)));
+        append_proof_fact(nz_addr, FactView(1, FactKind::NonZero, id, address(), address(), address(), 0u64, 0u64, 0, 0));
+        address yes_c = clause_facts(nz_addr);
+        OrderedTree z_tree = OrderedTree(address(), 0u64, 0u64, 0u64);
+        address z_addr = unsafe_address(address_bits(address_of(z_tree)));
+        append_proof_fact(z_addr, FactView(1, FactKind::Zero, id, address(), address(), address(), 0u64, 0u64, 0, 0));
+        address no_c = clause_facts(z_addr);
+        condition_slots_resize(cols.conditions, 1u64);
+        condition_slots_set(cols.conditions, 0u64, condition_payload(ProofConditionCases(no_c, yes_c)));
+    } else {
+        OrderedTree empty_t = OrderedTree(address(), 0u64, 0u64, 0u64);
+        address ok_c = clause_facts(unsafe_address(address_bits(address_of(empty_t))));
+        address imp_c = clause_impossible();
+        address no_c = bits != 0u64 ? imp_c : ok_c;
+        address yes_c = bits != 0u64 ? ok_c : imp_c;
+        condition_slots_resize(cols.conditions, 1u64);
+        condition_slots_set(cols.conditions, 0u64, condition_payload(ProofConditionCases(no_c, yes_c)));
+    }
+}
+
+extern "C" void proof_common_tile_published(ValueProofSource value, address comp_indices, usize count,
+    ElementProjectionHost host, address output) on cpu requires nonzero(host.target) {
+    initialize_proof_record(output);
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    ProofRecordColumns cols = proof_record_columns(output);
+    proof_range_column_reserve(cols.ranges, count);
+    proof_column_resize(cols.domains, ProofColumnKind::Domains, count);
+    usize component = 0u64;
+    while (component < count) {
+        usize src_idx = unsafe_position<usize>(slot_ptr(comp_indices, component, size_of<usize>()));
+        ProofRangeStorage st = empty_range_storage();
+        address st_addr = unsafe_address(address_bits(address_of(st)));
+        proof_component_ranges(
+            scalar_at(value, src_idx),
+            value_component_input(value, src_idx, full_addr),
+            nonzero_flag_at(value.proof, src_idx),
+            false,
+            st_addr
+        );
+        proof_range_column_push(cols.ranges, st_addr);
+        address dom = domain_row_at(value.proof, src_idx);
+        if (dom != address()) {
+            impl_project_element_domains(output, component, dom, host);
+        }
+        component += 1u64;
+    }
+}
