@@ -538,7 +538,7 @@ pub(super) mod abi {
     use crate::{
         codec::{Encode, Result, Writer},
         ir,
-        native::{AbiRangeKind, FunctionAbi as EmittedAbi, ParallelRangePart, TileCollectivePart},
+        native::FunctionAbi as EmittedAbi,
     };
     use super::{ObservationRange as Selection, writer_sink};
     use crate::native::ArtifactSink as Sink;
@@ -679,189 +679,17 @@ pub(super) mod abi {
     }
 
     unsafe extern "C" fn event(abi: *const EmittedAbi, index: usize) -> Event {
-        let abi = unsafe { &*abi };
-        let current = &abi.ranges[index];
-        let mut row = Event { start: current.start, end: current.end, ..Event::default() };
-        row.kind = match &current.kind {
-            AbiRangeKind::HiddenResultHome { slot } => {
-                row.values[0] = *slot as u64;
-                0
-            }
-            AbiRangeKind::ParameterHome { slot, parameter_index, origin } => {
-                row.values[0] = *slot as u64;
-                row.values[1] = *parameter_index as u64;
-                row.parameter = Parameter::from_origin(origin.as_deref());
-                1
-            }
-            AbiRangeKind::ParameterInput { slot, parameter_index, origin } => {
-                row.values[0] = *slot as u64;
-                row.values[1] = *parameter_index as u64;
-                row.parameter = Parameter::from_origin(origin.as_deref());
-                2
-            }
-            AbiRangeKind::ScratchSave => 3,
-            AbiRangeKind::ScratchRestore => 4,
-            AbiRangeKind::FrameAllocate { bytes } => {
-                row.values[0] = *bytes as u64;
-                5
-            }
-            AbiRangeKind::FrameRelease { bytes } => {
-                row.values[0] = *bytes as u64;
-                6
-            }
-            AbiRangeKind::NonvolatileSave => 7,
-            AbiRangeKind::NonvolatileRestore => 8,
-            AbiRangeKind::ResultAddressSave { stack_offset } => {
-                row.values[0] = *stack_offset as u64;
-                9
-            }
-            AbiRangeKind::IndirectResult { stack_offset } => {
-                row.values[0] = *stack_offset as u64;
-                10
-            }
-            AbiRangeKind::FloatResult => 11,
-            AbiRangeKind::IntegerResult => 12,
-            AbiRangeKind::FallibleSuccessStatus => 13,
-            AbiRangeKind::FunctionReturn => 14,
-            AbiRangeKind::ParallelRange { part, origin } => {
-                row.origin = ptr::from_ref(origin);
-                parallel(part, &mut row);
-                15
-            }
-        };
-        row
-    }
-
-    fn parallel(part: &ParallelRangePart, row: &mut Event) {
-        row.part = match part {
-            ParallelRangePart::Enter { frame_bytes } => {
-                row.values[0] = *frame_bytes as u64;
-                0
-            }
-            ParallelRangePart::ScalarBounds => 1,
-            ParallelRangePart::ScalarSelection { binding, offset } => {
-                row.values[0] = *binding as u64;
-                row.values[1] = *offset as u64;
-                2
-            }
-            ParallelRangePart::ScalarAdvance => 3,
-            ParallelRangePart::ScalarBackEdge => 4,
-            ParallelRangePart::Exit { frame_bytes } => {
-                row.values[0] = *frame_bytes as u64;
-                5
-            }
-            ParallelRangePart::PacketBounds => 6,
-            ParallelRangePart::PacketCollect { binding, offset } => {
-                row.values[0] = *binding as u64;
-                row.values[1] = *offset as u64;
-                7
-            }
-            ParallelRangePart::PacketAdvance => 8,
-            ParallelRangePart::PacketBackEdge => 9,
-            ParallelRangePart::PacketTail => 10,
-            ParallelRangePart::TileInputBoundary { width } => {
-                row.values[0] = *width as u64;
-                11
-            }
-            ParallelRangePart::TileInputCopy { binding, source_offset, storage_offset, unit_bytes } => {
-                row.values[0] = *binding as u64;
-                row.values[1] = *source_offset as u64;
-                row.values[2] = *storage_offset as u64;
-                row.values[3] = *unit_bytes as u64;
-                12
-            }
-            ParallelRangePart::TileBase { storage_offset } => {
-                row.values[0] = *storage_offset as u64;
-                13
-            }
-            ParallelRangePart::TilePhaseEnter { phase } => {
-                row.values[0] = *phase as u64;
-                14
-            }
-            ParallelRangePart::TilePhaseAdvance { phase } => {
-                row.values[0] = *phase as u64;
-                15
-            }
-            ParallelRangePart::TilePrivatePointer { phase, restore } => {
-                row.values[0] = *phase as u64;
-                row.values[1] = u64::from(*restore);
-                16
-            }
-            ParallelRangePart::TilePrivate { phase, restore, local, slot, storage_offset, scalar } => {
-                row.values[0] = *phase as u64;
-                row.values[1] = u64::from(*restore);
-                row.values[2] = u64::from(*local);
-                row.values[3] = *slot as u64;
-                row.values[4] = *storage_offset as u64;
-                row.values[5] = *scalar as u64;
-                17
-            }
-            ParallelRangePart::TilePublishPointer { tile } => {
-                row.values[0] = *tile as u64;
-                18
-            }
-            ParallelRangePart::TilePublishLoad { tile, word, value, scalar } => {
-                row.values[0] = *tile as u64;
-                row.values[1] = *word as u64;
-                row.values[2] = *value as u64;
-                row.values[3] = *scalar as u64;
-                19
-            }
-            ParallelRangePart::TilePublishShift { tile, word, value, scalar, part } => {
-                row.values[0] = *tile as u64;
-                row.values[1] = *word as u64;
-                row.values[2] = *value as u64;
-                row.values[3] = *scalar as u64;
-                row.values[4] = *part as u64;
-                20
-            }
-            ParallelRangePart::TilePublishStore { tile, word, value, scalar, part, storage_offset, unit_bytes } => {
-                row.values[0] = *tile as u64;
-                row.values[1] = *word as u64;
-                row.values[2] = *value as u64;
-                row.values[3] = *scalar as u64;
-                row.values[4] = *part as u64;
-                row.values[5] = *storage_offset as u64;
-                row.values[6] = *unit_bytes as u64;
-                21
-            }
-            ParallelRangePart::TileCollective { tile, word, result, scalar, operation, part } => {
-                row.values[0] = *tile as u64;
-                row.values[1] = *word as u64;
-                row.values[2] = *result as u64;
-                row.values[3] = *scalar as u64;
-                row.values[4] = *operation as u64;
-                collective(part, row);
-                22
-            }
-        };
-    }
-
-    fn collective(part: &TileCollectivePart, row: &mut Event) {
-        row.collective = match part {
-            TileCollectivePart::Setup { input_offset, output_offset, length_offset, plane_stride } => {
-                row.values[5] = *input_offset as u64;
-                row.values[6] = *output_offset as u64;
-                row.values[7] = *length_offset as u64;
-                row.values[8] = *plane_stride as u64;
-                0
-            }
-            TileCollectivePart::Identity { bits } => {
-                row.values[5] = *bits as u64;
-                1
-            }
-            TileCollectivePart::ScanOutput => 2,
-            TileCollectivePart::Accumulate { input_high_delta, loop_start } => {
-                row.values[5] = *input_high_delta as u64;
-                row.values[6] = *loop_start as u64;
-                3
-            }
-            TileCollectivePart::Fill { length_offset, loop_start } => {
-                row.values[5] = *length_offset as u64;
-                row.values[6] = *loop_start as u64;
-                4
-            }
-        };
+        let current = &unsafe { &*abi }.ranges[index];
+        Event {
+            start: current.record.start,
+            end: current.record.end,
+            values: current.record.values,
+            parameter: Parameter::from_origin(current.parameter.as_deref()),
+            origin: current.origin.as_ref().map_or(ptr::null(), ptr::from_ref),
+            kind: current.record.kind,
+            part: current.record.part,
+            collective: current.record.collective,
+        }
     }
 
 

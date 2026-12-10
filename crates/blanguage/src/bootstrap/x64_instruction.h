@@ -16,9 +16,7 @@ enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ScratchSave=3;
 struct FunctionHost {
     Host ir;
     cfn<Node,address,u64> ensures memory(read) parameter;
-    address range;
-    cfn<void,address,u64,address> parameter_origin;
-    cfn<void,address,u64,u64,address> publish;
+    cfn<void,address,address,u32> publish;
 };
 
 struct FunctionCodeInput {
@@ -46,7 +44,7 @@ struct CustomRangeInput {
 
 extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input, FunctionHost abi, RangeFrameHost storage, ScalarBodyHost scalar) on cpu
     requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter)
-    requires nonzero(abi.parameter_origin) requires nonzero(abi.publish)
+    requires nonzero(abi.publish)
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
     requires nonzero(scalar.tile.observe)

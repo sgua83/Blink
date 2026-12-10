@@ -34,4 +34,4 @@ extern "C" u32 write_named_report(IrValue functions,IrText name,IrSink sink,IrHo
 extern "C" void write_report_item(IrValue value,u64 ordinal,IrSink sink,IrHost host) on cpu
     requires nonzero(sink.append)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction);
-extern "C" IrText generation_reason_name(u32 reason) on cpu;
+extern "C" void write_generation_reason_wire(u32 reason,IrSink sink) on cpu requires nonzero(sink.append);

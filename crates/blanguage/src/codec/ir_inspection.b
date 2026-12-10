@@ -182,12 +182,14 @@ void write_quoted(IrSink sink,address input,u64 count) on cpu requires nonzero(s
     sink.append(sink.context,encoded,1u64);
 }
 
-extern "C" IrText generation_reason_name(u32 reason) on cpu {
+extern "C" void write_generation_reason_wire(u32 reason,IrSink sink) on cpu requires nonzero(sink.append) {
     let offsets=address_of(LABEL_OFFSETS[0]);
     let id=u64(506+reason);
     let start=u64(word_at(offsets,id));
     let end=u64(word_at(offsets,id+1u64));
-    return IrText(at(address_of(LABEL_TEXT[0]),start),end-start);
+    let bytes=end-start;
+    sink.append(sink.context,address_of(bytes),8u64);
+    sink.append(sink.context,at(address_of(LABEL_TEXT[0]),start),bytes);
 }
 void write_label(IrSink sink,u32 id) on cpu requires nonzero(sink.append) {
     let offsets=address_of(LABEL_OFFSETS[0]);

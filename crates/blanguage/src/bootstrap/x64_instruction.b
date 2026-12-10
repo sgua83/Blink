@@ -41,20 +41,16 @@ u64 move_reference_parameter(u64 start, u32 home, Span registers, AbiOperands op
     return cursor;
 }
 
-struct NativeFunctionRange { FunctionRangeKind kind; u64 position; u64 index; };
-
 void publish_function_range(address context, FunctionHost host, u64 start, u64 end, u64 index, u64 position, FunctionRangeKind kind) on cpu
-    requires nonzero(host.parameter_origin) requires nonzero(host.publish) {
-    unsafe_position<NativeFunctionRange>(host.range) = NativeFunctionRange(kind, position, index);
-    if (kind == FunctionRangeKind::Home || kind == FunctionRangeKind::Input) {
-        host.parameter_origin(context, index, unsafe_address(address_bits(host.range) + size_of<NativeFunctionRange>()));
-    }
-    host.publish(context, start, end, host.range);
+    requires nonzero(host.publish) {
+    AbiRecord row = AbiRecord(start, end, array<u64,9>(position, index, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64), u32(kind), 0, 0);
+    u32 has_parameter = u32(kind == FunctionRangeKind::Home || kind == FunctionRangeKind::Input);
+    host.publish(context, address_of(row), has_parameter);
 }
 
 u64 move_function_parameter(address context, u64 index, u64 slot, u64 home, inout u64 first,
     AbiType abi, Span inputs, AbiOperands operands, FunctionHost host,
-    u64 image, u64 start) on cpu requires nonzero(host.parameter_origin) requires nonzero(host.publish) {
+    u64 image, u64 start) on cpu requires nonzero(host.publish) {
     usize count = abi.value ? abi.components.count : usize(2);
     Span registers = Span(unsafe_address(address_bits(inputs.data) + first * u64(inputs.stride)), count, inputs.stride);
     u32 argument_home = u32(home + abi_slot_home(0u64, slot));
@@ -74,7 +70,7 @@ u64 move_function_parameter(address context, u64 index, u64 slot, u64 home, inou
 
 FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
     u32 flags, FrameOutput output, FrameSaveLayout storage, Span inputs, AbiOperands operands, FunctionHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.parameter_origin) requires nonzero(host.publish) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.publish) {
     u64 image = address_bits(output.code);
     u64 cursor = 0u64;
     bool hidden = frame.result_location == ResultLocation::Indirect;
@@ -161,7 +157,7 @@ FunctionReturn function_result(FunctionFrame frame, u32 flags, AbiValue value,
 
 extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input, FunctionHost abi, RangeFrameHost storage, ScalarBodyHost scalar) on cpu
     requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter)
-    requires nonzero(abi.parameter_origin) requires nonzero(abi.publish)
+    requires nonzero(abi.publish)
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
     requires nonzero(scalar.tile.observe)

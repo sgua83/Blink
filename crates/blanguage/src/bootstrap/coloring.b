@@ -1,4 +1,5 @@
 module bootstrap.coloring;
+import blink.windows.memory;
 import bootstrap.private_slots;
 import bootstrap.names;
 import bootstrap.ir_dataflow;
@@ -12,11 +13,6 @@ import bootstrap.x64_packet;
 import bootstrap.x64_scalar;
 import bootstrap.frame_layout;
 import bootstrap.scalar_values;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 
 const u32 HEAP_GENERATE_EXCEPTIONS=4;
 const u32 HEAP_ZERO_MEMORY=8;

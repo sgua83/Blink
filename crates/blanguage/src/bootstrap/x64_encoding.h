@@ -71,11 +71,21 @@ struct TileSlots {
     Span placed;
 };
 
+// Flat ABI observation record shared directly between x64 emitters and abi_observation.
+struct AbiRecord {
+    u64 start;
+    u64 end;
+    array<u64,9> values;
+    u32 kind;
+    u32 part;
+    u32 collective;
+};
+
 struct TileBodyHost {
     Span reads;
     Span private_slots;
     u32 stack_end;
-    cfn<void,address,u64,u64,address> observe;
+    cfn<void,address,address> observe;
 };
 
 struct IndexedAddressHost {

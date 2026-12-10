@@ -120,41 +120,41 @@ u32 tile_publication_offset(usize tile, u32 word, Span reads, Span placed) on cp
     return slot + word % 4;
 }
 
-// The x64 ABI uses a u32 tag followed by the eight-byte-aligned variant payload.
-struct ParallelMachineRange { ParallelRangeKind kind; array<u64,7> payload; };
-
-ParallelMachineRange parallel_machine_range(ParallelRangeKind kind) on cpu {
-    return ParallelMachineRange(kind,array<u64,7>(0u64,0u64,0u64,0u64,0u64,0u64,0u64));
+AbiRecord parallel_abi_record(u64 start,u64 end,ParallelRangeKind part) on cpu {
+    return AbiRecord(start,end,array<u64,9>(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64),15,u32(part),0);
 }
 
 void observe_tile_publish(address context,TileBodyHost host,usize tile,u64 start,u64 value_start,
     TilePublishCode code,u32 word,usize value,u8 scalar,u32 size,u32 low,u32 high) on cpu
     requires nonzero(host.observe) {
-    ParallelMachineRange row=parallel_machine_range(ParallelRangeKind::TilePublishPointer);
-    address range=address_of(row);
-    row.payload[0]=tile;
-    row.payload[1]=u64(word);
-    row.payload[2]=value;
-    row.payload[3]=u64(scalar);
-    if(start!=value_start){host.observe(context,start,value_start,range);}
-    row.kind=ParallelRangeKind::TilePublishLoad;
+    AbiRecord row=parallel_abi_record(start,value_start,ParallelRangeKind::TilePublishPointer);
+    row.values[0]=tile;
+    row.values[1]=u64(word);
+    row.values[2]=value;
+    row.values[3]=u64(scalar);
+    if(start!=value_start){host.observe(context,address_of(row));}
     let value_end=value_start+code.value_end;
     let high_start=value_start+code.high_start;
     let high_store=value_start+code.high_store;
     let end=value_start+code.length;
-    host.observe(context,value_start,value_end,range);
+    row.start=value_start;row.end=value_end;
+    row.part=u32(ParallelRangeKind::TilePublishLoad);
+    host.observe(context,address_of(row));
     if(value_end!=high_start){
-        row.kind=ParallelRangeKind::TilePublishStore;
-        row.payload[4]=u64(low)|(u64(min(4,size))<<32);
-        host.observe(context,value_end,high_start,range);
+        row.start=value_end;row.end=high_start;
+        row.part=u32(ParallelRangeKind::TilePublishStore);
+        row.values[4]=0u64;row.values[5]=u64(low);row.values[6]=u64(min(4,size));
+        host.observe(context,address_of(row));
     }
     if(high_store!=end){
-        row.kind=ParallelRangeKind::TilePublishShift;
-        row.payload[3]=u64(scalar)|(1u64<<32);
-        host.observe(context,high_start,high_store,range);
-        row.kind=ParallelRangeKind::TilePublishStore;
-        row.payload[4]=u64(high)|(4u64<<32);
-        host.observe(context,high_store,end,range);
+        row.start=high_start;row.end=high_store;
+        row.part=u32(ParallelRangeKind::TilePublishShift);
+        row.values[4]=1u64;
+        host.observe(context,address_of(row));
+        row.start=high_store;row.end=end;
+        row.part=u32(ParallelRangeKind::TilePublishStore);
+        row.values[5]=u64(high);row.values[6]=4u64;
+        host.observe(context,address_of(row));
     }
 }
 
@@ -170,31 +170,33 @@ u64 tile_abi_operation(ReductionOperator operation,bool exclusive) on cpu {
 void observe_tile_collective(address context,TileBodyHost host,usize tile,u64 start,TileCollectiveLayout layout,
     TileCollectiveCode code,TileCollectiveField field,TileCollectiveInput input,u8 scalar,
     ReductionOperator operation,bool exclusive) on cpu requires nonzero(host.observe) {
-    ParallelMachineRange row=parallel_machine_range(ParallelRangeKind::TileCollective);
-    row.payload[0]=tile;
-    row.payload[1]=u64(field.word);
-    row.payload[2]=field.result;
-    row.payload[3]=u64(scalar)|(tile_abi_operation(operation,exclusive)<<8);
-    row.payload[5]=u64(input.offset)|(u64(field.output_offset)<<32);
-    row.payload[6]=u64(layout.length_offset)|(u64(layout.plane_stride)<<32);
-    address range=address_of(row);
     let identity=start+code.identity_start;
     let loop_start=start+code.loop_start;
     let accumulate=start+code.accumulate_start;
     let fill=start+code.fill_start;
     let end=start+code.length;
-    host.observe(context,start,identity,range);
-    row.payload[4]=1u64;row.payload[5]=field.identity;
-    host.observe(context,identity,loop_start,range);
+    AbiRecord row=parallel_abi_record(start,identity,ParallelRangeKind::TileCollective);
+    row.values[0]=tile;
+    row.values[1]=u64(field.word);
+    row.values[2]=field.result;
+    row.values[3]=u64(scalar);
+    row.values[4]=tile_abi_operation(operation,exclusive);
+    row.values[5]=u64(input.offset);
+    row.values[6]=u64(field.output_offset);
+    row.values[7]=u64(layout.length_offset);
+    row.values[8]=u64(layout.plane_stride);
+    host.observe(context,address_of(row));
+    row.start=identity;row.end=loop_start;row.collective=1;row.values[5]=field.identity;
+    host.observe(context,address_of(row));
     if(loop_start!=accumulate){
-        row.payload[4]=2u64;
-        host.observe(context,loop_start,accumulate,range);
+        row.start=loop_start;row.end=accumulate;row.collective=2;
+        host.observe(context,address_of(row));
     }
-    row.payload[4]=3u64;row.payload[5]=u64(input.high_delta);row.payload[6]=loop_start;
-    host.observe(context,accumulate,fill,range);
+    row.start=accumulate;row.end=fill;row.collective=3;row.values[5]=u64(input.high_delta);row.values[6]=loop_start;
+    host.observe(context,address_of(row));
     if(fill!=end){
-        row.payload[4]=4u64;row.payload[5]=u64(layout.length_offset);row.payload[6]=start+code.fill_loop_start;
-        host.observe(context,fill,end,range);
+        row.start=fill;row.end=end;row.collective=4;row.values[5]=u64(layout.length_offset);row.values[6]=start+code.fill_loop_start;
+        host.observe(context,address_of(row));
     }
 }
 
@@ -450,20 +452,20 @@ void emit_x64_tile_collective(address context, View collective, ScalarBodyHost h
 
 void map_range_detail(MapRangeHost host, u64 start, u64 end, usize index, u32 value,
     ParallelRangeKind kind) on cpu requires nonzero(host.scalar.tile.observe) {
-    ParallelMachineRange row=parallel_machine_range(kind);
+    AbiRecord row=parallel_abi_record(start,end,kind);
     if(kind==ParallelRangeKind::Enter || kind==ParallelRangeKind::Exit || kind==ParallelRangeKind::TileBase ||
         kind==ParallelRangeKind::TileInputBoundary){
-        row.payload[0]=u64(value);
+        row.values[0]=u64(value);
     }else{
-        row.payload[0]=index;row.payload[1]=u64(value);
+        row.values[0]=index;row.values[1]=u64(value);
     }
-    host.scalar.tile.observe(host.emitter,start,end,address_of(row));
+    host.scalar.tile.observe(host.emitter,address_of(row));
 }
 
 void map_range_part(MapRangeHost host, ParallelRangeKind part, u64 start, u64 end) on cpu
     requires nonzero(host.scalar.tile.observe) {
-    ParallelMachineRange row=parallel_machine_range(part);
-    host.scalar.tile.observe(host.emitter,start,end,address_of(row));
+    AbiRecord row=parallel_abi_record(start,end,part);
+    host.scalar.tile.observe(host.emitter,address_of(row));
 }
 
 u64 move_tile_base(MapRangeHost host, u32 offset, u64 phase, bool restore) on cpu
@@ -509,11 +511,12 @@ void emit_map_tile_input(MapRangeInput input, MapRangeHost host) on cpu
         address copy_output = unsafe_address(address_bits(copy_buffer.image) + copy_buffer.end);
         u64 copy_end = copy_buffer.end + tile_input_copy(copy, copy_output);
         code_commit(host.scalar.code, copy_end);
-        ParallelMachineRange row = parallel_machine_range(ParallelRangeKind::TileInputCopy);
-        row.payload[0] = binding;
-        row.payload[1] = u64(item.byte) | (u64(storage) << 32);
-        row.payload[2] = u64(bytes);
-        host.scalar.tile.observe(host.emitter, copy_buffer.end, copy_end, address_of(row));
+        AbiRecord row = parallel_abi_record(copy_buffer.end, copy_end, ParallelRangeKind::TileInputCopy);
+        row.values[0] = binding;
+        row.values[1] = u64(item.byte);
+        row.values[2] = u64(storage);
+        row.values[3] = u64(bytes);
+        host.scalar.tile.observe(host.emitter, address_of(row));
         index += 1u64;
     }
     NativeCodeBuffer done = code_reserve(host.scalar.code, 0u64);
@@ -542,12 +545,14 @@ void emit_tile_private_values(MapRangeHost host, Span slots, u64 phase, bool res
         TilePrivateCopy copy = TilePrivateCopy(location, scalar, placed.offset, stride, restore);
         u64 item_end = item_buffer.end + tile_private_copy(copy, item_output);
         code_commit(host.scalar.code, item_end);
-        ParallelMachineRange row = parallel_machine_range(ParallelRangeKind::TilePrivate);
-        row.payload[0] = phase;
-        row.payload[1] = u64(restore) | (u64(slot.space == TilePrivateSpace::Local) << 8);
-        row.payload[2] = slot.index;
-        row.payload[3] = u64(placed.offset) | (u64(placed.scalar) << 32);
-        host.scalar.tile.observe(host.emitter, item_buffer.end, item_end, address_of(row));
+        AbiRecord row = parallel_abi_record(item_buffer.end, item_end, ParallelRangeKind::TilePrivate);
+        row.values[0] = phase;
+        row.values[1] = u64(restore);
+        row.values[2] = u64(slot.space == TilePrivateSpace::Local);
+        row.values[3] = slot.index;
+        row.values[4] = u64(placed.offset);
+        row.values[5] = u64(placed.scalar);
+        host.scalar.tile.observe(host.emitter, address_of(row));
         index += 1u64;
     }
 }

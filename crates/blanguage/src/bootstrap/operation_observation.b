@@ -38,9 +38,7 @@ void write_column(address node,OperationNode parent,u32 column,
     requires nonzero(host.source) requires nonzero(sink.append) {
     let field=host.field(node,parent,column);
     if(parent==OperationNode::Generated&&column==0){
-        let name=generation_reason_name(u32(field.number));
-        wide(sink,name.bytes);
-        sink.append(sink.context,name.data,name.bytes);
+        write_generation_reason_wire(u32(field.number),IrSink(sink.context,sink.append));
         return;
     }
     if(count==Cardinality::Maybe||count==Cardinality::MaybeMany){

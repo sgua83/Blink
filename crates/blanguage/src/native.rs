@@ -277,77 +277,29 @@ mod image {
         pub origin: crate::ir::OperationOrigin,
     }
     #[cfg(feature = "compiler")]
-    #[derive(Clone, Debug)]
-    pub struct FunctionAbi {
-        pub definition: Option<crate::ir::SourceOrigin>,
-        pub instance: Option<String>,
-        pub ranges: Vec<AbiRange>,
+    #[derive(Clone, Copy, Debug, Default)]
+    #[repr(C)]
+    pub(crate) struct AbiRecord {
+        pub(crate) start: usize,
+        pub(crate) end: usize,
+        pub(crate) values: [u64; 9],
+        pub(crate) kind: u32,
+        pub(crate) part: u32,
+        pub(crate) collective: u32,
     }
     #[cfg(feature = "compiler")]
     #[derive(Clone, Debug)]
-    pub struct AbiRange {
-        pub start: usize,
-        pub end: usize,
-        pub kind: AbiRangeKind,
+    pub(crate) struct FunctionAbi {
+        pub(crate) definition: Option<crate::ir::SourceOrigin>,
+        pub(crate) instance: Option<String>,
+        pub(crate) ranges: Vec<AbiRange>,
     }
     #[cfg(feature = "compiler")]
     #[derive(Clone, Debug)]
-    #[repr(C, u32)]
-    pub enum AbiRangeKind {
-        HiddenResultHome { slot: usize },
-        ParameterHome { slot: usize, parameter_index: usize, origin: Option<std::sync::Arc<crate::ir::ParameterOrigin>> },
-        ParameterInput { slot: usize, parameter_index: usize, origin: Option<std::sync::Arc<crate::ir::ParameterOrigin>> },
-        ScratchSave,
-        ScratchRestore,
-        FrameAllocate { bytes: u32 },
-        FrameRelease { bytes: u32 },
-        NonvolatileSave,
-        NonvolatileRestore,
-        ResultAddressSave { stack_offset: u32 },
-        IndirectResult { stack_offset: u32 },
-        FloatResult,
-        IntegerResult,
-        FallibleSuccessStatus,
-        FunctionReturn,
-        ParallelRange { part: ParallelRangePart, origin: crate::ir::OperationOrigin },
-    }
-    #[cfg(feature = "compiler")]
-    #[derive(Clone, Copy, Debug)]
-    #[repr(C, u32)]
-    pub enum ParallelRangePart {
-        Enter { frame_bytes: u32 },
-        ScalarBounds,
-        ScalarSelection { binding: usize, offset: u32 },
-        ScalarAdvance,
-        ScalarBackEdge,
-        Exit { frame_bytes: u32 },
-        PacketBounds,
-        PacketCollect { binding: usize, offset: u32 },
-        PacketAdvance,
-        PacketBackEdge,
-        PacketTail,
-        TileInputBoundary { width: u32 },
-        TileInputCopy { binding: usize, source_offset: u32, storage_offset: u32, unit_bytes: u32 },
-        TileBase { storage_offset: u32 },
-        TilePhaseEnter { phase: usize },
-        TilePhaseAdvance { phase: usize },
-        TilePrivatePointer { phase: usize, restore: bool },
-        TilePrivate { phase: usize, restore: bool, local: bool, slot: usize, storage_offset: u32, scalar: crate::ir::Scalar },
-        TilePublishPointer { tile: usize },
-        TilePublishLoad { tile: usize, word: u32, value: usize, scalar: crate::ir::Scalar },
-        TilePublishShift { tile: usize, word: u32, value: usize, scalar: crate::ir::Scalar, part: u32 },
-        TilePublishStore { tile: usize, word: u32, value: usize, scalar: crate::ir::Scalar, part: u32, storage_offset: u32, unit_bytes: u32 },
-        TileCollective { tile: usize, word: u32, result: usize, scalar: crate::ir::Scalar, operation: crate::ir::TileOp, part: TileCollectivePart },
-    }
-    #[cfg(feature = "compiler")]
-    #[derive(Clone, Copy, Debug)]
-    #[repr(C, u32)]
-    pub enum TileCollectivePart {
-        Setup { input_offset: u32, output_offset: u32, length_offset: u32, plane_stride: u32 },
-        Identity { bits: crate::ir::Bits },
-        ScanOutput,
-        Accumulate { input_high_delta: u32, loop_start: usize },
-        Fill { length_offset: u32, loop_start: usize },
+    pub(crate) struct AbiRange {
+        pub(crate) record: AbiRecord,
+        pub(crate) parameter: Option<std::sync::Arc<crate::ir::ParameterOrigin>>,
+        pub(crate) origin: Option<crate::ir::OperationOrigin>,
     }
     #[derive(Clone, Copy, Debug)]
     #[repr(C, u32)]
@@ -840,6 +792,8 @@ mod image {
 }
 
 pub use image::*;
+#[cfg(feature = "compiler")]
+pub(crate) use image::{AbiRange, AbiRecord, FunctionAbi};
 
 #[allow(dead_code, reason = "The B COFF implementation returns these ABI statuses.")]
 #[repr(u32)]
@@ -1467,7 +1421,7 @@ mod x64 {
     }
     pub use program::{compile_program, emit};
     use crate::ir::dataflow::{self, Node, Span};
-    use crate::native::{AbiRangeKind, FunctionAbi, ParallelRangePart};
+    use crate::native::{AbiRange, AbiRecord, FunctionAbi};
     use std::ffi::c_void;
     use super::x64 as structure;
     pub use program::{
@@ -2095,13 +2049,10 @@ mod x64 {
             self.probe = entry.probe_field;
             self.prolog = entry.prolog;
         }
-        fn record_abi_range(&mut self, range: std::ops::Range<usize>, kind: super::AbiRangeKind) {
+        fn record_abi_range(&mut self, range: AbiRange) {
             if let Some(abi) = &mut self.function_abi {
-                abi.ranges.push(super::AbiRange { start: range.start, end: range.end, kind });
+                abi.ranges.push(range);
             }
-        }
-        fn parallel_abi_range(&mut self, range: std::ops::Range<usize>, part: super::ParallelRangePart) {
-            self.record_abi_range(range, super::AbiRangeKind::ParallelRange { part, origin: self.range_origin.clone() });
         }
     }
     /// 所有范围共用RangeEntry：buffers、uniforms、end、begin、output，返回执行状态。
@@ -2259,11 +2210,13 @@ mod x64 {
         reads: Span,
         private_slots: Span,
         stack_end: u32,
-        observe: unsafe extern "C" fn(Slot, usize, usize, *const ParallelRangePart),
+        observe: unsafe extern "C" fn(Slot, *const AbiRecord),
     }
 
-    unsafe extern "C" fn observe_parallel(slot: Slot, start: usize, end: usize, part: *const ParallelRangePart) {
-        unsafe { emitter(slot) }.parallel_abi_range(start..end, unsafe { *part });
+    unsafe extern "C" fn observe_parallel(slot: Slot, record: *const AbiRecord) {
+        let e = unsafe { emitter(slot) };
+        let origin = Some(e.range_origin.clone());
+        e.record_abi_range(AbiRange { record: unsafe { *record }, parameter: None, origin });
     }
 
     #[repr(C)]
@@ -2331,9 +2284,7 @@ mod x64 {
     struct FunctionHost {
         ir: dataflow::Host,
         parameter: unsafe extern "C" fn(*const c_void, usize) -> Node,
-        range: *mut AbiRangeKind,
-        parameter_origin: unsafe extern "C" fn(*const c_void, usize, *mut Option<std::sync::Arc<ParameterOrigin>>),
-        publish: unsafe extern "C" fn(*mut c_void, usize, usize, *mut AbiRangeKind),
+        publish: unsafe extern "C" fn(*mut c_void, *const AbiRecord, u32),
     }
 
     #[repr(C)]
@@ -2387,20 +2338,14 @@ mod x64 {
         }
     }
 
-    unsafe extern "C" fn function_parameter_origin(
-        context: *const c_void, index: usize, output: *mut Option<std::sync::Arc<ParameterOrigin>>,
-    ) {
-        let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
-        let origin = match state.parameters {
-            FunctionParameters::Checked(parameters) => parameters[index].origin.clone(),
-            FunctionParameters::Task(_) => None,
-        };
-        unsafe { output.write(origin) };
-    }
-
-    unsafe extern "C" fn publish_function(context: *mut c_void, start: usize, end: usize, kind: *mut AbiRangeKind) {
+    unsafe extern "C" fn publish_function(context: *mut c_void, record: *const AbiRecord, has_parameter: u32) {
         let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
-        unsafe { &mut *state.emitter }.record_abi_range(start..end, unsafe { kind.read() });
+        let record = unsafe { *record };
+        let parameter = match (has_parameter != 0, state.parameters) {
+            (true, FunctionParameters::Checked(parameters)) => parameters[record.values[1] as usize].origin.clone(),
+            _ => None,
+        };
+        unsafe { &mut *state.emitter }.record_abi_range(AbiRange { record, parameter, origin: None });
     }
 
 
@@ -2492,10 +2437,8 @@ mod x64 {
             outputs: source.outputs,
         };
         let mut emission = FunctionEmission { emitter, parameters };
-        let mut range = std::mem::MaybeUninit::<AbiRangeKind>::uninit();
         let function = FunctionHost {
-            ir: source.ir, parameter: function_parameter, range: range.as_mut_ptr(),
-            parameter_origin: function_parameter_origin, publish: publish_function,
+            ir: source.ir, parameter: function_parameter, publish: publish_function,
         };
         let mut scalar = unsafe { ScalarHost::new(emitter.cast()) };
         scalar.publish = source.publish;
