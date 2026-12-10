@@ -124,6 +124,10 @@
         {
           "name": "BVulkanAcceleration",
           "version": "1.0"
+        },
+        {
+          "name": "BArtifact",
+          "version": "1.0"
         }
       ]
     },

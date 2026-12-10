@@ -593,14 +593,14 @@ address archive_file_sources(ArchiveFiles files) on cpu {
 }
 
 ArchivePathWrite publish_archive_files(ArchiveFiles files,UnitSpan output,u64 format,BindingBytes runtime,
-    bool host_archive,ArchivePathReport report) on cpu
+    u32 host_archive,ArchivePathReport report) on cpu
     requires nonzero(report.input) requires nonzero(report.member) {
     let sources=archive_file_sources(files);
     if (files.members!=0u64 && sources==address()) {
         report.input(report.context,archive_input_issue(ArchiveInputProblem::Allocation));
         return ArchivePathWrite::Rejected();
     }
-    let product=host_archive ? collect_host_archive(sources,files.members,format,runtime)
+    let product=host_archive != 0 ? collect_host_archive(sources,files.members,format,runtime)
         : collect_module_archive(sources,files.members,format);
     if (sources!=address()) { HeapFree(GetProcessHeap(),0,sources); }
 
@@ -618,7 +618,7 @@ ArchivePathWrite publish_archive_files(ArchiveFiles files,UnitSpan output,u64 fo
 }
 
 extern "C" ArchivePathWrite write_archive_paths(address paths,u64 count,UnitSpan output,u64 format,BindingBytes runtime,
-    bool host_archive,ArchivePathReport report) on cpu
+    u32 host_archive,ArchivePathReport report) on cpu
     requires nonzero(report.input) requires nonzero(report.member) {
     ArchiveFiles files=ArchiveFiles(address(),0u64,0u64);
     let opened=collect_archive_files(paths,count,files,report);

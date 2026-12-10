@@ -46,6 +46,10 @@
           "object": "blink_compiler_module_code_store.obj"
         },
         {
+          "source": "codec/resource_pod_wire.b",
+          "object": "blink_compiler_resource_pod_wire.obj"
+        },
+        {
           "source": "codec/native_code_store.b",
           "object": "blink_compiler_native_code_store.obj"
         }
@@ -109,6 +113,17 @@
       "target": "portable",
       "path": "SDK/codec/library_call.h",
       "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/resource_pod_wire.h",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
     }
   ]
 }

@@ -36,5 +36,5 @@ struct ArchivePathReport {
 };
 enum ArchivePathWrite:u32 { Rejected()=0; Output(HostWriteResult)=1; };
 extern "C" ArchivePathWrite write_archive_paths(address paths,u64 count,UnitSpan output,u64 format,BindingBytes runtime,
-    bool host_archive,ArchivePathReport report) on cpu
+    u32 host_archive,ArchivePathReport report) on cpu
     requires nonzero(report.input) requires nonzero(report.member);

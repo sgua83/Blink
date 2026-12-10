@@ -1106,7 +1106,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.native_import::write_archive_paths"]
     fn write_archive_paths(input: *const crate::file_bytes::UnitSpan, count: usize,
         output: crate::file_bytes::UnitSpan, format: u64, runtime: BindingBytes,
-        native: bool, report: ArchivePathReport) -> ArchivePathWrite;
+        native: u32, report: ArchivePathReport) -> ArchivePathWrite;
 }
 
 unsafe extern "C" fn archive_input_issue(context: *mut c_void, issue: ArchiveInputIssue) {
@@ -1140,7 +1140,7 @@ pub(super) fn file_archive(inputs: &[impl AsRef<std::path::Path>], output: &std:
     };
     let result = unsafe {
         write_archive_paths(paths.as_ptr(), paths.len(), UnitSpan::terminated(&output),
-            u64::from(FORMAT), runtime, native, report)
+            u64::from(FORMAT), runtime, u32::from(native), report)
     };
     match result {
         ArchivePathWrite::Rejected => issue,

@@ -45,6 +45,18 @@
         },
         {
           "name": "BPlugin"
+        },
+        {
+          "name": "BExecutionImage",
+          "version": "1.0"
+        },
+        {
+          "name": "BLinkImage",
+          "version": "1.0"
+        },
+        {
+          "name": "BNativeDebug",
+          "version": "1.0"
         }
       ],
       "inputs": [
@@ -67,6 +79,26 @@
         {
           "source": "bootstrap/msvc_link.b",
           "object": "blink_compiler_msvc_link.obj"
+        },
+        {
+          "source": "bootstrap/object_store.b",
+          "object": "blink_compiler_object_store.obj"
+        },
+        {
+          "source": "bootstrap/object_encode.b",
+          "object": "blink_compiler_object_encode.obj"
+        },
+        {
+          "source": "bootstrap/object_restore.b",
+          "object": "blink_compiler_object_restore.obj"
+        },
+        {
+          "source": "bootstrap/object_link.b",
+          "object": "blink_compiler_object_link.obj"
+        },
+        {
+          "source": "bootstrap/module_code_link.b",
+          "object": "blink_compiler_module_code_link.obj"
         }
       ]
     },
@@ -140,6 +172,47 @@
           "name": "BObject",
           "version": "1.0"
         }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/object_store.h",
+      "requires": [
+        { "name": "BObject", "version": "1.0" }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/object_encode.h",
+      "requires": [
+        { "name": "BObject", "version": "1.0" }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/object_restore.h",
+      "requires": [
+        { "name": "BObject", "version": "1.0" }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/object_link.h",
+      "requires": [
+        { "name": "BObject", "version": "1.0" }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/module_code_link.h",
+      "requires": [
+        { "name": "BExecutionImage", "version": "1.0" },
+        { "name": "BLinkImage", "version": "1.0" }
       ]
     },
     {
