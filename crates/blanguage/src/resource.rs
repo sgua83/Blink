@@ -108,7 +108,7 @@ mod image_codec {
         ReadStatus,
         contracts::{self, Native, Read, Slot, Write, projected_record},
     };
-    use std::collections::BTreeMap;
+    use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 
     unsafe fn read_variant<T: Native, E>(
         context: Slot,
@@ -124,26 +124,31 @@ mod image_codec {
         }
         status
     }
-    macro_rules! write_variant {
-        ($value:expr,$output:expr,$payload:ty,$symbol:literal) => {{
-            unsafe extern "C" {
-                #[link_name=$symbol]
-                fn write(
-                    value: contracts::Address,
-                    output: Slot,
-                    payload: Write,
-                    append: unsafe extern "C" fn(Slot, *const u8, usize),
-                );
-            }
-            unsafe {
-                write(
-                    contracts::address($value),
-                    $output,
-                    contracts::write_value::<$payload>,
-                    contracts::append,
-                )
-            }
-        }};
+    unsafe extern "C" fn read_into<T: Native>(context: Slot, output: Slot) -> ReadStatus {
+        let mut value = T::empty();
+        let status = unsafe { T::read(context, &mut value) };
+        if status == ReadStatus::Success {
+            unsafe { output.cast::<T>().write(value) };
+        }
+        status
+    }
+    unsafe extern "C" fn release_slot<T>(value: Slot) {
+        unsafe { std::ptr::drop_in_place(value.cast::<T>()) };
+    }
+    unsafe fn write_tagged<T: Native>(tag: u32, value: &T, output: Slot) {
+        unsafe extern "C" {
+            #[link_name = "codec.resource_image::resource_write_tagged"]
+            fn write(
+                tag: u32,
+                value: contracts::Address,
+                output: Slot,
+                payload: Write,
+                append: unsafe extern "C" fn(Slot, *const u8, usize),
+            );
+        }
+        unsafe {
+            write(tag, contracts::address(value), output, contracts::write_value::<T>, contracts::append)
+        }
     }
     projected_record!(@ [],crate::ast::ExternalName,"codec.resource_image::resource_write_external_name","codec.resource_image::resource_read_external_name",{
     library:String,
@@ -358,8 +363,20 @@ mod image_codec {
         output.0
     }
 
+    pub(crate) trait ImageCode: Native {
+        const LINKED: u32;
+        const CPU_TAG: u32;
+    }
+    impl ImageCode for native::NativeCode {
+        const LINKED: u32 = 0;
+        const CPU_TAG: u32 = 0;
+    }
+    impl ImageCode for usize {
+        const LINKED: u32 = 1;
+        const CPU_TAG: u32 = 2;
+    }
+
     const _: () = {
-        type Value = Image<TemplateProgram, native::NativeCode>;
         #[repr(C)]
         struct Variants {
             cpu: Read,
@@ -370,121 +387,38 @@ mod image_codec {
             fn read(
                 input: contracts::Bytes,
                 position: *mut usize,
+                linked: u32,
                 context: Slot,
                 output: Slot,
                 host: Variants,
             ) -> ReadStatus;
         }
-        unsafe extern "C" fn cpu(context: Slot, output: Slot) -> ReadStatus {
+        unsafe extern "C" fn cpu<C: ImageCode>(context: Slot, output: Slot) -> ReadStatus {
             unsafe {
-                read_variant::<
-                    native::ProgramImage<TemplateProgram>,
-                    Image<TemplateProgram, native::NativeCode>,
-                >(context, output, Value::Cpu)
-            }
-        }
-        unsafe extern "C" fn gpu(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<
-                    spirv::ProgramImage<TemplateProgram>,
-                    Image<TemplateProgram, native::NativeCode>,
-                >(context, output, Value::Gpu)
-            }
-        }
-        impl Native for Image<TemplateProgram, native::NativeCode> {
-            fn empty() -> Self {
-                Self::Cpu(<native::ProgramImage<TemplateProgram> as Native>::empty())
-            }
-            unsafe fn write(&self, output: Slot) {
-                match self {
-                    Self::Cpu(value) => write_variant!(
-                        value,
-                        output,
-                        native::ProgramImage<TemplateProgram>,
-                        "codec.resource_image::resource_write_image_cpu"
-                    ),
-                    Self::Gpu(value) => write_variant!(
-                        value,
-                        output,
-                        spirv::ProgramImage<TemplateProgram>,
-                        "codec.resource_image::resource_write_image_gpu"
-                    ),
-                }
-            }
-            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-                let (input, position) = unsafe { contracts::input(context) };
-                unsafe {
-                    read(
-                        input,
-                        position,
-                        context,
-                        contracts::slot(output),
-                        Variants { cpu: cpu, gpu: gpu },
-                    )
-                }
-            }
-        }
-        impl crate::codec::Encode for Image<TemplateProgram, native::NativeCode> {
-            fn encode(&self, w: &mut crate::codec::Writer) {
-                contracts::encode(self, w)
-            }
-        }
-        impl crate::codec::Decode for Image<TemplateProgram, native::NativeCode> {
-            fn decode(r: &mut crate::codec::Reader<'_>) -> codec::Result<Self> {
-                contracts::decode(r)
-            }
-        }
-    };
-
-    const _: () = {
-        type Value = Image<TemplateProgram, usize>;
-        #[repr(C)]
-        struct Variants {
-            cpu: Read,
-            gpu: Read,
-        }
-        unsafe extern "C" {
-            #[link_name = "codec.resource_image::resource_read_linked_image"]
-            fn read(
-                input: contracts::Bytes,
-                position: *mut usize,
-                context: Slot,
-                output: Slot,
-                host: Variants,
-            ) -> ReadStatus;
-        }
-        unsafe extern "C" fn cpu(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<
-                    native::ProgramImage<TemplateProgram, usize>,
-                    Image<TemplateProgram, usize>,
-                >(context, output, Value::Cpu)
-            }
-        }
-        unsafe extern "C" fn gpu(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<spirv::ProgramImage<TemplateProgram>, Image<TemplateProgram, usize>>(
+                read_variant::<native::ProgramImage<TemplateProgram, C>, Image<TemplateProgram, C>>(
                     context,
                     output,
-                    Value::Gpu,
+                    Image::Cpu,
                 )
             }
         }
-        impl Native for Image<TemplateProgram, usize> {
+        unsafe extern "C" fn gpu<C: ImageCode>(context: Slot, output: Slot) -> ReadStatus {
+            unsafe {
+                read_variant::<spirv::ProgramImage<TemplateProgram>, Image<TemplateProgram, C>>(
+                    context,
+                    output,
+                    Image::Gpu,
+                )
+            }
+        }
+        impl<C: ImageCode> Native for Image<TemplateProgram, C> {
             fn empty() -> Self {
-                Self::Cpu(<native::ProgramImage<TemplateProgram, usize> as Native>::empty())
+                Self::Cpu(<native::ProgramImage<TemplateProgram, C> as Native>::empty())
             }
             unsafe fn write(&self, output: Slot) {
                 match self {
-                    Self::Cpu(value) => {
-                        write_variant!(value,output,native::ProgramImage<TemplateProgram,usize>,"codec.resource_image::resource_write_linked_image_cpu")
-                    }
-                    Self::Gpu(value) => write_variant!(
-                        value,
-                        output,
-                        spirv::ProgramImage<TemplateProgram>,
-                        "codec.resource_image::resource_write_image_gpu"
-                    ),
+                    Self::Cpu(value) => unsafe { write_tagged(C::CPU_TAG, value, output) },
+                    Self::Gpu(value) => unsafe { write_tagged(1, value, output) },
                 }
             }
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
@@ -493,25 +427,17 @@ mod image_codec {
                     read(
                         input,
                         position,
+                        C::LINKED,
                         context,
                         contracts::slot(output),
-                        Variants { cpu: cpu, gpu: gpu },
+                        Variants { cpu: cpu::<C>, gpu: gpu::<C> },
                     )
                 }
             }
         }
-        impl crate::codec::Encode for Image<TemplateProgram, usize> {
-            fn encode(&self, w: &mut crate::codec::Writer) {
-                contracts::encode(self, w)
-            }
-        }
-        impl crate::codec::Decode for Image<TemplateProgram, usize> {
-            fn decode(r: &mut crate::codec::Reader<'_>) -> codec::Result<Self> {
-                contracts::decode(r)
-            }
-        }
+        contracts::codec!(Image<TemplateProgram, native::NativeCode>);
+        contracts::codec!(Image<TemplateProgram, usize>);
     };
-
 
     const _: () = {
         unsafe extern "C" {
@@ -532,499 +458,275 @@ mod image_codec {
     };
 
     const _: () = {
-        type Value<C> = native::ContinuationCode<C>;
         #[repr(C)]
-        struct Variants {
-            reduction_tail: Read,
-            scan_add: Read,
-            compact_scatter: Read,
-            segmented_finish: Read,
-            scan: Read,
+        struct ScanFields<C> {
+            prefix: C,
+            apply: C,
+            source: usize,
+            target: usize,
+        }
+        #[repr(C)]
+        struct Layout {
+            payload: usize,
+            code_bytes: usize,
+            scan_source: usize,
+        }
+        impl Layout {
+            const fn of<C>() -> Self {
+                Self {
+                    payload: align_of::<native::ContinuationCode<C>>(),
+                    code_bytes: size_of::<C>(),
+                    scan_source: offset_of!(ScanFields<C>, source),
+                }
+            }
         }
         unsafe extern "C" {
+            #[link_name = "codec.resource_image::resource_write_continuation_code"]
+            fn write(
+                value: contracts::Address,
+                output: Slot,
+                layout: Layout,
+                write_code: Write,
+                append: unsafe extern "C" fn(Slot, *const u8, usize),
+            );
             #[link_name = "codec.resource_image::resource_read_continuation_code"]
             fn read(
                 input: contracts::Bytes,
                 position: *mut usize,
                 context: Slot,
                 output: Slot,
-                host: Variants,
+                layout: Layout,
+                read_code: Read,
+                release_code: unsafe extern "C" fn(Slot),
             ) -> ReadStatus;
-        }
-        unsafe extern "C" fn reduction_tail<C: Native>(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<C, native::ContinuationCode<C>>(
-                    context,
-                    output,
-                    Value::<C>::ReductionTail,
-                )
-            }
-        }
-        unsafe extern "C" fn scan_add<C: Native>(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<C, native::ContinuationCode<C>>(context, output, Value::<C>::ScanAdd)
-            }
-        }
-        unsafe extern "C" fn compact_scatter<C: Native>(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<C, native::ContinuationCode<C>>(
-                    context,
-                    output,
-                    Value::<C>::CompactScatter,
-                )
-            }
-        }
-        unsafe extern "C" fn segmented_finish<C: Native>(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<C, native::ContinuationCode<C>>(
-                    context,
-                    output,
-                    Value::<C>::SegmentedFinish,
-                )
-            }
-        }
-        unsafe extern "C" fn scan<C: Native>(context: Slot, output: Slot) -> ReadStatus {
-            #[repr(C)]
-            struct Fields {
-                prefix: Slot,
-                apply: Slot,
-                source: Slot,
-                target: Slot,
-            }
-            #[repr(C)]
-            struct Reader {
-                prefix: Read,
-                apply: Read,
-                source: Read,
-                target: Read,
-            }
-            unsafe extern "C" {
-                #[link_name = "codec.resource_image::resource_read_continuation_code_scan_fields"]
-                fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
-            }
-            let mut prefix = <C as Native>::empty();
-            let mut apply = <C as Native>::empty();
-            let mut source = <usize as Native>::empty();
-            let mut target = <usize as Native>::empty();
-            let status = unsafe {
-                read(
-                    context,
-                    Fields {
-                        prefix: contracts::slot(&mut prefix),
-                        apply: contracts::slot(&mut apply),
-                        source: contracts::slot(&mut source),
-                        target: contracts::slot(&mut target),
-                    },
-                    Reader {
-                        prefix: contracts::read_value::<C>,
-                        apply: contracts::read_value::<C>,
-                        source: contracts::read_value::<usize>,
-                        target: contracts::read_value::<usize>,
-                    },
-                )
-            };
-            if status == ReadStatus::Success {
-                unsafe {
-                    *output.cast::<native::ContinuationCode<C>>() = Value::<C>::Scan {
-                        prefix,
-                        apply,
-                        source,
-                        target,
-                    };
-                }
-            }
-            status
         }
         impl<C: Native> Native for native::ContinuationCode<C> {
             fn empty() -> Self {
                 Self::ReductionTail(<C as Native>::empty())
             }
             unsafe fn write(&self, output: Slot) {
-                match self {
-                    Self::ReductionTail(value) => write_variant!(
-                        value,
+                unsafe {
+                    write(
+                        contracts::address(self),
                         output,
-                        C,
-                        "codec.resource_image::resource_write_continuation_code_reduction_tail"
-                    ),
-                    Self::ScanAdd(value) => write_variant!(
-                        value,
-                        output,
-                        C,
-                        "codec.resource_image::resource_write_continuation_code_scan_add"
-                    ),
-                    Self::CompactScatter(value) => write_variant!(
-                        value,
-                        output,
-                        C,
-                        "codec.resource_image::resource_write_continuation_code_compact_scatter"
-                    ),
-                    Self::SegmentedFinish(value) => write_variant!(
-                        value,
-                        output,
-                        C,
-                        "codec.resource_image::resource_write_continuation_code_segmented_finish"
-                    ),
-                    Self::Scan {
-                        prefix,
-                        apply,
-                        source,
-                        target,
-                    } => {
-                        #[repr(C)]
-                        struct Fields {
-                            prefix: Slot,
-                            apply: Slot,
-                            source: Slot,
-                            target: Slot,
-                        }
-                        #[repr(C)]
-                        struct Writer {
-                            prefix: Write,
-                            apply: Write,
-                            source: Write,
-                            target: Write,
-                        }
-                        unsafe extern "C" {
-                            #[link_name = "codec.resource_image::resource_write_continuation_code_scan"]
-                            fn write(
-                                output: Slot,
-                                fields: Fields,
-                                host: Writer,
-                                append: unsafe extern "C" fn(Slot, *const u8, usize),
-                            );
-                        }
-                        unsafe {
-                            write(
-                                output,
-                                Fields {
-                                    prefix: contracts::address(prefix).cast_mut(),
-                                    apply: contracts::address(apply).cast_mut(),
-                                    source: contracts::address(source).cast_mut(),
-                                    target: contracts::address(target).cast_mut(),
-                                },
-                                Writer {
-                                    prefix: contracts::write_value::<C>,
-                                    apply: contracts::write_value::<C>,
-                                    source: contracts::write_value::<usize>,
-                                    target: contracts::write_value::<usize>,
-                                },
-                                contracts::append,
-                            );
-                        }
-                    }
+                        Layout::of::<C>(),
+                        contracts::write_value::<C>,
+                        contracts::append,
+                    )
                 }
             }
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
                 let (input, position) = unsafe { contracts::input(context) };
-                unsafe {
+                let mut value = MaybeUninit::<Self>::uninit();
+                let status = unsafe {
                     read(
                         input,
                         position,
                         context,
-                        contracts::slot(output),
-                        Variants {
-                            reduction_tail: reduction_tail::<C>,
-                            scan_add: scan_add::<C>,
-                            compact_scatter: compact_scatter::<C>,
-                            segmented_finish: segmented_finish::<C>,
-                            scan: scan::<C>,
-                        },
+                        value.as_mut_ptr().cast(),
+                        Layout::of::<C>(),
+                        read_into::<C>,
+                        release_slot::<C>,
                     )
+                };
+                if status == ReadStatus::Success {
+                    unsafe { *output = value.assume_init() };
                 }
+                status
             }
         }
-        impl<C: Native> crate::codec::Encode for native::ContinuationCode<C> {
-            fn encode(&self, w: &mut crate::codec::Writer) {
-                contracts::encode(self, w)
-            }
-        }
-        impl<C: Native> crate::codec::Decode for native::ContinuationCode<C> {
-            fn decode(r: &mut crate::codec::Reader<'_>) -> codec::Result<Self> {
-                contracts::decode(r)
-            }
-        }
+        contracts::native_codecs!([C], native::ContinuationCode<C>);
     };
 
     const _: () = {
-        type Value<C> = native::StageCode<C>;
         #[repr(C)]
-        struct Variants {
-            element: Read,
+        struct ElementFields<C> {
+            main: C,
+            continuation: Option<native::ContinuationCode<C>>,
+            result: native::RangeResult,
+        }
+        #[repr(C)]
+        struct Layout {
+            payload: usize,
+            element_continuation: usize,
+            element_result: usize,
+        }
+        impl Layout {
+            const fn of<C>() -> Self {
+                Self {
+                    payload: align_of::<native::StageCode<C>>(),
+                    element_continuation: offset_of!(ElementFields<C>, continuation),
+                    element_result: offset_of!(ElementFields<C>, result),
+                }
+            }
+        }
+        #[repr(C)]
+        struct Writer {
+            main: Write,
+            continuation: Write,
+            sort: Write,
+        }
+        #[repr(C)]
+        struct Reader {
+            main: Read,
+            continuation: Read,
             sort: Read,
+            release_main: unsafe extern "C" fn(Slot),
+            release_continuation: unsafe extern "C" fn(Slot),
         }
         unsafe extern "C" {
+            #[link_name = "codec.resource_image::resource_write_cpu_stage_code"]
+            fn write(
+                value: contracts::Address,
+                output: Slot,
+                layout: Layout,
+                host: Writer,
+                append: unsafe extern "C" fn(Slot, *const u8, usize),
+            );
             #[link_name = "codec.resource_image::resource_read_cpu_stage_code"]
             fn read(
                 input: contracts::Bytes,
                 position: *mut usize,
                 context: Slot,
                 output: Slot,
-                host: Variants,
+                layout: Layout,
+                host: Reader,
             ) -> ReadStatus;
-        }
-        unsafe extern "C" fn element<C: Native>(context: Slot, output: Slot) -> ReadStatus {
-            #[repr(C)]
-            struct Fields {
-                main: Slot,
-                continuation: Slot,
-                result: Slot,
-            }
-            #[repr(C)]
-            struct Reader {
-                main: Read,
-                continuation: Read,
-                result: Read,
-            }
-            unsafe extern "C" {
-                #[link_name = "codec.resource_image::resource_read_cpu_stage_code_element_fields"]
-                fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
-            }
-            let mut main = <C as Native>::empty();
-            let mut continuation = <Option<native::ContinuationCode<C>> as Native>::empty();
-            let mut result = <native::RangeResult as Native>::empty();
-            let status = unsafe {
-                read(
-                    context,
-                    Fields {
-                        main: contracts::slot(&mut main),
-                        continuation: contracts::slot(&mut continuation),
-                        result: contracts::slot(&mut result),
-                    },
-                    Reader {
-                        main: contracts::read_value::<C>,
-                        continuation: contracts::read_value::<Option<native::ContinuationCode<C>>>,
-                        result: contracts::read_value::<native::RangeResult>,
-                    },
-                )
-            };
-            if status == ReadStatus::Success {
-                unsafe {
-                    *output.cast::<native::StageCode<C>>() = Value::<C>::Element {
-                        main,
-                        continuation,
-                        result,
-                    };
-                }
-            }
-            status
-        }
-        unsafe extern "C" fn sort<C: Native>(context: Slot, output: Slot) -> ReadStatus {
-            unsafe {
-                read_variant::<native::SortCode<C>, native::StageCode<C>>(
-                    context,
-                    output,
-                    Value::<C>::Sort,
-                )
-            }
         }
         impl<C: Native> Native for native::StageCode<C> {
             fn empty() -> Self {
                 Self::Element {
                     main: <C as Native>::empty(),
-                    continuation: <Option<native::ContinuationCode<C>> as Native>::empty(),
-                    result: <native::RangeResult as Native>::empty(),
+                    continuation: None,
+                    result: native::RangeResult::None,
                 }
             }
             unsafe fn write(&self, output: Slot) {
-                match self {
-                    Self::Element {
-                        main,
-                        continuation,
-                        result,
-                    } => {
-                        #[repr(C)]
-                        struct Fields {
-                            main: Slot,
-                            continuation: Slot,
-                            result: Slot,
-                        }
-                        #[repr(C)]
-                        struct Writer {
-                            main: Write,
-                            continuation: Write,
-                            result: Write,
-                        }
-                        unsafe extern "C" {
-                            #[link_name = "codec.resource_image::resource_write_cpu_stage_code_element"]
-                            fn write(
-                                output: Slot,
-                                fields: Fields,
-                                host: Writer,
-                                append: unsafe extern "C" fn(Slot, *const u8, usize),
-                            );
-                        }
-                        unsafe {
-                            write(
-                                output,
-                                Fields {
-                                    main: contracts::address(main).cast_mut(),
-                                    continuation: contracts::address(continuation).cast_mut(),
-                                    result: contracts::address(result).cast_mut(),
-                                },
-                                Writer {
-                                    main: contracts::write_value::<C>,
-                                    continuation: contracts::write_value::<
-                                        Option<native::ContinuationCode<C>>,
-                                    >,
-                                    result: contracts::write_value::<native::RangeResult>,
-                                },
-                                contracts::append,
-                            );
-                        }
-                    }
-                    Self::Sort(value) => write_variant!(
-                        value,
+                unsafe {
+                    write(
+                        contracts::address(self),
                         output,
-                        native::SortCode<C>,
-                        "codec.resource_image::resource_write_cpu_stage_code_sort"
-                    ),
+                        Layout::of::<C>(),
+                        Writer {
+                            main: contracts::write_value::<C>,
+                            continuation: contracts::write_value::<Option<native::ContinuationCode<C>>>,
+                            sort: contracts::write_value::<native::SortCode<C>>,
+                        },
+                        contracts::append,
+                    )
                 }
             }
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
                 let (input, position) = unsafe { contracts::input(context) };
-                unsafe {
+                let mut value = MaybeUninit::<Self>::uninit();
+                let status = unsafe {
                     read(
                         input,
                         position,
                         context,
-                        contracts::slot(output),
-                        Variants {
-                            element: element::<C>,
-                            sort: sort::<C>,
+                        value.as_mut_ptr().cast(),
+                        Layout::of::<C>(),
+                        Reader {
+                            main: read_into::<C>,
+                            continuation: read_into::<Option<native::ContinuationCode<C>>>,
+                            sort: read_into::<native::SortCode<C>>,
+                            release_main: release_slot::<C>,
+                            release_continuation: release_slot::<Option<native::ContinuationCode<C>>>,
+                        },
+                    )
+                };
+                if status == ReadStatus::Success {
+                    unsafe { *output = value.assume_init() };
+                }
+                status
+            }
+        }
+        contracts::native_codecs!([C], native::StageCode<C>);
+    };
+
+    const _: () = {
+        #[repr(C)]
+        struct NativeImageFields<T> {
+            plan: T,
+            stages: T,
+            functions: T,
+            resources: T,
+            module_code: T,
+        }
+        unsafe extern "C" {
+            #[link_name = "codec.resource_image::resource_write_native_image"]
+            fn write(output: Slot, fields: NativeImageFields<Slot>, host: NativeImageFields<Write>);
+            #[link_name = "codec.resource_image::resource_read_native_image"]
+            fn read(context: Slot, fields: NativeImageFields<Slot>, host: NativeImageFields<Read>) -> ReadStatus;
+        }
+        impl<P, C: ImageCode> Native for native::ProgramImage<P, C> {
+            fn empty() -> Self {
+                unsafe {
+                    Self::from_compiler_output(ExecutionPlan::empty(), Vec::new(), Vec::new(), None)
+                }
+            }
+            unsafe fn write(&self, output: Slot) {
+                let stages = self.stages();
+                let functions = self.functions();
+                unsafe {
+                    write(
+                        output,
+                        NativeImageFields {
+                            plan: contracts::address(self.program()).cast_mut(),
+                            stages: contracts::address(&stages).cast_mut(),
+                            functions: contracts::address(&functions).cast_mut(),
+                            resources: contracts::address(&self.resources).cast_mut(),
+                            module_code: contracts::address(&self.module_code).cast_mut(),
+                        },
+                        NativeImageFields {
+                            plan: contracts::write_value::<ExecutionPlan>,
+                            stages: contracts::write_slice_value::<native::StageCode<C>>,
+                            functions: contracts::write_slice_value::<(String, C)>,
+                            resources: contracts::write_value::<Option<Module<C>>>,
+                            module_code: contracts::write_value::<Option<native::ModuleCode>>,
                         },
                     )
                 }
             }
-        }
-        impl<C: Native> crate::codec::Encode for native::StageCode<C> {
-            fn encode(&self, w: &mut crate::codec::Writer) {
-                contracts::encode(self, w)
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let mut program = <ExecutionPlan as Native>::empty();
+                let mut stages = <Vec<native::StageCode<C>> as Native>::empty();
+                let mut functions = <Vec<(String, C)> as Native>::empty();
+                let mut resources = <Option<Module<C>> as Native>::empty();
+                let mut module_code = <Option<native::ModuleCode> as Native>::empty();
+                let status = unsafe {
+                    read(
+                        context,
+                        NativeImageFields {
+                            plan: contracts::slot(&mut program),
+                            stages: contracts::slot(&mut stages),
+                            functions: contracts::slot(&mut functions),
+                            resources: contracts::slot(&mut resources),
+                            module_code: contracts::slot(&mut module_code),
+                        },
+                        NativeImageFields {
+                            plan: contracts::read_value::<ExecutionPlan>,
+                            stages: contracts::read_value::<Vec<native::StageCode<C>>>,
+                            functions: contracts::read_value::<Vec<(String, C)>>,
+                            resources: contracts::read_value::<Option<Module<C>>>,
+                            module_code: contracts::read_value::<Option<native::ModuleCode>>,
+                        },
+                    )
+                };
+                if status == ReadStatus::Success {
+                    let mut image = unsafe {
+                        Self::from_compiler_output(program, stages, functions, resources)
+                    };
+                    image.module_code = module_code;
+                    *output = image;
+                }
+                status
             }
         }
-        impl<C: Native> crate::codec::Decode for native::StageCode<C> {
-            fn decode(r: &mut crate::codec::Reader<'_>) -> codec::Result<Self> {
-                contracts::decode(r)
-            }
-        }
+        contracts::native_codecs!([(P)], native::ProgramImage<P, native::NativeCode>);
+        contracts::native_codecs!([(P)], native::ProgramImage<P, usize>);
     };
-    macro_rules! native_image {
-        ($code:ty) => {
-            const _: () = {
-                #[repr(C)]
-                struct Fields {
-                    plan: Slot,
-                    stages: Slot,
-                    functions: Slot,
-                    resources: Slot,
-                    module_code: Slot,
-                }
-                #[repr(C)]
-                struct Writer {
-                    plan: Write,
-                    stages: Write,
-                    functions: Write,
-                    resources: Write,
-                    module_code: Write,
-                }
-                #[repr(C)]
-                struct Reader {
-                    plan: Read,
-                    stages: Read,
-                    functions: Read,
-                    resources: Read,
-                    module_code: Read,
-                }
-                unsafe extern "C" {
-                    #[link_name = "codec.resource_image::resource_write_native_image"]
-                    fn write(output: Slot, fields: Fields, host: Writer);
-                    #[link_name = "codec.resource_image::resource_read_native_image"]
-                    fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
-                }
-                impl<P> Native for native::ProgramImage<P, $code> {
-                    fn empty() -> Self {
-                        unsafe {
-                            Self::from_compiler_output(
-                                ExecutionPlan::empty(),
-                                Vec::new(),
-                                Vec::new(),
-                                None,
-                            )
-                        }
-                    }
-                    unsafe fn write(&self, output: Slot) {
-                        let stages = self.stages();
-                        let functions = self.functions();
-                        unsafe {
-                            write(
-                                output,
-                                Fields {
-                                    plan: contracts::address(self.program()).cast_mut(),
-                                    stages: contracts::address(&stages).cast_mut(),
-                                    functions: contracts::address(&functions).cast_mut(),
-                                    resources: contracts::address(&self.resources).cast_mut(),
-                                    module_code: contracts::address(&self.module_code).cast_mut(),
-                                },
-                                Writer {
-                                    plan: contracts::write_value::<ExecutionPlan>,
-                                    stages: contracts::write_slice_value::<native::StageCode<$code>>,
-                                    functions: contracts::write_slice_value::<(String, $code)>,
-                                    resources: contracts::write_value::<Option<Module<$code>>>,
-                                    module_code: contracts::write_value::<Option<native::ModuleCode>>,
-                                },
-                            )
-                        }
-                    }
-                    unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-                        let mut program = <ExecutionPlan as Native>::empty();
-                        let mut stages = <Vec<native::StageCode<$code>> as Native>::empty();
-                        let mut functions = <Vec<(String, $code)> as Native>::empty();
-                        let mut resources = <Option<Module<$code>> as Native>::empty();
-                        let mut module_code = <Option<native::ModuleCode> as Native>::empty();
-                        let status = unsafe {
-                            read(
-                                context,
-                                Fields {
-                                    plan: contracts::slot(&mut program),
-                                    stages: contracts::slot(&mut stages),
-                                    functions: contracts::slot(&mut functions),
-                                    resources: contracts::slot(&mut resources),
-                                    module_code: contracts::slot(&mut module_code),
-                                },
-                                Reader {
-                                    plan: contracts::read_value::<ExecutionPlan>,
-                                    stages: contracts::read_value::<Vec<native::StageCode<$code>>>,
-                                    functions: contracts::read_value::<Vec<(String, $code)>>,
-                                    resources: contracts::read_value::<Option<Module<$code>>>,
-                                    module_code: contracts::read_value::<Option<native::ModuleCode>>,
-                                },
-                            )
-                        };
-                        if status == ReadStatus::Success {
-                            let mut image = unsafe {
-                                Self::from_compiler_output(program, stages, functions, resources)
-                            };
-                            image.module_code = module_code;
-                            *output = image;
-                        }
-                        status
-                    }
-                }
-                impl<P> crate::codec::Encode for native::ProgramImage<P, $code> {
-                    fn encode(&self, w: &mut crate::codec::Writer) {
-                        contracts::encode(self, w)
-                    }
-                }
-                impl<P> crate::codec::Decode for native::ProgramImage<P, $code> {
-                    fn decode(r: &mut crate::codec::Reader<'_>) -> codec::Result<Self> {
-                        contracts::decode(r)
-                    }
-                }
-            };
-        };
-    }
-    native_image!(native::NativeCode);
-    native_image!(usize);
+
     const _: () = {
         #[repr(C)]
         struct Fields {
@@ -1035,23 +737,19 @@ mod image_codec {
         struct Writer {
             plan: Write,
             stages: Write,
-            writable_textures: unsafe extern "C" fn(Slot) -> u32,
-            stage_count: unsafe extern "C" fn(Slot) -> usize,
+            texture_stages: usize,
             texture_slots: unsafe extern "C" fn(Slot, usize, Slot),
         }
         #[repr(C)]
         struct Reader {
             plan: Read,
             stages: Read,
-            writable_textures: unsafe extern "C" fn(Slot) -> u32,
-            stage_count: unsafe extern "C" fn(Slot) -> usize,
+            texture_stages: unsafe extern "C" fn(Slot) -> usize,
             texture_slots: unsafe extern "C" fn(Slot, Slot, usize) -> ReadStatus,
         }
-        unsafe extern "C" fn writable_textures(plan: Slot) -> u32 {
-            u32::from(unsafe { &*plan.cast::<ExecutionPlan>() }.has_writable_textures())
-        }
-        unsafe extern "C" fn stage_count(plan: Slot) -> usize {
-            unsafe { &*plan.cast::<ExecutionPlan>() }.stages().len()
+        unsafe extern "C" fn texture_stage_count(plan: Slot) -> usize {
+            let plan = unsafe { &*plan.cast::<ExecutionPlan>() };
+            usize::from(plan.has_writable_textures()) * plan.stages().len()
         }
         unsafe extern "C" fn write_texture_slots(plan: Slot, index: usize, output: Slot) {
             let stage = &unsafe { &*plan.cast::<ExecutionPlan>() }.stages()[index];
@@ -1073,18 +771,18 @@ mod image_codec {
             }
             unsafe fn write(&self, output: Slot) {
                 let stages = self.stages();
+                let plan = self.program();
                 unsafe {
                     write(
                         output,
                         Fields {
-                            plan: contracts::address(self.program()).cast_mut(),
+                            plan: contracts::address(plan).cast_mut(),
                             stages: contracts::address(&stages).cast_mut(),
                         },
                         Writer {
                             plan: contracts::write_value::<ExecutionPlan>,
                             stages: contracts::write_slice_value::<spirv::StageCode>,
-                            writable_textures,
-                            stage_count,
+                            texture_stages: usize::from(plan.has_writable_textures()) * plan.stages().len(),
                             texture_slots: write_texture_slots,
                         },
                     )
@@ -1103,8 +801,7 @@ mod image_codec {
                         Reader {
                             plan: contracts::read_value::<ExecutionPlan>,
                             stages: contracts::read_value::<Vec<spirv::StageCode>>,
-                            writable_textures,
-                            stage_count,
+                            texture_stages: texture_stage_count,
                             texture_slots: read_texture_slots,
                         },
                     )
@@ -1115,16 +812,7 @@ mod image_codec {
                 status
             }
         }
-        impl<P> crate::codec::Encode for spirv::ProgramImage<P> {
-            fn encode(&self, w: &mut crate::codec::Writer) {
-                contracts::encode(self, w)
-            }
-        }
-        impl<P> crate::codec::Decode for spirv::ProgramImage<P> {
-            fn decode(r: &mut crate::codec::Reader<'_>) -> codec::Result<Self> {
-                contracts::decode(r)
-            }
-        }
+        contracts::native_codecs!([(P)], spirv::ProgramImage<P>);
     };
 }
 mod module_image;
@@ -1739,34 +1427,23 @@ const _: () = {
         #[link_name = "codec.resource_pod_wire::pod_read_element_fact"]
         fn read_element_fact(input: contracts::Bytes, position: *mut usize, is_index: &mut u32, binding: &mut usize, offset: &mut u32, target: &mut usize) -> ReadStatus;
     }
-    impl Native for crate::ast::TextureDimension {
-        fn empty() -> Self { Self::D2 }
-        unsafe fn write(&self, output: Slot) { unsafe { write_word(*self as u32, output, contracts::append) } }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let (bytes, position) = unsafe { contracts::input(context) };
-            unsafe { read_dimension(bytes, position, output) }
-        }
+    macro_rules! pod_word_enum {
+        ($ty:ty, $empty:expr, $read:ident) => {
+            impl Native for $ty {
+                fn empty() -> Self { $empty }
+                unsafe fn write(&self, output: Slot) { unsafe { write_word(*self as u32, output, contracts::append) } }
+                unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                    let (bytes, position) = unsafe { contracts::input(context) };
+                    unsafe { $read(bytes, position, output) }
+                }
+            }
+        };
     }
+    pod_word_enum!(crate::ast::TextureDimension, Self::D2, read_dimension);
     contracts::codec!(crate::ast::TextureDimension);
-
-    impl Native for crate::ast::TextureFormat {
-        fn empty() -> Self { Self::Rgba32Float }
-        unsafe fn write(&self, output: Slot) { unsafe { write_word(*self as u32, output, contracts::append) } }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let (bytes, position) = unsafe { contracts::input(context) };
-            unsafe { read_format(bytes, position, output) }
-        }
-    }
+    pod_word_enum!(crate::ast::TextureFormat, Self::Rgba32Float, read_format);
     contracts::codec!(crate::ast::TextureFormat);
-
-    impl Native for crate::ir::TextureBindingKind {
-        fn empty() -> Self { Self::Sampled2D }
-        unsafe fn write(&self, output: Slot) { unsafe { write_word(*self as u32, output, contracts::append) } }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let (bytes, position) = unsafe { contracts::input(context) };
-            unsafe { read_binding_kind(bytes, position, output) }
-        }
-    }
+    pod_word_enum!(crate::ir::TextureBindingKind, Self::Sampled2D, read_binding_kind);
 
     impl Native for PrefixCount {
         fn empty() -> Self { Self { binding: 0, word: 0 } }
