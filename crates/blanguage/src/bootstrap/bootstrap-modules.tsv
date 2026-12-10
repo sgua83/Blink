@@ -101,6 +101,7 @@ l	s	numeric_bounds	bootstrap/numeric_bounds.b	fact_key;proof_facts;output_bindin
 l	s	condition_evaluation	bootstrap/condition_evaluation.b	clause_storage;proof_facts;fact_key;ordered_tree	
 l	s	condition_contract	bootstrap/condition_contract.b	builtin_type;ordered_tree;proof_facts;clause_storage;fact_key;scalar_values;condition_index;contract_apply;contract_codec;condition_evaluation	
 l	s	borrow_storage	bootstrap/borrow_storage.b	native_rows;ordered_tree;clause_storage	
+l	s	relation_minimize	bootstrap/relation_minimize.b	compiled_relation;clause_storage;ordered_tree;native_rows	
 l	s	contract_apply	bootstrap/contract_apply.b	native_rows;condition_index	
 l	s	condition_slot_fields	bootstrap/condition_slot_fields.b	ordered_tree;clause_storage	
 l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_slot_fields;condition_index;output_bindings;proof_origins;scalar_values	

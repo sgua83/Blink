@@ -198,10 +198,6 @@ impl<'g> RelationView<'g> {
         let reachable = Reachable(unsafe {
             reachable_relation(ptr::from_ref(&self).cast(), self.limits(), root, values.source(), 1)
         });
-        self.compact(&reachable, values)
-    }
-
-    fn compact(self, reachable: &Reachable, values: RelationValues<'_>) -> (Graph, usize) {
         let selection = reachable.0;
         let source = values.source();
         let mut selected = SelectedRelation {
@@ -270,6 +266,21 @@ struct RelationOutput {
     field: unsafe extern "C" fn(Slot, Borrowed, usize, usize),
 }
 
+#[repr(C)]
+struct MinPartKey {
+    tag: u64,
+    first_clause: Borrowed,
+    second_clause: Borrowed,
+}
+
+#[repr(C)]
+struct RelationMinimizeHost {
+    variable: unsafe extern "C" fn(Borrowed, usize) -> u32,
+    part_key: unsafe extern "C" fn(Borrowed, u32, usize, usize) -> MinPartKey,
+    compare: unsafe extern "C" fn(Borrowed, u32, usize, usize, usize, usize) -> i32,
+    remap_inputs: unsafe extern "C" fn(Slot, *const usize, usize),
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.compiled_relation::compact"]
     fn compact_relation(
@@ -278,8 +289,161 @@ unsafe extern "C" {
     );
     #[link_name = "bootstrap.compiled_relation::compact_index"]
     fn compact_relation_index(selection: RelationSelection, original: usize) -> usize;
+    #[link_name = "bootstrap.relation_minimize::minimize_relation"]
+    fn minimize_relation(
+        graph: Borrowed, destination: Slot, limits: WalkLimits, root: usize, bindings: Borrowed,
+        source: RelationSource, output: RelationOutput, host: RelationMinimizeHost,
+    ) -> usize;
 }
 
+unsafe extern "C" fn minimize_part_key(graph: Borrowed, part: u32, a0: usize, a1: usize) -> MinPartKey {
+    let graph = unsafe { &*graph.cast::<RelationView<'_>>() }.base;
+    match part {
+        0 => MinPartKey {
+            tag: u64::from(!graph.nodes[a0].seeds.empty()),
+            first_clause: ptr::null(),
+            second_clause: ptr::null(),
+        },
+        1 => {
+            let edge = &graph.nodes[a0].edges[a1];
+            let mut tag = match &edge.op {
+                Op::Identity => 0u64,
+                Op::Position(o) => 1u64 | ((o.words.len() as u64) << 8),
+                Op::Read { word, epoch, frame } => {
+                    2u64 | ((*word as u64) << 8)
+                        | (((epoch.key().unwrap_or(usize::MAX) as u64) & 0xffff) << 32)
+                        | (u64::from(frame.is_some()) << 48)
+                }
+                Op::Element { fields, index } => 3u64 | ((fields.len() as u64) << 8) | (u64::from(index.is_some()) << 48),
+                Op::Projection(fields) => 4u64 | ((fields.len() as u64) << 8),
+                Op::Resources => 5u64,
+                Op::Owners => 6u64,
+                Op::Select(indices) => 7u64 | ((indices.len() as u64) << 8),
+                Op::Initial { frame, .. } => 8u64 | (u64::from(frame.is_some()) << 48),
+            };
+            let (first_clause, second_clause) = match &edge.when {
+                RelationPath::Guard(c) => (ptr::from_ref(c).cast(), ptr::null()),
+                RelationPath::Cases(c) => {
+                    tag |= 1u64 << 63;
+                    (ptr::from_ref(&c.cases[0]).cast(), ptr::from_ref(&c.cases[1]).cast())
+                }
+            };
+            MinPartKey { tag, first_clause, second_clause }
+        }
+        _ => {
+            let write = &graph.frames[a0].writes[a1];
+            let tag = match &write.fields {
+                None => 0u64,
+                Some(fs) => 1u64 | ((fs.len() as u64) << 8) | ((fs.first().map_or(0, |&(w, _)| w) as u64) << 32),
+            };
+            MinPartKey {
+                tag,
+                first_clause: ptr::from_ref(&write.when.cases[0]).cast(),
+                second_clause: ptr::from_ref(&write.when.cases[1]).cast(),
+            }
+        }
+    }
+}
+
+fn compare_epoch_snapshots(left: &Epoch, right: &Epoch) -> std::cmp::Ordering {
+    match (left, right) {
+        (Epoch::Local { snapshots: Some(ls), .. }, Epoch::Local { snapshots: Some(rs), .. }) => {
+            if Arc::ptr_eq(ls, rs) {
+                return std::cmp::Ordering::Equal;
+            }
+            ls.len().cmp(&rs.len()).then_with(|| {
+                for (a, b) in ls.iter().zip(rs.iter()) {
+                    let ord = a.position.cmp(&b.position)
+                        .then_with(|| a.index.cmp(&b.index))
+                        .then_with(|| a.scalar.cmp(&b.scalar));
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                    if a.proof != b.proof {
+                        let encode = |proof: &bounds::Proof| {
+                            let mut writer = crate::codec::Writer::default();
+                            crate::codec::Encode::encode(proof, &mut writer);
+                            writer.0
+                        };
+                        let ord = encode(&a.proof).cmp(&encode(&b.proof));
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+                std::cmp::Ordering::Equal
+            })
+        }
+        (Epoch::Local { snapshots: ls, .. }, Epoch::Local { snapshots: rs, .. }) => ls.is_some().cmp(&rs.is_some()),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+unsafe extern "C" fn minimize_compare(graph: Borrowed, part: u32, a0: usize, a1: usize, b0: usize, b1: usize) -> i32 {
+    let graph = unsafe { &*graph.cast::<RelationView<'_>>() }.base;
+    let order = match part {
+        0 => graph.nodes[a0].seeds.cmp(&graph.nodes[b0].seeds),
+        1 => {
+            let (left, right) = (&graph.nodes[a0].edges[a1], &graph.nodes[b0].edges[b1]);
+            let op = match (&left.op, &right.op) {
+                (Op::Read { word: lw, epoch: le, frame: lf }, Op::Read { word: rw, epoch: re, frame: rf }) => {
+                    lw.cmp(rw)
+                        .then_with(|| le.cmp(re))
+                        .then_with(|| compare_epoch_snapshots(le, re))
+                        .then_with(|| lf.is_some().cmp(&rf.is_some()))
+                }
+                (Op::Initial { origin: lo, frame: lf }, Op::Initial { origin: ro, frame: rf }) => {
+                    lo.cmp(ro).then_with(|| lf.is_some().cmp(&rf.is_some()))
+                }
+                _ => left.op.cmp(&right.op),
+            };
+            op.then_with(|| left.when.cmp(&right.when))
+        }
+        _ => {
+            let (left, right) = (&graph.frames[a0].writes[a1], &graph.frames[b0].writes[b1]);
+            let fields = match (&left.fields, &right.fields) {
+                (Some(lf), Some(rf)) => lf.len().cmp(&rf.len()).then_with(|| lf.iter().map(|&(w, _)| w).cmp(rf.iter().map(|&(w, _)| w))),
+                (lf, rf) => lf.is_some().cmp(&rf.is_some()),
+            };
+            fields.then_with(|| left.when.cmp(&right.when))
+        }
+    };
+    order as i32
+}
+
+unsafe extern "C" fn minimize_inputs(destination: Slot, indices: *const usize, count: usize) {
+    let selected = unsafe { &mut *destination.cast::<SelectedRelation<'_, '_>>() };
+    let indices = unsafe { std::slice::from_raw_parts(indices, count) };
+    selected.result.inputs.extend(selected.source.base.inputs.iter().filter_map(|(&input, &id)| {
+        let mapped = indices[id];
+        (mapped != 0).then_some((input, mapped - 1))
+    }));
+}
+
+impl Graph {
+    fn minimize(self, root: usize) -> (Self, usize) {
+        if self.nodes.len() <= 1 && self.frames.is_empty() {
+            return (self, root);
+        }
+        let view = RelationView { base: &self, tail: &[], residual: None };
+        let values = RelationValues::Unchanged;
+        let mut selected = SelectedRelation { source: view, values, result: Self::default() };
+        let host = RelationMinimizeHost {
+            variable: plan_variable,
+            part_key: minimize_part_key,
+            compare: minimize_compare,
+            remap_inputs: minimize_inputs,
+        };
+        let next = unsafe {
+            minimize_relation(
+                ptr::from_ref(&view).cast(), ptr::from_mut(&mut selected).cast(),
+                view.limits(), root, ptr::from_ref(&values).cast(),
+                RelationSource::GRAPH, SelectedRelation::OUTPUT, host,
+            )
+        };
+        if next == usize::MAX { (self, root) } else { (selected.result, next) }
+    }
+}
 struct SelectedRelation<'g, 'b> {
     source: RelationView<'g>,
     values: RelationValues<'b>,
@@ -1260,13 +1424,10 @@ impl Builder<'_> {
         writes
     }
 
-    fn intern_frame(&mut self, parent: Option<usize>, writes: Vec<Write>) -> usize {
-        let frame = Frame { parent, writes };
-        self.graph.frames.iter().position(|existing| *existing == frame).unwrap_or_else(|| {
-            let id = self.graph.frames.len();
-            self.graph.frames.push(frame);
-            id
-        })
+    fn push_frame(&mut self, parent: Option<usize>, writes: Vec<Write>) -> usize {
+        let id = self.graph.frames.len();
+        self.graph.frames.push(Frame { parent, writes });
+        id
     }
 
     unsafe extern "C" fn emit_frame(
@@ -1287,15 +1448,13 @@ impl Builder<'_> {
             for write in &mut writes {
                 write.when = bounds::Condition::paths(write.when.assume(&prior, true), bounds::Clause::default());
             }
-            return builder.intern_frame(parent, writes);
+            return builder.push_frame(parent, writes);
         }
         let execution = bounds::Condition::execution(&function.uses[at].path).output_bound(&names);
         for write in &mut writes {
             write.when = write.when.clone().logical(execution.clone(), false);
         }
-        let id = builder.graph.frames.len();
-        builder.graph.frames.push(Frame { parent, writes });
-        id
+        builder.push_frame(parent, writes)
     }
 
     unsafe extern "C" fn active_scopes(function: Borrowed, at: usize, list: Slot) {
@@ -1317,7 +1476,7 @@ impl Builder<'_> {
                 );
             }
         }
-        builder.intern_frame((parent != usize::MAX).then_some(parent), writes)
+        builder.push_frame((parent != usize::MAX).then_some(parent), writes)
     }
 
     unsafe extern "C" fn mark_variable(context: Slot, node: usize) {
@@ -1381,7 +1540,7 @@ impl Builder<'_> {
             Key::Read(ContentRead::Snapshot{memory,position:Position::Local(slot),initial,..})=>{
                 let from=builder.borrow(&initial.view_borrow(0),&Epoch::Input);
                 let writes = builder.writes(memory, &bounds::OutputBindings::new());
-                let frame = (!writes.is_empty()).then(|| builder.intern_frame(None, writes));
+                let frame = (!writes.is_empty()).then(|| builder.push_frame(None, writes));
                 let layout=address::Layout::of(&Ty::scalar(Scalar::U64));
                 let origin=address::Origin{root:address::Root::Local{base:slot,len:1},layout:layout.clone(),base:layout,words:Arc::from([0]),positions:vec![Position::Local(slot)].into(),writable:true,initialized:Arc::from([true])};
                 let path = builder.function.uses[memory].path.clone();
@@ -1429,6 +1588,10 @@ impl Builder<'_> {
                 root, source.limits(), offsets, entry, input, RelationImport::OUTPUT,
                 RelationImport::reserve, RelationImport::bind_inputs)
         }
+    }
+    fn finish(self, root: usize) -> (Arc<Graph>, usize) {
+        let (graph, root) = self.graph.minimize(root);
+        (Arc::new(graph), root)
     }
 }
 struct ComponentPort<'name> {
@@ -1767,13 +1930,13 @@ impl Graph {
     pub(super) fn input_root(&self, input: LoopInput) -> usize {
         self.inputs[&input]
     }
-    pub(super) fn bind(&self,root:usize,function:&Function,state:LoopScope<'_>,known:&States,write_cache:Slot)->(Arc<Self>,usize){let mut b=Self::builder_with_cache(function,state,known,write_cache);let root=b.import(self,root,None,&Epoch::Input);(Arc::new(b.graph),root)}
+    pub(super) fn bind(&self,root:usize,function:&Function,state:LoopScope<'_>,known:&States,write_cache:Slot)->(Arc<Self>,usize){let mut b=Self::builder_with_cache(function,state,known,write_cache);let root=b.import(self,root,None,&Epoch::Input);b.finish(root)}
     pub(super) fn loop_content(read: &ContentRead, function: &Function, state: LoopScope<'_>, known: &States, write_cache: Slot)
         -> (Arc<Self>, usize)
     {
         let mut builder = Self::builder_with_cache(function, state, known, write_cache);
         let root = builder.key(Key::Read(read.clone()));
-        (Arc::new(builder.graph), root)
+        builder.finish(root)
     }
 
     pub(super) fn bind_incoming(
@@ -1784,7 +1947,7 @@ impl Graph {
         let mut epoch = Epoch::local(memory, snapshots);
         let prefix = builder.read_frame(usize::MAX, &mut epoch);
         let root = builder.import(self, root, prefix, &epoch);
-        (Arc::new(builder.graph), root)
+        builder.finish(root)
     }
     fn remove_identity_feedback(&mut self) {
         for &variable in &self.variables {
@@ -1915,7 +2078,8 @@ impl Graph {
             }
         };
         let public = PublicRelationValues { function, exposed, guards, relation, parameters };
-        RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Public(&public))
+        let (graph, root) = RelationView { base: self, tail: &[], residual: None }.selected(root, RelationValues::Public(&public));
+        graph.minimize(root)
     }
     fn private(&self, source: &Origin) -> bool {
         Borrow::source_visibility(source, self) == BorrowVisibility::Local
@@ -1939,6 +2103,7 @@ impl Graph {
                 let tail = &graph.nodes[self.nodes.len()..];
                 let (selected, root) = RelationView { base: self, tail, residual: Some(residual()) }
                     .selected(root, RelationValues::Unchanged);
+                let (selected, root) = selected.minimize(root);
                 Borrow::source(Origin::Relation(Arc::new(selected), root))
             },
             Origin::Element{parent,fields,index}=>Borrow::selected_element(self.rebind(&parent,residual),fields,index),

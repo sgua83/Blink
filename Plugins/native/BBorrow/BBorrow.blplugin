@@ -30,6 +30,10 @@
           "object": "blink_compiler_compiled_relation.obj"
         },
         {
+          "source": "bootstrap/relation_minimize.b",
+          "object": "blink_compiler_relation_minimize.obj"
+        },
+        {
           "source": "bootstrap/borrow_storage.b",
           "object": "blink_compiler_borrow_storage.obj"
         },
@@ -56,6 +60,12 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/bootstrap/compiled_relation.h",
+      "requires": []
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/relation_minimize.h",
       "requires": []
     },
     {
