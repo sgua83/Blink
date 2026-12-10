@@ -1,5 +1,6 @@
 module bootstrap.call_arguments_memory;
 import bootstrap.call_arguments_borrows;
+import bootstrap.clause_storage;
 import bootstrap.ir_dataflow;
 import bootstrap.names;
 import blink.windows.native_rows;
@@ -362,46 +363,54 @@ address memory_ir_item(codec.ir_dataflow::Span span, usize index) on cpu {
     return unsafe_address(address_bits(span.data) + index * span.stride);
 }
 void publish_pointer_memory(codec.ir_dataflow::Node source, address owner, MemoryIrOwner kind,
-    address context, MemoryIrHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.pointer) {
-    let value = host.ir.inspect(source);
+    address context, codec.ir_dataflow::Host ir,
+    cfn<void,address,address,MemoryIrOwner,usize> pointer) on cpu
+    requires nonzero(ir.inspect) requires nonzero(pointer) {
+    let value = ir.inspect(source);
     if (value.tag == INDEXED_POINTER) {
         let register = unsafe_position<usize>(value.first.data);
-        host.pointer(context, owner, kind, register);
+        pointer(context, owner, kind, register);
     }
 }
 void publish_reference_memory(codec.ir_dataflow::Node reference, address owner, MemoryIrOwner kind,
-    address context, MemoryIrHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.pointer) {
-    let value = host.ir.inspect(reference);
-    let storage = host.ir.inspect(value.left);
-    if (storage.tag == STORAGE_INDEXED) { publish_pointer_memory(storage.left, owner, kind, context, host); }
+    address context, codec.ir_dataflow::Host ir,
+    cfn<void,address,address,MemoryIrOwner,usize> pointer) on cpu
+    requires nonzero(ir.inspect) requires nonzero(pointer) {
+    let value = ir.inspect(reference);
+    let storage = ir.inspect(value.left);
+    if (storage.tag == STORAGE_INDEXED) { publish_pointer_memory(storage.left, owner, kind, context, ir, pointer); }
 }
-void impl_publish_ir_memory(codec.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.pointer) requires nonzero(host.child) {
+void impl_publish_ir_memory(codec.ir_dataflow::Span code, address context,
+    codec.ir_dataflow::Host ir,
+    cfn<codec.ir_dataflow::Span,address,address> call,
+    cfn<void,address,address,MemoryIrOwner,usize> pointer,
+    cfn<codec.ir_dataflow::Span,address,u32> child) on cpu
+    requires nonzero(ir.inspect) requires nonzero(call) requires nonzero(pointer) requires nonzero(child) {
     usize at = 0u64;
     while (at < code.count) {
         let owner = memory_ir_item(code, at);
-        let instruction = host.ir.inspect(codec.ir_dataflow::Node(owner, N_INSTRUCTION));
+        let instruction = ir.inspect(codec.ir_dataflow::Node(owner, N_INSTRUCTION));
         let op = instruction.tag;
         if (op == OP_INVOKE) {
-            let args = host.call(context, owner);
+            let args = call(context, owner);
             usize index = 0u64;
             while (index < args.count) {
                 let argument = memory_ir_item(args, index);
-                let view = host.ir.inspect(codec.ir_dataflow::Node(argument, N_ARGUMENT));
+                let view = ir.inspect(codec.ir_dataflow::Node(argument, N_ARGUMENT));
                 if (view.tag == ARGUMENT_REFERENCE) {
-                    publish_reference_memory(view.left, argument, MemoryIrOwner::Argument, context, host);
+                    publish_reference_memory(view.left, argument, MemoryIrOwner::Argument, context, ir, pointer);
                 }
                 index += 1u64;
             }
         } else if (op == OP_LOAD_INDEXED || op == OP_STORE_INDEXED || op == OP_ATOMIC) {
-            publish_pointer_memory(instruction.left, owner, MemoryIrOwner::Instruction, context, host);
+            publish_pointer_memory(instruction.left, owner, MemoryIrOwner::Instruction, context, ir, pointer);
         } else if (op == OP_POSITION_ADDRESS) {
-            publish_reference_memory(instruction.left, owner, MemoryIrOwner::Instruction, context, host);
+            publish_reference_memory(instruction.left, owner, MemoryIrOwner::Instruction, context, ir, pointer);
         } else if (op == OP_SCOPE || op == OP_CLEANUP) {
-            impl_publish_ir_memory(host.child(owner, 0), context, host);
+            impl_publish_ir_memory(child(owner, 0), context, ir, call, pointer, child);
         } else if (op == OP_BRANCH || op == OP_LOOP_VALUE) {
-            impl_publish_ir_memory(host.child(owner, 0), context, host);
-            impl_publish_ir_memory(host.child(owner, 1), context, host);
+            impl_publish_ir_memory(child(owner, 0), context, ir, call, pointer, child);
+            impl_publish_ir_memory(child(owner, 1), context, ir, call, pointer, child);
         }
         at += 1u64;
     }
@@ -440,33 +449,52 @@ u32 impl_same_position_resource(address left, address right, usize sources_strid
         b = y.parent;
     }
 }
-u32 impl_memory_access_conflicts(CallAccess access, RegionLayout region_layout, address context,
-    cfn<ConflictStep,address> next, cfn<u32,address,usize> descendant,
+u32 check_memory_conflict_edge(address edge, address active, CallAccess access, RegionLayout region_layout,
+    address context, cfn<ConflictStep,address,address,address> select, cfn<u32,address,usize> descendant,
     cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
-    requires nonzero(next) requires nonzero(descendant)
+    requires nonzero(select) requires nonzero(descendant)
     requires nonzero(regions) requires nonzero(region_bytes) {
-    while (true) {
-        let step = next(context);
-        if (step.present == 0) { break; }
-        // An entire held dataset also covers its elements' owned resources.
-        usize held_at = 0u64;
-        while (held_at < step.held.count) {
-            let held_access = known_access(step.held, held_at);
-            if ((writes(access) || writes(held_access)) && descendant(context, held_at) != 0) { return 1; }
-            held_at += 1u64;
-        }
+    let step = select(context, edge, active);
+    if (step.present == 0) { return 0; }
+    // An entire held dataset also covers its elements' owned resources.
+    usize held_at = 0u64;
+    while (held_at < step.held.count) {
+        let held_access = known_access(step.held, held_at);
+        if ((writes(access) || writes(held_access)) && descendant(context, held_at) != 0) { return 1; }
+        held_at += 1u64;
+    }
 
-        let reg_slice = regions(context);
-        usize at = 0u64;
-        while (at < reg_slice.count) {
-            let r = region_bytes_at(reg_slice.data, at, region_layout);
-            let bytes = u16(region_bytes(context, at)) >> u16(r.offset);
-            let mask = (u16(1) << u16(r.size)) - u16(1);
-            if ((bytes & mask) != u16(0)) { return 1; }
-            at += 1u64;
-        }
+    let reg_slice = regions(context);
+    usize at = 0u64;
+    while (at < reg_slice.count) {
+        let r = region_bytes_at(reg_slice.data, at, region_layout);
+        let bytes = u16(region_bytes(context, at)) >> u16(r.offset);
+        let mask = (u16(1) << u16(r.size)) - u16(1);
+        if ((bytes & mask) != u16(0)) { return 1; }
+        at += 1u64;
     }
     return 0;
+}
+u32 impl_memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, RegionLayout region_layout,
+    address context, cfn<u32,address> possible,
+    cfn<ConflictStep,address,address,address> select, cfn<u32,address,usize> descendant,
+    cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
+    requires nonzero(accessed.stride) requires nonzero(possible) requires nonzero(select)
+    requires nonzero(descendant) requires nonzero(regions) requires nonzero(region_bytes) {
+    FactCursor cursor = ordered_tree_cursor(accessed.tree, accessed.stride);
+    while (true) {
+        address edge = ordered_tree_step(accessed.tree, accessed.stride, address_of(cursor), 0);
+        if (edge == address()) { return 0; }
+        address when_slot = borrow_edge_condition(accessed, edge);
+        address combined = combine_clause_both(unsafe_position<address>(path), unsafe_position<address>(when_slot));
+        u32 conflict = 0;
+        if (possible(address_of(combined)) != 0) {
+            conflict = check_memory_conflict_edge(edge, address_of(combined), access, region_layout,
+                context, select, descendant, regions, region_bytes);
+        }
+        clause_release(combined);
+        if (conflict != 0) { return 1; }
+    }
 }
 void impl_push_memory_effect_record(address records, usize width, address record) on cpu
     requires nonzero(width) {

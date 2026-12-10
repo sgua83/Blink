@@ -36,30 +36,33 @@ u32 impl_walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, AddressS
         }
     }
 }
-usize impl_normalize_address_origin(u32 derived, u32 pending, address sources, usize count, address out_actions) on cpu {
-    if (derived == 0) {
-        unsafe_position<OriginSourceAction>(out_actions) = OriginSourceAction::Direct;
-        return 1u64;
+void impl_normalize_address_origin(address sources, u32 pending, address base, address context,
+    cfn<OriginSourceKind,address,address> classify,
+    cfn<void,address,OriginSourceAction,address,address> emit) on cpu
+    requires nonzero(classify) requires nonzero(emit) {
+    if (sources == address()) {
+        emit(context, OriginSourceAction::Direct, address(), address());
+        return;
     }
-    usize i = 0u64;
-    while (i < count) {
-        let source = unsafe_position<OriginSource>(unsafe_address(address_bits(sources) + i * size_of<OriginSource>()));
+    let group = unsafe_position<BorrowEdgeGroup>(sources);
+    FactCursor cursor = ordered_tree_cursor(group.tree, group.stride);
+    while (true) {
+        address edge = ordered_tree_step(group.tree, group.stride, address_of(cursor), 0);
+        if (edge == address()) { break; }
+        let kind = classify(edge, base);
         OriginSourceAction action = OriginSourceAction::Retain;
-        if (source.kind == OriginSourceKind::Position && source.layout_matches != 0) {
+        if (kind == OriginSourceKind::Position) {
             action = OriginSourceAction::Project;
-        } else if (source.kind == OriginSourceKind::Inactive) {
+        } else if (kind == OriginSourceKind::Inactive) {
             action = OriginSourceAction::Inactive;
-        } else if (source.kind == OriginSourceKind::External) {
+        } else if (kind == OriginSourceKind::External) {
             action = OriginSourceAction::External;
         }
-        unsafe_position<OriginSourceAction>(unsafe_address(address_bits(out_actions) + i * 4u64)) = action;
-        i += 1u64;
+        emit(context, action, edge, borrow_edge_condition(group, edge));
     }
     if (pending != 0) {
-        unsafe_position<OriginSourceAction>(unsafe_address(address_bits(out_actions) + count * 4u64)) = OriginSourceAction::Pending;
-        return count + 1u64;
+        emit(context, OriginSourceAction::Pending, address(), address());
     }
-    return count;
 }
 usize find_address_component(u32 word, PartSlice parts) on cpu {
     usize index = 0u64;
@@ -229,14 +232,16 @@ OriginBindPlan impl_bind_address_origin(AddressOriginRoot root, AddressOriginBin
     u32 bind_index = u32(root == AddressOriginRoot::Dataset || root == AddressOriginRoot::Resource);
     return OriginBindPlan(0, 0, bind_borrow, bind_external, clear_positions, bind_index);
 }
-address impl_bind_address_identity_values(address original,address output,
-    AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
-    requires nonzero(host.bound_address) requires nonzero(host.sources) {
+address impl_bind_address_identity_values(address original, address output,
+    AddressOriginBindingMode mode, address context,
+    cfn<address,address,address> bound_address,
+    cfn<AddressIdentitySources,address,address> sources) on cpu
+    requires nonzero(bound_address) requires nonzero(sources) {
     let count = unsafe_position<OrderedTree>(original).count;
     if (mode != AddressOriginBindingMode::Outputs) {
         usize slot = 0u64;
         while (slot < count) {
-            let bound = host.bound_address(host.context, origin_list_entry(original, slot));
+            let bound = bound_address(context, origin_list_entry(original, slot));
             if (bound != address()) { return bound; }
             slot += 1u64;
         }
@@ -244,29 +249,32 @@ address impl_bind_address_identity_values(address original,address output,
     usize slot = 0u64;
     while (slot < count) {
         let original_id = origin_list_entry(original, slot);
-        let sources = host.sources(host.context, original_id);
-        if (sources.count != 0u64) {
-            let width = mode == AddressOriginBindingMode::Substitute ? sources.count : 1u64;
-            origin_list_append(output, sources.records, width);
+        let found = sources(context, original_id);
+        if (found.count != 0u64) {
+            let width = mode == AddressOriginBindingMode::Substitute ? found.count : 1u64;
+            origin_list_append(output, found.records, width);
         } else if (mode == AddressOriginBindingMode::Outputs ||
-                   (mode == AddressOriginBindingMode::Substitute && sources.present == 0)) {
+                   (mode == AddressOriginBindingMode::Substitute && found.present == 0)) {
             origin_list_append(output, original_id, 1u64);
         }
         slot += 1u64;
     }
     return address();
 }
-void impl_join_address_identities(address entries, usize width, u32 conditional, address out_actions) on cpu {
+void impl_join_address_identities(usize width, u32 conditional, address context,
+    cfn<u32,address,usize> classify,
+    cfn<void,address,usize,AddressJoinAction> emit) on cpu
+    requires nonzero(classify) requires nonzero(emit) {
     usize component = 0u64;
     while (component < width) {
-        let entry = unsafe_position<AddressJoinEntry>(unsafe_address(address_bits(entries) + component * size_of<AddressJoinEntry>()));
+        u32 flags = classify(context, component);
         AddressJoinAction action = AddressJoinAction::Keep;
-        if (entry.equal == 0) {
-            if (entry.storage == 0) { action = AddressJoinAction::Unknown; }
+        if ((flags & 1) == 0) {
+            if ((flags & 2) == 0) { action = AddressJoinAction::Unknown; }
             else if (conditional != 0) { action = AddressJoinAction::Conditional; }
             else { action = AddressJoinAction::Union; }
         }
-        unsafe_position<AddressJoinAction>(unsafe_address(address_bits(out_actions) + component * 4u64)) = action;
+        emit(context, component, action);
         component += 1u64;
     }
 }
@@ -332,12 +340,16 @@ ExternalPositionStep impl_external_position_step(Phase cursor,ExternalPositionFa
  if(c.phase==11){c.phase=12;return ExternalPositionStep(c,ExternalPositionNeed::High);}
  return ExternalPositionStep(c,facts.external!=0?ExternalPositionNeed::ReadyExternal:ExternalPositionNeed::ReadyBorrowed);
 }
-u32 impl_data_external_sources(u32 pending, address kinds, usize count) on cpu {
-    if (pending != 0 || count == 0u64) { return 0; }
-    usize i = 0u64;
-    while (i < count) {
-        if (unsafe_position<u8>(unsafe_address(address_bits(kinds) + i)) != u8(1)) { return 0; }
-        i += 1u64;
+u32 impl_data_external_sources(u32 pending, BorrowEdgeGroup sources,
+    cfn<u32,address> is_external) on cpu
+    requires nonzero(sources.stride) requires nonzero(is_external) {
+    if (pending != 0) { return 0; }
+    FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
+    u32 seen = 0;
+    while (true) {
+        address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
+        if (edge == address()) { return seen; }
+        if (is_external(edge) == 0) { return 0; }
+        seen = 1;
     }
-    return 1;
 }

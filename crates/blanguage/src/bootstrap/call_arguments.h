@@ -50,7 +50,10 @@ extern "C" u32 walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, Ad
     cfn<u32,address,address,address> visit) on cpu
     requires nonzero(sources.stride) requires nonzero(classify)
     requires nonzero(possible) requires nonzero(visit);
-extern "C" usize normalize_address_origin(u32 derived, u32 pending, address sources, usize count, address out_actions) on cpu;
+extern "C" void normalize_address_origin(address sources, u32 pending, address base, address context,
+    cfn<OriginSourceKind,address,address> classify,
+    cfn<void,address,OriginSourceAction,address,address> emit) on cpu
+    requires nonzero(classify) requires nonzero(emit);
 extern "C" OriginProjectionResult project_address_origin(OriginProjectionInput input) on cpu;
 extern "C" AddressPositionResult address_position_at(u32 word, PartSlice parts, address initialized,
     u32 stored, u32 pending, AddressPositionRoot root, address sources,
@@ -78,10 +81,15 @@ extern "C" void collect_address_elements(BorrowEdgeGroup sources, address contex
     requires nonzero(sources.stride) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(emit);
 extern "C" OriginBindPlan bind_address_origin(AddressOriginRoot root, AddressOriginBindingMode mode) on cpu;
-extern "C" address bind_address_identity_values(address original,address output,
-    AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
-    requires nonzero(host.bound_address) requires nonzero(host.sources);
-extern "C" void join_address_identities(address entries, usize width, u32 conditional, address out_actions) on cpu;
+extern "C" address bind_address_identity_values(address original, address output,
+    AddressOriginBindingMode mode, address context,
+    cfn<address,address,address> bound_address,
+    cfn<AddressIdentitySources,address,address> sources) on cpu
+    requires nonzero(bound_address) requires nonzero(sources);
+extern "C" void join_address_identities(usize width, u32 conditional, address context,
+    cfn<u32,address,usize> classify,
+    cfn<void,address,usize,AddressJoinAction> emit) on cpu
+    requires nonzero(classify) requires nonzero(emit);
 extern "C" void join_borrow_components(address left, usize width, address right, usize right_count,
     address condition, BorrowOutputShape layout, BorrowOutputMerge host,
     cfn<u32,address,address> equal) on cpu
@@ -319,18 +327,23 @@ extern "C" void project_memory_aliases(MemoryAliasOrigin origin, cfn<void,addres
     address context, cfn<u32,address,MemoryIrRow> needed, address output_records) on cpu
     requires nonzero(borrow) requires nonzero(needed);
 extern "C" usize materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, address out_rows) on cpu;
-extern "C" void publish_ir_memory(codec.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.pointer) requires nonzero(host.child);
+extern "C" void publish_ir_memory(codec.ir_dataflow::Span code, address context,
+    codec.ir_dataflow::Host ir,
+    cfn<codec.ir_dataflow::Span,address,address> call,
+    cfn<void,address,address,MemoryIrOwner,usize> pointer,
+    cfn<codec.ir_dataflow::Span,address,u32> child) on cpu
+    requires nonzero(ir.inspect) requires nonzero(call) requires nonzero(pointer) requires nonzero(child);
 extern "C" u32 same_position_resource(address left, address right, usize sources_stride, usize inputs_stride,
     cfn<ResourceIdentityView,address> ensures memory(read) inspect,
     cfn<u32,ResourceIdentityKind,address,address> ensures memory(read) equal) on cpu
     requires nonzero(sources_stride) requires nonzero(inputs_stride)
     requires nonzero(inspect) requires nonzero(equal);
-extern "C" u32 memory_access_conflicts(CallAccess access, RegionLayout region_layout, address context,
-    cfn<ConflictStep,address> next, cfn<u32,address,usize> descendant,
+extern "C" u32 memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, RegionLayout region_layout,
+    address context, cfn<u32,address> possible,
+    cfn<ConflictStep,address,address,address> select, cfn<u32,address,usize> descendant,
     cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
-    requires nonzero(next) requires nonzero(descendant)
-    requires nonzero(regions) requires nonzero(region_bytes);
+    requires nonzero(accessed.stride) requires nonzero(possible) requires nonzero(select)
+    requires nonzero(descendant) requires nonzero(regions) requires nonzero(region_bytes);
 extern "C" void push_memory_effect_record(address records, usize width, address record) on cpu
     requires nonzero(width);
 extern "C" void append_memory_effect_records(address records, address source, usize width) on cpu
@@ -346,7 +359,9 @@ extern "C" u32 written_memory_value(WrittenValueFacts facts, address context,
     requires nonzero(project) requires nonzero(region_check) requires nonzero(merge);
 extern "C" AddressTailResult address_tail(PartSlice parts, u32 size, u32 first, address out_indices, address out_offsets) on cpu;
 extern "C" ExternalPositionStep external_position_step(Phase cursor,ExternalPositionFacts facts) on cpu;
-extern "C" u32 data_external_sources(u32 pending, address kinds, usize count) on cpu;
+extern "C" u32 data_external_sources(u32 pending, BorrowEdgeGroup sources,
+    cfn<u32,address> is_external) on cpu
+    requires nonzero(sources.stride) requires nonzero(is_external);
 extern "C" void lower_call_dataset_writes(address context, usize arguments, DatasetWriteHost host) on cpu
     requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.field)
     requires nonzero(host.offset) requires nonzero(host.emit);

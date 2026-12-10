@@ -75,14 +75,12 @@ struct MemoryIrLocal { usize end; usize length; };
 struct MemoryIrRows { address known; usize known_count; address locals_data; usize locals_count; CallAccess external; u32 external_present; };
 usize impl_materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, address out_rows) on cpu;
 enum MemoryIrOwner:u32 { Instruction=0; Argument=1; };
-struct MemoryIrHost {
-    codec.ir_dataflow::Host ir;
-    cfn<codec.ir_dataflow::Span,address,address> call;
-    cfn<void,address,address,MemoryIrOwner,usize> pointer;
-    cfn<codec.ir_dataflow::Span,address,u32> child;
-};
-void impl_publish_ir_memory(codec.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.pointer) requires nonzero(host.child);
+void impl_publish_ir_memory(codec.ir_dataflow::Span code, address context,
+    codec.ir_dataflow::Host ir,
+    cfn<codec.ir_dataflow::Span,address,address> call,
+    cfn<void,address,address,MemoryIrOwner,usize> pointer,
+    cfn<codec.ir_dataflow::Span,address,u32> child) on cpu
+    requires nonzero(ir.inspect) requires nonzero(call) requires nonzero(pointer) requires nonzero(child);
 enum ResourceIdentityKind:u32 { Unknown=0; Data=1; Element=2; Projection=3; };
 struct ResourceIdentityView { ResourceIdentityKind kind; address key; address parent; };
 u32 impl_same_position_resource(address left, address right, usize sources_stride, usize inputs_stride,
@@ -91,11 +89,12 @@ u32 impl_same_position_resource(address left, address right, usize sources_strid
     requires nonzero(sources_stride) requires nonzero(inputs_stride)
     requires nonzero(inspect) requires nonzero(equal);
 struct ConflictStep { KnownSlice held; u32 present; };
-u32 impl_memory_access_conflicts(CallAccess access, RegionLayout region_layout, address context,
-    cfn<ConflictStep,address> next, cfn<u32,address,usize> descendant,
+u32 impl_memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, RegionLayout region_layout,
+    address context, cfn<u32,address> possible,
+    cfn<ConflictStep,address,address,address> select, cfn<u32,address,usize> descendant,
     cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
-    requires nonzero(next) requires nonzero(descendant)
-    requires nonzero(regions) requires nonzero(region_bytes);
+    requires nonzero(accessed.stride) requires nonzero(possible) requires nonzero(select)
+    requires nonzero(descendant) requires nonzero(regions) requires nonzero(region_bytes);
 void impl_push_memory_effect_record(address records, usize width, address record) on cpu
     requires nonzero(width);
 void impl_append_memory_effect_records(address records, address source, usize width) on cpu

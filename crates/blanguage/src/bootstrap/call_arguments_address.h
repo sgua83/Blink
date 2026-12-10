@@ -13,10 +13,12 @@ u32 impl_walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, AddressS
     cfn<u32,address,address,address> visit) on cpu
     requires nonzero(sources.stride) requires nonzero(classify)
     requires nonzero(possible) requires nonzero(visit);
-enum OriginSourceKind:u32 { End=0; Position=1; Inactive=2; External=3; Other=4; };
-struct OriginSource { OriginSourceKind kind; u32 layout_matches; };
+enum OriginSourceKind:u32 { Position=0; Inactive=1; External=2; Other=3; };
 enum OriginSourceAction:u32 { Direct=0; Project=1; Inactive=2; External=3; Retain=4; Pending=5; };
-usize impl_normalize_address_origin(u32 derived, u32 pending, address sources, usize count, address out_actions) on cpu;
+void impl_normalize_address_origin(address sources, u32 pending, address base, address context,
+    cfn<OriginSourceKind,address,address> classify,
+    cfn<void,address,OriginSourceAction,address,address> emit) on cpu
+    requires nonzero(classify) requires nonzero(emit);
 enum OriginProjectionResult:u32 { Missing=0; ReadOnly=1; Writable=2; };
 struct OriginProjectionInput {
     address selected_words; address selected_init; usize selected_count;
@@ -87,17 +89,16 @@ struct OriginBindPlan {
 };
 OriginBindPlan impl_bind_address_origin(AddressOriginRoot root, AddressOriginBindingMode mode) on cpu;
 struct AddressIdentitySources { address records; usize count; u32 present; };
-struct AddressIdentityHost {
-    address context;
-    cfn<address,address,address> bound_address;
-    cfn<AddressIdentitySources,address,address> sources;
-};
-address impl_bind_address_identity_values(address original,address output,
-    AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
-    requires nonzero(host.bound_address) requires nonzero(host.sources);
-struct AddressJoinEntry { u32 equal; u32 storage; };
+address impl_bind_address_identity_values(address original, address output,
+    AddressOriginBindingMode mode, address context,
+    cfn<address,address,address> bound_address,
+    cfn<AddressIdentitySources,address,address> sources) on cpu
+    requires nonzero(bound_address) requires nonzero(sources);
 enum AddressJoinAction:u32 { Keep=0; Unknown=1; Conditional=2; Union=3; };
-void impl_join_address_identities(address entries, usize width, u32 conditional, address out_actions) on cpu;
+void impl_join_address_identities(usize width, u32 conditional, address context,
+    cfn<u32,address,usize> classify,
+    cfn<void,address,usize,AddressJoinAction> emit) on cpu
+    requires nonzero(classify) requires nonzero(emit);
 struct AddressRequirements { u32 writable; u32 initialized; u32 atomic; };
 enum AddressViolation:u32 { None=0; Inactive=1; Layout=2; Atomic=3; ReadOnly=4; Uninitialized=5; };
 AddressViolation impl_validate_address_requirements(
@@ -117,4 +118,6 @@ struct ExternalPositionFacts {u32 cpu;u32 explicit_type;u64 arguments;u32 owns;u
 enum ExternalPositionNeed:u32 {BadTarget=0;BadArguments=1;Type=2;Owned=3;BadLayout=4;Argument=5;Empty=6;RequireAddress=7;Borrow=8;Requirement=9;BorrowKind=10;Identity=11;KnownBits=12;ConstantIdentity=13;DynamicIdentity=14;Reword=15;Low=16;High=17;ReadyExternal=18;ReadyBorrowed=19;};
 struct ExternalPositionStep {Phase cursor;ExternalPositionNeed need;};
 ExternalPositionStep impl_external_position_step(Phase cursor,ExternalPositionFacts facts) on cpu;
-u32 impl_data_external_sources(u32 pending, address kinds, usize count) on cpu;
+u32 impl_data_external_sources(u32 pending, BorrowEdgeGroup sources,
+    cfn<u32,address> is_external) on cpu
+    requires nonzero(sources.stride) requires nonzero(is_external);
