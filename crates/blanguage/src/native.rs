@@ -772,10 +772,94 @@ mod image {
                 .flat_map(|image| Self::own_code_mut(&mut image.stages, &mut image.functions)))
         }
     }
+
+    unsafe extern "C" {
+        #[link_name = "codec.module_code_store::module_code_empty"]
+        fn module_code_empty() -> *mut c_void;
+        #[link_name = "codec.module_code_store::module_code_clone"]
+        fn module_code_clone(handle: *mut c_void) -> *mut c_void;
+        #[link_name = "codec.module_code_store::module_code_drop"]
+        fn module_code_drop(handle: *mut c_void);
+        #[link_name = "codec.module_code_store::module_code_eq"]
+        fn module_code_eq(left: *mut c_void, right: *mut c_void) -> u32;
+        #[link_name = "codec.module_code_store::module_code_section_count"]
+        fn module_code_section_count(handle: *mut c_void) -> usize;
+    }
+
+    pub struct ModuleCode(NonNull<c_void>);
+
+    unsafe impl Send for ModuleCode {}
+    unsafe impl Sync for ModuleCode {}
+
+    impl ModuleCode {
+        pub(crate) fn empty() -> Self {
+            Self(NonNull::new(unsafe { module_code_empty() }).expect("B module_code_empty returned null"))
+        }
+        #[cfg(feature = "linker")]
+        pub(crate) unsafe fn from_handle(handle: NonNull<c_void>) -> Self {
+            Self(handle)
+        }
+        #[doc(hidden)]
+        pub fn handle(&self) -> *mut c_void {
+            self.0.as_ptr()
+        }
+        pub(crate) fn handle_slot(&mut self) -> *mut *mut c_void {
+            &raw mut self.0 as *mut *mut c_void
+        }
+        #[doc(hidden)]
+        pub fn section_count(&self) -> usize {
+            unsafe { module_code_section_count(self.0.as_ptr()) }
+        }
+    }
+
+    impl Clone for ModuleCode {
+        fn clone(&self) -> Self {
+            Self(NonNull::new(unsafe { module_code_clone(self.0.as_ptr()) }).expect("B module_code_clone returned null"))
+        }
+    }
+
+    impl Drop for ModuleCode {
+        fn drop(&mut self) {
+            unsafe { module_code_drop(self.0.as_ptr()) };
+        }
+    }
+
+    impl PartialEq for ModuleCode {
+        fn eq(&self, other: &Self) -> bool {
+            unsafe { module_code_eq(self.0.as_ptr(), other.0.as_ptr()) != 0 }
+        }
+    }
+
+    impl Eq for ModuleCode {}
+
+    impl fmt::Debug for ModuleCode {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ModuleCode").field("sections", &self.section_count()).finish()
+        }
+    }
 }
+
 pub use image::*;
-mod module;
-pub use module::*;
+
+#[allow(dead_code, reason = "The B COFF implementation returns these ABI statuses.")]
+#[repr(u32)]
+pub(crate) enum CoffRelocationStatus {
+    Applied,
+    Unsupported,
+    OutsideSection,
+    OutsideField,
+}
+
+impl CoffRelocationStatus {
+    pub(crate) fn result(self, kind: u32) -> Result<(), String> {
+        match self {
+            Self::Applied => Ok(()),
+            Self::Unsupported => Err(format!("不支持的 AMD64 重定位类型 {kind}")),
+            Self::OutsideSection => Err("COFF 重定位位置越界".into()),
+            Self::OutsideField => Err("out of range integral type conversion attempted".into()),
+        }
+    }
+}
 #[cfg(feature="compiler")]
 pub use x64::*;
 #[cfg(feature="compiler")]

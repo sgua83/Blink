@@ -28,38 +28,15 @@ struct CodePatch {
     u32 scalar;
     ImageName name;
 };
-struct ImageSection {
-    ReadBytes bytes;
-    u64 patch_count;
-    u32 flags;
-    ReadBytes name;
-};
-struct SectionPatch {
-    u64 offset;
-    u64 section_index;
-    u64 section_value;
-    u32 kind;
-    u32 external;
-    ImageName name;
-};
-struct SymbolPosition {
-    u64 index;
-    u64 value;
-    ImageTarget target;
-};
 struct ImageInput {
     address context;
     u64 function_start;
     u64 function_count;
-    u64 section_count;
-    u32 has_module;
+    address module_code;
     ReadBytes runtime_library;
     cfn<ImageCode,address> next_code;
     cfn<ReadBytes,address,u64> function_name;
     cfn<CodePatch,address,u64> code_patch;
-    cfn<ImageSection,address,u64> section;
-    cfn<SectionPatch,address,u64,u64> section_patch;
-    cfn<SymbolPosition,address,ReadBytes> module_symbol;
     cfn<address,address,ReadBytes> resource;
 };
 enum ImageFailure:u32 {
@@ -78,12 +55,11 @@ struct ImageResult {
     ImageError error;
 };
 
-// The input and its callbacks are synchronous borrows. The returned owner holds
+// The linked module and input callbacks are synchronous borrows. The returned owner holds
 // mapped pages, registered unwind tables and loaded libraries until release.
 extern "C" ImageResult load_image(ImageInput input) on cpu
-    requires nonzero(input.next_code) requires nonzero(input.function_name) requires nonzero(input.code_patch)
-    requires nonzero(input.section) requires nonzero(input.section_patch)
-    requires nonzero(input.module_symbol) requires nonzero(input.resource);
+    requires nonzero(input.next_code) requires nonzero(input.function_name)
+    requires nonzero(input.code_patch) requires nonzero(input.resource);
 extern "C" void release_image(address owner) on cpu;
 
 struct MemoryInformation {

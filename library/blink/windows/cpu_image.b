@@ -2,6 +2,7 @@ module blink.windows.cpu_image;
 import blink.windows.memory;
 import blink.windows.coff;
 import blink.windows.native_rows;
+import codec.module_code_store;
 
 extern "C" u32 GetLastError() on cpu from "KERNEL32.dll";
 extern "C" handle GetCurrentProcess() on cpu from "KERNEL32.dll";
@@ -224,8 +225,7 @@ ImageCode code_at(Rows rows, u64 index) on cpu {
 }
 
 LayoutResult plan_image(ImageInput input) on cpu
-    requires nonzero(input.next_code) requires nonzero(input.function_name)
-    requires nonzero(input.section) requires nonzero(input.section_patch) {
+    requires nonzero(input.next_code) requires nonzero(input.function_name) {
     ImageLayout layout = ImageLayout(0u64, 0u64, 0u64, unsafe_address(0u64),
         empty_rows(), empty_rows(), empty_rows(), empty_rows());
     u64 cursor = 0u64;
@@ -258,24 +258,27 @@ LayoutResult plan_image(ImageInput input) on cpu
         }
         sort_rows<RootFunction>(roots, layout.roots.count, c_function(root_before));
     }
-    if (input.section_count != 0u64) {
-        layout.sections = HeapAlloc(GetProcessHeap(), 0, input.section_count * 8u64);
+    let section_count = module_code_section_count(input.module_code);
+    if (section_count != 0u64) {
+        layout.sections = HeapAlloc(GetProcessHeap(), 0, section_count * 8u64);
         if (address_bits(layout.sections) == 0u64) { return LayoutResult(layout, failure(ImageFailure::Heap, 8)); }
     }
     u64 section_index = 0u64;
-    while (section_index < input.section_count) {
-        ImageSection section = input.section(input.context, section_index);
+    while (section_index < section_count) {
+        ModSectionView section = module_code_section_view(input.module_code, section_index);
         u32 field = (section.flags >> u32(20)) & u32(15);
         u64 alignment = max(PAGE_SIZE, 1u64 << u64(field == 0 ? 0 : field - 1));
         cursor = aligned(cursor, alignment);
         unsafe_position<u64>(offset_at(layout.sections, section_index * 8u64)) = cursor;
         cursor += section.bytes.length;
         u64 ordinal = 0u64;
-        while (ordinal < section.patch_count) {
-            SectionPatch patch = input.section_patch(input.context, section_index, ordinal);
-            if (patch.external != 0) {
-                Search found = find_import(layout.imports, patch.name);
-                if (!found.found && !insert_import(layout.imports, found.index, patch.name, 0u64)) {
+        while (ordinal < section.reloc_count) {
+            ModRelocView patch = module_code_reloc_view(input.module_code, section_index, ordinal);
+            if (patch.is_import != 0) {
+                let name = ImageName(ReadBytes(patch.library.data, patch.library.length),
+                    ReadBytes(patch.symbol.data, patch.symbol.length));
+                Search found = find_import(layout.imports, name);
+                if (!found.found && !insert_import(layout.imports, found.index, name, 0u64)) {
                     return LayoutResult(layout, failure(ImageFailure::Heap, 8));
                 }
             }
@@ -283,7 +286,7 @@ LayoutResult plan_image(ImageInput input) on cpu
         }
         section_index += 1u64;
     }
-    if (input.has_module != 0) { cursor = aligned(cursor, PAGE_SIZE); }
+    if (input.module_code != address()) { cursor = aligned(cursor, PAGE_SIZE); }
     u64 slot_index = 0u64;
     while (slot_index < layout.imports.count) {
         address slot = offset_at(layout.imports.data, slot_index * size_of<ImportSlot>());
@@ -312,13 +315,10 @@ void copy_code(ImageLayout layout, address base, address table) on cpu {
     }
 }
 
-address find_address(ImageInput input, ImageLayout layout, address base, address table, ReadBytes name) on cpu
-    requires nonzero(input.module_symbol) {
-    if (input.has_module != 0) {
-        SymbolPosition position = input.module_symbol(input.context, name);
-        if (position.target == ImageTarget::Section) {
-            return offset_at(base, section_base(layout, position.index) + position.value);
-        }
+address find_address(ImageInput input, ImageLayout layout, address base, address table, ReadBytes name) on cpu {
+    let position = module_code_lookup_symbol(input.module_code, ModBytes(name.bytes, name.length));
+    if (position.present != 0) {
+        return offset_at(base, section_base(layout, position.section) + u64(position.value));
     }
     // An upper-bound lookup retains the last supplied ordinal for equal root names.
     u64 low = 0u64;
@@ -400,29 +400,31 @@ void sort_rows<T>(address rows, u64 count, cfn<bool,address,address> before) on 
     }
 }
 
-bool unwind_section(ImageSection section) on cpu {
+bool unwind_section(ModSectionView section) on cpu {
     array<u8,6> name = ".pdata";
-    return compare_bytes(section.name, ReadBytes(address_of(name), 6u64)) == 0;
+    return compare_bytes(ReadBytes(section.name.data, section.name.length), ReadBytes(address_of(name), 6u64)) == 0;
 }
 
-ImageError patch_sections(ImageInput input, ImageLayout layout, address base) on cpu
-    requires nonzero(input.section) requires nonzero(input.section_patch) {
+ImageError patch_sections(ImageInput input, ImageLayout layout, address base) on cpu {
     u64 index = 0u64;
-    while (index < input.section_count) {
-        ImageSection section = input.section(input.context, index);
+    let section_count = module_code_section_count(input.module_code);
+    while (index < section_count) {
+        ModSectionView section = module_code_section_view(input.module_code, index);
         u64 begin = section_base(layout, index);
         address bytes = offset_at(base, begin);
-        if (section.bytes.length != 0u64) { RtlMoveMemory(bytes, section.bytes.bytes, section.bytes.length); }
+        if (section.bytes.length != 0u64) { RtlMoveMemory(bytes, section.bytes.data, section.bytes.length); }
         u64 ordinal = 0u64;
-        while (ordinal < section.patch_count) {
-            SectionPatch patch = input.section_patch(input.context, index, ordinal);
+        while (ordinal < section.reloc_count) {
+            ModRelocView patch = module_code_reloc_view(input.module_code, index, ordinal);
             u64 target = 0u64;
-            if (patch.external != 0) {
-                Search found = find_import(layout.imports, patch.name);
+            if (patch.is_import != 0) {
+                let name = ImageName(ReadBytes(patch.library.data, patch.library.length),
+                    ReadBytes(patch.symbol.data, patch.symbol.length));
+                Search found = find_import(layout.imports, name);
                 ImportSlot slot = unsafe_position<ImportSlot>(offset_at(layout.imports.data, found.index * size_of<ImportSlot>()));
                 target = slot.offset;
             } else {
-                target = section_base(layout, patch.section_index) + patch.section_value;
+                target = section_base(layout, patch.section) + u64(patch.value);
             }
             u32 status = apply_relocation(bytes, section.bytes.length, patch.offset, patch.kind,
                 address_bits(base), begin + patch.offset, target);
@@ -525,7 +527,7 @@ address print_service(u32 scalar) on cpu {
 }
 
 ImageError patch_code(ImageInput input, inout ImageLayout layout, inout ImageOwner owner, address table) on cpu
-    requires nonzero(input.code_patch) requires nonzero(input.module_symbol)
+    requires nonzero(input.code_patch)
     requires nonzero(input.resource) {
     u64 index = 0u64;
     while (index < layout.code.count) {
@@ -582,13 +584,14 @@ ImageError protect_pages(address base, u64 begin, u64 length, u32 protection) on
     return failure(ImageFailure::None, 0);
 }
 
-ImageError protect_image(ImageInput input, ImageLayout layout, address base) on cpu requires nonzero(input.section) {
+ImageError protect_image(ImageInput input, ImageLayout layout, address base) on cpu {
     ImageError result = protect_pages(base, 0u64, layout.code_bytes, 0x20);
     if (result.kind != ImageFailure::None) { return result; }
     u64 end = aligned(layout.code_bytes, PAGE_SIZE);
     u64 index = 0u64;
-    while (index < input.section_count) {
-        ImageSection section = input.section(input.context, index);
+    let section_count = module_code_section_count(input.module_code);
+    while (index < section_count) {
+        ModSectionView section = module_code_section_view(input.module_code, index);
         if (section.bytes.length != 0u64) {
             u64 begin = section_base(layout, index);
             result = protect_pages(base, end, begin - end, 0x02);
@@ -621,13 +624,13 @@ ImageError add_unwind(inout ImageOwner owner, address table, u32 count) on cpu {
     return failure(ImageFailure::None, 0);
 }
 
-ImageError register_unwind(ImageInput input, ImageLayout layout, inout ImageOwner owner, address table) on cpu
-    requires nonzero(input.section) {
+ImageError register_unwind(ImageInput input, ImageLayout layout, inout ImageOwner owner, address table) on cpu {
     ImageError result = add_unwind(owner, table, u32(layout.code.count));
     if (result.kind != ImageFailure::None) { return result; }
     u64 index = 0u64;
-    while (index < input.section_count) {
-        ImageSection section = input.section(input.context, index);
+    let section_count = module_code_section_count(input.module_code);
+    while (index < section_count) {
+        ModSectionView section = module_code_section_view(input.module_code, index);
         if (unwind_section(section)) {
             result = add_unwind(owner, offset_at(owner.base, section_base(layout, index)),
                 u32(section.bytes.length / size_of<RuntimeFunction>()));
@@ -660,8 +663,7 @@ extern "C" void release_image(address owner) on cpu {
 
 ImageError load_contents(ImageInput input, inout ImageLayout layout, inout ImageOwner owner, address table) on cpu
     requires nonzero(input.code_patch)
-    requires nonzero(input.section) requires nonzero(input.section_patch)
-    requires nonzero(input.module_symbol) requires nonzero(input.resource) {
+    requires nonzero(input.resource) {
     copy_code(layout, owner.base, table);
     ImageError result = bind_slots(input, layout, owner);
     if (result.kind != ImageFailure::None) { return result; }
@@ -676,8 +678,7 @@ ImageError load_contents(ImageInput input, inout ImageLayout layout, inout Image
 
 ImageResult load_planned(ImageInput input, inout ImageLayout layout) on cpu
     requires nonzero(input.code_patch)
-    requires nonzero(input.section) requires nonzero(input.section_patch)
-    requires nonzero(input.module_symbol) requires nonzero(input.resource) {
+    requires nonzero(input.resource) {
     address allocation = HeapAlloc(GetProcessHeap(), 0, size_of<ImageOwner>());
     if (address_bits(allocation) == 0u64) { return empty_result(failure(ImageFailure::Heap, 8)); }
     address base = VirtualAlloc(unsafe_address(0u64), layout.size, 0x3000, 0x04);
@@ -710,11 +711,10 @@ ImageResult load_planned(ImageInput input, inout ImageLayout layout) on cpu
 
 extern "C" ImageResult load_image(ImageInput input) on cpu
     requires nonzero(input.next_code) requires nonzero(input.function_name) requires nonzero(input.code_patch)
-    requires nonzero(input.section) requires nonzero(input.section_patch)
-    requires nonzero(input.module_symbol) requires nonzero(input.resource) {
+    requires nonzero(input.resource) {
     LayoutResult plan = plan_image(input);
     ImageResult result = empty_result(plan.error);
-    if (plan.error.kind == ImageFailure::None && (plan.layout.code.count != 0u64 || input.has_module != 0)) {
+    if (plan.error.kind == ImageFailure::None && (plan.layout.code.count != 0u64 || input.module_code != address())) {
         result = load_planned(input, plan.layout);
     }
     free_bytes(plan.layout.sections);

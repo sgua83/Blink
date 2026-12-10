@@ -1187,7 +1187,7 @@ mod image {
     //! Typed input borrows and runtime handles for the CPU SDK.
     use super::{CpuCode, CpuCodeMemory, CpuTemplate};
     use crate::{Result, application::Definitions, error};
-    use blanguage::native::{ModuleCode, NativeCode, ProgramImage};
+    use blanguage::native::{NativeCode, ProgramImage};
     use std::{ffi::{CString, c_void}, io, ptr::{self, NonNull}, slice, str, sync::Arc};
 
     #[derive(Clone, Copy, Default)]
@@ -1248,44 +1248,15 @@ mod image {
     }
 
     #[repr(C)]
-    struct Section {
-        bytes: Bytes,
-        patch_count: usize,
-        flags: u32,
-        name: Bytes,
-    }
-
-    #[repr(C)]
-    struct SectionPatch {
-        offset: usize,
-        section_index: usize,
-        section_value: usize,
-        kind: u32,
-        external: u32,
-        name: Name,
-    }
-
-    #[repr(C)]
-    struct SymbolPosition {
-        index: usize,
-        value: usize,
-        target: Target,
-    }
-
-    #[repr(C)]
     struct Input {
         context: *mut c_void,
         function_start: usize,
         function_count: usize,
-        section_count: usize,
-        has_module: u32,
+        module_code: *mut c_void,
         runtime_library: Bytes,
         next_code: unsafe extern "C" fn(*mut c_void) -> Code,
         function_name: unsafe extern "C" fn(*const c_void, usize) -> Bytes,
         code_patch: unsafe extern "C" fn(*const c_void, usize) -> CodePatch,
-        section: unsafe extern "C" fn(*const c_void, usize) -> Section,
-        section_patch: unsafe extern "C" fn(*const c_void, usize, usize) -> SectionPatch,
-        module_symbol: unsafe extern "C" fn(*const c_void, Bytes) -> SymbolPosition,
         resource: unsafe extern "C" fn(*const c_void, Bytes) -> *const (),
     }
 
@@ -1366,7 +1337,6 @@ mod image {
 
     struct Image<'a, 'stream> {
         code: &'stream mut dyn Iterator<Item = &'a NativeCode>,
-        module: Option<&'a ModuleCode>,
         functions: &'a [(String, NativeCode)],
     }
 
@@ -1404,40 +1374,6 @@ mod image {
         CodePatch { offset: r.offset, target, scalar, name }
     }
 
-    unsafe extern "C" fn section(context: *const c_void, index: usize) -> Section {
-        let image = unsafe { &*context.cast::<Image<'_, '_>>() };
-        let s = image.module.unwrap().section_view(index);
-        Section {
-            bytes: Bytes { data: s.bytes.data, length: s.bytes.length },
-            patch_count: s.reloc_count,
-            flags: s.flags,
-            name: Bytes { data: s.name.data, length: s.name.length },
-        }
-    }
-
-    unsafe extern "C" fn section_patch(context: *const c_void, index: usize, patch: usize) -> SectionPatch {
-        let image = unsafe { &*context.cast::<Image<'_, '_>>() };
-        let r = image.module.unwrap().reloc_view(index, patch);
-        let name = if r.is_import != 0 {
-            Name::raw(Bytes { data: r.library.data, length: r.library.length },
-                Bytes { data: r.symbol.data, length: r.symbol.length })
-        } else {
-            Name::NONE
-        };
-        SectionPatch {
-            offset: r.offset, section_index: r.section, section_value: r.value as usize,
-            kind: r.kind, external: r.is_import, name,
-        }
-    }
-
-    unsafe extern "C" fn module_symbol(context: *const c_void, name: Bytes) -> SymbolPosition {
-        let image = unsafe { &*context.cast::<Image<'_, '_>>() };
-        match image.module.unwrap().lookup_symbol(unsafe { name.text() }.as_bytes()) {
-            Some((index, value)) => SymbolPosition { index, value: value as usize, target: Target::Section },
-            None => SymbolPosition { index: 0, value: 0, target: Target::Missing },
-        }
-    }
-
     unsafe extern "C" fn resource(_: *const c_void, name: Bytes) -> *const () {
         crate::application::resource_symbol(unsafe { name.text() }).unwrap_or(ptr::null())
     }
@@ -1465,14 +1401,13 @@ mod image {
 
     pub(super) fn load<P>(image: &ProgramImage<P>, workers: usize) -> Result<(Option<LoadedCode>, Option<Definitions>)> {
         let mut code = image.code();
-        let mut context = Image { code: &mut code, module: image.module_code(), functions: image.functions() };
+        let mut context = Image { code: &mut code, functions: image.functions() };
         let input = Input {
             function_start: image.stage_code_count(),
             function_count: context.functions.len(),
-            section_count: context.module.map_or(0, ModuleCode::section_count),
-            has_module: u32::from(context.module.is_some()),
+            module_code: image.module_code().map_or(ptr::null_mut(), blanguage::native::ModuleCode::handle),
             runtime_library: Bytes::new(blanguage::resource::RUNTIME_LIBRARY.as_bytes()),
-            next_code, function_name, code_patch, section, section_patch, module_symbol, resource,
+            next_code, function_name, code_patch, resource,
             context: ptr::from_mut(&mut context).cast(),
         };
         let loaded = unsafe { load_image(input) };

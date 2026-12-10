@@ -22,6 +22,10 @@
         {
           "name": "BMemory",
           "version": "1.0"
+        },
+        {
+          "name": "BUnicode",
+          "version": "1.0"
         }
       ],
       "inputs": [
@@ -36,6 +40,10 @@
         {
           "source": "codec/library_call.b",
           "object": "blink_compiler_library_call.obj"
+        },
+        {
+          "source": "codec/module_code_store.b",
+          "object": "blink_compiler_module_code_store.obj"
         }
       ]
     },
@@ -47,6 +55,17 @@
       "input": {
         "archive": "Binaries/windows-x64/BExecutionImage.lib"
       }
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/module_code_store.h",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
     },
     {
       "kind": "b-header",

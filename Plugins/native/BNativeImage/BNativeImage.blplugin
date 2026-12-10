@@ -17,6 +17,10 @@
         {
           "name": "BCoff",
           "version": "1.0"
+        },
+        {
+          "name": "BExecutionImage",
+          "version": "1.0"
         }
       ],
       "inputs": [
