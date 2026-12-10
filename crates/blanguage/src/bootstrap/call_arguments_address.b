@@ -2,29 +2,29 @@ module bootstrap.call_arguments_address;
 import bootstrap.proof_origins;
 import bootstrap.ordered_tree;
 
-u32 impl_walk_address_sources(u32 unavailable, AddressSourceWalk walk, AddressSourceHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.projection) {
+u32 impl_walk_address_sources(u32 unavailable, AddressSourceWalk walk, address context,
+    cfn<AddressSourceEntry,address> next, cfn<u32,address> projection) on cpu
+    requires nonzero(next) requires nonzero(projection) {
     if (unavailable != 0) { return 0; }
     while (true) {
-        let entry = host.next(host.context);
+        let entry = next(context);
         if (entry.kind == AddressSourceKind::End) { return 1; }
         if (entry.possible == 0) { continue; }
         if (entry.kind == AddressSourceKind::Position) {
-            if (host.projection(host.context) == 0) { return 0; }
+            if (projection(context) == 0) { return 0; }
         } else if (walk != AddressSourceWalk::Write || entry.kind != AddressSourceKind::Inactive) {
             return 0;
         }
     }
 }
-void impl_normalize_address_origin(u32 derived, u32 pending, OriginNormalizationHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.emit) {
+usize impl_normalize_address_origin(u32 derived, u32 pending, address sources, usize count, address out_actions) on cpu {
     if (derived == 0) {
-        host.emit(host.context, OriginSourceAction::Direct);
-        return;
+        unsafe_position<OriginSourceAction>(out_actions) = OriginSourceAction::Direct;
+        return 1u64;
     }
-    while (true) {
-        let source = host.next(host.context);
-        if (source.kind == OriginSourceKind::End) { break; }
+    usize i = 0u64;
+    while (i < count) {
+        let source = unsafe_position<OriginSource>(unsafe_address(address_bits(sources) + i * size_of<OriginSource>()));
         OriginSourceAction action = OriginSourceAction::Retain;
         if (source.kind == OriginSourceKind::Position && source.layout_matches != 0) {
             action = OriginSourceAction::Project;
@@ -33,9 +33,14 @@ void impl_normalize_address_origin(u32 derived, u32 pending, OriginNormalization
         } else if (source.kind == OriginSourceKind::External) {
             action = OriginSourceAction::External;
         }
-        host.emit(host.context, action);
+        unsafe_position<OriginSourceAction>(unsafe_address(address_bits(out_actions) + i * 4u64)) = action;
+        i += 1u64;
     }
-    if (pending != 0) { host.emit(host.context, OriginSourceAction::Pending); }
+    if (pending != 0) {
+        unsafe_position<OriginSourceAction>(unsafe_address(address_bits(out_actions) + count * 4u64)) = OriginSourceAction::Pending;
+        return count + 1u64;
+    }
+    return count;
 }
 usize find_address_component(u32 word, PartSlice parts) on cpu {
     usize index = 0u64;
@@ -60,8 +65,8 @@ OriginProjectionResult impl_project_address_origin(OriginProjectionInput input) 
         ? OriginProjectionResult::Writable : OriginProjectionResult::ReadOnly;
 }
 AddressPositionResult impl_address_position_at(u32 word, PartSlice parts, address initialized,
-    u32 stored, u32 pending, AddressPositionRoot root, address context,
-    cfn<AddressSourceEntry,address> next, cfn<u32,address,usize,u32> resolve) on cpu
+    u32 stored, u32 pending, AddressPositionRoot root, address sources,
+    cfn<AddressSourceEntry,address> next, address context, cfn<u32,address,address,usize,u32> resolve) on cpu
     requires nonzero(next) requires nonzero(resolve) {
     let slot = find_address_component(word, parts);
     if (slot == parts.count) { return AddressPositionResult(AddressPositionResultKind::Missing, 0u64); }
@@ -75,10 +80,10 @@ AddressPositionResult impl_address_position_at(u32 word, PartSlice parts, addres
 
     u32 agreed = 0;
     while (true) {
-        let source = next(context);
+        let source = next(sources);
         if (source.kind == AddressSourceKind::End) { break; }
         if (source.possible == 0) { continue; }
-        if (source.kind != AddressSourceKind::Position || resolve(context, slot, agreed) == 0) {
+        if (source.kind != AddressSourceKind::Position || resolve(context, source.parent, slot, agreed) == 0) {
             return AddressPositionResult(AddressPositionResultKind::Missing, 0u64);
         }
         agreed = 1;
@@ -100,13 +105,13 @@ ContentWriteCoverage impl_classify_content_write(ContentStorageKind storage, u32
     if (!indexed && host.same_position(host.context) != 0) { return ContentWriteCoverage::Complete; }
     return host.may_write(host.context) != 0 ? ContentWriteCoverage::Partial : ContentWriteCoverage::Disjoint;
 }
-u32 impl_borrowed_address_positions(usize fields, address context,
-    cfn<AddressSourceEntry,address> next, cfn<u32,address,usize,u32> field) on cpu
+u32 impl_borrowed_address_positions(usize fields, address sources,
+    cfn<AddressSourceEntry,address> next, address context, cfn<u32,address,address,usize,u32> field) on cpu
     requires nonzero(next) requires nonzero(field) {
     usize remaining = fields;
     u32 retain = 0;
     while (remaining != 0u64) {
-        let source = next(context);
+        let source = next(sources);
         if (source.kind == AddressSourceKind::End) { break; }
         if (source.possible == 0) { continue; }
         if (source.kind != AddressSourceKind::Position) {
@@ -114,22 +119,22 @@ u32 impl_borrowed_address_positions(usize fields, address context,
         }
         usize at = 0u64;
         while (at < fields) {
-            if (field(context, at, retain == 0 ? 1 : 0) == 0) { remaining -= 1u64; }
+            if (field(context, source.parent, at, retain == 0 ? 1 : 0) == 0) { remaining -= 1u64; }
             at += 1u64;
         }
         retain = 1;
     }
     return retain;
 }
-u32 impl_address_layout_valid(AddressLayoutHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.validate) {
+u32 impl_address_layout_valid(address context, cfn<AddressLayoutEntry,address> next,
+    cfn<u32,address> validate) on cpu requires nonzero(next) requires nonzero(validate) {
     while (true) {
-        let source = host.next(host.context);
+        let source = next(context);
         if (source.kind == AddressLayoutKind::End) { return 1; }
         if (source.kind == AddressLayoutKind::Trusted) { continue; }
         if (source.kind == AddressLayoutKind::Unknown) { return 0; }
         if (source.kind == AddressLayoutKind::Parent && source.fits == 0) { return 0; }
-        if (host.validate(host.context) == 0) { return 0; }
+        if (validate(source.source) == 0) { return 0; }
     }
 }
 AddressOriginResult impl_query_address_origin(AddressOriginRoot root, AddressOriginQuery query,
@@ -191,29 +196,17 @@ address impl_bind_address_identity_values(address original,address output,
     }
     return address();
 }
-void impl_bind_external_address_storage(address context,
-    cfn<u32,address> next, cfn<void,address,u32> emit) on cpu
-    requires nonzero(next) requires nonzero(emit) {
-    while (true) {
-        u32 source = next(context);
-        if (source == 0) { return; }
-        emit(context, source == 1 ? 1 : 0);
-    }
-}
-void impl_join_address_identities(usize width, usize left, usize right, u32 conditional, address context,
-    cfn<AddressJoinEntry,address,usize> inspect, cfn<void,address,usize,AddressJoinAction> emit) on cpu
-    requires nonzero(inspect) requires nonzero(emit) {
-    if (width == 0u64 || (left == 0u64 && right == 0u64)) { return; }
+void impl_join_address_identities(address entries, usize width, u32 conditional, address out_actions) on cpu {
     usize component = 0u64;
     while (component < width) {
-        let entry = inspect(context, component);
+        let entry = unsafe_position<AddressJoinEntry>(unsafe_address(address_bits(entries) + component * size_of<AddressJoinEntry>()));
         AddressJoinAction action = AddressJoinAction::Keep;
         if (entry.equal == 0) {
             if (entry.storage == 0) { action = AddressJoinAction::Unknown; }
             else if (conditional != 0) { action = AddressJoinAction::Conditional; }
             else { action = AddressJoinAction::Union; }
         }
-        emit(context, component, action);
+        unsafe_position<AddressJoinAction>(unsafe_address(address_bits(out_actions) + component * 4u64)) = action;
         component += 1u64;
     }
 }
@@ -288,7 +281,12 @@ ExternalPositionStep impl_external_position_step(Phase cursor,ExternalPositionFa
  if(c.phase==11){c.phase=12;return ExternalPositionStep(c,ExternalPositionNeed::High);}
  return ExternalPositionStep(c,facts.external!=0?ExternalPositionNeed::ReadyExternal:ExternalPositionNeed::ReadyBorrowed);
 }
-u32 impl_data_external_sources(u32 pending,address context,cfn<u32,address> next) on cpu requires nonzero(next) {
- if(pending!=0){return 0;}u32 source=next(context);if(source==0){return 0;}
- while(source!=0){if(source!=1){return 0;}source=next(context);}return 1;
+u32 impl_data_external_sources(u32 pending, address kinds, usize count) on cpu {
+    if (pending != 0 || count == 0u64) { return 0; }
+    usize i = 0u64;
+    while (i < count) {
+        if (unsafe_position<u8>(unsafe_address(address_bits(kinds) + i)) != u8(1)) { return 0; }
+        i += 1u64;
+    }
+    return 1;
 }

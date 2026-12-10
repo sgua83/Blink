@@ -28,6 +28,10 @@
                                                "version":  "1.0"
                                            },
                                            {
+                                               "name":  "BMemory",
+                                               "version":  "1.0"
+                                           },
+                                           {
                                                "name":  "BModuleInterface",
                                                "version":  "1.0"
                                            },

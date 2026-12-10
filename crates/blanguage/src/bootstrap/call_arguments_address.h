@@ -7,24 +7,14 @@ import bootstrap.call_arguments_types;
 struct AddressTailResult { u32 size; usize count; };
 enum AddressSourceKind:u32 { End=0; Position=1; Inactive=2; Other=3; };
 enum AddressSourceWalk:u32 { Write=0; DerivedRegion=1; };
-struct AddressSourceEntry { AddressSourceKind kind; u32 possible; };
-struct AddressSourceHost {
-    address context;
-    cfn<AddressSourceEntry,address> next;
-    cfn<u32,address> projection;
-};
-u32 impl_walk_address_sources(u32 unavailable, AddressSourceWalk walk, AddressSourceHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.projection);
+struct AddressSourceEntry { AddressSourceKind kind; u32 possible; address parent; };
+u32 impl_walk_address_sources(u32 unavailable, AddressSourceWalk walk, address context,
+    cfn<AddressSourceEntry,address> next, cfn<u32,address> projection) on cpu
+    requires nonzero(next) requires nonzero(projection);
 enum OriginSourceKind:u32 { End=0; Position=1; Inactive=2; External=3; Other=4; };
 struct OriginSource { OriginSourceKind kind; u32 layout_matches; };
 enum OriginSourceAction:u32 { Direct=0; Project=1; Inactive=2; External=3; Retain=4; Pending=5; };
-struct OriginNormalizationHost {
-    address context;
-    cfn<OriginSource,address> next;
-    cfn<void,address,OriginSourceAction> emit;
-};
-void impl_normalize_address_origin(u32 derived, u32 pending, OriginNormalizationHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.emit);
+usize impl_normalize_address_origin(u32 derived, u32 pending, address sources, usize count, address out_actions) on cpu;
 enum OriginProjectionResult:u32 { Missing=0; ReadOnly=1; Writable=2; };
 struct OriginProjectionInput {
     address selected_words; address selected_init; usize selected_count;
@@ -37,8 +27,8 @@ enum AddressPositionRoot:u32 { Other=0; Derived=1; Dataset=2; };
 enum AddressPositionResultKind:u32 { Missing=0; Stored=1; Initialized=2; Resolved=3; };
 struct AddressPositionResult { AddressPositionResultKind kind; usize slot; };
 AddressPositionResult impl_address_position_at(u32 word, PartSlice parts, address initialized,
-    u32 stored, u32 pending, AddressPositionRoot root, address context,
-    cfn<AddressSourceEntry,address> next, cfn<u32,address,usize,u32> resolve) on cpu
+    u32 stored, u32 pending, AddressPositionRoot root, address sources,
+    cfn<AddressSourceEntry,address> next, address context, cfn<u32,address,address,usize,u32> resolve) on cpu
     requires nonzero(next) requires nonzero(resolve);
 enum ContentStorageKind:u32 { Separate=0; Direct=1; Indexed=2; };
 enum ContentWriteCoverage:u32 { Disjoint=0; Partial=1; Complete=2; };
@@ -52,18 +42,13 @@ struct ContentWriteHost {
 ContentWriteCoverage impl_classify_content_write(ContentStorageKind storage, u32 has_position,
     ContentWriteHost host) on cpu requires nonzero(host.same_index) requires nonzero(host.same_word)
     requires nonzero(host.same_position) requires nonzero(host.may_write);
-u32 impl_borrowed_address_positions(usize fields, address context,
-    cfn<AddressSourceEntry,address> next, cfn<u32,address,usize,u32> field) on cpu
+u32 impl_borrowed_address_positions(usize fields, address sources,
+    cfn<AddressSourceEntry,address> next, address context, cfn<u32,address,address,usize,u32> field) on cpu
     requires nonzero(next) requires nonzero(field);
 enum AddressLayoutKind:u32 { End=0; Trusted=1; Parent=2; Relation=3; Unknown=4; };
-struct AddressLayoutEntry { AddressLayoutKind kind; u32 fits; };
-struct AddressLayoutHost {
-    address context;
-    cfn<AddressLayoutEntry,address> next;
-    cfn<u32,address> validate;
-};
-u32 impl_address_layout_valid(AddressLayoutHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.validate);
+struct AddressLayoutEntry { AddressLayoutKind kind; u32 fits; address source; };
+u32 impl_address_layout_valid(address context, cfn<AddressLayoutEntry,address> next,
+    cfn<u32,address> validate) on cpu requires nonzero(next) requires nonzero(validate);
 enum AddressOriginRoot:u32 { External=0; Derived=1; Dataset=2; Stored=3; Parameter=4; Resource=5; };
 enum AddressOriginQuery:u32 { Storage=0; Symbolic=1; };
 enum AddressOriginSource:u32 { End=0; Position=1; Symbolic=2; Relation=3; Other=4; };
@@ -90,14 +75,9 @@ struct AddressIdentityHost {
 address impl_bind_address_identity_values(address original,address output,
     AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
     requires nonzero(host.bound_address) requires nonzero(host.sources);
-void impl_bind_external_address_storage(address context,
-    cfn<u32,address> next, cfn<void,address,u32> emit) on cpu
-    requires nonzero(next) requires nonzero(emit);
 struct AddressJoinEntry { u32 equal; u32 storage; };
 enum AddressJoinAction:u32 { Keep=0; Unknown=1; Conditional=2; Union=3; };
-void impl_join_address_identities(usize width, usize left, usize right, u32 conditional, address context,
-    cfn<AddressJoinEntry,address,usize> inspect, cfn<void,address,usize,AddressJoinAction> emit) on cpu
-    requires nonzero(inspect) requires nonzero(emit);
+void impl_join_address_identities(address entries, usize width, u32 conditional, address out_actions) on cpu;
 struct BorrowJoinHost {
     address context;
     cfn<u32,address,usize> equal;
@@ -130,4 +110,4 @@ struct ExternalPositionFacts {u32 cpu;u32 explicit_type;u64 arguments;u32 owns;u
 enum ExternalPositionNeed:u32 {BadTarget=0;BadArguments=1;Type=2;Owned=3;BadLayout=4;Argument=5;Empty=6;RequireAddress=7;Borrow=8;Requirement=9;BorrowKind=10;Identity=11;KnownBits=12;ConstantIdentity=13;DynamicIdentity=14;Reword=15;Low=16;High=17;ReadyExternal=18;ReadyBorrowed=19;};
 struct ExternalPositionStep {Phase cursor;ExternalPositionNeed need;};
 ExternalPositionStep impl_external_position_step(Phase cursor,ExternalPositionFacts facts) on cpu;
-u32 impl_data_external_sources(u32 pending,address context,cfn<u32,address> next) on cpu requires nonzero(next);
+u32 impl_data_external_sources(u32 pending, address kinds, usize count) on cpu;

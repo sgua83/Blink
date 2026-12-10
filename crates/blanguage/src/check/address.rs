@@ -80,14 +80,7 @@ pub(super) enum AddressSourceKind { End, Position, Inactive, Other }
 enum AddressSourceWalk { Write, DerivedRegion }
 
 #[repr(C)]
-struct AddressSourceEntry { kind: AddressSourceKind, possible: u32 }
-
-#[repr(C)]
-struct AddressSourceHost {
-    context: *mut std::ffi::c_void,
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> AddressSourceEntry,
-    projection: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-}
+struct AddressSourceEntry { kind: AddressSourceKind, possible: u32, parent: *const std::ffi::c_void }
 
 struct AddressSourceInput<'a, 'p, I, F> {
     entries: I,
@@ -111,14 +104,14 @@ where
             (source, when)
         });
         let Some((source, when)) = &input.current else {
-            return AddressSourceEntry { kind: AddressSourceKind::End, possible: 0 };
+            return AddressSourceEntry { kind: AddressSourceKind::End, possible: 0, parent: std::ptr::null() };
         };
         let kind = match source {
             view::Source::Position(_) => AddressSourceKind::Position,
             view::Source::Inactive => AddressSourceKind::Inactive,
             _ => AddressSourceKind::Other,
         };
-        AddressSourceEntry { kind, possible: when.possible().into() }
+        AddressSourceEntry { kind, possible: when.possible().into(), parent: std::ptr::null() }
     }
 
     unsafe extern "C" fn projection(context: *mut std::ffi::c_void) -> u32 {
@@ -129,12 +122,8 @@ where
     }
 
     fn walk(&mut self, unavailable: bool, walk: AddressSourceWalk) -> Option<()> {
-        let host = AddressSourceHost {
-            context: (self as *mut Self).cast(),
-            next: Self::next,
-            projection: Self::projection,
-        };
-        (unsafe { b_walk_address_sources(unavailable.into(), walk, host) } != 0).then_some(())
+        (unsafe { b_walk_address_sources(unavailable.into(), walk, (self as *mut Self).cast(),
+            Self::next, Self::projection) } != 0).then_some(())
     }
 }
 
@@ -154,7 +143,9 @@ fn walk_address_sources<'a>(
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::walk_address_sources"]
-    fn b_walk_address_sources(unavailable: u32, walk: AddressSourceWalk, host: AddressSourceHost) -> u32;
+    fn b_walk_address_sources(unavailable: u32, walk: AddressSourceWalk, context: *mut std::ffi::c_void,
+        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> AddressSourceEntry,
+        projection: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32) -> u32;
     #[link_name = "bootstrap.call_arguments::seed_memory_regions"]
     fn seed_memory_regions(parts: PartSlice, limit: usize, kind: RegionSeedKind, materialize: u32, out_bytes: *mut RegionBytes) -> u32;
     #[link_name = "bootstrap.call_arguments::project_memory_regions"]
@@ -256,21 +247,15 @@ enum RegionWriteKind { Unrelated, Position, Resource, Selected }
 struct RegionWriteFacts { kind: RegionWriteKind, word: u32, target: u32, offset: u32, size: u32 }
 
 #[repr(u32)]
-enum WritePositionKind { None, Ranges, All, Composite }
+enum WritePositionKind { None, Ranges, All, Pair, Indexed }
 
 #[repr(C)]
-struct WritePositionView { children: usize, kind: WritePositionKind }
-
-#[repr(C)]
-struct WriteRegions { data: *const std::ffi::c_void, count: usize, present: u32 }
-
-#[repr(C)]
-struct WriteProjectionHost {
-    context: *const std::ffi::c_void,
-    position: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> WritePositionView,
-    child: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> *const std::ffi::c_void,
-    regions: unsafe extern "C" fn(*const std::ffi::c_void) -> WriteRegions,
-    region: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, usize) -> RegionWriteFacts,
+struct WritePositionView {
+    kind: WritePositionKind,
+    present: u32,
+    first: *const std::ffi::c_void,
+    second: *const std::ffi::c_void,
+    count: usize,
 }
 
 struct WriteProjection<'a, 'r> {
@@ -284,46 +269,39 @@ impl WriteProjection<'_, '_> {
     unsafe extern "C" fn position(context: *const std::ffi::c_void, position: *const std::ffi::c_void) -> WritePositionView {
         let input = unsafe { &*context.cast::<Self>() };
         let position = unsafe { &*position.cast::<Position>() };
+        let empty = |kind| WritePositionView { kind, present: 0, first: std::ptr::null(), second: std::ptr::null(), count: 0 };
         if MemoryEffect::same_element(input.origin, input.when, position, input.index) == Some(false) {
-            return WritePositionView { children: 0, kind: WritePositionKind::None };
+            return empty(WritePositionKind::None);
         }
-        let (kind, children) = match position {
-            Position::Initialized => (WritePositionKind::None, 0),
-            Position::Local(_) => (WritePositionKind::Ranges, 0),
+        let ranges = || match (input.regions)() {
+            Some(regions) => WritePositionView {
+                kind: WritePositionKind::Ranges, present: 1,
+                first: regions.as_ptr().cast(), second: std::ptr::null(), count: regions.len(),
+            },
+            None => empty(WritePositionKind::Ranges),
+        };
+        match position {
+            Position::Initialized => empty(WritePositionKind::None),
+            Position::Local(_) => ranges(),
             Position::Element(binding, _) => {
                 let aliases = input.origin.aliases_when(
-                    &|alias| matches!(alias, MemoryAlias::Data(actual) if actual == binding), || true);
-                let kind = if aliases.is_empty() { WritePositionKind::None } else { WritePositionKind::All };
-                (kind, 0)
+                    &|alias| matches!(alias, MemoryAlias::Data(actual) if actual == binding));
+                empty(if aliases.is_empty() { WritePositionKind::None } else { WritePositionKind::All })
             }
             Position::Borrowed(borrow, _, _) if matches!(&input.origin.root,
                 Root::Resource { borrow: source, .. } | Root::Dataset { borrow: source, .. }
                     if same_position_resource(source, borrow))
                 || !borrow.pending() && !borrow.unresolved() && !external_memory(borrow)
-                    && !borrow.sources.iter().any(|source| matches!(source, view::Source::Parameter(..))) =>
-                (WritePositionKind::Ranges, 0),
-            Position::Both(..) | Position::Conditional(..) => (WritePositionKind::Composite, 2),
-            Position::Indexed(positions, _) => (WritePositionKind::Composite, positions.len()),
-            _ => (WritePositionKind::All, 0),
-        };
-        WritePositionView { children, kind }
-    }
-
-    unsafe extern "C" fn child(position: *const std::ffi::c_void, index: usize) -> *const std::ffi::c_void {
-        let position = unsafe { &*position.cast::<Position>() };
-        let child = match position {
-            Position::Both(a, b) | Position::Conditional(_, a, b) => [a.as_ref(), b.as_ref()][index],
-            Position::Indexed(positions, _) => &positions[index],
-            _ => unreachable!(),
-        };
-        std::ptr::from_ref(child).cast()
-    }
-
-    unsafe extern "C" fn regions(context: *const std::ffi::c_void) -> WriteRegions {
-        let input = unsafe { &*context.cast::<Self>() };
-        match (input.regions)() {
-            Some(regions) => WriteRegions { data: regions.as_ptr().cast(), count: regions.len(), present: 1 },
-            None => WriteRegions { data: std::ptr::null(), count: 0, present: 0 },
+                    && !borrow.sources.iter().any(|source| matches!(source, view::Source::Parameter(..))) => ranges(),
+            Position::Both(a, b) | Position::Conditional(_, a, b) => WritePositionView {
+                kind: WritePositionKind::Pair, present: 0,
+                first: std::ptr::from_ref(a.as_ref()).cast(), second: std::ptr::from_ref(b.as_ref()).cast(), count: 0,
+            },
+            Position::Indexed(positions, _) => WritePositionView {
+                kind: WritePositionKind::Indexed, present: 0,
+                first: positions.as_ptr().cast(), second: std::ptr::null(), count: positions.len(),
+            },
+            _ => empty(WritePositionKind::All),
         }
     }
 
@@ -333,15 +311,19 @@ impl WriteProjection<'_, '_> {
     }
 
     fn bytes(&self, position: &Position, width: u32) -> u8 {
-        let host = WriteProjectionHost { context: std::ptr::from_ref(self).cast(),
-            position: Self::position, child: Self::child, regions: Self::regions, region: Self::region };
-        unsafe { project_address_write_bytes(std::ptr::from_ref(position).cast(), width, host) }
+        unsafe {
+            project_address_write_bytes(std::ptr::from_ref(position).cast(), width, std::mem::size_of::<Position>(),
+                std::ptr::from_ref(self).cast(), Self::position, Self::region)
+        }
     }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::project_address_write_bytes"]
-    fn project_address_write_bytes(position: *const std::ffi::c_void, width: u32, host: WriteProjectionHost) -> u8;
+    fn project_address_write_bytes(position: *const std::ffi::c_void, width: u32, position_stride: usize,
+        context: *const std::ffi::c_void,
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> WritePositionView,
+        region: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, usize) -> RegionWriteFacts) -> u8;
     #[link_name = "bootstrap.call_arguments::region_written_bytes"]
     fn region_written_bytes(facts: RegionWriteFacts, width: u32) -> u8;
 }
@@ -368,20 +350,15 @@ impl MemoryRegion {
     }
 }
 #[repr(u32)]
+#[allow(dead_code)]
 enum OriginSourceKind { End, Position, Inactive, External, Other }
 
 #[repr(C)]
 struct OriginSource { kind: OriginSourceKind, layout_matches: u32 }
 
 #[repr(u32)]
+#[derive(Clone, Copy)]
 enum OriginSourceAction { Direct, Project, Inactive, External, Retain, Pending }
-
-#[repr(C)]
-struct OriginNormalizationHost {
-    context: *mut std::ffi::c_void,
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> OriginSource,
-    emit: unsafe extern "C" fn(*mut std::ffi::c_void, OriginSourceAction),
-}
 
 #[repr(u32)]
 enum OriginProjectionResult { Missing, ReadOnly, Writable }
@@ -403,89 +380,10 @@ struct OriginProjectionInput {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::normalize_address_origin"]
-    fn b_normalize_address_origin(derived: u32, pending: u32, host: OriginNormalizationHost);
+    fn b_normalize_address_origin(derived: u32, pending: u32, sources: *const OriginSource, count: usize,
+        out_actions: *mut OriginSourceAction) -> usize;
     #[link_name = "bootstrap.call_arguments::project_address_origin"]
     fn b_project_address_origin(input: OriginProjectionInput) -> OriginProjectionResult;
-}
-
-struct OriginNormalization<'a, I> {
-    origin: &'a Origin,
-    borrow: Option<&'a view::Borrow>,
-    entries: I,
-    current: Option<(&'a view::Source, bounds::Clause)>,
-    result: view::Borrow,
-}
-
-impl<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>> OriginNormalization<'a, I> {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> OriginSource {
-        let normalization = unsafe { &mut *context.cast::<Self>() };
-        normalization.current = normalization.entries.next();
-        let (kind, matches) = match normalization.current.as_ref().map(|(source, _)| *source) {
-            None => (OriginSourceKind::End, false),
-            Some(view::Source::Position(parent)) => (OriginSourceKind::Position, parent.layout == normalization.origin.base),
-            Some(view::Source::Inactive) => (OriginSourceKind::Inactive, false),
-            Some(view::Source::External) => (OriginSourceKind::External, false),
-            Some(_) => (OriginSourceKind::Other, false),
-        };
-        OriginSource { kind, layout_matches: matches.into() }
-    }
-
-    unsafe extern "C" fn emit(context: *mut std::ffi::c_void, action: OriginSourceAction) {
-        let normalization = unsafe { &mut *context.cast::<Self>() };
-        let origin = normalization.origin;
-        match action {
-            OriginSourceAction::Direct => {
-                normalization.result.sources.insert(view::Source::Position(Arc::new(origin.clone())));
-                return;
-            }
-            OriginSourceAction::Pending => {
-                let borrow = normalization.borrow.unwrap();
-                let mut value = origin.clone();
-                value.root = Root::Derived(view::Borrow {
-                    inputs: borrow.inputs.clone(), calls: borrow.calls.clone(), reads: borrow.reads.clone(),
-                    ..view::Borrow::default()
-                });
-                normalization.result.sources.insert(view::Source::Position(Arc::new(value)));
-                return;
-            }
-            _ => {}
-        }
-        let (source, when) = normalization.current.take().unwrap();
-        let source = match action {
-            OriginSourceAction::Project => {
-                let view::Source::Position(parent) = source else { unreachable!() };
-                view::Source::Position(Arc::new(parent.project(origin)))
-            }
-            OriginSourceAction::Inactive => view::Source::Inactive,
-            OriginSourceAction::External => {
-                let mut value = origin.clone();
-                value.root = Root::External(Identity::Value(OriginList::new()));
-                value.base = value.layout.clone();
-                value.words = value.layout.parts.iter().map(|(_, at)| *at).collect();
-                value.initialized = vec![true; value.layout.parts.len()].into();
-                view::Source::Position(Arc::new(value))
-            }
-            OriginSourceAction::Retain => {
-                let mut value = origin.clone();
-                value.root = Root::Derived(view::Borrow::source(source.clone()));
-                view::Source::Position(Arc::new(value))
-            }
-            _ => unreachable!(),
-        };
-        let when = bounds::Clause::both(&bounds::Clause::default(), &when);
-        normalization.result.sources.union_when(source, &when);
-    }
-
-    fn normalize(mut self) -> view::Borrow {
-        let derived = self.borrow.is_some();
-        let pending = self.borrow.is_some_and(|borrow| {
-            !borrow.inputs.is_empty() || !borrow.calls.is_empty() || !borrow.reads.is_empty()
-        });
-        let host = OriginNormalizationHost { context: std::ptr::from_mut(&mut self).cast(),
-            next: Self::next, emit: Self::emit };
-        unsafe { b_normalize_address_origin(derived.into(), pending.into(), host) };
-        self.result
-    }
 }
 
 #[repr(u32)]
@@ -500,42 +398,39 @@ struct AddressPositionResult { kind: AddressPositionResultKind, slot: usize }
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::address_position_at"]
     fn b_address_position_at(word: u32, parts: PartSlice, initialized: *const u8,
-        stored: u32, pending: u32, root: AddressPositionRoot, context: *mut std::ffi::c_void,
+        stored: u32, pending: u32, root: AddressPositionRoot, sources: *mut std::ffi::c_void,
         next: unsafe extern "C" fn(*mut std::ffi::c_void) -> AddressSourceEntry,
-        resolve: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> u32) -> AddressPositionResult;
+        context: *mut std::ffi::c_void,
+        resolve: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, usize, u32) -> u32) -> AddressPositionResult;
 }
 
-struct PositionSources<'a, I> {
-    entries: I,
-    parent: Option<&'a Origin>,
-}
-
-impl<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>> PositionSources<'a, I> {
-    fn next(&mut self) -> AddressSourceEntry {
-        let Some((source, when)) = self.entries.next() else {
-            return AddressSourceEntry { kind: AddressSourceKind::End, possible: 0 };
-        };
-        self.parent = match source { view::Source::Position(origin) => Some(origin), _ => None };
-        let kind = if self.parent.is_some() { AddressSourceKind::Position } else { AddressSourceKind::Other };
-        AddressSourceEntry { kind, possible: when.possible().into() }
+unsafe extern "C" fn next_position_source<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>>(
+    context: *mut std::ffi::c_void,
+) -> AddressSourceEntry {
+    let Some((source, when)) = unsafe { &mut *context.cast::<I>() }.next() else {
+        return AddressSourceEntry { kind: AddressSourceKind::End, possible: 0, parent: std::ptr::null() };
+    };
+    match source {
+        view::Source::Position(origin) => AddressSourceEntry {
+            kind: AddressSourceKind::Position, possible: when.possible().into(),
+            parent: std::ptr::from_ref(&**origin).cast(),
+        },
+        _ => AddressSourceEntry { kind: AddressSourceKind::Other, possible: when.possible().into(), parent: std::ptr::null() },
     }
 }
 
-struct PositionAt<'a, I> {
+struct PositionAt<'a> {
     origin: &'a Origin,
     index: Option<bounds::Operand>,
-    sources: PositionSources<'a, I>,
     known: Option<Position>,
 }
 
-impl<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>> PositionAt<'a, I> {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> AddressSourceEntry {
-        unsafe { &mut *context.cast::<Self>() }.sources.next()
-    }
-
-    unsafe extern "C" fn resolve(context: *mut std::ffi::c_void, slot: usize, agreed: u32) -> u32 {
+impl PositionAt<'_> {
+    unsafe extern "C" fn resolve(
+        context: *mut std::ffi::c_void, parent: *const std::ffi::c_void, slot: usize, agreed: u32,
+    ) -> u32 {
         let query = unsafe { &mut *context.cast::<Self>() };
-        let parent = query.sources.parent.unwrap();
+        let parent = unsafe { &*parent.cast::<Origin>() };
         if parent.layout != query.origin.base { return 0; }
         let Some(position) = parent.position_at(query.origin.words[slot]) else { return 0; };
         let current = match query.index {
@@ -547,12 +442,15 @@ impl<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>> PositionAt<'a, 
         1
     }
 
-    fn get(mut self, word: u32, root: AddressPositionRoot, pending: bool) -> Option<Position> {
+    fn get<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>>(
+        mut self, mut sources: I, word: u32, root: AddressPositionRoot, pending: bool,
+    ) -> Option<Position> {
         let result = unsafe {
             b_address_position_at(
                 word, PartSlice::of(&self.origin.layout.parts), self.origin.initialized.as_ptr().cast(),
                 (!self.origin.positions.is_empty()).into(), pending.into(), root,
-                std::ptr::from_mut(&mut self).cast(), Self::next, Self::resolve,
+                std::ptr::from_mut(&mut sources).cast(), next_position_source::<I>,
+                std::ptr::from_mut(&mut self).cast(), Self::resolve,
             )
         };
         match result.kind {
@@ -568,32 +466,34 @@ impl<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>> PositionAt<'a, 
 enum AddressLayoutKind { End, Trusted, Parent, Relation, Unknown }
 
 #[repr(C)]
-struct AddressLayoutEntry { kind: AddressLayoutKind, fits: u32 }
-
-#[repr(C)]
-struct AddressLayoutHost {
-    context: *mut std::ffi::c_void,
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> AddressLayoutEntry,
-    validate: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-}
+struct AddressLayoutEntry { kind: AddressLayoutKind, fits: u32, source: *const std::ffi::c_void }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::address_layout_valid"]
-    fn b_address_layout_valid(host: AddressLayoutHost) -> u32;
+    fn b_address_layout_valid(context: *mut std::ffi::c_void,
+        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> AddressLayoutEntry,
+        validate: unsafe extern "C" fn(*const std::ffi::c_void) -> u32) -> u32;
+}
+
+unsafe extern "C" fn validate_layout_source(source: *const std::ffi::c_void) -> u32 {
+    match unsafe { &*source.cast::<view::Source>() } {
+        view::Source::Position(origin) => origin.layout_valid(),
+        view::Source::Relation(graph, root) => graph.symbolic(*root),
+        _ => unreachable!(),
+    }.into()
 }
 
 struct AddressLayout<'a, I> {
     base: &'a Layout,
     sources: I,
-    current: Option<&'a view::Source>,
 }
 
 impl<'a, I: Iterator<Item = &'a view::Source>> AddressLayout<'a, I> {
     unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> AddressLayoutEntry {
         let input = unsafe { &mut *context.cast::<Self>() };
-        input.current = input.sources.next();
+        let current = input.sources.next();
         use AddressLayoutKind as Kind;
-        let (kind, fits) = match input.current {
+        let (kind, fits) = match current {
             None => (Kind::End, false),
             Some(view::Source::Position(origin)) => (Kind::Parent, origin.layout == *input.base),
             Some(view::Source::Relation(..)) => (Kind::Relation, false),
@@ -601,22 +501,14 @@ impl<'a, I: Iterator<Item = &'a view::Source>> AddressLayout<'a, I> {
                  | view::Source::Inactive) => (Kind::Trusted, false),
             Some(_) => (Kind::Unknown, false),
         };
-        AddressLayoutEntry { kind, fits: fits.into() }
-    }
-
-    unsafe extern "C" fn validate(context: *const std::ffi::c_void) -> u32 {
-        let input = unsafe { &*context.cast::<Self>() };
-        match input.current.unwrap() {
-            view::Source::Position(origin) => origin.layout_valid(),
-            view::Source::Relation(graph, root) => graph.symbolic(*root),
-            _ => unreachable!(),
-        }.into()
+        AddressLayoutEntry {
+            kind, fits: fits.into(),
+            source: current.map_or(std::ptr::null(), |s| std::ptr::from_ref(s).cast()),
+        }
     }
 
     fn valid(mut self) -> bool {
-        let host = AddressLayoutHost { context: std::ptr::from_mut(&mut self).cast(),
-            next: Self::next, validate: Self::validate };
-        unsafe { b_address_layout_valid(host) != 0 }
+        unsafe { b_address_layout_valid(std::ptr::from_mut(&mut self).cast(), Self::next, validate_layout_source) != 0 }
     }
 }
 
@@ -809,7 +701,7 @@ impl Origin {
     }
     pub fn layout_valid(&self) -> bool {
         let (Root::Derived(borrow) | Root::Dataset { borrow, .. }) = &self.root else { return true };
-        AddressLayout { base: &self.base, sources: borrow.sources.iter(), current: None }.valid()
+        AddressLayout { base: &self.base, sources: borrow.sources.iter() }.valid()
     }
     pub fn position_at(&self,word:u32)->Option<Position> {
         let (kind, borrow, index) = match &self.root {
@@ -818,8 +710,8 @@ impl Origin {
             _ => (AddressPositionRoot::Other, None, None),
         };
         let pending = borrow.is_some_and(|b| !b.inputs.is_empty() || !b.calls.is_empty() || !b.reads.is_empty());
-        let sources = PositionSources { entries: borrow.into_iter().flat_map(|borrow| borrow.sources.entries()), parent: None };
-        PositionAt { origin: self, index, sources, known: None }.get(word, kind, pending)
+        let sources = borrow.into_iter().flat_map(|borrow| borrow.sources.entries());
+        PositionAt { origin: self, index, known: None }.get(sources, word, kind, pending)
     }
     fn project(&self, selected: &Self) -> Self {
         let count = selected.words.len();
@@ -848,8 +740,64 @@ impl Origin {
 
     pub fn normalize(&self) -> view::Borrow {
         let borrow = match &self.root { Root::Derived(borrow) => Some(borrow), _ => None };
-        OriginNormalization { origin: self, borrow, entries: borrow.into_iter().flat_map(|borrow| borrow.sources.entries()),
-            current: None, result: view::Borrow::default() }.normalize()
+        let entries: Vec<_> = borrow.into_iter().flat_map(|borrow| borrow.sources.entries()).collect();
+        let kinds: Vec<_> = entries.iter().map(|(source, _)| {
+            let (kind, matches) = match source {
+                view::Source::Position(parent) => (OriginSourceKind::Position, parent.layout == self.base),
+                view::Source::Inactive => (OriginSourceKind::Inactive, false),
+                view::Source::External => (OriginSourceKind::External, false),
+                _ => (OriginSourceKind::Other, false),
+            };
+            OriginSource { kind, layout_matches: matches.into() }
+        }).collect();
+        let pending = borrow.is_some_and(|b| !b.inputs.is_empty() || !b.calls.is_empty() || !b.reads.is_empty());
+        let mut actions = vec![OriginSourceAction::Direct; entries.len() + 1];
+        let count = unsafe {
+            b_normalize_address_origin(borrow.is_some().into(), pending.into(),
+                kinds.as_ptr(), kinds.len(), actions.as_mut_ptr())
+        };
+        let mut result = view::Borrow::default();
+        for (slot, &action) in actions[..count].iter().enumerate() {
+            match action {
+                OriginSourceAction::Direct => result.sources.insert(view::Source::Position(Arc::new(self.clone()))),
+                OriginSourceAction::Pending => {
+                    let b = borrow.unwrap();
+                    let mut value = self.clone();
+                    value.root = Root::Derived(view::Borrow {
+                        inputs: b.inputs.clone(), calls: b.calls.clone(), reads: b.reads.clone(),
+                        ..view::Borrow::default()
+                    });
+                    result.sources.insert(view::Source::Position(Arc::new(value)));
+                }
+                _ => {
+                    let (source, when) = &entries[slot];
+                    let mapped = match action {
+                        OriginSourceAction::Project => {
+                            let view::Source::Position(parent) = source else { unreachable!() };
+                            view::Source::Position(Arc::new(parent.project(self)))
+                        }
+                        OriginSourceAction::Inactive => view::Source::Inactive,
+                        OriginSourceAction::External => {
+                            let mut value = self.clone();
+                            value.root = Root::External(Identity::Value(OriginList::new()));
+                            value.base = value.layout.clone();
+                            value.words = value.layout.parts.iter().map(|(_, at)| *at).collect();
+                            value.initialized = vec![true; value.layout.parts.len()].into();
+                            view::Source::Position(Arc::new(value))
+                        }
+                        OriginSourceAction::Retain => {
+                            let mut value = self.clone();
+                            value.root = Root::Derived(view::Borrow::source((*source).clone()));
+                            view::Source::Position(Arc::new(value))
+                        }
+                        _ => unreachable!(),
+                    };
+                    let when = bounds::Clause::both(&bounds::Clause::default(), when);
+                    result.sources.union_when(mapped, &when);
+                }
+            }
+        }
+        result
     }
     pub fn resources(&self) -> view::Borrow {
         match &self.root {
@@ -874,12 +822,10 @@ impl Origin {
         matches!(&self.root, Root::Resource{borrow,..} | Root::Derived(borrow) | Root::Dataset{borrow,..} if borrow.pending())
     }
     pub fn aliases(&self) -> Vec<MemoryAlias> {
-        self.aliases_when(&|_| true, || true)
+        self.aliases_when(&|_| true)
     }
-    pub(super) fn aliases_when(
-        &self, needed: &dyn Fn(&MemoryAlias) -> bool, possible: impl FnOnce() -> bool,
-    ) -> Vec<MemoryAlias> {
-        project_memory_aliases(MemoryAliasOrigin::of(self), needed, possible)
+    pub(super) fn aliases_when(&self, needed: &dyn Fn(&MemoryAlias) -> bool) -> Vec<MemoryAlias> {
+        project_memory_aliases(MemoryAliasOrigin::of(self), needed)
     }
 
     pub fn memory_positions(&self,path:&bounds::Clause)->Option<Vec<Position>> {
@@ -990,41 +936,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::bind_address_identity_values"]
     fn b_bind_address_identity_values(original: &OriginList, output: &mut OriginList,
         mode: AddressOriginBindingMode, host: AddressIdentityHost) -> *const Identity;
-    #[link_name = "bootstrap.call_arguments::bind_external_address_storage"]
-    fn b_bind_external_address_storage(context: *mut std::ffi::c_void,
-        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-        emit: unsafe extern "C" fn(*mut std::ffi::c_void, u32));
-}
-
-struct AddressStorage<'a, I> {
-    sources: I,
-    current: Option<(&'a view::Source, &'a bounds::Clause)>,
-    output: view::Borrow,
-}
-
-impl<'a, I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>> AddressStorage<'a, I> {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> u32 {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.current = input.sources.next();
-        match input.current {
-            None => 0,
-            Some((view::Source::Position(origin), _)) if origin.has_local() => 1,
-            Some(_) => 2,
-        }
-    }
-
-    unsafe extern "C" fn emit(context: *mut std::ffi::c_void, external: u32) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let (source, when) = input.current.take().unwrap();
-        let source = if external != 0 { view::Source::External } else { source.clone() };
-        let when = bounds::Clause::both(&bounds::Clause::default(), when);
-        input.output.sources.union_when(source, &when);
-    }
-
-    fn project(mut self) -> view::Borrow {
-        unsafe { b_bind_external_address_storage(std::ptr::from_mut(&mut self).cast(), Self::next, Self::emit) };
-        self.output
-    }
 }
 
 unsafe extern "C" fn bound_address_identity(
@@ -1071,11 +982,7 @@ impl Identity {
             Self::Storage(borrow) => Self::Storage(match bindings {
                 AddressOriginBindings::Substitute(values) => borrow.substitute_values(values),
                 AddressOriginBindings::Outputs(values) => borrow.output_bound(values),
-                AddressOriginBindings::Call(values) => {
-                    let output = view::Borrow { inputs: borrow.inputs.clone(), calls: borrow.calls.clone(),
-                        reads: borrow.reads.clone(), ..view::Borrow::default() };
-                    AddressStorage { sources: borrow.sources.borrowed_entries(), current: None, output }.project().at_call(values)
-                }
+                AddressOriginBindings::Call(values) => borrow.public_address_storage().at_call(values),
             }),
         }
     }
@@ -1096,74 +1003,53 @@ impl Identity {
 struct AddressJoinEntry { equal: u32, storage: u32 }
 
 #[repr(u32)]
+#[derive(Clone, Copy)]
 enum AddressJoinAction { Keep, Unknown, Conditional, Union }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::join_address_identities"]
-    fn b_join_address_identities(width: usize, left: usize, right: usize, conditional: u32, context: *mut std::ffi::c_void,
-        inspect: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> AddressJoinEntry,
-        emit: unsafe extern "C" fn(*mut std::ffi::c_void, usize, AddressJoinAction));
-}
-
-struct AddressIdentityJoin<'a> {
-    left: &'a [Option<Identity>],
-    right: &'a [Option<Identity>],
-    branch: Option<&'a bounds::Condition>,
-    output: ProofAddresses,
-}
-
-impl AddressIdentityJoin<'_> {
-    fn identities(&self, slot: usize) -> (Option<&Identity>, Option<&Identity>) {
-        (self.left.get(slot).and_then(Option::as_ref), self.right.get(slot).and_then(Option::as_ref))
-    }
-
-    unsafe extern "C" fn inspect(context: *const std::ffi::c_void, slot: usize) -> AddressJoinEntry {
-        let (left, right) = unsafe { &*context.cast::<Self>() }.identities(slot);
-        AddressJoinEntry { equal: (left == right).into(),
-            storage: (matches!(left, Some(Identity::Storage(_))) || matches!(right, Some(Identity::Storage(_)))).into() }
-    }
-
-    unsafe extern "C" fn emit(context: *mut std::ffi::c_void, slot: usize, action: AddressJoinAction) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let value = match action {
-            AddressJoinAction::Unknown => None,
-            AddressJoinAction::Keep => input.left.get(slot).cloned().flatten(),
-            AddressJoinAction::Conditional | AddressJoinAction::Union => {
-                let (left, right) = input.identities(slot);
-                let mut left = match left {
-                    Some(Identity::Storage(value)) => value.clone(),
-                    _ => view::Borrow::source(view::Source::External),
-                };
-                let external;
-                let right = match right {
-                    Some(Identity::Storage(value)) => value,
-                    _ => { external = view::Borrow::source(view::Source::External); &external }
-                };
-                if matches!(action, AddressJoinAction::Conditional) {
-                    left = left.selected(input.branch.unwrap(), right);
-                } else {
-                    left.union(right);
-                }
-                Some(Identity::Storage(left))
-            }
-        };
-        input.output.push(value);
-    }
-
-    fn join(mut self, width: usize) -> ProofAddresses {
-        let (left, right, conditional) = (self.left.len(), self.right.len(), self.branch.is_some());
-        if width != 0 && !(left == 0 && right == 0) { self.output.reserve(width); }
-        unsafe {
-            b_join_address_identities(width, left, right, conditional.into(),
-                std::ptr::from_mut(&mut self).cast(), Self::inspect, Self::emit);
-        }
-        self.output
-    }
+    fn b_join_address_identities(entries: *const AddressJoinEntry, width: usize, conditional: u32,
+        out_actions: *mut AddressJoinAction);
 }
 
 pub(super) fn join_address_identities(left: &[Option<Identity>], right: &[Option<Identity>], width: usize,
     branch: Option<&bounds::Condition>) -> ProofAddresses {
-    AddressIdentityJoin { left, right, branch, output: ProofAddresses::default() }.join(width)
+    if width == 0 || (left.is_empty() && right.is_empty()) { return ProofAddresses::default(); }
+    let at = |slot| (left.get(slot).and_then(Option::as_ref), right.get(slot).and_then(Option::as_ref));
+    let entries: Vec<_> = (0..width).map(|slot| {
+        let (l, r) = at(slot);
+        AddressJoinEntry {
+            equal: (l == r).into(),
+            storage: (matches!(l, Some(Identity::Storage(_))) || matches!(r, Some(Identity::Storage(_)))).into(),
+        }
+    }).collect();
+    let mut actions = vec![AddressJoinAction::Keep; width];
+    unsafe { b_join_address_identities(entries.as_ptr(), width, branch.is_some().into(), actions.as_mut_ptr()) };
+    let mut output = ProofAddresses::default();
+    output.reserve(width);
+    for (slot, action) in actions.into_iter().enumerate() {
+        let value = match action {
+            AddressJoinAction::Unknown => None,
+            AddressJoinAction::Keep => left.get(slot).cloned().flatten(),
+            AddressJoinAction::Conditional | AddressJoinAction::Union => {
+                let (l, r) = at(slot);
+                let mut l = match l {
+                    Some(Identity::Storage(value)) => value.clone(),
+                    _ => view::Borrow::source(view::Source::External),
+                };
+                let external;
+                let r = match r {
+                    Some(Identity::Storage(value)) => value,
+                    _ => { external = view::Borrow::source(view::Source::External); &external }
+                };
+                if matches!(action, AddressJoinAction::Conditional) { l = l.selected(branch.unwrap(), r); }
+                else { l.union(r); }
+                Some(Identity::Storage(l))
+            }
+        };
+        output.push(value);
+    }
+    output
 }
 
 
@@ -1355,7 +1241,7 @@ struct WrittenValueFacts {
 }
 
 #[repr(C)]
-struct WrittenValueSource { bytes: u8, proof: u32 }
+struct WrittenValueSource { regions: RegionSlice, proof: u32, bytes: u8 }
 
 #[repr(C)]
 struct WrittenValueBits { changed: u64, kept: u64, ordered: u64, exact: u32, partial_integer: u32 }
@@ -1364,7 +1250,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::written_memory_value"]
     fn b_written_memory_value(facts: WrittenValueFacts, context: *mut std::ffi::c_void,
         project: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> WrittenValueSource,
-        regions: unsafe extern "C" fn(*mut std::ffi::c_void) -> RegionSlice,
         region_check: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u8, u32) -> u32,
         merge: unsafe extern "C" fn(*mut std::ffi::c_void, WrittenValueBits)) -> u32;
 }
@@ -1388,16 +1273,13 @@ impl<P: Fn() -> bounds::Proof> WrittenValue<'_, P> {
         let bytes = MemoryEffect::project_written_bytes(origin, when, query.coverage.position,
             query.coverage.scalar, query.coverage.index, &|| regions.get_or_init(|| origin.memory_regions(when)).as_deref());
         query.regions = regions.into_inner();
-        WrittenValueSource { bytes, proof: u32::from(written.is_some()) }
-    }
-
-    unsafe extern "C" fn regions(context: *mut std::ffi::c_void) -> RegionSlice {
-        let query = unsafe { &mut *context.cast::<Self>() };
-        let (origin, when, _, _) = &query.coverage.effect.known[query.source];
-        match query.regions.get_or_insert_with(|| origin.memory_regions(when)).as_deref() {
-            Some(slice) => RegionSlice { data: slice.as_ptr().cast(), count: slice.len() },
-            None => RegionSlice { data: std::ptr::null(), count: 0 },
-        }
+        let slice = if bytes != 0 && written.is_some() {
+            match query.regions.get_or_insert_with(|| origin.memory_regions(when)).as_deref() {
+                Some(slice) => RegionSlice { data: slice.as_ptr().cast(), count: slice.len() },
+                None => RegionSlice { data: std::ptr::null(), count: 0 },
+            }
+        } else { RegionSlice { data: std::ptr::null(), count: 0 } };
+        WrittenValueSource { regions: slice, proof: u32::from(written.is_some()), bytes }
     }
 
     unsafe extern "C" fn region_check(context: *mut std::ffi::c_void, at: usize, all: u8, exact_shape: u32) -> u32 {
@@ -1452,7 +1334,7 @@ impl<P: Fn() -> bounds::Proof> WrittenValue<'_, P> {
         };
         if unsafe {
             b_written_memory_value(facts, std::ptr::from_mut(&mut self).cast(),
-                Self::project, Self::regions, Self::region_check, Self::merge)
+                Self::project, Self::region_check, Self::merge)
         } != 0 {
             return Some(bounds::Proof::default());
         }
@@ -1525,8 +1407,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::collect_memory_effect_sources"]
     fn b_collect_memory_effect_sources(request: Access, context: *mut std::ffi::c_void,
         next: unsafe extern "C" fn(*mut std::ffi::c_void) -> EffectSourceView,
-        check: unsafe extern "C" fn(*mut std::ffi::c_void, u32) -> u32,
-        record: unsafe extern "C" fn(*mut std::ffi::c_void, Access, u32)) -> u32;
+        step: unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32, Access, u32) -> u32) -> u32;
 }
 
 struct EffectSources<'a, 'b, I, P, W> {
@@ -1549,35 +1430,37 @@ where
         EffectSourceView::of(input.current.as_ref().map(|(source, _)| *source))
     }
 
-    unsafe extern "C" fn check(context: *mut std::ffi::c_void, check_external: u32) -> u32 {
+    unsafe extern "C" fn step(
+        context: *mut std::ffi::c_void, check_external: u32, record: u32, access: Access, retain_value: u32,
+    ) -> u32 {
         let input = unsafe { &mut *context.cast::<Self>() };
-        let (source, when) = input.current.as_mut().unwrap();
-        *when = bounds::Clause::both(when, &input.path);
+        let (source, mut when) = input.current.take().unwrap();
+        when = bounds::Clause::both(&when, &input.path);
         if !when.possible() { return 0; }
-        if check_external != 0 && source_has_external_memory(source, || Some(when)) { 2 } else { 1 }
-    }
-
-    unsafe extern "C" fn record(context: *mut std::ffi::c_void, access: Access, retain_value: u32) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let (view::Source::Position(origin), when) = input.current.take().unwrap() else { unreachable!() };
-        let written = if retain_value != 0 { input.written.cloned() } else { None };
-        input.records.push((origin.clone(), when, access, written));
+        let ext = u32::from(check_external != 0 && source_has_external_memory(source, || Some(&when)));
+        if record != 0 {
+            let view::Source::Position(origin) = source else { unreachable!() };
+            let written = if retain_value != 0 { input.written.cloned() } else { None };
+            input.records.push((origin.clone(), when, access, written));
+        }
+        ext
     }
 
     fn collect(mut self, access: Access) -> MemoryEffect {
         let external = unsafe {
-            b_collect_memory_effect_sources(access, std::ptr::from_mut(&mut self).cast(),
-                Self::next, Self::check, Self::record)
+            b_collect_memory_effect_sources(access, std::ptr::from_mut(&mut self).cast(), Self::next, Self::step)
         };
         MemoryEffect { external: (external != 0).then_some(access), known: self.records }
     }
 }
 
+#[repr(C)]
+struct ConflictStep { held: KnownSlice, present: u32 }
+
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::memory_access_conflicts"]
     fn b_memory_access_conflicts(access: Access, region_layout: RegionLayout, context: *mut std::ffi::c_void,
-        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-        held: unsafe extern "C" fn(*mut std::ffi::c_void) -> KnownSlice,
+        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> ConflictStep,
         descendant: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> u32,
         regions: unsafe extern "C" fn(*mut std::ffi::c_void) -> RegionSlice,
         region_bytes: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> u8) -> u32;
@@ -1603,7 +1486,7 @@ impl<'a, I> AccessConflict<'a, I>
 where
     I: Iterator<Item = (&'a view::Source, bounds::Clause)>,
 {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> u32 {
+    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> ConflictStep {
         let query = unsafe { &mut *context.cast::<Self>() };
         query.position = None;
         query.current = None;
@@ -1611,24 +1494,18 @@ where
             if let view::Source::Position(origin) = source {
                 let when = bounds::Clause::both(query.path, &when);
                 if when.possible() {
+                    let index = match &origin.root {
+                        Root::Resource { index, .. } | Root::Dataset { index, .. } => *index,
+                        _ => None,
+                    };
+                    let effect = MemoryEffect::from_sources(query.held.sources.entries(), || when.clone(), Access::Write, || None);
                     query.current = Some((origin, when));
-                    return 1;
+                    query.position = Some(AccessConflictPosition { effect, owners: origin.owners(), index, regions: None });
+                    return ConflictStep { held: KnownSlice::of(&query.position.as_ref().unwrap().effect.known), present: 1 };
                 }
             }
         }
-        0
-    }
-
-    unsafe extern "C" fn held(context: *mut std::ffi::c_void) -> KnownSlice {
-        let query = unsafe { &mut *context.cast::<Self>() };
-        let (origin, when) = query.current.as_ref().unwrap();
-        let index = match &origin.root {
-            Root::Resource { index, .. } | Root::Dataset { index, .. } => *index,
-            _ => None,
-        };
-        let effect = MemoryEffect::from_sources(query.held.sources.entries(), || when.clone(), Access::Write, || None);
-        query.position = Some(AccessConflictPosition { effect, owners: origin.owners(), index, regions: None });
-        KnownSlice::of(&query.position.as_ref().unwrap().effect.known)
+        ConflictStep { held: KnownSlice::of(&[]), present: 0 }
     }
 
     unsafe extern "C" fn descendant(context: *mut std::ffi::c_void, at: usize) -> u32 {
@@ -1662,7 +1539,7 @@ where
     fn conflicts(mut self) -> bool {
         unsafe {
             b_memory_access_conflicts(self.access, RegionLayout::LAYOUT, std::ptr::from_mut(&mut self).cast(),
-                Self::next, Self::held, Self::descendant, Self::regions, Self::region_bytes) != 0
+                Self::next, Self::descendant, Self::regions, Self::region_bytes) != 0
         }
     }
 }
@@ -1771,29 +1648,26 @@ pub(super) struct MemoryAccesses {
     external: Option<Access>,
 }
 #[repr(C)]
-struct IrMemorySourceHost {
-    context: *mut std::ffi::c_void,
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> EffectSourceView,
-    external: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-    origin: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, Access),
-}
+struct IrMemorySourceView { kind: EffectSourceKind, writable: u32, origin: MemoryAliasOrigin }
+
+#[repr(C)]
+struct ClosedMemoryOrigin { origin: MemoryAliasOrigin, access: Access }
+
+#[repr(C)]
+struct BorrowAliasSource { kind: EffectSourceKind, origin: MemoryAliasOrigin, when: *const std::ffi::c_void }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::collect_ir_memory_sources"]
     fn b_collect_ir_memory_sources(known: *mut std::ffi::c_void, external: OptionalMemoryAccess, request: Access,
-        host: IrMemorySourceHost) -> OptionalMemoryAccess;
+        context: *mut std::ffi::c_void,
+        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> IrMemorySourceView,
+        external_check: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+        active: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+        borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector)) -> OptionalMemoryAccess;
     #[link_name = "bootstrap.call_arguments::collect_closed_ir_memory"]
-    fn b_collect_closed_ir_memory(known: *mut std::ffi::c_void, count: usize, external: OptionalMemoryAccess,
-        incoming: OptionalMemoryAccess, context: *const std::ffi::c_void,
-        origin: unsafe extern "C" fn(*const std::ffi::c_void, *mut std::ffi::c_void, usize)) -> OptionalMemoryAccess;
-    #[link_name = "bootstrap.call_arguments::append_ir_memory_origin"]
-    fn b_append_ir_memory_origin(known: *mut std::ffi::c_void, access: Access,
-        origin: MemoryAliasOrigin, host: MemoryAliasOriginHost);
-}
-
-unsafe fn ir_memory_origin(known: *mut std::ffi::c_void, origin: &Origin, access: Access, possible: impl FnOnce() -> bool) {
-    let mut possible = AliasPossible(Some(possible));
-    unsafe { b_append_ir_memory_origin(known, access, MemoryAliasOrigin::of(origin), possible.host()) };
+    fn b_collect_closed_ir_memory(known: *mut std::ffi::c_void, origins: *const ClosedMemoryOrigin, count: usize,
+        external: OptionalMemoryAccess, incoming: OptionalMemoryAccess,
+        borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector)) -> OptionalMemoryAccess;
 }
 
 struct IrMemorySources<'a, I, P> {
@@ -1816,42 +1690,50 @@ where
         }).as_ref()
     }
 
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> EffectSourceView {
+    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> IrMemorySourceView {
         let input = unsafe { &mut *context.cast::<Self>() };
         input.active.take();
         input.current = input.sources.next();
-        EffectSourceView::of(input.current.as_ref().map(|(source, _)| *source))
+        match input.current.as_ref().map(|(source, _)| *source) {
+            None => IrMemorySourceView { kind: EffectSourceKind::End, writable: 0, origin: MemoryAliasOrigin::EMPTY },
+            Some(view::Source::Position(origin)) => IrMemorySourceView {
+                kind: EffectSourceKind::Position, writable: u32::from(origin.writable), origin: MemoryAliasOrigin::of(origin),
+            },
+            Some(view::Source::External) => IrMemorySourceView {
+                kind: EffectSourceKind::External, writable: 0, origin: MemoryAliasOrigin::EMPTY,
+            },
+            _ => IrMemorySourceView { kind: EffectSourceKind::Other, writable: 0, origin: MemoryAliasOrigin::EMPTY },
+        }
     }
 
-    unsafe extern "C" fn external(context: *mut std::ffi::c_void) -> u32 {
+    unsafe extern "C" fn external(context: *const std::ffi::c_void) -> u32 {
         let input = unsafe { &*context.cast::<Self>() };
         let (source, _) = input.current.as_ref().unwrap();
         u32::from(source_has_external_memory(source, || input.active()))
     }
 
-    unsafe extern "C" fn origin(context: *mut std::ffi::c_void, known: *mut std::ffi::c_void, access: Access) {
-        let input = unsafe { &*context.cast::<Self>() };
-        let (view::Source::Position(origin), _) = input.current.as_ref().unwrap() else { unreachable!() };
-        unsafe { ir_memory_origin(known, origin, access, || input.active().is_some()) };
+    unsafe extern "C" fn active_cb(context: *const std::ffi::c_void) -> u32 {
+        unsafe { &*context.cast::<Self>() }.active().is_some().into()
     }
 
     fn collect(mut self, output: &mut MemoryAccesses, request: Access) {
-        let host = IrMemorySourceHost { context: std::ptr::from_mut(&mut self).cast(), next: Self::next,
-            external: Self::external, origin: Self::origin };
-        output.external = unsafe { b_collect_ir_memory_sources(std::ptr::from_mut(&mut output.known).cast(),
-            output.external.into(), request, host) }.option();
+        output.external = unsafe {
+            b_collect_ir_memory_sources(std::ptr::from_mut(&mut output.known).cast(), output.external.into(), request,
+                std::ptr::from_mut(&mut self).cast(), Self::next, Self::external, Self::active_cb,
+                collect_borrow_memory_aliases)
+        }.option();
     }
 }
 
 impl MemoryAccesses {
     pub(super) fn record(&mut self, effect: &MemoryEffect) {
-        unsafe extern "C" fn origin(context: *const std::ffi::c_void, known: *mut std::ffi::c_void, index: usize) {
-            let effect = unsafe { &*context.cast::<MemoryEffect>() };
-            let (origin, _, access, _) = &effect.known[index];
-            unsafe { ir_memory_origin(known, origin, *access, || true) };
-        }
-        self.external = unsafe { b_collect_closed_ir_memory(std::ptr::from_mut(&mut self.known).cast(),
-            effect.known.len(), self.external.into(), effect.external.into(), std::ptr::from_ref(effect).cast(), origin) }.option();
+        let origins: Vec<_> = effect.known.iter()
+            .map(|(origin, _, access, _)| ClosedMemoryOrigin { origin: MemoryAliasOrigin::of(origin), access: *access })
+            .collect();
+        self.external = unsafe {
+            b_collect_closed_ir_memory(std::ptr::from_mut(&mut self.known).cast(), origins.as_ptr(), origins.len(),
+                self.external.into(), effect.external.into(), collect_borrow_memory_aliases)
+        }.option();
     }
 
     pub(super) fn extend_sources<'a>(
@@ -1865,25 +1747,25 @@ impl MemoryAccesses {
     }
 
     fn call_effects(&self, locals: &BTreeMap<usize, Ty>) -> Vec<MemoryAccess> {
-        let mut output = Vec::new();
-        materialize_ir_memory(self, locals, MemoryIrOutput::Call, std::ptr::from_mut(&mut output).cast(), emit_ir_effect);
-        output
+        materialize_ir_memory(self, locals, MemoryIrOutput::Call)
+            .into_iter().map(|row| MemoryAccess { alias: row.alias(), access: row.access }).collect()
     }
 
     fn pointer_aliases(&self, locals: &BTreeMap<usize, Ty>) -> Vec<MemoryAlias> {
-        let mut output = Vec::new();
-        materialize_ir_memory(self, locals, MemoryIrOutput::Pointer, std::ptr::from_mut(&mut output).cast(), emit_ir_alias);
-        output
+        materialize_ir_memory(self, locals, MemoryIrOutput::Pointer)
+            .into_iter().map(|row| row.alias()).collect()
     }
 }
 
 #[repr(u32)]
+#[derive(Clone, Copy)]
 enum MemoryIrRowKind { Local, Data }
 
 #[repr(u32)]
 enum MemoryIrOutput { Call, Pointer }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct MemoryIrRow { kind: MemoryIrRowKind, access: Access, base: usize, length: usize }
 
 impl MemoryIrRow {
@@ -1902,13 +1784,14 @@ enum MemoryAliasRoot { Other, Local, Data, Borrow }
 struct MemoryAliasOrigin { kind: MemoryAliasRoot, base: usize, length: usize, borrow: *const std::ffi::c_void }
 
 impl MemoryAliasOrigin {
+    const EMPTY: Self = Self { kind: MemoryAliasRoot::Other, base: 0, length: 0, borrow: std::ptr::null() };
+
     fn of(origin: &Origin) -> Self {
-        let empty = std::ptr::null();
         match &origin.root {
-            Root::Local { base, len } => Self { kind: MemoryAliasRoot::Local, base: *base, length: *len, borrow: empty },
-            Root::Buffer(binding) => Self { kind: MemoryAliasRoot::Data, base: *binding, length: 0, borrow: empty },
+            Root::Local { base, len } => Self { kind: MemoryAliasRoot::Local, base: *base, length: *len, borrow: std::ptr::null() },
+            Root::Buffer(binding) => Self { kind: MemoryAliasRoot::Data, base: *binding, length: 0, borrow: std::ptr::null() },
             Root::Derived(borrow) | Root::Dataset { borrow, .. } | Root::External(Identity::Storage(borrow)) => Self::borrow(borrow),
-            _ => Self { kind: MemoryAliasRoot::Other, base: 0, length: 0, borrow: empty },
+            _ => Self::EMPTY,
         }
     }
 
@@ -1925,97 +1808,66 @@ pub(super) struct MemoryAliasCollector {
     needed: unsafe extern "C" fn(*const std::ffi::c_void, MemoryIrRow) -> u32,
 }
 
-#[repr(C)]
-struct MemoryAliasOriginHost {
-    context: *mut std::ffi::c_void,
-    possible: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-    borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector),
-}
-
-#[repr(C)]
-struct MemoryAliasBorrowHost {
-    context: *mut std::ffi::c_void,
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> EffectSourceKind,
-    position: unsafe extern "C" fn(*mut std::ffi::c_void, MemoryAliasCollector),
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::collect_memory_origin_aliases"]
-    fn b_collect_memory_origin_aliases(origin: MemoryAliasOrigin, collector: MemoryAliasCollector, host: MemoryAliasOriginHost);
     #[link_name = "bootstrap.call_arguments::collect_memory_borrow_aliases"]
-    fn b_collect_memory_borrow_aliases(collector: MemoryAliasCollector, host: MemoryAliasBorrowHost);
+    fn b_collect_memory_borrow_aliases(collector: MemoryAliasCollector, context: *mut std::ffi::c_void,
+        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> BorrowAliasSource,
+        possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+        borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector));
     #[link_name = "bootstrap.call_arguments::project_memory_aliases"]
-    fn b_project_memory_aliases(origin: MemoryAliasOrigin, host: MemoryAliasOriginHost, context: *const std::ffi::c_void,
-        needed: unsafe extern "C" fn(*const std::ffi::c_void, MemoryIrRow) -> u32, output: *mut std::ffi::c_void,
-        emit: unsafe extern "C" fn(*mut std::ffi::c_void, MemoryIrRow));
+    fn b_project_memory_aliases(origin: MemoryAliasOrigin,
+        borrow: unsafe extern "C" fn(*const std::ffi::c_void, MemoryAliasCollector),
+        context: *const std::ffi::c_void,
+        needed: unsafe extern "C" fn(*const std::ffi::c_void, MemoryIrRow) -> u32,
+        output_records: *mut std::ffi::c_void);
 }
 
-struct AliasPossible<F>(Option<F>);
-
-impl<F: FnOnce() -> bool> AliasPossible<F> {
-    unsafe extern "C" fn possible(context: *mut std::ffi::c_void) -> u32 {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        u32::from(input.0.take().unwrap()())
-    }
-
-    unsafe extern "C" fn borrow(borrow: *const std::ffi::c_void, collector: MemoryAliasCollector) {
-        let borrow = unsafe { &*borrow.cast::<view::Borrow>() };
-        borrow.collect_memory_aliases(collector);
-    }
-
-    fn host(&mut self) -> MemoryAliasOriginHost {
-        MemoryAliasOriginHost { context: std::ptr::from_mut(self).cast(), possible: Self::possible, borrow: Self::borrow }
-    }
+unsafe extern "C" fn collect_borrow_memory_aliases(borrow: *const std::ffi::c_void, collector: MemoryAliasCollector) {
+    unsafe { &*borrow.cast::<view::Borrow>() }.collect_memory_aliases(collector);
 }
 
-fn project_memory_aliases(origin: MemoryAliasOrigin, needed: &dyn Fn(&MemoryAlias) -> bool, possible: impl FnOnce() -> bool) -> Vec<MemoryAlias> {
+unsafe extern "C" fn clause_possible(when: *const std::ffi::c_void) -> u32 {
+    unsafe { &*when.cast::<bounds::Clause>() }.possible().into()
+}
+
+fn project_memory_aliases(origin: MemoryAliasOrigin, needed: &dyn Fn(&MemoryAlias) -> bool) -> Vec<MemoryAlias> {
     unsafe extern "C" fn is_needed(context: *const std::ffi::c_void, alias: MemoryIrRow) -> u32 {
         let needed = unsafe { &*context.cast::<&dyn Fn(&MemoryAlias) -> bool>() };
         u32::from(needed(&alias.alias()))
     }
 
-    let mut possible = AliasPossible(Some(possible));
-    let mut aliases = Vec::new();
+    let mut rows = NativeMemoryRecords::<MemoryIrRow>::default();
     // B borrows each source and predicate only for this synchronous traversal.
-    unsafe { b_project_memory_aliases(origin, possible.host(), std::ptr::from_ref(&needed).cast(), is_needed,
-        std::ptr::from_mut(&mut aliases).cast(), emit_ir_alias) };
-    aliases
+    unsafe {
+        b_project_memory_aliases(origin, collect_borrow_memory_aliases,
+            std::ptr::from_ref(&needed).cast(), is_needed, std::ptr::from_mut(&mut rows).cast());
+    }
+    rows.iter().map(MemoryIrRow::alias).collect()
 }
 
 pub(super) fn memory_borrow_aliases(borrow: &view::Borrow, needed: &dyn Fn(&MemoryAlias) -> bool) -> Vec<MemoryAlias> {
-    project_memory_aliases(MemoryAliasOrigin::borrow(borrow), needed, || true)
+    project_memory_aliases(MemoryAliasOrigin::borrow(borrow), needed)
 }
 
-struct BorrowMemoryAliases<'a, I> { sources: I, selected: Option<(&'a Origin, &'a bounds::Clause)> }
-
-impl<'a, I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>> BorrowMemoryAliases<'a, I> {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> EffectSourceKind {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        match input.sources.next() {
-            Some((view::Source::Position(origin), when)) => {
-                input.selected = Some((origin, when));
-                EffectSourceKind::Position
-            }
-            Some(_) => EffectSourceKind::Other,
-            None => EffectSourceKind::End,
+pub(super) fn collect_borrow_aliases<'a, I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>>(
+    mut sources: I, collector: MemoryAliasCollector,
+) {
+    unsafe extern "C" fn next<'a, I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>>(
+        context: *mut std::ffi::c_void,
+    ) -> BorrowAliasSource {
+        match unsafe { &mut *context.cast::<I>() }.next() {
+            Some((view::Source::Position(origin), when)) => BorrowAliasSource {
+                kind: EffectSourceKind::Position, origin: MemoryAliasOrigin::of(origin),
+                when: std::ptr::from_ref(when).cast(),
+            },
+            Some(_) => BorrowAliasSource { kind: EffectSourceKind::Other, origin: MemoryAliasOrigin::EMPTY, when: std::ptr::null() },
+            None => BorrowAliasSource { kind: EffectSourceKind::End, origin: MemoryAliasOrigin::EMPTY, when: std::ptr::null() },
         }
     }
-
-    unsafe extern "C" fn position(context: *mut std::ffi::c_void, collector: MemoryAliasCollector) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let (origin, when) = input.selected.take().unwrap();
-        let mut possible = AliasPossible(Some(|| when.possible()));
-        unsafe { b_collect_memory_origin_aliases(MemoryAliasOrigin::of(origin), collector, possible.host()) };
+    unsafe {
+        b_collect_memory_borrow_aliases(collector, std::ptr::from_mut(&mut sources).cast(),
+            next::<I>, clause_possible, collect_borrow_memory_aliases);
     }
-
-    fn collect(&mut self, collector: MemoryAliasCollector) {
-        let host = MemoryAliasBorrowHost { context: std::ptr::from_mut(self).cast(), next: Self::next, position: Self::position };
-        unsafe { b_collect_memory_borrow_aliases(collector, host) };
-    }
-}
-
-pub(super) fn collect_borrow_aliases<'a>(sources: impl Iterator<Item = (&'a view::Source, &'a bounds::Clause)>, collector: MemoryAliasCollector) {
-    BorrowMemoryAliases { sources, selected: None }.collect(collector);
 }
 
 #[repr(C)]
@@ -2026,25 +1878,15 @@ struct MemoryIrRows { known: *const MemoryIrRow, known_count: usize, locals_data
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::materialize_ir_memory"]
-    fn b_materialize_ir_memory(rows: MemoryIrRows, format: MemoryIrOutput, output: *mut std::ffi::c_void,
-        emit: unsafe extern "C" fn(*mut std::ffi::c_void, MemoryIrRow));
+    fn b_materialize_ir_memory(rows: MemoryIrRows, format: MemoryIrOutput, out_rows: *mut MemoryIrRow) -> usize;
 }
 
-unsafe extern "C" fn emit_ir_effect(output: *mut std::ffi::c_void, row: MemoryIrRow) {
-    unsafe { &mut *output.cast::<Vec<MemoryAccess>>() }.push(MemoryAccess { alias: row.alias(), access: row.access });
-}
-
-unsafe extern "C" fn emit_ir_alias(output: *mut std::ffi::c_void, row: MemoryIrRow) {
-    unsafe { &mut *output.cast::<Vec<MemoryAlias>>() }.push(row.alias());
-}
-
-fn materialize_ir_memory(
-    source: &MemoryAccesses, locals: &BTreeMap<usize, Ty>, format: MemoryIrOutput,
-    output: *mut std::ffi::c_void, emit: unsafe extern "C" fn(*mut std::ffi::c_void, MemoryIrRow),
-) {
+fn materialize_ir_memory(source: &MemoryAccesses, locals: &BTreeMap<usize, Ty>, format: MemoryIrOutput) -> Vec<MemoryIrRow> {
     let flat_locals: Vec<MemoryIrLocal> = if source.external.is_some() {
         locals.iter().map(|(&end, ty)| MemoryIrLocal { end, length: ty.components.len() }).collect()
     } else { Vec::new() };
+    let cap = source.known.len() + flat_locals.len();
+    let mut out = vec![MemoryIrRow { kind: MemoryIrRowKind::Local, access: Access::Value, base: 0, length: 0 }; cap];
     let rows = MemoryIrRows {
         known: source.known.as_ptr(),
         known_count: source.known.len(),
@@ -2053,7 +1895,9 @@ fn materialize_ir_memory(
         external: source.external.unwrap_or(Access::Value),
         external_present: u32::from(source.external.is_some()),
     };
-    unsafe { b_materialize_ir_memory(rows, format, output, emit) }
+    let written = unsafe { b_materialize_ir_memory(rows, format, out.as_mut_ptr()) };
+    out.truncate(written);
+    out
 }
 
 #[repr(u32)]
@@ -2455,47 +2299,46 @@ pub(super) fn initialized_by_effects(
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::borrowed_address_positions"]
-    fn b_borrowed_address_positions(fields: usize, context: *mut std::ffi::c_void,
+    fn b_borrowed_address_positions(fields: usize, sources: *mut std::ffi::c_void,
         next: unsafe extern "C" fn(*mut std::ffi::c_void) -> AddressSourceEntry,
-        field: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> u32) -> u32;
+        context: *mut std::ffi::c_void,
+        field: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, usize, u32) -> u32) -> u32;
 }
 
-struct BorrowedPositions<'a, I> {
+struct BorrowedPositions<'a> {
     words: &'a [u32],
-    sources: PositionSources<'a, I>,
     known: Vec<Option<Position>>,
 }
 
-impl<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>> BorrowedPositions<'a, I> {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> AddressSourceEntry {
-        unsafe { &mut *context.cast::<Self>() }.sources.next()
-    }
-
-    unsafe extern "C" fn field(context: *mut std::ffi::c_void, field: usize, first: u32) -> u32 {
+impl BorrowedPositions<'_> {
+    unsafe extern "C" fn field(
+        context: *mut std::ffi::c_void, parent: *const std::ffi::c_void, field: usize, first: u32,
+    ) -> u32 {
         let input = unsafe { &mut *context.cast::<Self>() };
+        let parent = unsafe { &*parent.cast::<Origin>() };
         if first != 0 {
-            input.known[field] = input.sources.parent.unwrap().position_at(input.words[field]);
+            input.known[field] = parent.position_at(input.words[field]);
             return input.known[field].is_some().into();
         }
         let Some(known) = input.known[field].as_ref() else { return 1; };
-        if input.sources.parent.unwrap().position_at(input.words[field]).as_ref() != Some(known) {
+        if parent.position_at(input.words[field]).as_ref() != Some(known) {
             input.known[field] = None;
             return 0;
         }
         1
     }
 
-    fn collect(mut self) -> (Vec<Option<Position>>, u32) {
+    fn collect<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>>(mut self, mut sources: I) -> (Vec<Option<Position>>, u32) {
         let retain = unsafe {
-            b_borrowed_address_positions(self.words.len(), std::ptr::from_mut(&mut self).cast(), Self::next, Self::field)
+            b_borrowed_address_positions(self.words.len(), std::ptr::from_mut(&mut sources).cast(),
+                next_position_source::<I>, std::ptr::from_mut(&mut self).cast(), Self::field)
         };
         (self.known, retain)
     }
 }
 
 pub(super) fn borrowed_positions(borrow: &view::Borrow, layout: &Layout, words: &[u32]) -> Vec<Position> {
-    let sources = PositionSources { entries: borrow.sources.entries(), parent: None };
-    let (known, retain) = BorrowedPositions { words, sources, known: vec![None; words.len()] }.collect();
+    let (known, retain) = BorrowedPositions { words, known: vec![None; words.len()] }.collect(borrow.sources.entries());
     known.into_iter().zip(words).map(|(known, &word)| {
         if retain != 0 { known } else { None }.unwrap_or_else(||
             Position::Borrowed(Arc::new(borrow.clone()), layout.clone(), word))
@@ -2618,7 +2461,7 @@ struct AddressElementStep {
 struct AddressElementHost {
     context: *mut std::ffi::c_void,
     next: unsafe extern "C" fn(*mut std::ffi::c_void) -> AddressElementOrigin,
-    possible: unsafe extern "C" fn(&bounds::Clause) -> u32,
+    possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
 }
 
 unsafe extern "C" {
@@ -2655,11 +2498,7 @@ where
         }
     }
 
-    unsafe extern "C" fn possible(when: &bounds::Clause) -> u32 {
-        when.possible().into()
-    }
-
-    let host = AddressElementHost { context: std::ptr::from_mut(sources).cast(), next: next::<I>, possible };
+    let host = AddressElementHost { context: std::ptr::from_mut(sources).cast(), next: next::<I>, possible: clause_possible };
     let step = unsafe { advance_address_element(host) };
     if let AddressElementKind::End = step.origin.kind { return None; }
 
@@ -3154,7 +2993,7 @@ unsafe extern "C"{
  #[link_name="bootstrap.call_arguments::take_address_step"]fn take_address_step(cursor:AddressPhase,facts:TakeAddressFacts)->TakeAddressStep;
  #[link_name="bootstrap.call_arguments::address_tail"]fn address_tail(parts:PartSlice,size:u32,first:u32,out_indices:*mut usize,out_offsets:*mut u32)->AddressTailResult;
  #[link_name="bootstrap.call_arguments::external_position_step"]fn external_position_step(cursor:AddressPhase,facts:ExternalPositionFacts)->ExternalPositionStep;
- #[link_name="bootstrap.call_arguments::data_external_sources"]fn b_data_external_sources(pending:u32,context:*mut std::ffi::c_void,next:unsafe extern "C" fn(*mut std::ffi::c_void)->u32)->u32;
+ #[link_name="bootstrap.call_arguments::data_external_sources"]fn b_data_external_sources(pending:u32,kinds:*const u8,count:usize)->u32;
 }
 fn project_address_tail(source:&mut Origin,first:u32,align:u32){
  let n=source.layout.parts.len();
@@ -3166,8 +3005,10 @@ fn project_address_tail(source:&mut Origin,first:u32,align:u32){
  let initialized:Vec<_>=indices.iter().map(|&i|source.initialized[i]).collect();
  source.layout=Layout{size:res.size,align,parts:parts.into()};source.positions=positions.into();source.initialized=initialized.into();source.words=offsets.into();source.base=source.layout.clone();
 }
-unsafe extern "C" fn data_source_next<'a,I:Iterator<Item=&'a view::Source>>(context:*mut std::ffi::c_void)->u32{match unsafe{&mut *context.cast::<I>()}.next(){None=>0,Some(view::Source::External)=>1,Some(_)=>2}}
-fn data_sources_external<'a,I:Iterator<Item=&'a view::Source>>(pending:bool,mut sources:I)->bool{unsafe{b_data_external_sources(u32::from(pending),std::ptr::from_mut(&mut sources).cast(),data_source_next::<I>)!=0}}
+fn data_sources_external<'a,I:Iterator<Item=&'a view::Source>>(pending:bool,sources:I)->bool{
+ let kinds:Vec<u8>=sources.map(|s|if matches!(s,view::Source::External){1}else{2}).collect();
+ unsafe{b_data_external_sources(u32::from(pending),kinds.as_ptr(),kinds.len())!=0}
+}
 
 impl PublicAddressStorage for view::Borrow {
     fn public_address_storage(&self) -> Self {

@@ -2,12 +2,8 @@ module bootstrap.call_arguments_reach;
 import bootstrap.ordered_tree;
 import bootstrap.clause_storage;
 import bootstrap.proof_origins;
+import blink.windows.native_rows;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 enum BorrowReachWorkKind:u32 { Group=0; Children=1; LeavePath=2; };
 struct BorrowReachWork {
     BorrowReachWorkKind kind;
@@ -19,29 +15,19 @@ struct BorrowReachWork {
     usize limit;
     u32 sources;
 };
-struct BorrowReachBuffer { address records; usize count; usize capacity; };
 struct BorrowReachPath { address when; address value; };
 struct BorrowReachWalk {
-    BorrowReachBuffer work;
-    BorrowReachBuffer paths;
+    Rows work;
+    Rows paths;
     address root;
     u32 root_ready;
     usize resolved;
 };
-address borrow_reach_slot(BorrowReachBuffer buffer,usize index,usize stride) on cpu {
-    return unsafe_address(address_bits(buffer.records)+index*stride);
+address borrow_reach_slot(Rows buffer,usize index,usize stride) on cpu {
+    return unsafe_address(address_bits(buffer.data)+index*stride);
 }
-address append_borrow_reach_slot(inout BorrowReachBuffer buffer,usize stride) on cpu requires nonzero(stride) {
-    if(buffer.count==buffer.capacity){
-        if(buffer.capacity>9223372036854775807u64/stride/2u64){abort();}
-        usize capacity=buffer.capacity==0u64?8u64:buffer.capacity*2u64;
-        let heap=GetProcessHeap();
-        address records=buffer.records==address()?HeapAlloc(heap,0,capacity*stride):
-            HeapReAlloc(heap,0,buffer.records,capacity*stride);
-        if(records==address()){abort();}
-        buffer.records=records;
-        buffer.capacity=capacity;
-    }
+address append_borrow_reach_slot(inout Rows buffer,usize stride) on cpu requires nonzero(stride) {
+    if(!reserve_one(buffer,stride)){abort_memory();}
     let slot=borrow_reach_slot(buffer,buffer.count,stride);
     buffer.count+=1u64;
     return slot;
@@ -222,9 +208,8 @@ bool active_borrow_reach_group(BorrowEdgeGroup group,cfn<u32,address> possible) 
 }
 void release_borrow_reach_walk(inout BorrowReachWalk walk) on cpu {
     while(walk.paths.count!=0u64){pop_borrow_reach_path(walk);}
-    let heap=GetProcessHeap();
-    if(walk.paths.records!=address()){HeapFree(heap,0,walk.paths.records);}
-    if(walk.work.records!=address()){HeapFree(heap,0,walk.work.records);}
+    free_bytes(walk.paths.data);
+    free_bytes(walk.work.data);
 }
 u32 impl_query_borrow_reachability(BorrowOutputShape shape,BorrowInquiry inquiry,BorrowReachHost host) on cpu
     requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
@@ -235,8 +220,7 @@ u32 impl_query_borrow_reachability(BorrowOutputShape shape,BorrowInquiry inquiry
             active_borrow_reach_group(shape.calls,host.possible)||
             active_borrow_reach_group(shape.reads,host.possible)?1:0;
     }
-    let empty=BorrowReachBuffer(address(),0u64,0u64);
-    BorrowReachWalk walk=BorrowReachWalk(empty,empty,address(),0,0u64);
+    BorrowReachWalk walk=BorrowReachWalk(empty_rows(),empty_rows(),address(),0,0u64);
     let found=queue_borrow_reach_groups(walk,shape,inquiry)||run_borrow_reach_walk(walk,host);
     release_borrow_reach_walk(walk);
     return found?1:0;
@@ -244,8 +228,7 @@ u32 impl_query_borrow_reachability(BorrowOutputShape shape,BorrowInquiry inquiry
 u32 impl_query_borrow_source(address source,BorrowInquiry inquiry,BorrowReachHost host) on cpu
     requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) {
-    let empty=BorrowReachBuffer(address(),0u64,0u64);
-    BorrowReachWalk walk=BorrowReachWalk(empty,empty,address(),0,0u64);
+    BorrowReachWalk walk=BorrowReachWalk(empty_rows(),empty_rows(),address(),0,0u64);
     let found=inspect_borrow_reach_source(walk,source,inquiry,host)||run_borrow_reach_walk(walk,host);
     release_borrow_reach_walk(walk);
     return found?1:0;
