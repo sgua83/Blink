@@ -158,7 +158,7 @@ result<void,PluginError> emit_runtime_libraries(read OpenPlugin package,RuntimeL
 
 extern "C" PluginInputIssue visit_runtime_libraries(UnitSpan root,address context,
     cfn<void,address,ReportPart> library) on cpu requires nonzero(library) {
-    let manifest=join_ascii(root,"Plugins\\runtime\\BRuntime\\plugin.blplugin");
+    let manifest=join_ascii(root,"Plugins\\runtime\\BRuntime\\BRuntime.blplugin");
     if (manifest.status!=0) { return PluginInputIssue(1,manifest.status); }
     match (open_plugin_file(manifest)) {
         Err(error) { return describe_plugin_error(error); }

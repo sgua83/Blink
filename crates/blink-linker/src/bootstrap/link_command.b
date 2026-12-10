@@ -186,7 +186,7 @@ void link_error(LinkArgumentError error) on cpu {
         command_message("--stack-budget只用于--stack-report命令");
     }
     else if (error == LinkArgumentError::ImageUsage) {
-        command_message("用法：blink --image <entry.blbi> [<module.obj|archive.lib|plugin.blplugin>...] -o <deployment.blri>");
+        command_message("用法：blink --image <entry.blbi> [<module.obj|archive.lib|package.blplugin>...] -o <deployment.blri>");
     }
     else if (error == LinkArgumentError::Allocation) {
         command_message("Cannot allocate linker inputs");
@@ -464,7 +464,7 @@ extern "C" u32 run_link_command(LinkCommandHost host) on cpu
     if (line.error!=LinkArgumentError::None) {
         link_error(line.error);
     } else if (line.command==LinkCommand::Help) {
-        let message="Blink linker\nblink --version\nblink <input.obj|library.lib>... -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|plugin.blplugin>...] -o <deployment.blri>\nblink --archive <module.obj|library.lib>... -o <library.lib>\nblink --host-archive <module.obj|library.lib>... -o <host.lib>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n";
+        let message="Blink linker\nblink --version\nblink <input.obj|library.lib>... -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|package.blplugin>...] -o <deployment.blri>\nblink --archive <module.obj|library.lib>... -o <library.lib>\nblink --host-archive <module.obj|library.lib>... -o <host.lib>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n";
         status=write_message(message,host);
     } else if (line.command==LinkCommand::Version) {
         ArtifactBuffer text=ArtifactBuffer(address(),0u64,0u64,false);

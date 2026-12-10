@@ -79,7 +79,7 @@ target/release/blink.exe --archive target/sequence.obj -o target/sequence.lib
 用 `blink.sequence` 拼接记录时导入 BSequence，用 `blink.windows.file::write_bytes` 交给已有输出句柄时导入 BFileIO。BText 包持有 `SDK/blink/text.b` 和 `SDK/blink/text.h`。普通应用通过包清单取得已编译接口，链接时使用清单指定的归档。
 
 ```powershell
-$package = '<Blink SDK>/Plugins/std/BText/plugin.blplugin'
+$package = '<Blink SDK>/Plugins/std/BText/BText.blplugin'
 bc -c main.b --import $package -o main.obj
 blink main.obj $package -o main.exe
 ```
@@ -132,7 +132,7 @@ result<dataset<u8>,TextError> roundtrip(read dataset<u8> text) on cpu {
 同名头文件声明上述函数。wide 在调用期间只读借用，返回后沿原退出释放。安装包中的 BUnicode 归档交付字符与文本转换及共享标量操作；BSequence 归档交付已编译的序列实例。应用以 BUnicode 清单取得公开合同和依赖，链接时消费声明的模块归档。
 
 ```powershell
-$package = '<Blink SDK>/Plugins/std/BUnicode/plugin.blplugin'
+$package = '<Blink SDK>/Plugins/std/BUnicode/BUnicode.blplugin'
 bc -c main.b --import $package -o main.obj
 blink main.obj $package -o main.exe
 ```
@@ -145,7 +145,7 @@ UTF-8公开标量输入检查和整段转换共用`blink.unicode_scalar`的纯�
 
 ## blink.windows.system
 
-安装包通过 `Plugins/std/BSystem/plugin.blplugin` 提供本模块。句柄等待和关闭、原生同步、处理器信息及系统内存由同一标准包交付。
+安装包通过 `Plugins/std/BSystem/BSystem.blplugin` 提供本模块。句柄等待和关闭、原生同步、处理器信息及系统内存由同一标准包交付。
 
 `blink.windows.system`提供Windows x64系统信息、共用句柄及独占同步接口。普通记录`SystemInfo`和`extern "C" void GetNativeSystemInfo(write SystemInfo info) on cpu`直接交接原Kernel32输出，没有B转发实现或常驻服务。记录未初始化时可作为这个完整write输出；同步返回后记录仍由原B调用者持有。
 
@@ -200,7 +200,7 @@ println(info.number_of_processors);
 
 ## blink.windows.thread
 
-安装包通过 `Plugins/std/BSystem/plugin.blplugin` 提供本模块。线程 ABI 及其 Windows 组信息从同一标准包取得。
+安装包通过 `Plugins/std/BSystem/BSystem.blplugin` 提供本模块。线程 ABI 及其 Windows 组信息从同一标准包取得。
 
 本模块只有`.h`，各入口直接调用Windows x64 Kernel32，不通过Rust转发或任务服务；与共用等待／关闭一起使用时显式导入`blink.windows.thread`和`blink.windows.system`。
 
@@ -249,7 +249,7 @@ Windows x64数据访问断点直接使用原DR0至DR3、DR6和DR7：四个槽分
 
 原`blink.windows.debug`事件交接`EXCEPTION_SINGLE_STEP`（0x80000004）。在事件仍待继续时，按实际进程／线程、异常原因、DR6及所选地址读取真实Context和存储；单步异常码本身不证明命中本断点，数据断点现场保留原陷阱PC，不推造访问前指令或源码变量位置。目标代码、地址存储和调试槽归原所有者；在实际最后使用或目标存储失效前清除／恢复原选定状态，再沿同一事件调用ContinueDebugEvent。设置成功、真实命中、清除与目标继续分别取得实际结果，库不加循环、隐藏暂停／重放、软件补丁、缓存或自动调试服务。[原事件停止范围](https://learn.microsoft.com/en-us/windows/win32/debug/writing-the-debugger-s-main-loop)
 
-事件、现场与展开声明随 `BNativeDebug` 插件交付。使用方通过 `bc --import <SDK>/Plugins/native/BNativeDebug/plugin.blplugin` 读取已编译合同，并将同一插件描述交给 `blink` 装配已编译归档。
+事件、现场与展开声明随 `BNativeDebug` 插件交付。使用方通过 `bc --import <SDK>/Plugins/native/BNativeDebug/BNativeDebug.blplugin` 读取已编译合同，并将同一插件描述交给 `blink` 装配已编译归档。
 
 ## blink.windows.unwind
 
@@ -272,7 +272,7 @@ i32 status=StackWalk64(IMAGE_FILE_MACHINE_AMD64,process,thread,frame,context,
 
 ## blink.windows.time
 
-Windows x64 的基础计时由 `Plugins/std/BTime` 交付。包内 `SDK/blink/windows/time.h` 声明高精度区间计时、`FileTime` 及线程和进程计时，`Binaries/windows-x64/BTime.lib` 提供普通 B 实现。应用导入 `blink.windows.time`，编译和链接分别传入 `BTime/plugin.blplugin`。高精度计数器和线程／进程计时沿原 Kernel32 ABI 交接。
+Windows x64 的基础计时由 `Plugins/std/BTime` 交付。包内 `SDK/blink/windows/time.h` 声明高精度区间计时、`FileTime` 及线程和进程计时，`Binaries/windows-x64/BTime.lib` 提供普通 B 实现。应用导入 `blink.windows.time`，编译和链接分别传入 `BTime/BTime.blplugin`。高精度计数器和线程／进程计时沿原 Kernel32 ABI 交接。
 
 | 函数 | 输出与单位 | 返回及初始化 |
 |---|---|---|
@@ -305,7 +305,7 @@ if (!println(seconds)) { return 2; }
 
 ## blink.windows.error
 
-安装包通过 `Plugins/std/BSystem/plugin.blplugin` 提供本模块。线程错误码接口与实际系统调用共用 Windows ABI。
+安装包通过 `Plugins/std/BSystem/BSystem.blplugin` 提供本模块。线程错误码接口与实际系统调用共用 Windows ABI。
 
 Windows x64的`blink.windows.error`只有`error.h`，通过`-I library`装入，直接按原生C ABI调用Kernel32：
 
@@ -348,7 +348,7 @@ pattern为同步调用期间有效的NUL结尾UTF-16地址，保留Windows通配
 
 ## blink.windows.process
 
-安装包由 `Plugins/std/BProcess` 交付命令行、进程环境及基础和扩展进程接口。应用按需导入这三个公开模块，编译和链接分别传入同一 `BProcess/plugin.blplugin`。参数解析内部模块随 `BProcess.lib` 构建，UTF-8 标量编码沿已声明的 BUnicode 依赖取得。
+安装包由 `Plugins/std/BProcess` 交付命令行、进程环境及基础和扩展进程接口。应用按需导入这三个公开模块，编译和链接分别传入同一 `BProcess/BProcess.blplugin`。参数解析内部模块随 `BProcess.lib` 构建，UTF-8 标量编码沿已声明的 BUnicode 依赖取得。
 
 `command_line() on cpu`返回`dataset<u16>`，内容是本次Windows进程的原始命令行，不含末尾NUL。以`import blink.windows.process;`和`-I library`使用；返回值是调用者独立拥有的CPU序列，按UTF-16代码单元计数。引号、空格、制表、反斜线、BOM、补充平面字符的代理对和孤立代理单元原样保留，不按参数拆分、去引号、规范化或替换编码。需要严格UTF-8时由调用者显式使用`blink.unicode::to_utf8`并处理其真实解码结果；命令行代码单元不被自动认定为合法Unicode标量序列。
 
@@ -368,8 +368,8 @@ u32 main() on cpu {
 使用已安装的 SDK 时，先由 bc 生成目标，再由 blink 装配：
 
 ```powershell
-bc -c main.b --import "$blink/Plugins/std/BProcess/plugin.blplugin" -o target/main.obj
-blink target/main.obj "$blink/Plugins/std/BProcess/plugin.blplugin" -o target/main.exe
+bc -c main.b --import "$blink/Plugins/std/BProcess/BProcess.blplugin" -o target/main.obj
+blink target/main.obj "$blink/Plugins/std/BProcess/BProcess.blplugin" -o target/main.exe
 ```
 
 调用方以`--import`读取归档中的实际模块接口，提供者.h／.b可以不在交付机器上；原资源C ABI、Frame及对象／归档选择保持。程序名采用OS实际提供的形式，可能与启动器传入名称不同；启动器传空命令行也不保证进程收到空串。平台合同见[GetCommandLineW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew)及[CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw)。Windows参数序列接口见下文；本模块的原生子进程接口见下节。
@@ -568,10 +568,10 @@ target/release/blink.exe target/main.obj target/environment.lib -o target/main.e
 
 error为0表示本次结构读取成功；1为当前机器／可选头不匹配，2为字节范围截断，4为COFF名称偏移错误，5为字符串表名称缺少结尾，6为溢出重定位计数错误，7为辅助记录越过符号表。调用者按实际结果使用后续字段。原未初始化节在没有物理载荷时保持bytes.length=0，并以zero_fill交接其声明长度，不伪造已存在的零字节。实际字符串转换和最终拥有容器仍归真实消费者，原错误及尚未覆盖的格式扩展如实保留。
 
-由 [BCoff](../Plugins/native/BCoff/plugin.blplugin) 交付原模块的 B 头和 Windows x64 归档。B 程序使用 `import blink.windows.coff;`。从安装包编译时，包清单交接公开 B 接口，链接时从同一清单取得已装配的归档。
+由 [BCoff](../Plugins/native/BCoff/BCoff.blplugin) 交付原模块的 B 头和 Windows x64 归档。B 程序使用 `import blink.windows.coff;`。从安装包编译时，包清单交接公开 B 接口，链接时从同一清单取得已装配的归档。
 
 ```powershell
-$package = "$blink/Plugins/native/BCoff/plugin.blplugin"
+$package = "$blink/Plugins/native/BCoff/BCoff.blplugin"
 bc -c read_coff.b --import $package -o read_coff.obj
 blink read_coff.obj $package -o read_coff.exe
 ```
@@ -647,7 +647,7 @@ rename的准备长度错误为LengthOverflow，NUL名称框架错误为Nul(u32)�
 BFileIO 包交付文件流。编译器和安装器的底层 Win32 文件接口由 BFileSystem 的 `blink.windows.file_native` 声明，文件内容和文本处理由 `blink.windows.file` 提供，源码与公开头位于包内 `SDK/blink/windows/`。BFileIO 通过声明依赖使用 BFileSystem、BUnicode 的文本转换及 BSequence 的序列实例。应用以 BFileIO 清单编译和链接。
 
 ```powershell
-$package = '<Blink SDK>/Plugins/std/BFileIO/plugin.blplugin'
+$package = '<Blink SDK>/Plugins/std/BFileIO/BFileIO.blplugin'
 bc -c main.b --import $package -o main.obj
 blink main.obj $package -o main.exe
 ```
@@ -660,7 +660,7 @@ blink main.obj $package -o main.exe
 
 `ExistsError::Query(u32)`保留打开失败后立即取得的原GetLastError。关闭失败交回`ExistsError::Close(ExistsCloseError)`，其中handle字段为正式不透明handle、本次原句柄身份保持，code是原OS错误；结果不宣称该句柄已释放，不自动再次关闭或重新查询。正常结果不把任何句柄或路径借用留给调用者。路径公开接口只使用路径参数及错误类型。路径核心从 `blink.windows.file_native` 导入 `CreateFileW`，从 `blink.windows.system` 导入 `CloseHandle`。
 
-模块以 `import blink.windows.path;` 使用。安装包由 `Plugins/std/BFileSystem` 交付公开路径头、路径操作和目录能力；编译和链接分别传入同一 `plugin.blplugin`。源码消费使用 `-I library`。绝对路径的实际代码依赖见下节。模块装入由原File单次打开决定实际存在与错误，不为读取先调用try_exists；独立存在性查询仍供确需它的消费者使用。规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台调用见[CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)，当前真实消费者语义见[Path::try_exists](https://doc.rust-lang.org/std/path/struct.Path.html#method.try_exists)。
+模块以 `import blink.windows.path;` 使用。安装包由 `Plugins/std/BFileSystem` 交付公开路径头、路径操作和目录能力；编译和链接分别传入同一 `BFileSystem/BFileSystem.blplugin`。源码消费使用 `-I library`。绝对路径的实际代码依赖见下节。模块装入由原File单次打开决定实际存在与错误，不为读取先调用try_exists；独立存在性查询仍供确需它的消费者使用。规范路径接口见下节，扩展名词法替换见后节，路径组合接口见后节。平台调用见[CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)，当前真实消费者语义见[Path::try_exists](https://doc.rust-lang.org/std/path/struct.Path.html#method.try_exists)。
 
 ### 取得绝对路径
 

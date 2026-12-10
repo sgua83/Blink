@@ -36,7 +36,7 @@ result<OpenPlugin,PluginError> open_linker() on cpu {
         release_native_path(executable);
         return Err(PluginError::InstallRoot());
     }
-    let manifest=join_ascii(root,"Plugins\\BLinker\\plugin.blplugin");
+    let manifest=join_ascii(root,"Plugins\\BLinker\\BLinker.blplugin");
     release_native_path(executable);
     if (manifest.status!=0) { return Err(PluginError::Native(manifest.status)); }
     return open_plugin_file(manifest);
@@ -73,7 +73,7 @@ void native_message(handle output,u32 status) on cpu {
 }
 
 void show_source_error(handle output,HostReadError error) on cpu {
-    message(output,"BLinker plugin.blplugin: ");
+    message(output,"BLinker BLinker.blplugin: ");
     if (error.native_code!=0) { native_message(output,error.native_code); }
     else { message(output,"cannot read manifest bytes\n"); }
 }

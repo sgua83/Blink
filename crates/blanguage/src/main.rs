@@ -217,7 +217,7 @@ impl CompileCommandLine {
 fn attach_compiler_devices(compiler: blanguage::Compiler) -> std::io::Result<blanguage::Compiler> {
     let root = std::env::current_exe()?.parent().and_then(Path::parent)
         .ok_or_else(|| std::io::Error::other("Blink 工具缺少安装根"))?.to_path_buf();
-    unsafe { blcompute::compiler_devices::attach_default(compiler, &root.join("Plugins/compiler/BConditionEval/plugin.blplugin")) }
+    unsafe { blcompute::compiler_devices::attach_default(compiler, &root.join("Plugins/compiler/BConditionEval/BConditionEval.blplugin")) }
 }
 
 fn main() -> ExitCode {

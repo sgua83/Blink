@@ -578,7 +578,7 @@ mod windows_output {
         }
 
         let root = UnitSpan::of(sdk.root());
-        let path = unsafe { root.to_path() }.join("Plugins/runtime/BRuntime/plugin.blplugin");
+        let path = unsafe { root.to_path() }.join("Plugins/runtime/BRuntime/BRuntime.blplugin");
         let mut names = Vec::new();
         unsafe { visit_runtime_libraries(root, ptr::from_mut(&mut names).cast(), library) }.into_result(&path)?;
         Ok(names)

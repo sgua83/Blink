@@ -13,7 +13,9 @@ const u32 IO_REPARSE_TAG_MOUNT_POINT=0xa0000003;
 const u32 ERROR_NO_MORE_FILES=18;
 
 result<bool,PluginError> has_description(UnitSpan directory) on cpu {
-    let manifest=join_ascii(directory,"plugin.blplugin");
+    let name=leaf_span(directory);
+    if (name.length==0u64) { return Ok(false); }
+    let manifest=manifest_path(directory,name);
     if (manifest.status!=0) { return Err(PluginError::Native(manifest.status)); }
     let found=native_path_exists(manifest.name);
     release_native_path(manifest);
@@ -26,7 +28,7 @@ result<bool,PluginError> has_description(UnitSpan directory) on cpu {
 result<void,PluginError> consider_provider(UnitSpan group,UnitSpan name,inout NativePath found) on cpu {
     let directory=join_owned_path(group,name);
     if (directory.status!=0) { return Err(PluginError::Native(directory.status)); }
-    let candidate=join_ascii(native_span(directory),"plugin.blplugin");
+    let candidate=manifest_path(native_span(directory),name);
     release_native_path(directory);
     if (candidate.status!=0) { return Err(PluginError::Native(candidate.status)); }
     match (native_path_exists(candidate.name)) {

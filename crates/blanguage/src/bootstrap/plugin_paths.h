@@ -32,4 +32,5 @@ UnitSpan native_span(NativePath path) on cpu;
 UnitSpan parent_span(UnitSpan path) on cpu;
 UnitSpan leaf_span(UnitSpan path) on cpu;
 void close_plugin(OpenPlugin package) on cpu;
+NativePath manifest_path(UnitSpan directory,UnitSpan name) on cpu;
 NativePath join_ascii<const N:u32>(UnitSpan base,read array<u8,N> part) on cpu;
