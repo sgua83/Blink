@@ -12,27 +12,17 @@ struct ModelLayout {
     usize data_root; usize data_length; usize data_place; usize data_initialization;
     usize data_residency; usize data_prefixes; usize data_count; usize data_elements;
     usize value_type; usize value_registers;
+    usize count_bytes; usize component_stride; usize component_scalar; usize component_word;
 };
-
-struct ModelPayloads {
-    cfn<usize,address> count;
-    cfn<address,address,usize> child;
-    cfn<void,address,usize> clear;
-};
-
-struct ModelComponent { u32 word; u32 size; };
 
 struct RebindHost {
     ModelLayout layout;
-    ModelPayloads payloads;
     FieldHost fields;
-    cfn<usize,address> component_count;
-    cfn<ModelComponent,address,usize> component;
-    cfn<usize,address,usize> register;
+    cfn<address,address,address> payloads;
+    cfn<address,address,address> components;
+    cfn<address,address> registers;
     cfn<void,address,address> take_registers;
-    cfn<void,address> clear_registers;
-    cfn<void,address,usize> push_register;
-    cfn<void,address,usize> set_register;
+    cfn<void,address,address,usize> set_registers;
     cfn<void,address> clear_place;
     cfn<void,address> clear_initialization;
     cfn<void,address,usize> move_root;
@@ -40,37 +30,35 @@ struct RebindHost {
     cfn<void,address,address> capture_length;
 };
 
-extern "C" void rebind_model(address value,address registers,ModelRebind mode,RebindHost host) on cpu
-    requires nonzero(host.payloads.count) requires nonzero(host.payloads.child)
+extern "C" void rebind_model(address value, address registers, ModelRebind mode, RebindHost host) on cpu
+    requires nonzero(host.payloads)
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child) requires nonzero(host.fields.part)
-    requires nonzero(host.component_count) requires nonzero(host.component) requires nonzero(host.register)
-    requires nonzero(host.take_registers) requires nonzero(host.clear_registers) requires nonzero(host.push_register)
-    requires nonzero(host.set_register) requires nonzero(host.clear_place) requires nonzero(host.clear_initialization)
+    requires nonzero(host.components) requires nonzero(host.registers)
+    requires nonzero(host.take_registers) requires nonzero(host.set_registers)
+    requires nonzero(host.clear_place) requires nonzero(host.clear_initialization)
     requires nonzero(host.move_root) requires nonzero(host.capture_root) requires nonzero(host.capture_length);
 
 struct Translation { address bindings; u32 stored; u32 element_residency; };
+
 struct TranslateHost {
     ModelLayout layout;
-    ModelPayloads payloads;
-    cfn<u32,address,address,address> bind_value;
-    cfn<void,address,u32> finish_value;
+    cfn<address,address,address> payloads;
+    cfn<void,address,usize> clear_payload;
+    cfn<void,address,address,address> bind_value;
     cfn<void,address> capture_root;
     cfn<void,address,address> capture_length;
     cfn<void,address,address,address> residency;
     cfn<void,address,address,address> element_residency;
     cfn<void,address,address,address> prefixes;
-    cfn<void,address,address> count;
-    cfn<address,address,usize> source_child;
     cfn<void,address,address,Translation,address> elements;
 };
 
-extern "C" void translate_model(address value,address model,Translation context,TranslateHost host) on cpu
-    requires nonzero(host.payloads.count) requires nonzero(host.payloads.child) requires nonzero(host.payloads.clear)
-    requires nonzero(host.bind_value) requires nonzero(host.finish_value)
+extern "C" void translate_model(address value, address model, Translation context, TranslateHost host) on cpu
+    requires nonzero(host.payloads) requires nonzero(host.clear_payload)
+    requires nonzero(host.bind_value)
     requires nonzero(host.capture_root) requires nonzero(host.capture_length)
     requires nonzero(host.residency) requires nonzero(host.element_residency)
-    requires nonzero(host.prefixes) requires nonzero(host.count)
-    requires nonzero(host.source_child) requires nonzero(host.elements);
+    requires nonzero(host.prefixes) requires nonzero(host.elements);
 
 enum PublicProjectionPhase:u32 { Describe=0; Normalize=1; };
 struct PublicContractModel {

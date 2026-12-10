@@ -20,6 +20,10 @@
           "version": "1.0"
         },
         {
+          "name": "BMemory",
+          "version": "1.0"
+        },
+        {
           "name": "BTypeInfo",
           "version": "1.0"
         },

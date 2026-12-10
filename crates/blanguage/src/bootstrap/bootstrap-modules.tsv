@@ -83,7 +83,7 @@ l	s	proof_range_storage	bootstrap/proof_range_storage.b	native_rows;scalar_range
 l	s	proof_columns	bootstrap/proof_columns.b	native_rows;proof_facts;ordered_tree	
 l	s	proof_ranges	bootstrap/proof_ranges.b	scalar_ranges;proof_columns;proof_range_storage	
 l	s	float_ranges	bootstrap/float_ranges.b	scalar_values;scalar_ranges;builtin_type;fact_key	
-l	s	native_model	bootstrap/native_model.b	contract_codec;element_proofs	
+l	s	native_model	bootstrap/native_model.b	contract_codec;element_proofs;native_rows;builtin_type	
 l	s	fact_key	bootstrap/fact_key.b	native_rows;builtin_type;scalar_values	order_fact<0>;order_fact<1>
 l	s	proof_facts	bootstrap/proof_facts.b	native_rows;ordered_tree;fact_key	
 l	s	proof_origins	bootstrap/proof_origins.b	fact_key;ordered_tree	
@@ -196,7 +196,7 @@ c	s	ir_rewrite	bootstrap/ir_rewrite.b	ir_dataflow;shared_ir_dataflow
 c	s	ir_reduction	bootstrap/ir_reduction.b	ir_dataflow;ir_rewrite;shared_ir_dataflow	
 c	s	ir_pipeline	bootstrap/ir_pipeline.b	ir_dataflow;ir_rewrite;ir_tiles;shared_ir_dataflow;stage_fusion_tiles;stage_fusion_state;stage_fusion;builtin_type	
 c	s	ir_call_effects	bootstrap/ir_call_effects.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
-c	s	ir_failure	bootstrap/ir_failure.b	ir_call_effects;shared_ir_dataflow	
+c	s	ir_failure	bootstrap/ir_failure.b	ir_call_effects;shared_ir_dataflow;native_rows	
 c	s	ir_tiles	bootstrap/ir_tiles.b	ir_rewrite;shared_ir_dataflow;native_rows	
 c	s	ir_reads	bootstrap/ir_reads.b	ir_dataflow;shared_ir_dataflow	
 c	s	ir_sdk_resources	bootstrap/ir_sdk_resources.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
