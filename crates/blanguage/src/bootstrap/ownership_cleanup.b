@@ -13,6 +13,29 @@ struct WalkFrame {
     bool conditional;
 };
 
+u32 owner_tag(address node, PayloadOffsets offsets) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(node) + offsets.ownership));
+}
+
+address owner_type(address node, PayloadOffsets offsets) on cpu {
+    return unsafe_address(address_bits(node) + offsets.value + offsets.value_ty);
+}
+
+u32 component_word_at(PackedValueLayout layout, usize index) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(layout.fields) + index * layout.stride + layout.offset_offset));
+}
+
+struct CleanupTypeShape { bool leaf; bool variants; u32 alignment; };
+
+CleanupTypeShape view_type_shape(address ty, TypeHost types) on cpu requires nonzero(types.inspect) {
+    TypeNode node = types.inspect(ty);
+    return CleanupTypeShape(node.cleanup != 0 || node.task != 0, node.variants != 0u64, node.alignment);
+}
+
+PackedValueLayout view_root_components(address ty, TypeHost types) on cpu requires nonzero(types.inspect) {
+    return types.inspect(ty).components;
+}
+
 address push_frame(address parent,address node,address output,usize count,WalkRole role,bool conditional,
     CleanupHost host) on cpu requires nonzero(host.initialize) {
     bool owns_borrow = role != WalkRole::Children;
@@ -30,14 +53,15 @@ address push_frame(address parent,address node,address output,usize count,WalkRo
 }
 
 address push_subject(address parent,Item subject,address output,CleanupHost host) on cpu
-    requires nonzero(host.owner) requires nonzero(host.data_maximum)
+    requires nonzero(host.count) requires nonzero(host.data_maximum)
     requires nonzero(host.owner_views) requires nonzero(host.initialize) {
     if (subject.kind == 4) {
-        let info = host.owner(subject.node);
-        if ((info.flags & 1) == 0) { return parent; }
-        host.owner_views(subject.node,output,info);
-        if (info.count == 0u64) { return parent; }
-        return push_frame(parent,subject.node,output,info.count,WalkRole::Owner,(info.flags & 2) != 0,host);
+        u32 tag = owner_tag(subject.node, host.offsets);
+        if (tag != 1 && tag != 3) { return parent; }
+        host.owner_views(subject.node, output);
+        u64 count = host.count(subject.node);
+        if (count == 0u64) { return parent; }
+        return push_frame(parent,subject.node,output,count,WalkRole::Owner,tag == 3,host);
     }
     if (subject.kind == 3) {
         let data = unsafe_position<address>(subject.node);
@@ -57,13 +81,69 @@ address pop_frame(address current,CleanupHost host) on cpu requires nonzero(host
 }
 
 extern "C" address cleanup_begin(Item subject,address output,CleanupHost host) on cpu
-    requires nonzero(host.owner) requires nonzero(host.data_maximum)
+    requires nonzero(host.count) requires nonzero(host.data_maximum)
     requires nonzero(host.owner_views) requires nonzero(host.initialize) {
     return push_subject(address(),subject,output,host);
 }
 
+address advance_owner_frame(address current,WalkFrame frame,CleanupHost host) on cpu
+    requires nonzero(host.count) requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
+    requires nonzero(host.child) requires nonzero(host.initialize) requires nonzero(host.drop_borrow)
+    requires nonzero(host.restrict) requires nonzero(host.merge) {
+    if (frame.index < frame.count) {
+        let child = returned_item(host.child(frame.node,frame.index));
+        unsafe_position<WalkFrame>(current).index = frame.index + 1u64;
+        address output = frame.role == WalkRole::Owner ? frame.nested : frame.output;
+        if (child.kind == 4) {
+            u32 tag = owner_tag(child.node, host.offsets);
+            if (tag == 1 || tag == 3) {
+                u64 count = host.count(child.node);
+                if (count != 0u64) {
+                    return push_frame(current,child.node,output,count,WalkRole::Children,false,host);
+                }
+            }
+        } else if (child.kind == 3) {
+            return push_subject(current,child,output,host);
+        }
+        return current;
+    }
+    if (frame.role == WalkRole::Owner) {
+        if (frame.conditional) {
+            host.restrict(unsafe_address(address_bits(frame.node) + host.offsets.ownership),frame.nested);
+        }
+        host.merge(frame.output,frame.nested);
+    }
+    return pop_frame(current,host);
+}
+
+struct DataAdvanceStep { address next; address awaiting; };
+
+DataAdvanceStep advance_data_frame(address current,WalkFrame frame,CleanupHost host) on cpu
+    requires nonzero(host.count) requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
+    requires nonzero(host.element) requires nonzero(host.initialize) {
+    let element = returned_item(host.element(frame.node));
+    if (element.kind == 0) {
+        unsafe_position<WalkFrame>(current).role = WalkRole::Awaiting;
+        return DataAdvanceStep(current,frame.node);
+    }
+    unsafe_position<WalkFrame>(current).role = WalkRole::FinishData;
+    return DataAdvanceStep(push_subject(current,element,frame.nested,host),address());
+}
+
+address finish_data_frame(address current,WalkFrame frame,bool stored,CleanupHost host) on cpu
+    requires nonzero(host.drop_borrow) requires nonzero(host.restrict)
+    requires nonzero(host.unresolved) requires nonzero(host.merge) {
+    if (frame.role == WalkRole::Awaiting && stored) { host.unresolved(frame.nested); }
+    if (frame.conditional) {
+        let data = unsafe_position<address>(frame.node);
+        host.restrict(unsafe_address(address_bits(data) + host.offsets.data_ownership),frame.nested);
+    }
+    host.merge(frame.output,frame.nested);
+    return pop_frame(current,host);
+}
+
 extern "C" address cleanup_advance(address top,bool stored,CleanupHost host) on cpu
-    requires nonzero(host.owner) requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
+    requires nonzero(host.count) requires nonzero(host.data_maximum) requires nonzero(host.owner_views)
     requires nonzero(host.child) requires nonzero(host.element) requires nonzero(host.initialize)
     requires nonzero(host.drop_borrow) requires nonzero(host.restrict)
     requires nonzero(host.unresolved) requires nonzero(host.merge) {
@@ -71,45 +151,17 @@ extern "C" address cleanup_advance(address top,bool stored,CleanupHost host) on 
     while (current != address()) {
         let frame = unsafe_position<WalkFrame>(current);
         if (frame.role == WalkRole::Owner || frame.role == WalkRole::Children) {
-            if (frame.index < frame.count) {
-                let child = returned_item(host.child(frame.node,frame.index));
-                unsafe_position<WalkFrame>(current).index = frame.index + 1u64;
-                address output = frame.role == WalkRole::Owner ? frame.nested : frame.output;
-                if (child.kind == 4) {
-                    let info = host.owner(child.node);
-                    if ((info.flags & 1) != 0 && info.count != 0u64) {
-                        current = push_frame(current,child.node,output,info.count,WalkRole::Children,false,host);
-                    }
-                } else if (child.kind == 3) {
-                    current = push_subject(current,child,output,host);
-                }
-                continue;
-            }
-            if (frame.role == WalkRole::Owner) {
-                if (frame.conditional) {
-                    host.restrict(unsafe_address(address_bits(frame.node) + host.offsets.ownership),frame.nested);
-                }
-                host.merge(frame.output,frame.nested);
-            }
+            current = advance_owner_frame(current,frame,host);
         } else if (frame.role == WalkRole::Data) {
-            let element = returned_item(host.element(frame.node));
-            if (element.kind == 0) {
-                unsafe_position<WalkFrame>(current).role = WalkRole::Awaiting;
-                unsafe_position<address>(top) = current;
-                return frame.node;
+            let step = advance_data_frame(current,frame,host);
+            if (step.awaiting != address()) {
+                unsafe_position<address>(top) = step.next;
+                return step.awaiting;
             }
-            unsafe_position<WalkFrame>(current).role = WalkRole::FinishData;
-            current = push_subject(current,element,frame.nested,host);
-            continue;
+            current = step.next;
         } else {
-            if (frame.role == WalkRole::Awaiting && stored) { host.unresolved(frame.nested); }
-            if (frame.conditional) {
-                let data = unsafe_position<address>(frame.node);
-                host.restrict(unsafe_address(address_bits(data) + host.offsets.data_ownership),frame.nested);
-            }
-            host.merge(frame.output,frame.nested);
+            current = finish_data_frame(current,frame,stored,host);
         }
-        current = pop_frame(current,host);
     }
     unsafe_position<address>(top) = address();
     return address();
@@ -119,7 +171,42 @@ extern "C" void cleanup_cancel(address current,CleanupHost host) on cpu requires
     address frame = current;
     while (frame != address()) { frame = pop_frame(frame,host); }
 }
-struct ViewFrame { address node; u32 offset; bool check_conditional; CleanupInfo info; };
+
+void emit_borrow_fields(address ty, u32 base, address path, PackedValueLayout root_components,
+    address context, ViewHost host, FieldHost fields) on cpu
+    requires nonzero(host.emit) requires nonzero(fields.types.inspect)
+    requires nonzero(fields.types.child) requires nonzero(fields.part) {
+    TypeNode node = fields.types.inspect(ty);
+    if (node.task != 0 || node.view != 0 || node.address != 0) {
+        u64 component = 0u64;
+        while (component_word_at(root_components, component) != base) { component += 1u64; }
+        host.emit(context, component, ty, path);
+        return;
+    }
+    if (node.variants != 0u64) {
+        usize i = 0u64;
+        while (i < node.variants) {
+            emit_borrow_fields(fields.types.child(ty, Child::Variant, i), base + node.alignment,
+                path, root_components, context, host, fields);
+            i += 1u64;
+        }
+        return;
+    }
+    usize count = node.fields;
+    if (node.array != 0) {
+        if (node.count == 0) { return; }
+        if (contains(fields.types.child(ty, Child::Array, 0u64), Property::Borrows, fields.types) == 0) { return; }
+        count = usize(node.count);
+    }
+    usize i = 0u64;
+    while (i < count) {
+        TypePart part = fields.part(ty, i);
+        emit_borrow_fields(part.value, base + part.offset, path, root_components, context, host, fields);
+        i += 1u64;
+    }
+}
+
+struct ViewFrame { address node; u32 offset; bool check_conditional; };
 struct ViewStack { address data; u64 count; u64 capacity; };
 
 void push_view_frame(inout ViewStack stack, ViewFrame frame) on cpu {
@@ -132,55 +219,48 @@ void push_view_frame(inout ViewStack stack, ViewFrame frame) on cpu {
     stack.count += 1u64;
 }
 
-extern "C" void views_selected(address node,u32 offset,address path,address context,CleanupInfo info,ViewHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.selected) requires nonzero(host.fields)
- requires nonzero(host.child) requires nonzero(host.offset) {
- ViewStack stack = ViewStack(address(), 0u64, 0u64);
- ViewFrame cur = ViewFrame(node, offset, false, info);
- while (true) {
-  if (cur.check_conditional && (cur.info.flags & 2) != 0) {
-   host.selected(cur.node, cur.offset, path, context, cur.info);
-  } else if ((cur.info.flags & 12) != 0) {
-   host.fields(cur.node, cur.offset, path, context);
-  } else {
-   u64 rem = cur.info.count;
-   while (rem > 0u64) {
-    rem -= 1u64;
-    let item = returned_item(host.child(cur.node, rem));
-    if (item.kind == 4) {
-     CleanupInfo next = host.inspect(item.node);
-     if ((next.flags & 1) != 0) {
-      push_view_frame(stack, ViewFrame(item.node, cur.offset + host.offset(cur.node, rem, cur.info.flags & 16), true, next));
-     }
+extern "C" void views(address node,u32 offset,address path,address root_ty,address context,
+    u32 mode,ViewHost host,FieldHost fields) on cpu
+    requires nonzero(host.count) requires nonzero(host.child)
+    requires nonzero(host.selected) requires nonzero(host.emit)
+    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child)
+    requires nonzero(fields.part) {
+    if (mode < 2) {
+        u32 tag = owner_tag(node, host.offsets);
+        if (mode == 0 && tag != 1 && tag != 3) { return; }
+        if (tag == 3) { host.selected(node, offset, path, context); return; }
     }
-   }
-  }
-  if (stack.count == 0u64) { break; }
-  stack.count -= 1u64;
-  cur = unsafe_position<ViewFrame>(unsafe_address(address_bits(stack.data) + stack.count * size_of<ViewFrame>()));
- }
- if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
-}
-extern "C" void views_active(address node,u32 offset,address path,address context,CleanupInfo info,ViewHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.selected) requires nonzero(host.fields)
- requires nonzero(host.child) requires nonzero(host.offset) {
- if((info.flags&2)!=0){host.selected(node,offset,path,context,info);}
- else{views_selected(node,offset,path,context,info,host);}
-}
-extern "C" void views(address node,u32 offset,address path,address context,CleanupInfo info,ViewHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.selected) requires nonzero(host.fields)
- requires nonzero(host.child) requires nonzero(host.offset) {
- if((info.flags&1)!=0){views_active(node,offset,path,context,info,host);}
-}
-extern "C" void fields(address list,u64 count,u32 offset,address path,address root_ty,address context,ViewHost host) on cpu
- requires nonzero(host.word) requires nonzero(host.field) requires nonzero(host.emit) {
- u64 i=0u64;
- while(i<count){
-  CleanupField field=host.field(list,i);u32 word=offset+field.word;u64 component=0u64;
-  while(host.word(root_ty,component)!=word){component+=1u64;}
-  host.emit(context,component,field.ty,path);
-  i+=1u64;
- }
+    PackedValueLayout root_components = view_root_components(root_ty, fields.types);
+    ViewStack stack = ViewStack(address(), 0u64, 0u64);
+    ViewFrame cur = ViewFrame(node, offset, false);
+    while (true) {
+        if (cur.check_conditional && owner_tag(cur.node, host.offsets) == 3) {
+            host.selected(cur.node, cur.offset, path, context);
+        } else {
+            address ty = owner_type(cur.node, host.offsets);
+            CleanupTypeShape shape = view_type_shape(ty, fields.types);
+            if (shape.leaf) {
+                emit_borrow_fields(ty, cur.offset, path, root_components, context, host, fields);
+            } else {
+                u64 rem = host.count(cur.node);
+                while (rem > 0u64) {
+                    rem -= 1u64;
+                    let item = returned_item(host.child(cur.node, rem));
+                    if (item.kind == 4) {
+                        u32 tag = owner_tag(item.node, host.offsets);
+                        if (tag == 1 || tag == 3) {
+                            u32 child_offset = shape.variants ? shape.alignment : fields.part(ty, rem).offset;
+                            push_view_frame(stack, ViewFrame(item.node, cur.offset + child_offset, true));
+                        }
+                    }
+                }
+            }
+        }
+        if (stack.count == 0u64) { break; }
+        stack.count -= 1u64;
+        cur = unsafe_position<ViewFrame>(unsafe_address(address_bits(stack.data) + stack.count * size_of<ViewFrame>()));
+    }
+    if (address_bits(stack.data) != 0u64) { free_bytes(stack.data); }
 }
 
 extern "C" UserInput user_input(bool wrapping,u64 count,bool cpu_application) on cpu {

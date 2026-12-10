@@ -149,25 +149,46 @@ extern "C" Step<ConstructNeed> construct_step(Cursor state,ConstructFacts facts)
     cursor.phase=91;
     return Step<ConstructNeed>(cursor,ConstructNeed::AbandonInspect);
 }
-extern "C" void variant_projection(address root,address child,u32 offset,address output,VariantHost host) on cpu
-    requires nonzero(host.count) requires nonzero(host.component)
-    requires nonzero(host.proof) requires nonzero(host.forget) {
-    u64 count=host.count(child);
+u32 component_scalar_at(PackedValueLayout layout, usize index) on cpu {
+    return u32(unsafe_position<u8>(unsafe_address(address_bits(layout.fields) + index * layout.stride + layout.scalar_offset)));
+}
+u32 component_word_at(PackedValueLayout layout, usize index) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(layout.fields) + index * layout.stride + layout.offset_offset));
+}
+u32 scalar_bytes(u32 scalar) on cpu {
+    if(scalar<=3){return 4;}
+    if(scalar<=6){return 8;}
+    if(scalar<=8){return 1;}
+    return 2;
+}
+extern "C" void variant_projection(address root,address child,u32 offset,address output,VariantHost host,TypeHost types) on cpu
+    requires nonzero(host.proof) requires nonzero(host.forget) requires nonzero(types.inspect) {
+    PackedValueLayout child_layout=types.inspect(child).components;
+    u64 count=child_layout.count;
     if(count==0u64){u64 empty=0u64;host.proof(output,address_of(empty),0u64);return;}
+    PackedValueLayout root_layout=types.inspect(root).components;
     address indices=alloc_bytes(count*size_of<u64>());
     u64 i=0u64;
     while(i<count){
-        Component wanted=host.component(child,i);u32 word=offset+wanted.word;u64 source=0u64;
-        Component actual=host.component(root,source);
-        while(!(actual.word<=word&&word<actual.word+actual.size)){source+=1u64;actual=host.component(root,source);}
+        u32 word=offset+component_word_at(child_layout,i);u64 source=0u64;
+        u32 actual_word=component_word_at(root_layout,source);
+        u32 actual_size=scalar_bytes(component_scalar_at(root_layout,source));
+        while(!(actual_word<=word&&word<actual_word+actual_size)){
+            source+=1u64;
+            actual_word=component_word_at(root_layout,source);
+            actual_size=scalar_bytes(component_scalar_at(root_layout,source));
+        }
         unsafe_position<u64>(unsafe_address(address_bits(indices)+i*size_of<u64>()))=source;
         i+=1u64;
     }
     host.proof(output,indices,count);i=0u64;
     while(i<count){
         u64 selected=unsafe_position<u64>(unsafe_address(address_bits(indices)+i*size_of<u64>()));
-        Component wanted=host.component(child,i);Component actual=host.component(root,selected);
-        if(wanted.scalar!=actual.scalar||wanted.word!=actual.word-offset){host.forget(output,i,count);}
+        u32 wanted_scalar=component_scalar_at(child_layout,i);
+        u32 wanted_word=component_word_at(child_layout,i);
+        u32 actual_scalar=component_scalar_at(root_layout,selected);
+        u32 actual_word=component_word_at(root_layout,selected);
+        if(wanted_scalar!=actual_scalar||wanted_word!=actual_word-offset){host.forget(output,i,count);}
         i+=1u64;
     }
     free_bytes(indices);

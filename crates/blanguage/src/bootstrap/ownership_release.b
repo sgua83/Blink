@@ -1,11 +1,5 @@
 module bootstrap.ownership_release;
 
-Kind value_kind(address value) on cpu {
-    u32 kind=returned_item(value).kind;
-    if(kind==4){return Kind::Owned;}
-    if(kind==3){return Kind::Data;}
-    return Kind::Other;
-}
 State ownership(address value) on cpu {
     u32 state=unsafe_position<u32>(value);
     if(state==1){return State::Owned;}
@@ -18,11 +12,16 @@ extern "C" Entry entry(address owner,u32 pending,u32 stored_words) on cpu {
     return Entry::Present;
 }
 
-extern "C" TreeNext resume_tree(inout Tree tree,address value,address owner,address ty,u32 placed,FieldHost fields,address presence) on cpu
+extern "C" TreeNext resume_tree(inout Tree tree,address value,u32 placed,PayloadOffsets offsets,FieldHost fields,address presence) on cpu
     requires nonzero(fields.types.inspect) requires nonzero(fields.types.child) requires nonzero(fields.part) {
+    Item item=returned_item(value);
+    address ty=address();
+    if(item.kind==4){ty=unsafe_address(address_bits(item.node)+offsets.value+offsets.value_ty);}
     if(tree.phase==TreePhase::Enter){
-        Kind kind=value_kind(value);
-        if(kind==Kind::Other){return TreeNext(TreeAction::Complete,0u64,address());}
+        if(item.kind!=3&&item.kind!=4){return TreeNext(TreeAction::Complete,0u64,address());}
+        address owner=item.kind==3
+            ? unsafe_address(address_bits(unsafe_position<address>(item.node))+offsets.data_ownership)
+            : unsafe_address(address_bits(item.node)+offsets.ownership);
         State state=ownership(owner);
         if(state==State::Conditional){
             let condition=read_ownership(owner,presence).presence;
@@ -31,7 +30,7 @@ extern "C" TreeNext resume_tree(inout Tree tree,address value,address owner,addr
             return TreeNext(TreeAction::Conditional,0u64,condition);
         }
         if(state!=State::Owned){return TreeNext(TreeAction::Complete,0u64,address());}
-        if(kind==Kind::Data){
+        if(item.kind==3){
             tree.phase=TreePhase::Done;
             return TreeNext(TreeAction::Data,0u64,address());
         }
