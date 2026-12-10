@@ -78,17 +78,6 @@ address impl_bind_address_identity_values(address original,address output,
 struct AddressJoinEntry { u32 equal; u32 storage; };
 enum AddressJoinAction:u32 { Keep=0; Unknown=1; Conditional=2; Union=3; };
 void impl_join_address_identities(address entries, usize width, u32 conditional, address out_actions) on cpu;
-struct BorrowJoinHost {
-    address context;
-    cfn<u32,address,usize> equal;
-    cfn<void,address> branch_paths;
-    cfn<void,address,usize> restrict_left;
-    cfn<void,address,usize> merge_right;
-    cfn<void,address,usize> union_right;
-};
-void impl_join_borrow_components(usize width, u32 conditional, BorrowJoinHost host) on cpu
-    requires nonzero(host.equal) requires nonzero(host.branch_paths) requires nonzero(host.restrict_left)
-    requires nonzero(host.merge_right) requires nonzero(host.union_right);
 struct AddressRequirements { u32 writable; u32 initialized; u32 atomic; };
 enum AddressViolation:u32 { None=0; Inactive=1; Layout=2; Atomic=3; ReadOnly=4; Uninitialized=5; };
 struct AddressRequirementHost {

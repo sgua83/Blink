@@ -3,18 +3,6 @@ import bootstrap.borrow_storage;
 import bootstrap.ordered_tree;
 import bootstrap.call_arguments_types;
 
-enum BorrowCallPart:u32 { Inputs=0; Calls=1; Reads=2; Sources=3; };
-struct BorrowCallCounts { usize inputs; usize calls; usize reads; usize sources; };
-struct BorrowCallHost {
-    address context;
-    cfn<void,address,BorrowCallPart> collect;
-    cfn<void,address> project;
-    cfn<void,address,BorrowCallPart> restore;
-    cfn<void,address> map_source;
-};
-void impl_map_call_borrows(BorrowCallCounts counts, BorrowCallHost host) on cpu
-    requires nonzero(host.collect) requires nonzero(host.project)
-    requires nonzero(host.restore) requires nonzero(host.map_source);
 enum TaskBorrowProjection:u32 { Returned=0; ReturnedWithCompletion=1; Writes=2; Places=3; Initialized=4; };
 enum TaskBorrowSource:u32 { Task=0; TaskOutput=1; Position=2; Storage=3; Inactive=4; Unresolved=5; Other=6; };
 enum TaskBorrowAction:u32 {
@@ -191,13 +179,3 @@ void impl_finish_borrow_history(inout address earlier,
     requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads);
-struct BorrowOutputHost {
-    address context;
-    cfn<void,address,BorrowCallPart,address> collect;
-    cfn<void,address> project;
-    cfn<void,address,BorrowCallPart,address> restore;
-    cfn<void,address,BorrowCallPart,address> rename_source;
-};
-void impl_bind_borrow_output(BorrowOutputShape shape,u32 rename_sources,BorrowOutputHost host) on cpu
-    requires nonzero(host.collect) requires nonzero(host.project)
-    requires nonzero(host.restore) requires nonzero(host.rename_source);

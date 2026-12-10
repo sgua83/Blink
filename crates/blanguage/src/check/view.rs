@@ -8,7 +8,7 @@ use borrow_wire::{BorrowEdgeClauses, BorrowEdgeMerge, BorrowEdgeMode, canonical_
 use borrow_wire::EdgeArgument;
 pub(super) use borrow_wire::{EdgeCombine, intersect_edge_clauses, join_edge_clauses};
 use crate::codec::contracts::borrow::storage::{CompareEdgeKey, DropEdgeKey, EdgeEntries, EdgeKey,
-    EdgePayload, EdgeTree, IntoEdgeEntries, OrderedEdgeTree, clone_edge_key,
+    EdgeTree, IntoEdgeEntries, OrderedEdgeTree, clone_edge_key,
     drop_edge_key, move_edge_key};
 pub(super) use crate::codec::contracts::borrow::storage::{BorrowEdgeGroup, BorrowEdgeKey};
 
@@ -86,10 +86,6 @@ impl<K: BorrowEdgeKey> Edges<K>{
     fn when_absent(&self, key: &K) -> bounds::Clause {
         bounds::Condition::guard(self.when(key)).assume(&bounds::Clause::default(), false)
     }
-
-    fn with_paths(&self, paths: &mut impl Iterator<Item = bounds::Clause>) -> Self {
-        Self(self.0.keys().cloned().zip(paths).collect())
-    }
 }
 impl<K: BorrowEdgeKey,const N:usize> From<[K;N]> for Edges<K>{fn from(values:[K;N])->Self{values.into_iter().collect()}}
 impl<K: BorrowEdgeKey> FromIterator<K> for Edges<K>{fn from_iter<T:IntoIterator<Item=K>>(values:T)->Self{let mut result=Self::default();for value in values{result.insert(value);}result}}
@@ -121,78 +117,29 @@ pub(super) struct Borrow{
     pub reads:Edges<view_contracts::ContentRead>,
 }
 
-#[repr(C)]
-struct BorrowJoinHost {
-    context: *mut std::ffi::c_void,
-    equal: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> u32,
-    branch_paths: unsafe extern "C" fn(*mut std::ffi::c_void),
-    restrict_left: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-    merge_right: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-    union_right: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::join_borrow_components"]
-    fn b_join_borrow_components(width: usize, conditional: u32, host: BorrowJoinHost);
-}
-
-struct BorrowJoin<'a> {
-    left: &'a mut [Borrow],
-    right: &'a [Borrow],
-    empty: Borrow,
-    condition: Option<&'a bounds::Condition>,
-    paths: Option<(bounds::Clause, bounds::Clause)>,
-}
-
-impl BorrowJoin<'_> {
-    unsafe extern "C" fn equal(context: *const std::ffi::c_void, slot: usize) -> u32 {
-        let input = unsafe { &*context.cast::<Self>() };
-        (&input.left[slot] == input.right.get(slot).unwrap_or(&input.empty)).into()
-    }
-
-    unsafe extern "C" fn branch_paths(context: *mut std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let choice = input.condition.unwrap();
-        let root = bounds::Clause::default();
-        input.paths = Some((choice.assume(&root, true), choice.assume(&root, false)));
-    }
-
-    unsafe extern "C" fn restrict_left(context: *mut std::ffi::c_void, slot: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.left[slot].restrict_to(&input.paths.as_ref().unwrap().0);
-    }
-
-    unsafe extern "C" fn merge_right(context: *mut std::ffi::c_void, slot: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let value = input.right.get(slot).unwrap_or(&input.empty);
-        input.left[slot].union_restricted(value, &input.paths.as_ref().unwrap().1);
-    }
-
-    unsafe extern "C" fn union_right(context: *mut std::ffi::c_void, slot: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let value = input.right.get(slot).unwrap_or(&input.empty);
-        input.left[slot].union(value);
-    }
-
-    fn join(mut self) {
-        let (width, conditional) = (self.left.len(), self.condition.is_some());
-        let host = BorrowJoinHost { context: std::ptr::from_mut(&mut self).cast(), equal: Self::equal,
-            branch_paths: Self::branch_paths, restrict_left: Self::restrict_left, merge_right: Self::merge_right,
-            union_right: Self::union_right };
-        unsafe { b_join_borrow_components(width, conditional.into(), host) };
-    }
+    fn b_join_borrow_components(
+        left: *mut Borrow, width: usize, right: *const Borrow, right_count: usize,
+        condition: *const bounds::Condition, layout: BorrowOutputShape, host: BorrowOutputMerge,
+        equal: unsafe extern "C" fn(&Borrow, &Borrow) -> u32,
+    );
 }
 
 pub(super) fn join_borrow_components(left: &mut [Borrow], right: &[Borrow],
     condition: Option<&bounds::Condition>) {
-    BorrowJoin { left, right, empty: Borrow::default(), condition, paths: None }.join();
+    unsafe extern "C" fn equal(left: &Borrow, right: &Borrow) -> u32 {
+        u32::from(left == right)
+    }
+    let empty = Borrow::default();
+    unsafe {
+        b_join_borrow_components(
+            left.as_mut_ptr(), left.len(), right.as_ptr(), right.len(),
+            condition.map_or(std::ptr::null(), std::ptr::from_ref),
+            (&empty).into(), BorrowOutputMerge::OPERATIONS, equal,
+        );
+    }
 }
-
-#[repr(u32)]
-enum BorrowCallPart { Inputs, Calls, Reads, Sources }
-
-#[repr(C)]
-struct BorrowCallCounts { inputs: usize, calls: usize, reads: usize, sources: usize }
 
 impl<K: BorrowEdgeKey> From<&Edges<K>> for BorrowEdgeGroup {
     fn from(edges: &Edges<K>) -> Self {
@@ -637,216 +584,81 @@ impl BorrowReachability<'_, '_> {
     }
 }
 
-#[repr(C)]
-struct BorrowOutputHost {
-    context: *mut std::ffi::c_void,
-    collect: unsafe extern "C" fn(*mut std::ffi::c_void, BorrowCallPart, *const std::ffi::c_void),
-    project: unsafe extern "C" fn(*mut std::ffi::c_void),
-    restore: unsafe extern "C" fn(*mut std::ffi::c_void, BorrowCallPart, *const std::ffi::c_void),
-    rename_source: unsafe extern "C" fn(*mut std::ffi::c_void, BorrowCallPart, *const std::ffi::c_void),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::bind_borrow_output"]
-    fn b_bind_borrow_output(shape: BorrowOutputShape, rename_sources: u32, host: BorrowOutputHost);
-}
-
-struct BorrowOutputConditions<'a> {
-    bindings: &'a bounds::OutputBindings,
-    roots: Vec<&'a bounds::Clause>,
-    projected: std::vec::IntoIter<bounds::Clause>,
-    result: Borrow,
-}
-
-impl<'a> BorrowOutputConditions<'a> {
-    unsafe extern "C" fn collect(context: *mut std::ffi::c_void, _: BorrowCallPart, condition: *const std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.roots.push(unsafe { &*condition.cast::<bounds::Clause>() });
-    }
-
-    unsafe extern "C" fn project(context: *mut std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.projected = bounds::Clause::output_edge_conditions(&input.roots, input.bindings).into_iter();
-    }
-
-    unsafe extern "C" fn restore(context: *mut std::ffi::c_void, part: BorrowCallPart, entry: *const std::ffi::c_void) {
-        unsafe fn keep_key<K: BorrowEdgeKey>(group: &mut Edges<K>, entry: *const std::ffi::c_void, when: bounds::Clause) {
-            let key = unsafe { &(*entry.cast::<EdgePayload<K>>()).key };
-            group.0.insert_with(key.clone(), |_| when);
-        }
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let when = input.projected.next().unwrap();
-        unsafe {
-            match part {
-                BorrowCallPart::Inputs => keep_key(&mut input.result.inputs, entry, when),
-                BorrowCallPart::Calls => keep_key(&mut input.result.calls, entry, when),
-                BorrowCallPart::Reads => keep_key(&mut input.result.reads, entry, when),
-                BorrowCallPart::Sources => keep_key(&mut input.result.sources, entry, when),
-            }
-        }
-    }
-
-    unsafe extern "C" fn rename_source(context: *mut std::ffi::c_void, _: BorrowCallPart, entry: *const std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let source = unsafe { &(*entry.cast::<EdgePayload<Source>>()).key };
-        let source = source.clone().bind_outputs(input.bindings);
-        input.result.sources.insert_when(source, input.projected.next().unwrap());
-    }
-
-    fn bind(borrow: &'a Borrow, bindings: &'a bounds::OutputBindings, rename_sources: bool) -> Borrow {
-        let shape = borrow.into();
-        let count = borrow.inputs.0.len() + borrow.calls.0.len() + borrow.reads.0.len() + borrow.sources.0.len();
-        let mut input = Self { bindings, roots: Vec::with_capacity(count), projected: std::vec::IntoIter::default(),
-            result: Borrow::default() };
-        let host = BorrowOutputHost { context: std::ptr::from_mut(&mut input).cast(), collect: Self::collect,
-            project: Self::project, restore: Self::restore, rename_source: Self::rename_source };
-        unsafe { b_bind_borrow_output(shape, u32::from(rename_sources), host) };
-        input.result
-    }
-}
-
-#[repr(C)]
-struct BorrowCallHost {
-    context: *mut std::ffi::c_void,
-    collect: unsafe extern "C" fn(*mut std::ffi::c_void, BorrowCallPart),
-    project: unsafe extern "C" fn(*mut std::ffi::c_void),
-    restore: unsafe extern "C" fn(*mut std::ffi::c_void, BorrowCallPart),
-    map_source: unsafe extern "C" fn(*mut std::ffi::c_void),
-}
-
-unsafe extern "C" {
+    fn b_bind_borrow_output(
+        output: BorrowOutputShape, input: BorrowOutputShape, rename_sources: u32,
+        host: BorrowOutputMerge, context: *mut std::ffi::c_void,
+        project: unsafe extern "C" fn(
+            *mut std::ffi::c_void, *const &bounds::Clause, usize, *mut std::mem::MaybeUninit<bounds::Clause>,
+        ),
+        rename_source: unsafe extern "C" fn(*mut std::ffi::c_void, &Source, bounds::Clause, &mut Edges<Source>),
+    );
     #[link_name = "bootstrap.call_arguments::map_call_borrows"]
-    fn b_map_call_borrows(counts: BorrowCallCounts, host: BorrowCallHost);
-}
-
-struct BorrowCallMapping<'a, F> {
-    borrow: &'a Borrow,
-    bindings: &'a BTreeMap<ValueIdentity, bounds::Proof>,
-    map: F,
-    roots: Vec<&'a bounds::Clause>,
-    projected: std::vec::IntoIter<bounds::Clause>,
-    sources: EdgeEntries<'a, Source>,
-    output: Borrow,
-}
-
-impl<F: Fn(Source, &bounds::Clause) -> Borrow> BorrowCallMapping<'_, F> {
-    unsafe extern "C" fn collect(context: *mut std::ffi::c_void, part: BorrowCallPart) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        match part {
-            BorrowCallPart::Inputs => input.roots.extend(input.borrow.inputs.paths()),
-            BorrowCallPart::Calls => input.roots.extend(input.borrow.calls.paths()),
-            BorrowCallPart::Reads => input.roots.extend(input.borrow.reads.paths()),
-            BorrowCallPart::Sources => input.roots.extend(input.borrow.sources.paths()),
-        }
-    }
-
-    unsafe extern "C" fn project(context: *mut std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let roots = std::mem::take(&mut input.roots);
-        input.projected = bounds::Clause::project_guard_paths(roots, input.bindings).into_iter();
-    }
-
-    unsafe extern "C" fn restore(context: *mut std::ffi::c_void, part: BorrowCallPart) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        match part {
-            BorrowCallPart::Inputs => input.output.inputs = input.borrow.inputs.with_paths(&mut input.projected),
-            BorrowCallPart::Calls => input.output.calls = input.borrow.calls.with_paths(&mut input.projected),
-            BorrowCallPart::Reads => input.output.reads = input.borrow.reads.with_paths(&mut input.projected),
-            BorrowCallPart::Sources => unreachable!(),
-        }
-    }
-
-    unsafe extern "C" fn map_source(context: *mut std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let (source, original) = input.sources.next().unwrap();
-        let path = input.projected.next().unwrap();
-        input.output.union_restricted(&(input.map)(source.clone(), original), &path);
-    }
-
-    fn project_sources(mut self, counts: BorrowCallCounts) -> Borrow {
-        let host = BorrowCallHost { context: std::ptr::from_mut(&mut self).cast(), collect: Self::collect,
-            project: Self::project, restore: Self::restore, map_source: Self::map_source };
-        unsafe { b_map_call_borrows(counts, host) };
-        self.output
-    }
-}
-
-#[repr(C)]
-struct LoopBorrowEdge {
-    level: usize,
-    input: usize,
-    present: u32,
-}
-
-#[repr(C)]
-struct LoopBorrowHost {
-    inspect: unsafe extern "C" fn(*mut std::ffi::c_void) -> LoopBorrowEdge,
-    source: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *const Borrow,
-    replace: unsafe extern "C" fn(*mut std::ffi::c_void, *const Borrow),
-    retain: unsafe extern "C" fn(*mut std::ffi::c_void),
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.ir_control::project_loop_borrow"]
-    fn source_project_loop_borrow(context: *mut std::ffi::c_void, scope: usize, host: LoopBorrowHost);
+    fn b_map_call_borrows(
+        output: BorrowOutputShape, input: BorrowOutputShape,
+        copy: BorrowOutputMerge, move_host: BorrowOutputMerge, drop: BorrowOutputDrop,
+        bindings: *mut std::ffi::c_void,
+        project: unsafe extern "C" fn(
+            *mut std::ffi::c_void, *const &bounds::Clause, usize, *mut std::mem::MaybeUninit<bounds::Clause>,
+        ),
+        map_context: *mut std::ffi::c_void,
+        map_source: unsafe extern "C" fn(*mut std::ffi::c_void, &Source, &bounds::Clause, &mut Borrow),
+    );
+    #[link_name = "bootstrap.call_arguments::project_loop_borrow"]
+    fn source_project_loop_borrow(
+        output: BorrowOutputShape, scope: usize, host: BorrowOutputMerge,
+        context: *mut std::ffi::c_void, source: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *const Borrow,
+    );
 }
 
 impl Borrow {
-    pub(super) fn project_loop_inputs<'a>(
-        mut self, scope: usize, source: impl Fn(usize) -> Option<&'a Borrow>,
-    ) -> Self {
-        use std::{ffi::c_void, iter::Peekable, ptr};
-
-        struct Projection<I: Iterator, F> {
-            inputs: Peekable<I>,
-            result: Borrow,
-            source: F,
+    fn bind_output(&self, bindings: &bounds::OutputBindings, rename_sources: bool) -> Self {
+        unsafe extern "C" fn project(
+            context: *mut std::ffi::c_void, roots: *const &bounds::Clause, count: usize,
+            output: *mut std::mem::MaybeUninit<bounds::Clause>,
+        ) {
+            let bindings = unsafe { &*context.cast::<bounds::OutputBindings>() };
+            let roots = unsafe { std::slice::from_raw_parts(roots, count) };
+            for (slot, clause) in bounds::Clause::output_edge_conditions(roots, bindings).into_iter().enumerate() {
+                unsafe { (*output.add(slot)).write(clause) };
+            }
         }
-        type Input = (LoopInput, bounds::Clause);
-
-        fn project<'a, I: Iterator<Item = Input>, F: Fn(usize) -> Option<&'a Borrow>>(
-            inputs: I, result: Borrow, scope: usize, source: F,
-        ) -> Borrow {
-            unsafe extern "C" fn inspect<I: Iterator<Item = Input>, F>(raw: *mut c_void) -> LoopBorrowEdge {
-                let state = unsafe { &mut *raw.cast::<Projection<I, F>>() };
-                match state.inputs.peek() {
-                    Some((input, _)) => LoopBorrowEdge { level: input.level, input: input.index, present: 1 },
-                    None => LoopBorrowEdge { level: 0, input: 0, present: 0 },
-                }
-            }
-            unsafe extern "C" fn source_at<'a, I: Iterator<Item = Input>, F: Fn(usize) -> Option<&'a Borrow>>(
-                raw: *mut c_void, index: usize,
-            ) -> *const Borrow {
-                let state = unsafe { &*raw.cast::<Projection<I, F>>() };
-                (state.source)(index).map_or(ptr::null(), ptr::from_ref)
-            }
-            unsafe extern "C" fn replace<I: Iterator<Item = Input>, F>(raw: *mut c_void, source: *const Borrow) {
-                let state = unsafe { &mut *raw.cast::<Projection<I, F>>() };
-                // A replace or retain consumes exactly the edge exposed by inspect.
-                let (_, when) = unsafe { state.inputs.next().unwrap_unchecked() };
-                state.result.union_restricted(unsafe { &*source }, &when);
-            }
-            unsafe extern "C" fn retain<I: Iterator<Item = Input>, F>(raw: *mut c_void) {
-                let state = unsafe { &mut *raw.cast::<Projection<I, F>>() };
-                let (input, when) = unsafe { state.inputs.next().unwrap_unchecked() };
-                state.result.inputs.insert_when(input, when);
-            }
-
-            let mut state = Projection { inputs: inputs.peekable(), result, source };
-            unsafe {
-                source_project_loop_borrow(ptr::from_mut(&mut state).cast(), scope, LoopBorrowHost {
-                    inspect: inspect::<I, F>, source: source_at::<I, F>,
-                    replace: replace::<I, F>, retain: retain::<I, F>,
-                });
-            }
-            state.result
+        unsafe extern "C" fn rename_source(
+            context: *mut std::ffi::c_void, source: &Source, when: bounds::Clause, output: &mut Edges<Source>,
+        ) {
+            let bindings = unsafe { &*context.cast::<bounds::OutputBindings>() };
+            output.insert_when(source.clone().bind_outputs(bindings), when);
         }
 
-        let inputs = std::mem::take(&mut self.inputs).into_entries();
-        project(inputs, self, scope, source)
+        let mut result = Self::default();
+        unsafe {
+            b_bind_borrow_output(
+                BorrowOutputShape::writable(&mut result), self.into(), u32::from(rename_sources),
+                BorrowOutputMerge::OPERATIONS, std::ptr::from_ref(bindings).cast_mut().cast(),
+                project, rename_source,
+            );
+        }
+        result
     }
 
+    pub(super) fn project_loop_inputs<'a, F: Fn(usize) -> Option<&'a Borrow>>(
+        mut self, scope: usize, source: F,
+    ) -> Self {
+        unsafe extern "C" fn source_at<'a, F: Fn(usize) -> Option<&'a Borrow>>(
+            raw: *mut std::ffi::c_void, index: usize,
+        ) -> *const Borrow {
+            (unsafe { &*raw.cast::<F>() })(index).map_or(std::ptr::null(), std::ptr::from_ref)
+        }
 
+        unsafe {
+            source_project_loop_borrow(
+                BorrowOutputShape::writable(&mut self), scope, BorrowOutputMerge::OPERATIONS,
+                std::ptr::from_ref(&source).cast_mut().cast(), source_at::<F>,
+            );
+        }
+        self
+    }
 }
 impl NormalizeContract for Borrow {
     fn normalize_contract(&mut self, normal: &mut bounds::Normalizer) {
@@ -1285,8 +1097,7 @@ impl Borrow{
         self.clone().restricted_by(path)
     }
     pub fn selected(mut self, choice:&bounds::Condition, other:&Self) -> Self {
-        BorrowJoin { left: std::slice::from_mut(&mut self), right: std::slice::from_ref(other),
-            empty: Self::default(), condition: Some(choice), paths: None }.join();
+        join_borrow_components(std::slice::from_mut(&mut self), std::slice::from_ref(other), Some(choice));
         self
     }
     fn initialization_guards(&self, lookup:impl Fn(ValueIdentity)->Option<bounds::Proof>)->Self {
@@ -1328,19 +1139,38 @@ impl Borrow{
         self
     }
 
-    pub(super) fn map_sources_at_call(
-        &self, bindings: &BTreeMap<ValueIdentity, bounds::Proof>, map: impl Fn(Source, &bounds::Clause) -> Self,
+    pub(super) fn map_sources_at_call<F: Fn(Source, &bounds::Clause) -> Self>(
+        &self, bindings: &BTreeMap<ValueIdentity, bounds::Proof>, map: F,
     ) -> Self {
-        let counts = BorrowCallCounts { inputs: self.inputs.0.len(), calls: self.calls.0.len(),
-            reads: self.reads.0.len(), sources: self.sources.0.len() };
-        let input = BorrowCallMapping { borrow: self, bindings, map,
-            roots: Vec::with_capacity(counts.inputs + counts.calls + counts.reads + counts.sources),
-            projected: std::vec::IntoIter::default(), sources: self.sources.0.iter(), output: Self::default(),
-        };
-        input.project_sources(counts)
+        unsafe extern "C" fn project(
+            context: *mut std::ffi::c_void, roots: *const &bounds::Clause, count: usize,
+            output: *mut std::mem::MaybeUninit<bounds::Clause>,
+        ) {
+            let bindings = unsafe { &*context.cast::<BTreeMap<ValueIdentity, bounds::Proof>>() };
+            let roots = unsafe { std::slice::from_raw_parts(roots, count) };
+            for (slot, clause) in bounds::Clause::project_guard_paths(roots.iter().copied(), bindings).into_iter().enumerate() {
+                unsafe { (*output.add(slot)).write(clause) };
+            }
+        }
+        unsafe extern "C" fn map_source<F: Fn(Source, &bounds::Clause) -> Borrow>(
+            context: *mut std::ffi::c_void, source: &Source, path: &bounds::Clause, value: &mut Borrow,
+        ) {
+            *value = (unsafe { &*context.cast::<F>() })(source.clone(), path);
+        }
+
+        let mut output = Self::default();
+        unsafe {
+            b_map_call_borrows(
+                BorrowOutputShape::writable(&mut output), self.into(),
+                BorrowOutputMerge::OPERATIONS, BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS,
+                std::ptr::from_ref(bindings).cast_mut().cast(), project,
+                std::ptr::from_ref(&map).cast_mut().cast(), map_source::<F>,
+            );
+        }
+        output
     }
     pub(super) fn bind_guards(&self, bindings: &bounds::OutputBindings) -> Self {
-        BorrowOutputConditions::bind(self, bindings, false)
+        self.bind_output(bindings, false)
     }
     pub(in crate::check) fn retain_sources(&mut self, keep: impl Fn(&Source) -> bool) {
         self.sources.0.retain(|source, _| keep(source));
@@ -1472,7 +1302,7 @@ impl Borrow{
         self.map_sources_at_call(bindings, |source, _| source.at_call(bindings))
     }
     pub fn output_bound(&self, bindings: &bounds::OutputBindings) -> Self {
-        BorrowOutputConditions::bind(self, bindings, true)
+        self.bind_output(bindings, true)
     }
 }
 

@@ -8,6 +8,7 @@ import bootstrap.call_arguments_types;
 import bootstrap.call_arguments_inputs;
 import bootstrap.call_arguments_address;
 import bootstrap.call_arguments_borrows;
+import bootstrap.call_arguments_borrow_ops;
 import bootstrap.call_arguments_reach;
 import bootstrap.call_arguments_memory;
 
@@ -67,12 +68,51 @@ extern "C" address bind_address_identity_values(address original,address output,
     AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
     requires nonzero(host.bound_address) requires nonzero(host.sources);
 extern "C" void join_address_identities(address entries, usize width, u32 conditional, address out_actions) on cpu;
-extern "C" void join_borrow_components(usize width, u32 conditional, BorrowJoinHost host) on cpu
-    requires nonzero(host.equal) requires nonzero(host.branch_paths) requires nonzero(host.restrict_left)
-    requires nonzero(host.merge_right) requires nonzero(host.union_right);
-extern "C" void map_call_borrows(BorrowCallCounts counts, BorrowCallHost host) on cpu
-    requires nonzero(host.collect) requires nonzero(host.project)
-    requires nonzero(host.restore) requires nonzero(host.map_source);
+extern "C" void join_borrow_components(address left, usize width, address right, usize right_count,
+    address condition, BorrowOutputShape layout, BorrowOutputMerge host,
+    cfn<u32,address,address> equal) on cpu
+    requires nonzero(layout.sources.stride) requires nonzero(layout.inputs.stride)
+    requires nonzero(layout.calls.stride) requires nonzero(layout.reads.stride)
+    requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
+    requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
+    requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
+    requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
+    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
+    requires nonzero(equal);
+extern "C" void project_loop_borrow(BorrowOutputShape output, usize scope, BorrowOutputMerge host,
+    address context, cfn<address,address,usize> source) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
+    requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
+    requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
+    requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
+    requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
+    requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
+    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
+    requires nonzero(source);
+extern "C" void map_call_borrows(BorrowOutputShape output, BorrowOutputShape input,
+    BorrowOutputMerge copy, BorrowOutputMerge move_host, BorrowOutputDrop drop,
+    address bindings, cfn<void,address,address,usize,address> project,
+    address map_context, cfn<void,address,address,address,inout<ProjectedBorrowTrees>> map_source) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
+    requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
+    requires nonzero(input.sources.stride) requires nonzero(input.inputs.stride)
+    requires nonzero(input.calls.stride) requires nonzero(input.reads.stride)
+    requires nonzero(copy.inputs.compare) requires nonzero(copy.inputs.key)
+    requires nonzero(copy.calls.compare) requires nonzero(copy.calls.key)
+    requires nonzero(copy.reads.compare) requires nonzero(copy.reads.key)
+    requires nonzero(copy.clauses.either) requires nonzero(copy.clauses.canonical)
+    requires nonzero(copy.clauses.normalized)
+    requires nonzero(move_host.sources.compare) requires nonzero(move_host.sources.key)
+    requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
+    requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
+    requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
+    requires nonzero(move_host.clauses.both) requires nonzero(move_host.clauses.either)
+    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
+    requires nonzero(drop.sources) requires nonzero(drop.inputs)
+    requires nonzero(drop.calls) requires nonzero(drop.reads)
+    requires nonzero(project) requires nonzero(map_source);
 extern "C" void project_task_borrows(usize count, TaskBorrowProjection projection, u32 pending, TaskBorrowHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.emit) requires nonzero(host.emit_pending);
 extern "C" void project_borrow_fields(BorrowFieldSpan fields, usize count, BorrowFieldKind kind, u32 pending, BorrowFieldHost host) on cpu
@@ -174,9 +214,21 @@ extern "C" u32 query_borrow_source(address source,BorrowInquiry inquiry,BorrowRe
 extern "C" BorrowVisibility classify_borrow_source(address source,BorrowReachHost host) on cpu
     requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf);
-extern "C" void bind_borrow_output(BorrowOutputShape shape,u32 rename_sources,BorrowOutputHost host) on cpu
-    requires nonzero(host.collect) requires nonzero(host.project)
-    requires nonzero(host.restore) requires nonzero(host.rename_source);
+extern "C" void bind_borrow_output(BorrowOutputShape output, BorrowOutputShape input, u32 rename_sources,
+    BorrowOutputMerge host, address context,
+    cfn<void,address,address,usize,address> project,
+    cfn<void,address,address,address,address> rename_source) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
+    requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
+    requires nonzero(input.sources.stride) requires nonzero(input.inputs.stride)
+    requires nonzero(input.calls.stride) requires nonzero(input.reads.stride)
+    requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
+    requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
+    requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
+    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.normalized)
+    requires nonzero(project) requires nonzero(rename_source);
 extern "C" AddressViolation validate_address_requirements(AddressRequirements required, AddressRequirementHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.valid_layout) requires nonzero(host.blink_storage)
     requires nonzero(host.writable) requires nonzero(host.initialized) requires nonzero(host.possible)

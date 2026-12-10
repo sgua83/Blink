@@ -210,30 +210,6 @@ void impl_join_address_identities(address entries, usize width, u32 conditional,
         component += 1u64;
     }
 }
-void impl_join_borrow_components(usize width, u32 conditional, BorrowJoinHost host) on cpu
-    requires nonzero(host.equal) requires nonzero(host.branch_paths) requires nonzero(host.restrict_left)
-    requires nonzero(host.merge_right) requires nonzero(host.union_right) {
-    usize component = 0u64;
-    if (conditional == 0) {
-        while (component < width) {
-            host.union_right(host.context, component);
-            component += 1u64;
-        }
-        return;
-    }
-    bool prepared = false;
-    while (component < width) {
-        if (host.equal(host.context, component) == 0) {
-            if (!prepared) {
-                host.branch_paths(host.context);
-                prepared = true;
-            }
-            host.restrict_left(host.context, component);
-            host.merge_right(host.context, component);
-        }
-        component += 1u64;
-    }
-}
 AddressViolation impl_validate_address_requirements(AddressRequirements required, AddressRequirementHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.valid_layout) requires nonzero(host.blink_storage)
     requires nonzero(host.writable) requires nonzero(host.initialized) requires nonzero(host.possible)

@@ -74,6 +74,10 @@
                                              "object":  "blink_compiler_call_arguments_borrows.obj"
                                          },
                                          {
+                                             "source":  "bootstrap/call_arguments_borrow_ops.b",
+                                             "object":  "blink_compiler_call_arguments_borrow_ops.obj"
+                                         },
+                                         {
                                              "source":  "bootstrap/call_arguments_reach.b",
                                              "object":  "blink_compiler_call_arguments_reach.obj"
                                          },
@@ -214,6 +218,33 @@
                           "kind":  "b-header",
                           "target":  "portable",
                           "path":  "SDK/bootstrap/call_arguments_borrows.h",
+                          "requires":  [
+                                           {
+                                               "name":  "BBorrow",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BIR",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BMap",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BModuleInterface",
+                                               "version":  "1.0"
+                                           },
+                                           {
+                                               "name":  "BSyntax",
+                                               "version":  "1.0"
+                                           }
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/bootstrap/call_arguments_borrow_ops.h",
                           "requires":  [
                                            {
                                                "name":  "BBorrow",
