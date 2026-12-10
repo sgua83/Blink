@@ -1,11 +1,7 @@
 module bootstrap.private_slots;
 import codec.ir_dataflow;
 import bootstrap.ordered_tree;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 const usize LIVE_STRIDE = size_of<OrderedNode>() + size_of<TilePrivateKey>();
 
@@ -72,36 +68,35 @@ void live_swap(address slots,address source) on cpu {
 }
 
 address live_clone(address slots) on cpu {
-    let copy = HeapAlloc(GetProcessHeap(),4,size_of<OrderedTree>());
-    unsafe_position<OrderedTree>(copy) = OrderedTree(address(),0u64,0u64,0u64);
-    ordered_tree_copy(slots,copy,LIVE_STRIDE);
+    let copy = alloc_bytes(size_of<OrderedTree>());
+    unsafe_position<OrderedTree>(copy) = OrderedTree(address(), 0u64, 0u64, 0u64);
+    ordered_tree_copy(slots, copy, LIVE_STRIDE);
     return copy;
 }
 
 void live_drop(address slots) on cpu {
     private_slots_clear(slots);
-    HeapFree(GetProcessHeap(),0,slots);
+    free_bytes(slots);
 }
 
 Span private_snapshot(address slots) on cpu {
     let count = unsafe_position<OrderedTree>(slots).count;
     if (count == 0u64) { return Span(address(), 0u64, size_of<TilePrivateKey>()); }
-    let output = HeapAlloc(GetProcessHeap(), 0, count * size_of<TilePrivateKey>());
-    if (output == address()) { abort(); }
+    let output = alloc_bytes(count * size_of<TilePrivateKey>());
     FactCursor cursor = live_cursor(slots);
-    address key = live_next(slots,address_of(cursor));
+    address key = live_next(slots, address_of(cursor));
     usize index = 0u64;
     while (key != address()) {
         let slot = unsafe_address(address_bits(output) + index * size_of<TilePrivateKey>());
         unsafe_position<TilePrivateKey>(slot) = unsafe_position<TilePrivateKey>(key);
         index += 1u64;
-        key = live_next(slots,address_of(cursor));
+        key = live_next(slots, address_of(cursor));
     }
     return Span(output, count, size_of<TilePrivateKey>());
 }
 
 extern "C" void release_private_snapshot(Span snapshot) on cpu {
-    if (snapshot.data != address()) { HeapFree(GetProcessHeap(), 0, snapshot.data); }
+    free_bytes(snapshot.data);
 }
 
 bool live_has(address slots,TilePrivateSpace space,usize index) on cpu {

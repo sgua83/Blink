@@ -3,11 +3,7 @@ import bootstrap.ir_dataflow;
 import bootstrap.private_slots;
 import codec.ir_dataflow;
 import bootstrap.ordered_tree;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address bytes,usize size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+import blink.windows.native_rows;
 
 void private_kill(View value,address live,Host ir) on cpu
     requires nonzero(ir.inspect) {
@@ -40,17 +36,15 @@ enum PrivateWork:u32 {
 };
 struct PrivateWalk { address items; usize count; usize capacity; };
 
-void push_private(inout PrivateWalk walk,PrivateWork action) on cpu {
-    if(walk.count==walk.capacity){
-        let heap=GetProcessHeap();
-        usize next=walk.capacity==0u64 ? 8u64 : walk.capacity*2u64;
-        usize size=next*size_of<PrivateWork>();
-        walk.items=walk.capacity==0u64 ? HeapAlloc(heap,4,size) : HeapReAlloc(heap,4,walk.items,size);
-        walk.capacity=next;
+void push_private(inout PrivateWalk walk, PrivateWork action) on cpu {
+    if (walk.count == walk.capacity) {
+        usize next = walk.capacity == 0u64 ? 8u64 : walk.capacity * 2u64;
+        walk.items = realloc_bytes(walk.items, next * size_of<PrivateWork>());
+        walk.capacity = next;
     }
-    let slot=unsafe_address(address_bits(walk.items)+walk.count*size_of<PrivateWork>());
-    unsafe_position<PrivateWork>(slot)=action;
-    walk.count+=1u64;
+    let slot = unsafe_address(address_bits(walk.items) + walk.count * size_of<PrivateWork>());
+    unsafe_position<PrivateWork>(slot) = action;
+    walk.count += 1u64;
 }
 
 PrivateWork pop_private(inout PrivateWalk walk) on cpu {
@@ -142,7 +136,7 @@ void walk_private(inout PrivateWalk walk,address empty,Host ir) on cpu requires 
             }
         }
     }
-    if(walk.items!=address()){HeapFree(GetProcessHeap(),0,walk.items);}
+    free_bytes(walk.items);
 }
 
 void private_instruction(View value,address live,address breaks,address continues,address exits,address empty,Host ir) on cpu

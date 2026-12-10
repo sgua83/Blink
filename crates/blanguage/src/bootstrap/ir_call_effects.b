@@ -98,45 +98,40 @@ void queue_dependency(inout ReadList pending,DependencyUnit unit,DependencyOwner
  }
 }
 
-extern "C" ReadList seed_dependencies(DependencySeedHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.lookup) {
- ReadList pending=ReadList(ReadStorage(address(),0u64),0u64);
- while (true) {
-  DependencyText name=host.next(host.iterator);
-  if (name.data==address()) { return pending; }
-  queue_dependency(pending,host.lookup(host.units,name),host.owner);
- }
+void expand_dependency_body(Span code, DependencyClosureHost host, inout ReadList pending) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert) {
+    usize index = 0u64;
+    while (index < code.count) {
+        View instruction = host.ir.inspect(node_at(code, index, N_INSTRUCTION));
+        index += 1u64;
+        if (effect_blocks(instruction.tag)) {
+            expand_dependency_body(instruction.first, host, pending);
+            expand_dependency_body(instruction.second, host, pending);
+        } else {
+            DependencyText name = dependency_target(instruction, host.ir);
+            if (name.data != address() && host.insert(host.required, name) != 0) {
+                queue_dependency(pending, host.lookup(host.units, name), host.owner);
+            }
+        }
+    }
 }
 
-void expand_dependency_body(Span code,DependencyClosureHost host,inout ReadList pending) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert) {
- usize index=0u64;
- while (index<code.count) {
-  View instruction=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
-  index+=1u64;
-  if (effect_blocks(instruction.tag)) {
-   expand_dependency_body(instruction.first,host,pending);
-   expand_dependency_body(instruction.second,host,pending);
-  } else {
-   DependencyText name=dependency_target(instruction,host.ir);
-   if (name.data!=address() && host.insert(host.required,name)!=0) {
-    queue_dependency(pending,host.lookup(host.units,name),host.owner);
-   }
-  }
- }
-}
-
-extern "C" void expand_dependencies(inout ReadList pending,DependencyClosureHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert) {
- while (pending.count!=0u64) {
-  pending.count-=1u64;
-  Span body=unsafe_position<Span>(read_row(pending.storage,pending.count,size_of<Span>()));
-  expand_dependency_body(body,host,pending);
- }
-}
-
-extern "C" void release_dependencies(address data,usize capacity) on cpu {
- release_reads(ReadStorage(data,capacity));
+extern "C" void close_dependencies(address roots, usize count, DependencyClosureHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert) {
+    ReadList pending = ReadList(ReadStorage(address(), 0u64), 0u64);
+    usize index = 0u64;
+    while (index < count) {
+        DependencyText name = unsafe_position<DependencyText>(
+            unsafe_address(address_bits(roots) + index * size_of<DependencyText>()));
+        queue_dependency(pending, host.lookup(host.units, name), host.owner);
+        index += 1u64;
+    }
+    while (pending.count != 0u64) {
+        pending.count -= 1u64;
+        Span body = unsafe_position<Span>(read_row(pending.storage, pending.count, size_of<Span>()));
+        expand_dependency_body(body, host, pending);
+    }
+    release_reads(pending.storage);
 }
 
 extern "C" u32 frame_other(address roots,usize reg) on cpu {
@@ -220,16 +215,18 @@ bool register_effect_body(Span code,inout EffectGraph graph,usize caller,Span ro
  return false;
 }
 
-extern "C" void infer_call_effects(usize count,address cursor,cfn<EffectUnit,address> next,Host ir,u32 failures) on cpu
- requires nonzero(next) requires nonzero(ir.inspect) {
- ReadStorage empty=ReadStorage(unsafe_address(0u64),0u64);
- EffectGraph graph=EffectGraph(empty,count,ReadList(empty,0u64));
- reserve_reads(graph.nodes,count,size_of<EffectNode>(),0);
- usize index=0u64;
- while(index<count){
-  unsafe_position<EffectNode>(effect_node(graph,index))=EffectNode(next(cursor),0u64,count);
-  index+=1u64;
- }
+extern "C" void infer_call_effects(address units, usize count, Host ir, u32 failures) on cpu
+    requires nonzero(ir.inspect) {
+    ReadStorage empty = ReadStorage(unsafe_address(0u64), 0u64);
+    EffectGraph graph = EffectGraph(empty, count, ReadList(empty, 0u64));
+    reserve_reads(graph.nodes, count, size_of<EffectNode>(), 0);
+    usize index = 0u64;
+    while (index < count) {
+        EffectUnit row = unsafe_position<EffectUnit>(
+            unsafe_address(address_bits(units) + index * size_of<EffectUnit>()));
+        unsafe_position<EffectNode>(effect_node(graph, index)) = EffectNode(row, 0u64, count);
+        index += 1u64;
+    }
 
  ReadList ready=ReadList(empty,0u64);
  index=0u64;

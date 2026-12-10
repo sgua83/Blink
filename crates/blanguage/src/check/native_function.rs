@@ -3,7 +3,7 @@ use super::*;
 use super::compiled_contract::Contract;
 use cooperative::Argument;
 use returns::Returned;
-use std::{collections::{btree_map, btree_set}, ffi::c_void, ptr};
+use std::{ffi::c_void, ptr};
 use crate::{ir::dataflow::{self, Host as IrHost, Span as IrSpan}, names::Bytes};
 #[repr(u32)]
 enum CleanupInput { Dataset, Owned, Value }
@@ -3940,11 +3940,7 @@ struct EffectUnit {
 
 unsafe extern "C-unwind" {
     #[link_name = "bootstrap.ir_call_effects::infer_call_effects"]
-    fn infer_call_effects(
-        count: usize, cursor: *mut c_void,
-        next: unsafe extern "C-unwind" fn(*mut c_void) -> EffectUnit,
-        ir: IrHost, failures: u32,
-    );
+    fn infer_call_effects(units: *const EffectUnit, count: usize, ir: IrHost, failures: u32);
 }
 
 fn effect_unit(name: &str, unit: &mut Unit, failures: bool) -> EffectUnit {
@@ -3967,26 +3963,15 @@ fn effect_unit(name: &str, unit: &mut Unit, failures: bool) -> EffectUnit {
     row
 }
 
-unsafe extern "C-unwind" fn next_failure(cursor: *mut c_void) -> EffectUnit {
-    let units = unsafe { &mut *cursor.cast::<btree_map::IterMut<'_, String, Option<Unit>>>() };
-    let (name, unit) = units.next().unwrap();
-    effect_unit(name, unit.as_mut().unwrap(), true)
-}
-
-unsafe extern "C-unwind" fn next_frame(cursor: *mut c_void) -> EffectUnit {
-    let units = unsafe { &mut *cursor.cast::<btree_map::IterMut<'_, String, Unit>>() };
-    let (name, unit) = units.next().unwrap();
-    effect_unit(name, unit, false)
-}
-
 fn failure_effects(module: &mut Module) {
-    let mut units = module.units.iter_mut();
-    unsafe { infer_call_effects(units.len(), ptr::from_mut(&mut units).cast(), next_failure, dataflow::HOST, 1) };
+    let rows: Vec<_> = module.units.iter_mut()
+        .map(|(name, unit)| effect_unit(name, unit.as_mut().unwrap(), true)).collect();
+    unsafe { infer_call_effects(rows.as_ptr(), rows.len(), dataflow::HOST, 1) };
 }
 
 fn frame_effects(units: &mut BTreeMap<String, Unit>) {
-    let mut units = units.iter_mut();
-    unsafe { infer_call_effects(units.len(), ptr::from_mut(&mut units).cast(), next_frame, dataflow::HOST, 0) };
+    let rows: Vec<_> = units.iter_mut().map(|(name, unit)| effect_unit(name, unit, false)).collect();
+    unsafe { infer_call_effects(rows.as_ptr(), rows.len(), dataflow::HOST, 0) };
 }
 
 struct FailureContext<'a> {
@@ -4566,16 +4551,7 @@ type Dependencies = BTreeSet<String>;
 struct DependencyVisit {
     output: *mut Dependencies,
     ir: IrHost,
-    add: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes),
-}
-
-#[repr(C)]
-struct DependencySeed<'a> {
-    roots: *mut btree_set::Iter<'a, String>,
-    units: *const NativeUnits,
-    owner: DependencyOwner,
-    next: unsafe extern "C-unwind" fn(*mut btree_set::Iter<'_, String>) -> Bytes,
-    lookup: unsafe extern "C-unwind" fn(*const NativeUnits, Bytes) -> DependencyUnit,
+    add: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32,
 }
 
 #[repr(C)]
@@ -4588,45 +4564,19 @@ struct DependencyClosure {
     insert: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32,
 }
 
-#[repr(C)]
-struct DependencyWork {
-    data: *mut c_void,
-    capacity: usize,
-    count: usize,
-}
-
-impl Drop for DependencyWork {
-    fn drop(&mut self) {
-        // The B list owns this allocation and the original code owns the spans.
-        unsafe { release_dependencies(self.data, self.capacity) };
-    }
-}
-
 unsafe extern "C-unwind" {
     #[link_name = "bootstrap.ir_call_effects::collect_dependencies"]
     fn collect_dependencies(code: IrSpan, visit: DependencyVisit);
     #[link_name = "bootstrap.ir_call_effects::collect_program_dependencies"]
     fn collect_program_dependencies(stages: IrSpan, visit: DependencyVisit);
-    #[link_name = "bootstrap.ir_call_effects::seed_dependencies"]
-    fn seed_dependencies(seed: DependencySeed<'_>) -> DependencyWork;
-    #[link_name = "bootstrap.ir_call_effects::expand_dependencies"]
-    fn expand_dependencies(work: &mut DependencyWork, closure: DependencyClosure);
-    #[link_name = "bootstrap.ir_call_effects::release_dependencies"]
-    fn release_dependencies(data: *mut c_void, capacity: usize);
+    #[link_name = "bootstrap.ir_call_effects::close_dependencies"]
+    fn close_dependencies_native(roots: *const Bytes, count: usize, closure: DependencyClosure);
 }
 
 unsafe extern "C-unwind" fn insert_dependency(output: *mut Dependencies, name: Bytes) -> u32 {
     let name = unsafe { name.text() };
     let output = unsafe { &mut *output };
     u32::from(!output.contains(name) && output.insert(name.into()))
-}
-
-unsafe extern "C-unwind" fn add_dependency(output: *mut Dependencies, name: Bytes) {
-    unsafe { insert_dependency(output, name) };
-}
-
-unsafe extern "C-unwind" fn next_dependency(roots: *mut btree_set::Iter<'_, String>) -> Bytes {
-    unsafe { &mut *roots }.next().map_or_else(Bytes::absent, |name| Bytes::new(name))
 }
 
 unsafe extern "C-unwind" fn dependency_unit(units: *const NativeUnits, name: Bytes) -> DependencyUnit {
@@ -4637,20 +4587,16 @@ unsafe extern "C-unwind" fn dependency_unit(units: *const NativeUnits, name: Byt
 
 fn direct_dependencies(source: IrSpan, collect: unsafe extern "C-unwind" fn(IrSpan, DependencyVisit)) -> Dependencies {
     let mut output = Dependencies::new();
-    unsafe { collect(source, DependencyVisit { output: &mut output, ir: dataflow::HOST, add: add_dependency }) };
+    unsafe { collect(source, DependencyVisit { output: &mut output, ir: dataflow::HOST, add: insert_dependency }) };
     output
 }
 
 fn close_dependencies(units: &NativeUnits, required: &mut Dependencies, owner: Option<&str>) {
-    let module = || DependencyOwner { present: u32::from(owner.is_some()), name: Bytes::new(owner.unwrap_or("")) };
-    let mut pending = {
-        let mut roots = required.iter();
-        unsafe { seed_dependencies(DependencySeed { roots: &mut roots, units, owner: module(),
-            next: next_dependency, lookup: dependency_unit }) }
-    };
-    // The set's root iterator ends before B publishes additional names into it.
-    unsafe { expand_dependencies(&mut pending, DependencyClosure { units, required, owner: module(),
-        ir: dataflow::HOST, lookup: dependency_unit, insert: insert_dependency }) };
+    let roots: Vec<_> = required.iter().map(|name| Bytes::new(name)).collect();
+    let owner = DependencyOwner { present: u32::from(owner.is_some()), name: Bytes::new(owner.unwrap_or("")) };
+    unsafe { close_dependencies_native(roots.as_ptr(), roots.len(), DependencyClosure {
+        units, required, owner, ir: dataflow::HOST, lookup: dependency_unit, insert: insert_dependency,
+    }) };
 }
 
 async fn finalize(

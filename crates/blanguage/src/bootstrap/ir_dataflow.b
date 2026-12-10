@@ -1,5 +1,6 @@
 module bootstrap.ir_dataflow;
 import codec.ir_dataflow;
+import blink.windows.native_rows;
 
 // These tags describe the existing borrowed Rust IR fields at this one
 // private native handoff. They do not name a public IR format or registry.
@@ -266,59 +267,56 @@ extern "C" void visit_local_writes(Span code,Host host,address context,cfn<void,
   index+=1u64;
  }
 }
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-
-const u32 READ_HEAP_EXCEPTIONS=4;
-extern "C" void RtlMoveMemory(address target,address source,u64 bytes) on cpu from "KERNEL32.dll";
-
-void move_ir_row(Span code,usize target,usize source) on cpu {
- RtlMoveMemory(node_at(code,target,N_INSTRUCTION).data,node_at(code,source,N_INSTRUCTION).data,code.stride);
+void move_ir_row(Span code, usize target, usize source) on cpu {
+    copy_bytes(node_at(code, target, N_INSTRUCTION).data, node_at(code, source, N_INSTRUCTION).data, code.stride);
 }
 
-void swap_ir_rows(Span code,usize left,usize right) on cpu {
- array<u8,128> scratch;
- address temporary=address_of(scratch[0]);
- address first=node_at(code,left,N_INSTRUCTION).data;
- address second=node_at(code,right,N_INSTRUCTION).data;
- u64 offset=0u64;
- while(offset<code.stride){
-  u64 bytes=code.stride-offset;
-  if(bytes>size_of<array<u8,128>>()){bytes=size_of<array<u8,128>>();}
-  address a=unsafe_address(address_bits(first)+offset);
-  address b=unsafe_address(address_bits(second)+offset);
-  RtlMoveMemory(temporary,a,bytes);
-  RtlMoveMemory(a,b,bytes);
-  RtlMoveMemory(b,temporary,bytes);
-  offset+=bytes;
- }
+void swap_ir_rows(Span code, usize left, usize right) on cpu {
+    array<u8, 128> scratch;
+    address temporary = address_of(scratch[0]);
+    address first = node_at(code, left, N_INSTRUCTION).data;
+    address second = node_at(code, right, N_INSTRUCTION).data;
+    u64 offset = 0u64;
+    while (offset < code.stride) {
+        u64 bytes = code.stride - offset;
+        if (bytes > size_of<array<u8, 128>>()) { bytes = size_of<array<u8, 128>>(); }
+        address a = unsafe_address(address_bits(first) + offset);
+        address b = unsafe_address(address_bits(second) + offset);
+        copy_bytes(temporary, a, bytes);
+        copy_bytes(a, b, bytes);
+        copy_bytes(b, temporary, bytes);
+        offset += bytes;
+    }
 }
 
-void reserve_reads(inout ReadStorage storage,usize needed,usize stride,u32 flags) on cpu {
- if(needed<=storage.capacity){return;}
- usize grown=storage.capacity==0u64 ? 4u64 : storage.capacity*2u64;
- usize capacity=grown<needed ? needed : grown;
- handle heap=GetProcessHeap();
- if(storage.capacity==0u64){
-  storage.data=HeapAlloc(heap,flags|READ_HEAP_EXCEPTIONS,capacity*stride);
- }else{
-  storage.data=HeapReAlloc(heap,flags|READ_HEAP_EXCEPTIONS,storage.data,capacity*stride);
- }
- storage.capacity=capacity;
+void reserve_reads(inout ReadStorage storage, usize needed, usize stride, u32 flags) on cpu {
+    if (needed <= storage.capacity) { return; }
+    usize grown = storage.capacity == 0u64 ? 4u64 : storage.capacity * 2u64;
+    usize capacity = grown < needed ? needed : grown;
+    u64 bytes = u64(capacity) * u64(stride);
+    if (storage.capacity == 0u64) {
+        storage.data = (flags & READ_HEAP_ZERO) != 0 ? alloc_zeroed(bytes) : alloc_bytes(bytes);
+    } else {
+        u64 previous = u64(storage.capacity) * u64(stride);
+        storage.data = realloc_bytes(storage.data, bytes);
+        if ((flags & READ_HEAP_ZERO) != 0) {
+            zero_bytes(unsafe_address(address_bits(storage.data) + previous), bytes - previous);
+        }
+    }
+    storage.capacity = capacity;
 }
 
-address read_row(ReadStorage storage,usize index,usize stride) on cpu {
- return unsafe_address(address_bits(storage.data)+index*stride);
+address read_row(ReadStorage storage, usize index, usize stride) on cpu {
+    return unsafe_address(address_bits(storage.data) + index * stride);
 }
-address append_read(inout ReadList rows,usize stride) on cpu {
- reserve_reads(rows.storage,rows.count+1u64,stride,0);
- let result=read_row(rows.storage,rows.count,stride);
- rows.count+=1u64;
- return result;
+
+address append_read(inout ReadList rows, usize stride) on cpu {
+    reserve_reads(rows.storage, rows.count + 1u64, stride, 0);
+    let result = read_row(rows.storage, rows.count, stride);
+    rows.count += 1u64;
+    return result;
 }
 
 void release_reads(ReadStorage storage) on cpu {
- if(storage.capacity!=0u64){HeapFree(GetProcessHeap(),0,storage.data);}
+    if (storage.capacity != 0u64) { free_bytes(storage.data); }
 }
