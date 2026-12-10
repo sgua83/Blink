@@ -7,6 +7,7 @@ import bootstrap.call_projection;
 import bootstrap.fact_key;
 import bootstrap.output_bindings;
 import bootstrap.predicate_cases;
+import bootstrap.predicate_cases_types;
 
 const u32 OP_INITIAL_TAG = 8;
 const u32 ORIGIN_EXTERNAL_TAG = 4;
