@@ -540,7 +540,7 @@ impl OriginalReport for Program {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Value {
+pub(crate) struct Value {
     data: *const c_void,
     word: u64,
     detail: u64,
@@ -693,7 +693,7 @@ macro_rules! compiler_value {
 }
 
 #[repr(C)]
-struct Row {
+pub(crate) struct Row {
     values: [Value; 21],
     shape: Shape,
     used: u32,
@@ -821,7 +821,7 @@ fn path_bytes(_: &std::path::PathBuf) -> Value {
     Value::MISSING
 }
 
-unsafe extern "C" fn project(value: Value) -> Row {
+pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
     let record = unsafe { std::mem::transmute::<u32, Record>(value.role) };
     match record {
         #[cfg(feature = "compiler")]

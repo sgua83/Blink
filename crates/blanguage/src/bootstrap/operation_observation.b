@@ -1,5 +1,4 @@
 module bootstrap.operation_observation;
-import codec.ir_inspection;
 
 void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(bytes[0]),u64(N));
@@ -17,42 +16,67 @@ void flag(ArtifactSink sink,bool present) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(value),1u64);
 }
 
-void write_value(OperationValue value,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.item)
-    requires nonzero(host.source) requires nonzero(sink.append) {
-    if(kind==OperationNode::Wide||kind==OperationNode::Bits){wide(sink,value.number);return;}
-    if(kind==OperationNode::Flag){flag(sink,value.number!=0u64);return;}
-    if(kind==OperationNode::Text){
-        wide(sink,value.count);
-        sink.append(sink.context,value.data,value.count);
-        return;
-    }
-    if(kind==OperationNode::Word||u32(kind)>=u32(OperationNode::Scalar)){word(sink,value.number);return;}
-    if(u32(kind)>=u32(OperationNode::Definition)){host.source(value.data,kind,sink);return;}
-    write_operation_material(value.data,kind,host,sink);
+u32 ir_record_kind(OperationNode kind) on cpu {
+    if(kind==OperationNode::Origin){return 52;}
+    if(kind==OperationNode::ForBound){return 53;}
+    if(kind==OperationNode::ForIteration){return 54;}
+    if(kind==OperationNode::ReuseInput){return 55;}
+    if(kind==OperationNode::LocalRead){return 56;}
+    if(kind==OperationNode::IndexedRead){return 57;}
+    if(kind==OperationNode::InputRead){return 58;}
+    if(kind==OperationNode::ReductionInput){return 59;}
+    if(kind==OperationNode::Eliminated){return 60;}
+    if(kind==OperationNode::Interval){return 61;}
+    if(kind==OperationNode::Generated){return 62;}
+    return 63;
 }
 
-void write_column(address node,OperationNode parent,u32 column,
-    OperationNode kind,Cardinality count,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.item)
+u32 anchor_variant(u32 shape) on cpu {
+    if(shape==144){return 0;}
+    if(shape==171){return 29;}
+    if(shape<171){return shape-159;}
+    return shape-160;
+}
+
+u32 ir_slot(OperationNode kind,u32 variant,u32 column) on cpu {
+    if(kind==OperationNode::Eliminated){
+        return variant==0 ? column : column+1;
+    }
+    if(kind==OperationNode::Anchor){
+        if(variant==5||variant==6||variant==8||variant==9){return column+1;}
+        if(variant==14||variant==16){return column>=5 ? column+1 : column;}
+        if(variant==15){return column>=7 ? column+1 : column;}
+        if(variant==17){return column>=4 ? column+1 : column;}
+        if(variant==18){
+            if(column>=10){return column+3;}
+            if(column>=3){return column+2;}
+            return column;
+        }
+        if(variant==19){
+            if(column>=11){return column+3;}
+            if(column>=3){return column+2;}
+            return column;
+        }
+        if(variant==28&&column==2){return 1;}
+    }
+    return column;
+}
+
+void write_scalar_field(IrValue value,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
     requires nonzero(host.source) requires nonzero(sink.append) {
-    let field=host.field(node,parent,column);
-    if(parent==OperationNode::Generated&&column==0){
-        write_generation_reason_wire(u32(field.number),IrSink(sink.context,sink.append));
+    if(kind==OperationNode::Wide||kind==OperationNode::Bits){wide(sink,value.word);return;}
+    if(kind==OperationNode::Flag){flag(sink,value.word!=0u64);return;}
+    if(kind==OperationNode::Text){
+        wide(sink,value.word);
+        sink.append(sink.context,value.data,value.word);
         return;
     }
-    if(count==Cardinality::Maybe||count==Cardinality::MaybeMany){
-        flag(sink,field.present!=0);
-        if(field.present==0){return;}
-    }
-    if(count==Cardinality::Many||count==Cardinality::MaybeMany){
-        wide(sink,field.count);
-        u64 index=0u64;
-        while(index<field.count){
-            write_value(host.item(field.data,kind,index),kind,host,sink);
-            index+=1u64;
-        }
-    }else{write_value(field,kind,host,sink);}
+    if(kind==OperationNode::Word||u32(kind)>=u32(OperationNode::Scalar)){word(sink,value.word);return;}
+    host.source(value.data,kind,sink);
+}
+
+bool is_nested_record(OperationNode kind) on cpu {
+    return u32(kind)>=u32(OperationNode::Origin)&&u32(kind)<=u32(OperationNode::Eliminated);
 }
 
 extern "C" bool selects_operation(u64 start,u64 end,OperationSelection selection) on cpu {
@@ -375,49 +399,117 @@ extern "C" OperationLayout operation_layout(OperationNode kind,u32 variant) on c
     ));
 }
 
-extern "C" void write_operation_material(address node,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.item)
-    requires nonzero(host.source) requires nonzero(sink.append) {
+void write_operation_record(address node,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
+    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append) {
+    let projected=host.project(IrValue(node,0u64,0u64,ValueKind::Record,ir_record_kind(kind)));
     u32 variant=0;
-    if(kind==OperationNode::Anchor||kind==OperationNode::Eliminated){
-        variant=host.variant(node,kind);
+    if(kind==OperationNode::Anchor){
+        variant=anchor_variant(projected.shape);
+        word(sink,u64(variant));
+    }else if(kind==OperationNode::Eliminated){
+        variant=projected.shape-155;
         word(sink,u64(variant));
     }
     let layout=operation_layout(kind,variant);
     let memory=address_of(layout.fields[0]);
+    let values=address_of(projected.values[0]);
     u32 column=0;
     while(column<layout.count){
         let offset=u64(column)*size_of<OperationColumn>();
         let next=unsafe_position<OperationColumn>(unsafe_address(address_bits(memory)+offset));
-        write_column(node,kind,column,next.kind,next.count,host,sink);
+        let slot=ir_slot(kind,variant,column);
+        let field=unsafe_position<IrValue>(unsafe_address(address_bits(values)+u64(slot)*size_of<IrValue>()));
         column+=1;
+        let col=column-1;
+        if(kind==OperationNode::Generated&&col==0){
+            write_generation_reason_wire(u32(field.word),IrSink(sink.context,sink.append));
+            continue;
+        }
+        if(kind==OperationNode::ReuseInput&&col==1){
+            flag(sink,field.word==2u64);
+            continue;
+        }
+        if(kind==OperationNode::Anchor&&variant==0){
+            host.source(node,OperationNode::AnchorSite,sink);
+            continue;
+        }
+        if(kind==OperationNode::Anchor&&variant==28&&col==1){
+            host.source(node,OperationNode::Span,sink);
+            continue;
+        }
+        if(next.count==Cardinality::Maybe||next.count==Cardinality::MaybeMany){
+            bool present=field.kind!=ValueKind::Null&&field.kind!=ValueKind::Missing;
+            flag(sink,present);
+            if(!present){continue;}
+        }
+        if(next.count==Cardinality::Many||next.count==Cardinality::MaybeMany){
+            wide(sink,field.word);
+            u64 index=0u64;
+            while(index<field.word){
+                address item=unsafe_address(address_bits(field.data)+index*field.detail);
+                if(field.kind==ValueKind::LabelList){
+                    u32 tag=field.detail==1u64 ? u32(unsafe_position<u8>(item)) : unsafe_position<u32>(item);
+                    word(sink,u64(tag));
+                }else{
+                    write_operation_record(item,next.kind,host,sink);
+                }
+                index+=1u64;
+            }
+        }else if(is_nested_record(next.kind)){
+            write_operation_record(field.data,next.kind,host,sink);
+        }else{
+            write_scalar_field(field,next.kind,host,sink);
+        }
     }
 }
 
+extern "C" void write_operation_origin(address origin,OperationHost host,ArtifactSink sink) on cpu
+    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append) {
+    write_operation_record(origin,OperationNode::Origin,host,sink);
+}
+
+extern "C" void write_operation_range(OriginalOperationRange range,OperationHost host,ArtifactSink sink) on cpu
+    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append) {
+    wide(sink,range.start);
+    wide(sink,range.end);
+    flag(sink,range.nested!=0);
+    write_operation_record(range.origin,OperationNode::Origin,host,sink);
+}
+
 extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.variant) {
+    requires nonzero(host.project) {
     address current=anchor;
-    let empty=OperationValue(address(),0u64,0u64,0);
     while (current!=address()) {
-        let tag=host.variant(current,OperationNode::Anchor);
-        let first=operation_layout(OperationNode::Anchor,tag).fields[0];
+        let fields=host.project(IrValue(current,0u64,0u64,ValueKind::Record,63));
+        let tag=anchor_variant(fields.shape);
+        let first=anchor_layout(tag).fields[0];
         if (first.member==OperationMember::Context) {
-            current=host.field(current,OperationNode::Anchor,0).data;
+            let v=fields.values[0];
+            current=v.kind==ValueKind::Null ? address() : v.data;
             continue;
         }
+        if (tag==0) {
+            return AnchorLocation(address(),current,address(),address(),0u64,0);
+        }
         if (first.kind==OperationNode::Site) {
-            return AnchorLocation(host.field(current,OperationNode::Anchor,0).data,address(),empty);
+            let v=fields.values[0];
+            return AnchorLocation(v.kind==ValueKind::Null ? address() : v.data,address(),address(),address(),0u64,0);
         }
         if (first.member==OperationMember::Sample) {
-            let sample=host.field(current,OperationNode::Anchor,0).data;
-            return AnchorLocation(host.field(sample,OperationNode::Origin,0).data,address(),empty);
+            let sample=fields.values[0].data;
+            let origin=host.project(IrValue(sample,0u64,0u64,ValueKind::Record,52));
+            let site=origin.values[0];
+            return AnchorLocation(site.kind==ValueKind::Null ? address() : site.data,address(),address(),address(),0u64,0);
         }
         if (first.member==OperationMember::Definition) {
-            let origin=host.field(current,OperationNode::Anchor,0).data;
-            return AnchorLocation(address(),origin,host.field(current,OperationNode::Anchor,1));
+            let def=fields.values[0];
+            let inst=fields.values[1];
+            return AnchorLocation(address(),address(),
+                def.kind==ValueKind::Null ? address() : def.data,
+                inst.data,inst.word,inst.kind==ValueKind::Text ? 1 : 0);
         }
         break;
     }
-    return AnchorLocation(address(),address(),empty);
+    return AnchorLocation(address(),address(),address(),address(),0u64,0);
 }
 

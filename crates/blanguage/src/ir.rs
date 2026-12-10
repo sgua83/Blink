@@ -5267,7 +5267,7 @@ impl CFunctionType {
     }
 }
 
-mod query;
+pub(crate) mod query;
 
 // Shared bootstrap.scalar_fold::BinaryOperation ABI used by folding and SPIR-V.
 #[cfg(feature = "compiler")]

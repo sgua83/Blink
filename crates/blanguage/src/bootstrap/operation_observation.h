@@ -1,5 +1,6 @@
 module bootstrap.operation_observation;
 import bootstrap.artifact_encoding;
+import codec.ir_inspection;
 
 enum OperationNode:u32 {
     Word=0; Wide=1; Flag=2; Text=3; Bits=4;
@@ -8,21 +9,20 @@ enum OperationNode:u32 {
     Interval=15; Anchor=16; Eliminated=17; Definition=18; Declaration=19;
     Site=20; Span=21; Scalar=22; Unary=23; Reuse=24;
     Role=25; Division=26; Partition=27; Uniform=28; Basis=29;
+    AnchorSite=30;
 };
-struct OperationValue { address data; u64 count; u64 number; u32 present; };
 struct OperationHost {
-    cfn<OperationValue,address,OperationNode,u32> field;
-    cfn<u32,address,OperationNode> variant;
-    cfn<OperationValue,address,OperationNode,u64> item;
+    cfn<IrFields,IrValue> project;
     cfn<void,address,OperationNode,ArtifactSink> source;
     cfn<void,address,ArtifactSink> json;
 };
 struct OriginalOperationRange { u64 start; u64 end; address origin; u32 nested; };
 struct OperationRanges { address context; u64 count; cfn<OriginalOperationRange,address,u64> range; };
 struct OperationSelection { u64 start; u64 end; u32 enabled; };
-extern "C" void write_operation_material(address node,OperationNode kind,OperationHost host,ArtifactSink sink) on cpu
-    requires nonzero(host.field) requires nonzero(host.variant) requires nonzero(host.item)
-    requires nonzero(host.source) requires nonzero(sink.append);
+extern "C" void write_operation_origin(address origin,OperationHost host,ArtifactSink sink) on cpu
+    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append);
+extern "C" void write_operation_range(OriginalOperationRange range,OperationHost host,ArtifactSink sink) on cpu
+    requires nonzero(host.project) requires nonzero(host.source) requires nonzero(sink.append);
 extern "C" void report_original_operations(OperationRanges ranges,OperationSelection selection,OperationHost host,ArtifactSink sink) on cpu
     requires nonzero(ranges.range) requires nonzero(host.json) requires nonzero(sink.append);
 extern "C" bool selects_operation(u64 start,u64 end,OperationSelection selection) on cpu;
@@ -52,7 +52,14 @@ struct OperationColumn { OperationNode kind; Cardinality count; OperationMember 
 struct OperationLayout { array<OperationColumn,18> fields; u32 count; };
 extern "C" OperationLayout operation_layout(OperationNode kind,u32 variant) on cpu;
 
-struct AnchorLocation { address site; address definition; OperationValue instance; };
+struct AnchorLocation {
+    address site;
+    address anchor_site;
+    address definition;
+    address instance_data;
+    u64 instance_len;
+    u32 has_instance;
+};
 extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.variant);
+    requires nonzero(host.project);
 

@@ -121,6 +121,10 @@
         {
           "name": "BArtifact",
           "version": "1.0"
+        },
+        {
+          "name": "BIR",
+          "version": "1.0"
         }
       ]
     },
