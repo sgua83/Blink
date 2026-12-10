@@ -100,21 +100,14 @@ struct DatasetLoadHost {
 struct DatasetStoreHost {
     DatasetAddressHost address_host;
     cfn<u32,address,usize> field_width;
-    cfn<u32,address,u32> mark_word;
     cfn<usize,address> zero;
     cfn<void,address,DatasetMemoryAddress,usize,usize,u32> store;
 };
 enum DatasetStoreResult:u32 { Complete=0; Duplicate=1; Access=2; };
 struct DomainWriteField { u32 word; u32 bytes; };
-struct DomainWriteRegion { u32 start; u32 end; u32 present; };
-struct DomainWriteHost {
-    address context;
-    cfn<DomainWriteField,address,usize> field;
-    cfn<DomainWriteRegion,address,u32> region;
-    cfn<void,address,usize,u32> selected;
-};
-void impl_project_domain_write(usize fields, u32 root_offset, DomainWriteHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.region) requires nonzero(host.selected);
+struct DomainWriteRegion { u32 start; u32 end; };
+void impl_project_domain_write(address fields, usize field_count, address regions, usize region_count,
+    u32 root_offset, address context, cfn<void,address,usize,u32> selected) on cpu requires nonzero(selected);
 struct DatasetIoExtent { usize fields; usize words; usize values; };
 void impl_generate_application_loads(DatasetMemoryInput input, address words, DatasetIoExtent extent,
     DatasetLoadHost host) on cpu
@@ -124,7 +117,7 @@ DatasetStoreResult impl_generate_application_stores(DatasetMemoryInput input, ad
     DatasetIoExtent extent, DatasetStoreHost host) on cpu
     requires nonzero(host.address_host.ir.emit) requires nonzero(host.address_host.cpu_source)
     requires nonzero(host.address_host.acquire) requires nonzero(host.field_width)
-    requires nonzero(host.mark_word) requires nonzero(host.zero) requires nonzero(host.store);
+    requires nonzero(host.zero) requires nonzero(host.store);
 enum DatasetDescriptorKind:u32 { Domain=0; Handle=1; Address=2; };
 struct DatasetDescriptorAbi {
     array<u32,4> widths; array<u32,4> offsets; u32 size; u32 alignment; u32 count; DatasetDescriptorKind kind;

@@ -1232,20 +1232,13 @@ struct DomainWriteField {
 struct DomainWriteRegion {
     start: u32,
     end: u32,
-    present: u32,
-}
-
-#[repr(C)]
-struct DomainWriteHost {
-    context: *mut c_void,
-    field: unsafe extern "C" fn(*const c_void, usize) -> DomainWriteField,
-    region: unsafe extern "C" fn(*mut c_void, u32) -> DomainWriteRegion,
-    selected: unsafe extern "C" fn(*mut c_void, usize, u32),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.operator_types::project_domain_write"]
-    fn project_domain_write(fields: usize, root_offset: u32, host: DomainWriteHost);
+    fn project_domain_write(fields: *const DomainWriteField, field_count: usize,
+        regions: *const DomainWriteRegion, region_count: usize, root_offset: u32,
+        context: *mut c_void, selected: unsafe extern "C" fn(*mut c_void, usize, u32));
 }
 
 #[derive(Default)]
@@ -1259,26 +1252,7 @@ impl DomainWriteProjection {
     fn new(fields: &[(Scalar, u32)], regions: &BTreeSet<(u32, u32)>, root_offset: u32) -> Self {
         struct Projection<'a> {
             fields: &'a [(Scalar, u32)],
-            regions: &'a BTreeSet<(u32, u32)>,
-            cursor: std::collections::btree_set::Iter<'a, (u32, u32)>,
             result: DomainWriteProjection,
-        }
-
-        unsafe extern "C" fn field(context: *const c_void, component: usize) -> DomainWriteField {
-            let state = unsafe { &*context.cast::<Projection<'_>>() };
-            let (scalar, word) = state.fields[component];
-            DomainWriteField { word, bytes: scalar.size() }
-        }
-
-        unsafe extern "C" fn region(context: *mut c_void, restart: u32) -> DomainWriteRegion {
-            let state = unsafe { &mut *context.cast::<Projection<'_>>() };
-            if restart != 0 {
-                state.cursor = state.regions.iter();
-            }
-            match state.cursor.next() {
-                Some(&(start, end)) => DomainWriteRegion { start, end, present: 1 },
-                None => DomainWriteRegion { start: 0, end: 0, present: 0 },
-            }
         }
 
         unsafe extern "C" fn selected(context: *mut c_void, component: usize, root_word: u32) {
@@ -1288,9 +1262,16 @@ impl DomainWriteProjection {
             state.result.parts.push(state.fields[component]);
         }
 
-        let mut state = Projection { fields, regions, cursor: regions.iter(), result: Self::default() };
-        let host = DomainWriteHost { context: ptr::from_mut(&mut state).cast(), field, region, selected };
-        unsafe { project_domain_write(fields.len(), root_offset, host) };
+        let field_rows: Vec<DomainWriteField> = fields.iter()
+            .map(|&(scalar, word)| DomainWriteField { word, bytes: scalar.size() }).collect();
+        let region_rows: Vec<DomainWriteRegion> = regions.iter()
+            .map(|&(start, end)| DomainWriteRegion { start, end }).collect();
+        let mut state = Projection { fields, result: Self::default() };
+        unsafe {
+            project_domain_write(field_rows.as_ptr(), field_rows.len(),
+                region_rows.as_ptr(), region_rows.len(), root_offset,
+                ptr::from_mut(&mut state).cast(), selected);
+        }
         state.result
     }
 }
@@ -1308,7 +1289,6 @@ struct DatasetLoadHost {
 struct DatasetStoreHost {
     address_host: DatasetAddressHost,
     field_width: unsafe extern "C" fn(*const c_void, usize) -> u32,
-    mark_word: unsafe extern "C" fn(*mut c_void, u32) -> u32,
     zero: unsafe extern "C" fn(*mut c_void) -> Reg,
     store: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, Reg, u32),
 }
@@ -1331,7 +1311,7 @@ type DatasetElementAddress<'a, 'w> = DatasetAccessEmission<'a, 'w, std::iter::Em
 
 enum DatasetElementValues<'a> {
     Load(&'a Ty, Vec<Reg>),
-    Store(&'a Value, BTreeSet<u32>),
+    Store(&'a Value),
 }
 
 struct DatasetElementEmission<'a, 'w> {
@@ -1398,14 +1378,8 @@ impl<'a, 'w> DatasetElementEmission<'a, 'w> {
 
     unsafe extern "C" fn field_width(context: *const c_void, ordinal: usize) -> u32 {
         let state = unsafe { &*context.cast::<Self>() };
-        let DatasetElementValues::Store(value, _) = &state.values else { unreachable!() };
+        let DatasetElementValues::Store(value) = &state.values else { unreachable!() };
         value.ty.components[ordinal].0.size()
-    }
-
-    unsafe extern "C" fn mark_word(context: *mut c_void, word: u32) -> u32 {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let DatasetElementValues::Store(_, seen) = &mut state.values else { unreachable!() };
-        u32::from(seen.insert(word))
     }
 
     unsafe extern "C" fn zero(context: *mut c_void) -> Reg {
@@ -1415,7 +1389,7 @@ impl<'a, 'w> DatasetElementEmission<'a, 'w> {
 
     unsafe extern "C" fn store(context: *mut c_void, address: DatasetMemoryAddress, ordinal: usize, zero: Reg, word: u32) {
         let state = unsafe { &mut *context.cast::<Self>() };
-        let DatasetElementValues::Store(value, _) = &state.values else { unreachable!() };
+        let DatasetElementValues::Store(value) = &state.values else { unreachable!() };
         state.emit(InstKind::StoreIndexed {
             source: IndexedSource::View {
                 address: address.registers, index: address.index,
@@ -1710,32 +1684,16 @@ enum DomainCallArgument {
     Texture(CallArgument),
 }
 
-#[repr(C)]
-struct ApplicationDatasetHost {
-    context: *mut c_void,
-    resident: unsafe extern "C" fn(*mut c_void) -> u32,
-    initialized: unsafe extern "C" fn(*mut c_void) -> u32,
-}
-
 #[allow(dead_code)]
 #[repr(u32)]
 enum ApplicationDatasetCheck { Complete, Access, Residency, Initialization }
 
 #[repr(C)]
-struct ApplicationInputCount { value: u32, known: u32 }
-
-impl From<Option<u32>> for ApplicationInputCount {
-    fn from(count: Option<u32>) -> Self {
-        Self { value: count.unwrap_or_default(), known: u32::from(count.is_some()) }
-    }
-}
-
-#[repr(C)]
 struct ApplicationBufferInput {
     required_type: *const Ty,
     actual_type: *const Ty,
-    required_count: ApplicationInputCount,
-    actual_count: ApplicationInputCount,
+    required_count: u64,
+    actual_count: u64,
 }
 
 #[repr(C)]
@@ -1759,7 +1717,9 @@ unsafe extern "C" {
     #[link_name = "bootstrap.function_inputs::application_dataset_permits"]
     fn application_dataset_permits(actual: Access, required: Access) -> bool;
     #[link_name = "bootstrap.function_inputs::check_application_dataset"]
-    fn check_application_dataset(actual: Access, required: Access, host: ApplicationDatasetHost) -> ApplicationDatasetCheck;
+    fn check_application_dataset(actual: Access, required: Access, context: *mut c_void,
+        resident: unsafe extern "C" fn(*mut c_void) -> u32,
+        initialized: unsafe extern "C" fn(*mut c_void) -> u32) -> ApplicationDatasetCheck;
     #[link_name = "bootstrap.function_inputs::check_application_inputs"]
     fn check_application_inputs(counts: ApplicationInputCounts, host: ApplicationInputsHost) -> ApplicationInputCheck;
 }
@@ -2735,14 +2695,13 @@ struct StoredWriteQuery<'a, 'w> {
 
 struct StoredWriteRun<'a, 'input, 'w> {
     query: &'a StoredWriteQuery<'input, 'w>,
-    code: &'a [Inst],
     path: &'a bounds::Clause,
     paths: StoredWritePaths,
 }
 
 impl StoredWriteQuery<'_, '_> {
     fn walk(&self, code: &[Inst], initial: bounds::Proof, path: &bounds::Clause) -> StoredWritePaths {
-        let mut run = StoredWriteRun { query: self, code, path, paths: StoredWritePaths {
+        let mut run = StoredWriteRun { query: self, path, paths: StoredWritePaths {
             next: Some(initial), ..StoredWritePaths::default()
         }};
         unsafe { source_stored_write_paths(dataflow::Span::slice(code), ptr::from_mut(&mut run).cast(), STORED_WRITE_HOST); }
@@ -2778,15 +2737,14 @@ fn stored_branch(
 #[repr(C)]
 struct StoredWriteHost {
     ir: dataflow::Host,
-    active: unsafe extern "C" fn(*mut c_void) -> u32,
     transfer: unsafe extern "C" fn(*mut c_void, StoredTransfer),
-    branch: unsafe extern "C" fn(*mut c_void, Reg, dataflow::Span, dataflow::Span),
-    scope: unsafe extern "C" fn(*mut c_void, dataflow::Span),
-    write: unsafe extern "C" fn(*mut c_void, usize),
+    branch: unsafe extern "C" fn(*mut c_void, Reg, dataflow::Span, dataflow::Span) -> u32,
+    scope: unsafe extern "C" fn(*mut c_void, dataflow::Span) -> u32,
+    write: unsafe extern "C" fn(*mut c_void, *const Inst),
 }
 
 const STORED_WRITE_HOST: StoredWriteHost = StoredWriteHost {
-    ir: dataflow::HOST, active: stored_write_active, transfer: stored_write_transfer,
+    ir: dataflow::HOST, transfer: stored_write_transfer,
     branch: stored_write_branch, scope: stored_write_scope, write: stored_write_instruction,
 };
 
@@ -2795,13 +2753,9 @@ unsafe extern "C" {
     fn source_stored_write_paths(code: dataflow::Span, context: *mut c_void, host: StoredWriteHost);
     #[link_name = "bootstrap.ir_control::stored_arms"]
     fn source_stored_arms(
-        context: *mut c_void, truth: StoredTruth, arm: unsafe extern "C" fn(*mut c_void, u32, u32),
+        context: *mut c_void, truth: StoredTruth, yes: dataflow::Span, no: dataflow::Span,
+        arm: unsafe extern "C" fn(*mut c_void, dataflow::Span, u32, u32),
     );
-}
-
-unsafe extern "C" fn stored_write_active(context: *mut c_void) -> u32 {
-    let run = unsafe { &*context.cast::<StoredWriteRun<'_, '_, '_>>() };
-    u32::from(run.paths.next.is_some())
 }
 
 unsafe extern "C" fn stored_write_transfer(context: *mut c_void, transfer: StoredTransfer) {
@@ -2818,49 +2772,49 @@ unsafe extern "C" fn stored_write_transfer(context: *mut c_void, transfer: Store
 struct StoredWriteBranch<'a, 'input, 'w> {
     query: &'a StoredWriteQuery<'input, 'w>,
     path: &'a bounds::Clause,
-    code: [&'a [Inst]; 2],
     condition: bounds::Condition,
     input: Option<bounds::Proof>,
     arms: [StoredWritePaths; 2],
 }
 
-unsafe extern "C" fn stored_write_arm(context: *mut c_void, yes: u32, copy: u32) {
+unsafe extern "C" fn stored_write_arm(context: *mut c_void, code: dataflow::Span, yes: u32, copy: u32) {
     let branch = unsafe { &mut *context.cast::<StoredWriteBranch<'_, '_, '_>>() };
     let input = if copy != 0 { branch.input.as_ref().unwrap().clone() } else { branch.input.take().unwrap() };
-    let arm = yes as usize;
     let path = branch.condition.assume(branch.path, yes != 0);
-    branch.arms[arm] = branch.query.walk(branch.code[arm], input, &path);
+    branch.arms[yes as usize] = branch.query.walk(unsafe { code.as_slice() }, input, &path);
 }
 
-unsafe extern "C" fn stored_write_branch(context: *mut c_void, reg: Reg, yes: dataflow::Span, no: dataflow::Span) {
+unsafe extern "C" fn stored_write_branch(context: *mut c_void, reg: Reg, yes: dataflow::Span, no: dataflow::Span) -> u32 {
     let run = unsafe { &mut *context.cast::<StoredWriteRun<'_, '_, '_>>() };
     let (condition, truth) = stored_branch(run.query.controls, reg, run.path);
     let mut branch = StoredWriteBranch {
-        query: run.query, path: run.path, code: unsafe { [no.as_slice(), yes.as_slice()] },
-        condition, input: run.paths.next.take(), arms: [StoredWritePaths::default(), StoredWritePaths::default()],
+        query: run.query, path: run.path, condition, input: run.paths.next.take(),
+        arms: [StoredWritePaths::default(), StoredWritePaths::default()],
     };
-    unsafe { source_stored_arms(ptr::from_mut(&mut branch).cast(), truth, stored_write_arm); }
+    unsafe { source_stored_arms(ptr::from_mut(&mut branch).cast(), truth, yes, no, stored_write_arm); }
     let [no, yes] = branch.arms;
     let choice = Some(&branch.condition);
     run.paths.next = join_stored(yes.next, no.next, choice);
     run.paths.continued = join_stored(run.paths.continued.take(), join_stored(yes.continued, no.continued, choice), None);
     run.paths.exited = join_stored(run.paths.exited.take(), join_stored(yes.exited, no.exited, choice), None);
     run.paths.broken = join_stored(run.paths.broken.take(), join_stored(yes.broken, no.broken, choice), None);
+    u32::from(run.paths.next.is_some())
 }
 
-unsafe extern "C" fn stored_write_scope(context: *mut c_void, body: dataflow::Span) {
+unsafe extern "C" fn stored_write_scope(context: *mut c_void, body: dataflow::Span) -> u32 {
     let run = unsafe { &mut *context.cast::<StoredWriteRun<'_, '_, '_>>() };
     let child = run.query.walk(unsafe { body.as_slice() }, run.paths.next.take().unwrap(), run.path);
     run.paths.next = join_stored(child.next, child.exited, None);
     run.paths.continued = join_stored(run.paths.continued.take(), child.continued, None);
     run.paths.broken = join_stored(run.paths.broken.take(), child.broken, None);
+    u32::from(run.paths.next.is_some())
 }
 
-unsafe extern "C" fn stored_write_instruction(context: *mut c_void, index: usize) {
+unsafe extern "C" fn stored_write_instruction(context: *mut c_void, inst: *const Inst) {
     let run = unsafe { &mut *context.cast::<StoredWriteRun<'_, '_, '_>>() };
     let query = run.query;
     run.paths.next = Some(ApplicationLoads(query.builder).stored_write(
-        &run.code[index], run.paths.next.take().unwrap(), query.data, query.source,
+        unsafe { &*inst }, run.paths.next.take().unwrap(), query.data, query.source,
         query.word, query.scalar, run.path, query.state,
     ));
 }
@@ -2876,14 +2830,13 @@ struct InterferenceQuery<'a, 'w> {
 
 struct InterferenceRun<'a, 'input, 'w> {
     query: &'a InterferenceQuery<'input, 'w>,
-    code: &'a [Inst],
     path: &'a bounds::Clause,
     result: Option<bounds::Proof>,
 }
 
 impl InterferenceQuery<'_, '_> {
     fn walk(&self, code: &[Inst], path: &bounds::Clause) -> Option<bounds::Proof> {
-        let mut run = InterferenceRun { query: self, code, path, result: None };
+        let mut run = InterferenceRun { query: self, path, result: None };
         unsafe { source_iteration_interference(dataflow::Span::slice(code), ptr::from_mut(&mut run).cast(), INTERFERENCE_HOST); }
         run.result
     }
@@ -2912,12 +2865,11 @@ impl InterferenceQuery<'_, '_> {
 struct InterferenceHost {
     ir: dataflow::Host,
     branch: unsafe extern "C" fn(*mut c_void, Reg, dataflow::Span, dataflow::Span),
-    nested: unsafe extern "C" fn(*mut c_void, dataflow::Span, dataflow::Span),
-    write: unsafe extern "C" fn(*mut c_void, usize),
+    write: unsafe extern "C" fn(*mut c_void, *const Inst),
 }
 
 const INTERFERENCE_HOST: InterferenceHost = InterferenceHost {
-    ir: dataflow::HOST, branch: interference_branch, nested: interference_nested, write: interference_write,
+    ir: dataflow::HOST, branch: interference_branch, write: interference_write,
 };
 
 unsafe extern "C" {
@@ -2928,39 +2880,28 @@ unsafe extern "C" {
 struct InterferenceBranch<'a, 'input, 'w> {
     query: &'a InterferenceQuery<'input, 'w>,
     path: &'a bounds::Clause,
-    code: [&'a [Inst]; 2],
     condition: bounds::Condition,
     result: Option<bounds::Proof>,
 }
 
-unsafe extern "C" fn interference_arm(context: *mut c_void, yes: u32, _: u32) {
+unsafe extern "C" fn interference_arm(context: *mut c_void, code: dataflow::Span, yes: u32, _: u32) {
     let branch = unsafe { &mut *context.cast::<InterferenceBranch<'_, '_, '_>>() };
     let path = branch.condition.assume(branch.path, yes != 0);
-    let result = branch.query.walk(branch.code[yes as usize], &path);
+    let result = branch.query.walk(unsafe { code.as_slice() }, &path);
     branch.result = join_stored(branch.result.take(), result, None);
 }
 
 unsafe extern "C" fn interference_branch(context: *mut c_void, reg: Reg, yes: dataflow::Span, no: dataflow::Span) {
     let run = unsafe { &mut *context.cast::<InterferenceRun<'_, '_, '_>>() };
     let (condition, truth) = stored_branch(run.query.controls, reg, run.path);
-    let mut branch = InterferenceBranch {
-        query: run.query, path: run.path, code: unsafe { [no.as_slice(), yes.as_slice()] }, condition, result: None,
-    };
-    unsafe { source_stored_arms(ptr::from_mut(&mut branch).cast(), truth, interference_arm); }
+    let mut branch = InterferenceBranch { query: run.query, path: run.path, condition, result: None };
+    unsafe { source_stored_arms(ptr::from_mut(&mut branch).cast(), truth, yes, no, interference_arm); }
     run.result = join_stored(run.result.take(), branch.result, None);
 }
 
-unsafe extern "C" fn interference_nested(context: *mut c_void, first: dataflow::Span, second: dataflow::Span) {
+unsafe extern "C" fn interference_write(context: *mut c_void, inst: *const Inst) {
     let run = unsafe { &mut *context.cast::<InterferenceRun<'_, '_, '_>>() };
-    let first = run.query.walk(unsafe { first.as_slice() }, run.path);
-    // A scope has only the first span. A loop contributes its condition and body as one group.
-    let second = (second.count != 0).then(|| run.query.walk(unsafe { second.as_slice() }, run.path)).flatten();
-    run.result = join_stored(run.result.take(), join_stored(first, second, None), None);
-}
-
-unsafe extern "C" fn interference_write(context: *mut c_void, index: usize) {
-    let run = unsafe { &mut *context.cast::<InterferenceRun<'_, '_, '_>>() };
-    let proof = run.query.write(&run.code[index], run.path);
+    let proof = run.query.write(unsafe { &*inst }, run.path);
     run.result = join_stored(run.result.take(), proof, None);
 }
 
@@ -5219,12 +5160,11 @@ impl Builder<'_> {
         generation: Option<Arc<GeneratedOrigin>>) -> Result<()> {
         let input = self.application_memory_input(handle, index, stride, true, None);
         let extent = DatasetIoExtent { fields: value.ty.components.len(), words: words.len(), values: value.regs.len() };
-        let values = DatasetElementValues::Store(&value, BTreeSet::new());
+        let values = DatasetElementValues::Store(&value);
         let mut state = DatasetElementEmission::new(self, handle, identity, span, values, generation);
         let host = DatasetStoreHost {
             address_host: state.host(), field_width: DatasetElementEmission::field_width,
-            mark_word: DatasetElementEmission::mark_word, zero: DatasetElementEmission::zero,
-            store: DatasetElementEmission::store,
+            zero: DatasetElementEmission::zero, store: DatasetElementEmission::store,
         };
         let result = unsafe { generate_application_stores(input, words.as_ptr(), extent, host) };
         state.access.status?;
@@ -5257,8 +5197,7 @@ impl Builder<'_> {
         }
 
         let mut state = Check { builder: self, data, target, span, initialization: Ok(()) };
-        let host = ApplicationDatasetHost { context: ptr::from_mut(&mut state).cast(), resident, initialized };
-        match unsafe { check_application_dataset(data.access, access, host) } {
+        match unsafe { check_application_dataset(data.access, access, ptr::from_mut(&mut state).cast(), resident, initialized) } {
             ApplicationDatasetCheck::Complete => Ok(()),
             ApplicationDatasetCheck::Access => self.fail(span, "B227", "dataset借用的访问模式不能转换为被调参数权限"),
             ApplicationDatasetCheck::Residency => self.fail(span, "B266", "实际存储与调用位置不一致；先显式 upload／download"),
@@ -5291,7 +5230,8 @@ impl Builder<'_> {
             let actual = &state.data[binding];
             ApplicationBufferInput {
                 required_type: ptr::from_ref(&required.ty), actual_type: ptr::from_ref(actual.element_layout().1),
-                required_count: required.count.into(), actual_count: actual.count.into(),
+                required_count: required.count.map_or(u64::MAX, u64::from),
+                actual_count: actual.count.map_or(u64::MAX, u64::from),
             }
         }
 

@@ -13,23 +13,18 @@ enum RefBody:u32 {Atomic=0;OwnedInOut=1;OwnedOutput=2;ReadContent=3;Empty=4;};
 struct Mode {u32 application;u32 c_abi;u32 cooperative;};
 struct Reference {u32 initialize;RefBody body;};
 enum ApplicationDatasetCheck:u32 { Complete=0; Access=1; Residency=2; Initialization=3; };
-struct ApplicationDatasetHost {
-    address context;
-    cfn<u32,address> resident;
-    cfn<u32,address> initialized;
-};
 
 extern "C" bool application_dataset_permits(CallAccess actual, CallAccess required) on cpu;
 
 extern "C" ApplicationDatasetCheck check_application_dataset(CallAccess actual, CallAccess required,
-    ApplicationDatasetHost host) on cpu requires nonzero(host.resident) requires nonzero(host.initialized);
+    address context, cfn<u32,address> resident, cfn<u32,address> initialized) on cpu
+    requires nonzero(resident) requires nonzero(initialized);
 
-struct ApplicationInputCount { u32 value; u32 known; };
 struct ApplicationBufferInput {
     address required_type;
     address actual_type;
-    ApplicationInputCount required_count;
-    ApplicationInputCount actual_count;
+    u64 required_count;
+    u64 actual_count;
 };
 
 struct ApplicationInputCounts {

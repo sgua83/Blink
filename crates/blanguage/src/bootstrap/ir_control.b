@@ -119,38 +119,43 @@ extern "C" address stored_position(Span code,Span registers,u32 word,u32 scalar,
 }
 
 extern "C" void stored_write_paths(Span code,address context,StoredWriteHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.active) requires nonzero(host.transfer)
+ requires nonzero(host.ir.inspect) requires nonzero(host.transfer)
  requires nonzero(host.branch) requires nonzero(host.scope) requires nonzero(host.write) {
  usize index=0u64;
- while(index<code.count&&host.active(context)!=0){
-  View instruction=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
+ while(index<code.count){
+  Node current=node_at(code,index,N_INSTRUCTION);
+  View instruction=host.ir.inspect(current);
   u32 kind=instruction.tag;
   if(kind==OP_CONTINUE_VALUE){host.transfer(context,StoredTransfer::Continue);return;}
   if(kind==OP_EXIT_VALUE){host.transfer(context,StoredTransfer::Exit);return;}
   if(kind==OP_BREAK_VALUE){host.transfer(context,StoredTransfer::Break);return;}
-  if(kind==OP_BRANCH){host.branch(context,instruction.a,instruction.first,instruction.second);}
-  else if(kind==OP_SCOPE){host.scope(context,instruction.first);}
-  else{host.write(context,index);}
+  if(kind==OP_BRANCH){if(host.branch(context,instruction.a,instruction.first,instruction.second)==0){return;}}
+  else if(kind==OP_SCOPE){if(host.scope(context,instruction.first)==0){return;}}
+  else{host.write(context,current.data);}
   index+=1u64;
  }
 }
 
-extern "C" void stored_arms(address context,StoredTruth truth,cfn<void,address,u32,u32> arm) on cpu
- requires nonzero(arm) {
- if(truth!=StoredTruth::No){arm(context,1,u32(truth==StoredTruth::Both));}
- if(truth!=StoredTruth::Yes){arm(context,0,0);}
+extern "C" void stored_arms(address context,StoredTruth truth,Span yes,Span no,
+ cfn<void,address,Span,u32,u32> arm) on cpu requires nonzero(arm) {
+ if(truth!=StoredTruth::No){arm(context,yes,1,u32(truth==StoredTruth::Both));}
+ if(truth!=StoredTruth::Yes){arm(context,no,0,0);}
 }
 
 extern "C" void iteration_interference(Span code,address context,InterferenceHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.branch) requires nonzero(host.nested) requires nonzero(host.write) {
+ requires nonzero(host.ir.inspect) requires nonzero(host.branch) requires nonzero(host.write) {
  usize index=0u64;
  while(index<code.count){
-  View instruction=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
+  Node current=node_at(code,index,N_INSTRUCTION);
+  View instruction=host.ir.inspect(current);
   u32 kind=instruction.tag;
   if(kind==OP_BRANCH){host.branch(context,instruction.a,instruction.first,instruction.second);}
-  else if(kind==OP_SCOPE||kind==OP_LOOP_VALUE){host.nested(context,instruction.first,instruction.second);}
+  else if(kind==OP_SCOPE||kind==OP_LOOP_VALUE){
+   iteration_interference(instruction.first,context,host);
+   if(instruction.second.count!=0u64){iteration_interference(instruction.second,context,host);}
+  }
   else if(kind==OP_STORE||kind==OP_STORE_INDEXED||kind==OP_INVOKE||kind==OP_ATOMIC||kind==OP_APPEND){
-   host.write(context,index);
+   host.write(context,current.data);
   }
   index+=1u64;
  }

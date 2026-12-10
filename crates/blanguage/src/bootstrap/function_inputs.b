@@ -1,5 +1,6 @@
 module bootstrap.function_inputs;
 import bootstrap.call_execution;
+import blink.windows.native_rows;
 
 extern "C" bool application_dataset_permits(CallAccess actual, CallAccess required) on cpu {
     if (actual == CallAccess::Atomic) { return required == CallAccess::Atomic; }
@@ -8,11 +9,12 @@ extern "C" bool application_dataset_permits(CallAccess actual, CallAccess requir
 }
 
 extern "C" ApplicationDatasetCheck check_application_dataset(CallAccess actual, CallAccess required,
-    ApplicationDatasetHost host) on cpu requires nonzero(host.resident) requires nonzero(host.initialized) {
+    address context, cfn<u32,address> resident, cfn<u32,address> initialized) on cpu
+    requires nonzero(resident) requires nonzero(initialized) {
     if (!application_dataset_permits(actual, required)) { return ApplicationDatasetCheck::Access; }
-    if (host.resident(host.context) == 0) { return ApplicationDatasetCheck::Residency; }
+    if (resident(context) == 0) { return ApplicationDatasetCheck::Residency; }
     if (required == CallAccess::Read || required == CallAccess::InOut || required == CallAccess::Atomic) {
-        if (host.initialized(host.context) == 0) { return ApplicationDatasetCheck::Initialization; }
+        if (initialized(context) == 0) { return ApplicationDatasetCheck::Initialization; }
     }
     return ApplicationDatasetCheck::Complete;
 }
@@ -32,8 +34,7 @@ extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts
         if (host.same_type(host.context, buffer.required_type, buffer.actual_type) == 0) {
             return ApplicationInputCheck::Type;
         }
-        if (buffer.required_count.known != 0 &&
-            (buffer.actual_count.known == 0 || buffer.required_count.value != buffer.actual_count.value)) {
+        if (buffer.required_count != ~0u64 && buffer.actual_count != buffer.required_count) {
             return ApplicationInputCheck::Shape;
         }
         index += 1u64;
@@ -583,21 +584,9 @@ usize contract_path_name_end(address text,usize length,usize start) on cpu {
     return at;
 }
 
-extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address data) on cpu from "ucrtbase.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
-struct ContractPathStorage { address parts; usize count; usize capacity; };
-
-void append_contract_path_part(inout ContractPathStorage storage, ContractPathPart part) on cpu {
-    if (storage.count == storage.capacity) {
-        let capacity = max(4u64,storage.capacity*2u64);
-        let grown = realloc(storage.parts,capacity*size_of<ContractPathPart>());
-        if (grown == address()) { abort(); }
-        storage.parts = grown;
-        storage.capacity = capacity;
-    }
-    let position = unsafe_address(address_bits(storage.parts)+storage.count*size_of<ContractPathPart>());
+void append_contract_path_part(inout Rows storage, ContractPathPart part) on cpu {
+    if (!reserve_one(storage, size_of<ContractPathPart>())) { abort_memory(); }
+    let position = unsafe_address(address_bits(storage.data) + storage.count * size_of<ContractPathPart>());
     unsafe_position<ContractPathPart>(position) = part;
     storage.count += 1u64;
 }
@@ -609,7 +598,7 @@ ContractPathPart contract_path_part(address parts, usize index) on cpu {
 extern "C" ContractPathInfo read_contract_path(address text,usize length) on cpu {
     let root = contract_path_name_end(text,length,0u64);
     usize at = root;
-    ContractPathStorage storage = ContractPathStorage(address(),0u64,0u64);
+    Rows storage = empty_rows();
     usize first_member=~0u64;
     while(at<length) {
         if(contract_path_byte(text,at)==46) {
@@ -625,10 +614,10 @@ extern "C" ContractPathInfo read_contract_path(address text,usize length) on cpu
             at=length;
         }
     }
-    return ContractPathInfo(storage.parts,storage.count,root,first_member);
+    return ContractPathInfo(storage.data,storage.count,root,first_member);
 }
 
-extern "C" void release_contract_path(address parts) on cpu { free(parts); }
+extern "C" void release_contract_path(address parts) on cpu { free_bytes(parts); }
 
 usize find_contract_path_kind(address parts, usize count, usize start, ContractPathKind kind) on cpu {
     usize index = start;
@@ -671,60 +660,83 @@ extern "C" usize skip_initial_contract_elements(address parts, usize count) on c
 
 struct RootLengthPair { usize left; usize right; };
 
-extern "C" void qsort(address pairs, usize count, usize bytes,
-    cfn<i32,address,address> compare) on cpu from "ucrtbase.dll";
-
-extern "C" i32 compare_root_length_pair(address left, address right) on cpu {
-    let a = unsafe_position<RootLengthPair>(left);
-    let b = unsafe_position<RootLengthPair>(right);
-    if (a.left != b.left) { return a.left < b.left ? i32(-1) : i32(1); }
-    if (a.right != b.right) { return a.right < b.right ? i32(-1) : i32(1); }
-    return i32(0);
+bool root_length_pair_less(RootLengthPair a, RootLengthPair b) on cpu {
+    return a.left != b.left ? a.left < b.left : a.right < b.right;
 }
 
 address root_length_pair_at(address pairs, usize index) on cpu {
     return unsafe_address(address_bits(pairs) + index * size_of<RootLengthPair>());
 }
 
+void sift_down_root_length_pair(address pairs, usize start, usize end) on cpu {
+    usize root = start;
+    while (root * 2u64 + 1u64 < end) {
+        usize child = root * 2u64 + 1u64;
+        if (child + 1u64 < end && root_length_pair_less(
+            unsafe_position<RootLengthPair>(root_length_pair_at(pairs, child)),
+            unsafe_position<RootLengthPair>(root_length_pair_at(pairs, child + 1u64)))) {
+            child += 1u64;
+        }
+        let parent_value = unsafe_position<RootLengthPair>(root_length_pair_at(pairs, root));
+        let child_value = unsafe_position<RootLengthPair>(root_length_pair_at(pairs, child));
+        if (!root_length_pair_less(parent_value, child_value)) { return; }
+        unsafe_position<RootLengthPair>(root_length_pair_at(pairs, root)) = child_value;
+        unsafe_position<RootLengthPair>(root_length_pair_at(pairs, child)) = parent_value;
+        root = child;
+    }
+}
+
+void sort_root_length_pairs(address pairs, usize count) on cpu {
+    if (count < 2u64) { return; }
+    usize start = count / 2u64;
+    while (start > 0u64) {
+        start -= 1u64;
+        sift_down_root_length_pair(pairs, start, count);
+    }
+    usize end = count;
+    while (end > 1u64) {
+        end -= 1u64;
+        let first = unsafe_position<RootLengthPair>(pairs);
+        let last = unsafe_position<RootLengthPair>(root_length_pair_at(pairs, end));
+        unsafe_position<RootLengthPair>(pairs) = last;
+        unsafe_position<RootLengthPair>(root_length_pair_at(pairs, end)) = first;
+        sift_down_root_length_pair(pairs, 0u64, end);
+    }
+}
+
 extern "C" RootLengthFailure collect_root_lengths(usize count, address context,
     cfn<RootLengthInput,address,usize> read, cfn<void,address,usize,usize> publish) on cpu
     requires nonzero(read) requires nonzero(publish) {
-    address pairs = address();
-    usize capacity = 0u64;
-    usize size = 0u64;
+    Rows pairs = empty_rows();
     usize index = 0u64;
     while (index < count) {
         let input = read(context,index);
         if (input.state != RootLengthState::Other) {
             if (input.state != RootLengthState::Pair) {
-                free(pairs);
+                free_bytes(pairs.data);
                 return RootLengthFailure(index,input.state);
             }
-            if (size == capacity) {
-                capacity = max(4u64,capacity*2u64);
-                pairs = realloc(pairs,capacity*size_of<RootLengthPair>());
-                if (pairs == address()) { abort(); }
-            }
+            if (!reserve_one(pairs, size_of<RootLengthPair>())) { abort_memory(); }
             let pair = RootLengthPair(min(input.left,input.right),max(input.left,input.right));
-            unsafe_position<RootLengthPair>(root_length_pair_at(pairs,size)) = pair;
-            size += 1u64;
+            unsafe_position<RootLengthPair>(root_length_pair_at(pairs.data, pairs.count)) = pair;
+            pairs.count += 1u64;
         }
         index += 1u64;
     }
-    if (size != 0u64) {
-        qsort(pairs,size,size_of<RootLengthPair>(),c_function(compare_root_length_pair));
-        RootLengthPair previous = unsafe_position<RootLengthPair>(pairs);
+    if (pairs.count != 0u64) {
+        sort_root_length_pairs(pairs.data, pairs.count);
+        RootLengthPair previous = unsafe_position<RootLengthPair>(pairs.data);
         publish(context,previous.left,previous.right);
         index = 1u64;
-        while (index < size) {
-            let pair = unsafe_position<RootLengthPair>(root_length_pair_at(pairs,index));
+        while (index < pairs.count) {
+            let pair = unsafe_position<RootLengthPair>(root_length_pair_at(pairs.data, index));
             if (pair.left != previous.left || pair.right != previous.right) {
                 publish(context,pair.left,pair.right);
                 previous = pair;
             }
             index += 1u64;
         }
-        free(pairs);
+        free_bytes(pairs.data);
     }
     return RootLengthFailure(0u64,RootLengthState::Other);
 }

@@ -13,26 +13,24 @@ enum StoredTransfer:u32 { Continue=0; Exit=1; Break=2; };
 enum StoredTruth:u32 { Both=0; Yes=1; No=2; };
 struct StoredWriteHost {
  Host ir;
- cfn<u32,address> active;
  cfn<void,address,StoredTransfer> transfer;
- cfn<void,address,usize,Span,Span> branch;
- cfn<void,address,Span> scope;
- cfn<void,address,usize> write;
+ cfn<u32,address,usize,Span,Span> branch;
+ cfn<u32,address,Span> scope;
+ cfn<void,address,address> write;
 };
 extern "C" void stored_write_paths(Span code,address context,StoredWriteHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.active) requires nonzero(host.transfer)
+ requires nonzero(host.ir.inspect) requires nonzero(host.transfer)
  requires nonzero(host.branch) requires nonzero(host.scope) requires nonzero(host.write);
-extern "C" void stored_arms(address context,StoredTruth truth,cfn<void,address,u32,u32> arm) on cpu
- requires nonzero(arm);
+extern "C" void stored_arms(address context,StoredTruth truth,Span yes,Span no,
+ cfn<void,address,Span,u32,u32> arm) on cpu requires nonzero(arm);
 
 struct InterferenceHost {
  Host ir;
  cfn<void,address,usize,Span,Span> branch;
- cfn<void,address,Span,Span> nested;
- cfn<void,address,usize> write;
+ cfn<void,address,address> write;
 };
 extern "C" void iteration_interference(Span code,address context,InterferenceHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.branch) requires nonzero(host.nested) requires nonzero(host.write);
+ requires nonzero(host.ir.inspect) requires nonzero(host.branch) requires nonzero(host.write);
 
 struct LoopPaths { address live; address exited; };
 enum LoopPathOp:u32 { RecordBreak=0; Clear=1; Union=2; };
