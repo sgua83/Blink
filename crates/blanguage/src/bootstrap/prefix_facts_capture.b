@@ -172,9 +172,9 @@ void add_index_path_fact(address facts, FactView view) on cpu {
     fact_tree_insert(facts, raw);
 }
 address conjoin_proof_component_condition(address known, address proof, usize component) on cpu {
-    address slot = condition_slot_at(proof_record_columns(proof).conditions, component);
-    if (slot == address()) { return known; }
-    ProofConditionCases cases = borrowed_condition_cases(slot);
+    address payload = condition_field(proof_record_columns(proof).conditions, component);
+    if (payload == address()) { return known; }
+    ProofConditionCases cases = borrowed_condition_cases(payload);
     return conjoin_index_path(known, combine_clause_either(cases.no, cases.yes));
 }
 
