@@ -101,10 +101,50 @@ extern "C" void map_call_borrows(BorrowOutputShape output, BorrowOutputShape inp
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(project) requires nonzero(map_source) { impl_map_call_borrows(output, input, copy, move_host, drop, bindings, project, map_context, map_source); }
-extern "C" void project_task_borrows(usize count, TaskBorrowProjection projection, u32 pending, TaskBorrowHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.emit) requires nonzero(host.emit_pending) { impl_project_task_borrows(count, projection, pending, host); }
-extern "C" void project_borrow_fields(BorrowFieldSpan fields, usize count, BorrowFieldKind kind, u32 pending, BorrowFieldHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.reserve) requires nonzero(host.emit) requires nonzero(host.emit_pending) { impl_project_borrow_fields(fields, count, kind, pending, host); }
+extern "C" void project_task_borrows(
+    BorrowOutputShape output, BorrowOutputShape input, TaskBorrowProjection projection,
+    BorrowOutputMerge move_host, BorrowOutputDrop drop,
+    address context,
+    cfn<TaskBorrowEdge,address> classify,
+    cfn<void,address,address,TaskBorrowAction,inout<ProjectedBorrowTrees>> emit,
+    cfn<void,address,address,address> emit_pending) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
+    requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
+    requires nonzero(input.sources.stride)
+    requires nonzero(move_host.sources.compare) requires nonzero(move_host.sources.key)
+    requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
+    requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
+    requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
+    requires nonzero(move_host.clauses.both) requires nonzero(move_host.clauses.either)
+    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
+    requires nonzero(drop.sources) requires nonzero(drop.inputs)
+    requires nonzero(drop.calls) requires nonzero(drop.reads)
+    requires nonzero(classify) requires nonzero(emit) requires nonzero(emit_pending) {
+    impl_project_task_borrows(output, input, projection, move_host, drop, context, classify, emit, emit_pending);
+}
+extern "C" void project_borrow_fields(
+    BorrowOutputShape output, BorrowOutputShape parent, BorrowFieldSpan fields, BorrowFieldKind kind,
+    BorrowOutputMerge move_host, BorrowOutputDrop drop,
+    address context,
+    cfn<u32,address,address> take_source,
+    cfn<address,address,usize> reserve,
+    cfn<u32,address,BorrowFieldAction,usize,address,address,inout<ProjectedBorrowTrees>> emit,
+    cfn<void,address,address,address> emit_pending) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
+    requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
+    requires nonzero(parent.sources.stride)
+    requires nonzero(move_host.sources.compare) requires nonzero(move_host.sources.key)
+    requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
+    requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
+    requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
+    requires nonzero(move_host.clauses.both) requires nonzero(move_host.clauses.either)
+    requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
+    requires nonzero(drop.sources) requires nonzero(drop.inputs)
+    requires nonzero(drop.calls) requires nonzero(drop.reads)
+    requires nonzero(take_source) requires nonzero(reserve)
+    requires nonzero(emit) requires nonzero(emit_pending) {
+    impl_project_borrow_fields(output, parent, fields, kind, move_host, drop, context, take_source, reserve, emit, emit_pending);
+}
 extern "C" void bind_call_borrow_source(CallSourceShape source, CallSourceHost host) on cpu
     requires nonzero(host.lookup) requires nonzero(host.borrow) requires nonzero(host.identity)
     requires nonzero(host.index) requires nonzero(host.task) requires nonzero(host.finish) { impl_bind_call_borrow_source(source, host); }
@@ -113,12 +153,12 @@ extern "C" void bind_output_borrow_source(CallSourceShape source,address binding
 extern "C" i32 compare_loop_borrow_key(address left,address right) on cpu { return impl_compare_loop_borrow_key(left, right); }
 extern "C" void copy_loop_borrow_key(address source,address output) on cpu { impl_copy_loop_borrow_key(source, output); }
 extern "C" void union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeMerge host,
-    BorrowSourceSelection selection) on cpu
+    address context,cfn<u32,address,address> accept,cfn<address,address> destination) on cpu
     requires nonzero(source.stride)
     requires nonzero(host.compare) requires nonzero(host.key)
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized)
-    requires nonzero(selection.accept) requires nonzero(selection.destination) { impl_union_selected_borrow_sources(source, host, selection); }
+    requires nonzero(accept) requires nonzero(destination) { impl_union_selected_borrow_sources(source, host, context, accept, destination); }
 extern "C" void merge_borrow_output(inout address remaining, ReadWritePaths paths,
     BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
@@ -194,13 +234,13 @@ extern "C" void finish_borrow_history(inout address earlier,
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads) { impl_finish_borrow_history(earlier, output, input, host, drop); }
 extern "C" u32 query_borrow_reachability(BorrowOutputShape shape,BorrowInquiry inquiry,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) { return impl_query_borrow_reachability(shape, inquiry, host); }
 extern "C" u32 query_borrow_source(address source,BorrowInquiry inquiry,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) { return impl_query_borrow_source(source, inquiry, host); }
 extern "C" BorrowVisibility classify_borrow_source(address source,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) { return impl_classify_borrow_source(source, host); }
 extern "C" void bind_borrow_output(BorrowOutputShape output, BorrowOutputShape input, u32 rename_sources,
     BorrowOutputMerge host, address context,
@@ -217,10 +257,20 @@ extern "C" void bind_borrow_output(BorrowOutputShape output, BorrowOutputShape i
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized)
     requires nonzero(project) requires nonzero(rename_source) { impl_bind_borrow_output(output, input, rename_sources, host, context, project, rename_source); }
-extern "C" AddressViolation validate_address_requirements(AddressRequirements required, AddressRequirementHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.valid_layout) requires nonzero(host.blink_storage)
-    requires nonzero(host.writable) requires nonzero(host.initialized) requires nonzero(host.possible)
-    requires nonzero(host.applies) { return impl_validate_address_requirements(required, host); }
+extern "C" AddressViolation validate_address_requirements(
+    BorrowEdgeGroup sources, AddressRequirements required, address layout, address call_path,
+    cfn<address,address> position_origin,
+    cfn<u32,address,address> valid_layout,
+    cfn<u32,address,address> blink_storage,
+    cfn<u32,address> writable,
+    cfn<u32,address> initialized,
+    cfn<u32,address> possible) on cpu
+    requires nonzero(sources.stride)
+    requires nonzero(position_origin) requires nonzero(valid_layout)
+    requires nonzero(blink_storage) requires nonzero(writable)
+    requires nonzero(initialized) requires nonzero(possible) {
+    return impl_validate_address_requirements(sources, required, layout, call_path, position_origin, valid_layout, blink_storage, writable, initialized, possible);
+}
 extern "C" u32 seed_memory_regions(PartSlice parts, usize limit, RegionSeedKind kind, u32 materialize, address out_bytes) on cpu { return impl_seed_memory_regions(parts, limit, kind, materialize, out_bytes); }
 extern "C" u32 project_memory_regions(RegionProjectInput input, address output,
     cfn<void,address,usize,RegionBytes> emit) on cpu requires nonzero(emit) { return impl_project_memory_regions(input, output, emit); }

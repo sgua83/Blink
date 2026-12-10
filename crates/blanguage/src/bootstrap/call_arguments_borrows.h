@@ -3,39 +3,6 @@ import bootstrap.borrow_storage;
 import bootstrap.ordered_tree;
 import bootstrap.call_arguments_types;
 
-enum TaskBorrowProjection:u32 { Returned=0; ReturnedWithCompletion=1; Writes=2; Places=3; Initialized=4; };
-enum TaskBorrowSource:u32 { Task=0; TaskOutput=1; Position=2; Storage=3; Inactive=4; Unresolved=5; Other=6; };
-enum TaskBorrowAction:u32 {
-    TakeReturned=0; TakeInitialized=1; ProjectCaptures=2; ProjectReturnedOwners=3;
-    ProjectWrites=4; ProjectRequested=5; Keep=6; Defer=7; Omit=8;
-};
-struct TaskBorrowEdge {
-    address source;
-    address condition;
-    TaskBorrowSource kind;
-    TaskBorrowProjection held;
-    u32 writable;
-};
-struct TaskBorrowHost {
-    address context;
-    cfn<TaskBorrowEdge,address> next;
-    cfn<void,address,TaskBorrowEdge,TaskBorrowAction> emit;
-    cfn<void,address> emit_pending;
-};
-void impl_project_task_borrows(usize count, TaskBorrowProjection projection, u32 pending, TaskBorrowHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.emit) requires nonzero(host.emit_pending);
-enum BorrowFieldKind:u32 { Field=0; Element=1; };
-enum BorrowFieldAction:u32 { Field=0; Element=1; ExpandElement=2; };
-struct BorrowFieldSpan { address data; usize count; };
-struct BorrowFieldHost {
-    address context;
-    cfn<u32,address> next;
-    cfn<address,address,usize> reserve;
-    cfn<void,address,BorrowFieldAction,usize> emit;
-    cfn<void,address> emit_pending;
-};
-void impl_project_borrow_fields(BorrowFieldSpan fields, usize count, BorrowFieldKind kind, u32 pending, BorrowFieldHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.reserve) requires nonzero(host.emit) requires nonzero(host.emit_pending);
 enum CallSourceKind:u32 {
     Data=0; Parameter=1; Position=2; Relation=3; Contents=4; Element=5;
     Projection=6; Task=7; TaskOutput=8; Keep=9; Missing=10;
@@ -67,18 +34,13 @@ void impl_bind_output_borrow_source(CallSourceShape source,address bindings,Outp
 struct BorrowLoopInput { usize level; usize index; };
 i32 impl_compare_loop_borrow_key(address left,address right) on cpu;
 void impl_copy_loop_borrow_key(address source,address output) on cpu;
-struct BorrowSourceSelection {
-    address context;
-    cfn<u32,address,address> accept;
-    cfn<address,address> destination;
-};
 void impl_union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeMerge host,
-    BorrowSourceSelection selection) on cpu
+    address context,cfn<u32,address,address> accept,cfn<address,address> destination) on cpu
     requires nonzero(source.stride)
     requires nonzero(host.compare) requires nonzero(host.key)
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized)
-    requires nonzero(selection.accept) requires nonzero(selection.destination);
+    requires nonzero(accept) requires nonzero(destination);
 struct ReadWritePaths { address written; address unwritten; };
 struct BorrowOutputMerge {
     BorrowEdgeClauses clauses;

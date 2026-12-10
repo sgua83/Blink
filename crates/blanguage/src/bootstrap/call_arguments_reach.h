@@ -19,19 +19,18 @@ struct BorrowReachSource {
 struct BorrowReachHost {
     address context;
     cfn<address,address> initial;
-    cfn<address,address,address> both;
     cfn<u32,address> possible;
     cfn<BorrowReachSource,address> describe;
     cfn<BorrowOutputShape,address,BorrowReachChild,usize> child;
     cfn<u32,address,address,BorrowReachLeaf> leaf;
 };
 u32 impl_query_borrow_reachability(BorrowOutputShape shape,BorrowInquiry inquiry,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf);
 u32 impl_query_borrow_source(address source,BorrowInquiry inquiry,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf);
 enum BorrowVisibility:u32 { Carried=0; Public=1; Local=2; };
 BorrowVisibility impl_classify_borrow_source(address source,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf);

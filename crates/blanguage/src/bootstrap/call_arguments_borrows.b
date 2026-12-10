@@ -3,71 +3,6 @@ import bootstrap.proof_origins;
 import bootstrap.clause_storage;
 import bootstrap.output_bindings;
 
-TaskBorrowAction task_borrow_action(TaskBorrowEdge edge, TaskBorrowProjection projection) on cpu {
-    if (edge.kind == TaskBorrowSource::Task) {
-        if (projection == TaskBorrowProjection::Returned) { return TaskBorrowAction::TakeReturned; }
-        if (projection == TaskBorrowProjection::Initialized) { return TaskBorrowAction::TakeInitialized; }
-    }
-    if (edge.kind == TaskBorrowSource::Inactive && projection == TaskBorrowProjection::Initialized) {
-        return TaskBorrowAction::Omit;
-    }
-    if (projection == TaskBorrowProjection::Writes || projection == TaskBorrowProjection::Places) {
-        if (edge.kind == TaskBorrowSource::Task) { return TaskBorrowAction::ProjectCaptures; }
-        if (edge.kind == TaskBorrowSource::Position) {
-            return projection == TaskBorrowProjection::Places || edge.writable != 0
-                ? TaskBorrowAction::Keep : TaskBorrowAction::Omit;
-        }
-        if (edge.kind == TaskBorrowSource::TaskOutput) {
-            // Until completion is received, a memory effect covers all returned owners.
-            if (edge.held == TaskBorrowProjection::ReturnedWithCompletion) { return TaskBorrowAction::ProjectReturnedOwners; }
-            if (edge.held == TaskBorrowProjection::Writes) { return TaskBorrowAction::ProjectWrites; }
-            if (edge.held == TaskBorrowProjection::Places) { return TaskBorrowAction::ProjectRequested; }
-        }
-        if (edge.kind == TaskBorrowSource::Inactive || edge.kind == TaskBorrowSource::Storage) {
-            return TaskBorrowAction::Omit;
-        }
-    }
-    if (edge.kind == TaskBorrowSource::Inactive || edge.kind == TaskBorrowSource::Unresolved) {
-        return TaskBorrowAction::Keep;
-    }
-    return TaskBorrowAction::Defer;
-}
-void impl_project_task_borrows(usize count, TaskBorrowProjection projection, u32 pending, TaskBorrowHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.emit) requires nonzero(host.emit_pending) {
-    usize source = 0u64;
-    while (source < count) {
-        TaskBorrowEdge edge = host.next(host.context);
-        TaskBorrowAction action = task_borrow_action(edge, projection);
-        if (action != TaskBorrowAction::Omit) { host.emit(host.context, edge, action); }
-        source += 1u64;
-    }
-    if (pending != 0) { host.emit_pending(host.context); }
-}
-void impl_project_borrow_fields(BorrowFieldSpan fields, usize count, BorrowFieldKind kind, u32 pending, BorrowFieldHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.reserve) requires nonzero(host.emit) requires nonzero(host.emit_pending) {
-    usize source = 0u64;
-    while (source < count) {
-        let projected = host.next(host.context);
-        if (fields.count != 0u64) {
-            let tail = host.reserve(host.context, fields.count);
-            usize field = 0u64;
-            while (field < fields.count) {
-                let offset = field * size_of<usize>();
-                let from = unsafe_address(address_bits(fields.data) + offset);
-                let to = unsafe_address(address_bits(tail) + offset);
-                unsafe_position<usize>(to) = unsafe_position<usize>(from);
-                field += 1u64;
-            }
-        }
-        BorrowFieldAction action = BorrowFieldAction::Field;
-        if (kind == BorrowFieldKind::Element) {
-            action = projected != 0 ? BorrowFieldAction::ExpandElement : BorrowFieldAction::Element;
-        }
-        host.emit(host.context, action, fields.count);
-        source += 1u64;
-    }
-    if (pending != 0) { host.emit_pending(host.context); }
-}
 void visit_call_source_task(CallSourceShape source,address context,cfn<void,address,CallSourceTaskPart,usize> visit) on cpu
     requires nonzero(visit) {
     visit(context, CallSourceTaskPart::Captures, 0u64);
@@ -158,25 +93,25 @@ void impl_copy_loop_borrow_key(address source,address output) on cpu {
     unsafe_position<BorrowLoopInput>(output)=unsafe_position<BorrowLoopInput>(source);
 }
 void impl_union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeMerge host,
-    BorrowSourceSelection selection) on cpu
+    address context,cfn<u32,address,address> accept,cfn<address,address> destination) on cpu
     requires nonzero(source.stride)
     requires nonzero(host.compare) requires nonzero(host.key)
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized)
-    requires nonzero(selection.accept) requires nonzero(selection.destination)
+    requires nonzero(accept) requires nonzero(destination)
 {
     FactCursor cursor = ordered_tree_cursor(source.tree,source.stride);
-    address destination = address();
+    address target = address();
     u64 position = 0u64;
     while (true) {
         address edge = ordered_tree_step(source.tree,source.stride,address_of(cursor),0);
         if (edge == address()) { return; }
-        if (selection.accept(selection.context,edge) == 0) { continue; }
-        if (destination == address()) { destination = selection.destination(selection.context); }
+        if (accept(context,edge) == 0) { continue; }
+        if (target == address()) { target = destination(context); }
         address incoming = unsafe_position<address>(borrow_edge_condition(source,edge));
         clause_retain(incoming);
-        OrderedPlace place = ordered_tree_seek_next(destination,source.stride,edge,position,host.compare);
-        let output = BorrowEdgeGroup(destination,source.stride,source.condition);
+        OrderedPlace place = ordered_tree_seek_next(target,source.stride,edge,position,host.compare);
+        let output = BorrowEdgeGroup(target,source.stride,source.condition);
         write_borrow_edge(output,place,edge,incoming,BorrowEdgeMode::Union,host);
     }
 }

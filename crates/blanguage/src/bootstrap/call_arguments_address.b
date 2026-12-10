@@ -210,21 +210,36 @@ void impl_join_address_identities(address entries, usize width, u32 conditional,
         component += 1u64;
     }
 }
-AddressViolation impl_validate_address_requirements(AddressRequirements required, AddressRequirementHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.valid_layout) requires nonzero(host.blink_storage)
-    requires nonzero(host.writable) requires nonzero(host.initialized) requires nonzero(host.possible)
-    requires nonzero(host.applies) {
+AddressViolation impl_validate_address_requirements(
+    BorrowEdgeGroup sources, AddressRequirements required, address layout, address call_path,
+    cfn<address,address> position_origin,
+    cfn<u32,address,address> valid_layout,
+    cfn<u32,address,address> blink_storage,
+    cfn<u32,address> writable,
+    cfn<u32,address> initialized,
+    cfn<u32,address> possible) on cpu
+    requires nonzero(sources.stride)
+    requires nonzero(position_origin) requires nonzero(valid_layout)
+    requires nonzero(blink_storage) requires nonzero(writable)
+    requires nonzero(initialized) requires nonzero(possible)
+{
+    FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
     while (true) {
-        let source = host.next(host.context);
-        if (source == AddressSourceKind::End) { return AddressViolation::None; }
-        if (source != AddressSourceKind::Position) { continue; }
+        address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
+        if (edge == address()) { return AddressViolation::None; }
+        address origin = position_origin(edge);
+        if (origin == address()) { continue; }
+        address when_slot = borrow_edge_condition(sources, edge);
         AddressViolation failure = AddressViolation::None;
-        if (host.valid_layout(host.context) == 0) { failure = AddressViolation::Layout; }
-        else if (required.atomic != 0 && host.blink_storage(host.context) != 0) { failure = AddressViolation::Atomic; }
-        else if (required.writable != 0 && host.writable(host.context) == 0) { failure = AddressViolation::ReadOnly; }
-        else if (required.initialized != 0 && host.initialized(host.context) == 0) { failure = AddressViolation::Uninitialized; }
-        if (failure == AddressViolation::None || host.possible(host.context) == 0) { continue; }
-        return host.applies(host.context) != 0 ? failure : AddressViolation::Inactive;
+        if (valid_layout(origin, layout) == 0) { failure = AddressViolation::Layout; }
+        else if (required.atomic != 0 && blink_storage(origin, when_slot) != 0) { failure = AddressViolation::Atomic; }
+        else if (required.writable != 0 && writable(origin) == 0) { failure = AddressViolation::ReadOnly; }
+        else if (required.initialized != 0 && initialized(origin) == 0) { failure = AddressViolation::Uninitialized; }
+        if (failure == AddressViolation::None || possible(unsafe_position<address>(when_slot)) == 0) { continue; }
+        if (call_path != address() && possible(unsafe_position<address>(call_path)) == 0) {
+            return AddressViolation::Inactive;
+        }
+        return failure;
     }
 }
 AddressTailResult impl_address_tail(PartSlice parts, u32 size, u32 first, address out_indices, address out_offsets) on cpu {

@@ -315,16 +315,13 @@ struct EvaluatedBorrowEdge {
     owned: OrderedEdgeTree,
 }
 
-#[repr(C)]
-struct BorrowSourceSelection {
-    context: *mut std::ffi::c_void,
-    accept: unsafe extern "C" fn(*mut std::ffi::c_void, *const Source) -> u32,
-    destination: unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::union_selected_borrow_sources"]
-    fn union_selected_borrow_sources(source: BorrowEdgeGroup, host: BorrowEdgeMerge, selection: BorrowSourceSelection);
+    fn union_selected_borrow_sources(
+        source: BorrowEdgeGroup, host: BorrowEdgeMerge, context: *mut std::ffi::c_void,
+        accept: unsafe extern "C" fn(*mut std::ffi::c_void, *const Source) -> u32,
+        destination: unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void,
+    );
     #[link_name = "bootstrap.call_arguments::merge_evaluated_borrow_edges"]
     fn merge_evaluated_borrow_edges(
         output: BorrowEdgeGroup, count: usize, expansions: *const BorrowExpansion, expanded_count: usize,
@@ -390,9 +387,8 @@ impl Edges<Source> {
         accept: unsafe extern "C" fn(*mut std::ffi::c_void, *const Source) -> u32,
         destination: unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void,
     ) {
-        let selection = BorrowSourceSelection { context: std::ptr::from_mut(context).cast(), accept, destination };
         let host = BorrowEdgeMerge::new::<Source>(clone_edge_key::<Source>, std::ptr::null_mut());
-        unsafe { union_selected_borrow_sources(self.into(), host, selection) };
+        unsafe { union_selected_borrow_sources(self.into(), host, std::ptr::from_mut(context).cast(), accept, destination) };
     }
 
     pub(super) fn merge_evaluated<'a, F>(&mut self, count: usize, expansions: &[BorrowExpansion], mut evaluate: F)
@@ -452,7 +448,6 @@ type ReachSource = *const std::ffi::c_void;
 struct BorrowReachHost {
     context: ReachSource,
     initial: unsafe extern "C" fn(ReachSource) -> *const bounds::Clause,
-    both: EdgeCombine,
     possible: extern "C" fn(EdgeArgument) -> u32,
     describe: unsafe extern "C" fn(ReachSource) -> BorrowReachSource,
     child: unsafe extern "C" fn(ReachSource, BorrowReachChild, usize) -> BorrowOutputShape,
@@ -484,7 +479,7 @@ impl BorrowReachability<'_, '_> {
     fn host(&self) -> BorrowReachHost {
         BorrowReachHost {
             context: std::ptr::from_ref(self).cast(), initial: Self::initial,
-            both: intersect_edge_clauses, possible: Self::possible, describe: Self::describe,
+            possible: Self::possible, describe: Self::describe,
             child: Self::child, leaf: Self::leaf,
         }
     }
@@ -690,98 +685,18 @@ enum BorrowFieldAction { Field, Element, ExpandElement }
 #[repr(C)]
 struct BorrowFieldSpan { data: *const usize, count: usize }
 
-#[repr(C)]
-struct BorrowFieldHost {
-    context: *mut std::ffi::c_void,
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
-    reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut usize,
-    emit: unsafe extern "C" fn(*mut std::ffi::c_void, BorrowFieldAction, usize),
-    emit_pending: unsafe extern "C" fn(*mut std::ffi::c_void),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::project_borrow_fields"]
-    fn b_project_borrow_fields(fields: BorrowFieldSpan, count: usize, kind: BorrowFieldKind, pending: u32, host: BorrowFieldHost);
-}
-
-struct BorrowFieldProjection {
-    remaining: IntoEdgeEntries<Source>,
-    current: Option<(Box<Borrow>, bounds::Clause)>,
-    path: Vec<usize>,
-    pending: Borrow,
-    fields: Vec<usize>,
-    kind: BorrowFieldKind,
-    index: Option<bounds::Selector>,
-    result: Borrow,
-}
-
-impl BorrowFieldProjection {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> u32 {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let (source, when) = input.remaining.next().unwrap();
-        match source {
-            Source::Projection { parent, fields } => {
-                input.path = fields;
-                input.current = Some((parent, when));
-                1
-            }
-            source => {
-                input.current = Some((Box::new(Borrow::source(source)), when));
-                0
-            }
-        }
-    }
-
-    unsafe extern "C" fn reserve(context: *mut std::ffi::c_void, length: usize) -> *mut usize {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.path.reserve(length);
-        input.path.spare_capacity_mut().as_mut_ptr().cast()
-    }
-
-    unsafe extern "C" fn emit(context: *mut std::ffi::c_void, action: BorrowFieldAction, appended: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let (parent, when) = input.current.take().unwrap();
-        let mut fields = std::mem::take(&mut input.path);
-        // The B caller writes each reserved field before it hands the path back.
-        unsafe { fields.set_len(fields.len() + appended) };
-        match action {
-            BorrowFieldAction::Field => input.result.sources.insert_when(Source::Projection { parent, fields }, when),
-            BorrowFieldAction::Element => {
-                let selected = Borrow::source(Source::Element { parent, fields, index: input.index });
-                input.result.union_restricted(&selected, &when);
-            }
-            BorrowFieldAction::ExpandElement => {
-                let selected = Borrow::selected_element(*parent, fields, input.index);
-                input.result.union_restricted(&selected, &when);
-            }
-        }
-    }
-
-    unsafe extern "C" fn emit_pending(context: *mut std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let parent = Box::new(std::mem::take(&mut input.pending));
-        let fields = std::mem::take(&mut input.fields);
-        let source = match input.kind {
-            BorrowFieldKind::Field => Source::Projection { parent, fields },
-            BorrowFieldKind::Element => Source::Element { parent, fields, index: input.index },
-        };
-        input.result.sources.insert(source);
-    }
-
-    fn project(parent: Borrow, fields: Vec<usize>, kind: BorrowFieldKind, index: Option<bounds::Selector>) -> Borrow {
-        let Borrow { sources, inputs, calls, reads } = parent;
-        let remaining = sources.0.into_iter();
-        let count = remaining.len();
-        let pending = Borrow { inputs, calls, reads, ..Borrow::default() };
-        let has_pending = u32::from(!pending.empty());
-        let field_span = BorrowFieldSpan { data: fields.as_ptr(), count: fields.len() };
-        let mut input = Self { remaining, current: None, path: Vec::new(), pending, fields, kind, index,
-            result: Borrow::default() };
-        let host = BorrowFieldHost { context: std::ptr::from_mut(&mut input).cast(), next: Self::next,
-            reserve: Self::reserve, emit: Self::emit, emit_pending: Self::emit_pending };
-        unsafe { b_project_borrow_fields(field_span, count, kind, has_pending, host) };
-        input.result
-    }
+    fn b_project_borrow_fields(
+        output: BorrowOutputShape, parent: BorrowOutputShape, fields: BorrowFieldSpan, kind: BorrowFieldKind,
+        move_host: BorrowOutputMerge, drop: BorrowOutputDrop, context: *mut std::ffi::c_void,
+        take_source: unsafe extern "C" fn(*mut std::ffi::c_void, *mut Source) -> u32,
+        reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut usize,
+        emit: unsafe extern "C" fn(
+            *mut std::ffi::c_void, BorrowFieldAction, usize, &bounds::Clause, &mut Edges<Source>, &mut Borrow,
+        ) -> u32,
+        emit_pending: unsafe extern "C" fn(*mut std::ffi::c_void, &mut Borrow, &mut Edges<Source>),
+    );
 }
 
 #[repr(u32)]
@@ -811,93 +726,20 @@ enum TaskBorrowAction {
 
 #[repr(C)]
 struct TaskBorrowEdge {
-    source: *const Source,
-    condition: *const bounds::Clause,
     kind: TaskBorrowSource,
     held: TaskBorrowProjection,
     writable: u32,
 }
 
-#[repr(C)]
-struct TaskBorrowHost {
-    context: *mut std::ffi::c_void,
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> TaskBorrowEdge,
-    emit: unsafe extern "C" fn(*mut std::ffi::c_void, TaskBorrowEdge, TaskBorrowAction),
-    emit_pending: unsafe extern "C" fn(*mut std::ffi::c_void),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::project_task_borrows"]
-    fn b_project_task_borrows(count: usize, projection: TaskBorrowProjection, pending: u32, host: TaskBorrowHost);
-}
-
-struct TaskBorrowProjectionContext<'a> {
-    borrow: &'a Borrow,
-    remaining: EdgeEntries<'a, Source>,
-    projection: TaskProjection,
-    result: Borrow,
-}
-
-impl TaskBorrowProjectionContext<'_> {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> TaskBorrowEdge {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let (source, condition) = input.remaining.next().unwrap();
-        let kind = match source {
-            Source::Task { .. } => TaskBorrowSource::Task,
-            Source::TaskOutput { .. } => TaskBorrowSource::TaskOutput,
-            Source::Position(_) => TaskBorrowSource::Position,
-            Source::Data(_) | Source::External => TaskBorrowSource::Storage,
-            Source::Inactive => TaskBorrowSource::Inactive,
-            Source::Unresolved => TaskBorrowSource::Unresolved,
-            _ => TaskBorrowSource::Other,
-        };
-        let held = match source {
-            Source::TaskOutput { projection, .. } => projection.into(),
-            _ => TaskBorrowProjection::Returned,
-        };
-        let writable = u32::from(matches!(source, Source::Position(origin) if origin.writable));
-        TaskBorrowEdge { source, condition, kind, held, writable }
-    }
-
-    unsafe extern "C" fn emit(context: *mut std::ffi::c_void, edge: TaskBorrowEdge, action: TaskBorrowAction) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let source = unsafe { &*edge.source };
-        let condition = unsafe { &*edge.condition };
-        let projection = &input.projection;
-        let value = match (action, source, projection) {
-            (TaskBorrowAction::TakeReturned, Source::Task { outputs, .. }, TaskProjection::Returned(component, None)) =>
-                outputs[*component].clone(),
-            (TaskBorrowAction::TakeInitialized, Source::Task { initialized, .. }, TaskProjection::Initialized(returned)) =>
-                initialized.initialization_guards(|id| match id {
-                    ValueIdentity::TaskResult(component) => returned[component].map(identity_proof),
-                    _ => Some(identity_proof(id)),
-                }),
-            (TaskBorrowAction::ProjectCaptures, Source::Task { captures, .. }, _) =>
-                captures.task_projection(projection.clone()),
-            (TaskBorrowAction::ProjectReturnedOwners,
-                Source::TaskOutput { task, projection: TaskProjection::Returned(component, Some(_)) }, _) =>
-                task.task_projection(TaskProjection::Returned(*component, None)).task_projection(projection.clone()),
-            (TaskBorrowAction::ProjectWrites, Source::TaskOutput { task, .. }, _) =>
-                task.task_projection(TaskProjection::Writes),
-            (TaskBorrowAction::ProjectRequested, Source::TaskOutput { task, .. }, _) =>
-                task.task_projection(projection.clone()),
-            (TaskBorrowAction::Keep, _, _) => Borrow::source(source.clone()),
-            (TaskBorrowAction::Defer, _, _) => Borrow::source(Source::TaskOutput {
-                task: Box::new(Borrow::source(source.clone())), projection: projection.clone(),
-            }),
-            _ => unreachable!(),
-        };
-        input.result.union_restricted(&value, condition);
-    }
-
-    unsafe extern "C" fn emit_pending(context: *mut std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let borrow = input.borrow;
-        let task = Borrow {
-            inputs: borrow.inputs.clone(), calls: borrow.calls.clone(), reads: borrow.reads.clone(), ..Borrow::default()
-        };
-        input.result.sources.insert(Source::TaskOutput { task: Box::new(task), projection: input.projection.clone() });
-    }
+    fn b_project_task_borrows(
+        output: BorrowOutputShape, input: BorrowOutputShape, projection: TaskBorrowProjection,
+        move_host: BorrowOutputMerge, drop: BorrowOutputDrop, context: *mut std::ffi::c_void,
+        classify: unsafe extern "C" fn(&Source) -> TaskBorrowEdge,
+        emit: unsafe extern "C" fn(*mut std::ffi::c_void, &Source, TaskBorrowAction, &mut Borrow),
+        emit_pending: unsafe extern "C" fn(*mut std::ffi::c_void, &Borrow, &mut Edges<Source>),
+    );
 }
 
 impl TaskProjection {
@@ -951,8 +793,60 @@ impl Borrow{
         Self::selected_element(parent, fields, index.map(bounds::Selector::Direct))
     }
 
+    fn project_fields(mut parent: Self, mut fields: Vec<usize>, kind: BorrowFieldKind, index: Option<bounds::Selector>) -> Self {
+        type State<'a> = (Option<Box<Borrow>>, Vec<usize>, &'a mut Vec<usize>, BorrowFieldKind, Option<bounds::Selector>);
+        unsafe extern "C" fn take_source(context: *mut std::ffi::c_void, edge: *mut Source) -> u32 {
+            let state = unsafe { &mut *context.cast::<State<'_>>() };
+            match unsafe { std::ptr::read(edge) } {
+                Source::Projection { parent, fields } => { state.1 = fields; state.0 = Some(parent); 1 }
+                source => { state.0 = Some(Box::new(Borrow::source(source))); 0 }
+            }
+        }
+        unsafe extern "C" fn reserve(context: *mut std::ffi::c_void, length: usize) -> *mut usize {
+            let state = unsafe { &mut *context.cast::<State<'_>>() };
+            state.1.reserve(length);
+            state.1.spare_capacity_mut().as_mut_ptr().cast()
+        }
+        unsafe extern "C" fn emit(
+            context: *mut std::ffi::c_void, action: BorrowFieldAction, appended: usize,
+            when: &bounds::Clause, output: &mut Edges<Source>, temp: &mut Borrow,
+        ) -> u32 {
+            let state = unsafe { &mut *context.cast::<State<'_>>() };
+            let parent = state.0.take().unwrap();
+            let mut fields = std::mem::take(&mut state.1);
+            unsafe { fields.set_len(fields.len() + appended) };
+            match action {
+                BorrowFieldAction::Field => { output.insert_when(Source::Projection { parent, fields }, when.clone()); 0 }
+                BorrowFieldAction::Element => { *temp = Borrow::source(Source::Element { parent, fields, index: state.4 }); 1 }
+                BorrowFieldAction::ExpandElement => { *temp = Borrow::selected_element(*parent, fields, state.4); 1 }
+            }
+        }
+        unsafe extern "C" fn emit_pending(context: *mut std::ffi::c_void, pending: &mut Borrow, output: &mut Edges<Source>) {
+            let state = unsafe { &mut *context.cast::<State<'_>>() };
+            let parent = Box::new(std::mem::take(pending));
+            let fields = std::mem::take(state.2);
+            let source = match state.3 {
+                BorrowFieldKind::Field => Source::Projection { parent, fields },
+                BorrowFieldKind::Element => Source::Element { parent, fields, index: state.4 },
+            };
+            output.insert(source);
+        }
+
+        let field_span = BorrowFieldSpan { data: fields.as_ptr(), count: fields.len() };
+        let mut state: State<'_> = (None, Vec::new(), &mut fields, kind, index);
+        let mut result = Self::default();
+        unsafe {
+            b_project_borrow_fields(
+                BorrowOutputShape::writable(&mut result), BorrowOutputShape::writable(&mut parent),
+                field_span, kind, BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS,
+                std::ptr::from_mut(&mut state).cast(), take_source, reserve, emit, emit_pending,
+            );
+        }
+        result
+    }
+
     pub(super) fn selected_element(parent:Self,fields:Vec<usize>,index:Option<bounds::Selector>)->Self {
-        BorrowFieldProjection::project(parent, fields, BorrowFieldKind::Element, index)
+        Self::project_fields(parent, fields, BorrowFieldKind::Element, index)
     }
     // This projects a common input family; existing caller identities are not rebound.
     pub(super) fn select_elements(&self,indices:&[Option<bounds::Selector>])->Self {
@@ -1007,20 +901,69 @@ impl Borrow{
     }
     pub fn projection(parent:Self,fields:Vec<usize>)->Self {
         if fields.is_empty() { return parent; }
-        BorrowFieldProjection::project(parent, fields, BorrowFieldKind::Field, None)
+        Self::project_fields(parent, fields, BorrowFieldKind::Field, None)
     }
     pub(super) fn task_projection(&self,projection:TaskProjection)->Self {
-        let pending = !self.inputs.is_empty() || !self.calls.is_empty() || !self.reads.is_empty();
-        let kind = (&projection).into();
-        let mut input = TaskBorrowProjectionContext {
-            borrow: self, remaining: self.sources.0.iter(), projection, result: Self::default(),
-        };
-        let host = TaskBorrowHost {
-            context: std::ptr::from_mut(&mut input).cast(), next: TaskBorrowProjectionContext::next,
-            emit: TaskBorrowProjectionContext::emit, emit_pending: TaskBorrowProjectionContext::emit_pending,
-        };
-        unsafe { b_project_task_borrows(self.sources.0.len(), kind, u32::from(pending), host) };
-        input.result
+        unsafe extern "C" fn classify(source: &Source) -> TaskBorrowEdge {
+            let kind = match source {
+                Source::Task { .. } => TaskBorrowSource::Task,
+                Source::TaskOutput { .. } => TaskBorrowSource::TaskOutput,
+                Source::Position(_) => TaskBorrowSource::Position,
+                Source::Data(_) | Source::External => TaskBorrowSource::Storage,
+                Source::Inactive => TaskBorrowSource::Inactive,
+                Source::Unresolved => TaskBorrowSource::Unresolved,
+                _ => TaskBorrowSource::Other,
+            };
+            let held = match source {
+                Source::TaskOutput { projection, .. } => projection.into(),
+                _ => TaskBorrowProjection::Returned,
+            };
+            let writable = u32::from(matches!(source, Source::Position(origin) if origin.writable));
+            TaskBorrowEdge { kind, held, writable }
+        }
+        unsafe extern "C" fn emit(context: *mut std::ffi::c_void, source: &Source, action: TaskBorrowAction, value: &mut Borrow) {
+            let projection = unsafe { &*context.cast::<TaskProjection>() };
+            *value = match (action, source, projection) {
+                (TaskBorrowAction::TakeReturned, Source::Task { outputs, .. }, TaskProjection::Returned(component, None)) =>
+                    outputs[*component].clone(),
+                (TaskBorrowAction::TakeInitialized, Source::Task { initialized, .. }, TaskProjection::Initialized(returned)) =>
+                    initialized.initialization_guards(|id| match id {
+                        ValueIdentity::TaskResult(component) => returned[component].map(identity_proof),
+                        _ => Some(identity_proof(id)),
+                    }),
+                (TaskBorrowAction::ProjectCaptures, Source::Task { captures, .. }, _) =>
+                    captures.task_projection(projection.clone()),
+                (TaskBorrowAction::ProjectReturnedOwners,
+                    Source::TaskOutput { task, projection: TaskProjection::Returned(component, Some(_)) }, _) =>
+                    task.task_projection(TaskProjection::Returned(*component, None)).task_projection(projection.clone()),
+                (TaskBorrowAction::ProjectWrites, Source::TaskOutput { task, .. }, _) =>
+                    task.task_projection(TaskProjection::Writes),
+                (TaskBorrowAction::ProjectRequested, Source::TaskOutput { task, .. }, _) =>
+                    task.task_projection(projection.clone()),
+                (TaskBorrowAction::Keep, _, _) => Borrow::source(source.clone()),
+                (TaskBorrowAction::Defer, _, _) => Borrow::source(Source::TaskOutput {
+                    task: Box::new(Borrow::source(source.clone())), projection: projection.clone(),
+                }),
+                _ => unreachable!(),
+            };
+        }
+        unsafe extern "C" fn emit_pending(context: *mut std::ffi::c_void, borrow: &Borrow, output: &mut Edges<Source>) {
+            let projection = unsafe { &*context.cast::<TaskProjection>() };
+            let task = Borrow {
+                inputs: borrow.inputs.clone(), calls: borrow.calls.clone(), reads: borrow.reads.clone(), ..Borrow::default()
+            };
+            output.insert(Source::TaskOutput { task: Box::new(task), projection: projection.clone() });
+        }
+
+        let mut result = Self::default();
+        unsafe {
+            b_project_task_borrows(
+                BorrowOutputShape::writable(&mut result), self.into(), (&projection).into(),
+                BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS,
+                std::ptr::from_ref(&projection).cast_mut().cast(), classify, emit, emit_pending,
+            );
+        }
+        result
     }
     pub(super) fn content_inputs(&self) -> bool {
         BorrowReachability::Path(&|| None).borrow(self, BorrowInquiry::Content)
@@ -1457,77 +1400,42 @@ struct AddressRequirements { writable: u32, initialized: u32, atomic: u32 }
 #[repr(u32)]
 enum AddressViolation { None, Inactive, Layout, Atomic, ReadOnly, Uninitialized }
 
-#[repr(C)]
-struct AddressRequirementHost {
-    context: *mut std::ffi::c_void,
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> address::AddressSourceKind,
-    valid_layout: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-    blink_storage: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-    writable: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-    initialized: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-    possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-    applies: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::validate_address_requirements"]
-    fn b_validate_address_requirements(required: AddressRequirements, host: AddressRequirementHost) -> AddressViolation;
+    fn b_validate_address_requirements(
+        sources: BorrowEdgeGroup, required: AddressRequirements, layout: &address::Layout,
+        call_path: *const bounds::Clause,
+        position_origin: unsafe extern "C" fn(&Source) -> *const address::Origin,
+        valid_layout: unsafe extern "C" fn(&address::Origin, &address::Layout) -> u32,
+        blink_storage: unsafe extern "C" fn(&address::Origin, &bounds::Clause) -> u32,
+        writable: unsafe extern "C" fn(&address::Origin) -> u32,
+        initialized: unsafe extern "C" fn(&address::Origin) -> u32,
+        possible: extern "C" fn(EdgeArgument) -> u32,
+    ) -> AddressViolation;
 }
 
-struct AddressRequirement<'a, I> {
-    sources: I,
-    layout: &'a address::Layout,
-    call_path: Option<&'a bounds::Clause>,
-    current: Option<(&'a address::Origin, bounds::Clause)>,
-}
-
-impl<'a, I: Iterator<Item = (&'a Source, bounds::Clause)>> AddressRequirement<'a, I> {
-    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> address::AddressSourceKind {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        use address::AddressSourceKind as Kind;
-        match input.sources.next() {
-            Some((Source::Position(origin), when)) => {
-                input.current = Some((origin, when));
-                Kind::Position
-            }
-            Some(_) => Kind::Other,
-            None => Kind::End,
-        }
+fn validate_address_requirements(
+    sources: &Edges<Source>, required: AddressRequirements, layout: &address::Layout,
+    call_path: Option<&bounds::Clause>,
+) -> AddressViolation {
+    unsafe extern "C" fn position_origin(source: &Source) -> *const address::Origin {
+        match source { Source::Position(origin) => std::ptr::from_ref(origin.as_ref()), _ => std::ptr::null() }
     }
-
-    unsafe extern "C" fn valid_layout(context: *const std::ffi::c_void) -> u32 {
-        let input = unsafe { &*context.cast::<Self>() };
-        let origin = input.current.as_ref().unwrap().0;
-        (origin.layout == *input.layout && origin.layout_valid()).into()
+    unsafe extern "C" fn valid_layout(origin: &address::Origin, layout: &address::Layout) -> u32 {
+        (origin.layout == *layout && origin.layout_valid()).into()
     }
-
-    unsafe extern "C" fn blink_storage(context: *const std::ffi::c_void) -> u32 {
-        let (origin, when) = unsafe { &*context.cast::<Self>() }.current.as_ref().unwrap();
+    unsafe extern "C" fn blink_storage(origin: &address::Origin, when: &bounds::Clause) -> u32 {
         origin.has_blink_storage(when).into()
     }
-
-    unsafe extern "C" fn writable(context: *const std::ffi::c_void) -> u32 {
-        unsafe { &*context.cast::<Self>() }.current.as_ref().unwrap().0.writable.into()
-    }
-
-    unsafe extern "C" fn initialized(context: *const std::ffi::c_void) -> u32 {
-        let origin = unsafe { &*context.cast::<Self>() }.current.as_ref().unwrap().0;
+    unsafe extern "C" fn writable(origin: &address::Origin) -> u32 { origin.writable.into() }
+    unsafe extern "C" fn initialized(origin: &address::Origin) -> u32 {
         (origin.symbolic_input() || origin.initialized.iter().all(|ready| *ready)).into()
     }
-
-    unsafe extern "C" fn possible(context: *const std::ffi::c_void) -> u32 {
-        unsafe { &*context.cast::<Self>() }.current.as_ref().unwrap().1.possible().into()
-    }
-
-    unsafe extern "C" fn applies(context: *const std::ffi::c_void) -> u32 {
-        unsafe { &*context.cast::<Self>() }.call_path.is_none_or(bounds::Clause::possible).into()
-    }
-
-    fn validate(mut self, required: AddressRequirements) -> AddressViolation {
-        let host = AddressRequirementHost { context: std::ptr::from_mut(&mut self).cast(), next: Self::next,
-            valid_layout: Self::valid_layout, blink_storage: Self::blink_storage, writable: Self::writable,
-            initialized: Self::initialized, possible: Self::possible, applies: Self::applies };
-        unsafe { b_validate_address_requirements(required, host) }
+    unsafe {
+        b_validate_address_requirements(
+            sources.into(), required, layout, call_path.map_or(std::ptr::null(), std::ptr::from_ref),
+            position_origin, valid_layout, blink_storage, writable, initialized, BorrowReachability::possible,
+        )
     }
 }
 
@@ -1563,8 +1471,7 @@ impl Requirement {
         if let Self::Address{borrow,layout,writable,initialized,external_atomic,span,..}=self {
             let required = AddressRequirements { writable: (*writable).into(), initialized: (*initialized).into(),
                 atomic: (*external_atomic).into() };
-            let check = AddressRequirement { sources: borrow.sources.entries(), layout, call_path, current: None };
-            let diagnostic = match check.validate(required) {
+            let diagnostic = match validate_address_requirements(&borrow.sources, required, layout, call_path) {
                 AddressViolation::None => None,
                 AddressViolation::Inactive => return Ok(()),
                 AddressViolation::Layout => Some(("B263", "地址解释的布局与原自有位置不同")),

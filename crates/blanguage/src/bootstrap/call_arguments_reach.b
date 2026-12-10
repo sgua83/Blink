@@ -52,7 +52,7 @@ void pop_borrow_reach_path(inout BorrowReachWalk walk) on cpu {
     }
 }
 address resolve_borrow_reach_path(inout BorrowReachWalk walk,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible) {
+    requires nonzero(host.initial) requires nonzero(host.possible) {
     if(walk.root_ready==0){
         let slot=host.initial(host.context);
         if(slot!=address()){walk.root=unsafe_position<address>(slot);}
@@ -66,7 +66,7 @@ address resolve_borrow_reach_path(inout BorrowReachWalk walk,BorrowReachHost hos
     while(walk.resolved<walk.paths.count){
         let slot=borrow_reach_slot(walk.paths,walk.resolved,size_of<BorrowReachPath>());
         if(value!=address()){
-            value=host.both(value,unsafe_position<BorrowReachPath>(slot).when);
+            value=combine_clause_both(value,unsafe_position<BorrowReachPath>(slot).when);
             if(host.possible(value)==0){clause_release(value);value=address();}
         }
         unsafe_position<BorrowReachPath>(slot).value=value;
@@ -96,7 +96,7 @@ bool queue_borrow_reach_groups(inout BorrowReachWalk walk,BorrowOutputShape shap
 bool inspect_borrow_reach_source(
     inout BorrowReachWalk walk,address source,BorrowInquiry inquiry,BorrowReachHost host
 ) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) {
     let shape=host.describe(source);
     if(inquiry==BorrowInquiry::RelationReference){
@@ -154,7 +154,7 @@ bool inspect_borrow_reach_source(
     return false;
 }
 bool run_borrow_reach_walk(inout BorrowReachWalk walk,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) {
     while(walk.work.count!=0u64){
         walk.work.count-=1u64;
@@ -212,7 +212,7 @@ void release_borrow_reach_walk(inout BorrowReachWalk walk) on cpu {
     free_bytes(walk.work.data);
 }
 u32 impl_query_borrow_reachability(BorrowOutputShape shape,BorrowInquiry inquiry,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) {
     if(inquiry==BorrowInquiry::Active){
         return active_borrow_reach_group(shape.sources,host.possible)||
@@ -226,7 +226,7 @@ u32 impl_query_borrow_reachability(BorrowOutputShape shape,BorrowInquiry inquiry
     return found?1:0;
 }
 u32 impl_query_borrow_source(address source,BorrowInquiry inquiry,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) {
     BorrowReachWalk walk=BorrowReachWalk(empty_rows(),empty_rows(),address(),0,0u64);
     let found=inspect_borrow_reach_source(walk,source,inquiry,host)||run_borrow_reach_walk(walk,host);
@@ -234,7 +234,7 @@ u32 impl_query_borrow_source(address source,BorrowInquiry inquiry,BorrowReachHos
     return found?1:0;
 }
 BorrowVisibility impl_classify_borrow_source(address source,BorrowReachHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.both) requires nonzero(host.possible)
+    requires nonzero(host.initial) requires nonzero(host.possible)
     requires nonzero(host.describe) requires nonzero(host.child) requires nonzero(host.leaf) {
     if(impl_query_borrow_source(source,BorrowInquiry::RelationReference,host)!=0){return BorrowVisibility::Carried;}
     if(impl_query_borrow_source(source,BorrowInquiry::Local,host)!=0){return BorrowVisibility::Local;}

@@ -80,20 +80,18 @@ enum AddressJoinAction:u32 { Keep=0; Unknown=1; Conditional=2; Union=3; };
 void impl_join_address_identities(address entries, usize width, u32 conditional, address out_actions) on cpu;
 struct AddressRequirements { u32 writable; u32 initialized; u32 atomic; };
 enum AddressViolation:u32 { None=0; Inactive=1; Layout=2; Atomic=3; ReadOnly=4; Uninitialized=5; };
-struct AddressRequirementHost {
-    address context;
-    cfn<AddressSourceKind,address> next;
-    cfn<u32,address> valid_layout;
-    cfn<u32,address> blink_storage;
-    cfn<u32,address> writable;
-    cfn<u32,address> initialized;
-    cfn<u32,address> possible;
-    cfn<u32,address> applies;
-};
-AddressViolation impl_validate_address_requirements(AddressRequirements required, AddressRequirementHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.valid_layout) requires nonzero(host.blink_storage)
-    requires nonzero(host.writable) requires nonzero(host.initialized) requires nonzero(host.possible)
-    requires nonzero(host.applies);
+AddressViolation impl_validate_address_requirements(
+    BorrowEdgeGroup sources, AddressRequirements required, address layout, address call_path,
+    cfn<address,address> position_origin,
+    cfn<u32,address,address> valid_layout,
+    cfn<u32,address,address> blink_storage,
+    cfn<u32,address> writable,
+    cfn<u32,address> initialized,
+    cfn<u32,address> possible) on cpu
+    requires nonzero(sources.stride)
+    requires nonzero(position_origin) requires nonzero(valid_layout)
+    requires nonzero(blink_storage) requires nonzero(writable)
+    requires nonzero(initialized) requires nonzero(possible);
 AddressTailResult impl_address_tail(PartSlice parts, u32 size, u32 first, address out_indices, address out_offsets) on cpu;
 struct ExternalPositionFacts {u32 cpu;u32 explicit_type;u64 arguments;u32 owns;u32 views;u32 empty;u32 present;u32 external;u32 identity;u32 constant;};
 enum ExternalPositionNeed:u32 {BadTarget=0;BadArguments=1;Type=2;Owned=3;BadLayout=4;Argument=5;Empty=6;RequireAddress=7;Borrow=8;Requirement=9;BorrowKind=10;Identity=11;KnownBits=12;ConstantIdentity=13;DynamicIdentity=14;Reword=15;Low=16;High=17;ReadyExternal=18;ReadyBorrowed=19;};
