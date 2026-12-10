@@ -5518,33 +5518,28 @@ fn emit_domain_part(
 
 // Typed owner callbacks for the native canonicalization entry points.
 
-#[repr(C)]struct Completion{present:u32,address:u64,components:u64,tasks:u64}
+#[repr(C)]struct Completion{address:u64,count:u64}
 #[repr(C)]struct Known{present:u32,known:u32}
 #[repr(C)]struct SeedHost{
- next_completion:unsafe extern "C" fn(*mut c_void)->Completion,
  input_binding:unsafe extern "C" fn(*mut c_void,u64,u64),return_binding:unsafe extern "C" fn(*mut c_void,u64),completion_binding:unsafe extern "C" fn(*mut c_void,u64,u64,u64),
 }
 #[repr(C)]struct BindingHost{next:unsafe extern "C" fn(*mut c_void)->Known,apply:unsafe extern "C" fn(*mut c_void)}
 
 unsafe extern "C" {
-    #[link_name="bootstrap.native_canonical::seed"]fn seed(context:*mut c_void,inputs:*const Reg,input_count:u64,returns:*const usize,return_count:u64,host:SeedHost);
+    #[link_name="bootstrap.native_canonical::seed"]fn seed(context:*mut c_void,inputs:*const Reg,input_count:u64,returns:*const usize,return_count:u64,completions:*const Completion,completion_count:u64,host:SeedHost);
     #[link_name="bootstrap.native_canonical::apply_known"]fn apply_known(context:*mut c_void,host:BindingHost);
 }
 
 fn identity(id:ValueIdentity)->bounds::Proof{bounds::Proof::default().with_identity(id)}
 fn with_borrow(mut proof:bounds::Proof,borrow:view::Borrow)->bounds::Proof{proof.set_view_borrow(0,borrow);proof}
-struct Seed<'a>{
- completions:std::iter::Flatten<std::collections::btree_map::Values<'a,TaskCompletionSource,Vec<(Ty,[Reg;2])>>>,bindings:&'a mut Bindings,
-}
-unsafe extern "C" fn next_completion(context:*mut c_void)->Completion{let c=unsafe{&mut *context.cast::<Seed<'_>>()};match c.completions.next(){Some((result,address))=>Completion{present:1,address:address[0]as u64,components:result.components.len()as u64,tasks:result.task_components().len()as u64},None=>Completion{present:0,address:0,components:0,tasks:0}}}
-unsafe extern "C" fn input_binding(context:*mut c_void,source:u64,target:u64){unsafe{&mut *context.cast::<Seed<'_>>()}.bindings.insert(ValueIdentity::Register(source as usize),identity(ValueIdentity::Register(target as usize)));}
-unsafe extern "C" fn return_binding(context:*mut c_void,component:u64){let id=ValueIdentity::TaskReturnSource(component as usize);unsafe{&mut *context.cast::<Seed<'_>>()}.bindings.insert(id,identity(id));}
-unsafe extern "C" fn completion_binding(context:*mut c_void,address:u64,component:u64,input:u64){unsafe{&mut *context.cast::<Seed<'_>>()}.bindings.insert(ValueIdentity::TaskCompletion(address as usize,component as usize),identity(ValueIdentity::TaskCompletion(input as usize,component as usize)));}
-const SEED_HOST:SeedHost=SeedHost{next_completion,input_binding,return_binding,completion_binding};
+unsafe extern "C" fn input_binding(context:*mut c_void,source:u64,target:u64){unsafe{&mut *context.cast::<Bindings>()}.insert(ValueIdentity::Register(source as usize),identity(ValueIdentity::Register(target as usize)));}
+unsafe extern "C" fn return_binding(context:*mut c_void,component:u64){let id=ValueIdentity::TaskReturnSource(component as usize);unsafe{&mut *context.cast::<Bindings>()}.insert(id,identity(id));}
+unsafe extern "C" fn completion_binding(context:*mut c_void,address:u64,component:u64,input:u64){unsafe{&mut *context.cast::<Bindings>()}.insert(ValueIdentity::TaskCompletion(address as usize,component as usize),identity(ValueIdentity::TaskCompletion(input as usize,component as usize)));}
+const SEED_HOST:SeedHost=SeedHost{input_binding,return_binding,completion_binding};
 fn seed_bindings(builder:&Builder<'_>,returned:Option<&Returned>,inputs:&[Reg],bindings:&mut Bindings){
  let returns=builder.task_return_source.as_ref().and(returned.and_then(Returned::view_value)).map(|v|v.ty.task_components()).unwrap_or_default();
- let mut context=Seed{completions:builder.task_completions.values().flatten(),bindings};
- unsafe{seed(ptr::from_mut(&mut context).cast(),inputs.as_ptr(),inputs.len()as u64,returns.as_ptr(),returns.len()as u64,SEED_HOST)};
+ let completions:Vec<Completion>=builder.task_completions.values().flatten().map(|(result,address)|Completion{address:address[0]as u64,count:(result.components.len()+result.task_components().len())as u64}).collect();
+ unsafe{seed(ptr::from_mut(bindings).cast(),inputs.as_ptr(),inputs.len()as u64,returns.as_ptr(),returns.len()as u64,completions.as_ptr(),completions.len()as u64,SEED_HOST)};
 }
 
 struct ElementSources<'a>{iter:std::collections::btree_set::IntoIter<ValueIdentity>,current:Option<(ValueIdentity,ValueIdentity)>,bindings:&'a mut Bindings}
@@ -5771,20 +5766,6 @@ type Bindings = BTreeMap<ValueIdentity, bounds::Proof>;
 
 #[repr(u32)]
 enum SourceAccess { Value, Read, InOut, Other }
-#[repr(u32)]
-enum ResourceKind { None, Application, Owned }
-#[repr(u32)]
-enum MemoryKind { None, Snapshot, Dataset }
-
-#[repr(C)]
-struct CanonicalBodyHost {
-    elements: unsafe extern "C" fn(*mut c_void),
-    bind_sources: unsafe extern "C" fn(*mut c_void),
-    memory: unsafe extern "C" fn(*mut c_void),
-    names: unsafe extern "C" fn(*mut c_void),
-    initialization: unsafe extern "C" fn(*mut c_void),
-    publish_names: unsafe extern "C" fn(*mut c_void),
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -5792,19 +5773,16 @@ struct CanonicalOutputsHost {
     output: unsafe extern "C" fn(*mut c_void, usize, u32) -> *mut Returned,
     capture: unsafe extern "C" fn(*mut c_void, usize, *const Returned),
     model: unsafe extern "C" fn(*mut c_void, usize),
-    empty: unsafe extern "C" fn(*mut c_void),
     translate: unsafe extern "C" fn(*mut c_void, *mut Returned),
 }
 
-#[repr(C)]
-struct SourceResources { kind: ResourceKind, count: usize }
 #[repr(C)]
 struct BoundSourceFacts {
     access: SourceAccess,
     dataset: u32,
     tile: u32,
     content_width: usize,
-    resources: SourceResources,
+    resources: usize,
 }
 #[repr(C)]
 struct BoundSourceHost {
@@ -5813,10 +5791,6 @@ struct BoundSourceHost {
     resource: unsafe extern "C" fn(*mut c_void, usize, usize),
 }
 
-#[repr(C)]
-struct MemoryInfo { kind: MemoryKind, width: usize }
-#[repr(C)]
-struct InitialPositionFacts { position: u32, pending: u32 }
 #[repr(C)]
 struct PrefixParameterLayout { dataset: u32, reference: u32, width: usize, source: usize }
 #[repr(C)]
@@ -5831,7 +5805,8 @@ struct CanonicalModelHost {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.native_canonical::canonical_body"]
-    fn canonical_body(context: *mut c_void, count: usize, body: CanonicalBodyHost,
+    fn canonical_body(context: *mut c_void, count: usize,
+        bind_sources: unsafe extern "C" fn(*mut c_void), memory: unsafe extern "C" fn(*mut c_void),
         outputs: CanonicalOutputsHost, model: CanonicalModelHost);
     #[link_name = "bootstrap.native_canonical::translate_canonical_outputs"]
     fn translate_canonical_outputs(context: *mut c_void, count: usize,
@@ -5839,11 +5814,11 @@ unsafe extern "C" {
     #[link_name = "bootstrap.native_canonical::bind_canonical_source"]
     fn bind_canonical_source(context: *mut c_void, index: usize, facts: BoundSourceFacts, host: BoundSourceHost);
     #[link_name = "bootstrap.native_canonical::bind_canonical_memory"]
-    fn bind_canonical_memory(context: *mut c_void, count: usize, inspect: unsafe extern "C" fn(*mut c_void, usize) -> MemoryInfo,
+    fn bind_canonical_memory(context: *mut c_void, count: usize, width: unsafe extern "C" fn(*mut c_void, usize) -> usize,
         bind: unsafe extern "C" fn(*mut c_void, usize, usize));
     #[link_name = "bootstrap.native_canonical::collect_canonical_initializations"]
     fn collect_canonical_initializations(context: *mut c_void, count: usize,
-        inspect: unsafe extern "C" fn(*mut c_void, usize) -> InitialPositionFacts,
+        valid: unsafe extern "C" fn(*mut c_void, usize) -> u32,
         keep: unsafe extern "C" fn(*mut c_void, usize)) -> u32;
     #[link_name = "bootstrap.native_canonical::bind_canonical_initializations"]
     fn bind_canonical_initializations(context: *mut c_void, count: usize,
@@ -5888,11 +5863,9 @@ async fn source_bindings(builder: &Builder<'_>, bindings: &mut Bindings) -> Resu
         let entry = builder.env.get(parameter.name.as_str());
         let content_width = entry.and_then(Binding::stored_place).map_or(0, |place| place.ty().components.len());
         let resources = match entry {
-            Some(Binding::ApplicationData(_)) => SourceResources { kind: ResourceKind::Application, count: 0 },
-            Some(Binding::OwnedValue(value)) => SourceResources {
-                kind: ResourceKind::Owned, count: view::resource_count(&value.value.ty),
-            },
-            _ => SourceResources { kind: ResourceKind::None, count: 0 },
+            Some(Binding::ApplicationData(_)) => 1,
+            Some(Binding::OwnedValue(value)) => view::resource_count(&value.value.ty),
+            _ => 0,
         };
         let facts = BoundSourceFacts {
             access, dataset: parameter.ty.dataset.into(), tile: parameter.ty.tile.into(),
@@ -5905,12 +5878,12 @@ async fn source_bindings(builder: &Builder<'_>, bindings: &mut Bindings) -> Resu
 
 fn memory_bindings(uses: &[view_contracts::Use], bindings: &mut Bindings) {
     struct Memory<'a> { uses: &'a [view_contracts::Use], bindings: &'a mut Bindings }
-    unsafe extern "C" fn inspect(context: *mut c_void, index: usize) -> MemoryInfo {
+    unsafe extern "C" fn width(context: *mut c_void, index: usize) -> usize {
         let input = unsafe { &*context.cast::<Memory<'_>>() };
         match &input.uses[index].requirement {
-            view::Requirement::Memory { snapshots: Some(snapshots), .. } => MemoryInfo { kind: MemoryKind::Snapshot, width: snapshots.len() },
-            view::Requirement::Dataset { values: Some(_), .. } => MemoryInfo { kind: MemoryKind::Dataset, width: 0 },
-            _ => MemoryInfo { kind: MemoryKind::None, width: 0 },
+            view::Requirement::Memory { snapshots: Some(snapshots), .. } => snapshots.len(),
+            view::Requirement::Dataset { values: Some(_), .. } => 1,
+            _ => 0,
         }
     }
     unsafe extern "C" fn bind(context: *mut c_void, index: usize, part: usize) {
@@ -5919,16 +5892,16 @@ fn memory_bindings(uses: &[view_contracts::Use], bindings: &mut Bindings) {
         input.bindings.insert(id, identity(id));
     }
     let mut input = Memory { uses, bindings };
-    unsafe { bind_canonical_memory(std::ptr::from_mut(&mut input).cast(), uses.len(), inspect, bind) };
+    unsafe { bind_canonical_memory(std::ptr::from_mut(&mut input).cast(), uses.len(), width, bind) };
 }
 
 fn canonical_initialization(builder: &Builder<'_>, names: &bounds::OutputBindings) -> Option<Vec<address::Initialization>> {
     struct Collect<'a> { input: &'a [address::InitializationEffect], output: Vec<address::Initialization> }
-    unsafe extern "C" fn inspect(context: *mut c_void, index: usize) -> InitialPositionFacts {
+    unsafe extern "C" fn valid(context: *mut c_void, index: usize) -> u32 {
         let input = unsafe { &*context.cast::<Collect<'_>>() };
         match &input.input[index] {
-            address::InitializationEffect::Position(fact) => InitialPositionFacts { position: 1, pending: fact.source.pending().into() },
-            _ => InitialPositionFacts { position: 0, pending: 0 },
+            address::InitializationEffect::Position(fact) => u32::from(!fact.source.pending()),
+            _ => 0,
         }
     }
     unsafe extern "C" fn keep(context: *mut c_void, index: usize) {
@@ -5938,7 +5911,7 @@ fn canonical_initialization(builder: &Builder<'_>, names: &bounds::OutputBinding
     }
     let mut original = Collect { input: &builder.view_model.initialization, output: Vec::new() };
     let count = original.input.len();
-    let complete = unsafe { collect_canonical_initializations(std::ptr::from_mut(&mut original).cast(), count, inspect, keep) };
+    let complete = unsafe { collect_canonical_initializations(std::ptr::from_mut(&mut original).cast(), count, valid, keep) };
     if complete == 0 { return None; }
 
     struct Bound<'a, 'world> {
@@ -6032,8 +6005,6 @@ struct CanonicalOutput<'a, 'world> {
     bindings: Bindings,
     sources: BTreeSet<ValueIdentity>,
     resources: Bindings,
-    names: Option<bounds::OutputBindings>,
-    initialization: Option<Vec<address::Initialization>>,
 }
 
 impl CanonicalOutput<'_, '_> {
@@ -6063,24 +6034,15 @@ impl CanonicalOutput<'_, '_> {
         state.next = next;
     }
 
-    unsafe extern "C" fn empty(context: *mut c_void) {
-        unsafe { &mut *context.cast::<Self>() }.models.push(None);
-    }
-
     unsafe extern "C" fn translate(context: *mut c_void, model: *mut Returned) {
         let bindings = unsafe { &(*context.cast::<Self>()).bindings };
         translate_in_place(unsafe { &mut *model }, bindings, false);
     }
 
     const OUTPUTS: CanonicalOutputsHost = CanonicalOutputsHost {
-        output: Self::output, capture: Self::capture, model: Self::model,
-        empty: Self::empty, translate: Self::translate,
+        output: Self::output, capture: Self::capture, model: Self::model, translate: Self::translate,
     };
 
-    unsafe extern "C" fn body_elements(context: *mut c_void) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        element_inputs(state.builder, &mut state.bindings);
-    }
     unsafe extern "C" fn body_bind_sources(context: *mut c_void) {
         let state = unsafe { &mut *context.cast::<Self>() };
         bind_element_sources(std::mem::take(&mut state.sources), &mut state.bindings);
@@ -6089,23 +6051,6 @@ impl CanonicalOutput<'_, '_> {
         let state = unsafe { &mut *context.cast::<Self>() };
         memory_bindings(&state.builder.view_model.uses, &mut state.bindings);
     }
-    unsafe extern "C" fn body_names(context: *mut c_void) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        state.names = Some(names(&state.bindings));
-    }
-    unsafe extern "C" fn body_initialization(context: *mut c_void) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        state.initialization = canonical_initialization(state.builder, state.names.as_ref().unwrap());
-    }
-    unsafe extern "C" fn body_publish_names(context: *mut c_void) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        state.builder.view_model.parameters = state.names.take().unwrap();
-    }
-    const BODY: CanonicalBodyHost = CanonicalBodyHost {
-        elements: Self::body_elements, bind_sources: Self::body_bind_sources,
-        memory: Self::body_memory, names: Self::body_names,
-        initialization: Self::body_initialization, publish_names: Self::body_publish_names,
-    };
 }
 
 pub(in crate::check) async fn canonical(
@@ -6116,13 +6061,18 @@ pub(in crate::check) async fn canonical(
     builder.view_model.input_width = inputs.len();
     seed_bindings(builder, returned.as_ref(), inputs, &mut bindings);
     unsafe { builder.world.call(source_bindings(builder, &mut bindings)).await }?;
+    element_inputs(builder, &mut bindings);
     let count = 1 + written.len();
     let mut output = CanonicalOutput { builder, returned, written, models: Vec::new(), next: inputs.len(),
-        bindings, sources: BTreeSet::new(), resources: Bindings::new(), names: None, initialization: None };
+        bindings, sources: BTreeSet::new(), resources: Bindings::new() };
     unsafe {
         canonical_body(ptr::from_mut(&mut output).cast(), count,
-            CanonicalOutput::BODY, CanonicalOutput::OUTPUTS, CanonicalModelHost::OPERATIONS);
+            CanonicalOutput::body_bind_sources, CanonicalOutput::body_memory,
+            CanonicalOutput::OUTPUTS, CanonicalModelHost::OPERATIONS);
     }
+    let names = names(&output.bindings);
+    let initialization = canonical_initialization(output.builder, &names);
+    output.builder.view_model.parameters = names;
     let builder = &*output.builder;
     output.resources = unsafe { builder.world.call(prefix_bindings(builder, parameters)).await }?;
     let translated = output.models.len();
@@ -6131,5 +6081,5 @@ pub(in crate::check) async fn canonical(
             CanonicalOutput::OUTPUTS, CanonicalModelHost::OPERATIONS);
     }
     let mut models = output.models.into_iter();
-    Ok((models.next().unwrap(), (0..inputs.len()).collect(), models.collect(), output.initialization))
+    Ok((models.next().unwrap(), (0..inputs.len()).collect(), models.collect(), initialization))
 }
