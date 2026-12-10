@@ -96,12 +96,6 @@ enum EffectNameSource:u32 { GenericValue=0; Current=1; SourceParameter=2; BoundP
 struct EffectBoundParameters { address records; usize count; };
 struct EffectParameterBorrow { NameBytes name; address parameter; };
 enum EffectParameterTable:u32 { Function(SignatureNode)=0; Bound(EffectBoundParameters)=1; };
-struct EffectSourceHost {
-    cfn<address,address,NameBytes> current;
-    cfn<EffectParameterTable,address> parameters;
-    cfn<EffectParameterBorrow,address,usize> ensures memory(read) bound_parameter;
-    cfn<address,address,NameBytes,address> constant;
-};
 enum EffectValueNeed:u32 {
     Missing=0; Name=1; Number=2; U32=3; Bool=4; Call=5; Declaration=6;
     Local=7; Alias=8; Dataset=9; View=10; Address=11; Callback=12; Parameter=13; TryValue=14;
@@ -112,7 +106,6 @@ struct EffectProjection { EffectProjectionNeed need; Span span; NameBytes member
 struct EffectNamedRoot { NameBytes name; Span span; u32 constants; };
 struct EffectLexicalRoot { EffectLocalRead read; Span span; };
 enum EffectTypeRoot:u32 { Expression(SignatureNode)=0; Name(EffectNamedRoot)=1; Local(EffectLexicalRoot)=2; };
-struct EffectTypeScope { EffectBindingTable locals; BindingView generics; address context; };
 struct EffectTypedName { EffectNameSource kind; usize index; address value; };
 struct EffectValueSource {
     EffectValueNeed need;
@@ -128,10 +121,13 @@ struct EffectValueSource {
     u32 lexical;
 };
 enum EffectProjectionBase:u32 { Value=0; Tile=1; Texture=2; CountedTexture=3; };
-extern "C" EffectValueSource effect_value_source(read EffectTypeRoot source,read EffectTypeScope scope,EffectSourceHost host,
+extern "C" EffectValueSource effect_value_source(read EffectTypeRoot source,EffectBindingTable locals,BindingView generics,
+    read EffectParameterTable parameters,address context,
+    cfn<address,address,NameBytes> current_name,
+    cfn<EffectParameterBorrow,address,usize> ensures memory(read) bound_parameter,
+    cfn<address,address,NameBytes,address> constant,
     inout TraversalStack projections) on cpu
-    requires nonzero(host.current) requires nonzero(host.parameters)
-    requires nonzero(host.bound_parameter) requires nonzero(host.constant);
+    requires nonzero(current_name) requires nonzero(bound_parameter) requires nonzero(constant);
 extern "C" void advance_effect_call(inout EffectValueSource state,EffectActuals actuals,NameBytes name,BindingView bindings,
     address context,EffectDeclarationHost host) on cpu requires nonzero(host.declared_type) requires nonzero(host.function);
 extern "C" Optional<EffectProjection> effect_next_projection(inout TraversalStack projections,EffectProjectionBase base) on cpu;

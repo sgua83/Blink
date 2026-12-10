@@ -944,34 +944,11 @@ unsafe extern "C" fn effect_bound_parameter(parameters: *const Param, index: usi
     EffectParameterBorrow { name: Bytes::new(&parameter.name), parameter }
 }
 
-#[repr(C)]
-struct EffectSourceHost {
-    current: unsafe extern "C" fn(*const std::ffi::c_void, Bytes) -> *const std::ffi::c_void,
-    parameters: unsafe extern "C" fn(*const std::ffi::c_void) -> EffectParameterTable,
-    bound_parameter: unsafe extern "C" fn(*const Param, usize) -> EffectParameterBorrow,
-    constant: unsafe extern "C" fn(*const std::ffi::c_void, Bytes, *mut SignatureNode) -> *const std::ffi::c_void,
-}
-
 impl Scope<'_, '_> {
-    const NAME_HOST: EffectSourceHost = EffectSourceHost {
-        current: Self::current_name, parameters: Self::parameters,
-        bound_parameter: effect_bound_parameter, constant: Self::constant,
-    };
-
     unsafe extern "C" fn current_name(context: *const std::ffi::c_void, name: Bytes) -> *const std::ffi::c_void {
         let scope = unsafe { &*context.cast::<Self>() };
         scope.builder.and_then(|builder| builder.env.get(unsafe { name.text() }))
             .map_or(std::ptr::null(), |value| std::ptr::from_ref(value).cast())
-    }
-
-    unsafe extern "C" fn parameters(context: *const std::ffi::c_void) -> EffectParameterTable {
-        let scope = unsafe { &*context.cast::<Self>() };
-        match scope.lexical {
-            LexicalScope::Function(instance) => EffectParameterTable::Function(instance.definition.function.signature_node()),
-            LexicalScope::Parallel { parameters, .. } | LexicalScope::Values { parameters, .. } => {
-                EffectParameterTable::Bound { records: parameters.as_ptr(), count: parameters.len() }
-            }
-        }
     }
 
     unsafe extern "C" fn constant(context: *const std::ffi::c_void, name: Bytes, signature: *mut SignatureNode) -> *const std::ffi::c_void {
@@ -1006,13 +983,6 @@ struct EffectProjection {
     member: Bytes,
 }
 
-#[repr(C)]
-struct EffectTypeScope<'a> {
-    locals: EffectBindingTable,
-    generics: crate::generics::BindingView<'a>,
-    context: *const std::ffi::c_void,
-}
-
 #[repr(C, u32)]
 enum EffectTypeRoot {
     Expression(SignatureNode),
@@ -1041,7 +1011,12 @@ enum EffectElementNeed { Missing, Dataset, View, Array, Scalar }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.source_call::effect_value_source"]
-    fn effect_value_source(source: &EffectTypeRoot, scope: &EffectTypeScope<'_>, host: EffectSourceHost,
+    fn effect_value_source(source: &EffectTypeRoot, locals: EffectBindingTable,
+        generics: crate::generics::BindingView<'_>, parameters: &EffectParameterTable,
+        context: *const std::ffi::c_void,
+        current: unsafe extern "C" fn(*const std::ffi::c_void, Bytes) -> *const std::ffi::c_void,
+        bound_parameter: unsafe extern "C" fn(*const Param, usize) -> EffectParameterBorrow,
+        constant: unsafe extern "C" fn(*const std::ffi::c_void, Bytes, *mut SignatureNode) -> *const std::ffi::c_void,
         projections: &mut crate::compiled_facts::conditions::TraversalStack) -> EffectValueSource;
     #[link_name = "bootstrap.source_call::effect_next_projection"]
     fn effect_next_projection(projections: &mut crate::compiled_facts::conditions::TraversalStack,
@@ -1267,11 +1242,16 @@ impl<'b, 'w> Scope<'b, 'w> {
 
     async fn read_type(&self, root: EffectTypeRoot, view: crate::syntax::SourceView<'_>, limit: usize) -> Result<Option<ExpressionType>> {
         let mut projections = crate::compiled_facts::conditions::TraversalStack::default();
-        let scope = EffectTypeScope {
-            locals: self.binding_table(limit), generics: self.lexical.bindings().view(),
-            context: std::ptr::from_ref(self).cast(),
+        let parameters = match self.lexical {
+            LexicalScope::Function(instance) => EffectParameterTable::Function(instance.definition.function.signature_node()),
+            LexicalScope::Parallel { parameters, .. } | LexicalScope::Values { parameters, .. } => {
+                EffectParameterTable::Bound { records: parameters.as_ptr(), count: parameters.len() }
+            }
         };
-        let mut source = unsafe { effect_value_source(&root, &scope, Self::NAME_HOST, &mut projections) };
+        let mut source = unsafe {
+            effect_value_source(&root, self.binding_table(limit), self.lexical.bindings().view(), &parameters,
+                std::ptr::from_ref(self).cast(), Self::current_name, effect_bound_parameter, Self::constant, &mut projections)
+        };
         let span = Span { start: source.span.start as usize, end: source.span.end as usize };
         let view = if source.lexical != 0 { self.source } else { view };
         let name = view.text(source.text);
@@ -1995,42 +1975,8 @@ struct NumericCandidate {
 
 #[repr(C)]
 struct NumericAmbient {
-    present: u32,
     name: crate::names::Bytes,
     owner: *const OwnedBinding,
-    ordinal: u32,
-    located: u32,
-}
-
-type AmbientBindings<'a> = std::collections::btree_map::Iter<'a, String, Binding>;
-
-unsafe extern "C" fn numeric_ambient(context: *mut std::ffi::c_void) -> NumericAmbient {
-    let bindings = unsafe { &mut *context.cast::<AmbientBindings<'_>>() };
-    let mut row = NumericAmbient {
-        present: 0,
-        name: crate::names::Bytes::absent(),
-        owner: std::ptr::null(),
-        ordinal: 0,
-        located: 0,
-    };
-    if let Some((name, binding)) = bindings.next() {
-        row.present = 1;
-        if let Binding::Owned(owner) = binding {
-            row.name = crate::names::Bytes::new(name);
-            row.owner = std::ptr::from_ref(owner);
-            row.ordinal = u32::from(owner.place.ty() == &Ty::scalar(Scalar::U32));
-            row.located = u32::from(matches!(owner.place.storage(), Place::Local(..) | Place::Reference { .. }));
-        }
-    }
-    row
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct NumericCandidateHost {
-    locals: EffectBindingTable,
-    environment: *mut std::ffi::c_void,
-    ambient: unsafe extern "C" fn(*mut std::ffi::c_void) -> NumericAmbient,
 }
 
 #[derive(Clone, Copy)]
@@ -2074,7 +2020,7 @@ struct NumericPreparationResult { present: u32, transfer: NumericTransfer, range
 unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::prepare_numeric_write"]
     fn prepare_numeric_write(cursor: &mut NumericPreparation, writes: &mut NumericWriteSet, result: &NumericPreparationResult,
-        ambient_live: u32, host: NumericCandidateHost) -> NumericPreparationNeed;
+        locals: EffectBindingTable, ambient: *const NumericAmbient, ambient_count: usize) -> NumericPreparationNeed;
     #[link_name = "bootstrap.source_writes::numeric_write_selection"]
     fn numeric_write_selection(writes: &NumericWriteSet, name: crate::names::Bytes,
         guard: Option<&bounds::Condition>) -> NumericWriteSelection;
@@ -2088,14 +2034,19 @@ impl Scope<'_, '_> {
         let builder = self.builder.unwrap();
         let scope = self;
         let mut retained = NumericWriteSet::default();
-        let mut environment = builder.env.iter();
-        let host = NumericCandidateHost {
-            locals: scope.binding_table(scope.bindings.len()),
-            environment: (&raw mut environment).cast(),
-            ambient: numeric_ambient,
+        let locals = scope.binding_table(scope.bindings.len());
+        let ambient: Vec<NumericAmbient> = if scope.writes.is_some()
+            && builder.loop_contexts.last().is_some_and(|context| context.control_source.cursor.is_none())
+        {
+            builder.env.iter().filter_map(|(name, binding)| match binding {
+                Binding::Owned(owner) if owner.place.ty() == &Ty::scalar(Scalar::U32)
+                    && matches!(owner.place.storage(), Place::Local(..) | Place::Reference { .. }) =>
+                    Some(NumericAmbient { name: crate::names::Bytes::new(name), owner }),
+                _ => None,
+            }).collect()
+        } else {
+            Vec::new()
         };
-        let ambient_live = scope.writes.is_some()
-            && builder.loop_contexts.last().is_some_and(|context| context.control_source.cursor.is_none());
         let mut cursor = NumericPreparation {
             next: 0, need: 0, candidate: NumericCandidate { kind: 0, index: 0, name: crate::names::Bytes::absent(),
                 owner: std::ptr::null(), initializer: ExprRef { offset: 0 }, prefix: Slice { offset: 0, count: 0 } },
@@ -2109,7 +2060,7 @@ impl Scope<'_, '_> {
         let mut before = None;
         let clause = bounds::Clause::default();
         loop {
-            let need = unsafe { prepare_numeric_write(&mut cursor, &mut retained, &result, u32::from(ambient_live), host) };
+            let need = unsafe { prepare_numeric_write(&mut cursor, &mut retained, &result, locals, ambient.as_ptr(), ambient.len()) };
             let candidate = &cursor.candidate;
             match need {
                 NumericPreparationNeed::Complete => break,

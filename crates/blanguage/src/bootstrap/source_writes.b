@@ -25,8 +25,9 @@ extern "C" CallStep call_step(SignatureNode source,inout CallCursor cursor,u32 p
     requires nonzero(host.names.declared_type) requires nonzero(host.names.function)
     requires nonzero(host.parameter) requires nonzero(host.uses.mutable_name) requires nonzero(host.empty_extent) { return impl_call_step(source, cursor, previous, signature, host); }
 extern "C" NumericPreparationNeed prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
-    read NumericPreparationResult result,u32 ambient_live,NumericCandidateHost host) on cpu
-    requires nonzero(host.ambient) { return impl_prepare_numeric_write(cursor, writes, result, ambient_live, host); }
+    read NumericPreparationResult result,EffectBindingTable locals,address ambient,usize ambient_count) on cpu {
+    return impl_prepare_numeric_write(cursor, writes, result, locals, ambient, ambient_count);
+}
 extern "C" NumericTransfer numeric_shift(u32 amount, u32 subtract) on cpu { return impl_numeric_shift(amount, subtract); }
 extern "C" bool numeric_identity(NumericTransfer effect) on cpu { return impl_numeric_identity(effect); }
 extern "C" bool numeric_zero_delta(NumericTransfer effect) on cpu { return impl_numeric_zero_delta(effect); }

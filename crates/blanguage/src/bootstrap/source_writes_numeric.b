@@ -229,33 +229,30 @@ EvaluatedCondition write_range_condition(NumericRange range, address guard) on c
     impl_release_write_condition(last);
     return condition;
 }
-NumericCandidate numeric_write_candidate(inout usize index,u32 ambient_live,NumericCandidateHost host) on cpu
-    requires nonzero(host.ambient) {
-    while(index<host.locals.count) {
+NumericCandidate numeric_write_candidate(inout usize index,EffectBindingTable locals,
+    address ambient,usize ambient_count) on cpu {
+    while(index<locals.count) {
         let at=index;
         index+=1u64;
-        let source=effect_binding_source(host.locals,at);
+        let source=effect_binding_source(locals,at);
         let local=unsafe_position<StatementBinding>(source.row);
         if(local.kind==EffectLocalKind::Initialized) {
             return NumericCandidate(NumericCandidateKind::Local,at,source_text(source.storage,local.name),
                 address(),local.value,local.after);
         }
     }
-    if(ambient_live!=0) {
-        while(true) {
-            let item=host.ambient(host.environment);
-            if(item.present==0) { break; }
-            if(item.ordinal!=0 && item.located!=0
-                && effect_binding(host.locals,item.name)==host.locals.count) {
-                return NumericCandidate(NumericCandidateKind::Ambient,index,item.name,item.owner,ExprRef(0u64),Slice(0u64,0u64));
-            }
+    while(index<locals.count+ambient_count) {
+        let at=index-locals.count;
+        index+=1u64;
+        let item=unsafe_position<NumericAmbient>(unsafe_address(address_bits(ambient)+at*size_of<NumericAmbient>()));
+        if(effect_binding(locals,item.name)==locals.count) {
+            return NumericCandidate(NumericCandidateKind::Ambient,index,item.name,item.owner,ExprRef(0u64),Slice(0u64,0u64));
         }
     }
     return NumericCandidate(NumericCandidateKind::Finish,index,NameBytes(address(),0u64),address(),ExprRef(0u64),Slice(0u64,0u64));
 }
 NumericPreparationNeed impl_prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
-    read NumericPreparationResult result,u32 ambient_live,NumericCandidateHost host) on cpu
-    requires nonzero(host.ambient) {
+    read NumericPreparationResult result,EffectBindingTable locals,address ambient,usize ambient_count) on cpu {
     let previous = cursor.need;
     cursor.need = NumericPreparationNeed::Next;
     if (previous == NumericPreparationNeed::Type && result.present != 0) {
@@ -274,7 +271,7 @@ NumericPreparationNeed impl_prepare_numeric_write(inout NumericPreparation curso
         record_numeric_write(writes,cursor,result.transfer);
     }
     if (cursor.need == NumericPreparationNeed::Next) {
-        cursor.candidate = numeric_write_candidate(cursor.next,ambient_live,host);
+        cursor.candidate = numeric_write_candidate(cursor.next,locals,ambient,ambient_count);
         cursor.need = cursor.candidate.kind == NumericCandidateKind::Finish ? NumericPreparationNeed::Complete :
             cursor.candidate.kind == NumericCandidateKind::Local ? NumericPreparationNeed::Type : NumericPreparationNeed::Entry;
     }

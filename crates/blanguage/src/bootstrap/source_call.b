@@ -457,18 +457,21 @@ void push_type_projection(inout TraversalStack projections,EffectProjectionSynta
     unsafe_position<EffectProjectionSyntax>(traversal_append(projections,size_of<EffectProjectionSyntax>()))=step;
 }
 
-extern "C" EffectValueSource effect_value_source(read EffectTypeRoot source,read EffectTypeScope scope,EffectSourceHost host,
+extern "C" EffectValueSource effect_value_source(read EffectTypeRoot source,EffectBindingTable locals,BindingView generics,
+    read EffectParameterTable parameters,address context,
+    cfn<address,address,NameBytes> current_name,
+    cfn<EffectParameterBorrow,address,usize> ensures memory(read) bound_parameter,
+    cfn<address,address,NameBytes,address> constant,
     inout TraversalStack projections) on cpu
-    requires nonzero(host.current) requires nonzero(host.parameters)
-    requires nonzero(host.bound_parameter) requires nonzero(host.constant) {
+    requires nonzero(current_name) requires nonzero(bound_parameter) requires nonzero(constant) {
     EffectTypeRoot current=source;
-    EffectBindingTable locals=scope.locals;
+    EffectBindingTable table=locals;
     let empty=Span(0u64,0u64);
     let absent=NameBytes(address(),0u64);
     let no_items=Slice(0u64,0u64);
     EffectValueSource result=EffectValueSource(EffectValueNeed::Missing,EffectCallKind::Ordinary,empty,
         Text(0,empty),Optional<Slice>(0,no_items),no_items,TypeRef(0u64),
-        EffectTypedName(EffectNameSource::Missing,0u64,address()),address(),locals.count,0);
+        EffectTypedName(EffectNameSource::Missing,0u64,address()),address(),table.count,0);
     u32 value_only=0;
     while (true) {
         match (current) {
@@ -501,7 +504,7 @@ extern "C" EffectValueSource effect_value_source(read EffectTypeRoot source,read
                         result.text=item.text;
                         result.types=item.types;
                         result.arguments=item.arguments;
-                        result.limit=locals.count;
+                        result.limit=table.count;
                     } else if (item.kind==EffectExprKind::Construct) {
                         result.need=EffectValueNeed::Declaration;
                         result.declaration=TypeRef(item.selected.offset);
@@ -514,10 +517,10 @@ extern "C" EffectValueSource effect_value_source(read EffectTypeRoot source,read
                     push_type_projection(projections,EffectProjectionSyntax(EffectTypeProjection::Value,name.span,absent,0));
                     value_only=0;
                 }
-                let named=effect_name_source(locals,name.name,name.constants,scope.generics,scope.context,host);
+                let named=effect_name_source(table,name.name,name.constants,generics,parameters,context,current_name,bound_parameter,constant);
                 match (named) {
                     EffectNamedResult::Local(local) {
-                        locals.count=local.index;
+                        table.count=local.index;
                         current=EffectTypeRoot::Local(EffectLexicalRoot(local.read,name.span));
                     }
                     EffectNamedResult::Typed(value) {
@@ -549,7 +552,7 @@ extern "C" EffectValueSource effect_value_source(read EffectTypeRoot source,read
                     } else if (local.read.need==EffectLocalNeed::Payload) {
                         push_type_projection(projections,EffectProjectionSyntax(EffectTypeProjection::Payload,local.span,local.read.label,0));
                     }
-                    current=EffectTypeRoot::Expression(SignatureNode(locals.storage,local.read.offset));
+                    current=EffectTypeRoot::Expression(SignatureNode(table.storage,local.read.offset));
                 }
             }
         }
@@ -657,9 +660,11 @@ struct EffectNamedLocal { usize index; EffectLocalRead read; };
 enum EffectNamedResult:u32 { Local(EffectNamedLocal)=0; Typed(EffectTypedName)=1; };
 
 EffectNamedResult effect_name_source(EffectBindingTable table,NameBytes name,u32 constants,BindingView bindings,
-    address context,EffectSourceHost host) on cpu
-    requires nonzero(host.current)
-    requires nonzero(host.parameters) requires nonzero(host.bound_parameter) requires nonzero(host.constant) {
+    read EffectParameterTable parameters,address context,
+    cfn<address,address,NameBytes> current_name,
+    cfn<EffectParameterBorrow,address,usize> ensures memory(read) bound_parameter,
+    cfn<address,address,NameBytes,address> constant) on cpu
+    requires nonzero(current_name) requires nonzero(bound_parameter) requires nonzero(constant) {
     if (bound_value(bindings,name).present!=0) { return EffectNamedResult::Typed(EffectTypedName(EffectNameSource::GenericValue,0u64,address())); }
     let index=effect_binding(table,name);
     if (index!=table.count) {
@@ -667,13 +672,13 @@ EffectNamedResult effect_name_source(EffectBindingTable table,NameBytes name,u32
         let row=unsafe_position<StatementBinding>(source.row);
         return EffectNamedResult::Local(EffectNamedLocal(index,effect_local_read(source.storage,row)));
     }
-    let value=host.current(context,name);
+    let value=current_name(context,name);
     if (value!=address()) { return EffectNamedResult::Typed(EffectTypedName(EffectNameSource::Current,0u64,value)); }
-    let parameter=effect_parameter_source(host.parameters(context),name,host.bound_parameter);
+    let parameter=effect_parameter_source(parameters,name,bound_parameter);
     if (parameter.kind!=EffectNameSource::Missing) { return EffectNamedResult::Typed(parameter); }
     if (constants!=0) {
         SignatureNode declaration=SignatureNode(table.storage,0u64);
-        let definition=host.constant(context,name,address_of(declaration));
+        let definition=constant(context,name,address_of(declaration));
         if (definition!=address()
             && unsafe_position<FunctionNode>(at(declaration.storage.nodes,declaration.offset)).kind==2) {
             return EffectNamedResult::Typed(EffectTypedName(EffectNameSource::Constant,0u64,definition));

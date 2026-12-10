@@ -35,12 +35,7 @@ struct NumericCandidate {
     ExprRef initializer;
     Slice prefix;
 };
-struct NumericAmbient { u32 present; NameBytes name; address owner; u32 ordinal; u32 located; };
-struct NumericCandidateHost {
-    EffectBindingTable locals;
-    address environment;
-    cfn<NumericAmbient,address> ambient;
-};
+struct NumericAmbient { NameBytes name; address owner; };
 struct NumericWriteBound { NameBytes name; NumericTransfer transfer; NumericRange input; };
 struct NumericWriteSet { LoopStorage rows; NumericIterations limit; };
 enum NumericPreparationNeed:u32 { Next=0; Type=1; Initializer=2; Entry=3; Before=4; Guard=5; Body=6; Complete=7; };
@@ -53,8 +48,7 @@ struct NumericPreparation {
 };
 struct NumericPreparationResult { u32 present; NumericTransfer transfer; NumericRange range; };
 NumericPreparationNeed impl_prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
-    read NumericPreparationResult result,u32 ambient_live,NumericCandidateHost host) on cpu
-    requires nonzero(host.ambient);
+    read NumericPreparationResult result,EffectBindingTable locals,address ambient,usize ambient_count) on cpu;
 enum NumericWriteSelectionKind:u32 { None=0; Never=1; Guard=2; Range=3; };
 struct NumericWriteSelection { NumericWriteSelectionKind kind; NumericRange range; };
 NumericTransfer impl_numeric_shift(u32 amount, u32 subtract) on cpu;
