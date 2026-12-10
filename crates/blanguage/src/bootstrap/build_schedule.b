@@ -38,12 +38,12 @@ u32 ready_stage(BuildWork work) on cpu {
 bool ready_before(address rows,u64 left,u64 right,u32 device) on cpu {
     let first=unsafe_position<BuildRow>(offset(rows,left*size_of<BuildRow>()));
     let second=unsafe_position<BuildRow>(offset(rows,right*size_of<BuildRow>()));
+    if (first.priority!=second.priority) { return first.priority>second.priority; }
     if (device!=0) {
         let first_gpu=first.node.work==BuildWork::ModuleViewFunction;
         let second_gpu=second.node.work==BuildWork::ModuleViewFunction;
         if (first_gpu!=second_gpu) { return first_gpu; }
     }
-    if (first.priority!=second.priority) { return first.priority>second.priority; }
     let first_stage=ready_stage(first.node.work);
     let second_stage=ready_stage(second.node.work);
     return first_stage==second_stage ? left<right : first_stage<second_stage;
