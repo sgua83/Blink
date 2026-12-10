@@ -8,11 +8,7 @@ use std::{ffi::c_void, ptr};
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
 type Push = unsafe extern "C" fn(Slot, Range);
-type Pull = unsafe extern "C" fn(Slot) -> Next;
 type Possible = unsafe extern "C" fn(Borrowed, u32) -> bool;
-
-#[repr(C)]
-struct Next { value: Range, present: u32 }
 
 
 #[repr(C)]
@@ -34,16 +30,6 @@ impl CastChain {
             target: target as u32, nonzero: u32::from(nonzero),
         }
     }
-}
-
-#[repr(C)]
-struct BinaryRangeInputs {
-    scalar: u32,
-    right_scalar: u32,
-    same_value: u32,
-    zero_quotient: u32,
-    minimum_difference: u32,
-    track_origin: u32,
 }
 
 #[repr(C)]
@@ -69,21 +55,6 @@ impl ProofComponentInput {
         Self::new(value.proof.interval_source(component), value.constant.as_ref().map(|bits| bits[component]))
     }
 }
-pub(super) struct BinaryEvidence {
-    pub(super) same_value: bool,
-    pub(super) zero_quotient: bool,
-    pub(super) minimum_difference: u32,
-    pub(super) right_scalar: Scalar,
-}
-
-#[derive(Clone, Copy)]
-#[repr(u32)]
-pub(super) enum Origin {
-    Neither,
-    Left,
-    Right,
-}
-
 #[repr(C)]
 pub(super) struct Projection {
     lower: u64,
@@ -98,9 +69,6 @@ impl Projection {
     }
 }
 
-unsafe extern "C" fn pull<I:Iterator<Item=Pair>>(slot:Slot)->Next {
-    unsafe{&mut *slot.cast::<I>()}.next().map(|v|Next{value:v.into(),present:1}).unwrap_or(Next{value:Range::default(),present:0})
-}
 
 fn output(run: impl FnOnce(Slot)) -> ScalarRanges {
     let mut values = RangeStorage::empty();
@@ -109,10 +77,6 @@ fn output(run: impl FnOnce(Slot)) -> ScalarRanges {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.proof_range_storage::proof_range_collect"]
-    fn collect_ranges(input: Slot, pull: Pull, output: Slot);
-    #[link_name = "bootstrap.proof_range_storage::range_set_sorted"]
-    fn sorted(input: Slot, pull: Pull, output: Slot);
     #[link_name = "bootstrap.proof_range_storage::range_set_interval"]
     fn single(output: Slot, lower: u64, upper: u64);
     #[link_name = "bootstrap.scalar_fold::proof_range_hull"]
@@ -139,9 +103,6 @@ unsafe extern "C" {
     fn shift_loop_u32(input: RangeRecords, output: Slot, lower: Wide, upper: Wide, nonzero: u32);
     #[link_name = "bootstrap.scalar_fold::loop_reflect_ranges"]
     fn reflect_loop_u32(input: RangeRecords, output: Slot, amount: u32);
-    #[link_name = "bootstrap.scalar_fold::proof_range_binary"]
-    fn integer_binary(operator: *const u8, length: usize, left: RangeRecords, right: RangeRecords,
-        flags: BinaryRangeInputs, output: Slot) -> Origin;
     #[link_name = "bootstrap.scalar_fold::proof_known_value"]
     fn proof_known_value(scalar: u32, ranges: *const Range, count: usize,
         condition: Borrowed, possible: Possible) -> KnownProofValue;
@@ -149,16 +110,6 @@ unsafe extern "C" {
 
 pub(super) fn interval(lower: u64, upper: u64) -> ScalarRanges {
     output(|dest| unsafe { single(dest, lower, upper) })
-}
-
-pub(super) fn from_intervals<I: IntoIterator<Item = Pair>>(values: I) -> ScalarRanges {
-    let mut stream = values.into_iter();
-    output(|dest| unsafe { collect_ranges(ptr::from_mut(&mut stream).cast(), pull::<I::IntoIter>, dest) })
-}
-
-pub(super) fn from_sorted_intervals<I: IntoIterator<Item = Pair>>(values: I) -> ScalarRanges {
-    let mut stream = values.into_iter();
-    output(|dest| unsafe { sorted(ptr::from_mut(&mut stream).cast(), pull::<I::IntoIter>, dest) })
 }
 
 pub(super) fn hull(values: &[Range]) -> Pair {
@@ -252,25 +203,4 @@ pub(super) fn cast_chain(values: &[Range], chain: [Scalar; 4], nonzero: bool) ->
     output(|dest| unsafe { converted(RangeRecords::borrow(values), dest, CastChain::new(chain, nonzero)) })
 }
 
-pub(super) fn binary(
-    op: &str, scalar: Scalar, left: &ScalarRanges, right: &ScalarRanges, evidence: Option<BinaryEvidence>,
-) -> (ScalarRanges, Origin) {
-    let mut flags = BinaryRangeInputs {
-        scalar: scalar as u32, right_scalar: scalar as u32, same_value: 0,
-        zero_quotient: 0, minimum_difference: 0, track_origin: 0,
-    };
-    if let Some(evidence) = evidence {
-        flags.right_scalar = evidence.right_scalar as u32;
-        flags.same_value = u32::from(evidence.same_value);
-        flags.zero_quotient = u32::from(evidence.zero_quotient);
-        flags.minimum_difference = evidence.minimum_difference;
-        flags.track_origin = 1;
-    }
-    let mut ranges = RangeStorage::empty();
-    let origin = unsafe {
-        integer_binary(op.as_ptr(), op.len(), RangeRecords::borrow(left.0.as_slice()),
-            RangeRecords::borrow(right.0.as_slice()), flags, ranges.slot())
-    };
-    (ScalarRanges(ranges), origin)
-}
 

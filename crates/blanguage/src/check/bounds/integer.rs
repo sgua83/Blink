@@ -1,21 +1,10 @@
 //! B owns integer interval values and complete set rules; native retains the actual containers.
 use super::{
-    Bits, CallBindings, Facts, IntegerQuery, Operand, Scalar, ScalarRanges, ValueIdentity,
+    Bits, CallBindings, Facts, IntegerQuery, Operand, Scalar, ValueIdentity,
 };
 use super::integer_relations::RelationBoundStore;
 use std::ffi::c_void;
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Range {
-    lower: Bits,
-    upper: Bits,
-}
-impl From<(Bits, Bits)> for Range {
-    fn from((lower, upper): (Bits, Bits)) -> Self {
-        Self { lower, upper }
-    }
-}
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub(in crate::check) struct Wide {
@@ -93,39 +82,16 @@ pub(super) fn bind_index<P: CallBindings>(
     }
 }
 #[repr(C)]
-struct Pieces {
-    first: Range,
-    second: Range,
-    count: u32,
-}
-#[repr(C)]
-struct TileSumLanes {
-    minimum: u32,
-    maximum: u32,
-    has_nonzero: u32,
-    nonzero: u32,
-}
-#[repr(C)]
 struct TileNonzeroBound {
     present: u32,
     value: u32,
 }
 
-fn decoded(value: Pieces) -> ScalarRanges {
-    let pieces = [value.first, value.second];
-    ScalarRanges::from_sorted_intervals(
-        pieces[..value.count as usize]
-            .iter()
-            .map(|v| (v.lower, v.upper)),
-    )
-}
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_relation_expression::tile_nonzero_bound"]
     fn nonzero_bound(
         facts: &Facts, store: RelationBoundStore<'_>, index: &ValueIdentity, width: u32, maximum: u32,
     ) -> TileNonzeroBound;
-    #[link_name = "bootstrap.integer_ranges::integer_range_tile_sum"]
-    fn evaluate_tile_sum(width: u32, signed: u32, values: Range, lanes: TileSumLanes) -> Pieces;
 }
 pub(super) fn tile_nonzero_count<'a>(
     facts: &'a Facts, query: IntegerQuery<'a>, index: ValueIdentity, width: u32, maximum: u32,
@@ -134,17 +100,4 @@ pub(super) fn tile_nonzero_count<'a>(
     (bound.present != 0).then_some(bound.value)
 }
 
-pub(super) fn tile_sum(
-    scalar: Scalar, values: (Bits, Bits), (minimum, maximum): (u32, u32), nonzero: Option<u32>,
-) -> ScalarRanges {
-    let lanes = TileSumLanes {
-        minimum,
-        maximum,
-        has_nonzero: u32::from(nonzero.is_some()),
-        nonzero: nonzero.unwrap_or_default(),
-    };
-    decoded(unsafe {
-        evaluate_tile_sum(scalar.bit_width(), u32::from(scalar.is_signed()), values.into(), lanes)
-    })
-}
 

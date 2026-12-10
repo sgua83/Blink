@@ -294,10 +294,6 @@ unsafe extern "C" {
     ) -> u32;
     #[link_name = "bootstrap.predicate_cases::index_domains_below"]
     fn b_below(domains: Borrowed, output: Slot, strict: u32);
-    #[link_name = "bootstrap.predicate_cases::arithmetic_index_domains"]
-    fn b_arithmetic(
-        left: ArithmeticSide, right: ArithmeticSide, output: Slot, operation: u32,
-    );
 }
 
 pub(super) fn length_relation(
@@ -319,43 +315,3 @@ pub(super) fn below(domains: &Domains, strict: bool) -> Domains {
     output
 }
 
-#[repr(C)]
-struct ArithmeticSide {
-    domains: Borrowed,
-    identity: Borrowed,
-    origins: IdentityRecords,
-    component: range_sets::ProofComponentInput,
-    scalar: u32,
-    nonzero: u32,
-}
-
-pub(super) fn arithmetic(op: &str, a: &Value, b: &Value, component: usize) -> Domains {
-    let ai = component % a.regs.len();
-    let bi = component % b.regs.len();
-    let left_id = a.component_identity(ai);
-    let right_id = b.component_identity(bi);
-    let left_reg = [ValueIdentity::Register(a.regs[ai])];
-    let right_reg = [ValueIdentity::Register(b.regs[bi])];
-    let side = |value: &Value, index: usize, id: &ValueIdentity, fallback: &[ValueIdentity; 1]| {
-        let origins = value.proof.origins.get(index).filter(|o| !o.is_empty())
-            .map_or(&fallback[..], OriginList::as_slice);
-        ArithmeticSide {
-            domains: value.proof.domains.get(index).map_or(ptr::null(), borrow),
-            identity: borrow(id),
-            origins: IdentityRecords::borrow(origins),
-            component: range_sets::ProofComponentInput::value(value, index),
-            scalar: value.ty.components[index].0 as u32,
-            nonzero: u32::from(value.proof.nonzero.get(index) == Some(&true)),
-        }
-    };
-    let mut output = Domains::new();
-    let operation = match op {
-        "+" => 0, "-" => 1, "*" => 2, "/" => 3, "%" => 4, "&" => 5, "|" => 6,
-        "^" => 7, "<<" => 8, ">>" => 9, "min" => 10, "max" => 11, _ => 12,
-    };
-    unsafe {
-        b_arithmetic(side(a, ai, &left_id, &left_reg), side(b, bi, &right_id, &right_reg),
-            ptr::from_mut(&mut output).cast(), operation);
-    }
-    output
-}
