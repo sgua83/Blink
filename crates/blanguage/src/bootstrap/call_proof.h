@@ -7,5 +7,6 @@ extern "C" void project_proof_body(
     usize component_count,
     address output,
     address context,
-    cfn<CallInputBinding,address,address> lookup
-) on cpu requires nonzero(lookup);
+    cfn<CallInputBinding,address,address> lookup,
+    cfn<void,address,usize,address> check_zero_cases
+) on cpu requires nonzero(lookup) requires nonzero(check_zero_cases);

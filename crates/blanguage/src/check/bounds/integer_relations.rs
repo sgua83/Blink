@@ -182,6 +182,6 @@ pub(super) fn below_in(
     ranges: &[BitRange], plan: &SourcePlan,
 ) -> bool {
     let input = RelationSourceQuery { facts: query.facts, bounds: query.into(), scalar: &scalar };
-    let intervals = crate::ir::scalar_ranges::RangeInput::records(ranges, range_sets::read_record);
+    let intervals = crate::ir::scalar_ranges::RangeInput::records(ranges, crate::compiled_facts::ranges::read_record);
     unsafe { b_source_below(input, &left, &right, plan, intervals) != 0 }
 }

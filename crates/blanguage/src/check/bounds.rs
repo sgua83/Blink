@@ -17,8 +17,7 @@ use crate::compiled_facts::tree as facts;
 pub(crate) use crate::compiled_facts::clear_tree as clear_ordered_tree;
 pub(super) mod domain_store;
 mod call_projection;
-mod range_sets;
-use crate::compiled_facts::ranges::ProofRanges;
+use crate::compiled_facts::ranges::{ProofRanges, RangeStorage};
 pub(super) use crate::compiled_facts::ranges::ScalarRanges;
 use crate::compiled_facts::columns::{ProofColumn, ProofColumnElement, ProofDomains, ProofNonzero, ProofView};
 unsafe impl ProofColumnElement for view::Borrow {}
@@ -57,14 +56,12 @@ unsafe extern "C" {
         below_fn: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void) -> bool,
         output: *mut Proof,
     );
-    #[link_name = "bootstrap.proof_arithmetic::proof_float_sum_range"]
-    fn b_proof_float_sum_range(input: *const Proof, component: usize, scalar: u32, maximum: u64, output: *mut std::ffi::c_void);
     #[link_name = "bootstrap.proof_integer_ops::proof_same_component"]
     fn b_proof_same_component(left: ValueProofSource, left_index: usize, right: ValueProofSource, right_index: usize) -> bool;
     #[link_name = "bootstrap.proof_integer_ops::proof_integer_arithmetic"]
     fn b_proof_integer_arithmetic(op_code: u32, op_ptr: *const u8, op_len: usize, left: ValueProofSource, right: ValueProofSource, count: usize, origins_out: *mut u8, output: *mut Proof);
-    #[link_name = "bootstrap.proof_integer_ops::proof_tile_sum_integer"]
-    fn b_proof_tile_sum_integer(input: *const Proof, component: usize, scalar: u32, minimum: u32, maximum: u32, has_nonzero: u32, nonzero: u32, output: *mut std::ffi::c_void);
+    #[link_name = "bootstrap.proof_integer_ops::proof_tile_sum"]
+    fn b_proof_tile_sum(input: *const Proof, length_proof: *const Proof, scalar_fields: *const Scalar, scalar_stride: usize, width: usize, nonzero_ctx: *const std::ffi::c_void, nonzero_fn: unsafe extern "C" fn(*const std::ffi::c_void, usize, u32) -> TileNonzeroOption, output: *mut Proof);
     #[link_name = "bootstrap.proof_integer_ops::proof_numeric_intervals"]
     fn b_proof_numeric_intervals(scalar: u32, pairs: *const BitRange, count: usize, output: *mut std::ffi::c_void) -> u32;
     #[link_name = "bootstrap.proof_arithmetic::proof_observe_integer_binary_op"]
@@ -89,6 +86,22 @@ unsafe extern "C" {
     fn b_proof_element_operand(is_constant: u32, id: *const ValueIdentity, bits: u64, lower: u32, upper: u32, output: *mut Proof);
     #[link_name = "bootstrap.proof_value_ops::proof_common_tile_published"]
     fn b_proof_common_tile_published(value: ValueProofSource, comp_indices: *const usize, count: usize, host: prefix::ElementProjectionHost, output: *mut Proof);
+    #[link_name = "bootstrap.proof_value_ops::proof_unsigned_interval"]
+    fn b_proof_unsigned_interval(minimum: u32, maximum: u32, output: *mut Proof);
+    #[link_name = "bootstrap.proof_value_ops::proof_unsigned_shifted"]
+    fn b_proof_unsigned_shifted(proof: *const Proof, lower: IntegerWide, upper: IntegerWide, output: *mut Proof);
+    #[link_name = "bootstrap.proof_value_ops::proof_unsigned_reflected"]
+    fn b_proof_unsigned_reflected(proof: *const Proof, amount: u32, output: *mut Proof);
+    #[link_name = "bootstrap.proof_value_ops::proof_value_component_ranges"]
+    fn b_proof_value_component_ranges(value: ValueProofSource, component: usize, check_zero: bool, output: *mut std::ffi::c_void) -> bool;
+    #[link_name = "bootstrap.proof_value_ops::proof_value_component_observation"]
+    fn b_proof_value_component_observation(value: ValueProofSource, component: usize, output: *mut std::ffi::c_void, append: unsafe extern "C" fn(*mut std::ffi::c_void, BitRange));
+    #[link_name = "bootstrap.proof_value_ops::proof_known_component"]
+    fn b_proof_known_component(proof: *const Proof, scalar: u32, component: usize, possible: unsafe extern "C" fn(*const std::ffi::c_void, u32) -> bool) -> KnownProofValue;
+    #[link_name = "bootstrap.proof_value_ops::proof_known_boolean"]
+    fn b_proof_known_boolean(condition: *const std::ffi::c_void, possible: unsafe extern "C" fn(*const std::ffi::c_void, u32) -> bool) -> KnownProofValue;
+    #[link_name = "bootstrap.proof_value_ops::proof_merge_inherited_slot"]
+    fn b_proof_merge_inherited_slot(exact: *mut Proof, output: *const Proof, component: usize);
     #[link_name = "bootstrap.proof_domain_join::proof_join_numeric"]
     fn b_proof_join_numeric(left: &mut Proof, right: &Proof, width: usize);
     #[link_name = "bootstrap.proof_domain_join::proof_retain_loop_bounds"]
@@ -353,7 +366,7 @@ pub(super) fn range_scalar(ty: &Ty, source: &Source, span: Span) -> Result<Scala
 }
 pub(super) fn numeric_intervals(scalar: Scalar, intervals: impl IntoIterator<Item = (Bits, Bits)>, source: &Source, span: Span) -> Result<Vec<(Bits, Bits)>> {
     let pairs: Vec<BitRange> = intervals.into_iter().map(|(lower, upper)| BitRange { lower, upper }).collect();
-    let mut out = range_sets::RangeStorage::empty();
+    let mut out = RangeStorage::empty();
     match unsafe { b_proof_numeric_intervals(scalar as u32, pairs.as_ptr(), pairs.len(), out.slot()) } {
         1 => source.fail(span, "B225", "range浮点端点不能是NaN"),
         2 => source.fail(span, "B225", "range闭区间下端点不能大于上端点"),
@@ -361,14 +374,22 @@ pub(super) fn numeric_intervals(scalar: Scalar, intervals: impl IntoIterator<Ite
     }
 }
 
-impl ScalarRanges {
-    fn cast(&self,source:Scalar,target:Scalar,nonzero:bool)->Self {range_sets::cast(&self.0,source,target,nonzero)}
-    fn interval(lower:Bits,upper:Bits)->Self {range_sets::interval(lower,upper)}
-    fn hull(&self)->(Bits,Bits) {range_sets::hull(&self.0)}
-    fn contains(&self,value:Bits)->bool {range_sets::contains(&self.0,value)}
-    fn intersection(&self, other: &Self) -> Self { range_sets::intersection(&self.0, &other.0) }
-    fn restrict(&self,lower:Bits,upper:Bits)->Self {range_sets::restrict(&self.0,lower,upper)}
-    fn without(&self,value:Bits)->Self {range_sets::without(&self.0,value)}
+#[repr(C)]
+struct TileNonzeroOption { present: u32, value: u32 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+#[allow(dead_code)]
+enum KnownProofSource { Unknown, BooleanCondition, SingletonRange, ZeroCondition }
+#[repr(C)]
+struct KnownProofValue { bits: Bits, source: KnownProofSource }
+impl KnownProofValue {
+    fn bits(self) -> Option<Bits> { (self.source != KnownProofSource::Unknown).then_some(self.bits) }
+}
+unsafe extern "C" fn condition_possible_cb(condition: *const std::ffi::c_void, side: u32) -> bool {
+    unsafe { &*condition.cast::<Condition>() }.cases[side as usize].possible()
+}
+unsafe extern "C" fn observation_pair_cb(output: *mut std::ffi::c_void, range: BitRange) {
+    unsafe { &mut *output.cast::<Vec<(Bits, Bits)>>() }.push(range.into());
 }
 pub(crate) type Proof = crate::compiled_facts::columns::ProofRecord<view::Borrow, Option<address::Identity>>;
 
@@ -629,8 +650,8 @@ impl Proof {
     }
 
 
-    fn known_component(&self, scalar: Scalar, component: usize) -> range_sets::KnownProofValue {
-        range_sets::known_value(scalar, self.interval_source(component), self.component_condition(component))
+    fn known_component(&self, scalar: Scalar, component: usize) -> KnownProofValue {
+        unsafe { b_proof_known_component(self, scalar as u32, component, condition_possible_cb) }
     }
 
     pub(super) fn known_component_bits(&self, scalar: Scalar, component: usize) -> Option<Bits> {
@@ -649,7 +670,7 @@ impl Proof {
         Self::known_boolean(&Condition::component(value, component))
     }
     fn known_boolean(condition: &Condition) -> Option<(Bits, [bool; 2])> {
-        let bits = range_sets::known_value(Scalar::Bool, &[], Some(condition)).bits()?;
+        let bits = unsafe { b_proof_known_boolean(ptr::from_ref(condition).cast(), condition_possible_cb) }.bits()?;
         Some((bits, [bits == 0, bits != 0]))
     }
     pub(super) fn known_boolean_value(&self, width: usize) -> Option<Vec<(Bits, [bool; 2])>> {
@@ -659,8 +680,8 @@ impl Proof {
         if !scalar.is_integer() { return None; }
         let known = self.known_component(scalar, component);
         let basis = match known.source {
-            range_sets::KnownProofSource::SingletonRange => IntegerKnownValueBasis::SingletonRange,
-            range_sets::KnownProofSource::ZeroCondition => IntegerKnownValueBasis::ZeroCondition,
+            KnownProofSource::SingletonRange => IntegerKnownValueBasis::SingletonRange,
+            KnownProofSource::ZeroCondition => IntegerKnownValueBasis::ZeroCondition,
             _ => return None,
         };
         Some((known.bits, basis))
@@ -797,22 +818,16 @@ impl Proof {
         }
     }
     pub fn unsigned(minimum: u32, maximum: u32) -> Self {
-        Self {
-            ranges: [ScalarRanges::interval(Bits::from(minimum), Bits::from(maximum))].into(),
-            ..Self::default()
-        }
+        let mut out = std::mem::MaybeUninit::<Self>::uninit();
+        unsafe { b_proof_unsigned_interval(minimum, maximum, out.as_mut_ptr()); out.assume_init() }
     }
     pub(super) fn unsigned_shifted(&self, range: (IntegerWide, IntegerWide)) -> Self {
-        Self {
-            ranges: [range_sets::loop_shift(self.interval_source(0), range, self.nonzero.first() == Some(&true))].into(),
-            ..Self::default()
-        }
+        let mut out = std::mem::MaybeUninit::<Self>::uninit();
+        unsafe { b_proof_unsigned_shifted(self, range.0, range.1, out.as_mut_ptr()); out.assume_init() }
     }
     pub(super) fn unsigned_reflected(&self, amount: u32) -> Self {
-        Self {
-            ranges: [range_sets::loop_reflect(self.interval_source(0), amount)].into(),
-            ..Self::default()
-        }
+        let mut out = std::mem::MaybeUninit::<Self>::uninit();
+        unsafe { b_proof_unsigned_reflected(self, amount, out.as_mut_ptr()); out.assume_init() }
     }
     pub(super) fn with_domains(mut self, mut domains: Domains) -> Self {
         // 存储版本更换资源域，数值仍是实际同一份长度快照。
@@ -887,11 +902,11 @@ impl Proof {
     }
     pub(super) fn comparison(op: Comparison, a: &Value, b: &Value) -> Self {
         let mut conditions = ConditionSlots::new();
-        let mut left = ComparisonLaneContext::new(a);
-        let mut right = ComparisonLaneContext::new(b);
+        let ln = u32::from(a.ty.is_numeric() || a.ty.is_c_function());
+        let rn = u32::from(b.ty.is_numeric() || b.ty.is_c_function());
         unsafe {
             compare_lane_proof(&mut conditions, op as u32, scalar_comparison_compatible(a, b),
-                left.source(), right.source());
+                ValueProofSource::borrow(a), ln, ValueProofSource::borrow(b), rn);
         }
         Self { conditions, ..Self::default() }
     }
@@ -1042,7 +1057,10 @@ impl OwnedValueCases {
 struct ValueConditionInput {
     identity: *const ValueIdentity,
     scalar: *const Scalar,
-    component: range_sets::ProofComponentInput,
+    records: *const BitRange,
+    count: usize,
+    bits: Bits,
+    constant: u32,
     domains: *const Domains,
     base: ValueConditionBases,
     nonzero: u32,
@@ -1063,7 +1081,8 @@ fn project_value_condition(identity: &ValueIdentity, scalar: &Scalar, constant: 
     base: ValueConditionBases, domains: Option<&Domains>, intervals: &[BitRange], nonzero: bool,
 ) -> Condition {
     let input = ValueConditionInput {
-        identity, scalar, component: range_sets::ProofComponentInput::new(intervals, constant),
+        identity, scalar, records: intervals.as_ptr(), count: intervals.len(),
+        bits: constant.unwrap_or_default(), constant: u32::from(constant.is_some()),
         domains: domains.map_or(std::ptr::null(), std::ptr::from_ref), base, nonzero: u32::from(nonzero),
     };
     unsafe { b_value_condition(input) }.into_condition()
@@ -1173,15 +1192,21 @@ impl Value {
         unsafe { b_proof_value_u32_bound(ValueProofSource::borrow(self), u32::from(self.ty == Ty::scalar(Scalar::U32)), 1) }
     }
     pub(super) fn component_range_intervals(&self, component: usize) -> Vec<(Bits, Bits)> {
-        range_sets::component_observation(self, component)
+        let mut output = Vec::new();
+        unsafe { b_proof_value_component_observation(ValueProofSource::borrow(self), component, ptr::from_mut(&mut output).cast(), observation_pair_cb); }
+        output
     }
 
     pub(super) fn component_ranges(&self, component: usize) -> ScalarRanges {
-        range_sets::component(self, component, false).0
+        let mut output = RangeStorage::empty();
+        unsafe { b_proof_value_component_ranges(ValueProofSource::borrow(self), component, false, output.slot()); }
+        ScalarRanges(output)
     }
 
     fn component_numeric_facts(&self, component: usize) -> (ScalarRanges, bool) {
-        range_sets::component(self, component, true)
+        let mut output = RangeStorage::empty();
+        let nonzero = unsafe { b_proof_value_component_ranges(ValueProofSource::borrow(self), component, true, output.slot()) };
+        (ScalarRanges(output), nonzero)
     }
     pub(super) fn component_origins(&self, index: usize) -> OriginList {
         self.proof
@@ -1213,62 +1238,21 @@ impl IdentityRecords {
 }
 
 #[repr(C)]
-struct ComparisonLane {
-    value: ValueConditionInput,
-    origins: IdentityRecords,
+pub(super) struct IndexConditionInput {
     operand: *const Operand,
+    domains: *const Domains,
+    records: *const BitRange,
+    count: usize,
+    nonzero: u32,
 }
-
-#[repr(C)]
-struct ComparisonLaneSource {
-    context: *mut std::ffi::c_void,
-    width: usize,
-    numeric: u32,
-    input: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> ComparisonLane,
-}
-
-struct ComparisonLaneContext<'a> {
-    value: &'a Value,
-    identity: std::mem::MaybeUninit<ValueIdentity>,
-    operand: std::mem::MaybeUninit<Operand>,
-}
-
-impl<'a> ComparisonLaneContext<'a> {
-    fn new(value: &'a Value) -> Self {
-        Self { value, identity: std::mem::MaybeUninit::uninit(), operand: std::mem::MaybeUninit::uninit() }
-    }
-
-    fn source(&mut self) -> ComparisonLaneSource {
-        ComparisonLaneSource {
-            context: std::ptr::from_mut(self).cast(),
-            width: self.value.regs.len(),
-            numeric: u32::from(self.value.ty.is_numeric() || self.value.ty.is_c_function()),
-            input: Self::input,
-        }
-    }
-
-    // The fields borrowed for each side are consumed before B selects its next lane.
-    unsafe extern "C" fn input(context: *mut std::ffi::c_void, component: usize) -> ComparisonLane {
-        use std::ptr::{from_ref, null};
-        let lane = unsafe { &mut *context.cast::<Self>() };
-        let value = lane.value;
-        let proof = &value.proof;
-        let identity = lane.identity.write(value.component_identity(component));
-        let operand = lane.operand.write(Operand::of(value, component));
-        let origins = proof.origins.get(component).map(OriginList::as_slice)
-            .filter(|origins| !origins.is_empty()).unwrap_or(std::slice::from_ref(identity));
-        ComparisonLane {
-            value: ValueConditionInput {
-                identity,
-                scalar: &value.ty.components[component].0,
-                component: range_sets::ProofComponentInput::value(value, component),
-                domains: proof.domains.get(component).map_or(null(), from_ref),
-                base: proof.component_condition(component).map_or_else(ValueConditionBases::default,
-                    |condition| ValueConditionBases::borrow(&condition.cases)),
-                nonzero: u32::from(proof.nonzero.get(component) == Some(&true)),
-            },
-            origins: IdentityRecords::borrow(origins),
-            operand,
+impl IndexConditionInput {
+    pub(super) fn borrow(operand: Option<&Operand>, proof: &Proof) -> Self {
+        let ranges = proof.interval_source(0);
+        Self {
+            operand: operand.map_or(ptr::null(), ptr::from_ref),
+            domains: proof.domains.first().map_or(ptr::null(), ptr::from_ref),
+            records: ranges.as_ptr(), count: ranges.len(),
+            nonzero: u32::from(proof.nonzero.first() == Some(&true)),
         }
     }
 }
@@ -1278,35 +1262,18 @@ fn scalar_comparison_compatible(a: &Value, b: &Value) -> bool {
         && (a.ty.components[0].0 != Scalar::Bool || a.ty == Ty::scalar(Scalar::Bool))
 }
 
-#[repr(C)]
-pub(super) struct IndexConditionInput {
-    operand: *const Operand,
-    domains: *const Domains,
-    ranges: range_sets::RangeRecords,
-    nonzero: u32,
-}
-impl IndexConditionInput {
-    pub(super) fn borrow(operand: Option<&Operand>, proof: &Proof) -> Self {
-        use std::ptr::{from_ref, null};
-        Self {
-            operand: operand.map_or(null(), from_ref),
-            domains: proof.domains.first().map_or(null(), from_ref),
-            ranges: range_sets::RangeRecords::borrow(proof.interval_source(0)),
-            nonzero: u32::from(proof.nonzero.first() == Some(&true)),
-        }
-    }
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.predicate_cases::compare_scalar_proof"]
-    fn compare_scalar_proof(op: u32, compatible: bool, left: ComparisonLaneSource, right: ComparisonLaneSource) -> Condition;
+    fn compare_scalar_proof(op: u32, compatible: bool, left: ValueProofSource, left_numeric: u32,
+        right: ValueProofSource, right_numeric: u32) -> Condition;
     #[link_name = "bootstrap.predicate_cases::compare_lane_proof"]
     fn compare_lane_proof(output: &mut ConditionSlots, op: u32, scalar_compatible: bool,
-        left: ComparisonLaneSource, right: ComparisonLaneSource);
+        left: ValueProofSource, left_numeric: u32, right: ValueProofSource, right_numeric: u32);
     #[link_name = "bootstrap.predicate_cases::compare_index_equal"]
     fn compare_index_equal(left: &Operand, right: &Operand) -> Condition;
-    #[link_name = "bootstrap.predicate_cases::compare_index_below"]
-    fn compare_index_below(left: IndexConditionInput, right: IndexConditionInput, strict: u32) -> Condition;
+    #[link_name = "bootstrap.predicate_cases::compare_index_below_proof"]
+    fn compare_index_below_proof(left_operand: *const Operand, left_proof: *const Proof,
+        right_operand: *const Operand, right_proof: *const Proof, strict: u32) -> Condition;
 }
 
 unsafe extern "C" {
@@ -1753,9 +1720,9 @@ impl Condition {
     }
     pub(super) fn index_below((a,a_proof):(impl Into<Option<Operand>>,&Proof),(b,b_proof):(impl Into<Option<Operand>>,&Proof),strict:bool)->Self {
         let operands = [a.into(), b.into()];
-        let first = IndexConditionInput::borrow(operands[0].as_ref(), a_proof);
-        let second = IndexConditionInput::borrow(operands[1].as_ref(), b_proof);
-        unsafe { compare_index_below(first, second, u32::from(strict)) }
+        let lo = operands[0].as_ref().map_or(ptr::null(), ptr::from_ref);
+        let ro = operands[1].as_ref().map_or(ptr::null(), ptr::from_ref);
+        unsafe { compare_index_below_proof(lo, a_proof, ro, b_proof, u32::from(strict)) }
     }
     pub(super) fn projected_case(&self, truth: bool, bindings: &BTreeMap<ValueIdentity, Proof>) -> Clause {
         let index = usize::from(truth);
@@ -1860,10 +1827,10 @@ impl Condition {
         unsafe { b_proof_select_condition(&c, &a, &b) }
     }
     pub fn comparison(op: Comparison, a: &Value, b: &Value) -> Self {
-        let mut left = ComparisonLaneContext::new(a);
-        let mut right = ComparisonLaneContext::new(b);
+        let ln = u32::from(a.ty.is_numeric() || a.ty.is_c_function());
+        let rn = u32::from(b.ty.is_numeric() || b.ty.is_c_function());
         unsafe { compare_scalar_proof(op as u32, scalar_comparison_compatible(a, b),
-            left.source(), right.source()) }
+            ValueProofSource::borrow(a), ln, ValueProofSource::borrow(b), rn) }
     }
 }
 struct IntegerQuery<'a> {
@@ -1944,10 +1911,7 @@ pub(super) fn arithmetic(builder: &Builder<'_>, op: &str, a: &Value, b: &Value) 
         };
         if let Some((value, source)) = inherited {
             let mut exact = value.projected_proof(&[source]);
-            exact.ranges[0] = range_sets::intersection(
-                exact.interval_source(0), proof.interval_source(component),
-            );
-            exact.domains[0].extend(proof.domains(component).iter().copied());
+            unsafe { b_proof_merge_inherited_slot(&mut exact, &proof, component); }
             proof.assign(&[component], count, exact);
         }
     }
@@ -2008,7 +1972,7 @@ impl Builder<'_> {
             Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => Some(ValueProofSource::proof(&owner.proof, owner.place.ty())),
             _ => None,
         }).collect();
-        let mut ranges = range_sets::RangeStorage::empty();
+        let mut ranges = RangeStorage::empty();
         if !unsafe { b_proof_integer_below_ranges(&roots, &source, scalar as u32, env_sources.as_ptr(), env_sources.len(), ranges.slot()) } {
             return false;
         }
@@ -2304,26 +2268,21 @@ impl Builder<'_> {
     }
     // A reduction sums distinct elements, not repeated copies of one identity.
     pub(super) fn tile_sum(&self, tile: usize, words: &[u32], input: &Proof, ty: &Ty, length: &Proof) -> Proof {
-        let (minimum, maximum) = range_sets::restricted_hull(length.interval_source(0), (1, Bits::from(u32::MAX)), None);
-        Proof {
-            ranges: ty.components.iter().enumerate().map(|(component, (scalar, _))| {
-                if minimum > maximum { return ScalarRanges::empty(); }
-                if scalar.is_float() {
-                    let mut out = range_sets::RangeStorage::empty();
-                    unsafe { b_proof_float_sum_range(input, component, *scalar as u32, maximum, out.slot()); }
-                    return ScalarRanges(out);
-                }
-                let nonzero = scalar.is_integer().then(|| self.tile_nonzero_count(tile, words[component], maximum as u32)).flatten();
-                let mut out = range_sets::RangeStorage::empty();
-                unsafe {
-                    b_proof_tile_sum_integer(
-                        input, component, *scalar as u32, minimum as u32, maximum as u32,
-                        u32::from(nonzero.is_some()), nonzero.unwrap_or_default(), out.slot(),
-                    );
-                }
-                ScalarRanges(out)
-            }).collect(),
-            ..Proof::default()
+        struct Ctx<'a, 'w> { builder: &'a Builder<'w>, tile: usize, words: &'a [u32] }
+        unsafe extern "C" fn nonzero_cb(ctx: *const std::ffi::c_void, component: usize, maximum: u32) -> TileNonzeroOption {
+            let s = unsafe { &*ctx.cast::<Ctx<'_, '_>>() };
+            match s.builder.tile_nonzero_count(s.tile, s.words[component], maximum) {
+                Some(value) => TileNonzeroOption { present: 1, value },
+                None => TileNonzeroOption { present: 0, value: 0 },
+            }
+        }
+        let ctx = Ctx { builder: self, tile, words };
+        let scalars = ty.components.as_ptr().cast::<u8>().wrapping_add(offset_of!((Scalar, u32), 0)).cast();
+        let mut out = std::mem::MaybeUninit::<Proof>::uninit();
+        unsafe {
+            b_proof_tile_sum(input, length, scalars, size_of::<(Scalar, u32)>(), ty.components.len(),
+                ptr::from_ref(&ctx).cast(), nonzero_cb, out.as_mut_ptr());
+            out.assume_init()
         }
     }
     fn tile_nonzero_count(&self, tile: usize, word: u32, maximum: u32) -> Option<u32> {

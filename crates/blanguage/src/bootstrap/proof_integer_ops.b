@@ -17,6 +17,7 @@ import bootstrap.integer_ranges;
 import bootstrap.value_proof_capture;
 import bootstrap.predicate_cases_types;
 import bootstrap.predicate_cases_domains;
+import bootstrap.float_proofs;
 import bootstrap.prefix_facts;
 
 struct DomainBoundKey {
@@ -383,7 +384,7 @@ extern "C" void proof_integer_arithmetic(
     }
 }
 
-extern "C" void proof_tile_sum_integer(
+void tile_sum_integer_slot(
     address input,
     usize component,
     u32 scalar,
@@ -466,4 +467,52 @@ extern "C" u32 proof_numeric_intervals(
     }
     proof_range_finish(output, unsafe_position<ProofRangeStorage>(output).count);
     return 0;
+}
+
+extern "C" void proof_tile_sum(
+    address input,
+    address length_proof,
+    address scalar_fields,
+    usize scalar_stride,
+    usize width,
+    address nonzero_ctx,
+    cfn<TileNonzeroOption, address, usize, u32> nonzero_fn,
+    address output
+) on cpu requires nonzero(nonzero_fn) {
+    initialize_proof_record(output);
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    ProofRecordColumns len_cols = proof_record_columns(length_proof);
+    RangeRecords len_rr = proof_interval_records(len_cols.ranges, 0u64, full_addr);
+    BitRange bounds = proof_range_projected_hull(len_rr, RangeSetProjection(1u64, 4294967295u64, 0u64, 0));
+
+    ProofRecordColumns out_cols = proof_record_columns(output);
+    proof_range_column_reserve(out_cols.ranges, width);
+
+    usize component = 0u64;
+    while (component < width) {
+        ProofRangeStorage st = empty_range_storage();
+        address st_addr = unsafe_address(address_bits(address_of(st)));
+        if (bounds.lower <= bounds.upper) {
+            u32 scalar = u32(unsafe_position<u8>(slot_ptr(scalar_fields, component, scalar_stride)));
+            if (scalar == u32(BuiltinScalar::F32) || scalar == u32(BuiltinScalar::F64)) {
+                ProofRecordColumns in_cols = proof_record_columns(input);
+                RangeRecords in_rr = proof_interval_records(in_cols.ranges, component, full_addr);
+                FloatRange fr = float_sum_range(scalar, ProofComponentInput(in_rr.records, in_rr.count, 0u64, 0), bounds.upper);
+                if (fr.state == 1) {
+                    range_set_interval(st_addr, fr.lower, fr.upper);
+                } else if (fr.state != 2) {
+                    range_set_full(st_addr);
+                }
+            } else {
+                TileNonzeroOption nz = scalar != u32(BuiltinScalar::Bool)
+                    ? nonzero_fn(nonzero_ctx, component, u32(bounds.upper))
+                    : TileNonzeroOption(0, 0);
+                tile_sum_integer_slot(input, component, scalar, u32(bounds.lower), u32(bounds.upper),
+                    nz.present, nz.value, st_addr);
+            }
+        }
+        proof_range_column_push(out_cols.ranges, st_addr);
+        component += 1u64;
+    }
 }

@@ -217,17 +217,109 @@ void project_all_domains(ProofRecordColumns src, ProofRecordColumns dst,
     }
 }
 
+void copy_one_projected_range(address src_ranges, usize src_count, address dst_ranges, usize from_i) on cpu {
+    ProofRangeStorage st = ProofRangeStorage(0u64, BitRange(0u64, 0u64));
+    address st_addr = unsafe_address(address_bits(address_of(st)));
+    if (from_i < src_count) {
+        proof_range_clone(proof_range_column_row(src_ranges, from_i), st_addr);
+    } else {
+        range_set_full(st_addr);
+    }
+    proof_range_column_push(dst_ranges, st_addr);
+}
+
+void copy_one_projected_nonzero(ProofColumn src_nz, address dst_nz_rows, usize from_i, usize comp) on cpu {
+    if (from_i >= src_nz.count) { return; }
+    u8 flag = unsafe_position<u8>(unsafe_address(address_bits(src_nz.rows) + from_i));
+    if (flag != u8(0)) {
+        unsafe_position<u8>(unsafe_address(address_bits(dst_nz_rows) + comp)) = u8(1);
+    }
+}
+
+void copy_projected_ranges_and_nonzero(ProofRecordColumns src, ProofRecordColumns dst,
+    address components, usize component_count) on cpu {
+    if (components == address()) {
+        proof_range_column_copy(src.ranges, dst.ranges);
+        proof_column_copy(src.nonzero, dst.nonzero, ProofColumnKind::Nonzero);
+        return;
+    }
+    usize src_rcount = unsafe_position<ProofRangeColumn>(src.ranges).count;
+    proof_range_column_reserve(dst.ranges, component_count);
+    ProofColumn src_nz = unsafe_position<ProofColumn>(src.nonzero);
+    address dst_nz_rows = proof_column_resize(dst.nonzero, ProofColumnKind::Nonzero, component_count);
+    usize comp = 0u64;
+    while (comp < component_count) {
+        usize from_i = select_source_component(components, comp);
+        copy_one_projected_range(src.ranges, src_rcount, dst.ranges, from_i);
+        copy_one_projected_nonzero(src_nz, dst_nz_rows, from_i, comp);
+        comp += 1u64;
+    }
+}
+
+bool dst_is_nonzero(address dst_nonzero, usize comp) on cpu {
+    ProofColumn col = unsafe_position<ProofColumn>(dst_nonzero);
+    if (comp >= col.count) { return false; }
+    return unsafe_position<u8>(unsafe_address(address_bits(col.rows) + comp)) != u8(0);
+}
+
+usize classify_nonzero_slot(ProofRecordColumns dst, usize comp, address pending_comps, address pending_roots, usize pending_count) on cpu {
+    address payload = condition_field(dst.conditions, comp);
+    if (payload == address() || dst_is_nonzero(dst.nonzero, comp)) { return pending_count; }
+    address zero = borrowed_condition_cases(payload).no;
+    StoredClauseKind kind = unsafe_position<StoredClause>(zero).kind;
+    if (kind == StoredClauseKind::Impossible) {
+        set_nonzero_flag(dst.nonzero, comp);
+        return pending_count;
+    }
+    if (kind == StoredClauseKind::Facts) { return pending_count; }
+    unsafe_position<usize>(unsafe_address(address_bits(pending_comps) + pending_count * size_of<usize>())) = comp;
+    unsafe_position<address>(unsafe_address(address_bits(pending_roots) + pending_count * size_of<address>())) = zero;
+    return pending_count + 1u64;
+}
+
+void complete_nonzero_slots(ProofRecordColumns dst,
+    cfn<void,address,usize,address> check_zero_cases) on cpu requires nonzero(check_zero_cases) {
+    usize cond_count = unsafe_position<OrderedTree>(dst.conditions).count;
+    if (cond_count == 0u64) { return; }
+    address pending_comps = alloc_bytes(u64(cond_count) * u64(size_of<usize>()));
+    address pending_roots = alloc_bytes(u64(cond_count) * u64(size_of<address>()));
+    usize pending_count = 0u64;
+    usize comp = 0u64;
+    while (comp < cond_count) {
+        pending_count = classify_nonzero_slot(dst, comp, pending_comps, pending_roots, pending_count);
+        comp += 1u64;
+    }
+    if (pending_count > 0u64) {
+        address possible_flags = alloc_zeroed(u64(pending_count));
+        check_zero_cases(pending_roots, pending_count, possible_flags);
+        usize i = 0u64;
+        while (i < pending_count) {
+            if (unsafe_position<u8>(unsafe_address(address_bits(possible_flags) + i)) == u8(0)) {
+                usize target = unsafe_position<usize>(unsafe_address(address_bits(pending_comps) + i * size_of<usize>()));
+                set_nonzero_flag(dst.nonzero, target);
+            }
+            i += 1u64;
+        }
+        free_bytes(possible_flags);
+    }
+    free_bytes(pending_comps);
+    free_bytes(pending_roots);
+}
+
 extern "C" void project_proof_body(
     address source,
     address components,
     usize component_count,
     address output,
     address context,
-    cfn<CallInputBinding,address,address> lookup
-) on cpu requires nonzero(lookup) {
+    cfn<CallInputBinding,address,address> lookup,
+    cfn<void,address,usize,address> check_zero_cases
+) on cpu requires nonzero(lookup) requires nonzero(check_zero_cases) {
     ProofRecordColumns src = proof_record_columns(source);
     ProofRecordColumns dst = proof_record_columns(output);
     CallLookupState state = CallLookupState(context, lookup);
+
+    copy_projected_ranges_and_nonzero(src, dst, components, component_count);
 
     usize orig_w = components != address() ? component_count : unsafe_position<OrderedTree>(src.origins).count;
     usize dom_w = components != address() ? component_count : unsafe_position<ProofColumn>(src.domains).count;
@@ -237,4 +329,6 @@ extern "C" void project_proof_body(
         project_all_origins(src, dst, components, orig_w, state);
         project_all_domains(src, dst, components, dom_w, state);
     }
+
+    complete_nonzero_slots(dst, check_zero_cases);
 }

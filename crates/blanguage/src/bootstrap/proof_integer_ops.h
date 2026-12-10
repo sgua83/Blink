@@ -2,6 +2,8 @@ module bootstrap.proof_integer_ops;
 
 import bootstrap.value_proof_capture;
 
+struct TileNonzeroOption { u32 present; u32 value; };
+
 extern "C" bool proof_same_component(
     ValueProofSource left,
     usize left_index,
@@ -25,16 +27,16 @@ extern "C" void proof_integer_arithmetic(
     address output
 ) on cpu;
 
-extern "C" void proof_tile_sum_integer(
+extern "C" void proof_tile_sum(
     address input,
-    usize component,
-    u32 scalar,
-    u32 minimum,
-    u32 maximum,
-    u32 has_nonzero,
-    u32 nonzero,
+    address length_proof,
+    address scalar_fields,
+    usize scalar_stride,
+    usize width,
+    address nonzero_ctx,
+    cfn<TileNonzeroOption, address, usize, u32> nonzero_fn,
     address output
-) on cpu;
+) on cpu requires nonzero(nonzero_fn);
 
 extern "C" u32 proof_numeric_intervals(
     u32 scalar,

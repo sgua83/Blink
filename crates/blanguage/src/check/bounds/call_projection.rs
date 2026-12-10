@@ -1,7 +1,7 @@
 //! Native B call projection boundary; owns no separate proof/fact storage in Rust.
 use std::{ffi::c_void, ptr};
 use super::{
-    address, CallBindings, CallInput, Clause, ClauseNode, Condition, Facts, Proof, StoredClause,
+    address, CallBindings, CallInput, Clause, Condition, Facts, Proof, StoredClause,
     ValueIdentity,
 };
 
@@ -58,6 +58,7 @@ unsafe extern "C" {
     fn b_project_proof_body(
         source: &Proof, components: *const usize, component_count: usize, output: &mut Proof,
         context: Slot, lookup: unsafe extern "C" fn(Slot, Borrowed) -> CallInputBinding,
+        check_zero_cases: unsafe extern "C" fn(*const ptr::NonNull<StoredClause>, usize, *mut u8),
     );
 }
 
@@ -92,52 +93,20 @@ pub(super) fn project_proof<P: CallBindings>(
     let conditions = conditions.map(|condition| condition.map(|_| {
         Condition { cases: [rewritten.next().unwrap(), rewritten.next().unwrap()] }.shared()
     })).collect();
-    let mut output = Proof {
-        conditions,
-        ranges: components.map_or_else(|| proof.ranges.clone(), |selected| {
-            selected.iter().map(|&i| proof.range_set(i).into_owned()).collect()
-        }),
-        nonzero: components.map_or_else(|| proof.nonzero.clone(), |selected| {
-            selected.iter().map(|&i| proof.nonzero.get(i) == Some(&true)).collect()
-        }),
-        ..Proof::default()
-    };
+    let mut output = Proof { conditions, ..Proof::default() };
     let (comp_ptr, comp_count) = components.map_or((ptr::null(), 0), |s| (s.as_ptr(), s.len()));
     unsafe {
         b_project_proof_body(proof, comp_ptr, comp_count, &mut output,
-            ptr::from_ref(bindings).cast_mut().cast(), lookup_call_input::<P>);
+            ptr::from_ref(bindings).cast_mut().cast(), lookup_call_input::<P>, check_zero_cases);
     }
-    complete_nonzero(&mut output);
     output
 }
 
-fn complete_nonzero(output: &mut Proof) {
-    // Each condition already includes the input facts for its output component.
-    let mut proved = Vec::new();
-    let mut zero_cases = Vec::new();
-    for (component, condition) in output.conditions.iter().enumerate() {
-        let Some(condition) = condition else { continue };
-        if output.nonzero.get(component) == Some(&true) {
-            continue;
-        }
-        let zero = &condition.cases[0];
-        match zero.view() {
-            ClauseNode::Impossible => proved.push(component),
-            ClauseNode::Facts(_) => {},
-            _ => zero_cases.push((component, zero)),
-        }
-    }
-    if !zero_cases.is_empty() {
-        let roots = zero_cases.iter().map(|(_, root)| *root);
-        let (mut query, indices) = super::condition_graph::RequiredQuery::for_roots(roots);
-        for ((component, clause), index) in zero_cases.into_iter().zip(indices) {
-            if !clause.possible_numbered(&mut query, index) {
-                proved.push(component);
-            }
-        }
-    }
-    for component in proved {
-        output.mark_nonzero(component);
+unsafe extern "C" fn check_zero_cases(roots: *const ptr::NonNull<StoredClause>, count: usize, out_possible: *mut u8) {
+    let raw = unsafe { std::slice::from_raw_parts(roots.cast::<Clause>(), count) };
+    let (mut query, indices) = super::condition_graph::RequiredQuery::for_roots(raw.iter());
+    for (i, (clause, index)) in raw.iter().zip(indices).enumerate() {
+        unsafe { *out_possible.add(i) = u8::from(clause.possible_numbered(&mut query, index)); }
     }
 }
 

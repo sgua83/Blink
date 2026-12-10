@@ -514,3 +514,120 @@ extern "C" void proof_common_tile_published(ValueProofSource value, address comp
         component += 1u64;
     }
 }
+
+extern "C" void proof_unsigned_interval(u32 minimum, u32 maximum, address output) on cpu {
+    initialize_proof_record(output);
+    ProofRecordColumns cols = proof_record_columns(output);
+    ProofRangeStorage st = empty_range_storage();
+    address st_addr = unsafe_address(address_bits(address_of(st)));
+    range_set_interval(st_addr, u64(minimum), u64(maximum));
+    proof_range_column_push(cols.ranges, st_addr);
+}
+
+RangeRecords proof_interval_records(address ranges_col, usize component, address full_range) on cpu {
+    ProofRangeColumn col = unsafe_position<ProofRangeColumn>(ranges_col);
+    if (component >= col.count) {
+        return RangeRecords(full_range, 1u64);
+    }
+    address st = proof_range_column_row(ranges_col, component);
+    return RangeRecords(proof_range_records(st), unsafe_position<ProofRangeStorage>(st).count);
+}
+
+extern "C" void proof_unsigned_shifted(address proof, IntegerWide lower, IntegerWide upper, address output) on cpu {
+    initialize_proof_record(output);
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    ProofRecordColumns src_cols = proof_record_columns(proof);
+    RangeRecords rr = proof_interval_records(src_cols.ranges, 0u64, full_addr);
+    u32 nz = nonzero_flag_at(proof, 0u64) ? 1 : 0;
+    ProofRecordColumns out_cols = proof_record_columns(output);
+    ProofRangeStorage st = empty_range_storage();
+    address st_addr = unsafe_address(address_bits(address_of(st)));
+    loop_shift_ranges(rr, st_addr, lower, upper, nz);
+    proof_range_column_push(out_cols.ranges, st_addr);
+}
+
+extern "C" void proof_unsigned_reflected(address proof, u32 amount, address output) on cpu {
+    initialize_proof_record(output);
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    ProofRecordColumns src_cols = proof_record_columns(proof);
+    RangeRecords rr = proof_interval_records(src_cols.ranges, 0u64, full_addr);
+    ProofRecordColumns out_cols = proof_record_columns(output);
+    ProofRangeStorage st = empty_range_storage();
+    address st_addr = unsafe_address(address_bits(address_of(st)));
+    loop_reflect_ranges(rr, st_addr, amount);
+    proof_range_column_push(out_cols.ranges, st_addr);
+}
+
+extern "C" bool proof_value_component_ranges(ValueProofSource value, usize component, bool check_zero,
+    address output) on cpu {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    return proof_component_ranges(
+        scalar_at(value, component),
+        value_component_input(value, component, full_addr),
+        nonzero_flag_at(value.proof, component),
+        check_zero,
+        output
+    );
+}
+
+extern "C" void proof_value_component_observation(ValueProofSource value, usize component, address output,
+    cfn<void, address, BitRange> append) on cpu requires nonzero(append) {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    proof_component_observation(
+        scalar_at(value, component),
+        value_component_input(value, component, full_addr),
+        nonzero_flag_at(value.proof, component),
+        output,
+        append
+    );
+}
+
+extern "C" KnownProofValue proof_known_component(address proof, u32 scalar, usize component,
+    cfn<bool, address, u32> possible) on cpu requires nonzero(possible) {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    ProofRecordColumns cols = proof_record_columns(proof);
+    RangeRecords rr = proof_interval_records(cols.ranges, component, full_addr);
+    address cond_payload = condition_field(cols.conditions, component);
+    if (cond_payload != address()) {
+        ProofConditionCases cases = borrowed_condition_cases(cond_payload);
+        return proof_known_value(scalar, rr.records, rr.count,
+            unsafe_address(address_bits(address_of(cases))), possible);
+    }
+    return proof_known_value(scalar, rr.records, rr.count, address(), possible);
+}
+
+extern "C" KnownProofValue proof_known_boolean(address condition,
+    cfn<bool, address, u32> possible) on cpu requires nonzero(possible) {
+    return proof_known_value(u32(BuiltinScalar::Bool), address(), 0u64, condition, possible);
+}
+
+extern "C" void proof_merge_inherited_slot(address exact, address output, usize component) on cpu {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    address full_addr = unsafe_address(address_bits(address_of(full)));
+    ProofRecordColumns ec = proof_record_columns(exact);
+    ProofRecordColumns oc = proof_record_columns(output);
+    if (unsafe_position<ProofRangeColumn>(ec.ranges).count == 0u64) {
+        proof_range_column_resize(ec.ranges, 1u64, true);
+    }
+    RangeRecords exact_rr = proof_interval_records(ec.ranges, 0u64, full_addr);
+    RangeRecords out_rr = proof_interval_records(oc.ranges, component, full_addr);
+    ProofRangeStorage merged = empty_range_storage();
+    address merged_addr = unsafe_address(address_bits(address_of(merged)));
+    range_set_intersection(exact_rr, out_rr, merged_addr);
+    address exact_range_slot = proof_range_column_row(ec.ranges, 0u64);
+    proof_range_drop(exact_range_slot);
+    unsafe_position<ProofRangeStorage>(exact_range_slot) = unsafe_position<ProofRangeStorage>(merged_addr);
+
+    address out_dom = domain_row_at(output, component);
+    if (out_dom != address()) {
+        if (unsafe_position<ProofColumn>(ec.domains).count == 0u64) {
+            proof_column_resize(ec.domains, ProofColumnKind::Domains, 1u64);
+        }
+        domain_tree_append(domain_row_at(exact, 0u64), out_dom);
+    }
+}

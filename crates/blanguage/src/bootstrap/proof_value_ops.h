@@ -1,6 +1,9 @@
 module bootstrap.proof_value_ops;
+import codec.scalar_ranges;
 import bootstrap.value_proof_capture;
 import bootstrap.prefix_facts_fields;
+import bootstrap.integer_ranges;
+import bootstrap.scalar_fold;
 
 extern "C" bool proof_is_nonzero(ValueProofSource value, u32 is_numeric_or_cfn) on cpu;
 extern "C" bool proof_nonzero_bytes(ValueProofSource value, address offsets, u32 offset, u32 size,
@@ -18,3 +21,15 @@ extern "C" void proof_element_operand(u32 is_constant, address id, u64 bits, u32
     address output) on cpu;
 extern "C" void proof_common_tile_published(ValueProofSource value, address comp_indices, usize count,
     ElementProjectionHost host, address output) on cpu requires nonzero(host.target);
+extern "C" void proof_unsigned_interval(u32 minimum, u32 maximum, address output) on cpu;
+extern "C" void proof_unsigned_shifted(address proof, IntegerWide lower, IntegerWide upper, address output) on cpu;
+extern "C" void proof_unsigned_reflected(address proof, u32 amount, address output) on cpu;
+extern "C" bool proof_value_component_ranges(ValueProofSource value, usize component, bool check_zero,
+    address output) on cpu;
+extern "C" void proof_value_component_observation(ValueProofSource value, usize component, address output,
+    cfn<void, address, BitRange> append) on cpu requires nonzero(append);
+extern "C" KnownProofValue proof_known_component(address proof, u32 scalar, usize component,
+    cfn<bool, address, u32> possible) on cpu requires nonzero(possible);
+extern "C" KnownProofValue proof_known_boolean(address condition,
+    cfn<bool, address, u32> possible) on cpu requires nonzero(possible);
+extern "C" void proof_merge_inherited_slot(address exact, address output, usize component) on cpu;
