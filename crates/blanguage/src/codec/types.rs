@@ -327,7 +327,7 @@ pub(crate) fn texture_format(value: &ast::TypeName) -> Option<ast::TextureFormat
 
 #[repr(C)]
 #[derive(Clone,Copy)]
-pub(crate) struct SourceMath { present:u32, operation:u32, pub(crate) arity:u32, pub(crate) extremum:u32 }
+pub(crate) struct SourceMath { present:u32, pub(crate) arity:u32, pub(crate) extremum:u32, operation:ir::MathOp }
 unsafe extern "C" {
     #[link_name="codec.value_format::source_math"]
     fn native_source_math(name:Bytes) -> SourceMath;
@@ -335,26 +335,18 @@ unsafe extern "C" {
 impl SourceMath {
     pub(crate) fn recognize(name:&str) -> Self { unsafe { native_source_math(Bytes::of(name)) } }
     pub(crate) fn is_present(self) -> bool { self.present!=0 }
-    pub(crate) fn operation(self) -> Option<ir::MathOp> {
-        const OPERATIONS:[ir::MathOp;13]=[
-            ir::MathOp::Abs,ir::MathOp::Floor,ir::MathOp::Sin,ir::MathOp::Cos,ir::MathOp::Pow,
-            ir::MathOp::Exp,ir::MathOp::Log,ir::MathOp::Exp2,ir::MathOp::Log2,ir::MathOp::Sqrt,
-            ir::MathOp::Min,ir::MathOp::Max,ir::MathOp::Ceil,
-        ];
-        self.is_present().then(||OPERATIONS[self.operation as usize])
-    }
+    pub(crate) fn operation(self) -> Option<ir::MathOp> { self.is_present().then_some(self.operation) }
 }
 
 // B selects syntax structure; these callbacks only construct the actual AST.
 #[repr(C)]
 struct SourceSyntaxHost {
     name: unsafe extern "C" fn(*mut c_void, Bytes, u32, usize),
-    type_argument: unsafe extern "C" fn(Span, usize, *mut c_void),
+    type_argument: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     name_argument: unsafe extern "C" fn(Address, *mut c_void, Bytes),
     contracts: unsafe extern "C" fn(Address, *mut c_void),
     dataset: unsafe extern "C" fn(Address, *mut c_void, u32, u32),
-    value_argument: unsafe extern "C" fn(Span, usize, *mut c_void),
-    release_argument: unsafe extern "C" fn(*mut c_void, Bytes),
+    value_argument: unsafe extern "C" fn(*mut c_void, u32),
     view: unsafe extern "C" fn(*mut c_void),
 }
 unsafe extern "C" {
@@ -395,11 +387,13 @@ unsafe extern "C" fn syntax_name(output: *mut c_void, name: Bytes, canonical: u3
     value.arguments=Vec::with_capacity(arguments);
     unsafe { *output.cast::<ast::TypeName>()=value; }
 }
-unsafe extern "C" fn syntax_type_argument(source: Span, index: usize, output: *mut c_void) {
-    // B selects the child; the original typed slice retains its indexing semantics.
-    let values=unsafe { std::slice::from_raw_parts(source.data.cast::<ir::Ty>(),source.count) };
-    let value=syntax(&values[index]);
-    unsafe { &mut *output.cast::<ast::TypeName>() }.arguments.push(ast::GenericArgument::Type(value));
+unsafe extern "C" fn syntax_type_argument(output: *mut c_void) -> *mut c_void {
+    let arguments=&mut unsafe { &mut *output.cast::<ast::TypeName>() }.arguments;
+    arguments.push(ast::GenericArgument::Type(ast::TypeName::named("")));
+    match arguments.last_mut().unwrap() {
+        ast::GenericArgument::Type(value)=>ptr::from_mut(value).cast(),
+        _=>unreachable!(),
+    }
 }
 fn syntax_append_name(mut value: ast::TypeName, output: *mut c_void, wrapper: Bytes) {
     if wrapper.count!=0 {
@@ -436,14 +430,8 @@ unsafe extern "C" fn syntax_dataset(source: Address, output: *mut c_void, presen
     };
     unsafe { *output.cast::<ast::TypeName>()=result; }
 }
-unsafe extern "C" fn syntax_value_argument(source: Span, index: usize, output: *mut c_void) {
-    let values=unsafe { std::slice::from_raw_parts(source.data.cast::<u32>(),source.count) };
-    let value=values[index];
+unsafe extern "C" fn syntax_value_argument(output: *mut c_void, value: u32) {
     unsafe { &mut *output.cast::<ast::TypeName>() }.arguments.push(ast::GenericArgument::Value(ast::Shape::Literal(value)));
-}
-unsafe extern "C" fn syntax_release_argument(output: *mut c_void, name: Bytes) {
-    let mut value=ast::TypeName::named(syntax_string(name));value.canonical=true;
-    unsafe { &mut *output.cast::<ast::TypeName>() }.arguments.push(ast::GenericArgument::Type(value));
 }
 unsafe extern "C" fn syntax_view(output: *mut c_void) {
     unsafe { &mut *output.cast::<ast::TypeName>() }.view=true;
@@ -463,7 +451,7 @@ unsafe extern "C" fn syntax_owned_parameter(source: Address) -> Parameter {
 const SYNTAX_HOST:SourceSyntaxHost=SourceSyntaxHost {
     name:syntax_name,type_argument:syntax_type_argument,name_argument:syntax_name_argument,
     contracts:syntax_contracts,dataset:syntax_dataset,
-    value_argument:syntax_value_argument,release_argument:syntax_release_argument,view:syntax_view,
+    value_argument:syntax_value_argument,view:syntax_view,
 };
 
 
@@ -471,19 +459,13 @@ const SYNTAX_HOST:SourceSyntaxHost=SourceSyntaxHost {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ViewWalkFailure { ty: Address, tag: u32 }
-#[repr(C)]
-struct ViewWalkHost {
-    contains: unsafe extern "C" fn(Address) -> u32,
-    tag: unsafe extern "C" fn(Address, *mut c_void, u32) -> u32,
-    emit: unsafe extern "C" fn(*mut c_void, u32, Address),
-}
 unsafe extern "C" {
     #[link_name="codec.value_format::view_fields"]
     fn native_view_fields(source: Address, base: u32, host: Host, context: *mut c_void,
         emit: unsafe extern "C" fn(*mut c_void, u32, Address));
     #[link_name="codec.value_format::visit_view_fields"]
-    fn native_visit_view_fields(source: Address, base: u32, host: Host,
-        context: *mut c_void, visit: ViewWalkHost) -> ViewWalkFailure;
+    fn native_visit_view_fields(source: Address, base: u32, host: Host, words: *const u32,
+        context: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, u32, Address)) -> ViewWalkFailure;
 }
 pub(crate) fn view_fields(value: &ir::Ty) -> Vec<(u32, &ir::Ty)> {
     let mut result=Vec::new();
@@ -493,27 +475,16 @@ pub(crate) fn view_fields(value: &ir::Ty) -> Vec<(u32, &ir::Ty)> {
 unsafe extern "C" fn append_view_field(context: *mut c_void, offset: u32, element: Address) {
     unsafe { &mut *context.cast::<Vec<(u32,&ir::Ty)>>() }.push((offset,unsafe { &*element.cast::<ir::Ty>() }));
 }
-struct ViewVisitContext<'w,F> { words: &'w [u32], field: F }
-pub(crate) fn visit_view_fields<'a>(value: &'a ir::Ty, words: &[u32], field: impl FnMut(u32,&'a ir::Ty)) -> Result<(),String> {
-    visit_views(value,ViewVisitContext { words,field })
+pub(crate) fn visit_view_fields<'a>(value: &'a ir::Ty, words: &[u32], mut field: impl FnMut(u32,&'a ir::Ty)) -> Result<(),String> {
+    visit_views(value,words,&mut field)
 }
-fn visit_views<'a,F:FnMut(u32,&'a ir::Ty)>(value:&'a ir::Ty,mut context:ViewVisitContext<'_,F>) -> Result<(),String> {
-    let visit=ViewWalkHost { contains:contains_view_fields,tag:view_field_tag::<F>,emit:visit_view_field::<F> };
-    let failure=unsafe { native_visit_view_fields(address(value),0,HOST,ptr::from_mut(&mut context).cast(),visit) };
+fn visit_views<'a,F:FnMut(u32,&'a ir::Ty)>(value:&'a ir::Ty,words:&[u32],field:&mut F) -> Result<(),String> {
+    let failure=unsafe { native_visit_view_fields(address(value),0,HOST,words.as_ptr(),ptr::from_mut(field).cast(),visit_view_field::<F>) };
     if failure.ty.is_null() { Ok(()) }
     else { Err(format!("{}的活动变体编号{}没有声明的载荷",unsafe { &*failure.ty.cast::<ir::Ty>() }.name,failure.tag)) }
 }
-unsafe extern "C" fn contains_view_fields(value: Address) -> u32 {
-    u32::from(unsafe { &*value.cast::<ir::Ty>() }.contains_views())
-}
-unsafe extern "C" fn view_field_tag<F>(value: Address, context: *mut c_void, base: u32) -> u32 {
-    let value=unsafe { &*value.cast::<ir::Ty>() };
-    let context=unsafe { &*context.cast::<ViewVisitContext<'_,F>>() };
-    value.variant_tag(context.words[base as usize/4])
-}
 unsafe extern "C" fn visit_view_field<'a,F:FnMut(u32,&'a ir::Ty)>(context: *mut c_void,offset:u32,element:Address) {
-    let context=unsafe { &mut *context.cast::<ViewVisitContext<'_,F>>() };
-    (context.field)(offset,unsafe { &*element.cast::<ir::Ty>() });
+    (unsafe { &mut *context.cast::<F>() })(offset,unsafe { &*element.cast::<ir::Ty>() });
 }
 
 // The reader owns only synchronous construction frames and the original Result.
@@ -698,40 +669,16 @@ pub(crate) mod reading {
 
     #[repr(u32)]
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ScalarTag {
-        F32 = 0,
-        U32 = 1,
-        I32 = 2,
-        Bool = 3,
-        U64 = 4,
-        I64 = 5,
-        F64 = 6,
-        U8 = 7,
-        I8 = 8,
-        U16 = 9,
-        I16 = 10,
-    }
-    #[repr(u32)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum AccessTag {
-        Value = 0,
-        Read = 1,
-        Write = 2,
-        InOut = 3,
-        Atomic = 4,
-    }
-    #[repr(u32)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum TargetTag {
-        Compute = 0,
-        Cpu = 1,
-        Gpu = 2,
-    }
-    #[repr(u32)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
     enum ArgumentTag {
         Type = 0,
         Value = 1,
+    }
+    #[repr(u32)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ShapeTag {
+        Literal = 0,
+        Constant = 1,
+        Expression = 2,
     }
     #[repr(u32)]
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -824,7 +771,8 @@ pub(crate) mod reading {
         types: Slot,
         ty: Slot,
         target: Slot,
-        literal: Slot
+        literal: Slot,
+        span: Slot
     });
     #[repr(C)]
     #[derive(Default)]
@@ -853,23 +801,16 @@ pub(crate) mod reading {
         function_fields: unsafe extern "C" fn(Slot) -> FunctionFields,
         constant_fields: unsafe extern "C" fn(Slot) -> ConstantFields,
         text: unsafe extern "C" fn(Slot, Slot, Bytes) -> ReadStatus,
-        string_option: unsafe extern "C" fn(Slot, Slot, Bytes) -> ReadStatus,
         push_u32: unsafe extern "C" fn(Slot, u32),
         push_u64: unsafe extern "C" fn(Slot, u64),
-        push_component: unsafe extern "C" fn(Slot, ScalarTag, u32),
+        push_component: unsafe extern "C" fn(Slot, u32, u32),
         row: unsafe extern "C" fn(Slot, RowKind) -> ReadRow,
         argument: unsafe extern "C" fn(Slot, ArgumentTag) -> Slot,
         optional_value: unsafe extern "C" fn(Slot, OptionalKind) -> Slot,
-        shape_expression: unsafe extern "C" fn(Slot) -> Slot,
-        shape_literal: unsafe extern "C" fn(Slot, u32),
-        shape_name: unsafe extern "C" fn(Slot, Slot, Bytes) -> ReadStatus,
+        shape: unsafe extern "C" fn(Slot, ShapeTag) -> Slot,
         expression: unsafe extern "C" fn(Slot, ExpressionTag) -> ExpressionFields,
         condition: unsafe extern "C" fn(Slot, ConditionTag) -> ConditionFields,
         predicate: unsafe extern "C" fn(Slot, PredicateTag) -> PredicateFields,
-        access: unsafe extern "C" fn(Slot, AccessTag),
-        target: unsafe extern "C" fn(Slot, TargetTag),
-        optional_access: unsafe extern "C" fn(Slot, AccessTag),
-        expression_span: unsafe extern "C" fn(Slot, u64, u64),
     }
 
     unsafe extern "C" {
@@ -1006,22 +947,6 @@ pub(crate) mod reading {
     fn empty_predicate() -> ast::ContractPredicate {
         ast::ContractPredicate::Nonzero(String::new())
     }
-    fn access_value(value: AccessTag) -> ast::Access {
-        match value {
-            AccessTag::Value => ast::Access::Value,
-            AccessTag::Read => ast::Access::Read,
-            AccessTag::Write => ast::Access::Write,
-            AccessTag::InOut => ast::Access::InOut,
-            AccessTag::Atomic => ast::Access::Atomic,
-        }
-    }
-    fn target_value(value: TargetTag) -> ast::Target {
-        match value {
-            TargetTag::Compute => ast::Target::Compute,
-            TargetTag::Cpu => ast::Target::Cpu,
-            TargetTag::Gpu => ast::Target::Gpu,
-        }
-    }
     unsafe extern "C" fn type_fields(output: Slot) -> TypeFields {
         let value = unsafe { &mut *output.cast::<ir::Ty>() };
         TypeFields {
@@ -1070,32 +995,14 @@ pub(crate) mod reading {
             bits: slot(&mut value.bits),
         }
     }
-    unsafe fn make_text(context: Slot, bytes: Bytes) -> std::result::Result<String, ReadStatus> {
+    unsafe extern "C" fn text(context: Slot, output: Slot, bytes: Bytes) -> ReadStatus {
         let bytes = unsafe { std::slice::from_raw_parts(bytes.data, bytes.count) };
         match std::str::from_utf8(bytes) {
-            Ok(value) => Ok(value.to_owned()),
-            Err(error) => {
-                unsafe { &mut *context.cast::<Context>() }.result = Err(error.into());
-                Err(ReadStatus::RustError)
-            }
-        }
-    }
-    unsafe extern "C" fn text(context: Slot, output: Slot, bytes: Bytes) -> ReadStatus {
-        match unsafe { make_text(context, bytes) } {
             Ok(value) => {
-                unsafe { *output.cast::<String>() = value };
+                unsafe { *output.cast::<String>() = value.to_owned() };
                 ReadStatus::Success
             }
-            Err(status) => status,
-        }
-    }
-    unsafe extern "C" fn string_option(context: Slot, output: Slot, bytes: Bytes) -> ReadStatus {
-        match unsafe { make_text(context, bytes) } {
-            Ok(value) => {
-                unsafe { *output.cast::<Option<String>>() = Some(value) };
-                ReadStatus::Success
-            }
-            Err(status) => status,
+            Err(error) => unsafe { fail(context, error.into()) },
         }
     }
     unsafe extern "C" fn push_u32(output: Slot, value: u32) {
@@ -1104,36 +1011,13 @@ pub(crate) mod reading {
     unsafe extern "C" fn push_u64(output: Slot, value: u64) {
         unsafe { &mut *output.cast::<Vec<u64>>() }.push(value);
     }
-    unsafe extern "C" fn push_component(output: Slot, value: ScalarTag, word: u32) {
-        let scalar = match value {
-            ScalarTag::F32 => ir::Scalar::F32,
-            ScalarTag::U32 => ir::Scalar::U32,
-            ScalarTag::I32 => ir::Scalar::I32,
-            ScalarTag::Bool => ir::Scalar::Bool,
-            ScalarTag::U64 => ir::Scalar::U64,
-            ScalarTag::I64 => ir::Scalar::I64,
-            ScalarTag::F64 => ir::Scalar::F64,
-            ScalarTag::U8 => ir::Scalar::U8,
-            ScalarTag::I8 => ir::Scalar::I8,
-            ScalarTag::U16 => ir::Scalar::U16,
-            ScalarTag::I16 => ir::Scalar::I16,
-        };
-        unsafe { &mut *output.cast::<Vec<(ir::Scalar, u32)>>() }.push((scalar, word));
-    }
-    unsafe extern "C" fn access(output: Slot, value: AccessTag) {
-        unsafe { *output.cast::<ast::Access>() = access_value(value) };
-    }
-    unsafe extern "C" fn target(output: Slot, value: TargetTag) {
-        unsafe { *output.cast::<ast::Target>() = target_value(value) };
-    }
-    unsafe extern "C" fn optional_access(output: Slot, value: AccessTag) {
-        unsafe { *output.cast::<Option<ast::Access>>() = Some(access_value(value)) };
-    }
-    unsafe extern "C" fn expression_span(output: Slot, start: u64, end: u64) {
-        unsafe { &mut *output.cast::<ast::Expr>() }.span = ast::Span {
-            start: start as usize,
-            end: end as usize,
-        };
+    unsafe extern "C" fn push_component(output: Slot, value: u32, word: u32) {
+        const SCALARS: [ir::Scalar; 11] = [
+            ir::Scalar::F32, ir::Scalar::U32, ir::Scalar::I32, ir::Scalar::Bool,
+            ir::Scalar::U64, ir::Scalar::I64, ir::Scalar::F64,
+            ir::Scalar::U8, ir::Scalar::I8, ir::Scalar::U16, ir::Scalar::I16,
+        ];
+        unsafe { &mut *output.cast::<Vec<(ir::Scalar, u32)>>() }.push((SCALARS[value as usize], word));
     }
 
 
@@ -1259,13 +1143,15 @@ pub(crate) mod reading {
             ExpressionTag::Binary => Binary(String::new(), child(), child()),
             ExpressionTag::Select => Select(child(), child(), child()),
         };
-        expression_fields_of(&mut value.kind)
+        let mut fields = expression_fields_of(&mut value.kind);
+        fields.span = slot(&mut value.span);
+        fields
     }
 
     #[repr(u32)]
     enum RowKind { Type, Field, Variant, Parameter, Interval, Expression, Predicate }
     #[repr(u32)]
-    enum OptionalKind { Type, Name, Function, Shape, Predicates, Arguments }
+    enum OptionalKind { Type, Name, Function, Shape, Predicates, Arguments, Text, Access }
 
     #[repr(C)]
     #[derive(Default)]
@@ -1328,28 +1214,22 @@ pub(crate) mod reading {
             OptionalKind::Shape => slot(unsafe { &mut *output.cast::<Option<ast::Shape>>() }.insert(ast::Shape::Literal(0))),
             OptionalKind::Predicates => slot(unsafe { &mut *output.cast::<Option<Box<Vec<ast::ContractPredicate>>>>() }.insert(Box::new(Vec::new())).as_mut()),
             OptionalKind::Arguments => slot(unsafe { &mut *output.cast::<Option<Vec<ast::GenericArgument>>>() }.insert(Vec::new())),
+            OptionalKind::Text => slot(unsafe { &mut *output.cast::<Option<String>>() }.insert(String::new())),
+            OptionalKind::Access => slot(unsafe { &mut *output.cast::<Option<ast::Access>>() }.insert(ast::Access::Value)),
         }
     }
 
-    unsafe extern "C" fn shape_expression(output: Slot) -> Slot {
+    unsafe extern "C" fn shape_fields(output: Slot, kind: ShapeTag) -> Slot {
         let value = unsafe { &mut *output.cast::<ast::Shape>() };
-        *value = ast::Shape::Expression(Box::new(empty_expression()));
+        *value = match kind {
+            ShapeTag::Literal => ast::Shape::Literal(0),
+            ShapeTag::Constant => ast::Shape::Constant(String::new()),
+            ShapeTag::Expression => ast::Shape::Expression(Box::new(empty_expression())),
+        };
         match value {
-            ast::Shape::Expression(value) => slot(value.as_mut()),
-            _ => unsafe { std::hint::unreachable_unchecked() },
-        }
-    }
-
-    unsafe extern "C" fn shape_literal(output: Slot, value: u32) {
-        unsafe { *output.cast::<ast::Shape>() = ast::Shape::Literal(value) };
-    }
-    unsafe extern "C" fn shape_name(context: Slot, output: Slot, bytes: Bytes) -> ReadStatus {
-        match unsafe { make_text(context, bytes) } {
-            Ok(value) => {
-                unsafe { *output.cast::<ast::Shape>() = ast::Shape::Constant(value) };
-                ReadStatus::Success
-            }
-            Err(status) => status,
+            ast::Shape::Literal(value) => slot(value),
+            ast::Shape::Constant(name) => slot(name),
+            ast::Shape::Expression(expr) => slot(expr.as_mut()),
         }
     }
 
@@ -1361,23 +1241,16 @@ pub(crate) mod reading {
             function_fields,
             constant_fields,
             text,
-            string_option,
             push_u32,
             push_u64,
             push_component,
             row: append_row,
             argument: append_argument,
             optional_value,
-            shape_expression,
-            shape_literal,
-            shape_name,
+            shape: shape_fields,
             expression: expression_fields,
             condition: condition_fields,
             predicate: predicate_fields,
-            access,
-            target,
-            optional_access,
-            expression_span,
         }
     }
 }

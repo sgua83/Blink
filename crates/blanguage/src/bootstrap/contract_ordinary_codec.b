@@ -181,7 +181,7 @@ bool wire_is_frame_name(Bytes name) on cpu {
 }
 struct WireSlot { address scan; u32 tag; u32 pad; };
 struct WireScan {
-    u64 scratch;
+    array<u64, 2> scratch;
     u32 non_plain;
     u32 is_frame;
     u32 seen_root;
@@ -193,7 +193,7 @@ struct WireScan {
 extern "C" TypeFields scan_type_fields(address output) on cpu {
     let slot = unsafe_position<WireSlot>(output);
     let s = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
-    let w = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    let w = address_of(unsafe_position<WireScan>(slot.scan).scratch[0]);
     if (slot.tag != 1) { return TypeFields(s, s, s, w, w, s, s, s, s, w, w, s, s, s, s); }
     return TypeFields(
         address_of(unsafe_position<WireScan>(slot.scan).slots[2]),
@@ -211,7 +211,7 @@ extern "C" TypeFields scan_type_fields(address output) on cpu {
 extern "C" NameFields scan_name_fields(address output) on cpu {
     let slot = unsafe_position<WireSlot>(output);
     let s = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
-    let w = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    let w = address_of(unsafe_position<WireScan>(slot.scan).scratch[0]);
     return NameFields(s, w, s, w, w, w, s, s);
 }
 extern "C" FunctionFields scan_function_fields(address output) on cpu {
@@ -240,11 +240,6 @@ extern "C" ReadStatus scan_text(address context, address output, Bytes value) on
     }
     return ReadStatus::Success;
 }
-extern "C" ReadStatus scan_string_option(address context, address output, Bytes value) on cpu {
-    let slot = unsafe_position<WireSlot>(output);
-    if (slot.tag == 8) { unsafe_position<WireScan>(context).non_plain = 1; }
-    return ReadStatus::Success;
-}
 extern "C" void scan_push_u32(address output, u32 value) on cpu {}
 extern "C" void scan_push_u64(address output, u64 value) on cpu {}
 extern "C" void scan_push_component(address output, BuiltinScalar scalar, u32 word) on cpu {}
@@ -252,7 +247,7 @@ extern "C" ReadRow scan_row(address output, RowKind kind) on cpu {
     let slot = unsafe_position<WireSlot>(output);
     let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
     let live = address_of(unsafe_position<WireScan>(slot.scan).slots[1]);
-    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch[0]);
     if (slot.tag == 3) {
         if (unsafe_position<WireScan>(slot.scan).pending_task != 0) {
             unsafe_position<WireScan>(slot.scan).non_plain = 1;
@@ -267,6 +262,7 @@ extern "C" ReadRow scan_row(address output, RowKind kind) on cpu {
         }
         return ReadRow(skip, scratch, skip);
     }
+    if (kind == RowKind::Parameter) { return ReadRow(scratch, skip, skip); }
     return ReadRow(skip, skip, skip);
 }
 extern "C" address scan_argument(address output, ArgumentTag kind) on cpu {
@@ -277,31 +273,30 @@ extern "C" address scan_optional_value(address output, OptionalKind kind) on cpu
     let slot = unsafe_position<WireSlot>(output);
     let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
     let live = address_of(unsafe_position<WireScan>(slot.scan).slots[1]);
-    if (slot.tag == 5 || slot.tag == 7 || slot.tag == 9) {
+    if (kind == OptionalKind::Access) { return address_of(unsafe_position<WireScan>(slot.scan).scratch[0]); }
+    if (slot.tag == 5 || slot.tag == 7 || slot.tag == 8 || slot.tag == 9) {
         unsafe_position<WireScan>(slot.scan).non_plain = 1;
         return skip;
     }
     if (slot.tag == 6) { return live; }
     return skip;
 }
-extern "C" address scan_shape_expression(address output) on cpu {
+extern "C" address scan_shape(address output, ShapeTag kind) on cpu {
     let slot = unsafe_position<WireSlot>(output);
-    return address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
-}
-extern "C" void scan_shape_literal(address output, u32 value) on cpu {}
-extern "C" ReadStatus scan_shape_name(address context, address output, Bytes value) on cpu {
-    return ReadStatus::Success;
+    return kind == ShapeTag::Literal
+        ? address_of(unsafe_position<WireScan>(slot.scan).scratch[0])
+        : address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
 }
 extern "C" ExpressionFields scan_expression(address output, ExpressionTag kind) on cpu {
     let slot = unsafe_position<WireSlot>(output);
     let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
-    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch);
-    return ExpressionFields(skip, skip, skip, skip, skip, skip, skip, skip, scratch);
+    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch[0]);
+    return ExpressionFields(skip, skip, skip, skip, skip, skip, skip, scratch, scratch, scratch);
 }
 extern "C" ConditionFields scan_condition(address output, ConditionTag kind) on cpu {
     let slot = unsafe_position<WireSlot>(output);
     let skip = address_of(unsafe_position<WireScan>(slot.scan).slots[0]);
-    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch);
+    let scratch = address_of(unsafe_position<WireScan>(slot.scan).scratch[0]);
     return ConditionFields(skip, skip, skip, scratch, skip);
 }
 extern "C" PredicateFields scan_predicate(address output, PredicateTag kind) on cpu {
@@ -312,12 +307,8 @@ extern "C" PredicateFields scan_predicate(address output, PredicateTag kind) on 
     }
     return PredicateFields(skip, skip, skip, skip, skip, skip);
 }
-extern "C" void scan_access(address output, AccessTag value) on cpu {}
-extern "C" void scan_target(address output, TargetTag value) on cpu {}
-extern "C" void scan_optional_access(address output, AccessTag value) on cpu {}
-extern "C" void scan_expression_span(address output, u64 start, u64 end) on cpu {}
 WireScan wire_scan_empty() on cpu {
-    return WireScan(0u64, 0, 0, 0, 0, 0, 0, array<WireSlot, 11>(WireSlot(address(), 0, 0)));
+    return WireScan(array<u64, 2>(0u64), 0, 0, 0, 0, 0, 0, array<WireSlot, 11>(WireSlot(address(), 0, 0)));
 }
 void wire_scan_bind(address base) on cpu {
     for (tag in 0..11) {
@@ -332,23 +323,16 @@ ReadHost wire_scan_host(address scan_ptr) on cpu {
         unsafe_function<cfn<FunctionFields,address> ensures memory(read)>(function_address(c_function(scan_function_fields))),
         unsafe_function<cfn<ConstantFields,address> ensures memory(read)>(function_address(c_function(scan_constant_fields))),
         c_function(scan_text),
-        c_function(scan_string_option),
         c_function(scan_push_u32),
         c_function(scan_push_u64),
         c_function(scan_push_component),
         c_function(scan_row),
         c_function(scan_argument),
         c_function(scan_optional_value),
-        c_function(scan_shape_expression),
-        c_function(scan_shape_literal),
-        c_function(scan_shape_name),
+        c_function(scan_shape),
         c_function(scan_expression),
         c_function(scan_condition),
-        c_function(scan_predicate),
-        c_function(scan_access),
-        c_function(scan_target),
-        c_function(scan_optional_access),
-        c_function(scan_expression_span));
+        c_function(scan_predicate));
 }
 u32 wire_scan_ty(Bytes input, inout u64 position) on cpu {
     WireScan scan = wire_scan_empty();
