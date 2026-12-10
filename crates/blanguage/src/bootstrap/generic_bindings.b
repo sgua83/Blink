@@ -1,8 +1,7 @@
 module bootstrap.generic_bindings;
-import blink.windows.memory;
+import blink.windows.native_rows;
 
 struct BindingRow { NameBytes name; u64 value; u32 kind; u32 wrapped; };
-struct BindingTable { BindingView view; u64 capacity; };
 
 address at(address base, u64 offset) on cpu {
     return unsafe_address(address_bits(base) + offset);
@@ -39,46 +38,21 @@ bool matches(BindingView table, u64 index, NameBytes name, u32 kind) on cpu {
 }
 
 bool insert(address table, u64 index, BindingRow entry) on cpu {
-    BindingTable storage = unsafe_position<BindingTable>(table);
-    handle heap = GetProcessHeap();
-    if (storage.view.count == storage.capacity) {
-        u64 max_capacity = 9223372036854775807u64 / size_of<BindingRow>();
-        if (storage.capacity == max_capacity) { return false; }
-        u64 capacity = storage.capacity <= max_capacity / 2u64 ? storage.capacity * 2u64 : max_capacity;
-        address rows;
-        if (storage.capacity == 0u64) {
-            capacity = 4u64;
-            rows = HeapAlloc(heap, 0, capacity * size_of<BindingRow>());
-        } else {
-            rows = HeapReAlloc(heap, 0, storage.view.rows, capacity * size_of<BindingRow>());
-        }
-        if (address_bits(rows) == 0u64) { return false; }
-        storage.view.rows = rows;
-        storage.capacity = capacity;
-        unsafe_position<BindingTable>(table) = storage;
-    }
-    address bytes = HeapAlloc(heap, 0, entry.name.length);
-    if (address_bits(bytes) == 0u64) { return false; }
-    u64 i = 0u64;
-    while (i < entry.name.length) {
-        unsafe_position<u8>(at(bytes, i)) = unsafe_position<u8>(at(entry.name.bytes, i));
-        i += 1u64;
-    }
-    BindingView view = storage.view;
-    i = view.count;
-    while (i > index) {
-        unsafe_position<BindingRow>(row_at(view, i)) = unsafe_position<BindingRow>(row_at(view, i - 1u64));
-        i -= 1u64;
-    }
-    unsafe_position<BindingRow>(row_at(view, index)) =
+    Rows storage = unsafe_position<Rows>(table);
+    if (!reserve_one(storage, size_of<BindingRow>())) { return false; }
+    address bytes = alloc_bytes(entry.name.length);
+    copy_bytes(bytes, entry.name.bytes, entry.name.length);
+    shift_rows(storage, index, size_of<BindingRow>());
+    unsafe_position<BindingRow>(at(storage.data, index * size_of<BindingRow>())) =
         BindingRow(NameBytes(bytes, entry.name.length), entry.value, entry.kind, entry.wrapped);
-    unsafe_position<BindingTable>(table).view.count += 1u64;
+    storage.count += 1u64;
+    unsafe_position<Rows>(table) = storage;
     return true;
 }
 
 extern "C" bool bind_type(address table, NameBytes name, address type_value, u32 wrapped,
     cfn<void,address> release_type) on cpu requires nonzero(release_type) {
-    BindingView view = unsafe_position<BindingTable>(table).view;
+    BindingView view = unsafe_position<BindingView>(table);
     u64 index = lower_bound(view, name, 1);
     u64 value = address_bits(type_value);
     if (matches(view, index, name, 1)) {
@@ -92,7 +66,7 @@ extern "C" bool bind_type(address table, NameBytes name, address type_value, u32
 }
 
 extern "C" bool bind_value(address table, NameBytes name, u32 value) on cpu {
-    BindingView view = unsafe_position<BindingTable>(table).view;
+    BindingView view = unsafe_position<BindingView>(table);
     u64 index = lower_bound(view, name, 2);
     if (matches(view, index, name, 2)) {
         unsafe_position<BindingRow>(row_at(view, index)).value = u64(value);
@@ -142,13 +116,12 @@ u32 use_kind(BindingView table, NameBytes name, u32 kind) on cpu {
 }
 
 extern "C" void release(BindingView table, cfn<void,address> release_type) on cpu requires nonzero(release_type) {
-    handle heap = GetProcessHeap();
     u64 index = 0u64;
     while (index < table.count) {
         BindingRow row = unsafe_position<BindingRow>(row_at(table, index));
         if (row.kind == 1) { release_type(unsafe_address(row.value)); }
-        HeapFree(heap, 0, row.name.bytes);
+        free_bytes(row.name.bytes);
         index += 1u64;
     }
-    HeapFree(heap, 0, table.rows);
+    free_bytes(table.rows);
 }

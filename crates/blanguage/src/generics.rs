@@ -60,20 +60,45 @@ pub(crate) mod source_bind {
     };
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SourceContractHost {
+        condition: unsafe extern "C" fn(*mut c_void, crate::codec::ConditionTag) -> crate::codec::ConditionFields,
+        predicate: unsafe extern "C" fn(*mut c_void, crate::codec::PredicateTag) -> crate::codec::PredicateFields,
+        text: unsafe extern "C" fn(*mut c_void, *const u8, u64),
+        interval: unsafe extern "C" fn(*mut c_void) -> crate::codec::IntervalSlots,
+        access: unsafe extern "C" fn(*mut c_void, u32, Access),
+    }
+
+    unsafe extern "C" fn contract_text(slot: *mut c_void, bytes: *const u8, count: u64) {
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, count as usize) };
+        unsafe { *slot.cast::<String>() = std::str::from_utf8_unchecked(bytes).to_owned() };
+    }
+
+    unsafe extern "C" fn contract_access(slot: *mut c_void, present: u32, value: Access) {
+        unsafe { *slot.cast::<Option<Access>>() = (present != 0).then_some(value) };
+    }
+
+    const SOURCE_CONTRACT_HOST: SourceContractHost = SourceContractHost {
+        condition: crate::codec::condition_fields,
+        predicate: crate::codec::predicate_fields,
+        text: contract_text,
+        interval: crate::codec::append_interval,
+        access: contract_access,
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct BindingHost {
-        argument: *mut c_void,
         layout: BoundTypeLayout,
-        reserve: unsafe extern "C" fn(*mut c_void, u64),
+        contracts: SourceContractHost,
         check: unsafe extern "C" fn(*mut c_void, wire::TypeRef) -> u32,
-        append_argument: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        begin_contracts: unsafe extern "C" fn(*mut c_void, u64),
-        append_predicate: unsafe extern "C" fn(*mut c_void, wire::PredicateRef, u64),
+        append_literal: unsafe extern "C" fn(*mut c_void, u32),
+        push_contract: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         construct_fields: unsafe extern "C" fn(*mut c_void, *mut c_void, wire::Text, u32),
         clone_actual: unsafe extern "C" fn(*mut c_void, *const c_void),
         put_count: unsafe extern "C" fn(*mut c_void, wire::Optional<u32>),
-        current: unsafe extern "C" fn(*mut c_void) -> BindingSlot,
-        descend: unsafe extern "C" fn(*mut c_void) -> *mut BindingCursor,
-        take_child: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        descend: unsafe extern "C" fn(*mut c_void) -> BindingSlot,
+        finish_child: unsafe extern "C" fn(*mut c_void) -> BindingSlot,
     }
 
     unsafe extern "C" {
@@ -83,7 +108,8 @@ pub(crate) mod source_bind {
         fn arguments_start(arguments: wire::Slice) -> BindingCursor;
         #[link_name = "bootstrap.source_bind::bind_source"]
         fn bind_source(
-            context: *mut c_void, storage: wire::StorageView, bindings: BindingView<'_>, resolved: u32, host: BindingHost,
+            context: *mut c_void, slot: BindingSlot, storage: wire::StorageView,
+            bindings: BindingView<'_>, resolved: u32, host: BindingHost,
         ) -> BindingRequest;
         #[link_name="bootstrap.source_bind::predicate"]
         fn predicate_b(source:wire::SignatureNode,bindings:BindingView<'_>,parameters:wire::Optional<u64>,
@@ -131,11 +157,19 @@ pub(crate) mod source_bind {
             unsafe { self.frames.as_mut_ptr().add(self.frames.len()-1) }
         }
 
-        unsafe fn state<'b>(raw: *mut c_void) -> &'b mut Self { unsafe { &mut *raw.cast() } }
-
-        unsafe extern "C" fn reserve_arguments(raw: *mut c_void, count: u64) {
-            unsafe { (*Self::state(raw).frame()).arguments.reserve(count as usize); }
+        fn current_slot(&mut self) -> BindingSlot {
+            let depth = self.frames.len();
+            let frame = self.frame();
+            unsafe {
+                BindingSlot {
+                    cursor: (*frame).cursor.as_mut_ptr(),
+                    depth,
+                    result: (*frame).result.as_mut_ptr().cast(),
+                }
+            }
         }
+
+        unsafe fn state<'b>(raw: *mut c_void) -> &'b mut Self { unsafe { &mut *raw.cast() } }
 
         unsafe extern "C" fn check_type(raw: *mut c_void, reference: wire::TypeRef) -> u32 {
             let state = unsafe { Self::state(raw) };
@@ -148,19 +182,14 @@ pub(crate) mod source_bind {
             }
         }
 
-        unsafe extern "C" fn append_argument(raw: *mut c_void, argument: *mut c_void) {
-            let argument = unsafe { argument.cast::<GenericArgument>().read() };
-            unsafe { (*Self::state(raw).frame()).arguments.push(argument); }
+        unsafe extern "C" fn append_literal(raw: *mut c_void, value: u32) {
+            unsafe { (*Self::state(raw).frame()).arguments.push(GenericArgument::Value(Shape::Literal(value))); }
         }
 
-        unsafe extern "C" fn begin_contracts(raw: *mut c_void, count: u64) {
-            unsafe { (*Self::state(raw).frame()).contracts.reserve(count as usize); }
-        }
-
-        unsafe extern "C" fn append_predicate(raw: *mut c_void, reference: wire::PredicateRef, parameters: u64) {
-            let state = unsafe { Self::state(raw) };
-            let value = predicate(state.source, state.bindings.view(), reference, wire::Optional { present: 1, value: parameters });
-            unsafe { (*state.frame()).contracts.push(value); }
+        unsafe extern "C" fn push_contract(raw: *mut c_void) -> *mut c_void {
+            let contracts = unsafe { &mut (*Self::state(raw).frame()).contracts };
+            contracts.push(ContractPredicate::Memory(None));
+            ptr::from_mut(contracts.last_mut().unwrap()).cast()
         }
 
         unsafe extern "C" fn construct_type_fields(
@@ -185,45 +214,33 @@ pub(crate) mod source_bind {
             unsafe { result.cast::<TypeName>().write((&*actual.cast::<TypeName>()).clone()); }
         }
 
-        unsafe extern "C" fn current(raw: *mut c_void) -> BindingSlot {
-            let state = unsafe { Self::state(raw) };
-            let depth = state.frames.len();
-            let frame = state.frame();
-            unsafe {
-                BindingSlot {
-                    cursor: (*frame).cursor.as_mut_ptr(),
-                    depth,
-                    result: (*frame).result.as_mut_ptr().cast(),
-                }
-            }
-        }
-
-        unsafe extern "C" fn descend(raw: *mut c_void) -> *mut BindingCursor {
+        unsafe extern "C" fn descend(raw: *mut c_void) -> BindingSlot {
             let state = unsafe { Self::state(raw) };
             state.frames.push(BindingFrame::new(MaybeUninit::uninit()));
-            unsafe { (*state.frame()).cursor.as_mut_ptr() }
+            state.current_slot()
         }
 
-        unsafe extern "C" fn take_child(raw: *mut c_void, output: *mut c_void) {
+        unsafe extern "C" fn finish_child(raw: *mut c_void) -> BindingSlot {
             let state = unsafe { Self::state(raw) };
             let child = state.frames.pop().unwrap();
-            unsafe { output.cast::<TypeName>().write(child.result.assume_init()); }
+            unsafe { (*state.frame()).arguments.push(GenericArgument::Type(child.result.assume_init())); }
+            state.current_slot()
         }
 
         const HOST: BindingHost = BindingHost {
-            argument: ptr::null_mut(), layout: BOUND_TYPE_LAYOUT,
-            reserve: Self::reserve_arguments, check: Self::check_type, append_argument: Self::append_argument,
-            begin_contracts: Self::begin_contracts, append_predicate: Self::append_predicate,
+            layout: BOUND_TYPE_LAYOUT, contracts: SOURCE_CONTRACT_HOST,
+            check: Self::check_type, append_literal: Self::append_literal, push_contract: Self::push_contract,
             construct_fields: Self::construct_type_fields, clone_actual: Self::clone_actual, put_count: put_bound_count,
-            current: Self::current, descend: Self::descend, take_child: Self::take_child,
+            descend: Self::descend, finish_child: Self::finish_child,
         };
 
         async fn bind(mut self, world: &World) -> Result<BindingFrame> {
             let mut resolved = 0;
-            let mut argument = MaybeUninit::<GenericArgument>::uninit();
             loop {
-                let host = BindingHost { argument: argument.as_mut_ptr().cast(), ..Self::HOST };
-                let request = unsafe { bind_source(ptr::from_mut(&mut self).cast(), self.source.storage(), self.bindings.view(), resolved, host) };
+                let slot = self.current_slot();
+                let request = unsafe {
+                    bind_source(ptr::from_mut(&mut self).cast(), slot, self.source.storage(), self.bindings.view(), resolved, Self::HOST)
+                };
                 match request.kind {
                     BindingStatus::Complete => return Ok(self.frames.pop().unwrap()),
                     BindingStatus::Failed => return Err(self.error.take().unwrap()),
@@ -260,34 +277,11 @@ pub(crate) mod source_bind {
         Ok(unsafe { world.call(work.bind(world)).await }?.arguments)
     }
 
-
-    #[repr(C)]
-    struct SourceContractHost {
-        condition: unsafe extern "C" fn(*mut c_void, crate::codec::ConditionTag) -> crate::codec::ConditionFields,
-        predicate: unsafe extern "C" fn(*mut c_void, crate::codec::PredicateTag) -> crate::codec::PredicateFields,
-        text: unsafe extern "C" fn(*mut c_void, *const u8, u64),
-        interval: unsafe extern "C" fn(*mut c_void) -> crate::codec::IntervalSlots,
-        reserve: unsafe extern "C" fn(*mut c_void, u64),
-        access: unsafe extern "C" fn(*mut c_void, u32, Access),
-    }
-
     fn predicate(source:syntax::SourceView<'_>,bindings:BindingView<'_>,reference:wire::PredicateRef,
         parameters:wire::Optional<u64>)->ContractPredicate {
-        unsafe extern "C" fn text(slot:*mut c_void,bytes:*const u8,count:u64){
-            let bytes=unsafe{std::slice::from_raw_parts(bytes,count as usize)};
-            unsafe{*slot.cast::<String>()=std::str::from_utf8_unchecked(bytes).to_owned()};
-        }
-        unsafe extern "C" fn reserve(slot:*mut c_void,count:u64){
-            unsafe{&mut *slot.cast::<Vec<(OutputCondition,OutputCondition)>>()}.reserve(count as usize);
-        }
-        unsafe extern "C" fn access(slot:*mut c_void,present:u32,value:Access){
-            unsafe{*slot.cast::<Option<Access>>()=(present!=0).then_some(value)};
-        }
-        let host=SourceContractHost{condition:crate::codec::condition_fields,predicate:crate::codec::predicate_fields,
-            text,interval:crate::codec::append_interval,reserve,access};
         let mut value=ContractPredicate::Memory(None);
         unsafe{predicate_b(wire::SignatureNode{storage:source.storage(),offset:reference.offset},bindings,parameters,
-            std::ptr::from_mut(&mut value).cast(),host)};
+            std::ptr::from_mut(&mut value).cast(),SOURCE_CONTRACT_HOST)};
         value
     }
 
@@ -568,6 +562,30 @@ mod instance {
         ty: SemanticInfo,
         access: u32,
     }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Failure {
+        problem: Problem,
+        name: NameBytes,
+        actual: *const c_void,
+        first: u32,
+        second: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CursorBuffer {
+        data: *mut c_void,
+        count: u64,
+        capacity: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WalkState {
+        matches: CursorBuffer,
+        values: CursorBuffer,
+        failure: Failure,
+        has_type: u32,
+    }
 
     #[derive(Clone, Copy)]
     #[repr(u32)]
@@ -635,28 +653,19 @@ mod instance {
         next_known: u32,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Host {
-        fail: unsafe extern "C" fn(*mut c_void, Problem, NameBytes, *const c_void, u32, u32),
         actual: unsafe extern "C" fn(*mut c_void, u64) -> ActualArgument,
         explicit_argument: unsafe extern "C" fn(*mut c_void, u64) -> SemanticInfo,
-        has_type: unsafe extern "C" fn(*mut c_void) -> u32,
         same_type: unsafe extern "C" fn(*mut c_void, *const c_void) -> u32,
         keep_type: unsafe extern "C" fn(*mut c_void, *const c_void),
         push_type: unsafe extern "C" fn(*mut c_void),
-        push_value: unsafe extern "C" fn(*mut c_void, u32),
         child: unsafe extern "C" fn(*const c_void, u64) -> TypeInfo,
         element: unsafe extern "C" fn(*const c_void) -> TypeInfo,
         view: unsafe extern "C" fn(*const c_void) -> TypeInfo,
         dataset_syntax: unsafe extern "C" fn(*const c_void) -> SemanticInfo,
         cfn_slot: unsafe extern "C" fn(*const c_void, u64) -> CfnSlot,
-        type_name: unsafe extern "C" fn(*const c_void, u64) -> NameBytes,
         track_record_name: unsafe extern "C" fn(*mut c_void, NameBytes),
-    }
-    #[repr(C)]
-    struct MatchStack {
-        current: unsafe extern "C" fn(*mut c_void) -> *mut MatchCursor,
-        push: unsafe extern "C" fn(*mut c_void, MatchCursor),
-        pop: unsafe extern "C" fn(*mut c_void),
     }
     #[repr(C)]
     struct RecordNames<'a> {
@@ -665,25 +674,19 @@ mod instance {
         imports: crate::names::NameRows,
         tracking: u32,
     }
-    fn host() -> Host {
-        Host {
-            fail,
-            actual,
-            explicit_argument,
-            has_type,
-            same_type,
-            keep_type,
-            push_type,
-            push_value,
-            child,
-            element,
-            view,
-            dataset_syntax,
-            cfn_slot,
-            type_name,
-            track_record_name,
-        }
-    }
+    const HOST: Host = Host {
+        actual,
+        explicit_argument,
+        same_type,
+        keep_type,
+        push_type,
+        child,
+        element,
+        view,
+        dataset_syntax,
+        cfn_slot,
+        track_record_name,
+    };
     #[repr(C)]
     struct BoundArgument {
         value: *mut c_void,
@@ -698,41 +701,37 @@ mod instance {
     }
 
     #[repr(C)]
-    struct InstanceHost {
-        implementation: unsafe extern "C" fn(*mut c_void),
-        external: unsafe extern "C" fn(*mut c_void),
-        take_type: unsafe extern "C" fn(*mut c_void) -> BoundArgument,
-        release_type: unsafe extern "C" fn(*mut c_void),
-        append: unsafe extern "C" fn(*mut c_void, NameBytes) -> bool,
-        nonzero_error: unsafe extern "C" fn(*mut c_void, u64, NameBytes),
-        uses: unsafe extern "C" fn(*mut c_void) -> u32,
+    struct BindResult {
+        checks: InstanceChecks,
+        declarations: u32,
+        nonzero_contract: wire::Optional<u64>,
+        nonzero_name: NameBytes,
     }
 
-    const INSTANCE_HOST: InstanceHost = InstanceHost {
-        implementation, external, take_type, release_type,
-        append: append_instance_key, nonzero_error, uses,
-    };
-
     unsafe extern "C" {
-        #[link_name = "bootstrap.generic_instance::specialize_start"]
+        #[link_name = "bootstrap.generic_specialize::specialize_start"]
         fn specialize_start(
             function: wire::SignatureNode,
             actual_count: u64,
             explicit_count: wire::Optional<u64>,
         ) -> SpecializeCursor;
+        #[link_name = "bootstrap.generic_match::walk_state_start"]
+        fn walk_state_start() -> WalkState;
+        #[link_name = "bootstrap.generic_match::walk_state_drop"]
+        fn walk_state_drop(state: *mut c_void);
         #[link_name = "bootstrap.generic_instance::walk_specialization"]
         fn walk_specialization(
-            state: *mut SpecializeCursor, host: Host, context: *mut c_void,
-            stack: MatchStack, names: RecordNames<'_>,
+            root: *mut SpecializeCursor, state: *mut c_void, host: Host, context: *mut c_void, names: RecordNames<'_>,
         ) -> SpecializationNeed;
         #[link_name = "bootstrap.generic_instance::bind_instance"]
         fn bind_instance(
             function: wire::SignatureNode,
             tracking: u32,
             product: InstanceProduct,
-            host: InstanceHost,
-            context: *mut c_void,
-        ) -> InstanceChecks;
+            take_type: unsafe extern "C" fn(*mut c_void) -> BoundArgument,
+            release_type: unsafe extern "C" fn(*mut c_void),
+            append: unsafe extern "C" fn(*mut c_void, NameBytes) -> bool,
+        ) -> BindResult;
         #[link_name = "bootstrap.generic_instance::is_open"]
         fn is_open_b(
             type_storage: wire::StorageView,
@@ -742,6 +741,7 @@ mod instance {
         ) -> u32;
     }
 
+    #[derive(Clone, Copy)]
     #[repr(u32)]
     enum Problem {
         GenericArguments,
@@ -805,10 +805,9 @@ mod instance {
         projected: Option<Actual<'b>>,
         explicit: Option<&'a [GenericArgument]>,
         current: Option<Ty>,
-        matches: Vec<Matching>,
+        // Dataset and cfn-slot queries allocate distinct Ty values kept live for this walk.
+        owned_types: Vec<Box<Ty>>,
         types: Vec<TypeArgument>,
-        values: Vec<u32>,
-        error: Option<Diagnostic>,
     }
     unsafe fn frame<'a, 'b>(raw: *mut c_void) -> &'a mut Frame<'a, 'b> {
         unsafe { &mut *raw.cast() }
@@ -833,15 +832,8 @@ mod instance {
             value: value.unwrap_or(0),
         }
     }
-    unsafe extern "C" fn fail(
-        raw: *mut c_void,
-        problem: Problem,
-        name: NameBytes,
-        actual: *const c_void,
-        first: u32,
-        second: u32,
-    ) {
-        let f = unsafe { frame(raw) };
+    fn diagnostic(f: &Frame<'_, '_>, failure: Failure) -> Diagnostic {
+        let Failure { problem, name, actual, first, second } = failure;
         let name = unsafe { text(name) };
         let (code, message): (&'static str, String) = match problem {
             Problem::UnknownRecordType => ("B031", format!("未知或不明确的记录类型 {name}")),
@@ -923,7 +915,7 @@ mod instance {
                 format!("const 参数 {name} 的名义实参不一致：{first} 与 {second}"),
             ),
         };
-        f.error = Some(Diagnostic {
+        Diagnostic {
             source: if matches!(problem, Problem::UnknownRecordType | Problem::UnknownRecordValue) {
                 f.context.callee.source.clone()
             } else {
@@ -932,7 +924,7 @@ mod instance {
             span: f.context.span,
             code,
             message,
-        });
+        }
     }
     unsafe extern "C" fn actual(raw: *mut c_void, index: u64) -> ActualArgument {
         let f = unsafe { frame(raw) };
@@ -954,9 +946,6 @@ mod instance {
             GenericArgument::Type(value) => SemanticInfo::of(value),
             GenericArgument::Value(_) => SemanticInfo::absent(),
         }
-    }
-    unsafe extern "C" fn has_type(raw: *mut c_void) -> u32 {
-        u32::from(unsafe { &*raw.cast::<Frame<'_, '_>>() }.current.is_some())
     }
     unsafe extern "C" fn same_type(raw: *mut c_void, value: *const c_void) -> u32 {
         u32::from(
@@ -980,9 +969,6 @@ mod instance {
             name: value.name,
             syntax,
         });
-    }
-    unsafe extern "C" fn push_value(raw: *mut c_void, value: u32) {
-        unsafe { frame(raw) }.values.push(value);
     }
     unsafe extern "C" fn child(value: *const c_void, index: u64) -> TypeInfo {
         TypeInfo::of(&unsafe { ty(value) }.arguments[index as usize])
@@ -1022,9 +1008,6 @@ mod instance {
             &mut crate::frontend::ActiveTypes::default(),
         )).await }
     }
-    unsafe extern "C" fn type_name(value: *const c_void, index: u64) -> NameBytes {
-        NameBytes::new(&unsafe { ty(value) }.arguments[index as usize].name)
-    }
     unsafe extern "C" fn track_record_name(raw: *mut c_void, name: NameBytes) {
         let context = unsafe { frame(raw) }.context;
         let input = crate::build::Declaration::RecordName {
@@ -1035,94 +1018,28 @@ mod instance {
         context.world.build_declarations.as_ref().unwrap().borrow_mut().insert(input);
     }
 
-    struct InstanceFrame<'a> {
-        world: &'a World,
-        base: &'a str,
-        definition: &'a Arc<Definition>,
-        arguments: std::vec::IntoIter<TypeArgument>,
-        values: Values<'a>,
-        name: String,
-        bindings: Bindings,
-        error: Option<Diagnostic>,
-    }
-    unsafe fn instance_frame<'a>(raw: *mut c_void) -> &'a mut InstanceFrame<'a> {
-        unsafe { &mut *raw.cast() }
-    }
-    unsafe extern "C" fn implementation(raw: *mut c_void) {
-        let f = unsafe { instance_frame(raw) };
-        f.world
-            .build_declarations
-            .as_ref()
-            .unwrap()
-            .borrow_mut()
-            .insert(crate::build::Declaration::Implementation(f.base.into()));
-    }
-    unsafe extern "C" fn external(raw: *mut c_void) {
-        let f = unsafe { instance_frame(raw) };
-        f.world
-            .build_declarations
-            .as_ref()
-            .unwrap()
-            .borrow_mut()
-            .insert(crate::build::Declaration::External(f.base.into()));
-    }
     unsafe extern "C" fn instance_type_name(raw: *mut c_void, index: u64) -> NameBytes {
         let arguments = unsafe { &*raw.cast::<std::vec::IntoIter<TypeArgument>>() };
         NameBytes::new(&arguments.as_slice()[index as usize].name)
     }
 
     unsafe extern "C" fn take_type(raw: *mut c_void) -> BoundArgument {
-        let frame = unsafe { instance_frame(raw) };
-        let value = frame.arguments.next().unwrap().syntax;
+        let value = unsafe { &mut *raw.cast::<std::vec::IntoIter<TypeArgument>>() }.next().unwrap().syntax;
         let wrapped = u32::from(value.dataset || value.view || value.tile);
         BoundArgument { value: Box::into_raw(Box::new(value)).cast(), wrapped }
     }
 
-    unsafe extern "C" fn nonzero_error(raw: *mut c_void, index: u64, name: NameBytes) {
-        let f = unsafe { instance_frame(raw) };
-        let name = unsafe { text(name) };
-        f.error = Some(Diagnostic {
-            source: f.definition.source.clone(),
-            span: f.definition.function.contracts().at(index as usize).span(),
-            code: "B226",
-            message: format!("const 参数 {name}=0 不满足 requires nonzero({name})"),
-        });
-    }
-    unsafe extern "C" fn uses(raw: *mut c_void) -> u32 {
-        let f = unsafe { instance_frame(raw) };
-        match f
-            .bindings
-            .check_function(&f.definition.function, &f.definition.source)
-        {
-            Ok(()) => 1,
-            Err(error) => {
-                f.error = Some(error);
-                0
-            }
-        }
-    }
-    struct Matching {
-        cursor: MatchCursor,
-        // Dataset and cfn-slot queries are distinct actual values. A child cannot
-        // replace an actual Ty still borrowed by the parent's remaining slots.
-        actual: Option<Box<Ty>>,
-        child: Option<Box<Ty>>,
-    }
     struct Specialization<'a, 'b> {
         data: Box<Frame<'a, 'b>>,
         cursor: SpecializeCursor,
+        state: WalkState,
     }
-    unsafe extern "C" fn current_match(raw: *mut c_void) -> *mut MatchCursor {
-        let frame = unsafe { frame(raw) };
-        frame.matches.last_mut().map_or(ptr::null_mut(), |active| &mut active.cursor)
+
+    impl Drop for Specialization<'_, '_> {
+        fn drop(&mut self) {
+            unsafe { walk_state_drop(ptr::from_mut(&mut self.state).cast()) };
+        }
     }
-    unsafe extern "C" fn push_match(raw: *mut c_void, cursor: MatchCursor) {
-        unsafe { frame(raw) }.matches.push(Matching { cursor, actual: None, child: None });
-    }
-    unsafe extern "C" fn pop_match(raw: *mut c_void) {
-        drop(unsafe { frame(raw) }.matches.pop());
-    }
-    const MATCH_STACK: MatchStack = MatchStack { current: current_match, push: push_match, pop: pop_match };
 
     impl<'a, 'b> Specialization<'a, 'b> {
         fn new(
@@ -1163,13 +1080,15 @@ mod instance {
                     projected: None,
                     explicit,
                     current: None,
-                    matches: Vec::new(),
+                    owned_types: Vec::new(),
                     types: Vec::new(),
-                    values: Vec::new(),
-                    error: None,
                 }),
                 cursor,
+                state: unsafe { walk_state_start() },
             }
+        }
+        fn active_match(&mut self) -> &mut MatchCursor {
+            unsafe { &mut *self.state.matches.data.cast::<MatchCursor>().add(self.state.matches.count as usize - 1) }
         }
         fn advance(&mut self) -> SpecializationNeed {
             let c = self.data.context;
@@ -1179,7 +1098,15 @@ mod instance {
                 imports: c.callee.imports.view(),
                 tracking: u32::from(c.world.build_declarations.is_some()),
             };
-            unsafe { walk_specialization(&mut self.cursor, host(), ptr::from_mut(&mut *self.data).cast(), MATCH_STACK, names) }
+            unsafe {
+                walk_specialization(
+                    &mut self.cursor,
+                    ptr::from_mut(&mut self.state).cast(),
+                    HOST,
+                    ptr::from_mut(&mut *self.data).cast(),
+                    names,
+                )
+            }
         }
     }
     pub(crate) async fn specialize(
@@ -1232,7 +1159,7 @@ mod instance {
             let c = query.data.context;
             let need = query.advance();
             match need {
-                SpecializationNeed::Failed => return Err(query.data.error.take().unwrap()),
+                SpecializationNeed::Failed => return Err(diagnostic(&query.data, query.state.failure)),
                 SpecializationNeed::SourceArgument => {
                     let index = query.cursor.position as usize;
                     let Actuals::Source { values, read } = &mut query.data.actuals else {
@@ -1241,10 +1168,15 @@ mod instance {
                     values[index] = Some(read(index).await?);
                 }
                 SpecializationNeed::Instantiate => {
-                    let data = query.data;
+                    let values = if query.state.values.count == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(query.state.values.data.cast(), query.state.values.count as usize) }
+                    };
+                    let callee = query.data.context.callee;
+                    let types = mem::take(&mut query.data.types);
                     return unsafe {
-                        world.call(Instantiation::new(world, key, data.context.callee, data.types,
-                            Values::Owned(data.values)).drive()).await
+                        world.call(Instantiation::new(world, key, callee, types, values).drive()).await
                     };
                 }
                 SpecializationNeed::ExplicitType => {
@@ -1279,46 +1211,32 @@ mod instance {
                     query.cursor.scalar = unsafe { c.world.call(crate::check::borrowed_shape(c.world, Some(input), c.source, c.span, c.module, c.imports)).await }?.unwrap();
                 }
                 SpecializationNeed::FamilyActual => {
-                    let m = query.data.matches.last_mut().unwrap();
-                    m.cursor.scalar = u32::from(unsafe { c.world.call(family(
-                        c,
-                        m.cursor.index,
-                        ty(m.cursor.actual.value),
-                        c.span,
-                    )).await }?);
+                    let (index, actual_ptr) = {
+                        let m = query.active_match();
+                        (m.index, m.actual.value)
+                    };
+                    let accepted = unsafe { c.world.call(family(c, index, ty(actual_ptr), c.span)).await }?;
+                    query.active_match().scalar = u32::from(accepted);
                 }
                 SpecializationNeed::ActualType | SpecializationNeed::ChildType => {
-                    let m = query.data.matches.last_mut().unwrap();
-                    let input = unsafe { semantic(m.cursor.semantic) };
-                    let actual = Box::new(if m.cursor.unit != 0 {
+                    let (input_info, unit) = {
+                        let m = query.active_match();
+                        (m.semantic, m.unit)
+                    };
+                    let input = unsafe { semantic(input_info) };
+                    let actual = Box::new(if unit != 0 {
                         Ty::unit()
                     } else {
                         unsafe { c.world.call(c.world.ty(input, c.source, c.span, &c.callee.module, &c.callee.imports)).await }?
                     });
                     let description = TypeInfo::of(&actual);
+                    query.data.owned_types.push(actual);
+                    let m = query.active_match();
                     match need {
-                        SpecializationNeed::ActualType => {
-                            m.actual = Some(actual);
-                            m.cursor.actual = description;
-                        }
-                        _ => {
-                            m.child = Some(actual);
-                            m.cursor.next_actual = description;
-                        }
+                        SpecializationNeed::ActualType => m.actual = description,
+                        _ => m.next_actual = description,
                     }
                 }
-            }
-        }
-    }
-    enum Values<'a> {
-        Borrowed(&'a [u32]),
-        Owned(Vec<u32>),
-    }
-    impl Values<'_> {
-        fn as_slice(&self) -> &[u32] {
-            match self {
-                Self::Borrowed(v) => v,
-                Self::Owned(v) => v,
             }
         }
     }
@@ -1327,7 +1245,7 @@ mod instance {
         base: &'a str,
         definition: &'a Arc<Definition>,
         arguments: Vec<TypeArgument>,
-        values: Values<'a>,
+        values: &'a [u32],
     }
     impl<'a> Instantiation<'a> {
         fn new(
@@ -1335,54 +1253,64 @@ mod instance {
             base: &'a str,
             definition: &'a Arc<Definition>,
             arguments: Vec<TypeArgument>,
-            values: Values<'a>,
+            values: &'a [u32],
         ) -> Self {
             Self { world, base, definition, arguments, values }
         }
 
         fn bind(self) -> Result<(Instance, InstanceChecks)> {
-            let mut frame = InstanceFrame {
-                world: self.world,
-                base: self.base,
-                definition: self.definition,
-                arguments: self.arguments.into_iter(),
-                values: self.values,
-                name: String::new(),
-                bindings: Bindings::default(),
-                error: None,
-            };
-            let context = &raw mut frame;
-            let key = InstanceName {
-                base: NameBytes::new(frame.base),
-                type_context: unsafe { (&raw mut (*context).arguments).cast() },
-                type_name: instance_type_name,
-                type_count: frame.arguments.len() as u64,
-                values: frame.values.as_slice().as_ptr(),
-                value_count: frame.values.as_slice().len() as u64,
-            };
+            let mut arguments = self.arguments.into_iter();
+            let mut name = String::new();
+            let mut bindings = Bindings::default();
             let product = InstanceProduct {
-                key,
-                name: unsafe { (&raw mut (*context).name).cast() },
-                bindings: unsafe { (&raw mut (*context).bindings.0).cast() },
+                key: InstanceName {
+                    base: NameBytes::new(self.base),
+                    type_context: ptr::from_mut(&mut arguments).cast(),
+                    type_name: instance_type_name,
+                    type_count: arguments.len() as u64,
+                    values: self.values.as_ptr(),
+                    value_count: self.values.len() as u64,
+                },
+                name: ptr::from_mut(&mut name).cast(),
+                bindings: ptr::from_mut(&mut bindings.0).cast(),
             };
-            let checks = unsafe {
+            let result = unsafe {
                 bind_instance(
-                    frame.definition.function.signature_node(),
-                    u32::from(frame.world.build_declarations.is_some()),
+                    self.definition.function.signature_node(),
+                    u32::from(self.world.build_declarations.is_some()),
                     product,
-                    INSTANCE_HOST,
-                    context.cast(),
+                    take_type,
+                    release_type,
+                    append_instance_key,
                 )
             };
-            if let Some(error) = frame.error {
-                return Err(error);
+            if result.declarations != 0 {
+                let mut inputs = self.world.build_declarations.as_ref().unwrap().borrow_mut();
+                if (result.declarations & 1) != 0 {
+                    inputs.insert(crate::build::Declaration::Implementation(self.base.into()));
+                }
+                if (result.declarations & 2) != 0 {
+                    inputs.insert(crate::build::Declaration::External(self.base.into()));
+                }
+            }
+            if result.nonzero_contract.present != 0 {
+                let param = unsafe { text(result.nonzero_name) };
+                return Err(Diagnostic {
+                    source: self.definition.source.clone(),
+                    span: self.definition.function.contracts().at(result.nonzero_contract.value as usize).span(),
+                    code: "B226",
+                    message: format!("const 参数 {param}=0 不满足 requires nonzero({param})"),
+                });
+            }
+            if !matches!(result.checks, InstanceChecks::None) {
+                bindings.check_function(&self.definition.function, &self.definition.source)?;
             }
             let instance = Instance {
-                name: frame.name,
-                definition: frame.definition.clone(),
-                bindings: Arc::new(frame.bindings),
+                name,
+                definition: self.definition.clone(),
+                bindings: Arc::new(bindings),
             };
-            Ok((instance, checks))
+            Ok((instance, result.checks))
         }
 
         async fn drive(self) -> Result<Instance> {
@@ -1406,7 +1334,7 @@ mod instance {
         arguments: Vec<TypeArgument>,
         values: &[u32],
     ) -> Result<Instance> {
-        unsafe { world.call(Instantiation::new(world, base, definition, arguments, Values::Borrowed(values)).drive()).await }
+        unsafe { world.call(Instantiation::new(world, base, definition, arguments, values).drive()).await }
     }
 
     pub(crate) fn is_open(

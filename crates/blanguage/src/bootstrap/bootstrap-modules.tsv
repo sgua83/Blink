@@ -72,7 +72,7 @@ l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;c
 l	s	artifact_encoding	bootstrap/artifact_encoding.b	artifact_buffer;bindings;text_core	
 l	s	native_select	bootstrap/native_select.b	build_digest	
 l	s	entry_contracts	bootstrap/entry_contracts.b	bindings;native_select;ordered_tree;value_wire	
-l	s	runtime_report	bootstrap/runtime_report.b		
+l	s	runtime_report	bootstrap/runtime_report.b	host_file;path_core;plugin_dependencies;plugin_json;plugin_package;plugin_paths	
 l	s	msvc_link	bootstrap/msvc_link.b	artifact_encoding;bindings;export_output;host_file;host_sdk;metadata;names;native_select;native_resources;path_core	
 l	s	export_output	bootstrap/export_output.b	host_file;path_core	
 l	s	command_arguments	bootstrap/command_arguments.b	process_core	is_token<2>;is_token<3>;is_token<4>;is_token<5>;is_token<6>;is_token<7>;is_token<8>;is_token<9>;is_token<10>;is_token<14>;is_token<16>;is_token<21>
@@ -214,13 +214,15 @@ c	s	stage_fusion_tables	bootstrap/stage_fusion_tables.b	stage_fusion_state;ir_da
 c	s	stage_fusion_value	bootstrap/stage_fusion_value.b	stage_fusion_state;stage_fusion_tables;ir_reduction;ir_dataflow;ir_rewrite;shared_ir_dataflow	
 c	s	stage_fusion	bootstrap/stage_fusion.b	stage_fusion_tiles;stage_fusion_state;stage_fusion_value;ir_reduction;native_rows	
 c	s	source_bind	bootstrap/source_bind.b		
-c	s	generic_bindings	bootstrap/generic_bindings.b		
+c	s	generic_bindings	bootstrap/generic_bindings.b	native_rows	
 c	s	declarations	bootstrap/declarations.b	build_digest	
 c	s	capture_inputs	bootstrap/capture_inputs.b	native_rows;declarations;ordered_tree;module_load	
 c	s	type_reference	bootstrap/type_reference.b	signatures;source_bind;clause_storage	
 c	s	c_function	bootstrap/c_function.b	value_format	
 c	s	type_value	bootstrap/type_value.b	active_types;ordered_tree;instance_domain;shared_type_layout;clause_storage	
-c	s	generic_instance	bootstrap/generic_instance.b	native_rows	
+c	s	generic_match	bootstrap/generic_match.b	native_rows	
+c	s	generic_specialize	bootstrap/generic_specialize.b	generic_match	
+c	s	generic_instance	bootstrap/generic_instance.b	generic_match;generic_specialize;native_rows	
 c	s	participation	bootstrap/participation.b	native_rows	
 c	s	program_description	bootstrap/program_description.b		
 c	s	cli	bootstrap/cli.b	artifact_buffer;artifact_encoding;spirv_observation_catalog;spirv_observation_image;spirv_observation;spirv_reports;spirv_file;export_output;program_description;host_file;metadata_read;build_digest;number_text;command_arguments;process_core	

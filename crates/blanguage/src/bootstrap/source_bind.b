@@ -35,26 +35,10 @@ Optional<u32> literal_shape(read StorageView storage, ShapeRef reference) on cpu
 
 extern "C" BindingCursor type_start(StorageView storage,u64 offset) on cpu {
     TypeNode ty=unsafe_position<TypeNode>(at(storage.nodes,offset));
-    return BindingCursor(offset,ty.arguments,0u64,0,0);
+    return BindingCursor(offset,ty.arguments,0u64,0,1);
 }
 extern "C" BindingCursor arguments_start(Slice arguments) on cpu {
     return BindingCursor(0u64,arguments,0u64,1,1);
-}
-
-void append_literal(address context,u32 value,BindingHost host) on cpu
-    requires nonzero(host.append_argument) {
-    address shape=at(host.argument,host.layout.argument_payload);
-    unsafe_position<u32>(host.argument)=1;
-    unsafe_position<u32>(shape)=0;
-    unsafe_position<u32>(at(shape,host.layout.shape_payload))=value;
-    host.append_argument(context,host.argument);
-}
-
-void append_bound_type(address context,BindingHost host) on cpu
-    requires nonzero(host.take_child) requires nonzero(host.append_argument) {
-    unsafe_position<u32>(host.argument)=0;
-    host.take_child(context,at(host.argument,host.layout.argument_payload));
-    host.append_argument(context,host.argument);
 }
 
 extern "C" void write_bound_shape(address result,BoundTypeLayout layout,u32 wrappers,
@@ -65,20 +49,17 @@ extern "C" void write_bound_shape(address result,BoundTypeLayout layout,u32 wrap
     put_count(at(result,layout.count),shape);
 }
 
-extern "C" BindingRequest bind_source(address context,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.check) requires nonzero(host.append_argument)
-    requires nonzero(host.begin_contracts) requires nonzero(host.append_predicate) requires nonzero(host.construct_fields)
-    requires nonzero(host.clone_actual) requires nonzero(host.put_count)
-    requires nonzero(host.current) requires nonzero(host.descend) requires nonzero(host.take_child) {
+extern "C" BindingRequest bind_source(address context,BindingSlot slot,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
+    requires nonzero(host.contracts.condition) requires nonzero(host.contracts.predicate) requires nonzero(host.contracts.text)
+    requires nonzero(host.contracts.interval) requires nonzero(host.contracts.access)
+    requires nonzero(host.check) requires nonzero(host.append_literal) requires nonzero(host.push_contract)
+    requires nonzero(host.construct_fields) requires nonzero(host.clone_actual) requires nonzero(host.put_count)
+    requires nonzero(host.descend) requires nonzero(host.finish_child) {
+    BindingSlot frame=slot;
     while(true) {
-        BindingSlot frame=host.current(context);
         BindingCursor cursor=unsafe_position<BindingCursor>(frame.cursor);
-        if(cursor.stage==0) {
-            host.reserve(context,cursor.arguments.count);
-            cursor.stage=1;
-        }
         if(cursor.stage==2) {
-            append_literal(context,resolved,host);
+            host.append_literal(context,resolved);
             cursor.index+=1u64;
             cursor.stage=1;
         }
@@ -92,7 +73,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
                     if(ty.arguments.count==0u64&&ty.dataset==0&&ty.view==0&&ty.tile==0) {
                         Optional<u32> bound=bound_value(bindings,binding_text(storage,ty.name));
                         if(bound.present!=0) {
-                            append_literal(context,bound.value,host);
+                            host.append_literal(context,bound.value);
                             cursor.index+=1u64;
                             continue;
                         }
@@ -102,8 +83,8 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
                     }
                     cursor.index+=1u64;
                     unsafe_position<BindingCursor>(frame.cursor)=cursor;
-                    let child=host.descend(context);
-                    unsafe_position<BindingCursor>(child)=type_start(storage,reference.offset);
+                    frame=host.descend(context);
+                    unsafe_position<BindingCursor>(frame.cursor)=type_start(storage,reference.offset);
                     descended=true;
                 }
                 ArgumentNode::Value(reference) {
@@ -113,7 +94,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
                         unsafe_position<BindingCursor>(frame.cursor)=cursor;
                         return BindingRequest(1,reference.offset);
                     }
-                    append_literal(context,literal.value,host);
+                    host.append_literal(context,literal.value);
                     cursor.index+=1u64;
                 }
             }
@@ -144,12 +125,12 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
             }
         } else {
             if(ty.contracts.present!=0) {
-                host.begin_contracts(context,ty.contracts.value.count);
                 u64 parameters=ty.arguments.count==0u64 ? 0u64 : ty.arguments.count-1u64;
                 u64 index=0u64;
                 while(index<ty.contracts.value.count) {
-                    PredicateRef reference=PredicateRef(element(storage,ty.contracts.value,index));
-                    host.append_predicate(context,reference,parameters);
+                    u64 reference=element(storage,ty.contracts.value,index);
+                    address target=host.push_contract(context);
+                    predicate(SignatureNode(storage,reference),bindings,Optional<u64>(1,parameters),target,host.contracts);
                     index+=1u64;
                 }
             }
@@ -158,7 +139,7 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
             write_bound_shape(frame.result,host.layout,wrappers,shape,host.put_count);
         }
         if(frame.depth==1u64) { return BindingRequest(0,0u64); }
-        append_bound_type(context,host);
+        frame=host.finish_child(context);
     }
 }
 
@@ -220,7 +201,7 @@ void materialize_condition(StorageView source,u64 offset,BindingView bindings,Op
 
 extern "C" void predicate(SignatureNode source,BindingView bindings,Optional<u64> parameters,address target,SourceContractHost host) on cpu
     requires nonzero(host.condition) requires nonzero(host.predicate) requires nonzero(host.text)
-    requires nonzero(host.interval) requires nonzero(host.reserve) requires nonzero(host.access)
+    requires nonzero(host.interval) requires nonzero(host.access)
 {
     PredicateNode node=unsafe_position<PredicateNode>(at(source.storage.nodes,source.offset));
     match(node){
@@ -254,7 +235,6 @@ extern "C" void predicate(SignatureNode source,BindingView bindings,Optional<u64
         PredicateNode::Range(value){
             PredicateFields fields=host.predicate(target,PredicateTag::Range);
             contract_text(source.storage,value.value,fields.first,host.text);
-            host.reserve(fields.intervals,value.intervals.count);
             u64 index=0u64;
             while(index<value.intervals.count){
                 IntervalNode interval=unsafe_position<IntervalNode>(at(source.storage.nodes,element(source.storage,value.intervals,index)));
