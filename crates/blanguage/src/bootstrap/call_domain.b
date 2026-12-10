@@ -317,3 +317,48 @@ DomainProjectionOut project_call_domain(address domain, CallLookupState state,
     return DomainProjectionOut(u32(ok), 0);
 }
 
+extern "C" u32 bind_call_operand(address operand, address out_operand, CallLookupState state) on cpu requires nonzero(state.lookup) {
+    address op_id = operand_identity(operand);
+    if (op_id == address()) {
+        unsafe_position<OperandKey>(out_operand) = unsafe_position<OperandKey>(operand);
+        return 1;
+    }
+    CallOperandOut bound = bind_index_operand(state, op_id, false, 0u64, 0u64, 0u64, 0u64);
+    if (bound.present == 0) { return 0; }
+    unsafe_position<OperandKey>(out_operand) = bound.key;
+    return 1;
+}
+
+extern "C" u32 bind_call_selector(address selector, address out_selector, CallLookupState state) on cpu requires nonzero(state.lookup) {
+    unsafe_position<array<u64,10>>(out_selector) = array<u64,10>(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    SelectorKeyView sel = inspect_selector_key(selector);
+    if (sel.kind == 1) {
+        CallOperandOut bound = bind_index_operand(state, sel.base, true,
+            sel.scale_low, sel.scale_high, sel.offset_low, sel.offset_high);
+        if (bound.present == 0) { return 0; }
+        if (bound.key.kind == OperandKind::Value) {
+            unsafe_position<u32>(out_selector) = 1;
+            unsafe_position<IdentityKey>(unsafe_address(address_bits(out_selector) + 8u64))
+                = make_key_identity(capture_key_identity(bound.identity));
+            unsafe_position<u64>(unsafe_address(address_bits(out_selector) + 48u64)) = sel.scale_low;
+            unsafe_position<u64>(unsafe_address(address_bits(out_selector) + 56u64)) = sel.scale_high;
+            unsafe_position<u64>(unsafe_address(address_bits(out_selector) + 64u64)) = sel.offset_low;
+            unsafe_position<u64>(unsafe_address(address_bits(out_selector) + 72u64)) = sel.offset_high;
+            return 1;
+        }
+        unsafe_position<u32>(out_selector) = 0;
+        unsafe_position<OperandKey>(unsafe_address(address_bits(out_selector) + 8u64)) = bound.key;
+        return 1;
+    }
+    OperandKey mapped = unsafe_position<OperandKey>(sel.operand);
+    address op_id = operand_identity(sel.operand);
+    if (op_id != address()) {
+        CallOperandOut bound = bind_index_operand(state, op_id, false, 0u64, 0u64, 0u64, 0u64);
+        if (bound.present == 0) { return 0; }
+        mapped = bound.key;
+    }
+    unsafe_position<u32>(out_selector) = sel.kind;
+    unsafe_position<OperandKey>(unsafe_address(address_bits(out_selector) + 8u64)) = mapped;
+    return 1;
+}
+

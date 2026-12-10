@@ -47,3 +47,5 @@ DomainProjectionOut project_computed_domain(address domain, CallLookupState stat
     address out_domain, address out_ranges, bool with_ranges) on cpu requires nonzero(state.lookup);
 DomainProjectionOut project_call_domain(address domain, CallLookupState state,
     address out_domain, address out_ranges, bool with_ranges) on cpu requires nonzero(state.lookup);
+extern "C" u32 bind_call_operand(address operand, address out_operand, CallLookupState state) on cpu requires nonzero(state.lookup);
+extern "C" u32 bind_call_selector(address selector, address out_selector, CallLookupState state) on cpu requires nonzero(state.lookup);

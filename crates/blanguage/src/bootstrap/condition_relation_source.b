@@ -34,7 +34,7 @@ RelationExpression select_relation_source_expression(RelationSourceQuery input,a
 
 struct RelationSourceWork { address identity; u32 ready; };
 
-extern "C" RelationSourcePlan relation_source_plan(RelationSourceQuery input,address left,address right) on cpu {
+RelationSourcePlan build_relation_source_plan(RelationSourceQuery input,address left,address right) on cpu {
  InternalScalar info=relation_scalar_info(input.scalar);
  RelationRange a=relation_bounds(input.bounds,left,input.scalar,info);
  RelationRange b=relation_bounds(input.bounds,right,input.scalar,info);
@@ -135,24 +135,50 @@ bool source_below_at(RelationSourceQuery input,address left,address right,Traver
  return range_less(a.upper,a.lower)||range_less(b.upper,b.lower)||range_less(a.upper,b.lower);
 }
 
-extern "C" u32 relation_source_below(RelationSourceQuery input,address left,address right,address plan_ref,RangeInput intervals) on cpu
- requires nonzero(intervals.get) {
- InternalScalar info=relation_scalar_info(input.scalar);
- ComputedIntegerType encoding=ComputedIntegerType(info.width,info.kind==1 ? 1 : 0,0,info.mask,info.bias);
- let plan=unsafe_position<RelationSourcePlan>(plan_ref);
- address source=unsafe_address(address_bits(address_of(unsafe_position<RelationSourcePlan>(plan_ref).source)));
- BitRange base=numeric_limits(input.bounds.limits,source,input.scalar);
- u64 index=0u64;
- while(index<intervals.count){
-  BitRange interval=intervals.get(intervals.values,index);
-  OrderedTree pieces=OrderedTree(address(),0u64,0u64,0u64);
-  address borrowed=unsafe_address(address_bits(address_of(pieces)));
-  put_relation_piece(borrowed,source,BitRange(max(base.lower,interval.lower),min(base.upper,interval.upper)));
-  bool below=source_below_at(input,left,right,plan.order,borrowed,info,encoding);
-  fact_tree_clear(borrowed);
-  if(!below){return 0;}
-  index+=1u64;
+extern "C" u32 relation_source_plan(address facts,address roots,address scalar,address left,address right,address out_source) on cpu {
+ OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
+ address limits_ref=unsafe_address(address_bits(address_of(limits)));
+ numeric_bounds(facts,roots,limits_ref);
+ RelationSourcePlan plan=build_relation_source_plan(RelationSourceQuery(facts,RelationBoundStore(limits_ref,roots),scalar),left,right);
+ u32 state=u32(plan.state);
+ if(plan.state==RelationSourceState::SingleSource){
+  unsafe_position<IdentityKey>(out_source)=plan.source;
  }
- return 1;
+ traversal_stack_drop(plan.order);
+ fact_tree_clear(limits_ref);
+ return state;
+}
+
+extern "C" u32 relation_source_below(address facts,address roots,address scalar,address left,address right,RangeInput intervals) on cpu
+ requires nonzero(intervals.get) {
+ OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
+ address limits_ref=unsafe_address(address_bits(address_of(limits)));
+ numeric_bounds(facts,roots,limits_ref);
+ RelationSourceQuery input=RelationSourceQuery(facts,RelationBoundStore(limits_ref,roots),scalar);
+ RelationSourcePlan plan=build_relation_source_plan(input,left,right);
+ u32 result=0;
+ if(plan.state==RelationSourceState::Proven){
+  result=1;
+ }else if(plan.state==RelationSourceState::SingleSource){
+  InternalScalar info=relation_scalar_info(input.scalar);
+  ComputedIntegerType encoding=ComputedIntegerType(info.width,info.kind==1 ? 1 : 0,0,info.mask,info.bias);
+  address source=unsafe_address(address_bits(address_of(plan.source)));
+  BitRange base=numeric_limits(input.bounds.limits,source,input.scalar);
+  result=1;
+  u64 index=0u64;
+  while(index<intervals.count){
+   BitRange interval=intervals.get(intervals.values,index);
+   OrderedTree pieces=OrderedTree(address(),0u64,0u64,0u64);
+   address borrowed=unsafe_address(address_bits(address_of(pieces)));
+   put_relation_piece(borrowed,source,BitRange(max(base.lower,interval.lower),min(base.upper,interval.upper)));
+   bool below=source_below_at(input,left,right,plan.order,borrowed,info,encoding);
+   fact_tree_clear(borrowed);
+   if(!below){result=0;break;}
+   index+=1u64;
+  }
+ }
+ traversal_stack_drop(plan.order);
+ fact_tree_clear(limits_ref);
+ return result;
 }
 

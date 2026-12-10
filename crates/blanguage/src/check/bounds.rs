@@ -1,21 +1,18 @@
 //! 范围属于实际参与比较的值；布尔值保存命题，分支只精化仍持有该值的绑定。
 mod condition_graph;
-pub(super) use condition_graph::native_equivalent;
 pub(crate) use condition_graph::RequiredCache;
 mod selection_proof;
 mod fact_fields;
-use fact_fields::map_domain;
 pub(super) use crate::compiled_facts::origins as origin_store;
 use origin_store::{OriginList, OriginRows};
 use crate::compiled_facts::conditions::ConditionSlots;
 type EqualityRoots = OutputBindings;
-mod integer_relations;
 mod index_domains;
 mod output_bindings;
 pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings};
 use crate::compiled_facts::tree as facts;
 pub(crate) use crate::compiled_facts::clear_tree as clear_ordered_tree;
-pub(super) mod domain_store;
+pub(in crate::check) use crate::compiled_facts::domains::Domains;
 mod call_projection;
 use crate::compiled_facts::ranges::{ProofRanges, RangeStorage};
 pub(super) use crate::compiled_facts::ranges::ScalarRanges;
@@ -29,10 +26,9 @@ impl ProofView for view::Borrow {
 pub(super) type ProofViews = ProofColumn<view::Borrow>;
 pub(in crate::check) type ProofAddresses = ProofColumn<Option<address::Identity>>;
 use super::*;
-use crate::compiled_facts::{Fact, FloatingForm, IndexSelection, ScalarPredicate};
-pub(super) use crate::compiled_facts::{FloatingBound, IntegerExpression, IntegerOperation, Operand, Selector};
+use crate::compiled_facts::{Fact, IndexSelection};
+pub(super) use crate::compiled_facts::{IntegerExpression, IntegerOperation, Operand, Selector};
 use crate::ir::scalar_ranges::{BitRange, RangeInput};
-mod integer;
 
 #[repr(C)]
 struct OutputAliasInput<'a> { registers: *const Reg, width: usize, scalar_types: *const Scalar, proof: &'a Proof, bindings: &'a OutputBindings }
@@ -122,19 +118,33 @@ unsafe extern "C" {
     fn b_proof_project_facts(facts: &mut Facts, source: ValueProofSource, first: usize, count: usize, primary: *const ValueIdentity, mode: u32, numeric_only: u32);
     #[link_name = "bootstrap.output_proof_aliases::output_aliases"]
     fn b_output_aliases(input: OutputAliasInput<'_>) -> NonNull<std::ffi::c_void>;
-    #[link_name = "bootstrap.length_proof::build_equality_roots"]
-    fn b_build_equality_roots(facts: &Facts, roots: &mut OutputBindings);
     #[link_name = "bootstrap.length_proof::equal_length_proof_records"]
     fn b_equal_length_proof_records(left: &Proof, right: &Proof, context: *mut std::ffi::c_void, required: unsafe extern "C" fn(*mut std::ffi::c_void) -> LengthProofPath) -> bool;
+    #[link_name = "bootstrap.call_domain::bind_call_operand"]
+    fn b_bind_call_operand(operand: &Operand, out: *mut Operand, state: call_projection::CallLookupState) -> u32;
+    #[link_name = "bootstrap.call_domain::bind_call_selector"]
+    fn b_bind_call_selector(selector: &Selector, out: *mut Selector, state: call_projection::CallLookupState) -> u32;
+    #[link_name = "bootstrap.condition_relation_expression::relation_selector"]
+    fn b_relation_selector(facts: &Facts, roots: &EqualityRoots, operand: &Operand, identity: &ValueIdentity, normalize: bool, out: *mut Selector) -> u32;
+    #[link_name = "bootstrap.condition_relation_expression::relation_selector_prefix"]
+    fn b_relation_selector_prefix(facts: &Facts, roots: &EqualityRoots, selector: &Selector, out: *mut Selector) -> u32;
+    #[link_name = "bootstrap.condition_relation_expression::relation_selector_equality"]
+    fn b_relation_selector_equality(facts: &Facts, roots: &EqualityRoots, left: &Selector, right: &Selector) -> u32;
+    #[link_name = "bootstrap.condition_relation_expression::tile_nonzero_bound"]
+    fn b_tile_nonzero_bound(facts: &Facts, roots: &EqualityRoots, index: &ValueIdentity, width: u32, maximum: u32, out: *mut u32) -> u32;
+    #[link_name = "bootstrap.condition_relation_source::relation_source_plan"]
+    fn b_relation_source_plan(facts: &Facts, roots: &EqualityRoots, scalar: &Scalar, left: &ValueIdentity, right: &ValueIdentity, out_source: *mut ValueIdentity) -> u32;
+    #[link_name = "bootstrap.condition_relation_source::relation_source_below"]
+    fn b_relation_source_below(facts: &Facts, roots: &EqualityRoots, scalar: &Scalar, left: &ValueIdentity, right: &ValueIdentity, intervals: RangeInput) -> u32;
 }
 #[repr(C)]
 struct LengthProofPath { facts: *const Facts, roots: *const OutputBindings }
-pub(super) use integer::Wide as IntegerWide;
+pub(in crate::check) type IntegerWide = [u64; 2];
 use crate::compiled_facts::conditions as codec;
 pub(super) use codec::{Clause, Condition, RelationPath, SharedCondition};
-use codec::{ClauseIdentity, ClauseNode, StoredClause, TraversalStack};
+use codec::{ClauseIdentity, ClauseNode, StoredClause};
 pub(super) use crate::compiled_facts::contract::Normalizer;
-use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::{ManuallyDrop, MaybeUninit, offset_of, size_of}, ptr::{self, NonNull}};
+use std::{borrow::Cow, mem::{ManuallyDrop, MaybeUninit, offset_of, size_of}, ptr::{self, NonNull}};
 
 pub(crate) fn required_scope() -> impl Drop {
     condition_graph::required_scope()
@@ -170,14 +180,9 @@ impl Selector {
     }
 
     pub(super) fn at_call(self, bindings: &impl CallBindings) -> Option<Self> {
-        match self {
-            Self::Direct(index) => index.at_call(bindings).map(Self::Direct),
-            Self::Prefix(length) => length.at_call(bindings).map(Self::Prefix),
-            Self::Affine { base, scale, offset } => Some(match integer::bind_index(base, Some((scale, offset)), bindings)? {
-                Operand::Value(base) => Self::Affine { base, scale, offset },
-                constant => Self::Direct(constant),
-            }),
-        }
+        let mut out = MaybeUninit::<Self>::uninit();
+        (unsafe { b_bind_call_selector(&self, out.as_mut_ptr(), call_projection::lookup_state(bindings)) } != 0)
+            .then(|| unsafe { out.assume_init() })
     }
 
     pub(super) fn equality(self, other: Self, path: &Clause) -> Option<bool> {
@@ -188,8 +193,11 @@ impl Selector {
     }
 
     fn affine_equality(self, other: Self, required: &RequiredFacts) -> Option<bool> {
-        let mut query = IntegerQuery::new(&required.facts, &required.roots);
-        integer_relations::selector_equality(&mut query, &self, &other)
+        match unsafe { b_relation_selector_equality(&required.facts, &required.roots, &self, &other) } {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
 
     pub(super) fn overlaps(self, other: Self, path: &Clause) -> bool {
@@ -215,10 +223,9 @@ impl Operand {
         })
     }
     pub(super) fn at_call(self, bindings: &impl CallBindings) -> Option<Self> {
-        match self {
-            Self::Value(id) => integer::bind_index(id, None, bindings),
-            constant => Some(constant),
-        }
+        let mut out = MaybeUninit::<Self>::uninit();
+        (unsafe { b_bind_call_operand(&self, out.as_mut_ptr(), call_projection::lookup_state(bindings)) } != 0)
+            .then(|| unsafe { out.assume_init() })
     }
 }
 impl IntegerExpression {
@@ -237,12 +244,6 @@ impl IntegerExpression {
             Self::Selection(index) => Some(index.0),
             Self::Binary(..) => None,
         }
-    }
-    pub(super) fn map(self, identity: impl Fn(ValueIdentity) -> Option<ValueIdentity>) -> Option<Self> {
-        Some(match self {
-            Self::Binary(op, scalar, a, b) => Self::Binary(op, scalar, a.map(&identity)?, b.map(&identity)?),
-            Self::Selection(index) => Self::selection(index.0.map(identity)?),
-        })
     }
 }
 
@@ -302,26 +303,15 @@ const FULL_INTERVALS: &[BitRange] = &[BitRange { lower: 0, upper: Bits::MAX }];
 #[derive(Clone, Copy)]
 pub(super) enum CallInput<'a> {
     Proof(&'a Proof),
-    Original(ValueIdentity),
+    Original,
 }
 
 impl<'a> CallInput<'a> {
     fn proof(self) -> Option<&'a Proof> {
         match self {
             Self::Proof(proof) => Some(proof),
-            Self::Original(_) => None,
+            Self::Original => None,
         }
-    }
-
-    fn identity(self) -> Option<ValueIdentity> {
-        match self {
-            Self::Proof(proof) => proof.known_identity(0),
-            Self::Original(id) => Some(id),
-        }
-    }
-
-    fn intervals(self) -> &'a [BitRange] {
-        self.proof().map_or(FULL_INTERVALS, |proof| proof.interval_source(0))
     }
 }
 
@@ -339,12 +329,8 @@ struct Substitution<'lookup, 'proof: 'lookup>(&'lookup dyn Fn(ValueIdentity) -> 
 
 impl CallBindings for Substitution<'_, '_> {
     fn input(&self, id: ValueIdentity) -> Option<CallInput<'_>> {
-        Some((self.0)(id).map_or(CallInput::Original(id), CallInput::Proof))
+        Some((self.0)(id).map_or(CallInput::Original, CallInput::Proof))
     }
-}
-
-fn output_identity(identity: ValueIdentity, bindings: &OutputBindings) -> ValueIdentity {
-    bindings.get(&identity).copied().unwrap_or(identity)
 }
 
 impl Place {
@@ -460,10 +446,6 @@ impl Proof {
         unsafe { prefix::proof_record_element(self, component, &FULL_INTERVALS[0]) }
     }
 
-    pub(super) fn element_hull(&self, component: usize, scalar: Scalar) -> (Bits, Bits) {
-        prefix::element_hull(self, component, scalar)
-    }
-
     pub(super) fn element_ranges(&self, binding: usize, ty: &Ty) -> Vec<ElementRange> {
         prefix::element_ranges(self, binding, ty)
     }
@@ -502,13 +484,6 @@ impl Proof {
     pub(super) fn select_view_borrows(&mut self,values:&[(Condition,Self)]){
         let width=values.iter().map(|(_,proof)|proof.views.len()).max().unwrap_or(0);
         self.views=(0..width).map(|component|{let mut value=view::Borrow::default();for(when,proof)in values{if let Some(borrow)=proof.views.get(component).filter(|borrow|!borrow.empty()){value.union(&borrow.restricted(&when.assume(&Clause::default(),true)));}}value}).collect();
-    }
-    pub(super) fn join_view_borrows(&mut self,a:&Self,b:&Self,choice:&Condition){
-        self.views=(0..a.views.len().max(b.views.len())).map(|component|{
-            let empty=view::Borrow::default();
-            let a=a.views.get(component).unwrap_or(&empty);let b=b.views.get(component).unwrap_or(&empty);
-            a.clone().selected(choice,b)
-        }).collect();
     }
     pub(super) fn retain_view_borrows(&mut self,ty:&Ty) {let selected=view_contracts::components(ty);for(component,borrow)in self.views.iter_mut().enumerate(){if !selected.contains(&component){*borrow=view::Borrow::default();}}}
     pub(super) fn view_borrow_ref(&self, component: usize) -> Option<&view::Borrow> {
@@ -866,9 +841,6 @@ impl Proof {
     fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
         unsafe { capture_condition(ValueProofSource::borrow(value), component) }.map(SharedCondition)
     }
-    fn range_set(&self, component: usize) -> Cow<'_, ScalarRanges> {
-        self.ranges.get(component).map_or_else(|| Cow::Owned(ScalarRanges::default()), Cow::Borrowed)
-    }
     fn capture_record(value: &Value, kind: CaptureKind, indices: &[usize], width: usize, target: u32) -> Self {
         let mut output = MaybeUninit::uninit();
         let input = ValueProofCapture {
@@ -1138,24 +1110,6 @@ fn environment_facts(environment: &BTreeMap<String, Binding>) -> Facts {
     }
     facts
 }
-impl Fact {
-    fn equal(a: ValueIdentity, b: ValueIdentity) -> Self {
-        Self::Equal(a.min(b), a.max(b))
-    }
-    fn identity(self) -> Option<ValueIdentity> {
-        match self {
-            Self::Index(id, _)
-            | Self::Outside(id,_)
-            | Self::Zero(id)
-            | Self::Minimum(id, ..)
-            | Self::Maximum(id, ..)
-            | Self::NonZero(id)
-            | Self::Boolean(id, _) => Some(id),
-            Self::Equal(_, _) | Self::NotEqual(_, _) | Self::Below(..) | Self::Predicate(..) => None,
-        }
-    }
-}
-fn equality_roots(facts: &Facts) -> EqualityRoots { let mut r = OutputBindings::new(); unsafe { b_build_equality_roots(facts, &mut r); } r }
 impl Proof {
     fn extend_equalities(&mut self, roots: &EqualityRoots) {
         roots.extend_proof_origins(&mut self.origins);
@@ -1310,12 +1264,6 @@ impl RelationPath {
             Self::Cases(value) => value.projected_case(true, bindings),
         }
     }
-
-    pub(super) fn normalize(&mut self, normal: &mut Normalizer) {
-        let normalized = normal.condition(&self.condition());
-        *self = Self::Cases(normalized);
-    }
-
 }
 
 
@@ -1513,21 +1461,6 @@ impl Clause {
     pub(super) fn selection(index: ownership::ApplicationIndex, element: usize) -> Self {
         selection_proof::selector_clause(&index, element)
     }
-    pub(super) fn select_read_path(left: &Self, right: &Self, left_proven: bool) -> Option<Self> {
-        use std::{ffi::c_void, ptr::NonNull};
-        unsafe extern "C" {
-            #[link_name = "bootstrap.relation_order::select_read_path"]
-            fn select(
-                left: *const c_void, right: *const c_void, left_proven: u32,
-                required: unsafe extern "C" fn(&Clause, u32) -> u32,
-            ) -> *mut c_void;
-        }
-        unsafe extern "C" fn required(clause: &Clause, shared: u32) -> u32 {
-            u32::from(condition_graph::possible(clause, &Facts::new(), shared != 0))
-        }
-        let selected = unsafe { select(left.raw(), right.raw(), u32::from(left_proven), required) };
-        NonNull::new(selected).map(|path| unsafe { Self::from_raw(path) })
-    }
 
     fn observed(parent:&Self,facts:Facts)->Self {
         let known=Condition{cases:[Self::impossible(),Self::facts(facts)]}.shared();
@@ -1542,9 +1475,6 @@ impl Clause {
         roots:impl IntoIterator<Item=&'a Self>, test:&impl Fn(&ValueIdentity)->bool,
     )->bool {
         condition_graph::any_scalar_identity(roots, test)
-    }
-    fn any_fact<'a>(roots: impl IntoIterator<Item = &'a Self>, test: &impl Fn(&Fact) -> bool) -> bool {
-        condition_graph::any_fact(roots, test)
     }
 
     // 按子节点在先的顺序只访问每个共享节点一次，不展开路径的笛卡尔积。
@@ -1607,17 +1537,6 @@ impl Clause {
 pub(super) unsafe extern "C" fn condition_query(value: &Clause) -> u32 {
     u32::from(value.possible_in(&Facts::new()))
 }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.numeric_bounds::contradictory_with_roots"]
-    fn numeric_contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> u32;
-}
-
-fn contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> bool {
-    unsafe { numeric_contradictory_with_roots(facts, roots) != 0 }
-}
-
-
 
 impl Proof{
     pub(super) fn index_expression(&self) -> Option<IntegerExpression> {
@@ -1682,8 +1601,9 @@ impl Condition {
     pub(super) fn return_selector(&self, id: ValueIdentity, source: &Clause) -> Option<Selector> {
         let path = Clause::both(&self.cases[1], source);
         let required = path.required_in(&Facts::new())?;
-        let mut query = IntegerQuery::new(&required.facts, &required.roots);
-        integer_relations::selector(&mut query, Operand::Value(id), &id, false)
+        let mut out = MaybeUninit::<Selector>::uninit();
+        (unsafe { b_relation_selector(&required.facts, &required.roots, &Operand::Value(id), &id, false, out.as_mut_ptr()) } != 0)
+            .then(|| unsafe { out.assume_init() })
     }
 
     // Closing a projected prefix keeps its public upper bound. Repeated
@@ -1691,8 +1611,9 @@ impl Condition {
     pub(super) fn return_prefix(&self, index: Selector, source: &Clause) -> Option<Selector> {
         let path = Clause::both(&self.cases[1], source);
         let required = path.required_in(&Facts::new())?;
-        let mut query = IntegerQuery::new(&required.facts, &required.roots);
-        integer_relations::selector_prefix(&mut query, &index)
+        let mut out = MaybeUninit::<Selector>::uninit();
+        (unsafe { b_relation_selector_prefix(&required.facts, &required.roots, &index, out.as_mut_ptr()) } != 0)
+            .then(|| unsafe { out.assume_init() })
     }
 
     pub(super) fn with_index_computations(self, computations: impl IntoIterator<Item=(ValueIdentity,IntegerExpression)>) -> Self {
@@ -1742,8 +1663,6 @@ impl Condition {
         // Project actual input relations before forming their complement.
         Self::guard(self.projected_case(true, bindings))
     }
-    pub(super) fn covers(&self,other:&Self)->bool{!self.cases[0].overlaps(&other.cases[1])}
-    pub(super) fn overlaps(&self,other:&Self)->bool{Clause::both(&self.cases[1],&other.cases[1]).possible()}
     pub(super) fn active(&self)->bool{self.cases[1].possible()}
     pub(super) fn with_aliases(&self,aliases:&Clause)->Self{
         let common=aliases.required();
@@ -1752,9 +1671,7 @@ impl Condition {
             None=>Clause::impossible(),
         })}
     }
-    pub(super) fn impossible(&self)->bool{self.cases.iter().all(|case|!case.possible())}
     pub(super) fn unconstrained(&self)->bool{self.cases.iter().all(|case|matches!(case.view(),ClauseNode::Facts(facts)if facts.is_empty()))}
-    pub(super) fn exclusive(&self)->bool{!Clause::both(&self.cases[0],&self.cases[1]).possible()}
     pub(super) fn at_call(&self,bindings:&impl CallBindings)->Self{
         let mut cases=Clause::at_calls(&self.cases.each_ref(), bindings, || false, Clause::required).into_iter();
         Self{cases:[cases.next().unwrap(),cases.next().unwrap()]}
@@ -1831,23 +1748,6 @@ impl Condition {
         let rn = u32::from(b.ty.is_numeric() || b.ty.is_c_function());
         unsafe { compare_scalar_proof(op as u32, scalar_comparison_compatible(a, b),
             ValueProofSource::borrow(a), ln, ValueProofSource::borrow(b), rn) }
-    }
-}
-struct IntegerQuery<'a> {
-    facts: &'a Facts,
-    roots: &'a EqualityRoots,
-    limits: Facts,
-    memo: integer_relations::RelationMemo,
-}
-impl<'a> IntegerQuery<'a> {
-    fn new(facts: &'a Facts, roots: &'a EqualityRoots) -> Self {
-        let mut limits = Facts::new();
-        unsafe { integer_relations::fold_bounds(facts, roots, &mut limits) };
-        Self { facts, roots, limits, memo: Default::default() }
-    }
-    fn root(&self, id: ValueIdentity) -> ValueIdentity { self.roots.get(&id).copied().unwrap_or(id) }
-    fn bounds(&self, id: ValueIdentity, scalar: Scalar) -> (i128, i128) {
-        integer_relations::bounds(self, id, scalar)
     }
 }
 
@@ -1962,10 +1862,13 @@ impl Builder<'_> {
     fn integer_below(&self, left: ValueIdentity, right: ValueIdentity, scalar: Scalar) -> bool {
         let environment = environment_facts(&self.env);
         let Some(RequiredFacts { facts, roots }) = self.path.required_in(&environment) else { return false; };
-        let query = IntegerQuery::new(&facts, &roots);
-        let plan = integer_relations::source_plan(&query, left, right, scalar);
-        if plan.proves_below() { return true; }
-        let Some(source) = plan.source() else { return false; };
+        let mut source = MaybeUninit::<ValueIdentity>::uninit();
+        match unsafe { b_relation_source_plan(&facts, &roots, &scalar, &left, &right, source.as_mut_ptr()) } {
+            2 => return true,
+            1 => {}
+            _ => return false,
+        }
+        let source = unsafe { source.assume_init() };
         let env_sources: Vec<ValueProofSource> = self.env.values().filter_map(|binding| match binding {
             Binding::Value(value) => Some(ValueProofSource::borrow(value)),
             Binding::OwnedValue(owner) => Some(ValueProofSource::borrow(&owner.value)),
@@ -1976,7 +1879,8 @@ impl Builder<'_> {
         if !unsafe { b_proof_integer_below_ranges(&roots, &source, scalar as u32, env_sources.as_ptr(), env_sources.len(), ranges.slot()) } {
             return false;
         }
-        integer_relations::below_in(&query, left, right, scalar, ranges.as_slice(), &plan)
+        let intervals = RangeInput::records(ranges.as_slice(), crate::compiled_facts::ranges::read_record);
+        unsafe { b_relation_source_below(&facts, &roots, &scalar, &left, &right, intervals) != 0 }
     }
     pub(super) fn observe_bounds(&mut self, value: &Value) {
         let mut f=Facts::new();unsafe{b_proof_project_facts(&mut f,ValueProofSource::borrow(value),0,value.regs.len(),ptr::null(),1,0);}self.path=Clause::observed(&self.path,f);
@@ -2100,9 +2004,10 @@ impl Builder<'_> {
         let input = Clause::facts(Proof::capture(value).facts(&value.ty));
         let path = Clause::both(&self.path, &input);
         let required = path.required_in(&Facts::new())?;
-        let mut query = IntegerQuery::new(&required.facts, &required.roots);
         let id = value.identity();
-        let index = integer_relations::selector(&mut query, Operand::of(value, 0), &id, true)?;
+        let mut out = MaybeUninit::<Selector>::uninit();
+        let index = (unsafe { b_relation_selector(&required.facts, &required.roots, &Operand::of(value, 0), &id, true, out.as_mut_ptr()) } != 0)
+            .then(|| unsafe { out.assume_init() })?;
         Some(IntegerExpression::selection(index))
     }
 
@@ -2293,8 +2198,9 @@ impl Builder<'_> {
         let Some(RequiredFacts { facts, roots }) = condition.cases[1].required_in(&Facts::new()) else {
             return Some(0);
         };
-        let query = IntegerQuery::new(&facts, &roots);
-        integer::tile_nonzero_count(&facts, query, ValueIdentity::Register(self.global_index), width, maximum)
+        let mut out = 0u32;
+        (unsafe { b_tile_nonzero_bound(&facts, &roots, &ValueIdentity::Register(self.global_index), width, maximum, &mut out) } != 0)
+            .then_some(out)
     }
     pub(super) fn common_tile_proof(&self, tile: usize, words: &[u32]) -> Option<Proof> {
         match &self.tiles[tile].source {

@@ -2994,7 +2994,7 @@ enum TaskCompletionSource {
 }
 
 use crate::compiled_facts::{IndexDomain, ValueIdentity};
-use bounds::domain_store::Domains;
+use bounds::Domains;
 type Value = crate::codec::contracts::results::Value<bounds::Proof>;
 #[derive(Clone)]
 enum Binding {

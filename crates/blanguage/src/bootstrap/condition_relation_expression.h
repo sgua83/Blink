@@ -8,15 +8,10 @@ struct RelationExpression {u32 present;u32 operation;address scalar;InternalOper
 struct RelationBoundStore { address limits; address roots; };
 struct RelationOperandInput { address facts; RelationBoundStore bounds; address memo; };
 
-extern "C" RelationRange relation_value_bounds(RelationBoundStore store,address id,address scalar) on cpu;
-
-enum RelationSelectorKind:u32 { Absent=0; Constant=1; Affine=2; Prefix=3; };
-struct RelationSelector { RelationSelectorKind kind; u32 constant; IdentityKey source; IntegerWide scale; IntegerWide offset; };
-extern "C" RelationSelector relation_selector(RelationOperandInput input,InternalOperand operand,address identity,bool normalize) on cpu;
-extern "C" RelationSelector relation_selector_prefix(RelationOperandInput input,address selector) on cpu;
-enum RelationEquality:u32 { Unknown=0; Unequal=1; Equal=2; };
-extern "C" RelationEquality relation_selector_equality(RelationOperandInput input,address left,address right) on cpu;
-extern "C" TileNonzeroBound tile_nonzero_bound(address facts,RelationBoundStore store,address index,u32 width,u32 maximum) on cpu;
+extern "C" u32 relation_selector(address facts,address roots,address operand,address identity,bool normalize,address out_selector) on cpu;
+extern "C" u32 relation_selector_prefix(address facts,address roots,address selector,address out_selector) on cpu;
+extern "C" u32 relation_selector_equality(address facts,address roots,address left,address right) on cpu;
+extern "C" u32 tile_nonzero_bound(address facts,address roots,address index,u32 width,u32 maximum,address out_value) on cpu;
 
 bool relation_wide_equal(IntegerWide a,IntegerWide b) on cpu;
 IntegerWide relation_zero() on cpu;

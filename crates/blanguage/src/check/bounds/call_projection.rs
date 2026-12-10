@@ -22,7 +22,7 @@ struct CallInputBinding {
 }
 
 #[repr(C)]
-struct CallLookupState {
+pub(super) struct CallLookupState {
     context: Slot,
     lookup: unsafe extern "C" fn(Slot, Borrowed) -> CallInputBinding,
 }
@@ -36,12 +36,12 @@ struct CallProjected {
 unsafe extern "C" fn lookup_call_input<P: CallBindings>(context: Slot, id: Borrowed) -> CallInputBinding {
     match unsafe { &*context.cast::<P>() }.input(unsafe { *id.cast::<ValueIdentity>() }) {
         Some(CallInput::Proof(proof)) => CallInputBinding { proof: ptr::from_ref(proof).cast(), kind: CallInputKind::Proof },
-        Some(CallInput::Original(_)) => CallInputBinding { proof: ptr::null(), kind: CallInputKind::Original },
+        Some(CallInput::Original) => CallInputBinding { proof: ptr::null(), kind: CallInputKind::Original },
         None => CallInputBinding { proof: ptr::null(), kind: CallInputKind::Missing },
     }
 }
 
-fn lookup_state<P: CallBindings>(bindings: &P) -> CallLookupState {
+pub(super) fn lookup_state<P: CallBindings>(bindings: &P) -> CallLookupState {
     CallLookupState { context: ptr::from_ref(bindings).cast_mut().cast(), lookup: lookup_call_input::<P> }
 }
 

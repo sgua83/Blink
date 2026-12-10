@@ -65,10 +65,6 @@ RelationRange relation_bounds(RelationBoundStore store,address id,address scalar
  return relation_root_bounds(store.limits,relation_root(store,id),scalar,info);
 }
 
-extern "C" RelationRange relation_value_bounds(RelationBoundStore store,address id,address scalar) on cpu {
- return relation_bounds(store,id,scalar,relation_scalar_info(scalar));
-}
-
 RelationRange relation_operand_range(RelationBoundStore store,InternalOperand operand,address scalar,InternalScalar info) on cpu {
  if(operand.is_constant==0){return relation_bounds(store,operand.identity,scalar,info);}
  let value=relation_number(info,operand.bits);
@@ -305,56 +301,98 @@ RelationAffine relation_selection(RelationOperandInput input,address selector,ad
     return apply_relation_selection(selector,relation_operand(input,relation_selection_operand(selector),scalar));
 }
 
-RelationSelector absent_relation_selector() on cpu {
- return RelationSelector(RelationSelectorKind::Absent,0,relation_no_source(),relation_zero(),relation_zero());
+void clear_selector_slot(address out_selector) on cpu {
+ unsafe_position<array<u64,10>>(out_selector)=array<u64,10>(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64);
 }
 
-extern "C" RelationSelector relation_selector(RelationOperandInput input,InternalOperand operand,address identity,bool normalize) on cpu {
+extern "C" u32 relation_selector(address facts,address roots,address operand,address identity,bool normalize,address out_selector) on cpu {
+ OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
+ address limits_ref=unsafe_address(address_bits(address_of(limits)));
+ numeric_bounds(facts,roots,limits_ref);
+ OrderedTree memo=OrderedTree(address(),0u64,0u64,0u64);
+ address memo_ref=unsafe_address(address_bits(address_of(memo)));
+ let input=RelationOperandInput(facts,RelationBoundStore(limits_ref,roots),memo_ref);
  u8 scalar=u8(u32(BuiltinScalar::U32));
- let value=relation_operand(input,operand,address_of(scalar));
+ let value=relation_operand(input,borrow_relation_operand(operand),address_of(scalar));
+ u32 found=0;
  if(value.sourced==0){
-  if(value.offset.high!=0u64||value.offset.low>4294967295u64){return absent_relation_selector();}
-  return RelationSelector(RelationSelectorKind::Constant,u32(value.offset.low),value.source,value.scale,value.offset);
+  if(value.offset.high==0u64&&value.offset.low<=4294967295u64){
+   clear_selector_slot(out_selector);
+   unsafe_position<u32>(out_selector)=0;
+   unsafe_position<OperandKey>(unsafe_address(address_bits(out_selector)+8u64))=constant_operand_key(scalar,value.offset.low);
+   found=1;
+  }
+ }else if(!same_relation_source(value.source,make_key_identity(capture_key_identity(identity)))||
+    (normalize&&(!relation_wide_equal(value.scale,relation_one())||relation_wide_nonzero(value.offset)))){
+  clear_selector_slot(out_selector);
+  unsafe_position<u32>(out_selector)=1;
+  unsafe_position<IdentityKey>(unsafe_address(address_bits(out_selector)+8u64))=value.source;
+  unsafe_position<IntegerWide>(unsafe_address(address_bits(out_selector)+48u64))=value.scale;
+  unsafe_position<IntegerWide>(unsafe_address(address_bits(out_selector)+64u64))=value.offset;
+  found=1;
  }
- if(same_relation_source(value.source,make_key_identity(capture_key_identity(identity)))&&
-    (!normalize||(relation_wide_equal(value.scale,relation_one())&&!relation_wide_nonzero(value.offset)))){
-  return absent_relation_selector();
- }
- return RelationSelector(RelationSelectorKind::Affine,0,value.source,value.scale,value.offset);
+ fact_tree_clear(memo_ref);
+ fact_tree_clear(limits_ref);
+ return found;
 }
 
-extern "C" RelationSelector relation_selector_prefix(RelationOperandInput input,address selector) on cpu {
+extern "C" u32 relation_selector_prefix(address facts,address roots,address selector,address out_selector) on cpu {
+ OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
+ address limits_ref=unsafe_address(address_bits(address_of(limits)));
+ numeric_bounds(facts,roots,limits_ref);
+ OrderedTree memo=OrderedTree(address(),0u64,0u64,0u64);
+ address memo_ref=unsafe_address(address_bits(address_of(memo)));
+ let input=RelationOperandInput(facts,RelationBoundStore(limits_ref,roots),memo_ref);
  u8 scalar=u8(u32(BuiltinScalar::U32));
  let value=relation_selection(input,selector,address_of(scalar));
  let limit=unsafe_position<u32>(selector)==2 ? relation_zero() : relation_minus_one();
- if(value.present==0||value.sourced==0||!relation_wide_equal(value.scale,relation_one())||range_less(limit,value.offset)){
-  return absent_relation_selector();
+ u32 found=0;
+ if(value.present!=0&&value.sourced!=0&&relation_wide_equal(value.scale,relation_one())&&!range_less(limit,value.offset)){
+  clear_selector_slot(out_selector);
+  unsafe_position<u32>(out_selector)=2;
+  unsafe_position<OperandKey>(unsafe_address(address_bits(out_selector)+8u64))=value_operand_key(unsafe_address(address_bits(address_of(value.source))));
+  found=1;
  }
- return RelationSelector(RelationSelectorKind::Prefix,0,value.source,value.scale,value.offset);
+ fact_tree_clear(memo_ref);
+ fact_tree_clear(limits_ref);
+ return found;
 }
 
-extern "C" RelationEquality relation_selector_equality(RelationOperandInput input,address left,address right) on cpu {
+extern "C" u32 relation_selector_equality(address facts,address roots,address left,address right) on cpu {
+ OrderedTree limits=OrderedTree(address(),0u64,0u64,0u64);
+ address limits_ref=unsafe_address(address_bits(address_of(limits)));
+ numeric_bounds(facts,roots,limits_ref);
+ OrderedTree memo=OrderedTree(address(),0u64,0u64,0u64);
+ address memo_ref=unsafe_address(address_bits(address_of(memo)));
+ let input=RelationOperandInput(facts,RelationBoundStore(limits_ref,roots),memo_ref);
  u8 scalar=u8(u32(BuiltinScalar::U32));
  let scalar_ref=address_of(scalar);
  let a=relation_selection(input,left,scalar_ref);
  let b=relation_selection(input,right,scalar_ref);
- if(a.present==0||b.present==0){return RelationEquality::Unknown;}
- let a_prefix=unsafe_position<u32>(left)==2;
- let b_prefix=unsafe_position<u32>(right)==2;
- if(a_prefix&&b_prefix){return RelationEquality::Unknown;}
- let same_source=a.sourced==b.sourced&&(a.sourced==0||same_relation_source(a.source,b.source));
- if(same_source&&relation_wide_equal(a.scale,b.scale)){
-  if(a_prefix){return range_less(b.offset,a.offset) ? RelationEquality::Unknown : RelationEquality::Unequal;}
-  if(b_prefix){return range_less(a.offset,b.offset) ? RelationEquality::Unknown : RelationEquality::Unequal;}
-  return relation_wide_equal(a.offset,b.offset) ? RelationEquality::Equal : RelationEquality::Unequal;
+ u32 result=0;
+ if(a.present!=0&&b.present!=0){
+  let a_prefix=unsafe_position<u32>(left)==2;
+  let b_prefix=unsafe_position<u32>(right)==2;
+  if(!(a_prefix&&b_prefix)){
+   let same_source=a.sourced==b.sourced&&(a.sourced==0||same_relation_source(a.source,b.source));
+   if(same_source&&relation_wide_equal(a.scale,b.scale)){
+    if(a_prefix){result=range_less(b.offset,a.offset) ? 0 : 1;}
+    else if(b_prefix){result=range_less(a.offset,b.offset) ? 0 : 1;}
+    else{result=relation_wide_equal(a.offset,b.offset) ? 2 : 1;}
+   }else{
+    let a_bounds=relation_interval(input.bounds,a,scalar_ref);
+    let b_bounds=relation_interval(input.bounds,b,scalar_ref);
+    if(a_bounds.present!=0&&b_bounds.present!=0){
+     if(a_prefix){result=range_less(b_bounds.lower,a_bounds.upper) ? 0 : 1;}
+     else if(b_prefix){result=range_less(a_bounds.lower,b_bounds.upper) ? 0 : 1;}
+     else{result=range_less(a_bounds.upper,b_bounds.lower)||range_less(b_bounds.upper,a_bounds.lower) ? 1 : 0;}
+    }
+   }
+  }
  }
- let a_bounds=relation_interval(input.bounds,a,scalar_ref);
- let b_bounds=relation_interval(input.bounds,b,scalar_ref);
- if(a_bounds.present==0||b_bounds.present==0){return RelationEquality::Unknown;}
- if(a_prefix){return range_less(b_bounds.lower,a_bounds.upper) ? RelationEquality::Unknown : RelationEquality::Unequal;}
- if(b_prefix){return range_less(a_bounds.lower,b_bounds.upper) ? RelationEquality::Unknown : RelationEquality::Unequal;}
- return range_less(a_bounds.upper,b_bounds.lower)||range_less(b_bounds.upper,a_bounds.lower)
-    ? RelationEquality::Unequal : RelationEquality::Unknown;
+ fact_tree_clear(memo_ref);
+ fact_tree_clear(limits_ref);
+ return result;
 }
 
 RelationAffine evaluate_relation_expression(RelationOperandInput input,RelationExpression expression,address scalar) on cpu {
@@ -397,7 +435,7 @@ TileRemainder tile_remainder_fact(address fact) on cpu {
     return TileRemainder(1, view.first, expr.left.identity, expr.right.bits);
 }
 
-extern "C" TileNonzeroBound tile_nonzero_bound(address facts, RelationBoundStore store,
+TileNonzeroBound compute_tile_nonzero_bound(address facts, RelationBoundStore store,
     address index, u32 width, u32 maximum) on cpu {
     u64 limit = u64(min(width, maximum)) - 1u64;
     TileNonzeroBound bound = TileNonzeroBound(0, maximum);
@@ -440,4 +478,15 @@ extern "C" TileNonzeroBound tile_nonzero_bound(address facts, RelationBoundStore
         }
         bound = TileNonzeroBound(1, min(bound.value, population));
     }
+}
+
+extern "C" u32 tile_nonzero_bound(address facts, address roots,
+    address index, u32 width, u32 maximum, address out_value) on cpu {
+    OrderedTree limits = OrderedTree(address(), 0u64, 0u64, 0u64);
+    address limits_ref = unsafe_address(address_bits(address_of(limits)));
+    numeric_bounds(facts, roots, limits_ref);
+    TileNonzeroBound bound = compute_tile_nonzero_bound(facts, RelationBoundStore(limits_ref, roots), index, width, maximum);
+    fact_tree_clear(limits_ref);
+    unsafe_position<u32>(out_value) = bound.value;
+    return bound.present;
 }

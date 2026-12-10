@@ -781,7 +781,7 @@ unsafe extern "C" {
     fn proof_element_hull(proof: &bounds::Proof, component: usize, scalar: &Scalar) -> crate::ir::scalar_ranges::BitRange;
     #[link_name = "bootstrap.prefix_facts::project_element_domains"]
     pub(super) fn project_element_domains(proof: *mut bounds::Proof, component: usize,
-        original: *const bounds::domain_store::Domains,
+        original: *const bounds::Domains,
         host: ElementProjectionHost);
     #[link_name = "bootstrap.prefix_facts::project_element_facts"]
     pub(super) fn project_element_facts(proof: *mut bounds::Proof, original: &bounds::Proof,
