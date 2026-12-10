@@ -2,43 +2,49 @@ module bootstrap.contract_apply;
 import blink.windows.native_rows;
 import bootstrap.condition_index;
 
-struct ApplyMemoEntry { u64 left_either; usize right; usize answer_plus_one; };
+const usize NO_APPLY_PAIR = 0xffffffffffffffffu64;
 
-address apply_memo_slot(ContractOperationMemo memo,u64 left_either,usize right) on cpu {
-    usize mask=memo.capacity-1u64;
-    u64 h=(left_either*0x9e3779b97f4a7c15u64)^(right*0xbf58476d1ce4e5b9u64);
-    usize index=(h^(h>>30u64))&mask;
-    u64 base=address_bits(memo.entries);
-    while(true){
-        address slot=unsafe_address(base+index*size_of<ApplyMemoEntry>());
-        let entry=unsafe_position<ApplyMemoEntry>(slot);
-        if(entry.answer_plus_one==0u64||(entry.left_either==left_either&&entry.right==right)){
-            return slot;
-        }
-        index=(index+1u64)&mask;
-    }
-}
+struct ApplyMemoEntry { u64 key; u32 answer_plus_one; u32 pad; };
 
 usize apply_capacity(usize capacity,usize stride) on cpu requires nonzero(stride) {
     if(capacity>9223372036854775807u64/stride/2u64){abort_memory();}
-    return capacity==0u64?8u64:capacity*2u64;
+    return capacity==0u64?16u64:capacity*2u64;
+}
+
+address apply_memo_slot(ContractOperationMemo memo,u64 key) on cpu {
+    usize mask=memo.capacity-1u64;
+    u64 h=(key^(key>>32u64))*0x9e3779b97f4a7c15u64;
+    usize index=(h^(h>>32u64))&mask;
+    u64 base=address_bits(memo.entries);
+    while(true){
+        address slot=unsafe_address(base+(index<<4u64));
+        let entry=unsafe_position<ApplyMemoEntry>(slot);
+        if(entry.answer_plus_one==0||entry.key==key){return slot;}
+        index=(index+1u64)&mask;
+    }
 }
 
 void grow_apply_memo(inout ContractOperationMemo memo) on cpu {
     let capacity=apply_capacity(memo.capacity,size_of<ApplyMemoEntry>());
     let entries=alloc_zeroed(capacity*size_of<ApplyMemoEntry>());
-    let grown=ContractOperationMemo(entries,memo.count,capacity);
+    usize mask=capacity-1u64;
+    u64 new_base=address_bits(entries);
     u64 old_base=address_bits(memo.entries);
     usize index=0u64;
     while(index<memo.capacity){
-        let item=unsafe_position<ApplyMemoEntry>(unsafe_address(old_base+index*size_of<ApplyMemoEntry>()));
-        if(item.answer_plus_one!=0u64){
-            unsafe_position<ApplyMemoEntry>(apply_memo_slot(grown,item.left_either,item.right))=item;
+        let item=unsafe_position<ApplyMemoEntry>(unsafe_address(old_base+(index<<4u64)));
+        if(item.answer_plus_one!=0){
+            u64 h=(item.key^(item.key>>32u64))*0x9e3779b97f4a7c15u64;
+            usize at=(h^(h>>32u64))&mask;
+            while(unsafe_position<ApplyMemoEntry>(unsafe_address(new_base+(at<<4u64))).answer_plus_one!=0){
+                at=(at+1u64)&mask;
+            }
+            unsafe_position<ApplyMemoEntry>(unsafe_address(new_base+(at<<4u64)))=item;
         }
         index+=1u64;
     }
     if(memo.entries!=address()){free_bytes(memo.entries);}
-    memo=grown;
+    memo=ContractOperationMemo(entries,memo.count,capacity);
 }
 
 struct ApplyBuffer { address data; usize count; usize capacity; };
@@ -65,6 +71,7 @@ struct ApplyFrame {
     address variable;
     usize pairs_start;
     usize pairs_count;
+    usize target_pair;
     u32 either;
     u32 ready;
 };
@@ -87,16 +94,25 @@ usize apply_answer(ContractOperationMemo memo,usize left,usize right,u32 either)
         if(left==1u64){return right+1u64;}
     }
     if(memo.capacity==0u64){return 0u64;}
-    let slot=apply_memo_slot(memo,(left<<1u64)|u64(either),right);
-    return unsafe_position<ApplyMemoEntry>(slot).answer_plus_one;
+    u64 key=(left<<33u64)|(right<<1u64)|u64(either);
+    usize mask=memo.capacity-1u64;
+    u64 h=(key^(key>>32u64))*0x9e3779b97f4a7c15u64;
+    usize index=(h^(h>>32u64))&mask;
+    u64 base=address_bits(memo.entries);
+    while(true){
+        let entry=unsafe_position<ApplyMemoEntry>(unsafe_address(base+(index<<4u64)));
+        if(entry.answer_plus_one==0||entry.key==key){return u64(entry.answer_plus_one);}
+        index=(index+1u64)&mask;
+    }
 }
 
 void remember_apply_answer(inout ContractOperationMemo memo,usize left,usize right,u32 either,usize result) on cpu {
+    if(left>=2147483648u64||right>=2147483648u64||result>=2147483647u64){abort_memory();}
     if(memo.count==memo.capacity/2u64){grow_apply_memo(memo);}
-    u64 key=(left<<1u64)|u64(either);
-    let slot=apply_memo_slot(memo,key,right);
-    if(unsafe_position<ApplyMemoEntry>(slot).answer_plus_one==0u64){memo.count+=1u64;}
-    unsafe_position<ApplyMemoEntry>(slot)=ApplyMemoEntry(key,right,result+1u64);
+    u64 key=(left<<33u64)|(right<<1u64)|u64(either);
+    let slot=apply_memo_slot(memo,key);
+    if(unsafe_position<ApplyMemoEntry>(slot).answer_plus_one==0){memo.count+=1u64;}
+    unsafe_position<ApplyMemoEntry>(slot)=ApplyMemoEntry(key,u32(result+1u64),0);
 }
 
 bool earlier_end(ContractDecisionCell a,ContractDecisionCell b) on cpu {
@@ -145,8 +161,7 @@ address split_apply_operands(
 }
 
 usize emit_apply_cells(
-    address decisions,ContractOperationMemo memo,address variable,u32 either,
-    ApplyBuffer pairs,usize pstart,usize pcount,inout ApplyBuffer cells
+    address decisions,address variable,ApplyBuffer pairs,usize pstart,usize pcount,inout ApplyBuffer cells
 ) on cpu {
     cells.count=0u64;
     u64 pbase=address_bits(pairs.data);
@@ -154,9 +169,7 @@ usize emit_apply_cells(
     usize index=0u64;
     while(index<pcount){
         let pair=unsafe_position<ApplyPair>(unsafe_address(pbase+(pstart+index)*size_of<ApplyPair>()));
-        usize child=pair.answer_plus_one!=0u64
-            ? pair.answer_plus_one-1u64
-            : apply_answer(memo,pair.left,pair.right,either)-1u64;
+        usize child=pair.answer_plus_one-1u64;
         if(cells.count!=0u64&&child==last_child){
             address last=unsafe_address(address_bits(cells.data)+(cells.count-1u64)*size_of<ContractDecisionCell>());
             unsafe_position<ContractDecisionCell>(last)=ContractDecisionCell(pair.low,pair.high,child);
@@ -195,10 +208,11 @@ void push_missing_pairs(
     usize index=pcount;
     while(index!=0u64){
         index-=1u64;
-        let pair=unsafe_position<ApplyPair>(unsafe_address(pbase+(pstart+index)*size_of<ApplyPair>()));
+        usize pair_idx=pstart+index;
+        let pair=unsafe_position<ApplyPair>(unsafe_address(pbase+pair_idx*size_of<ApplyPair>()));
         if(pair.answer_plus_one==0u64){
             unsafe_position<ApplyFrame>(append_apply_record(pending,size_of<ApplyFrame>()))=
-                ApplyFrame(pair.left,pair.right,address(),0u64,0u64,either,0);
+                ApplyFrame(pair.left,pair.right,address(),0u64,0u64,pair_idx,either,0);
         }
     }
 }
@@ -214,38 +228,48 @@ usize evaluate_apply(
     ApplyBuffer cells=ApplyBuffer(address(),0u64,0u64);
 
     unsafe_position<ApplyFrame>(append_apply_record(pending,size_of<ApplyFrame>()))=
-        ApplyFrame(root_left,root_right,address(),0u64,0u64,either,0);
+        ApplyFrame(root_left,root_right,address(),0u64,0u64,NO_APPLY_PAIR,either,0);
     usize root_result=0u64;
     while(pending.count!=0u64){
         pending.count-=1u64;
         ApplyFrame work=unsafe_position<ApplyFrame>(
             unsafe_address(address_bits(pending.data)+pending.count*size_of<ApplyFrame>()));
-        let existing=apply_answer(memo,work.left,work.right,work.either);
-        if(existing!=0u64){
-            if(work.ready!=0){pairs.count=work.pairs_start;}
-            if(pending.count==0u64){root_result=existing-1u64;}
-            continue;
-        }
-
         if(work.ready==0){
+            let existing=apply_answer(memo,work.left,work.right,work.either);
+            if(existing!=0u64){
+                if(work.target_pair!=NO_APPLY_PAIR){
+                    unsafe_position<ApplyPair>(unsafe_address(address_bits(pairs.data)+work.target_pair*size_of<ApplyPair>())).answer_plus_one=existing;
+                }else{
+                    root_result=existing-1u64;
+                }
+                continue;
+            }
             usize pstart=pairs.count;
             let variable=split_apply_operands(decisions,work.left,work.right,pairs);
             usize pcount=pairs.count-pstart;
             if(!probe_apply_pairs(memo,work.either,pairs,pstart,pcount)){
-                let value=emit_apply_cells(decisions,memo,variable,work.either,pairs,pstart,pcount,cells);
+                let value=emit_apply_cells(decisions,variable,pairs,pstart,pcount,cells);
                 pairs.count=pstart;
                 remember_apply_answer(memo,work.left,work.right,work.either,value);
-                if(pending.count==0u64){root_result=value;}
+                if(work.target_pair!=NO_APPLY_PAIR){
+                    unsafe_position<ApplyPair>(unsafe_address(address_bits(pairs.data)+work.target_pair*size_of<ApplyPair>())).answer_plus_one=value+1u64;
+                }else{
+                    root_result=value;
+                }
                 continue;
             }
             unsafe_position<ApplyFrame>(append_apply_record(pending,size_of<ApplyFrame>()))=
-                ApplyFrame(work.left,work.right,variable,pstart,pcount,work.either,1);
+                ApplyFrame(work.left,work.right,variable,pstart,pcount,work.target_pair,work.either,1);
             push_missing_pairs(pending,pairs,pstart,pcount,work.either);
         }else{
-            let value=emit_apply_cells(decisions,memo,work.variable,work.either,pairs,work.pairs_start,work.pairs_count,cells);
+            let value=emit_apply_cells(decisions,work.variable,pairs,work.pairs_start,work.pairs_count,cells);
             pairs.count=work.pairs_start;
             remember_apply_answer(memo,work.left,work.right,work.either,value);
-            if(pending.count==0u64){root_result=value;}
+            if(work.target_pair!=NO_APPLY_PAIR){
+                unsafe_position<ApplyPair>(unsafe_address(address_bits(pairs.data)+work.target_pair*size_of<ApplyPair>())).answer_plus_one=value+1u64;
+            }else{
+                root_result=value;
+            }
         }
     }
     free_apply_buffer(cells);

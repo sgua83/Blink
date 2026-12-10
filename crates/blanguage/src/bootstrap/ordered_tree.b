@@ -330,24 +330,27 @@ OrderedPlace ordered_tree_seek_next(address owner,u64 stride,address key,
     u64 lower = position;
     i32 side = i32(0);
     if (lower != 0u64) {
+        u64 base = address_bits(tree.records);
+        u64 hdr = size_of<OrderedNode>();
         u64 child = lower;
-        u64 above = unsafe_position<OrderedNode>(ordered_tree_row(tree.records,stride,child)).parent;
+        u64 above = unsafe_position<OrderedNode>(unsafe_address(base + (child - 1u64) * stride)).parent;
         while (above != 0u64) {
-            address cell = ordered_tree_row(tree.records,stride,above);
-            if (unsafe_position<OrderedNode>(cell).left == child) {
-                address entry = offset(cell,size_of<OrderedNode>());
+            u64 cell_addr = base + (above - 1u64) * stride;
+            OrderedNode node = unsafe_position<OrderedNode>(unsafe_address(cell_addr));
+            if (node.left == child) {
+                address entry = unsafe_address(cell_addr + hdr);
                 i32 order = compare(key,entry);
                 if (order < 0) { break; }
                 if (order == 0) {
                     position = above;
-                    return OrderedPlace(entry,unsafe_position<OrderedNode>(cell).parent,i32(0));
+                    return OrderedPlace(entry,node.parent,i32(0));
                 }
                 lower = above;
             }
             child = above;
-            above = unsafe_position<OrderedNode>(cell).parent;
+            above = node.parent;
         }
-        start = unsafe_position<OrderedNode>(ordered_tree_row(tree.records,stride,lower)).right;
+        start = unsafe_position<OrderedNode>(unsafe_address(base + (lower - 1u64) * stride)).right;
         side = i32(1);
     }
     OrderedPlace place = find_ordered_place(tree.records,stride,key,start,lower,side,compare);
@@ -447,12 +450,23 @@ extern "C" address ordered_tree_step(address owner,u64 stride,address cursor,u32
 
 LinkedTree ordered_tree_link_sorted(address records,u64 stride,u64 first,u64 count,u64 parent) on cpu {
     if (count == 0u64) { return LinkedTree(0u64,0u64); }
+    u64 base = address_bits(records);
+    if (count == 1u64) {
+        unsafe_position<OrderedNode>(unsafe_address(base + (first - 1u64) * stride)) = OrderedNode(0u64,0u64,parent,1u64);
+        return LinkedTree(first,1u64);
+    }
+    if (count == 2u64) {
+        u64 second = first + 1u64;
+        unsafe_position<OrderedNode>(unsafe_address(base + (first - 1u64) * stride)) = OrderedNode(0u64,0u64,second,1u64);
+        unsafe_position<OrderedNode>(unsafe_address(base + (second - 1u64) * stride)) = OrderedNode(first,0u64,parent,2u64);
+        return LinkedTree(second,2u64);
+    }
     let left_count = count / 2u64;
     let index = first + left_count;
     let left = ordered_tree_link_sorted(records,stride,first,left_count,index);
     let right = ordered_tree_link_sorted(records,stride,index + 1u64,count - left_count - 1u64,index);
     let height = 1u64 + max(left.height,right.height);
-    unsafe_position<OrderedNode>(unsafe_address(address_bits(records) + (index - 1u64) * stride)) = OrderedNode(left.root,right.root,parent,height);
+    unsafe_position<OrderedNode>(unsafe_address(base + (index - 1u64) * stride)) = OrderedNode(left.root,right.root,parent,height);
     return LinkedTree(index,height);
 }
 
@@ -466,6 +480,12 @@ extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,
     }
     let left_count=first_tree.count;
     let right_count=second_tree.count;
+    if(left_count==1u64 && right_count==1u64){
+        u64 hdr=size_of<OrderedNode>();
+        return compare(
+            unsafe_address(address_bits(first_tree.records)+(first_tree.root-1u64)*stride+hdr),
+            unsafe_address(address_bits(second_tree.records)+(second_tree.root-1u64)*stride+hdr));
+    }
     u64 remaining=min(left_count,right_count);
     if(remaining!=0u64){
         u64 first_base=address_bits(first_tree.records);
@@ -558,30 +578,41 @@ void hash_table_grow(address owner,bool hashed) on cpu {
     if(table.capacity>limit/2u64){abort_memory();}
     u64 capacity=table.capacity==0u64 ? 16u64 : table.capacity*2u64;
     address entries=alloc_zeroed(capacity*size_of<HashSlot>());
-    HashTable grown=HashTable(entries,table.count,capacity);
+    u64 new_base=address_bits(entries);
+    u64 old_base=address_bits(table.entries);
     u64 mask=capacity-1u64;
     u64 i=0u64;
     while(i<table.capacity){
-        HashSlot item=unsafe_position<HashSlot>(hash_slot_at(table.entries,i));
+        HashSlot item=unsafe_position<HashSlot>(unsafe_address(old_base+(i<<4u64)));
         if(item.value!=0u64){
+            u64 at=0u64;
             if(hashed){
-                u64 at=item.key&mask;
-                while(unsafe_position<HashSlot>(hash_slot_at(entries,at)).value!=0u64){at=(at+1u64)&mask;}
-                unsafe_position<HashSlot>(hash_slot_at(entries,at))=item;
+                at=item.key&mask;
             }else{
-                unsafe_position<HashSlot>(hash_table_probe(grown,item.key))=item;
+                u64 h=(item.key^(item.key>>16u64))*0x9e3779b97f4a7c15u64;
+                at=(h^(h>>32u64))&mask;
             }
+            while(unsafe_position<HashSlot>(unsafe_address(new_base+(at<<4u64))).value!=0u64){at=(at+1u64)&mask;}
+            unsafe_position<HashSlot>(unsafe_address(new_base+(at<<4u64)))=item;
         }
         i+=1u64;
     }
     if(table.entries!=address()){free_bytes(table.entries);}
-    unsafe_position<HashTable>(owner)=grown;
+    unsafe_position<HashTable>(owner)=HashTable(entries,table.count,capacity);
 }
 
 u64 hash_table_find(address owner,u64 key) on cpu {
     HashTable table=unsafe_position<HashTable>(owner);
     if(table.capacity==0u64){return 0u64;}
-    return unsafe_position<HashSlot>(hash_table_probe(table,key)).value;
+    u64 h=(key^(key>>16u64))*0x9e3779b97f4a7c15u64;
+    u64 mask=table.capacity-1u64;
+    u64 base=address_bits(table.entries);
+    u64 at=(h^(h>>32u64))&mask;
+    while(true){
+        HashSlot value=unsafe_position<HashSlot>(unsafe_address(base+(at<<4u64)));
+        if(value.value==0u64||value.key==key){return value.value;}
+        at=(at+1u64)&mask;
+    }
 }
 
 u64 hash_table_bind(address owner,u64 key,u64 value) on cpu {
@@ -590,11 +621,20 @@ u64 hash_table_bind(address owner,u64 key,u64 value) on cpu {
         hash_table_grow(owner,false);
         table=unsafe_position<HashTable>(owner);
     }
-    address slot=hash_table_probe(table,key);
-    u64 previous=unsafe_position<HashSlot>(slot).value;
-    if(previous==0u64){unsafe_position<HashTable>(owner).count=table.count+1u64;}
-    unsafe_position<HashSlot>(slot)=HashSlot(key,value);
-    return previous;
+    u64 h=(key^(key>>16u64))*0x9e3779b97f4a7c15u64;
+    u64 mask=table.capacity-1u64;
+    u64 base=address_bits(table.entries);
+    u64 at=(h^(h>>32u64))&mask;
+    while(true){
+        address slot=unsafe_address(base+(at<<4u64));
+        HashSlot existing=unsafe_position<HashSlot>(slot);
+        if(existing.value==0u64||existing.key==key){
+            if(existing.value==0u64){unsafe_position<HashTable>(owner).count=table.count+1u64;}
+            unsafe_position<HashSlot>(slot)=HashSlot(key,value);
+            return existing.value;
+        }
+        at=(at+1u64)&mask;
+    }
 }
 
 void hash_table_drop(address owner) on cpu {

@@ -16,13 +16,26 @@ OutputBindingPosition output_binding_position(OrderedTree tree,address identity)
     u64 parent=0u64;
     i32 order=i32(0);
     u64 index=tree.root;
+    u64 base=address_bits(tree.records);
+    u64 stride=size_of<OutputBindingCell>();
+    u64 hdr=size_of<OrderedNode>();
+    u32 id_tag=unsafe_position<u32>(identity);
+    u64 id_w1=id_tag==0 ? unsafe_position<u64>(unsafe_address(address_bits(identity)+8u64)) : 0u64;
     while(index!=0u64){
-        address cell=output_binding_cell(tree,index);
-        address key=unsafe_address(address_bits(address_of(unsafe_position<OutputBindingCell>(cell).source)));
-        order=order_identity(identity,key);
-        if(order==i32(0)){return OutputBindingPosition(cell,parent,order);}
+        u64 cell_addr=base+(index-1u64)*stride;
+        address key=unsafe_address(cell_addr+hdr);
+        u32 kt=unsafe_position<u32>(key);
+        if(id_tag!=kt){
+            order=id_tag<kt ? -i32(1) : i32(1);
+        }else if(id_tag==0){
+            u64 kw1=unsafe_position<u64>(unsafe_address(cell_addr+hdr+8u64));
+            order=id_w1==kw1 ? i32(0) : (id_w1<kw1 ? -i32(1) : i32(1));
+        }else{
+            order=order_identity(identity,key);
+        }
+        if(order==i32(0)){return OutputBindingPosition(unsafe_address(cell_addr),parent,order);}
         parent=index;
-        OrderedNode links=unsafe_position<OutputBindingCell>(cell).links;
+        OrderedNode links=unsafe_position<OrderedNode>(unsafe_address(cell_addr));
         index=order<i32(0) ? links.left : links.right;
     }
     return OutputBindingPosition(address(),parent,order);

@@ -140,7 +140,7 @@ FactCursor row_cursor<const DOMAIN:u32 in {0,1,2}>(address owner) on cpu {
 }
 
 extern "C" FactCursor fact_tree_cursor(address owner) on cpu {
-    return row_cursor<0>(owner);
+    return ordered_tree_cursor(owner,size_of<FactCell>());
 }
 
 u64 bound<const VIEW:u32,const DOMAIN:u32 in {0,1,2}>(address records, u64 root, FactBound limit, bool reverse) on cpu {
@@ -242,7 +242,7 @@ address next_key<const DOMAIN:u32 in {0,1,2}>(address owner, address cursor, u32
 }
 
 extern "C" address fact_tree_next(address owner,address cursor,u32 reverse) on cpu {
-    return next_key<0>(owner,cursor,reverse);
+    return ordered_tree_step(owner,size_of<FactCell>(),cursor,reverse);
 }
 
 u32 store_alias_fact(address owner,address key,bool seed) on cpu {
@@ -487,36 +487,82 @@ bool conflict_fact_contains(address owner,address view,u32 aliases) on cpu {
     return locate<1,2>(tree.records,tree.root,view).exact!=0u64;
 }
 
+u64 step_forward<const DOMAIN:u32 in {0,1,2}>(u64 base,u64 at) on cpu {
+    u64 stride = tree_stride<DOMAIN>();
+    OrderedNode cur = unsafe_position<OrderedNode>(unsafe_address(base + (at - 1u64) * stride));
+    u64 next_at = cur.right;
+    if (next_at != 0u64) {
+        while (true) {
+            u64 l = unsafe_position<OrderedNode>(unsafe_address(base + (next_at - 1u64) * stride)).left;
+            if (l == 0u64) { return next_at; }
+            next_at = l;
+        }
+    }
+    u64 child = at;
+    u64 parent = cur.parent;
+    while (parent != 0u64) {
+        OrderedNode row = unsafe_position<OrderedNode>(unsafe_address(base + (parent - 1u64) * stride));
+        if (row.left == child) { return parent; }
+        child = parent;
+        parent = row.parent;
+    }
+    return 0u64;
+}
+
 // Modes are union (0), intersection (1) and left difference (2).
 address merge_keys<const DOMAIN:u32 in {0,1}>(address left,address right,address left_cursor,address right_cursor,u32 operation) on cpu {
     OrderedTree a = unsafe_position<OrderedTree>(left);
     OrderedTree b = unsafe_position<OrderedTree>(right);
+    u64 a_base = address_bits(a.records);
+    u64 b_base = address_bits(b.records);
+    u64 stride = tree_stride<DOMAIN>();
+    u64 hdr = size_of<OrderedNode>();
+    FactCursor x = unsafe_position<FactCursor>(left_cursor);
+    FactCursor y = unsafe_position<FactCursor>(right_cursor);
     while (true) {
-        FactCursor x = unsafe_position<FactCursor>(left_cursor);
-        FactCursor y = unsafe_position<FactCursor>(right_cursor);
-        address first = head<DOMAIN>(a.records,x);
-        address second = head<DOMAIN>(b.records,y);
-        if (first == address()) {
-            if (operation != 0 || second == address()) { return address(); }
-            unsafe_position<FactCursor>(right_cursor) = advance<DOMAIN>(b.records,y,false);
+        if (x.front == 0u64) {
+            if (operation != 0 || y.front == 0u64) {
+                unsafe_position<FactCursor>(left_cursor) = x;
+                unsafe_position<FactCursor>(right_cursor) = y;
+                return address();
+            }
+            address second = unsafe_address(b_base + (y.front - 1u64) * stride + hdr);
+            y = y.front == y.back ? FactCursor(0u64,0u64) : FactCursor(step_forward<DOMAIN>(b_base,y.front),y.back);
+            unsafe_position<FactCursor>(left_cursor) = x;
+            unsafe_position<FactCursor>(right_cursor) = y;
             return second;
         }
-        if (second == address()) {
-            if (operation == 1) { return address(); }
-            unsafe_position<FactCursor>(left_cursor) = advance<DOMAIN>(a.records,x,false);
+        if (y.front == 0u64) {
+            if (operation == 1) {
+                unsafe_position<FactCursor>(left_cursor) = x;
+                unsafe_position<FactCursor>(right_cursor) = y;
+                return address();
+            }
+            address first = unsafe_address(a_base + (x.front - 1u64) * stride + hdr);
+            x = x.front == x.back ? FactCursor(0u64,0u64) : FactCursor(step_forward<DOMAIN>(a_base,x.front),x.back);
+            unsafe_position<FactCursor>(left_cursor) = x;
+            unsafe_position<FactCursor>(right_cursor) = y;
             return first;
         }
+        address first = unsafe_address(a_base + (x.front - 1u64) * stride + hdr);
+        address second = unsafe_address(b_base + (y.front - 1u64) * stride + hdr);
         i32 order = order_tree_key<0,DOMAIN>(first,second);
-        if (order <= 0) { unsafe_position<FactCursor>(left_cursor) = advance<DOMAIN>(a.records,x,false); }
-        if (order >= 0) { unsafe_position<FactCursor>(right_cursor) = advance<DOMAIN>(b.records,y,false); }
+        if (order <= 0) {
+            x = x.front == x.back ? FactCursor(0u64,0u64) : FactCursor(step_forward<DOMAIN>(a_base,x.front),x.back);
+        }
+        if (order >= 0) {
+            y = y.front == y.back ? FactCursor(0u64,0u64) : FactCursor(step_forward<DOMAIN>(b_base,y.front),y.back);
+        }
         if (order == 0 ? operation != 2 : order < 0 ? operation != 1 : operation == 0) {
+            unsafe_position<FactCursor>(left_cursor) = x;
+            unsafe_position<FactCursor>(right_cursor) = y;
             return order <= 0 ? first : second;
         }
     }
 }
 
 extern "C" address fact_tree_merge(address left,address right,address cursors,u32 operation) on cpu {
-    return merge_keys<0>(left,right,cursors,offset(cursors,size_of<FactCursor>()),operation);
+    return merge_keys<0>(left,right,cursors,unsafe_address(address_bits(cursors) + size_of<FactCursor>()),operation);
 }
 
 void fact_tree_append_sorted(address output,address key) on cpu {
@@ -538,27 +584,34 @@ void fact_tree_append_reserved(address output,address key) on cpu {
         ordered_tree_grow(output,tree,size_of<FactCell>(),next);
         tree = unsafe_position<OrderedTree>(output);
     }
-    copy_bytes(payload<0>(tree.records,next),key,size_of<FactKey>());
+    copy_bytes(unsafe_address(address_bits(tree.records) + tree.count * size_of<FactCell>() + size_of<OrderedNode>()),key,size_of<FactKey>());
     unsafe_position<OrderedTree>(output).count = next;
 }
 
 void collect_drain_cursor(OrderedTree src,FactCursor cur,address output) on cpu {
+    u64 base = address_bits(src.records);
+    u64 stride = size_of<FactCell>();
+    u64 hdr = size_of<OrderedNode>();
     FactCursor x = cur;
     while (x.front != 0u64) {
-        fact_tree_append_reserved(output,payload<0>(src.records,x.front));
-        x = advance<0>(src.records,x,false);
+        fact_tree_append_reserved(output,unsafe_address(base + (x.front - 1u64) * stride + hdr));
+        x = x.front == x.back ? FactCursor(0u64,0u64) : FactCursor(step_forward<0>(base,x.front),x.back);
     }
 }
 
 void collect_merge_linear(OrderedTree a,OrderedTree b,FactCursor left_cur,FactCursor right_cur,u32 operation,address output) on cpu {
+    u64 a_base = address_bits(a.records);
+    u64 b_base = address_bits(b.records);
+    u64 stride = size_of<FactCell>();
+    u64 hdr = size_of<OrderedNode>();
     FactCursor x = left_cur;
     FactCursor y = right_cur;
     while (x.front != 0u64 && y.front != 0u64) {
-        address first = payload<0>(a.records,x.front);
-        address second = payload<0>(b.records,y.front);
+        address first = unsafe_address(a_base + (x.front - 1u64) * stride + hdr);
+        address second = unsafe_address(b_base + (y.front - 1u64) * stride + hdr);
         i32 order = order_fact<0>(first,second);
-        if (order <= 0) { x = advance<0>(a.records,x,false); }
-        if (order >= 0) { y = advance<0>(b.records,y,false); }
+        if (order <= 0) { x = x.front == x.back ? FactCursor(0u64,0u64) : FactCursor(step_forward<0>(a_base,x.front),x.back); }
+        if (order >= 0) { y = y.front == y.back ? FactCursor(0u64,0u64) : FactCursor(step_forward<0>(b_base,y.front),y.back); }
         if (order == 0 ? operation != 2 : order < 0 ? operation != 1 : operation == 0) {
             fact_tree_append_reserved(output,order <= 0 ? first : second);
         }
@@ -613,24 +666,29 @@ extern "C" u64 fact_tree_union_count(address left,address right) on cpu {
         b = swap;
     }
     if (a.count == 0u64 || left == right) { return b.count; }
+    u64 a_base = address_bits(a.records);
+    u64 b_base = address_bits(b.records);
+    u64 stride = size_of<FactCell>();
+    u64 hdr = size_of<OrderedNode>();
     u64 count = a.count+b.count;
-    u64 first = extreme<0>(a.records,a.root,false);
     // A sparse input can count matches without walking the untouched keys.
-    if (a.count <= b.count / max(1u64,unsafe_position<OrderedNode>(node<0>(b.records,b.root)).height)) {
-        while (first != 0u64) {
-            if (locate<0,0>(b.records,b.root,payload<0>(a.records,first)).exact != 0u64) {
+    if (a.count <= b.count / max(1u64,unsafe_position<OrderedNode>(unsafe_address(b_base + (b.root - 1u64) * stride)).height)) {
+        u64 i = 0u64;
+        while (i < a.count) {
+            if (locate<0,0>(b.records,b.root,unsafe_address(a_base + i * stride + hdr)).exact != 0u64) {
                 count-=1u64;
             }
-            first=neighbor<0>(a.records,first,false);
+            i += 1u64;
         }
         return count;
     }
+    u64 first = extreme<0>(a.records,a.root,false);
     u64 second = extreme<0>(b.records,b.root,false);
     while (first != 0u64 && second != 0u64) {
-        i32 order=order_fact<0>(payload<0>(a.records,first),payload<0>(b.records,second));
+        i32 order=order_fact<0>(unsafe_address(a_base + (first - 1u64) * stride + hdr),unsafe_address(b_base + (second - 1u64) * stride + hdr));
         if (order == 0) { count-=1u64; }
-        if (order <= 0) { first=neighbor<0>(a.records,first,false); }
-        if (order >= 0) { second=neighbor<0>(b.records,second,false); }
+        if (order <= 0) { first=step_forward<0>(a_base,first); }
+        if (order >= 0) { second=step_forward<0>(b_base,second); }
     }
     return count;
 }
@@ -674,27 +732,32 @@ extern "C" void fact_tree_extend_ordered(address output,address source,u64 count
         let capacity = max(count,tree.count + src.count);
         if (capacity > 9223372036854775807u64 / size_of<FactCell>()) { abort_memory(); }
         let merged = alloc_bytes(capacity * size_of<FactCell>());
+        u64 t_base = address_bits(tree.records);
+        u64 s_base = address_bits(src.records);
+        u64 m_base = address_bits(merged);
+        u64 stride = size_of<FactCell>();
+        u64 hdr = size_of<OrderedNode>();
         u64 x = extreme<0>(tree.records,tree.root,false);
         u64 y = extreme<0>(src.records,src.root,false);
         u64 written = 0u64;
         while (x != 0u64 && y != 0u64) {
-            let a = payload<0>(tree.records,x);
-            let b = payload<0>(src.records,y);
+            let a = unsafe_address(t_base + (x - 1u64) * stride + hdr);
+            let b = unsafe_address(s_base + (y - 1u64) * stride + hdr);
             let order = order_fact<0>(a,b);
+            copy_bytes(unsafe_address(m_base + written * stride + hdr),order <= i32(0) ? a : b,size_of<FactKey>());
             written += 1u64;
-            copy_bytes(payload<0>(merged,written),order <= i32(0) ? a : b,size_of<FactKey>());
-            if (order <= i32(0)) { x = neighbor<0>(tree.records,x,false); }
-            if (order >= i32(0)) { y = neighbor<0>(src.records,y,false); }
+            if (order <= i32(0)) { x = step_forward<0>(t_base,x); }
+            if (order >= i32(0)) { y = step_forward<0>(s_base,y); }
         }
         while (x != 0u64) {
+            copy_bytes(unsafe_address(m_base + written * stride + hdr),unsafe_address(t_base + (x - 1u64) * stride + hdr),size_of<FactKey>());
             written += 1u64;
-            copy_bytes(payload<0>(merged,written),payload<0>(tree.records,x),size_of<FactKey>());
-            x = neighbor<0>(tree.records,x,false);
+            x = step_forward<0>(t_base,x);
         }
         while (y != 0u64) {
+            copy_bytes(unsafe_address(m_base + written * stride + hdr),unsafe_address(s_base + (y - 1u64) * stride + hdr),size_of<FactKey>());
             written += 1u64;
-            copy_bytes(payload<0>(merged,written),payload<0>(src.records,y),size_of<FactKey>());
-            y = neighbor<0>(src.records,y,false);
+            y = step_forward<0>(s_base,y);
         }
         let linked = ordered_tree_link_sorted(merged,size_of<FactCell>(),1u64,written,0u64);
         if (tree.records != address()) { free_bytes(tree.records); }

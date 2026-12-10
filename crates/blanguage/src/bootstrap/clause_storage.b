@@ -20,7 +20,8 @@ address payload_fields(address payload) on cpu {
 SourceNode clause_source(address clause) on cpu {
     address payload = unsafe_position<address>(clause);
     StoredClause node = unsafe_position<StoredClause>(payload);
-    address fields = payload_fields(payload);
+    u64 pb = address_bits(payload);
+    address fields = unsafe_address(pb + size_of<StoredClause>());
     if (node.kind == StoredClauseKind::Impossible) {
         return SourceNode(0,address(),address(),address(),0,0,address());
     }
@@ -28,12 +29,13 @@ SourceNode clause_source(address clause) on cpu {
         u32 empty = u32(unsafe_position<OrderedTree>(fields).count == 0u64);
         return SourceNode(1,fields,address(),address(),0,empty,address());
     }
-    address left = address_of(unsafe_position<ClausePair>(fields).first);
-    address right = address_of(unsafe_position<ClausePair>(fields).second);
+    u64 fb = pb + size_of<StoredClause>();
+    address left = unsafe_address(fb);
+    address right = unsafe_address(fb + size_of<address>());
     if (node.kind == StoredClauseKind::Branch) {
-        address cases = payload_fields(unsafe_position<address>(right));
-        return SourceNode(4,left,address_of(unsafe_position<ClausePair>(cases).second),
-                          address_of(unsafe_position<ClausePair>(cases).first),node.truth,0,right);
+        u64 cb = address_bits(unsafe_position<address>(right)) + size_of<StoredClause>();
+        return SourceNode(4,left,unsafe_address(cb + size_of<address>()),
+                          unsafe_address(cb),node.truth,0,right);
     }
     return SourceNode(u32(node.kind),left,right,address(),0,0,address());
 }
@@ -77,16 +79,19 @@ address identities_at(address payload) on cpu {
 }
 
 extern "C" void clause_retain(address payload) on cpu {
-    retain_count(strong_at(payload));
+    u64 previous = atomic_add(unsafe_position<atomic<u64>>(unsafe_address(address_bits(payload) - size_of<ClauseHeader>())),1u64,relaxed);
+    if (previous > 9223372036854775807u64) { abort_memory(); }
 }
 
 extern "C" void clause_retain_identity(address payload) on cpu {
-    retain_count(identities_at(payload));
+    u64 previous = atomic_add(unsafe_position<atomic<u64>>(unsafe_address(address_bits(payload) - size_of<u64>())),1u64,relaxed);
+    if (previous > 9223372036854775807u64) { abort_memory(); }
 }
 
 extern "C" void clause_release_identity(address payload) on cpu {
-    if (atomic_sub(unsafe_position<atomic<u64>>(identities_at(payload)),1u64,acq_rel) == 1u64) {
-        free_bytes(header_at(payload));
+    u64 hb = address_bits(payload) - size_of<ClauseHeader>();
+    if (atomic_sub(unsafe_position<atomic<u64>>(unsafe_address(hb + size_of<u64>())),1u64,acq_rel) == 1u64) {
+        free_bytes(unsafe_address(hb));
     }
 }
 
@@ -114,7 +119,7 @@ address pop_clause(inout PendingClauses pending) on cpu {
 }
 
 bool release_strong(address payload) on cpu {
-    return atomic_sub(unsafe_position<atomic<u64>>(strong_at(payload)),1u64,acq_rel) == 1u64;
+    return atomic_sub(unsafe_position<atomic<u64>>(unsafe_address(address_bits(payload) - size_of<ClauseHeader>())),1u64,acq_rel) == 1u64;
 }
 
 ClauseChildren consume_fields(address payload) on cpu {
@@ -141,10 +146,19 @@ ClauseChildren consume_fields(address payload) on cpu {
 }
 
 extern "C" void clause_release(address payload) on cpu {
+    if (payload == address()) { return; }
+    if (atomic_sub(unsafe_position<atomic<u64>>(unsafe_address(address_bits(payload) - size_of<ClauseHeader>())),1u64,acq_rel) != 1u64) {
+        return;
+    }
     PendingClauses pending = PendingClauses(address(),0u64,0u64);
-    address current = payload;
+    ClauseChildren first_children = consume_fields(payload);
+    clause_release_identity(payload);
+    push_clause(pending,first_children.second);
+    push_clause(pending,first_children.third);
+    address current = first_children.first;
+    if (current == address()) { current = pop_clause(pending); }
     while (current != address()) {
-        if (release_strong(current)) {
+        if (atomic_sub(unsafe_position<atomic<u64>>(unsafe_address(address_bits(current) - size_of<ClauseHeader>())),1u64,acq_rel) == 1u64) {
             ClauseChildren children = consume_fields(current);
             clause_release_identity(current);
             push_clause(pending,children.second);
@@ -889,18 +903,25 @@ extern "C" void clause_postorder_start(inout TraversalStack stack,address contex
 
 extern "C" address clause_postorder_next(inout TraversalStack stack,address context,
     cfn<u32,address,address> completed) on cpu requires nonzero(completed) {
+    u64 stride = size_of<PostorderFrame>();
     while(stack.length!=0u64){
         stack.length-=1u64;
-        PostorderFrame frame=unsafe_position<PostorderFrame>(stack_slot(stack.records,stack.length,size_of<PostorderFrame>()));
+        PostorderFrame frame=unsafe_position<PostorderFrame>(unsafe_address(address_bits(stack.records)+stack.length*stride));
         // Descendants finish before this frame and cannot visit their ancestor.
         if(frame.expanded!=0){return frame.source;}
         if(completed(context,frame.source)!=0){continue;}
         SourceNode source=clause_source(frame.source);
         if(source.kind<2){return frame.source;}
         address right=source.kind==4&&source.truth==0 ? source.no : source.right;
-        push_postorder_frame(stack,PostorderFrame(frame.source,1));
-        clause_postorder_push(stack,right);
-        clause_postorder_push(stack,source.left);
+        if(stack.length+3u64>stack.capacity){
+            while(stack.length+3u64>stack.capacity){grow_traversal_stack(stack,stride);}
+        }
+        u64 base=address_bits(stack.records);
+        u64 len=stack.length;
+        unsafe_position<PostorderFrame>(unsafe_address(base+len*stride))=PostorderFrame(frame.source,1);
+        unsafe_position<PostorderFrame>(unsafe_address(base+(len+1u64)*stride))=PostorderFrame(right,0);
+        unsafe_position<PostorderFrame>(unsafe_address(base+(len+2u64)*stride))=PostorderFrame(source.left,0);
+        stack.length=len+3u64;
     }
     return address();
 }

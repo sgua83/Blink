@@ -146,33 +146,107 @@ ReachWork reach_work(WalkLimits limits) on cpu {
     return ReachWork(nodes,frames,address(),0u64,0u64);
 }
 
-bool mark_reachable(inout ReachMarks marks,WalkVisit visit) on cpu {
-    address slot = relation_cell(marks.data,visit.node,1u64);
-    u8 flags = unsafe_position<u8>(slot);
-    u8 bit = visit.read == 0 ? u8(1) : u8(2);
-    if ((flags & bit) != u8(0)) { return false; }
-    unsafe_position<u8>(slot) = flags | bit;
-    marks.count += 1u64;
-    return true;
-}
-
-extern "C" u32 mark_reachable_frame(address work,WalkVisit visit) on cpu {
-    return u32(mark_reachable(unsafe_position<ReachWork>(work).frames,visit));
-}
-
-extern "C" void push_reachable(address context,WalkVisit visit) on cpu {
-    usize length = unsafe_position<ReachWork>(context).length;
-    usize capacity = unsafe_position<ReachWork>(context).capacity;
-    address pending = unsafe_position<ReachWork>(context).pending;
-    if (length == capacity) {
-        capacity = capacity == 0u64 ? 8u64 : capacity * 2u64;
-        pending = realloc(pending,capacity * size_of<WalkVisit>());
+void push_spill_visit(inout ReachWork work, WalkVisit visit) on cpu {
+    if (work.length == work.capacity) {
+        usize capacity = work.capacity == 0u64 ? 32u64 : work.capacity * 2u64;
+        address pending = realloc(work.pending, capacity * size_of<WalkVisit>());
         if (pending == address()) { abort(); }
-        unsafe_position<ReachWork>(context).pending = pending;
-        unsafe_position<ReachWork>(context).capacity = capacity;
+        work.pending = pending;
+        work.capacity = capacity;
     }
-    unsafe_position<WalkVisit>(relation_cell(pending,length,size_of<WalkVisit>())) = visit;
-    unsafe_position<ReachWork>(context).length = length + 1u64;
+    unsafe_position<WalkVisit>(unsafe_address(address_bits(work.pending) + work.length * size_of<WalkVisit>())) = visit;
+    work.length += 1u64;
+}
+
+void push_visit_fast(inout ReachWork work, address local_buf, inout usize local_len, WalkVisit visit) on cpu {
+    u8 bit = visit.read == 0 ? u8(1) : u8(2);
+    if ((unsafe_position<u8>(unsafe_address(address_bits(work.nodes.data) + visit.node)) & bit) != u8(0)) { return; }
+    if (work.length == 0u64 && local_len < 128u64) {
+        unsafe_position<WalkVisit>(unsafe_address(address_bits(local_buf) + local_len * size_of<WalkVisit>())) = visit;
+        local_len += 1u64;
+    } else {
+        push_spill_visit(work, visit);
+    }
+}
+
+u32 run_traverse_reachable(address graph,address context,inout ReachWork work,address local_buf,usize root,u32 feedback,
+    RelationSource source,cfn<u32,address,address,usize> accept) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
+    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(accept)
+{
+    unsafe_position<WalkVisit>(local_buf) = WalkVisit(root, 0);
+    usize local_len = 1u64;
+    u64 local_base = address_bits(local_buf);
+    u64 nodes_base = address_bits(work.nodes.data);
+    u64 frames_base = address_bits(work.frames.data);
+
+    while (true) {
+        WalkVisit visit = WalkVisit(0u64, 0);
+        if (work.length != 0u64) {
+            work.length -= 1u64;
+            visit = unsafe_position<WalkVisit>(unsafe_address(address_bits(work.pending) + work.length * size_of<WalkVisit>()));
+        } else if (local_len != 0u64) {
+            local_len -= 1u64;
+            visit = unsafe_position<WalkVisit>(unsafe_address(local_base + local_len * size_of<WalkVisit>()));
+        } else {
+            return 0;
+        }
+        if (visit.node == root && visit.read != 0) { return 1; }
+        address nslot = unsafe_address(nodes_base + visit.node);
+        u8 nflags = unsafe_position<u8>(nslot);
+        u8 nbit = visit.read == 0 ? u8(1) : u8(2);
+        if ((nflags & nbit) != u8(0)) { continue; }
+        unsafe_position<u8>(nslot) = nflags | nbit;
+        work.nodes.count += 1u64;
+        if (accept(graph, context, visit.node) != 0) { return 1; }
+
+        WalkSlice edges = source.edges(graph, visit.node);
+        u32 reads = 0;
+        usize index = 0u64;
+        while (index < edges.count) {
+            WalkEdge edge = source.edge(edges.data, index);
+            u32 read = visit.read | (feedback & edge.read);
+            reads |= edge.read;
+            push_visit_fast(work, local_buf, local_len, WalkVisit(edge.source, read));
+            usize capture = 0u64;
+            u64 cap_base = address_bits(edge.captures.data);
+            while (capture < edge.captures.count) {
+                let binding = unsafe_position<ReadCapture>(unsafe_address(cap_base + capture * size_of<ReadCapture>()));
+                if (binding.position != WALK_END) { push_visit_fast(work, local_buf, local_len, WalkVisit(binding.position, read)); }
+                if (binding.value != WALK_END) { push_visit_fast(work, local_buf, local_len, WalkVisit(binding.value, read)); }
+                capture += 1u64;
+            }
+            index += 1u64;
+        }
+
+        u32 frame_read = visit.read | (feedback & reads);
+        u8 fbit = frame_read == 0 ? u8(1) : u8(2);
+        usize eidx = 0u64;
+        while (eidx < edges.count) {
+            usize frame = source.edge(edges.data, eidx).frame;
+            eidx += 1u64;
+            while (frame != WALK_END) {
+                address fslot = unsafe_address(frames_base + frame);
+                u8 fflags = unsafe_position<u8>(fslot);
+                if ((fflags & fbit) != u8(0)) { break; }
+                unsafe_position<u8>(fslot) = fflags | fbit;
+                work.frames.count += 1u64;
+                WalkFrame current = source.frame(graph, frame);
+                frame = current.parent;
+                usize item = 0u64;
+                while (item < current.writes.count) {
+                    WalkWrite write = source.write(current.writes.data, item);
+                    item += 1u64;
+                    push_visit_fast(work, local_buf, local_len, WalkVisit(write.target, frame_read));
+                    usize field = 0u64;
+                    while (field < write.fields.count) {
+                        push_visit_fast(work, local_buf, local_len, WalkVisit(source.field(write.fields.data, field), frame_read));
+                        field += 1u64;
+                    }
+                }
+            }
+        }
+    }
 }
 
 u32 traverse_reachable(address graph,address context,inout ReachWork work,usize root,u32 feedback,
@@ -180,22 +254,12 @@ u32 traverse_reachable(address graph,address context,inout ReachWork work,usize 
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
     requires nonzero(source.write) requires nonzero(source.field) requires nonzero(accept)
 {
-    WalkEdges host = WalkEdges(source,c_function(mark_reachable_frame),c_function(push_reachable));
-    address state = address_of(work);
-    push_reachable(state,WalkVisit(root,0));
-    while (work.length != 0u64) {
-        work.length -= 1u64;
-        WalkVisit visit = unsafe_position<WalkVisit>(relation_cell(work.pending,work.length,size_of<WalkVisit>()));
-        if (visit.node == root && visit.read != 0) { return 1; }
-        if (!mark_reachable(work.nodes,visit)) { continue; }
-        if (accept(graph,context,visit.node) != 0) { return 1; }
-        walk_inputs(graph,state,visit,feedback,host);
-    }
-    return 0;
+    array<WalkVisit, 128> local_buf = array<WalkVisit, 128>(WalkVisit(0u64, 0));
+    return run_traverse_reachable(graph, context, work, address_of(local_buf[0]), root, feedback, source, accept);
 }
 
 void free_reach_work(ReachWork work) on cpu {
-    free(work.pending);
+    if (work.pending != address()) { free(work.pending); }
     free(work.frames.data);
     free(work.nodes.data);
 }
@@ -233,7 +297,7 @@ extern "C" u32 match_relation(address graph,address context,WalkLimits limits,us
         ReachWork work = ReachWork(ReachMarks(address_of(node_buf[0]),limits.nodes,0u64),
             ReachMarks(address_of(frame_buf[0]),limits.frames,0u64),address(),0u64,0u64);
         u32 found = traverse_reachable(graph,context,work,root,feedback,source,accept);
-        free(work.pending);
+        if (work.pending != address()) { free(work.pending); }
         return found;
     }
     ReachWork work = reach_work(limits);
@@ -256,7 +320,7 @@ RelationSelection select_reachable(address graph,WalkLimits limits,usize root,Re
         let frame_indices = with_frames != 0 ? plan_cells(limits.frames,size_of<usize>()) : address();
         let nodes = reachable_ids(work.nodes,node_indices);
         let frames = with_frames != 0 ? reachable_ids(work.frames,frame_indices) : WalkSlice(address(),0u64);
-        free(work.pending);
+        if (work.pending != address()) { free(work.pending); }
         return RelationSelection(nodes,frames,root,WalkSlice(node_indices,limits.nodes),frame_indices);
     }
     ReachWork work = reach_work(limits);
