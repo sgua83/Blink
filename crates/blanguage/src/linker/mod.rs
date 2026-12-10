@@ -3,9 +3,9 @@ use std::marker::PhantomData;
 pub use crate::object::host_archive;
 use crate::{
     native::{CoffRelocationStatus, ModuleCode, ModuleName, ModuleRelocation, ModuleSection, ModuleTarget},
-    object::{Archive, CoffEncoded, Kind, Library, NativeImports, Relocation, Symbol, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadMode, ReadSection, Section, SectionData, stack},
+    object::{CoffEncoded, Input, Library, NativeImports, Object, ObjectBytes, ReadMode, stack},
 };
-use std::{collections::BTreeMap, ffi::c_void, path::Path};
+use std::{collections::BTreeMap, ffi::c_void, path::Path, ptr::NonNull};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn link(input: &Path, output: &Path) -> Result<()> {
     link_inputs(&[input], output)
@@ -58,7 +58,7 @@ pub(crate) fn link_module<'a, 'object>(
             linked.push(input);
         }
         linked.sources.extend(borrowed.into_iter().map(Source::Borrowed));
-        let selected = select(linked, Roots::Symbols(&roots, types, programs), extent)
+        let selected = select(linked, Roots::Symbols(&roots, types, programs), false)
             .map_err(|error| error.to_string())?;
         if selected.len() == 0 {
             None
@@ -79,9 +79,9 @@ pub fn link_inputs(inputs: &[impl AsRef<Path>], output: &Path) -> Result<()> {
     link_objects(read_inputs(bytes, false)?, output)
 }
 
-fn read_inputs<Bytes: ReadSection>(
+fn read_inputs(
     bytes: impl IntoIterator<Item = Result<ObjectBytes>>, stack_output: bool,
-) -> Result<Inputs<'static, Bytes>> {
+) -> Result<Inputs<'static>> {
     let mut inputs = Inputs { sources: Vec::new(), libraries: Vec::new() };
     for source in bytes {
         inputs.read(source?, stack_output)?;
@@ -89,12 +89,12 @@ fn read_inputs<Bytes: ReadSection>(
     Ok(inputs)
 }
 
-struct Inputs<'a, Bytes> {
-    sources: Vec<Source<'a, Bytes>>,
+struct Inputs<'a> {
+    sources: Vec<Source<'a>>,
     libraries: Vec<crate::object::Library>,
 }
 
-impl<Payload: ReadSection> Inputs<'_, Payload> {
+impl Inputs<'_> {
     fn read(&mut self, source: ObjectBytes, stack_output: bool) -> Result<()> {
         source.decode_input(
             ReadMode::Link { stack: stack_output },
@@ -104,23 +104,26 @@ impl<Payload: ReadSection> Inputs<'_, Payload> {
     }
     fn push(&mut self, input: Input) {
         match input {
-            Input::Object(object) => self.sources.push(Source::Owned(Payload::from_generated(object))),
+            Input::Object(object) => self.sources.push(Source::Owned(object)),
             Input::Library(library) => self.libraries.push(library),
         }
     }
 }
 
 /// One original object owner; graph consumers borrow the same compiled value.
-enum Source<'a, Bytes> {
-    Owned(Object<Bytes>),
+enum Source<'a> {
+    Owned(Object),
     Borrowed(&'a Object),
 }
-impl<Bytes> Source<'_, Bytes> {
-    fn archive(&self) -> Option<&Archive> {
+impl Source<'_> {
+    fn object(&self) -> &Object {
         match self {
-            Self::Owned(object) => object.archive.as_ref(),
-            Self::Borrowed(object) => object.archive.as_ref(),
+            Self::Owned(object) => object,
+            Self::Borrowed(object) => object,
         }
+    }
+    fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
     }
 }
 #[derive(Clone, Copy)]
@@ -142,12 +145,12 @@ struct EntryPlan {
 }
 
 
-struct Selection<'a, Payload> {
+struct Selection<'a> {
     product: SelectionProduct,
-    sources: Vec<Source<'a, Payload>>,
+    sources: Vec<Source<'a>>,
 }
 
-impl<'a, Payload> Selection<'a, Payload> {
+impl<'a> Selection<'a> {
     fn len(&self) -> usize { self.product.view.object_count as usize }
 
     fn plan(&self) -> EntryPlan { self.product.result.plan }
@@ -157,17 +160,20 @@ impl<'a, Payload> Selection<'a, Payload> {
         unsafe { &*self.product.view.objects.add(index) }
     }
 
-    fn archive(&self, index: usize) -> Option<&Archive> {
-        let row = self.row(index);
-        (row.keep_archive != 0).then(|| self.sources[row.source as usize].archive().unwrap())
+    fn object(&self, index: usize) -> &Object {
+        self.sources[self.row(index).source as usize].object()
     }
 
-    fn archive_mut(&mut self, index: usize) -> Option<&mut Archive> {
+    fn keep_archive(&self, index: usize) -> bool {
+        self.row(index).keep_archive != 0
+    }
+
+    fn owned_archive_object_mut(&mut self, index: usize) -> Option<&mut Object> {
         let row = self.row(index);
         if row.keep_archive == 0 { return None; }
         let source = row.source as usize;
         match &mut self.sources[source] {
-            Source::Owned(object) => object.archive.as_mut(),
+            Source::Owned(object) => Some(object),
             Source::Borrowed(_) => unreachable!("B retains archives only for owned inputs"),
         }
     }
@@ -177,11 +183,8 @@ impl<'a, Payload> Selection<'a, Payload> {
         unsafe { row_slice(self.product.view.exports, row.export_start, row.export_count) }
     }
 
-    fn object_kind(&self, index: usize) -> &Kind {
-        match &self.sources[self.row(index).source as usize] {
-            Source::Owned(object) => &object.kind,
-            Source::Borrowed(object) => &object.kind,
-        }
+    fn library_bindings(&self, index: usize) -> (&str, &str, &str) {
+        self.object(index).library_bindings()
     }
 
     fn project(&self) -> Result<LinkProjection> {
@@ -204,7 +207,7 @@ enum Roots<'a> {
     Symbols(&'a RootBindings<'a>, u32, u32),
 }
 pub(crate) fn link_object(object: Object, path: &Path) -> Result<()> {
-    link_objects(Inputs { sources: vec![Source::Owned(LinkSectionBytes::from_generated(object))], libraries: Vec::new() }, path)
+    link_objects(Inputs { sources: vec![Source::Owned(object)], libraries: Vec::new() }, path)
 }
 pub fn stack_report_inputs(inputs: &[impl AsRef<Path>], budget: Option<u64>) -> Result<String> {
     let bytes = inputs.iter().map(|path| ObjectBytes::read(path.as_ref()));
@@ -224,7 +227,7 @@ pub fn write_stack_report(inputs: &[impl AsRef<Path>], output: &Path, budget: Op
         file: *mut c_void,
     }
     struct Report {
-        inputs: Inputs<'static, usize>,
+        inputs: Inputs<'static>,
         budget: Option<u64>,
         text: Result<String>,
     }
@@ -278,8 +281,8 @@ pub fn write_stack_report(inputs: &[impl AsRef<Path>], output: &Path, budget: Op
     report.text.map(|_| ())
 }
 
-fn stack_report(inputs: Inputs<'_, usize>, budget: Option<u64>) -> Result<String> {
-    let selected = entry(inputs, true, |&length| (std::ptr::null(), length))?;
+fn stack_report(inputs: Inputs<'_>, budget: Option<u64>) -> Result<String> {
+    let selected = entry(inputs, true, true)?;
     let plan = selected.plan();
     let reserve = match plan.product {
         EntryProduct::Pe | EntryProduct::HostApplication => Some(plan.stack_reserve),
@@ -289,8 +292,8 @@ fn stack_report(inputs: Inputs<'_, usize>, budget: Option<u64>) -> Result<String
     stack::report_selected(physical.source, text(&selected.row(0).name), budget, reserve, plan.uses_runtime != 0)
 }
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
-fn link_objects<'a>(inputs: Inputs<'a, LinkSectionBytes<'a>>, _: &Path) -> Result<()> {
-    entry(inputs, false, extent)?;
+fn link_objects(inputs: Inputs<'_>, _: &Path) -> Result<()> {
+    entry(inputs, false, false)?;
     Err("本机链接当前输出 Windows x64".into())
 }
 
@@ -455,7 +458,7 @@ mod windows_output {
     }
 
     struct Link<'a, 'code> {
-        selected: &'a Selection<'code, LinkSectionBytes<'code>>,
+        selected: &'a Selection<'code>,
         sdk: Option<InstalledSdk>,
         imports: NativeImports<'a>,
         bytes: Option<FileBytes>,
@@ -471,11 +474,17 @@ mod windows_output {
 
     unsafe extern "C" fn link_archive(context: *const c_void, index: usize) -> LinkArchive {
         let link = unsafe { &*context.cast::<Link<'_, '_>>() };
-        match link.selected.archive(index) {
-            Some(archive) => LinkArchive {
-                bytes: archive.bytes.as_ref().into(), libraries: archive.libraries.len(), exports: link.selected.exports(index).len(),
-            },
-            None => LinkArchive { bytes: HostFilePart::absent(), libraries: 0, exports: 0 },
+        if !link.selected.keep_archive(index) {
+            return LinkArchive { bytes: HostFilePart::absent(), libraries: 0, exports: 0 };
+        }
+        let hdr = link.selected.object(index).header();
+        if hdr.has_archive == 0 {
+            return LinkArchive { bytes: HostFilePart::absent(), libraries: 0, exports: 0 };
+        }
+        LinkArchive {
+            bytes: unsafe { hdr.archive_bytes.as_bytes() }.into(),
+            libraries: hdr.library_count as usize,
+            exports: link.selected.exports(index).len(),
         }
     }
 
@@ -484,13 +493,16 @@ mod windows_output {
         if exports {
             text(&link.selected.exports(index)[slot].name).as_bytes().into()
         } else {
-            link.selected.archive(index).unwrap().libraries[slot].as_bytes().into()
+            unsafe { link.selected.object(index).archive_libraries()[slot].as_bytes() }.into()
         }
     }
 
     unsafe extern "C" fn link_resource(context: *const c_void, index: usize) -> ResourceRow {
         let link = unsafe { &*context.cast::<Link<'_, '_>>() };
-        ResourceRow::borrow(link.selected.archive(index))
+        if !link.selected.keep_archive(index) {
+            return ResourceRow::EMPTY;
+        }
+        unsafe { object_store_resource_row(link.selected.object(index).handle()) }
     }
 
     impl Link<'_, '_> {
@@ -572,27 +584,23 @@ mod windows_output {
         Ok(names)
     }
 
-    pub(super) fn link_objects<'a>(inputs: Inputs<'a, LinkSectionBytes<'a>>, path: &Path) -> Result<()> {
-        let mut selected = entry(inputs, false, extent)?;
+    pub(super) fn link_objects(inputs: Inputs<'_>, path: &Path) -> Result<()> {
+        let mut selected = entry(inputs, false, false)?;
         let mut sdk = None;
         let mut runtime = None;
-        for object in 0..selected.len() {
-            if let Some(archive) = selected.archive_mut(object) {
-                if let Some(index) = archive.libraries.iter().position(|name| name == crate::object::RUNTIME_LINK_INPUT) {
-                    if runtime.is_none() {
-                        runtime = Some(runtime_libraries(sdk.insert(InstalledSdk::open()?))?);
-                    }
-                    archive.libraries.splice(index..=index, runtime.as_ref().unwrap().iter().cloned());
+        for index in 0..selected.len() {
+            if selected.keep_archive(index) && selected.object(index).has_runtime_library(crate::object::RUNTIME_LINK_INPUT) {
+                if runtime.is_none() {
+                    runtime = Some(runtime_libraries(sdk.insert(InstalledSdk::open()?))?);
                 }
+                selected.owned_archive_object_mut(index).unwrap()
+                    .expand_runtime_libs(crate::object::RUNTIME_LINK_INPUT, runtime.as_ref().unwrap());
             }
         }
         let output = absolute(path)?;
         let path = host_path(&output)?;
         let parent = host_path(output.parent().unwrap())?;
-        let (header, rust, prefix) = match selected.object_kind(0) {
-            Kind::Library { header, binding, prefix } => (header.as_str(), binding.as_str(), prefix.as_str()),
-            _ => ("", "", ""),
-        };
+        let (header, rust, prefix) = selected.library_bindings(0);
         let request = LinkRequest {
             path: UnitSpan::terminated(&path), parent: UnitSpan::terminated(&parent),
             plan: selected.plan(), objects: selected.len(),
@@ -775,11 +783,6 @@ fn link_pe_image(source: CombineSource, stack_reserve: u64) -> Result<crate::fil
     Ok(written.bytes)
 }
 
-fn extent(bytes: &LinkSectionBytes<'_>) -> (*const u8, usize) {
-    let bytes = bytes.as_ref();
-    (bytes.as_ptr(), bytes.len())
-}
-
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct ImportBytes {
@@ -801,17 +804,9 @@ impl ImportBytes {
     }
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct ResourceModule { prefix: ImportBytes, abi: ImportBytes, types: u64, programs: u64 }
-
-impl ResourceModule {
-    pub(super) fn borrow(row: &crate::object::ResourceBinding) -> Self {
-        Self {
-            prefix: ImportBytes::new(&row.prefix), abi: ImportBytes::borrow(&row.abi),
-            types: row.types.into(), programs: row.programs.into(),
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -824,17 +819,14 @@ pub(super) struct ResourceRuntime { pub(super) name: ImportBytes, pub(super) use
 struct ResourceRow { module: ResourceModule, present: u64 }
 
 impl ResourceRow {
-    fn borrow(archive: Option<&Archive>) -> Self {
-        match archive.and_then(|archive| archive.resources.as_ref()) {
-            Some(row) => Self { module: ResourceModule::borrow(row), present: 1 },
-            None => Self {
-                module: ResourceModule {
-                    prefix: ImportBytes::new(""), abi: ImportBytes::new(""), types: 0, programs: 0,
-                },
-                present: 0,
-            },
-        }
-    }
+    const EMPTY: Self = Self {
+        module: ResourceModule {
+            prefix: ImportBytes { bytes: std::ptr::null(), length: 0 },
+            abi: ImportBytes { bytes: std::ptr::null(), length: 0 },
+            types: 0, programs: 0,
+        },
+        present: 0,
+    };
 }
 
 #[repr(C)]
@@ -867,27 +859,20 @@ impl ResourceIssue {
 }
 
 #[repr(C)]
-struct GeneratedResourceSection { name: ImportBytes, bytes: *const u8, byte_length: u64, flags: u64 }
-#[repr(C)]
-struct GeneratedResourceDefinition { name: ImportBytes, section: u64, value: u32, function: u32 }
-#[repr(C)]
-struct GeneratedResourceRelocation { name: ImportBytes, library: ImportBytes, section: u64, offset: u64, kind: u64 }
-#[repr(C)]
-struct GeneratedResourceObject {
-    issue: ResourceIssue, storage: *mut c_void,
-    sections: *const GeneratedResourceSection, section_count: u64,
-    definitions: *const GeneratedResourceDefinition, definition_count: u64,
-    relocations: *const GeneratedResourceRelocation, relocation_count: u64,
-}
-impl Drop for GeneratedResourceObject {
-    fn drop(&mut self) { unsafe { release_generated_object(self.storage); } }
+struct ResourceObjectOut {
+    object: *mut c_void,
+    issue: ResourceIssue,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.native_resources::generate_object"]
-    fn generate_resource_object(modules: *const ResourceModule, count: u64, root: ResourceRoot) -> GeneratedResourceObject;
-    #[link_name = "bootstrap.native_resources::release_generated_object"]
-    fn release_generated_object(storage: *mut c_void);
+    #[link_name = "bootstrap.object_store::object_store_resource_row"]
+    fn object_store_resource_row(obj: *mut c_void) -> ResourceRow;
+    #[link_name = "bootstrap.object_link::object_store_describe_select"]
+    fn object_store_describe_select(obj: *mut c_void, source_index: u64, is_borrowed: u32, stack_output: u32) -> ObjectView;
+    #[link_name = "bootstrap.object_link::object_store_write_select_rows"]
+    fn object_store_write_select_rows(obj: *mut c_void, index: u64, row: &ObjectView, view: &View, discard_body: u32);
+    #[link_name = "bootstrap.object_link::object_store_from_resources"]
+    fn object_store_from_resources(modules: *const ResourceModule, count: u64, root: ResourceRoot) -> ResourceObjectOut;
 }
 
 fn resource_object(
@@ -899,49 +884,9 @@ fn resource_object(
         abi: ImportBytes::borrow(crate::resource::ABI), runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
         types, programs,
     };
-    let generated = unsafe { generate_resource_object(modules.as_ptr(), modules.len() as u64, root) };
-    generated.issue.result()?;
-    if generated.section_count == 0 { return Ok(None); }
-    let sec_rows = unsafe { std::slice::from_raw_parts(generated.sections, generated.section_count as usize) };
-    let mut sections: Vec<_> = sec_rows.iter().map(|row| Section::initialized(Section {
-        name: unsafe { row.name.text() }.to_owned(),
-        bytes: unsafe { std::slice::from_raw_parts(row.bytes, row.byte_length as usize) }.to_vec(),
-        flags: row.flags as u32, associated: Vec::new(),
-        #[cfg(feature = "compiler")]
-        layout: None,
-        relocations: Vec::new(),
-    })).collect();
-    let def_rows = if generated.definition_count == 0 { &[] } else {
-        unsafe { std::slice::from_raw_parts(generated.definitions, generated.definition_count as usize) }
-    };
-    let symbols = def_rows.iter().map(|row| Symbol {
-        definition: Definition {
-            name: unsafe { row.name.text() }.to_owned(), section: row.section as usize,
-            value: row.value, function: row.function != 0,
-        },
-        contract: Vec::new(),
-    }).collect();
-    let mut imports = BTreeMap::new();
-    let rel_rows = if generated.relocation_count == 0 { &[] } else {
-        unsafe { std::slice::from_raw_parts(generated.relocations, generated.relocation_count as usize) }
-    };
-    for row in rel_rows {
-        let name = unsafe { row.name.text() }.to_owned();
-        let target = if row.library.length == 0 {
-            imports.entry(name.clone()).or_default();
-            Target::Symbol(name)
-        } else {
-            Target::Import(crate::object::Import { dll: unsafe { row.library.text() }.to_owned(), name })
-        };
-        sections[row.section as usize].relocations.push(Relocation {
-            offset: row.offset as usize, kind: row.kind as u16, target,
-        });
-    }
-    Ok(Some(Object {
-        name: "@blink.resources@".into(),
-        kind: Kind::Module { interface: "".into(), requirements: Default::default(), stack_bytes: 0 },
-        sections, symbols, imports, archive: None, stack: Vec::new(),
-    }))
+    let out = unsafe { object_store_from_resources(modules.as_ptr(), modules.len() as u64, root) };
+    out.issue.result()?;
+    Ok(NonNull::new(out.object).map(|handle| unsafe { Object::from_handle(handle, None) }))
 }
 
 #[derive(Clone,Copy)]#[repr(C)]
@@ -962,7 +907,7 @@ struct ImportView {name:ImportBytes,contract:ImportBytes}
 #[derive(Clone,Copy)]#[repr(C)]
 struct ExportView {name:ImportBytes,keep:u64}
 #[derive(Clone,Copy)]#[repr(C)]
-struct FrameView {section:u64,present:u64,keep:u64,mapping:u64,start:u64,original:*const stack::Frame}
+struct FrameView {section:u64,present:u64,keep:u64,mapping:u64,start:u64,original:*const c_void}
 #[repr(C)]
 pub(crate) struct RootBindings<'a> {
     rows: *const c_void,
@@ -1102,16 +1047,16 @@ unsafe extern "C" {
 }
 fn borrowed(bytes:&[u8])->ImportBytes {ImportBytes{bytes:bytes.as_ptr(),length:bytes.len() as u64}}
 fn text(bytes: &ImportBytes) -> &str { unsafe { bytes.text() } }
-struct Context<'a, Payload> {
-    sources: Vec<Source<'a, Payload>>,
+struct Context<'a> {
+    sources: Vec<Source<'a>>,
     libraries: Vec<Library>,
     stack_output: bool,
-    extent: fn(&Payload) -> (*const u8, usize),
+    discard_body: bool,
     error: Option<Box<dyn std::error::Error>>,
 }
 
-impl<'a, Payload> Context<'a, Payload> {
-    fn append_result(&mut self, result: Result<Option<Object<Payload>>>) -> AppendStatus {
+impl Context<'_> {
+    fn append_result(&mut self, result: Result<Option<Object>>) -> AppendStatus {
         match result {
             Ok(Some(object)) => {
                 self.sources.push(Source::Owned(object));
@@ -1126,119 +1071,23 @@ impl<'a, Payload> Context<'a, Payload> {
     }
 }
 
-fn describe_object<Payload>(object: &Object<Payload>, source: u64, is_borrowed: bool, stack_output: bool) -> ObjectView {
-    let (kind, stack_bytes) = match object.kind {
-        Kind::Module { stack_bytes, .. } => (0, stack_bytes),
-        Kind::Application { stack_bytes } => (1, stack_bytes),
-        Kind::Library { .. } => (2, 0),
-    };
-    let archive = object.archive.as_ref();
-    let resources = archive.and_then(|archive| archive.resources.as_ref());
-    ObjectView {
-        kind,
-        name: ImportBytes::new(&object.name),
-        section_start: 0,
-        section_count: object.sections.len() as u64,
-        symbol_start: 0,
-        symbol_count: object.symbols.len() as u64,
-        import_start: 0,
-        import_count: object.imports.len() as u64,
-        export_start: 0,
-        export_count: archive.map_or(0, |archive| archive.exports.len() as u64),
-        code_start: 0,
-        code_count: resources.map_or(0, |resources| resources.code.len() as u64),
-        frame_start: 0,
-        frame_count: if stack_output { object.stack.len() as u64 } else { 0 },
-        prefix: resources.map_or_else(|| ImportBytes::new(""), |resources| ImportBytes::new(&resources.prefix)),
-        archive: u64::from(archive.is_some()),
-        has_resources: u64::from(resources.is_some()),
-        selected: 0,
-        active_archive: 0,
-        keep_archive: 0,
-        borrowed: u64::from(is_borrowed),
-        stack_bytes: u64::from(stack_bytes),
-        relocation_start: 0,
-        source,
-        relocation_count: object.sections.iter().map(|section| section.relocations.len() as u64).sum(),
-    }
-}
-
-unsafe extern "C" fn object_view<Payload>(context: *const c_void, index: u64) -> ObjectView {
-    let context = unsafe { &*context.cast::<Context<'_, Payload>>() };
-    match &context.sources[index as usize] {
-        Source::Owned(object) => describe_object(object, index, false, context.stack_output),
-        Source::Borrowed(object) => describe_object(object, index, true, context.stack_output),
-    }
-}
-
-unsafe fn write_object_rows<Payload>(object: &Object<Payload>, index: u64, row: &ObjectView, view: &View, extent: impl Fn(&Payload) -> (*const u8, usize)) {
-    let empty = ImportBytes::new("");
-    let mut relocation_index = row.relocation_start as usize;
-    for (offset, section) in object.sections.iter().enumerate() {
-        let (body, length, zero_fill) = match &section.bytes {
-            SectionData::Initialized(bytes) => { let (data, length) = extent(bytes); (data, length, 0) }
-            SectionData::ZeroFill(length) => (std::ptr::null(), *length, 1),
-        };
-        let section_row = SectionView {
-            owner: index, flags: section.flags.into(), associated: section.associated.as_ptr(),
-            associated_count: section.associated.len() as u64,
-            relocation_start: relocation_index as u64, relocation_count: section.relocations.len() as u64,
-            live: 0, mapping: 0, name: ImportBytes::new(&section.name), body, length: length as u64, zero_fill,
-        };
-        unsafe { view.sections.add(row.section_start as usize + offset).write(section_row); }
-        for relocation in &section.relocations {
-            let (kind, section, value, name, dll) = match &relocation.target {
-                Target::Section(section, value) => (0, *section as u64, u64::from(*value), empty, empty),
-                Target::Symbol(name) => (1, 0, 0, ImportBytes::new(name), empty),
-                Target::Import(import) => (2, 0, 0, ImportBytes::new(&import.name), ImportBytes::new(&import.dll)),
-            };
-            unsafe { view.relocations.add(relocation_index).write(RelocationView {
-                kind, section, name, dll, rewrite: 0, offset: relocation.offset as u64,
-                coff_kind: u64::from(relocation.kind), value,
-            }); }
-            relocation_index += 1;
-        }
-    }
-    for (offset, symbol) in object.symbols.iter().enumerate() {
-        let value = SymbolView {
-            name: ImportBytes::new(&symbol.definition.name), contract: borrowed(&symbol.contract),
-            owner: index, section: symbol.definition.section as u64, keep: 0,
-            value: u64::from(symbol.definition.value), function: u64::from(symbol.definition.function),
-        };
-        unsafe { view.symbols.add(row.symbol_start as usize + offset).write(value); }
-    }
-    for (offset, (name, contract)) in object.imports.iter().enumerate() {
-        let value = ImportView { name: ImportBytes::new(name), contract: borrowed(contract) };
-        unsafe { view.imports.add(row.import_start as usize + offset).write(value); }
-    }
-    if let Some(archive) = &object.archive {
-        let keep = u64::from(row.kind != 0);
-        for (offset, name) in archive.exports.iter().enumerate() {
-            unsafe { view.exports.add(row.export_start as usize + offset).write(ExportView { name: ImportBytes::new(name), keep }); }
-        }
-        if let Some(res) = &archive.resources {
-            for (offset, name) in res.code.iter().enumerate() {
-                unsafe { view.code.add(row.code_start as usize + offset).write(ImportBytes::new(name)); }
-            }
-        }
-    }
-    for (index, frame) in object.stack.iter().take(row.frame_count as usize).enumerate() {
-        let value = FrameView {
-            section: frame.coff.map_or(0, |(section, _)| section as u64),
-            present: u64::from(frame.coff.is_some()), keep: 0, mapping: 0,
-            start: frame.coff.map_or(0, |(_, start)| u64::from(start)), original: frame,
-        };
-        unsafe { view.frames.add(row.frame_start as usize + index).write(value); }
-    }
-}
-
-unsafe extern "C" fn object_rows<Payload>(context: *const c_void, index: u64, row: &ObjectView, view: &View) {
-    let context = unsafe { &*context.cast::<Context<'_, Payload>>() };
+unsafe extern "C" fn object_view(context: *const c_void, index: u64) -> ObjectView {
+    let context = unsafe { &*context.cast::<Context<'_>>() };
+    let source = &context.sources[index as usize];
     unsafe {
-        match &context.sources[index as usize] {
-            Source::Owned(object) => write_object_rows(object, index, row, view, context.extent),
-            Source::Borrowed(object) => write_object_rows(object, index, row, view, |bytes| (bytes.as_ptr(), bytes.len())),
-        }
+        object_store_describe_select(
+            source.object().handle(), index, u32::from(source.is_borrowed()), u32::from(context.stack_output),
+        )
+    }
+}
+
+unsafe extern "C" fn object_rows(context: *const c_void, index: u64, row: &ObjectView, view: &View) {
+    let context = unsafe { &*context.cast::<Context<'_>>() };
+    let source = &context.sources[index as usize];
+    unsafe {
+        object_store_write_select_rows(
+            source.object().handle(), index, row, view, u32::from(context.discard_body),
+        );
     }
 }
 
@@ -1251,16 +1100,14 @@ unsafe fn row_slice<'a, T>(rows: *const T, start: u64, count: u64) -> &'a [T] {
     unsafe { std::slice::from_raw_parts(rows.add(start as usize), count as usize) }
 }
 
-unsafe extern "C" fn extract<Payload: ReadSection>(
-    context: *mut c_void, library: u64, name: ImportBytes,
-) -> AppendStatus {
-    let context = unsafe { &mut *context.cast::<Context<'_, Payload>>() };
+unsafe extern "C" fn extract(context: *mut c_void, library: u64, name: ImportBytes) -> AppendStatus {
+    let context = unsafe { &mut *context.cast::<Context<'_>>() };
     let result = context.libraries[library as usize].extract(text(&name), context.stack_output);
     context.append_result(result)
 }
-unsafe extern "C" fn native_archive<Payload>(context: *mut c_void, index: u64) -> u64 {
-    let context = unsafe { &mut *context.cast::<Context<'_, Payload>>() };
-    let result = Library::native(context.sources[index as usize].archive().unwrap().bytes.clone());
+unsafe extern "C" fn native_archive(context: *mut c_void, index: u64) -> u64 {
+    let context = unsafe { &mut *context.cast::<Context<'_>>() };
+    let result = Library::native(context.sources[index as usize].object().archive_bytes().unwrap());
     match result {
         Ok(library) => {
             context.libraries.push(library);
@@ -1272,11 +1119,11 @@ unsafe extern "C" fn native_archive<Payload>(context: *mut c_void, index: u64) -
         }
     }
 }
-unsafe extern "C" fn binding<Payload: ReadSection>(
+unsafe extern "C" fn binding(
     context: *mut c_void, view: &View, request: ResourceRequest,
 ) -> AppendStatus {
-    let context=unsafe{&mut *context.cast::<Context<'_, Payload>>()};
-    let runtime=unsafe{std::slice::from_raw_parts(request.runtime,request.runtime_count as usize)};
+    let context = unsafe { &mut *context.cast::<Context<'_>>() };
+    let runtime = unsafe { std::slice::from_raw_parts(request.runtime, request.runtime_count as usize) };
     let locals = if request.local_count == 0 {
         &[]
     } else {
@@ -1284,29 +1131,24 @@ unsafe extern "C" fn binding<Payload: ReadSection>(
     };
     // B activates archives from live sections. Borrow those sources in their original order.
     let modules: Vec<ResourceModule> = context.sources.iter().enumerate().filter_map(|(index, source)| {
-        (unsafe { (*view.objects.add(index)).active_archive != 0 })
-            .then(|| source.archive().unwrap().resources.as_ref())
-            .flatten()
-            .map(ResourceModule::borrow)
+        if unsafe { (*view.objects.add(index)).active_archive == 0 } {
+            return None;
+        }
+        let row = unsafe { object_store_resource_row(source.object().handle()) };
+        (row.present != 0).then_some(row.module)
     }).collect();
-    let result = resource_object(&modules, request.types, request.programs, runtime, locals)
-        .map(|code| code.map(Payload::from_generated));
+    let result = resource_object(&modules, request.types, request.programs, runtime, locals);
     context.append_result(result)
 }
-fn entry<'a, Payload: ReadSection>(
-    inputs: Inputs<'a, Payload>, stack_output: bool, extent: fn(&Payload) -> (*const u8, usize),
-) -> Result<Selection<'a, Payload>> {
-    select(inputs, Roots::Entry { stack_output }, extent)
+fn entry(inputs: Inputs<'_>, stack_output: bool, discard_body: bool) -> Result<Selection<'_>> {
+    select(inputs, Roots::Entry { stack_output }, discard_body)
 }
-fn select<'a, Payload: ReadSection>(
-    inputs: Inputs<'a, Payload>, roots: Roots<'_>,
-    extent: fn(&Payload) -> (*const u8, usize),
-) -> Result<Selection<'a, Payload>> {
+fn select<'a>(inputs: Inputs<'a>, roots: Roots<'_>, discard_body: bool) -> Result<Selection<'a>> {
     let (native_mode, types, programs, roots, root_count, stack_output) = match roots {
         Roots::Entry { stack_output } => (0, 0, 0, std::ptr::null(), 0, stack_output),
         Roots::Symbols(roots, types, programs) => (1, u64::from(types), u64::from(programs), roots.rows, roots.count, false),
     };
-    let mut context = Context { sources: inputs.sources, libraries: inputs.libraries, stack_output, extent, error: None };
+    let mut context = Context { sources: inputs.sources, libraries: inputs.libraries, stack_output, discard_body, error: None };
     let input = SelectionInput {
         objects: context.sources.len() as u64,
         libraries: context.libraries.len() as u64,
@@ -1314,8 +1156,8 @@ fn select<'a, Payload: ReadSection>(
     };
     let params = Params { native_mode, types, programs, roots, root_count, runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY) };
     let host = SelectionHost {
-        object: object_view::<Payload>, rows: object_rows::<Payload>, runtime: runtime_name,
-        extract: extract::<Payload>, archive: native_archive::<Payload>, resources: binding::<Payload>,
+        object: object_view, rows: object_rows, runtime: runtime_name,
+        extract, archive: native_archive, resources: binding,
     };
     let mut product = unsafe { choose(input, params, std::ptr::from_mut(&mut context).cast(), host) };
     let result = &product.result;

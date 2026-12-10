@@ -1,21 +1,8 @@
 //! 编译完成的 Windows x64 COFF 目标文件；机器码、重定位及运行库依赖在编译阶段确定。
 mod coff;
-pub(crate) use coff::{CoffEncoded, CoffError, NativeImports, encode_native};
+pub(crate) use coff::{CoffEncoded, CoffError, NativeImports};
 pub(crate) mod stack {
     pub(crate) use super::coff::stack_report::{report, report_selected};
-
-    pub(crate) struct Frame {
-        pub name: String,
-        pub coff: Option<(usize, u32)>,
-        pub local: u32,
-        pub calls: Vec<Call>,
-    }
-
-    pub(crate) enum Call {
-        Reference { relocation: usize, tail: bool },
-        Indirect,
-        Unreported(String),
-    }
 }
 pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::ReadBuild as CoffBuildInputs;
@@ -23,9 +10,8 @@ pub(crate) use coff::ReadBuild as CoffBuildInputs;
 pub(crate) use coff::facts::Layout as CodeLayout;
 // This name is stored in compiled objects. The linker resolves it through the installed runtime package.
 pub(crate) const RUNTIME_LINK_INPUT: &str = "BRuntime";
-use stack::{Call, Frame};
 use crate::file_bytes::FileBytes;
-use std::{collections::BTreeMap, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::{self, NonNull}, sync::Arc};
+use std::{collections::BTreeMap, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::{self, NonNull}, slice, sync::Arc};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy)]
@@ -34,153 +20,105 @@ pub(crate) enum ReadMode {
     Link { stack: bool },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Import {
-    pub dll: String,
-    pub name: String,
-}
-pub(crate) struct Section<Bytes = Vec<u8>> {
-    pub name: String,
-    pub bytes: Bytes,
-    pub flags: u32,
-    pub relocations: Vec<Relocation>,
-    pub associated: Vec<usize>,
-    #[cfg(feature = "compiler")]
-    pub layout: Option<CodeLayout>,
-}
-pub(crate) enum SectionData<Bytes> {
-    Initialized(Bytes),
-    ZeroFill(usize),
-}
-
-impl<Bytes> SectionData<Bytes> {
-    pub(crate) fn as_ref(&self) -> SectionData<&Bytes> {
-        match self {
-            Self::Initialized(bytes) => SectionData::Initialized(bytes),
-            Self::ZeroFill(length) => SectionData::ZeroFill(*length),
-        }
-    }
-
-    pub(crate) fn map<Output>(self, map: impl FnOnce(Bytes) -> Output) -> SectionData<Output> {
-        match self {
-            Self::Initialized(bytes) => SectionData::Initialized(map(bytes)),
-            Self::ZeroFill(length) => SectionData::ZeroFill(length),
-        }
-    }
-}
-
-impl<Bytes> Section<Bytes> {
-    pub(crate) fn initialized(self) -> Section<SectionData<Bytes>> {
-        self.map_bytes(SectionData::Initialized)
-    }
-
-    pub(crate) fn map_bytes<Output>(self, map: impl FnOnce(Bytes) -> Output) -> Section<Output> {
-        let Self {
-            name, bytes, flags, relocations, associated,
-            #[cfg(feature = "compiler")]
-            layout,
-        } = self;
-        Section {
-            name, bytes: map(bytes), flags, relocations, associated,
-            #[cfg(feature = "compiler")]
-            layout,
-        }
-    }
-}
-
-pub(crate) trait ReadSection: Sized {
-    fn from_coff(source: &ObjectBytes, bytes: &[u8]) -> Self;
-    fn from_generated_bytes(bytes: Vec<u8>) -> Self;
-    fn from_generated(object: Object) -> Object<Self> {
-        let Object { name, kind, sections, symbols, imports, archive, stack } = object;
-        let sections = sections.into_iter()
-            .map(|section| section.map_bytes(|data| data.map(Self::from_generated_bytes)))
-            .collect();
-        Object { name, kind, sections, symbols, imports, archive, stack }
-    }
-}
-
-impl ReadSection for Vec<u8> {
-    fn from_coff(_: &ObjectBytes, bytes: &[u8]) -> Self { bytes.to_vec() }
-
-    fn from_generated_bytes(bytes: Vec<u8>) -> Self { bytes }
-    fn from_generated(object: Object) -> Object<Self> { object }
-}
-
-// The report only needs the original logical length for section layout.
-impl ReadSection for usize {
-    fn from_coff(_: &ObjectBytes, bytes: &[u8]) -> Self { bytes.len() }
-
-    fn from_generated_bytes(bytes: Vec<u8>) -> Self { bytes.len() }
-}
-
-pub(crate) enum LinkSectionBytes<'a> {
-    Captured(ObjectBytes),
-    Owned(Vec<u8>),
-    Borrowed(&'a [u8]),
-}
-
-impl ReadSection for LinkSectionBytes<'_> {
-    fn from_coff(source: &ObjectBytes, bytes: &[u8]) -> Self {
-        if bytes.is_empty() {
-            return Self::Borrowed(&[]);
-        }
-        // The COFF reader validated this range in the original snapshot.
-        let start = bytes.as_ptr().addr() - source.as_ptr().addr();
-        Self::Captured(source.slice(start..start + bytes.len()))
-    }
-
-    fn from_generated_bytes(bytes: Vec<u8>) -> Self { Self::Owned(bytes) }
-}
-
-impl AsRef<[u8]> for LinkSectionBytes<'_> {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Captured(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
-            Self::Borrowed(bytes) => bytes,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Definition {
-    pub name: String,
-    pub section: usize,
-    pub value: u32,
-    pub function: bool,
-}
-
-pub(crate) struct Symbol {
-    pub definition: Definition,
-    pub contract: Vec<u8>,
-}
-pub(crate) enum Target {
-    Symbol(String),
-    Section(usize, u32),
-    Import(Import),
-}
-// COFF stack recovery borrows the offset at the start of each owning record.
+#[derive(Clone, Copy)]
 #[repr(C)]
-pub(crate) struct Relocation {
-    pub offset: usize,
-    pub kind: u16,
-    pub target: Target,
-}
-pub(crate) struct ResourceBinding {
-    pub prefix: String,
-    pub types: u32,
-    pub programs: u32,
-    pub abi: Vec<u8>,
-    pub code: Vec<String>,
-}
-pub(crate) struct Archive {
-    pub bytes: ObjectBytes,
-    pub libraries: Vec<String>,
-    pub exports: Vec<String>,
-    pub resources: Option<ResourceBinding>,
+pub(crate) struct BindingBytes {
+    pub(crate) bytes: *const u8,
+    pub(crate) length: usize,
 }
 
+impl BindingBytes {
+    pub(crate) const EMPTY: Self = Self { bytes: ptr::null(), length: 0 };
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self { Self { bytes: bytes.as_ptr(), length: bytes.len() } }
+    pub(crate) fn from_str(text: &str) -> Self { Self::from_slice(text.as_bytes()) }
+    pub(crate) unsafe fn as_bytes<'a>(self) -> &'a [u8] {
+        if self.length == 0 { &[] } else { unsafe { slice::from_raw_parts(self.bytes, self.length) } }
+    }
+    pub(crate) unsafe fn as_str<'a>(self) -> &'a str {
+        unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct ObjSymbol {
+    pub(crate) name: BindingBytes,
+    pub(crate) contract: BindingBytes,
+    pub(crate) section: u64,
+    pub(crate) value: u32,
+    pub(crate) function: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct ObjImport {
+    pub(crate) name: BindingBytes,
+    pub(crate) contract: BindingBytes,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct ObjRequirement {
+    pub(crate) name: BindingBytes,
+    pub(crate) kind: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct ObjHeaderView {
+    pub(crate) kind: u32, // 0 = Application, 1 = Library, 2 = Module
+    pub(crate) stack_bytes: u32,
+    pub(crate) name: BindingBytes,
+    pub(crate) interface: BindingBytes,
+    pub(crate) prefix: BindingBytes,
+    pub(crate) header: BindingBytes,
+    pub(crate) binding: BindingBytes,
+    pub(crate) requirements: *const ObjRequirement,
+    pub(crate) requirement_count: u64,
+    pub(crate) symbols: *const ObjSymbol,
+    pub(crate) symbol_count: u64,
+    pub(crate) imports: *const ObjImport,
+    pub(crate) import_count: u64,
+    pub(crate) section_count: u64,
+    pub(crate) has_archive: u32,
+    pub(crate) has_resource: u32,
+    pub(crate) archive_bytes: BindingBytes,
+    pub(crate) libraries: *const BindingBytes,
+    pub(crate) library_count: u64,
+    pub(crate) exports: *const BindingBytes,
+    pub(crate) export_count: u64,
+    pub(crate) res_prefix: BindingBytes,
+    pub(crate) res_types: u32,
+    pub(crate) res_programs: u32,
+    pub(crate) res_abi: BindingBytes,
+    pub(crate) has_code_section: u32,
+    pub(crate) reserved: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.object_store::object_store_destroy"]
+    fn object_store_destroy(obj: *mut c_void);
+    #[link_name = "bootstrap.object_store::object_store_header"]
+    fn object_store_header(obj: *mut c_void) -> ObjHeaderView;
+    #[link_name = "bootstrap.object_store::object_store_expand_runtime_libs"]
+    fn object_store_expand_runtime_libs(
+        obj: *mut c_void, marker: BindingBytes, runtime_libs: *const BindingBytes, runtime_count: u64,
+    ) -> u32;
+    #[cfg(feature = "compiler")]
+    #[link_name = "bootstrap.object_store::object_store_set_archive"]
+    fn object_store_set_archive(
+        obj: *mut c_void, bytes: BindingBytes, copy_flag: u32,
+        libraries: *const BindingBytes, library_count: u64,
+        exports: *const BindingBytes, export_count: u64,
+    );
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) struct PreparedArchive {
+    pub(crate) bytes: ObjectBytes,
+    pub(crate) libraries: Vec<String>,
+    pub(crate) exports: Vec<String>,
+}
 
 #[cfg(feature = "compiler")]
 #[repr(C)]
@@ -192,12 +130,12 @@ pub(crate) struct EntryArchive {
 
 #[cfg(feature = "compiler")]
 impl EntryArchive {
-    pub(crate) fn finish(self, exports: Vec<String>, runtime: bool) -> Result<Archive> {
+    pub(crate) fn finish(self, exports: Vec<String>, runtime: bool) -> Result<PreparedArchive> {
         // The B archive writer transfers the initialized process-heap buffer.
         let bytes = unsafe { crate::file_bytes::FileBytes::from_heap(self.bytes, self.length) };
         self.error.check()?;
         let libraries = if runtime { vec![RUNTIME_LINK_INPUT.into()] } else { Vec::new() };
-        Ok(Archive { bytes: ObjectBytes::captured(bytes), libraries, exports, resources: None })
+        Ok(PreparedArchive { bytes: ObjectBytes::captured(bytes), libraries, exports })
     }
 }
 
@@ -227,21 +165,160 @@ pub(crate) enum Kind {
         binding: String,
     },
 }
-pub struct Object<Bytes = Vec<u8>> {
-    pub(crate) name: String,
-    pub(crate) kind: Kind,
-    pub(crate) sections: Vec<Section<SectionData<Bytes>>>,
-    pub(crate) symbols: Vec<Symbol>,
-    pub(crate) imports: std::collections::BTreeMap<String, Vec<u8>>,
-    pub(crate) archive: Option<Archive>,
-    pub(crate) stack: Vec<stack::Frame>,
+
+/// B-owned compiled object container. All sections, relocations, symbols, imports,
+/// stack frames, and archive/resource metadata live inside `bootstrap.object_store::ObjectStore`.
+pub struct Object {
+    handle: NonNull<c_void>,
+    backing: Option<ObjectBytes>,
+    #[cfg(feature = "compiler")]
+    layouts: Vec<Option<CodeLayout>>,
 }
+
+// B stores only owned heap/arena memory and immutable slices backed by `backing`.
+// Exclusive mutation requires `&mut Self`.
+unsafe impl Send for Object {}
+unsafe impl Sync for Object {}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        unsafe { object_store_destroy(self.handle.as_ptr()); }
+    }
+}
+
 impl Object {
+    pub(crate) unsafe fn from_handle(handle: NonNull<c_void>, backing: Option<ObjectBytes>) -> Self {
+        Self {
+            handle,
+            backing,
+            #[cfg(feature = "compiler")]
+            layouts: Vec::new(),
+        }
+    }
+
+    pub(crate) fn handle(&self) -> *mut c_void { self.handle.as_ptr() }
+
+    pub(crate) fn header(&self) -> ObjHeaderView {
+        unsafe { object_store_header(self.handle.as_ptr()) }
+    }
+
+    pub fn name(&self) -> &str {
+        unsafe { self.header().name.as_str() }
+    }
+
+    pub(crate) fn is_module(&self) -> bool { self.header().kind == 2 }
+
+    pub(crate) fn module_interface(&self) -> Option<&str> {
+        let hdr = self.header();
+        (hdr.kind == 2).then(|| unsafe { hdr.interface.as_str() })
+    }
+
+    pub(crate) fn module_requirements(&self) -> BTreeMap<String, Requirement> {
+        let hdr = self.header();
+        let mut out = BTreeMap::new();
+        if hdr.requirement_count == 0 { return out; }
+        let rows = unsafe { slice::from_raw_parts(hdr.requirements, hdr.requirement_count as usize) };
+        for row in rows {
+            let kind = match row.kind {
+                0 => Requirement::Invocation,
+                1 => Requirement::Domain,
+                _ => Requirement::Host,
+            };
+            out.insert(unsafe { row.name.as_str() }.to_owned(), kind);
+        }
+        out
+    }
+
+    pub(crate) fn library_bindings(&self) -> (&str, &str, &str) {
+        let hdr = self.header();
+        if hdr.kind == 1 {
+            unsafe { (hdr.header.as_str(), hdr.binding.as_str(), hdr.prefix.as_str()) }
+        } else {
+            ("", "", "")
+        }
+    }
+
+    pub(crate) fn symbols(&self) -> &[ObjSymbol] {
+        let hdr = self.header();
+        if hdr.symbol_count == 0 { &[] } else { unsafe { slice::from_raw_parts(hdr.symbols, hdr.symbol_count as usize) } }
+    }
+
+    pub(crate) fn imports(&self) -> &[ObjImport] {
+        let hdr = self.header();
+        if hdr.import_count == 0 { &[] } else { unsafe { slice::from_raw_parts(hdr.imports, hdr.import_count as usize) } }
+    }
+
+    pub(crate) fn import_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.imports().iter().map(|imp| unsafe { imp.name.as_str() })
+    }
+
+    pub(crate) fn archive_libraries(&self) -> &[BindingBytes] {
+        let hdr = self.header();
+        if hdr.has_archive == 0 || hdr.library_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(hdr.libraries, hdr.library_count as usize) }
+        }
+    }
+
+    pub(crate) fn archive_bytes(&self) -> Option<ObjectBytes> {
+        let hdr = self.header();
+        if hdr.has_archive == 0 { return None; }
+        let backing = self.backing.as_ref()?;
+        if hdr.archive_bytes.length == 0 {
+            return Some(backing.slice(0..0));
+        }
+        let start = hdr.archive_bytes.bytes.addr() - backing.as_ptr().addr();
+        Some(backing.slice(start..start + hdr.archive_bytes.length))
+    }
+
+    pub(crate) fn has_runtime_library(&self, marker: &str) -> bool {
+        self.archive_libraries().iter().any(|lib| unsafe { lib.as_str() } == marker)
+    }
+
+    pub(crate) fn expand_runtime_libs(&mut self, marker: &str, runtime_libs: &[String]) -> bool {
+        let rows: Vec<BindingBytes> = runtime_libs.iter().map(|s| BindingBytes::from_str(s)).collect();
+        unsafe {
+            object_store_expand_runtime_libs(
+                self.handle.as_ptr(), BindingBytes::from_str(marker), rows.as_ptr(), rows.len() as u64,
+            ) != 0
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn set_archive(&mut self, archive: PreparedArchive) {
+        let libs: Vec<BindingBytes> = archive.libraries.iter().map(|s| BindingBytes::from_str(s)).collect();
+        let exps: Vec<BindingBytes> = archive.exports.iter().map(|s| BindingBytes::from_str(s)).collect();
+        let bytes = BindingBytes::from_slice(&archive.bytes);
+        unsafe {
+            object_store_set_archive(
+                self.handle.as_ptr(), bytes, 0, libs.as_ptr(), libs.len() as u64, exps.as_ptr(), exps.len() as u64,
+            );
+        }
+        self.backing = Some(archive.bytes);
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn has_code_section(&self) -> bool { self.header().has_code_section != 0 }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn layout(&self, index: usize) -> Option<&CodeLayout> {
+        self.layouts.get(index).and_then(Option::as_ref)
+    }
+
+    #[cfg(feature = "compiler")]
+    pub(crate) fn set_factory_code_layout(&mut self, code_section: usize) {
+        let total = self.header().section_count as usize;
+        if self.layouts.len() < total {
+            self.layouts.resize_with(total, || None);
+        }
+        if code_section < self.layouts.len() {
+            self.layouts[code_section] = Some(CodeLayout::ResourceFactory);
+        }
+    }
+
     pub fn stack_report(&self, budget: Option<u64>) -> String {
-        let runtime = self.archive.as_ref().and_then(|archive| archive.resources.as_ref()).is_some()
-            || matches!(self.kind, Kind::Library { .. });
-        stack::report(&self.name, &self.stack, crate::ir::dataflow::Span::field(&self.symbols, |symbol| &symbol.definition),
-            &self.sections, budget, None, runtime, crate::resource::RUNTIME_LIBRARY)
+        stack::report(self, budget, crate::resource::RUNTIME_LIBRARY)
     }
     pub fn write(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
@@ -258,9 +335,6 @@ impl Object {
     }
     pub(crate) fn build_bytes(&self, inputs: &[u8]) -> Result<Vec<u8>> {
         coff::encode_build(self, Some(inputs))
-    }
-    pub fn name(&self) -> &str {
-        &self.name
     }
 }
 
@@ -279,67 +353,31 @@ impl Object {
 }
 
 #[cfg(feature = "compiler")]
-pub(crate) use emission::{application_code, module_code};
+pub(crate) use emission::{BuildIdentity, BuiltObject, build_emitted};
 
 #[cfg(feature = "compiler")]
 mod emission {
     use super::*;
     use crate::{ir::Scalar, native::{NativeCode, NativeSymbol}};
-    use std::slice;
 
-    pub(crate) struct EmittedFunctions {
-        pub(crate) sections: Vec<Section<SectionData<Vec<u8>>>>,
-        pub(crate) positions: BTreeMap<String, (usize, u32)>,
-        pub(crate) stack: Vec<Frame>,
-        pub(crate) factory_entries: Vec<Relocation>,
-        pub(crate) stack_bytes: u32,
-        first_factory_frame: usize,
+    pub(crate) enum BuildIdentity<'a> {
+        Application,
+        Module {
+            interface: &'a str,
+            requirements: &'a BTreeMap<String, Requirement>,
+            exports: &'a crate::module::ContractTable,
+        },
+        Library {
+            prefix: &'a str,
+            header: &'a str,
+            binding: &'a str,
+        },
     }
 
-    impl EmittedFunctions {
-        pub(crate) fn factory_symbols(&self) -> impl Iterator<Item = Symbol> + '_ {
-            let start = self.first_factory_frame;
-            self.stack[start..start + self.factory_entries.len()].iter().map(|frame| {
-                let (section, value) = self.positions[&frame.name];
-                Symbol {
-                    definition: Definition { name: frame.name.clone(), section, value, function: true },
-                    contract: Vec::new(),
-                }
-            })
-        }
-    }
-
-    pub(crate) fn application_code(
-        native: NativeCode,
-        defined: Vec<(String, NativeCode)>,
-        factory_entry_count: usize,
-        imports: &BTreeMap<String, Vec<u8>>,
-        prefix: &str,
-        name: &str,
-    ) -> Result<EmittedFunctions> {
-        functions(Some((name.into(), native)), defined, factory_entry_count, imports, prefix)
-    }
-
-    pub(crate) fn module_code(
-        defined: Vec<(String, NativeCode)>,
-        factory_entry_count: usize,
-        imports: &BTreeMap<String, Vec<u8>>,
-        prefix: &str,
-    ) -> Result<EmittedFunctions> {
-        functions(None, defined, factory_entry_count, imports, prefix)
-    }
-
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct BindingBytes { bytes: *const u8, length: usize }
-
-    impl BindingBytes {
-        const EMPTY: Self = Self { bytes: ptr::null(), length: 0 };
-        fn string(value: &str) -> Self { Self { bytes: value.as_ptr(), length: value.len() } }
-        unsafe fn text<'a>(self) -> &'a str {
-            if self.length == 0 { return ""; }
-            unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(self.bytes, self.length)) }
-        }
+    pub(crate) struct BuiltObject {
+        pub(crate) object: Object,
+        pub(crate) factory_entries: *const c_void,
+        pub(crate) factory_entry_count: u64,
     }
 
     #[repr(u32)]
@@ -393,105 +431,58 @@ mod emission {
     #[expect(dead_code, reason = "B emitter produces these statuses")]
     enum EmitObjectStatus { Ready = 0, FunctionEndOverflow = 1, MissingFunction = 2 }
 
-    #[repr(u32)]
-    #[expect(dead_code, reason = "B emitter produces these section kinds")]
-    enum EmittedSectionKind { InputText = 0, InputXdata = 1, GeneratedText = 2, GeneratedPdata = 3, GeneratedXdata = 4 }
-
-    #[repr(u32)]
-    #[expect(dead_code, reason = "B emitter produces these relocation targets")]
-    enum EmittedRelocTarget { Section = 0, Symbol = 1, Import = 2 }
-
     #[repr(C)]
-    struct EmittedRelocation {
-        section: usize,
-        offset: usize,
-        kind: u16,
-        reserved: u16,
-        target: EmittedRelocTarget,
-        target_section: usize,
-        dll: BindingBytes,
-        name: BindingBytes,
-    }
-
-    #[repr(C)]
-    struct EmittedSection {
-        kind: EmittedSectionKind,
-        flags: u32,
-        source_index: usize,
-        bytes: *const u8,
-        length: usize,
-        pdata: usize,
-        xdata: usize,
-        has_associated: u32,
-        layout_kind: u32,
-        layout_scalar: u32,
-        reserved: u32,
-    }
-
-    #[repr(u32)]
-    #[expect(dead_code, reason = "B emitter produces these frame kinds")]
-    enum EmittedFrameKind { Startup = 0, Entry = 1, Defined = 2, PrintHelper = 3, ThunkHelper = 4 }
-
-    #[repr(C)]
-    struct EmittedFrame {
-        kind: EmittedFrameKind,
-        local: u32,
-        section: usize,
-        source_index: usize,
-        call_start: usize,
-        call_count: usize,
-    }
-
-    #[repr(C)]
-    struct EmittedCall {
-        relocation: usize,
+    struct ObjectBuildIdentity {
         kind: u32,
         reserved: u32,
+        name: BindingBytes,
+        interface: BindingBytes,
+        prefix: BindingBytes,
+        header: BindingBytes,
+        binding: BindingBytes,
+        requirements: *const ObjRequirement,
+        requirement_count: u64,
     }
 
     #[repr(C)]
-    struct EmittedFactory {
-        offset: usize,
-        kind: u16,
-        reserved: u16,
-        pad: u32,
-        section: usize,
+    struct ObjectBuildExtra {
+        code_lens: *const u64,
+        unwind_ptrs: *const *const u8,
+        unwind_lens: *const u64,
+        export_names: *const BindingBytes,
+        export_contracts: *const BindingBytes,
+        export_count: u64,
+        import_contracts: *const BindingBytes,
+        add_defined_symbols: u32,
+        reserved: u32,
     }
 
     #[repr(C)]
-    struct EmittedObject {
+    struct EmittedLayoutInfo {
+        kind: u32,
+        scalar: u32,
+        source_index: u64,
+    }
+
+    #[repr(C)]
+    struct EmittedObjectBuild {
+        object: *mut c_void,
         status: EmitObjectStatus,
         stack_bytes: u32,
-        first_factory_frame: usize,
-        main_section: usize,
-        has_main: u32,
-        reserved: u32,
         missing_function: BindingBytes,
-        sections: *const EmittedSection,
-        section_count: usize,
-        relocations: *const EmittedRelocation,
-        relocation_count: usize,
-        frames: *const EmittedFrame,
-        frame_count: usize,
-        calls: *const EmittedCall,
-        call_count: usize,
-        factories: *const EmittedFactory,
-        factory_count: usize,
-        owner: *mut c_void,
-    }
-
-    struct OwnedEmittedObject(EmittedObject);
-    impl Drop for OwnedEmittedObject {
-        fn drop(&mut self) {
-            unsafe { release_emitted_object(self.0.owner); }
-        }
+        factory_entries: *const c_void,
+        factory_entry_count: u64,
+        section_layouts: *const EmittedLayoutInfo,
+        section_count: u64,
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.object_emit::emit_native_object"]
-        fn emit_native_object(input: EmitObjectInput) -> EmittedObject;
-        #[link_name = "bootstrap.object_emit::release_emitted_object"]
-        fn release_emitted_object(owner: *mut c_void);
+        #[link_name = "bootstrap.object_build::object_build_emitted"]
+        fn object_build_emitted(
+            emit_input: EmitObjectInput,
+            identity: ObjectBuildIdentity,
+            extra: ObjectBuildExtra,
+        ) -> EmittedObjectBuild;
     }
 
     fn scalar_from_code(code: u32) -> Scalar {
@@ -502,45 +493,51 @@ mod emission {
         }
     }
 
-    fn functions(
+    pub(crate) fn build_emitted(
+        name: &str,
+        identity: BuildIdentity<'_>,
         native: Option<(String, NativeCode)>,
         defined: Vec<(String, NativeCode)>,
         factory_entry_count: usize,
         imports: &BTreeMap<String, Vec<u8>>,
         prefix: &str,
-    ) -> Result<EmittedFunctions> {
+    ) -> Result<BuiltObject> {
         let application = u32::from(native.is_some());
         let mut all = Vec::with_capacity(usize::from(native.is_some()) + defined.len());
         if let Some(entry) = native { all.push(entry); }
         all.extend(defined);
 
         let mut input_funcs = Vec::with_capacity(all.len());
+        let mut code_lens = Vec::with_capacity(all.len());
+        let mut unwind_ptrs = Vec::with_capacity(all.len());
+        let mut unwind_lens = Vec::with_capacity(all.len());
         let mut input_relocs = Vec::new();
         let mut input_calls = Vec::new();
-        let mut reloc_origins = Vec::new();
-        for (func_index, (name, code)) in all.iter_mut().enumerate() {
+        for (func_index, (fname, code)) in all.iter_mut().enumerate() {
             let reloc_start = input_relocs.len();
-            for (reloc_index, rel) in code.relocations.iter().enumerate() {
+            for rel in &code.relocations {
                 let (kind, scalar, first, second) = match &rel.target {
                     NativeSymbol::Print(s) => (NativeTargetKind::Print, *s as u32, BindingBytes::EMPTY, BindingBytes::EMPTY),
                     NativeSymbol::External(ext) => (
                         NativeTargetKind::External, 0,
-                        BindingBytes::string(&ext.library), BindingBytes::string(&ext.symbol),
+                        BindingBytes::from_str(&ext.library), BindingBytes::from_str(&ext.symbol),
                     ),
                     NativeSymbol::Function(target) => (
-                        NativeTargetKind::Function, 0, BindingBytes::string(target), BindingBytes::EMPTY,
+                        NativeTargetKind::Function, 0, BindingBytes::from_str(target), BindingBytes::EMPTY,
                     ),
                 };
                 input_relocs.push(EmittedInputRelocation { offset: rel.offset, kind, scalar, first, second });
-                reloc_origins.push((func_index, reloc_index));
             }
             let call_start = input_calls.len();
             for call in &code.calls {
                 let (offset, direct) = match *call { Some(offset) => (offset, 1), None => (0, 0) };
                 input_calls.push(EmittedInputCall { offset, direct, reserved: 0 });
             }
+            code_lens.push(code.bytes.len() as u64);
+            unwind_ptrs.push(code.unwind.as_ptr());
+            unwind_lens.push(code.unwind.len() as u64);
             input_funcs.push(EmittedFunctionInput {
-                name: BindingBytes::string(name),
+                name: BindingBytes::from_str(fname),
                 code: code.bytes.as_mut_ptr(),
                 function_end: code.function_end as u64,
                 stack_bytes: code.stack_bytes,
@@ -551,8 +548,28 @@ mod emission {
                 call_count: code.calls.len(),
             });
         }
-        let import_names: Vec<BindingBytes> = imports.keys().map(|name| BindingBytes::string(name)).collect();
-        let input = EmitObjectInput {
+        let import_names: Vec<BindingBytes> = imports.keys().map(|s| BindingBytes::from_str(s)).collect();
+        let import_contracts: Vec<BindingBytes> = imports.values().map(|v| BindingBytes::from_slice(v)).collect();
+
+        let mut req_rows = Vec::new();
+        let mut export_names = Vec::new();
+        let mut export_contracts = Vec::new();
+        let (kind_code, interface, lib_prefix, lib_header, lib_binding, add_defined_symbols) = match identity {
+            BuildIdentity::Application => (0, "", "", "", "", 0),
+            BuildIdentity::Library { prefix, header, binding } => (1, "", prefix, header, binding, 1),
+            BuildIdentity::Module { interface, requirements, exports } => {
+                for (rname, rkind) in requirements {
+                    req_rows.push(ObjRequirement { name: BindingBytes::from_str(rname), kind: *rkind as u64 });
+                }
+                for (ename, contract) in exports.iter() {
+                    export_names.push(BindingBytes::from_str(ename));
+                    export_contracts.push(BindingBytes::from_slice(contract.get().unwrap()));
+                }
+                (2, interface, "", "", "", 0)
+            }
+        };
+
+        let emit_input = EmitObjectInput {
             functions: input_funcs.as_ptr(),
             function_count: input_funcs.len(),
             factory_count: factory_entry_count,
@@ -562,103 +579,66 @@ mod emission {
             calls: input_calls.as_ptr(),
             imports: import_names.as_ptr(),
             import_count: import_names.len(),
-            prefix: BindingBytes::string(prefix),
-            runtime: BindingBytes::string(crate::resource::RUNTIME_LIBRARY),
+            prefix: BindingBytes::from_str(prefix),
+            runtime: BindingBytes::from_str(crate::resource::RUNTIME_LIBRARY),
         };
-        let owned = OwnedEmittedObject(unsafe { emit_native_object(input) });
-        let emitted = &owned.0;
-        match emitted.status {
+        let build_id = ObjectBuildIdentity {
+            kind: kind_code,
+            reserved: 0,
+            name: BindingBytes::from_str(name),
+            interface: BindingBytes::from_str(interface),
+            prefix: BindingBytes::from_str(lib_prefix),
+            header: BindingBytes::from_str(lib_header),
+            binding: BindingBytes::from_str(lib_binding),
+            requirements: req_rows.as_ptr(),
+            requirement_count: req_rows.len() as u64,
+        };
+        let extra = ObjectBuildExtra {
+            code_lens: code_lens.as_ptr(),
+            unwind_ptrs: unwind_ptrs.as_ptr(),
+            unwind_lens: unwind_lens.as_ptr(),
+            export_names: export_names.as_ptr(),
+            export_contracts: export_contracts.as_ptr(),
+            export_count: export_names.len() as u64,
+            import_contracts: import_contracts.as_ptr(),
+            add_defined_symbols,
+            reserved: 0,
+        };
+
+        let built = unsafe { object_build_emitted(emit_input, build_id, extra) };
+        match built.status {
             EmitObjectStatus::Ready => {}
             EmitObjectStatus::FunctionEndOverflow => return Err(u32::try_from(u64::MAX).unwrap_err().into()),
             EmitObjectStatus::MissingFunction => {
-                let name = unsafe { emitted.missing_function.text() };
-                return Err(format!("缺少模块函数接口 {name}").into());
+                let text = unsafe { built.missing_function.as_str() };
+                return Err(format!("缺少模块函数接口 {text}").into());
             }
         }
-
-        let b_sections = if emitted.section_count == 0 { &[] }
-            else { unsafe { slice::from_raw_parts(emitted.sections, emitted.section_count) } };
-        let b_relocations = if emitted.relocation_count == 0 { &[] }
-            else { unsafe { slice::from_raw_parts(emitted.relocations, emitted.relocation_count) } };
-        let b_frames = if emitted.frame_count == 0 { &[] }
-            else { unsafe { slice::from_raw_parts(emitted.frames, emitted.frame_count) } };
-        let b_calls = if emitted.call_count == 0 { &[] }
-            else { unsafe { slice::from_raw_parts(emitted.calls, emitted.call_count) } };
-        let b_factories = if emitted.factory_count == 0 { &[] }
-            else { unsafe { slice::from_raw_parts(emitted.factories, emitted.factory_count) } };
-
-        let mut sections = Vec::with_capacity(b_sections.len());
-        for sec in b_sections {
-            let (name, bytes) = match sec.kind {
-                EmittedSectionKind::InputText => (".text", std::mem::take(&mut all[sec.source_index].1.bytes)),
-                EmittedSectionKind::InputXdata => (".xdata", std::mem::take(&mut all[sec.source_index].1.unwind)),
-                EmittedSectionKind::GeneratedText => (".text", unsafe { slice::from_raw_parts(sec.bytes, sec.length) }.to_vec()),
-                EmittedSectionKind::GeneratedPdata => (".pdata", unsafe { slice::from_raw_parts(sec.bytes, sec.length) }.to_vec()),
-                EmittedSectionKind::GeneratedXdata => (".xdata", unsafe { slice::from_raw_parts(sec.bytes, sec.length) }.to_vec()),
-            };
-            let layout = match sec.layout_kind {
-                1 => {
-                    let code = &mut all[sec.source_index].1;
-                    code.tail_regions.take().map(|tails| CodeLayout::Function {
-                        tails,
-                        references: std::mem::take(&mut code.tail_references),
-                        sources: std::mem::replace(&mut code.sources, crate::native::CodeSources::Unavailable),
-                    })
-                }
-                2 => Some(CodeLayout::Startup),
-                3 => Some(CodeLayout::Print(scalar_from_code(sec.layout_scalar))),
-                4 => Some(CodeLayout::ImportThunk),
-                _ => None,
-            };
-            let associated = if sec.has_associated != 0 { vec![sec.pdata, sec.xdata] } else { Vec::new() };
-            sections.push(Section {
-                name: name.into(), bytes: SectionData::Initialized(bytes), flags: sec.flags,
-                relocations: Vec::new(), associated, layout,
-            });
-        }
-        for rel in b_relocations {
-            let target = match rel.target {
-                EmittedRelocTarget::Section => Target::Section(rel.target_section, 0),
-                EmittedRelocTarget::Symbol => Target::Symbol(unsafe { rel.name.text() }.to_owned()),
-                EmittedRelocTarget::Import => Target::Import(Import {
-                    dll: unsafe { rel.dll.text() }.to_owned(),
-                    name: unsafe { rel.name.text() }.to_owned(),
-                }),
-            };
-            sections[rel.section].relocations.push(Relocation { offset: rel.offset, kind: rel.kind, target });
-        }
-        let mut positions = BTreeMap::new();
-        let mut stack = Vec::with_capacity(b_frames.len());
-        for frame in b_frames {
-            let name = match frame.kind {
-                EmittedFrameKind::Startup => "mainCRTStartup".into(),
-                EmittedFrameKind::Entry => format!("entry {}", all[frame.source_index].0),
-                EmittedFrameKind::Defined => {
-                    let name = all[frame.source_index].0.clone();
-                    positions.insert(name.clone(), (frame.section, 0));
-                    name
-                }
-                EmittedFrameKind::PrintHelper | EmittedFrameKind::ThunkHelper => {
-                    let (f, r) = reloc_origins[frame.source_index];
-                    format!("{:?}", all[f].1.relocations[r].target)
-                }
-            };
-            let calls = b_calls[frame.call_start..frame.call_start + frame.call_count].iter().map(|call| match call.kind {
-                0 => Call::Reference { relocation: call.relocation, tail: false },
-                1 => Call::Reference { relocation: call.relocation, tail: true },
-                _ => Call::Indirect,
-            }).collect();
-            stack.push(Frame { name, coff: Some((frame.section, 0)), local: frame.local, calls });
-        }
-        if emitted.has_main != 0 {
-            positions.entry("main".into()).or_insert((emitted.main_section, 0));
-        }
-        let factory_entries = b_factories.iter().map(|entry| Relocation {
-            offset: entry.offset, kind: entry.kind, target: Target::Section(entry.section, 0),
+        let handle = NonNull::new(built.object).expect("B object_build_emitted returned null");
+        let mut object = unsafe { Object::from_handle(handle, None) };
+        let layout_rows = if built.section_count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(built.section_layouts, built.section_count as usize) }
+        };
+        object.layouts = layout_rows.iter().map(|info| match info.kind {
+            1 => {
+                let code = &mut all[info.source_index as usize].1;
+                code.tail_regions.take().map(|tails| CodeLayout::Function {
+                    tails,
+                    references: std::mem::take(&mut code.tail_references),
+                    sources: std::mem::replace(&mut code.sources, crate::native::CodeSources::Unavailable),
+                })
+            }
+            2 => Some(CodeLayout::Startup),
+            3 => Some(CodeLayout::Print(scalar_from_code(info.scalar))),
+            4 => Some(CodeLayout::ImportThunk),
+            _ => None,
         }).collect();
-        Ok(EmittedFunctions {
-            sections, positions, stack, factory_entries,
-            stack_bytes: emitted.stack_bytes, first_factory_frame: emitted.first_factory_frame,
+        Ok(BuiltObject {
+            object,
+            factory_entries: built.factory_entries,
+            factory_entry_count: built.factory_entry_count,
         })
     }
 }
@@ -727,7 +707,6 @@ fn read_member_interface(name: &str, bytes: &[u8]) -> Result<CompiledInterface> 
 #[derive(Clone)]
 enum Storage {
     Captured(Arc<FileBytes>),
-    Generated(Arc<Vec<u8>>),
 }
 
 // The original snapshot owns storage. Each consumer holds the range it reads.
@@ -751,10 +730,10 @@ impl ObjectBytes {
         Self { storage: Storage::Captured(Arc::new(bytes)), range }
     }
 
-    pub(crate) fn decode_input<Bytes: ReadSection, Output>(
+    pub(crate) fn decode_input<Output>(
         self,
         mode: ReadMode,
-        object: impl FnOnce(Object<Bytes>) -> Output,
+        object: impl FnOnce(Object) -> Output,
         library: impl FnOnce(Library) -> Output,
     ) -> Result<Output> {
         if has_signature(&self) {
@@ -762,11 +741,6 @@ impl ObjectBytes {
         } else {
             Ok(object(coff::decode(&self, mode)?))
         }
-    }
-
-    pub(super) fn generated(bytes: Vec<u8>) -> Self {
-        let range = 0..bytes.len();
-        Self { storage: Storage::Generated(Arc::new(bytes)), range }
     }
 
     pub(super) fn slice(&self, range: Range<usize>) -> Self {
@@ -779,10 +753,7 @@ impl Deref for ObjectBytes {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        let bytes: &[u8] = match &self.storage {
-            Storage::Captured(bytes) => bytes,
-            Storage::Generated(bytes) => bytes,
-        };
+        let Storage::Captured(bytes) = &self.storage;
         &bytes[self.range.clone()]
     }
 }
@@ -791,9 +762,9 @@ impl AsRef<[u8]> for ObjectBytes {
     fn as_ref(&self) -> &[u8] { self }
 }
 
-fn member_object<Bytes: ReadSection>(name: &str, bytes: &ObjectBytes, native: bool, mode: ReadMode) -> Result<Object<Bytes>> {
-    (if native {coff::Reader::new(bytes)?.native(name)} else {coff::decode(bytes, mode)})
-        .map_err(|error|format!("静态库成员 {name}：{error}").into())
+fn member_object(name: &str, bytes: &ObjectBytes, native: bool, mode: ReadMode) -> Result<Object> {
+    (if native { coff::Reader::new(bytes)?.native(name) } else { coff::decode(bytes, mode) })
+        .map_err(|error| format!("静态库成员 {name}：{error}").into())
 }
 pub struct Library {
     directory: NonNull<std::ffi::c_void>,
@@ -919,7 +890,7 @@ impl Library {
     fn member_bytes(&self,member:ArchiveReadMember)->(&str,ObjectBytes) {
         (member.name.validated_name(&self.bytes),self.bytes.slice(member.body.range()))
     }
-    pub(crate) fn extract<Bytes: ReadSection>(&mut self, symbol: &str, stack_output: bool) -> Result<Option<Object<Bytes>>> {
+    pub(crate) fn extract(&mut self, symbol: &str, stack_output: bool) -> Result<Option<Object>> {
         let selected=unsafe{library_take(self.directory.as_ptr(),symbol.as_ptr(),symbol.len())};
         match selected.result {
             0=>return Ok(None),
@@ -928,7 +899,7 @@ impl Library {
         }
         let (name,bytes)=self.member_bytes(selected.member);
         let object=member_object(name, &bytes, self.native, ReadMode::Link { stack: stack_output })?;
-        if !matches!(object.kind,Kind::Module{..}) {
+        if !object.is_module() {
             return Err(format!("静态库成员 {name} 不是独立模块").into());
         }
         Ok(Some(object))

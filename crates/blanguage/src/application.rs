@@ -4,7 +4,7 @@ use crate::{
     ast::{Access, Target},
     ir::{self, CallArgument, CallParameter, CallParameterKind, CallTarget, FunctionBody, Inst, InstKind, Program, Scalar, Ty, ValueCode},
     optimize::{self, BlockSpan, InstructionStorage, SelectionTail},
-    object::{self, Kind, Object},
+    object::{self, BuildIdentity, Object},
 };
 use std::{borrow::Cow, collections::BTreeMap, ffi::c_void, path::Path, ptr, sync::Arc};
 pub struct Application {
@@ -104,40 +104,23 @@ impl Unit<'_> {
         }).transpose()?;
         let factory_entry_count = resource_code.len();
         functions.extend(resource_code);
-        let emitted = match main {
-            Some(main) => object::application_code(
-                main, functions, factory_entry_count, &self.imports, &prefix, self.name,
-            ),
-            None => object::module_code(functions, factory_entry_count, &self.imports, &prefix),
-        }?;
-        let symbol = |name: &str, contract| {
-            let (section, value) = emitted.positions[name];
-            object::Symbol {
-                definition: object::Definition { name: name.into(), section, value, function: true },
-                contract,
-            }
+        let identity = match self.kind {
+            UnitKind::Application(_) => BuildIdentity::Application,
+            UnitKind::Module { interface, requirements, exports } => BuildIdentity::Module {
+                interface: interface.as_ref(),
+                requirements: requirements.as_ref(),
+                exports,
+            },
         };
-        let stack_bytes = emitted.stack_bytes;
-        let (kind, mut symbols) = match self.kind {
-            UnitKind::Application(_) => (Kind::Application { stack_bytes }, vec![symbol("main", Vec::new())]),
-            UnitKind::Module { interface, requirements, exports } => (
-                Kind::Module { interface: interface.clone(), requirements: requirements.clone(), stack_bytes },
-                exports.iter().map(|(name, contract)| symbol(name, contract.get().unwrap().clone())).collect(),
-            ),
-        };
-        symbols.extend(emitted.factory_symbols());
-        let (archive, factory) = match compiled_resources {
-            Some((archive, factory)) => (Some(archive), Some(factory)),
-            None => (None, None),
-        };
-        let mut object = Object {
-            name: self.name.into(), kind, sections: emitted.sections, stack: emitted.stack,
-            symbols, imports: self.imports.into_owned(), archive,
-        };
-        if let Some(factory) = factory {
-            factory.emit(&mut object, emitted.factory_entries);
+        let mut built = object::build_emitted(
+            self.name, identity, main.map(|code| (self.name.into(), code)),
+            functions, factory_entry_count, &self.imports, &prefix,
+        )?;
+        if let Some((archive, factory)) = compiled_resources {
+            built.object.set_archive(archive);
+            factory.emit(&mut built.object, built.factory_entries, built.factory_entry_count);
         }
-        Ok(object)
+        Ok(built.object)
     }
 }
 
@@ -584,7 +567,7 @@ pub(crate) fn resource_prefix(name: &str) -> String {
 mod factory {
     use super::{ElementCompletion, Resources};
     use crate::ir::{dataflow::{self, Span}, layout::Text};
-    use crate::object::{self, CodeLayout, Definition, Object, Relocation, ResourceBinding, Section, Symbol, Target, stack::Frame};
+    use crate::object::{self, BindingBytes, Object};
     use std::{ffi::c_void, ptr};
 
     #[derive(Clone, Copy)]
@@ -597,39 +580,16 @@ mod factory {
 
     pub(super) struct ResourceFactory { info: FactoryInfo, image: Vec<u8> }
 
-    #[repr(C)]
-    struct FactoryRelocation { offset: usize, section: usize, kind: u16 }
-
-    #[repr(u32)]
-    #[allow(dead_code)]
-    enum SectionKind { Image, Ranges, Code }
-
-    #[repr(C)]
-    struct FactorySection {
-        name: Text,
-        bytes: *const u8,
-        length: usize,
-        relocations: *const FactoryRelocation,
-        relocation_count: usize,
-        flags: u32,
-        kind: SectionKind,
-    }
-
-    #[repr(C)]
-    struct FactoryObject {
-        section: unsafe extern "C" fn(*mut c_void, FactorySection),
-        define: unsafe extern "C" fn(*mut c_void, Text, usize, u32),
-        bind: unsafe extern "C" fn(*mut c_void, FactoryInfo, usize),
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.resource_factory::own_factory"]
         fn own_factory(prefix: Text, types: u32, programs: u32, expose_ranges: u32) -> FactoryInfo;
         #[link_name = "bootstrap.resource_factory::release_factory"]
         fn release_factory(info: FactoryInfo);
-        #[link_name = "bootstrap.resource_factory::emit_module_factory"]
-        fn emit_module_factory(info: FactoryInfo, section: usize, bytes: u64, entries: u64,
-            context: *mut c_void, output: FactoryObject);
+        #[link_name = "bootstrap.object_build::object_build_emit_factory"]
+        fn object_build_emit_factory(
+            obj: *mut c_void, info: FactoryInfo, image: BindingBytes,
+            entries: *const c_void, entry_count: u64, abi: BindingBytes,
+        ) -> u64;
         #[link_name = "bootstrap.resource_factory::write_range_name"]
         fn write_range_name(prefix: Text, index: usize, output: *mut u8) -> usize;
         #[link_name = "bootstrap.resource_factory::encode_wrappers"]
@@ -656,66 +616,19 @@ mod factory {
             (!self.info.names.ranges.bytes.is_null()).then(|| unsafe { self.info.names.ranges.as_str() })
         }
 
-        pub(super) fn emit(mut self, object: &mut Object, entries: Vec<Relocation>) {
-            let section = object.sections.len();
-            let bytes = self.image.len() as u64;
-            let count = entries.len() as u64;
-            let mut output = Output { object, image: std::mem::take(&mut self.image), entries };
-            unsafe {
-                emit_module_factory(self.info, section, bytes, count, ptr::from_mut(&mut output).cast(),
-                    FactoryObject { section: Output::section, define: Output::define, bind: Output::bind });
-            }
+        pub(super) fn emit(self, object: &mut Object, entries: *const c_void, entry_count: u64) {
+            let code_section = unsafe {
+                object_build_emit_factory(
+                    object.handle(), self.info, BindingBytes::from_slice(&self.image),
+                    entries, entry_count, BindingBytes::from_slice(crate::resource::ABI),
+                )
+            } as usize;
+            object.set_factory_code_layout(code_section);
         }
     }
 
     impl Drop for ResourceFactory {
         fn drop(&mut self) { unsafe { release_factory(self.info) } }
-    }
-
-    struct Output<'a> {
-        object: &'a mut Object,
-        image: Vec<u8>,
-        entries: Vec<Relocation>,
-    }
-
-    impl Output<'_> {
-        unsafe extern "C" fn section(context: *mut c_void, input: FactorySection) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let (bytes, relocations, layout) = match input.kind {
-                SectionKind::Image => (std::mem::take(&mut state.image), Vec::new(), None),
-                SectionKind::Ranges => (vec![0; input.length], std::mem::take(&mut state.entries), None),
-                SectionKind::Code => {
-                    let bytes = unsafe { std::slice::from_raw_parts(input.bytes, input.length) }.to_vec();
-                    let rows = unsafe { std::slice::from_raw_parts(input.relocations, input.relocation_count) };
-                    let relocations = rows.iter().map(|row| Relocation {
-                        offset: row.offset, kind: row.kind, target: Target::Section(row.section, 0),
-                    }).collect();
-                    (bytes, relocations, Some(CodeLayout::ResourceFactory))
-                }
-            };
-            state.object.sections.push(Section {
-                name: unsafe { input.name.as_str() }.to_owned(), bytes, flags: input.flags, relocations,
-                associated: Vec::new(), layout,
-            }.initialized());
-        }
-
-        unsafe extern "C" fn define(context: *mut c_void, text: Text, section: usize, function: u32) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            state.object.symbols.push(Symbol {
-                definition: Definition { name: unsafe { text.as_str() }.to_owned(), section, value: 0, function: function != 0 },
-                contract: Vec::new(),
-            });
-        }
-
-        unsafe extern "C" fn bind(context: *mut c_void, info: FactoryInfo, section: usize) {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let name = unsafe { info.names.factory.as_str() }.to_owned();
-            state.object.stack.push(Frame { name: name.clone(), coff: Some((section, 0)), local: 0, calls: Vec::new() });
-            state.object.archive.as_mut().unwrap().resources = Some(ResourceBinding {
-                prefix: unsafe { info.prefix.as_str() }.to_owned(), types: info.types, programs: info.programs,
-                abi: crate::resource::ABI.to_vec(), code: vec![name],
-            });
-        }
     }
 
     #[repr(C)]
@@ -801,7 +714,7 @@ mod factory {
 
     pub(super) fn wrappers(
         factory: &ResourceFactory, resources: &Resources, root: bool, tasks: bool,
-    ) -> object::Result<object::Archive> {
+    ) -> object::Result<object::PreparedArchive> {
         let input = WrapperInput {
             prefix: factory.info.prefix, factory: factory.info.names.factory,
             types: factory.info.types,
@@ -1030,22 +943,19 @@ pub(crate) mod dll {
             DllEntryStatus::StackRange => return Err("算法 DLL 宿主入口超出 Windows x64 栈位移或代码范围".into()),
         }
         product.entry.coff.check()?;
-        let imports = program.imports.clone();
-        let emitted = object::module_code(outputs.functions, product.factory_entries, &imports, prefix)?;
-        let archive = product.entry.archive.finish(outputs.exports, true)?;
-        let mut object = object::Object {
-            name: program.name().into(), kind: object::Kind::Library {
-                prefix: prefix.to_owned(), header: header.into_text(), binding: binding.into_text(),
+        let mut built = object::build_emitted(
+            program.name(),
+            object::BuildIdentity::Library {
+                prefix, header: &header.into_text(), binding: &binding.into_text(),
             },
-            sections: emitted.sections, stack: emitted.stack, symbols: Vec::new(), imports, archive: Some(archive),
-        };
+            None, outputs.functions, product.factory_entries, &program.imports, prefix,
+        )?;
+        let archive = product.entry.archive.finish(outputs.exports, true)?;
+        built.object.set_archive(archive);
         if let Some(factory) = outputs.resources {
-            factory.emit(&mut object, emitted.factory_entries);
+            factory.emit(&mut built.object, built.factory_entries, built.factory_entry_count);
         }
-        object.symbols.extend(emitted.positions.into_iter().map(|(name, (section, value))| object::Symbol {
-            definition: object::Definition { name, section, value, function: true }, contract: Vec::new(),
-        }));
-        Ok(object)
+        Ok(built.object)
     }
 
     /// SDK 现有构建 API 组合正式编译与链接；C/C++ 和 Rust 的 DLL ABI 保持。

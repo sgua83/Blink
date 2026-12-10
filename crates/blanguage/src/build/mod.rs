@@ -391,7 +391,7 @@ mod object {
                 };
                 let direct = world.build_declarations.as_ref().unwrap().borrow();
                 let declarations = super::used_declarations(&world, &direct);
-                let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter());
+                let imports = identity::references(definitions, imported, object.import_names(), declarations.iter());
                 let stored = identity::encode(&source, &imports, None, &declarations);
                 let bytes = object.build_bytes(&stored).map_err(error)?;
                 publish(&artifact, replace_existing, &bytes, None, ArtifactPublication::Generation)?;
@@ -1820,7 +1820,7 @@ mod inputs {
         source: unsafe extern "C" fn(*mut c_void, CaptureName, CapturePath) -> CaptureOpened,
         provider_input: unsafe extern "C" fn(*mut c_void, usize) -> CaptureProvider,
         open_provider_source: unsafe extern "C" fn(*mut c_void, CaptureName, *const PathBuf) -> CaptureOpened,
-        open_provider_text: unsafe extern "C" fn(*mut c_void, CaptureName, *const Arc<str>) -> CaptureOpened,
+        open_provider_text: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void) -> CaptureOpened,
         module_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
         bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void),
         provider: unsafe extern "C" fn(*const c_void, CaptureName) -> usize,
@@ -1886,9 +1886,11 @@ mod inputs {
             ProviderInterface::Unit(path) => CaptureProvider {
                 input: ptr::from_ref(path).cast(), kind: ProviderKind::Source,
             },
-            ProviderInterface::Object(Object { kind: Kind::Module { interface, .. }, .. })
-            | ProviderInterface::Interface(interface) => CaptureProvider {
-                input: ptr::from_ref(interface).cast(), kind: ProviderKind::Compiled,
+            ProviderInterface::Object(object) if object.is_module() => CaptureProvider {
+                input: (provider + 1) as *const c_void, kind: ProviderKind::Compiled,
+            },
+            ProviderInterface::Interface(_) => CaptureProvider {
+                input: (provider + 1) as *const c_void, kind: ProviderKind::Compiled,
             },
             ProviderInterface::Object(_) => CaptureProvider { input: ptr::null(), kind: ProviderKind::Unsupported },
         }
@@ -1901,14 +1903,18 @@ mod inputs {
         CaptureOpened::from_module(module, CaptureStatus::Provider)
     }
 
-    unsafe extern "C" fn capture_provider_text(context: *mut c_void, name: CaptureName, header: *const Arc<str>) -> CaptureOpened {
+    unsafe extern "C" fn capture_provider_text(context: *mut c_void, name: CaptureName, header: *const c_void) -> CaptureOpened {
         let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-        let header = unsafe { &*header };
+        let header: Cow<'_, Arc<str>> = match state.providers.interface((header as usize) - 1) {
+            ProviderInterface::Object(object) => Cow::Owned(Arc::from(object.module_interface().unwrap())),
+            ProviderInterface::Interface(interface) => Cow::Borrowed(interface),
+            ProviderInterface::Unit(_) => unreachable!(),
+        };
         let requested = unsafe { name.text() };
-        match state.parsed.parse_interface(requested, header) {
+        match state.parsed.parse_interface(requested, &header) {
             Ok(module) => CaptureOpened::from_module(module, CaptureStatus::Provider),
             Err(error) => {
-                state.interfaces.put(requested, header.clone(), Err(error));
+                state.interfaces.put(requested, header.into_owned(), Err(error));
                 CaptureOpened::failed(name)
             }
         }

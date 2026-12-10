@@ -493,8 +493,12 @@ impl ContractDefinitions {
 
     pub(crate) fn from_object(object: &Object) -> Self {
         Self {
-            imports: contract_table(object.imports.iter().map(|(name, contract)| (name, contract.clone()))),
-            exports: contract_table(object.symbols.iter().map(|symbol| (&symbol.definition.name, symbol.contract.clone()))),
+            imports: contract_table(object.imports().iter().map(|imp| unsafe {
+                (imp.name.as_str(), imp.contract.as_bytes().to_vec())
+            })),
+            exports: contract_table(object.symbols().iter().map(|sym| unsafe {
+                (sym.name.as_str(), sym.contract.as_bytes().to_vec())
+            })),
         }
     }
 }
@@ -540,11 +544,14 @@ impl Directory<Imported> {
     }
 
     pub(crate) fn object(&mut self, object: &Object) -> codec::Result<()> {
-        let Kind::Module { interface, requirements, .. } = &object.kind else {
-            return Err(format!("{} 不是独立模块产物", object.name).into());
+        let Some(interface) = object.module_interface() else {
+            return Err(format!("{} 不是独立模块产物", object.name()).into());
         };
-        self.insert_provider(&object.name, Imported {
-            interface: ModuleInterface { header: interface.clone(), requirements: requirements.clone() },
+        self.insert_provider(object.name(), Imported {
+            interface: ModuleInterface {
+                header: Arc::from(interface),
+                requirements: Arc::new(object.module_requirements()),
+            },
             definitions: Arc::new(PublishedContracts::ready(ContractDefinitions::from_object(object))),
         })
     }

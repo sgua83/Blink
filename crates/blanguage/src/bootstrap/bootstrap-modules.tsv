@@ -102,6 +102,10 @@ l	s	contract_apply	bootstrap/contract_apply.b	native_rows;condition_index
 l	s	condition_slot_fields	bootstrap/condition_slot_fields.b	ordered_tree;clause_storage	
 l	s	condition_slots	bootstrap/condition_slots.b	ordered_tree;proof_facts;fact_key;clause_storage;condition_slot_fields;condition_index;output_bindings;proof_origins;scalar_values	
 l	s	element_proofs	bootstrap/element_proofs.b	native_rows;ordered_tree;value_wire;proof_columns;proof_origins;proof_ranges;clause_storage;proof_range_storage;proof_facts;contract_codec;condition_codec;scalar_ranges	
+l	s	object_store	bootstrap/object_store.b	native_rows;bindings;coff_format;metadata;native_resources	
+l	s	object_encode	bootstrap/object_encode.b	native_rows;bindings;coff_format;coff;coff_write;metadata;host_file;object_store	
+l	s	object_restore	bootstrap/object_restore.b	native_rows;bindings;coff_read;metadata_read;object_read;object_store	
+l	s	object_link	bootstrap/object_link.b	native_rows;bindings;coff;native_select;native_resources;combine;stack_report;object_store	
 c	s	lexer	bootstrap/lexer.b		
 c	s	ast_storage	bootstrap/ast_storage.b		
 c	s	parser	bootstrap/parser.b	unicode_scalar;lexer;ast_storage	
@@ -298,3 +302,4 @@ c	s	proof_domain_join	bootstrap/proof_domain_join.b	proof_facts;fact_key;scalar_
 c	s	call_domain	bootstrap/call_domain.b	builtin_type;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;proof_columns;proof_origins;proof_range_storage;scalar_values;integer_ranges;float_ranges;float_proofs;known_bits;scalar_fold	
 c	s	call_fact	bootstrap/call_fact.b	native_rows;builtin_type;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;condition_evaluation;condition_topology;call_domain;proof_range_storage;scalar_values;float_ranges;known_bits;scalar_fold;predicate_cases	
 c	s	call_proof	bootstrap/call_proof.b	native_rows;scalar_ranges;ordered_tree;fact_key;proof_facts;clause_storage;condition_slot_fields;call_domain;proof_columns;proof_origins;proof_range_storage;proof_ranges;known_bits;scalar_fold	
+c	s	object_build	bootstrap/object_build.b	native_rows;bindings;object_store;object_emit;resource_factory	
