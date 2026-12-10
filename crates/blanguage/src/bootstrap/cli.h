@@ -153,7 +153,7 @@ struct CompileDispatchHost {
 };
 
 // Arguments and operand storage belong to the caller for the synchronous command.
-extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands, u32 inherited,
+extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands,
     CompileDispatchHost host) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
@@ -168,10 +168,12 @@ struct BootstrapPlanHost {
     address context;
     cfn<void,address,BootstrapBytes,BootstrapBytes,BootstrapBytes,BootstrapBytes> module;
     cfn<u32,address,BootstrapBytes> instance;
+    cfn<void,address,BootstrapBytes> library;
 };
-enum BootstrapPlanResult:u32 { Complete=0; Invalid=1; Instance=2; };
-extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost host) on cpu
-    requires nonzero(host.module) requires nonzero(host.instance);
+enum BootstrapPlanKind:u32 { Complete=0; Invalid=1; Instance=2; Library=3; Input=4; };
+struct BootstrapPlanResult { BootstrapPlanKind kind; u32 status; };
+extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapPlanHost host) on cpu
+    requires nonzero(host.module) requires nonzero(host.instance) requires nonzero(host.library);
 
 enum ProgramRequest:u32 { Check=0; All=1; Entry=2; };
 struct ProgramResults { u64 count; u32 generics; u32 success; };

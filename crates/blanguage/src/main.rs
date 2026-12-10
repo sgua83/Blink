@@ -1,4 +1,4 @@
-use std::{borrow::Cow, ffi::{OsStr, OsString, c_void}, io::{Read, Write}, num::NonZeroUsize, os::windows::ffi::OsStringExt, path::{Path, PathBuf}, process::ExitCode};
+use std::{borrow::Cow, ffi::{OsString, c_void}, io::Write, num::NonZeroUsize, os::windows::ffi::OsStringExt, path::{Path, PathBuf}, process::ExitCode};
 
 use blanguage::{ToolArgument as Argument, ToolArguments};
 use blanguage::{
@@ -133,7 +133,6 @@ unsafe extern "C-unwind" {
         paths: *const c_void,
         count: usize,
         operands: OperandSink,
-        inherited: u32,
         host: CompileDispatchHost,
     );
 }
@@ -215,7 +214,6 @@ impl CompileCommandLine {
         })
     }
 }
-mod worker_protocol;
 fn attach_compiler_devices(compiler: blanguage::Compiler) -> std::io::Result<blanguage::Compiler> {
     let root = std::env::current_exe()?.parent().and_then(Path::parent)
         .ok_or_else(|| std::io::Error::other("Blink 工具缺少安装根"))?.to_path_buf();
@@ -242,7 +240,6 @@ struct CompileInvocation<'a> {
 fn run() -> CommandResult {
     let tool_args = ToolArguments::read();
     let arguments = tool_args.native();
-    let inherited = std::env::var_os(worker_protocol::BOOTSTRAP_JOBSERVER).as_deref() == Some(OsStr::new("1"));
     let mut operands = Operands::default();
     let mut invocation = CompileInvocation {
         args: &tool_args, operands: &mut operands, result: Ok(()), artifact_report: String::new(),
@@ -265,7 +262,7 @@ fn run() -> CommandResult {
     // B parses into the original operands before synchronously using the invocation.
     unsafe {
         run_compile_command(arguments.as_ptr(), tool_args.native_paths(), arguments.len(),
-            invocation.operands.sink(), u32::from(inherited), host);
+            invocation.operands.sink(), host);
     }
     invocation.result?;
     if !invocation.artifact_report.is_empty() {
@@ -285,7 +282,6 @@ unsafe extern "C-unwind" fn command_version(_: *mut c_void) {
 
 unsafe extern "C-unwind" fn command_help(_: *mut c_void) {
     unsafe { write_compile_help(std::ptr::null_mut(), print_compile_help); }
-    println!("{}", worker_protocol::BOOTSTRAP_JOBSERVER_HELP);
 }
 
 unsafe extern "C-unwind" fn command_inputs(
@@ -698,15 +694,18 @@ struct BootstrapPlanHost {
     context: *mut c_void,
     module: unsafe extern "C" fn(*mut c_void, BootstrapBytes, BootstrapBytes, BootstrapBytes, BootstrapBytes),
     instance: unsafe extern "C" fn(*mut c_void, BootstrapBytes) -> u32,
+    library: unsafe extern "C" fn(*mut c_void, BootstrapBytes),
 }
 
 #[expect(dead_code, reason = "B returns the request decoding result")]
 #[repr(u32)]
-enum BootstrapPlanResult { Complete, Invalid, Instance }
+enum BootstrapPlanKind { Complete, Invalid, Instance, Library, Input }
+#[repr(C)]
+struct BootstrapPlanResult { kind: BootstrapPlanKind, status: u32 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.cli::read_bootstrap_plan"]
-    fn read_bootstrap_plan(bytes: BootstrapBytes, host: BootstrapPlanHost) -> BootstrapPlanResult;
+    fn read_bootstrap_plan(host: BootstrapPlanHost) -> BootstrapPlanResult;
 }
 
 struct BootstrapModule {
@@ -720,6 +719,7 @@ struct BootstrapModule {
 #[derive(Default)]
 struct BootstrapPlan {
     modules: Vec<BootstrapModule>,
+    library: PathBuf,
 }
 
 unsafe extern "C" fn bootstrap_module(
@@ -743,26 +743,28 @@ unsafe extern "C" fn bootstrap_instance(context: *mut c_void, name: BootstrapByt
 }
 
 
+unsafe extern "C" fn bootstrap_library(context: *mut c_void, library: BootstrapBytes) {
+    unsafe { &mut *context.cast::<BootstrapPlan>() }.library = unsafe { library.path() };
+}
+
 fn build_bootstrap(compiler: &blanguage::Compiler) -> CommandResult {
     use blanguage::build::{ObjectKind, Unit, UnitKind};
-    let mut input = Vec::new();
-    std::io::stdin().lock().read_to_end(&mut input)?;
     let mut plan = BootstrapPlan::default();
     let host = BootstrapPlanHost { context: std::ptr::from_mut(&mut plan).cast(),
-        module: bootstrap_module, instance: bootstrap_instance };
-    match unsafe { read_bootstrap_plan(BootstrapBytes { data: input.as_ptr(), count: input.len() }, host) } {
-        BootstrapPlanResult::Complete => {}
-        BootstrapPlanResult::Invalid => return Err("B 引导构建请求的长度或记录不完整".into()),
-        BootstrapPlanResult::Instance => return Err("B 引导构建的具体实例名称不是 UTF-8".into()),
+        module: bootstrap_module, instance: bootstrap_instance, library: bootstrap_library };
+    let result = unsafe { read_bootstrap_plan(host) };
+    match result.kind {
+        BootstrapPlanKind::Complete => {}
+        BootstrapPlanKind::Invalid => return Err("B 引导构建请求的长度或记录不完整".into()),
+        BootstrapPlanKind::Instance => return Err("B 引导构建的具体实例名称不是 UTF-8".into()),
+        BootstrapPlanKind::Library if result.status == 203 => return Err("B 引导构建缺少库源码根".into()),
+        BootstrapPlanKind::Library | BootstrapPlanKind::Input => return Err(io::Error::from_raw_os_error(result.status as i32).into()),
     }
-    drop(input);
     let units: Vec<_> = plan.modules.iter().map(|module| Unit {
         path: &module.path, root: &module.root, output: &module.output,
         kind: UnitKind::Object(ObjectKind::Module(&module.instances)), dependencies: &module.dependencies,
     }).collect();
-    let library = std::env::var_os(worker_protocol::BOOTSTRAP_LIBRARY)
-        .map(PathBuf::from).ok_or("B 引导构建缺少库源码根")?;
-    compiler.build_bootstrap(&units, &library).map_err(|error| error as Box<dyn std::error::Error>)
+    compiler.build_bootstrap(&units, &plan.library).map_err(|error| error as Box<dyn std::error::Error>)
 }
 
 fn run_program(compiler: &blanguage::Compiler, args: &ToolArguments, line: &CompileCommandLine) -> CommandResult {

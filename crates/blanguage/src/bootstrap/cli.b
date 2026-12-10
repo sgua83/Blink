@@ -15,6 +15,9 @@ import bootstrap.spirv_file;
 import bootstrap.program_description;
 import blink.windows.coff;
 import blink.windows.process_core;
+import blink.windows.process;
+import blink.windows.environment;
+import blink.windows.error;
 
 extern "C" address malloc(u64 length) on cpu from "ucrtbase.dll";
 extern "C" void free(address data) on cpu from "ucrtbase.dll";
@@ -671,7 +674,7 @@ extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagn
 
 extern "C" void write_compile_help(address context, cfn<void,address,address,u64> emit) on cpu
     requires nonzero(emit) {
-    command_message(context, emit, "Blink compiler\nbc --version\nbc inputs <compiled.obj|entry.blbi>\nbc code <entry.blbi> [--observations <ranges.blcr>]\nbc code --image <deployment.blri> [--observations <ranges.blcr>]\nbc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol]\nbc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]\nbc spirv <module.spv>\nbc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]\nbc layout <module.h|module.b> <type> [-I module-root] [--field path]\nGlobal compile options before command: [--jobs N | --cpus group:number,...] [--max-parameter-bytes N]\nbc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>]\nbc -c <module.b> --cpu|--gpu <program> -o <entry.blbi> [-I module-root] [--import module.obj|library.lib|plugin.blplugin]\nbc check <module.b> [module-root] [program<args>]\nbc build <module.b> <output-directory> [module-root] [program<args>]\nLink separately: blink <input.obj> -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|plugin.blplugin>...] -o <deployment.blri>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n");
+    command_message(context, emit, "Blink compiler\nbc --version\nbc inputs <compiled.obj|entry.blbi>\nbc code <entry.blbi> [--observations <ranges.blcr>]\nbc code --image <deployment.blri> [--observations <ranges.blcr>]\nbc code --object <compiled.obj> [--observations <ranges.blcf>] [--section number | --function exact-symbol]\nbc x64 <instruction-bytes> [--ip file-base-ip] [--offset bytes] [--length bytes]\nbc spirv <module.spv>\nbc ir <module.b> [-I root] [--module | --program name | --entry name] [--function qualified-name | --stage index] [--import object|archive] [--instance name]\nbc layout <module.h|module.b> <type> [-I module-root] [--field path]\nGlobal compile options before command: [--jobs N | --cpus group:number,...] [--max-parameter-bytes N]\nbc -c <module.b> -o <output.obj> [-I module-root] [--entry main | --program name | --module] [--import module.obj|library.lib] [--instance function<args>]\nbc -c <module.b> --cpu|--gpu <program> -o <entry.blbi> [-I module-root] [--import module.obj|library.lib|plugin.blplugin]\nbc check <module.b> [module-root] [program<args>]\nbc build <module.b> <output-directory> [module-root] [program<args>]\nLink separately: blink <input.obj> -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --image <entry.blbi> [<module.obj|archive.lib|plugin.blplugin>...] -o <deployment.blri>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\nBootstrap worker: BLINK_BOOTSTRAP_JOBSERVER=1 uses the inherited Cargo jobserver\n");
 }
 
 enum ResourceOption:u32 { None=0; Jobs=1; Cpus=2; ParameterLimit=3; };
@@ -886,7 +889,19 @@ void run_artifact_command(address paths,CompileCommandLine line,CompileDispatchH
     if (bytes.data != address()) { release_host_bytes(bytes.data); }
 }
 
-extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands, u32 inherited,
+u32 bootstrap_variable<const N:u32>(array<u8,N> name,address data,u32 capacity) on cpu {
+    array<u16,N+1> wide=array<u16,N+1>(u16(0));
+    for(index in 0..N){wide[index]=u16(name[index]);}
+    return GetEnvironmentVariableW(address_of(wide[0]),data,capacity);
+}
+
+u32 inherited_bootstrap_resources() on cpu {
+    array<u16,2> value=array<u16,2>(u16(0));
+    let units=bootstrap_variable("BLINK_BOOTSTRAP_JOBSERVER",address_of(value[0]),2);
+    return u32(units==1 && value[0]==u16(49));
+}
+
+extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands,
     CompileDispatchHost host) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
@@ -895,7 +910,7 @@ extern "C" void run_compile_command(address arguments,address paths,u64 count, O
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
     requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
     requires nonzero(host.bootstrap_build) {
-    CompileCommandLine line = parse_compile_arguments(arguments, count, operands, inherited);
+    CompileCommandLine line = parse_compile_arguments(arguments, count, operands, inherited_bootstrap_resources());
     if (line.prefix_error != CompileError::None) {
         host.diagnostic(host.context, line.prefix_error, line.error_index);
         return;
@@ -957,12 +972,12 @@ BootstrapBytes bootstrap_field<const WIDTH:u32>(inout BootstrapReader reader) on
 
 // Counts and member indices are little-endian u64. Paths contain Windows
 // UTF-16 code units and instance fields contain UTF-8 bytes.
-extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost host) on cpu
+BootstrapPlanKind decode_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost host) on cpu
     requires nonzero(host.module) requires nonzero(host.instance) {
     BootstrapReader reader = BootstrapReader(bytes.data,bytes.count,true);
     u64 units = bootstrap_number(reader);
     // Keep the released seed request layout: slot two is zero for compiler-only work.
-    if (bootstrap_number(reader) != 0u64) { return BootstrapPlanResult::Invalid; }
+    if (bootstrap_number(reader) != 0u64) { return BootstrapPlanKind::Invalid; }
     u64 unit = 0u64;
     while (unit < units) {
         BootstrapBytes source = bootstrap_field<2>(reader);
@@ -970,19 +985,51 @@ extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,Bootstra
         BootstrapBytes output = bootstrap_field<2>(reader);
         BootstrapBytes dependencies = bootstrap_field<8>(reader);
         u64 instances = bootstrap_number(reader);
-        if (!reader.valid) { return BootstrapPlanResult::Invalid; }
+        if (!reader.valid) { return BootstrapPlanKind::Invalid; }
         host.module(host.context,source,root,output,dependencies);
         u64 instance = 0u64;
         while (instance < instances) {
             BootstrapBytes name = bootstrap_field<1>(reader);
-            if (!reader.valid) { return BootstrapPlanResult::Invalid; }
-            if (host.instance(host.context,name)==0) { return BootstrapPlanResult::Instance; }
+            if (!reader.valid) { return BootstrapPlanKind::Invalid; }
+            if (host.instance(host.context,name)==0) { return BootstrapPlanKind::Instance; }
             instance += 1u64;
         }
         unit += 1u64;
     }
 
-    return reader.valid && reader.remaining == 0u64 ? BootstrapPlanResult::Complete : BootstrapPlanResult::Invalid;
+    return reader.valid && reader.remaining == 0u64 ? BootstrapPlanKind::Complete : BootstrapPlanKind::Invalid;
+}
+
+BootstrapPlanResult receive_bootstrap_library(BootstrapPlanHost host) on cpu requires nonzero(host.library) {
+    let key="BLINK_BOOTSTRAP_LIBRARY";
+    let capacity=bootstrap_variable(key,address(),0);
+    if(capacity==0){return BootstrapPlanResult(BootstrapPlanKind::Library,GetLastError());}
+    let bytes=malloc(u64(capacity)*size_of<u16>());
+    if(bytes==address()){return BootstrapPlanResult(BootstrapPlanKind::Library,8);}
+    SetLastError(0);
+    let written=bootstrap_variable(key,bytes,capacity);
+    let status=GetLastError();
+    if(written>=capacity || status!=0) {
+        free(bytes);
+        return BootstrapPlanResult(BootstrapPlanKind::Library,status==0?122:status);
+    }
+    host.library(host.context,BootstrapBytes(bytes,u64(written)*size_of<u16>()));
+    free(bytes);
+    return BootstrapPlanResult(BootstrapPlanKind::Complete,0);
+}
+
+extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapPlanHost host) on cpu
+    requires nonzero(host.module) requires nonzero(host.instance) requires nonzero(host.library) {
+    let request=read_host_bytes(GetStdHandle(STD_INPUT_HANDLE));
+    if(request.error.kind!=0){
+        if(request.data!=address()){release_host_bytes(request.data);}
+        let status=request.error.kind==4 ? request.error.native_code : (request.error.kind==2 ? 8 : 534);
+        return BootstrapPlanResult(BootstrapPlanKind::Input,status);
+    }
+    let kind=decode_bootstrap_plan(BootstrapBytes(request.data,request.length),host);
+    release_host_bytes(request.data);
+    if(kind!=BootstrapPlanKind::Complete){return BootstrapPlanResult(kind,0);}
+    return receive_bootstrap_library(host);
 }
 
 extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu
