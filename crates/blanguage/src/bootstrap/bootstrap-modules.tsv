@@ -8,7 +8,7 @@ s	s	resource_image	codec/resource_image.b	value_wire
 s	s	library_call	codec/library_call.b	native_rows;native_error	
 s	s	number_text	codec/number_text.b		
 s	s	ir_inspection	codec/ir_inspection.b	shared_ir_dataflow	
-s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error	
+s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error;names	
 s	s	shared_ir_dataflow	codec/ir_dataflow.b		
 s	s	condition_tree	codec/condition_tree.b		
 s	s	scalar_ranges	codec/scalar_ranges.b	native_rows	

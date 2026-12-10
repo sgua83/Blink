@@ -289,7 +289,7 @@ struct ViewRecords {
     PathHost paths;
     cfn<address,address,usize,usize,address,cfn<void,address,u32>> walk;
 };
-struct ViewBindingError { address native; address source; };
+struct DatasetBindingError { address native; address source; };
 struct ViewSource { address element; usize identity; address error; };
 struct ViewBindingHost {
     address context;
@@ -299,7 +299,7 @@ struct ViewBindingHost {
     cfn<u32,address,address> ensures memory(read) compatible;
     cfn<void,address,address,usize> publish;
 };
-extern "C" ViewBindingError bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
+extern "C" DatasetBindingError bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
     requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.name)
     requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.publish)
     requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.types.child)
@@ -411,6 +411,10 @@ extern "C" void bound_domain_completion(DomainCompletionRanges input, address ou
     cfn<void,address,BitRange> push) on cpu requires nonzero(push);
 
 struct DomainAliasTable { address data; usize count; };
+// Observe every requested slot before freezing any and consume distinct slots in order.
+extern "C" DatasetBindingError freeze_domain_bindings(address indices,usize count,usize slots,address context,
+    cfn<address,address,usize> freeze) on cpu requires nonzero(freeze);
+
 extern "C" usize domain_alias_capacity(usize count) on cpu;
 extern "C" usize record_domain_alias(DomainAliasTable table, usize identity, usize source) on cpu;
 extern "C" usize resolve_domain_alias(DomainAliasTable table, usize identity, usize missing) on cpu;

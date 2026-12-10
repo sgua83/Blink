@@ -4,6 +4,7 @@ use crate::{Result, error};
 use blanguage::ir::{ElementRange, ElementFact, ExecutionPlan, PrefixCount, PrefixRelation, ProgramInterface, Scalar};
 use std::{
     borrow::Cow,
+    ffi::c_void,
     collections::{BTreeMap, BTreeSet},
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -28,6 +29,11 @@ impl DomainStorage for crate::Dataset {
     }
 }
 
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::freeze_domain_bindings"]
+    fn freeze_domain_bindings(indices: *const usize, count: usize, slots: usize, context: *mut c_void,
+        freeze: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void) -> crate::views::DatasetBindingError;
+}
 // 运行期引用原物理存储及其中的实际数据字段；IR中的domain仍是逻辑参数索引。
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DomainRelation {
@@ -382,26 +388,23 @@ impl<D> DomainBindings<D> {
     pub fn into_datasets(self) -> Vec<D> {
         self.datasets
     }
-    pub(crate) fn freeze_with(
-        mut self,
-        bindings: &[usize],
-        mut freeze: impl FnMut(D) -> Result<D>,
+    pub(crate) fn freeze_with<F: FnMut(D) -> Result<D>>(
+        mut self, bindings: &[usize], mut freeze: F,
     ) -> Result<Self> {
-        let len = self.datasets.len();
-        if bindings.iter().any(|&binding| binding >= len) {
-            return Err(error("冻结域绑定索引越界"));
+        unsafe extern "C" fn apply<D, F: FnMut(D) -> Result<D>>(context: *mut c_void, index: usize) -> *mut c_void {
+            let (datasets, freeze) = unsafe { &mut *context.cast::<(&mut Vec<D>, &mut F)>() };
+            let end = datasets.len() - 1;
+            let data = datasets.swap_remove(index);
+            freeze(data).map(|frozen| {
+                datasets.push(frozen);
+                datasets.swap(index, end);
+            }).err().map_or(std::ptr::null_mut(), crate::application::abi::store_host_error)
         }
-        let mut bindings = Cow::Borrowed(bindings);
-        if !bindings.is_sorted() {
-            bindings.to_mut().sort_unstable();
-        }
-        for selected in bindings.chunk_by(|a, b| a == b) {
-            let binding = selected[0];
-            let data = self.datasets.swap_remove(binding);
-            self.datasets.push(freeze(data)?);
-            // 归还临时移到本槽的尾项，保持绑定与域关系的索引。
-            self.datasets.swap(binding, len - 1);
-        }
+        let slots = self.datasets.len();
+        let mut context = (&mut self.datasets, &mut freeze);
+        let result = unsafe { freeze_domain_bindings(bindings.as_ptr(), bindings.len(), slots,
+            std::ptr::from_mut(&mut context).cast(), apply::<D, F>) };
+        result.into_result()?;
         Ok(self)
     }
     /// order 索引本次所有旧绑定与按顺序追加的新绑定；不允许产生可写别名。

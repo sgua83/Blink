@@ -1,6 +1,7 @@
 module codec.type_layout;
 import codec.ir_dataflow;
 import codec.scalar_ranges;
+import bootstrap.names;
 import blink.windows.native_error;
 import blink.windows.native_rows;
 
@@ -1530,8 +1531,8 @@ address layout_error<const N:u32>(array<u8,N> text) on cpu requires nonzero(N) {
     return new_native_error(address_of(text[0]),u64(N));
 }
 
-ViewBindingError binding_error(address error) on cpu {
-    return ViewBindingError(error,address());
+DatasetBindingError binding_error(address error) on cpu {
+    return DatasetBindingError(error,address());
 }
 
 address layout_error_text(Text prefix,Text name,Text suffix) on cpu {
@@ -1601,7 +1602,7 @@ extern "C" address require_unbound_dataset_views(ViewRecords records) on cpu req
     return scan_dataset_views(records, ViewEdges(address(), 0u64), true).error;
 }
 
-struct BoundViews { ViewBindingError failure; usize count; };
+struct BoundViews { DatasetBindingError failure; usize count; };
 
 BoundViews bind_view_sources(ViewRecords records,usize declared,ViewEdges edges,ViewBindingHost host,
     FirstBindings identities,address selected) on cpu
@@ -1623,7 +1624,7 @@ BoundViews bind_view_sources(ViewRecords records,usize declared,ViewEdges edges,
             return BoundViews(binding_error(named_layout_error("view字段",name,"不属于该记录的实际活动载荷")),0u64);
         }
         let source=host.source(host.context,index);
-        if(source.error!=address()){return BoundViews(ViewBindingError(address(),source.error),0u64);}
+        if(source.error!=address()){return BoundViews(DatasetBindingError(address(),source.error),0u64);}
         let types=records.paths.fields.types;
         if(types.inspect(selected_field.value).view==0
           ||host.compatible(types.child(selected_field.value,Child::View,0u64),source.element)==0){
@@ -1646,7 +1647,7 @@ BoundViews bind_view_sources(ViewRecords records,usize declared,ViewEdges edges,
     return BoundViews(binding_error(address()),sources);
 }
 
-extern "C" ViewBindingError bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
+extern "C" DatasetBindingError bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
     requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.name)
     requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.publish)
     requires nonzero(records.paths.fields.types.inspect) requires nonzero(records.paths.fields.types.child)
@@ -2050,6 +2051,47 @@ extern "C" void bound_domain_completion(DomainCompletionRanges input, address ou
         }
         index += 1u64;
     }
+}
+
+extern "C" bool domain_freeze_slot_before(address left,address right,address context) on cpu {
+    return unsafe_position<usize>(left) < unsafe_position<usize>(right);
+}
+
+extern "C" DatasetBindingError freeze_domain_bindings(address indices,usize count,usize slots,address context,
+    cfn<address,address,usize> freeze) on cpu requires nonzero(freeze) {
+    bool sorted=true;
+    usize index=0u64;
+    usize previous=0u64;
+    while (index<count) {
+        let slot=unsafe_position<usize>(frame_slot_at(indices,index));
+        if (slot>=slots) { return binding_error(layout_error("冻结域绑定索引越界")); }
+        sorted=sorted && slot>=previous;
+        previous=slot;
+        index+=1u64;
+    }
+
+    address ordered=indices;
+    if (!sorted) {
+        let bytes=count*size_of<usize>();
+        ordered=alloc_bytes(bytes);
+        if (ordered==address()) { abort_memory(); }
+        copy_bytes(ordered,indices,bytes);
+        sort_rows<usize>(ordered,count,address(),c_function(domain_freeze_slot_before));
+    }
+
+    index=0u64;
+    address error=address();
+    while (index<count) {
+        let slot=unsafe_position<usize>(frame_slot_at(ordered,index));
+        if (index==0u64 || slot!=previous) {
+            error=freeze(context,slot);
+            if (error!=address()) { break; }
+            previous=slot;
+        }
+        index+=1u64;
+    }
+    if (!sorted) { free_bytes(ordered); }
+    return DatasetBindingError(address(),error);
 }
 
 extern "C" usize domain_alias_capacity(usize count) on cpu {

@@ -162,8 +162,8 @@ impl Dataset {
         let mut bindings = Vec::<ViewEdge>::with_capacity(count);
         let edges = ViewEdges { data: bindings.as_mut_ptr(), count };
         let result = unsafe { bind_dataset_views(records.borrow(self.stride as usize), self.count as usize, edges, input.host()) };
-        if !result.source.is_null() { return Err(unsafe { take_host_error(result.source) }); }
-        unsafe { take_error(result.native)?; bindings.set_len(count); }
+        result.into_result()?;
+        unsafe { bindings.set_len(count); }
         Ok(Views { sources: input.sources, bindings })
     }
 
@@ -231,7 +231,14 @@ impl Records<'_> {
 }
 
 #[repr(C)]
-struct ViewBindingError { native: *mut c_void, source: *mut c_void }
+pub(crate) struct DatasetBindingError { native: *mut c_void, source: *mut c_void }
+
+impl DatasetBindingError {
+    pub(crate) fn into_result(self) -> Result<()> {
+        if !self.source.is_null() { return Err(unsafe { take_host_error(self.source) }); }
+        unsafe { take_error(self.native) }
+    }
+}
 #[repr(C)]
 pub(crate) struct ViewName { bytes: *const u8, length: usize }
 impl From<&str> for ViewName {
@@ -294,7 +301,7 @@ impl<Source, F: for<'a> Fn(&'a Source) -> Result<(&'a Ty, usize)>> ViewBindings<
 
 unsafe extern "C" {
     #[link_name = "codec.type_layout::bind_dataset_views"]
-    fn bind_dataset_views(records: ViewRecords, declared: usize, edges: ViewEdges, host: ViewBindingHost) -> ViewBindingError;
+    fn bind_dataset_views(records: ViewRecords, declared: usize, edges: ViewEdges, host: ViewBindingHost) -> DatasetBindingError;
     #[link_name = "codec.type_layout::require_unbound_dataset_views"]
     fn require_unbound_dataset_views(records: ViewRecords) -> *mut c_void;
     #[link_name = "codec.type_layout::dataset_view_source"]
