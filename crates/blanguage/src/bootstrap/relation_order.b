@@ -1,30 +1,89 @@
 module bootstrap.relation_order;
+import blink.windows.native_rows;
 import bootstrap.clause_storage;
 import bootstrap.compiled_relation;
 import bootstrap.ordered_tree;
 import bootstrap.call_projection;
+import bootstrap.fact_key;
+import bootstrap.output_bindings;
+import bootstrap.predicate_cases;
 
-extern "C" u32 expand_initial_definition(address context, usize count, InitialDefinitionHost host) on cpu
-    requires nonzero(host.initial) requires nonzero(host.begin) requires nonzero(host.edge)
+const u32 OP_INITIAL_TAG = 8;
+const u32 ORIGIN_EXTERNAL_TAG = 4;
+const u32 ORIGIN_POSITION_TAG = 5;
+const u8 SCALAR_U64_TAG = u8(4);
+
+u8 read_byte(address base, usize offset) on cpu {
+    return unsafe_position<u8>(unsafe_address(address_bits(base) + offset));
+}
+
+u32 read_u32(address base, usize offset) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(base) + offset));
+}
+
+usize read_usize(address base, usize offset) on cpu {
+    return unsafe_position<usize>(unsafe_address(address_bits(base) + offset));
+}
+
+address read_addr(address base, usize offset) on cpu {
+    return unsafe_position<address>(unsafe_address(address_bits(base) + offset));
+}
+
+struct BorrowTrees {
+    OrderedTree sources;
+    OrderedTree inputs;
+    OrderedTree calls;
+    OrderedTree reads;
+};
+
+bool borrow_trees_empty(address borrow) on cpu {
+    BorrowTrees trees = unsafe_position<BorrowTrees>(borrow);
+    return trees.sources.count == 0u64 && trees.inputs.count == 0u64
+        && trees.calls.count == 0u64 && trees.reads.count == 0u64;
+}
+
+usize call_memory_at(WalkSlice calls, usize index, usize stride, usize memory_offset) on cpu {
+    return read_usize(relation_cell(calls.data, index, stride), memory_offset);
+}
+
+u8 call_deferred_at(WalkSlice calls, usize index, usize stride, usize deferred_offset) on cpu {
+    return read_byte(relation_cell(calls.data, index, stride), deferred_offset);
+}
+
+address use_path_at(WalkSlice uses, usize index, usize stride, usize path_offset) on cpu {
+    return read_addr(relation_cell(uses.data, index, stride), path_offset);
+}
+
+bool edge_is_initial(WalkSlice edges, usize index, usize stride, usize op_offset) on cpu {
+    return read_u32(relation_cell(edges.data, index, stride), op_offset) == OP_INITIAL_TAG;
+}
+
+extern "C" u32 expand_initial_definition(WalkSlice edges, usize edge_stride, usize edge_op, address context,
+    cfn<void,address,usize> begin, cfn<void,address,usize> edge) on cpu
+    requires nonzero(begin) requires nonzero(edge)
 {
     usize index = 0u64;
-    while (index < count && host.initial(context,index) == 0) {
+    while (index < edges.count && !edge_is_initial(edges, index, edge_stride, edge_op)) {
         index += 1u64;
     }
-    if (index == count) { return 0; }
-    host.begin(context,index);
-    while (index < count) {
-        host.edge(context,index);
+    if (index == edges.count) { return 0; }
+    begin(context, index);
+    while (index < edges.count) {
+        edge(context, index);
         index += 1u64;
     }
     return 1;
 }
 
-extern "C" void collect_initial_bindings(address context, usize count, cfn<void,address,usize> visit) on cpu
-    requires nonzero(visit) {
+extern "C" void collect_initial_bindings(WalkSlice edges, usize edge_stride, usize edge_op, address context,
+    cfn<void,address,usize> visit) on cpu
+    requires nonzero(visit)
+{
     usize index = 0u64;
-    while (index < count) {
-        visit(context,index);
+    while (index < edges.count) {
+        if (edge_is_initial(edges, index, edge_stride, edge_op)) {
+            visit(context, index);
+        }
         index += 1u64;
     }
 }
@@ -39,6 +98,20 @@ extern "C" address select_read_path(address left, address right, u32 left_proven
     if (condition.kind == StoredClauseKind::Facts || (left_proven != 0 && selected == left)) { return selected; }
     if (condition.kind != StoredClauseKind::Impossible
         && required(address_of(selected),1) != 0) {
+        return selected;
+    }
+    clause_release(selected);
+    return address();
+}
+
+address select_read_path_query(address left, address right, u32 left_proven,
+    cfn<u32,address> query) on cpu
+    requires nonzero(query)
+{
+    address selected = combine_clause_both(left, right);
+    StoredClause condition = unsafe_position<StoredClause>(selected);
+    if (condition.kind == StoredClauseKind::Facts || (left_proven != 0 && selected == left)) { return selected; }
+    if (condition.kind != StoredClauseKind::Impossible && query(address_of(selected)) != 0) {
         return selected;
     }
     clause_release(selected);
@@ -69,47 +142,63 @@ extern "C" u32 replay_writes(address graph, address context, usize frame,
     return 1;
 }
 
-extern "C" u32 replay_initial_write(address context, address path, InitialWrite write, u32 publish,
-    InitialReplayHost host) on cpu requires nonzero(host.target) requires nonzero(host.field)
-    requires nonzero(host.emit) requires nonzero(host.advance) requires nonzero(host.both) requires nonzero(host.either) {
-    let opaque = write.fields.data == address();
+extern "C" u32 replay_initial_write(address context, address path, RelationTargets targets, WalkSlice fields,
+    address when, u32 publish, cfn<u32,address,address,u32> match_target,
+    cfn<ReadReplayField,address,address,usize,address> field_at, cfn<void,address,usize,address> emit,
+    cfn<void,address,address,address,address> advance, cfn<u32,address> query) on cpu
+    requires nonzero(match_target) requires nonzero(field_at) requires nonzero(emit) requires nonzero(advance)
+    requires nonzero(query)
+{
+    let opaque = fields.data == address();
     let publishes = publish != 0;
+    let path_clause = read_addr(path, 0u64);
+    let yes_clause = read_addr(when, size_of<address>());
     address hit = clause_impossible();
     address miss = clause_impossible();
     bool stopped = false;
 
-    FactCursor rows = ordered_tree_cursor(write.targets, write.stride);
+    FactCursor rows = ordered_tree_cursor(targets.tree, targets.stride);
     while (true) {
-        let entry = ordered_tree_step(write.targets, write.stride, address_of(rows), 0);
+        let entry = ordered_tree_step(targets.tree, targets.stride, address_of(rows), 0);
         if (entry == address()) { break; }
-        let when = unsafe_position<address>(unsafe_address(address_bits(entry) + write.condition));
-        let active = host.both(unsafe_position<address>(path), when);
-        let selected = host.both(active, unsafe_position<address>(write.yes));
+        let entry_when = read_addr(entry, targets.condition);
+        let active = combine_clause_both(path_clause, entry_when);
+        let selected = combine_clause_both(active, yes_clause);
         clause_release(active);
 
-        let target = host.target(context, entry, address_of(selected), u32(opaque));
+        if (clause_possible(address_of(selected), query) == 0) {
+            clause_release(selected);
+            continue;
+        }
+
+        u32 tag = read_u32(entry, 0u64);
         bool covered = false;
-        if (target == InitialTarget::External) {
-            if (publishes) { host.emit(context, WALK_END, address_of(selected)); }
+        if (tag == ORIGIN_EXTERNAL_TAG) {
+            if (publishes) { emit(context, WALK_END, address_of(selected)); }
             else { stopped = true; }
-        } else if (target == InitialTarget::Fields) {
-            usize field = 0u64;
-            while (field < write.fields.count) {
-                let current = host.field(context, write.fields.data, field, address_of(selected));
-                if (current.coverage != InitialCoverage::Disjoint) {
-                    if (!publishes) { stopped = true; break; }
-                    let value = current.coverage == InitialCoverage::Complete ? current.value : WALK_END;
-                    host.emit(context, value, address_of(selected));
-                    let combined = host.either(hit, selected);
-                    clause_release(hit);
-                    hit = combined;
-                    covered = covered || current.coverage == InitialCoverage::Complete;
+        } else if (tag == ORIGIN_POSITION_TAG && match_target(context, entry, u32(opaque)) != 0) {
+            if (opaque) {
+                if (publishes) { emit(context, WALK_END, address_of(selected)); }
+                else { stopped = true; }
+            } else {
+                usize field = 0u64;
+                while (field < fields.count) {
+                    let current = field_at(context, fields.data, field, address_of(selected));
+                    if (current.coverage != ReadReplayCoverage::Disjoint) {
+                        if (!publishes) { stopped = true; break; }
+                        let value = current.coverage == ReadReplayCoverage::Complete ? current.value : WALK_END;
+                        emit(context, value, address_of(selected));
+                        let combined = combine_clause_either(hit, selected);
+                        clause_release(hit);
+                        hit = combined;
+                        covered = covered || current.coverage == ReadReplayCoverage::Complete;
+                    }
+                    field += 1u64;
                 }
-                field += 1u64;
             }
         }
-        if (publishes && !opaque && target != InitialTarget::Impossible && !covered) {
-            let combined = host.either(miss, selected);
+        if (publishes && !opaque && !covered) {
+            let combined = combine_clause_either(miss, selected);
             clause_release(miss);
             miss = combined;
         }
@@ -117,91 +206,104 @@ extern "C" u32 replay_initial_write(address context, address path, InitialWrite 
         if (stopped) { break; }
     }
 
-    if (publishes && !opaque) { host.advance(context, write.no, address_of(hit), address_of(miss)); }
+    if (publishes && !opaque) { advance(context, when, address_of(hit), address_of(miss)); }
     clause_release(hit);
     clause_release(miss);
     return stopped ? REPLAY_STOP : 0;
 }
 
-u32 replay_selected_content_write(address context,address yes,WalkSlice fields,ReadReplayHost host)
-    on cpu requires nonzero(host.path) requires nonzero(host.bound) requires nonzero(host.targets)
-    requires nonzero(host.target) requires nonzero(host.field) requires nonzero(host.add)
-    requires nonzero(host.publish) requires nonzero(host.either) {
-    if (fields.count != 0u64 && host.bound(context) != 0) {
+u32 replay_selected_content_write(address context, address yes, WalkSlice fields,
+    cfn<u32,address> bound, cfn<RelationTargets,address> read_targets,
+    cfn<u32,address,address,address,u32> match_target, cfn<ReadReplayField,address,address,usize,address> field_at,
+    cfn<u32,address,usize,address> add, cfn<void,address,address,u32> publish,
+    cfn<u32,address> query) on cpu
+    requires nonzero(bound) requires nonzero(read_targets) requires nonzero(match_target) requires nonzero(field_at)
+    requires nonzero(add) requires nonzero(publish) requires nonzero(query)
+{
+    if (fields.count != 0u64 && bound(context) != 0) {
         bool matched = false;
         usize field = 0u64;
         while (field < fields.count) {
-            let candidate = host.field(context,fields.data,field,address());
+            let candidate = field_at(context, fields.data, field, address());
             if (candidate.coverage == ReadReplayCoverage::Complete) {
                 matched = true;
-                if (host.add(context,candidate.value,address()) == 0) {
-                    host.publish(context,address(),0);
+                if (add(context, candidate.value, address()) == 0) {
+                    publish(context, address(), 0);
                     return REPLAY_FINISH_FRAME;
                 }
             }
             field += 1u64;
         }
         if (matched) {
-            host.publish(context,address(),0);
+            publish(context, address(), 0);
             return 0;
         }
     }
 
-    let targets = host.targets(context);
-    if (targets.empty != 0) { return REPLAY_STOP; }
+    let targets = read_targets(context);
+    if (borrow_trees_empty(targets.tree)) { return REPLAY_STOP; }
     address miss = clause_impossible();
     u32 decision = 0;
     bool delayed = false;
     let opaque = fields.data == address();
-    FactCursor rows = ordered_tree_cursor(targets.tree,targets.stride);
+    FactCursor rows = ordered_tree_cursor(targets.tree, targets.stride);
     while (true) {
-        let entry = ordered_tree_step(targets.tree,targets.stride,address_of(rows),0);
+        let entry = ordered_tree_step(targets.tree, targets.stride, address_of(rows), 0);
         if (entry == address()) { break; }
-        let when = unsafe_address(address_bits(entry) + targets.condition);
-        let selected = host.path(address_of(yes),when,1);
+        let entry_when = read_addr(entry, targets.condition);
+        let selected = select_read_path_query(yes, entry_when, 1, query);
         if (selected == address()) { continue; }
 
-        let target = host.target(context,entry,address_of(selected),u32(opaque));
+        u32 tag = read_u32(entry, 0u64);
         bool covered = false;
-        if (target == InitialTarget::Fields) {
-            usize field = 0u64;
-            while (field < fields.count) {
-                let candidate = host.field(context,fields.data,field,address_of(selected));
-                if (candidate.coverage == ReadReplayCoverage::Partial || candidate.coverage == ReadReplayCoverage::Complete) {
-                    let value = candidate.coverage == ReadReplayCoverage::Complete ? candidate.value : WALK_END;
-                    if (host.add(context,value,address_of(selected)) == 0) {
-                        decision = REPLAY_FINISH_FRAME;
-                        break;
+        if (tag == ORIGIN_EXTERNAL_TAG) {
+            add(context, WALK_END, address_of(selected));
+        } else if (tag == ORIGIN_POSITION_TAG && match_target(context, entry, address_of(selected), u32(opaque)) != 0) {
+            if (opaque) {
+                add(context, WALK_END, address_of(selected));
+            } else {
+                usize field = 0u64;
+                while (field < fields.count) {
+                    let candidate = field_at(context, fields.data, field, address_of(selected));
+                    if (candidate.coverage == ReadReplayCoverage::Partial || candidate.coverage == ReadReplayCoverage::Complete) {
+                        let value = candidate.coverage == ReadReplayCoverage::Complete ? candidate.value : WALK_END;
+                        if (add(context, value, address_of(selected)) == 0) {
+                            decision = REPLAY_FINISH_FRAME;
+                            break;
+                        }
+                        covered = covered || candidate.coverage == ReadReplayCoverage::Complete;
+                    } else if (candidate.coverage == ReadReplayCoverage::Delayed) {
+                        delayed = true;
                     }
-                    covered = covered || candidate.coverage == ReadReplayCoverage::Complete;
-                } else if (candidate.coverage == ReadReplayCoverage::Delayed) {
-                    delayed = true;
+                    field += 1u64;
                 }
-                field += 1u64;
             }
-        } else if (target == InitialTarget::External) {
-            host.add(context,WALK_END,address_of(selected));
         }
         if (!covered) {
-            let combined = host.either(miss,selected);
+            let combined = combine_clause_either(miss, selected);
             clause_release(miss);
             miss = combined;
         }
         clause_release(selected);
     }
 
-    host.publish(context,address_of(miss),u32(delayed));
+    publish(context, address_of(miss), u32(delayed));
     clause_release(miss);
     return decision;
 }
 
-extern "C" u32 replay_content_write(address context,address path,address written,WalkSlice fields,ReadReplayHost host)
-    on cpu requires nonzero(host.path) requires nonzero(host.bound) requires nonzero(host.targets)
-    requires nonzero(host.target) requires nonzero(host.field) requires nonzero(host.add)
-    requires nonzero(host.publish) requires nonzero(host.either) {
-    let selected = host.path(path,written,0);
+extern "C" u32 replay_content_write(address context, address path, address written, WalkSlice fields,
+    cfn<u32,address> bound, cfn<RelationTargets,address> read_targets,
+    cfn<u32,address,address,address,u32> match_target, cfn<ReadReplayField,address,address,usize,address> field_at,
+    cfn<u32,address,usize,address> add, cfn<void,address,address,u32> publish,
+    cfn<u32,address> query) on cpu
+    requires nonzero(bound) requires nonzero(read_targets) requires nonzero(match_target) requires nonzero(field_at)
+    requires nonzero(add) requires nonzero(publish) requires nonzero(query)
+{
+    let selected = select_read_path_query(read_addr(path, 0u64), read_addr(written, 0u64), 0, query);
     if (selected == address()) { return 0; }
-    let decision = replay_selected_content_write(context,selected,fields,host);
+    let decision = replay_selected_content_write(context, selected, fields, bound, read_targets,
+        match_target, field_at, add, publish, query);
     clause_release(selected);
     return decision;
 }
@@ -209,22 +311,28 @@ extern "C" u32 replay_content_write(address context,address path,address written
 const u32 WRITES_MEMORY = 1;
 const u32 HAS_WRITTEN_VALUE = 2;
 const u32 HAS_ADDRESS_FIELDS = 4;
-extern "C" u32 has_carried_writes(address function, address scopes, CarriedWriteHost host) on cpu
-    requires nonzero(host.next_scope) requires nonzero(host.history)
-    requires nonzero(host.memory_facts) requires nonzero(host.possible)
+
+extern "C" u32 has_carried_writes(address function, WalkSlice uses, usize use_stride, usize use_path,
+    address scopes, cfn<usize,address> next_scope, cfn<CarriedScope,address,usize> history_at,
+    cfn<u32,address,usize> memory_facts, cfn<u32,address> query) on cpu
+    requires nonzero(next_scope) requires nonzero(history_at) requires nonzero(memory_facts) requires nonzero(query)
 {
-    usize scope = host.next_scope(scopes);
+    usize scope = next_scope(scopes);
     while (scope != WALK_END) {
-        CarriedScope history = host.history(function,scope);
+        CarriedScope history = history_at(function, scope);
         usize at = history.first;
         while (at < history.end) {
-            u32 facts = host.memory_facts(function,at);
+            u32 facts = memory_facts(function, at);
             if ((facts & WRITES_MEMORY) != 0 && (facts & (HAS_WRITTEN_VALUE | HAS_ADDRESS_FIELDS)) != HAS_WRITTEN_VALUE) {
-                if (host.possible(function,at,history.backedge) != 0) { return 1; }
+                address joined = combine_clause_both(use_path_at(uses, at, use_stride, use_path),
+                    read_addr(history.backedge, 0u64));
+                u32 possible = clause_possible(address_of(joined), query);
+                clause_release(joined);
+                if (possible != 0) { return 1; }
             }
             at += 1u64;
         }
-        scope = host.next_scope(scopes);
+        scope = next_scope(scopes);
     }
     return 0;
 }
@@ -232,46 +340,47 @@ extern "C" u32 has_carried_writes(address function, address scopes, CarriedWrite
 // History registers describe earlier iterations, outside the physical register index range.
 const usize HISTORY_REGISTER = 9223372036854775808u64;
 
-void write_history_scope(address function, address output, usize scope, HistoryBindingsHost host) on cpu
-    requires nonzero(host.registers) requires nonzero(host.insert)
+void write_history_scope(address function, address output, usize scope,
+    cfn<HistoryRegisters,address,usize> registers) on cpu
+    requires nonzero(registers)
 {
-    HistoryRegisters range = host.registers(function,scope);
+    HistoryRegisters range = registers(function, scope);
     usize index = range.first;
     while (index < range.end) {
-        host.insert(output,index,index | HISTORY_REGISTER);
+        IdentityKey source = make_key_identity(NumericIdentity(IdentityKind::Register, index, 0u64, 0u64));
+        IdentityKey destination = make_key_identity(NumericIdentity(IdentityKind::Register, index | HISTORY_REGISTER, 0u64, 0u64));
+        write_output_binding(output, unsafe_address(address_bits(address_of(source))),
+            unsafe_address(address_bits(address_of(destination))));
         index += 1u64;
     }
 }
 
 extern "C" void write_history_bindings(address function, address output, address source, address active,
-    usize prior, HistoryBindingsHost host) on cpu
-    requires nonzero(host.next_scope) requires nonzero(host.registers) requires nonzero(host.insert)
+    usize prior, cfn<usize,address> next_scope, cfn<HistoryRegisters,address,usize> registers) on cpu
+    requires nonzero(next_scope) requires nonzero(registers)
 {
-    usize current = host.next_scope(active);
-    usize scope = host.next_scope(source);
+    usize current = next_scope(active);
+    usize scope = next_scope(source);
     while (scope != WALK_END) {
         while (current < scope) {
-            current = host.next_scope(active);
+            current = next_scope(active);
         }
         if (scope != current) {
-            write_history_scope(function,output,scope,host);
+            write_history_scope(function, output, scope, registers);
         }
-        scope = host.next_scope(source);
+        scope = next_scope(source);
     }
     if (prior != WALK_END) {
-        write_history_scope(function,output,prior,host);
+        write_history_scope(function, output, prior, registers);
     }
 }
 
-usize first_memory_call(WalkSlice calls, usize memory,
-    cfn<MemoryCallFacts,address,usize> facts) on cpu
-    requires nonzero(facts)
-{
+usize first_memory_call(WalkSlice calls, usize stride, usize memory_offset, usize memory) on cpu {
     usize first = 0u64;
     usize end = calls.count;
     while (first < end) {
         usize middle = first + (end - first) / 2u64;
-        if (facts(calls.data,middle).memory < memory) {
+        if (call_memory_at(calls, middle, stride, memory_offset) < memory) {
             first = middle + 1u64;
         } else {
             end = middle;
@@ -280,16 +389,14 @@ usize first_memory_call(WalkSlice calls, usize memory,
     return first;
 }
 
-extern "C" usize find_memory_call(WalkSlice calls, usize memory, u32 immediate,
-    cfn<MemoryCallFacts,address,usize> facts) on cpu
-    requires nonzero(facts)
+extern "C" usize find_memory_call(WalkSlice calls, usize call_stride, usize call_memory, usize call_deferred,
+    usize memory, u32 immediate) on cpu
 {
-    usize first = first_memory_call(calls,memory,facts);
+    usize first = first_memory_call(calls, call_stride, call_memory, memory);
 
     while (first < calls.count) {
-        MemoryCallFacts call = facts(calls.data,first);
-        if (call.memory != memory) { break; }
-        if (immediate == 0 || call.deferred == 0) { return first; }
+        if (call_memory_at(calls, first, call_stride, call_memory) != memory) { break; }
+        if (immediate == 0 || call_deferred_at(calls, first, call_stride, call_deferred) == u8(0)) { return first; }
         first += 1u64;
     }
     return WALK_END;
@@ -318,22 +425,22 @@ extern "C" u32 any_call_memory_write(
     return 0;
 }
 
-extern "C" usize next_memory_event(WalkSlice uses, WalkSlice calls, address cursor, MemoryEventHost host) on cpu
-    requires nonzero(host.usage) requires nonzero(host.call)
+extern "C" usize next_memory_event(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
+    usize call_deferred, address cursor, cfn<MemoryUseFacts,address,usize> usage) on cpu
+    requires nonzero(usage)
 {
     MemoryEventCursor state = unsafe_position<MemoryEventCursor>(cursor);
     usize first = state.next_use;
     state.next_use += 1u64;
-    MemoryUseFacts event = host.usage(uses.data,first);
+    MemoryUseFacts event = usage(uses.data, first);
     usize call = WALK_END;
 
     if (event.kind != NON_MEMORY_USE) {
         while (state.next_call < calls.count && state.call_memory == WALK_END) {
-            MemoryCallFacts next = host.call(calls.data,state.next_call);
-            if (next.deferred != 0) {
+            if (call_deferred_at(calls, state.next_call, call_stride, call_deferred) != u8(0)) {
                 state.next_call += 1u64;
             } else {
-                state.call_memory = next.memory;
+                state.call_memory = call_memory_at(calls, state.next_call, call_stride, call_memory);
             }
         }
         if (state.call_memory == first) {
@@ -342,8 +449,8 @@ extern "C" usize next_memory_event(WalkSlice uses, WalkSlice calls, address curs
             state.call_memory = WALK_END;
         } else if (event.kind == CALL_MEMORY_USE) {
             while (state.next_use < uses.count) {
-                MemoryUseFacts next = host.usage(uses.data,state.next_use);
-                if (!belongs_to_memory_call(next,event.target)) { break; }
+                MemoryUseFacts next = usage(uses.data, state.next_use);
+                if (!belongs_to_memory_call(next, event.target)) { break; }
                 state.next_use += 1u64;
             }
         }
@@ -353,53 +460,61 @@ extern "C" usize next_memory_event(WalkSlice uses, WalkSlice calls, address curs
     return call;
 }
 
-extern "C" void visit_stored_locations(WalkSlice uses, WalkSlice calls, address context, StoredLocationHost host) on cpu
-    requires nonzero(host.usage) requires nonzero(host.call) requires nonzero(host.project)
+extern "C" void visit_stored_locations(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
+    address context, cfn<StoredUse,address,usize> usage, cfn<void,address,StoredUse,usize> project) on cpu
+    requires nonzero(usage) requires nonzero(project)
 {
     usize call = 0u64;
-    usize call_memory = WALK_END;
+    usize call_mem = WALK_END;
     usize memory = 0u64;
     while (memory < uses.count) {
-        StoredUse event = host.usage(uses.data,memory);
+        StoredUse event = usage(uses.data, memory);
         if (address_bits(event.path) != 0u64) {
             while (call < calls.count) {
-                if (call_memory == WALK_END) {
-                    call_memory = host.call(calls.data,call).memory;
+                if (call_mem == WALK_END) {
+                    call_mem = call_memory_at(calls, call, call_stride, call_memory);
                 }
-                if (call_memory >= memory) { break; }
+                if (call_mem >= memory) { break; }
                 call += 1u64;
-                call_memory = WALK_END;
+                call_mem = WALK_END;
             }
-            if (call_memory == memory) {
-                host.project(context,event,call);
+            if (call_mem == memory) {
+                project(context, event, call);
             } else if (address_bits(event.direct) != 0u64) {
-                host.project(context,event,WALK_END);
+                project(context, event, WALK_END);
             }
         }
         memory += 1u64;
     }
 }
 
-extern "C" void prepare_content_history(WalkSlice uses, WalkSlice calls, address context,
-    MemoryEventHost host, cfn<void,address,ContentWriteSite> append) on cpu
-    requires nonzero(host.usage) requires nonzero(host.call) requires nonzero(append)
+extern "C" void prepare_content_history(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
+    usize call_deferred, address context, cfn<MemoryUseFacts,address,usize> usage,
+    cfn<void,address,ContentWriteSite> append) on cpu
+    requires nonzero(usage) requires nonzero(append)
 {
     usize next_call = 0u64;
-    let no_call = MemoryCallFacts(WALK_END,0);
-    MemoryCallFacts call = calls.count == 0u64 ? no_call : host.call(calls.data,next_call);
+    usize current_mem = calls.count == 0u64 ? WALK_END : call_memory_at(calls, 0u64, call_stride, call_memory);
+    u8 current_def = calls.count == 0u64 ? u8(0) : call_deferred_at(calls, 0u64, call_stride, call_deferred);
     usize memory = 0u64;
     while (memory < uses.count) {
-        let use = host.usage(uses.data,memory);
+        let use = usage(uses.data, memory);
         usize first = WALK_END;
-        while (call.memory <= memory) {
-            if (call.memory == memory && call.deferred == 0 && first == WALK_END) {
+        while (current_mem <= memory) {
+            if (current_mem == memory && current_def == u8(0) && first == WALK_END) {
                 first = next_call;
             }
             next_call += 1u64;
-            call = next_call == calls.count ? no_call : host.call(calls.data,next_call);
+            if (next_call == calls.count) {
+                current_mem = WALK_END;
+                current_def = u8(0);
+            } else {
+                current_mem = call_memory_at(calls, next_call, call_stride, call_memory);
+                current_def = call_deferred_at(calls, next_call, call_stride, call_deferred);
+            }
         }
         if (use.kind != NON_MEMORY_USE && (first != WALK_END || use.writes_contents != 0)) {
-            append(context,ContentWriteSite(memory,first));
+            append(context, ContentWriteSite(memory, first));
         }
         memory += 1u64;
     }
@@ -482,24 +597,31 @@ extern "C" void visit_exit_writes(WalkSlice events, usize memory, address contex
     }
 }
 
-extern "C" void collect_address_captures(usize count, u32 indexed, address context, CaptureHost host) on cpu
-    requires nonzero(host.candidate) requires nonzero(host.same_index) requires nonzero(host.accept)
+extern "C" void collect_address_captures(WalkSlice snapshots, usize snapshot_stride, usize scalar_offset,
+    address index, address path, address context, cfn<u32,address,usize,address> candidate,
+    cfn<void,address,usize> accept, cfn<u32,address> query) on cpu
+    requires nonzero(candidate) requires nonzero(accept) requires nonzero(query)
 {
     usize at = 0u64;
-    while (at < count) {
-        CaptureIndex candidate = host.candidate(context,at);
-        if (candidate == CaptureIndex::Whole || candidate == CaptureIndex::Element
-            || (candidate == CaptureIndex::Concrete && indexed != 0 && host.same_index(context,at) != 0))
-        {
-            host.accept(context,at);
+    while (at < snapshots.count) {
+        if (read_byte(relation_cell(snapshots.data, at, snapshot_stride), scalar_offset) == SCALAR_U64_TAG) {
+            address selected = address();
+            u32 kind = candidate(context, at, address_of(selected));
+            if (kind == 1) {
+                accept(context, at);
+            } else if (kind == 2 && index != address()) {
+                ComparisonCases equal = compare_index_equal(selected, index);
+                PathTruth truth = condition_truth_in(address_of(equal), path, query);
+                clause_release(equal.no);
+                clause_release(equal.yes);
+                if (truth == PathTruth::True) {
+                    accept(context, at);
+                }
+            }
         }
         at += 1u64;
     }
 }
-
-extern "C" address calloc(usize count, usize bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address data) on cpu from "ucrtbase.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 const usize BOUND_IMPOSSIBLE = 18446744073709551614u64;
 
@@ -553,7 +675,6 @@ struct RelationBuild {
     TraversalStack active_scopes;
     TraversalStack source_scopes;
     TraversalStack renamed_scopes;
-    TraversalStack prefix_frames;
     address write_cache;
 };
 
@@ -581,22 +702,7 @@ usize prefix_after(WalkSlice runs, usize memory) on cpu {
     return first;
 }
 
-void label_lexical_frames_internal(WalkSlice runs, address frames, usize count) on cpu {
-    usize remaining = count;
-    usize index = 0u64;
-    while (remaining != 0u64 && index < runs.count) {
-        PrefixBoundary run = prefix_boundary(runs,index);
-        address place = relation_cell(frames,remaining - 1u64,16u64);
-        PrefixBoundary frame = unsafe_position<PrefixBoundary>(place);
-        if (run.frame == frame.frame) {
-            unsafe_position<PrefixBoundary>(place) = PrefixBoundary(run.memory - 1u64,frame.frame);
-            remaining -= 1u64;
-        }
-        index += 1u64;
-    }
-}
-
-usize advance_lexical_frame(address state, address builder, usize memory,
+usize advance_lexical_frames(address state, address builder, usize memory,
     cfn<usize,address,usize,usize,usize,address,usize> emit_frame) on cpu
     requires nonzero(emit_frame)
 {
@@ -613,9 +719,7 @@ usize advance_lexical_frame(address state, address builder, usize memory,
         }
     }
     TraversalStack runs = unsafe_position<RelationBuild>(state).runs;
-    usize end = prefix_after(WalkSlice(runs.records, runs.length), memory);
-    return end == 0u64 ? WALK_END
-        : unsafe_position<PrefixBoundary>(stack_slot(runs.records, end - 1u64, size_of<PrefixBoundary>())).frame;
+    return prefix_after(WalkSlice(runs.records, runs.length), memory);
 }
 
 void compute_renamed_scopes(address state) on cpu {
@@ -777,8 +881,7 @@ void drain_relation_keys(address state, address context, cfn<void,address,usize,
 }
 
 extern "C" address create_relation_build(address write_cache) on cpu {
-    address state = calloc(1u64, size_of<RelationBuild>());
-    if (state == address()) { abort(); }
+    address state = alloc_zeroed(size_of<RelationBuild>());
     unsafe_position<RelationBuild>(state).write_cache = retain_call_write_cache(write_cache);
     return state;
 }
@@ -813,8 +916,7 @@ extern "C" void drop_relation_build(address state, cfn<void,address,usize,addres
     traversal_stack_drop(unsafe_position<RelationBuild>(state).active_scopes);
     traversal_stack_drop(unsafe_position<RelationBuild>(state).source_scopes);
     traversal_stack_drop(unsafe_position<RelationBuild>(state).renamed_scopes);
-    traversal_stack_drop(unsafe_position<RelationBuild>(state).prefix_frames);
-    free(state);
+    free_bytes(state);
 }
 
 extern "C" void push_relation_scope(address list, usize scope) on cpu {
@@ -831,10 +933,15 @@ extern "C" void enqueue_relation_key(address state, usize id, address key, addre
 }
 
 extern "C" ReadFrameResult build_read_frame(address state, address builder, address function,
-    usize memory, ReadFrameHost host) on cpu
-    requires nonzero(host.emit_frame) requires nonzero(host.frame_parent)
-    requires nonzero(host.active_scopes) requires nonzero(host.carried_scope)
-    requires nonzero(host.memory_facts) requires nonzero(host.apply_frame)
+    WalkSlice uses, usize use_stride, usize use_path, usize memory,
+    cfn<usize,address,usize,usize,usize,address,usize> emit_frame,
+    cfn<void,address,usize,address> active_scopes,
+    cfn<CarriedScope,address,usize> carried_scope,
+    cfn<u32,address,usize> memory_facts,
+    cfn<usize,address,usize,usize,usize,u32> apply_frame,
+    cfn<u32,address> query) on cpu
+    requires nonzero(emit_frame) requires nonzero(active_scopes) requires nonzero(carried_scope)
+    requires nonzero(memory_facts) requires nonzero(apply_frame) requires nonzero(query)
 {
     unsafe_position<RelationBuild>(state).expanding += 1;
     u64 cached = hash_table_find(address_of(unsafe_position<RelationBuild>(state).read_frames), memory);
@@ -846,19 +953,10 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
         return ReadFrameResult(entry.parent, entry.carried, 0, WalkSlice(replayed, entry.replayed_count));
     }
 
-    usize current = advance_lexical_frame(state, builder, memory, host.emit_frame);
-    unsafe_position<RelationBuild>(state).prefix_frames.length = 0u64;
-    while (current != WALK_END) {
-        address slot = traversal_append(unsafe_position<RelationBuild>(state).prefix_frames, size_of<PrefixBoundary>());
-        unsafe_position<PrefixBoundary>(slot) = PrefixBoundary(WALK_END, current);
-        current = host.frame_parent(builder, current);
-    }
-    TraversalStack runs = unsafe_position<RelationBuild>(state).runs;
-    TraversalStack pframes = unsafe_position<RelationBuild>(state).prefix_frames;
-    label_lexical_frames_internal(WalkSlice(runs.records, runs.length), pframes.records, pframes.length);
+    usize lexical_count = advance_lexical_frames(state, builder, memory, emit_frame);
 
     unsafe_position<RelationBuild>(state).active_scopes.length = 0u64;
-    host.active_scopes(function, memory, address_of(unsafe_position<RelationBuild>(state).active_scopes));
+    active_scopes(function, memory, address_of(unsafe_position<RelationBuild>(state).active_scopes));
 
     usize parent = WALK_END;
     bool carried = false;
@@ -866,13 +964,13 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
     while (si < unsafe_position<RelationBuild>(state).active_scopes.length) {
         usize scope = unsafe_position<usize>(stack_slot(
             unsafe_position<RelationBuild>(state).active_scopes.records, si, size_of<usize>()));
-        CarriedScope history = host.carried_scope(function, scope);
+        CarriedScope history = carried_scope(function, scope);
         usize at = history.first;
         while (at < history.end) {
-            u32 facts = host.memory_facts(function, at);
+            u32 facts = memory_facts(function, at);
             if ((facts & WRITES_MEMORY) != 0 && (facts & (HAS_WRITTEN_VALUE | HAS_ADDRESS_FIELDS)) != HAS_WRITTEN_VALUE) {
                 unsafe_position<RelationBuild>(state).source_scopes.length = 0u64;
-                host.active_scopes(function, at, address_of(unsafe_position<RelationBuild>(state).source_scopes));
+                active_scopes(function, at, address_of(unsafe_position<RelationBuild>(state).source_scopes));
                 compute_renamed_scopes(state);
                 TraversalStack ren = unsafe_position<RelationBuild>(state).renamed_scopes;
                 WalkSlice renamed = WalkSlice(ren.records, ren.length);
@@ -886,14 +984,21 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
                         if (source_frame != WALK_END) {
                             usize linked = find_carried_link(state, parent, source_frame);
                             if (linked == WALK_END) {
-                                linked = host.apply_frame(builder, memory, parent, source_frame, 0);
+                                linked = apply_frame(builder, memory, parent, source_frame, 0);
                                 store_carried_link(state, parent, source_frame, linked);
                             }
                             parent = linked;
                         }
                     }
                 } else {
-                    source_frame = host.emit_frame(builder, at, memory, scope, history.backedge, parent);
+                    address prior = combine_clause_both(use_path_at(uses, at, use_stride, use_path),
+                        read_addr(history.backedge, 0u64));
+                    if (clause_possible(address_of(prior), query) == 0) {
+                        source_frame = BOUND_IMPOSSIBLE;
+                    } else {
+                        source_frame = emit_frame(builder, at, memory, scope, address_of(prior), parent);
+                    }
+                    clause_release(prior);
                     store_bound_write(state, at, scope, renamed, source_frame);
                     if (source_frame != BOUND_IMPOSSIBLE) {
                         carried = true;
@@ -910,32 +1015,33 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
     }
 
     usize replayed_start = unsafe_position<RelationBuild>(state).replayed.length;
-    usize remaining = unsafe_position<RelationBuild>(state).prefix_frames.length;
-    while (remaining != 0u64) {
-        remaining -= 1u64;
-        PrefixBoundary pf = unsafe_position<PrefixBoundary>(stack_slot(
-            unsafe_position<RelationBuild>(state).prefix_frames.records, remaining, size_of<PrefixBoundary>()));
+    usize lexical = 0u64;
+    while (lexical < lexical_count) {
+        TraversalStack runs = unsafe_position<RelationBuild>(state).runs;
+        PrefixBoundary run = prefix_boundary(WalkSlice(runs.records, runs.length), lexical);
+        usize pf_memory = run.memory - 1u64;
         unsafe_position<RelationBuild>(state).source_scopes.length = 0u64;
-        host.active_scopes(function, pf.memory, address_of(unsafe_position<RelationBuild>(state).source_scopes));
+        active_scopes(function, pf_memory, address_of(unsafe_position<RelationBuild>(state).source_scopes));
         compute_renamed_scopes(state);
         TraversalStack ren = unsafe_position<RelationBuild>(state).renamed_scopes;
-        usize source_frame = pf.frame;
+        usize source_frame = run.frame;
         if (ren.length != 0u64) {
             WalkSlice renamed = WalkSlice(ren.records, ren.length);
-            u64 found = find_bound_write(state, pf.memory, WALK_END, renamed);
+            u64 found = find_bound_write(state, pf_memory, WALK_END, renamed);
             if (found != 0u64) {
                 source_frame = unsafe_position<BoundWriteEntry>(stack_slot(
                     unsafe_position<RelationBuild>(state).bound_rows.records, found - 1u64, size_of<BoundWriteEntry>())).frame;
             } else {
-                source_frame = host.emit_frame(builder, pf.memory, memory, WALK_END, address(), WALK_END);
-                store_bound_write(state, pf.memory, WALK_END, renamed, source_frame);
+                source_frame = emit_frame(builder, pf_memory, memory, WALK_END, address(), WALK_END);
+                store_bound_write(state, pf_memory, WALK_END, renamed, source_frame);
             }
         }
         if (source_frame != WALK_END) {
-            parent = host.apply_frame(builder, memory, parent, source_frame, 1);
+            parent = apply_frame(builder, memory, parent, source_frame, 1);
             address slot = traversal_append(unsafe_position<RelationBuild>(state).replayed, size_of<usize>());
-            unsafe_position<usize>(slot) = pf.memory;
+            unsafe_position<usize>(slot) = pf_memory;
         }
+        lexical += 1u64;
     }
 
     usize replayed_count = unsafe_position<RelationBuild>(state).replayed.length - replayed_start;
