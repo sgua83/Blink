@@ -1,7 +1,7 @@
 //! B owns shared-Clause overlap and equivalence, including its numbered graph
 //! and search graph. Facts remain borrowed from the original Clause until the query returns.
 use super::{
-    CallBindings, Clause, Condition, ConditionSlots, Fact, Facts, OutputBindings, Proof, Value, ValueIdentity,
+    CallBindings, Clause, ConditionSlots, Facts, OutputBindings, Proof, Value, ValueIdentity,
 };
 use std::{
     cell::RefCell,
@@ -17,16 +17,6 @@ type Borrowed = *const c_void;
 struct Span {
     data: *const usize,
     count: usize,
-}
-#[repr(C)]
-struct SourceNode {
-    kind: u32,
-    left: Borrowed,
-    right: Borrowed,
-    no: Borrowed,
-    truth: u32,
-    empty: u32,
-    condition: Borrowed,
 }
 #[derive(Default)]
 #[repr(C)]
@@ -49,9 +39,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.clause_storage::clause_fact_walk_start"]
     fn start_fact_walk(walk: &mut FactWalk<'_>, context: Slot, next: unsafe extern "C" fn(Slot) -> Borrowed);
 
-    #[link_name = "bootstrap.clause_storage::clause_fact_walk_next"]
-    fn next_fact_block(walk: &mut FactWalk<'_>) -> *const Facts;
-
     #[link_name = "bootstrap.clause_storage::clause_input_identities"]
     fn read_input_identities(walk: &mut FactWalk<'_>, context: Slot, nested_domains: u32,
         accept: unsafe extern "C" fn(Slot, &ValueIdentity) -> u32) -> u32;
@@ -71,30 +58,12 @@ impl<'a> FactWalk<'a> {
         unsafe { start_fact_walk(&mut walk, ptr::from_mut(&mut roots).cast(), next_root::<I::IntoIter>) };
         walk
     }
-
-    fn next(&mut self) -> Option<&'a Facts> {
-        // B only returns an immutable leaf borrowed from the original roots.
-        unsafe { next_fact_block(self).as_ref() }
-    }
 }
 
 impl Drop for FactWalk<'_> {
     fn drop(&mut self) {
         unsafe { drop_fact_walk(self) };
     }
-}
-
-pub(super) fn any_fact<'a>(
-    roots: impl IntoIterator<Item = &'a Clause>,
-    test: &impl Fn(&Fact) -> bool,
-) -> bool {
-    let mut walk = FactWalk::new(roots);
-    while let Some(facts) = walk.next() {
-        if facts.iter().any(test) {
-            return true;
-        }
-    }
-    false
 }
 
 fn input_identities<'a, F: FnMut(&ValueIdentity) -> bool>(

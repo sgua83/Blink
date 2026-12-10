@@ -1,13 +1,11 @@
 //! 范围属于实际参与比较的值；布尔值保存命题，分支只精化仍持有该值的绑定。
 mod condition_graph;
 pub(crate) use condition_graph::RequiredCache;
-mod selection_proof;
 mod fact_fields;
 pub(super) use crate::compiled_facts::origins as origin_store;
 use origin_store::{OriginList, OriginRows};
 use crate::compiled_facts::conditions::ConditionSlots;
 type EqualityRoots = OutputBindings;
-mod index_domains;
 mod output_bindings;
 pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings};
 use crate::compiled_facts::tree as facts;
@@ -98,6 +96,26 @@ unsafe extern "C" {
     fn b_proof_known_boolean(condition: *const std::ffi::c_void, possible: unsafe extern "C" fn(*const std::ffi::c_void, u32) -> bool) -> KnownProofValue;
     #[link_name = "bootstrap.proof_value_ops::proof_merge_inherited_slot"]
     fn b_proof_merge_inherited_slot(exact: *mut Proof, output: *const Proof, component: usize);
+    #[link_name = "bootstrap.proof_value_ops::proof_resource_length_lower"]
+    fn b_proof_resource_length_lower(target: &IndexDomain, initial: u32, sources: *const ValueProofSource, source_count: usize) -> u32;
+    #[link_name = "bootstrap.proof_value_ops::proof_resource_length_upper"]
+    fn b_proof_resource_length_upper(target: &IndexDomain, initial: u32, sources: *const ValueProofSource, source_count: usize, scope_facts: *const Facts, scope_roots: *const EqualityRoots) -> u32;
+    #[link_name = "bootstrap.proof_value_ops::proof_known_index_single"]
+    fn b_proof_known_index_single(value: ValueProofSource, component: usize, target: &IndexDomain, limit: u32, has_upper: u32, upper: Bits, length_value: ValueProofSource) -> u32;
+    #[link_name = "bootstrap.proof_value_ops::proof_index_in_fast"]
+    fn b_proof_index_in_fast(value: ValueProofSource, target: &IndexDomain, minimum: u32, selected_length: *const Proof, sources: *const ValueProofSource, source_count: usize, same_ctx: *const std::ffi::c_void, same_length: unsafe extern "C" fn(*const std::ffi::c_void, usize, usize) -> u32, out_limit: *mut u32) -> u32;
+    #[link_name = "bootstrap.proof_value_ops::proof_index_in_scoped"]
+    fn b_proof_index_in_scoped(path: *mut std::ffi::c_void, environment: *mut Facts, identity: &ValueIdentity, target: &IndexDomain, limit: u32, value_proof: &Proof, selected_length: *const Proof, sources: *const ValueProofSource, source_count: usize) -> u32;
+    #[link_name = "bootstrap.aggregate_positions::aggregate_index_clause"]
+    fn b_aggregate_index_clause(index: ownership::PositionIndex, element: usize) -> NonNull<std::ffi::c_void>;
+    #[link_name = "bootstrap.aggregate_proof::collect_owned_choices"]
+    fn b_collect_owned_choices(targets: *const Position, target_count: usize, owner: *const Position, owner_count: usize, positions: ownership::PositionView, equal: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> u32) -> *mut std::ffi::c_void;
+    #[link_name = "bootstrap.aggregate_proof::drop_owned_choices"]
+    fn b_drop_owned_choices(choices: *mut std::ffi::c_void);
+    #[link_name = "bootstrap.aggregate_proof::fill_owned_choice_origins"]
+    fn b_fill_owned_choice_origins(origins: &mut OriginRows, width: usize, choices: *mut std::ffi::c_void, base_register: usize, out_components: *mut usize) -> usize;
+    #[link_name = "bootstrap.aggregate_proof::select_aggregate_facts"]
+    fn b_select_aggregate_facts(path: *mut std::ffi::c_void, environment: &Facts, cache: *mut std::ffi::c_void, source: ValueProofSource, element: ValueProofSource, choices: *mut std::ffi::c_void, fixed_count: usize, fixed_index: ownership::PositionIndex, registers: *const Reg, register_count: usize, field_host: ProofFieldHost, join_extra: unsafe extern "C" fn(&mut Proof, &Proof, usize), capture_env: unsafe extern "C" fn(*const std::ffi::c_void) -> *mut std::ffi::c_void, out_proof: *mut Proof) -> NonNull<std::ffi::c_void>;
     #[link_name = "bootstrap.proof_domain_join::proof_join_numeric"]
     fn b_proof_join_numeric(left: &mut Proof, right: &Proof, width: usize);
     #[link_name = "bootstrap.proof_domain_join::proof_retain_loop_bounds"]
@@ -813,7 +831,7 @@ impl Proof {
         self
     }
     pub(super) fn below_length(index: (&[ValueIdentity], &Domains), length: (&[ValueIdentity], &Domains), strict: bool) -> bool {
-        index_domains::length_relation(index, length, strict)
+        unsafe { b_length_relation(IdentityRecords::borrow(index.0), index.1, IdentityRecords::borrow(length.0), length.1, u32::from(strict)) != 0 }
     }
     pub(super) fn with_component_identity(mut self,component:usize,identity:ValueIdentity)->Self {
         self.origins.resize(self.origins.len().max(component+1));
@@ -984,14 +1002,10 @@ impl ValueProofSource {
     }
 
     fn scalar(proof: &Proof, scalar: &Scalar) -> Self {
-        Self {
-            proof,
-            registers: ptr::null(),
-            registers_count: 0,
-            constants: ptr::null(),
-            scalar_fields: scalar,
-            scalar_stride: 0,
-        }
+        Self { proof, registers: ptr::null(), registers_count: 0, constants: ptr::null(), scalar_fields: scalar, scalar_stride: 0 }
+    }
+    fn length(proof: &Proof) -> Self {
+        Self { proof, registers: ptr::null(), registers_count: 1, constants: ptr::null(), scalar_fields: ptr::null(), scalar_stride: 0 }
     }
 }
 
@@ -1228,6 +1242,10 @@ unsafe extern "C" {
     #[link_name = "bootstrap.predicate_cases::compare_index_below_proof"]
     fn compare_index_below_proof(left_operand: *const Operand, left_proof: *const Proof,
         right_operand: *const Operand, right_proof: *const Proof, strict: u32) -> Condition;
+    #[link_name = "bootstrap.predicate_cases::proof_length_relation"]
+    fn b_length_relation(index_origins: IdentityRecords, index_domains: &Domains, length_origins: IdentityRecords, length_domains: &Domains, strict: u32) -> u32;
+    #[link_name = "bootstrap.predicate_cases::index_domains_below"]
+    fn b_domains_below(domains: &Domains, output: &mut Domains, strict: u32);
 }
 
 unsafe extern "C" {
@@ -1459,7 +1477,7 @@ impl Clause {
         condition_graph::rename_outputs(roots, bindings)
     }
     pub(super) fn selection(index: ownership::ApplicationIndex, element: usize) -> Self {
-        selection_proof::selector_clause(&index, element)
+        unsafe { Self::from_raw(b_aggregate_index_clause(ownership::position_index(Some(&index)), element)) }
     }
 
     fn observed(parent:&Self,facts:Facts)->Self {
@@ -1824,7 +1842,43 @@ pub(super) fn unary(op: UnaryOp, value: &Value) -> Proof {
         out.assume_init()
     }
 }
-pub(super) fn indices_below(domains:&Domains,strict:bool)->Domains {index_domains::below(domains,strict)}
+pub(super) fn indices_below(domains: &Domains, strict: bool) -> Domains {
+    let mut output = Domains::new();
+    unsafe { b_domains_below(domains, &mut output, u32::from(strict)); }
+    output
+}
+unsafe extern "C" fn join_proof_extra(left: &mut Proof, right: &Proof, width: usize) {
+    left.addresses = address::join_address_identities(&left.addresses, &right.addresses, width, None);
+    left.views.resize_empty(width);
+    view::join_borrow_components(&mut left.views, &right.views, None);
+}
+unsafe extern "C" fn program_same_length(ctx: *const std::ffi::c_void, target: usize, other: usize) -> u32 {
+    u32::from(unsafe { &*ctx.cast::<ir::Program>() }.same_length(target, other))
+}
+pub(super) fn known_index_single(
+    value: &Value, component: usize, domain: &IndexDomain, limit: u32, upper: Option<Bits>, length: &Value,
+) -> bool {
+    unsafe { b_proof_known_index_single(
+        ValueProofSource::borrow(value), component, domain, limit,
+        u32::from(upper.is_some()), upper.unwrap_or(0), ValueProofSource::borrow(length),
+    ) != 0 }
+}
+fn select_aggregate(
+    path: &mut Clause, env: &Facts, proof: &Proof, source: &Ty, element: &Ty,
+    choices: *mut std::ffi::c_void, fixed: Option<(u32, ownership::ApplicationIndex)>, registers: Option<&[Reg]>,
+) -> Proof {
+    let (fixed_count, fixed_index) = fixed.map_or((0, ownership::position_index(None)), |(c, i)| (c as usize, ownership::position_index(Some(&i))));
+    let (regs, reg_count) = registers.map_or((ptr::null(), 0), |r| (r.as_ptr(), r.len()));
+    let mut out = MaybeUninit::<Proof>::uninit();
+    *path = condition_graph::with_required_cache(|cache| unsafe {
+        Clause::from_raw(b_select_aggregate_facts(
+            path.raw(), env, cache, ValueProofSource::proof(proof, source), ValueProofSource::proof(proof, element),
+            choices, fixed_count, fixed_index, regs, reg_count, PROOF_FIELD_HOST,
+            join_proof_extra, capture_path_environment, out.as_mut_ptr(),
+        ))
+    });
+    unsafe { out.assume_init() }
+}
 impl Builder<'_> {
     pub(super) fn length_proofs_equal(&self, a: &Proof, b: &Proof) -> bool {
         struct Ctx<'a, 'w> { builder: &'a Builder<'w>, a: &'a Proof, b: &'a Proof, path: Option<RequiredFacts> }
@@ -1886,54 +1940,37 @@ impl Builder<'_> {
         let mut f=Facts::new();unsafe{b_proof_project_facts(&mut f,ValueProofSource::borrow(value),0,value.regs.len(),ptr::null(),1,0);}self.path=Clause::observed(&self.path,f);
     }
     pub(super) fn array_value_proof(
-        &mut self,
-        proof: &Proof,
-        array: &Ty,
-        element: &Ty,
-        count: u32,
-        index: ownership::ApplicationIndex,
-        registers: &[Reg],
+        &mut self, proof: &Proof, array: &Ty, element: &Ty, count: u32,
+        index: ownership::ApplicationIndex, registers: &[Reg],
     ) -> Proof {
-        let width = element.components.len();
-        if width == 0 {
-            return Proof::default();
-        }
-        let (result, path) = selection_proof::run(
-            &self.path, environment_facts(&self.env), proof, array, element,
-            selection_proof::Choices::Fixed { count, index }, Some(registers),
-        );
-        self.path = path;
-        result
+        if element.components.is_empty() { return Proof::default(); }
+        let env = environment_facts(&self.env);
+        select_aggregate(&mut self.path, &env, proof, array, element, ptr::null_mut(), Some((count, index)), Some(registers))
     }
-    pub(super) fn projected_owned_proof(
-        &mut self,
-        place: &Place,
-        registers: Option<&[Reg]>,
-    ) -> Option<Proof> {
+    pub(super) fn projected_owned_proof(&mut self, place: &Place, registers: Option<&[Reg]>) -> Option<Proof> {
         let positions = place.owned_positions()?;
-        if positions.is_empty() {
-            return None;
-        }
+        if positions.is_empty() { return None; }
         let (name, source, choices) = self.env.iter().find_map(|(name, binding)| {
             let owner = binding.stored_place()?;
-            if matches!(place.storage(), Place::Element { .. }) && !place.overlaps(&owner) {
-                return None;
-            }
+            if matches!(place.storage(), Place::Element { .. }) && !place.overlaps(&owner) { return None; }
             let owner_positions = self.positions(&owner);
-            let choices = selection_proof::collect_owned(&positions, &owner_positions)?;
-            Some((name.clone(), owner.ty().clone(), choices))
+            let choices = unsafe { b_collect_owned_choices(
+                positions.as_ptr(), positions.len(), owner_positions.as_ptr(), owner_positions.len(),
+                ownership::POSITION_VIEW, ownership::position_equal,
+            ) };
+            (!choices.is_null()).then(|| (name.clone(), owner.ty().clone(), choices))
         })?;
-        let environment = environment_facts(&self.env);
-        let (proof, _, _) = self.env.get_mut(&name)?.proof_storage()?;
+        let env = environment_facts(&self.env);
+        let Some((proof, _, _)) = self.env.get_mut(&name).and_then(Binding::proof_storage) else {
+            unsafe { b_drop_owned_choices(choices); }
+            return None;
+        };
         if registers.is_some() {
-            selection_proof::fill_owned_origins(proof, &source, &choices, &mut self.registers);
+            let mut needed = vec![0usize; source.components.len()];
+            let n = unsafe { b_fill_owned_choice_origins(&mut proof.origins, source.components.len(), choices, self.registers.len(), needed.as_mut_ptr()) };
+            self.registers.extend(needed[..n].iter().map(|&c| source.components[c].0));
         }
-        let (result, path) = selection_proof::run(
-            &self.path, environment, proof, &source, place.ty(),
-            selection_proof::Choices::Owned(&choices), registers,
-        );
-        self.path = path;
-        Some(result)
+        Some(select_aggregate(&mut self.path, &env, proof, &source, place.ty(), choices, None, registers))
     }
     pub(super) fn refine_parallel_domain(&mut self) {
         for binding in self.env.values_mut() {
@@ -2012,36 +2049,53 @@ impl Builder<'_> {
     }
 
     pub(super) fn path_proof(&self, ty: &Ty, proof: Proof) -> Proof { scoped_proof(ty, proof, &self.path, &self.env) }
+    fn env_length_sources(&self) -> Vec<ValueProofSource> {
+        let mut out = Vec::new();
+        for binding in self.env.values() {
+            match binding {
+                Binding::Value(v) => out.push(ValueProofSource::borrow(v)),
+                Binding::Owned(o) | Binding::ViewElement { element: o, .. } => out.push(ValueProofSource::proof(&o.proof, o.place.ty())),
+                Binding::OwnedValue(o) => {
+                    for d in o.resources() { out.push(ValueProofSource::length(&d.length.proof)); }
+                    out.push(ValueProofSource::borrow(&o.value));
+                }
+                Binding::ApplicationData(d) => out.push(ValueProofSource::length(&d.length.proof)),
+                Binding::DataReference(d) => out.push(ValueProofSource::length(&d.length.proof)),
+                Binding::Data(DatasetView { length, .. }) | Binding::Tile(TileView { length, .. }) => out.push(ValueProofSource::length(length)),
+                _ => {}
+            }
+        }
+        out
+    }
     pub(super) fn data_index_proof(&self, binding: usize) -> Proof {
         let count = self.program.buffers[binding].count.unwrap_or_else(|| {
-            index_domains::resource_length_upper(&self.env, &IndexDomain::Data(binding), u32::MAX, |proof, component| {
-                self.path_proof(&Ty::scalar(Scalar::U32), proof.project(&[component], proof.width()))
-                    .unsigned_maximum(0)
-            })
+            let sources = self.env_length_sources();
+            let scope = self.path.required_in(&environment_facts(&self.env));
+            let (facts, roots) = scope.as_ref().map_or((ptr::null(), ptr::null()), |s| (ptr::from_ref(&s.facts), ptr::from_ref(&s.roots)));
+            unsafe { b_proof_resource_length_upper(&IndexDomain::Data(binding), u32::MAX, sources.as_ptr(), sources.len(), facts, roots) }
         });
         Proof::unsigned(0, count.saturating_sub(1))
     }
-    pub(super) fn index_known<'a>(
-        &self, value: &Value, component: usize, domain: IndexDomain, limit: u32,
-        upper: impl Fn() -> Option<Bits>,
-        lengths: impl Iterator<Item = (Cow<'a, [ValueIdentity]>, Cow<'a, Domains>)>,
-    ) -> bool {
-        index_domains::known_index(value, component, &domain, limit,
-            |target, other| self.program.same_length(target, other), upper, lengths)
-    }
     pub(super) fn index_in(&self, value: &Value, domain: IndexDomain, minimum: u32, selected_length: Option<&Proof>) -> bool {
-        let (limit, lengths) = index_domains::resource_lengths_lower(&self.env, &domain,
-            index_domains::ResourceLengthMode::LowerAndProofs, minimum, selected_length);
-        if self.index_known(value, 0, domain, limit, || value.component_ranges(0).0.last().map(|range| range.upper),
-            lengths.iter().map(|slot| (
-                Cow::Borrowed(slot.proof.origins.get(slot.component).map(OriginList::as_slice).unwrap_or_default()),
-                slot.proof.domains(slot.component),
-            ))) { return true; }
-        index_domains::scoped_index(&self.path, &self.env, value, &domain, limit, &lengths)
+        let sources = self.env_length_sources();
+        let mut limit = minimum;
+        if unsafe { b_proof_index_in_fast(
+            ValueProofSource::borrow(value), &domain, minimum, selected_length.map_or(ptr::null(), ptr::from_ref),
+            sources.as_ptr(), sources.len(), ptr::from_ref(self.program).cast(), program_same_length, &mut limit,
+        ) } != 0 { return true; }
+        let proof = Proof::capture(value);
+        let mut env = environment_facts(&self.env);
+        env.extend(proof.facts(&value.ty));
+        let mut env = ManuallyDrop::new(env);
+        let identity = value.identity();
+        unsafe { b_proof_index_in_scoped(
+            self.path.raw(), &mut *env, &identity, &domain, limit, &proof,
+            selected_length.map_or(ptr::null(), ptr::from_ref), sources.as_ptr(), sources.len(),
+        ) != 0 }
     }
     pub(super) fn resource_minimum(&self, domain: IndexDomain, minimum: u32) -> u32 {
-        index_domains::resource_lengths_lower(&self.env, &domain, index_domains::ResourceLengthMode::Lower,
-            minimum, None).0
+        let sources = self.env_length_sources();
+        unsafe { b_proof_resource_length_lower(&domain, minimum, sources.as_ptr(), sources.len()) }
     }
     pub(super) fn restore_expression_environment(
         &mut self,

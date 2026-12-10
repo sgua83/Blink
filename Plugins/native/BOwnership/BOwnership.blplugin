@@ -12,11 +12,15 @@
       "path": "Binaries/windows-x64/BOwnership.lib",
       "requires": [
         {
-          "name": "BMemory",
+          "name": "BConditionEval",
           "version": "1.0"
         },
         {
           "name": "BMap",
+          "version": "1.0"
+        },
+        {
+          "name": "BMemory",
           "version": "1.0"
         },
         {
@@ -25,6 +29,10 @@
         },
         {
           "name": "BProof",
+          "version": "1.0"
+        },
+        {
+          "name": "BProofCapture",
           "version": "1.0"
         },
         {
@@ -209,7 +217,16 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/bootstrap/aggregate_proof.h",
-      "requires": []
+      "requires": [
+        {
+          "name": "BProof",
+          "version": "1.0"
+        },
+        {
+          "name": "BProofCapture",
+          "version": "1.0"
+        }
+      ]
     }
   ]
 }

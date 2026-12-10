@@ -33,3 +33,13 @@ extern "C" KnownProofValue proof_known_component(address proof, u32 scalar, usiz
 extern "C" KnownProofValue proof_known_boolean(address condition,
     cfn<bool, address, u32> possible) on cpu requires nonzero(possible);
 extern "C" void proof_merge_inherited_slot(address exact, address output, usize component) on cpu;
+extern "C" u32 proof_resource_length_lower(address target, u32 initial, address sources, usize source_count) on cpu;
+extern "C" u32 proof_resource_length_upper(address target, u32 initial, address sources, usize source_count,
+    address scope_facts, address scope_roots) on cpu;
+extern "C" u32 proof_known_index_single(ValueProofSource value, usize component, address target, u32 limit,
+    u32 has_upper, u64 upper, ValueProofSource length_value) on cpu;
+extern "C" u32 proof_index_in_fast(ValueProofSource value, address target, u32 minimum, address selected_length,
+    address sources, usize source_count, address same_ctx, cfn<u32, address, usize, usize> same_length,
+    address out_limit) on cpu requires nonzero(same_length);
+extern "C" u32 proof_index_in_scoped(address path, address environment, address identity, address target,
+    u32 limit, address value_proof, address selected_length, address sources, usize source_count) on cpu;

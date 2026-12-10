@@ -5455,12 +5455,8 @@ impl Builder<'_> {
                 &source.data.ty, source.element_layout(), binding, captured.len(), model,
                 |component, target, upper| {
                     let data = captured[target].1;
-                    let length = std::iter::once_with(|| (
-                        Cow::Owned(data.length.component_origins(0).to_vec()),
-                        data.length.proof.domains(0),
-                    ));
-                    self.index_known(model, component, IndexDomain::ApplicationData(data.root.identity()),
-                        data.length.minimum(), || upper, length)
+                    bounds::known_index_single(model, component, &IndexDomain::ApplicationData(data.root.identity()),
+                        data.length.minimum(), upper, &data.length)
                 },
                 &mut element_inputs,
             );

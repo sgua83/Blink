@@ -1,5 +1,5 @@
 //! Project the compiler's sparse proof columns and source bindings.
-use super::{Binding, EqualityRoots, Place, RequiredFacts, Clause, Domains, Fact, IndexDomain,
+use super::{Binding, EqualityRoots, Place, Clause, Domains, Fact, IndexDomain,
     Proof, Scalar, Ty, Facts};
 pub(super) use crate::compiled_facts::fact_projections::*;
 use std::{collections::{BTreeMap, btree_map}, ffi::c_void, ptr};
@@ -144,12 +144,6 @@ fn refine_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], mode: Br
         BranchProofMode::Existing | BranchProofMode::Length => proof.origins.len(),
     };
     apply_branch_proof(proof, ty, registers, width, mode, solution);
-}
-
-pub(super) fn refine_selected(proof: &mut Proof, ty: &Ty, required: &RequiredFacts) {
-    let width = proof.origins.len().min(ty.components.len());
-    let solution = BranchSolution { facts: &required.facts, roots: &required.roots };
-    apply_branch_proof(proof, ty, &[], width, BranchProofMode::Existing, solution);
 }
 
 fn apply_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], width: usize, mode: BranchProofMode,

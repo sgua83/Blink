@@ -36,34 +36,4 @@ void impl_collect_captured_elements(CapturedElementLayout layout, address model,
 struct CapturedUniformRangeInput { u64 mask; u64 zero; u32 nonzero; };
 void impl_capture_uniform_range(CapturedUniformRangeInput input, RangeInput observed, address output,
     cfn<void,address,BitRange> append) on cpu requires nonzero(observed.get) requires nonzero(append);
-struct KnownIndexUpper { u64 value; u32 present; };
-enum KnownIndexLength:u32 { Exhausted=0; Miss=1; Match=2; };
-struct KnownIndexHost {
-    cfn<u32,address,usize,usize> same_length;
-    cfn<KnownIndexUpper,address> upper;
-    cfn<KnownIndexLength,address> next_length;
-};
-u32 impl_known_index(address domains, address target, u32 minimum, address context, KnownIndexHost host)
-    on cpu requires nonzero(host.same_length) requires nonzero(host.upper) requires nonzero(host.next_length);
-struct LengthProofSlot { address proof; usize component; };
-struct ScopedIndexInput {
-    address path;
-    address identity;
-    address domain;
-    u32 limit;
-    u32 reserved;
-    address value_proof;
-    address lengths;
-    usize length_count;
-};
-u32 impl_scoped_index(ScopedIndexInput input, address environment, cfn<u32,address,address> overlaps) on cpu
-    requires nonzero(overlaps);
-enum ResourceLengthMode:u32 { LowerAndProofs=0; Lower=1; Upper=2; };
-struct ResourceLengthSource { address proof; address scalars; usize scalar_stride; usize width; };
-u32 impl_resource_length_lower(address target, ResourceLengthMode mode, u32 initial, address selected,
-    address sources, usize source_count, address context, cfn<void,address,address,usize> emit) on cpu
-    requires nonzero(emit);
-u32 impl_resource_length_upper(address target, u32 initial, address sources, usize source_count,
-    address context, cfn<u32,address,address,usize> measure) on cpu
-    requires nonzero(measure);
 void impl_apply_scope_proof(ProofScalarRows scalars,usize width,address facts,address proof) on cpu;

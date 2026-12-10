@@ -1,4 +1,5 @@
 module bootstrap.proof_value_ops;
+import blink.windows.native_rows;
 import codec.builtin_type;
 import codec.scalar_ranges;
 import bootstrap.scalar_values;
@@ -16,10 +17,14 @@ import bootstrap.value_proof_capture;
 import bootstrap.scalar_fold;
 import bootstrap.proof_projection;
 import bootstrap.output_bindings;
+import bootstrap.predicate_cases_types;
 import bootstrap.predicate_cases_domains;
 import bootstrap.prefix_facts_types;
 import bootstrap.prefix_facts_proof;
 import bootstrap.prefix_facts_fields;
+import bootstrap.prefix_facts_capture;
+import bootstrap.sparse_proof_columns;
+import bootstrap.condition_topology;
 
 ProofRangeStorage empty_range_storage() on cpu {
     return ProofRangeStorage(0u64, BitRange(0u64, 0u64));
@@ -630,4 +635,366 @@ extern "C" void proof_merge_inherited_slot(address exact, address output, usize 
         }
         domain_tree_append(domain_row_at(exact, 0u64), out_dom);
     }
+}
+
+bool index_resource_length_key(address key, address target) on cpu {
+    let requested = unsafe_position<DomainKind>(target);
+    DomainKind length;
+    usize bytes = 0u64;
+    if (requested == DomainKind::Data || requested == DomainKind::DataLength) {
+        length = DomainKind::DataLength;
+        bytes = size_of<usize>();
+    } else if (requested == DomainKind::Tile || requested == DomainKind::TileLength) {
+        length = DomainKind::TileLength;
+    } else if (requested == DomainKind::View || requested == DomainKind::ViewLength) {
+        length = DomainKind::ViewLength;
+        bytes = 3u64 * size_of<NumericIdentity>();
+    } else if (requested == DomainKind::ApplicationData || requested == DomainKind::ApplicationLength) {
+        length = DomainKind::ApplicationLength;
+        bytes = size_of<NumericIdentity>();
+    } else {
+        return false;
+    }
+    unsafe_position<DomainKind>(key) = length;
+    if (bytes != 0u64) {
+        copy_bytes(unsafe_address(address_bits(key) + 8u64),
+            unsafe_address(address_bits(target) + 8u64), bytes);
+    }
+    return true;
+}
+
+u32 proof_u32_minimum(address proof, usize component) on cpu {
+    u32 lo = 0;
+    u32 hi = 0;
+    address lo_addr = unsafe_address(address_bits(address_of(lo)));
+    proof_unsigned_bounds(proof, component, lo_addr, unsafe_address(address_bits(address_of(hi))));
+    return unsafe_position<u32>(lo_addr);
+}
+
+bool source_length_field_matches(ValueProofSource source, usize component, address raw_key) on cpu {
+    if (source.scalar_fields != address()) {
+        if (scalar_at(source, component) != u32(BuiltinScalar::U32)) { return false; }
+    }
+    address cell = domain_row_at(source.proof, component);
+    if (cell == address()) { return false; }
+    return domain_tree_contains(cell, raw_key) != 0;
+}
+
+ValueProofSource read_value_source(address sources, usize index) on cpu {
+    return unsafe_position<ValueProofSource>(slot_ptr(sources, index, size_of<ValueProofSource>()));
+}
+
+extern "C" u32 proof_resource_length_lower(address target, u32 initial, address sources, usize source_count) on cpu {
+    IndexDomainKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    u32 bound = initial;
+    if (unsafe_position<DomainKind>(target) == DomainKind::Fixed) {
+        bound = unsafe_position<u32>(unsafe_address(address_bits(target) + 4u64));
+    }
+    if (index_resource_length_key(raw, target)) {
+        usize s = 0u64;
+        while (s < source_count) {
+            ValueProofSource source = read_value_source(sources, s);
+            usize component = 0u64;
+            while (component < source.registers_count) {
+                if (source_length_field_matches(source, component, raw)) {
+                    bound = max(bound, proof_u32_minimum(source.proof, component));
+                }
+                component += 1u64;
+            }
+            s += 1u64;
+        }
+    }
+    return bound;
+}
+
+u32 measure_scoped_u32_upper(address source_proof, usize component, address scope_facts, address scope_roots) on cpu {
+    ProofRecord temp;
+    address temp_addr = unsafe_address(address_bits(address_of(temp)));
+    initialize_proof_record(temp_addr);
+    ProofRecordColumns src = proof_record_columns(source_proof);
+    ProofRecordColumns dst = proof_record_columns(temp_addr);
+
+    if (component < unsafe_position<OrderedTree>(src.origins).count) {
+        origin_rows_resize(dst.origins, 1u64);
+        origin_rows_replace_field(dst.origins, 0u64, src.origins, component);
+    }
+    address cond = condition_field(src.conditions, component);
+    if (cond != address()) {
+        condition_slots_resize(dst.conditions, 1u64);
+        clause_retain(cond);
+        condition_slots_set(dst.conditions, 0u64, cond);
+    }
+    if (component < unsafe_position<ProofRangeColumn>(src.ranges).count) {
+        proof_range_column_resize(dst.ranges, 1u64, false);
+        proof_range_clone(proof_range_column_row(src.ranges, component), proof_range_column_row(dst.ranges, 0u64));
+    }
+    if (nonzero_flag_at(source_proof, component)) {
+        proof_column_resize(dst.nonzero, ProofColumnKind::Nonzero, 1u64);
+        unsafe_position<u8>(unsafe_position<ProofColumn>(dst.nonzero).rows) = u8(1);
+    }
+    address src_dom = domain_row_at(source_proof, component);
+    if (src_dom != address()) {
+        proof_column_resize(dst.domains, ProofColumnKind::Domains, 1u64);
+        domain_tree_copy(src_dom, domain_row_at(temp_addr, 0u64));
+    }
+
+    if (scope_facts != address() && scope_roots != address()) {
+        extend_proof_origins(scope_roots, dst.origins);
+        u8 tag = u8(u32(BuiltinScalar::U32));
+        impl_apply_scope_proof(ProofScalarRows(unsafe_address(address_bits(address_of(tag))), 0u64), 1u64, scope_facts, temp_addr);
+    }
+    u32 lo = 0;
+    u32 hi = 0;
+    address hi_addr = unsafe_address(address_bits(address_of(hi)));
+    proof_unsigned_bounds(temp_addr, 0u64, unsafe_address(address_bits(address_of(lo))), hi_addr);
+    u32 result = unsafe_position<u32>(hi_addr);
+
+    origin_rows_clear(dst.origins);
+    condition_slots_clear(dst.conditions);
+    proof_range_column_clear(dst.ranges);
+    proof_column_clear(dst.nonzero, ProofColumnKind::Nonzero);
+    proof_column_clear(dst.domains, ProofColumnKind::Domains);
+    return result;
+}
+
+extern "C" u32 proof_resource_length_upper(address target, u32 initial, address sources, usize source_count,
+    address scope_facts, address scope_roots) on cpu {
+    IndexDomainKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    u32 bound = initial;
+    if (index_resource_length_key(raw, target)) {
+        usize s = 0u64;
+        while (s < source_count) {
+            ValueProofSource source = read_value_source(sources, s);
+            usize component = 0u64;
+            while (component < source.registers_count) {
+                if (source_length_field_matches(source, component, raw)) {
+                    bound = min(bound, measure_scoped_u32_upper(source.proof, component, scope_facts, scope_roots));
+                }
+                component += 1u64;
+            }
+            s += 1u64;
+        }
+    }
+    return bound;
+}
+
+IdentityRecords value_origins_for(ValueProofSource value, usize component, address fallback_id) on cpu {
+    address origins_col = proof_record_columns(value.proof).origins;
+    if (component < unsafe_position<OrderedTree>(origins_col).count) {
+        OriginStorageView view = origin_storage_view(origin_row(origins_col, component));
+        if (view.count > 0u64) {
+            return IdentityRecords(view.records, view.count);
+        }
+    }
+    if (value.registers != address() && component < value.registers_count) {
+        usize reg = unsafe_position<usize>(slot_ptr(value.registers, component, size_of<usize>()));
+        unsafe_position<IdentityKey>(fallback_id) = make_key_identity(NumericIdentity(IdentityKind::Register, reg, 0u64, 0u64));
+        return IdentityRecords(fallback_id, 1u64);
+    }
+    return IdentityRecords(address(), 0u64);
+}
+
+IdentityRecords proof_origins_for(address proof, usize component) on cpu {
+    address origins_col = proof_record_columns(proof).origins;
+    if (component < unsafe_position<OrderedTree>(origins_col).count) {
+        OriginStorageView view = origin_storage_view(origin_row(origins_col, component));
+        return IdentityRecords(view.records, view.count);
+    }
+    return IdentityRecords(address(), 0u64);
+}
+
+address domains_or_empty(address proof, usize component, address empty_tree) on cpu {
+    address row = domain_row_at(proof, component);
+    return row != address() ? row : empty_tree;
+}
+
+extern "C" u32 proof_known_index_single(ValueProofSource value, usize component, address target, u32 limit,
+    u32 has_upper, u64 upper, ValueProofSource length_value) on cpu {
+    OrderedTree empty_dom = OrderedTree(address(), 0u64, 0u64, 0u64);
+    address empty_ref = unsafe_address(address_bits(address_of(empty_dom)));
+    address idx_doms = domains_or_empty(value.proof, component, empty_ref);
+    if (domain_tree_contains(idx_doms, target) != 0) { return 1; }
+    if (has_upper == 0 || upper < u64(limit)) { return 1; }
+    IdentityKey idx_fb = make_key_identity(NumericIdentity(IdentityKind::Register, 0u64, 0u64, 0u64));
+    IdentityKey len_fb = make_key_identity(NumericIdentity(IdentityKind::Register, 0u64, 0u64, 0u64));
+    IdentityRecords idx_orig = value_origins_for(value, component, unsafe_address(address_bits(address_of(idx_fb))));
+    IdentityRecords len_orig = value_origins_for(length_value, 0u64, unsafe_address(address_bits(address_of(len_fb))));
+    address len_doms = domains_or_empty(length_value.proof, 0u64, empty_ref);
+    return impl_proof_length_relation(idx_orig, idx_doms, len_orig, len_doms, 1);
+}
+
+extern "C" u32 proof_index_in_fast(ValueProofSource value, address target, u32 minimum, address selected_length,
+    address sources, usize source_count, address same_ctx, cfn<u32, address, usize, usize> same_length,
+    address out_limit) on cpu requires nonzero(same_length) {
+    IndexDomainKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    bool has_key = index_resource_length_key(raw, target);
+    u32 limit = minimum;
+    if (unsafe_position<DomainKind>(target) == DomainKind::Fixed) {
+        limit = unsafe_position<u32>(unsafe_address(address_bits(target) + 4u64));
+    }
+    if (has_key) {
+        usize s = 0u64;
+        while (s < source_count) {
+            ValueProofSource source = read_value_source(sources, s);
+            usize component = 0u64;
+            while (component < source.registers_count) {
+                if (source_length_field_matches(source, component, raw)) {
+                    limit = max(limit, proof_u32_minimum(source.proof, component));
+                }
+                component += 1u64;
+            }
+            s += 1u64;
+        }
+    }
+    if (selected_length != address()) {
+        limit = max(limit, proof_u32_minimum(selected_length, 0u64));
+    }
+    unsafe_position<u32>(out_limit) = limit;
+
+    OrderedTree empty_dom = OrderedTree(address(), 0u64, 0u64, 0u64);
+    address empty_ref = unsafe_address(address_bits(address_of(empty_dom)));
+    address idx_doms = domains_or_empty(value.proof, 0u64, empty_ref);
+    if (domain_tree_contains(idx_doms, target) != 0) { return 1; }
+    if (unsafe_position<DomainKind>(target) == DomainKind::Data) {
+        let binding = unsafe_position<usize>(unsafe_address(address_bits(target) + 8u64));
+        FactCursor cursor = domain_tree_cursor(idx_doms);
+        while (true) {
+            let entry = domain_tree_next(idx_doms, address_of(cursor), 0);
+            if (entry == address()) { break; }
+            if (unsafe_position<DomainKind>(entry) == DomainKind::Data) {
+                let other = unsafe_position<usize>(unsafe_address(address_bits(entry) + 8u64));
+                if (same_length(same_ctx, binding, other) != 0) { return 1; }
+            }
+        }
+    }
+
+    ProofRangeStorage ranges = empty_range_storage();
+    address ranges_addr = unsafe_address(address_bits(address_of(ranges)));
+    proof_value_component_ranges(value, 0u64, false, ranges_addr);
+    ProofRangeSpan sp = proof_range_span(ranges_addr);
+    bool within_limit = sp.count == 0u64
+        || proof_range_record(sp.rows, sp.count - 1u64).upper < u64(limit);
+    proof_range_drop(ranges_addr);
+    if (within_limit) { return 1; }
+
+    IdentityKey idx_fb = make_key_identity(NumericIdentity(IdentityKind::Register, 0u64, 0u64, 0u64));
+    IdentityRecords idx_orig = value_origins_for(value, 0u64, unsafe_address(address_bits(address_of(idx_fb))));
+    if (has_key) {
+        usize s = 0u64;
+        while (s < source_count) {
+            ValueProofSource source = read_value_source(sources, s);
+            usize component = 0u64;
+            while (component < source.registers_count) {
+                if (source_length_field_matches(source, component, raw)) {
+                    IdentityRecords len_orig = proof_origins_for(source.proof, component);
+                    address len_doms = domains_or_empty(source.proof, component, empty_ref);
+                    if (impl_proof_length_relation(idx_orig, idx_doms, len_orig, len_doms, 1) != 0) {
+                        return 1;
+                    }
+                }
+                component += 1u64;
+            }
+            s += 1u64;
+        }
+    }
+    if (selected_length != address()) {
+        IdentityRecords len_orig = proof_origins_for(selected_length, 0u64);
+        address len_doms = domains_or_empty(selected_length, 0u64, empty_ref);
+        if (impl_proof_length_relation(idx_orig, idx_doms, len_orig, len_doms, 1) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+address conjoin_scoped_path(address left, address right) on cpu {
+    let combined = combine_clause_both(left, right);
+    clause_release(left);
+    clause_release(right);
+    return combined;
+}
+
+void add_scoped_fact(address facts, FactView view) on cpu {
+    FactKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    materialize_fact(view, raw);
+    fact_tree_insert(facts, raw);
+}
+
+address conjoin_component_cond(address known, address proof, usize component) on cpu {
+    address payload = condition_field(proof_record_columns(proof).conditions, component);
+    if (payload == address()) { return known; }
+    ProofConditionCases cases = borrowed_condition_cases(payload);
+    return conjoin_scoped_path(known, combine_clause_either(cases.no, cases.yes));
+}
+
+address add_scoped_length_slot(address known, address violations, address identity, address unsigned32,
+    address proof, usize component) on cpu {
+    address updated = conjoin_component_cond(known, proof, component);
+    OrderedTree facts = OrderedTree(address(), 0u64, 0u64, 0u64);
+    ProofRecordColumns rec = proof_record_columns(proof);
+    ProofFactFields pf = proof_fact_fields(rec, component);
+    proof_facts(address_of(facts), ProofFactsInput(unsigned32, address(), pf.origins, pf.ranges, pf.domains,
+        address(), ProofFactCases(address(), address()), 0u64, ProofFactsMode::Proof, pf.nonzero, 0, 0));
+    updated = conjoin_scoped_path(updated, checked_clause_facts(address_of(facts)));
+    address origins_col = rec.origins;
+    OriginStorageView rows = origin_storage_view(origins_col);
+    if (component < rows.count) {
+        address row = origin_row(origins_col, component);
+        OriginStorageView list = origin_storage_view(row);
+        usize origin = 0u64;
+        while (origin < list.count) {
+            let len_id = origin_list_get(row, origin);
+            add_scoped_fact(violations, FactView(1, FactKind::Below, len_id, identity,
+                address(), unsigned32, 0u64, 0u64, 0, 0));
+            origin += 1u64;
+        }
+    }
+    return updated;
+}
+
+extern "C" u32 proof_index_in_scoped(address path, address environment, address identity, address target,
+    u32 limit, address value_proof, address selected_length, address sources, usize source_count) on cpu {
+    let available = checked_clause_facts(environment);
+    address known = combine_clause_both(path, available);
+    clause_release(available);
+    known = conjoin_component_cond(known, value_proof, 0u64);
+
+    OrderedTree outside = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let violations = unsafe_address(address_bits(address_of(outside)));
+    let scalar = u8(u32(BuiltinScalar::U32));
+    let unsigned32 = unsafe_address(address_bits(address_of(scalar)));
+    add_scoped_fact(violations, FactView(1, FactKind::Outside, identity, address(),
+        target, address(), 0u64, 0u64, 0, 0));
+    add_scoped_fact(violations, fact_bound(identity, unsigned32, u64(limit), 1));
+
+    IndexDomainKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    if (index_resource_length_key(raw, target)) {
+        usize s = 0u64;
+        while (s < source_count) {
+            ValueProofSource source = read_value_source(sources, s);
+            usize component = 0u64;
+            while (component < source.registers_count) {
+                if (source_length_field_matches(source, component, raw)) {
+                    known = add_scoped_length_slot(known, violations, identity, unsigned32, source.proof, component);
+                }
+                component += 1u64;
+            }
+            s += 1u64;
+        }
+    }
+    if (selected_length != address()) {
+        known = add_scoped_length_slot(known, violations, identity, unsigned32, selected_length, 0u64);
+    }
+
+    address rejected = checked_clause_facts(violations);
+    let hit = overlap(unsafe_address(address_bits(address_of(known))),
+        unsafe_address(address_bits(address_of(rejected))), 1);
+    clause_release(rejected);
+    clause_release(known);
+    return u32(hit == 0);
 }
