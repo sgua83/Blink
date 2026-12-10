@@ -9,6 +9,8 @@ import bootstrap.scalar_fold;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.clause_storage;
+import bootstrap.condition_slot_fields;
+import bootstrap.proof_projection;
 import bootstrap.prefix_facts_proof;
 
 struct ElementObservedBits { BitPattern known; u32 visible; };
@@ -169,46 +171,65 @@ void add_index_path_fact(address facts, FactView view) on cpu {
     materialize_fact(view, raw);
     fact_tree_insert(facts, raw);
 }
-u32 impl_scoped_index(ScopedIndexInput input, address environment, address context, ScopedIndexHost host)
-    on cpu requires nonzero(host.condition) requires nonzero(host.length) requires nonzero(host.overlaps) {
+address conjoin_proof_component_condition(address known, address proof, usize component) on cpu {
+    address slot = condition_slot_at(proof_record_columns(proof).conditions, component);
+    if (slot == address()) { return known; }
+    ProofConditionCases cases = borrowed_condition_cases(slot);
+    return conjoin_index_path(known, combine_clause_either(cases.no, cases.yes));
+}
+
+LengthProofSlot read_length_slot(address lengths, usize index) on cpu {
+    return unsafe_position<LengthProofSlot>(unsafe_address(address_bits(lengths) + index * size_of<LengthProofSlot>()));
+}
+
+u32 impl_scoped_index(ScopedIndexInput input, address environment, cfn<u32,address,address> overlaps)
+    on cpu requires nonzero(overlaps) {
     let available = checked_clause_facts(environment);
     address known = combine_clause_both(input.path, available);
     clause_release(available);
+    known = conjoin_proof_component_condition(known, input.value_proof, 0u64);
     usize part = 0u64;
-    while (part <= input.lengths) {
-        let cases = host.condition(context, part);
-        if (cases.no != address()) {
-            known = conjoin_index_path(known, combine_clause_either(cases.no, cases.yes));
-        }
+    while (part < input.length_count) {
+        LengthProofSlot slot = read_length_slot(input.lengths, part);
+        known = conjoin_proof_component_condition(known, slot.proof, slot.component);
         part += 1u64;
     }
 
     OrderedTree outside = OrderedTree(address(), 0u64, 0u64, 0u64);
     let violations = address_of(outside);
     let scalar = u8(u32(BuiltinScalar::U32));
-    let unsigned32 = address_of(scalar);
+    let unsigned32 = unsafe_address(address_bits(address_of(scalar)));
     add_index_path_fact(violations, FactView(1, FactKind::Outside, input.identity, address(),
         input.domain, address(), 0u64, 0u64, 0, 0));
     add_index_path_fact(violations, fact_bound(input.identity, unsigned32, u64(input.limit), 1));
     usize length = 0u64;
-    while (length < input.lengths) {
+    while (length < input.length_count) {
+        LengthProofSlot slot = read_length_slot(input.lengths, length);
         OrderedTree facts = OrderedTree(address(), 0u64, 0u64, 0u64);
-        let origins = host.length(context, length, address_of(facts));
+        ProofRecordColumns rec = proof_record_columns(slot.proof);
+        ProofFactFields pf = proof_fact_fields(rec, slot.component);
+        proof_facts(address_of(facts), ProofFactsInput(unsigned32, address(), pf.origins, pf.ranges, pf.domains,
+            address(), ProofFactCases(address(), address()), 0u64, ProofFactsMode::Proof, pf.nonzero, 0, 0));
         known = conjoin_index_path(known, checked_clause_facts(address_of(facts)));
-        usize origin = 0u64;
-        while (origin < origins.count) {
-            let identity = unsafe_address(address_bits(origins.identities) + origin * size_of<NumericIdentity>());
-            add_index_path_fact(violations, FactView(1, FactKind::Below, identity, input.identity,
-                address(), unsigned32, 0u64, 0u64, 0, 0));
-            origin += 1u64;
+        address origins_col = proof_record_columns(slot.proof).origins;
+        OriginStorageView rows = origin_storage_view(origins_col);
+        if (slot.component < rows.count) {
+            OriginStorageView list = origin_storage_view(origin_row(origins_col, slot.component));
+            usize origin = 0u64;
+            while (origin < list.count) {
+                let identity = unsafe_address(address_bits(list.records) + origin * size_of<NumericIdentity>());
+                add_index_path_fact(violations, FactView(1, FactKind::Below, identity, input.identity,
+                    address(), unsigned32, 0u64, 0u64, 0, 0));
+                origin += 1u64;
+            }
         }
         length += 1u64;
     }
     let rejected = checked_clause_facts(violations);
-    let overlaps = host.overlaps(known, rejected);
+    let hit = overlaps(known, rejected);
     clause_release(rejected);
     clause_release(known);
-    return u32(overlaps == 0);
+    return u32(hit == 0);
 }
 bool resource_length_key(address key, address target) on cpu {
     let requested = unsafe_position<DomainKind>(target);
@@ -235,38 +256,91 @@ bool resource_length_key(address key, address target) on cpu {
     }
     return true;
 }
-u32 retain_resource_length(ResourceLengthMode mode, u32 bound, address proof, usize component, address context,
-    ResourceLengthHost host) on cpu requires nonzero(host.measure) requires nonzero(host.emit) {
-    let value = host.measure(context, proof, component);
-    if (mode == ResourceLengthMode::LowerAndProofs) { host.emit(context, proof, component); }
-    return mode == ResourceLengthMode::Upper ? min(bound, value) : max(bound, value);
+u32 proof_unsigned_minimum(address proof, usize component) on cpu {
+    BitRange full = BitRange(0u64, 18446744073709551615u64);
+    ProofRecordColumns cols = proof_record_columns(proof);
+    ProofRangeColumn ranges = unsafe_position<ProofRangeColumn>(cols.ranges);
+    RangeRecords rr = RangeRecords(unsafe_address(address_bits(address_of(full))), 1u64);
+    if (component < ranges.count) {
+        address storage = proof_range_column_row(cols.ranges, component);
+        rr = RangeRecords(proof_range_records(storage), unsafe_position<ProofRangeStorage>(storage).count);
+    }
+    BitRange hull = proof_range_projected_hull(rr, RangeSetProjection(0u64, 4294967295u64, 0u64, 0));
+    u64 lo = hull.lower;
+    ProofColumn nz = unsafe_position<ProofColumn>(cols.nonzero);
+    if (lo == 0u64 && component < nz.count && unsafe_position<u8>(unsafe_address(address_bits(nz.rows) + component)) != u8(0)) {
+        lo = 1u64;
+    }
+    return u32(lo);
 }
-u32 impl_resource_length_query(address target, ResourceLengthMode mode, u32 initial, address selected,
-    address context, ResourceLengthHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.measure) requires nonzero(host.emit) {
+
+bool resource_length_field_matches(ResourceLengthSource source, usize component, address raw_key) on cpu {
+    if (source.scalars != address()) {
+        u32 sc = u32(unsafe_position<u8>(unsafe_address(address_bits(source.scalars) + component * source.scalar_stride)));
+        if (sc != u32(BuiltinScalar::U32)) { return false; }
+    }
+    ProofColumn doms = unsafe_position<ProofColumn>(proof_record_columns(source.proof).domains);
+    if (component >= doms.count) { return false; }
+    address cell = unsafe_address(address_bits(doms.rows) + component * size_of<OrderedTree>());
+    return domain_tree_contains(cell, raw_key) != 0;
+}
+
+ResourceLengthSource read_length_source(address sources, usize index) on cpu {
+    return unsafe_position<ResourceLengthSource>(unsafe_address(address_bits(sources) + index * size_of<ResourceLengthSource>()));
+}
+
+u32 impl_resource_length_lower(address target, ResourceLengthMode mode, u32 initial, address selected,
+    address sources, usize source_count, address context, cfn<void,address,address,usize> emit) on cpu
+    requires nonzero(emit) {
     IndexDomainKey key;
     let raw = unsafe_address(address_bits(address_of(key)));
     u32 bound = initial;
-    if (mode != ResourceLengthMode::Upper && unsafe_position<DomainKind>(target) == DomainKind::Fixed) {
+    if (unsafe_position<DomainKind>(target) == DomainKind::Fixed) {
         bound = unsafe_position<u32>(unsafe_address(address_bits(target) + 4u64));
     }
     if (resource_length_key(raw, target)) {
-        ResourceLengthSource source = host.next(context);
-        while (source.proof != address()) {
+        usize s = 0u64;
+        while (s < source_count) {
+            ResourceLengthSource source = read_length_source(sources, s);
             usize component = 0u64;
             while (component < source.width) {
-                let value = host.field(source, component);
-                if (value.scalar == u32(BuiltinScalar::U32) && value.domains != address() &&
-                    domain_tree_contains(value.domains, raw) != 0) {
-                    bound = retain_resource_length(mode, bound, source.proof, component, context, host);
+                if (resource_length_field_matches(source, component, raw)) {
+                    u32 val = proof_unsigned_minimum(source.proof, component);
+                    if (mode == ResourceLengthMode::LowerAndProofs) { emit(context, source.proof, component); }
+                    bound = max(bound, val);
                 }
                 component += 1u64;
             }
-            source = host.next(context);
+            s += 1u64;
         }
     }
     if (selected != address()) {
-        bound = retain_resource_length(mode, bound, selected, 0u64, context, host);
+        u32 val = proof_unsigned_minimum(selected, 0u64);
+        if (mode == ResourceLengthMode::LowerAndProofs) { emit(context, selected, 0u64); }
+        bound = max(bound, val);
+    }
+    return bound;
+}
+
+u32 impl_resource_length_upper(address target, u32 initial, address sources, usize source_count,
+    address context, cfn<u32,address,address,usize> measure) on cpu
+    requires nonzero(measure) {
+    IndexDomainKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    u32 bound = initial;
+    if (resource_length_key(raw, target)) {
+        usize s = 0u64;
+        while (s < source_count) {
+            ResourceLengthSource source = read_length_source(sources, s);
+            usize component = 0u64;
+            while (component < source.width) {
+                if (resource_length_field_matches(source, component, raw)) {
+                    bound = min(bound, measure(context, source.proof, component));
+                }
+                component += 1u64;
+            }
+            s += 1u64;
+        }
     }
     return bound;
 }

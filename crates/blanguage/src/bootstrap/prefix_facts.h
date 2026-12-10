@@ -150,9 +150,12 @@ extern "C" void capture_uniform_range(CapturedUniformRangeInput input, RangeInpu
     cfn<void,address,BitRange> append) on cpu requires nonzero(observed.get) requires nonzero(append);
 extern "C" u32 known_index(address domains, address target, u32 minimum, address context, KnownIndexHost host)
     on cpu requires nonzero(host.same_length) requires nonzero(host.upper) requires nonzero(host.next_length);
-extern "C" u32 scoped_index(ScopedIndexInput input, address environment, address context, ScopedIndexHost host)
-    on cpu requires nonzero(host.condition) requires nonzero(host.length) requires nonzero(host.overlaps);
-extern "C" u32 resource_length_query(address target, ResourceLengthMode mode, u32 initial, address selected,
-    address context, ResourceLengthHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.measure) requires nonzero(host.emit);
+extern "C" u32 scoped_index(ScopedIndexInput input, address environment, cfn<u32,address,address> overlaps)
+    on cpu requires nonzero(overlaps);
+extern "C" u32 resource_length_lower(address target, ResourceLengthMode mode, u32 initial, address selected,
+    address sources, usize source_count, address context, cfn<void,address,address,usize> emit) on cpu
+    requires nonzero(emit);
+extern "C" u32 resource_length_upper(address target, u32 initial, address sources, usize source_count,
+    address context, cfn<u32,address,address,usize> measure) on cpu
+    requires nonzero(measure);
 extern "C" void apply_scope_proof(ProofScalarRows scalars,usize width,address facts,address proof) on cpu;

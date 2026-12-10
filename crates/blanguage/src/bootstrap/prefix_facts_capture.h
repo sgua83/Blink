@@ -45,32 +45,25 @@ struct KnownIndexHost {
 };
 u32 impl_known_index(address domains, address target, u32 minimum, address context, KnownIndexHost host)
     on cpu requires nonzero(host.same_length) requires nonzero(host.upper) requires nonzero(host.next_length);
+struct LengthProofSlot { address proof; usize component; };
 struct ScopedIndexInput {
     address path;
     address identity;
     address domain;
     u32 limit;
-    usize lengths;
+    u32 reserved;
+    address value_proof;
+    address lengths;
+    usize length_count;
 };
-struct ScopedIndexCases { address no; address yes; };
-struct ScopedIndexOrigins { address identities; usize count; };
-struct ScopedIndexHost {
-    cfn<ScopedIndexCases,address,usize> condition;
-    cfn<ScopedIndexOrigins,address,usize,address> length;
-    cfn<u32,address,address> overlaps;
-};
-u32 impl_scoped_index(ScopedIndexInput input, address environment, address context, ScopedIndexHost host)
-    on cpu requires nonzero(host.condition) requires nonzero(host.length) requires nonzero(host.overlaps);
+u32 impl_scoped_index(ScopedIndexInput input, address environment, cfn<u32,address,address> overlaps) on cpu
+    requires nonzero(overlaps);
 enum ResourceLengthMode:u32 { LowerAndProofs=0; Lower=1; Upper=2; };
-struct ResourceLengthSource { address proof; address layout; usize width; };
-struct ResourceLengthField { u32 scalar; address domains; };
-struct ResourceLengthHost {
-    cfn<ResourceLengthSource,address> next;
-    cfn<ResourceLengthField,ResourceLengthSource,usize> field;
-    cfn<u32,address,address,usize> measure;
-    cfn<void,address,address,usize> emit;
-};
-u32 impl_resource_length_query(address target, ResourceLengthMode mode, u32 initial, address selected,
-    address context, ResourceLengthHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.measure) requires nonzero(host.emit);
+struct ResourceLengthSource { address proof; address scalars; usize scalar_stride; usize width; };
+u32 impl_resource_length_lower(address target, ResourceLengthMode mode, u32 initial, address selected,
+    address sources, usize source_count, address context, cfn<void,address,address,usize> emit) on cpu
+    requires nonzero(emit);
+u32 impl_resource_length_upper(address target, u32 initial, address sources, usize source_count,
+    address context, cfn<u32,address,address,usize> measure) on cpu
+    requires nonzero(measure);
 void impl_apply_scope_proof(ProofScalarRows scalars,usize width,address facts,address proof) on cpu;

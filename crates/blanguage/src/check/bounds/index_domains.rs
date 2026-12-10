@@ -94,196 +94,132 @@ pub(super) fn known_index<'a>(
 }
 
 #[repr(C)]
+pub(super) struct LengthProofSlot<'a> {
+    pub(super) proof: &'a Proof,
+    pub(super) component: usize,
+}
+
+#[repr(C)]
 struct ScopedIndexInput {
     path: Borrowed,
     identity: Borrowed,
     domain: Borrowed,
     limit: u32,
-    lengths: usize,
-}
-
-#[repr(C)]
-struct ScopedIndexCases {
-    no: Borrowed,
-    yes: Borrowed,
-}
-
-#[repr(C)]
-struct ScopedIndexOrigins {
-    identities: Borrowed,
-    count: usize,
-}
-
-#[repr(C)]
-struct ScopedIndexHost {
-    condition: unsafe extern "C" fn(Borrowed, usize) -> ScopedIndexCases,
-    length: unsafe extern "C" fn(Borrowed, usize, Slot) -> ScopedIndexOrigins,
-    overlaps: unsafe extern "C" fn(std::ptr::NonNull<c_void>, std::ptr::NonNull<c_void>) -> u32,
+    reserved: u32,
+    value_proof: Borrowed,
+    lengths: Borrowed,
+    length_count: usize,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::scoped_index"]
-    fn b_scoped_index(input: ScopedIndexInput, environment: Slot, context: Borrowed, host: ScopedIndexHost) -> u32;
+    fn b_scoped_index(input: ScopedIndexInput, environment: Slot,
+        overlaps: unsafe extern "C" fn(std::ptr::NonNull<c_void>, std::ptr::NonNull<c_void>) -> u32) -> u32;
 }
 
-struct ScopedIndex<'a> {
-    value: &'a Proof,
-    lengths: &'a [(&'a Proof, usize)],
-}
-
-impl ScopedIndex<'_> {
-    unsafe extern "C" fn condition(context: Borrowed, part: usize) -> ScopedIndexCases {
-        let query = unsafe { &*context.cast::<Self>() };
-        let (proof, component) = if part == 0 { (query.value, 0) } else { query.lengths[part - 1] };
-        proof.component_condition(component).map_or(
-            ScopedIndexCases { no: ptr::null(), yes: ptr::null() },
-            |when| ScopedIndexCases { no: when.cases[0].raw(), yes: when.cases[1].raw() },
-        )
-    }
-
-    unsafe extern "C" fn length(context: Borrowed, part: usize, output: Slot) -> ScopedIndexOrigins {
-        let query = unsafe { &*context.cast::<Self>() };
-        let (proof, component) = query.lengths[part];
-        super::append_component_facts(unsafe { &mut *output.cast::<Facts>() }, proof, component, Scalar::U32);
-        let identities = proof.origins.get(component).map(OriginList::as_slice).unwrap_or_default();
-        ScopedIndexOrigins { identities: identities.as_ptr().cast(), count: identities.len() }
-    }
-
-    unsafe extern "C" fn overlaps(left: std::ptr::NonNull<c_void>, right: std::ptr::NonNull<c_void>) -> u32 {
-        // The native query owns the roots through the overlap check.
-        let left = std::mem::ManuallyDrop::new(unsafe { Clause::from_raw(left) });
-        let right = std::mem::ManuallyDrop::new(unsafe { Clause::from_raw(right) });
-        u32::from(left.overlaps(&right))
-    }
+unsafe extern "C" fn clause_overlaps_cb(left: std::ptr::NonNull<c_void>, right: std::ptr::NonNull<c_void>) -> u32 {
+    let left = std::mem::ManuallyDrop::new(unsafe { Clause::from_raw(left) });
+    let right = std::mem::ManuallyDrop::new(unsafe { Clause::from_raw(right) });
+    u32::from(left.overlaps(&right))
 }
 
 pub(super) fn scoped_index(
     path: &Clause, env: &std::collections::BTreeMap<String, Binding>, value: &Value,
-    domain: &IndexDomain, limit: u32, lengths: &[(&Proof, usize)],
+    domain: &IndexDomain, limit: u32, lengths: &[LengthProofSlot<'_>],
 ) -> bool {
     let proof = Proof::capture(value);
     let mut environment = environment_facts(env);
     environment.extend(proof.facts(&value.ty));
     let mut environment = std::mem::ManuallyDrop::new(environment);
     let identity = value.identity();
-    let query = ScopedIndex { value: &proof, lengths };
     let input = ScopedIndexInput {
-        path: path.raw(), identity: borrow(&identity), domain: borrow(domain), limit, lengths: lengths.len(),
+        path: path.raw(), identity: borrow(&identity), domain: borrow(domain), limit, reserved: 0,
+        value_proof: borrow(&proof), lengths: lengths.as_ptr().cast(), length_count: lengths.len(),
     };
-    let host = ScopedIndexHost {
-        condition: ScopedIndex::condition, length: ScopedIndex::length, overlaps: ScopedIndex::overlaps,
-    };
-    unsafe { b_scoped_index(input, ptr::from_mut(&mut *environment).cast(), borrow(&query), host) != 0 }
+    unsafe { b_scoped_index(input, ptr::from_mut(&mut *environment).cast(), clause_overlaps_cb) != 0 }
 }
 
 #[repr(u32)]
-pub(super) enum ResourceLengthMode { LowerAndProofs, Lower, Upper }
+pub(super) enum ResourceLengthMode { LowerAndProofs, Lower }
 
 #[repr(C)]
-#[derive(Default)]
 struct ResourceLengthSource {
     proof: Borrowed,
-    layout: Borrowed,
+    scalars: *const Scalar,
+    scalar_stride: usize,
     width: usize,
 }
 
 impl ResourceLengthSource {
     fn value(layout: &Ty, proof: &Proof) -> Self {
-        Self { proof: borrow(proof), layout: borrow(layout), width: layout.components.len() }
+        let scalars = layout.components.as_ptr().cast::<u8>().wrapping_add(offset_of!((Scalar, u32), 0)).cast();
+        Self { proof: borrow(proof), scalars, scalar_stride: size_of::<(Scalar, u32)>(), width: layout.components.len() }
     }
 
     fn length(proof: &Proof) -> Self {
-        Self { proof: borrow(proof), layout: ptr::null(), width: 1 }
+        Self { proof: borrow(proof), scalars: ptr::null(), scalar_stride: 0, width: 1 }
     }
-}
-
-#[repr(C)]
-struct ResourceLengthField {
-    scalar: u32,
-    domains: Borrowed,
-}
-
-#[repr(C)]
-struct ResourceLengthHost {
-    next: unsafe extern "C" fn(Slot) -> ResourceLengthSource,
-    field: unsafe extern "C" fn(ResourceLengthSource, usize) -> ResourceLengthField,
-    measure: unsafe extern "C" fn(Borrowed, Borrowed, usize) -> u32,
-    emit: unsafe extern "C" fn(Slot, Borrowed, usize),
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::resource_length_query"]
-    fn b_resource_lengths(target: Borrowed, mode: ResourceLengthMode, initial: u32,
-        selected: Borrowed, context: Slot, host: ResourceLengthHost) -> u32;
+    #[link_name = "bootstrap.prefix_facts::resource_length_lower"]
+    fn b_resource_length_lower(target: Borrowed, mode: ResourceLengthMode, initial: u32, selected: Borrowed,
+        sources: *const ResourceLengthSource, source_count: usize, context: Slot,
+        emit: unsafe extern "C" fn(Slot, Borrowed, usize)) -> u32;
+    #[link_name = "bootstrap.prefix_facts::resource_length_upper"]
+    fn b_resource_length_upper(target: Borrowed, initial: u32,
+        sources: *const ResourceLengthSource, source_count: usize, context: Borrowed,
+        measure: unsafe extern "C" fn(Borrowed, Borrowed, usize) -> u32) -> u32;
 }
 
-fn length_sources(binding: &Binding) -> impl Iterator<Item = ResourceLengthSource> + '_ {
-    let mut resources = Vec::new();
-    let (value, direct) = match binding {
-        Binding::Value(value) => (Some((&value.ty, &value.proof)), None),
-        Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } =>
-            (Some((owner.place.ty(), &owner.proof)), None),
-        Binding::OwnedValue(owner) => {
-            resources = owner.resources();
-            (Some((&owner.value.ty, &owner.value.proof)), None)
+fn collect_length_sources(env: &std::collections::BTreeMap<String, Binding>) -> Vec<ResourceLengthSource> {
+    let mut out = Vec::new();
+    for binding in env.values() {
+        match binding {
+            Binding::Value(v) => out.push(ResourceLengthSource::value(&v.ty, &v.proof)),
+            Binding::Owned(o) | Binding::ViewElement { element: o, .. } =>
+                out.push(ResourceLengthSource::value(o.place.ty(), &o.proof)),
+            Binding::OwnedValue(o) => {
+                for d in o.resources() { out.push(ResourceLengthSource::length(&d.length.proof)); }
+                out.push(ResourceLengthSource::value(&o.value.ty, &o.value.proof));
+            }
+            Binding::ApplicationData(d) => out.push(ResourceLengthSource::length(&d.length.proof)),
+            Binding::DataReference(d) => out.push(ResourceLengthSource::length(&d.length.proof)),
+            Binding::Data(DatasetView { length, .. }) | Binding::Tile(TileView { length, .. }) =>
+                out.push(ResourceLengthSource::length(length)),
+            _ => {}
         }
-        Binding::ApplicationData(data) => (None, Some(&data.length.proof)),
-        Binding::DataReference(data) => (None, Some(&data.length.proof)),
-        Binding::Data(DatasetView { length, .. }) | Binding::Tile(TileView { length, .. }) =>
-            (None, Some(length)),
-        _ => (None, None),
-    };
-    resources.into_iter().map(|data| ResourceLengthSource::length(&data.length.proof))
-        .chain(direct.map(ResourceLengthSource::length))
-        .chain(value.map(|(layout, proof)| ResourceLengthSource::value(layout, proof)))
+    }
+    out
 }
 
-struct ResourceLengthQuery<'a, I, F> {
-    sources: I,
-    proofs: Vec<(&'a Proof, usize)>,
-    measure: F,
-}
-
-impl<I: Iterator<Item = ResourceLengthSource>, F: Fn(&Proof, usize) -> u32> ResourceLengthQuery<'_, I, F> {
-    unsafe extern "C" fn next(context: Slot) -> ResourceLengthSource {
-        unsafe { frame::<Self>(context) }.sources.next().unwrap_or_default()
-    }
-
-    unsafe extern "C" fn field(source: ResourceLengthSource, component: usize) -> ResourceLengthField {
-        let proof = unsafe { &*source.proof.cast::<Proof>() };
-        let scalar = unsafe { source.layout.cast::<Ty>().as_ref() }
-            .map_or(Scalar::U32, |layout| layout.components[component].0);
-        ResourceLengthField { scalar: u32::from(scalar as u8),
-            domains: proof.domains.get(component).map_or(ptr::null(), borrow) }
-    }
-
-    unsafe extern "C" fn measure(context: Borrowed, proof: Borrowed, component: usize) -> u32 {
-        let query = unsafe { &*context.cast::<Self>() };
-        (query.measure)(unsafe { &*proof.cast::<Proof>() }, component)
-    }
-
-    unsafe extern "C" fn emit(context: Slot, proof: Borrowed, component: usize) {
-        let query = unsafe { frame::<Self>(context) };
-        // Sources and the optional selected snapshot live for the returned proof borrows.
-        query.proofs.push((unsafe { &*proof.cast::<Proof>() }, component));
-    }
-
-    fn run(&mut self, target: &IndexDomain, mode: ResourceLengthMode, initial: u32, selected: Option<&Proof>) -> u32 {
-        let host = ResourceLengthHost {
-            next: Self::next, field: Self::field, measure: Self::measure, emit: Self::emit,
-        };
-        unsafe { b_resource_lengths(borrow(target), mode, initial, selected.map_or(ptr::null(), borrow),
-            ptr::from_mut(self).cast(), host) }
-    }
-}
-
-pub(super) fn resource_lengths<'a>(
+pub(super) fn resource_lengths_lower<'a>(
     env: &'a std::collections::BTreeMap<String, Binding>, target: &IndexDomain, mode: ResourceLengthMode,
-    initial: u32, selected: Option<&'a Proof>, measure: impl Fn(&Proof, usize) -> u32,
-) -> (u32, Vec<(&'a Proof, usize)>) {
-    let mut query = ResourceLengthQuery { sources: env.values().flat_map(length_sources), proofs: Vec::new(), measure };
-    let bound = query.run(target, mode, initial, selected);
-    (bound, query.proofs)
+    initial: u32, selected: Option<&'a Proof>,
+) -> (u32, Vec<LengthProofSlot<'a>>) {
+    unsafe extern "C" fn emit(ctx: Slot, proof: Borrowed, component: usize) {
+        unsafe { frame::<Vec<LengthProofSlot<'_>>>(ctx) }.push(LengthProofSlot { proof: unsafe { &*proof.cast() }, component });
+    }
+    let sources = collect_length_sources(env);
+    let mut proofs = Vec::new();
+    let bound = unsafe {
+        b_resource_length_lower(borrow(target), mode, initial, selected.map_or(ptr::null(), borrow),
+            sources.as_ptr(), sources.len(), ptr::from_mut(&mut proofs).cast(), emit)
+    };
+    (bound, proofs)
+}
+
+pub(super) fn resource_length_upper<F: Fn(&Proof, usize) -> u32>(
+    env: &std::collections::BTreeMap<String, Binding>, target: &IndexDomain, initial: u32,
+    measure: F,
+) -> u32 {
+    unsafe extern "C" fn call<F: Fn(&Proof, usize) -> u32>(ctx: Borrowed, proof: Borrowed, component: usize) -> u32 {
+        unsafe { (&*ctx.cast::<F>())(&*proof.cast(), component) }
+    }
+    let sources = collect_length_sources(env);
+    unsafe {
+        b_resource_length_upper(borrow(target), initial, sources.as_ptr(), sources.len(), borrow(&measure), call::<F>)
+    }
 }
 
 unsafe extern "C" {

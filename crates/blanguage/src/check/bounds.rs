@@ -1102,9 +1102,6 @@ impl CapturedConditionInput {
 unsafe extern "C" fn capture_path_environment(environment: *const std::ffi::c_void) -> *mut std::ffi::c_void {
     Clause::facts(environment_facts(unsafe { &*environment.cast::<BTreeMap<String, Binding>>() })).into_raw()
 }
-fn append_component_facts(facts: &mut Facts, proof: &Proof, component: usize, scalar: Scalar) {
-    unsafe { b_proof_project_facts(facts, ValueProofSource::scalar(proof, &scalar), component, 1, ptr::null(), 0, 0); }
-}
 fn environment_facts(environment: &BTreeMap<String, Binding>) -> Facts {
     let mut facts = Facts::new();
     for binding in environment.values() {
@@ -2148,11 +2145,10 @@ impl Builder<'_> {
     pub(super) fn path_proof(&self, ty: &Ty, proof: Proof) -> Proof { scoped_proof(ty, proof, &self.path, &self.env) }
     pub(super) fn data_index_proof(&self, binding: usize) -> Proof {
         let count = self.program.buffers[binding].count.unwrap_or_else(|| {
-            index_domains::resource_lengths(&self.env, &IndexDomain::Data(binding),
-                index_domains::ResourceLengthMode::Upper, u32::MAX, None, |proof, component| {
-                    self.path_proof(&Ty::scalar(Scalar::U32), proof.project(&[component], proof.width()))
-                        .unsigned_maximum(0)
-                }).0
+            index_domains::resource_length_upper(&self.env, &IndexDomain::Data(binding), u32::MAX, |proof, component| {
+                self.path_proof(&Ty::scalar(Scalar::U32), proof.project(&[component], proof.width()))
+                    .unsigned_maximum(0)
+            })
         });
         Proof::unsigned(0, count.saturating_sub(1))
     }
@@ -2165,18 +2161,18 @@ impl Builder<'_> {
             |target, other| self.program.same_length(target, other), upper, lengths)
     }
     pub(super) fn index_in(&self, value: &Value, domain: IndexDomain, minimum: u32, selected_length: Option<&Proof>) -> bool {
-        let (limit, lengths) = index_domains::resource_lengths(&self.env, &domain,
-            index_domains::ResourceLengthMode::LowerAndProofs, minimum, selected_length, Proof::unsigned_minimum);
+        let (limit, lengths) = index_domains::resource_lengths_lower(&self.env, &domain,
+            index_domains::ResourceLengthMode::LowerAndProofs, minimum, selected_length);
         if self.index_known(value, 0, domain, limit, || value.component_ranges(0).0.last().map(|range| range.upper),
-            lengths.iter().map(|&(proof, component)| (
-                Cow::Borrowed(proof.origins.get(component).map(OriginList::as_slice).unwrap_or_default()),
-                proof.domains(component),
+            lengths.iter().map(|slot| (
+                Cow::Borrowed(slot.proof.origins.get(slot.component).map(OriginList::as_slice).unwrap_or_default()),
+                slot.proof.domains(slot.component),
             ))) { return true; }
         index_domains::scoped_index(&self.path, &self.env, value, &domain, limit, &lengths)
     }
     pub(super) fn resource_minimum(&self, domain: IndexDomain, minimum: u32) -> u32 {
-        index_domains::resource_lengths(&self.env, &domain, index_domains::ResourceLengthMode::Lower,
-            minimum, None, Proof::unsigned_minimum).0
+        index_domains::resource_lengths_lower(&self.env, &domain, index_domains::ResourceLengthMode::Lower,
+            minimum, None).0
     }
     pub(super) fn restore_expression_environment(
         &mut self,
