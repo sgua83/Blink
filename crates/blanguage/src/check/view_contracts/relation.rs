@@ -398,18 +398,13 @@ struct RelationOffsets {
     prefix: usize,
 }
 
-#[repr(C)]
-struct RelationImportOutput {
-    relation: RelationOutput,
-    reserve: unsafe extern "C" fn(Slot, usize),
-    bind_inputs: unsafe extern "C" fn(Slot, RelationSelection, usize),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.compiled_relation::import_relation"]
     fn import_relation_graph(
         graph: Borrowed, destination: Slot, root: usize, limits: WalkLimits,
-        offsets: RelationOffsets, entry: Borrowed, source: RelationSource, output: RelationImportOutput,
+        offsets: RelationOffsets, entry: Borrowed, source: RelationSource, output: RelationOutput,
+        reserve: unsafe extern "C" fn(Slot, usize),
+        bind_inputs: unsafe extern "C" fn(Slot, RelationSelection, usize),
     ) -> usize;
 }
 
@@ -419,13 +414,9 @@ struct RelationImport<'work, 'source> {
 }
 
 impl RelationImport<'_, '_> {
-    const OUTPUT: RelationImportOutput = RelationImportOutput {
-        relation: RelationOutput {
-            node: Self::node, edge: emit_relation_edge, frame: Self::frame,
-            write: emit_relation_write, field: emit_relation_field,
-        },
-        reserve: Self::reserve,
-        bind_inputs: Self::bind_inputs,
+    const OUTPUT: RelationOutput = RelationOutput {
+        node: Self::node, edge: emit_relation_edge, frame: Self::frame,
+        write: emit_relation_write, field: emit_relation_field,
     };
 
     unsafe extern "C" fn reserve(context: Slot, count: usize) {
@@ -565,17 +556,11 @@ unsafe extern "C" fn plan_variable(graph: Borrowed, id: usize) -> u32 {
 enum Key { Loop(LoopInput), Read(ContentRead), Call(CallResult) }
 type IdentityNext = unsafe extern "C" fn(Borrowed, usize) -> usize;
 
-#[repr(C)]
-struct IdentityFeedbackHost {
-    edge: unsafe extern "C" fn(Borrowed, usize) -> usize,
-    next: IdentityNext,
-    exchange: unsafe extern "C" fn(Slot, usize, usize),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.compiled_relation::prune_identity_feedback"]
     fn prune_identity_feedback(
-        graph: Borrowed, edges: Slot, count: usize, variable: usize, host: IdentityFeedbackHost,
+        graph: Borrowed, edges: Slot, count: usize, edge_stride: usize,
+        from_offset: usize, op_offset: usize, variable: usize, next: IdentityNext,
     ) -> usize;
     #[link_name = "bootstrap.compiled_relation::resolve_identity_binding"]
     fn resolve_identity_binding(context: Borrowed, root: usize, next: IdentityNext) -> usize;
@@ -597,22 +582,12 @@ impl Graph {
     }
 }
 
-unsafe extern "C" fn identity_feedback_destination(edges: Borrowed, index: usize) -> usize {
-    let edge = unsafe { &*edges.cast::<Edge>().add(index) };
-    if edge.op == Op::Identity { edge.from } else { usize::MAX }
-}
-
 unsafe extern "C" fn identity_feedback_next(graph: Borrowed, id: usize) -> usize {
     let graph = unsafe { &*graph.cast::<Graph>() };
     match graph.forwarding_edge(id) {
         Some(edge) if edge.op == Op::Identity => edge.from,
         _ => usize::MAX,
     }
-}
-
-unsafe extern "C" fn exchange_feedback_edges(edges: Slot, retained: usize, next: usize) {
-    let edges = edges.cast::<Edge>();
-    unsafe { ptr::swap(edges.add(retained), edges.add(next)) };
 }
 
 struct RelationBuild(Slot);
@@ -1449,7 +1424,8 @@ impl Builder<'_> {
         let mut import = RelationImport { builder: self, graph };
         unsafe {
             import_relation_graph(ptr::from_ref(&source).cast(), ptr::from_mut(&mut import).cast(),
-                root, source.limits(), offsets, entry, input, RelationImport::OUTPUT)
+                root, source.limits(), offsets, entry, input, RelationImport::OUTPUT,
+                RelationImport::reserve, RelationImport::bind_inputs)
         }
     }
 }
@@ -1813,10 +1789,9 @@ impl Graph {
             let mut edges = std::mem::take(&mut self.nodes[variable].edges);
             let retained = unsafe {
                 prune_identity_feedback(
-                    std::ptr::from_ref(self).cast(), edges.as_mut_ptr().cast(), edges.len(), variable,
-                    IdentityFeedbackHost {
-                        edge: identity_feedback_destination, next: identity_feedback_next, exchange: exchange_feedback_edges,
-                    },
+                    std::ptr::from_ref(self).cast(), edges.as_mut_ptr().cast(), edges.len(),
+                    size_of::<Edge>(), std::mem::offset_of!(Edge, from), std::mem::offset_of!(Edge, op),
+                    variable, identity_feedback_next,
                 )
             };
             edges.truncate(retained);
@@ -1949,8 +1924,9 @@ impl Graph {
         unsafe {
             project_relation_return(
                 ptr::from_ref(&graph).cast(), ptr::from_mut(&mut projection).cast(),
-                graph.limits(), schedule_flags.as_ptr(),
-                RelationSource::GRAPH, ResidualProjection::OUTPUT,
+                graph.limits(), schedule_flags.as_ptr(), RelationSource::GRAPH,
+                ResidualProjection::node, ResidualProjection::keep,
+                ResidualProjection::writes, ResidualProjection::field,
             );
         }
         projection.result
@@ -2017,13 +1993,6 @@ struct RoundPathPair<'a> {
 #[repr(u32)]
 enum PathEquivalence { Different, Equivalent, ResourceError }
 
-#[repr(C)]
-struct PathComparison {
-    next: unsafe extern "C" fn(Slot) -> RoundEdges,
-    same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
-    prove: unsafe extern "C" fn(Slot, WalkSlice) -> PathEquivalence,
-}
-
 struct OutputPathComparison<'worker, 'outputs> {
     worker: &'worker crate::compiler::Worker,
     before: &'outputs Outputs,
@@ -2063,34 +2032,33 @@ pub(super) fn equivalent_output_paths(
     let mut current = OutputPathComparison {
         worker, before, after: after.iter(), error: std::mem::MaybeUninit::uninit(),
     };
-    let comparison = PathComparison {
-        next: OutputPathComparison::next, same_source: RoundEdges::same_source,
-        prove: OutputPathComparison::prove,
-    };
-    match unsafe { compare_relation_paths(ptr::from_mut(&mut current).cast(), comparison) } {
+    match unsafe {
+        compare_relation_paths(ptr::from_mut(&mut current).cast(),
+            OutputPathComparison::next, RoundEdges::same_source, OutputPathComparison::prove)
+    } {
         PathEquivalence::Different => Ok(false),
         PathEquivalence::Equivalent => Ok(true),
         PathEquivalence::ResourceError => Err(unsafe { current.error.assume_init() }),
     }
 }
 
-#[repr(C)]
-struct RoundHost {
-    initialize: unsafe extern "C" fn(Slot),
-    evaluate: unsafe extern "C" fn(Slot, usize, u32, Slot),
-    observe: unsafe extern "C" fn(Slot, usize, usize, usize),
-    edges: unsafe extern "C" fn(Borrowed, Borrowed) -> RoundEdges,
-    same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
-    equivalent_path: unsafe extern "C" fn(&bounds::Clause, &bounds::Clause) -> u32,
-    release: unsafe extern "C" fn(Slot),
-    replace: unsafe extern "C" fn(Slot, Slot),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.compiled_relation::compare_relation_paths"]
-    fn compare_relation_paths(context: Slot, comparison: PathComparison) -> PathEquivalence;
+    fn compare_relation_paths(
+        context: Slot,
+        next: unsafe extern "C" fn(Slot) -> RoundEdges,
+        same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+        prove: unsafe extern "C" fn(Slot, WalkSlice) -> PathEquivalence,
+    ) -> PathEquivalence;
     #[link_name = "bootstrap.compiled_relation::solve_relation"]
-    fn solve_relation(context: Slot, schedule: EvaluationPlan, host: RoundHost);
+    fn solve_relation(
+        context: Slot, schedule: EvaluationPlan, source_stride: usize, source_condition: usize,
+        evaluate: unsafe extern "C" fn(Slot, usize, u32, Slot),
+        observe: unsafe extern "C" fn(Slot, usize, usize, usize),
+        same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+        equivalent_path: unsafe extern "C" fn(&bounds::Clause, &bounds::Clause) -> u32,
+        release: unsafe extern "C" fn(Slot),
+    );
 }
 
 struct RelationSolve<'graph, 'scope> {
@@ -2103,17 +2071,15 @@ struct RelationSolve<'graph, 'scope> {
 
 impl RelationSolve<'_, '_> {
     fn run(&mut self) {
-        let host = RoundHost {
-            initialize: Self::initialize, evaluate: Self::evaluate, observe: Self::observe,
-            edges: Self::edges, same_source: RoundEdges::same_source, equivalent_path: Self::equivalent_path,
-            release: relation_wire::release_value::<Borrow>, replace: Self::replace,
-        };
+        let sources = BorrowEdgeGroup::from(&Borrow::default().sources);
         let plan = self.plan.0;
-        unsafe { solve_relation(ptr::from_mut(self).cast(), plan, host) };
-    }
-
-    unsafe extern "C" fn initialize(destination: Slot) {
-        unsafe { destination.cast::<Borrow>().write(Borrow::default()) };
+        unsafe {
+            solve_relation(
+                ptr::from_mut(self).cast(), plan, sources.traversal().1, sources.condition_offset(),
+                Self::evaluate, Self::observe, RoundEdges::same_source, Self::equivalent_path,
+                relation_wire::release_value::<Borrow>,
+            );
+        }
     }
 
     unsafe extern "C" fn evaluate(context: Slot, id: usize, input: u32, destination: Slot) {
@@ -2161,20 +2127,9 @@ impl RelationSolve<'_, '_> {
         }
     }
 
-    unsafe extern "C" fn edges(before: Borrowed, after: Borrowed) -> RoundEdges {
-        let before = unsafe { &*before.cast::<Borrow>() };
-        let after = unsafe { &*after.cast::<Borrow>() };
-        RoundEdges::borrow(&before.sources, &after.sources)
-    }
-
     unsafe extern "C" fn equivalent_path(left: &bounds::Clause, right: &bounds::Clause) -> u32 {
         u32::from(right.equivalent(left))
     }
-
-    unsafe extern "C" fn replace(previous: Slot, next: Slot) {
-        drop(unsafe { previous.cast::<Borrow>().replace(next.cast::<Borrow>().read()) });
-    }
-
 }
 
 #[derive(Default)]
@@ -2194,19 +2149,15 @@ impl ResidualNode {
     }
 }
 
-#[repr(C)]
-struct ResidualOutput {
-    node: unsafe extern "C" fn(Slot, usize, u32, u32),
-    keep: unsafe extern "C" fn(Slot, usize) -> u32,
-    writes: unsafe extern "C" fn(Slot, usize, usize, usize),
-    field: unsafe extern "C" fn(Slot, usize),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.compiled_relation::project_return"]
     fn project_relation_return(
         graph: Borrowed, output: Slot, limits: WalkLimits, schedule_flags: *const u8,
-        source: RelationSource, host: ResidualOutput,
+        source: RelationSource,
+        node: unsafe extern "C" fn(Slot, usize, u32, u32),
+        keep: unsafe extern "C" fn(Slot, usize) -> u32,
+        writes: unsafe extern "C" fn(Slot, usize, usize, usize),
+        field: unsafe extern "C" fn(Slot, usize),
     );
 }
 
@@ -2216,10 +2167,6 @@ struct ResidualProjection<'q, 'g> {
 }
 
 impl ResidualProjection<'_, '_> {
-    const OUTPUT: ResidualOutput = ResidualOutput {
-        node: Self::node, keep: Self::keep, writes: Self::writes, field: Self::field,
-    };
-
     unsafe extern "C" fn node(context: Slot, id: usize, expand: u32, publish: u32) {
         let projection = unsafe { &mut *context.cast::<Self>() };
         let query = projection.query;

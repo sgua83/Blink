@@ -53,7 +53,7 @@ s	s	gpu_plugin	bootstrap/gpu_plugin.b	host_file;plugin_dependencies;plugin_json;
 s	s	artifact_buffer	bootstrap/artifact_buffer.b		
 l	l	process_core	blink/windows/process_core.b	unicode_scalar	
 l	s	compiled_task_inputs	bootstrap/compiled_task_inputs.b	native_rows;names;ordered_tree	
-l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree	
+l	s	compiled_relation	bootstrap/compiled_relation.b	ordered_tree;native_rows	
 l	s	archive	bootstrap/archive.b		
 l	s	coff_format	bootstrap/coff_format.b	bindings	
 l	s	coff	bootstrap/coff.b	bindings;coff_format	
