@@ -144,7 +144,7 @@ impl ScopedIndex<'_> {
     unsafe extern "C" fn length(context: Borrowed, part: usize, output: Slot) -> ScopedIndexOrigins {
         let query = unsafe { &*context.cast::<Self>() };
         let (proof, component) = query.lengths[part];
-        proof_facts::append_component(unsafe { &mut *output.cast::<Facts>() }, proof, component, Scalar::U32);
+        super::append_component_facts(unsafe { &mut *output.cast::<Facts>() }, proof, component, Scalar::U32);
         let identities = proof.origins.get(component).map(OriginList::as_slice).unwrap_or_default();
         ScopedIndexOrigins { identities: identities.as_ptr().cast(), count: identities.len() }
     }

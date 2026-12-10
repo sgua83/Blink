@@ -91,3 +91,13 @@ extern "C" void proof_observe_integer_binary(
     address result_proof,
     address facts_out
 ) on cpu;
+
+extern "C" void proof_observe_integer_binary_op(
+    address op_ptr,
+    usize op_len,
+    ValueProofSource left,
+    ValueProofSource right,
+    ValueProofSource result,
+    address result_proof,
+    address facts_out
+) on cpu;

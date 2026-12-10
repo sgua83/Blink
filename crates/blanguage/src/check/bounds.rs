@@ -8,12 +8,10 @@ use fact_fields::map_domain;
 pub(super) use crate::compiled_facts::origins as origin_store;
 use origin_store::{OriginList, OriginRows};
 use crate::compiled_facts::conditions::ConditionSlots;
-mod combination;
 mod equality;
 use equality::Roots as EqualityRoots;
 mod integer_relations;
 mod index_domains;
-mod proof_facts;
 mod output_bindings;
 pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings};
 use crate::compiled_facts::tree as facts;
@@ -38,6 +36,8 @@ pub(super) use crate::compiled_facts::{FloatingBound, IntegerExpression, Integer
 use crate::ir::scalar_ranges::{BitRange, RangeInput};
 mod integer;
 
+#[repr(C)]
+struct OutputAliasInput<'a> { registers: *const Reg, width: usize, scalar_types: *const Scalar, proof: &'a Proof, bindings: &'a OutputBindings }
 unsafe extern "C" {
     #[link_name = "bootstrap.proof_arithmetic::proof_math"]
     fn b_proof_math(op: u32, left: ValueProofSource, has_right: u32, right: ValueProofSource, output: *mut Proof);
@@ -68,10 +68,8 @@ unsafe extern "C" {
     fn b_proof_tile_sum_integer(input: *const Proof, component: usize, scalar: u32, minimum: u32, maximum: u32, has_nonzero: u32, nonzero: u32, output: *mut std::ffi::c_void);
     #[link_name = "bootstrap.proof_integer_ops::proof_numeric_intervals"]
     fn b_proof_numeric_intervals(scalar: u32, pairs: *const BitRange, count: usize, output: *mut std::ffi::c_void) -> u32;
-    #[link_name = "bootstrap.proof_arithmetic::proof_bitwise_known_bits"]
-    fn b_proof_bitwise_known_bits(bw_code: u32, left: ValueProofSource, right: ValueProofSource, scalar: u32, count: usize, output: *mut Proof);
-    #[link_name = "bootstrap.proof_arithmetic::proof_observe_integer_binary"]
-    fn b_proof_observe_integer_binary(op_code: u32, left: ValueProofSource, right: ValueProofSource, result: ValueProofSource, result_proof: *mut Proof, facts_out: *mut Facts);
+    #[link_name = "bootstrap.proof_arithmetic::proof_observe_integer_binary_op"]
+    fn b_proof_observe_integer_binary_op(op_ptr: *const u8, op_len: usize, left: ValueProofSource, right: ValueProofSource, result: ValueProofSource, result_proof: *mut Proof, facts_out: *mut Facts);
     #[link_name = "bootstrap.proof_value_ops::proof_is_nonzero"]
     fn b_proof_is_nonzero(value: ValueProofSource, is_numeric_or_cfn: u32) -> bool;
     #[link_name = "bootstrap.proof_value_ops::proof_nonzero_bytes"]
@@ -92,6 +90,26 @@ unsafe extern "C" {
     fn b_proof_element_operand(is_constant: u32, id: *const ValueIdentity, bits: u64, lower: u32, upper: u32, output: *mut Proof);
     #[link_name = "bootstrap.proof_value_ops::proof_common_tile_published"]
     fn b_proof_common_tile_published(value: ValueProofSource, comp_indices: *const usize, count: usize, host: prefix::ElementProjectionHost, output: *mut Proof);
+    #[link_name = "bootstrap.proof_domain_join::proof_join_numeric"]
+    fn b_proof_join_numeric(left: &mut Proof, right: &Proof, width: usize);
+    #[link_name = "bootstrap.proof_domain_join::proof_retain_loop_bounds"]
+    fn b_proof_retain_loop_bounds(proof: &mut Proof, entry: &Proof, component: usize, lower: u32, upper: u32);
+    #[link_name = "bootstrap.proof_combination::proof_read_condition"]
+    fn b_proof_read_condition(proof: &Proof, component: usize) -> Condition;
+    #[link_name = "bootstrap.proof_combination::proof_select_condition"]
+    fn b_proof_select_condition(branch: &Condition, yes: &Condition, no: &Condition) -> Condition;
+    #[link_name = "bootstrap.proof_combination::proof_common_condition_terms"]
+    fn b_proof_common_condition_terms(terms: *const Condition, count: usize, output: *mut Condition) -> u32;
+    #[link_name = "bootstrap.proof_combination::proof_bind_path"]
+    fn b_proof_bind_path(source: ValueProofSource, path: *const std::ffi::c_void, backing: *const std::ffi::c_void, capture: unsafe extern "C" fn(*const std::ffi::c_void) -> *mut std::ffi::c_void);
+    #[link_name = "bootstrap.proof_combination::proof_bind_common_value"]
+    fn b_proof_bind_common_value(left: ValueProofSource, right: ValueProofSource, outputs: *const Reg);
+    #[link_name = "bootstrap.proof_combination::proof_join_conditions"]
+    fn b_proof_join_conditions(output_slots: &mut ConditionSlots, left: &Proof, right: &Proof, width: usize, branch: *const Condition, model_scalars: *const Scalar, model_width: usize, model_stride: usize);
+    #[link_name = "bootstrap.proof_sources::proof_project_facts"]
+    fn b_proof_project_facts(facts: &mut Facts, source: ValueProofSource, first: usize, count: usize, primary: *const ValueIdentity, mode: u32, numeric_only: u32);
+    #[link_name = "bootstrap.output_proof_aliases::output_aliases"]
+    fn b_output_aliases(input: OutputAliasInput<'_>) -> NonNull<std::ffi::c_void>;
 }
 pub(super) use integer::Wide as IntegerWide;
 use crate::compiled_facts::conditions as codec;
@@ -526,7 +544,7 @@ impl Proof {
         types: &[Scalar],
         bindings: &OutputBindings,
     ) -> Clause {
-        proof_facts::output_aliases(self, registers, types, bindings)
+        unsafe { Clause::from_raw(b_output_aliases(OutputAliasInput { registers: registers.as_ptr(), width: registers.len(), scalar_types: types.as_ptr(), proof: self, bindings })) }
     }
     pub(super) fn output_bound(&self, bindings: &OutputBindings) -> Self {
         condition_graph::bind_output_proof(self, None, bindings)
@@ -655,7 +673,7 @@ impl Proof {
     // 数值事实失效不改变仍存在的view所借用的实际存储。
     // initial为实际标量的共有数值界；当前值不继承入口常量、相等身份或变体选择。
     pub(super) fn retain_loop_bounds(&mut self, initial: &Self, component: usize, lower: bool, upper: bool) {
-        combination::retain_loop_bounds(self, initial, component, lower, upper);
+        unsafe { b_proof_retain_loop_bounds(self, initial, component, u32::from(lower), u32::from(upper)); }
     }
 
     pub(in crate::check) fn binary_requires_float_preserve(
@@ -723,13 +741,21 @@ impl Proof {
     }
 
     fn join_proof(&mut self, other: &Self, width: usize, branch: Option<&Condition>, model: Option<&Ty>) {
-        let conditions = combination::join_conditions(self, other, width, branch, model);
+        let mut conditions = ConditionSlots::new();
+        let (scalars, count, stride) = model.map_or((ptr::null(), 0, 0), |ty| {
+            let s = ValueProofSource::proof(self, ty);
+            (s.scalar_fields, s.registers_count, s.scalar_stride)
+        });
+        unsafe {
+            b_proof_join_conditions(&mut conditions, self, other, width,
+                branch.map_or(ptr::null(), ptr::from_ref), scalars, count, stride);
+        }
         self.join_fields(other, width, branch);
         self.conditions = conditions;
     }
 
     pub(super) fn condition_for_join(&self, component: usize) -> Condition {
-        combination::read_condition(self, component)
+        unsafe { b_proof_read_condition(self, component) }
     }
 
     pub(super) fn carried_loop_condition(&self) -> Option<view::LoopInput> {
@@ -750,7 +776,7 @@ impl Proof {
         self.addresses = address::join_address_identities(&self.addresses, &other.addresses, width, branch);
         self.views.resize_empty(width);
         view::join_borrow_components(&mut self.views, &other.views, branch);
-        combination::join_numeric(self, other, width);
+        unsafe { b_proof_join_numeric(self, other, width); }
     }
     pub(super) fn project(&self, components: &[usize], width: usize) -> Self {
         let mut output = Self::default();
@@ -850,7 +876,7 @@ impl Proof {
     pub(super) fn common(a: &Value, b: &Value, choice: Option<&Condition>, outputs: Option<&[Reg]>) -> Self {
         let mut proof = Self::capture(a);
         let mut other = Self::capture(b);
-        combination::bind_common_value(&mut proof, &mut other, &a.ty, &b.ty, outputs);
+        unsafe { b_proof_bind_common_value(ValueProofSource::proof(&proof, &a.ty), ValueProofSource::proof(&other, &b.ty), outputs.map_or(ptr::null(), <[Reg]>::as_ptr)); }
         proof.join_condition(&other, a.regs.len(), choice);
         proof
     }
@@ -869,18 +895,18 @@ impl Proof {
             (*scalar == Scalar::Bool || scalar.is_integer()).then_some(component)
         })
     }
-    fn facts(&self,ty:&Ty)->Facts {proof_facts::collect(self,ty)}
+    fn facts(&self,ty:&Ty)->Facts {let mut f=Facts::new();unsafe{b_proof_project_facts(&mut f,ValueProofSource::proof(self,ty),0,ty.components.len(),ptr::null(),0,0);}f}
     pub(super) fn returning(
         value: &Value,
         environment: &BTreeMap<String, Binding>,
         path: &Clause,
     ) -> Self {
         let mut proof = Self::capture_record(value, CaptureKind::Returned, &[], 0, 0);
-        combination::bind_proof_path(&mut proof, &value.ty, path, Some(environment));
+        unsafe { b_proof_bind_path(ValueProofSource::proof(&proof, &value.ty), path.raw(), ptr::from_ref(environment).cast(), capture_path_environment); }
         proof
     }
     pub(super) fn under_path(&mut self, ty: &Ty, path: &Clause) {
-        combination::bind_proof_path(self, ty, path, None);
+        unsafe { b_proof_bind_path(ValueProofSource::proof(self, ty), path.raw(), ptr::null(), capture_path_environment); }
     }
     pub(super) fn append(&mut self, value: &Value) {
         let input = ValueProofCapture {
@@ -1068,8 +1094,28 @@ impl CapturedConditionInput {
             self.ranges.as_ref().map_or(FULL_INTERVALS, |ranges| ranges.0.as_slice()), self.nonzero)
     }
 }
+unsafe extern "C" fn capture_path_environment(environment: *const std::ffi::c_void) -> *mut std::ffi::c_void {
+    Clause::facts(environment_facts(unsafe { &*environment.cast::<BTreeMap<String, Binding>>() })).into_raw()
+}
+fn append_component_facts(facts: &mut Facts, proof: &Proof, component: usize, scalar: Scalar) {
+    unsafe { b_proof_project_facts(facts, ValueProofSource::scalar(proof, &scalar), component, 1, ptr::null(), 0, 0); }
+}
 fn environment_facts(environment: &BTreeMap<String, Binding>) -> Facts {
-    proof_facts::environment(environment)
+    let mut facts = Facts::new();
+    for binding in environment.values() {
+        unsafe {
+            match binding {
+                Binding::ApplicationData(d) => b_proof_project_facts(&mut facts, ValueProofSource::proof(&d.length.proof, &d.length.ty), 0, d.length.ty.components.len(), ptr::null(), 0, 0),
+                Binding::Value(v) => b_proof_project_facts(&mut facts, ValueProofSource::borrow(v), 0, v.regs.len(), ptr::null(), 1, 0),
+                Binding::Owned(o) | Binding::ViewElement { element: o, .. } => b_proof_project_facts(&mut facts, ValueProofSource::proof(&o.proof, o.place.ty()), 0, o.place.ty().components.len(), ptr::null(), 0, 0),
+                Binding::OwnedValue(o) => b_proof_project_facts(&mut facts, ValueProofSource::proof(&o.value.proof, &o.value.ty), 0, o.value.ty.components.len(), ptr::null(), 0, 0),
+                Binding::Data(v) => { let id = ValueIdentity::DataLength(v.binding); b_proof_project_facts(&mut facts, ValueProofSource::scalar(&v.length, &Scalar::U32), 0, 1, &id, 2, 0); }
+                Binding::Tile(v) => { let id = ValueIdentity::TileLength; b_proof_project_facts(&mut facts, ValueProofSource::scalar(&v.length, &Scalar::U32), 0, 1, &id, 2, 0); }
+                _ => {}
+            }
+        }
+    }
+    facts
 }
 impl Fact {
     fn equal(a: ValueIdentity, b: ValueIdentity) -> Self {
@@ -1476,7 +1522,7 @@ impl Clause {
     }
     pub(super) fn values<'a>(values:impl IntoIterator<Item=(Scalar,ValueIdentity,&'a Proof)>)->Self {
         let mut facts=Facts::new();
-        for (scalar,id,proof) in values{proof_facts::append_identity(&mut facts,proof,scalar,id);}
+        for (scalar,id,proof) in values{unsafe{b_proof_project_facts(&mut facts,ValueProofSource::scalar(proof,&scalar),0,1,&id,2,0);}}
         Self::facts(facts)
     }
     pub(super) fn substitute_values(&self, values: &BTreeMap<ValueIdentity, Proof>) -> Self {
@@ -1626,7 +1672,8 @@ impl Proof{
 }
 impl Condition {
     pub(super) fn common_terms(terms: Vec<Self>) -> Option<Self> {
-        combination::common_terms(&terms)
+        let mut out = MaybeUninit::<Self>::uninit();
+        (unsafe { b_proof_common_condition_terms(terms.as_ptr(), terms.len(), out.as_mut_ptr()) } != 0).then(|| unsafe { out.assume_init() })
     }
     pub(super) fn scope_element_indices(&self,depth:usize)->Self {
         let names=self.scalar_identities().into_iter().filter_map(|id|match id{
@@ -1808,7 +1855,7 @@ impl Condition {
         unsafe { capture_cases(ValueProofSource::borrow(value), component) }.into_condition()
     }
     pub(super) fn branch(c: Self, a: Self, b: Self) -> Self {
-        combination::select_condition(&c, &a, &b)
+        unsafe { b_proof_select_condition(&c, &a, &b) }
     }
     pub fn comparison(op: Comparison, a: &Value, b: &Value) -> Self {
         let mut left = ComparisonLaneContext::new(a);
@@ -1927,39 +1974,18 @@ impl Builder<'_> {
         self.length_proofs_equal(&Proof::capture(a), &Proof::capture(b))
     }
     pub(super) fn observe_integer_binary(&mut self, op: &str, a: &Value, b: &Value, result: &mut Value) {
-        let scalar = a.ty.components[0].0;
-        if !scalar.is_integer() || result.ty.components[0].0 == Scalar::Bool { return; }
-        let operation = match op {
-            "+" => IntegerOperation::Add, "-" => IntegerOperation::Subtract,
-            "*" => IntegerOperation::Multiply, "/" => IntegerOperation::Divide,
-            "%" => IntegerOperation::Remainder, "&" => IntegerOperation::And,
-            "|" => IntegerOperation::Or, "^" => IntegerOperation::Xor,
-            "<<" => IntegerOperation::ShiftLeft, ">>" => IntegerOperation::ShiftRight,
-            _ => return,
-        };
-        if let Some(bw_code) = match operation {
-            IntegerOperation::And => Some(0u32),
-            IntegerOperation::Or => Some(1u32),
-            IntegerOperation::Xor => Some(2u32),
-            _ => None,
-        } {
-            unsafe {
-                b_proof_bitwise_known_bits(
-                    bw_code, ValueProofSource::borrow(a), ValueProofSource::borrow(b),
-                    scalar as u32, result.regs.len(), &mut result.proof,
-                );
-            }
-        }
         let mut facts = Facts::new();
         let result_src = ValueProofSource::borrow(result);
         let result_proof: *mut Proof = &mut result.proof;
         unsafe {
-            b_proof_observe_integer_binary(
-                operation as u32, ValueProofSource::borrow(a), ValueProofSource::borrow(b),
+            b_proof_observe_integer_binary_op(
+                op.as_ptr(), op.len(), ValueProofSource::borrow(a), ValueProofSource::borrow(b),
                 result_src, result_proof, &mut facts,
             );
         }
-        self.path = Clause::observed(&self.path, facts);
+        if !facts.is_empty() {
+            self.path = Clause::observed(&self.path, facts);
+        }
     }
     fn integer_below(&self, left: ValueIdentity, right: ValueIdentity, scalar: Scalar) -> bool {
         let environment = environment_facts(&self.env);
@@ -1981,7 +2007,7 @@ impl Builder<'_> {
         integer_relations::below_in(&query, left, right, scalar, ranges.as_slice(), &plan)
     }
     pub(super) fn observe_bounds(&mut self, value: &Value) {
-        self.path = Clause::observed(&self.path,proof_facts::value(value));
+        let mut f=Facts::new();unsafe{b_proof_project_facts(&mut f,ValueProofSource::borrow(value),0,value.regs.len(),ptr::null(),1,0);}self.path=Clause::observed(&self.path,f);
     }
     pub(super) fn array_value_proof(
         &mut self,

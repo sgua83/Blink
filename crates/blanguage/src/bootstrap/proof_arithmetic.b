@@ -536,3 +536,46 @@ extern "C" void proof_observe_integer_binary(
     }
     project_fact_source(facts_out, ProofFactSource(result, 0u64, result.registers_count, address(), ProofFactsMode::Value, 1));
 }
+
+u32 parse_integer_binary_op(address op_ptr, usize op_len) on cpu {
+    if (op_ptr == address()) { return 99; }
+    if (op_len == 1u64) {
+        u8 b = unsafe_position<u8>(op_ptr);
+        if (b == u8(43)) { return 0; }
+        if (b == u8(45)) { return 1; }
+        if (b == u8(42)) { return 2; }
+        if (b == u8(47)) { return 3; }
+        if (b == u8(37)) { return 4; }
+        if (b == u8(38)) { return 5; }
+        if (b == u8(124)) { return 6; }
+        if (b == u8(94)) { return 7; }
+    } else if (op_len == 2u64) {
+        u8 b0 = unsafe_position<u8>(op_ptr);
+        u8 b1 = unsafe_position<u8>(unsafe_address(address_bits(op_ptr) + 1u64));
+        if (b0 == u8(60) && b1 == u8(60)) { return 8; }
+        if (b0 == u8(62) && b1 == u8(62)) { return 9; }
+    }
+    return 99;
+}
+
+extern "C" void proof_observe_integer_binary_op(
+    address op_ptr,
+    usize op_len,
+    ValueProofSource left,
+    ValueProofSource right,
+    ValueProofSource result,
+    address result_proof,
+    address facts_out
+) on cpu {
+    if (left.registers_count == 0u64 || right.registers_count == 0u64 || result.registers_count == 0u64) { return; }
+    u8 scalar_u8 = scalar_u8_at(left, 0u64);
+    FactScalarView fsv = inspect_fact_scalar(unsafe_address(address_bits(address_of(scalar_u8))));
+    if (fsv.kind != 0 && fsv.kind != 1) { return; }
+    if (scalar_at(result, 0u64) == u32(BuiltinScalar::Bool)) { return; }
+    u32 op_code = parse_integer_binary_op(op_ptr, op_len);
+    if (op_code > 9) { return; }
+    if (op_code >= 5 && op_code <= 7) {
+        proof_bitwise_known_bits(op_code - 5, left, right, u32(scalar_u8), result.registers_count, result_proof);
+    }
+    proof_observe_integer_binary(op_code, left, right, result, result_proof, facts_out);
+}

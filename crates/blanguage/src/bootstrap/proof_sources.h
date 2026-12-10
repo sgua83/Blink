@@ -12,3 +12,12 @@ struct ProofFactSource {
 };
 
 extern "C" void project_fact_source(address facts,ProofFactSource source) on cpu;
+extern "C" void proof_project_facts(
+    address facts,
+    ValueProofSource source,
+    usize first,
+    usize count,
+    address primary,
+    u32 mode,
+    u32 numeric_only
+) on cpu;

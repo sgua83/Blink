@@ -3,7 +3,9 @@ import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.fact_key;
+import bootstrap.proof_columns;
 import bootstrap.proof_range_storage;
+import bootstrap.proof_ranges;
 import bootstrap.known_bits;
 import bootstrap.scalar_fold;
 import codec.scalar_ranges;
@@ -224,4 +226,83 @@ extern "C" u32 retain_loop_proof(address ranges,address domains,address entry_or
     proof_range_drop(ranges);
     unsafe_position<ProofRangeStorage>(ranges)=result;
     return u32(lower!=0u64);
+}
+
+address domain_join_slot_ptr(address base, usize index, usize stride) on cpu {
+    return unsafe_address(address_bits(base) + u64(index) * u64(stride));
+}
+
+extern "C" void proof_join_numeric(address left, address right, usize width) on cpu {
+    ProofRecordColumns lc = proof_record_columns(left);
+    ProofRecordColumns rc = proof_record_columns(right);
+    origin_rows_resize(lc.origins, width);
+    address l_domains = proof_column_resize(lc.domains, ProofColumnKind::Domains, width);
+    address l_ranges = proof_range_column_resize(lc.ranges, width, true);
+    address l_nonzero = proof_column_resize(lc.nonzero, ProofColumnKind::Nonzero, width);
+    ProofColumn rd = unsafe_position<ProofColumn>(rc.domains);
+    ProofRangeColumn rr = unsafe_position<ProofRangeColumn>(rc.ranges);
+    ProofColumn rnz = unsafe_position<ProofColumn>(rc.nonzero);
+    join_numeric_proof(
+        NumericProofOutput(lc.origins, l_domains, l_ranges, l_nonzero),
+        NumericProofInput(rc.origins, rd.rows, rd.count, rr.rows, rr.count, rnz.rows, rnz.count),
+        width
+    );
+}
+
+address ensure_range_slot(address ranges_col, usize component) on cpu {
+    ProofRangeColumn pr = unsafe_position<ProofRangeColumn>(ranges_col);
+    usize target = component + 1u64;
+    if (pr.count > target) { target = pr.count; }
+    proof_range_column_resize(ranges_col, target, true);
+    return proof_range_column_row(ranges_col, component);
+}
+
+address first_domain_row(address domains_col) on cpu {
+    ProofColumn col = unsafe_position<ProofColumn>(domains_col);
+    return col.count > 0u64 ? col.rows : address();
+}
+
+address first_range_row(address ranges_col) on cpu {
+    ProofRangeColumn col = unsafe_position<ProofRangeColumn>(ranges_col);
+    return col.count > 0u64 ? proof_range_column_row(ranges_col, 0u64) : address();
+}
+
+u32 first_nonzero_flag(address nonzero_col) on cpu {
+    ProofColumn col = unsafe_position<ProofColumn>(nonzero_col);
+    if (col.count == 0u64) { return 0; }
+    return unsafe_position<u8>(col.rows) != u8(0) ? 1 : 0;
+}
+
+void commit_retained_domain(address domains_col, usize component, address new_dom_addr) on cpu {
+    OrderedTree nd = unsafe_position<OrderedTree>(new_dom_addr);
+    if (nd.count != 0u64) {
+        address rows = proof_column_resize(domains_col, ProofColumnKind::Domains, component + 1u64);
+        unsafe_position<OrderedTree>(domain_join_slot_ptr(rows, component, size_of<OrderedTree>())) = nd;
+    } else {
+        fact_tree_clear(new_dom_addr);
+    }
+}
+
+void set_proof_nonzero(address nonzero_col, usize component) on cpu {
+    ProofColumn pnz = unsafe_position<ProofColumn>(nonzero_col);
+    if (component >= pnz.count) {
+        proof_column_resize(nonzero_col, ProofColumnKind::Nonzero, component + 1u64);
+        pnz = unsafe_position<ProofColumn>(nonzero_col);
+    }
+    unsafe_position<u8>(domain_join_slot_ptr(pnz.rows, component, size_of<u8>())) = u8(1);
+}
+
+extern "C" void proof_retain_loop_bounds(address proof, address entry, usize component, u32 lower, u32 upper) on cpu {
+    ProofRecordColumns pc = proof_record_columns(proof);
+    ProofRecordColumns ec = proof_record_columns(entry);
+    address range_slot = ensure_range_slot(pc.ranges, component);
+    ProofColumn pd = unsafe_position<ProofColumn>(pc.domains);
+    OrderedTree new_domains = OrderedTree(address(), 0u64, 0u64, 0u64);
+    address new_dom_addr = unsafe_address(address_bits(address_of(new_domains)));
+    bool used_new = component >= pd.count;
+    address dom_ptr = used_new ? new_dom_addr : domain_join_slot_ptr(pd.rows, component, size_of<OrderedTree>());
+    LoopProofRetention retention = LoopProofRetention(lower, upper, first_nonzero_flag(ec.nonzero));
+    u32 nz = retain_loop_proof(range_slot, dom_ptr, ec.origins, first_domain_row(ec.domains), first_range_row(ec.ranges), retention);
+    if (used_new) { commit_retained_domain(pc.domains, component, new_dom_addr); }
+    if (nz != 0) { set_proof_nonzero(pc.nonzero, component); }
 }

@@ -50,3 +50,19 @@ extern "C" void project_fact_source(address facts,ProofFactSource source) on cpu
         index+=1u64;
     }
 }
+
+extern "C" void proof_project_facts(
+    address facts,
+    ValueProofSource source,
+    usize first,
+    usize count,
+    address primary,
+    u32 mode,
+    u32 numeric_only
+) on cpu {
+    ProofFactsMode pm = ProofFactsMode::Proof;
+    if (mode == 1) { pm = ProofFactsMode::Value; }
+    else if (mode == 2) { pm = ProofFactsMode::Identity; }
+    else if (mode == 3) { pm = ProofFactsMode::Output; }
+    project_fact_source(facts, ProofFactSource(source, first, count, primary, pm, numeric_only));
+}
