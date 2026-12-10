@@ -82,18 +82,15 @@ extern "C" u64 tile_field_address(u32 width, u32 byte_offset, address output) on
 extern "C" u64 tile_read_split(MoveLocation dst, MoveLocation low, MoveLocation high, address output) on cpu;
 
 void emit_tile_publish(address context, View publication, ScalarBodyHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.commit)
-
     requires nonzero(host.tile.observe);
 
-void emit_tile_query(address context, View query, ScalarBodyHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.commit);
+void emit_tile_query(address context, View query, ScalarBodyHost host) on cpu;
 
 u32 tile_slot(TileSlots slots, TileKey key) on cpu;
 
 void emit_x64_tile_collective(address context, View collective, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
-    requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.tile.observe);
+    requires nonzero(host.tile.observe);
 
 void map_range_detail(MapRangeHost host, u64 start, u64 end, usize index, u32 value,
     ParallelRangeKind kind) on cpu requires nonzero(host.scalar.tile.observe);
@@ -102,17 +99,13 @@ void map_range_part(MapRangeHost host, ParallelRangeKind part, u64 start, u64 en
     requires nonzero(host.scalar.tile.observe);
 
 u64 move_tile_base(MapRangeHost host, u32 offset, u64 phase, bool restore) on cpu
-    requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.tile.observe);
 
 void emit_map_tile_input(MapRangeInput input, MapRangeHost host) on cpu
-    requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.tile.observe);
 
 void emit_tile_private_values(MapRangeHost host, Span slots, u64 phase, bool restore) on cpu
-    requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.tile.observe);
 
 void advance_tile_phase(MapRangeHost host, Span saved, u64 phase, u32 base, u64 begin) on cpu
- requires nonzero(host.scalar.reserve)
-    requires nonzero(host.scalar.commit) requires nonzero(host.scalar.tile.observe);
+    requires nonzero(host.scalar.tile.observe);

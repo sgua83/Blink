@@ -1,12 +1,10 @@
 module bootstrap.x64_tail;
+import blink.windows.native_rows;
 import bootstrap.names;
 import bootstrap.scalar_values;
 import bootstrap.unwind;
 import codec.builtin_type;
-
-extern "C" never abort() on cpu from "ucrtbase.dll";
-extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address data) on cpu from "ucrtbase.dll";
+import codec.native_code_store;
 
 // The leaf touches each page from the caller's stack pointer to the new end.
 // It preserves RAX and the argument registers. Its internal branches are fixed.
@@ -38,8 +36,8 @@ address literal_use_at(address uses,u64 index) on cpu {
 void register_literal(inout LiteralUses uses, u64 field, u64 bits, bool wide) on cpu {
     if (uses.count == uses.capacity) {
         u64 capacity = uses.capacity == 0u64 ? 4u64 : uses.capacity * 2u64;
-        address data = realloc(uses.data, capacity * size_of<LiteralUse>());
-        if (data == address()) { abort(); }
+        address data = realloc_bytes(uses.data, capacity * size_of<LiteralUse>());
+        if (data == address()) { abort_memory(); }
         uses.data = data;
         uses.capacity = capacity;
     }
@@ -49,7 +47,7 @@ void register_literal(inout LiteralUses uses, u64 field, u64 bits, bool wide) on
 }
 
 void drop_literal_uses(read LiteralUses uses) on cpu {
-    free(uses.data);
+    free_bytes(uses.data);
 }
 
 extern "C" bool literal_use_before(address left,address right,address context) on cpu {
@@ -81,9 +79,8 @@ void literal_padding(u64 base, u64 from, u64 start) on cpu {
     }
 }
 
-void write_tail_reference(address context,TailReferenceHost host,u64 target,Span fields) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.publish) {
-    TailReferenceOutput output=host.reserve(context,target,fields.count);
+void write_tail_reference(address code,u64 target,Span fields) on cpu {
+    NcTailRefOut output=native_code_reserve_tail_fields(code,target,fields.count);
     u64 source=address_bits(fields.data);
     u64 destination=address_bits(output.fields);
     usize index=0u64;
@@ -92,12 +89,20 @@ void write_tail_reference(address context,TailReferenceHost host,u64 target,Span
         unsafe_position<u64>(unsafe_address(destination+index*size_of<u64>()))=field;
         index+=1u64;
     }
-    host.publish(output.entry,fields.count);
+    native_code_publish_tail_ref(output.entry,fields.count);
+}
+
+TailLeafStorage reserve_code_leaf(address code,u64 bytes,u64 regions) on cpu {
+    NcLeafOut out=native_code_reserve_leaf(code,bytes,regions);
+    return TailLeafStorage(out.image,out.unwind,out.regions);
+}
+
+void complete_code_tail(address code,CodeTail tail) on cpu {
+    native_code_complete_tail(code,NcCodeTail(tail.end,tail.region_count,tail.unwind_bytes,tail.function_end,tail.stack_bytes));
 }
 
 void write_code_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
-    address context,TailHost host) on cpu requires nonzero(host.reserve) requires nonzero(host.complete)
-    requires nonzero(host.references.reserve) requires nonzero(host.references.publish) {
+    address code) on cpu {
     address uses = literals.data;
     u64 use_count = literals.count;
     // LiteralUse is four consecutive u64 words. The sorter moves each complete row.
@@ -120,12 +125,12 @@ void write_code_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals
     }
     // The Win64 header is four bytes, followed by up to six bytes per operation and alignment.
     u64 unwind_capacity=4u64+((6u64*operations.count+3u64)/4u64)*4u64;
-    TailStorage storage=host.reserve(context,bytes,references+u64(first_literal!=probe_end),references,unwind_capacity);
+    NcTailStorage storage=native_code_reserve_tail(code,bytes,references+u64(first_literal!=probe_end),references,unwind_capacity);
     u64 unwind_bytes=unwind_write(operations.data,operations.count,prolog,storage.unwind);
     u64 count=0u64;
     if(probe!=0u64){
         append_stack_probe(storage.image,end,probe);
-        write_tail_reference(context,host.references,end,Span(address_of(probe),1u64,size_of<u64>()));
+        write_tail_reference(code,end,Span(address_of(probe),1u64,size_of<u64>()));
         tail_region(storage.regions,count,probe_end,TailRegionKind::StackProbe);
         count+=1u64;
     }
@@ -155,11 +160,11 @@ void write_code_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals
             index+=1u64;
         }
         address fields=address_of(unsafe_position<LiteralUse>(group).field);
-        write_tail_reference(context,host.references,start,Span(fields,index-first,size_of<LiteralUse>()));
+        write_tail_reference(code,start,Span(fields,index-first,size_of<LiteralUse>()));
         tail_region(storage.regions,count,cursor,TailRegionKind::Literal);
         count+=1u64;
     }
-    host.complete(context,CodeTail(cursor,count,unwind_bytes,end,stack_bytes));
+    complete_code_tail(code,CodeTail(cursor,count,unwind_bytes,end,stack_bytes));
 }
 
 extern "C" ApplicationEntry application_entry(address output) on cpu {

@@ -1302,7 +1302,6 @@ mod x64 {
         #[repr(C)]
         struct RangeSink {
             context: *mut c_void,
-            leaf: LeafStorage,
             code: CpuCodeParts,
             entry: unsafe extern "C" fn(*mut Option<NativeCode>) -> *mut c_void,
             initialize: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
@@ -1317,7 +1316,7 @@ mod x64 {
             #[link_name = "bootstrap.x64_instruction::resolve_custom_range"]
             fn resolve_custom_range(source: RangeSource, pass: structure::Pass) -> CustomSource;
             #[link_name = "bootstrap.x64_instruction::emit_builtin_range"]
-            fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, storage: LeafStorage);
+            fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, code: *mut c_void);
         }
 
         struct RangeEmission<'a> {
@@ -1352,7 +1351,6 @@ mod x64 {
                 let context = std::ptr::from_mut(self);
                 let sink = RangeSink {
                     context: context.cast(),
-                    leaf: LeafStorage::new(std::ptr::null_mut()),
                     code: CpuCodeParts::new(&mut initializers, code),
                     entry: allocate_range_leaf,
                     initialize: initialize_range_leaf,
@@ -1419,8 +1417,7 @@ mod x64 {
 
         fn standalone_leaf(program: &Program, operation: Node, entry: LeafEntry, key: usize) -> NativeCode {
             let leaf = NativeCode::for_emission();
-            let storage = LeafStorage::new(leaf.handle());
-            unsafe { emit_builtin_range(RangeSource::new(program, operation), entry, key, storage) };
+            unsafe { emit_builtin_range(RangeSource::new(program, operation), entry, key, leaf.handle()) };
             leaf
         }
 
@@ -1857,98 +1854,18 @@ mod x64 {
         }
     }
 
-    #[repr(C)]
-    struct TailStorage {
-        image: *mut u8,
-        regions: *mut c_void,
-        unwind: *mut u8,
-    }
-
-    #[repr(C)]
-    struct TailReferenceOutput {
-        fields: *mut usize,
-        entry: *mut c_void,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct TailReferenceHost {
-        reserve: unsafe extern "C" fn(*mut c_void, usize, usize) -> TailReferenceOutput,
-        publish: unsafe extern "C" fn(*mut c_void, usize),
-    }
-
-    #[repr(C)]
-    struct TailHost {
-        reserve: unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize) -> TailStorage,
-        complete: unsafe extern "C" fn(*mut c_void, CodeTail),
-        references: TailReferenceHost,
-    }
-
-    #[repr(C)]
-    struct CodeTail {
-        end: usize,
-        region_count: usize,
-        unwind_bytes: usize,
-        function_end: usize,
-        stack_bytes: u32,
-    }
-
-    #[repr(C)]
-    struct CollectiveLeafOutput {
-        image: *mut u8,
-        unwind: *mut u8,
-        regions: *mut c_void,
-    }
-
     unsafe extern "C" {
-        #[link_name = "codec.native_code_store::native_code_reserve_tail"]
-        fn native_code_reserve_tail(handle: *mut c_void, bytes: usize, regions: usize, refs: usize, unwind: usize) -> TailStorage;
-        #[link_name = "codec.native_code_store::native_code_reserve_tail_fields"]
-        fn native_code_reserve_tail_fields(handle: *mut c_void, target: usize, count: usize) -> TailReferenceOutput;
-        #[link_name = "codec.native_code_store::native_code_publish_tail_ref"]
-        fn native_code_publish_tail_ref(handle: *mut c_void, count: usize);
-        #[link_name = "codec.native_code_store::native_code_complete_tail"]
-        fn native_code_complete_tail(handle: *mut c_void, facts: CodeTail);
-        #[link_name = "codec.native_code_store::native_code_reserve_leaf"]
-        fn native_code_reserve_leaf(handle: *mut c_void, bytes: usize, regions: usize) -> CollectiveLeafOutput;
         #[link_name = "codec.native_code_store::native_code_reserve_bytes"]
         fn native_code_reserve_bytes(handle: *mut c_void, extra: usize) -> NativeCodeBuffer;
         #[link_name = "codec.native_code_store::native_code_commit_bytes"]
         fn native_code_commit_bytes(handle: *mut c_void, new_len: usize);
-        #[link_name = "codec.native_code_store::native_code_push_reloc"]
-        fn native_code_push_reloc(
-            handle: *mut c_void, offset: usize, kind: u32, scalar: u32,
-            first_data: *const u8, first_len: usize, second_data: *const u8, second_len: usize,
-        );
-        #[link_name = "codec.native_code_store::native_code_push_call"]
-        fn native_code_push_call(handle: *mut c_void, offset: usize, direct: u32);
         #[link_name = "bootstrap.x64_instruction::release_literal_uses"]
         fn release_literal_uses(uses: &LiteralUses);
         #[link_name = "bootstrap.x64_instruction::finish_tail"]
         fn finish_tail(end: usize, stack_bytes: u32, probe: usize, literals: &LiteralUses, operations: Span, prolog: u8,
-            context: *mut c_void, host: TailHost);
+            code: *mut c_void);
         #[link_name = "bootstrap.native_entries::emit_map_entry"]
         fn emit_map_entry(input: MapRangeInput, host: MapRangeHost, source: MapEntrySource) -> RangeBodyProduct;
-    }
-
-    const TAIL_REFERENCE_HOST: TailReferenceHost = TailReferenceHost {
-        reserve: native_code_reserve_tail_fields,
-        publish: native_code_publish_tail_ref,
-    };
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct LeafStorage {
-        context: *mut c_void,
-        reserve: unsafe extern "C" fn(*mut c_void, usize, usize) -> CollectiveLeafOutput,
-        complete: unsafe extern "C" fn(*mut c_void, CodeTail),
-        references: TailReferenceHost,
-    }
-
-    impl LeafStorage {
-        fn new(context: *mut c_void) -> Self {
-            Self { context, reserve: native_code_reserve_leaf, complete: native_code_complete_tail, references: TAIL_REFERENCE_HOST }
-        }
     }
 
     #[repr(C)]
@@ -2158,8 +2075,7 @@ mod x64 {
             let end = self.native.summary().bytes.length;
             unsafe {
                 finish_tail(end, stack_bytes, self.probe, &self.literals, Span::slice(&self.unwind),
-                    self.prolog, self.native.handle(),
-                    TailHost { reserve: native_code_reserve_tail, complete: native_code_complete_tail, references: TAIL_REFERENCE_HOST });
+                    self.prolog, self.native.handle());
             }
             self.native.set_emitted(self.operation_ranges, self.function_abi);
             self.native
@@ -2253,16 +2169,6 @@ mod x64 {
         unsafe { (&mut *slot.cast::<Emitter<'_>>()).publish_frame(entry) };
     }
 
-    impl Emitter<'_> {
-        pub(super) fn reserve_native_code(&mut self, count: usize) -> NativeCodeBuffer {
-            unsafe { native_code_reserve_bytes(self.native.handle(), count) }
-        }
-
-        pub(super) unsafe fn commit_native_code(&mut self, end: usize) {
-            unsafe { native_code_commit_bytes(self.native.handle(), end) };
-        }
-    }
-
     unsafe extern "C" fn map_range_phase(plan: *const c_void, index: usize) -> TilePhase {
         unsafe { &*plan.cast::<TilePhases<'_>>() }.phase(index)
     }
@@ -2349,16 +2255,6 @@ mod x64 {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct NativeReferenceHost {
-        external: unsafe extern "C" fn(Slot, usize, Span, Span),
-        defined: unsafe extern "C" fn(Slot, usize, Span),
-        print: unsafe extern "C" fn(Slot, usize, Scalar),
-        direct_call: unsafe extern "C" fn(Slot, usize),
-        indirect_call: unsafe extern "C" fn(Slot),
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
     struct TileBodyHost {
         reads: Span,
         private_slots: Span,
@@ -2373,53 +2269,15 @@ mod x64 {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct ScalarHost {
-        position: unsafe extern "C" fn(Slot) -> usize,
+        code: *mut c_void,
         publish: unsafe extern "C" fn(Slot, *const Inst, NativeOperationRange),
         addresses: IndexedAddressHost,
-        reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
-        commit: unsafe extern "C" fn(Slot, usize),
         literals: *mut LiteralUses,
-        references: NativeReferenceHost,
         tile: TileBodyHost,
         abi_scalar_offset: u32,
         abi_field_offset: u32,
         textures: Span,
         buffer_count: usize,
-    }
-
-    unsafe extern "C" fn reserve_scalar(slot: Slot, count: usize) -> NativeCodeBuffer {
-        unsafe { emitter(slot) }.reserve_native_code(count)
-    }
-
-    unsafe extern "C" fn commit_scalar(slot: Slot, end: usize) {
-        unsafe { emitter(slot).commit_native_code(end) };
-    }
-
-    unsafe extern "C" fn publish_external(slot: Slot, offset: usize, library: Span, symbol: Span) {
-        let lib = unsafe { library.as_slice::<u8>() };
-        let sym = unsafe { symbol.as_slice::<u8>() };
-        unsafe { native_code_push_reloc(emitter(slot).native.handle(), offset, 1, 0, lib.as_ptr(), lib.len(), sym.as_ptr(), sym.len()) };
-    }
-
-    unsafe extern "C" fn publish_defined(slot: Slot, offset: usize, name: Span) {
-        let text = unsafe { name.as_slice::<u8>() };
-        unsafe { native_code_push_reloc(emitter(slot).native.handle(), offset, 2, 0, text.as_ptr(), text.len(), std::ptr::null(), 0) };
-    }
-
-    unsafe extern "C" fn publish_print(slot: Slot, offset: usize, scalar: Scalar) {
-        unsafe { native_code_push_reloc(emitter(slot).native.handle(), offset, 0, scalar as u32, std::ptr::null(), 0, std::ptr::null(), 0) };
-    }
-
-    unsafe extern "C" fn publish_direct_call(slot: Slot, offset: usize) {
-        unsafe { native_code_push_call(emitter(slot).native.handle(), offset, 1) };
-    }
-
-    unsafe extern "C" fn publish_indirect_call(slot: Slot) {
-        unsafe { native_code_push_call(emitter(slot).native.handle(), 0, 0) };
-    }
-
-    unsafe extern "C" fn scalar_position(slot: Slot) -> usize {
-        unsafe { &*slot.cast::<Emitter<'_>>() }.native.summary().bytes.length
     }
 
     fn publish_operation(slot: Slot, range: NativeOperationRange, origin: OperationOrigin) {
@@ -2441,19 +2299,10 @@ mod x64 {
             let emitter = slot.cast::<Emitter<'_>>();
             let e = unsafe { &*emitter };
             Self {
-                position: scalar_position,
+                code: e.native.handle(),
                 publish: publish_scalar,
                 addresses: e.frame.result.addresses,
-                reserve: reserve_scalar,
-                commit: commit_scalar,
                 literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },
-                references: NativeReferenceHost {
-                    external: publish_external,
-                    defined: publish_defined,
-                    print: publish_print,
-                    direct_call: publish_direct_call,
-                    indirect_call: publish_indirect_call,
-                },
                 tile: TileBodyHost { reads: e.tile_reads, private_slots: e.frame.result.private_slots,
                     stack_end: e.frame.result.storage.end as u32, observe: observe_parallel },
                 abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,

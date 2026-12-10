@@ -1,8 +1,7 @@
 module bootstrap.x64_tile;
+import blink.windows.native_rows;
 import bootstrap.private_slots;
 import codec.builtin_type;
-
-extern "C" never abort() on cpu from "ucrtbase.dll";
 
 u64 tile_lane_index(u64 at, u32 base_offset) on cpu {
     u64 cursor = register_instruction(at, u16(0x89), u8(0), false, u8(3), u8(0));
@@ -111,7 +110,7 @@ TilePublishCode tile_publish_value(TilePublishInput input, address output) on cp
 
 u32 tile_frame_offset(Span placed, TileKey key) on cpu {
     address row = tile_key_row(placed, key);
-    if (row == address()) { abort(); }
+    if (row == address()) { abort_memory(); }
     return u32(unsafe_position<TilePlacedWord>(row).position);
 }
 
@@ -200,8 +199,6 @@ void observe_tile_collective(address context,TileBodyHost host,usize tile,u64 st
 }
 
 void emit_tile_publish(address context, View publication, ScalarBodyHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.commit)
-
     requires nonzero(host.tile.observe) {
     ScalarValueHost values = host.addresses.values;
     Span placed = host.addresses.tiles.placed;
@@ -219,7 +216,7 @@ void emit_tile_publish(address context, View publication, ScalarBodyHost host) o
             ? tile_publication_offset(publication.a, word + 4, host.tile.reads, placed) : 0xffffffff;
         if (low == 0xffffffff && high == 0xffffffff) { continue; }
 
-        NativeCodeBuffer buffer = host.reserve(context, first ? 64u64 : 48u64);
+        NativeCodeBuffer buffer = code_reserve(host.code, first ? 64u64 : 48u64);
         u64 start = buffer.end;
         u64 value_start = start;
         if (first) {
@@ -228,7 +225,7 @@ void emit_tile_publish(address context, View publication, ScalarBodyHost host) o
         }
         TilePublishInput input = TilePublishInput(scalar_position(values.positions, value), scalar, low, high);
         TilePublishCode encoding = tile_publish_value(input, unsafe_address(address_bits(buffer.image) + value_start));
-        host.commit(context, value_start + encoding.length);
+        code_commit(host.code, value_start + encoding.length);
         observe_tile_publish(context,host.tile,publication.a,start,value_start,encoding,
             word,value,x64_register_scalar(values.registers,value),scalar.width/8,low,high);
     }
@@ -284,11 +281,10 @@ u64 tile_lane(u32 width, address output) on cpu {
     return register_instruction(cursor, u16(0x89), u8(0), false, u8(2), u8(0)) - start;
 }
 
-void emit_tile_query(address context, View query, ScalarBodyHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.commit) {
+void emit_tile_query(address context, View query, ScalarBodyHost host) on cpu {
     ScalarValueHost values = host.addresses.values;
     MoveLocation dst = scalar_position(values.positions, query.a);
-    NativeCodeBuffer buffer = host.reserve(context, 40u64);
+    NativeCodeBuffer buffer = code_reserve(host.code, 40u64);
     u64 start = address_bits(buffer.image) + buffer.end;
     u64 cursor = start;
     if (query.tag == OP_TILE_LENGTH) {
@@ -300,7 +296,7 @@ void emit_tile_query(address context, View query, ScalarBodyHost host) on cpu
         cursor += copy_scalar_move(dst, move_gpr(u8(0)), scalar.width / 8,
             scalar.kind == ScalarKind::Signed, unsafe_address(cursor)).length;
     }
-    host.commit(context, buffer.end + cursor - start);
+    code_commit(host.code, buffer.end + cursor - start);
 }
 
 struct TileInputBoundaryCode {
@@ -419,7 +415,7 @@ TileCollectiveCode tile_collective(ReductionOperator operation, bool exclusive,
 
 void emit_x64_tile_collective(address context, View collective, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
-    requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.tile.observe) {
+    requires nonzero(host.tile.observe) {
     ScalarValueHost values = host.addresses.values;
     TileSlots slots = host.addresses.tiles;
     TileCollectiveLayout layout = TileCollectiveLayout(host.tile.stack_end, host.addresses.workgroup * 4);
@@ -443,10 +439,10 @@ void emit_x64_tile_collective(address context, View collective, ScalarBodyHost h
             ? tile_slot(slots, TileKey(key.storage, key.owner, key.byte + 4)) - low : 0;
         TileCollectiveInput input = TileCollectiveInput(low + key.byte % 4, high_delta);
 
-        NativeCodeBuffer buffer = host.reserve(context, 128u64);
+        NativeCodeBuffer buffer = code_reserve(host.code, 128u64);
         address output = unsafe_address(address_bits(buffer.image) + buffer.end);
         TileCollectiveCode encoding = tile_collective(operation, exclusive, layout, field, scalar, input, output);
-        host.commit(context, buffer.end + encoding.length);
+        code_commit(host.code, buffer.end + encoding.length);
         observe_tile_collective(context,host.tile,collective.a,buffer.end,layout,encoding,field,input,
             x64_register_scalar(values.registers,result),operation,exclusive);
     }
@@ -471,29 +467,27 @@ void map_range_part(MapRangeHost host, ParallelRangeKind part, u64 start, u64 en
 }
 
 u64 move_tile_base(MapRangeHost host, u32 offset, u64 phase, bool restore) on cpu
-    requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.tile.observe) {
-    NativeCodeBuffer buffer = host.scalar.reserve(host.emitter, 24u64);
+    NativeCodeBuffer buffer = code_reserve(host.scalar.code, 24u64);
     MoveLocation memory = MoveLocation(u64(offset), MOVE_MEMORY, u8(4), NO_INDEX, u8(0));
     MoveLocation index = move_gpr(u8(3));
     address output = unsafe_address(address_bits(buffer.image) + buffer.end);
     MoveEncoding move = copy_scalar_move(restore ? index : memory, restore ? memory : index, 4, false, output);
     u64 end = buffer.end + move.length;
-    host.scalar.commit(host.emitter, end);
+    code_commit(host.scalar.code, end);
     ParallelRangeKind part = restore ? ParallelRangeKind::TilePhaseEnter : ParallelRangeKind::TileBase;
     map_range_detail(host, buffer.end, end, usize(phase), offset, part);
     return end;
 }
 
 void emit_map_tile_input(MapRangeInput input, MapRangeHost host) on cpu
-    requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.tile.observe) {
-    NativeCodeBuffer buffer = host.scalar.reserve(host.emitter, 48u64);
+    NativeCodeBuffer buffer = code_reserve(host.scalar.code, 48u64);
     address output = unsafe_address(address_bits(buffer.image) + buffer.end);
     TileInputBoundaryCode boundary = tile_input_boundary(host.scalar.addresses.workgroup, host.scalar.tile.stack_end, output);
     u64 end = buffer.end + boundary.length;
     u64 skip = buffer.end + boundary.skip_field;
-    host.scalar.commit(host.emitter, end);
+    code_commit(host.scalar.code, end);
     map_range_detail(host, buffer.end, end, usize(0), host.scalar.addresses.workgroup, ParallelRangeKind::TileInputBoundary);
     usize index = 0u64;
     usize binding = 0u64;
@@ -511,29 +505,28 @@ void emit_map_tile_input(MapRangeInput input, MapRangeHost host) on cpu
         u32 storage = storage_base + item.byte % 4;
         u32 bytes = item.unit == BuiltinScalar::U8 ? 1 : (item.unit == BuiltinScalar::U16 ? 2 : 4);
         TileInputCopy copy = TileInputCopy(data, data + host.scalar.addresses.stride_field, item.byte, storage, host.scalar.tile.stack_end, bytes);
-        buffer = host.scalar.reserve(host.emitter, 80u64);
-        output = unsafe_address(address_bits(buffer.image) + buffer.end);
-        end = buffer.end + tile_input_copy(copy, output);
-        host.scalar.commit(host.emitter, end);
-        ParallelMachineRange row=parallel_machine_range(ParallelRangeKind::TileInputCopy);
-        row.payload[0]=binding;
-        row.payload[1]=u64(item.byte)|(u64(storage)<<32);
-        row.payload[2]=u64(bytes);
-        host.scalar.tile.observe(host.emitter,buffer.end,end,address_of(row));
+        NativeCodeBuffer copy_buffer = code_reserve(host.scalar.code, 80u64);
+        address copy_output = unsafe_address(address_bits(copy_buffer.image) + copy_buffer.end);
+        u64 copy_end = copy_buffer.end + tile_input_copy(copy, copy_output);
+        code_commit(host.scalar.code, copy_end);
+        ParallelMachineRange row = parallel_machine_range(ParallelRangeKind::TileInputCopy);
+        row.payload[0] = binding;
+        row.payload[1] = u64(item.byte) | (u64(storage) << 32);
+        row.payload[2] = u64(bytes);
+        host.scalar.tile.observe(host.emitter, copy_buffer.end, copy_end, address_of(row));
         index += 1u64;
     }
-    buffer = host.scalar.reserve(host.emitter, 0u64);
-    patch_relative(unsafe_address(address_bits(buffer.image) + skip), skip, buffer.end);
+    NativeCodeBuffer done = code_reserve(host.scalar.code, 0u64);
+    patch_relative(unsafe_address(address_bits(done.image) + skip), skip, done.end);
 }
 
 void emit_tile_private_values(MapRangeHost host, Span slots, u64 phase, bool restore) on cpu
-    requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.tile.observe) {
     if (slots.count == 0u64) { return; }
-    NativeCodeBuffer buffer = host.scalar.reserve(host.emitter, 16u64);
+    NativeCodeBuffer buffer = code_reserve(host.scalar.code, 16u64);
     address output = unsafe_address(address_bits(buffer.image) + buffer.end);
     u64 end = buffer.end + tile_lane_pointer(host.scalar.tile.stack_end + 4, output);
-    host.scalar.commit(host.emitter, end);
+    code_commit(host.scalar.code, end);
     map_range_detail(host, buffer.end, end, usize(phase), u32(restore), ParallelRangeKind::TilePrivatePointer);
     u32 stride = host.scalar.addresses.workgroup * 4;
     usize index = 0u64;
@@ -543,29 +536,28 @@ void emit_tile_private_values(MapRangeHost host, Span slots, u64 phase, bool res
         ColorPositions positions = host.scalar.addresses.values.positions;
         MoveLocation location = slot.space == TilePrivateSpace::Register
             ? scalar_position(positions, slot.index) : scalar_local_position(positions, slot.index);
-        buffer = host.scalar.reserve(host.emitter, 64u64);
-        output = unsafe_address(address_bits(buffer.image) + buffer.end);
+        NativeCodeBuffer item_buffer = code_reserve(host.scalar.code, 64u64);
+        address item_output = unsafe_address(address_bits(item_buffer.image) + item_buffer.end);
         ScalarEncoding scalar = scalar_encoding(u32(placed.scalar));
         TilePrivateCopy copy = TilePrivateCopy(location, scalar, placed.offset, stride, restore);
-        end = buffer.end + tile_private_copy(copy, output);
-        host.scalar.commit(host.emitter, end);
-        ParallelMachineRange row=parallel_machine_range(ParallelRangeKind::TilePrivate);
-        row.payload[0]=phase;
-        row.payload[1]=u64(restore)|(u64(slot.space==TilePrivateSpace::Local)<<8);
-        row.payload[2]=slot.index;
-        row.payload[3]=u64(placed.offset)|(u64(placed.scalar)<<32);
-        host.scalar.tile.observe(host.emitter,buffer.end,end,address_of(row));
+        u64 item_end = item_buffer.end + tile_private_copy(copy, item_output);
+        code_commit(host.scalar.code, item_end);
+        ParallelMachineRange row = parallel_machine_range(ParallelRangeKind::TilePrivate);
+        row.payload[0] = phase;
+        row.payload[1] = u64(restore) | (u64(slot.space == TilePrivateSpace::Local) << 8);
+        row.payload[2] = slot.index;
+        row.payload[3] = u64(placed.offset) | (u64(placed.scalar) << 32);
+        host.scalar.tile.observe(host.emitter, item_buffer.end, item_end, address_of(row));
         index += 1u64;
     }
 }
 
 void advance_tile_phase(MapRangeHost host, Span saved, u64 phase, u32 base, u64 begin) on cpu
- requires nonzero(host.scalar.reserve)
-    requires nonzero(host.scalar.commit) requires nonzero(host.scalar.tile.observe) {
+    requires nonzero(host.scalar.tile.observe) {
     emit_tile_private_values(host, saved, phase, false);
-    NativeCodeBuffer buffer = host.scalar.reserve(host.emitter, 32u64);
+    NativeCodeBuffer buffer = code_reserve(host.scalar.code, 32u64);
     address output = unsafe_address(address_bits(buffer.image) + buffer.end);
     u64 end = buffer.end + tile_phase_advance(base, host.scalar.tile.stack_end, buffer.end - begin, output);
-    host.scalar.commit(host.emitter, end);
+    code_commit(host.scalar.code, end);
     map_range_detail(host, buffer.end, end, usize(phase), 0, ParallelRangeKind::TilePhaseAdvance);
 }

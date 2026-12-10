@@ -1,7 +1,40 @@
 module bootstrap.x64_encoding;
+import blink.windows.native_rows;
 import codec.builtin_type;
+import codec.native_code_store;
 
-extern "C" never abort() on cpu from "ucrtbase.dll";
+u64 code_position(address code) on cpu {
+    return native_code_reserve_bytes(code, 0u64).end;
+}
+
+NativeCodeBuffer code_reserve(address code, u64 extra) on cpu {
+    NcCodeBuf buffer = native_code_reserve_bytes(code, extra);
+    return NativeCodeBuffer(buffer.image, buffer.end);
+}
+
+void code_commit(address code, u64 end) on cpu {
+    native_code_commit_bytes(code, end);
+}
+
+void code_push_external(address code, u64 offset, Span library, Span symbol) on cpu {
+    native_code_push_reloc(code, offset, 1, 0, library.data, library.count, symbol.data, symbol.count);
+}
+
+void code_push_defined(address code, u64 offset, Span name) on cpu {
+    native_code_push_reloc(code, offset, 2, 0, name.data, name.count, address(), 0u64);
+}
+
+void code_push_print(address code, u64 offset, u8 scalar) on cpu {
+    native_code_push_reloc(code, offset, 0, u32(scalar), address(), 0u64, address(), 0u64);
+}
+
+void code_push_direct_call(address code, u64 offset) on cpu {
+    native_code_push_call(code, offset, 1);
+}
+
+void code_push_indirect_call(address code) on cpu {
+    native_code_push_call(code, 0u64, 0);
+}
 
 u8 x64_register_scalar(address registers, usize register) on cpu {
     return unsafe_position<u8>(unsafe_address(address_bits(registers) + register));
@@ -635,7 +668,7 @@ MoveLocation scalar_position(ColorPositions positions, usize slot) on cpu {
     if (place.kind == ColorPlaceKind::Immediate) {
         return MoveLocation(place.value, MOVE_IMMEDIATE, u8(0), NO_INDEX, u8(0));
     }
-    abort();
+    abort_memory();
 }
 
 MoveLocation scalar_local_position(ColorPositions positions, usize slot) on cpu {

@@ -20,14 +20,6 @@ struct FrameEncoding {
 
 // The original emitter owns code and observations. The B entry owns the exit
 // head and lends it to emitted bodies. Nested targets live for their scope.
-struct NativeReferenceHost {
-    cfn<void,address,u64,Span,Span> external;
-    cfn<void,address,u64,Span> defined;
-    cfn<void,address,u64,u8> print;
-    cfn<void,address,u64> direct_call;
-    cfn<void,address> indirect_call;
-};
-
 struct NativeOperationRange { u64 start; u64 end; u32 nested; };
 
 struct SymbolEncoding {
@@ -95,13 +87,10 @@ struct IndexedAddressHost {
 };
 
 struct ScalarBodyHost {
-    cfn<u64,address> ensures memory(read) position;
+    address code;
     cfn<void,address,address,NativeOperationRange> publish;
     IndexedAddressHost addresses;
-    cfn<NativeCodeBuffer,address,u64> reserve;
-    cfn<void,address,u64> commit;
     address literals;
-    NativeReferenceHost references;
     TileBodyHost tile;
     u32 abi_scalar_offset;
     u32 abi_field_offset;
@@ -144,6 +133,15 @@ struct ScalarRangePrefix {
     u64 exit_field;
     u64 skip_field;
 };
+
+u64 code_position(address code) on cpu;
+NativeCodeBuffer code_reserve(address code, u64 extra) on cpu;
+void code_commit(address code, u64 end) on cpu;
+void code_push_external(address code, u64 offset, Span library, Span symbol) on cpu;
+void code_push_defined(address code, u64 offset, Span name) on cpu;
+void code_push_print(address code, u64 offset, u8 scalar) on cpu;
+void code_push_direct_call(address code, u64 offset) on cpu;
+void code_push_indirect_call(address code) on cpu;
 
 u8 x64_register_scalar(address registers, usize register) on cpu;
 

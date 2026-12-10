@@ -44,6 +44,10 @@
         {
           "source": "codec/module_code_store.b",
           "object": "blink_compiler_module_code_store.obj"
+        },
+        {
+          "source": "codec/native_code_store.b",
+          "object": "blink_compiler_native_code_store.obj"
         }
       ]
     },
@@ -60,6 +64,17 @@
       "kind": "b-header",
       "target": "portable",
       "path": "SDK/codec/module_code_store.h",
+      "requires": [
+        {
+          "name": "BWire",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/codec/native_code_store.h",
       "requires": [
         {
           "name": "BWire",

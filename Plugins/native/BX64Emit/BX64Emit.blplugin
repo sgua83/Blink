@@ -42,6 +42,10 @@
         {
           "name": "BTypeInfo",
           "version": "1.0"
+        },
+        {
+          "name": "BExecutionImage",
+          "version": "1.0"
         }
       ],
       "inputs": [
@@ -80,6 +84,18 @@
         {
           "source": "bootstrap/x64_collective.b",
           "object": "blink_compiler_x64_collective.obj"
+        },
+        {
+          "source": "bootstrap/x64_storage.b",
+          "object": "blink_compiler_x64_storage.obj"
+        },
+        {
+          "source": "bootstrap/x64_step.b",
+          "object": "blink_compiler_x64_step.obj"
+        },
+        {
+          "source": "bootstrap/x64_body.b",
+          "object": "blink_compiler_x64_body.obj"
         },
         {
           "source": "bootstrap/x64_instruction.b",
@@ -222,6 +238,47 @@
         },
         {
           "name": "BScalar",
+          "version": "1.0"
+        },
+        {
+          "name": "BExecutionImage",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_storage.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        },
+        {
+          "name": "BScalar",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_step.h",
+      "requires": [
+        {
+          "name": "BIR",
+          "version": "1.0"
+        }
+      ]
+    },
+    {
+      "kind": "b-header",
+      "target": "portable",
+      "path": "SDK/bootstrap/x64_body.h",
+      "requires": [
+        {
+          "name": "BIR",
           "version": "1.0"
         }
       ]

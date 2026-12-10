@@ -73,13 +73,6 @@ enum RangeEntry:u32 {
 
 struct RangeSource { Node operation; Span buffers; u32 buffer_bytes; u32 stride_field; Host ir; };
 
-struct RangeLeafStorage {
-    address context;
-    cfn<CollectiveLeafOutput,address,u64,u64> reserve;
-    cfn<void,address,CodeTail> complete;
-    TailReferenceHost references;
-};
-
 struct CustomSource {
     address values;
     address head;
@@ -90,7 +83,6 @@ struct CustomSource {
 
 struct RangeSink {
     address context;
-    RangeLeafStorage leaf;
     CpuCodeParts code;
     cfn<address,address> entry;
     cfn<address,address> initialize;
@@ -99,16 +91,14 @@ struct RangeSink {
     CpuStageWrite stage;
 };
 
-void emit_builtin_range_entry(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve) requires nonzero(storage.complete)
-    requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish);
+void emit_builtin_range_entry(RangeSource source, RangeEntry entry, usize key, address code)
+    on cpu requires nonzero(source.ir.inspect);
 
 CustomSource resolve_custom_range_source(RangeSource source,CpuRangePass pass) on cpu
     requires nonzero(source.ir.inspect);
 
 void emit_range_entries(RangeSource source, RangeSink sink)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve) requires nonzero(sink.leaf.complete)
-    requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish)
+    on cpu requires nonzero(source.ir.inspect)
     requires nonzero(sink.entry) requires nonzero(sink.initialize) requires nonzero(sink.map)
     requires nonzero(sink.custom) requires nonzero(sink.stage.move_code)
     requires nonzero(sink.stage.move_initializers) requires nonzero(sink.stage.put_continuation);

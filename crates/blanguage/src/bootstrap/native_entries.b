@@ -90,11 +90,7 @@ extern "C" CpuRangeBody prepare_collective_body(CpuRangeInput input, CpuRangePla
 extern "C" RangeBodyProduct emit_map_entry(MapRangeInput input, MapRangeHost host, MapEntrySource source) on cpu
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
     requires nonzero(host.phase) requires nonzero(host.scalar.addresses.values.ir.inspect)
-    requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
-    requires nonzero(host.scalar.position) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.references.external) requires nonzero(host.scalar.references.defined)
-    requires nonzero(host.scalar.references.print) requires nonzero(host.scalar.references.direct_call)
-    requires nonzero(host.scalar.references.indirect_call) requires nonzero(host.scalar.tile.observe) {
+    requires nonzero(host.scalar.publish) requires nonzero(host.scalar.tile.observe) {
     Span empty = Span(address(), 0u64, 0u64);
     PreparedPacket plan = PreparedPacket(PacketPlanView(empty, ColorPositions(empty, 0u64)), ColorLayout(0u64, 0, 0));
     ScalarValueHost values = host.scalar.addresses.values;

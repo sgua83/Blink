@@ -153,14 +153,17 @@ c	s	instance_domain	bootstrap/instance_domain.b
 c	s	unwind	bootstrap/unwind.b		
 c	s	frame_layout	bootstrap/frame_layout.b	native_rows;private_slots;x64_encoding	
 c	s	world_evaluation	bootstrap/world_evaluation.b		
-c	s	x64_encoding	bootstrap/x64_encoding.b	scalar_values	
-c	s	x64_tail	bootstrap/x64_tail.b	shared_ir_dataflow;scalar_values;unwind;x64_encoding	
+c	s	x64_encoding	bootstrap/x64_encoding.b	native_rows;native_code_store;scalar_values	
+c	s	x64_tail	bootstrap/x64_tail.b	native_rows;native_code_store;shared_ir_dataflow;scalar_values;unwind;x64_encoding	
 c	s	x64_scalar	bootstrap/x64_scalar.b	scalar_values;x64_encoding	
 c	s	x64_texture	bootstrap/x64_texture.b	shared_ir_dataflow;x64_encoding	
-c	s	x64_tile	bootstrap/x64_tile.b	scalar_values;private_slots;frame_layout;x64_encoding	
+c	s	x64_tile	bootstrap/x64_tile.b	native_rows;scalar_values;private_slots;frame_layout;x64_encoding	
 c	s	x64_packet	bootstrap/x64_packet.b	native_rows;shared_ir_dataflow;x64_encoding;x64_scalar	
 c	s	x64_collective	bootstrap/x64_collective.b	unwind;x64_encoding;x64_tail	
-c	s	x64_instruction	bootstrap/x64_instruction.b	scalar_values;frame_layout;x64_encoding;x64_tail;x64_scalar;x64_texture;x64_tile;x64_packet;x64_collective	
+c	s	x64_storage	bootstrap/x64_storage.b	scalar_values;x64_encoding;x64_scalar;x64_tile;x64_packet	
+c	s	x64_step	bootstrap/x64_step.b	scalar_values;x64_encoding;x64_tail;x64_scalar;x64_texture;x64_tile;x64_storage	
+c	s	x64_body	bootstrap/x64_body.b	native_rows;scalar_values;x64_encoding;x64_tail;x64_tile;x64_packet;x64_step	
+c	s	x64_instruction	bootstrap/x64_instruction.b	scalar_values;frame_layout;x64_encoding;x64_tail;x64_scalar;x64_texture;x64_tile;x64_packet;x64_collective;x64_storage;x64_body	
 c	s	dead_values	bootstrap/dead_values.b	ir_dataflow;private_slots	
 c	s	coloring	bootstrap/coloring.b	scalar_values;private_slots;x64_encoding;x64_scalar;x64_packet	
 c	s	spirv_words	bootstrap/spirv_words.b	native_rows	

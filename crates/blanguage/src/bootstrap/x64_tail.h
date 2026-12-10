@@ -21,20 +21,7 @@ struct TailRegion { u64 end; TailRegionKind kind; };
 
 struct CodeTail { u64 end; u64 region_count; u64 unwind_bytes; u64 function_end; u32 stack_bytes; };
 
-struct TailStorage { address image; address regions; address unwind; };
-
-struct TailReferenceOutput { address fields; address entry; };
-
-struct TailReferenceHost {
-    cfn<TailReferenceOutput,address,u64,u64> reserve;
-    cfn<void,address,u64> publish;
-};
-
-struct TailHost {
-    cfn<TailStorage,address,u64,u64,u64,u64> reserve;
-    cfn<void,address,CodeTail> complete;
-    TailReferenceHost references;
-};
+struct TailLeafStorage { address image; address unwind; address regions; };
 
 struct ApplicationEntry {
     u32 length;
@@ -182,13 +169,15 @@ u64 literal_start(u64 from) on cpu;
 
 void literal_padding(u64 base, u64 from, u64 start) on cpu;
 
-void write_tail_reference(address context,TailReferenceHost host,u64 target,Span fields) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.publish);
+void write_tail_reference(address code,u64 target,Span fields) on cpu;
+
+TailLeafStorage reserve_code_leaf(address code,u64 bytes,u64 regions) on cpu;
+
+void complete_code_tail(address code,CodeTail tail) on cpu;
 
 // The original owner lends the current image, tail records and unwind storage.
 void write_code_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
-    address context,TailHost host) on cpu requires nonzero(host.reserve) requires nonzero(host.complete)
-    requires nonzero(host.references.reserve) requires nonzero(host.references.publish);
+    address code) on cpu;
 
 // The caller owns seventeen output bytes. Offsets are relative to the entry.
 extern "C" ApplicationEntry application_entry(address output) on cpu;

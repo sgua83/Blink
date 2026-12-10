@@ -96,8 +96,7 @@ u64 leaf_return(u64 at, u32 saved) on cpu {
 }
 
 CodeTail collective_leaf(LeafRange layout,u64 end,CollectiveLeafOutput output,u64 identity,Span fields,
-    address context,TailReferenceHost references) on cpu
-    requires nonzero(references.reserve) requires nonzero(references.publish) {
+    address code) on cpu {
     u64 base=address_bits(output.range.image);
     u64 function_end=end-base;
     u64 image_end=function_end;
@@ -111,7 +110,7 @@ CodeTail collective_leaf(LeafRange layout,u64 end,CollectiveLeafOutput output,u6
         }
         write_word(base+target,u32(identity));
         patch_branches(output.range.image,target,fields.data,fields.count);
-        write_tail_reference(context,references,target,fields);
+        write_tail_reference(code,target,fields);
         image_end=target+4u64;
         tail_region(output.regions,region_count,image_end,TailRegionKind::Literal);
         region_count+=1u64;
@@ -365,9 +364,7 @@ extern "C" LeafRange sort_gather(u32 buffer_bytes, u32 stride_offset, u32 record
     return range;
 }
 
-extern "C" CodeTail reduce_range(ReductionRange input, CollectiveLeafOutput output,
-    address context,TailReferenceHost references) on cpu
-    requires nonzero(references.reserve) requires nonzero(references.publish) {
+CodeTail reduce_range(ReductionRange input, CollectiveLeafOutput output, address code) on cpu {
     u32 saved = SAVE_R12;
     LeafRange range = leaf_begin(output.range, saved);
     u64 image = address_bits(output.range.image);
@@ -434,7 +431,7 @@ extern "C" CodeTail reduce_range(ReductionRange input, CollectiveLeafOutput outp
         }
     }
     return collective_leaf(range,leaf_return(cursor,saved),output,input.identity,
-        Span(address_of(fields),reference_count,size_of<u64>()),context,references);
+        Span(address_of(fields),reference_count,size_of<u64>()),code);
 }
 
 u64 segmented_identity(u64 at, ReductionRange values) on cpu {
@@ -597,9 +594,7 @@ u64 scan_float_correction(u64 at, ReductionOperator operation, ScalarEncoding sc
     return store_float(cursor, destination, u8(4), scalar.width == 64);
 }
 
-extern "C" CodeTail scan_range(ScanRange input, u32 add, CollectiveLeafOutput output,
-    address context,TailReferenceHost references) on cpu
-    requires nonzero(references.reserve) requires nonzero(references.publish) {
+CodeTail scan_range(ScanRange input, u32 add, CollectiveLeafOutput output, address code) on cpu {
     u32 saved = add != 0 ? SAVE_R12 : SAVE_R12_R13;
     LeafRange range = leaf_begin(output.range, saved);
     u64 image = address_bits(output.range.image);
@@ -722,7 +717,7 @@ extern "C" CodeTail scan_range(ScanRange input, u32 add, CollectiveLeafOutput ou
         }
     }
     return collective_leaf(range,leaf_return(cursor,saved),output,values.identity,
-        Span(address_of(fields),reference_count,size_of<u64>()),context,references);
+        Span(address_of(fields),reference_count,size_of<u64>()),code);
 }
 
 extern "C" LeafRange segmented_scan_range(SegmentedScanRange input, u32 add, LeafOutput output) on cpu {
@@ -863,17 +858,16 @@ CodeTail plain_range(LeafRange range) on cpu {
     return CodeTail(range.end,0u64,range.unwind_bytes,range.end,range.stack_bytes);
 }
 
-CollectiveLeafOutput reserve_range_leaf(RangeLeafStorage storage,u64 body,u64 regions) on cpu
-    requires nonzero(storage.reserve) {
-    return storage.reserve(storage.context,body+16u64,regions);
+CollectiveLeafOutput reserve_range_leaf(address code,u64 body,u64 regions) on cpu {
+    TailLeafStorage out=reserve_code_leaf(code,body+16u64,regions);
+    return CollectiveLeafOutput(LeafOutput(out.image,out.unwind),out.regions);
 }
 
 CodeTail builtin_range_body(View operation, RangeSource source, RangeEntry entry, usize key,
-    RangeLeafStorage storage) on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve)
-    requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish) {
+    address code) on cpu requires nonzero(source.ir.inspect) {
     if (entry == RangeEntry::Reduce) {
         ReductionRange input = reduction_range_input(operation, source.ir.inspect(operation.left), source);
-        return reduce_range(input, reserve_range_leaf(storage,263u64,2u64),storage.context,storage.references);
+        return reduce_range(input, reserve_range_leaf(code,263u64,2u64), code);
     }
     if (entry == RangeEntry::Scan || entry == RangeEntry::ScanAdd ||
         entry == RangeEntry::SegmentedReduce || entry == RangeEntry::SegmentedFinish) {
@@ -886,36 +880,36 @@ CodeTail builtin_range_body(View operation, RangeSource source, RangeEntry entry
             u32 head = unsafe_position<u32>(operation.second.data);
             SegmentedRange input = SegmentedRange(values, target, target_word, parameters, head, range_words(type.a));
             return plain_range(segmented_reduce_range(input, u32(entry == RangeEntry::SegmentedFinish),
-                reserve_range_leaf(storage,512u64,0u64).range));
+                reserve_range_leaf(code,512u64,0u64).range));
         }
         ScanRange scan = ScanRange(values, target, target_word, parameters);
         u32 add = u32(entry == RangeEntry::ScanAdd);
         if (operation.second.count != 0u64) {
             SegmentedScanRange input = SegmentedScanRange(scan, unsafe_position<u32>(operation.second.data), range_words(type.a));
-            return plain_range(segmented_scan_range(input, add, reserve_range_leaf(storage,512u64,0u64).range));
+            return plain_range(segmented_scan_range(input, add, reserve_range_leaf(code,512u64,0u64).range));
         }
-        return scan_range(scan, add, reserve_range_leaf(storage,519u64,2u64),storage.context,storage.references);
+        return scan_range(scan, add, reserve_range_leaf(code,519u64,2u64), code);
     }
     if (entry == RangeEntry::Compact) {
         return plain_range(compact_count(u32(operation.c) * source.buffer_bytes, source.stride_field,
-            u32(operation.d), reserve_range_leaf(storage,96u64,0u64).range));
+            u32(operation.d), reserve_range_leaf(code,96u64,0u64).range));
     }
     if (entry == RangeEntry::CompactScatter) {
         CompactScatter input = CompactScatter(u32(operation.a) * source.buffer_bytes,
             u32(operation.b) * source.buffer_bytes, u32(operation.c) * source.buffer_bytes,
             u32(source.buffers.count) * source.buffer_bytes, source.stride_field, u32(operation.d),
             range_record_stride(source, operation.a));
-        return plain_range(compact_scatter(input, reserve_range_leaf(storage,224u64,0u64).range));
+        return plain_range(compact_scatter(input, reserve_range_leaf(code,224u64,0u64).range));
     }
     if (entry == RangeEntry::SortHistogram) {
-        return plain_range(sort_histogram(source.buffer_bytes, reserve_range_leaf(storage,96u64,0u64).range));
+        return plain_range(sort_histogram(source.buffer_bytes, reserve_range_leaf(code,96u64,0u64).range));
     }
     if (entry == RangeEntry::SortScatter) {
-        return plain_range(sort_scatter(source.buffer_bytes, reserve_range_leaf(storage,128u64,0u64).range));
+        return plain_range(sort_scatter(source.buffer_bytes, reserve_range_leaf(code,128u64,0u64).range));
     }
     if (entry == RangeEntry::SortGather) {
         return plain_range(sort_gather(source.buffer_bytes, source.stride_field, range_record_stride(source, operation.a),
-            reserve_range_leaf(storage,192u64,0u64).range));
+            reserve_range_leaf(code,192u64,0u64).range));
     }
     Span keys = operation.second;
     address row = unsafe_address(address_bits(keys.data) + key * keys.stride);
@@ -924,18 +918,17 @@ CodeTail builtin_range_body(View operation, RangeSource source, RangeEntry entry
     u32 bias = scalar.kind == ScalarKind::Signed ? u32(1u64 << u64(scalar.width - 1)) : 0;
     SortKeyEmission sort = SortKeyEmission(source.buffer_bytes, source.stride_field, u32(field.a), scalar.width / 8,
         bias, u32(scalar.kind == ScalarKind::Float), u32(field.d), u32(entry == RangeEntry::Sort));
-    return plain_range(sort_key(sort, reserve_range_leaf(storage,160u64,0u64).range));
+    return plain_range(sort_key(sort, reserve_range_leaf(code,160u64,0u64).range));
 }
 
-void emit_builtin_range_entry(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve) requires nonzero(storage.complete)
-    requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish) {
+void emit_builtin_range_entry(RangeSource source, RangeEntry entry, usize key, address code)
+    on cpu requires nonzero(source.ir.inspect) {
     if (entry == RangeEntry::SortHistogram) {
-        storage.complete(storage.context,plain_range(sort_histogram(source.buffer_bytes,reserve_range_leaf(storage,96u64,0u64).range)));
+        complete_code_tail(code,plain_range(sort_histogram(source.buffer_bytes,reserve_range_leaf(code,96u64,0u64).range)));
     } else if (entry == RangeEntry::SortScatter) {
-        storage.complete(storage.context,plain_range(sort_scatter(source.buffer_bytes,reserve_range_leaf(storage,128u64,0u64).range)));
+        complete_code_tail(code,plain_range(sort_scatter(source.buffer_bytes,reserve_range_leaf(code,128u64,0u64).range)));
     } else {
-        storage.complete(storage.context,builtin_range_body(source.ir.inspect(source.operation),source,entry,key,storage));
+        complete_code_tail(code,builtin_range_body(source.ir.inspect(source.operation),source,entry,key,code));
     }
 }
 
@@ -956,17 +949,14 @@ CustomSource resolve_custom_range_source(RangeSource source,CpuRangePass pass) o
 }
 
 void complete_builtin_range(View operation, RangeSource source, RangeEntry entry, usize key,
-    RangeLeafStorage storage, address destination) on cpu
-    requires nonzero(source.ir.inspect) requires nonzero(storage.reserve) requires nonzero(storage.complete)
-    requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish) {
-    let output=RangeLeafStorage(destination,storage.reserve,storage.complete,storage.references);
-    output.complete(destination,builtin_range_body(operation,source,entry,key,output));
+    address destination) on cpu
+    requires nonzero(source.ir.inspect) {
+    complete_code_tail(destination,builtin_range_body(operation,source,entry,key,destination));
 }
 
 void publish_builtin_range(View operation,RangeSource source,RangeEntry entry,usize key,address slot,RangeSink sink) on cpu
-    requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve) requires nonzero(sink.leaf.complete)
-    requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish) requires nonzero(sink.entry) {
-    complete_builtin_range(operation,source,entry,key,sink.leaf,sink.entry(slot));
+    requires nonzero(source.ir.inspect) requires nonzero(sink.entry) {
+    complete_builtin_range(operation,source,entry,key,sink.entry(slot));
 }
 
 void publish_cpu_stage(RangeSink sink,CpuStageKind kind,u32 result,usize words,usize source,usize target) on cpu
@@ -976,8 +966,7 @@ void publish_cpu_stage(RangeSink sink,CpuStageKind kind,u32 result,usize words,u
 }
 
 void emit_range_entries(RangeSource source, RangeSink sink)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve) requires nonzero(sink.leaf.complete)
-    requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish)
+    on cpu requires nonzero(source.ir.inspect)
     requires nonzero(sink.entry) requires nonzero(sink.initialize) requires nonzero(sink.map)
     requires nonzero(sink.custom) requires nonzero(sink.stage.move_code)
     requires nonzero(sink.stage.move_initializers) requires nonzero(sink.stage.put_continuation) {
@@ -996,10 +985,10 @@ void emit_range_entries(RangeSource source, RangeSink sink)
             publish_builtin_range(operation,source,entry,key,slots.first,sink);
             return;
         }
-        complete_builtin_range(operation,source,entry,key,sink.leaf,sink.initialize(sink.code.initialize));
+        complete_builtin_range(operation,source,entry,key,sink.initialize(sink.code.initialize));
         while (key != 0u64) {
             key -= 1u64;
-            complete_builtin_range(operation,source,RangeEntry::SortKey,key,sink.leaf,sink.initialize(sink.code.initialize));
+            complete_builtin_range(operation,source,RangeEntry::SortKey,key,sink.initialize(sink.code.initialize));
         }
         publish_builtin_range(operation,source,RangeEntry::SortHistogram,0u64,slots.first,sink);
         publish_builtin_range(operation,source,RangeEntry::SortScatter,0u64,slots.second,sink);
