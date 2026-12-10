@@ -79,7 +79,7 @@ extern "C" DomainExecutionNeed advance_domain_execution(inout DomainExecutionPha
     on cpu requires nonzero(apply);
 
 enum ContractQuery:u32 { ReadOnly=0; ReferenceWrites=1; };
-enum ContractEffectKind:u32 { End=0; Neutral=1; Ownership=2; Resource=3; Memory=4; Dataset=5; WrittenPosition=6; };
+enum ContractEffectKind:u32 { Neutral=0; Ownership=1; Resource=2; Memory=3; Dataset=4; WrittenPosition=5; };
 struct ContractEffect {
     ContractEffectKind kind;
     CallAccess access;
@@ -108,9 +108,9 @@ struct ContractReferenceHost {
     cfn<ContractReferenceSource,address> source;
     cfn<ContractReferenceWord,address,usize> word;
 };
-extern "C" bool classify_contract_access(address context, ContractQuery query,
-    cfn<ContractEffect,address> next, ContractReferenceHost reference) on cpu
-    requires nonzero(next) requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word);
-extern "C" bool project_contract_memory(address effects, cfn<ContractEffect,address> next,
-    bool written_values, address output, cfn<bool,address,ContractEffect> project) on cpu
-    requires nonzero(next) requires nonzero(project);
+extern "C" bool classify_contract_access(address effects, usize count, ContractQuery query,
+    ContractReferenceHost reference) on cpu
+    requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word);
+extern "C" bool project_contract_memory(address effects, usize count,
+    bool written_values, address output, cfn<bool, address, ContractEffect> project) on cpu
+    requires nonzero(project);

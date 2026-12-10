@@ -946,7 +946,7 @@ pub(crate) struct ModuleRange {
 enum ContractQuery { ReadOnly, ReferenceWrites }
 
 #[repr(u32)]
-enum ContractEffectKind { End, Neutral, Ownership, Resource, Memory, Dataset, WrittenPosition }
+enum ContractEffectKind { Neutral, Ownership, Resource, Memory, Dataset, WrittenPosition }
 
 #[repr(C)]
 struct ContractEffect {
@@ -957,33 +957,33 @@ struct ContractEffect {
     written: *const bounds::Proof,
 }
 
-unsafe extern "C" fn next_contract_effect(context: *mut c_void) -> ContractEffect {
+fn contract_effects(access: &BTreeSet<view_contracts::Access>) -> Vec<ContractEffect> {
     use self::ContractEffectKind as Kind;
     use view_contracts::Access as Effect;
 
-    let items = unsafe { &mut *context.cast::<std::collections::btree_set::Iter<'_, Effect>>() };
-    let neutral = ContractEffect {
-        kind: Kind::Neutral, access: Access::Value, borrow: std::ptr::null(),
-        when: std::ptr::null(), written: std::ptr::null(),
-    };
-    match items.next() {
-        None => ContractEffect { kind: Kind::End, ..neutral },
-        Some(Effect::Resource { kind: view::Exclusion::Ownership, .. }) =>
-            ContractEffect { kind: Kind::Ownership, ..neutral },
-        Some(Effect::Resource { kind: view::Exclusion::Position(_), .. }) => neutral,
-        Some(Effect::Resource { .. }) => ContractEffect { kind: Kind::Resource, ..neutral },
-        Some(Effect::Memory { access, borrows, when }) =>
-            ContractEffect { kind: Kind::Memory, access: *access, borrow: borrows, when, ..neutral },
-        Some(Effect::Dataset { access, borrows, when, .. }) =>
-            ContractEffect { kind: Kind::Dataset, access: *access, borrow: borrows, when, ..neutral },
-        Some(Effect::Position { position, borrows, when }) => match &position.written {
-            Some(written) => ContractEffect {
-                kind: Kind::WrittenPosition, access: Access::Write, borrow: borrows, when, written,
+    access.iter().map(|effect| {
+        let neutral = ContractEffect {
+            kind: Kind::Neutral, access: Access::Value, borrow: std::ptr::null(),
+            when: std::ptr::null(), written: std::ptr::null(),
+        };
+        match effect {
+            Effect::Resource { kind: view::Exclusion::Ownership, .. } =>
+                ContractEffect { kind: Kind::Ownership, ..neutral },
+            Effect::Resource { kind: view::Exclusion::Position(_), .. } => neutral,
+            Effect::Resource { .. } => ContractEffect { kind: Kind::Resource, ..neutral },
+            Effect::Memory { access, borrows, when } =>
+                ContractEffect { kind: Kind::Memory, access: *access, borrow: borrows, when, ..neutral },
+            Effect::Dataset { access, borrows, when, .. } =>
+                ContractEffect { kind: Kind::Dataset, access: *access, borrow: borrows, when, ..neutral },
+            Effect::Position { position, borrows, when } => match &position.written {
+                Some(written) => ContractEffect {
+                    kind: Kind::WrittenPosition, access: Access::Write, borrow: borrows, when, written,
+                },
+                None => neutral,
             },
-            None => neutral,
-        },
-        Some(Effect::Initialized { .. } | Effect::Stored { .. }) => neutral,
-    }
+            Effect::Initialized { .. } | Effect::Stored { .. } => neutral,
+        }
+    }).collect()
 }
 
 #[repr(C)]
@@ -1067,16 +1067,16 @@ unsafe extern "C" fn contract_reference_word(position: *const address::Origin, i
 unsafe extern "C" {
     #[link_name = "bootstrap.call_execution::classify_contract_access"]
     fn classify_contract_access(
-        context: *mut c_void,
+        effects: *const ContractEffect,
+        count: usize,
         query: ContractQuery,
-        next: unsafe extern "C" fn(*mut c_void) -> ContractEffect,
         reference: ContractReferenceHost,
     ) -> bool;
 
     #[link_name = "bootstrap.call_execution::project_contract_memory"]
     fn project_contract_memory(
-        effects: *mut c_void,
-        next: unsafe extern "C" fn(*mut c_void) -> ContractEffect,
+        effects: *const ContractEffect,
+        count: usize,
         written_values: bool,
         output: *mut c_void,
         project: unsafe extern "C" fn(*mut c_void, ContractEffect) -> bool,
@@ -1092,10 +1092,10 @@ fn project_contract_writes<F: FnMut(ContractEffect) -> bool>(
         (unsafe { &mut *output.cast::<F>() })(effect)
     }
 
-    let mut effects = access.iter();
+    let effects = contract_effects(access);
     unsafe {
         project_contract_memory(
-            std::ptr::from_mut(&mut effects).cast(), next_contract_effect, written_values,
+            effects.as_ptr(), effects.len(), written_values,
             std::ptr::from_mut(&mut project).cast(), write::<F>,
         )
     }
@@ -1103,13 +1103,11 @@ fn project_contract_writes<F: FnMut(ContractEffect) -> bool>(
 
 fn contract_access(access: Option<&BTreeSet<view_contracts::Access>>, query: ContractQuery) -> bool {
     access.is_some_and(|access| {
-        let mut items = access.iter();
+        let effects = contract_effects(access);
         let reference = ContractReferenceHost {
             borrow: contract_reference_borrow, source: contract_reference_source, word: contract_reference_word,
         };
-        unsafe {
-            classify_contract_access(std::ptr::from_mut(&mut items).cast(), query, next_contract_effect, reference)
-        }
+        unsafe { classify_contract_access(effects.as_ptr(), effects.len(), query, reference) }
     })
 }
 
@@ -4774,44 +4772,30 @@ pub(crate) enum ModuleBinding {
     Requested(usize),
 }
 
-#[repr(C)]
-struct ModuleBindingHost {
-    context: *mut c_void,
-    declaration: unsafe extern "C" fn(*const c_void, u64) -> ModuleBindingSource,
-    schedule: unsafe extern "C" fn(*mut c_void, u64, ModulePlan),
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.module_load::plan_module_bindings"]
-    fn plan_module_bindings(declarations: usize, host: ModuleBindingHost);
-}
-
-struct ModuleBindingPlan<'a> {
-    declarations: &'a crate::Declarations,
-    entry: &'a str,
-    bindings: Vec<ModuleBinding>,
-}
-
-unsafe extern "C" fn module_binding_source(context: *const c_void, index: u64) -> ModuleBindingSource {
-    let planner = unsafe { &*context.cast::<ModuleBindingPlan<'_>>() };
-    let (_, definition) = unsafe { planner.declarations.functions.ordered(index) };
-    ModuleBindingSource::new(definition, planner.entry)
-}
-
-unsafe extern "C" fn add_module_binding(context: *mut c_void, index: u64, plan: ModulePlan) {
-    let planner = unsafe { &mut *context.cast::<ModuleBindingPlan<'_>>() };
-    planner.bindings.push(ModuleBinding::Declaration { index, plan });
+    fn plan_module_bindings(
+        sources: *const ModuleBindingSource,
+        count: usize,
+        indices: *mut u64,
+        plans: *mut ModulePlan,
+    ) -> usize;
 }
 
 pub(crate) fn module_bindings(declarations: &crate::Declarations, entry: &str, requested: usize) -> Vec<ModuleBinding> {
-    let mut plan = ModuleBindingPlan { declarations, entry, bindings: Vec::new() };
-    unsafe { plan_module_bindings(declarations.functions.len(), ModuleBindingHost {
-        context: ptr::from_mut(&mut plan).cast(),
-        declaration: module_binding_source,
-        schedule: add_module_binding,
-    }) };
-    plan.bindings.extend((0..requested).map(ModuleBinding::Requested));
-    plan.bindings
+    let count = declarations.functions.len();
+    let sources: Vec<_> = (0..count as u64)
+        .map(|index| ModuleBindingSource::new(unsafe { declarations.functions.ordered(index) }.1, entry))
+        .collect();
+    let mut indices = vec![0u64; count];
+    let mut plans = vec![ModulePlan { entry: ModuleEntry::Reject, query_domain: 0, publish: 0, schedule: 0 }; count];
+    let scheduled = unsafe {
+        plan_module_bindings(sources.as_ptr(), count, indices.as_mut_ptr(), plans.as_mut_ptr())
+    };
+    indices[..scheduled].iter().zip(&plans[..scheduled])
+        .map(|(&index, &plan)| ModuleBinding::Declaration { index, plan })
+        .chain((0..requested).map(ModuleBinding::Requested))
+        .collect()
 }
 
 pub(crate) struct BoundModuleInstances {

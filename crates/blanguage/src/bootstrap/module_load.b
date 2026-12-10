@@ -344,15 +344,20 @@ extern "C" ModulePlan native_module_plan(SignatureNode source,u32 compiled,u32 l
     return ModulePlan(ModuleEntry::Check,0,0,1);
 }
 
-extern "C" void plan_module_bindings(u64 declarations,ModuleBindingHost host) on cpu
-    requires nonzero(host.declaration) requires nonzero(host.schedule) {
-    u64 index=0u64;
-    while (index<declarations) {
-        let input=host.declaration(host.context,index);
-        let plan=native_module_plan(input.source,input.compiled,input.local,input.domain,input.exported,0);
-        if (plan.schedule!=0) { host.schedule(host.context,index,plan); }
-        index+=1u64;
+extern "C" u64 plan_module_bindings(address sources, u64 count, address indices, address plans) on cpu {
+    u64 index = 0u64;
+    u64 scheduled = 0u64;
+    while (index < count) {
+        let input = unsafe_position<ModuleBindingSource>(at(sources, index * size_of<ModuleBindingSource>()));
+        let plan = native_module_plan(input.source, input.compiled, input.local, input.domain, input.exported, 0);
+        if (plan.schedule != 0) {
+            unsafe_position<u64>(at(indices, scheduled * size_of<u64>())) = index;
+            unsafe_position<ModulePlan>(at(plans, scheduled * size_of<ModulePlan>())) = plan;
+            scheduled += 1u64;
+        }
+        index += 1u64;
     }
+    return scheduled;
 }
 
 extern "C" u32 source_module_entry(SignatureNode source,u32 local,u32 exported) on cpu {

@@ -54,13 +54,7 @@ enum ModuleEntry:u32 { Native=0; DomainProgram=1; Check=2; Reject=3; };
 struct ModulePlan { ModuleEntry entry; u32 query_domain; u32 publish; u32 schedule; };
 extern "C" ModulePlan native_module_plan(SignatureNode source,u32 compiled,u32 local,u32 domain,u32 exported,u32 explicit) on cpu;
 struct ModuleBindingSource { SignatureNode source; u32 compiled; u32 local; u32 domain; u32 exported; };
-struct ModuleBindingHost {
-    address context;
-    cfn<ModuleBindingSource,address,u64> declaration;
-    cfn<void,address,u64,ModulePlan> schedule;
-};
-extern "C" void plan_module_bindings(u64 declarations,ModuleBindingHost host) on cpu
-    requires nonzero(host.declaration) requires nonzero(host.schedule);
+extern "C" u64 plan_module_bindings(address sources, u64 count, address indices, address plans) on cpu;
 
 enum SourceMode:u32 { Automatic=0; SelectedProgram=1; Application=2; };
 enum SourceRoute:u32 { Function=0; CheckDomain=1; ValidateProgram=2; Program=3; Application=4; };

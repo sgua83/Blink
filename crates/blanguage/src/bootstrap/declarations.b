@@ -1,8 +1,6 @@
 module bootstrap.declarations;
 import bootstrap.build_digest;
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
+import blink.windows.memory;
 
 struct Node { Entry entry; u64 hash; };
 

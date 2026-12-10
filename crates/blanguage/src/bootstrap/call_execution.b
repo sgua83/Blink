@@ -406,31 +406,39 @@ bool contract_memory_write(ContractEffect effect) on cpu {
         || ((effect.kind == ContractEffectKind::Memory || effect.kind == ContractEffectKind::Dataset) && write_access(effect.access));
 }
 
-extern "C" bool classify_contract_access(address context, ContractQuery query,
-    cfn<ContractEffect,address> next, ContractReferenceHost reference) on cpu
-    requires nonzero(next) requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word) {
+ContractEffect contract_effect_at(address effects, usize index) on cpu {
+    return unsafe_position<ContractEffect>(unsafe_address(address_bits(effects) + index * size_of<ContractEffect>()));
+}
+
+extern "C" bool classify_contract_access(address effects, usize count, ContractQuery query,
+    ContractReferenceHost reference) on cpu
+    requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word) {
     let only_references = query == ContractQuery::ReferenceWrites;
-    while (true) {
-        let effect = next(context);
-        if (effect.kind == ContractEffectKind::End) { return true; }
+    usize index = 0u64;
+    while (index < count) {
+        let effect = contract_effect_at(effects, index);
         if (effect.kind == ContractEffectKind::Ownership) { return false; }
         if (effect.kind == ContractEffectKind::Resource && only_references) { return false; }
         if (contract_memory_write(effect)
             && (!only_references || effect.kind == ContractEffectKind::Dataset || !reference_sources(effect.borrow, reference))) {
             return false;
         }
+        index += 1u64;
     }
+    return true;
 }
 
-extern "C" bool project_contract_memory(address effects, cfn<ContractEffect,address> next,
-    bool written_values, address output, cfn<bool,address,ContractEffect> project) on cpu
-    requires nonzero(next) requires nonzero(project) {
-    while (true) {
-        ContractEffect effect = next(effects);
-        if (effect.kind == ContractEffectKind::End) { return true; }
+extern "C" bool project_contract_memory(address effects, usize count,
+    bool written_values, address output, cfn<bool, address, ContractEffect> project) on cpu
+    requires nonzero(project) {
+    usize index = 0u64;
+    while (index < count) {
+        ContractEffect effect = contract_effect_at(effects, index);
         if (contract_memory_write(effect)) {
             if (!written_values) { effect.written = address(); }
             if (!project(output, effect)) { return false; }
         }
+        index += 1u64;
     }
+    return true;
 }
