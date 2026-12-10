@@ -190,15 +190,14 @@ void describe_stage_tiles(ReportProgram source,ReportSink sink,Host host,u64 sta
     fact_tree_clear(owner);
 }
 
-extern "C" void describe_program(ReportProgram source,ReportSink sink,IrHost host) on cpu
+extern "C" void describe_program(ProgramRow facts,ReportProgram source,ReportSink sink,IrHost host) on cpu
     requires nonzero(sink.append)
-    requires nonzero(source.header) requires nonzero(source.buffer) requires nonzero(source.field)
+    requires nonzero(source.buffer) requires nonzero(source.field)
     requires nonzero(source.uniform) requires nonzero(source.acceleration) requires nonzero(source.texture)
     requires nonzero(source.relation) requires nonzero(source.stage)
     requires nonzero(source.tile_budget) requires nonzero(source.tile)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
     requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
-    ProgramRow facts = source.header(source.context);
     literal(sink,"program ");
     text(sink,facts.name);
     literal(sink," on ");

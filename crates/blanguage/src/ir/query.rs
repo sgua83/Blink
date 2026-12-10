@@ -1,7 +1,7 @@
 //! Borrowed Rust SDK IR for the shared Blink report writer.
 use super::*;
 use crate::codec::{ArtifactBuffer, ArtifactSink};
-use std::{ffi::c_void, ptr, slice, str};
+use std::{ffi::c_void, ptr, slice};
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -32,7 +32,6 @@ pub(super) enum Record {
     BinaryOperator = 21,
     DivisionResult = 22,
     Divisor = 23,
-    Component = 25,
     Local = 26,
     ValueCode = 27,
     Function = 28,
@@ -101,71 +100,28 @@ pub(super) enum Record {
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 enum List {
-    Intervals = 0,
-    Registers = 1,
-    Aliases = 2,
-    Components = 3,
-    Arguments = 4,
-    MemoryAccesses = 5,
-    Scalars = 7,
-    SortKeys = 8,
-    Relations = 9,
-    Facts = 10,
-    Tiles = 11,
-    Strings = 12,
+    Locals = 0,
     #[cfg(feature = "compiler")]
-    TextureBindings = 13,
+    FunctionParameters = 1,
     #[cfg(feature = "compiler")]
-    LengthRequirements = 14,
-    Stages = 15,
-    Types = 16,
-    Functions = 17,
-    Locals = 18,
-    FunctionParameters = 19,
+    Strings = 2,
     #[cfg(feature = "compiler")]
-    Invariants = 20,
+    Invariants = 3,
     #[cfg(feature = "compiler")]
-    ResourcePrograms = 21,
+    ResourcePrograms = 4,
     #[cfg(feature = "compiler")]
-    ApplicationImports = 22,
+    ApplicationImports = 5,
     #[cfg(feature = "compiler")]
-    ModuleImports = 23,
+    ModuleImports = 6,
     #[cfg(feature = "compiler")]
-    ModuleExports = 24,
+    ModuleExports = 7,
     #[cfg(feature = "compiler")]
-    OriginInlineSites = 25,
-    #[cfg(feature = "compiler")]
-    OriginDomainSites = 26,
-    #[cfg(feature = "compiler")]
-    OriginOperations = 27,
-    #[cfg(feature = "compiler")]
-    OriginForIterations = 28,
-    #[cfg(feature = "compiler")]
-    OriginReuseResults = 29,
-    #[cfg(feature = "compiler")]
-    OriginExpressionReuse = 30,
-    #[cfg(feature = "compiler")]
-    OriginLocalReads = 31,
-    #[cfg(feature = "compiler")]
-    OriginIndexedReads = 32,
-    #[cfg(feature = "compiler")]
-    OriginInputs = 33,
-    #[cfg(feature = "compiler")]
-    OriginReductionInputs = 34,
-    #[cfg(feature = "compiler")]
-    OriginEliminated = 35,
-    #[cfg(feature = "compiler")]
-    OriginDivisionResults = 36,
+    OriginCaptures = 8,
     #[cfg(all(feature = "compiler", windows))]
-    SourcePathUtf16 = 37,
+    SourcePathUtf16 = 9,
     #[cfg(all(feature = "compiler", unix))]
-    SourcePathBytes = 38,
-    #[cfg(feature = "compiler")]
-    OriginCaptures = 39,
-    #[cfg(feature = "compiler")]
-    OriginIntervals = 40,
+    SourcePathBytes = 10,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -221,6 +177,10 @@ enum ValueKind {
     Position = 10,
     IntervalOrder = 11,
     InstructionList = 13,
+    RegisterList = 14,
+    RecordList = 15,
+    RawList = 20,
+    LabelList = 21,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -275,7 +235,6 @@ enum Shape {
     DivisionBoth = 59,
     ConstantDivisor = 60,
     RegisterDivisor = 61,
-    Component = 111,
     Local = 112,
     ValueCode = 113,
     Function = 114,
@@ -353,7 +312,6 @@ enum Shape {
     AnchorDomainCallLiteral = 186,
     AnchorDeclarationReference = 187,
     AnchorContractCondition = 188,
-    InstructionTextureStore = 189,
 }
 
 pub(super) trait ReportRecord {
@@ -429,9 +387,6 @@ impl ReportRecord for IntegerDivisionResult {
 impl ReportRecord for IntegerDivisor {
     const KIND: Record = Record::Divisor;
 }
-impl ReportRecord for (u32, Reg) {
-    const KIND: Record = Record::Component;
-}
 impl ReportRecord for Local<'_> {
     const KIND: Record = Record::Local;
 }
@@ -496,64 +451,6 @@ impl ReportRecord for crate::application::Application {
 #[cfg(feature = "compiler")]
 impl ReportRecord for crate::module::Module {
     const KIND: Record = Record::Module;
-}
-
-trait ReportItem {
-    const KIND: List;
-}
-
-impl ReportItem for (u64, u64) {
-    const KIND: List = List::Intervals;
-}
-impl ReportItem for Reg {
-    const KIND: List = List::Registers;
-}
-impl ReportItem for MemoryAlias {
-    const KIND: List = List::Aliases;
-}
-impl ReportItem for (u32, Reg) {
-    const KIND: List = List::Components;
-}
-impl ReportItem for CallArgument {
-    const KIND: List = List::Arguments;
-}
-impl ReportItem for MemoryAccess {
-    const KIND: List = List::MemoryAccesses;
-}
-impl ReportItem for Scalar {
-    const KIND: List = List::Scalars;
-}
-impl ReportItem for (u32, Scalar, SortOrder) {
-    const KIND: List = List::SortKeys;
-}
-impl ReportItem for PrefixRelation {
-    const KIND: List = List::Relations;
-}
-impl ReportItem for ElementFact {
-    const KIND: List = List::Facts;
-}
-impl ReportItem for Tile {
-    const KIND: List = List::Tiles;
-}
-impl ReportItem for String {
-    const KIND: List = List::Strings;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for TextureBinding {
-    const KIND: List = List::TextureBindings;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for (usize, usize) {
-    const KIND: List = List::LengthRequirements;
-}
-impl ReportItem for Stage {
-    const KIND: List = List::Stages;
-}
-impl ReportItem for Ty {
-    const KIND: List = List::Types;
-}
-impl ReportItem for FunctionBody {
-    const KIND: List = List::Functions;
 }
 
 #[cfg(feature = "compiler")]
@@ -621,65 +518,12 @@ impl ReportRecord for EliminatedOperation {
     const KIND: Record = Record::EliminatedOperation;
 }
 #[cfg(feature = "compiler")]
-impl ReportRecord for OriginInterval<'_> {
-    const KIND: Record = Record::OriginInterval;
-}
-#[cfg(feature = "compiler")]
 impl ReportRecord for GeneratedOrigin {
     const KIND: Record = Record::GeneratedOrigin;
 }
 #[cfg(feature = "compiler")]
 impl ReportRecord for GenerationAnchor {
     const KIND: Record = Record::GenerationAnchor;
-}
-
-#[cfg(feature = "compiler")]
-impl ReportItem for InlineSite {
-    const KIND: List = List::OriginInlineSites;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for DomainSite {
-    const KIND: List = List::OriginDomainSites;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for OperationOrigin {
-    const KIND: List = List::OriginOperations;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for StageForIteration {
-    const KIND: List = List::OriginForIterations;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for ReuseResult {
-    const KIND: List = List::OriginReuseResults;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for ExpressionReuse {
-    const KIND: List = List::OriginExpressionReuse;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for LocalReadForward {
-    const KIND: List = List::OriginLocalReads;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for IndexedStoreReadForward {
-    const KIND: List = List::OriginIndexedReads;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for InputReadForward {
-    const KIND: List = List::OriginInputs;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for ReductionInputReadForward {
-    const KIND: List = List::OriginReductionInputs;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for EliminatedOperation {
-    const KIND: List = List::OriginEliminated;
-}
-#[cfg(feature = "compiler")]
-impl ReportItem for IntegerDivisionOp {
-    const KIND: List = List::OriginDivisionResults;
 }
 
 trait OriginalReport {
@@ -727,6 +571,16 @@ impl Value {
             role,
         }
     }
+    fn slice_value<T>(values: &[T], kind: ValueKind, role: u32) -> Self {
+        Self {
+            data: values.as_ptr().cast(),
+            word: values.len() as u64,
+            detail: size_of::<T>() as u64,
+            kind,
+            role,
+        }
+    }
+
     #[cfg(feature = "compiler")]
     fn position(point: &crate::ast::SourcePoint) -> Self {
         Self {
@@ -737,13 +591,7 @@ impl Value {
 
     #[cfg(feature = "compiler")]
     fn origin_intervals(values: &[(Bits, Bits)]) -> Self {
-        Self {
-            data: values.as_ptr().cast(),
-            word: values.len() as u64,
-            detail: 0,
-            kind: ValueKind::List,
-            role: List::OriginIntervals as u32,
-        }
+        Self::slice_value(values, ValueKind::RecordList, Record::OriginInterval as u32)
     }
 
     fn boolean(value: bool) -> Self {
@@ -779,24 +627,30 @@ impl Value {
         Self::borrowed(value, 0, ValueKind::Raw, T::KIND as u32)
     }
 
-    fn list<T: ReportItem>(values: &[T]) -> Self {
-        Self {
-            data: values.as_ptr().cast(),
-            word: values.len() as u64,
-            detail: 0,
-            kind: ValueKind::List,
-            role: T::KIND as u32,
-        }
+    fn records<T: ReportRecord>(values: &[T]) -> Self {
+        Self::slice_value(values, ValueKind::RecordList, T::KIND as u32)
+    }
+
+    fn registers(values: &[usize]) -> Self {
+        Self::slice_value(values, ValueKind::RegisterList, 0)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn raws<T: OriginalReport>(values: &[T]) -> Self {
+        Self::slice_value(values, ValueKind::RawList, T::KIND as u32)
+    }
+
+    fn labels<T>(kind: Label, values: &[T]) -> Self {
+        Self::slice_value(values, ValueKind::LabelList, kind as u32)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn strings(values: &[String]) -> Self {
+        Self::slice_value(values, ValueKind::List, List::Strings as u32)
     }
 
     fn instructions(values: &[Inst]) -> Self {
-        Self {
-            data: values.as_ptr().cast(),
-            word: values.len() as u64,
-            detail: size_of::<Inst>() as u64,
-            kind: ValueKind::InstructionList,
-            role: 0,
-        }
+        Self::slice_value(values, ValueKind::InstructionList, 0)
     }
 
     fn iterator<T>(list: List, value: &T) -> Self {
@@ -807,6 +661,7 @@ impl Value {
         unsafe { &*self.data.cast::<T>() }
     }
 
+    #[cfg(feature = "compiler")]
     unsafe fn slice<T>(&self) -> &[T] {
         unsafe { slice::from_raw_parts(self.data.cast::<T>(), self.word as usize) }
     }
@@ -875,38 +730,12 @@ impl From<&str> for Text {
     }
 }
 
-impl Text {
-    unsafe fn get(&self) -> &str {
-        unsafe { str::from_utf8_unchecked(slice::from_raw_parts(self.data, self.bytes)) }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ListConsumer {
-    out: *const ArtifactSink,
-    name: Text,
-    named: u32,
-}
-
-impl ListConsumer {
-    fn item(self, value: Value, index: usize) -> u32 {
-        if self.named != 0 {
-            unsafe { write_named_item(value, self.name, *self.out, host()) }
-        } else {
-            unsafe {
-                write_report_item(value, index, *self.out, host());
-            }
-            1
-        }
-    }
-}
-
 #[repr(C)]
 struct Host {
     project: unsafe extern "C" fn(Value) -> Row,
     ir: dataflow::Host,
     instruction: unsafe extern "C" fn(*const Inst) -> InstructionDetails,
-    visit: unsafe extern "C" fn(Value, *const ArtifactSink, Text, u32) -> u32,
+    visit: unsafe extern "C" fn(Value, *const ArtifactSink),
     raw: unsafe extern "C" fn(Value, *const ArtifactSink),
 }
 
@@ -915,8 +744,7 @@ unsafe extern "C" {
     fn write_report(value: Value, out: ArtifactSink, host: Host);
     #[link_name = "codec.ir_inspection::write_report_item"]
     fn write_report_item(value: Value, ordinal: usize, out: ArtifactSink, host: Host);
-    #[link_name = "codec.ir_inspection::write_named_item"]
-    fn write_named_item(value: Value, name: Text, out: ArtifactSink, host: Host) -> u32;
+    #[cfg(feature = "compiler")]
     #[link_name = "codec.ir_inspection::write_named_report"]
     fn write_named_report(functions: Value, name: Text, out: ArtifactSink, host: Host) -> u32;
 }
@@ -938,20 +766,14 @@ struct ResourceProgram<'a> {
     program: &'a Program,
 }
 
-fn visit_items<I>(
-    consumer: ListConsumer,
-    items: I,
-    mut project: impl FnMut(I::Item) -> Value,
-) -> u32
+fn visit_items<I>(out: *const ArtifactSink, items: I, mut project: impl FnMut(I::Item) -> Value)
 where
     I: IntoIterator,
 {
+    let sink = unsafe { *out };
     for (index, item) in items.into_iter().enumerate() {
-        if consumer.item(project(item), index) == 0 {
-            return 0;
-        }
+        unsafe { write_report_item(project(item), index, sink, host()); }
     }
-    1
 }
 
 #[cfg(feature = "compiler")]
@@ -978,9 +800,6 @@ struct OriginCapture<'a> {
     parameter: usize,
     site: Option<&'a SourceSite>,
 }
-
-#[cfg(feature = "compiler")]
-struct OriginInterval<'a>(&'a (Bits, Bits));
 
 #[cfg(all(feature = "compiler", windows))]
 fn path_utf16(path: &std::path::PathBuf) -> Value {
@@ -1061,7 +880,7 @@ unsafe extern "C" fn project(value: Value) -> Row {
         }
         #[cfg(feature = "compiler")]
         Record::OriginInterval => {
-            describe_origin_interval(unsafe { value.get::<OriginInterval<'_>>() })
+            describe_origin_interval(unsafe { value.get::<(Bits, Bits)>() })
         }
         #[cfg(feature = "compiler")]
         Record::GeneratedOrigin => {
@@ -1104,7 +923,6 @@ unsafe extern "C" fn project(value: Value) -> Row {
             describe_division_result(unsafe { value.get::<IntegerDivisionResult>() })
         }
         Record::Divisor => describe_divisor(unsafe { value.get::<IntegerDivisor>() }),
-        Record::Component => describe_component(unsafe { value.get::<(u32, Reg)>() }),
         Record::Local => describe_local(unsafe { value.get::<Local<'_>>() }),
         Record::ValueCode => describe_value_code(unsafe { value.get::<ValueCode>() }),
         Record::Function => describe_function(unsafe { value.get::<FunctionBody>() }),
@@ -1147,255 +965,77 @@ unsafe extern "C" fn project(value: Value) -> Row {
     }
 }
 
-unsafe extern "C" fn visit(value: Value, out: *const ArtifactSink, name: Text, named: u32) -> u32 {
-    let consumer = ListConsumer { out, name, named };
+unsafe extern "C" fn visit(value: Value, out: *const ArtifactSink) {
     let list = unsafe { std::mem::transmute::<u32, List>(value.role) };
+    let sink = unsafe { *out };
     match list {
-        #[cfg(feature = "compiler")]
-        List::OriginInlineSites => {
-            visit_items(consumer, unsafe { value.slice::<InlineSite>() }, |item| {
-                Value::node(item)
-            })
-        }
-        #[cfg(feature = "compiler")]
-        List::OriginDomainSites => {
-            visit_items(consumer, unsafe { value.slice::<DomainSite>() }, |item| {
-                Value::node(item)
-            })
-        }
-        #[cfg(feature = "compiler")]
-        List::OriginOperations => visit_items(
-            consumer,
-            unsafe { value.slice::<OperationOrigin>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::OriginForIterations => visit_items(
-            consumer,
-            unsafe { value.slice::<StageForIteration>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::OriginReuseResults => {
-            visit_items(consumer, unsafe { value.slice::<ReuseResult>() }, |item| {
-                label!(Label::ReuseResult, *item)
-            })
-        }
-        #[cfg(feature = "compiler")]
-        List::OriginExpressionReuse => visit_items(
-            consumer,
-            unsafe { value.slice::<ExpressionReuse>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::OriginLocalReads => visit_items(
-            consumer,
-            unsafe { value.slice::<LocalReadForward>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::OriginIndexedReads => visit_items(
-            consumer,
-            unsafe { value.slice::<IndexedStoreReadForward>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::OriginInputs => visit_items(
-            consumer,
-            unsafe { value.slice::<InputReadForward>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::OriginReductionInputs => visit_items(
-            consumer,
-            unsafe { value.slice::<ReductionInputReadForward>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::OriginEliminated => visit_items(
-            consumer,
-            unsafe { value.slice::<EliminatedOperation>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::OriginDivisionResults => visit_items(
-            consumer,
-            unsafe { value.slice::<IntegerDivisionOp>() },
-            |item| label!(Label::IntegerDivisionOp, *item),
-        ),
-
-        #[cfg(feature = "compiler")]
-        List::OriginCaptures => {
-            let owner = unsafe { value.get::<ValueCodeEntry>() };
-            let first = owner.capture_parameter_start();
-            for (index, site) in owner.captures().enumerate() {
-                let item = OriginCapture {
-                    parameter: first + index,
-                    site,
-                };
-                if consumer.item(Value::node(&item), index) == 0 {
-                    return 0;
-                }
-            }
-            1
-        }
-        #[cfg(feature = "compiler")]
-        List::OriginIntervals => {
-            for (index, interval) in unsafe { value.slice::<(Bits, Bits)>() }.iter().enumerate() {
-                if consumer.item(Value::node(&OriginInterval(interval)), index) == 0 {
-                    return 0;
-                }
-            }
-            1
-        }
-        #[cfg(all(feature = "compiler", windows))]
-        List::SourcePathUtf16 => {
-            use std::os::windows::ffi::OsStrExt;
-            let path = unsafe { value.get::<std::path::PathBuf>() };
-            visit_items(consumer, path.as_os_str().encode_wide(), |unit| {
-                number!(unit)
-            })
-        }
-        #[cfg(all(feature = "compiler", unix))]
-        List::SourcePathBytes => {
-            use std::os::unix::ffi::OsStrExt;
-            let path = unsafe { value.get::<std::path::PathBuf>() };
-            visit_items(consumer, path.as_os_str().as_bytes(), |byte| number!(*byte))
-        }
-        List::Intervals => visit_items(consumer, unsafe { value.slice::<(u64, u64)>() }, |item| {
-            Value::node(item)
-        }),
-        List::Registers => visit_items(consumer, unsafe { value.slice::<Reg>() }, |item| {
-            number!(*item)
-        }),
-        List::Aliases => visit_items(consumer, unsafe { value.slice::<MemoryAlias>() }, |item| {
-            Value::node(item)
-        }),
-        List::Components => visit_items(consumer, unsafe { value.slice::<(u32, Reg)>() }, |item| {
-            Value::node(item)
-        }),
-        List::Arguments => {
-            visit_items(consumer, unsafe { value.slice::<CallArgument>() }, |item| {
-                Value::node(item)
-            })
-        }
-        List::MemoryAccesses => {
-            visit_items(consumer, unsafe { value.slice::<MemoryAccess>() }, |item| {
-                Value::node(item)
-            })
-        }
-        List::Scalars => visit_items(consumer, unsafe { value.slice::<Scalar>() }, |item| {
-            label!(Label::Scalar, *item)
-        }),
-        List::SortKeys => visit_items(
-            consumer,
-            unsafe { value.slice::<(u32, Scalar, SortOrder)>() },
-            |item| Value::node(item),
-        ),
-        List::Relations => visit_items(
-            consumer,
-            unsafe { value.slice::<PrefixRelation>() },
-            |item| Value::node(item),
-        ),
-        List::Facts => visit_items(consumer, unsafe { value.slice::<ElementFact>() }, |item| {
-            Value::node(item)
-        }),
-        List::Tiles => visit_items(consumer, unsafe { value.slice::<Tile>() }, |item| {
-            Value::node(item)
-        }),
-        List::Strings => visit_items(consumer, unsafe { value.slice::<String>() }, |item| {
-            Value::text(item)
-        }),
-        #[cfg(feature = "compiler")]
-        List::TextureBindings => visit_items(
-            consumer,
-            unsafe { value.slice::<TextureBinding>() },
-            |item| Value::node(item),
-        ),
-        #[cfg(feature = "compiler")]
-        List::LengthRequirements => visit_items(
-            consumer,
-            unsafe { value.slice::<(usize, usize)>() },
-            |item| Value::node(item),
-        ),
-        List::Stages => visit_items(consumer, unsafe { value.slice::<Stage>() }, |item| {
-            Value::node(item)
-        }),
-        List::Types => visit_items(consumer, unsafe { value.slice::<Ty>() }, |item| {
-            Value::raw(item)
-        }),
-        List::Functions => {
-            visit_items(consumer, unsafe { value.slice::<FunctionBody>() }, |item| {
-                Value::node(item)
-            })
-        }
-
         List::Locals => {
-            for (index, (&end, ty)) in unsafe { value.get::<BTreeMap<usize, Ty>>() }
-                .iter()
-                .enumerate()
-            {
+            for (index, (&end, ty)) in unsafe { value.get::<BTreeMap<usize, Ty>>() }.iter().enumerate() {
                 let local = Local { end, ty };
-                if consumer.item(Value::node(&local), index) == 0 {
-                    return 0;
-                }
+                unsafe { write_report_item(Value::node(&local), index, sink, host()); }
             }
-            1
         }
+        #[cfg(feature = "compiler")]
         List::FunctionParameters => {
             let function = unsafe { value.get::<FunctionBody>() };
-            #[cfg(feature = "compiler")]
-            {
-                for (index, (parameter, inputs)) in function.parameter_inputs().enumerate() {
-                    let value = ParameterInput { parameter, inputs };
-                    if consumer.item(Value::node(&value), index) == 0 {
-                        return 0;
-                    }
-                }
-                1
-            }
-            #[cfg(not(feature = "compiler"))]
-            {
-                visit_items(consumer, &function.parameters, |p| Value::node(p))
+            for (index, (parameter, inputs)) in function.parameter_inputs().enumerate() {
+                let value = ParameterInput { parameter, inputs };
+                unsafe { write_report_item(Value::node(&value), index, sink, host()); }
             }
         }
+        #[cfg(feature = "compiler")]
+        List::Strings => visit_items(out, unsafe { value.slice::<String>() }, |item| Value::text(item)),
         #[cfg(feature = "compiler")]
         List::Invariants => {
             let kernel = unsafe { value.get::<ReductionKernel>() };
             let definitions = kernel.prefix_definitions();
-            let registers = definitions
-                .iter()
-                .enumerate()
+            let registers = definitions.iter().enumerate()
                 .filter_map(|(reg, flag)| (*flag != 0).then_some(reg));
-            visit_items(consumer, registers, |reg| number!(reg))
+            visit_items(out, registers, |reg| number!(reg));
         }
         #[cfg(feature = "compiler")]
         List::ResourcePrograms => {
             let resources = unsafe { value.get::<crate::application::Resources>() };
             for (index, (target, program)) in resources.programs.iter().enumerate() {
                 let entry = ResourceProgram { target, program };
-                if consumer.item(Value::node(&entry), index) == 0 {
-                    return 0;
-                }
+                unsafe { write_report_item(Value::node(&entry), index, sink, host()); }
             }
-            1
         }
         #[cfg(feature = "compiler")]
         List::ApplicationImports => {
             let application = unsafe { value.get::<crate::application::Application>() };
-            visit_items(consumer, application.imports.keys(), |name| {
-                Value::text(name)
-            })
+            visit_items(out, application.imports.keys(), |name| Value::text(name));
         }
         #[cfg(feature = "compiler")]
         List::ModuleImports => {
             let module = unsafe { value.get::<crate::module::Module>() };
-            visit_items(consumer, module.contract.definitions.imports.keys(), |name| Value::text(name))
+            visit_items(out, module.contract.definitions.imports.keys(), |name| Value::text(name));
         }
         #[cfg(feature = "compiler")]
         List::ModuleExports => {
             let module = unsafe { value.get::<crate::module::Module>() };
-            visit_items(consumer, module.contract.definitions.exports.keys(), |name| Value::text(name))
+            visit_items(out, module.contract.definitions.exports.keys(), |name| Value::text(name));
+        }
+        #[cfg(feature = "compiler")]
+        List::OriginCaptures => {
+            let owner = unsafe { value.get::<ValueCodeEntry>() };
+            let first = owner.capture_parameter_start();
+            for (index, site) in owner.captures().enumerate() {
+                let item = OriginCapture { parameter: first + index, site };
+                unsafe { write_report_item(Value::node(&item), index, sink, host()); }
+            }
+        }
+        #[cfg(all(feature = "compiler", windows))]
+        List::SourcePathUtf16 => {
+            use std::os::windows::ffi::OsStrExt;
+            let path = unsafe { value.get::<std::path::PathBuf>() };
+            visit_items(out, path.as_os_str().encode_wide(), |unit| number!(unit));
+        }
+        #[cfg(all(feature = "compiler", unix))]
+        List::SourcePathBytes => {
+            use std::os::unix::ffi::OsStrExt;
+            let path = unsafe { value.get::<std::path::PathBuf>() };
+            visit_items(out, path.as_os_str().as_bytes(), |byte| number!(*byte));
         }
     }
 }
@@ -1468,7 +1108,7 @@ fn describe_fact(value: &ElementFact) -> Row {
                 number!(v.binding),
                 number!(v.offset),
                 label!(Label::Scalar, v.scalar),
-                Value::list(&v.intervals),
+                Value::records(&v.intervals),
                 Value::node(&v.known_bits),
             ],
         ),
@@ -1499,7 +1139,7 @@ fn describe_alias(value: &MemoryAlias) -> Row {
 fn describe_stride(value: &ElementStride) -> Row {
     match value {
         ElementStride::Constant(bytes) => Row::new(Shape::ConstantStride, [number!(*bytes)]),
-        ElementStride::Value(words) => Row::new(Shape::RegisterStride, [Value::list(words)]),
+        ElementStride::Value(words) => Row::new(Shape::RegisterStride, [Value::registers(words)]),
     }
 }
 
@@ -1514,7 +1154,7 @@ fn describe_indexed(value: &IndexedSource) -> Row {
             stride,
         } => Row::new(
             Shape::ViewSource,
-            [Value::list(address), number!(*index), Value::node(stride)],
+            [Value::registers(address), number!(*index), Value::node(stride)],
         ),
         IndexedSource::Pointer {
             address,
@@ -1524,10 +1164,10 @@ fn describe_indexed(value: &IndexedSource) -> Row {
         } => Row::new(
             Shape::PointerSource,
             [
-                Value::list(address),
+                Value::registers(address),
                 number!(*index),
                 number!(*stride),
-                Value::list(aliases),
+                Value::records(aliases),
             ],
         ),
         IndexedSource::Tile { tile, index } => {
@@ -1582,7 +1222,7 @@ fn describe_parameter_input(value: &ParameterInput<'_>) -> Row {
             .parameter
             .origin()
             .map_or(Value::NULL, |origin| Value::node(origin)),
-        Value::list(value.inputs),
+        Value::registers(value.inputs),
     )
 }
 
@@ -1640,7 +1280,7 @@ fn describe_argument(value: &CallArgument) -> Row {
     match value {
         CallArgument::Value { ty, values, .. } => Row::new(
             Shape::ValueArgument,
-            [Value::raw(ty), Value::list(values), origin],
+            [Value::raw(ty), Value::registers(values), origin],
         ),
         CallArgument::Reference {
             ty,
@@ -1749,11 +1389,6 @@ unsafe extern "C" fn instruction(value: *const Inst) -> InstructionDetails {
     }
 }
 
-fn describe_component(value: &(u32, Reg)) -> Row {
-    let v = value;
-    Row::new(Shape::Component, [number!(v.0), number!(v.1)])
-}
-
 fn describe_local(value: &Local<'_>) -> Row {
     let v = value;
     Row::new(Shape::Local, [number!(v.end), Value::raw(v.ty)])
@@ -1766,10 +1401,10 @@ fn describe_value_code(value: &ValueCode) -> Row {
         [
             compiler_value!(v.entry_origin().map_or(Value::NULL, Value::node)),
             compiler_value!(v.generated_origin().map_or(Value::NULL, Value::node)),
-            Value::list(&v.registers),
+            Value::labels(Label::Scalar, &v.registers),
             Value::iterator(List::Locals, &v.locals),
-            Value::list(&v.inputs),
-            Value::list(&v.outputs),
+            Value::registers(&v.inputs),
+            Value::registers(&v.outputs),
             Value::instructions(&v.code),
         ],
     )
@@ -1777,13 +1412,17 @@ fn describe_value_code(value: &ValueCode) -> Row {
 
 fn describe_function(value: &FunctionBody) -> Row {
     let v = value;
+    #[cfg(feature = "compiler")]
+    let parameters = Value::iterator(List::FunctionParameters, v);
+    #[cfg(not(feature = "compiler"))]
+    let parameters = Value::records(&v.parameters);
     Row::new(
         Shape::Function,
         [
             Value::text(&v.name),
             Value::boolean(v.fallible),
             compiler_value!(v.source_origin.as_ref().map_or(Value::NULL, Value::node)),
-            Value::iterator(List::FunctionParameters, v),
+            parameters,
             v.result
                 .as_ref()
                 .map_or(Value::NULL, |item| Value::raw(item)),
@@ -1888,7 +1527,7 @@ fn describe_operation(value: &Operation) -> Row {
         ),
         Operation::StableSort(v) => Row::new(
             Shape::StableSort,
-            [number!(v.source), number!(v.target), Value::list(&v.keys)],
+            [number!(v.source), number!(v.target), Value::records(&v.keys)],
         ),
     }
 }
@@ -1938,15 +1577,15 @@ fn describe_stage(value: &Stage) -> Row {
             Value::boolean(v.boundary_before),
             compiler_value!(v.operation_source().map_or(Value::NULL, Value::node)),
             compiler_value!(v.generated_origin().map_or(Value::NULL, Value::node)),
-            Value::list(&v.registers),
+            Value::labels(Label::Scalar, &v.registers),
             Value::iterator(List::Locals, &v.locals),
             Value::instructions(&v.code),
-            Value::list(&v.reads),
-            Value::list(&v.writes),
-            Value::list(&v.cross_access),
-            Value::list(&v.prefix_guarantees),
-            Value::list(&v.element_guarantees),
-            Value::list(&v.tiles),
+            Value::registers(&v.reads),
+            Value::registers(&v.writes),
+            Value::registers(&v.cross_access),
+            Value::records(&v.prefix_guarantees),
+            Value::records(&v.element_guarantees),
+            Value::records(&v.tiles),
         ],
     )
 }
@@ -1962,12 +1601,12 @@ fn describe_reduction_kernel(value: &ReductionKernel) -> Row {
             number!(v.initialize_end),
             number!(v.project_end),
             Value::iterator(List::Invariants, v),
-            Value::list(&v.source),
-            Value::list(&v.projected),
-            Value::list(&v.initial),
-            Value::list(&v.left),
-            Value::list(&v.right),
-            Value::list(&v.result),
+            Value::registers(&v.source),
+            Value::registers(&v.projected),
+            Value::registers(&v.initial),
+            Value::registers(&v.left),
+            Value::registers(&v.right),
+            Value::registers(&v.result),
         ],
     )
 }
@@ -2005,14 +1644,14 @@ fn describe_program(value: &Program) -> Row {
             number!(v.source_stages),
             v.source_origin.as_ref().map_or(Value::NULL, Value::node),
             v.generated_origin().map_or(Value::NULL, Value::node),
-            Value::list(&v.accelerations),
-            Value::list(&v.textures),
-            Value::list(&v.prefix_requirements),
-            Value::list(&v.prefix_guarantees),
-            Value::list(&v.element_requirements),
-            Value::list(&v.element_guarantees),
-            Value::list(&v.length_requirements),
-            Value::list(&v.stages),
+            Value::strings(&v.accelerations),
+            Value::records(&v.textures),
+            Value::records(&v.prefix_requirements),
+            Value::records(&v.prefix_guarantees),
+            Value::records(&v.element_requirements),
+            Value::records(&v.element_guarantees),
+            Value::records(&v.length_requirements),
+            Value::records(&v.stages),
         ],
     )
 }
@@ -2023,7 +1662,7 @@ fn describe_resources(value: &crate::application::Resources) -> Row {
     Row::new(
         Shape::Resources,
         [
-            Value::list(&v.types),
+            Value::raws(&v.types),
             Value::iterator(List::ResourcePrograms, v),
         ],
     )
@@ -2046,7 +1685,7 @@ fn describe_application(value: &crate::application::Application) -> Row {
         [
             Value::text(&v.name),
             Value::node(&v.body),
-            Value::list(&v.functions),
+            Value::records(&v.functions),
             Value::iterator(List::ApplicationImports, v),
             v.resources
                 .as_ref()
@@ -2062,7 +1701,7 @@ fn describe_module(value: &crate::module::Module) -> Row {
         Shape::Module,
         [
             Value::text(v.name()),
-            Value::list(&v.code.functions),
+            Value::records(&v.code.functions),
             Value::iterator(List::ModuleImports, v),
             Value::iterator(List::ModuleExports, v),
             v.code.resources
@@ -2077,7 +1716,7 @@ fn describe_source_origin(value: &SourceOrigin) -> Row {
     let v = value;
     let source = v.source();
     let span = v.span();
-    let coordinates = Some(crate::ast::source_span(&source.text, span));
+    let coordinates = crate::ast::source_span(&source.text, span);
     Row::new(
         Shape::SourceOrigin,
         [
@@ -2092,12 +1731,8 @@ fn describe_source_origin(value: &SourceOrigin) -> Row {
             number!(span.end),
             label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
             number!(1),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.first)),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.last)),
+            Value::position(&coordinates.first),
+            Value::position(&coordinates.last),
             path_utf16(&source.path),
             path_bytes(&source.path),
         ],
@@ -2109,7 +1744,7 @@ fn describe_source_declaration(value: &SourceDeclaration) -> Row {
     let v = value;
     let source = v.source();
     let span = v.span();
-    let coordinates = Some(crate::ast::source_span(&source.text, span));
+    let coordinates = crate::ast::source_span(&source.text, span);
     Row::new(
         Shape::SourceDeclaration,
         [
@@ -2125,12 +1760,8 @@ fn describe_source_declaration(value: &SourceDeclaration) -> Row {
             number!(span.end),
             label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
             number!(1),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.first)),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.last)),
+            Value::position(&coordinates.first),
+            Value::position(&coordinates.last),
             path_utf16(&source.path),
             path_bytes(&source.path),
         ],
@@ -2199,7 +1830,7 @@ fn describe_domain_site(value: &DomainSite) -> Row {
 fn describe_source_site(value: &SourceSite) -> Row {
     let v = value;
     let span = v.span();
-    let coordinates = Some(crate::ast::source_span(&v.origin().source().text, span));
+    let coordinates = crate::ast::source_span(&v.origin().source().text, span);
     Row::new(
         Shape::SourceSite,
         [
@@ -2207,21 +1838,17 @@ fn describe_source_site(value: &SourceSite) -> Row {
             Value::node(v.origin()),
             v.instance().map_or(Value::NULL, Value::text),
             label!(Label::OriginProtocol, OriginProtocol::OutermostFirst),
-            Value::list(v.inlined_at()),
+            Value::records(v.inlined_at()),
             label!(Label::OriginProtocol, OriginProtocol::OutermostFirst),
-            Value::list(v.domain_path()),
+            Value::records(v.domain_path()),
             label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
             label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
             number!(span.start),
             number!(span.end),
             label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
             number!(1),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.first)),
-            coordinates
-                .as_ref()
-                .map_or(Value::NULL, |p| Value::position(&p.last)),
+            Value::position(&coordinates.first),
+            Value::position(&coordinates.last),
         ],
     )
 }
@@ -2287,8 +1914,8 @@ fn describe_stage_for_iteration(value: &StageForIteration) -> Row {
         [
             number!(v.index()),
             Value::boolean(v.returned()),
-            Value::list(v.stages()),
-            Value::list(v.calls()),
+            Value::records(v.stages()),
+            Value::records(v.calls()),
             v.expansion().map_or(Value::NULL, Value::node),
         ],
     )
@@ -2301,7 +1928,7 @@ fn describe_expression_reuse(value: &ExpressionReuse) -> Row {
         Shape::ExpressionReuse,
         [
             label!(Label::ReuseResult, v.result()),
-            Value::list(v.input_results()),
+            Value::labels(Label::ReuseResult, v.input_results()),
             Value::node(v.origin()),
         ],
     )
@@ -2341,7 +1968,7 @@ fn describe_input_read_forward(value: &InputReadForward) -> Row {
     let v = value;
     Row::new(
         Shape::InputReadForward,
-        [number!(v.input_index()), Value::list(v.reads())],
+        [number!(v.input_index()), Value::records(v.reads())],
     )
 }
 
@@ -2353,7 +1980,7 @@ fn describe_reduction_input_read_forward(value: &ReductionInputReadForward) -> R
         [
             label!(Label::ReductionInputRole, v.role()),
             number!(v.component_index()),
-            Value::list(v.reads()),
+            Value::records(v.reads()),
         ],
     )
 }
@@ -2368,10 +1995,10 @@ fn describe_eliminated_operation(value: &EliminatedOperation) -> Row {
         } => Row::new(
             Shape::EliminatedValue,
             [
-                Value::list(result_types),
+                Value::labels(Label::Scalar, result_types),
                 integer_division_results
                     .as_deref()
-                    .map_or(Value::NULL, Value::list),
+                    .map_or(Value::NULL, |ops| Value::labels(Label::IntegerDivisionOp, ops)),
                 Value::node(origin),
             ],
         ),
@@ -2404,12 +2031,8 @@ fn describe_eliminated_operation(value: &EliminatedOperation) -> Row {
 }
 
 #[cfg(feature = "compiler")]
-fn describe_origin_interval(value: &OriginInterval<'_>) -> Row {
-    let v = value;
-    Row::new(
-        Shape::OriginInterval,
-        [Value::hex(v.0.0), Value::hex(v.0.1)],
-    )
+fn describe_origin_interval(value: &(Bits, Bits)) -> Row {
+    Row::new(Shape::OriginInterval, [Value::hex(value.0), Value::hex(value.1)])
 }
 
 #[cfg(feature = "compiler")]
@@ -2447,26 +2070,26 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
         ),
         GenerationAnchor::ExpressionReuse { retained, reused } => Row::new(
             Shape::AnchorExpressionReuse,
-            [Value::node(retained), Value::list(reused)],
+            [Value::node(retained), Value::records(reused)],
         ),
         GenerationAnchor::LocalReadForward { retained, reads } => Row::new(
             Shape::AnchorLocalReadForward,
-            [number!(0), Value::node(retained), Value::list(reads)],
+            [number!(0), Value::node(retained), Value::records(reads)],
         ),
         GenerationAnchor::IndexedStoreReadForward { retained, reads } => Row::new(
             Shape::AnchorIndexedStoreReadForward,
-            [number!(0), Value::node(retained), Value::list(reads)],
+            [number!(0), Value::node(retained), Value::records(reads)],
         ),
         GenerationAnchor::IndexedReadReuse { retained, reused } => Row::new(
             Shape::AnchorIndexedReadReuse,
-            [Value::node(retained), Value::list(reused)],
+            [Value::node(retained), Value::records(reused)],
         ),
         GenerationAnchor::LocalInputForward { retained, inputs } => Row::new(
             Shape::AnchorLocalInputForward,
             [
                 number!(0),
                 retained.as_deref().map_or(Value::NULL, Value::node),
-                Value::list(inputs),
+                Value::records(inputs),
             ],
         ),
         GenerationAnchor::ReductionInputForward { retained, inputs } => Row::new(
@@ -2474,7 +2097,7 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             [
                 number!(0),
                 retained.as_deref().map_or(Value::NULL, Value::node),
-                Value::list(inputs),
+                Value::records(inputs),
             ],
         ),
         GenerationAnchor::EliminatedOperations {
@@ -2484,18 +2107,18 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             Shape::AnchorEliminatedOperations,
             [
                 retained.as_deref().map_or(Value::NULL, Value::node),
-                Value::list(operations),
+                Value::records(operations),
             ],
         ),
         GenerationAnchor::EmptyMapRemoval { retained, stages } => Row::new(
             Shape::AnchorEmptyMapRemoval,
             [
                 retained.as_deref().map_or(Value::NULL, Value::node),
-                Value::list(stages),
+                Value::records(stages),
             ],
         ),
         GenerationAnchor::StageFusion { stages } => {
-            Row::new(Shape::AnchorStageFusion, [Value::list(stages)])
+            Row::new(Shape::AnchorStageFusion, [Value::records(stages)])
         }
         GenerationAnchor::IntegerDivisionResultPrune {
             retained,
@@ -2505,8 +2128,8 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             Shape::AnchorIntegerDivisionResultPrune,
             [
                 Value::node(retained),
-                Value::list(input_results),
-                Value::list(output_results),
+                Value::labels(Label::IntegerDivisionOp, input_results),
+                Value::labels(Label::IntegerDivisionOp, output_results),
             ],
         ),
         GenerationAnchor::ReductionUniformExtract {
@@ -2718,7 +2341,7 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             [
                 definition.as_deref().map_or(Value::NULL, Value::node),
                 Value::text(constant),
-                Value::list(operations),
+                Value::records(operations),
             ],
         ),
         GenerationAnchor::StageConstantEvaluation {
@@ -2728,7 +2351,7 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             Shape::AnchorStageConstantEvaluation,
             [
                 expression.as_deref().map_or(Value::NULL, Value::node),
-                Value::list(operations),
+                Value::records(operations),
             ],
         ),
         GenerationAnchor::StageIfSelection {
@@ -2746,8 +2369,8 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 Value::boolean(*value),
                 evaluation.as_deref().map_or(Value::NULL, Value::node),
                 Value::boolean(*returned),
-                Value::list(stages),
-                Value::list(calls),
+                Value::records(stages),
+                Value::records(calls),
                 retained.as_deref().map_or(Value::NULL, Value::node),
             ],
         ),
@@ -2765,7 +2388,7 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 Value::text(counter),
                 Value::node(first),
                 Value::node(last),
-                Value::list(iterations),
+                Value::records(iterations),
                 retained.as_deref().map_or(Value::NULL, Value::node),
             ],
         ),
@@ -2805,7 +2428,7 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             span,
             retained,
         } => {
-            let coordinates = Some(crate::ast::source_span(&declaration.source().text, *span));
+            let coordinates = crate::ast::source_span(&declaration.source().text, *span);
             Row::new(
                 Shape::AnchorContractCondition,
                 [
@@ -2817,12 +2440,8 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                     number!(span.end),
                     label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
                     number!(1),
-                    coordinates
-                        .as_ref()
-                        .map_or(Value::NULL, |p| Value::position(&p.first)),
-                    coordinates
-                        .as_ref()
-                        .map_or(Value::NULL, |p| Value::position(&p.last)),
+                    Value::position(&coordinates.first),
+                    Value::position(&coordinates.last),
                 ],
             )
         }
@@ -2949,7 +2568,6 @@ mod program_summary {
     #[repr(C)]
     struct Source {
         context: *const c_void,
-        header: unsafe extern "C" fn(*const c_void) -> Header,
         buffer: unsafe extern "C" fn(*const c_void, usize) -> Buffer,
         field: unsafe extern "C" fn(*const c_void, usize, usize) -> Field,
         uniform: unsafe extern "C" fn(*const c_void, usize) -> Field,
@@ -2963,30 +2581,10 @@ mod program_summary {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.program_description::describe_program"]
-        fn describe_program(source: Source, sink: ArtifactSink, host: Host);
+        fn describe_program(facts: Header, source: Source, sink: ArtifactSink, host: Host);
     }
 
     pub(in crate::ir) fn describe(program: &Program) -> String {
-        let source = Source {
-            context: ptr::from_ref(program).cast(),
-            header,
-            buffer,
-            field,
-            uniform,
-            acceleration,
-            texture,
-            relation,
-            stage,
-            tile_budget,
-            tile,
-        };
-        let mut output = ArtifactBuffer::default();
-        unsafe { describe_program(source, output.sink(), host()); }
-        output.into_text()
-    }
-
-    unsafe extern "C" fn header(program: *const c_void) -> Header {
-        let program = unsafe { &*program.cast::<Program>() };
         let capabilities = program.subgroup_capabilities();
         let subgroup = u32::from(capabilities.basic)
             | (u32::from(capabilities.vote) << 1)
@@ -2995,7 +2593,7 @@ mod program_summary {
             | (u32::from(capabilities.shuffle) << 4)
             | (u32::from(capabilities.shuffle_relative) << 5)
             | (u32::from(capabilities.extended_types) << 6);
-        Header {
+        let facts = Header {
             name: program.name.as_str().into(),
             source_stages: program.source_stages,
             stages: program.stages.len(),
@@ -3008,7 +2606,22 @@ mod program_summary {
             target: program.target,
             uniform_bytes: program.uniform_bytes,
             subgroup,
-        }
+        };
+        let source = Source {
+            context: ptr::from_ref(program).cast(),
+            buffer,
+            field,
+            uniform,
+            acceleration,
+            texture,
+            relation,
+            stage,
+            tile_budget,
+            tile,
+        };
+        let mut output = ArtifactBuffer::default();
+        unsafe { describe_program(facts, source, output.sink(), host()); }
+        output.into_text()
     }
 
     unsafe extern "C" fn buffer(program: *const c_void, index: usize) -> Buffer {
@@ -3128,7 +2741,7 @@ pub(super) fn write_record(value: &impl ReportRecord, sink: ArtifactSink) {
 #[cfg(feature = "compiler")]
 fn named_report(functions: &[FunctionBody], name: &str) -> Option<String> {
     let mut text = ArtifactBuffer::default();
-    let found = unsafe { write_named_report(Value::list(functions), name.into(), text.sink(), host()) };
+    let found = unsafe { write_named_report(Value::records(functions), name.into(), text.sink(), host()) };
     (found != 0).then(|| text.into_text())
 }
 

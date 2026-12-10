@@ -381,6 +381,12 @@ void write_borrowed_list(IrValue value,IrSink sink,IrHost host) on cpu
             let item=at(value.data,index*value.detail);
             if(value.kind==ValueKind::InstructionList){write_instruction(item,sink,host);}
             else if(value.kind==ValueKind::RegisterList){write_u64(sink,unsafe_position<u64>(item));}
+            else if(value.kind==ValueKind::RawList){host.raw(IrValue(item,0u64,0u64,ValueKind::Raw,value.role),address_of(sink));}
+            else if(value.kind==ValueKind::LabelList){
+                let start=word_at(address_of(ENUM_LABELS[0]),u64(value.role));
+                let tag=value.detail==1u64 ? u32(unsafe_position<u8>(item)) : unsafe_position<u32>(item);
+                write_label(sink,start+tag);
+            }
             else{write_fields(host.project(IrValue(item,0u64,0u64,ValueKind::Record,value.role)),sink,host);}
         }
         index+=1u64;
@@ -405,7 +411,7 @@ void write_value(IrValue value,IrSink sink,IrHost host) on cpu requires nonzero(
     }
     if(value.kind==ValueKind::List){
         literal(sink,"[");
-        host.visit(value,address_of(sink),IrText(address(),0u64),0);
+        host.visit(value,address_of(sink));
         literal(sink,"]");
         return;
     }
@@ -426,7 +432,8 @@ void write_value(IrValue value,IrSink sink,IrHost host) on cpu requires nonzero(
     if(value.kind==ValueKind::Raw){host.raw(value,address_of(sink));return;}
     if(value.kind==ValueKind::Instruction){write_instruction(value.data,sink,host);return;}
     if(value.kind==ValueKind::InstructionList||value.kind==ValueKind::RegisterList||
-        value.kind==ValueKind::RecordList||value.kind==ValueKind::ComponentList){
+        value.kind==ValueKind::RecordList||value.kind==ValueKind::ComponentList||
+        value.kind==ValueKind::RawList||value.kind==ValueKind::LabelList){
         write_borrowed_list(value,sink,host);return;
     }
     if(value.kind==ValueKind::AtomicOperation){
@@ -454,16 +461,6 @@ bool equal(IrText first,IrText second) on cpu {
     return true;
 }
 
-extern "C" u32 write_named_item(IrValue value,IrText name,IrSink sink,IrHost host) on cpu
-    requires nonzero(sink.append)
-    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
-    let fields=host.project(value);
-    let actual=fields.values[0];
-    if(!equal(IrText(actual.data,actual.word),name)){return 1;}
-    write_fields(fields,sink,host);
-    return 0;
-}
-
 extern "C" void write_report(IrValue value,IrSink sink,IrHost host) on cpu
     requires nonzero(sink.append)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
@@ -473,5 +470,16 @@ extern "C" void write_report(IrValue value,IrSink sink,IrHost host) on cpu
 extern "C" u32 write_named_report(IrValue functions,IrText name,IrSink sink,IrHost host) on cpu
     requires nonzero(sink.append)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
-    return host.visit(functions,address_of(sink),name,1)==0 ? 1 : 0;
+    u64 index=0u64;
+    while(index<functions.word){
+        let item=at(functions.data,index*functions.detail);
+        let fields=host.project(IrValue(item,0u64,0u64,ValueKind::Record,functions.role));
+        let actual=fields.values[0];
+        if(equal(IrText(actual.data,actual.word),name)){
+            write_fields(fields,sink,host);
+            return 1;
+        }
+        index+=1u64;
+    }
+    return 0;
 }

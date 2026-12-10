@@ -1,11 +1,6 @@
 module bootstrap.spirv_words;
+import blink.windows.native_rows;
 import bootstrap.ir_tiles;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address output,address input,usize bytes) on cpu from "KERNEL32.dll";
 
 const u32 CAPABILITIES = 21;
 
@@ -165,7 +160,7 @@ u64 encode(Envelope input, address interfaces, u64 count, address words) on cpu 
     at = entry_point(words, main, input.entry, interfaces, count);
     if (input.prepare != 0) {
         let entry_words = at - main;
-        RtlMoveMemory(spirv_word_at(words, at), spirv_word_at(words, main), entry_words * 4u64);
+        copy_bytes(spirv_word_at(words, at), spirv_word_at(words, main), entry_words * 4u64);
         // "prepare" and its NUL occupy the same two words as "main".
         put(words, at + 3u64, 0x70657270);
         put(words, at + 4u64, 0x00657261);
@@ -450,8 +445,7 @@ extern "C" bool shader_resources(ShaderResourceInput input, ShaderResourceHost h
     u32 byte_type = scalar_id(types, BuiltinScalar::U8);
     u32 short_type = scalar_id(types, BuiltinScalar::U16);
     usize slots = input.slots + input.accelerations + input.textures;
-    address table = slots == 0u64 ? address() :
-        HeapAlloc(GetProcessHeap(), EMIT_HEAP_EXCEPTIONS, slots * 4u64);
+    address table = slots == 0u64 ? address() : alloc_bytes(slots * 4u64);
     ShaderResourceTable resources = ShaderResourceTable(table, input.slots, input.accelerations, input.textures);
     streams.resources = resources;
     address texture_ids = resource_textures(resources);
@@ -588,16 +582,13 @@ extern "C" void function_storage(FunctionStorageInput input, FunctionStorageHost
     u32 word_type = scalar_id(types, BuiltinScalar::U32);
     u32 byte_type = scalar_id(types, BuiltinScalar::U8);
     u32 short_type = scalar_id(types, BuiltinScalar::U16);
-    handle heap = GetProcessHeap();
-    address locals = input.slots == 0u64 ? address() :
-        HeapAlloc(heap, EMIT_HEAP_EXCEPTIONS | HEAP_ZERO_MEMORY, input.slots * 4u64);
+    address locals = input.slots == 0u64 ? address() : alloc_zeroed(input.slots * 4u64);
     FunctionArrayMarks marks = FunctionArrayMarks(locals, 0u64);
     // Each complete declaration marks its final local slot. Duplicate uses share that slot.
     for (part in 0..4) {
         private_spans(input.code.parts[part], host.ir, address_of(marks), c_function(mark_function_array));
     }
-    address arrays = marks.count == 0u64 ? address() :
-        HeapAlloc(heap, EMIT_HEAP_EXCEPTIONS, marks.count * size_of<PrivateArray>());
+    address arrays = marks.count == 0u64 ? address() : alloc_bytes(marks.count * size_of<PrivateArray>());
     address body = shader_stream_tail(streams.body, 4u64 * (input.rays + input.slots));
     address output = shader_stream_tail(streams.definitions, 12u64 * marks.count);
     ResourceCursor out = ResourceCursor(output, address(), 0u64, 0u64, streams.next_id);
@@ -773,21 +764,18 @@ ControlWords close_selection(u32 merge, u32 yes_reaches, u32 no_reaches, address
     return ControlWords(at, merge, reaches);
 }
 
-const u32 HEAP_ZERO_MEMORY = 8;
-
 void reserve_emit_storage(inout EmitStorage storage, usize needed, usize stride) on cpu {
     if (needed > storage.capacity) {
         usize capacity = max(needed, max(8u64, storage.capacity * 2u64));
-        handle heap = GetProcessHeap();
         storage.data = storage.capacity == 0u64
-            ? HeapAlloc(heap, EMIT_HEAP_EXCEPTIONS, capacity * stride)
-            : HeapReAlloc(heap, EMIT_HEAP_EXCEPTIONS, storage.data, capacity * stride);
+            ? alloc_bytes(capacity * stride)
+            : realloc_bytes(storage.data, capacity * stride);
         storage.capacity = capacity;
     }
 }
 
 void release_emit_storage(EmitStorage storage) on cpu {
-    if (storage.capacity != 0u64) { HeapFree(GetProcessHeap(), 0, storage.data); }
+    if (storage.capacity != 0u64) { free_bytes(storage.data); }
 }
 
 address shader_stream_tail(inout ShaderWordStream stream,usize count) on cpu {
@@ -887,7 +875,7 @@ extern "C" u64 shader_module_capacity(Envelope input,read ShaderStreams streams)
 
 u64 append_module_stream(address output,u64 offset,read ShaderWordStream stream) on cpu {
     if (stream.used != 0u64) {
-        RtlMoveMemory(spirv_word_at(output, offset), stream.data, stream.used * 4u64);
+        copy_bytes(spirv_word_at(output, offset), stream.data, stream.used * 4u64);
     }
     return offset + stream.used;
 }
@@ -934,7 +922,7 @@ address constant_slot(address rows,usize slots,BuiltinScalar scalar,u64 bits) on
 void grow_shader_constants(inout ShaderConstantPool pool) on cpu {
     usize slots = max(8u64, pool.slots * 2u64);
     // Free slots have ID zero, which SPIR-V never allocates.
-    address rows = HeapAlloc(GetProcessHeap(), EMIT_HEAP_EXCEPTIONS | 8, slots * size_of<ConstantSlot>());
+    address rows = alloc_zeroed(slots * size_of<ConstantSlot>());
     usize index = 0u64;
     while (index < pool.slots) {
         ConstantSlot value = unsafe_position<ConstantSlot>(constant_slot_at(pool.rows, index));
@@ -944,7 +932,7 @@ void grow_shader_constants(inout ShaderConstantPool pool) on cpu {
         }
         index += 1u64;
     }
-    if (pool.slots != 0u64) { HeapFree(GetProcessHeap(), 0, pool.rows); }
+    if (pool.slots != 0u64) { free_bytes(pool.rows); }
     pool.rows = rows;
     pool.slots = slots;
 }
@@ -1084,5 +1072,5 @@ PrivateAddressWords private_address(PrivateAddress input, address parts, address
 }
 
 void release_emit_memory(address data) on cpu {
-    if (address_bits(data) != 0u64) { HeapFree(GetProcessHeap(), 0, data); }
+    free_bytes(data);
 }

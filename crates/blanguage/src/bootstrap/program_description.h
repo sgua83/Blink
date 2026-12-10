@@ -89,7 +89,6 @@ struct ReportTile {
 
 struct ReportProgram {
     address context;
-    cfn<ProgramRow,address> header;
     cfn<ReportBuffer,address,u64> buffer;
     cfn<ReportField,address,u64,u64> field;
     cfn<ReportField,address,u64> uniform;
@@ -101,9 +100,9 @@ struct ReportProgram {
     cfn<ReportTile,address,u64,u64> tile;
 };
 
-extern "C" void describe_program(ReportProgram source,ReportSink sink,IrHost host) on cpu
+extern "C" void describe_program(ProgramRow facts,ReportProgram source,ReportSink sink,IrHost host) on cpu
     requires nonzero(sink.append)
-    requires nonzero(source.header) requires nonzero(source.buffer) requires nonzero(source.field)
+    requires nonzero(source.buffer) requires nonzero(source.field)
     requires nonzero(source.uniform) requires nonzero(source.acceleration) requires nonzero(source.texture)
     requires nonzero(source.relation) requires nonzero(source.stage)
     requires nonzero(source.tile_budget) requires nonzero(source.tile)

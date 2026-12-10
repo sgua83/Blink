@@ -1,12 +1,7 @@
 module bootstrap.x64_packet;
+import blink.windows.native_rows;
 import bootstrap.ir_dataflow;
 import bootstrap.x64_scalar;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address bytes) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address target, address source, usize bytes) on cpu from "KERNEL32.dll";
 
 u64 packet_instruction(u64 at, u8 prefix, u8 opcode, u8 dst, u8 src) on cpu {
     return register_instruction(at, u16(0x0f) | (u16(opcode) << 8), prefix, false, dst, src);
@@ -788,10 +783,6 @@ u64 packet_view(MoveLocation dst, PacketView input, bool boolean, address output
     return packet_store_at(cursor, dst, u8(0)) - start;
 }
 
-const u32 HEAP_GENERATE_EXCEPTIONS = 4;
-
-const u32 HEAP_ZERO_MEMORY = 8;
-
 PacketPlanState packet_plan_empty() on cpu {
     return PacketPlanState(unsafe_address(0u64), 0u64);
 }
@@ -808,13 +799,14 @@ void packet_plan_set_byte(address bytes,u64 index,u8 value) on cpu {
     unsafe_position<u8>(unsafe_address(address_bits(bytes)+index))=value;
 }
 
-PacketPlanState packet_plan_state(u64 count, u32 flags) on cpu {
+PacketPlanState packet_plan_state(u64 count, bool zeroed) on cpu {
     // A reachable state may have no slots. Its storage still marks a live path.
-    return PacketPlanState(HeapAlloc(GetProcessHeap(), HEAP_GENERATE_EXCEPTIONS | flags, max(count, 1u64)), count);
+    u64 bytes = max(count, 1u64);
+    return PacketPlanState(zeroed ? alloc_zeroed(bytes) : alloc_bytes(bytes), count);
 }
 
 void packet_plan_release(PacketPlanState state) on cpu {
-    if (address_bits(state.bytes) != 0u64) { HeapFree(GetProcessHeap(), 0, state.bytes); }
+    free_bytes(state.bytes);
 }
 
 void packet_plan_release_flow(PacketPlanFlow flow) on cpu {
@@ -825,8 +817,8 @@ void packet_plan_release_flow(PacketPlanFlow flow) on cpu {
 }
 
 PacketPlanState packet_plan_clone(PacketPlanState state) on cpu {
-    PacketPlanState result = packet_plan_state(state.count, 0);
-    RtlMoveMemory(result.bytes, state.bytes, state.count);
+    PacketPlanState result = packet_plan_state(state.count, false);
+    copy_bytes(result.bytes, state.bytes, state.count);
     return result;
 }
 
@@ -1013,13 +1005,12 @@ struct PacketPlanRecords { address data; usize count; usize capacity; };
 
 usize packet_plan_slot(inout PacketPlanRecords records) on cpu {
     if (records.count == records.capacity) {
-        handle heap = GetProcessHeap();
         if (records.capacity == 0u64) {
             records.capacity = 8u64;
-            records.data = HeapAlloc(heap, HEAP_GENERATE_EXCEPTIONS, records.capacity * size_of<PacketBodyStep>());
+            records.data = alloc_bytes(records.capacity * size_of<PacketBodyStep>());
         } else {
             records.capacity *= 2u64;
-            records.data = HeapReAlloc(heap, HEAP_GENERATE_EXCEPTIONS, records.data, records.capacity * size_of<PacketBodyStep>());
+            records.data = realloc_bytes(records.data, records.capacity * size_of<PacketBodyStep>());
         }
     }
     usize index = records.count;
@@ -1100,13 +1091,13 @@ bool packet_plan_build(Span code, PacketPlanHeader header, address uniform, addr
 }
 
 extern "C" void packet_plan_drop(Span plan) on cpu {
-    if (address_bits(plan.data) != 0u64) { HeapFree(GetProcessHeap(), 0, plan.data); }
+    free_bytes(plan.data);
 }
 
 bool packet_plan(Span code, PacketPlanHeader header, address output, PacketPlanHost host) on cpu
     requires nonzero(host.ir.inspect) {
-    PacketPlanState definitions = packet_plan_state(header.registers, HEAP_ZERO_MEMORY);
-    PacketPlanState state = packet_plan_state(header.slots, HEAP_ZERO_MEMORY);
+    PacketPlanState definitions = packet_plan_state(header.registers, true);
+    PacketPlanState state = packet_plan_state(header.slots, true);
     PacketPlanFlow flow = packet_plan_uniform_block(code, header, state, definitions.bytes, true, host);
     packet_plan_release_flow(flow);
     u64 index = 0u64;
@@ -1114,7 +1105,7 @@ bool packet_plan(Span code, PacketPlanHeader header, address output, PacketPlanH
         packet_plan_set_byte(definitions.bytes, index, packet_plan_byte(definitions.bytes, index) == u8(2) ? u8(1) : u8(0));
         index += 1u64;
     }
-    PacketPlanState uses = packet_plan_state(header.registers, HEAP_ZERO_MEMORY);
+    PacketPlanState uses = packet_plan_state(header.registers, true);
     packet_plan_uses(code, uses.bytes, host.ir);
     PacketPlanRecords records = PacketPlanRecords(unsafe_address(0u64), 0u64, 0u64);
     bool valid = packet_plan_build(code, header, definitions.bytes, uses.bytes, records, host);
