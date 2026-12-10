@@ -395,3 +395,31 @@ extern "C" void write_operation_material(address node,OperationNode kind,Operati
         column+=1;
     }
 }
+
+extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.variant) {
+    address current=anchor;
+    let empty=OperationValue(address(),0u64,0u64,0);
+    while (current!=address()) {
+        let tag=host.variant(current,OperationNode::Anchor);
+        let first=operation_layout(OperationNode::Anchor,tag).fields[0];
+        if (first.member==OperationMember::Context) {
+            current=host.field(current,OperationNode::Anchor,0).data;
+            continue;
+        }
+        if (first.kind==OperationNode::Site) {
+            return AnchorLocation(host.field(current,OperationNode::Anchor,0).data,address(),empty);
+        }
+        if (first.member==OperationMember::Sample) {
+            let sample=host.field(current,OperationNode::Anchor,0).data;
+            return AnchorLocation(host.field(sample,OperationNode::Origin,0).data,address(),empty);
+        }
+        if (first.member==OperationMember::Definition) {
+            let origin=host.field(current,OperationNode::Anchor,0).data;
+            return AnchorLocation(address(),origin,host.field(current,OperationNode::Anchor,1));
+        }
+        break;
+    }
+    return AnchorLocation(address(),address(),empty);
+}
+

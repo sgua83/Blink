@@ -475,3 +475,30 @@ extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu {
     }
     return empty_rewrite_view(0);
 }
+
+extern "C" void trim_origin_inputs(address origin,usize prefix,OriginInputHost host) on cpu
+ requires nonzero(host.inspect) requires nonzero(host.index) requires nonzero(host.move_row)
+ requires nonzero(host.truncate) requires nonzero(host.replace) {
+ address slot=origin;
+ while(slot!=address()){
+  let current=host.inspect(slot);
+  if(current.rows!=address()){
+   usize kept=0u64;
+   usize read=0u64;
+   while(read<current.count){
+    let ordinal=host.index(current.rows,read);
+    let value=unsafe_position<usize>(ordinal);
+    if(value>=prefix){
+     unsafe_position<usize>(ordinal)=value-prefix;
+     if(kept!=read){host.move_row(current.rows,read,kept);}
+     kept+=1u64;
+    }
+    read+=1u64;
+   }
+   host.truncate(current.rows,kept);
+   if(kept==0u64){host.replace(slot,current.retained);continue;}
+  }
+  slot=current.retained;
+ }
+}
+

@@ -51,3 +51,8 @@ enum OperationMember:u32 {
 struct OperationColumn { OperationNode kind; Cardinality count; OperationMember member; };
 struct OperationLayout { array<OperationColumn,18> fields; u32 count; };
 extern "C" OperationLayout operation_layout(OperationNode kind,u32 variant) on cpu;
+
+struct AnchorLocation { address site; address definition; OperationValue instance; };
+extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.variant);
+

@@ -2,7 +2,529 @@ pub(crate) use execution as scalar_ranges;
 use crate::ast::{Access, Target, TextureDimension};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, num::NonZeroU64};
 #[cfg(feature = "compiler")]
-mod origin;
+mod origin {
+    //! Compiler-only definition facts retain the original immutable source snapshot.
+    use crate::ast::{Source, Span};
+
+    #[derive(Clone, Debug)]
+    pub struct SourceOrigin {
+        pub(crate) source: Source,
+        pub(crate) span: Span,
+        pub(crate) module: String,
+        pub(crate) definition: String,
+    }
+    impl SourceOrigin {
+        pub fn source(&self) -> &Source { &self.source }
+        pub fn span(&self) -> Span { self.span }
+        pub fn module(&self) -> &str { &self.module }
+        pub fn definition(&self) -> &str { &self.definition }
+        /// Queries this definition snapshot; the owning IR retains its concrete instance name.
+        /// This is not an instruction, inlining, optimization or machine-address mapping.
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+        pub(crate) fn write_ir_json(&self, sink: crate::codec::ArtifactSink) {
+            super::query::write_record(self, sink);
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum DeclarationRepresentation { Source, CompiledInterface }
+    /// A real declaration snapshot, distinct from a provider implementation.
+    #[derive(Clone, Debug)]
+    pub struct SourceDeclaration {
+        pub(crate) source: Source,
+        pub(crate) span: Span,
+        pub(crate) module: String,
+        pub(crate) declaration: String,
+        pub(crate) representation: DeclarationRepresentation,
+    }
+    impl SourceDeclaration {
+        pub fn source(&self) -> &Source { &self.source }
+        pub fn span(&self) -> Span { self.span }
+        pub fn module(&self) -> &str { &self.module }
+        pub fn declaration(&self) -> &str { &self.declaration }
+        pub fn representation(&self) -> DeclarationRepresentation { self.representation }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+
+    /// The actual syntax that drove this operation's emission, before later IR rewrites.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SourceSyntax { Statement, Expression, Place, Parameter }
+    /// One actual compiler inline expansion point, in its caller's source coordinates.
+    #[derive(Clone)]
+    pub struct InlineSite {
+        pub(crate) origin: Option<std::sync::Arc<SourceOrigin>>,
+        pub(crate) instance: Option<std::sync::Arc<str>>,
+        pub(crate) span: Span,
+    }
+    impl std::fmt::Debug for InlineSite {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("InlineSite")
+                .field("origin", &self.origin.as_ref().map(|o| (&o.module, &o.definition, &o.source.path)))
+                .field("instance", &self.instance).field("span", &self.span).finish()
+        }
+    }
+    #[derive(Clone, Debug)]
+    pub(crate) struct SourceContext {
+        pub instance: Option<std::sync::Arc<str>>,
+        pub inlined_at: Box<[InlineSite]>,
+        pub domain_path: std::sync::Arc<[DomainSite]>,
+    }
+    /// One actual domain transition, separate from ordinary function inlining.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum DomainTransition { Expanded, Compiled }
+    #[derive(Clone, Debug)]
+    pub struct DomainSite {
+        pub(crate) origin: Option<std::sync::Arc<SourceOrigin>>,
+        pub(crate) instance: Option<std::sync::Arc<str>>,
+        pub(crate) span: Span,
+        pub(crate) target: std::sync::Arc<str>,
+        pub(crate) transition: DomainTransition,
+    }
+    impl DomainSite {
+        pub fn origin(&self) -> Option<&SourceOrigin> { self.origin.as_deref() }
+        pub fn instance(&self) -> Option<&str> { self.instance.as_deref() }
+        pub fn span(&self) -> Span { self.span }
+        pub fn target(&self) -> &str { &self.target }
+        pub fn transition(&self) -> DomainTransition { self.transition }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Debug)]
+    pub struct SourceSite {
+        pub(crate) origin: std::sync::Arc<SourceOrigin>,
+        pub(crate) context: std::sync::Arc<SourceContext>,
+        pub(crate) span: Span,
+        pub(crate) syntax: SourceSyntax,
+    }
+    impl InlineSite {
+        pub fn origin(&self) -> Option<&SourceOrigin> { self.origin.as_deref() }
+        pub fn instance(&self) -> Option<&str> { self.instance.as_deref() }
+        pub fn span(&self) -> Span { self.span }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    impl SourceSite {
+        pub fn origin(&self) -> &SourceOrigin { &self.origin }
+        pub fn span(&self) -> Span { self.span }
+        pub fn syntax(&self) -> SourceSyntax { self.syntax }
+        pub fn instance(&self) -> Option<&str> { self.context.instance.as_deref() }
+        /// Actual compiler inline expansion points, from the outermost to the innermost caller.
+        pub fn inlined_at(&self) -> &[InlineSite] { &self.context.inlined_at }
+        /// Actual source expansion and compiled domain boundaries, outermost first.
+        pub fn domain_path(&self) -> &[DomainSite] { &self.context.domain_path }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+        pub(crate) fn write_ir_json(&self, sink: crate::codec::ArtifactSink) {
+            super::query::write_record(self, sink);
+        }
+    }
+
+    impl super::Stage {
+        /// Original collective call or parallel statement, independent of generated code or later fusion.
+        pub fn operation_source(&self) -> Option<&SourceSite> { self.operation_source.as_deref() }
+    }
+
+    /// The actual static value-function selection and its caller-side source facts.
+    #[derive(Clone, Debug)]
+    pub struct ValueCodeEntry {
+        pub(crate) definition: Option<std::sync::Arc<SourceOrigin>>,
+        pub(crate) instance: std::sync::Arc<str>,
+        pub(crate) reference: Option<std::sync::Arc<SourceSite>>,
+        pub(crate) capture_parameter_start: usize,
+        pub(crate) captures: Box<[Option<std::sync::Arc<SourceSite>>]>,
+    }
+    impl ValueCodeEntry {
+        pub fn definition(&self) -> Option<&SourceOrigin> { self.definition.as_deref() }
+        pub fn instance(&self) -> &str { &self.instance }
+        pub fn reference(&self) -> Option<&SourceSite> { self.reference.as_deref() }
+        /// Zero-based B parameter index of the first capture, before scalar flattening.
+        pub fn capture_parameter_start(&self) -> usize { self.capture_parameter_start }
+        pub fn captures(&self) -> impl ExactSizeIterator<Item = Option<&SourceSite>> {
+            self.captures.iter().map(|site| site.as_deref())
+        }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    impl super::ValueCode {
+        pub fn entry_origin(&self) -> Option<&ValueCodeEntry> { self.entry_origin.as_deref() }
+    }
+
+    /// A real compiler generation responsibility, independent of an optional syntax trigger.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum GenerationReason {
+        ParallelIndex, ClearPrefix, ApplicationEntry, ApplicationEntryCall,
+        FrameErrorReceiver, FrameErrorContext, FrameCreate, FrameReadiness, FrameFailureExit, FrameDestroy,
+        DatasetAllocate,
+        DatasetInitializeCursor, DatasetInitializeCondition, DatasetInitializeCall,
+        DatasetInitializeWrite, DatasetInitializeAdvance, DatasetInitializeLoop,
+        DatasetBindSlots, DatasetAssignSlots, DatasetRelease,
+        DatasetDropCursor, DatasetDropCondition, DatasetDropIndex,
+        DatasetDropElementRead, DatasetDropAdvance, DatasetDropLoop,
+        UserOwnedDrop, ConditionalDropBranch, ConditionalDropCondition,
+        VariantDropBranch, VariantDropCondition,
+        DatasetResizeFill,
+        DatasetResizeCall,
+        DatasetAddress,
+        DatasetStorageAddress,
+        DatasetRootAddress,
+        DatasetOffsetAddress,
+        DatasetWriteAddress,
+        DatasetAccessLayout,
+        DatasetFieldLayout,
+        DatasetProjectionAddress,
+        DatasetUpload, DatasetDownload,
+        ApplicationDomainCall,
+        DomainEntry,
+        DomainCallLiteral,
+        DomainPartCall,
+        DatasetCallArgument,
+        DatasetBorrowStrideCast,
+        CpuTextureSample,
+        ArrayParameterStore,
+        IntegerDivisionPair,
+        ExpressionReuse,
+        LocalReadForward,
+        IndexedStoreReadForward,
+        IndexedReadReuse,
+        UnusedOperations,
+        EmptyMapRemoval,
+        StageFusion,
+        IntegerDivisionResultPrune,
+        ReductionUniformExtract,
+        UnaryConstantFold,
+        BinaryConstantFold,
+        CastConstantFold,
+        BitcastConstantFold,
+        MinmaxKnownValue,
+        ComparisonKnownValue,
+        ModuleConstantEvaluation,
+        StageConstantEvaluation,
+        StageIfSelection,
+        StageForExpansion,
+        StageConstantReference,
+        DeclarationReference,
+        ContractCondition,
+        DatasetInitializeComplete,
+        DatasetResizeComplete,
+        DatasetWriteComplete,
+        DatasetCallComplete,
+        DatasetElementDrop,
+    }
+    /// Only the immutable origin facts of a consumed operation, never its IR or values.
+    #[derive(Clone, Debug, Default)]
+    pub struct OperationOrigin {
+        pub(crate) source_site: Option<std::sync::Arc<SourceSite>>,
+        pub(crate) generated_origin: Option<std::sync::Arc<GeneratedOrigin>>,
+    }
+    impl OperationOrigin {
+        pub(crate) fn from_instruction(value: &super::Inst) -> Self {
+            Self { source_site: value.source_site.clone(), generated_origin: value.generated_origin.clone() }
+        }
+        pub fn source_site(&self) -> Option<&SourceSite> { self.source_site.as_deref() }
+        pub fn generated_origin(&self) -> Option<&GeneratedOrigin> { self.generated_origin.as_deref() }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+        pub(crate) fn write_ir_json(&self, sink: crate::codec::ArtifactSink) {
+            super::query::write_record(self, sink);
+        }
+    }
+    #[derive(Clone, Debug)]
+    pub struct StageForBound {
+        pub(crate) expression: Option<std::sync::Arc<SourceSite>>,
+        pub(crate) value: u32,
+        pub(crate) evaluation: Option<std::sync::Arc<GeneratedOrigin>>,
+    }
+    impl StageForBound {
+        pub fn expression(&self) -> Option<&SourceSite> { self.expression.as_deref() }
+        pub fn value(&self) -> u32 { self.value }
+        pub fn evaluation(&self) -> Option<&GeneratedOrigin> { self.evaluation.as_deref() }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Debug)]
+    pub struct StageForIteration {
+        pub(crate) index: u32,
+        pub(crate) returned: bool,
+        pub(crate) stages: Vec<OperationOrigin>,
+        pub(crate) calls: Vec<OperationOrigin>,
+        pub(crate) expansion: Option<std::sync::Arc<GeneratedOrigin>>,
+    }
+    impl StageForIteration {
+        pub fn index(&self) -> u32 { self.index }
+        pub fn returned(&self) -> bool { self.returned }
+        pub fn stages(&self) -> &[OperationOrigin] { &self.stages }
+        pub fn calls(&self) -> &[OperationOrigin] { &self.calls }
+        pub fn expansion(&self) -> Option<&GeneratedOrigin> { self.expansion.as_deref() }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum ReuseResult { Value, Quotient, Remainder }
+    #[derive(Clone, Debug)]
+    pub struct ExpressionReuse {
+        pub(crate) result: ReuseResult,
+        pub(crate) paired_input: bool,
+        pub(crate) origin: OperationOrigin,
+    }
+    impl ExpressionReuse {
+        pub fn result(&self) -> ReuseResult { self.result }
+        pub fn input_results(&self) -> &[ReuseResult] {
+            if self.paired_input { &[ReuseResult::Quotient, ReuseResult::Remainder] }
+            else { std::slice::from_ref(&self.result) }
+        }
+        pub fn origin(&self) -> &OperationOrigin { &self.origin }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Debug)]
+    pub struct LocalReadForward {
+        pub(crate) result_index: usize,
+        pub(crate) result_count: usize,
+        pub(crate) result: ReuseResult,
+        pub(crate) origin: OperationOrigin,
+    }
+    impl LocalReadForward {
+        pub fn result_index(&self) -> usize { self.result_index }
+        pub fn result_count(&self) -> usize { self.result_count }
+        pub fn result(&self) -> ReuseResult { self.result }
+        pub fn origin(&self) -> &OperationOrigin { &self.origin }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Debug)]
+    pub struct IndexedStoreReadForward {
+        pub(crate) result_index: usize,
+        pub(crate) result_count: usize,
+        pub(crate) result: ReuseResult,
+        pub(crate) store: OperationOrigin,
+        pub(crate) read: OperationOrigin,
+    }
+    impl IndexedStoreReadForward {
+        pub fn result_index(&self) -> usize { self.result_index }
+        pub fn result_count(&self) -> usize { self.result_count }
+        pub fn result(&self) -> ReuseResult { self.result }
+        pub fn store(&self) -> &OperationOrigin { &self.store }
+        pub fn read(&self) -> &OperationOrigin { &self.read }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Debug)]
+    pub struct InputReadForward {
+        pub(crate) input_index: usize,
+        pub(crate) reads: Vec<OperationOrigin>,
+    }
+    impl InputReadForward {
+        pub fn input_index(&self) -> usize { self.input_index }
+        pub fn reads(&self) -> &[OperationOrigin] { &self.reads }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum ReductionInputRole { Source, Left, Right }
+    #[derive(Clone, Debug)]
+    pub struct ReductionInputReadForward {
+        pub(crate) role: ReductionInputRole,
+        pub(crate) component_index: usize,
+        pub(crate) reads: Vec<OperationOrigin>,
+    }
+    impl ReductionInputReadForward {
+        pub fn role(&self) -> ReductionInputRole { self.role }
+        pub fn component_index(&self) -> usize { self.component_index }
+        pub fn reads(&self) -> &[OperationOrigin] { &self.reads }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Debug)]
+    pub enum EliminatedOperation {
+        ValueResults {
+            result_types: Vec<super::Scalar>,
+            integer_division_results: Option<Vec<super::IntegerDivisionOp>>,
+            origin: OperationOrigin,
+        },
+        DirectPrivateWrite { scalar: super::Scalar, origin: OperationOrigin },
+        IndexedPrivateWrite {
+            component_count: usize,
+            index_type: super::Scalar,
+            byte_offset: u32,
+            scalar: super::Scalar,
+            origin: OperationOrigin,
+        },
+    }
+    impl EliminatedOperation {
+        pub fn result_types(&self) -> Option<&[super::Scalar]> {
+            match self { Self::ValueResults { result_types, .. } => Some(result_types), Self::DirectPrivateWrite { .. } | Self::IndexedPrivateWrite { .. } => None }
+        }
+        pub fn integer_division_results(&self) -> Option<&[super::IntegerDivisionOp]> {
+            match self { Self::ValueResults { integer_division_results, .. } => integer_division_results.as_deref(), Self::DirectPrivateWrite { .. } | Self::IndexedPrivateWrite { .. } => None }
+        }
+        pub fn origin(&self) -> &OperationOrigin {
+            match self { Self::ValueResults { origin, .. } | Self::DirectPrivateWrite { origin, .. } | Self::IndexedPrivateWrite { origin, .. } => origin }
+        }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum ReductionPartition { Identity, Project, Combine }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum ReductionUniformOperation { Constant, Uniform, BufferStride, Unary, Binary, Cast, Math, Select, ConstantIntegerDivide }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum IntegerKnownValueBasis { SingletonRange, ZeroCondition }
+    #[derive(Clone, Debug)]
+    pub enum GenerationAnchor {
+        Syntax(std::sync::Arc<SourceSite>),
+        CpuTextureSample { sample: OperationOrigin },
+        Definition { origin: Option<std::sync::Arc<SourceOrigin>>, instance: std::sync::Arc<str> },
+        IntegerDivisionPair { quotient: OperationOrigin, remainder: OperationOrigin },
+        ExpressionReuse { retained: OperationOrigin, reused: Vec<ExpressionReuse> },
+        LocalReadForward { retained: OperationOrigin, reads: Vec<LocalReadForward> },
+        IndexedStoreReadForward { retained: OperationOrigin, reads: Vec<IndexedStoreReadForward> },
+        IndexedReadReuse { retained: OperationOrigin, reused: Vec<OperationOrigin> },
+        LocalInputForward { retained: Option<std::sync::Arc<GeneratedOrigin>>, inputs: Vec<InputReadForward> },
+        ReductionInputForward { retained: Option<std::sync::Arc<GeneratedOrigin>>, inputs: Vec<ReductionInputReadForward> },
+        EliminatedOperations { retained: Option<std::sync::Arc<GeneratedOrigin>>, operations: Vec<EliminatedOperation> },
+        EmptyMapRemoval { retained: Option<std::sync::Arc<GeneratedOrigin>>, stages: Vec<OperationOrigin> },
+        StageFusion { stages: Vec<OperationOrigin> },
+        IntegerDivisionResultPrune { retained: OperationOrigin, input_results: Vec<super::IntegerDivisionOp>, output_results: Vec<super::IntegerDivisionOp> },
+        ReductionUniformExtract { retained: OperationOrigin, partition: ReductionPartition, operation: ReductionUniformOperation, uniform_operand_count: usize },
+        UnaryConstantFold {
+            expression: Option<std::sync::Arc<SourceSite>>, operation: super::UnaryOp, scalar: super::Scalar,
+            input_bits: super::Bits, result_bits: super::Bits, component_index: usize, component_count: usize,
+        },
+        BinaryConstantFold {
+            expression: Option<std::sync::Arc<SourceSite>>, operation: std::sync::Arc<str>, scalar: super::Scalar,
+            result_scalar: super::Scalar, left_bits: super::Bits, right_bits: super::Bits, result_bits: super::Bits,
+            left_component_index: usize, left_component_count: usize,
+            right_component_index: usize, right_component_count: usize,
+            component_index: usize, component_count: usize, retained: Option<std::sync::Arc<GeneratedOrigin>>,
+        },
+        CastConstantFold {
+            expression: Option<std::sync::Arc<SourceSite>>, source_scalar: super::Scalar, target_scalar: super::Scalar,
+            input_bits: super::Bits, result_bits: super::Bits, component_index: usize, component_count: usize,
+        },
+        BitcastConstantFold {
+            expression: Option<std::sync::Arc<SourceSite>>, source_scalar: super::Scalar, target_scalar: super::Scalar,
+            bits: super::Bits, component_index: usize, component_count: usize,
+        },
+        MinmaxKnownValue {
+            expression: Option<std::sync::Arc<SourceSite>>, operation: std::sync::Arc<str>, scalar: super::Scalar,
+            left_ranges: Vec<(super::Bits, super::Bits)>, right_ranges: Vec<(super::Bits, super::Bits)>,
+            left_constant_present: bool, right_constant_present: bool, same_value: bool,
+            result_bits: super::Bits, basis: IntegerKnownValueBasis,
+            left_component_index: usize, left_component_count: usize,
+            right_component_index: usize, right_component_count: usize,
+            component_index: usize, component_count: usize,
+        },
+        ComparisonKnownValue {
+            expression: Option<std::sync::Arc<SourceSite>>, operation: std::sync::Arc<str>, scalar: super::Scalar,
+            left_ranges: Option<Vec<(super::Bits, super::Bits)>>, right_ranges: Option<Vec<(super::Bits, super::Bits)>>,
+            left_constant_present: bool, right_constant_present: bool, same_value: bool,
+            result_bits: super::Bits, false_possible: bool, true_possible: bool,
+            left_component_index: usize, left_component_count: usize, right_component_index: usize, right_component_count: usize,
+            component_index: usize, component_count: usize, retained: Option<std::sync::Arc<GeneratedOrigin>>,
+        },
+        ModuleConstantEvaluation {
+            definition: Option<std::sync::Arc<SourceOrigin>>, constant: std::sync::Arc<str>, operations: Vec<OperationOrigin>,
+        },
+        StageConstantEvaluation { expression: Option<std::sync::Arc<SourceSite>>, operations: Vec<OperationOrigin> },
+        StageIfSelection {
+            condition: Option<std::sync::Arc<SourceSite>>, value: bool,
+            evaluation: Option<std::sync::Arc<GeneratedOrigin>>, returned: bool,
+            stages: Vec<OperationOrigin>, calls: Vec<OperationOrigin>,
+            retained: Option<std::sync::Arc<GeneratedOrigin>>,
+        },
+        StageForExpansion {
+            statement: Option<std::sync::Arc<SourceSite>>, counter: std::sync::Arc<str>,
+            first: StageForBound, last: StageForBound, iterations: Vec<StageForIteration>,
+            retained: Option<std::sync::Arc<GeneratedOrigin>>,
+        },
+        DomainEntry { context: Option<Box<GenerationAnchor>>, expansion: Option<std::sync::Arc<GeneratedOrigin>> },
+        StageConstantReference { reference: Option<std::sync::Arc<SourceSite>>, retained: Option<std::sync::Arc<GeneratedOrigin>> },
+        DomainCallLiteral { call: Option<std::sync::Arc<SourceSite>>, evaluation: Option<std::sync::Arc<GeneratedOrigin>> },
+        DeclarationReference { declaration: std::sync::Arc<SourceDeclaration>, retained: OperationOrigin },
+        ContractCondition { declaration: std::sync::Arc<SourceDeclaration>, span: Span, retained: OperationOrigin },
+    }
+    impl GenerationAnchor {
+
+        pub fn syntax(&self) -> Option<&SourceSite> { crate::native::material::anchor_location(self).0 }
+        pub fn origin(&self) -> Option<&SourceOrigin> { crate::native::material::anchor_location(self).1 }
+        pub fn instance(&self) -> Option<&str> { crate::native::material::anchor_location(self).2 }
+
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    #[derive(Clone, Debug)]
+    pub struct GeneratedOrigin {
+        pub(crate) reason: GenerationReason,
+        pub(crate) trigger: Option<GenerationAnchor>,
+    }
+    impl GeneratedOrigin {
+        pub(crate) fn eliminated_operations(origin: &mut Option<std::sync::Arc<Self>>, operations: Vec<EliminatedOperation>) {
+            if !operations.is_empty() {
+                let retained = origin.take();
+                *origin = Some(std::sync::Arc::new(Self {
+                    reason: GenerationReason::UnusedOperations,
+                    trigger: Some(GenerationAnchor::EliminatedOperations { retained, operations }),
+                }));
+            }
+        }
+
+        pub(crate) fn remove_input_prefix(origin: &mut Option<std::sync::Arc<Self>>, count: usize) {
+            type Slot = Option<std::sync::Arc<GeneratedOrigin>>;
+            type Inputs = Vec<InputReadForward>;
+
+            #[repr(C)]
+            #[derive(Default)]
+            struct Rows { retained: *mut Slot, rows: *mut Inputs, count: usize }
+
+            #[repr(C)]
+            struct Host {
+                inspect: unsafe extern "C" fn(&mut Slot) -> Rows,
+                index: unsafe extern "C" fn(&mut Inputs, usize) -> *mut usize,
+                move_row: unsafe extern "C" fn(&mut Inputs, usize, usize),
+                truncate: unsafe extern "C" fn(&mut Inputs, usize),
+                replace: unsafe extern "C" fn(&mut Slot, *mut Slot),
+            }
+
+            unsafe extern "C" {
+                #[link_name = "bootstrap.ir_rewrite::trim_origin_inputs"]
+                fn trim(origin: &mut Slot, prefix: usize, host: Host);
+            }
+
+            unsafe extern "C" fn inspect(slot: &mut Slot) -> Rows {
+                match slot.as_mut().and_then(|value| std::sync::Arc::make_mut(value).trigger.as_mut()) {
+                    Some(GenerationAnchor::LocalInputForward { retained, inputs }) =>
+                        Rows { retained, count: inputs.len(), rows: inputs },
+                    Some(GenerationAnchor::EliminatedOperations { retained, .. }) => Rows { retained, ..Rows::default() },
+                    _ => Rows::default(),
+                }
+            }
+            unsafe extern "C" fn index(rows: &mut Inputs, row: usize) -> *mut usize { &mut rows[row].input_index }
+            unsafe extern "C" fn move_row(rows: &mut Inputs, read: usize, kept: usize) { rows.swap(read, kept); }
+            unsafe extern "C" fn truncate(rows: &mut Inputs, kept: usize) { rows.truncate(kept); }
+            unsafe extern "C" fn replace(slot: &mut Slot, retained: *mut Slot) {
+                *slot = unsafe { (&mut *retained).take() };
+            }
+
+            unsafe { trim(origin, count, Host { inspect, index, move_row, truncate, replace }); }
+        }
+
+        pub fn reason(&self) -> GenerationReason { self.reason }
+        /// Returns a single syntax trigger; definitions and multi-input rewrites use their anchor.
+        pub fn trigger(&self) -> Option<&SourceSite> { self.trigger.as_ref().and_then(GenerationAnchor::syntax) }
+        pub fn anchor(&self) -> Option<&GenerationAnchor> { self.trigger.as_ref() }
+        pub fn ir_json(&self) -> String { super::query::report_record(self) }
+    }
+    impl super::Stage {
+        pub fn generated_origin(&self) -> Option<&GeneratedOrigin> { self.generated_origin.as_deref() }
+    }
+    impl super::ValueCode {
+        pub fn generated_origin(&self) -> Option<&GeneratedOrigin> { self.generated_origin.as_deref() }
+    }
+    impl super::Program {
+        pub fn generated_origin(&self) -> Option<&GeneratedOrigin> { self.generated_origin.as_deref() }
+    }
+
+    impl super::Inst {
+        pub(crate) fn reference_declaration(&mut self, declaration: std::sync::Arc<SourceDeclaration>) {
+            let retained = OperationOrigin::from_instruction(self);
+            self.generated_origin = Some(std::sync::Arc::new(GeneratedOrigin {
+                reason: GenerationReason::DeclarationReference,
+                trigger: Some(GenerationAnchor::DeclarationReference { declaration, retained }),
+            }));
+        }
+    }
+}
 #[cfg(feature = "compiler")]
 pub use origin::{SourceOrigin, SourceDeclaration, DeclarationRepresentation, SourceSite, SourceSyntax, InlineSite, DomainSite, DomainTransition, ValueCodeEntry, GeneratedOrigin, GenerationReason, GenerationAnchor, IntegerKnownValueBasis, OperationOrigin, StageForBound, StageForIteration, ExpressionReuse, ReuseResult, LocalReadForward, IndexedStoreReadForward, InputReadForward, ReductionInputRole, ReductionInputReadForward, ReductionPartition, ReductionUniformOperation, EliminatedOperation};
 #[cfg(feature = "compiler")]

@@ -1024,6 +1024,27 @@ pub(super) mod operations {
 
     }
 
+
+    #[repr(C)]
+    struct AnchorLocation { site: *const ir::SourceSite, definition: *const ir::SourceOrigin, instance: Value }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.operation_observation::anchor_location"]
+        fn project_anchor(anchor: &ir::GenerationAnchor, host: Host) -> AnchorLocation;
+    }
+
+    pub(crate) fn anchor_location(anchor: &ir::GenerationAnchor) -> (Option<&ir::SourceSite>, Option<&ir::SourceOrigin>, Option<&str>) {
+        let location = unsafe { project_anchor(anchor, host()) };
+        if let Some(site) = unsafe { location.site.as_ref() } {
+            return (Some(site), Some(site.origin()), site.instance());
+        }
+        let instance = (location.instance.present != 0).then(|| unsafe {
+            let bytes = slice::from_raw_parts(location.instance.data.cast(), location.instance.count);
+            std::str::from_utf8_unchecked(bytes)
+        });
+        (None, unsafe { location.definition.as_ref() }, instance)
+    }
+
     fn host() -> Host { Host { field, variant, item, source, json } }
 
     unsafe extern "C" fn field(node: *const c_void, kind: Record, column: u32) -> Value {
@@ -1461,3 +1482,5 @@ pub(super) mod operations {
     }
 
 }
+
+pub(crate) use operations::anchor_location;
