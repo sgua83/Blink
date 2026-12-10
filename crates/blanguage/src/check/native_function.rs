@@ -5658,38 +5658,33 @@ fn emit_domain_part(
 
 // Typed owner callbacks for the native canonicalization entry points.
 
-#[repr(C)]struct Index{present:u32,value:u64}
 #[repr(C)]struct Completion{present:u32,address:u64,components:u64,tasks:u64}
 #[repr(C)]struct Known{present:u32,known:u32}
 #[repr(C)]struct SeedHost{
- count:unsafe extern "C" fn(*const c_void)->u64,input:unsafe extern "C" fn(*const c_void,u64)->u64,
- prepare_returns:unsafe extern "C" fn(*mut c_void),next_return:unsafe extern "C" fn(*mut c_void)->Index,next_completion:unsafe extern "C" fn(*mut c_void)->Completion,
+ next_completion:unsafe extern "C" fn(*mut c_void)->Completion,
  input_binding:unsafe extern "C" fn(*mut c_void,u64,u64),return_binding:unsafe extern "C" fn(*mut c_void,u64),completion_binding:unsafe extern "C" fn(*mut c_void,u64,u64,u64),
 }
 #[repr(C)]struct BindingHost{next:unsafe extern "C" fn(*mut c_void)->Known,apply:unsafe extern "C" fn(*mut c_void)}
 
 unsafe extern "C" {
-    #[link_name="bootstrap.native_canonical::seed"]fn seed(context:*mut c_void,task_source:u32,returned_view:u32,host:SeedHost);
+    #[link_name="bootstrap.native_canonical::seed"]fn seed(context:*mut c_void,inputs:*const Reg,input_count:u64,returns:*const usize,return_count:u64,host:SeedHost);
     #[link_name="bootstrap.native_canonical::apply_known"]fn apply_known(context:*mut c_void,host:BindingHost);
 }
 
 fn identity(id:ValueIdentity)->bounds::Proof{bounds::Proof::default().with_identity(id)}
 fn with_borrow(mut proof:bounds::Proof,borrow:view::Borrow)->bounds::Proof{proof.set_view_borrow(0,borrow);proof}
 struct Seed<'a>{
- inputs:&'a [Reg],returned:Option<&'a Returned>,returns:Option<std::vec::IntoIter<usize>>,
  completions:std::iter::Flatten<std::collections::btree_map::Values<'a,TaskCompletionSource,Vec<(Ty,[Reg;2])>>>,bindings:&'a mut Bindings,
 }
-unsafe extern "C" fn input_count(context:*const c_void)->u64{unsafe{&*context.cast::<Seed<'_>>()}.inputs.len()as u64}
-unsafe extern "C" fn input(context:*const c_void,index:u64)->u64{unsafe{&*context.cast::<Seed<'_>>()}.inputs[index as usize]as u64}
-unsafe extern "C" fn prepare_returns(context:*mut c_void){let c=unsafe{&mut *context.cast::<Seed<'_>>()};c.returns=Some(unsafe{c.returned.and_then(Returned::view_value).unwrap_unchecked()}.ty.task_components().into_iter());}
-unsafe extern "C" fn next_return(context:*mut c_void)->Index{let c=unsafe{&mut *context.cast::<Seed<'_>>()};match unsafe{c.returns.as_mut().unwrap_unchecked()}.next(){Some(index)=>Index{present:1,value:index as u64},None=>Index{present:0,value:0}}}
 unsafe extern "C" fn next_completion(context:*mut c_void)->Completion{let c=unsafe{&mut *context.cast::<Seed<'_>>()};match c.completions.next(){Some((result,address))=>Completion{present:1,address:address[0]as u64,components:result.components.len()as u64,tasks:result.task_components().len()as u64},None=>Completion{present:0,address:0,components:0,tasks:0}}}
 unsafe extern "C" fn input_binding(context:*mut c_void,source:u64,target:u64){unsafe{&mut *context.cast::<Seed<'_>>()}.bindings.insert(ValueIdentity::Register(source as usize),identity(ValueIdentity::Register(target as usize)));}
 unsafe extern "C" fn return_binding(context:*mut c_void,component:u64){let id=ValueIdentity::TaskReturnSource(component as usize);unsafe{&mut *context.cast::<Seed<'_>>()}.bindings.insert(id,identity(id));}
 unsafe extern "C" fn completion_binding(context:*mut c_void,address:u64,component:u64,input:u64){unsafe{&mut *context.cast::<Seed<'_>>()}.bindings.insert(ValueIdentity::TaskCompletion(address as usize,component as usize),identity(ValueIdentity::TaskCompletion(input as usize,component as usize)));}
+const SEED_HOST:SeedHost=SeedHost{next_completion,input_binding,return_binding,completion_binding};
 fn seed_bindings(builder:&Builder<'_>,returned:Option<&Returned>,inputs:&[Reg],bindings:&mut Bindings){
- let view=u32::from(returned.and_then(Returned::view_value).is_some());let mut context=Seed{inputs,returned,returns:None,completions:builder.task_completions.values().flatten(),bindings};
- unsafe{seed(ptr::from_mut(&mut context).cast(),u32::from(builder.task_return_source.is_some()),view,SeedHost{count:input_count,input,prepare_returns,next_return,next_completion,input_binding,return_binding,completion_binding})};
+ let returns=builder.task_return_source.as_ref().and(returned.and_then(Returned::view_value)).map(|v|v.ty.task_components()).unwrap_or_default();
+ let mut context=Seed{completions:builder.task_completions.values().flatten(),bindings};
+ unsafe{seed(ptr::from_mut(&mut context).cast(),inputs.as_ptr(),inputs.len()as u64,returns.as_ptr(),returns.len()as u64,SEED_HOST)};
 }
 
 struct ElementSources<'a>{iter:std::collections::btree_set::IntoIter<ValueIdentity>,current:Option<(ValueIdentity,ValueIdentity)>,bindings:&'a mut Bindings}
@@ -5914,55 +5909,47 @@ fn collect_parameter_sources<I:Iterator<Item=view::Source>>(iter:I,output:&mut B
 
 type Bindings = BTreeMap<ValueIdentity, bounds::Proof>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-enum OutputMode { Sources, Capture, Models, Translate }
 #[repr(u32)]
 enum SourceAccess { Value, Read, InOut, Other }
 #[repr(u32)]
 enum ResourceKind { None, Application, Owned }
 #[repr(u32)]
 enum MemoryKind { None, Snapshot, Dataset }
-#[repr(u32)]
-enum CanonicalModelKind { Unit, Value, Owned, Data }
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum ModelWalkMode { Collect, Prefix }
 
 #[repr(C)]
 struct CanonicalBodyHost {
     elements: unsafe extern "C" fn(*mut c_void),
-    sources: unsafe extern "C" fn(*mut c_void),
     bind_sources: unsafe extern "C" fn(*mut c_void),
-    capture: unsafe extern "C" fn(*mut c_void),
     memory: unsafe extern "C" fn(*mut c_void),
-    models: unsafe extern "C" fn(*mut c_void),
     names: unsafe extern "C" fn(*mut c_void),
     initialization: unsafe extern "C" fn(*mut c_void),
     publish_names: unsafe extern "C" fn(*mut c_void),
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct CanonicalOutputsHost {
-    present: unsafe extern "C" fn(*mut c_void, usize, OutputMode) -> u32,
-    sources: unsafe extern "C" fn(*mut c_void, usize),
-    capture: unsafe extern "C" fn(*mut c_void, usize),
+    output: unsafe extern "C" fn(*mut c_void, usize, u32) -> *mut Returned,
+    capture: unsafe extern "C" fn(*mut c_void, usize, *const Returned),
     model: unsafe extern "C" fn(*mut c_void, usize),
     empty: unsafe extern "C" fn(*mut c_void),
-    translate: unsafe extern "C" fn(*mut c_void, usize),
-    prefix: unsafe extern "C" fn(*mut c_void, usize),
+    translate: unsafe extern "C" fn(*mut c_void, *mut Returned),
 }
 
 #[repr(C)]
-struct BoundSourceFacts { access: SourceAccess, dataset: u32, tile: u32 }
-#[repr(C)]
 struct SourceResources { kind: ResourceKind, count: usize }
+#[repr(C)]
+struct BoundSourceFacts {
+    access: SourceAccess,
+    dataset: u32,
+    tile: u32,
+    content_width: usize,
+    resources: SourceResources,
+}
 #[repr(C)]
 struct BoundSourceHost {
     storage: unsafe extern "C" fn(*mut c_void, usize),
-    content_width: unsafe extern "C" fn(*mut c_void) -> usize,
     content: unsafe extern "C" fn(*mut c_void, usize, usize),
-    resources: unsafe extern "C" fn(*mut c_void) -> SourceResources,
     resource: unsafe extern "C" fn(*mut c_void, usize, usize),
 }
 
@@ -5973,22 +5960,22 @@ struct InitialPositionFacts { position: u32, pending: u32 }
 #[repr(C)]
 struct PrefixParameterLayout { dataset: u32, reference: u32, width: usize, source: usize }
 #[repr(C)]
-struct CanonicalModelFacts { kind: CanonicalModelKind, payloads: usize }
-#[repr(C)]
+#[derive(Clone, Copy)]
 struct CanonicalModelHost {
-    inspect: unsafe extern "C" fn(*const Returned) -> CanonicalModelFacts,
-    payload: unsafe extern "C" fn(*mut Returned, usize, ModelWalkMode) -> *mut Returned,
-    element: unsafe extern "C" fn(*const Returned) -> *mut Returned,
+    owner_payloads: usize,
+    data_elements: usize,
+    payloads: unsafe extern "C" fn(*const c_void, *mut usize) -> *const Option<Box<Returned>>,
     sources: unsafe extern "C" fn(*mut c_void, *const Returned),
     prefixes: unsafe extern "C" fn(*mut c_void, *mut Returned),
-    elements: unsafe extern "C" fn(*mut c_void, *mut Returned),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.native_canonical::canonical_body"]
-    fn canonical_body(context: *mut c_void, host: CanonicalBodyHost);
-    #[link_name = "bootstrap.native_canonical::visit_canonical_outputs"]
-    fn visit_canonical_outputs(context: *mut c_void, count: usize, mode: OutputMode, host: CanonicalOutputsHost);
+    fn canonical_body(context: *mut c_void, count: usize, body: CanonicalBodyHost,
+        outputs: CanonicalOutputsHost, model: CanonicalModelHost);
+    #[link_name = "bootstrap.native_canonical::translate_canonical_outputs"]
+    fn translate_canonical_outputs(context: *mut c_void, count: usize,
+        outputs: CanonicalOutputsHost, model: CanonicalModelHost);
     #[link_name = "bootstrap.native_canonical::bind_canonical_source"]
     fn bind_canonical_source(context: *mut c_void, index: usize, facts: BoundSourceFacts, host: BoundSourceHost);
     #[link_name = "bootstrap.native_canonical::bind_canonical_memory"]
@@ -6005,60 +5992,29 @@ unsafe extern "C" {
     #[link_name = "bootstrap.native_canonical::bind_canonical_prefix"]
     fn bind_canonical_prefix(context: *mut c_void, slot: usize, layout: PrefixParameterLayout,
         bind: unsafe extern "C" fn(*mut c_void, usize, usize)) -> usize;
-    #[link_name = "bootstrap.native_canonical::visit_canonical_model"]
-    fn visit_canonical_model(model: *mut c_void, context: *mut c_void, mode: ModelWalkMode, host: CanonicalModelHost);
 }
 
-struct CanonicalParameter<'a, 'world> {
-    builder: &'a Builder<'world>,
-    parameter: &'a Param,
-    bindings: &'a mut Bindings,
+unsafe extern "C" fn bind_source_storage(context: *mut c_void, index: usize) {
+    let bindings = unsafe { &mut *context.cast::<Bindings>() };
+    let id = ValueIdentity::ParameterStorage(index);
+    bindings.insert(id, with_borrow(identity(id), view::Borrow::source(view::Source::Parameter(id, Vec::new()))));
 }
 
-impl CanonicalParameter<'_, '_> {
-    fn entry(&self) -> Option<&Binding> {
-        self.builder.env.get(self.parameter.name.as_str())
-    }
-
-    unsafe extern "C" fn storage(context: *mut c_void, index: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let id = ValueIdentity::ParameterStorage(index);
-        input.bindings.insert(id, with_borrow(identity(id), view::Borrow::source(view::Source::Parameter(id, Vec::new()))));
-    }
-
-    unsafe extern "C" fn content_width(context: *mut c_void) -> usize {
-        let input = unsafe { &*context.cast::<Self>() };
-        input.entry().and_then(Binding::stored_place).map_or(0, |place| place.ty().components.len())
-    }
-
-    unsafe extern "C" fn content(context: *mut c_void, index: usize, part: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let id = ValueIdentity::ParameterContent(index, part);
-        input.bindings.insert(id, identity(id));
-    }
-
-    unsafe extern "C" fn resources(context: *mut c_void) -> SourceResources {
-        let input = unsafe { &*context.cast::<Self>() };
-        match input.entry() {
-            Some(Binding::ApplicationData(_)) => SourceResources { kind: ResourceKind::Application, count: 0 },
-            Some(Binding::OwnedValue(value)) => SourceResources {
-                kind: ResourceKind::Owned, count: view::resource_count(&value.value.ty),
-            },
-            _ => SourceResources { kind: ResourceKind::None, count: 0 },
-        }
-    }
-
-    unsafe extern "C" fn resource(context: *mut c_void, index: usize, part: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let id = ValueIdentity::ResourceParameter(index, part);
-        input.bindings.insert(id, with_borrow(identity(id), view::Borrow::source(view::Source::Data(id))));
-    }
-
-    const HOST: BoundSourceHost = BoundSourceHost {
-        storage: Self::storage, content_width: Self::content_width, content: Self::content,
-        resources: Self::resources, resource: Self::resource,
-    };
+unsafe extern "C" fn bind_source_content(context: *mut c_void, index: usize, part: usize) {
+    let bindings = unsafe { &mut *context.cast::<Bindings>() };
+    let id = ValueIdentity::ParameterContent(index, part);
+    bindings.insert(id, identity(id));
 }
+
+unsafe extern "C" fn bind_source_resource(context: *mut c_void, index: usize, part: usize) {
+    let bindings = unsafe { &mut *context.cast::<Bindings>() };
+    let id = ValueIdentity::ResourceParameter(index, part);
+    bindings.insert(id, with_borrow(identity(id), view::Borrow::source(view::Source::Data(id))));
+}
+
+const SOURCE_HOST: BoundSourceHost = BoundSourceHost {
+    storage: bind_source_storage, content: bind_source_content, resource: bind_source_resource,
+};
 
 async fn source_bindings(builder: &Builder<'_>, bindings: &mut Bindings) -> Result<()> {
     for (index, query) in builder.scope.parameters().enumerate() {
@@ -6069,9 +6025,20 @@ async fn source_bindings(builder: &Builder<'_>, bindings: &mut Bindings) -> Resu
             Access::InOut => SourceAccess::InOut,
             _ => SourceAccess::Other,
         };
-        let facts = BoundSourceFacts { access, dataset: parameter.ty.dataset.into(), tile: parameter.ty.tile.into() };
-        let mut input = CanonicalParameter { builder, parameter: &parameter, bindings };
-        unsafe { bind_canonical_source(std::ptr::from_mut(&mut input).cast(), index, facts, CanonicalParameter::HOST) };
+        let entry = builder.env.get(parameter.name.as_str());
+        let content_width = entry.and_then(Binding::stored_place).map_or(0, |place| place.ty().components.len());
+        let resources = match entry {
+            Some(Binding::ApplicationData(_)) => SourceResources { kind: ResourceKind::Application, count: 0 },
+            Some(Binding::OwnedValue(value)) => SourceResources {
+                kind: ResourceKind::Owned, count: view::resource_count(&value.value.ty),
+            },
+            _ => SourceResources { kind: ResourceKind::None, count: 0 },
+        };
+        let facts = BoundSourceFacts {
+            access, dataset: parameter.ty.dataset.into(), tile: parameter.ty.tile.into(),
+            content_width, resources,
+        };
+        unsafe { bind_canonical_source(ptr::from_mut(bindings).cast(), index, facts, SOURCE_HOST) };
     }
     Ok(())
 }
@@ -6169,59 +6136,30 @@ async fn prefix_bindings(builder: &Builder<'_>, parameters: &[CallParameter]) ->
 
 impl CanonicalModelHost {
     const OPERATIONS: Self = Self {
-        inspect: Self::inspect, payload: Self::payload, element: Self::element,
-        sources: Self::sources, prefixes: Self::prefixes, elements: Self::elements,
+        owner_payloads: std::mem::offset_of!(owned_values::OwnedValuePayload, payloads),
+        data_elements: std::mem::offset_of!(application::DataPayload, elements),
+        payloads: Self::payloads,
+        sources: Self::sources,
+        prefixes: Self::prefixes,
     };
 
-    unsafe extern "C" fn inspect(model: *const Returned) -> CanonicalModelFacts {
-        let model = unsafe { &*model };
-        let (kind, payloads) = match model {
-            Returned::Unit => (CanonicalModelKind::Unit, 0),
-            Returned::Value(_) => (CanonicalModelKind::Value, 0),
-            Returned::OwnedValue(value) => (CanonicalModelKind::Owned, value.payloads.len()),
-            Returned::Dataset(_) => (CanonicalModelKind::Data, 0),
-        };
-        CanonicalModelFacts { kind, payloads }
-    }
-
-    unsafe extern "C" fn payload(model: *mut Returned, index: usize, mode: ModelWalkMode) -> *mut Returned {
-        match mode {
-            ModelWalkMode::Collect => {
-                let Returned::OwnedValue(value) = (unsafe { &*model }) else { unreachable!() };
-                value.payloads[index].as_deref().map_or(std::ptr::null_mut(), |payload| std::ptr::from_ref(payload).cast_mut())
-            }
-            ModelWalkMode::Prefix => {
-                let Returned::OwnedValue(value) = (unsafe { &mut *model }) else { unreachable!() };
-                value.payloads[index].as_deref_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut)
-            }
-        }
-    }
-
-    unsafe extern "C" fn element(model: *const Returned) -> *mut Returned {
-        let Returned::Dataset(data) = (unsafe { &*model }) else { unreachable!() };
-        data.elements.known().map_or(std::ptr::null_mut(), |value| std::ptr::from_ref(value).cast_mut())
+    unsafe extern "C" fn payloads(list: *const c_void, count: *mut usize) -> *const Option<Box<Returned>> {
+        let list = unsafe { &*list.cast::<Vec<Option<Box<Returned>>>>() };
+        unsafe { *count = list.len() };
+        list.as_ptr()
     }
 
     unsafe extern "C" fn sources(context: *mut c_void, model: *const Returned) {
-        let output = unsafe { &mut *context.cast::<BTreeSet<ValueIdentity>>() };
+        let output = unsafe { &mut (*context.cast::<CanonicalOutput<'_, '_>>()).sources };
         let value = unsafe { &*model }.view_value().unwrap();
         let sources = value.proof.typed_view_borrow(&value.ty).owners().sources;
         collect_parameter_sources(sources.into_iter(), output);
     }
 
     unsafe extern "C" fn prefixes(context: *mut c_void, model: *mut Returned) {
-        let resources = unsafe { &*context.cast::<Bindings>() };
+        let resources = unsafe { &(*context.cast::<CanonicalOutput<'_, '_>>()).resources };
         let Returned::Dataset(data) = (unsafe { &mut *model }) else { unreachable!() };
         data.prefixes.values_mut().for_each(|fact| *fact = fact.substitute_values(resources));
-    }
-
-    unsafe extern "C" fn elements(context: *mut c_void, model: *mut Returned) {
-        let Returned::Dataset(data) = (unsafe { &mut *model }) else { unreachable!() };
-        data.elements = std::mem::take(&mut data.elements).map(&mut |mut value| {
-            unsafe { visit_canonical_model(std::ptr::from_mut(value.as_mut()).cast(),
-                context, ModelWalkMode::Prefix, Self::OPERATIONS) };
-            value
-        }, &mut |condition| condition);
     }
 }
 
@@ -6239,36 +6177,27 @@ struct CanonicalOutput<'a, 'world> {
 }
 
 impl CanonicalOutput<'_, '_> {
-    fn source(&self, index: usize) -> Option<&Returned> {
-        if index == 0 { self.returned.as_ref() } else { self.written[index-1].as_ref() }
-    }
-
-    unsafe extern "C" fn present(context: *mut c_void, index: usize, mode: OutputMode) -> u32 {
-        let state = unsafe { &*context.cast::<Self>() };
-        if mode == OutputMode::Translate { state.models[index].is_some().into() }
-        else { state.source(index).is_some().into() }
-    }
-
-    unsafe extern "C" fn collect(context: *mut c_void, index: usize) {
+    unsafe extern "C" fn output(context: *mut c_void, index: usize, translated: u32) -> *mut Returned {
         let state = unsafe { &mut *context.cast::<Self>() };
-        let model = if index == 0 { state.returned.as_ref() } else { state.written[index-1].as_ref() }.unwrap();
-        unsafe { visit_canonical_model(std::ptr::from_ref(model).cast_mut().cast(),
-            std::ptr::from_mut(&mut state.sources).cast(), ModelWalkMode::Collect, CanonicalModelHost::OPERATIONS) };
+        let slot = if translated != 0 { state.models[index].as_mut() }
+            else if index == 0 { state.returned.as_mut() }
+            else { state.written[index - 1].as_mut() };
+        slot.map_or(ptr::null_mut(), ptr::from_mut)
     }
 
-    unsafe extern "C" fn capture(context: *mut c_void, index: usize) {
-        let state = unsafe { &mut *context.cast::<Self>() };
+    unsafe extern "C" fn capture(context: *mut c_void, index: usize, model: *const Returned) {
+        let builder = unsafe { &mut *(*context.cast::<Self>()).builder };
+        let model = unsafe { &*model };
         if index == 0 {
-            state.builder.view_model.capture(state.returned.as_ref().unwrap(), view_contracts::Output::Returned);
+            builder.view_model.capture(model, view_contracts::Output::Returned);
         } else {
-            state.builder.view_model.capture(state.written[index-1].as_ref().unwrap(),
-                |slot| view_contracts::Output::Written(index-1, slot));
+            builder.view_model.capture(model, |slot| view_contracts::Output::Written(index - 1, slot));
         }
     }
 
     unsafe extern "C" fn model(context: *mut c_void, index: usize) {
         let state = unsafe { &mut *context.cast::<Self>() };
-        let source = if index == 0 { state.returned.take() } else { state.written[index-1].take() };
+        let source = if index == 0 { state.returned.take() } else { state.written[index - 1].take() };
         let (model, next) = canonical_model(state.builder, source, index, state.next, &mut state.bindings);
         state.models.push(model);
         state.next = next;
@@ -6278,47 +6207,27 @@ impl CanonicalOutput<'_, '_> {
         unsafe { &mut *context.cast::<Self>() }.models.push(None);
     }
 
-    unsafe extern "C" fn translate(context: *mut c_void, index: usize) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        translate_in_place(state.models[index].as_mut().unwrap(), &state.bindings, false);
+    unsafe extern "C" fn translate(context: *mut c_void, model: *mut Returned) {
+        let bindings = unsafe { &(*context.cast::<Self>()).bindings };
+        translate_in_place(unsafe { &mut *model }, bindings, false);
     }
 
-    unsafe extern "C" fn prefix(context: *mut c_void, index: usize) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let model = state.models[index].as_mut().unwrap();
-        unsafe { visit_canonical_model(std::ptr::from_mut(model).cast(), std::ptr::from_ref(&state.resources).cast_mut().cast(),
-            ModelWalkMode::Prefix, CanonicalModelHost::OPERATIONS) };
-    }
-
-    fn visit(&mut self, mode: OutputMode) {
-        let count = if mode == OutputMode::Translate { self.models.len() } else { 1+self.written.len() };
-        let host = CanonicalOutputsHost {
-            present: Self::present, sources: Self::collect, capture: Self::capture, model: Self::model,
-            empty: Self::empty, translate: Self::translate, prefix: Self::prefix,
-        };
-        unsafe { visit_canonical_outputs(std::ptr::from_mut(self).cast(), count, mode, host) };
-    }
+    const OUTPUTS: CanonicalOutputsHost = CanonicalOutputsHost {
+        output: Self::output, capture: Self::capture, model: Self::model,
+        empty: Self::empty, translate: Self::translate,
+    };
 
     unsafe extern "C" fn body_elements(context: *mut c_void) {
         let state = unsafe { &mut *context.cast::<Self>() };
         element_inputs(state.builder, &mut state.bindings);
     }
-    unsafe extern "C" fn body_sources(context: *mut c_void) {
-        unsafe { &mut *context.cast::<Self>() }.visit(OutputMode::Sources);
-    }
     unsafe extern "C" fn body_bind_sources(context: *mut c_void) {
         let state = unsafe { &mut *context.cast::<Self>() };
         bind_element_sources(std::mem::take(&mut state.sources), &mut state.bindings);
     }
-    unsafe extern "C" fn body_capture(context: *mut c_void) {
-        unsafe { &mut *context.cast::<Self>() }.visit(OutputMode::Capture);
-    }
     unsafe extern "C" fn body_memory(context: *mut c_void) {
         let state = unsafe { &mut *context.cast::<Self>() };
         memory_bindings(&state.builder.view_model.uses, &mut state.bindings);
-    }
-    unsafe extern "C" fn body_models(context: *mut c_void) {
-        unsafe { &mut *context.cast::<Self>() }.visit(OutputMode::Models);
     }
     unsafe extern "C" fn body_names(context: *mut c_void) {
         let state = unsafe { &mut *context.cast::<Self>() };
@@ -6333,8 +6242,8 @@ impl CanonicalOutput<'_, '_> {
         state.builder.view_model.parameters = state.names.take().unwrap();
     }
     const BODY: CanonicalBodyHost = CanonicalBodyHost {
-        elements: Self::body_elements, sources: Self::body_sources, bind_sources: Self::body_bind_sources,
-        capture: Self::body_capture, memory: Self::body_memory, models: Self::body_models, names: Self::body_names,
+        elements: Self::body_elements, bind_sources: Self::body_bind_sources,
+        memory: Self::body_memory, names: Self::body_names,
         initialization: Self::body_initialization, publish_names: Self::body_publish_names,
     };
 }
@@ -6347,12 +6256,20 @@ pub(in crate::check) async fn canonical(
     builder.view_model.input_width = inputs.len();
     seed_bindings(builder, returned.as_ref(), inputs, &mut bindings);
     unsafe { builder.world.call(source_bindings(builder, &mut bindings)).await }?;
+    let count = 1 + written.len();
     let mut output = CanonicalOutput { builder, returned, written, models: Vec::new(), next: inputs.len(),
         bindings, sources: BTreeSet::new(), resources: Bindings::new(), names: None, initialization: None };
-    unsafe { canonical_body(std::ptr::from_mut(&mut output).cast(), CanonicalOutput::BODY) };
+    unsafe {
+        canonical_body(ptr::from_mut(&mut output).cast(), count,
+            CanonicalOutput::BODY, CanonicalOutput::OUTPUTS, CanonicalModelHost::OPERATIONS);
+    }
     let builder = &*output.builder;
     output.resources = unsafe { builder.world.call(prefix_bindings(builder, parameters)).await }?;
-    output.visit(OutputMode::Translate);
+    let translated = output.models.len();
+    unsafe {
+        translate_canonical_outputs(ptr::from_mut(&mut output).cast(), translated,
+            CanonicalOutput::OUTPUTS, CanonicalModelHost::OPERATIONS);
+    }
     let mut models = output.models.into_iter();
     Ok((models.next().unwrap(), (0..inputs.len()).collect(), models.collect(), output.initialization))
 }
