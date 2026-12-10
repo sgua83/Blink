@@ -21,10 +21,10 @@ struct PlanHost {
     cfn<u32,address,usize> word;
     cfn<address,address> result;
 };
-extern "C" PlanCounts plan_parameters(address output,address arguments,usize start,PlanLayout layout,PlanHost host,
-    cfn<Input,address> next) on cpu
+extern "C" PlanCounts plan_parameters(address output,address arguments,usize count,usize start,PlanLayout layout,
+    PlanHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
-    requires nonzero(host.fields.part) requires nonzero(next) requires nonzero(host.grow)
+    requires nonzero(host.fields.part) requires nonzero(host.grow)
     requires nonzero(host.same_type) requires nonzero(host.initialize_type)
     requires nonzero(host.word) requires nonzero(host.result);
 
@@ -40,13 +40,9 @@ extern "C" usize task_components(address root,address output,ComponentHost host)
 struct WaitExtent { u32 size; u32 alignment; };
 struct WaitInput { Node type; u32 offset; };
 struct WaitWord { u32 offset; u8 scalar; };
-struct WaitHost {
-    Host ir;
-    cfn<WaitInput,address> next;
-    cfn<void,address,WaitWord> append;
-};
-extern "C" WaitExtent merge_wait_layout(address inputs,address output,WaitExtent original,WaitHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append);
+extern "C" WaitExtent merge_wait_layout(address inputs,usize count,address output,WaitExtent original,
+    Host ir,cfn<void,address,WaitWord> append) on cpu
+    requires nonzero(ir.inspect) requires nonzero(append);
 extern "C" usize task_return_index(address components,usize count,usize component) on cpu;
 
 extern "C" usize completion_word(Node layout,WaitWord word,Host ir) on cpu
@@ -84,27 +80,21 @@ struct LaunchGuard { usize parameter; u32 applicable; };
 struct PacketHost {
     Host ir;
     cfn<PacketArgument,address> next;
-    cfn<LaunchGuard,address,usize> guard;
     cfn<void,address,PacketField> append;
 };
 struct PackedArguments { WaitExtent extent; PlanCounts completions; };
-extern "C" PackedArguments pack_task_arguments(address context,usize guards,PacketNames names,PacketHost host,
+extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,PacketNames names,PacketHost host,
     address output,PlanLayout layout,PlanHost planning) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.guard) requires nonzero(host.append)
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append)
     requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
     requires nonzero(planning.fields.part) requires nonzero(planning.grow)
     requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
     requires nonzero(planning.word) requires nonzero(planning.result);
 
-struct LaunchReady { usize owners; u32 present; };
 struct LaunchOutputSpace { u32 tail; u32 alignment; u32 width; };
-struct LaunchOutputPlace { usize index; u32 base; u32 guarded; };
-struct LaunchOutputLayoutHost {
-    cfn<LaunchReady,address,usize> inspect;
-    cfn<void,address,LaunchOutputPlace> append;
-};
-extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,LaunchOutputLayoutHost host) on cpu
-    requires nonzero(space.alignment) requires nonzero(host.inspect) requires nonzero(host.append);
+extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,
+    cfn<u64,address,usize> inspect,cfn<void,address,usize,u32,u32> append) on cpu
+    requires nonzero(space.alignment) requires nonzero(inspect) requires nonzero(append);
 
 enum TaskSnapshotNames:u32 { Output=0; Parameter=1; };
 extern "C" void bind_task_snapshot_names(address snapshots,address bindings,TaskSnapshotNames role) on cpu;

@@ -65,16 +65,8 @@ mod task_packets {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::plan_parameters"]
-        fn plan_parameters(output: *mut c_void, arguments: *mut c_void, start: usize,
-            layout: PlanLayout, host: PlanHost, next: unsafe extern "C" fn(*mut c_void) -> Input) -> PlanCounts;
-    }
-
-    unsafe extern "C" fn next<'a, I: Iterator<Item = (usize, Option<&'a Ty>)>>(arguments: *mut c_void) -> Input {
-        let arguments = unsafe { &mut *arguments.cast::<I>() };
-        match arguments.next() {
-            Some((width, ty)) => Input { ty: ty.map_or(ptr::null(), ptr::from_ref), width },
-            None => Input { ty: ptr::null(), width: 0 },
-        }
+        fn plan_parameters(output: *mut c_void, arguments: *const Input, count: usize, start: usize,
+            layout: PlanLayout, host: PlanHost) -> PlanCounts;
     }
 
     unsafe extern "C" fn same_type(left: *const Ty, right: *const Ty) -> u32 {
@@ -103,9 +95,10 @@ mod task_packets {
         P: IntoIterator<Item = (usize, Option<&'a Ty>)>,
     {
         let mut rows = Vec::new();
-        let mut arguments = parameters.into_iter();
+        let arguments: Vec<Input> = parameters.into_iter()
+            .map(|(width, ty)| Input { ty: ty.map_or(ptr::null(), ptr::from_ref), width }).collect();
         let counts = unsafe {
-            plan_parameters(ptr::from_mut(&mut rows).cast(), ptr::from_mut(&mut arguments).cast(), start, PLAN_LAYOUT, PLAN_HOST, next::<P::IntoIter>)
+            plan_parameters(ptr::from_mut(&mut rows).cast(), arguments.as_ptr(), arguments.len(), start, PLAN_LAYOUT, PLAN_HOST)
         };
         unsafe { rows.set_len(counts.rows) };
         (counts.input, rows)
@@ -124,37 +117,26 @@ mod task_packets {
     struct WaitInput { ty: dataflow::Node, offset: u32 }
     #[repr(C)]
     pub(in crate::check) struct WaitWord { pub offset: u32, pub scalar: Scalar }
-    #[repr(C)]
-    struct WaitHost {
-        ir: dataflow::Host,
-        next: unsafe extern "C" fn(*mut c_void) -> WaitInput,
-        append: unsafe extern "C" fn(*mut Ty, WaitWord),
-    }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::merge_wait_layout"]
-        fn merge_wait_layout(inputs: *mut c_void, output: *mut Ty, extent: WaitExtent, host: WaitHost) -> WaitExtent;
+        fn merge_wait_layout(inputs: *const WaitInput, count: usize, output: *mut Ty, extent: WaitExtent,
+            ir: dataflow::Host, append: unsafe extern "C" fn(*mut Ty, WaitWord)) -> WaitExtent;
         #[link_name = "bootstrap.task_parameters::task_return_index"]
         fn b_task_return_index(components: *const usize, count: usize, component: usize) -> usize;
     }
 
-    pub(in crate::check) fn merge_task_wait_outputs<'a, I>(layout: &mut Ty, mut inputs: I)
+    pub(in crate::check) fn merge_task_wait_outputs<'a, I>(layout: &mut Ty, inputs: I)
     where
         I: Iterator<Item = &'a TaskInputCompletion>,
     {
-        unsafe extern "C" fn next<'a, I: Iterator<Item = &'a TaskInputCompletion>>(inputs: *mut c_void) -> WaitInput {
-            let inputs = unsafe { &mut *inputs.cast::<I>() };
-            match inputs.next() {
-                Some(value) => WaitInput { ty: dataflow::Node::ty(&value.layout), offset: value.offset },
-                None => WaitInput { ty: dataflow::Node::EMPTY, offset: 0 },
-            }
-        }
         unsafe extern "C" fn append(output: *mut Ty, word: WaitWord) {
             unsafe { &mut *output }.components.push((word.scalar, word.offset));
         }
+        let items: Vec<WaitInput> = inputs
+            .map(|value| WaitInput { ty: dataflow::Node::ty(&value.layout), offset: value.offset }).collect();
         let extent = WaitExtent { size: layout.size, alignment: layout.align };
-        let host = WaitHost { ir: dataflow::HOST, next: next::<I>, append };
-        let combined = unsafe { merge_wait_layout(ptr::from_mut(&mut inputs).cast(), layout, extent, host) };
+        let combined = unsafe { merge_wait_layout(items.as_ptr(), items.len(), layout, extent, dataflow::HOST, append) };
         layout.size = combined.size;
         layout.align = combined.alignment;
     }
@@ -201,7 +183,6 @@ mod task_packets {
     struct PacketHost {
         ir: dataflow::Host,
         next: unsafe extern "C" fn(*mut c_void) -> PacketArgument,
-        guard: unsafe extern "C" fn(*const c_void, usize) -> LaunchGuard,
         append: unsafe extern "C" fn(*mut c_void, PacketField),
     }
 
@@ -210,8 +191,8 @@ mod task_packets {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::pack_task_arguments"]
-        fn pack_task_arguments(context: *mut c_void, guards: usize, names: PacketNames, host: PacketHost,
-            output: *mut c_void, layout: PlanLayout, planning: PlanHost) -> PackedArguments;
+        fn pack_task_arguments(context: *mut c_void, guards: *const LaunchGuard, guard_count: usize,
+            names: PacketNames, host: PacketHost, output: *mut c_void, layout: PlanLayout, planning: PlanHost) -> PackedArguments;
     }
 
     pub(in crate::check) fn task_argument_packet<'a>(builder: &mut Builder<'_>, arguments: Vec<CallArgument>,
@@ -248,11 +229,6 @@ mod task_packets {
                 value: dataflow::Node::argument(argument), element, dataset_access,
                 borrowed: u32::from(borrowed.is_some()), parameter,
             }
-        }
-        unsafe extern "C" fn guard(context: *const c_void, index: usize) -> LaunchGuard {
-            let packet = unsafe { &*context.cast::<Packet<'_, '_, '_>>() };
-            let (parameter, guard) = &packet.guards[index];
-            LaunchGuard { parameter: *parameter, applicable: u32::from(guard.frame_output_type().is_some()) }
         }
         unsafe extern "C" fn append(context: *mut c_void, field: PacketField) {
             let packet = unsafe { &mut *context.cast::<Packet<'_, '_, '_>>() };
@@ -292,6 +268,8 @@ mod task_packets {
         let mut ty = Ty::unit();
         ty.name = "@task_arguments".into();
         let reference = Ty::builtin("address").unwrap();
+        let launch_guards: Vec<LaunchGuard> = guards.iter()
+            .map(|(parameter, guard)| LaunchGuard { parameter: *parameter, applicable: u32::from(guard.frame_output_type().is_some()) }).collect();
         let mut packet = Packet { builder, arguments: arguments.into_iter().enumerate(), borrowed, guards, pending: None,
             reference: &reference, ty, registers: Vec::new(), places: Vec::new() };
         let names = PacketNames {
@@ -303,7 +281,8 @@ mod task_packets {
         };
         let mut rows = Vec::new();
         let packed = unsafe {
-            pack_task_arguments(ptr::from_mut(&mut packet).cast(), guards.len(), names, PacketHost { ir: dataflow::HOST, next, guard, append },
+            pack_task_arguments(ptr::from_mut(&mut packet).cast(), launch_guards.as_ptr(), launch_guards.len(),
+                names, PacketHost { ir: dataflow::HOST, next, append },
                 ptr::from_mut(&mut rows).cast(), PLAN_LAYOUT, PLAN_HOST)
         };
         unsafe { rows.set_len(packed.completions.rows) };
@@ -315,24 +294,13 @@ mod task_packets {
     }
 
     #[repr(C)]
-    struct LaunchReady { owners: usize, present: u32 }
-
-    #[repr(C)]
     struct LaunchOutputSpace { tail: u32, alignment: u32, width: u32 }
-
-    #[repr(C)]
-    struct LaunchOutputPlace { index: usize, base: u32, guarded: u32 }
-
-    #[repr(C)]
-    struct LaunchOutputLayoutHost {
-        inspect: unsafe extern "C" fn(*mut c_void, usize) -> LaunchReady,
-        append: unsafe extern "C" fn(*mut c_void, LaunchOutputPlace),
-    }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::layout_launch_outputs"]
         fn layout_launch_outputs(space: LaunchOutputSpace, count: usize, context: *mut c_void,
-            host: LaunchOutputLayoutHost) -> u64;
+            inspect: unsafe extern "C" fn(*mut c_void, usize) -> u64,
+            append: unsafe extern "C" fn(*mut c_void, usize, u32, u32)) -> u64;
     }
 
     enum TaskCleanupType { Position(Ty), Dataset(usize) }
@@ -372,28 +340,29 @@ mod task_packets {
             output: Vec<TaskOutput<'a>>,
         }
 
-        unsafe extern "C" fn inspect(context: *mut c_void, index: usize) -> LaunchReady {
+        unsafe extern "C" fn inspect(context: *mut c_void, index: usize) -> u64 {
             let state = unsafe { &mut *context.cast::<Layout<'_>>() };
             let place = &state.places[index];
-            let present = place.guard.is_some();
-            if present {
+            if place.guard.is_some() {
                 let ty = match &place.ty {
                     TaskCleanupType::Position(ty) => ty,
                     TaskCleanupType::Dataset(element) => &state.arguments[*element],
                 };
                 state.pending_owners = ty.task_output_owners();
+                state.pending_owners.len() as u64
+            } else {
+                u64::MAX
             }
-            LaunchReady { owners: state.pending_owners.len(), present: u32::from(present) }
         }
 
-        unsafe extern "C" fn append(context: *mut c_void, row: LaunchOutputPlace) {
+        unsafe extern "C" fn append(context: *mut c_void, index: usize, base: u32, guarded: u32) {
             let state = unsafe { &mut *context.cast::<Layout<'_>>() };
-            let place = &state.places[row.index];
+            let place = &state.places[index];
             let (name, offset, layout) = state.fields.nth(place.field - state.next_field).unwrap();
             state.next_field = place.field + 1;
-            if row.guarded != 0 {
+            if guarded != 0 {
                 name.push(':');
-                name.push_str(&row.base.to_string());
+                name.push_str(&base.to_string());
             }
             let owners = std::mem::take(&mut state.pending_owners);
             let (ty, layout) = match &place.ty {
@@ -402,7 +371,7 @@ mod task_packets {
             };
             let location = TaskOutputLocation {
                 ty: dataflow::Node::ty(ty), layout, guard: place.guard, packet: *offset,
-                writes: u32::from(place.access == Access::Write), base: row.base,
+                writes: u32::from(place.access == Access::Write), base,
                 owner_offsets: dataflow::Span::field(&owners, |owner| &owner.0),
                 owner_types: dataflow::Span::field(&owners, |owner| &owner.1),
             };
@@ -412,8 +381,7 @@ mod task_packets {
         let output = Vec::with_capacity(places.len());
         let mut state = Layout { places, fields: fields.iter_mut(), next_field: 0, arguments, pending_owners: Vec::new(), output };
         let space = LaunchOutputSpace { tail, alignment: Scalar::Bool.align(), width: Scalar::Bool.size() };
-        let host = LaunchOutputLayoutHost { inspect, append };
-        let end = unsafe { layout_launch_outputs(space, places.len(), ptr::from_mut(&mut state).cast(), host) };
+        let end = unsafe { layout_launch_outputs(space, places.len(), ptr::from_mut(&mut state).cast(), inspect, append) };
         Some((u32::try_from(end).ok()?, state.output))
     }
 }
@@ -690,6 +658,7 @@ mod sdk_resources {
         registers: *mut c_void,
         locals: *mut c_void,
         code: *mut c_void,
+        local: usize,
     }
 
     #[repr(C)]
@@ -734,7 +703,6 @@ mod sdk_resources {
         layout: unsafe extern "C" fn(*mut c_void, usize) -> Layout,
         completions: unsafe extern "C" fn(*const c_void, usize) -> IrSpan,
         completion: unsafe extern "C" fn(*const c_void) -> Completion,
-        last_local: unsafe extern "C" fn(*mut c_void) -> usize,
         block: unsafe extern "C" fn(*mut c_void, *mut c_void, *const Input, ResourceHost),
         next: unsafe extern "C" fn(*mut c_void) -> Node,
         child: unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void,
@@ -746,7 +714,10 @@ mod sdk_resources {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ir_sdk_resources::sdk_call_arguments"]
-        fn arguments(source: *const c_void, count: usize, sink: ArgumentSink);
+        fn arguments(source: *const c_void, count: usize, context: *mut c_void,
+            original: unsafe extern "C" fn(*mut c_void, usize),
+            scalar: unsafe extern "C" fn(*mut c_void, Scalar, Reg),
+            packet: unsafe extern "C" fn(*mut c_void, usize, PacketType));
         #[link_name = "bootstrap.ir_sdk_resources::lower_sdk_resources"]
         fn lower(input: *const Input, host: ResourceHost);
         #[link_name = "bootstrap.ir_sdk_resources::sdk_resource_block"]
@@ -768,15 +739,21 @@ mod sdk_resources {
 
     impl Body {
         const NONE: Self = Self {
-            registers: ptr::null_mut(), locals: ptr::null_mut(), code: ptr::null_mut(),
+            registers: ptr::null_mut(), locals: ptr::null_mut(), code: ptr::null_mut(), local: 0,
         };
 
-        fn value(body: &mut ValueCode) -> Self {
+        fn new(registers: &mut Vec<Scalar>, locals: &mut BTreeMap<usize, Ty>, code: &mut Vec<Inst>) -> Self {
+            let local = locals.last_key_value().map_or(0, |(&end, _)| end);
             Self {
-                registers: ptr::from_mut(&mut body.registers).cast(),
-                locals: ptr::from_mut(&mut body.locals).cast(),
-                code: ptr::from_mut(&mut body.code).cast(),
+                registers: ptr::from_mut(registers).cast(),
+                locals: ptr::from_mut(locals).cast(),
+                code: ptr::from_mut(code).cast(),
+                local,
             }
+        }
+
+        fn value(body: &mut ValueCode) -> Self {
+            Self::new(&mut body.registers, &mut body.locals, &mut body.code)
         }
     }
 
@@ -798,11 +775,7 @@ mod sdk_resources {
 
     unsafe extern "C" fn stage_bodies(stage: *mut c_void) -> StageBodies {
         let stage = unsafe { &mut *stage.cast::<Stage>() };
-        let main = Body {
-            registers: ptr::from_mut(&mut stage.registers).cast(),
-            locals: ptr::from_mut(&mut stage.locals).cast(),
-            code: ptr::from_mut(&mut stage.code).cast(),
-        };
+        let main = Body::new(&mut stage.registers, &mut stage.locals, &mut stage.code);
         let values = match &mut stage.operation {
             Operation::CustomReduce(values) => values,
             Operation::CustomScan(scan) => &mut scan.values,
@@ -843,10 +816,6 @@ mod sdk_resources {
             parameters: IrSpan::field(&field.limits, |row| &row.parameter),
             distances: IrSpan::field(&field.limits, |row| &row.distance),
         }
-    }
-
-    unsafe extern "C" fn last_local(locals: *mut c_void) -> usize {
-        unsafe { &*locals.cast::<BTreeMap<usize, Ty>>() }.last_key_value().map_or(0, |(&end, _)| end)
     }
 
     unsafe extern "C" fn block(
@@ -928,14 +897,6 @@ mod sdk_resources {
     #[repr(C)]
     struct PacketType { element: PacketLayout, count: u32, size: u32, components: usize }
 
-    #[repr(C)]
-    struct ArgumentSink {
-        context: *mut c_void,
-        original: unsafe extern "C" fn(*mut c_void, usize),
-        scalar: unsafe extern "C" fn(*mut c_void, Scalar, Reg),
-        packet: unsafe extern "C" fn(*mut c_void, usize, PacketType),
-    }
-
     struct Arguments<'a> {
         source: &'a [CallArgument],
         locals: &'a mut BTreeMap<usize, Ty>,
@@ -1000,11 +961,7 @@ mod sdk_resources {
             locals: unsafe { &mut *locals.cast::<BTreeMap<usize, Ty>>() },
             values: Vec::with_capacity(count),
         };
-        let sink = ArgumentSink {
-            context: ptr::from_mut(&mut output).cast(),
-            original: original_argument, scalar: scalar_argument, packet: packet_argument,
-        };
-        unsafe { arguments(rows, count, sink); }
+        unsafe { arguments(rows, count, ptr::from_mut(&mut output).cast(), original_argument, scalar_argument, packet_argument); }
         let values = output.values;
         let target = CallTarget::External(ExternalName {
             library: crate::resource::RUNTIME_LIBRARY.into(),
@@ -1028,7 +985,7 @@ mod sdk_resources {
 
     const HOST: ResourceHost = ResourceHost {
         ir: dataflow::HOST, function: function_body, stages: program_stages, stage: stage_bodies,
-        layout, completions, completion, last_local, block, next, child, keep,
+        layout, completions, completion, block, next, child, keep,
         register, emit, call,
     };
 }
@@ -1940,8 +1897,7 @@ impl ApplicationLoads<'_, '_> {
     fn writes_local(&self, inst: &Inst, slot: usize) -> bool {
         let context = LocalWrite { loads: self, slot };
         let query = WriteQuery::of(&context, WriteQueryKind::Local, Some(slot));
-        let host = WriteHost { ir: dataflow::HOST, overlaps: local_call_write };
-        unsafe { source_instruction_writes(ptr::from_ref(inst).cast(), query, host) != 0 }
+        unsafe { source_instruction_writes(ptr::from_ref(inst).cast(), query, dataflow::HOST, local_call_write) != 0 }
     }
     fn writes(&self,inst:&Inst,load:&Inst)->bool {
         match &load.kind {
@@ -1953,8 +1909,7 @@ impl ApplicationLoads<'_, '_> {
     fn writes_indexed(&self, inst: &Inst, read: &IndexedSource, word: u32, scalar: Scalar) -> bool {
         let context = IndexedWrite { loads: self, read, word, scalar };
         let query = WriteQuery::of(&context, WriteQueryKind::Indexed, None);
-        let host = WriteHost { ir: dataflow::HOST, overlaps: indexed_write };
-        unsafe { source_instruction_writes(ptr::from_ref(inst).cast(), query, host) != 0 }
+        unsafe { source_instruction_writes(ptr::from_ref(inst).cast(), query, dataflow::HOST, indexed_write) != 0 }
     }
     fn index_equal(&self, reg: Reg, index: &Value, path: &bounds::Clause, env: &BTreeMap<String, Binding>) -> bool {
         if self.same(reg, index.regs[0]) { return true; }
@@ -2045,8 +2000,7 @@ impl Builder<'_> {
         let scalar = place.ty().components[component].0;
         let context = ConditionWrite { loads: &loads, position, scalar, index };
         let query = WriteQuery::of(&context, WriteQueryKind::Condition, slot);
-        let host = WriteHost { ir: dataflow::HOST, overlaps: condition_call_write };
-        unsafe { source_block_writes(dataflow::Span::slice(code), query, host) != 0 }
+        unsafe { source_block_writes(dataflow::Span::slice(code), query, dataflow::HOST, condition_call_write) != 0 }
     }
     pub(super) fn application_iteration_interference<'s>(&self, data: &DataReference, index: &Value, proof: &mut bounds::Proof, states: impl Iterator<Item=&'s flow::LoopState>+Clone, controls: &BTreeMap<Reg, Value>, writes: &effects::LoopWrites) {
         let loads = ApplicationLoads(self);
@@ -2086,10 +2040,7 @@ impl Builder<'_> {
         let loads = ApplicationLoads(self);
         let mut truths = SnapshotTruthContext { builder: self, branches: BTreeMap::new() };
         move |reg| {
-            let host = SnapshotHost {
-                registers: REGISTER_HOST, truth_context: ptr::from_mut(&mut truths).cast(), truth: snapshot_truth,
-            };
-            unsafe { source_read_snapshot(loads.register_source(), host, reg) }
+            unsafe { source_read_snapshot(loads.register_source(), REGISTER_HOST, ptr::from_mut(&mut truths).cast(), snapshot_truth, reg) }
         }
     }
 }
@@ -2153,12 +2104,6 @@ impl DatasetFrameLayout {
 
 #[repr(C)]
 struct NestedFrameLoad { layout: DatasetFrameLayout, word: u32, scalar: u32 }
-
-#[repr(C)]
-struct FrameIndex {
-    context: *const c_void,
-    matches: unsafe extern "C" fn(*const c_void, Reg) -> u32,
-}
 
 type ResourceLocation = (effects::StorageWrite, Ty, DataLayout);
 
@@ -2353,7 +2298,8 @@ unsafe extern "C" {
     fn source_resource_storage_step(cursor: *mut ResourceStorageCursor, source: SnapshotSource,
         host: RegisterHost, storage: ResourceStorageHost, root_matched: u32, unresolved: u32) -> ResourceStorageNeed;
     #[link_name = "bootstrap.application_snapshot::application_dataset_position"]
-    fn source_dataset_position(source: SnapshotSource, host: RegisterHost, node: dataflow::Node, frame: StoredDatasetFrame, index: FrameIndex) -> u32;
+    fn source_dataset_position(source: SnapshotSource, host: RegisterHost, node: dataflow::Node, frame: StoredDatasetFrame,
+        index_context: *const c_void, matches: unsafe extern "C" fn(*const c_void, Reg) -> u32) -> u32;
     #[link_name = "bootstrap.application_snapshot::application_same_position"]
     fn source_same_position(source: SnapshotSource, host: RegisterHost, a: dataflow::Node, b: dataflow::Node,
         exact_index: u32) -> u32;
@@ -2400,17 +2346,13 @@ struct WriteEffect {
     kind: WriteEffectKind,
 }
 
-#[repr(C)]
-struct WriteHost {
-    ir: dataflow::Host,
-    overlaps: unsafe extern "C" fn(*const c_void, WriteEffect) -> u32,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.application_snapshot::application_instruction_writes"]
-    fn source_instruction_writes(inst: *const c_void, query: WriteQuery, host: WriteHost) -> u32;
+    fn source_instruction_writes(inst: *const c_void, query: WriteQuery, ir: dataflow::Host,
+        overlaps: unsafe extern "C" fn(*const c_void, WriteEffect) -> u32) -> u32;
     #[link_name = "bootstrap.application_snapshot::application_block_writes"]
-    fn source_block_writes(code: dataflow::Span, query: WriteQuery, host: WriteHost) -> u32;
+    fn source_block_writes(code: dataflow::Span, query: WriteQuery, ir: dataflow::Host,
+        overlaps: unsafe extern "C" fn(*const c_void, WriteEffect) -> u32) -> u32;
 }
 
 struct LocalWrite<'a, 'builder, 'world> {
@@ -2556,20 +2498,14 @@ const REGISTER_HOST: RegisterHost = RegisterHost {
 #[repr(u32)]
 enum SnapshotTruth { Unknown, Yes, No }
 
-#[repr(C)]
-struct SnapshotHost {
-    registers: RegisterHost,
-    truth_context: *mut c_void,
-    truth: unsafe extern "C" fn(*mut c_void, Reg) -> SnapshotTruth,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.application_snapshot::application_register_constant"]
     fn source_register_constant(source: SnapshotSource, host: RegisterHost, register: Reg) -> AddressWord;
     #[link_name = "bootstrap.application_snapshot::application_register_equal"]
     fn source_register_equal(source: SnapshotSource, host: RegisterHost, left: Reg, right: Reg) -> u32;
     #[link_name = "bootstrap.application_snapshot::read_snapshot"]
-    fn source_read_snapshot(source: SnapshotSource, host: SnapshotHost, register: Reg) -> Reg;
+    fn source_read_snapshot(source: SnapshotSource, registers: RegisterHost, truth_context: *mut c_void,
+        truth: unsafe extern "C" fn(*mut c_void, Reg) -> SnapshotTruth, register: Reg) -> Reg;
 }
 
 unsafe extern "C" fn snapshot_block(context: *const c_void, at: usize) -> dataflow::Span {
@@ -2653,9 +2589,8 @@ unsafe extern "C" fn stored_matches_position(context: *const c_void, source: *co
     };
     let layout = DatasetFrameLayout::new(data.root.regs[0], &data.ty, &data.layout, data.root.ty == Ty::scalar(Scalar::U64));
     let frame = StoredDatasetFrame { layout, writes: query.writes.into(), slots, place };
-    let index = FrameIndex { context, matches: stored_dataset_index_matches };
     unsafe { source_dataset_position(ApplicationLoads(query.builder).register_source(), REGISTER_HOST,
-        dataflow::Node::indexed(source), frame, index) }
+        dataflow::Node::indexed(source), frame, context, stored_dataset_index_matches) }
 }
 
 unsafe extern "C" fn stored_dataset_index_matches(context: *const c_void, reg: Reg) -> u32 {

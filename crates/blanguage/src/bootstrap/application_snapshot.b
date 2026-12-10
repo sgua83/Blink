@@ -431,6 +431,14 @@ extern "C" u32 application_register_equal(SnapshotSource source, RegisterHost ho
     return u32(matching && !intervening_write(source, host, begin, end, a_definition.instruction, a));
 }
 
+struct SnapshotHost {
+    RegisterHost registers;
+    address truth_context;
+    cfn<SnapshotTruth,address,usize> truth;
+};
+struct WriteHost { Host ir; cfn<u32,address,WriteEffect> overlaps; };
+struct FrameIndex { address context; cfn<u32,address,usize> matches; };
+
 struct SnapshotWalk { address read; u32 stopped; };
 
 SnapshotWalk scan_block(SnapshotSource source, SnapshotHost host, Span code, address newest) on cpu
@@ -465,11 +473,12 @@ SnapshotWalk scan_block(SnapshotSource source, SnapshotHost host, Span code, add
     return SnapshotWalk(read, 0);
 }
 
-extern "C" usize read_snapshot(SnapshotSource source, SnapshotHost host, usize register) on cpu
-    requires nonzero(host.registers.ir.inspect) requires nonzero(host.registers.block)
-    requires nonzero(host.registers.writes_local) requires nonzero(host.registers.loop_effects)
-    requires nonzero(host.registers.writes_load)
- requires nonzero(host.truth) {
+extern "C" usize read_snapshot(SnapshotSource source, RegisterHost registers, address truth_context,
+    cfn<SnapshotTruth,address,usize> truth, usize register) on cpu
+    requires nonzero(registers.ir.inspect) requires nonzero(registers.block)
+    requires nonzero(registers.writes_local) requires nonzero(registers.loop_effects)
+    requires nonzero(registers.writes_load) requires nonzero(truth) {
+    SnapshotHost host = SnapshotHost(registers, truth_context, truth);
     RegisterDefinition definition = application_register_definition(source, host.registers, register);
     if (definition.instruction == address()) { return register; }
     address read = definition.instruction;
@@ -524,16 +533,16 @@ bool reference_writes(Span arguments, WriteQuery query, WriteHost host) on cpu
     return false;
 }
 
-extern "C" u32 application_instruction_writes(address item, WriteQuery query, WriteHost host) on cpu
+u32 instruction_writes(address item, WriteQuery query, WriteHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.overlaps) {
     View inst = instruction(item, host.ir);
     if (query.has_slot != 0 && writes_slot(item, query.slot, host.ir)) { return 1; }
     if (inst.tag == OP_BRANCH || inst.tag == OP_LOOP_VALUE) {
-        if (application_block_writes(inst.first, query, host) != 0) { return 1; }
-        return application_block_writes(inst.second, query, host);
+        if (block_writes(inst.first, query, host) != 0) { return 1; }
+        return block_writes(inst.second, query, host);
     }
     if (inst.tag == OP_SCOPE || (inst.tag == OP_CLEANUP && query.kind == WriteQueryKind::Condition)) {
-        return application_block_writes(inst.first, query, host);
+        return block_writes(inst.first, query, host);
     }
     if (inst.tag == OP_INVOKE) {
         if (query.kind == WriteQueryKind::Indexed &&
@@ -549,14 +558,26 @@ extern "C" u32 application_instruction_writes(address item, WriteQuery query, Wr
     return 0;
 }
 
-extern "C" u32 application_block_writes(Span code, WriteQuery query, WriteHost host) on cpu
+u32 block_writes(Span code, WriteQuery query, WriteHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.overlaps) {
     usize index = 0u64;
     while (index < code.count) {
-        if (application_instruction_writes(item_at(code, index), query, host) != 0) { return 1; }
+        if (instruction_writes(item_at(code, index), query, host) != 0) { return 1; }
         index += 1u64;
     }
     return 0;
+}
+
+extern "C" u32 application_instruction_writes(address item, WriteQuery query, Host ir,
+    cfn<u32,address,WriteEffect> overlaps) on cpu
+    requires nonzero(ir.inspect) requires nonzero(overlaps) {
+    return instruction_writes(item, query, WriteHost(ir, overlaps));
+}
+
+extern "C" u32 application_block_writes(Span code, WriteQuery query, Host ir,
+    cfn<u32,address,WriteEffect> overlaps) on cpu
+    requires nonzero(ir.inspect) requires nonzero(overlaps) {
+    return block_writes(code, query, WriteHost(ir, overlaps));
 }
 
 const u32 INDEXED_VIEW = 1;
@@ -975,10 +996,12 @@ bool same_dataset_frame(SnapshotSource source, RegisterHost host, StoredDatasetF
     return application_register_equal(source, host, root, frame.layout.root) != 0;
 }
 
-extern "C" u32 application_dataset_position(SnapshotSource source, RegisterHost host, Node source_node, StoredDatasetFrame frame, FrameIndex index) on cpu
+extern "C" u32 application_dataset_position(SnapshotSource source, RegisterHost host, Node source_node, StoredDatasetFrame frame,
+    address index_context, cfn<u32,address,usize> matches) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.block)
     requires nonzero(host.writes_local) requires nonzero(host.loop_effects)
-    requires nonzero(host.writes_load) requires nonzero(index.matches) {
+    requires nonzero(host.writes_load) requires nonzero(matches) {
+    FrameIndex index = FrameIndex(index_context, matches);
     View target = host.ir.inspect(source_node);
     if (target.tag != INDEXED_VIEW) { return 0; }
     OriginalAddress address_parts = original_address(target.first);

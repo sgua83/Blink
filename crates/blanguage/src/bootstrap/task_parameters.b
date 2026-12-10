@@ -83,19 +83,21 @@ void plan_argument(Input source,inout PlanInput cursor,address output,inout Task
     cursor.argument+=1u64;
 }
 
-extern "C" PlanCounts plan_parameters(address output,address arguments,usize start,PlanLayout layout,PlanHost host,
-    cfn<Input,address> next) on cpu
+extern "C" PlanCounts plan_parameters(address output,address arguments,usize count,usize start,PlanLayout layout,
+    PlanHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
-    requires nonzero(host.fields.part) requires nonzero(next) requires nonzero(host.grow)
+    requires nonzero(host.fields.part) requires nonzero(host.grow)
     requires nonzero(host.same_type) requires nonzero(host.initialize_type)
     requires nonzero(host.word) requires nonzero(host.result) {
     TaskPlan plan=TaskPlan(TaskSlots(address(),0u64),layout,0u64);
     PlanInput cursor=PlanInput(start,0u64);
-    while(true){
-        let source=next(arguments);
-        if(address_bits(source.type)==0u64 && source.width==0u64){return PlanCounts(cursor.input,plan.count);}
+    usize index=0u64;
+    while(index<count){
+        let source=unsafe_position<Input>(unsafe_address(address_bits(arguments)+index*size_of<Input>()));
         plan_argument(source,cursor,output,plan,host);
+        index+=1u64;
     }
+    return PlanCounts(cursor.input,plan.count);
 }
 
 struct Components { TaskSlots slots; usize count; };
@@ -165,21 +167,22 @@ WaitWord wait_word(Span components,usize index,Host ir) on cpu requires nonzero(
     return WaitWord(u32(word.a),u8(word.c));
 }
 
-extern "C" WaitExtent merge_wait_layout(address inputs,address output,WaitExtent original,WaitHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append) {
+extern "C" WaitExtent merge_wait_layout(address inputs,usize count,address output,WaitExtent original,
+    Host ir,cfn<void,address,WaitWord> append) on cpu
+    requires nonzero(ir.inspect) requires nonzero(append) {
     WaitExtent extent=original;
     OrderedTree words=OrderedTree(address(),0u64,0u64,0u64);
     let tree=address_of(words);
     let stride=size_of<WaitWordCell>();
-    while (true) {
-        let input=host.next(inputs);
-        if (input.type.data==address()) { break; }
-        let layout=host.ir.inspect(input.type);
+    usize index=0u64;
+    while (index<count) {
+        let input=unsafe_position<WaitInput>(unsafe_address(address_bits(inputs)+index*size_of<WaitInput>()));
+        let layout=ir.inspect(input.type);
         extent.size=max(extent.size,input.offset+u32(layout.a));
         extent.alignment=max(extent.alignment,u32(layout.b));
         usize component=0u64;
         while (component<layout.second.count) {
-            let relative=wait_word(layout.second,component,host.ir);
+            let relative=wait_word(layout.second,component,ir);
             let word=WaitWord(input.offset+relative.offset,relative.scalar);
             let found=ordered_tree_seek(tree,stride,address_of(word),c_function(compare_wait_words));
             if (found.entry==address()) {
@@ -188,11 +191,12 @@ extern "C" WaitExtent merge_wait_layout(address inputs,address output,WaitExtent
             }
             component+=1u64;
         }
+        index+=1u64;
     }
     FactCursor cursor=ordered_tree_cursor(tree,stride);
     address entry=ordered_tree_step(tree,stride,address_of(cursor),0);
     while (entry!=address()) {
-        host.append(output,unsafe_position<WaitWord>(entry));
+        append(output,unsafe_position<WaitWord>(entry));
         entry=ordered_tree_step(tree,stride,address_of(cursor),0);
     }
     fact_tree_clear(tree);
@@ -388,9 +392,9 @@ WaitExtent pack_arguments(address context,PacketNames names,PacketHost host,addr
     return size>0xffffffffu64 ? WaitExtent(0,0) : WaitExtent(u32(size),extent.alignment);
 }
 
-extern "C" PackedArguments pack_task_arguments(address context,usize guards,PacketNames names,PacketHost host,
+extern "C" PackedArguments pack_task_arguments(address context,address guards,usize guard_count,PacketNames names,PacketHost host,
     address output,PlanLayout layout,PlanHost planning) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.guard) requires nonzero(host.append)
+    requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.append)
     requires nonzero(planning.fields.types.inspect) requires nonzero(planning.fields.types.child)
     requires nonzero(planning.fields.part) requires nonzero(planning.grow)
     requires nonzero(planning.same_type) requires nonzero(planning.initialize_type)
@@ -399,8 +403,8 @@ extern "C" PackedArguments pack_task_arguments(address context,usize guards,Pack
     let tree=address_of(ranks);
     let stride=size_of<LaunchGuardCell>();
     usize index=0u64;
-    while(index<guards) {
-        let guard=host.guard(context,index);
+    while(index<guard_count) {
+        let guard=unsafe_position<LaunchGuard>(unsafe_address(address_bits(guards)+index*size_of<LaunchGuard>()));
         if(guard.applicable!=0) {
             let row=LaunchGuardRow(guard.parameter,index);
             let found=ordered_tree_seek(tree,stride,address_of(row),c_function(compare_launch_guards));
@@ -417,21 +421,22 @@ extern "C" PackedArguments pack_task_arguments(address context,usize guards,Pack
     return PackedArguments(extent,PlanCounts(cursor.input,plan.count));
 }
 
-extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,LaunchOutputLayoutHost host) on cpu
-    requires nonzero(space.alignment) requires nonzero(host.inspect) requires nonzero(host.append) {
+extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,
+    cfn<u64,address,usize> inspect,cfn<void,address,usize,u32,u32> append) on cpu
+    requires nonzero(space.alignment) requires nonzero(inspect) requires nonzero(append) {
     u32 tail=space.tail;
     usize index=0u64;
     while(index<count) {
-        let ready=host.inspect(context,index);
-        if(ready.present!=0) {
+        let owners=inspect(context,index);
+        if(owners!=~0u64) {
             let begin=natural_size(tail,space.alignment);
-            if(begin>0xffffffffu64 || ready.owners>0xffffffffu64) { return 0x100000000u64; }
-            let width=u64(space.width)*ready.owners;
+            if(begin>0xffffffffu64 || owners>0xffffffffu64) { return 0x100000000u64; }
+            let width=u64(space.width)*owners;
             if(width>0xffffffffu64-begin) { return 0x100000000u64; }
             tail=u32(begin+width);
-            host.append(context,LaunchOutputPlace(index,u32(begin),1));
+            append(context,index,u32(begin),1);
         } else {
-            host.append(context,LaunchOutputPlace(index,0,0));
+            append(context,index,0,0);
         }
         index+=1u64;
     }

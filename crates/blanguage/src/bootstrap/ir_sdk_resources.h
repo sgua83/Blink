@@ -7,7 +7,7 @@ import bootstrap.ir_dataflow;
 struct SdkResourceInput {
     Span functions; Span root; address programs; usize program_count; address completions;
 };
-struct SdkResourceBody { address registers; address locals; address code; };
+struct SdkResourceBody { address registers; address locals; address code; usize local; };
 struct SdkResourceStage {
     SdkResourceBody main; SdkResourceBody project; SdkResourceBody identity; SdkResourceBody combine;
 };
@@ -28,14 +28,10 @@ struct SdkPacketLayout {
     array<SdkPacketField,2> members;
 };
 struct SdkPacketType { SdkPacketLayout element; u32 count; u32 size; usize components; };
-struct SdkArgumentSink {
-    address context;
-    cfn<void,address,usize> original;
-    cfn<void,address,u8,usize> scalar;
-    cfn<void,address,usize,SdkPacketType> packet;
-};
-extern "C" void sdk_call_arguments(address arguments,usize count,SdkArgumentSink sink) on cpu
-    requires nonzero(sink.original) requires nonzero(sink.scalar) requires nonzero(sink.packet);
+extern "C" void sdk_call_arguments(address arguments,usize count,address context,
+    cfn<void,address,usize> original,cfn<void,address,u8,usize> scalar,
+    cfn<void,address,usize,SdkPacketType> packet) on cpu
+    requires nonzero(original) requires nonzero(scalar) requires nonzero(packet);
 enum ApplicationResourceKind:u32 { Allocate=0; Run=1; Complete=2; TaskStart=3; Other=4; };
 struct ApplicationResourceSlot {ApplicationResourceKind kind;usize index;};
 extern "C" ApplicationResourceSlot application_resource_slot(Span library,Span symbol) on cpu;
@@ -48,7 +44,6 @@ struct SdkResourceHost {
     cfn<SdkResourceLayout,address,usize> layout;
     cfn<Span,address,usize> completions;
     cfn<SdkCompletion,address> completion;
-    cfn<usize,address> last_local;
     cfn<void,address,address,address,SdkResourceHost> block;
     cfn<Node,address> next;
     cfn<address,address,u32> child;
@@ -59,7 +54,7 @@ struct SdkResourceHost {
 };
 extern "C" void lower_sdk_resources(read SdkResourceInput input,SdkResourceHost host) on cpu
     requires nonzero(host.function) requires nonzero(host.stages) requires nonzero(host.stage)
-    requires nonzero(host.last_local) requires nonzero(host.block);
+    requires nonzero(host.block);
 extern "C" void sdk_resource_block(address state,read SdkResourceInput input,
     SdkResourceHost host,address block,address instruction_slot) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.next) requires nonzero(host.child)

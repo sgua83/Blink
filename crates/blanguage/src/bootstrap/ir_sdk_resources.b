@@ -132,21 +132,23 @@ SdkPacketLayout sdk_packet_layout(SdkArgumentKind kind) on cpu {
         array<SdkPacketField,2>(SdkPacketField(empty,u8(0),0)));
 }
 
-extern "C" void sdk_call_arguments(address arguments,usize count,SdkArgumentSink sink) on cpu
-    requires nonzero(sink.original) requires nonzero(sink.scalar) requires nonzero(sink.packet) {
+extern "C" void sdk_call_arguments(address arguments,usize count,address context,
+    cfn<void,address,usize> original,cfn<void,address,u8,usize> scalar,
+    cfn<void,address,usize,SdkPacketType> packet) on cpu
+    requires nonzero(original) requires nonzero(scalar) requires nonzero(packet) {
     usize at=0u64;
     while(at<count){
         let item=unsafe_position<SdkArgument>(unsafe_address(address_bits(arguments)+at*size_of<SdkArgument>()));
-        if(item.kind==SdkArgumentKind::Original){sink.original(sink.context,item.value);}
+        if(item.kind==SdkArgumentKind::Original){original(context,item.value);}
         else if(item.kind==SdkArgumentKind::U32 || item.kind==SdkArgumentKind::U64){
-            let scalar=item.kind==SdkArgumentKind::U32 ? NATIVE_U32 : NATIVE_U64;
-            sink.scalar(sink.context,scalar,item.value);
+            let scalar_kind=item.kind==SdkArgumentKind::U32 ? NATIVE_U32 : NATIVE_U64;
+            scalar(context,scalar_kind,item.value);
         }else{
             let layout=sdk_packet_layout(item.kind);
             let length=u32(item.count);
             let bytes=u32(fixed_array(layout.size,layout.alignment,length).size);
             let components=u64(length)*max(1u64,u64(layout.fields));
-            sink.packet(sink.context,item.value,SdkPacketType(layout,length,bytes,components));
+            packet(context,item.value,SdkPacketType(layout,length,bytes,components));
         }
         at+=1u64;
     }
@@ -360,14 +362,13 @@ extern "C" void sdk_resource_block(address state, read SdkResourceInput input,
 }
 
 void sdk_resource_body(SdkResourceBody body, read SdkResourceInput input, SdkResourceHost host) on cpu
-    requires nonzero(host.last_local) requires nonzero(host.block) {
-    SdkResourceState state = SdkResourceState(body.registers, body.locals,
-        host.last_local(body.locals));
+    requires nonzero(host.block) {
+    SdkResourceState state = SdkResourceState(body.registers, body.locals, body.local);
     host.block(body.code, address_of(state), address_of(input), host);
 }
 
 void sdk_resource_stages(Span stages, read SdkResourceInput input, SdkResourceHost host) on cpu
-    requires nonzero(host.stage) requires nonzero(host.last_local) requires nonzero(host.block) {
+    requires nonzero(host.stage) requires nonzero(host.block) {
     usize index = 0u64;
     while (index < stages.count) {
         SdkResourceStage stage = host.stage(node_at(stages, index, N_STAGE).data);
@@ -383,7 +384,7 @@ void sdk_resource_stages(Span stages, read SdkResourceInput input, SdkResourceHo
 
 extern "C" void lower_sdk_resources(read SdkResourceInput input, SdkResourceHost host) on cpu
     requires nonzero(host.function) requires nonzero(host.stages) requires nonzero(host.stage)
-    requires nonzero(host.last_local) requires nonzero(host.block) {
+    requires nonzero(host.block) {
     usize function_index = 0u64;
     while (function_index < input.functions.count) {
         SdkResourceBody body = host.function(node_at(input.functions, function_index, N_INSTRUCTION).data);
