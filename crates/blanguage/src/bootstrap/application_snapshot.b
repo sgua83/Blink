@@ -913,13 +913,19 @@ Word application_nested_frame(SnapshotSource source, RegisterHost host, NestedFr
 }
 
 extern "C" ResourceStorageNeed application_resource_storage_step(inout ResourceStorageCursor cursor,
-    SnapshotSource source, RegisterHost host, ResourceStorageHost storage, u32 root_matched, u32 unresolved) on cpu
+    SnapshotSource source, RegisterHost host, address storage_context,
+    cfn<ResourceEdgeKind,address> edge, cfn<ResourceParent,address> parent,
+    cfn<ResourceField,address,usize> ensures memory(read) field,
+    cfn<address,address> ensures memory(read) element_type,
+    cfn<NestedFrameLoad,address,u32> ensures memory(read) load,
+    cfn<u32,address,usize> index_matches, cfn<void,address,usize,u32> emit,
+    u32 root_matched, u32 unresolved) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.block)
     requires nonzero(host.writes_local) requires nonzero(host.loop_effects)
     requires nonzero(host.writes_load)
-    requires nonzero(storage.edge) requires nonzero(storage.parent)
-    requires nonzero(storage.field) requires nonzero(storage.element_type)
-    requires nonzero(storage.load) requires nonzero(storage.index_matches) requires nonzero(storage.emit) {
+    requires nonzero(edge) requires nonzero(parent)
+    requires nonzero(field) requires nonzero(element_type)
+    requires nonzero(load) requires nonzero(index_matches) requires nonzero(emit) {
     if (cursor.phase == ResourceStoragePhase::Begin) {
         if (root_matched != 0) { return ResourceStorageNeed::Root; }
         if (unresolved != 0) { return ResourceStorageNeed::Unavailable; }
@@ -927,46 +933,46 @@ extern "C" ResourceStorageNeed application_resource_storage_step(inout ResourceS
     }
     while (true) {
         if (cursor.phase == ResourceStoragePhase::Edges) {
-            ResourceEdgeKind edge = storage.edge(storage.context);
-            if (edge == ResourceEdgeKind::End) {
+            ResourceEdgeKind next_edge = edge(storage_context);
+            if (next_edge == ResourceEdgeKind::End) {
                 return cursor.produced != 0 ? ResourceStorageNeed::Complete : ResourceStorageNeed::Unavailable;
             }
-            if (edge == ResourceEdgeKind::Other) { return ResourceStorageNeed::Unavailable; }
-            if (edge == ResourceEdgeKind::Inactive) { continue; }
+            if (next_edge == ResourceEdgeKind::Other) { return ResourceStorageNeed::Unavailable; }
+            if (next_edge == ResourceEdgeKind::Inactive) { continue; }
             cursor.phase = ResourceStoragePhase::Parents;
             return ResourceStorageNeed::ResolveParent;
         }
         if (cursor.phase == ResourceStoragePhase::Parents) {
-            ResourceParent parent = storage.parent(storage.context);
-            if (parent.kind == ResourceParentKind::Unavailable) { return ResourceStorageNeed::Unavailable; }
-            if (parent.kind == ResourceParentKind::End) {
+            ResourceParent next_parent = parent(storage_context);
+            if (next_parent.kind == ResourceParentKind::Unavailable) { return ResourceStorageNeed::Unavailable; }
+            if (next_parent.kind == ResourceParentKind::End) {
                 cursor.phase = ResourceStoragePhase::Edges;
                 continue;
             }
-            address ty = parent.ty;
+            address ty = next_parent.ty;
             usize field_index = 0u64;
             u32 word = 0;
-            while (field_index < parent.fields.count) {
-                ResourceField field = storage.field(ty, register_at(parent.fields, field_index));
-                word += field.word;
-                ty = field.ty;
+            while (field_index < next_parent.fields.count) {
+                ResourceField part = field(ty, register_at(next_parent.fields, field_index));
+                word += part.word;
+                ty = part.ty;
                 field_index += 1u64;
             }
-            cursor.request = storage.element_type(ty);
+            cursor.request = element_type(ty);
             if (cursor.request == address()) { return ResourceStorageNeed::Unavailable; }
-            cursor.root = parent.root;
+            cursor.root = next_parent.root;
             cursor.word = word;
-            cursor.indexed = u32(parent.kind == ResourceParentKind::Frame && parent.indexed != 0);
+            cursor.indexed = u32(next_parent.kind == ResourceParentKind::Frame && next_parent.indexed != 0);
             cursor.phase = ResourceStoragePhase::Emit;
             return ResourceStorageNeed::ResolveElement;
         }
         Word loaded = Word(0, 0u64);
         if (cursor.indexed != 0) {
-            NestedFrameLoad request = storage.load(storage.context, cursor.word);
-            loaded = application_nested_frame(source, host, request, FrameIndex(storage.context, storage.index_matches));
+            NestedFrameLoad request = load(storage_context, cursor.word);
+            loaded = application_nested_frame(source, host, request, FrameIndex(storage_context, index_matches));
         }
         usize root = loaded.present != 0 ? loaded.value : cursor.root;
-        storage.emit(storage.context, root, u32(loaded.present == 0));
+        emit(storage_context, root, u32(loaded.present == 0));
         cursor.produced = 1;
         cursor.request = address();
         cursor.phase = ResourceStoragePhase::Parents;

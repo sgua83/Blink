@@ -96,16 +96,10 @@ LoopComponentRequest impl_advance_loop_components(inout LoopComponentCursor curs
     read LoopComponentOwner owner, usize count, address context,
     cfn<LoopWriteKind,address,usize> kind, u32 same_element) on cpu requires nonzero(kind);
 struct ElementOriginSource { address identity; usize component; u32 element; };
-struct ElementOriginHost {
-    address context;
-    cfn<void,address,usize> row;
-    cfn<ElementOriginSource,address> next;
-    cfn<void,address,address,usize,u32> keep;
-    cfn<void,address,usize> discard;
-};
-void impl_bind_element_origins(address registers, usize width, address writes, usize count,
-    ElementOriginHost host) on cpu
-    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) requires nonzero(host.discard);
+extern "C" void bind_element_origins(address registers, usize width, address writes, usize count,
+    address context, cfn<void,address,usize> row, cfn<ElementOriginSource,address> next,
+    cfn<void,address,address,usize,u32> keep, cfn<void,address,usize> discard) on cpu
+    requires nonzero(row) requires nonzero(next) requires nonzero(keep) requires nonzero(discard);
 struct LoopProofField { u32 word; u32 present; };
 void impl_apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry, usize count, address context,
     cfn<void,address> on_deferred, cfn<void,address> on_external, cfn<void,address,u32> on_forget) on cpu

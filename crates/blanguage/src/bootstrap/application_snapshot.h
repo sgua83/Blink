@@ -78,25 +78,20 @@ struct ResourceStorageCursor {
 };
 struct ResourceParent { address ty; Span fields; usize root; ResourceParentKind kind; u32 indexed; };
 struct ResourceField { address ty; u32 word; };
-struct ResourceStorageHost {
-    address context;
-    cfn<ResourceEdgeKind,address> edge;
-    cfn<ResourceParent,address> parent;
-    cfn<ResourceField,address,usize> ensures memory(read) field;
-    cfn<address,address> ensures memory(read) element_type;
-    cfn<NestedFrameLoad,address,u32> ensures memory(read) load;
-    cfn<u32,address,usize> index_matches;
-    cfn<void,address,usize,u32> emit;
-};
-
 extern "C" ResourceStorageNeed application_resource_storage_step(inout ResourceStorageCursor cursor,
-    SnapshotSource source, RegisterHost host, ResourceStorageHost storage, u32 root_matched, u32 unresolved) on cpu
+    SnapshotSource source, RegisterHost host, address storage_context,
+    cfn<ResourceEdgeKind,address> edge, cfn<ResourceParent,address> parent,
+    cfn<ResourceField,address,usize> ensures memory(read) field,
+    cfn<address,address> ensures memory(read) element_type,
+    cfn<NestedFrameLoad,address,u32> ensures memory(read) load,
+    cfn<u32,address,usize> index_matches, cfn<void,address,usize,u32> emit,
+    u32 root_matched, u32 unresolved) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.block)
     requires nonzero(host.writes_local) requires nonzero(host.loop_effects)
     requires nonzero(host.writes_load)
-    requires nonzero(storage.edge) requires nonzero(storage.parent)
-    requires nonzero(storage.field) requires nonzero(storage.element_type)
-    requires nonzero(storage.load) requires nonzero(storage.index_matches) requires nonzero(storage.emit);
+    requires nonzero(edge) requires nonzero(parent)
+    requires nonzero(field) requires nonzero(element_type)
+    requires nonzero(load) requires nonzero(index_matches) requires nonzero(emit);
 extern "C" u32 application_dataset_position(SnapshotSource source, RegisterHost host, Node source_node, StoredDatasetFrame frame,
     address index_context, cfn<u32,address,usize> matches) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.block)

@@ -89,9 +89,6 @@ extern "C" LoopRebind select_loop_rebind(LoopResourceBorrow borrowed, bootstrap.
 extern "C" LoopComponentRequest advance_loop_components(inout LoopComponentCursor cursor,
     read LoopComponentOwner owner, usize count, address context,
     cfn<LoopWriteKind,address,usize> kind, u32 same_element) on cpu requires nonzero(kind) { return impl_advance_loop_components(cursor, owner, count, context, kind, same_element); }
-extern "C" void bind_element_origins(address registers, usize width, address writes, usize count,
-    ElementOriginHost host) on cpu
-    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) requires nonzero(host.discard) { impl_bind_element_origins(registers, width, writes, count, host); }
 extern "C" void apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry, usize count, address context,
     cfn<void,address> on_deferred, cfn<void,address> on_external, cfn<void,address,u32> on_forget) on cpu
     requires nonzero(on_deferred) requires nonzero(on_external) requires nonzero(on_forget) { impl_apply_loop_proof(raw, deferred, scoped, entry, count, context, on_deferred, on_external, on_forget); }

@@ -2,7 +2,34 @@
 use super::cooperative::Argument;
 use super::*;
 use crate::ir::dataflow;
+use crate::names::Bytes;
 use std::{ffi::c_void, ptr};
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.application_diagnostics::format_application_diagnostic"]
+    fn format_application_diagnostic(
+        domain: u32, status: u32, name: Bytes, context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, u32, Bytes),
+    );
+}
+unsafe extern "C" fn record_application_diagnostic(raw: *mut c_void, code: u32, message: Bytes) {
+    unsafe { *raw.cast::<(u32, String)>() = (code, message.text().into()); }
+}
+fn app_error(source: &Source, span: Span, domain: u32, status: u32, name: &str) -> Diagnostic {
+    let mut out = (0u32, String::new());
+    unsafe {
+        format_application_diagnostic(
+            domain, status, Bytes::new(name), std::ptr::from_mut(&mut out).cast(), record_application_diagnostic,
+        );
+    }
+    let code = match out.0 {
+        124 => "B124", 131 => "B131", 137 => "B137", 142 => "B142", 143 => "B143",
+        157 => "B157", 158 => "B158", 162 => "B162", 167 => "B167", 224 => "B224",
+        226 => "B226", 227 => "B227", 232 => "B232", 239 => "B239", 260 => "B260",
+        261 => "B261", 262 => "B262", 266 => "B266", _ => unreachable!(),
+    };
+    Diagnostic { source: source.clone(), span, code, message: out.1 }
+}
 mod task_packets {
     use crate::ir::{dataflow, ArgumentOrigin, CallArgument, InstKind, Reg, Scalar, Ty, properties::{FIELD_HOST, FieldHost, TaskSlots, grow_task_slots, task_component_word}};
     use crate::check::{Access, Builder, Value, bounds, outputs::TaskGuard, view::TaskInputCompletion};
@@ -389,12 +416,6 @@ mod task_packets {
 use task_packets::{merge_task_wait_outputs, task_argument_packet, task_output_layout, task_return_index};
 pub(in crate::check) use task_packets::{TaskOutput, WaitWord, task_argument_slots, task_completion_parameters};
 
-#[repr(u32)]
-enum ParentRelease { Handle, StoredHandle, Elements, RefreshElements }
-
-#[repr(u32)]
-enum ElementRelease { Owned, Native }
-
 #[derive(Default)]
 #[repr(C)]
 struct DropLoop { slot: usize, index: usize, test: usize, waiting: u32, maximum: u32 }
@@ -413,9 +434,9 @@ struct LoopCode {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.dataset_drop::parent_release"]
-    fn parent_release(children: u32, nonempty: u32, stored: u32) -> ParentRelease;
+    fn parent_release(children: u32, nonempty: u32, stored: u32) -> u32;
     #[link_name = "bootstrap.dataset_drop::element_release"]
-    fn element_release(model: *const ElementFacts) -> ElementRelease;
+    fn element_release(model: *const ElementFacts) -> u32;
     #[link_name = "bootstrap.dataset_drop::resume_drop_loop"]
     fn resume_drop_loop(state: &mut DropLoop, builder: *mut c_void, maximum: u32, length: Reg, code: LoopCode);
 }
@@ -458,14 +479,14 @@ impl Builder<'_> {
             resource: view::resource_borrow(data), borrow: retained.clone(), kind: view::Exclusion::Resource, span,
         })?;
         if self.application_position_borrowed(data.root.identity()) {
-            return self.fail(span, "B227", "dataset 的元素仍被当前游标或位置借用，不能结束父存储");
+            return Err(app_error(self.scope.source(), span, 2, 1, ""));
         }
         let plan = unsafe { parent_release(
             u32::from(data.ty.owns_resources()), u32::from(data.length.maximum() != 0), u32::from(data.place.is_some()),
         ) };
         let handle = match plan {
-            ParentRelease::Elements | ParentRelease::RefreshElements => {
-                let data = if matches!(plan, ParentRelease::RefreshElements) {
+            2 | 3 => {
+                let data = if plan == 3 {
                     let place = unsafe { data.place.as_ref().unwrap_unchecked() };
                     unsafe { self.world.call(self.read_cleanup_storage(place, async |builder| {
                         unsafe { builder.world.call(builder.refresh_application_data(data.clone(), span)).await }
@@ -477,14 +498,14 @@ impl Builder<'_> {
                 release_elements(self, &data, retained, span).await?;
                 data.data.root.regs[0]
             }
-            ParentRelease::StoredHandle => {
+            1 => {
                 let place = unsafe { data.place.as_ref().unwrap_unchecked() }.clone().project(Ty::scalar(Scalar::U32), &[0]);
                 let value = unsafe { self.world.call(self.read_cleanup_storage(&place, async |builder| {
                     unsafe { builder.world.call(builder.read_place(&place, span, None)).await }
                 })).await }?;
                 value.regs[0]
             }
-            ParentRelease::Handle => data.root.regs[0],
+            _ => data.root.regs[0],
         };
         let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
         let kind = self.application_release(handle).kind;
@@ -499,22 +520,19 @@ impl Builder<'_> {
     }
 
     async fn drop_dataset_element(&mut self, data: &DataReference, place: Place, retained: &view::Borrow, span: Span) -> Result<()> {
-        match unsafe { element_release(&data.elements) } {
-            ElementRelease::Native => {
-                let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
-                let origin = dataset_drop_origin(GenerationReason::DatasetDropElementRead, &trigger);
-                let value = unsafe { self.world.call(self.read_cleanup_storage(&place, async |builder| {
-                    unsafe { builder.world.call(builder.read_storage_value(&place, span, Some(origin))).await }
-                })).await }?;
-                let element = unsafe { self.world.call(self.materialize_element(data, Some(value), &place)).await }?;
-                let origin = dataset_drop_origin(GenerationReason::DatasetElementDrop, &trigger);
-                unsafe { self.world.call(self.native_element_drop(element, retained, span, origin)).await }
-            }
-            ElementRelease::Owned => {
-                let mut element = unsafe { self.world.call(self.materialize_element(data, None, &place)).await }?;
-                owned_borrows::set_storage(&mut element, place);
-                unsafe { self.world.call(self.drop_owned_tree(element, retained, span)).await }
-            }
+        if unsafe { element_release(&data.elements) } != 0 {
+            let trigger = self.source_site.clone().map(GenerationAnchor::Syntax);
+            let origin = dataset_drop_origin(GenerationReason::DatasetDropElementRead, &trigger);
+            let value = unsafe { self.world.call(self.read_cleanup_storage(&place, async |builder| {
+                unsafe { builder.world.call(builder.read_storage_value(&place, span, Some(origin))).await }
+            })).await }?;
+            let element = unsafe { self.world.call(self.materialize_element(data, Some(value), &place)).await }?;
+            let origin = dataset_drop_origin(GenerationReason::DatasetElementDrop, &trigger);
+            unsafe { self.world.call(self.native_element_drop(element, retained, span, origin)).await }
+        } else {
+            let mut element = unsafe { self.world.call(self.materialize_element(data, None, &place)).await }?;
+            owned_borrows::set_storage(&mut element, place);
+            unsafe { self.world.call(self.drop_owned_tree(element, retained, span)).await }
         }
     }
 
@@ -1250,10 +1268,6 @@ struct DatasetStoreHost {
     store: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, Reg, u32),
 }
 
-#[allow(dead_code)]
-#[repr(u32)]
-enum DatasetStoreResult { Complete, Duplicate, Access }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.operator_types::generate_application_loads"]
     fn generate_application_loads(input: DatasetMemoryInput, words: *const u32,
@@ -1261,7 +1275,7 @@ unsafe extern "C" {
 
     #[link_name = "bootstrap.operator_types::generate_application_stores"]
     fn generate_application_stores(input: DatasetMemoryInput, words: *const u32,
-        extent: DatasetIoExtent, host: DatasetStoreHost) -> DatasetStoreResult;
+        extent: DatasetIoExtent, host: DatasetStoreHost) -> u32;
 }
 
 type DatasetElementAddress<'a, 'w> = DatasetAccessEmission<'a, 'w, std::iter::Empty<(Scalar, u32)>>;
@@ -1641,10 +1655,6 @@ enum DomainCallArgument {
     Texture(CallArgument),
 }
 
-#[allow(dead_code)]
-#[repr(u32)]
-enum ApplicationDatasetCheck { Complete, Access, Residency, Initialization }
-
 #[repr(C)]
 struct ApplicationBufferInput {
     required_type: *const Ty,
@@ -1666,19 +1676,15 @@ struct ApplicationInputsHost {
     same_type: unsafe extern "C" fn(*mut c_void, *const Ty, *const Ty) -> u32,
 }
 
-#[allow(dead_code)]
-#[repr(u32)]
-enum ApplicationInputCheck { Complete, Length, Type, Shape }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.function_inputs::application_dataset_permits"]
     fn application_dataset_permits(actual: Access, required: Access) -> bool;
     #[link_name = "bootstrap.function_inputs::check_application_dataset"]
     fn check_application_dataset(actual: Access, required: Access, context: *mut c_void,
         resident: unsafe extern "C" fn(*mut c_void) -> u32,
-        initialized: unsafe extern "C" fn(*mut c_void) -> u32) -> ApplicationDatasetCheck;
+        initialized: unsafe extern "C" fn(*mut c_void) -> u32) -> u32;
     #[link_name = "bootstrap.function_inputs::check_application_inputs"]
-    fn check_application_inputs(counts: ApplicationInputCounts, host: ApplicationInputsHost) -> ApplicationInputCheck;
+    fn check_application_inputs(counts: ApplicationInputCounts, host: ApplicationInputsHost) -> u32;
 }
 
 pub(super) type DataLayout = crate::codec::contracts::results::DataLayout<bounds::Proof>;
@@ -1841,29 +1847,25 @@ impl ApplicationLoads<'_, '_> {
         };
         let mut cursor = ResourceStorageCursor::default();
         loop {
-            let host = context.host();
-            let need = unsafe {
-                source_resource_storage_step(&mut cursor, self.register_source(), REGISTER_HOST, host, root_matched, unresolved)
-            };
-            match need {
-                ResourceStorageNeed::Root => {
+            match context.step(&mut cursor, self.register_source(), root_matched, unresolved) {
+                0 => {
                     let location = effects::StorageWrite::frame(input.root.regs[0]);
                     return Ok(Some(vec![(location, input.ty.clone(), input.layout.clone())]));
                 }
-                ResourceStorageNeed::ResolveParent => {
+                1 => {
                     let parent = &context.edge.as_ref().unwrap().parent;
                     let locations = unsafe { self.0.world.call(self.resource_storage(input, parent)).await }?;
                     context.parents = locations.map(Vec::into_iter);
                 }
-                ResourceStorageNeed::ResolveElement => {
+                2 => {
                     // The active parent owns the requested TypeName until B emits the row.
                     let reference = unsafe { &*cursor.request };
                     let value = unsafe { self.0.world.call(self.0.world.ty(reference, &self.0.scope.source(),
                         self.0.scope.span(), &self.0.scope.module(), &self.0.scope.imports())).await }?;
                     context.element = Some(value);
                 }
-                ResourceStorageNeed::Complete => return Ok(Some(context.output)),
-                ResourceStorageNeed::Unavailable => return Ok(None),
+                3 => return Ok(Some(context.output)),
+                _ => return Ok(None),
             }
         }
     }
@@ -1886,9 +1888,9 @@ impl ApplicationLoads<'_, '_> {
             });
         }
         match unsafe { source_call_fallback(dataflow::Node::call(call), dataflow::HOST) } {
-            ApplicationCallEffect::Preserves => false,
-            ApplicationCallEffect::Writes => true,
-            ApplicationCallEffect::FunctionContract => {
+            0 => false,
+            1 => true,
+            _ => {
                 let CallTarget::Defined(name) = &call.target else { unreachable!() };
                 !self.0.functions.writes_only_references(name)
             }
@@ -1896,7 +1898,7 @@ impl ApplicationLoads<'_, '_> {
     }
     fn writes_local(&self, inst: &Inst, slot: usize) -> bool {
         let context = LocalWrite { loads: self, slot };
-        let query = WriteQuery::of(&context, WriteQueryKind::Local, Some(slot));
+        let query = WriteQuery::of(&context, 0, Some(slot));
         unsafe { source_instruction_writes(ptr::from_ref(inst).cast(), query, dataflow::HOST, local_call_write) != 0 }
     }
     fn writes(&self,inst:&Inst,load:&Inst)->bool {
@@ -1908,7 +1910,7 @@ impl ApplicationLoads<'_, '_> {
     }
     fn writes_indexed(&self, inst: &Inst, read: &IndexedSource, word: u32, scalar: Scalar) -> bool {
         let context = IndexedWrite { loads: self, read, word, scalar };
-        let query = WriteQuery::of(&context, WriteQueryKind::Indexed, None);
+        let query = WriteQuery::of(&context, 1, None);
         unsafe { source_instruction_writes(ptr::from_ref(inst).cast(), query, dataflow::HOST, indexed_write) != 0 }
     }
     fn index_equal(&self, reg: Reg, index: &Value, path: &bounds::Clause, env: &BTreeMap<String, Binding>) -> bool {
@@ -1999,7 +2001,7 @@ impl Builder<'_> {
         let loads = ApplicationLoads(self);
         let scalar = place.ty().components[component].0;
         let context = ConditionWrite { loads: &loads, position, scalar, index };
-        let query = WriteQuery::of(&context, WriteQueryKind::Condition, slot);
+        let query = WriteQuery::of(&context, 2, slot);
         unsafe { source_block_writes(dataflow::Span::slice(code), query, dataflow::HOST, condition_call_write) != 0 }
     }
     pub(super) fn application_iteration_interference<'s>(&self, data: &DataReference, index: &Value, proof: &mut bounds::Proof, states: impl Iterator<Item=&'s flow::LoopState>+Clone, controls: &BTreeMap<Reg, Value>, writes: &effects::LoopWrites) {
@@ -2126,22 +2128,17 @@ struct ResourceStorageContext<'a, 'b, 'w, I> {
 type ResourceEdges = (view::Source, bounds::Clause);
 
 impl<I: Iterator<Item = ResourceEdges>> ResourceStorageContext<'_, '_, '_, I> {
-    fn host(&mut self) -> ResourceStorageHost {
-        ResourceStorageHost {
-            context: ptr::from_mut(self).cast(),
-            edge: resource_storage_edge::<I>,
-            parent: resource_storage_parent::<I>,
-            field: resource_storage_field,
-            element_type: resource_storage_element_type,
-            load: resource_storage_load::<I>,
-            index_matches: resource_storage_index_matches::<I>,
-            emit: resource_storage_emit::<I>,
+    fn step(&mut self, cursor: &mut ResourceStorageCursor, source: SnapshotSource, root_matched: u32, unresolved: u32) -> u32 {
+        unsafe {
+            source_resource_storage_step(
+                cursor, source, REGISTER_HOST, ptr::from_mut(self).cast(),
+                resource_storage_edge::<I>, resource_storage_parent::<I>, resource_storage_field,
+                resource_storage_element_type, resource_storage_load::<I>, resource_storage_index_matches::<I>,
+                resource_storage_emit::<I>, root_matched, unresolved,
+            )
         }
     }
 }
-
-#[repr(u32)]
-enum ResourceStorageNeed { Root, ResolveParent, ResolveElement, Complete, Unavailable }
 
 #[repr(C)]
 #[derive(Default)]
@@ -2154,46 +2151,28 @@ struct ResourceStorageCursor {
     phase: u32,
 }
 
-#[repr(u32)]
-enum ResourceEdgeKind { End, Inactive, Element, Other }
-
-#[repr(u32)]
-enum ResourceParentKind { Unavailable, End, Frame, Descendants }
-
 #[repr(C)]
 struct ResourceParent {
     ty: *const Ty,
     fields: dataflow::Span,
     root: Reg,
-    kind: ResourceParentKind,
+    kind: u32,
     indexed: u32,
 }
 
 #[repr(C)]
 struct ResourceField { ty: *const Ty, word: u32 }
 
-#[repr(C)]
-struct ResourceStorageHost {
-    context: *mut c_void,
-    edge: unsafe extern "C" fn(*mut c_void) -> ResourceEdgeKind,
-    parent: unsafe extern "C" fn(*mut c_void) -> ResourceParent,
-    field: unsafe extern "C" fn(*const Ty, usize) -> ResourceField,
-    element_type: unsafe extern "C" fn(*const Ty) -> *const crate::ast::TypeName,
-    load: unsafe extern "C" fn(*const c_void, u32) -> NestedFrameLoad,
-    index_matches: unsafe extern "C" fn(*const c_void, Reg) -> u32,
-    emit: unsafe extern "C" fn(*mut c_void, Reg, u32),
-}
-
-unsafe extern "C" fn resource_storage_edge<I: Iterator<Item = ResourceEdges>>(context: *mut c_void) -> ResourceEdgeKind {
+unsafe extern "C" fn resource_storage_edge<I: Iterator<Item = ResourceEdges>>(context: *mut c_void) -> u32 {
     let context = unsafe { &mut *context.cast::<ResourceStorageContext<'_, '_, '_, I>>() };
     match context.edges.next() {
-        None => ResourceEdgeKind::End,
-        Some((_, when)) if !when.possible() => ResourceEdgeKind::Inactive,
+        None => 0,
+        Some((_, when)) if !when.possible() => 1,
         Some((view::Source::Element { parent, fields, index }, _)) => {
             context.edge = Some(ActiveResourceEdge { parent, fields, index });
-            ResourceEdgeKind::Element
+            2
         }
-        Some(_) => ResourceEdgeKind::Other,
+        Some(_) => 3,
     }
 }
 
@@ -2202,14 +2181,10 @@ unsafe extern "C" fn resource_storage_parent<I>(context: *mut c_void) -> Resourc
     let next = context.parents.as_mut().and_then(Iterator::next);
     context.parent = next;
     let Some((location, ty, _)) = &context.parent else {
-        let kind = if context.parents.is_some() { ResourceParentKind::End } else { ResourceParentKind::Unavailable };
+        let kind = u32::from(context.parents.is_some());
         return ResourceParent { ty: ptr::null(), fields: dataflow::Span::EMPTY, root: 0, kind, indexed: 0 };
     };
-    let kind = if location.kind == effects::StorageWriteKind::Descendants {
-        ResourceParentKind::Descendants
-    } else {
-        ResourceParentKind::Frame
-    };
+    let kind = if location.kind == effects::StorageWriteKind::Descendants { 3 } else { 2 };
     let edge = context.edge.as_ref().unwrap();
     ResourceParent {
         ty: ptr::from_ref(ty), fields: dataflow::Span::slice(&edge.fields),
@@ -2254,15 +2229,12 @@ unsafe extern "C" fn resource_storage_emit<I>(context: *mut c_void, root: Reg, d
     context.parent = None;
 }
 
-#[repr(u32)]
-enum DatasetFramePlace { Value, Local, Other }
-
 #[repr(C)]
 struct StoredDatasetFrame {
     layout: DatasetFrameLayout,
     writes: LoopEffects,
     slots: dataflow::Span,
-    place: DatasetFramePlace,
+    place: u32,
 }
 
 #[repr(C)]
@@ -2295,8 +2267,17 @@ unsafe extern "C" {
     #[link_name = "bootstrap.application_snapshot::application_allocated"]
     fn source_allocated(source: SnapshotSource, host: RegisterHost, root: Reg) -> u32;
     #[link_name = "bootstrap.application_snapshot::application_resource_storage_step"]
-    fn source_resource_storage_step(cursor: *mut ResourceStorageCursor, source: SnapshotSource,
-        host: RegisterHost, storage: ResourceStorageHost, root_matched: u32, unresolved: u32) -> ResourceStorageNeed;
+    fn source_resource_storage_step(
+        cursor: *mut ResourceStorageCursor, source: SnapshotSource, host: RegisterHost, storage_context: *mut c_void,
+        edge: unsafe extern "C" fn(*mut c_void) -> u32,
+        parent: unsafe extern "C" fn(*mut c_void) -> ResourceParent,
+        field: unsafe extern "C" fn(*const Ty, usize) -> ResourceField,
+        element_type: unsafe extern "C" fn(*const Ty) -> *const crate::ast::TypeName,
+        load: unsafe extern "C" fn(*const c_void, u32) -> NestedFrameLoad,
+        index_matches: unsafe extern "C" fn(*const c_void, Reg) -> u32,
+        emit: unsafe extern "C" fn(*mut c_void, Reg, u32),
+        root_matched: u32, unresolved: u32,
+    ) -> u32;
     #[link_name = "bootstrap.application_snapshot::application_dataset_position"]
     fn source_dataset_position(source: SnapshotSource, host: RegisterHost, node: dataflow::Node, frame: StoredDatasetFrame,
         index_context: *const c_void, matches: unsafe extern "C" fn(*const c_void, Reg) -> u32) -> u32;
@@ -2305,31 +2286,23 @@ unsafe extern "C" {
         exact_index: u32) -> u32;
 }
 
-#[repr(u32)]
-enum ApplicationCallEffect { Preserves, Writes, FunctionContract }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.application_snapshot::application_call_fallback"]
-    fn source_call_fallback(call: dataflow::Node, ir: dataflow::Host) -> ApplicationCallEffect;
+    fn source_call_fallback(call: dataflow::Node, ir: dataflow::Host) -> u32;
     #[link_name = "bootstrap.application_snapshot::application_call_writes_memory"]
     fn source_call_writes_memory(call: dataflow::Node, ir: dataflow::Host) -> u32;
 }
-
-#[repr(u32)]
-enum WriteQueryKind { Local, Indexed, Condition }
-#[repr(u32)]
-enum WriteEffectKind { Call, Store, Reference }
 
 #[repr(C)]
 struct WriteQuery {
     context: *const c_void,
     slot: usize,
-    kind: WriteQueryKind,
+    kind: u32,
     has_slot: u32,
 }
 
 impl WriteQuery {
-    fn of<T>(context: &T, kind: WriteQueryKind, slot: Option<usize>) -> Self {
+    fn of<T>(context: &T, kind: u32, slot: Option<usize>) -> Self {
         Self {
             context: ptr::from_ref(context).cast(),
             slot: slot.unwrap_or_default(),
@@ -2343,7 +2316,7 @@ impl WriteQuery {
 struct WriteEffect {
     node: *const c_void,
     component: *const c_void,
-    kind: WriteEffectKind,
+    kind: u32,
 }
 
 unsafe extern "C" {
@@ -2424,8 +2397,8 @@ impl IndexedWrite<'_, '_, '_> {
 unsafe extern "C" fn indexed_write(context: *const c_void, effect: WriteEffect) -> u32 {
     let input = unsafe { &*context.cast::<IndexedWrite<'_, '_, '_>>() };
     let written = match effect.kind {
-        WriteEffectKind::Call => input.call_overlaps(unsafe { &*effect.node.cast::<Call>() }),
-        WriteEffectKind::Store => {
+        0 => input.call_overlaps(unsafe { &*effect.node.cast::<Call>() }),
+        1 => {
             let inst = unsafe { &*effect.node.cast::<Inst>() };
             match &inst.kind {
                 InstKind::Store { binding, index, word, value } => input.store_overlaps(
@@ -2438,7 +2411,7 @@ unsafe extern "C" fn indexed_write(context: *const c_void, effect: WriteEffect) 
                 _ => unreachable!(),
             }
         }
-        WriteEffectKind::Reference => {
+        _ => {
             let reference = unsafe { &*effect.node.cast::<ir::CallReference>() };
             let &(scalar, word) = unsafe { &*effect.component.cast::<(Scalar, u32)>() };
             let ir::CallStorage::Indexed(source) = &reference.storage else { unreachable!() };
@@ -2495,9 +2468,6 @@ const REGISTER_HOST: RegisterHost = RegisterHost {
     writes_load: snapshot_writes_load, loop_effects: snapshot_loop_effects,
 };
 
-#[repr(u32)]
-enum SnapshotTruth { Unknown, Yes, No }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.application_snapshot::application_register_constant"]
     fn source_register_constant(source: SnapshotSource, host: RegisterHost, register: Reg) -> AddressWord;
@@ -2505,7 +2475,7 @@ unsafe extern "C" {
     fn source_register_equal(source: SnapshotSource, host: RegisterHost, left: Reg, right: Reg) -> u32;
     #[link_name = "bootstrap.application_snapshot::read_snapshot"]
     fn source_read_snapshot(source: SnapshotSource, registers: RegisterHost, truth_context: *mut c_void,
-        truth: unsafe extern "C" fn(*mut c_void, Reg) -> SnapshotTruth, register: Reg) -> Reg;
+        truth: unsafe extern "C" fn(*mut c_void, Reg) -> u32, register: Reg) -> Reg;
 }
 
 unsafe extern "C" fn snapshot_block(context: *const c_void, at: usize) -> dataflow::Span {
@@ -2530,7 +2500,7 @@ unsafe extern "C" fn snapshot_loop_effects(context: *const c_void, at: usize) ->
     (&loads.0.loop_contexts[at].writes).into()
 }
 
-unsafe extern "C" fn snapshot_truth(context: *mut c_void, reg: Reg) -> SnapshotTruth {
+unsafe extern "C" fn snapshot_truth(context: *mut c_void, reg: Reg) -> u32 {
     let context = unsafe { &mut *context.cast::<SnapshotTruthContext<'_, '_>>() };
     let builder = context.builder;
     match *context.branches.entry(reg).or_insert_with(|| {
@@ -2540,9 +2510,9 @@ unsafe extern "C" fn snapshot_truth(context: *mut c_void, reg: Reg) -> SnapshotT
         };
         builder.condition_truth(&bounds::Condition::of(&value), None)
     }) {
-        Some(true) => SnapshotTruth::Yes,
-        Some(false) => SnapshotTruth::No,
-        None => SnapshotTruth::Unknown,
+        Some(true) => 1,
+        Some(false) => 2,
+        None => 0,
     }
 }
 
@@ -2583,9 +2553,9 @@ unsafe extern "C" fn stored_matches_position(context: *const c_void, source: *co
     let source = unsafe { &*source };
     let data = query.data;
     let (place, slots) = match data.place.as_ref().map(Place::storage) {
-        None => (DatasetFramePlace::Value, dataflow::Span::EMPTY),
-        Some(Place::Local(_, slots, _)) => (DatasetFramePlace::Local, dataflow::Span::slice(slots)),
-        Some(_) => (DatasetFramePlace::Other, dataflow::Span::EMPTY),
+        None => (0, dataflow::Span::EMPTY),
+        Some(Place::Local(_, slots, _)) => (1, dataflow::Span::slice(slots)),
+        Some(_) => (2, dataflow::Span::EMPTY),
     };
     let layout = DatasetFrameLayout::new(data.root.regs[0], &data.ty, &data.layout, data.root.ty == Ty::scalar(Scalar::U64));
     let frame = StoredDatasetFrame { layout, writes: query.writes.into(), slots, place };
@@ -2899,11 +2869,7 @@ pub(crate) async fn compile_application(
             [Ty::scalar(Scalar::U32), Ty::scalar(Scalar::I32)].contains(&result)
         })
     {
-        return d.source.fail(
-            d.function.span(),
-            "B262",
-            "应用入口需要无参数的 u32／i32 普通函数，显式 on cpu；返回值是进程退出码",
-        );
+        return Err(app_error(&d.source, d.function.span(), 0, 1, ""));
     }
     let context = Program {
         name: instance.name.clone(),
@@ -3414,7 +3380,7 @@ impl Builder<'_> {
                 _ => true,
             };
             if !available {
-                return self.fail(span, "B227", "完整dataset交接需要全部活动拥有元素；移出位置须先补回");
+                return Err(app_error(self.scope.source(), span, 2, 2, ""));
             }
             unsafe { self.world.call(self.require_returned_initialized(&mut model, span)).await }?;
             Some(model)
@@ -3423,11 +3389,7 @@ impl Builder<'_> {
         };
         if !self.application_initialized(data)
             && !self.defer_position_initialization(data.ty.components.iter().map(|(_,word)|data.initialization.as_ref().unwrap().application_word(None,*word)).collect(),"B142",span)? {
-            return self.fail(
-                span,
-                "B142",
-                "读取或 inout 借用了尚未完整初始化的 dataset；write 输出须先完整写入所需元素与字段",
-            );
+            return Err(app_error(self.scope.source(), span, 2, 3, ""));
         }
         Ok(elements)
     }
@@ -3435,11 +3397,7 @@ impl Builder<'_> {
 
     pub(super) fn application_frame(&mut self, span: Span) -> Result<Value> {
         if self.application.is_none() {
-            return self.fail(
-                span,
-                "B266",
-                "动态数据与 CPU／GPU program 调用属于普通 CPU 应用主流程",
-            );
+            return Err(app_error(self.scope.source(), span, 0, 2, ""));
         }
         let ty = pointer_type();
         let regs = if let Some(regs) = self.application.as_ref().unwrap().frame.clone() {
@@ -3464,38 +3422,38 @@ impl Builder<'_> {
     ) -> Result<Option<returns::Returned>> {
         use returns::Returned;
         if !self.application_entry() || self.program.target != Target::Cpu {
-            return self.fail(span,"B224","任务启动和等待属于普通CPU函数");
+            return Err(app_error(self.scope.source(), span, 1, 1, ""));
         }
         if name=="wait_task" {
-            if args.len()!=1 { return self.fail(span,"B157","wait_task需要一个实际拥有任务"); }
+            if args.len()!=1 { return Err(app_error(self.scope.source(), span, 1, 2, "")); }
             let Some(owner)=unsafe { self.world.call(self.evaluate_returned(&args.at(0),None)).await }? else {return Ok(None);};
             let Returned::OwnedValue(owner)=owner else {
-                return self.fail(span,"B224","wait_task需要一个实际拥有任务");
+                return Err(app_error(self.scope.source(), span, 1, 3, ""));
             };
             if owner.value.ty.task_result().is_none() {
-                return self.fail(span,"B224","wait_task需要一个实际拥有任务");
+                return Err(app_error(self.scope.source(), span, 1, 3, ""));
             }
             return unsafe { self.world.call(self.wait_task_value(owner.value, span, async |_, value| Ok(Some(value)))).await };
         }
         if args.len()<2 {
-            return self.fail(span,"B157","start_task需要静态普通CPU函数、拥有参数记录和借用位置");
+            return Err(app_error(self.scope.source(), span, 1, 4, ""));
         }
         let worker=args.at(0);
         let worker=Self::user_owned_function(self.scope.source(),&worker)?;
         let crate::frontend::NameResolution::Unique(key)=self.world.resolve(
             worker,self.scope.module(),self.scope.imports(),true,
-        ) else { return self.fail(span,"B157","找不到实际工作函数"); };
+        ) else { return Err(app_error(self.scope.source(), span, 1, 5, "")); };
         let callee=self.world.functions[&key].clone();
         let f=&callee.function;
         let declared=f.params();
         if f.kind()!=FunctionKind::Value || f.target()!=Target::Cpu || f.c_abi()
             || declared.iter().any(|param|!matches!(param.access(),Access::Value|Access::Read|Access::Write|Access::InOut))
         {
-            return self.fail(span,"B224","工作必须使用普通CPU值参数或read、write、inout位置");
+            return Err(app_error(self.scope.source(), span, 1, 6, ""));
         }
         let value_count=declared.iter().filter(|param|param.access()==Access::Value).count();
         if args.len()!=2+declared.len()-value_count {
-            return self.fail(span,"B157","按值参数放入拥有记录，借用位置按声明顺序提供");
+            return Err(app_error(self.scope.source(), span, 1, 7, ""));
         }
         let source=args.at(1);
         let Some(mut input)=unsafe { self.world.call(self.evaluate_returned(&source,None)).await }? else {return Ok(None);};
@@ -3507,7 +3465,7 @@ impl Builder<'_> {
         }
         let packed=self.returned_storage(&input);
         if packed.ty.fields.len()!=value_count {
-            return self.fail(source.span(),"B162","任务拥有参数记录只包含实际按值参数");
+            return Err(app_error(self.scope.source(), source.span(), 1, 8, ""));
         }
         let held=match input {
             Returned::OwnedValue(owner)=>Some(self.hold_binding(Binding::OwnedValue(owner))),
@@ -3540,7 +3498,7 @@ impl Builder<'_> {
                         _=>false,
                     };
                     if !available {
-                        return builder.fail(arg.span(),"B224","任务位置尚不能交接该拥有值或Frame资源");
+                        return Err(app_error(builder.scope.source(), arg.span(), 1, 9, ""));
                     }
                     return Ok(argument);
                 }
@@ -3572,12 +3530,9 @@ impl Builder<'_> {
         retired_outputs:Vec<(Place,returns::Returned)>,memory:usize,call:usize,span:Span)
         -> Result<Option<returns::Returned>> {
         let (mut packed,output_places,(first_completion,completed_inputs))=
-            task_argument_packet(self,arguments,borrowed_arguments,&guards).ok_or_else(||Diagnostic{
-                source:self.scope.source().clone(),span,code:"B224",message:"任务参数布局过大".into(),
-            })?;
-        let overflow = || Diagnostic {
-            source: self.scope.source().clone(), span, code: "B224", message: "任务完成布局过大".into(),
-        };
+            task_argument_packet(self,arguments,borrowed_arguments,&guards)
+                .ok_or_else(|| app_error(self.scope.source(), span, 1, 10, ""))?;
+        let overflow = || app_error(self.scope.source(), span, 1, 11, "");
         let tail=result.task_wait_layout().ok_or_else(&overflow)?.size;
         let packet_components=&packed.ty.components;
         let (tail,task_outputs)=task_output_layout(&output_places,&mut packed.ty.fields,&packed.ty.arguments,tail).ok_or_else(&overflow)?;
@@ -3625,12 +3580,10 @@ impl Builder<'_> {
             Some(unsafe { self.world.call(self.task_selection(packet_components, &packed.regs, &result, &task_outputs, span)).await }?)
         };
         packed.ty.arguments.push(work_output);
-        let error_ty=Ty::task_start_error(source.ty.clone()).ok_or_else(||Diagnostic{
-            source:self.scope.source().clone(),span,code:"B224",message:"任务错误载荷布局过大".into(),
-        })?;
-        let result=Ty::result(Ty::task(result),error_ty).ok_or_else(||Diagnostic{
-            source:self.scope.source().clone(),span,code:"B224",message:"任务结果布局过大".into(),
-        })?;
+        let error_ty=Ty::task_start_error(source.ty.clone())
+            .ok_or_else(|| app_error(self.scope.source(), span, 1, 12, ""))?;
+        let result=Ty::result(Ty::task(result),error_ty)
+            .ok_or_else(|| app_error(self.scope.source(), span, 1, 13, ""))?;
         let entry=self.reg(Scalar::U64);
         self.emit(InstKind::FunctionAddress(entry,CallTarget::Defined(worker.into())));
         let entry=Value { ty:Ty::scalar(Scalar::U64),regs:vec![entry],
@@ -3742,9 +3695,8 @@ impl Builder<'_> {
 
     pub(super) fn task_wait_output_layout(&self,result:&Ty,sources:&view::Borrow,span:Span)->Result<(Ty,Vec<usize>)> {
         let task_components=result.task_components();
-        let mut layout=result.task_wait_layout_for_sources(task_components.len()).ok_or_else(||Diagnostic{
-            source:self.scope.source().clone(),span,code:"B224",message:"任务结果布局过大".into(),
-        })?;
+        let mut layout=result.task_wait_layout_for_sources(task_components.len())
+            .ok_or_else(|| app_error(self.scope.source(), span, 1, 13, ""))?;
         let inputs=sources.sources.entries().filter_map(|(source,when)| {
             if self.path.overlaps(&when) && let view::Source::Task{completions,..}=source {
                 Some(completions.iter())
@@ -3784,9 +3736,8 @@ impl Builder<'_> {
         let identity=completion.and_then(|(_,identity)|identity);
         let (layout,task_components)=self.task_wait_output_layout(&result,&sources,span)?;
         let returned_words=result.components.len()+task_components.len();
-        let storage_layout=layout.task_completion_storage().ok_or_else(||Diagnostic {
-            source:self.scope.source().clone(),span,code:"B224",message:"任务完成布局过大".into(),
-        })?;
+        let storage_layout=layout.task_completion_storage()
+            .ok_or_else(|| app_error(self.scope.source(), span, 1, 11, ""))?;
         let (storage,local)=if let Some((address,_))=completion {
             let zero=self.constant(Scalar::U32,0).regs[0];
             (CallStorage::Indexed(IndexedSource::View{address,index:zero,stride:ElementStride::Constant(0)}),None)
@@ -3963,11 +3914,7 @@ impl Builder<'_> {
 
     pub(super) fn application_available(&self, data: &Data, span: Span) -> Result<()> {
         if !self.resolve_ownership(&data.ownership,None).available() {
-            return self.fail(
-                span,
-                "B227",
-                "dataset 尚未初始化或所有权已经移动，原绑定不能访问或再次转移",
-            );
+            return Err(app_error(self.scope.source(), span, 2, 4, ""));
         }
         Ok(())
     }
@@ -3998,11 +3945,7 @@ impl Builder<'_> {
             _ => false,
         }) || resources.iter().copied().any(usable);
         if found && !available {
-            return self.fail(
-                span,
-                "B227",
-                "dataset 在当前表达式中已移动，先前借用或元素位置不能继续消费",
-            );
+            return Err(app_error(self.scope.source(), span, 2, 5, ""));
         }
         Ok(())
     }
@@ -4021,11 +3964,7 @@ impl Builder<'_> {
     pub(super) fn application_movable(&mut self,data:&Data,retained:&view::Borrow,span:Span)->Result<()> {
         self.check_view_requirement(view::Requirement::Unborrowed{resource:self.owned_resource_borrow(data),borrow:retained.clone(),kind:view::Exclusion::Ownership,span})?;
         if self.application_position_borrowed(data.root.identity()) {
-            return self.fail(
-                span,
-                "B227",
-                "dataset 的元素仍被当前游标或位置借用，不能交接或覆盖整份所有权",
-            );
+            return Err(app_error(self.scope.source(), span, 2, 6, ""));
         }
         Ok(())
     }
@@ -4141,7 +4080,7 @@ impl Builder<'_> {
         self.require_same(ty, &data.ty, span)?;
         if let Some(count) = count {
             if data.length.minimum() != count || data.length.maximum() != count {
-                return self.fail(span, "B167", "dataset 实际长度未满足声明的固定形状");
+                return Err(app_error(self.scope.source(), span, 2, 7, ""));
             }
             data.count = Some(count);
         }
@@ -4210,14 +4149,10 @@ impl Builder<'_> {
         span: Span,
     ) -> Result<()> {
         if op != "=" {
-            return self.fail(
-                span,
-                "B124",
-                "dataset 赋值交接整份拥有资源，不支持数值复合运算",
-            );
+            return Err(app_error(self.scope.source(), span, 2, 8, ""));
         }
         if target.ownership == Ownership::Borrowed {
-            return self.fail(span, "B227", "借用的 dataset 不能替换其资源所有者");
+            return Err(app_error(self.scope.source(), span, 2, 9, ""));
         }
         let Some(mut value) = unsafe { self.world.call(self.application_resource(rhs, span)).await }? else {
             return Ok(());
@@ -4246,20 +4181,20 @@ impl Builder<'_> {
         match unsafe { self.world.call(self.evaluate_returned(expr, None)).await }? {
             Some(returns::Returned::Dataset(data)) => Ok(Some(data)),
             None => Ok(None),
-            _ => self.fail(span, "B224", "dataset 资源需要同类型拥有值，不能由普通值或聚合整体替代"),
+            _ => Err(app_error(self.scope.source(), span, 2, 10, "")),
         }
     }
     #[inline(never)]
     pub(super) async fn move_application_dataset(&mut self, name: &str, span: Span) -> Result<Option<Data>> {
         self.application_frame(span)?;
         let Some(mut data) = unsafe { self.world.call(self.application_value(name, span)).await }? else {
-            return self.fail(span, "B224", "dataset 移动需要应用拥有的实际资源");
+            return Err(app_error(self.scope.source(), span, 2, 11, ""));
         };
         if data.ownership != Ownership::Owned {
-            return self.fail(span, "B227", "借用的 dataset 不能移动或作为拥有资源返回");
+            return Err(app_error(self.scope.source(), span, 2, 12, ""));
         }
         if self.application_position_borrowed(data.root.identity()) {
-            return self.fail(span, "B227", "dataset的元素仍被游标或位置借用，不能移动拥有值");
+            return Err(app_error(self.scope.source(), span, 2, 13, ""));
         }
         if let Some(Binding::ApplicationData(source)) = self.env.get_mut(name) {
             source.ownership = Ownership::Moved;
@@ -4271,15 +4206,15 @@ impl Builder<'_> {
     #[inline(never)]
     pub(super) async fn resize_application_dataset(&mut self, args: &Expressions, span: Span) -> Result<Option<Data>> {
         if args.len() != 3 {
-            return self.fail(span, "B266", "resize(data,length,fill) 消费拥有的 CPU dataset，以同型值初始化新增位置");
+            return Err(app_error(self.scope.source(), span, 2, 14, ""));
         }
         let Some(returned) = unsafe { self.world.call(self.evaluate_returned(&args.at(0), None)).await }? else { return Ok(None); };
         let returns::Returned::Dataset(data) = returned else {
-            return self.fail(args.at(0).span(), "B224", "resize 需要一份拥有的 dataset");
+            return Err(app_error(self.scope.source(), args.at(0).span(), 2, 15, ""));
         };
         let data = unsafe { self.world.call(self.refresh_application_data(data, span)).await }?;
         if data.ownership != Ownership::Owned {
-            return self.fail(args.at(0).span(), "B227", "dataset 借用不拥有调整存储长度的权利");
+            return Err(app_error(self.scope.source(), args.at(0).span(), 2, 16, ""));
         }
         unsafe { self.world.call(self.require_application_initialized(&data, span)).await }?;
         self.application_cpu(&data, span)?;
@@ -4291,7 +4226,7 @@ impl Builder<'_> {
         unsafe { self.world.call(self.require_returned_initialized(&mut returned, args.at(2).span())).await }?;
         let fill = self.returned_storage(&returned);
         if fill.ty.contains_views() {
-            return self.fail(args.at(2).span(), "B224", "resize 填充值不能复制 view 借用图");
+            return Err(app_error(self.scope.source(), args.at(2).span(), 2, 17, ""));
         }
         let pending=match &returned {
             returns::Returned::OwnedValue(value)=>Some(self.hold_binding(Binding::OwnedValue(value.clone()))),
@@ -4311,7 +4246,7 @@ impl Builder<'_> {
             let offset = length.proof.domains(0).iter().copied().any(|domain|
                 matches!(domain, IndexDomain::Offset(base, 1) if sources.contains(&base)));
             if !exact && !offset {
-                return self.fail(args.at(1).span(), "B224", "拥有填充值只能移动到已证明不回绕且恰好新增的一项，不能广播复制或截短拥有元素");
+                return Err(app_error(self.scope.source(), args.at(1).span(), 2, 18, ""));
             }
         }
         let incoming = self.capture_element_model(&data, &[], returned, None);
@@ -4387,25 +4322,25 @@ impl Builder<'_> {
         Ok(data)
     }
     pub(super) async fn take_last_application_dataset(&mut self,args:&Expressions,span:Span)->Result<Option<Data>> {
-        if args.len()!=2{return self.fail(span,"B266","take_last(data,output)消费非空CPU dataset并交出唯一尾值");}
+        if args.len()!=2{return Err(app_error(self.scope.source(),span,2,19,""));}
         let source=&args.at(0);
         let output=&args.at(1);
         let Some(returns::Returned::Dataset(data))=unsafe { self.world.call(self.evaluate_returned(source,None)).await }? else {
             if !self.flow.continues(){return Ok(None);}
-            return self.fail(source.span(),"B224","take_last需要一份拥有的dataset");
+            return Err(app_error(self.scope.source(),source.span(),2,20,""));
         };
         let data=unsafe { self.world.call(self.refresh_application_data(data,span)).await }?;
-        if data.ownership!=Ownership::Owned{return self.fail(source.span(),"B227","dataset借用不能交出尾元素或缩短存储");}
+        if data.ownership!=Ownership::Owned{return Err(app_error(self.scope.source(),source.span(),2,21,""));}
         unsafe { self.world.call(self.require_application_initialized(&data,span)).await }?;self.application_cpu(&data,span)?;
         let one=self.constant(Scalar::U32,1);let last=self.binary("-",data.length.clone(),one,span,None)?;
         if !self.index_in(&last,IndexDomain::ApplicationData(data.root.identity()),data.length.minimum(),None) {
-            return self.fail(source.span(),"B137","take_last需要由原长度条件证明输入非空");
+            return Err(app_error(self.scope.source(),source.span(),2,22,""));
         }
         self.observe_bounds(&data.length);
         let held=self.hold_binding(Binding::ApplicationData(data.clone()));
         let destination=unsafe { self.world.call(self.mutable_place(output,Access::Write)).await }?;
         if !self.flow.continues(){return Ok(None);}
-        let Some(destination)=destination else{return self.fail(output.span(),"B227","take_last输出需要同元素类型的可写位置");};
+        let Some(destination)=destination else{return Err(app_error(self.scope.source(),output.span(),2,23,""));};
         self.require_same(&data.ty,destination.ty(),output.span())?;
         let place=Self::application_element(&data,&last,(last.minimum(),last.maximum()));
         let packed=unsafe { self.world.call(self.read_storage_value(&place,span,None)).await }?;
@@ -4429,25 +4364,21 @@ impl Builder<'_> {
     }
     pub(super) async fn dataset_constructor_type(world:&World,scope:&LexicalScope,explicit:&[GenericArgument],arguments:usize,span:Span)->Result<(Ty,Option<u32>)> {
         if !(1..=2).contains(&explicit.len())||!(1..=2).contains(&arguments) {
-            return scope.source().fail(span,"B266","dataset<T>(length) 需要元素类型和一个 u32 长度");
+            return Err(app_error(scope.source(), span, 2, 24, ""));
         }
         let GenericArgument::Type(element) = &explicit[0] else {
-            return scope.source().fail(span, "B266", "dataset<T> 需要元素类型");
+            return Err(app_error(scope.source(), span, 2, 25, ""));
         };
         if element.dataset {
-            return scope.source().fail(span,"B232","资源包装不能直接嵌套；子资源通过记录字段表达");
+            return Err(app_error(scope.source(), span, 2, 26, ""));
         }
         if element.tile {
-            return scope.source().fail(
-                span,
-                "B266",
-                "dataset 的元素是普通值，不是另一份 dataset 或 tile 所有权",
-            );
+            return Err(app_error(scope.source(), span, 2, 27, ""));
         }
         let ty = unsafe { world.call(world.ty(element,scope.source(),span,scope.module(),scope.imports())).await }?;
         let count = if let Some(argument) = explicit.get(1) {
             let Some(shape) = argument.borrowed_shape() else {
-                return scope.source().fail(span, "B266", "dataset<T,N> 的 N 需要静态 u32 形状");
+                return Err(app_error(scope.source(), span, 2, 28, ""));
             };
             unsafe { world.call(crate::check::borrowed_shape(
                 world,
@@ -4471,15 +4402,11 @@ impl Builder<'_> {
         };
         self.require_same(&Ty::scalar(Scalar::U32), &length.ty, args.at(0).span())?;
         if (ty.owns_resources() || ty.contains_views()) && length.maximum() != 0 && args.len() != 2 {
-            return self.fail(span, "B224", "资源或view元素的非空dataset构造需要静态生成函数逐个交付实际值");
+            return Err(app_error(self.scope.source(), span, 2, 29, ""));
         }
         length.literal = false;
         if count.is_some_and(|count| length.minimum() != count || length.maximum() != count) {
-            return self.fail(
-                span,
-                "B266",
-                "固定形状 dataset 的创建长度必须与声明的 const 形状相同",
-            );
+            return Err(app_error(self.scope.source(), span, 2, 30, ""));
         }
         let resources = &mut self.functions.resources;
         let index = resources.types.iter().position(|item| *item == ty).unwrap_or_else(|| {
@@ -4536,10 +4463,10 @@ impl Builder<'_> {
         let (name,explicit)=match factory.kind() {
             ExprKind::Name(name)=>(name,None),
             ExprKind::FunctionRef(name,args)=>(name,Some(args)),
-            _=>return self.fail(factory.span(),"B224","dataset生成函数需要明确静态函数引用"),
+            _=>return Err(app_error(self.scope.source(),factory.span(),2,31,"")),
         };
         let key=self.world.resolve(name,self.scope.module(),self.scope.imports(),true).unique()
-            .ok_or_else(||Diagnostic{source:self.scope.source().clone(),span:factory.span(),code:"B158",message:format!("未知生成函数 {name}")})?;
+            .ok_or_else(||app_error(self.scope.source(),factory.span(),2,32,name))?;
         let trigger=self.source_at(factory.span(),SourceSyntax::Expression);
         let origin=|reason|Arc::new(GeneratedOrigin{reason,trigger:trigger.clone().map(GenerationAnchor::Syntax)});
         let cursor=origin(GenerationReason::DatasetInitializeCursor);
@@ -4556,7 +4483,7 @@ impl Builder<'_> {
         let instance=unsafe { self.world.call(self.specialized_arguments(key,&arguments,explicit.as_deref(),factory.span())).await }?;
         let function=&instance.definition.function;
         if function.kind()!=FunctionKind::Value || function.target()!=Target::Cpu || function.params().len()!=1 || function.params().at(0).access()!=Access::Value {
-            return self.fail(factory.span(),"B224","dataset生成函数接收一个按值u32下标并返回一个元素，使用普通on cpu函数");
+            return Err(app_error(self.scope.source(),factory.span(),2,33,""));
         }
         if data.length.maximum()==0 {
             let definition=&instance.definition;
@@ -4578,7 +4505,7 @@ impl Builder<'_> {
         // 构造拥有者的可结束范围就是原游标之前的初始化前缀；Frame仍持有完整分配。
         let mut prefix=data.clone();prefix.length=index.clone();prefix.count=None;prefix.initialization=None;
         let owner=self.hold_binding(Binding::ApplicationData(prefix));
-        let Some(mut returned)=unsafe { self.world.call(self.invoke_returned(instance,arguments,span,Some(origin(GenerationReason::DatasetInitializeCall)),None)).await }? else{return self.fail(span,"B224","dataset生成函数必须交付一个实际元素");};
+        let Some(mut returned)=unsafe { self.world.call(self.invoke_returned(instance,arguments,span,Some(origin(GenerationReason::DatasetInitializeCall)),None)).await }? else{return Err(app_error(self.scope.source(),span,2,34,""));};
         unsafe { self.world.call(self.check_returned_type(&mut returned,&data.ty,span)).await }?;unsafe { self.world.call(self.require_returned_initialized(&mut returned,span)).await }?;
         let ordinal=index.identity();
         let mut model=returned.clone();
@@ -4850,7 +4777,7 @@ impl Builder<'_> {
                 ApplicationIndexStep::Bounds => {
                     if !self.index_in(value.as_ref().unwrap(), IndexDomain::ApplicationData(data.root.identity()),
                         data.length.minimum(), None) {
-                        return self.fail(span, "B137", "dataset 索引需要由本资源的长度条件或有界游标证明");
+                        return Err(app_error(self.scope.source(), span, 3, 1, ""));
                     }
                 }
                 ApplicationIndexStep::ElementKind => facts.owns = u32::from(data.element_layout().1.owns_resources()),
@@ -4940,7 +4867,7 @@ impl Builder<'_> {
         let(offset,ty)=data.element_layout();
         if !ty.components.iter().all(|(_,word)|self.application_field_initialized(&data.data,offset+word))
             && !self.defer_position_initialization(ty.components.iter().map(|(_,word)|data.data.initialization.as_ref().unwrap().application_word(None,offset+word)).collect(),"B142",span)? {
-            return self.fail(span,"B142","读取了尚未完整初始化的数据集字段");
+            return Err(app_error(self.scope.source(), span, 3, 2, ""));
         }
         Ok(())
     }
@@ -5104,9 +5031,9 @@ impl Builder<'_> {
         let result = unsafe { generate_application_stores(input, words.as_ptr(), extent, host) };
         state.access.status?;
         match result {
-            DatasetStoreResult::Complete => Ok(()),
-            DatasetStoreResult::Duplicate => self.fail(span, "B143", "赋值位置包含重复分量"),
-            DatasetStoreResult::Access => unreachable!(),
+            0 => Ok(()),
+            1 => Err(app_error(self.scope.source(), span, 3, 3, "")),
+            _ => unreachable!(),
         }
     }
     fn require_domain_dataset(&mut self, data: &DataReference, access: Access, target: Target, span: Span) -> Result<()> {
@@ -5133,10 +5060,9 @@ impl Builder<'_> {
 
         let mut state = Check { builder: self, data, target, span, initialization: Ok(()) };
         match unsafe { check_application_dataset(data.access, access, ptr::from_mut(&mut state).cast(), resident, initialized) } {
-            ApplicationDatasetCheck::Complete => Ok(()),
-            ApplicationDatasetCheck::Access => self.fail(span, "B227", "dataset借用的访问模式不能转换为被调参数权限"),
-            ApplicationDatasetCheck::Residency => self.fail(span, "B266", "实际存储与调用位置不一致；先显式 upload／download"),
-            ApplicationDatasetCheck::Initialization => state.initialization,
+            0 => Ok(()),
+            status @ 1..=2 => Err(app_error(self.scope.source(), span, 4, status, "")),
+            _ => state.initialization,
         }
     }
 
@@ -5199,10 +5125,10 @@ impl Builder<'_> {
         let host = ApplicationInputsHost { context: ptr::from_mut(&mut state).cast(),
             same_length, buffer, actual_uniform, required_uniform, same_type };
         match unsafe { check_application_inputs(counts, host) } {
-            ApplicationInputCheck::Complete => Ok(()),
-            ApplicationInputCheck::Length => self.fail(span, "B226", "整域调用前未证明same_length数据集长度关系"),
-            ApplicationInputCheck::Type => state.types,
-            ApplicationInputCheck::Shape => self.fail(span, "B167", "调用方没有交付函数需要的数据形状"),
+            0 => Ok(()),
+            1 => Err(app_error(self.scope.source(), span, 4, 3, "")),
+            2 => state.types,
+            _ => Err(app_error(self.scope.source(), span, 4, 4, "")),
         }
     }
 
@@ -5217,7 +5143,7 @@ impl Builder<'_> {
         let callee = &input.owner().definition;
         let bound_parameters=unsafe { self.world.call(input.parameters(self.world)).await }?;
         if input.target() != Target::Compute && input.target() != target {
-            return self.fail(span, "B266", "函数声明的目标能力与本次调用位置不一致");
+            return Err(app_error(self.scope.source(), span, 4, 5, ""));
         }
         use function_inputs::Parameter;
         let mut data = Vec::new();
@@ -5239,7 +5165,7 @@ impl Builder<'_> {
                             held.push(owner);
                             DataReference::direct(data)
                         }
-                        _ => return self.fail(span, "B224", "整域调用需要当前应用持有的实际 dataset"),
+                        _ => return Err(app_error(self.scope.source(), span, 4, 6, "")),
                     };
                     self.require_domain_dataset(&value, parameter.access, target, span)?;
                     let slot = data.len();
@@ -5248,7 +5174,7 @@ impl Builder<'_> {
                 }
                 Parameter::Texture => {
                     let Argument::Texture(resource) = value else {
-                        return self.fail(span, "B239", "整域纹理参数需要实际只读纹理资源");
+                        return Err(app_error(self.scope.source(), span, 4, 7, ""));
                     };
                     unsafe { self.world.call(self.texture_parameter(parameter, &resource,(&callee.source,&callee.module,&callee.imports),span)).await }?;
                     let address = self.reg(Scalar::U64);
@@ -5258,7 +5184,7 @@ impl Builder<'_> {
                 }
                 _ => {
                     let Argument::Value(value) = value else {
-                        return self.fail(span, "B266", "当前整域统一参数需要普通值");
+                        return Err(app_error(self.scope.source(), span, 4, 8, ""));
                     };
                     DomainCallArgument::Uniform(value)
                 }
@@ -5298,7 +5224,7 @@ impl Builder<'_> {
                     self.index_in(&value, IndexDomain::ApplicationData(target.root.identity()), target.length.minimum(), None)
                 });
                 if !proven {
-                    return self.fail(span, "B226", "整域调用前尚未证明共同字段输入前提");
+                    return Err(app_error(self.scope.source(), span, 4, 9, ""));
                 }
             }
         }
@@ -5375,11 +5301,7 @@ impl Builder<'_> {
     #[inline(never)]
     pub(super) async fn application_parallel(&mut self, statement: &Stmt, element:&str, domain:&ParallelDomain, body:&Block) -> Result<()> {
         if !self.application_entry() {
-            return self.fail(
-                statement.span(),
-                "B131",
-                "并行域由主流程或整域函数发起；元素实例中的嵌套域尚未实现",
-            );
+            return Err(app_error(self.scope.source(), statement.span(), 4, 10, ""));
         }
         let mut params = Vec::new();
         let mut args = Vec::new();
@@ -5486,11 +5408,7 @@ impl Builder<'_> {
             .residency
             .require(&data.residency, Target::Cpu, self.scope.source(), span,&path)
         {
-            return self.fail(
-                span,
-                "B266",
-                "CPU 访问需要 CPU 存储；先显式 download，条件分支也须统一存储位置",
-            );
+            return Err(app_error(self.scope.source(), span, 3, 4, ""));
         }
         Ok(())
     }
@@ -5502,17 +5420,13 @@ impl Builder<'_> {
     ) -> Result<Option<Value>> {
         self.application_frame(span)?;
         if args.len() != 1 {
-            return self.fail(span, "B266", "upload／download 需要一个拥有的 dataset 名称");
+            return Err(app_error(self.scope.source(), span, 3, 5, ""));
         }
         let Some(data) = unsafe { self.world.call(self.application_reference(&args.at(0))).await }? else {
-            return self.fail(span, "B266", "upload／download 需要应用拥有的 dataset");
+            return Err(app_error(self.scope.source(), span, 3, 6, ""));
         };
         if data.ownership != Ownership::Owned {
-            return self.fail(
-                span,
-                "B227",
-                "只有资源所有者可以转移 CPU／GPU 存储，函数借用不能转移",
-            );
+            return Err(app_error(self.scope.source(), span, 3, 7, ""));
         }
         self.view_uses.invocation(span);
         let borrow=unsafe { self.world.call(self.view_uses.all(self,&[])).await }?;self.application_movable(&data,&borrow,span)?;
@@ -5526,11 +5440,7 @@ impl Builder<'_> {
             .residency
             .require(&data.residency, source, self.scope.source(), span,&path)
         {
-            return self.fail(
-                span,
-                "B266",
-                "存储位置与传输方向不一致；条件分支须分别完成显式传输",
-            );
+            return Err(app_error(self.scope.source(), span, 3, 8, ""));
         }
         let value = data.root.clone();
         let origin = Arc::new(GeneratedOrigin {
@@ -5562,21 +5472,17 @@ impl Builder<'_> {
     pub(super) async fn println_value(&mut self,count:usize,span:Span,argument_span:Span,
         argument:impl std::ops::AsyncFnOnce(&mut Self)->Result<Option<Value>>)->Result<Option<Value>> {
         if self.program.target != Target::Cpu {
-            return self.fail(span, "B260", "println 是 CPU 标准输出操作，要求显式 on cpu");
+            return Err(app_error(self.scope.source(), span, 0, 3, ""));
         }
         if count != 1 {
-            return self.fail(span, "B261", "println 需要一个整数、f32、f64 或 bool 标量");
+            return Err(app_error(self.scope.source(), span, 0, 4, ""));
         }
         let Some(value) = argument(self).await? else {
             return Ok(None);
         };
         if !value.ty.components.first().is_some_and(|(scalar, _)| value.ty == Ty::scalar(*scalar))
         {
-            return self.fail(
-                argument_span,
-                "B261",
-                "println 接受整数、浮点或 bool 标量",
-            );
+            return Err(app_error(self.scope.source(), argument_span, 0, 5, ""));
         }
         let dst = self.reg(Scalar::Bool);
         self.emit(InstKind::Print {
@@ -5700,19 +5606,16 @@ struct ElementOriginSource {
     element: u32,
 }
 
-#[repr(C)]
-struct ElementOriginHost {
-    context: *mut std::ffi::c_void,
-    row: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> ElementOriginSource,
-    keep: unsafe extern "C" fn(*mut std::ffi::c_void, *const ValueIdentity, usize, u32),
-    discard: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::bind_element_origins"]
-    fn b_bind_element_origins(registers: *const Reg, width: usize, writes: *const usize, count: usize,
-        host: ElementOriginHost);
+    #[link_name = "bootstrap.source_writes_loop::bind_element_origins"]
+    fn b_bind_element_origins(
+        registers: *const Reg, width: usize, writes: *const usize, count: usize,
+        context: *mut std::ffi::c_void,
+        row: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
+        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> ElementOriginSource,
+        keep: unsafe extern "C" fn(*mut std::ffi::c_void, *const ValueIdentity, usize, u32),
+        discard: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
+    );
 }
 
 fn bind_element_origins(bindings: &mut ElementBindings, proof: &bounds::Proof,
@@ -5765,40 +5668,34 @@ fn bind_element_origins(bindings: &mut ElementBindings, proof: &bounds::Proof,
     let mut input = Input {
         bindings, proof, registers, row: [].iter(), register: None, current: None,
     };
-    let host = ElementOriginHost { context: std::ptr::from_mut(&mut input).cast(), row, next, keep, discard };
     let (slots, width) = registers.map_or((ptr::null(), 0), |slots| (slots.as_ptr(), slots.len()));
-    unsafe { b_bind_element_origins(slots, width, components.as_ptr(), components.len(), host) };
+    unsafe {
+        b_bind_element_origins(slots, width, components.as_ptr(), components.len(),
+            std::ptr::from_mut(&mut input).cast(), row, next, keep, discard)
+    };
 }
-
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum ElementWriteTerm { Parents, Index, Unknown, When }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-enum ElementWriteCoverage { Partial, Whole, Singleton }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::begin_element_write"]
     fn begin_element_write(unique: u32, exact: u32, whole: u32, singleton: u32,
         index: *const c_void, when: *const c_void, context: *mut c_void,
-        select: unsafe extern "C" fn(*mut c_void, ElementWriteTerm, *const c_void)) -> ElementWriteCoverage;
+        select: unsafe extern "C" fn(*mut c_void, u32, *const c_void)) -> u32;
     #[link_name = "bootstrap.source_writes::finish_element_write"]
-    fn finish_element_write(coverage: ElementWriteCoverage, one: *const c_void,
+    fn finish_element_write(coverage: u32, one: *const c_void,
         when: *const c_void, context: *mut c_void,
-        include: unsafe extern "C" fn(*mut c_void, ElementCoverageTerm, *const c_void),
+        include: unsafe extern "C" fn(*mut c_void, u32, *const c_void),
         complete: unsafe extern "C" fn(*const c_void) -> u32) -> u32;
 }
 
-unsafe extern "C" fn select_element_write_term<F: FnMut(ElementWriteTerm, *const c_void)>(
-    context: *mut c_void, term: ElementWriteTerm, payload: *const c_void,
+unsafe extern "C" fn select_element_write_term<F: FnMut(u32, *const c_void)>(
+    context: *mut c_void, term: u32, payload: *const c_void,
 ) {
     unsafe { (&mut *context.cast::<F>())(term, payload) };
 }
 
-fn prepare_element_write<F: FnMut(ElementWriteTerm, *const c_void)>(unique: bool, exact: bool, whole: bool,
+fn prepare_element_write<F: FnMut(u32, *const c_void)>(unique: bool, exact: bool, whole: bool,
     singleton: bool, index: *const bounds::Operand, when: *const bounds::Condition,
-    mut select: F) -> ElementWriteCoverage {
+    mut select: F) -> u32 {
     unsafe {
         begin_element_write(u32::from(unique), u32::from(exact), u32::from(whole), u32::from(singleton),
             index.cast(), when.cast(), ptr::from_mut(&mut select).cast(),
@@ -5806,22 +5703,18 @@ fn prepare_element_write<F: FnMut(ElementWriteTerm, *const c_void)>(unique: bool
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum ElementCoverageTerm { Length, When }
-
 struct ElementCoverageQuery<'a> {
     condition: bounds::Condition,
     length: &'a Value,
     path: &'a bounds::Clause,
 }
 
-unsafe extern "C" fn include_element_coverage(context: *mut c_void, term: ElementCoverageTerm, payload: *const c_void) {
+unsafe extern "C" fn include_element_coverage(context: *mut c_void, term: u32, payload: *const c_void) {
     let query = unsafe { &mut *context.cast::<ElementCoverageQuery<'_>>() };
-    let next = match term {
-        ElementCoverageTerm::Length => bounds::Condition::comparison(Comparison::Equal,
-            query.length, unsafe { &*payload.cast::<Value>() }),
-        ElementCoverageTerm::When => unsafe { &*payload.cast::<bounds::Condition>() }.clone(),
+    let next = if term == 0 {
+        bounds::Condition::comparison(Comparison::Equal, query.length, unsafe { &*payload.cast::<Value>() })
+    } else {
+        unsafe { &*payload.cast::<bounds::Condition>() }.clone()
     };
     query.condition = query.condition.clone().logical(next, false);
 }
@@ -5834,11 +5727,6 @@ unsafe extern "C" fn element_coverage_complete(context: *const c_void) -> u32 {
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-enum DatasetModelAction { Replace, Project, Merge }
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
 enum DatasetWriteNeed {
     Start, Binding, Resource, Scope, Descend, Publish, Commit, Complete, Discard,
 }
@@ -5847,7 +5735,7 @@ enum DatasetWriteNeed {
 #[repr(C)]
 struct DatasetWriteCursor {
     binding: usize, resource: usize, scope: usize, parent: usize,
-    need: DatasetWriteNeed, action: DatasetModelAction, precise: u32,
+    need: DatasetWriteNeed, action: u32, precise: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -6647,20 +6535,20 @@ impl Builder<'_> {
                         matches!(update, ElementUpdate::WholeFacts(_)), one.is_some(),
                         operand, predicate, |term, payload| {
                             let term = match term {
-                                ElementWriteTerm::Parents => parents.scope_element_indices(1),
-                                ElementWriteTerm::Index => bounds::Condition::element_index(0,
+                                0 => parents.scope_element_indices(1),
+                                1 => bounds::Condition::element_index(0,
                                     self.element_index_operand(unsafe { *payload.cast::<bounds::Operand>() },
                                         (&self.path, &self.env))),
-                                ElementWriteTerm::Unknown => bounds::Condition::default(),
-                                ElementWriteTerm::When => unsafe { &*payload.cast::<bounds::Condition>() }.clone(),
+                                2 => bounds::Condition::default(),
+                                _ => unsafe { &*payload.cast::<bounds::Condition>() }.clone(),
                             };
                             selected = Some(match selected.take() {
                                 Some(condition) => condition.logical(term, false),
                                 None => term,
                             });
                         });
-                    let mut complete = bounds::Condition::constant(coverage != ElementWriteCoverage::Partial);
-                    let singleton = one.as_ref().filter(|_| coverage == ElementWriteCoverage::Singleton);
+                    let mut complete = bounds::Condition::constant(coverage != 0);
+                    let singleton = one.as_ref().filter(|_| coverage == 2);
                     let mut selected_data = Some(&mut *data);
                     for fields in scope {
                         let Some(parent) = selected_data else { break; };
@@ -6832,7 +6720,7 @@ impl Builder<'_> {
             ..DatasetWriteFacts::default()
         };
         let mut cursor = DatasetWriteCursor { binding: 0, resource: 0, scope: 0, parent: 0,
-            need: DatasetWriteNeed::Start, action: DatasetModelAction::Merge, precise: 0 };
+            need: DatasetWriteNeed::Start, action: 2, precise: 0 };
         let mut written = None;
         let mut scopes = Vec::new();
         loop {
@@ -6856,7 +6744,7 @@ impl Builder<'_> {
                     while cursor.need == DatasetWriteNeed::Descend {
                         let parent = data.take().unwrap();
                         unsafe { self.world.call(self.expand_current_element_facts(parent)).await }?;
-                        if cursor.action != DatasetModelAction::Merge {
+                        if cursor.action != 2 {
                             input.minimum = parent.length.minimum();
                             input.maximum = parent.length.maximum();
                         }
@@ -6868,7 +6756,7 @@ impl Builder<'_> {
                     let Some(data) = data else { continue; };
                     match &incoming {
                         ApplicationWriteResult::Prefixes(facts) => {
-                            let when = if cursor.action == DatasetModelAction::Replace { bounds::Clause::default() }
+                            let when = if cursor.action == 0 { bounds::Clause::default() }
                                 else { bounds::Clause::impossible() };
                             for (word, fact) in facts.clone() {
                                 data.prefixes.field(word).union_restricted(fact, &when);
@@ -6895,7 +6783,7 @@ impl Builder<'_> {
 
     async fn publish_application_dataset_model(&mut self, reference: &DataReference, data: &mut Data,
         model: &ElementFacts, write: DatasetWriteCursor, parents: usize) -> Result<()> {
-        if write.action == DatasetModelAction::Replace {
+        if write.action == 0 {
             data.elements = model.clone().map(
                 &mut |value| self.capture_element_model(data, &reference.projection, *value, None),
                 &mut |when| when,
@@ -6911,7 +6799,7 @@ impl Builder<'_> {
                 &data.ty, &data.elements, (&data.residency, &[]), self.scope.span())).await }?);
         }
         let stored = data.elements.known_mut().unwrap();
-        if write.action == DatasetModelAction::Merge {
+        if write.action == 2 {
             let qualifier = if write.precise != 0 {
                 bounds::Condition::constant(true)
             } else {
