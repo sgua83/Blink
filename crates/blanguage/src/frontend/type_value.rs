@@ -256,89 +256,11 @@ async fn function(f:&mut Frame<'_>)->Result<()> {
     let value=unsafe { c.world.call(crate::c_function::reference(c.world,&f.input,c.source,c.span,c.module,c.imports)).await }?;
     f.current=Some(value.into_ty());Ok(())
 }
-
-unsafe extern "C" fn builtin(raw: *mut c_void) {
-    let f = unsafe { frame(raw) };
-    f.current = Ty::from_builtin(f.builtin);
-}
-unsafe extern "C" fn unit(raw: *mut c_void) {
-    unsafe { frame(raw) }.current = Some(Ty::unit());
-}
-unsafe extern "C" fn view(raw: *mut c_void) {
-    let f = unsafe { frame(raw) };
-    let element = f.current.take().unwrap();
-    f.current = Some(Ty {
-        name: format!("view<{}>", element.name),
-        arguments: Vec::new(),
-        values: Vec::new(),
-        size: 24,
-        align: 8,
-        components: vec![
-            (ir::Scalar::U32, 0),
-            (ir::Scalar::U32, 4),
-            (ir::Scalar::U32, 8),
-            (ir::Scalar::U32, 12),
-            (ir::Scalar::U32, 16),
-        ],
-        fields: Vec::new(),
-        view: Some(Box::new(element)),
-        array: None,
-        enumeration: false,
-        result: false,
-        variants: Vec::new(),
-        dataset: None,
-        cleanup: None,
-        function: None,
-    });
-}
-unsafe extern "C" fn argument(parent: *mut c_void, index: u64) -> TypeInfo {
-    match &unsafe { &*parent.cast::<TypeName>() }.arguments[index as usize] {
-        GenericArgument::Type(value) => TypeInfo::of(value),
-        GenericArgument::Value(_) => TypeInfo::absent(),
-    }
-}
 async fn dataset(f:&mut Frame<'_>,value:TypeInfo,site:Site,index:u64)->Result<()> {
     let c=scope(f.context,&f.record,&f.release,site,index);
     let syntax=f.current.as_ref().unwrap().syntax();
     let count=unsafe { c.world.call(c.world.shape(&input(value).count,c.source,c.span,c.module,c.imports)).await }?;
     f.current=Some(Ty::owned_dataset(syntax,count));Ok(())
-}
-
-unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo, declaration: *mut syntax::wire::SignatureNode) -> Bytes {
-    let f = unsafe { frame(raw) };
-    let name = unsafe { input(value) };
-    let c = f.context;
-    let Some((key, definition)) = c.world.resolved_function(name, c.module, c.imports) else {
-        f.error = Some(Diagnostic {
-            source: c.source.clone(),
-            span: c.span,
-            code: "B158",
-            message: format!("未知或未导出的释放函数 {}", name.name),
-        });
-        return Bytes::absent();
-    };
-    unsafe { declaration.write(definition.function.signature_node()) };
-    f.release = Some(ReleaseState {
-        name: key,
-        declaration: definition,
-        owner: None,
-        instance: None,
-    });
-    Bytes::new(key)
-}
-unsafe extern "C" fn owner(raw: *mut c_void) -> Bytes {
-    let f = unsafe { frame(raw) };
-    let referenced = f.referenced_layout();
-    let r = f.release.as_mut().unwrap();
-    let mut ty = Ty::owned(f.current.take().unwrap(), r.name.to_owned());
-    if referenced {
-        ty.components.clear();
-    }
-    Bytes::new(&r.owner.insert(ty).arguments[0].name)
-}
-unsafe extern "C" fn cleanup_identity(raw: *mut c_void) -> Bytes {
-    let f = unsafe { frame(raw) };
-    Bytes::new(&f.release.as_ref().unwrap().owner.as_ref().unwrap().name)
 }
 async fn specialize_cleanup(f:&mut Frame<'_>)->Result<()> {
     let r=f.release.as_mut().unwrap();
@@ -350,7 +272,6 @@ async fn specialize_cleanup(f:&mut Frame<'_>)->Result<()> {
             message:format!("释放函数 {}：{}",r.name,error.message)})?;
     r.instance=Some(instance);Ok(())
 }
-
 async fn bind(f: &mut Frame<'_>, binding: Binding, source: TypeSource) -> Result<TypeInfo> {
     let (node, scope, bindings) = match binding {
         Binding::Record => {
@@ -369,78 +290,37 @@ async fn bind(f: &mut Frame<'_>, binding: Binding, source: TypeSource) -> Result
     f.bound = Some(Arc::new(value));
     Ok(TypeInfo::of(f.bound.as_ref().unwrap()))
 }
-
-unsafe extern "C" fn owner_matches(raw: *mut c_void) -> u32 {
-    let f = unsafe { frame(raw) };
-    let expected = f.current.as_ref().unwrap();
-    let payload = &f
-        .release
-        .as_ref()
-        .unwrap()
-        .owner
-        .as_ref()
-        .unwrap()
-        .arguments[0];
-    u32::from(if let (Some(expected), Some(actual)) = (&expected.dataset, &payload.dataset) {
-        expected == actual
-    } else {
-        expected.same_layout(payload)
-    })
-}
-unsafe extern "C" fn use_owner(raw: *mut c_void) {
-    let f = unsafe { frame(raw) };
-    f.current = f.release.as_mut().unwrap().owner.take();
-}
-unsafe extern "C" fn save_payload(raw: *mut c_void) -> Extent {
-    let f = unsafe { frame(raw) };
-    let payload = f.current.take().unwrap();
-    let extent = Extent { size: payload.size, alignment: payload.align };
-    f.payloads.push(payload);
-    extent
-}
-unsafe extern "C" fn result(raw: *mut c_void, extent: Extent) {
-    let f = unsafe { frame(raw) };
-    let error = f.payloads.pop().unwrap();
-    let ok = f.payloads.pop().unwrap();
-    let mut ty = Ty::result_with_extent(ok, error, extent.size, extent.alignment);
-    if !f.referenced_layout() {
-        ty.fill_components();
-    }
-    f.current = Some(ty);
-}
 async fn shape_argument(f:&mut Frame<'_>,index:u64)->Result<u32> {
     let c=f.context;let shape=f.input.arguments[index as usize].borrowed_shape().unwrap();
     Ok(unsafe { c.world.call(crate::check::borrowed_shape(c.world,Some(shape),c.source,c.span,c.module,c.imports)).await }?.unwrap())
 }
+async fn family(f:&mut Frame<'_>,index:u64)->Result<bool> {
+    let r=f.record.as_ref().unwrap();let parameter=r.source.types().at(index as usize);let c=r.context;
+    unsafe { c.world.call(c.world.family_accepts(&parameter.family(),f.current.as_ref().unwrap(),
+        c.source,c.span,c.module,c.imports,&mut *f.stack)).await }
+}
+async fn variant_tag(f:&mut Frame<'_>,index:u64)->Result<u32> {
+    let r=f.record.as_ref().unwrap();let variant=r.source.variants().at(index as usize);
+    let expression=variant.discriminant();let c=r.context;
+    unsafe { c.world.call(crate::check::variant_discriminant(c.world,&format!("{}::{}",r.key,variant.name()),
+        c.source,c.module,c.imports,r.representation.as_ref().unwrap(),&expression,&r.bindings)).await }
+}
+async fn reference(f:&mut Frame<'_>,value:TypeInfo,site:Site,index:u64)->Result<()> {
+    let c=scope(f.context,&f.record,&f.release,site,index);
+    let value=unsafe { c.world.call(c.world.type_reference(input(value),c.source,c.span,c.module,c.imports)).await }?;
+    f.reference=Some(value);Ok(())
+}
+async fn field_count(f:&mut Frame<'_>,index:u64)->Result<Count> {
+    let c=scope(f.context,&f.record,&f.release,Site::Field,index);
+    let value=unsafe { c.world.call(c.world.shape(&f.field_count,c.source,c.span,c.module,c.imports)).await }?;
+    Ok(Count{present:u32::from(value.is_some()),value:value.unwrap_or(0)})
+}
+async fn record_stride(f:&mut Frame<'_>)->Result<u32> {
+    let r=f.record.as_ref().unwrap();let c=r.context;
+    unsafe { c.world.call(c.world.source_shape(&r.source.stride().unwrap(),&r.bindings,
+        c.source,c.span,c.module,c.imports)).await }
+}
 
-unsafe extern "C" fn current_shape(raw: *mut c_void) -> PhysicalShape {
-    PhysicalShape::of(unsafe { frame(raw) }.current.as_ref().unwrap())
-}
-unsafe extern "C" fn array(raw: *mut c_void, count: u32, extent: Extent) {
-    let f = unsafe { frame(raw) };
-    let element = f.current.take().unwrap();
-    let mut ty = Ty {
-        name: format!("array<{},{}>", element.name, count),
-        arguments: Vec::new(),
-        values: vec![count],
-        size: extent.size,
-        align: extent.alignment,
-        components: Vec::new(),
-        fields: Vec::new(),
-        view: None,
-        array: Some(Box::new(element)),
-        enumeration: false,
-        result: false,
-        variants: Vec::new(),
-        dataset: None,
-        cleanup: None,
-        function: None,
-    };
-    if !f.referenced_layout() {
-        ty.fill_components();
-    }
-    f.current = Some(ty);
-}
 #[repr(u32)]
 enum Query {Function=1,Dataset=3,SpecializeCleanup,Bind,ShapeArgument,Family,VariantTag,Reference,FieldCount,RecordStride}
 #[repr(C)]
@@ -452,38 +332,33 @@ struct Request {
 enum TypeReply { Unit, Bound(TypeInfo), Scalar(u32), Extent(Count) }
 
 #[repr(C)]
+struct CleanupArgs { release: TypeInfo, declaration: *mut syntax::wire::SignatureNode }
+#[repr(C)]
+struct ArrayArgs { count: u32, extent: Extent }
+#[repr(C)]
+struct NamedU32 { name: Bytes, value: u32 }
+#[allow(dead_code)] // Constructed by B.
+#[repr(C, u32)]
+enum TypeOp {
+    Builtin, Unit, View, Argument(u64), Cleanup(CleanupArgs),
+    Owner, CleanupIdentity, OwnerMatches, UseOwner, SavePayload,
+    Result(Extent), CurrentShape, Array(ArrayArgs), Record(*mut syntax::wire::SignatureNode),
+    TypeArgument(Bytes), ConstArgument(NamedU32), ArgumentsDone,
+    RecordIdentity, SimpleEnum, BeginVariants, Variant(NamedU32),
+    VariantsDone(Extent), BeginRecord, DatasetField, ReferenceDataset(Count),
+    Field(NamedU32), UseRecord(Extent), Facts, Views, Task(u32),
+}
+#[allow(dead_code)] // Read by B.
+#[repr(C, u32)]
+enum TypeOpResult {
+    Unit, Flag(u32), Bytes(Bytes), Type(TypeInfo),
+    Extent(Extent), Shape(PhysicalShape), Facts(Facts),
+}
+
+#[repr(C)]
 struct Host {
-    failure: unsafe extern "C" fn(*mut c_void, Site, u64, u32, Bytes) -> (),
-    builtin: unsafe extern "C" fn(*mut c_void) -> (),
-    unit: unsafe extern "C" fn(*mut c_void) -> (),
-    view: unsafe extern "C" fn(*mut c_void) -> (),
-    argument: unsafe extern "C" fn(*mut c_void, u64) -> TypeInfo,
-    cleanup: unsafe extern "C" fn(*mut c_void, TypeInfo, *mut syntax::wire::SignatureNode) -> Bytes,
-    owner: unsafe extern "C" fn(*mut c_void) -> Bytes,
-    cleanup_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
-    owner_matches: unsafe extern "C" fn(*mut c_void) -> u32,
-    use_owner: unsafe extern "C" fn(*mut c_void) -> (),
-    save_payload: unsafe extern "C" fn(*mut c_void) -> Extent,
-    result: unsafe extern "C" fn(*mut c_void, Extent) -> (),
-    current_shape: unsafe extern "C" fn(*mut c_void) -> PhysicalShape,
-    array: unsafe extern "C" fn(*mut c_void, u32, Extent) -> (),
-    record: unsafe extern "C" fn(*mut c_void, *mut syntax::wire::SignatureNode) -> u32,
-    type_argument: unsafe extern "C" fn(*mut c_void, Bytes) -> (),
-    const_argument: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> (),
-    arguments_done: unsafe extern "C" fn(*mut c_void) -> (),
-    record_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
-    simple_enum: unsafe extern "C" fn(*mut c_void) -> (),
-    begin_variants: unsafe extern "C" fn(*mut c_void) -> (),
-    variant: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> Extent,
-    variants_done: unsafe extern "C" fn(*mut c_void, Extent) -> (),
-    begin_record: unsafe extern "C" fn(*mut c_void) -> (),
-    dataset_field: unsafe extern "C" fn(*mut c_void) -> TypeInfo,
-    reference_dataset: unsafe extern "C" fn(*mut c_void, Count) -> (),
-    field: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> (),
-    use_record: unsafe extern "C" fn(*mut c_void, Extent) -> (),
-    facts: unsafe extern "C" fn(*mut c_void) -> Facts,
-    views: unsafe extern "C" fn(*mut c_void) -> u32,
-    task: unsafe extern "C" fn(*mut c_void, u32) -> u32,
+    failure: unsafe extern "C" fn(*mut c_void, Site, u64, u32, Bytes),
+    op: unsafe extern "C" fn(*mut c_void, TypeOp) -> TypeOpResult,
 }
 unsafe extern "C" {
     #[link_name="bootstrap.type_value::type_frame_root"]
@@ -493,248 +368,271 @@ unsafe extern "C" {
     #[link_name="bootstrap.type_value::type_advance"]
     fn type_advance(frames:&mut NativeFrames,frame_host:FrameHost,host:Host,reply:TypeReply,pending:*mut Request)->bool;
 }
-fn host() -> Host {
-    Host {
-        failure,
-        builtin,
-        unit,
-        view,
-        argument,
-        cleanup,
-        owner,
-        cleanup_identity,
-        owner_matches,
-        use_owner,
-        save_payload,
-        result,
-        current_shape,
-        array,
-        record,
-        type_argument,
-        const_argument,
-        arguments_done,
-        record_identity,
-        simple_enum,
-        begin_variants,
-        variant,
-        variants_done,
-        begin_record,
-        dataset_field,
-        reference_dataset,
-        field,
-        use_record,
-        facts,
-        views,
-        task,
+const HOST: Host = Host { failure, op };
+
+unsafe extern "C" fn op(raw: *mut c_void, request: TypeOp) -> TypeOpResult {
+    let f = unsafe { frame(raw) };
+    match request {
+        TypeOp::Builtin => { f.current = Ty::from_builtin(f.builtin); }
+        TypeOp::Unit => { f.current = Some(Ty::unit()); }
+        TypeOp::View => {
+            let element = f.current.take().unwrap();
+            f.current = Some(Ty {
+                name: format!("view<{}>", element.name),
+                arguments: Vec::new(),
+                values: Vec::new(),
+                size: 24,
+                align: 8,
+                components: vec![
+                    (ir::Scalar::U32, 0),
+                    (ir::Scalar::U32, 4),
+                    (ir::Scalar::U32, 8),
+                    (ir::Scalar::U32, 12),
+                    (ir::Scalar::U32, 16),
+                ],
+                fields: Vec::new(),
+                view: Some(Box::new(element)),
+                array: None,
+                enumeration: false,
+                result: false,
+                variants: Vec::new(),
+                dataset: None,
+                cleanup: None,
+                function: None,
+            });
+        }
+        TypeOp::Argument(index) => return TypeOpResult::Type(match &f.input.arguments[index as usize] {
+            GenericArgument::Type(value) => TypeInfo::of(value),
+            GenericArgument::Value(_) => TypeInfo::absent(),
+        }),
+        TypeOp::Cleanup(args) => {
+            let name = unsafe { input(args.release) };
+            let c = f.context;
+            let Some((key, definition)) = c.world.resolved_function(name, c.module, c.imports) else {
+                f.error = Some(Diagnostic {
+                    source: c.source.clone(),
+                    span: c.span,
+                    code: "B158",
+                    message: format!("未知或未导出的释放函数 {}", name.name),
+                });
+                return TypeOpResult::Bytes(Bytes::absent());
+            };
+            unsafe { args.declaration.write(definition.function.signature_node()) };
+            f.release = Some(ReleaseState {
+                name: key,
+                declaration: definition,
+                owner: None,
+                instance: None,
+            });
+            return TypeOpResult::Bytes(Bytes::new(key));
+        }
+        TypeOp::Owner => {
+            let referenced = f.referenced_layout();
+            let r = f.release.as_mut().unwrap();
+            let mut ty = Ty::owned(f.current.take().unwrap(), r.name.to_owned());
+            if referenced {
+                ty.components.clear();
+            }
+            return TypeOpResult::Bytes(Bytes::new(&r.owner.insert(ty).arguments[0].name));
+        }
+        TypeOp::CleanupIdentity => {
+            return TypeOpResult::Bytes(Bytes::new(&f.release.as_ref().unwrap().owner.as_ref().unwrap().name));
+        }
+        TypeOp::OwnerMatches => {
+            let expected = f.current.as_ref().unwrap();
+            let payload = &f.release.as_ref().unwrap().owner.as_ref().unwrap().arguments[0];
+            let matched = if let (Some(expected), Some(actual)) = (&expected.dataset, &payload.dataset) {
+                expected == actual
+            } else {
+                expected.same_layout(payload)
+            };
+            return TypeOpResult::Flag(u32::from(matched));
+        }
+        TypeOp::UseOwner => { f.current = f.release.as_mut().unwrap().owner.take(); }
+        TypeOp::SavePayload => {
+            let payload = f.current.take().unwrap();
+            let extent = Extent { size: payload.size, alignment: payload.align };
+            f.payloads.push(payload);
+            return TypeOpResult::Extent(extent);
+        }
+        TypeOp::Result(extent) => {
+            let error = f.payloads.pop().unwrap();
+            let ok = f.payloads.pop().unwrap();
+            let mut ty = Ty::result_with_extent(ok, error, extent.size, extent.alignment);
+            if !f.referenced_layout() {
+                ty.fill_components();
+            }
+            f.current = Some(ty);
+        }
+        TypeOp::CurrentShape => return TypeOpResult::Shape(PhysicalShape::of(f.current.as_ref().unwrap())),
+        TypeOp::Array(args) => {
+            let element = f.current.take().unwrap();
+            let mut ty = Ty {
+                name: format!("array<{},{}>", element.name, args.count),
+                arguments: Vec::new(),
+                values: vec![args.count],
+                size: args.extent.size,
+                align: args.extent.alignment,
+                components: Vec::new(),
+                fields: Vec::new(),
+                view: None,
+                array: Some(Box::new(element)),
+                enumeration: false,
+                result: false,
+                variants: Vec::new(),
+                dataset: None,
+                cleanup: None,
+                function: None,
+            };
+            if !f.referenced_layout() {
+                ty.fill_components();
+            }
+            f.current = Some(ty);
+        }
+        TypeOp::Record(declaration) => {
+            let c = f.context;
+            let Some((key, (source, s, m, i))) = c.world.resolved_record(
+                &f.input.name, c.module, c.imports, f.input.canonical,
+            ) else {
+                f.error = Some(Diagnostic {
+                    source: c.source.clone(),
+                    span: c.span,
+                    code: "B031",
+                    message: format!("未知或不明确的类型 {}", f.input.name),
+                });
+                return TypeOpResult::Flag(0);
+            };
+            unsafe { declaration.write(source.signature_node()) };
+            f.record = Some(RecordState {
+                source,
+                context: Context {
+                    world: c.world,
+                    source: s,
+                    span: source.span(),
+                    module: m,
+                    imports: i,
+                },
+                key: key.to_owned(),
+                arguments: Vec::new(),
+                values: Vec::new(),
+                bindings: Arc::new(generics::Bindings::default()),
+                ty: None,
+                representation: None,
+                variants: Vec::new(),
+            });
+            return TypeOpResult::Flag(1);
+        }
+        TypeOp::TypeArgument(name) => {
+            let r = f.record.as_mut().unwrap();
+            let actual = f.current.take().unwrap();
+            Arc::get_mut(&mut r.bindings).unwrap().add_type(unsafe { name.text() }, actual.syntax());
+            r.arguments.push(actual);
+        }
+        TypeOp::ConstArgument(arg) => {
+            let r = f.record.as_mut().unwrap();
+            r.values.push(arg.value);
+            Arc::get_mut(&mut r.bindings).unwrap().add_value(unsafe { arg.name.text() }, arg.value);
+        }
+        TypeOp::ArgumentsDone => {
+            let r = f.record.as_mut().unwrap();
+            if !r.arguments.is_empty() || !r.values.is_empty() {
+                r.key = generics::key(&r.key, r.arguments.iter().map(|ty| ty.name.as_str()), &r.values);
+            }
+        }
+        TypeOp::RecordIdentity => return TypeOpResult::Bytes(Bytes::new(&f.record.as_ref().unwrap().key)),
+        TypeOp::SimpleEnum => {
+            let ty = f.current.as_mut().unwrap();
+            ty.name = f.record.as_ref().unwrap().key.clone();
+            ty.enumeration = true;
+        }
+        TypeOp::BeginVariants => { f.record.as_mut().unwrap().representation = f.current.take(); }
+        TypeOp::Variant(arg) => {
+            let payload = f.current.take().unwrap();
+            let extent = Extent { size: payload.size, alignment: payload.align };
+            f.record.as_mut().unwrap().variants.push(ir::Variant {
+                name: unsafe { arg.name.text() }.to_owned(),
+                discriminant: arg.value,
+                ty: Box::new(payload),
+            });
+            return TypeOpResult::Extent(extent);
+        }
+        TypeOp::VariantsDone(extent) => {
+            let referenced = f.referenced_layout();
+            let r = f.record.as_mut().unwrap();
+            let tag = r.representation.as_ref().unwrap().components[0].0;
+            let mut ty = Ty::variant_with_extent(
+                r.key.clone(),
+                mem::take(&mut r.arguments),
+                mem::take(&mut r.values),
+                tag,
+                mem::take(&mut r.variants),
+                extent.size,
+                extent.alignment,
+            );
+            if !referenced {
+                ty.fill_components();
+            }
+            f.current = Some(ty);
+        }
+        TypeOp::BeginRecord => {
+            let r = f.record.as_mut().unwrap();
+            r.ty = Some(Ty {
+                name: r.key.clone(),
+                arguments: mem::take(&mut r.arguments),
+                values: mem::take(&mut r.values),
+                size: 0,
+                align: 1,
+                components: Vec::new(),
+                fields: Vec::new(),
+                view: None,
+                array: None,
+                enumeration: false,
+                result: false,
+                variants: Vec::new(),
+                dataset: None,
+                cleanup: None,
+                function: None,
+            });
+        }
+        TypeOp::DatasetField => {
+            let value = Arc::get_mut(f.bound.as_mut().unwrap()).unwrap();
+            value.dataset = false;
+            f.field_count = value.count.take();
+            return TypeOpResult::Type(TypeInfo::of(value));
+        }
+        TypeOp::ReferenceDataset(count) => {
+            f.current = Some(Ty::owned_dataset(
+                f.reference.take().unwrap(),
+                (count.present != 0).then_some(count.value),
+            ));
+        }
+        TypeOp::Field(arg) => {
+            let field = f.current.take().unwrap();
+            let ty = f.record.as_mut().unwrap().ty.as_mut().unwrap();
+            ty.fields.push((unsafe { arg.name.text() }.to_owned(), arg.value, Box::new(field)));
+        }
+        TypeOp::UseRecord(extent) => {
+            let mut ty = f.record.as_mut().unwrap().ty.take().unwrap();
+            ty.size = extent.size;
+            ty.align = extent.alignment;
+            if !f.referenced_layout() {
+                ty.fill_components();
+            }
+            f.current = Some(ty);
+        }
+        TypeOp::Facts => return TypeOpResult::Facts(Facts::of(f.current.as_ref().unwrap())),
+        TypeOp::Views => return TypeOpResult::Flag(u32::from(f.current.as_ref().unwrap().contains_views())),
+        TypeOp::Task(error) => {
+            let payload = f.current.take().unwrap();
+            f.current = if error != 0 {
+                if f.referenced_layout() { Ty::task_start_error_layout(payload) } else { Ty::task_start_error(payload) }
+            } else {
+                Some(Ty::task(payload))
+            };
+            return TypeOpResult::Flag(u32::from(f.current.is_some()));
+        }
     }
-}
-
-
-unsafe extern "C" fn record(raw: *mut c_void, declaration: *mut syntax::wire::SignatureNode) -> u32 {
-    let f = unsafe { frame(raw) };
-    let c = f.context;
-    let Some((key, (source, s, m, i))) = c.world.resolved_record(
-        &f.input.name, c.module, c.imports, f.input.canonical,
-    ) else {
-        f.error = Some(Diagnostic {
-            source: c.source.clone(),
-            span: c.span,
-            code: "B031",
-            message: format!("未知或不明确的类型 {}", f.input.name),
-        });
-        return 0;
-    };
-    unsafe { declaration.write(source.signature_node()) };
-    f.record = Some(RecordState {
-        source,
-        context: Context {
-            world: c.world,
-            source: s,
-            span: source.span(),
-            module: m,
-            imports: i,
-        },
-        key: key.to_owned(),
-        arguments: Vec::new(),
-        values: Vec::new(),
-        bindings: Arc::new(generics::Bindings::default()),
-        ty: None,
-        representation: None,
-        variants: Vec::new(),
-    });
-    1
-}
-async fn family(f:&mut Frame<'_>,index:u64)->Result<bool> {
-    let r=f.record.as_ref().unwrap();let parameter=r.source.types().at(index as usize);let c=r.context;
-    unsafe { c.world.call(c.world.family_accepts(&parameter.family(),f.current.as_ref().unwrap(),
-        c.source,c.span,c.module,c.imports,&mut *f.stack)).await }
-}
-
-unsafe extern "C" fn type_argument(raw: *mut c_void, name: Bytes) {
-    let f = unsafe { frame(raw) };
-    let r = f.record.as_mut().unwrap();
-    let actual = f.current.take().unwrap();
-    Arc::get_mut(&mut r.bindings).unwrap().add_type(
-        unsafe { name.text() },
-        actual.syntax(),
-    );
-    r.arguments.push(actual);
-}
-unsafe extern "C" fn const_argument(raw: *mut c_void, name: Bytes, value: u32) {
-    let r = unsafe { frame(raw) }.record.as_mut().unwrap();
-    r.values.push(value);
-    Arc::get_mut(&mut r.bindings).unwrap().add_value(
-        unsafe { name.text() },
-        value,
-    );
-}
-unsafe extern "C" fn arguments_done(raw: *mut c_void) {
-    let r = unsafe { frame(raw) }.record.as_mut().unwrap();
-    if !r.arguments.is_empty() || !r.values.is_empty() {
-        r.key = generics::key(
-            &r.key,
-            r.arguments.iter().map(|ty| ty.name.as_str()),
-            &r.values,
-        );
-    }
-}
-unsafe extern "C" fn record_identity(raw: *mut c_void) -> Bytes {
-    Bytes::new(&unsafe { frame(raw) }.record.as_ref().unwrap().key)
-}
-unsafe extern "C" fn simple_enum(raw: *mut c_void) {
-    let f = unsafe { frame(raw) };
-    let ty = f.current.as_mut().unwrap();
-    ty.name = f.record.as_ref().unwrap().key.clone();
-    ty.enumeration = true;
-}
-unsafe extern "C" fn begin_variants(raw: *mut c_void) {
-    let f = unsafe { frame(raw) };
-    f.record.as_mut().unwrap().representation = f.current.take();
-}
-async fn variant_tag(f:&mut Frame<'_>,index:u64)->Result<u32> {
-    let r=f.record.as_ref().unwrap();let variant=r.source.variants().at(index as usize);
-    let expression=variant.discriminant();let c=r.context;
-    unsafe { c.world.call(crate::check::variant_discriminant(c.world,&format!("{}::{}",r.key,variant.name()),
-        c.source,c.module,c.imports,r.representation.as_ref().unwrap(),&expression,&r.bindings)).await }
-}
-
-unsafe extern "C" fn variant(raw: *mut c_void, name: Bytes, tag: u32) -> Extent {
-    let f = unsafe { frame(raw) };
-    let payload = f.current.take().unwrap();
-    let extent = Extent { size: payload.size, alignment: payload.align };
-    f.record.as_mut().unwrap().variants.push(ir::Variant {
-        name: unsafe { name.text() }.to_owned(),
-        discriminant: tag,
-        ty: Box::new(payload),
-    });
-    extent
-}
-unsafe extern "C" fn variants_done(raw: *mut c_void, extent: Extent) {
-    let f = unsafe { frame(raw) };
-    let referenced = f.referenced_layout();
-    let r = f.record.as_mut().unwrap();
-    let tag = r.representation.as_ref().unwrap().components[0].0;
-    let mut ty = Ty::variant_with_extent(
-        r.key.clone(),
-        mem::take(&mut r.arguments),
-        mem::take(&mut r.values),
-        tag,
-        mem::take(&mut r.variants),
-        extent.size,
-        extent.alignment,
-    );
-    if !referenced {
-        ty.fill_components();
-    }
-    f.current = Some(ty);
-}
-unsafe extern "C" fn begin_record(raw: *mut c_void) {
-    let r = unsafe { frame(raw) }.record.as_mut().unwrap();
-    r.ty = Some(Ty {
-        name: r.key.clone(),
-        arguments: mem::take(&mut r.arguments),
-        values: mem::take(&mut r.values),
-        size: 0,
-        align: 1,
-        components: Vec::new(),
-        fields: Vec::new(),
-        view: None,
-        array: None,
-        enumeration: false,
-        result: false,
-        variants: Vec::new(),
-        dataset: None,
-        cleanup: None,
-        function: None,
-    });
-}
-unsafe extern "C" fn dataset_field(raw: *mut c_void) -> TypeInfo {
-    let f = unsafe { frame(raw) };
-    let value = Arc::get_mut(f.bound.as_mut().unwrap()).unwrap();
-    value.dataset = false;
-    f.field_count = value.count.take();
-    TypeInfo::of(value)
-}
-async fn reference(f:&mut Frame<'_>,value:TypeInfo,site:Site,index:u64)->Result<()> {
-    let c=scope(f.context,&f.record,&f.release,site,index);
-    let value=unsafe { c.world.call(c.world.type_reference(input(value),c.source,c.span,c.module,c.imports)).await }?;
-    f.reference=Some(value);Ok(())
-}
-
-async fn field_count(f:&mut Frame<'_>,index:u64)->Result<Count> {
-    let c=scope(f.context,&f.record,&f.release,Site::Field,index);
-    let value=unsafe { c.world.call(c.world.shape(&f.field_count,c.source,c.span,c.module,c.imports)).await }?;
-    Ok(Count{present:u32::from(value.is_some()),value:value.unwrap_or(0)})
-}
-
-unsafe extern "C" fn reference_dataset(raw: *mut c_void, count: Count) {
-    let f = unsafe { frame(raw) };
-    f.current = Some(Ty::owned_dataset(
-        f.reference.take().unwrap(),
-        (count.present != 0).then_some(count.value),
-    ));
-}
-unsafe extern "C" fn field(raw: *mut c_void, name: Bytes, offset: u32) {
-    let f = unsafe { frame(raw) };
-    let field = f.current.take().unwrap();
-    let ty = f.record.as_mut().unwrap().ty.as_mut().unwrap();
-    ty.fields.push((unsafe { name.text() }.to_owned(), offset, Box::new(field)));
-}
-async fn record_stride(f:&mut Frame<'_>)->Result<u32> {
-    let r=f.record.as_ref().unwrap();let c=r.context;
-    unsafe { c.world.call(c.world.source_shape(&r.source.stride().unwrap(),&r.bindings,
-        c.source,c.span,c.module,c.imports)).await }
-}
-
-unsafe extern "C" fn use_record(raw: *mut c_void, extent: Extent) {
-    let f = unsafe { frame(raw) };
-    let mut ty = f.record.as_mut().unwrap().ty.take().unwrap();
-    ty.size = extent.size;
-    ty.align = extent.alignment;
-    if !f.referenced_layout() {
-        ty.fill_components();
-    }
-    f.current = Some(ty);
-}
-unsafe extern "C" fn facts(raw: *mut c_void) -> Facts {
-    Facts::of(unsafe { frame(raw) }.current.as_ref().unwrap())
-}
-unsafe extern "C" fn views(raw: *mut c_void) -> u32 {
-    u32::from(unsafe { frame(raw) }
-        .current
-        .as_ref()
-        .unwrap()
-        .contains_views())
-}
-unsafe extern "C" fn task(raw: *mut c_void, error: u32) -> u32 {
-    let f = unsafe { frame(raw) };
-    let payload = f.current.take().unwrap();
-    f.current = if error != 0 {
-        if f.referenced_layout() { Ty::task_start_error_layout(payload) } else { Ty::task_start_error(payload) }
-    } else {
-        Some(Ty::task(payload))
-    };
-    u32::from(f.current.is_some())
+    TypeOpResult::Unit
 }
 
 #[repr(C)]
@@ -820,7 +718,7 @@ pub(super) async fn resolve(
         layout:walk.layout,
         active:stack,
         result:walk.result.as_mut_ptr().cast(),child:push_child,finish:finish_frame,
-    },host(),reply,pending.as_mut_ptr()) } {
+    },HOST,reply,pending.as_mut_ptr()) } {
         let request=unsafe { pending.assume_init_read() };
         let active=unsafe { frame(request.context) };
         reply=match request.kind {

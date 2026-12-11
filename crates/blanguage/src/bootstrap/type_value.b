@@ -237,15 +237,89 @@ Step request(Query kind,Site site,Binding binding,u64 index) on cpu {
 Step bind_source(Binding binding,TypeRef node,Span span) on cpu {
     return Step(Query::Bind,Site::Root,binding,0u64,TypeSource(node,span));
 }
+void do_op(Host host, address context, TypeOp request) on cpu requires nonzero(host.op) {
+    host.op(context, request);
+}
+bool op_flag(Host host, address context, TypeOp request) on cpu requires nonzero(host.op) {
+    match(host.op(context, request)) {
+        TypeOpResult::Flag(value) { return value != 0; }
+        TypeOpResult::Unit() {}
+        TypeOpResult::Bytes(unused) {}
+        TypeOpResult::Type(unused) {}
+        TypeOpResult::Extent(unused) {}
+        TypeOpResult::Shape(unused) {}
+        TypeOpResult::Facts(unused) {}
+    }
+    return false;
+}
+NameBytes op_bytes(Host host, address context, TypeOp request) on cpu requires nonzero(host.op) {
+    match(host.op(context, request)) {
+        TypeOpResult::Bytes(value) { return value; }
+        TypeOpResult::Unit() {}
+        TypeOpResult::Flag(unused) {}
+        TypeOpResult::Type(unused) {}
+        TypeOpResult::Extent(unused) {}
+        TypeOpResult::Shape(unused) {}
+        TypeOpResult::Facts(unused) {}
+    }
+    return NameBytes(address(), 0u64);
+}
+Type op_type(Host host, address context, TypeOp request) on cpu requires nonzero(host.op) {
+    match(host.op(context, request)) {
+        TypeOpResult::Type(value) { return value; }
+        TypeOpResult::Unit() {}
+        TypeOpResult::Flag(unused) {}
+        TypeOpResult::Bytes(unused) {}
+        TypeOpResult::Extent(unused) {}
+        TypeOpResult::Shape(unused) {}
+        TypeOpResult::Facts(unused) {}
+    }
+    return Type(address(), NameBytes(address(), 0u64), 0u64, 0, 0);
+}
+Extent op_extent(Host host, address context, TypeOp request) on cpu requires nonzero(host.op) {
+    match(host.op(context, request)) {
+        TypeOpResult::Extent(value) { return value; }
+        TypeOpResult::Unit() {}
+        TypeOpResult::Flag(unused) {}
+        TypeOpResult::Bytes(unused) {}
+        TypeOpResult::Type(unused) {}
+        TypeOpResult::Shape(unused) {}
+        TypeOpResult::Facts(unused) {}
+    }
+    return Extent(0, 0);
+}
+PhysicalShape op_shape(Host host, address context, TypeOp request) on cpu requires nonzero(host.op) {
+    match(host.op(context, request)) {
+        TypeOpResult::Shape(value) { return value; }
+        TypeOpResult::Unit() {}
+        TypeOpResult::Flag(unused) {}
+        TypeOpResult::Bytes(unused) {}
+        TypeOpResult::Type(unused) {}
+        TypeOpResult::Extent(unused) {}
+        TypeOpResult::Facts(unused) {}
+    }
+    return PhysicalShape(0, 0);
+}
+Facts op_facts(Host host, address context, TypeOp request) on cpu requires nonzero(host.op) {
+    match(host.op(context, request)) {
+        TypeOpResult::Facts(value) { return value; }
+        TypeOpResult::Unit() {}
+        TypeOpResult::Flag(unused) {}
+        TypeOpResult::Bytes(unused) {}
+        TypeOpResult::Type(unused) {}
+        TypeOpResult::Extent(unused) {}
+        TypeOpResult::Shape(unused) {}
+    }
+    return Facts(0, 0, 0u64, NameBytes(address(), 0u64));
+}
+
 Step complete(u32 wrap,Host host,address context,bool success) on cpu
-    requires nonzero(host.view) {
-    if(success&&wrap!=0){host.view(context);}
+    requires nonzero(host.op) {
+    if(success&&wrap!=0){do_op(host,context,TypeOp::View());}
     return request(Query::Complete,Site::Root,Binding::Record,0u64);
 }
 Step step_record_fields(address state, inout Cursor cursor, Host host, address context, address active) on cpu
-    requires nonzero(host.current_shape) requires nonzero(host.dataset_field) requires nonzero(host.failure)
-    requires nonzero(host.field) requires nonzero(host.record_identity) requires nonzero(host.reference_dataset)
-    requires nonzero(host.use_record) requires nonzero(host.view) {
+    requires nonzero(host.failure) requires nonzero(host.op) {
     let record=node_address(cursor.declaration);
     let store=cursor.declaration.storage;
     let fields=unsafe_position<RecordNode>(record).fields;
@@ -269,22 +343,22 @@ Step step_record_fields(address state, inout Cursor cursor, Host host, address c
             }
             cursor.payload=Extent(u32(size),alignment);
             if(unsafe_position<RecordNode>(record).stride.present!=0){cursor.stage=Stage::RecordStride;return request(Query::RecordStride,Site::Record,Binding::Record,0u64);}
-            leave_type(active,TypeIdentity::Record,host.record_identity(context));
-            host.use_record(context,cursor.payload);
+            leave_type(active,TypeIdentity::Record,op_bytes(host,context,TypeOp::RecordIdentity()));
+            do_op(host,context,TypeOp::UseRecord(cursor.payload));
             return complete(cursor.wrap,host,context,true);
         }
         if(cursor.stage==Stage::FieldBound){
             if((cursor.temporary.flags&1)!=0){
-                cursor.temporary=host.dataset_field(context);cursor.stage=Stage::FieldCount;
+                cursor.temporary=op_type(host,context,TypeOp::DatasetField());cursor.stage=Stage::FieldCount;
                 return request(Query::Reference,Site::Field,Binding::Record,cursor.index);
             }
             cursor.stage=Stage::FieldStore;return request(Query::Child,Site::Field,Binding::Record,cursor.index);
         }
         if(cursor.stage==Stage::FieldCount){cursor.stage=Stage::FieldReference;return request(Query::FieldCount,Site::Field,Binding::Record,cursor.index);}
-        if(cursor.stage==Stage::FieldReference){host.reference_dataset(context,cursor.count);cursor.stage=Stage::FieldStore;}
+        if(cursor.stage==Stage::FieldReference){do_op(host,context,TypeOp::ReferenceDataset(cursor.count));cursor.stage=Stage::FieldStore;}
         if(cursor.stage==Stage::FieldStore){
             let field=child_address(store,fields,cursor.index);
-            let member=host.current_shape(context);
+            let member=op_shape(host,context,TypeOp::CurrentShape());
             let alignment=cursor.payload.alignment==0?1:cursor.payload.alignment;
             let placement=place(cursor.payload.size,alignment,member.size,1<<member.alignment_order);
             if(placement.end>4294967295u64){
@@ -292,7 +366,7 @@ Step step_record_fields(address state, inout Cursor cursor, Host host, address c
                 return complete(cursor.wrap,host,context,false);
             }
             cursor.payload=Extent(u32(placement.end),placement.alignment);
-            host.field(context,record_text(store,unsafe_position<FieldNode>(field).name),u32(placement.offset));
+            do_op(host,context,TypeOp::Field(NamedU32(record_text(store,unsafe_position<FieldNode>(field).name),u32(placement.offset))));
             cursor.index+=1u64;cursor.stage=Stage::FieldItem;
         }
         if(cursor.stage==Stage::RecordStride){
@@ -302,35 +376,32 @@ Step step_record_fields(address state, inout Cursor cursor, Host host, address c
                 return complete(cursor.wrap,host,context,false);
             }
             cursor.payload=Extent(cursor.scalar,alignment);
-            leave_type(active,TypeIdentity::Record,host.record_identity(context));
-            host.use_record(context,cursor.payload);
+            leave_type(active,TypeIdentity::Record,op_bytes(host,context,TypeOp::RecordIdentity()));
+            do_op(host,context,TypeOp::UseRecord(cursor.payload));
             return complete(cursor.wrap,host,context,true);
         }
     }
 }
 
 Step step_record_variants(address state, inout Cursor cursor, Host host, address context, address active) on cpu
-    requires nonzero(host.begin_variants) requires nonzero(host.facts) requires nonzero(host.failure)
-    requires nonzero(host.record_identity) requires nonzero(host.simple_enum) requires nonzero(host.unit)
-    requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.view)
-    requires nonzero(host.views) {
+    requires nonzero(host.failure) requires nonzero(host.op) {
     let record=node_address(cursor.declaration);
     let store=cursor.declaration.storage;
     let variants=unsafe_position<RecordNode>(record).variants;
     while(true){
         if(cursor.stage==Stage::RecordRepresentation){cursor.stage=Stage::RecordRepresentationReady;return request(Query::Child,Site::Record,Binding::Record,0u64);}
         if(cursor.stage==Stage::RecordRepresentationReady){
-            Facts actual=host.facts(context);
+            Facts actual=op_facts(host,context,TypeOp::Facts());
             if(actual.numeric==0||actual.components!=1u64||actual.integer==0){
                 fail_msg(host.failure,context,Site::Record,0u64,Msg::EnumScalar);
                 return complete(cursor.wrap,host,context,false);
             }
-            if(variants.count==0u64){host.simple_enum(context);leave_type(active,TypeIdentity::Record,host.record_identity(context));return complete(cursor.wrap,host,context,true);}
+            if(variants.count==0u64){do_op(host,context,TypeOp::SimpleEnum());leave_type(active,TypeIdentity::Record,op_bytes(host,context,TypeOp::RecordIdentity()));return complete(cursor.wrap,host,context,true);}
             if(!word(actual.name,"u32")&&!word(actual.name,"i32")){
                 fail_msg(host.failure,context,Site::Record,0u64,Msg::VariantScalar);
                 return complete(cursor.wrap,host,context,false);
             }
-            host.begin_variants(context);cursor.index=0u64;cursor.stage=Stage::VariantItem;
+            do_op(host,context,TypeOp::BeginVariants());cursor.index=0u64;cursor.stage=Stage::VariantItem;
         }
         if(cursor.stage==Stage::VariantItem){
             if(cursor.index==variants.count){
@@ -339,8 +410,8 @@ Step step_record_variants(address state, inout Cursor cursor, Host host, address
                     fail_msg(host.failure,context,Site::Record,0u64,Msg::VariantOverflow);
                     return complete(cursor.wrap,host,context,false);
                 }
-                host.variants_done(context,Extent(u32(layout.size),layout.alignment));
-                leave_type(active,TypeIdentity::Record,host.record_identity(context));
+                do_op(host,context,TypeOp::VariantsDone(Extent(u32(layout.size),layout.alignment)));
+                leave_type(active,TypeIdentity::Record,op_bytes(host,context,TypeOp::RecordIdentity()));
                 return complete(cursor.wrap,host,context,true);
             }
             let variant=child_address(store,variants,cursor.index);
@@ -365,13 +436,13 @@ Step step_record_variants(address state, inout Cursor cursor, Host host, address
                 return complete(cursor.wrap,host,context,false);
             }
             cursor.stage=Stage::VariantAfterChild;
-            if(plain_void(cursor.temporary,true)){host.unit(context);continue;}
+            if(plain_void(cursor.temporary,true)){do_op(host,context,TypeOp::Unit());continue;}
             return request(Query::Child,Site::Variant,Binding::Record,cursor.index);
         }
         if(cursor.stage==Stage::VariantAfterChild){
             cursor.stage=Stage::VariantStore;
             if((cursor.temporary.flags&1)!=0){
-                if(host.views(context)){
+                if(op_flag(host,context,TypeOp::Views())){
                     fail_msg(host.failure,context,Site::Variant,cursor.index,Msg::DatasetView);
                     return complete(cursor.wrap,host,context,false);
                 }
@@ -380,7 +451,7 @@ Step step_record_variants(address state, inout Cursor cursor, Host host, address
         }
         if(cursor.stage==Stage::VariantStore){
             let variant=child_address(store,variants,cursor.index);
-            let payload = host.variant(context,record_text(store,unsafe_position<VariantNode>(variant).name),cursor.scalar);
+            let payload = op_extent(host,context,TypeOp::Variant(NamedU32(record_text(store,unsafe_position<VariantNode>(variant).name),cursor.scalar)));
             cursor.payload=larger_payload(cursor.payload,payload);
             cursor.index+=1u64;cursor.stage=Stage::VariantItem;
         }
@@ -388,16 +459,9 @@ Step step_record_variants(address state, inout Cursor cursor, Host host, address
 }
 
 Step step_record(address state, inout Cursor cursor, Host host, address context, address active, bool starting) on cpu
-    requires nonzero(host.argument) requires nonzero(host.arguments_done) requires nonzero(host.begin_record) requires nonzero(host.begin_variants)
-    requires nonzero(host.const_argument) requires nonzero(host.dataset_field) requires nonzero(host.facts)
-    requires nonzero(host.failure) requires nonzero(host.field)
-    requires nonzero(host.current_shape) requires nonzero(host.record)
-    requires nonzero(host.record_identity) requires nonzero(host.reference_dataset)
-    requires nonzero(host.simple_enum) requires nonzero(host.type_argument)
-    requires nonzero(host.unit) requires nonzero(host.use_record) requires nonzero(host.variant) requires nonzero(host.variants_done)
-    requires nonzero(host.view) requires nonzero(host.views) {
+    requires nonzero(host.failure) requires nonzero(host.op) {
     if(starting){
-        if(host.record(context,address_of(cursor.declaration))==0){return complete(cursor.wrap,host,context,false);}
+        if(!op_flag(host,context,TypeOp::Record(address_of(cursor.declaration)))){return complete(cursor.wrap,host,context,false);}
         cursor.index=0u64;cursor.stage=Stage::RecordTypeItem;
     }
     let record=node_address(cursor.declaration);
@@ -405,7 +469,7 @@ Step step_record(address state, inout Cursor cursor, Host host, address context,
     let types=unsafe_position<RecordNode>(record).types;
     let values=unsafe_position<RecordNode>(record).values;
     if(starting&&types.count+values.count!=cursor.value.arguments){
-        fail_record_arguments(host.failure,context,host.record_identity(context),types.count+values.count,cursor.value.arguments);
+        fail_record_arguments(host.failure,context,op_bytes(host,context,TypeOp::RecordIdentity()),types.count+values.count,cursor.value.arguments);
         return complete(cursor.wrap,host,context,false);
     }
     if (u32(cursor.stage) >= u32(Stage::FieldItem)) {
@@ -417,7 +481,7 @@ Step step_record(address state, inout Cursor cursor, Host host, address context,
     while(true){
         if(cursor.stage==Stage::RecordTypeItem){
             if(cursor.index==types.count){cursor.index=0u64;cursor.stage=Stage::RecordConstItem;continue;}
-            cursor.temporary=host.argument(cursor.value.value,cursor.index);
+            cursor.temporary=op_type(host,context,TypeOp::Argument(cursor.index));
             if(address_bits(cursor.temporary.value)==0u64){
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::RecordType);
                 return complete(cursor.wrap,host,context,false);
@@ -427,13 +491,13 @@ Step step_record(address state, inout Cursor cursor, Host host, address context,
                 return complete(cursor.wrap,host,context,false);
             }
             cursor.stage=Stage::RecordTypeAfterChild;
-            if(plain_void(cursor.temporary,true)){host.unit(context);continue;}
+            if(plain_void(cursor.temporary,true)){do_op(host,context,TypeOp::Unit());continue;}
             return request(Query::Child,Site::Root,Binding::Record,0u64);
         }
         if(cursor.stage==Stage::RecordTypeAfterChild){
             cursor.stage=Stage::RecordTypeFamily;
             if((cursor.temporary.flags&1)!=0){
-                if(host.views(context)){
+                if(op_flag(host,context,TypeOp::Views())){
                     fail_msg(host.failure,context,Site::Root,0u64,Msg::DatasetView);
                     return complete(cursor.wrap,host,context,false);
                 }
@@ -445,23 +509,23 @@ Step step_record(address state, inout Cursor cursor, Host host, address context,
             let parameter=child_address(store,types,cursor.index);
             let parameter_name=record_text(store,unsafe_position<TypeParameterNode>(parameter).name);
             if(cursor.scalar==0){
-                fail_family(host.failure,context,cursor.index,host.facts(context).name,parameter_name);
+                fail_family(host.failure,context,cursor.index,op_facts(host,context,TypeOp::Facts()).name,parameter_name);
                 return complete(cursor.wrap,host,context,false);
             }
-            host.type_argument(context,parameter_name);
+            do_op(host,context,TypeOp::TypeArgument(parameter_name));
             cursor.index+=1u64;cursor.stage=Stage::RecordTypeItem;
         }
         if(cursor.stage==Stage::RecordConstItem){
             if(cursor.index<values.count){
-                Type argument=host.argument(cursor.value.value,types.count+cursor.index);
+                Type argument=op_type(host,context,TypeOp::Argument(types.count+cursor.index));
                 if(!is_shape(argument)){
                     fail_msg(host.failure,context,Site::Root,0u64,Msg::RecordValue);
                     return complete(cursor.wrap,host,context,false);
                 }
                 cursor.stage=Stage::RecordConstStore;return request(Query::ShapeArgument,Site::Root,Binding::Record,types.count+cursor.index);
             }
-            host.arguments_done(context);
-            if(!enter_type(active,TypeIdentity::Record,host.record_identity(context))){
+            do_op(host,context,TypeOp::ArgumentsDone());
+            if(!enter_type(active,TypeIdentity::Record,op_bytes(host,context,TypeOp::RecordIdentity()))){
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::RecordCycle);
                 return complete(cursor.wrap,host,context,false);
             }
@@ -470,7 +534,7 @@ Step step_record(address state, inout Cursor cursor, Host host, address context,
                 cursor.stage=Stage::RecordRepresentation;
                 return bind_source(Binding::Record,representation.value,unsafe_position<RecordNode>(record).span);
             }
-            host.begin_record(context);
+            do_op(host,context,TypeOp::BeginRecord());
             cursor.payload=Extent(0,1);
             cursor.index=0u64;
             cursor.stage=Stage::FieldItem;
@@ -483,23 +547,13 @@ Step step_record(address state, inout Cursor cursor, Host host, address context,
                 fail_record_domain(host.failure,context,cursor.index,cursor.scalar,parameter_name);
                 return complete(cursor.wrap,host,context,false);
             }
-            host.const_argument(context,parameter_name,cursor.scalar);cursor.index+=1u64;cursor.stage=Stage::RecordConstItem;
+            do_op(host,context,TypeOp::ConstArgument(NamedU32(parameter_name,cursor.scalar)));cursor.index+=1u64;cursor.stage=Stage::RecordConstItem;
         }
     }
 }
 
 Step type_step(address state,inout Cursor cursor,Host host,address context,address active) on cpu
-    requires nonzero(host.failure) requires nonzero(host.builtin)
-    requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
-    requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
-    requires nonzero(host.use_owner) requires nonzero(host.save_payload) requires nonzero(host.result) requires nonzero(host.current_shape) requires nonzero(host.array)
-    requires nonzero(host.record) requires nonzero(host.type_argument)
-    requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
-    requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
-    requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
-    requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
-    requires nonzero(host.use_record) requires nonzero(host.facts)
-    requires nonzero(host.task) requires nonzero(host.views) {
+    requires nonzero(host.failure) requires nonzero(host.op) {
     bool starting=cursor.stage==Stage::Start;
     if(starting){
         Type value=cursor.value;
@@ -536,7 +590,7 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::BuiltinArguments);
                 return complete(cursor.wrap,host,context,false);
             }
-            host.builtin(context);return complete(cursor.wrap,host,context,true);
+            do_op(host,context,TypeOp::Builtin());return complete(cursor.wrap,host,context,true);
         }
     }
     if(cursor.stage==Stage::FunctionDone){return complete(cursor.wrap,host,context,true);}
@@ -549,14 +603,14 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::TaskArguments);
                 return complete(cursor.wrap,host,context,false);
             }
-            cursor.temporary=host.argument(value.value,0u64);
+            cursor.temporary=op_type(host,context,TypeOp::Argument(0u64));
             if(address_bits(cursor.temporary.value)==0u64){
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::TaskArguments);
                 return complete(cursor.wrap,host,context,false);
             }
             cursor.stage=Stage::TaskAfterChild;
             if(cursor.kind==BuiltinKind::Task&&plain_void(cursor.temporary,false)){
-                host.unit(context);
+                do_op(host,context,TypeOp::Unit());
             }else{
                 return request(Query::Child,Site::Root,Binding::Record,0u64);
             }
@@ -565,7 +619,7 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
             cursor.stage=Stage::TaskBuild;
             if((cursor.temporary.flags&1)!=0){return request(Query::Dataset,Site::Root,Binding::Record,0u64);}
         }
-        if(!host.task(context,cursor.kind==BuiltinKind::TaskStartError?1:0)){
+        if(!op_flag(host,context,TypeOp::Task(cursor.kind==BuiltinKind::TaskStartError?1:0))){
             fail_msg(host.failure,context,Site::Root,0u64,Msg::TaskOverflow);
             return complete(cursor.wrap,host,context,false);
         }
@@ -579,8 +633,8 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::OwnedArguments);
                 return complete(cursor.wrap,host,context,false);
             }
-            cursor.temporary=host.argument(value.value,0u64);
-            Type release=host.argument(value.value,1u64);
+            cursor.temporary=op_type(host,context,TypeOp::Argument(0u64));
+            Type release=op_type(host,context,TypeOp::Argument(1u64));
             if(address_bits(cursor.temporary.value)==0u64||address_bits(release.value)==0u64){
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::OwnedArguments);
                 return complete(cursor.wrap,host,context,false);
@@ -589,7 +643,7 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::ReleaseForm);
                 return complete(cursor.wrap,host,context,false);
             }
-            let release_name=host.cleanup(context,release,address_of(cursor.declaration));
+            let release_name=op_bytes(host,context,TypeOp::Cleanup(CleanupArgs(release,address_of(cursor.declaration))));
             if(address_bits(release_name.bytes)==0u64){return complete(cursor.wrap,host,context,false);}
             cursor.release_name=release_name;
             let function=node_address(cursor.declaration);
@@ -604,7 +658,7 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
         if(cursor.stage==Stage::OwnedAfterChild){
             cursor.stage=Stage::OwnedSave;
             if((cursor.temporary.flags&1)!=0){
-                if(host.views(context)){
+                if(op_flag(host,context,TypeOp::Views())){
                     fail_msg(host.failure,context,Site::Root,0u64,Msg::DatasetView);
                     return complete(cursor.wrap,host,context,false);
                 }
@@ -612,8 +666,8 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
             }
         }
         if(cursor.stage==Stage::OwnedSave){
-            cursor.payload_name=host.owner(context);
-            if(!enter_type(active,TypeIdentity::Cleanup,host.cleanup_identity(context))){
+            cursor.payload_name=op_bytes(host,context,TypeOp::Owner());
+            if(!enter_type(active,TypeIdentity::Cleanup,op_bytes(host,context,TypeOp::CleanupIdentity()))){
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::OwnedCycle);
                 return complete(cursor.wrap,host,context,false);
             }
@@ -641,12 +695,12 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
             cursor.stage=Stage::OwnedFinish;
             if((cursor.temporary.flags&1)!=0){return request(Query::Dataset,Site::CleanupParameter,Binding::Record,0u64);}
         }
-        leave_type(active,TypeIdentity::Cleanup,host.cleanup_identity(context));
-        if(!host.owner_matches(context)){
-            fail_release_payload(host.failure,context,cursor.release_name,host.facts(context).name,cursor.payload_name);
+        leave_type(active,TypeIdentity::Cleanup,op_bytes(host,context,TypeOp::CleanupIdentity()));
+        if(!op_flag(host,context,TypeOp::OwnerMatches())){
+            fail_release_payload(host.failure,context,cursor.release_name,op_facts(host,context,TypeOp::Facts()).name,cursor.payload_name);
             return complete(cursor.wrap,host,context,false);
         }
-        host.use_owner(context);return complete(cursor.wrap,host,context,true);
+        do_op(host,context,TypeOp::UseOwner());return complete(cursor.wrap,host,context,true);
     }
 
     if(cursor.kind==BuiltinKind::Result){
@@ -666,10 +720,10 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
                         fail_msg(host.failure,context,Site::Root,0u64,Msg::ResultOverflow);
                         return complete(cursor.wrap,host,context,false);
                     }
-                    host.result(context,Extent(u32(layout.size),layout.alignment));
+                    do_op(host,context,TypeOp::Result(Extent(u32(layout.size),layout.alignment)));
                     return complete(cursor.wrap,host,context,true);
                 }
-                cursor.temporary=host.argument(cursor.value.value,cursor.index);
+                cursor.temporary=op_type(host,context,TypeOp::Argument(cursor.index));
                 if(address_bits(cursor.temporary.value)==0u64){
                     fail_msg(host.failure,context,Site::Root,0u64,Msg::ResultType);
                     return complete(cursor.wrap,host,context,false);
@@ -679,13 +733,13 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
                     return complete(cursor.wrap,host,context,false);
                 }
                 cursor.stage=Stage::ResultAfterChild;
-                if(plain_void(cursor.temporary,true)){host.unit(context);continue;}
+                if(plain_void(cursor.temporary,true)){do_op(host,context,TypeOp::Unit());continue;}
                 return request(Query::Child,Site::Root,Binding::Record,0u64);
             }
             if(cursor.stage==Stage::ResultAfterChild){
                 cursor.stage=Stage::ResultSave;
                 if((cursor.temporary.flags&1)!=0){
-                    if(host.views(context)){
+                    if(op_flag(host,context,TypeOp::Views())){
                         fail_msg(host.failure,context,Site::Root,0u64,Msg::DatasetViewSpaced);
                         return complete(cursor.wrap,host,context,false);
                     }
@@ -693,7 +747,7 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
                 }
             }
             if(cursor.stage==Stage::ResultSave){
-                cursor.payload=larger_payload(cursor.payload,host.save_payload(context));
+                cursor.payload=larger_payload(cursor.payload,op_extent(host,context,TypeOp::SavePayload()));
                 cursor.index+=1u64;cursor.stage=Stage::ResultItem;
             }
         }
@@ -706,7 +760,7 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::ArrayArguments);
                 return complete(cursor.wrap,host,context,false);
             }
-            cursor.temporary=host.argument(value.value,0u64);
+            cursor.temporary=op_type(host,context,TypeOp::Argument(0u64));
             if(address_bits(cursor.temporary.value)==0u64){
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::ArrayType);
                 return complete(cursor.wrap,host,context,false);
@@ -720,7 +774,7 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
         if(cursor.stage==Stage::ArrayAfterChild){
             cursor.stage=Stage::ArrayCount;
             if((cursor.temporary.flags&1)!=0){
-                if(host.views(context)){
+                if(op_flag(host,context,TypeOp::Views())){
                     fail_static(host.failure,context,Site::Root,0u64,33,"dataset 元素不能保存view借用");
                     return complete(cursor.wrap,host,context,false);
                 }
@@ -728,21 +782,21 @@ Step type_step(address state,inout Cursor cursor,Host host,address context,addre
             }
         }
         if(cursor.stage==Stage::ArrayCount){
-            Type length=host.argument(cursor.value.value,1u64);
+            Type length=op_type(host,context,TypeOp::Argument(1u64));
             if(!is_shape(length)){
                 fail_msg(host.failure,context,Site::Root,0u64,Msg::ArrayLength);
                 return complete(cursor.wrap,host,context,false);
             }
             cursor.stage=Stage::ArrayBuild;return request(Query::ShapeArgument,Site::Root,Binding::Record,1u64);
         }
-        let shape=host.current_shape(context);
+        let shape=op_shape(host,context,TypeOp::CurrentShape());
         let alignment=1<<shape.alignment_order;
         let layout=fixed_array(shape.size,alignment,cursor.scalar);
         if(layout.size>4294967295u64){
             fail_msg(host.failure,context,Site::Root,0u64,Msg::ArrayOverflow);
             return complete(cursor.wrap,host,context,false);
         }
-        host.array(context,cursor.scalar,Extent(u32(layout.size),alignment));
+        do_op(host,context,TypeOp::Array(ArrayArgs(cursor.scalar,Extent(u32(layout.size),alignment))));
         return complete(cursor.wrap,host,context,true);
     }
 
@@ -795,17 +849,7 @@ extern "C" void type_frames_drop(inout TraversalStack frames,FrameLayout layout,
 
 extern "C" bool type_advance(inout TraversalStack frames,FrameHost frame_host,Host host,TypeReply reply,address pending) on cpu
     requires nonzero(frame_host.layout.stride) requires nonzero(frame_host.child) requires nonzero(frame_host.finish)
-    requires nonzero(host.failure) requires nonzero(host.builtin)
-    requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
-    requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
-    requires nonzero(host.use_owner) requires nonzero(host.save_payload) requires nonzero(host.result) requires nonzero(host.current_shape) requires nonzero(host.array)
-    requires nonzero(host.record) requires nonzero(host.type_argument)
-    requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
-    requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
-    requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
-    requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
-    requires nonzero(host.use_record) requires nonzero(host.facts)
-    requires nonzero(host.task) requires nonzero(host.views) {
+    requires nonzero(host.failure) requires nonzero(host.op) {
     let stride=frame_host.layout.stride;
     let data=frame_host.layout.data;
     resume_type(type_frame_top(frames,stride),reply);

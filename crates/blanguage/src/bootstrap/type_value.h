@@ -56,38 +56,26 @@ struct Request {
 };
 enum TypeReply:u32 { Unit()=0; Bound(Type)=1; Scalar(u32)=2; Extent(Count)=3; };
 
+struct CleanupArgs { Type release; address declaration; };
+struct ArrayArgs { u32 count; Extent extent; };
+struct NamedU32 { NameBytes name; u32 value; };
+enum TypeOp:u32 {
+    Builtin()=0; Unit()=1; View()=2; Argument(u64)=3; Cleanup(CleanupArgs)=4;
+    Owner()=5; CleanupIdentity()=6; OwnerMatches()=7; UseOwner()=8; SavePayload()=9;
+    Result(Extent)=10; CurrentShape()=11; Array(ArrayArgs)=12; Record(address)=13;
+    TypeArgument(NameBytes)=14; ConstArgument(NamedU32)=15; ArgumentsDone()=16;
+    RecordIdentity()=17; SimpleEnum()=18; BeginVariants()=19; Variant(NamedU32)=20;
+    VariantsDone(Extent)=21; BeginRecord()=22; DatasetField()=23; ReferenceDataset(Count)=24;
+    Field(NamedU32)=25; UseRecord(Extent)=26; Facts()=27; Views()=28; Task(u32)=29;
+};
+enum TypeOpResult:u32 {
+    Unit()=0; Flag(u32)=1; Bytes(NameBytes)=2; Type(Type)=3;
+    Extent(Extent)=4; Shape(PhysicalShape)=5; Facts(Facts)=6;
+};
+
 struct Host {
     cfn<void,address,Site,u64,u32,NameBytes> failure;
-    cfn<void,address> builtin;
-    cfn<void,address> unit;
-    cfn<void,address> view;
-    cfn<Type,address,u64> argument;
-    cfn<NameBytes,address,Type,address> cleanup;
-    cfn<NameBytes,address> owner;
-    cfn<NameBytes,address> cleanup_identity;
-    cfn<bool,address> owner_matches;
-    cfn<void,address> use_owner;
-    cfn<Extent,address> save_payload;
-    cfn<void,address,Extent> result;
-    cfn<PhysicalShape,address> current_shape;
-    cfn<void,address,u32,Extent> array;
-    cfn<u32,address,address> record;
-    cfn<void,address,NameBytes> type_argument;
-    cfn<void,address,NameBytes,u32> const_argument;
-    cfn<void,address> arguments_done;
-    cfn<NameBytes,address> record_identity;
-    cfn<void,address> simple_enum;
-    cfn<void,address> begin_variants;
-    cfn<Extent,address,NameBytes,u32> variant;
-    cfn<void,address,Extent> variants_done;
-    cfn<void,address> begin_record;
-    cfn<Type,address> dataset_field;
-    cfn<void,address,Count> reference_dataset;
-    cfn<void,address,NameBytes,u32> field;
-    cfn<void,address,Extent> use_record;
-    cfn<Facts,address> facts;
-    cfn<bool,address> views;
-    cfn<bool,address,u32> task;
+    cfn<TypeOpResult,address,TypeOp> op;
 };
 
 
@@ -97,14 +85,4 @@ extern "C" void type_frames_drop(inout TraversalStack frames,FrameLayout layout,
     requires nonzero(release);
 extern "C" bool type_advance(inout TraversalStack frames,FrameHost frame_host,Host host,TypeReply reply,address pending) on cpu
     requires nonzero(frame_host.layout.stride) requires nonzero(frame_host.child) requires nonzero(frame_host.finish)
-    requires nonzero(host.failure) requires nonzero(host.builtin)
-    requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
-    requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
-    requires nonzero(host.use_owner) requires nonzero(host.save_payload) requires nonzero(host.result) requires nonzero(host.current_shape) requires nonzero(host.array)
-    requires nonzero(host.record) requires nonzero(host.type_argument)
-    requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
-    requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
-    requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
-    requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
-    requires nonzero(host.use_record) requires nonzero(host.facts)
-    requires nonzero(host.task) requires nonzero(host.views);
+    requires nonzero(host.failure) requires nonzero(host.op);
