@@ -3,21 +3,14 @@ use super::*;
 use std::{ffi::c_void, ptr};
 const FORMAT: u32 = 95;
 
-#[repr(u32)]
+#[repr(transparent)]
 #[derive(Clone, Copy)]
-pub(crate) enum CoffError {
-    None, SectionCount, SectionSize, Offset, RelocationCount, SymbolCount, Strings,
-    BindingSectionCount, BindingRelocationOffset, Allocation,
-}
-
-#[repr(u32)]
-#[expect(dead_code, reason = "B metadata encoder produces these errors")]
-enum MetadataError { None, Count, Field, SectionSize, Conflict, Allocation }
+pub(crate) struct CoffError(u32);
 
 #[repr(C)]
 struct ObjectCoffEncoded {
     bytes: crate::file_bytes::FileBytes,
-    metadata_error: MetadataError,
+    metadata_error: u32,
     coff_error: CoffError,
     conflict: BindingBytes,
 }
@@ -31,6 +24,31 @@ unsafe extern "C" {
     fn object_store_with_coff_plan(
         obj: *mut c_void, context: *mut c_void, consume: unsafe extern "C" fn(*mut c_void, *const c_void),
     ) -> CoffError;
+    #[link_name = "bootstrap.native_import::format_object_error"]
+    fn format_object_error(group: u32, code: u32, out: *mut u8, cap: usize) -> usize;
+    #[link_name = "bootstrap.native_import::format_archive_read_error"]
+    fn format_archive_read_error(result: super::ArchiveReadResult, out: *mut u8, cap: usize) -> usize;
+}
+
+pub(super) fn check_object_error(group: u32, code: u32) -> Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    let mut buf = [0u8; 256];
+    let len = unsafe { format_object_error(group, code, buf.as_mut_ptr(), buf.len()) };
+    Err(unsafe { std::str::from_utf8_unchecked(&buf[..len]) }.to_owned().into())
+}
+
+pub(super) fn check_archive_read(bytes: &[u8], result: super::ArchiveReadResult) -> Result<()> {
+    if result.error == 0 {
+        return Ok(());
+    }
+    if result.error == 11 && result.invalid_name.length > 0 {
+        return Err(std::str::from_utf8(result.invalid_name.bytes(bytes)).unwrap_err().into());
+    }
+    let mut buf = [0u8; 256];
+    let len = unsafe { format_archive_read_error(result, buf.as_mut_ptr(), buf.len()) };
+    Err(unsafe { std::str::from_utf8_unchecked(&buf[..len]) }.to_owned().into())
 }
 
 #[repr(C)]
@@ -40,21 +58,11 @@ impl ReadBytes {
     pub(super) fn new(bytes: &[u8]) -> Self { Self { bytes: bytes.as_ptr(), length: bytes.len() } }
     unsafe fn borrowed<'a>(self) -> &'a [u8] { unsafe { std::slice::from_raw_parts(self.bytes, self.length) } }
 }
-#[repr(u32)]
-#[derive(Clone, Copy, Debug)]
-enum ReadError { None = 0, Machine = 1, Truncated = 2, StringOffset = 4, Unterminated = 5, RelocationCount = 6, AuxiliaryCount = 7 }
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct ReadError(u32);
 impl ReadError {
-    fn check(self) -> Result<()> {
-        match self {
-            Self::None => Ok(()),
-            Self::Machine => Err("需要 Windows x64 COFF 目标文件".into()),
-            Self::Truncated => Err("目标文件被截断".into()),
-            Self::StringOffset => Err("COFF 字符串偏移错误".into()),
-            Self::Unterminated => Err("COFF 符号缺少结尾".into()),
-            Self::RelocationCount => Err("COFF 重定位数量错误".into()),
-            Self::AuxiliaryCount => Err("COFF auxiliary records exceed the symbol table".into()),
-        }
-    }
+    fn check(self) -> Result<()> { check_object_error(1, self.0) }
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -75,45 +83,11 @@ unsafe extern "C" {
     #[link_name = "blink.windows.coff::build_inputs"]
     fn read_build_inputs(input: ReadBytes, headers: ReadBytes) -> ReadBuild;
 }
-#[repr(u32)]
-#[derive(Clone, Copy, Debug)]
-enum ObjectReadError {
-    None, OwnerNumber, OwnerUnavailable, OwnerNotComdat, Selection, SectionUnavailable,
-    DllLengthMissing, DllLengthEmpty, DllLengthDigit, DllLengthOverflow, DllLength,
-    StackSection, StackPosition, StackNoLocation, StackRelocation, RelocationSymbol,
-    MissingSectionDefinition, RelocationBounds, MetadataMissing, ExportContract, ExportSection, ImportContract,
-    AssociationCycle, HostGroupAllocation, RestoreAllocation,
-}
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct ObjectReadError(u32);
 impl ObjectReadError {
-    fn check(self) -> Result<()> {
-        match self {
-            Self::None => Ok(()),
-            Self::OwnerNumber => Err("COFF关联节编号错误".into()),
-            Self::OwnerUnavailable => Err("COFF关联节不可装载".into()),
-            Self::OwnerNotComdat => Err("COFF关联所有者不是COMDAT节".into()),
-            Self::Selection => Err("不支持的Blink COFF COMDAT选择".into()),
-            Self::SectionUnavailable => Err("COFF 引用了不可装载的节".into()),
-            Self::DllLengthMissing => Err("DLL 符号缺少长度".into()),
-            Self::DllLengthEmpty => Err("cannot parse integer from empty string".into()),
-            Self::DllLengthDigit => Err("invalid digit found in string".into()),
-            Self::DllLengthOverflow => Err("number too large to fit in target type".into()),
-            Self::DllLength => Err("DLL 符号长度错误".into()),
-            Self::StackSection => Err("栈信息引用不可装载的节".into()),
-            Self::StackPosition => Err("栈信息的函数位置无效或重复".into()),
-            Self::StackNoLocation => Err("没有COFF位置的入口不能引用COFF调用".into()),
-            Self::StackRelocation => Err("栈调用信息缺少对应的原生重定位".into()),
-            Self::RelocationSymbol => Err("COFF 重定位符号越界".into()),
-            Self::MissingSectionDefinition => Err("COFF COMDAT节缺少定义辅助记录".into()),
-            Self::RelocationBounds => Err("COFF 重定位位置越界".into()),
-            Self::MetadataMissing => Err("缺少 Blink 目标文件元数据".into()),
-            Self::ExportContract => Err("导出符号缺少模块接口合同".into()),
-            Self::ExportSection => Err("导出符号引用不可装载的节".into()),
-            Self::ImportContract => Err("未定义符号缺少模块接口合同".into()),
-            Self::AssociationCycle => Err("COFF关联节形成循环".into()),
-            Self::HostGroupAllocation => Err("宿主分组工作区内存分配失败".into()),
-            Self::RestoreAllocation => Err("COFF读回工作区内存分配失败".into()),
-        }
-    }
+    fn check(self) -> Result<()> { check_object_error(2, self.0) }
 }
 
 #[repr(C)]
@@ -134,48 +108,15 @@ impl Drop for OwnedReuse {
     fn drop(&mut self) { unsafe { release_reuse_inputs(self.0.state); } }
 }
 
-#[repr(u32)]
-enum ArchiveExportState { Other, Module, MissingMetadata, InvalidSection, Allocation }
-
-#[repr(C)]
-struct ArchiveExportScan {
-    format_error: ReadError,
-    metadata_error: MetadataReadError,
-    state: ArchiveExportState,
-}
-
-impl ArchiveExportScan {
-    fn module(self) -> Result<bool> {
-        self.metadata_error.check()?;
-        match self.state {
-            ArchiveExportState::Module => Ok(true),
-            ArchiveExportState::Other => Ok(false),
-            ArchiveExportState::MissingMetadata => Err("缺少 Blink 目标文件元数据".into()),
-            ArchiveExportState::InvalidSection => Err("导出符号引用不可装载的节".into()),
-            ArchiveExportState::Allocation => Err("归档导出暂存内存分配失败".into()),
-        }
-    }
-}
-
-#[repr(u32)]
+#[repr(transparent)]
 #[derive(Clone, Copy)]
-enum MetadataReadError { None, Word, Field, Version, Kind, Requirement, Coff, Call, ModuleTruncated, ModuleLength, ResourceFlag, StackAllocation }
+struct MetadataReadError(u32);
 impl MetadataReadError {
     fn check(self) -> Result<()> {
-        match self {
-            Self::None => Ok(()),
-            Self::Word => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer").into()),
-            Self::Field => Err("目标文件被截断".into()),
-            Self::Version => Err("不支持的 Blink 目标文件版本".into()),
-            Self::Kind => Err("未知目标文件种类".into()),
-            Self::Requirement => Err("未知的模块参与要求".into()),
-            Self::Coff => Err("未知的栈代码位置种类".into()),
-            Self::Call => Err("未知的栈调用引用种类".into()),
-            Self::ModuleTruncated => Err("模块接口被截断".into()),
-            Self::ModuleLength => Err("模块接口长度溢出".into()),
-            Self::ResourceFlag => Err("模块布尔值编码错误".into()),
-            Self::StackAllocation => Err("目标文件栈元数据内存分配失败".into()),
+        if self.0 == 1 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer").into());
         }
+        check_object_error(3, self.0)
     }
 }
 pub(super) fn encode(o: &Object) -> Result<Vec<u8>> {
@@ -186,17 +127,11 @@ pub(super) fn encode_build(o: &Object, build: Option<&[u8]>) -> Result<Vec<u8>> 
     let encoded = unsafe {
         object_store_encode_coff(o.handle(), u64::from(FORMAT), build_bytes, u32::from(build.is_some()))
     };
-    match encoded.metadata_error {
-        MetadataError::None => {}
-        MetadataError::Count => return Err("对象元数据条目数量超过32位字段".into()),
-        MetadataError::Field => return Err("对象元数据字段超过32位编码".into()),
-        MetadataError::SectionSize => return Err("COFF元数据节超过32位长度字段".into()),
-        MetadataError::Conflict => {
-            let name = unsafe { encoded.conflict.as_str() };
-            return Err(format!("对象内模块接口冲突 {name}").into());
-        }
-        MetadataError::Allocation => return Err("COFF对象元数据工作区内存分配失败".into()),
+    if encoded.metadata_error == 4 {
+        let name = unsafe { encoded.conflict.as_str() };
+        return Err(format!("对象内模块接口冲突 {name}").into());
     }
+    check_object_error(4, encoded.metadata_error)?;
     encoded.coff_error.check()?;
     Ok(encoded.bytes.to_vec())
 }
@@ -216,20 +151,7 @@ fn with_object_plan<F: FnOnce(*const c_void) -> Result<Vec<u8>>>(object: &Object
 }
 
 impl CoffError {
-    pub(crate) fn check(self) -> Result<()> {
-        match self {
-            CoffError::None => Ok(()),
-            CoffError::SectionCount => Err("COFF节数量超过16位字段".into()),
-            CoffError::SectionSize => Err("COFF节长度超过32位字段".into()),
-            CoffError::Offset => Err("COFF文件偏移超过32位字段".into()),
-            CoffError::RelocationCount => Err("COFF重定位数量超过32位字段".into()),
-            CoffError::SymbolCount => Err("COFF符号数量超过32位字段".into()),
-            CoffError::Strings => Err("COFF字符串表超过32位字段".into()),
-            CoffError::BindingSectionCount => Err("COFF符号节号超过有符号16位字段".into()),
-            CoffError::BindingRelocationOffset => Err("COFF重定位偏移超过32位字段".into()),
-            CoffError::Allocation => Err("COFF写出工作区内存分配失败".into()),
-        }
-    }
+    pub(crate) fn check(self) -> Result<()> { check_object_error(0, self.0) }
 }
 
 pub(super) fn decode(b: &super::ObjectBytes, mode: ReadMode) -> Result<Object> {
@@ -251,9 +173,6 @@ impl<'a> ReuseInputs<'a> {
         self.reader.restore_raw(None, self.reuse.0.state, RestoreMode::Full, Some(self.reader.bytes.clone()))
     }
 }
-
-#[repr(u32)]
-enum HostBuildError { None, Truncated, Placement }
 
 /// 同一COFF包络的借用视图；构建调用先消费输入记录，命中后才消费代码ABI。
 pub(crate) struct Reader<'a, Input: ?Sized = [u8]> {
@@ -630,123 +549,41 @@ pub(crate) struct NativeArchiveStatus {
 impl NativeArchiveStatus {
     pub(crate) fn check(self) -> Result<()> {
         self.coff.check()?;
-        match self.imports {
-            0 => {}
-            1 => return Err("原生导入材料超出COFF格式范围".into()),
-            2 => return Err("无法为原生导入成员分配内存".into()),
-            code => return Err(format!("原生导入布局失败 {code}").into()),
-        }
+        check_object_error(6, self.imports)?;
         self.archive.check()
     }
 }
 
-#[repr(C)]
-struct NativeArchiveWrite {
-    bytes: crate::file_bytes::FileBytes,
-    status: NativeArchiveStatus,
-}
-
-impl NativeArchiveWrite {
-    fn finish(self) -> Result<crate::file_bytes::FileBytes> {
-        self.status.check()?;
-        Ok(self.bytes)
-    }
-}
-
-#[repr(C)]
-struct HostArchiveStatus {
-    scan: ArchiveExportScan,
-    object: ObjectReadError,
-    build: HostBuildError,
-    coff: CoffError,
-}
-
-impl HostArchiveStatus {
-    fn check(self, invalid: Option<std::str::Utf8Error>) -> Result<()> {
-        self.scan.format_error.check()?;
-        if let Some(error) = invalid {
-            return Err(error.into());
-        }
-        self.object.check()?;
-        self.scan.module()?;
-        match self.build {
-            HostBuildError::None => {}
-            HostBuildError::Truncated => ReadError::Truncated.check()?,
-            HostBuildError::Placement => return Err("宿主模块的构建记录不在原COFF元数据区".into()),
-        }
-        self.coff.check()
-    }
-}
-
-#[repr(C)]
-struct HostArchiveProduct {
-    failed_member: ReadBytes,
-    invalid_name: ReadBytes,
-    headers_error: ReadError,
-    content: HostArchiveStatus,
-    written: NativeArchiveWrite,
-}
-
-fn finish_archive_product(product: HostArchiveProduct) -> Result<crate::file_bytes::FileBytes> {
-    if product.failed_member.bytes.is_null() {
-        return product.written.finish();
-    }
-    let name = unsafe { validated_text(product.failed_member) };
-    let invalid = if product.invalid_name.bytes.is_null() {
-        None
-    } else {
-        // B hands back the original invalid bytes for the SDK's precise UTF-8 error.
-        std::str::from_utf8(unsafe { product.invalid_name.borrowed() }).err()
-    };
-    product.headers_error.check().and_then(|()| product.content.check(invalid))
-        .map_err(|error| format!("静态库成员 {name}：{error}"))?;
-    Err(format!("{name} 不是独立模块产物").into())
-}
-
 #[repr(u32)]
-enum ArchiveInputProblem { Read, Directory, Name, Allocation }
+#[expect(dead_code, reason = "B archive writer produces these outcomes")]
+enum ArchivePathKind {
+    Output = 0,
+    Message = 1,
+    ReadIo = 2,
+    InvalidUtf8 = 3,
+}
 
 #[repr(C)]
-struct ArchiveInputIssue {
-    problem: ArchiveInputProblem,
+struct ArchivePathOutcome {
+    kind: ArchivePathKind,
     open_status: u32,
-    kind: u32,
-    native_code: u32,
-    directory: super::ArchiveReadResult,
-    bytes: ReadBytes,
+    write: crate::file_bytes::HostWriteResult,
+    read_kind: u32,
+    read_code: u32,
+    message: crate::file_bytes::FileBytes,
+    member_name: crate::file_bytes::FileBytes,
 }
-
-#[repr(C)]
-struct ArchivePathReport {
-    context: *mut c_void,
-    input: unsafe extern "C" fn(*mut c_void, ArchiveInputIssue),
-    member: unsafe extern "C" fn(*mut c_void, HostArchiveProduct),
-}
-
-#[repr(C, u32)]
-enum ArchivePathWrite { Rejected, Output(crate::file_bytes::HostWriteResult) }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.native_import::write_archive_paths"]
-    fn write_archive_paths(input: *const crate::file_bytes::UnitSpan, count: usize,
-        output: crate::file_bytes::UnitSpan, format: u64, runtime: BindingBytes,
-        native: u32, report: ArchivePathReport) -> ArchivePathWrite;
-}
-
-unsafe extern "C" fn archive_input_issue(context: *mut c_void, issue: ArchiveInputIssue) {
-    let output = unsafe { &mut *context.cast::<Result<()>>() };
-    *output = match issue.problem {
-        ArchiveInputProblem::Read => Err(crate::file_bytes::artifact_read_error(
-            issue.open_status, issue.kind, issue.native_code).into()),
-        ArchiveInputProblem::Directory => super::archive_read_result(unsafe { issue.bytes.borrowed() }, issue.directory),
-        ArchiveInputProblem::Name => Err("静态库输入名不是 UTF-8".into()),
-        ArchiveInputProblem::Allocation => Err("静态库输入内存分配失败".into()),
-    };
-}
-
-unsafe extern "C" fn archive_member_issue(context: *mut c_void, product: HostArchiveProduct) {
-    let output = unsafe { &mut *context.cast::<Result<()>>() };
-    *output = finish_archive_product(product).map(drop);
+    fn write_archive_paths(
+        input: *const crate::file_bytes::UnitSpan,
+        count: usize,
+        output: crate::file_bytes::UnitSpan,
+        format: u64,
+        runtime: BindingBytes,
+        native: u32,
+    ) -> ArchivePathOutcome;
 }
 
 pub(super) fn file_archive(inputs: &[impl AsRef<std::path::Path>], output: &std::path::Path, native: bool) -> Result<()> {
@@ -756,18 +593,32 @@ pub(super) fn file_archive(inputs: &[impl AsRef<std::path::Path>], output: &std:
     let paths = inputs.iter().map(|units| UnitSpan::terminated(units)).collect::<Vec<_>>();
     let output = host_path(output)?;
     let runtime = BindingBytes::from_str(crate::resource::RUNTIME_LIBRARY);
-    let mut issue = Ok(());
-    let report = ArchivePathReport {
-        context: std::ptr::from_mut(&mut issue).cast(),
-        input: archive_input_issue,
-        member: archive_member_issue,
+    let outcome = unsafe {
+        write_archive_paths(
+            paths.as_ptr(),
+            paths.len(),
+            UnitSpan::terminated(&output),
+            u64::from(FORMAT),
+            runtime,
+            u32::from(native),
+        )
     };
-    let result = unsafe {
-        write_archive_paths(paths.as_ptr(), paths.len(), UnitSpan::terminated(&output),
-            u64::from(FORMAT), runtime, u32::from(native), report)
-    };
-    match result {
-        ArchivePathWrite::Rejected => issue,
-        ArchivePathWrite::Output(output) => Ok(output.into_result()?),
+    match outcome.kind {
+        ArchivePathKind::Output => Ok(outcome.write.into_result()?),
+        ArchivePathKind::Message => Err(unsafe { std::str::from_utf8_unchecked(&outcome.message) }.to_owned().into()),
+        ArchivePathKind::ReadIo => Err(crate::file_bytes::artifact_read_error(
+            outcome.open_status,
+            outcome.read_kind,
+            outcome.read_code,
+        ).into()),
+        ArchivePathKind::InvalidUtf8 => {
+            let err = std::str::from_utf8(&outcome.message).unwrap_err();
+            if outcome.member_name.is_empty() {
+                Err(err.into())
+            } else {
+                let member = unsafe { std::str::from_utf8_unchecked(&outcome.member_name) };
+                Err(format!("静态库成员 {member}：{err}").into())
+            }
+        }
     }
 }

@@ -591,10 +591,10 @@ impl Drop for Library {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ArchiveRange { start: usize, length: usize }
+pub(super) struct ArchiveRange { pub(super) start: usize, pub(super) length: usize }
 impl ArchiveRange {
     fn range(self) -> Range<usize> { self.start..self.start + self.length }
-    fn bytes<'a>(&self, bytes: &'a [u8]) -> &'a [u8] { &bytes[self.range()] }
+    pub(super) fn bytes<'a>(&self, bytes: &'a [u8]) -> &'a [u8] { &bytes[self.range()] }
     fn validated_name<'a>(&self, bytes: &'a [u8]) -> &'a str {
         // B hands off this name only after the UTF-8 receiver accepts it.
         unsafe { std::str::from_utf8_unchecked(self.bytes(bytes)) }
@@ -603,15 +603,9 @@ impl ArchiveRange {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ArchiveReadMember { name: ArchiveRange, body: ArchiveRange }
-#[repr(u32)]
-#[derive(Clone, Copy)]
-enum ArchiveReadError {
-    None, Truncated, Header, Decimal, MissingDirectory, ZeroIndex,
-    IndexRange, StringOffset, UnterminatedString, UnterminatedName, MemberOffset, Receiver, Allocation, Signature,
-}
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ArchiveReadResult { error: ArchiveReadError, at: usize, invalid_name: ArchiveRange }
+pub(super) struct ArchiveReadResult { pub(super) error: u32, pub(super) at: usize, pub(super) invalid_name: ArchiveRange }
 #[repr(C)]
 struct ArchiveMemberList { members: *mut ArchiveReadMember, count: usize, read: ArchiveReadResult }
 impl ArchiveMemberList {
@@ -650,28 +644,6 @@ struct ArchiveMemberState {member:ArchiveReadMember,available:u32}
 #[repr(C)]
 struct ArchiveSelection {member:ArchiveReadMember,result:u32}
 
-fn archive_read_result(bytes: &[u8], result: ArchiveReadResult) -> Result<()> {
-    if matches!(result.error, ArchiveReadError::Receiver) && result.invalid_name.length > 0 {
-        return Err(std::str::from_utf8(result.invalid_name.bytes(bytes)).unwrap_err().into());
-    }
-    let message=match result.error {
-        ArchiveReadError::None => return Ok(()),
-        ArchiveReadError::Truncated => "静态库被截断",
-        ArchiveReadError::Header => "静态库成员头错误",
-        ArchiveReadError::Decimal => "静态库十进制成员大小或名称偏移错误",
-        ArchiveReadError::MissingDirectory => "COFF 静态库缺少第二链接成员",
-        ArchiveReadError::ZeroIndex => "静态库成员索引为零",
-        ArchiveReadError::IndexRange => "静态库成员索引越界",
-        ArchiveReadError::StringOffset => "静态库字符串偏移错误",
-        ArchiveReadError::UnterminatedString => "静态库字符串未终止",
-        ArchiveReadError::UnterminatedName => "静态库成员名未终止",
-        ArchiveReadError::MemberOffset => "静态库成员偏移超出 COFF 格式",
-        ArchiveReadError::Receiver => "静态库输出接收失败",
-        ArchiveReadError::Signature => "COFF 静态库签名错误",
-        ArchiveReadError::Allocation => return Err("静态库目录内存分配失败".into()),
-    };
-    Err(format!("{message}（归档字节偏移 {}）",result.at).into())
-}
 impl Library {
     pub(crate) fn native(bytes:ObjectBytes)->Result<Self> {
         Self::decode(bytes, true)
@@ -680,7 +652,7 @@ impl Library {
         // File input passed archive classification. The embedded range arrives from its COFF section.
         let recognized = !native;
         let result = unsafe { archive_load(bytes.as_ptr(), bytes.len(), recognized) };
-        archive_read_result(&bytes, result.read)?;
+        coff::check_archive_read(&bytes, result.read)?;
         // Successful load transfers the directory while the original bytes stay owned here.
         let directory = unsafe { NonNull::new_unchecked(result.library) };
         Ok(Self { directory, bytes, native })
@@ -705,28 +677,16 @@ impl Library {
         Ok(Some(object))
     }
 }
-#[repr(u32)]
-pub(super) enum ArchiveError {
-    None, MemberField, MemberOffset, SymbolCount, MemberCount, MemberIndex, Allocation, Source,
-}
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(super) struct ArchiveError(u32);
 impl ArchiveError {
-    pub(super) fn check(self) -> Result<()> {
-        match self {
-            ArchiveError::None => Ok(()),
-            ArchiveError::MemberField => Err("静态库成员头字段超出 COFF 格式".into()),
-            ArchiveError::MemberOffset => Err("静态库成员偏移超出 COFF u32 范围".into()),
-            ArchiveError::SymbolCount => Err("静态库符号数量超出 COFF u32 范围".into()),
-            ArchiveError::MemberCount => Err("静态库成员数量超出 COFF u32 范围".into()),
-            ArchiveError::MemberIndex => Err("静态库符号的成员编号超出 COFF u16 范围".into()),
-            ArchiveError::Allocation => Err("静态库写出内存分配失败".into()),
-            ArchiveError::Source => Err("静态库成员生成失败".into()),
-        }
-    }
+    pub(super) fn check(self) -> Result<()> { coff::check_object_error(5, self.0) }
 }
 
 fn list_archive_members(source: &[u8]) -> Result<ArchiveMemberList> {
     let list = unsafe { archive_list_members(source.as_ptr(), source.len()) };
-    archive_read_result(source, list.read)?;
+    coff::check_archive_read(source, list.read)?;
     Ok(list)
 }
 

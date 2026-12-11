@@ -251,11 +251,21 @@ void encode_import_section(NativeImportInput input,NativeImportPlan plan,u64 sec
     }
 }
 
+struct HostArchiveSource { ReadBytes name; ReadBytes input; };
+
 struct HostArchiveError {
     ReadBytes failed_member;
     ReadBytes invalid_name;
     u32 headers_error;
     HostArchiveStatus content;
+};
+
+struct HostArchiveProduct {
+    ReadBytes failed_member;
+    ReadBytes invalid_name;
+    u32 headers_error;
+    HostArchiveStatus content;
+    NativeArchiveWrite written;
 };
 
 struct NativeArchiveRows {
@@ -396,7 +406,7 @@ extern "C" NativeArchiveWrite write_native_archive(address imports,BindingBytes 
     return write_native_rows(rows);
 }
 
-extern "C" HostArchiveProduct collect_host_archive(address source,u64 count,u64 format,BindingBytes runtime) on cpu {
+HostArchiveProduct collect_host_archive(address source,u64 count,u64 format,BindingBytes runtime) on cpu {
     NativeArchiveRows rows=archive_rows(source,count,format,runtime,address());
     let written=write_native_rows(rows);
     release_imports(rows.keys);
@@ -457,7 +467,7 @@ extern "C" void module_archive_body(address context,address output) on cpu {
     RtlMoveMemory(output,member.input.bytes,member.input.length);
 }
 
-extern "C" HostArchiveProduct collect_module_archive(address source,u64 count,u64 format) on cpu {
+HostArchiveProduct collect_module_archive(address source,u64 count,u64 format) on cpu {
     let empty=empty_bytes();
     ModuleArchiveRows rows=ModuleArchiveRows(source,count,format,0u64,0u64,address(),
         HostArchiveError(empty,empty,0,empty_content()));
@@ -496,17 +506,251 @@ void release_archive_files(ArchiveFiles files) on cpu {
     if (files.files!=address()) { HeapFree(GetProcessHeap(),0,files.files); }
 }
 
-ArchiveInputIssue archive_input_issue(ArchiveInputProblem problem) on cpu {
-    return ArchiveInputIssue(problem,0,HostReadError(0,0),
-        ArchiveReadResult(0,0u64,ArchiveRange(0u64,0u64)),ReadBytes(address(),0u64));
+struct TextBuf { address out; u64 len; u64 cap; };
+
+void text_bytes(inout TextBuf b,address src,u64 n) on cpu {
+    if (n==0u64 || b.len>=b.cap) { return; }
+    u64 rem=b.cap-b.len;
+    u64 take=n<rem ? n : rem;
+    RtlMoveMemory(unsafe_address(address_bits(b.out)+b.len),src,take);
+    b.len+=take;
 }
 
-bool collect_archive_files(address paths,u64 count,inout ArchiveFiles files,ArchivePathReport report) on cpu
-    requires nonzero(report.input) {
+void text_lit<const N:u32>(inout TextBuf b,read array<u8,N> s) on cpu {
+    text_bytes(b,address_of(s[0]),u64(N));
+}
+
+void text_u64(inout TextBuf b,u64 value) on cpu {
+    array<u8,24> digits;
+    u32 pos=24;
+    u64 v=value;
+    if (v==0u64) {
+        pos=23;
+        digits[23]=u8(48);
+    } else {
+        while (v>0u64 && pos>0) {
+            pos-=1;
+            digits[pos]=u8(48u64+(v%10u64));
+            v=v/10u64;
+        }
+    }
+    text_bytes(b,unsafe_address(address_bits(address_of(digits[0]))+u64(pos)),u64(24-pos));
+}
+
+void write_coff_error(inout TextBuf b,u32 code) on cpu {
+    if (code==1) { text_lit(b,"COFF节数量超过16位字段"); }
+    else if (code==2) { text_lit(b,"COFF节长度超过32位字段"); }
+    else if (code==3) { text_lit(b,"COFF文件偏移超过32位字段"); }
+    else if (code==4) { text_lit(b,"COFF重定位数量超过32位字段"); }
+    else if (code==5) { text_lit(b,"COFF符号数量超过32位字段"); }
+    else if (code==6) { text_lit(b,"COFF字符串表超过32位字段"); }
+    else if (code==7) { text_lit(b,"COFF符号节号超过有符号16位字段"); }
+    else if (code==8) { text_lit(b,"COFF重定位偏移超过32位字段"); }
+    else if (code==9) { text_lit(b,"COFF写出工作区内存分配失败"); }
+}
+
+void write_read_error(inout TextBuf b,u32 code) on cpu {
+    if (code==1) { text_lit(b,"需要 Windows x64 COFF 目标文件"); }
+    else if (code==2) { text_lit(b,"目标文件被截断"); }
+    else if (code==4) { text_lit(b,"COFF 字符串偏移错误"); }
+    else if (code==5) { text_lit(b,"COFF 符号缺少结尾"); }
+    else if (code==6) { text_lit(b,"COFF 重定位数量错误"); }
+    else if (code==7) { text_lit(b,"COFF auxiliary records exceed the symbol table"); }
+}
+
+void write_object_read_error(inout TextBuf b,u32 code) on cpu {
+    if (code==1) { text_lit(b,"COFF关联节编号错误"); }
+    else if (code==2) { text_lit(b,"COFF关联节不可装载"); }
+    else if (code==3) { text_lit(b,"COFF关联所有者不是COMDAT节"); }
+    else if (code==4) { text_lit(b,"不支持的Blink COFF COMDAT选择"); }
+    else if (code==5) { text_lit(b,"COFF 引用了不可装载的节"); }
+    else if (code==6) { text_lit(b,"DLL 符号缺少长度"); }
+    else if (code==7) { text_lit(b,"cannot parse integer from empty string"); }
+    else if (code==8) { text_lit(b,"invalid digit found in string"); }
+    else if (code==9) { text_lit(b,"number too large to fit in target type"); }
+    else if (code==10) { text_lit(b,"DLL 符号长度错误"); }
+    else if (code==11) { text_lit(b,"栈信息引用不可装载的节"); }
+    else if (code==12) { text_lit(b,"栈信息的函数位置无效或重复"); }
+    else if (code==13) { text_lit(b,"没有COFF位置的入口不能引用COFF调用"); }
+    else if (code==14) { text_lit(b,"栈调用信息缺少对应的原生重定位"); }
+    else if (code==15) { text_lit(b,"COFF 重定位符号越界"); }
+    else if (code==16) { text_lit(b,"COFF COMDAT节缺少定义辅助记录"); }
+    else if (code==17) { text_lit(b,"COFF 重定位位置越界"); }
+    else if (code==18) { text_lit(b,"缺少 Blink 目标文件元数据"); }
+    else if (code==19) { text_lit(b,"导出符号缺少模块接口合同"); }
+    else if (code==20) { text_lit(b,"导出符号引用不可装载的节"); }
+    else if (code==21) { text_lit(b,"未定义符号缺少模块接口合同"); }
+    else if (code==22) { text_lit(b,"COFF关联节形成循环"); }
+    else if (code==23) { text_lit(b,"宿主分组工作区内存分配失败"); }
+    else if (code==24) { text_lit(b,"COFF读回工作区内存分配失败"); }
+}
+
+void write_metadata_read_error(inout TextBuf b,u32 code) on cpu {
+    if (code==1) { text_lit(b,"failed to fill whole buffer"); }
+    else if (code==2) { text_lit(b,"目标文件被截断"); }
+    else if (code==3) { text_lit(b,"不支持的 Blink 目标文件版本"); }
+    else if (code==4) { text_lit(b,"未知目标文件种类"); }
+    else if (code==5) { text_lit(b,"未知的模块参与要求"); }
+    else if (code==6) { text_lit(b,"未知的栈代码位置种类"); }
+    else if (code==7) { text_lit(b,"未知的栈调用引用种类"); }
+    else if (code==8) { text_lit(b,"模块接口被截断"); }
+    else if (code==9) { text_lit(b,"模块接口长度溢出"); }
+    else if (code==10) { text_lit(b,"模块布尔值编码错误"); }
+    else if (code==11) { text_lit(b,"目标文件栈元数据内存分配失败"); }
+}
+
+void write_metadata_error(inout TextBuf b,u32 code) on cpu {
+    if (code==1) { text_lit(b,"对象元数据条目数量超过32位字段"); }
+    else if (code==2) { text_lit(b,"对象元数据字段超过32位编码"); }
+    else if (code==3) { text_lit(b,"COFF元数据节超过32位长度字段"); }
+    else if (code==5) { text_lit(b,"COFF对象元数据工作区内存分配失败"); }
+}
+
+void write_archive_error(inout TextBuf b,u32 code) on cpu {
+    if (code==1) { text_lit(b,"静态库成员头字段超出 COFF 格式"); }
+    else if (code==2) { text_lit(b,"静态库成员偏移超出 COFF u32 范围"); }
+    else if (code==3) { text_lit(b,"静态库符号数量超出 COFF u32 范围"); }
+    else if (code==4) { text_lit(b,"静态库成员数量超出 COFF u32 范围"); }
+    else if (code==5) { text_lit(b,"静态库符号的成员编号超出 COFF u16 范围"); }
+    else if (code==6) { text_lit(b,"静态库写出内存分配失败"); }
+    else if (code==7) { text_lit(b,"静态库成员生成失败"); }
+}
+
+void write_native_import_error(inout TextBuf b,u32 code) on cpu {
+    if (code==1) { text_lit(b,"原生导入材料超出COFF格式范围"); }
+    else if (code==2) { text_lit(b,"无法为原生导入成员分配内存"); }
+    else if (code!=0) { text_lit(b,"原生导入布局失败 "); text_u64(b,u64(code)); }
+}
+
+extern "C" u64 format_object_error(u32 group,u32 code,address out,u64 cap) on cpu {
+    if (code==0) { return 0u64; }
+    TextBuf b=TextBuf(out,0u64,cap);
+    if (group==0) { write_coff_error(b,code); }
+    else if (group==1) { write_read_error(b,code); }
+    else if (group==2) { write_object_read_error(b,code); }
+    else if (group==3) { write_metadata_read_error(b,code); }
+    else if (group==4) { write_metadata_error(b,code); }
+    else if (group==5) { write_archive_error(b,code); }
+    else if (group==6) { write_native_import_error(b,code); }
+    return b.len;
+}
+
+extern "C" u64 format_archive_read_error(ArchiveReadResult result,address out,u64 cap) on cpu {
+    if (result.error==0) { return 0u64; }
+    TextBuf b=TextBuf(out,0u64,cap);
+    if (result.error==12) {
+        text_lit(b,"静态库目录内存分配失败");
+        return b.len;
+    }
+    if (result.error==1) { text_lit(b,"静态库被截断"); }
+    else if (result.error==2) { text_lit(b,"静态库成员头错误"); }
+    else if (result.error==3) { text_lit(b,"静态库十进制成员大小或名称偏移错误"); }
+    else if (result.error==4) { text_lit(b,"COFF 静态库缺少第二链接成员"); }
+    else if (result.error==5) { text_lit(b,"静态库成员索引为零"); }
+    else if (result.error==6) { text_lit(b,"静态库成员索引越界"); }
+    else if (result.error==7) { text_lit(b,"静态库字符串偏移错误"); }
+    else if (result.error==8) { text_lit(b,"静态库字符串未终止"); }
+    else if (result.error==9) { text_lit(b,"静态库成员名未终止"); }
+    else if (result.error==10) { text_lit(b,"静态库成员偏移超出 COFF 格式"); }
+    else if (result.error==11) { text_lit(b,"静态库输出接收失败"); }
+    else if (result.error==13) { text_lit(b,"COFF 静态库签名错误"); }
+    text_lit(b,"（归档字节偏移 ");
+    text_u64(b,result.at);
+    text_lit(b,"）");
+    return b.len;
+}
+
+HostBytes empty_host_bytes() on cpu { return HostBytes(address(),0u64,HostReadError(0,0)); }
+HostWriteResult empty_write_result() on cpu { return HostWriteResult(HostWriteKind::Written,0); }
+
+HostBytes alloc_host_copy(address src,u64 len) on cpu {
+    if (len==0u64) { return empty_host_bytes(); }
+    let buf=HeapAlloc(GetProcessHeap(),0,len);
+    if (buf==address()) { return empty_host_bytes(); }
+    RtlMoveMemory(buf,src,len);
+    return HostBytes(buf,len,HostReadError(0,0));
+}
+
+HostBytes alloc_host_lit<const N:u32>(read array<u8,N> text) on cpu {
+    return alloc_host_copy(address_of(text[0]),u64(N));
+}
+
+ArchivePathOutcome outcome_message(HostBytes message) on cpu {
+    return ArchivePathOutcome(ArchivePathKind::Message,0,empty_write_result(),HostReadError(0,0),
+        message,empty_host_bytes());
+}
+
+ArchivePathOutcome outcome_invalid_utf8(ReadBytes invalid,ReadBytes member) on cpu {
+    return ArchivePathOutcome(ArchivePathKind::InvalidUtf8,0,empty_write_result(),HostReadError(0,0),
+        alloc_host_copy(invalid.bytes,invalid.length),alloc_host_copy(member.bytes,member.length));
+}
+
+HostBytes format_member_detail(ReadBytes member,address detail,u64 detail_len) on cpu {
+    array<u8,16> prefix="静态库成员 ";
+    array<u8,3> colon="：";
+    u64 total=16u64+member.length+3u64+detail_len;
+    let buf=HeapAlloc(GetProcessHeap(),0,total);
+    if (buf==address()) { return empty_host_bytes(); }
+    TextBuf b=TextBuf(buf,0u64,total);
+    text_bytes(b,address_of(prefix[0]),16u64);
+    text_bytes(b,member.bytes,member.length);
+    text_bytes(b,address_of(colon[0]),3u64);
+    text_bytes(b,detail,detail_len);
+    return HostBytes(buf,b.len,HostReadError(0,0));
+}
+
+HostBytes format_not_module(ReadBytes member) on cpu {
+    array<u8,25> suffix=" 不是独立模块产物";
+    u64 total=member.length+25u64;
+    let buf=HeapAlloc(GetProcessHeap(),0,total);
+    if (buf==address()) { return empty_host_bytes(); }
+    TextBuf b=TextBuf(buf,0u64,total);
+    text_bytes(b,member.bytes,member.length);
+    text_bytes(b,address_of(suffix[0]),25u64);
+    return HostBytes(buf,b.len,HostReadError(0,0));
+}
+
+ArchivePathOutcome archive_product_error(HostArchiveProduct product) on cpu {
+    array<u8,256> scratch;
+    let out=address_of(scratch[0]);
+    if (product.failed_member.bytes==address()) {
+        u64 len=product.written.coff!=0 ? format_object_error(0,product.written.coff,out,256u64)
+            : (product.written.imports!=0 ? format_object_error(6,product.written.imports,out,256u64)
+                : format_object_error(5,product.written.archive,out,256u64));
+        return outcome_message(alloc_host_copy(out,len));
+    }
+    let member=product.failed_member;
+    if (product.headers_error==0 && product.content.scan.format_error==0 && product.invalid_name.bytes!=address()) {
+        return outcome_invalid_utf8(product.invalid_name,member);
+    }
+    u64 len=0u64;
+    if (product.headers_error!=0) { len=format_object_error(1,product.headers_error,out,256u64); }
+    else if (product.content.scan.format_error!=0) { len=format_object_error(1,product.content.scan.format_error,out,256u64); }
+    else if (product.content.object!=0) { len=format_object_error(2,product.content.object,out,256u64); }
+    else if (product.content.scan.metadata_error!=0) { len=format_object_error(3,product.content.scan.metadata_error,out,256u64); }
+    else if (product.content.scan.state==ArchiveExportState::MissingMetadata) {
+        TextBuf b=TextBuf(out,0u64,256u64); text_lit(b,"缺少 Blink 目标文件元数据"); len=b.len;
+    } else if (product.content.scan.state==ArchiveExportState::InvalidSection) {
+        TextBuf b=TextBuf(out,0u64,256u64); text_lit(b,"导出符号引用不可装载的节"); len=b.len;
+    } else if (product.content.scan.state==ArchiveExportState::Allocation) {
+        TextBuf b=TextBuf(out,0u64,256u64); text_lit(b,"归档导出暂存内存分配失败"); len=b.len;
+    } else if (product.content.build==HostBuildError::Truncated) {
+        len=format_object_error(1,2,out,256u64);
+    } else if (product.content.build==HostBuildError::Placement) {
+        TextBuf b=TextBuf(out,0u64,256u64); text_lit(b,"宿主模块的构建记录不在原COFF元数据区"); len=b.len;
+    } else if (product.content.coff!=0) {
+        len=format_object_error(0,product.content.coff,out,256u64);
+    } else {
+        return outcome_message(format_not_module(member));
+    }
+    return outcome_message(format_member_detail(member,out,len));
+}
+
+bool collect_archive_files(address paths,u64 count,inout ArchiveFiles files,inout ArchivePathOutcome outcome) on cpu {
     if (count==0u64) { return true; }
     files.files=HeapAlloc(GetProcessHeap(),0,count*size_of<ArchiveFile>());
     if (files.files==address()) {
-        report.input(report.context,archive_input_issue(ArchiveInputProblem::Allocation));
+        outcome=outcome_message(alloc_host_lit("静态库输入内存分配失败"));
         return false;
     }
     u64 index=0u64;
@@ -519,16 +763,23 @@ bool collect_archive_files(address paths,u64 count,inout ArchiveFiles files,Arch
         unsafe_position<ArchiveFile>(row)=ArchiveFile(read.bytes,empty,ReadBytes(address(),0u64));
         files.count+=1u64;
         if (read.open_status!=0 || read.bytes.error.kind!=0) {
-            report.input(report.context,ArchiveInputIssue(ArchiveInputProblem::Read,read.open_status,read.bytes.error,
-                empty.read,bytes));
+            outcome=ArchivePathOutcome(ArchivePathKind::ReadIo,read.open_status,empty_write_result(),
+                read.bytes.error,empty_host_bytes(),empty_host_bytes());
             return false;
         }
         if (has_signature(bytes.bytes,bytes.length)) {
             let directory=list_members(bytes.bytes,bytes.length);
             unsafe_position<ArchiveFile>(row).directory=directory;
             if (directory.read.error!=0) {
-                report.input(report.context,ArchiveInputIssue(ArchiveInputProblem::Directory,0,read.bytes.error,
-                    directory.read,bytes));
+                if (directory.read.error==11 && directory.read.invalid_name.length>0u64) {
+                    let invalid=ReadBytes(unsafe_address(address_bits(bytes.bytes)+directory.read.invalid_name.start),
+                        directory.read.invalid_name.length);
+                    outcome=outcome_invalid_utf8(invalid,empty_bytes());
+                } else {
+                    array<u8,256> scratch;
+                    let len=format_archive_read_error(directory.read,address_of(scratch[0]),256u64);
+                    outcome=outcome_message(alloc_host_copy(address_of(scratch[0]),len));
+                }
                 return false;
             }
             files.members+=directory.count;
@@ -539,12 +790,12 @@ bool collect_archive_files(address paths,u64 count,inout ArchiveFiles files,Arch
             let length=i32(leaf.last-leaf.first);
             let utf8=WideCharToMultiByte(65001,128,text,length,address(),i32(0),address(),address());
             if (utf8==i32(0)) {
-                report.input(report.context,archive_input_issue(ArchiveInputProblem::Name));
+                outcome=outcome_message(alloc_host_lit("静态库输入名不是 UTF-8"));
                 return false;
             }
             let name=HeapAlloc(GetProcessHeap(),0,u64(utf8));
             if (name==address()) {
-                report.input(report.context,archive_input_issue(ArchiveInputProblem::Allocation));
+                outcome=outcome_message(alloc_host_lit("静态库输入内存分配失败"));
                 return false;
             }
             WideCharToMultiByte(65001,128,text,length,name,utf8,address(),address());
@@ -590,13 +841,11 @@ address archive_file_sources(ArchiveFiles files) on cpu {
     return rows;
 }
 
-ArchivePathWrite publish_archive_files(ArchiveFiles files,UnitSpan output,u64 format,BindingBytes runtime,
-    u32 host_archive,ArchivePathReport report) on cpu
-    requires nonzero(report.input) requires nonzero(report.member) {
+ArchivePathOutcome publish_archive_files(ArchiveFiles files,UnitSpan output,u64 format,BindingBytes runtime,
+    u32 host_archive) on cpu {
     let sources=archive_file_sources(files);
     if (files.members!=0u64 && sources==address()) {
-        report.input(report.context,archive_input_issue(ArchiveInputProblem::Allocation));
-        return ArchivePathWrite::Rejected();
+        return outcome_message(alloc_host_lit("静态库输入内存分配失败"));
     }
     let product=host_archive != 0 ? collect_host_archive(sources,files.members,format,runtime)
         : collect_module_archive(sources,files.members,format);
@@ -604,24 +853,27 @@ ArchivePathWrite publish_archive_files(ArchiveFiles files,UnitSpan output,u64 fo
 
     let written=product.written;
     if (product.failed_member.bytes!=address() || written.archive!=0 || written.imports!=0 || written.coff!=0) {
-        report.member(report.context,product);
-        return ArchivePathWrite::Rejected();
+        if (written.bytes.data!=address()) { release_host_bytes(written.bytes.data); }
+        return archive_product_error(product);
     }
     let parent=canonical_parent_length(output);
     let status=parent==0u64 ? 0 : create_output_directories(output.data,parent);
     let result=status!=0 ? HostWriteResult(HostWriteKind::OpenError,status)
         : write_host_output(output.data,output.length,written.bytes.data,written.bytes.length);
     release_host_bytes(written.bytes.data);
-    return ArchivePathWrite::Output(result);
+    return ArchivePathOutcome(ArchivePathKind::Output,0,result,HostReadError(0,0),
+        empty_host_bytes(),empty_host_bytes());
 }
 
-extern "C" ArchivePathWrite write_archive_paths(address paths,u64 count,UnitSpan output,u64 format,BindingBytes runtime,
-    u32 host_archive,ArchivePathReport report) on cpu
-    requires nonzero(report.input) requires nonzero(report.member) {
+extern "C" ArchivePathOutcome write_archive_paths(address paths,u64 count,UnitSpan output,u64 format,
+    BindingBytes runtime,u32 host_archive) on cpu {
     ArchiveFiles files=ArchiveFiles(address(),0u64,0u64);
-    let opened=collect_archive_files(paths,count,files,report);
-    let result=opened ? publish_archive_files(files,output,format,runtime,host_archive,report)
-        : ArchivePathWrite::Rejected();
+    ArchivePathOutcome outcome=ArchivePathOutcome(ArchivePathKind::Output,0,empty_write_result(),
+        HostReadError(0,0),empty_host_bytes(),empty_host_bytes());
+    let opened=collect_archive_files(paths,count,files,outcome);
+    if (opened) {
+        outcome=publish_archive_files(files,output,format,runtime,host_archive);
+    }
     release_archive_files(files);
-    return result;
+    return outcome;
 }
