@@ -198,74 +198,36 @@ extern "C" ParallelPrepareStep impl_advance_parallel_prepare(u32 resumed, Signat
     apply(context,ParallelPrepareStep(ParallelPrepareNeed::Initialize,empty,0u64),facts);
     return ParallelPrepareStep(ParallelPrepareNeed::Complete,empty,0u64);
 }
-extern "C" void impl_initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,u32,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply) {
-    let flags = (facts.domain_access == 2 || facts.domain_access == 3 ? 1 : 0) + (facts.domain_access != 4 ? 2 : 0);
-    apply(context,ParallelInitializeNeed::Element,0u64,flags,facts);
+extern "C" void impl_initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply) {
+    facts.flags = (facts.domain_access == 2 || facts.domain_access == 3 ? 1 : 0) + (facts.domain_access != 4 ? 2 : 0);
+    apply(context,ParallelInitializeNeed::Element,0u64,facts);
     u64 view = 0u64;
     while (view < facts.views) {
-        apply(context,ParallelInitializeNeed::View,0u64,0,facts);
+        facts.flags = 0;
+        apply(context,ParallelInitializeNeed::View,0u64,facts);
         u64 part = 0u64;
         while (part < facts.components) {
-            apply(context,ParallelInitializeNeed::Component,part,0,facts);
+            apply(context,ParallelInitializeNeed::Component,part,facts);
             if (facts.access == 1 || facts.access == 3 || facts.access == 4) {
-                apply(context,ParallelInitializeNeed::Mark,part,0,facts);
+                apply(context,ParallelInitializeNeed::Mark,part,facts);
             } else {
-                apply(context,ParallelInitializeNeed::Initialized,part,0,facts);
-                if (facts.present != 0) { apply(context,ParallelInitializeNeed::Mark,part,0,facts); }
+                apply(context,ParallelInitializeNeed::Initialized,part,facts);
+                if (facts.present != 0) { apply(context,ParallelInitializeNeed::Mark,part,facts); }
             }
             part += 1u64;
         }
         view += 1u64;
     }
-    apply(context,ParallelInitializeNeed::BindElement,0u64,0,facts);
-    apply(context,ParallelInitializeNeed::Reset,0u64,0,facts);
+    apply(context,ParallelInitializeNeed::BindElement,0u64,facts);
+    apply(context,ParallelInitializeNeed::Reset,0u64,facts);
     view = 0u64;
     while (view < facts.views) {
-        apply(context,ParallelInitializeNeed::AliasView,0u64,0,facts);
+        apply(context,ParallelInitializeNeed::AliasView,0u64,facts);
         if (facts.binding != facts.domain && (facts.access == 2 || facts.access == 3)) {
-            apply(context,ParallelInitializeNeed::SameLength,0u64,0,facts);
-            if (facts.present != 0) { apply(context,ParallelInitializeNeed::Alias,0u64,3,facts); }
+            apply(context,ParallelInitializeNeed::SameLength,0u64,facts);
+            if (facts.present != 0) { facts.flags = 3; apply(context,ParallelInitializeNeed::Alias,0u64,facts); }
         }
         view += 1u64;
-    }
-}
-extern "C" void impl_produce_parallel_output(inout ParallelOutputFacts facts, address context, cfn<void,address,ParallelOutputNeed,u64,inout<ParallelOutputFacts>> apply) on cpu requires nonzero(apply) {
-    if (facts.access == 4) {
-        apply(context,ParallelOutputNeed::Old,0u64,facts);
-        if (facts.present == 0) { return; }
-        apply(context,ParallelOutputNeed::Atomic,0u64,facts);
-        u64 component = 0u64;
-        while (component < facts.components) {
-            apply(context,ParallelOutputNeed::Component,component,facts);
-            u64 region = 0u64;
-            while (region < facts.regions) {
-                apply(context,ParallelOutputNeed::Region,component,facts);
-                let end = u64(facts.offset) + u64(facts.bytes);
-                if (u64(facts.offset) < u64(facts.end) && u64(facts.start) < end) {
-                    let action = facts.start == facts.offset && u64(facts.end) == end && facts.stored != 0 ?
-                        ParallelOutputNeed::Join : ParallelOutputNeed::Forget;
-                    apply(context,action,component,facts);
-                }
-                region += 1u64;
-            }
-            apply(context,ParallelOutputNeed::Assign,component,facts);
-            component += 1u64;
-        }
-        return;
-    }
-    if (facts.prefix != 0 || facts.selection != 0 || facts.appending != 0) { return; }
-    apply(context,ParallelOutputNeed::Elements,0u64,facts);
-    u64 item = 0u64;
-    while (item < facts.items) {
-        apply(context,ParallelOutputNeed::Element,item,facts);
-        if (facts.present != 0 && facts.source_binding == facts.binding && facts.source_index == facts.expected_index) {
-            apply(context,ParallelOutputNeed::Type,item,facts);
-            if (facts.same_type != 0) {
-                apply(context,ParallelOutputNeed::Proof,item,facts);
-                return;
-            }
-        }
-        item += 1u64;
     }
 }
 extern "C" void impl_publish_parallel_effects(inout ParallelEffectsFacts facts, address context, cfn<void,address,ParallelEffectsNeed,u64,inout<ParallelEffectsFacts>> apply) on cpu requires nonzero(apply) {
@@ -428,12 +390,12 @@ extern "C" ParallelPublishPlan impl_parallel_publish_plan(read ParallelBuildFact
     return ParallelPublishPlan((facts.used != 0 || facts.scope != 0) ? 1 : 0, facts.used != 0 ? 1 : 0);
 }
 extern "C" StageExpressionNeed impl_advance_stage_expression(inout StageExpressionState state, SignatureNode source,
-    address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)
+    address context, cfn<u32,address,StageExpressionAction,CollectiveOperator,inout<StageExpressionSyntax>> apply)
     on cpu requires nonzero(apply) {
     let empty = Slice(0u64,0u64);
     StageExpressionSyntax syntax = StageExpressionSyntax(Text(0,bootstrap.ast_storage::Span(0u64,0u64)),empty,Optional<Slice>(0,empty));
     if (state.phase == StageExpressionPhase::Custom) {
-        apply(context,StageExpressionAction::ResetBoundary,syntax,CollectiveOperator::Sum);
+        apply(context,StageExpressionAction::ResetBoundary,CollectiveOperator::Sum,syntax);
         return StageExpressionNeed::Complete;
     }
     if (state.phase == StageExpressionPhase::Prepared) {
@@ -441,7 +403,7 @@ extern "C" StageExpressionNeed impl_advance_stage_expression(inout StageExpressi
         return StageExpressionNeed::CallExecute;
     }
     if (state.phase == StageExpressionPhase::Executed) {
-        apply(context,StageExpressionAction::ResetFirst,syntax,CollectiveOperator::Sum);
+        apply(context,StageExpressionAction::ResetFirst,CollectiveOperator::Sum,syntax);
         return StageExpressionNeed::Complete;
     }
 
@@ -467,7 +429,7 @@ extern "C" StageExpressionNeed impl_advance_stage_expression(inout StageExpressi
         ExprKind::Select(unused) { return StageExpressionNeed::Invalid; }
     }
 
-    u32 resolution = apply(context,StageExpressionAction::Resolve,syntax,CollectiveOperator::Sum);
+    u32 resolution = apply(context,StageExpressionAction::Resolve,CollectiveOperator::Sum,syntax);
     if ((resolution & 1) != 0 && syntax.types.present == 0) {
         address bytes = binding_at(syntax.name.kind == 0 ? source.storage.source : source.storage.text,syntax.name.range.start);
         u64 length = syntax.name.range.end - syntax.name.range.start;
@@ -477,7 +439,7 @@ extern "C" StageExpressionNeed impl_advance_stage_expression(inout StageExpressi
         else if (local_spelling(bytes,length,"stable_sort_by_key")) { action = StageExpressionAction::Sort; }
         else if (local_spelling(bytes,length,"compact")) { action = StageExpressionAction::Compact; }
         if (action != StageExpressionAction::Resolve) {
-            apply(context,StageExpressionAction::BeginSegment,syntax,operation);
+            apply(context,StageExpressionAction::BeginSegment,operation,syntax);
         } else {
             CollectiveBuiltin builtin = source_collective(bytes,usize(length));
             operation = builtin.operation;
@@ -487,8 +449,8 @@ extern "C" StageExpressionNeed impl_advance_stage_expression(inout StageExpressi
             else if (builtin.form == CollectiveForm::SegmentedScan) { action = StageExpressionAction::SegmentedScan; }
         }
         if (action != StageExpressionAction::Resolve) {
-            if (apply(context,action,syntax,operation) == 0) { return StageExpressionNeed::Failed; }
-            apply(context,StageExpressionAction::ResetBoundary,syntax,operation);
+            if (apply(context,action,operation,syntax) == 0) { return StageExpressionNeed::Failed; }
+            apply(context,StageExpressionAction::ResetBoundary,operation,syntax);
             return StageExpressionNeed::Complete;
         }
 
@@ -496,7 +458,7 @@ extern "C" StageExpressionNeed impl_advance_stage_expression(inout StageExpressi
         if (custom != 0) {
             state.phase = StageExpressionPhase::Custom;
             state.custom_map = length >= 4u64 && local_spelling(binding_at(bytes,length-4u64),4u64,"_map") ? 1 : 0;
-            apply(context,StageExpressionAction::BeginSegment,syntax,operation);
+            apply(context,StageExpressionAction::BeginSegment,operation,syntax);
             if (custom == 1) { return StageExpressionNeed::CustomReduce; }
             if (custom == 2) { return StageExpressionNeed::CustomScan; }
             if (custom == 3) { return StageExpressionNeed::CustomSegmentedScan; }

@@ -42,23 +42,6 @@ extern "C" TextureUseStep texture_use_step(inout u32 phase,TextureUse use_kind,u
 extern "C" u32 texture_store_row(u32 first,usize binding,address context,
     cfn<u32,address,usize> ensures memory(read) storage) on cpu requires nonzero(storage) { return impl_texture_store_row(first, binding, context, storage); }
 extern "C" OrdinalStep ordinal_step(LocalCursor cursor,StorageView source,Slice arguments,OrdinalFacts facts) on cpu { return impl_ordinal_step(cursor, source, arguments, facts); }
-extern "C" StageRootRequest route_stage_root(SignatureNode source, address context, cfn<u32,address,StageRootQuery,Text> query)
-    on cpu requires nonzero(query) { return impl_route_stage_root(source, context, query); }
-extern "C" StageControlRequest advance_stage_control(inout StageControlCursor cursor, StageSyntax syntax,
-    inout StageControlFacts facts, address context, cfn<u32,address,StageControlAction,u32,u64,inout<StageControlFacts>> apply)
-    on cpu requires nonzero(apply) { return impl_advance_stage_control(cursor, syntax, facts, context, apply); }
-extern "C" void materialize_stage_roots(inout RootEnvironmentFacts facts, address context, cfn<void,address,RootEnvironmentNeed,u64,inout<RootEnvironmentFacts>> apply) on cpu requires nonzero(apply) { impl_materialize_stage_roots(facts, context, apply); }
-extern "C" ParallelPrepareStep advance_parallel_prepare(u32 resumed, SignatureNode source, inout ParallelPrepareFacts facts, address context, cfn<u32,address,ParallelPrepareStep,inout<ParallelPrepareFacts>> apply) on cpu requires nonzero(apply) { return impl_advance_parallel_prepare(resumed, source, facts, context, apply); }
-extern "C" void initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,u32,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply) { impl_initialize_parallel_environment(facts, context, apply); }
-extern "C" void produce_parallel_output(inout ParallelOutputFacts facts, address context, cfn<void,address,ParallelOutputNeed,u64,inout<ParallelOutputFacts>> apply) on cpu requires nonzero(apply) { impl_produce_parallel_output(facts, context, apply); }
-extern "C" void publish_parallel_effects(inout ParallelEffectsFacts facts, address context, cfn<void,address,ParallelEffectsNeed,u64,inout<ParallelEffectsFacts>> apply) on cpu requires nonzero(apply) { impl_publish_parallel_effects(facts, context, apply); }
-extern "C" void promote_stage_roots(inout PromoteStageFacts facts, address context, cfn<void,address,PromoteStageNeed,u64,inout<PromoteStageFacts>> apply) on cpu requires nonzero(apply) { impl_promote_stage_roots(facts, context, apply); }
-extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts, address context, cfn<void,address,StageWriteInitNeed,u64,inout<StageWriteInitFacts>> apply) on cpu requires nonzero(apply) { impl_publish_parallel_initialization(facts, context, apply); }
-extern "C" void publish_collective_initialization(inout CollectiveInitFacts facts, address context, cfn<void,address,CollectiveInitStep,u64,inout<CollectiveInitFacts>> apply) on cpu requires nonzero(apply) { impl_publish_collective_initialization(facts, context, apply); }
-extern "C" ParallelBuildNeed advance_parallel_build(inout u32 phase, inout ParallelBuildFacts facts, address context, cfn<u32,address,ParallelBuildNeed,u32,inout<ParallelBuildFacts>> apply) on cpu requires nonzero(apply) { return impl_advance_parallel_build(phase, facts, context, apply); }
-extern "C" StageExpressionNeed advance_stage_expression(inout StageExpressionState state, SignatureNode source,
-    address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)
-    on cpu requires nonzero(apply) { return impl_advance_stage_expression(state, source, context, apply); }
 extern "C" ValueKernelSource value_kernel_source(SignatureNode source) on cpu { return impl_value_kernel_source(source); }
 extern "C" u32 value_kernel_signature(SignatureNode declaration,u32 invocation,u64 parameters,u64 captures) on cpu { return impl_value_kernel_signature(declaration, invocation, parameters, captures); }
 extern "C" ValueKernelStep advance_value_kernel(inout ValueCursor cursor, inout ValueKernelFacts facts,

@@ -114,5 +114,14 @@ extern "C" void impl_stage_appends_drop(inout StageAppends store) on cpu;
 extern "C" u32 impl_stage_appends_contains(read StageAppends store, usize binding) on cpu;
 extern "C" u32 impl_stage_appends_admission(u32 views, u32 overlaps, usize target, usize counter, u32 word, read StageAppends store) on cpu;
 extern "C" void impl_stage_appends_copy(read StageAppends store, address out) on cpu;
+struct StageWriteProofRow { u32 start; u32 end; address proof; };
+struct StageRange { u32 offset; u32 bytes; };
+enum StageOutputMode:u32 { None=0; Atomic=1; Element=2; };
+enum StageAtomicAction:u32 { Begin=0; Join=1; Forget=2; Assign=3; };
+struct StageElementCandidate { usize binding; usize index; u32 present; u32 same_type; };
 extern "C" StageParallelAccessResult impl_stage_parallel_access(read StageAppends store,
     address reads, usize read_count, address writes, usize write_count) on cpu;
+extern "C" StageOutputMode impl_stage_output_mode(u32 access, u32 prefix, u32 selection, read StageAppends appends, usize binding) on cpu;
+extern "C" void impl_stage_atomic_output(address writes, usize write_count, address ranges, usize range_count,
+    address context, cfn<void,address,StageAtomicAction,u64,inout<address>> apply) on cpu requires nonzero(apply);
+extern "C" usize impl_stage_element_output(address items, usize count, usize binding, usize expected_index) on cpu;

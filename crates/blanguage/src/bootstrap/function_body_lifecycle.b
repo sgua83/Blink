@@ -653,3 +653,40 @@ extern "C" StageParallelAccessResult impl_stage_parallel_access(read StageAppend
     }
     return StageParallelAccessResult(StageParallelAccessIssue::Clear, 0u64);
 }
+extern "C" StageOutputMode impl_stage_output_mode(u32 access, u32 prefix, u32 selection, read StageAppends appends, usize binding) on cpu {
+    if (access == 4) { return StageOutputMode::Atomic; }
+    if (prefix != 0 || selection != 0 || impl_stage_appends_contains(appends, binding) != 0) { return StageOutputMode::None; }
+    return StageOutputMode::Element;
+}
+extern "C" void impl_stage_atomic_output(address writes, usize write_count, address ranges, usize range_count,
+    address context, cfn<void,address,StageAtomicAction,u64,inout<address>> apply) on cpu requires nonzero(apply) {
+    u64 part = 0u64;
+    while (part < range_count) {
+        StageRange r = unsafe_position<StageRange>(unsafe_address(address_bits(ranges) + part * size_of<StageRange>()));
+        u64 end = u64(r.offset) + u64(r.bytes);
+        address proof = address();
+        apply(context, StageAtomicAction::Begin, part, proof);
+        usize w = 0u64;
+        while (w < write_count) {
+            StageWriteProofRow row = unsafe_position<StageWriteProofRow>(unsafe_address(address_bits(writes) + w * size_of<StageWriteProofRow>()));
+            if (u64(r.offset) < u64(row.end) && u64(row.start) < end) {
+                proof = row.proof;
+                if (row.start == r.offset && u64(row.end) == end && proof != address()) { apply(context, StageAtomicAction::Join, part, proof); }
+                else { apply(context, StageAtomicAction::Forget, part, proof); }
+            }
+            w += 1u64;
+        }
+        proof = address();
+        apply(context, StageAtomicAction::Assign, part, proof);
+        part += 1u64;
+    }
+}
+extern "C" usize impl_stage_element_output(address items, usize count, usize binding, usize expected_index) on cpu {
+    usize i = 0u64;
+    while (i < count) {
+        StageElementCandidate item = unsafe_position<StageElementCandidate>(unsafe_address(address_bits(items) + i * size_of<StageElementCandidate>()));
+        if (item.present != 0 && item.binding == binding && item.index == expected_index && item.same_type != 0) { return i; }
+        i += 1u64;
+    }
+    return count;
+}

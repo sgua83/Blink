@@ -35,12 +35,9 @@ struct ParallelPrepareFacts {u32 present;u32 access;u32 initialized;u32 cpu;u32 
 enum ParallelPrepareNeed:u32 {Root=0;BadRoot=1;Prefix=2;Selection=3;Initialized=4;BadSelection=5;Counts=6;BadCapacity=7;Builder=8;Frame=9;Context=10;Roots=11;Index=12;Refine=13;Name=14;BadName=15;Initialize=16;Complete=17;Failed=18;};
 struct ParallelPrepareStep {ParallelPrepareNeed need;Text spelling;u64 expression;};
 extern "C" ParallelPrepareStep impl_advance_parallel_prepare(u32 resumed, SignatureNode source, inout ParallelPrepareFacts facts, address context, cfn<u32,address,ParallelPrepareStep,inout<ParallelPrepareFacts>> apply) on cpu requires nonzero(apply);
-struct ParallelInitializeFacts {u64 views;u64 components;u64 binding;u64 domain;u32 access;u32 present;u32 domain_access;};
+struct ParallelInitializeFacts {u64 views;u64 components;u64 binding;u64 domain;u32 access;u32 present;u32 domain_access;u32 flags;};
 enum ParallelInitializeNeed:u32 {Element=0;View=1;Component=2;Initialized=3;Mark=4;BindElement=5;Reset=6;AliasView=7;SameLength=8;Alias=9;Complete=10;};
-extern "C" void impl_initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,u32,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply);
-struct ParallelOutputFacts {u64 items;u64 components;u64 regions;u64 binding;u64 expected_index;u64 source_binding;u64 source_index;u32 access;u32 prefix;u32 selection;u32 appending;u32 present;u32 same_type;u32 offset;u32 bytes;u32 start;u32 end;u32 stored;};
-enum ParallelOutputNeed:u32 {Old=0;Atomic=1;Component=2;Region=3;Join=4;Forget=5;Assign=6;Elements=7;Element=8;Type=9;Proof=10;Complete=11;};
-extern "C" void impl_produce_parallel_output(inout ParallelOutputFacts facts, address context, cfn<void,address,ParallelOutputNeed,u64,inout<ParallelOutputFacts>> apply) on cpu requires nonzero(apply);
+extern "C" void impl_initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply);
 struct ParallelEffectsFacts {u64 writes;u64 regions;u64 guarantees;u32 output;};
 enum ParallelEffectsNeed:u32 {Binding=0;Output=1;Written=2;Elements=3;Grant=4;Complete=5;};
 extern "C" void impl_publish_parallel_effects(inout ParallelEffectsFacts facts, address context, cfn<void,address,ParallelEffectsNeed,u64,inout<ParallelEffectsFacts>> apply) on cpu requires nonzero(apply);
@@ -93,5 +90,5 @@ enum StageExpressionNeed:u32 {
 };
 struct StageExpressionSyntax { Text name; Slice arguments; Optional<Slice> types; };
 extern "C" StageExpressionNeed impl_advance_stage_expression(inout StageExpressionState state, SignatureNode source,
-    address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)
+    address context, cfn<u32,address,StageExpressionAction,CollectiveOperator,inout<StageExpressionSyntax>> apply)
     on cpu requires nonzero(apply);
