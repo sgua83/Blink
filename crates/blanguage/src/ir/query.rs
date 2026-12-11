@@ -193,7 +193,6 @@ enum Shape {
     Function = 114,
     CustomReduction = 117,
     Stage = 131,
-    ReductionKernel = 132,
     TextureBinding = 133,
     Program = 135,
     Resources = 136,
@@ -208,19 +207,8 @@ enum Shape {
     OperationOrigin = 147,
     StageForBound = 148,
     StageForIteration = 149,
-    OriginInterval = 158,
     GeneratedOrigin = 159,
     AnchorDefinition = 161,
-    AnchorLocalInputForward = 167,
-    AnchorReductionInputForward = 168,
-    AnchorEliminatedOperations = 169,
-    AnchorEmptyMapRemoval = 170,
-    AnchorUnaryConstantFold = 174,
-    AnchorBinaryConstantFold = 175,
-    AnchorCastConstantFold = 176,
-    AnchorBitcastConstantFold = 177,
-    AnchorMinmaxKnownValue = 178,
-    AnchorComparisonKnownValue = 179,
     AnchorModuleConstantEvaluation = 180,
     AnchorStageConstantEvaluation = 181,
     AnchorStageIfSelection = 182,
@@ -466,18 +454,8 @@ impl Value {
         }
     }
 
-    #[cfg(feature = "compiler")]
-    fn origin_intervals(values: &[(Bits, Bits)]) -> Self {
-        Self::slice_value(values, ValueKind::RecordList, Record::OriginInterval as u32)
-    }
-
     fn boolean(value: bool) -> Self {
         Self::word(ValueKind::Boolean, u64::from(value))
-    }
-
-    #[cfg(feature = "compiler")]
-    fn hex(value: u64) -> Self {
-        Self::word(ValueKind::Hex, value)
     }
 
     fn text(value: &str) -> Self {
@@ -631,8 +609,12 @@ unsafe extern "C" {
 }
 
 #[cfg(feature = "compiler")]
-unsafe extern "C" fn project_anchor(value: Value) -> Row {
-    describe_generation_anchor(unsafe { value.get::<GenerationAnchor>() })
+unsafe extern "C" fn project_origin_fallback(value: Value) -> Row {
+    if value.role == Record::OperationOrigin as u32 {
+        describe_operation_origin(unsafe { value.get::<OperationOrigin>() })
+    } else {
+        describe_generation_anchor(unsafe { value.get::<GenerationAnchor>() })
+    }
 }
 
 #[repr(C)]
@@ -726,21 +708,19 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_stage_for_iteration(unsafe { value.get::<StageForIteration>() })
         }
         #[cfg(feature = "compiler")]
-        Record::OriginInterval => {
-            describe_origin_interval(unsafe { value.get::<(Bits, Bits)>() })
-        }
-        #[cfg(feature = "compiler")]
         Record::GeneratedOrigin => {
             describe_generated_origin(unsafe { value.get::<GeneratedOrigin>() })
         }
         #[cfg(feature = "compiler")]
-        Record::ExpressionReuse
+        Record::ReductionKernel
+        | Record::ExpressionReuse
         | Record::LocalReadForward
         | Record::IndexedStoreReadForward
         | Record::InputReadForward
         | Record::ReductionInputReadForward
         | Record::EliminatedOperation
-        | Record::GenerationAnchor => unsafe { project_origin_record(value, project_anchor) },
+        | Record::OriginInterval
+        | Record::GenerationAnchor => unsafe { project_origin_record(value, project_origin_fallback) },
         Record::Region => describe_region(unsafe { value.get::<(u32, u32)>() }),
         Record::Relation => describe_relation(unsafe { value.get::<PrefixRelation>() }),
         Record::Fact => describe_fact(unsafe { value.get::<ElementFact>() }),
@@ -765,10 +745,6 @@ pub(crate) unsafe extern "C" fn project(value: Value) -> Row {
             describe_custom_reduction(unsafe { value.get::<CustomReduction>() })
         }
         Record::Stage => describe_stage(unsafe { value.get::<Stage>() }),
-        #[cfg(feature = "compiler")]
-        Record::ReductionKernel => {
-            describe_reduction_kernel(unsafe { value.get::<ReductionKernel>() })
-        }
         #[cfg(feature = "compiler")]
         Record::TextureBinding => {
             describe_texture_binding(unsafe { value.get::<TextureBinding>() })
@@ -1137,27 +1113,6 @@ fn describe_stage(value: &Stage) -> Row {
 }
 
 #[cfg(feature = "compiler")]
-fn describe_reduction_kernel(value: &ReductionKernel) -> Row {
-    let v = value;
-    Row::new(
-        Shape::ReductionKernel,
-        [
-            Value::node(&v.stage),
-            number!(v.invariant_end),
-            number!(v.initialize_end),
-            number!(v.project_end),
-            Value::iterator(List::Invariants, v),
-            Value::registers(&v.source),
-            Value::registers(&v.projected),
-            Value::registers(&v.initial),
-            Value::registers(&v.left),
-            Value::registers(&v.right),
-            Value::registers(&v.result),
-        ],
-    )
-}
-
-#[cfg(feature = "compiler")]
 fn describe_texture_binding(value: &TextureBinding) -> Row {
     let v = value;
     Row::new(
@@ -1386,11 +1341,6 @@ fn describe_stage_for_iteration(value: &StageForIteration) -> Row {
 }
 
 #[cfg(feature = "compiler")]
-fn describe_origin_interval(value: &(Bits, Bits)) -> Row {
-    Row::new(Shape::OriginInterval, [Value::hex(value.0), Value::hex(value.1)])
-}
-
-#[cfg(feature = "compiler")]
 fn describe_generated_origin(value: &GeneratedOrigin) -> Row {
     let v = value;
     Row::new(
@@ -1411,222 +1361,6 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
             [
                 origin.as_deref().map_or(Value::NULL, Value::node),
                 Value::text(instance),
-            ],
-        ),
-        GenerationAnchor::LocalInputForward { retained, inputs } => Row::new(
-            Shape::AnchorLocalInputForward,
-            [
-                retained.as_deref().map_or(Value::NULL, Value::node),
-                Value::records(inputs),
-            ],
-        ),
-        GenerationAnchor::ReductionInputForward { retained, inputs } => Row::new(
-            Shape::AnchorReductionInputForward,
-            [
-                retained.as_deref().map_or(Value::NULL, Value::node),
-                Value::records(inputs),
-            ],
-        ),
-        GenerationAnchor::EliminatedOperations {
-            retained,
-            operations,
-        } => Row::new(
-            Shape::AnchorEliminatedOperations,
-            [
-                retained.as_deref().map_or(Value::NULL, Value::node),
-                Value::records(operations),
-            ],
-        ),
-        GenerationAnchor::EmptyMapRemoval { retained, stages } => Row::new(
-            Shape::AnchorEmptyMapRemoval,
-            [
-                retained.as_deref().map_or(Value::NULL, Value::node),
-                Value::records(stages),
-            ],
-        ),
-        GenerationAnchor::CpuTextureSample { .. }
-        | GenerationAnchor::IntegerDivisionPair { .. }
-        | GenerationAnchor::ExpressionReuse { .. }
-        | GenerationAnchor::LocalReadForward { .. }
-        | GenerationAnchor::IndexedStoreReadForward { .. }
-        | GenerationAnchor::IndexedReadReuse { .. }
-        | GenerationAnchor::StageFusion { .. }
-        | GenerationAnchor::IntegerDivisionResultPrune { .. }
-        | GenerationAnchor::ReductionUniformExtract { .. } => unreachable!(),
-        GenerationAnchor::UnaryConstantFold {
-            expression,
-            operation,
-            scalar,
-            input_bits,
-            result_bits,
-            component_index,
-            component_count,
-        } => Row::new(
-            Shape::AnchorUnaryConstantFold,
-            [
-                expression.as_deref().map_or(Value::NULL, Value::node),
-                label!(Label::UnaryOp, *operation),
-                label!(Label::Scalar, *scalar),
-                Value::hex(*input_bits),
-                Value::hex(*result_bits),
-                number!(*component_index),
-                number!(*component_count),
-            ],
-        ),
-        GenerationAnchor::BinaryConstantFold {
-            expression,
-            operation,
-            scalar,
-            result_scalar,
-            left_bits,
-            right_bits,
-            result_bits,
-            left_component_index,
-            left_component_count,
-            right_component_index,
-            right_component_count,
-            component_index,
-            component_count,
-            retained,
-        } => Row::new(
-            Shape::AnchorBinaryConstantFold,
-            [
-                expression.as_deref().map_or(Value::NULL, Value::node),
-                Value::text(operation),
-                label!(Label::Scalar, *scalar),
-                label!(Label::Scalar, *result_scalar),
-                Value::hex(*left_bits),
-                Value::hex(*right_bits),
-                Value::hex(*result_bits),
-                number!(*left_component_index),
-                number!(*left_component_count),
-                number!(*right_component_index),
-                number!(*right_component_count),
-                number!(*component_index),
-                number!(*component_count),
-                retained.as_deref().map_or(Value::NULL, Value::node),
-            ],
-        ),
-        GenerationAnchor::CastConstantFold {
-            expression,
-            source_scalar,
-            target_scalar,
-            input_bits,
-            result_bits,
-            component_index,
-            component_count,
-        } => Row::new(
-            Shape::AnchorCastConstantFold,
-            [
-                expression.as_deref().map_or(Value::NULL, Value::node),
-                label!(Label::Scalar, *source_scalar),
-                label!(Label::Scalar, *target_scalar),
-                Value::hex(*input_bits),
-                Value::hex(*result_bits),
-                number!(*component_index),
-                number!(*component_count),
-            ],
-        ),
-        GenerationAnchor::BitcastConstantFold {
-            expression,
-            source_scalar,
-            target_scalar,
-            bits,
-            component_index,
-            component_count,
-        } => Row::new(
-            Shape::AnchorBitcastConstantFold,
-            [
-                expression.as_deref().map_or(Value::NULL, Value::node),
-                label!(Label::Scalar, *source_scalar),
-                label!(Label::Scalar, *target_scalar),
-                Value::hex(*bits),
-                number!(*component_index),
-                number!(*component_count),
-            ],
-        ),
-        GenerationAnchor::MinmaxKnownValue {
-            expression,
-            operation,
-            scalar,
-            left_ranges,
-            right_ranges,
-            left_constant_present,
-            right_constant_present,
-            same_value,
-            result_bits,
-            basis,
-            left_component_index,
-            left_component_count,
-            right_component_index,
-            right_component_count,
-            component_index,
-            component_count,
-        } => Row::new(
-            Shape::AnchorMinmaxKnownValue,
-            [
-                expression.as_deref().map_or(Value::NULL, Value::node),
-                Value::text(operation),
-                label!(Label::Scalar, *scalar),
-                Value::origin_intervals(left_ranges),
-                Value::origin_intervals(right_ranges),
-                Value::boolean(*left_constant_present),
-                Value::boolean(*right_constant_present),
-                Value::boolean(*same_value),
-                Value::hex(*result_bits),
-                label!(Label::IntegerKnownValueBasis, *basis),
-                number!(*left_component_index),
-                number!(*left_component_count),
-                number!(*right_component_index),
-                number!(*right_component_count),
-                number!(*component_index),
-                number!(*component_count),
-            ],
-        ),
-        GenerationAnchor::ComparisonKnownValue {
-            expression,
-            operation,
-            scalar,
-            left_ranges,
-            right_ranges,
-            left_constant_present,
-            right_constant_present,
-            same_value,
-            result_bits,
-            false_possible,
-            true_possible,
-            left_component_index,
-            left_component_count,
-            right_component_index,
-            right_component_count,
-            component_index,
-            component_count,
-            retained,
-        } => Row::new(
-            Shape::AnchorComparisonKnownValue,
-            [
-                expression.as_deref().map_or(Value::NULL, Value::node),
-                Value::text(operation),
-                label!(Label::Scalar, *scalar),
-                left_ranges
-                    .as_deref()
-                    .map_or(Value::NULL, Value::origin_intervals),
-                right_ranges
-                    .as_deref()
-                    .map_or(Value::NULL, Value::origin_intervals),
-                Value::boolean(*left_constant_present),
-                Value::boolean(*right_constant_present),
-                Value::boolean(*same_value),
-                Value::hex(*result_bits),
-                Value::boolean(*false_possible),
-                Value::boolean(*true_possible),
-                number!(*left_component_index),
-                number!(*left_component_count),
-                number!(*right_component_index),
-                number!(*right_component_count),
-                number!(*component_index),
-                number!(*component_count),
-                retained.as_deref().map_or(Value::NULL, Value::node),
             ],
         ),
         GenerationAnchor::ModuleConstantEvaluation {
@@ -1733,6 +1467,7 @@ fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
                 number!(span.end),
             ],
         ),
+        _ => unreachable!(),
     }
 }
 

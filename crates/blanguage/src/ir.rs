@@ -18,6 +18,12 @@ mod origin {
         fn origin_rows_clone(rows: *const c_void, stride: usize, clone_item: unsafe extern "C" fn(*const c_void, *mut c_void), out: *mut c_void);
         #[link_name = "codec.ir_origin_store::origin_rows_release"]
         fn origin_rows_release(rows: *mut c_void, stride: usize, drop_item: unsafe extern "C" fn(*mut c_void));
+        #[link_name = "codec.ir_origin_store::origin_rows_from_bytes"]
+        fn origin_rows_from_bytes(data: *const c_void, count: usize, stride: usize) -> OriginList<u8>;
+        #[link_name = "codec.ir_origin_store::origin_rows_from_pairs"]
+        fn origin_rows_from_pairs(data: *const c_void, count: usize, stride: usize, lower: usize, upper: usize) -> OriginList<super::execution::BitRange>;
+        #[link_name = "codec.ir_origin_store::origin_division_roles"]
+        fn origin_division_roles(mask: u32) -> OriginList<super::IntegerDivisionOp>;
     }
     impl<T> Default for OriginList<T> {
         fn default() -> Self { Self { data: std::ptr::null_mut(), count: 0, capacity: 0 } }
@@ -28,10 +34,31 @@ mod origin {
             unsafe { origin_rows_push(std::ptr::from_mut(self).cast(), std::ptr::from_ref(&*value).cast(), size_of::<T>()); }
         }
     }
+    impl OriginList<u8> {
+        pub(crate) fn from_str(text: &str) -> Self {
+            unsafe { origin_rows_from_bytes(text.as_ptr().cast(), text.len(), 1) }
+        }
+    }
+    impl OriginList<super::execution::BitRange> {
+        pub(crate) fn from_pairs(pairs: &[(super::Bits, super::Bits)]) -> Self {
+            unsafe {
+                origin_rows_from_pairs(pairs.as_ptr().cast(), pairs.len(), size_of::<(super::Bits, super::Bits)>(),
+                    std::mem::offset_of!((super::Bits, super::Bits), 0), std::mem::offset_of!((super::Bits, super::Bits), 1))
+            }
+        }
+    }
+    impl OriginList<super::IntegerDivisionOp> {
+        pub(crate) fn division_roles(mask: u32) -> Self { unsafe { origin_division_roles(mask) } }
+    }
     impl<T> std::ops::Deref for OriginList<T> {
         type Target = [T];
         fn deref(&self) -> &[T] {
             if self.count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.data, self.count) } }
+        }
+    }
+    impl<T> std::ops::DerefMut for OriginList<T> {
+        fn deref_mut(&mut self) -> &mut [T] {
+            if self.count == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.data, self.count) } }
         }
     }
     impl<T: std::fmt::Debug> std::fmt::Debug for OriginList<T> {
@@ -418,48 +445,49 @@ mod origin {
         LocalReadForward { retained: OperationOrigin, reads: OriginList<LocalReadForward> },
         IndexedStoreReadForward { retained: OperationOrigin, reads: OriginList<IndexedStoreReadForward> },
         IndexedReadReuse { retained: OperationOrigin, reused: OriginList<OperationOrigin> },
-        LocalInputForward { retained: Option<std::sync::Arc<GeneratedOrigin>>, inputs: OriginList<InputReadForward> },
-        ReductionInputForward { retained: Option<std::sync::Arc<GeneratedOrigin>>, inputs: OriginList<ReductionInputReadForward> },
-        EliminatedOperations { retained: Option<std::sync::Arc<GeneratedOrigin>>, operations: OriginList<EliminatedOperation> },
-        EmptyMapRemoval { retained: Option<std::sync::Arc<GeneratedOrigin>>, stages: OriginList<OperationOrigin> },
+        LocalInputForward { retained: OperationOrigin, inputs: OriginList<InputReadForward> },
+        ReductionInputForward { retained: OperationOrigin, inputs: OriginList<ReductionInputReadForward> },
+        EliminatedOperations { retained: OperationOrigin, operations: OriginList<EliminatedOperation> },
+        EmptyMapRemoval { retained: OperationOrigin, stages: OriginList<OperationOrigin> },
         StageFusion { stages: OriginList<OperationOrigin> },
         IntegerDivisionResultPrune { retained: OperationOrigin, input_results: OriginList<super::IntegerDivisionOp>, output_results: OriginList<super::IntegerDivisionOp> },
         ReductionUniformExtract { retained: OperationOrigin, partition: ReductionPartition, operation: ReductionUniformOperation, uniform_operand_count: usize },
         UnaryConstantFold {
-            expression: Option<std::sync::Arc<SourceSite>>, operation: super::UnaryOp, scalar: super::Scalar,
+            origin: OperationOrigin, operation: super::UnaryOp, scalar: super::Scalar,
             input_bits: super::Bits, result_bits: super::Bits, component_index: usize, component_count: usize,
         },
         BinaryConstantFold {
-            expression: Option<std::sync::Arc<SourceSite>>, operation: std::sync::Arc<str>, scalar: super::Scalar,
+            origin: OperationOrigin, operation: OriginList<u8>, scalar: super::Scalar,
             result_scalar: super::Scalar, left_bits: super::Bits, right_bits: super::Bits, result_bits: super::Bits,
             left_component_index: usize, left_component_count: usize,
             right_component_index: usize, right_component_count: usize,
-            component_index: usize, component_count: usize, retained: Option<std::sync::Arc<GeneratedOrigin>>,
+            component_index: usize, component_count: usize,
         },
         CastConstantFold {
-            expression: Option<std::sync::Arc<SourceSite>>, source_scalar: super::Scalar, target_scalar: super::Scalar,
+            origin: OperationOrigin, source_scalar: super::Scalar, target_scalar: super::Scalar,
             input_bits: super::Bits, result_bits: super::Bits, component_index: usize, component_count: usize,
         },
         BitcastConstantFold {
-            expression: Option<std::sync::Arc<SourceSite>>, source_scalar: super::Scalar, target_scalar: super::Scalar,
+            origin: OperationOrigin, source_scalar: super::Scalar, target_scalar: super::Scalar,
             bits: super::Bits, component_index: usize, component_count: usize,
         },
         MinmaxKnownValue {
-            expression: Option<std::sync::Arc<SourceSite>>, operation: std::sync::Arc<str>, scalar: super::Scalar,
-            left_ranges: Vec<(super::Bits, super::Bits)>, right_ranges: Vec<(super::Bits, super::Bits)>,
-            left_constant_present: bool, right_constant_present: bool, same_value: bool,
-            result_bits: super::Bits, basis: IntegerKnownValueBasis,
+            origin: OperationOrigin, operation: OriginList<u8>,
+            left_ranges: OriginList<super::execution::BitRange>, right_ranges: OriginList<super::execution::BitRange>,
+            scalar: super::Scalar, left_constant_present: bool, right_constant_present: bool, same_value: bool,
+            basis: IntegerKnownValueBasis, result_bits: super::Bits,
             left_component_index: usize, left_component_count: usize,
             right_component_index: usize, right_component_count: usize,
             component_index: usize, component_count: usize,
         },
         ComparisonKnownValue {
-            expression: Option<std::sync::Arc<SourceSite>>, operation: std::sync::Arc<str>, scalar: super::Scalar,
-            left_ranges: Option<Vec<(super::Bits, super::Bits)>>, right_ranges: Option<Vec<(super::Bits, super::Bits)>>,
+            origin: OperationOrigin, operation: OriginList<u8>,
+            left_ranges: OriginList<super::execution::BitRange>, right_ranges: OriginList<super::execution::BitRange>,
+            scalar: super::Scalar, left_ranges_present: bool, right_ranges_present: bool,
             left_constant_present: bool, right_constant_present: bool, same_value: bool,
-            result_bits: super::Bits, false_possible: bool, true_possible: bool,
+            false_possible: bool, true_possible: bool, result_bits: super::Bits,
             left_component_index: usize, left_component_count: usize, right_component_index: usize, right_component_count: usize,
-            component_index: usize, component_count: usize, retained: Option<std::sync::Arc<GeneratedOrigin>>,
+            component_index: usize, component_count: usize,
         },
         ModuleConstantEvaluation {
             definition: Option<std::sync::Arc<SourceOrigin>>, constant: std::sync::Arc<str>, operations: Vec<OperationOrigin>,
@@ -498,7 +526,7 @@ mod origin {
     impl GeneratedOrigin {
         pub(crate) fn eliminated_operations(origin: &mut Option<std::sync::Arc<Self>>, operations: OriginList<EliminatedOperation>) {
             if !operations.is_empty() {
-                let retained = origin.take();
+                let retained = OperationOrigin { source_site: None, generated_origin: origin.take() };
                 *origin = Some(std::sync::Arc::new(Self {
                     reason: GenerationReason::UnusedOperations,
                     trigger: Some(GenerationAnchor::EliminatedOperations { retained, operations }),
@@ -521,11 +549,11 @@ mod origin {
                 let slot = unsafe { &mut *slot.cast::<Slot>() };
                 match slot.as_mut().and_then(|value| std::sync::Arc::make_mut(value).trigger.as_mut()) {
                     Some(GenerationAnchor::LocalInputForward { retained, inputs }) => {
-                        unsafe { *out_retained = std::ptr::from_mut(retained).cast(); }
+                        unsafe { *out_retained = std::ptr::from_mut(&mut retained.generated_origin).cast(); }
                         std::ptr::from_mut(inputs).cast()
                     }
                     Some(GenerationAnchor::EliminatedOperations { retained, .. }) => {
-                        unsafe { *out_retained = std::ptr::from_mut(retained).cast(); }
+                        unsafe { *out_retained = std::ptr::from_mut(&mut retained.generated_origin).cast(); }
                         std::ptr::null_mut()
                     }
                     _ => std::ptr::null_mut(),
@@ -1046,14 +1074,7 @@ pub(crate) mod layout {
 
 
     impl From<Scalar> for ScalarCode {
-        fn from(scalar: Scalar) -> Self {
-            match scalar {
-                Scalar::F32 => Self::F32, Scalar::U32 => Self::U32, Scalar::I32 => Self::I32,
-                Scalar::Bool => Self::Bool, Scalar::U64 => Self::U64, Scalar::I64 => Self::I64,
-                Scalar::F64 => Self::F64, Scalar::U8 => Self::U8, Scalar::I8 => Self::I8,
-                Scalar::U16 => Self::U16, Scalar::I16 => Self::I16,
-            }
-        }
+        fn from(scalar: Scalar) -> Self { unsafe { std::mem::transmute::<u32, Self>(scalar as u32) } }
     }
 
     #[repr(C)]
@@ -1103,21 +1124,7 @@ pub(crate) mod layout {
     }
 
     impl From<ScalarCode> for Scalar {
-        fn from(scalar: ScalarCode) -> Self {
-            match scalar {
-                ScalarCode::F32 => Scalar::F32,
-                ScalarCode::U32 => Scalar::U32,
-                ScalarCode::I32 => Scalar::I32,
-                ScalarCode::Bool => Scalar::Bool,
-                ScalarCode::U64 => Scalar::U64,
-                ScalarCode::I64 => Scalar::I64,
-                ScalarCode::F64 => Scalar::F64,
-                ScalarCode::U8 => Scalar::U8,
-                ScalarCode::I8 => Scalar::I8,
-                ScalarCode::U16 => Scalar::U16,
-                ScalarCode::I16 => Scalar::I16,
-            }
-        }
+        fn from(scalar: ScalarCode) -> Self { unsafe { std::mem::transmute::<u8, Self>(scalar as u8) } }
     }
 
     #[repr(C)]
@@ -4225,17 +4232,18 @@ impl<R: ReductionShape> CustomScan<R> {
     }
 }
 #[cfg(feature = "compiler")]
+#[repr(C)]
 pub struct Kernel<S> {
-    pub stage: S,
     pub invariant_end: usize,
     pub initialize_end: usize,
     pub project_end: usize,
-    pub source: Vec<Reg>,
-    pub projected: Vec<Reg>,
-    pub initial: Vec<Reg>,
-    pub left: Vec<Reg>,
-    pub right: Vec<Reg>,
-    pub result: Vec<Reg>,
+    pub source: OriginList<Reg>,
+    pub projected: OriginList<Reg>,
+    pub initial: OriginList<Reg>,
+    pub left: OriginList<Reg>,
+    pub right: OriginList<Reg>,
+    pub result: OriginList<Reg>,
+    pub stage: S,
 }
 #[cfg(feature = "compiler")]
 pub type ReductionKernel = Kernel<Stage>;
@@ -4256,12 +4264,12 @@ pub(crate) struct ReductionBody {
 pub(crate) struct ReductionParts {
     pub(crate) stage: ReductionBody,
     pub(crate) parts: [Vec<Inst>; 3], // identity, project, combine
-    pub(crate) source: Vec<Reg>,
-    pub(crate) projected: Vec<Reg>,
-    pub(crate) initial: Vec<Reg>,
-    pub(crate) left: Vec<Reg>,
-    pub(crate) right: Vec<Reg>,
-    pub(crate) result: Vec<Reg>,
+    pub(crate) source: OriginList<Reg>,
+    pub(crate) projected: OriginList<Reg>,
+    pub(crate) initial: OriginList<Reg>,
+    pub(crate) left: OriginList<Reg>,
+    pub(crate) right: OriginList<Reg>,
+    pub(crate) result: OriginList<Reg>,
 }
 
 #[cfg(feature = "compiler")]
@@ -4301,7 +4309,7 @@ impl CustomReduction {
             Some(std::sync::Arc::new(GeneratedOrigin {
                 reason: GenerationReason::LocalReadForward,
                 trigger: Some(GenerationAnchor::ReductionInputForward {
-                    retained: stage.generated_origin.clone(), inputs,
+                    retained: OperationOrigin { source_site: None, generated_origin: stage.generated_origin.clone() }, inputs,
                 }),
             }))
         };

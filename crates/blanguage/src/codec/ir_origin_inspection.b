@@ -1,9 +1,11 @@
 module codec.ir_origin_inspection;
 import codec.ir_origin_store;
+import codec.ir_fold_inspection;
 
 IrValue o_missing() on cpu { return IrValue(address(), 0u64, 0u64, ValueKind::Missing, 0); }
 IrValue o_null() on cpu { return IrValue(address(), 0u64, 0u64, ValueKind::Null, 0); }
 IrValue o_number(u64 n) on cpu { return IrValue(address(), n, 0u64, ValueKind::Number, 0); }
+IrValue o_hex(u64 n) on cpu { return IrValue(address(), n, 0u64, ValueKind::Hex, 0); }
 IrValue o_label(u32 role, u64 n) on cpu { return IrValue(address(), n, 0u64, ValueKind::Label, role); }
 IrValue o_record(address ptr, u32 role) on cpu { return IrValue(ptr, 0u64, 0u64, ValueKind::Record, role); }
 IrValue o_records(OriginRows rows, u64 stride, u32 role) on cpu {
@@ -11,6 +13,9 @@ IrValue o_records(OriginRows rows, u64 stride, u32 role) on cpu {
 }
 IrValue o_labels(OriginRows rows, u64 stride, u32 role) on cpu {
     return IrValue(rows.data, rows.count, stride, ValueKind::LabelList, role);
+}
+IrValue o_registers(OriginRows rows) on cpu {
+    return IrValue(rows.data, rows.count, size_of<usize>(), ValueKind::RegisterList, 0);
 }
 
 IrFields o_empty(u32 shape) on cpu {
@@ -48,6 +53,16 @@ IrFields project_origin_anchor(IrValue value, cfn<IrFields, IrValue> project) on
         u32 role = tag == 4 ? 55 : (tag == 5 ? 56 : (tag == 6 ? 57 : 52));
         return o_row(159 + tag, array<IrValue, 2>(o_record(retained, 52), o_records(a.rows, stride, role)));
     }
+    if (tag >= 8 && tag <= 11) {
+        NativeAnchorRetainedRows a = unsafe_position<NativeAnchorRetainedRows>(data);
+        address retained = address_of(unsafe_position<NativeAnchorRetainedRows>(data).retained);
+        IrFields o = project(o_record(retained, 52));
+        u64 stride = tag == 8 ? size_of<NativeInputReadForward>()
+            : (tag == 9 ? size_of<NativeReductionInputReadForward>()
+            : (tag == 10 ? size_of<NativeEliminatedValue>() : size_of<NativeOperationOrigin>()));
+        u32 role = tag == 8 ? 58 : (tag == 9 ? 59 : (tag == 10 ? 60 : 52));
+        return o_row(159 + tag, array<IrValue, 2>(o.values[1], o_records(a.rows, stride, role)));
+    }
     if (tag == 12) {
         NativeAnchorRows a = unsafe_position<NativeAnchorRows>(data);
         return o_row(171, array<IrValue, 1>(o_records(a.rows, size_of<NativeOperationOrigin>(), 52)));
@@ -64,6 +79,9 @@ IrFields project_origin_anchor(IrValue value, cfn<IrFields, IrValue> project) on
         return o_row(173, array<IrValue, 4>(o_record(retained, 52),
             o_label(19, u64(a.partition)), o_label(20, u64(a.operation)), o_number(a.uniform_operand_count)));
     }
+    if (tag >= 15 && tag <= 20) {
+        return project_fold_anchor(tag, data, project);
+    }
     return project(value);
 }
 
@@ -71,6 +89,15 @@ extern "C" IrFields project_origin_record(IrValue value, cfn<IrFields, IrValue> 
     requires nonzero(project) {
     address data = value.data;
     u32 role = value.role;
+    if (role == 37) {
+        NativeReductionKernelHead k = unsafe_position<NativeReductionKernelHead>(data);
+        address stage = unsafe_address(address_bits(data) + size_of<NativeReductionKernelHead>());
+        return o_row(132, array<IrValue, 11>(
+            o_record(stage, 36), o_number(k.invariant_end), o_number(k.initialize_end), o_number(k.project_end),
+            IrValue(data, 0u64, 0u64, ValueKind::List, 3),
+            o_registers(k.source), o_registers(k.projected), o_registers(k.initial),
+            o_registers(k.left), o_registers(k.right), o_registers(k.result)));
+    }
     if (role == 55) {
         NativeExpressionReuse er = unsafe_position<NativeExpressionReuse>(data);
         IrValue inputs = er.paired_input != u8(0)
@@ -120,6 +147,10 @@ extern "C" IrFields project_origin_record(IrValue value, cfn<IrFields, IrValue> 
         address origin = address_of(unsafe_position<NativeEliminatedIndexed>(data).origin);
         return o_row(157, array<IrValue, 5>(o_number(v.component_count), o_label(0, u64(v.index_type)),
             o_number(u64(v.byte_offset)), o_label(0, u64(v.scalar)), o_record(origin, 52)));
+    }
+    if (role == 61) {
+        NativeBitRange r = unsafe_position<NativeBitRange>(data);
+        return o_row(158, array<IrValue, 2>(o_hex(r.lower), o_hex(r.upper)));
     }
     if (role == 63) {
         return project_origin_anchor(value, project);

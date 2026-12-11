@@ -379,12 +379,14 @@ unsafe extern "C" fn conversion_action(context:*mut c_void,action:ConversionActi
             let source=values.input.ty.components[index].0;
             let (reason,trigger)=match action {
                 ConversionAction::CastOrigin=>(GenerationReason::CastConstantFold,GenerationAnchor::CastConstantFold {
-                    expression:inst.source_site.clone(),source_scalar:source,target_scalar:values.target,
+                    origin:OperationOrigin { source_site:inst.source_site.clone(), generated_origin:None },
+                    source_scalar:source,target_scalar:values.target,
                     input_bits:values.input.constant.as_ref().unwrap()[index],result_bits,
                     component_index:index,component_count:values.input.regs.len(),
                 }),
                 _=>(GenerationReason::BitcastConstantFold,GenerationAnchor::BitcastConstantFold {
-                    expression:inst.source_site.clone(),source_scalar:source,target_scalar:values.target,
+                    origin:OperationOrigin { source_site:inst.source_site.clone(), generated_origin:None },
+                    source_scalar:source,target_scalar:values.target,
                     bits:result_bits,component_index:index,component_count:values.input.regs.len(),
                 }),
             };
@@ -480,10 +482,13 @@ unsafe extern "C" fn math_action(context:*mut c_void,step:MathStep)->usize {
             inst.generated_origin=Some(Arc::new(GeneratedOrigin {
                 reason:GenerationReason::MinmaxKnownValue,
                 trigger:Some(GenerationAnchor::MinmaxKnownValue {
-                    expression:inst.source_site.clone(),operation:values.name.into(),scalar:values.scalar,
-                    left_ranges:a.component_range_intervals(ai),right_ranges:b.component_range_intervals(bi),
+                    origin:OperationOrigin { source_site:inst.source_site.clone(), generated_origin:None },
+                    operation:OriginList::from_str(values.name),
+                    left_ranges:OriginList::from_pairs(&a.component_range_intervals(ai)),
+                    right_ranges:OriginList::from_pairs(&b.component_range_intervals(bi)),
+                    scalar:values.scalar,
                     left_constant_present:a.constant.is_some(),right_constant_present:b.constant.is_some(),
-                    same_value:a.same_component(ai,b,bi),result_bits,basis,
+                    same_value:a.same_component(ai,b,bi),basis,result_bits,
                     left_component_index:ai,left_component_count:a.regs.len(),right_component_index:bi,right_component_count:b.regs.len(),
                     component_index:step.component,component_count:values.width,
                 }),
@@ -586,7 +591,8 @@ unsafe extern "C" fn unary_action(context:*mut c_void,action:ValueUnaryAction,in
             inst.generated_origin=Some(Arc::new(GeneratedOrigin {
                 reason:GenerationReason::UnaryConstantFold,
                 trigger:Some(GenerationAnchor::UnaryConstantFold {
-                    expression:inst.source_site.clone(),operation:values.operation,scalar:values.scalar,
+                    origin:OperationOrigin { source_site:inst.source_site.clone(), generated_origin:None },
+                    operation:values.operation,scalar:values.scalar,
                     input_bits:values.source_bits.as_ref().unwrap()[index],result_bits:value.constant.as_ref().unwrap()[index],
                     component_index:index,component_count:value.regs.len(),
                 }),
@@ -667,7 +673,7 @@ struct BinaryValues<'a,'w> {
     comparison:bool,operation:Option<BinaryOp>,literal:bool,ty:Option<Ty>,
     divisors:Option<Vec<IntegerDivisor>>,generated_origin:Option<Arc<GeneratedOrigin>>,
     proof:Option<bounds::Proof>,known:Option<Vec<(Bits,[bool;2])>>,constant:Option<Vec<Bits>>,
-    registers:Vec<Reg>,first:usize,origin_operation:Option<Arc<str>>,output:Option<Value>,
+    registers:Vec<Reg>,first:usize,output:Option<Value>,
 }
 unsafe extern "C" fn binary_action(context:*mut c_void,step:ValueBinaryStep)->usize {
     let values=unsafe { &mut *context.cast::<BinaryValues<'_,'_>>() };
@@ -693,7 +699,7 @@ unsafe extern "C" fn binary_action(context:*mut c_void,step:ValueBinaryStep)->us
             };
             values.first=values.builder.code.len();
             let mut value=values.builder.constant_value(values.ty.take().unwrap(),bits,values.generated_origin.take());
-            value.literal=values.literal;value.proof=values.proof.take().unwrap();values.output=Some(value);values.origin_operation=Some(values.name.into());
+            value.literal=values.literal;value.proof=values.proof.take().unwrap();values.output=Some(value);
             return values.builder.code.len()-values.first;
         },
         ValueBinaryAction::ConstantOrigin=>{
@@ -703,11 +709,12 @@ unsafe extern "C" fn binary_action(context:*mut c_void,step:ValueBinaryStep)->us
             inst.generated_origin=Some(Arc::new(GeneratedOrigin {
                 reason:GenerationReason::BinaryConstantFold,
                 trigger:Some(GenerationAnchor::BinaryConstantFold {
-                    expression:inst.source_site.clone(),operation:values.origin_operation.as_ref().unwrap().clone(),scalar,
+                    origin:OperationOrigin { source_site:inst.source_site.clone(), generated_origin:inst.generated_origin.clone() },
+                    operation:OriginList::from_str(values.name),scalar,
                     result_scalar:value.ty.components[step.component].0,left_bits:left[step.left],right_bits:right[step.right],
                     result_bits:value.constant.as_ref().unwrap()[step.component],
                     left_component_index:step.left,left_component_count:left.len(),right_component_index:step.right,right_component_count:right.len(),
-                    component_index:step.component,component_count:value.regs.len(),retained:inst.generated_origin.clone(),
+                    component_index:step.component,component_count:value.regs.len(),
                 }),
             }));
         },
@@ -718,12 +725,15 @@ unsafe extern "C" fn binary_action(context:*mut c_void,step:ValueBinaryStep)->us
             inst.generated_origin=Some(Arc::new(GeneratedOrigin {
                 reason:GenerationReason::ComparisonKnownValue,
                 trigger:Some(GenerationAnchor::ComparisonKnownValue {
-                    expression:inst.source_site.clone(),operation:values.origin_operation.as_ref().unwrap().clone(),scalar,
-                    left_ranges:numeric.then(||a.component_range_intervals(step.left)),right_ranges:numeric.then(||b.component_range_intervals(step.right)),
+                    origin:OperationOrigin { source_site:inst.source_site.clone(), generated_origin:inst.generated_origin.clone() },
+                    operation:OriginList::from_str(values.name),
+                    left_ranges:if numeric { OriginList::from_pairs(&a.component_range_intervals(step.left)) } else { OriginList::default() },
+                    right_ranges:if numeric { OriginList::from_pairs(&b.component_range_intervals(step.right)) } else { OriginList::default() },
+                    scalar,left_ranges_present:numeric,right_ranges_present:numeric,
                     left_constant_present:a.constant.is_some(),right_constant_present:b.constant.is_some(),same_value:a.same_component(step.left,b,step.right),
-                    result_bits,false_possible,true_possible,left_component_index:step.left,left_component_count:a.regs.len(),
+                    false_possible,true_possible,result_bits,left_component_index:step.left,left_component_count:a.regs.len(),
                     right_component_index:step.right,right_component_count:b.regs.len(),component_index:step.component,
-                    component_count:values.output.as_ref().unwrap().regs.len(),retained:inst.generated_origin.clone(),
+                    component_count:values.output.as_ref().unwrap().regs.len(),
                 }),
             }));
         },
@@ -767,7 +777,7 @@ impl Builder<'_> {
             divisors:divisors.as_ref().map_or(std::ptr::null(),|d|d.as_ptr()),
             divisor_count:divisors.as_ref().map_or(0,|divisors|divisors.len()),divisors_present:u32::from(divisors.is_some())};
         let mut values=BinaryValues {builder:self,name,left:a,right:b,scalar,comparison,operation,literal,ty:Some(ty),divisors,generated_origin,
-            proof:None,known:None,constant:None,registers:Vec::new(),first:0,origin_operation:None,output:None};
+            proof:None,known:None,constant:None,registers:Vec::new(),first:0,output:None};
         unsafe {expand_binary_value(input,std::ptr::from_mut(&mut values).cast(),binary_action)};
         values.output.unwrap()
     }

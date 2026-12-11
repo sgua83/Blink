@@ -9,7 +9,8 @@ s	s	library_call	codec/library_call.b	native_rows;native_error
 s	s	number_text	codec/number_text.b		
 s	s	ir_origin_store	codec/ir_origin_store.b	native_rows	
 s	s	ir_inspection	codec/ir_inspection.b	shared_ir_dataflow;text_core	
-s	s	ir_origin_inspection	codec/ir_origin_inspection.b	ir_inspection;ir_origin_store	
+s	s	ir_fold_inspection	codec/ir_fold_inspection.b	ir_inspection;ir_origin_store	
+s	s	ir_origin_inspection	codec/ir_origin_inspection.b	ir_inspection;ir_origin_store;ir_fold_inspection	
 s	s	shared_type_layout	codec/type_layout.b	native_rows;native_error;names	
 s	s	shared_ir_dataflow	codec/ir_dataflow.b		
 s	s	condition_tree	codec/condition_tree.b		
@@ -208,7 +209,7 @@ c	s	module_load	bootstrap/module_load.b	native_rows
 c	s	ir_dataflow	bootstrap/ir_dataflow.b	shared_ir_dataflow;native_rows	
 c	s	ir_control	bootstrap/ir_control.b	ir_dataflow;shared_ir_dataflow	
 c	s	ir_rewrite	bootstrap/ir_rewrite.b	ir_dataflow;shared_ir_dataflow	
-c	s	ir_reduction	bootstrap/ir_reduction.b	ir_dataflow;ir_rewrite;shared_ir_dataflow	
+c	s	ir_reduction	bootstrap/ir_reduction.b	ir_dataflow;ir_rewrite;shared_ir_dataflow;ir_origin_store	
 c	s	ir_pipeline	bootstrap/ir_pipeline.b	ir_dataflow;ir_rewrite;ir_tiles;shared_ir_dataflow;stage_fusion_tiles;stage_fusion_state;builtin_type	
 c	s	ir_call_effects	bootstrap/ir_call_effects.b	ir_dataflow;shared_ir_dataflow;shared_type_layout	
 c	s	ir_failure	bootstrap/ir_failure.b	ir_call_effects;shared_ir_dataflow;native_rows	
@@ -228,7 +229,7 @@ c	s	tile_liveness	bootstrap/tile_liveness.b	shared_ir_dataflow;private_slots;pri
 c	s	stage_fusion_tiles	bootstrap/stage_fusion_tiles.b	ir_dataflow;ir_tiles;ordered_tree;native_rows;names;shared_ir_dataflow;builtin_type	
 c	s	stage_fusion_state	bootstrap/stage_fusion_state.b	ir_dataflow;ir_rewrite;shared_ir_dataflow;native_rows	
 c	s	stage_fusion_tables	bootstrap/stage_fusion_tables.b	stage_fusion_state;ir_dataflow;ir_rewrite;shared_ir_dataflow;names;ir_origin_store	
-c	s	stage_fusion_value	bootstrap/stage_fusion_value.b	stage_fusion_state;stage_fusion_tables;ir_reduction;ir_dataflow;ir_rewrite;shared_ir_dataflow	
+c	s	stage_fusion_value	bootstrap/stage_fusion_value.b	stage_fusion_state;stage_fusion_tables;ir_reduction;ir_dataflow;ir_rewrite;shared_ir_dataflow;ir_origin_store	
 c	s	stage_fusion	bootstrap/stage_fusion.b	ir_dataflow;native_rows	
 c	s	source_bind	bootstrap/source_bind.b	static_uses	
 c	s	generic_bindings	bootstrap/generic_bindings.b	native_rows	

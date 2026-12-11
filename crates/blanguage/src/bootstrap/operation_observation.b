@@ -448,13 +448,13 @@ extern "C" AnchorLocation anchor_location(address anchor,OperationHost host) on 
     address current=anchor;
     while (current!=address()) {
         u32 raw_tag=unsafe_position<u32>(current);
-        if (raw_tag==1) {
+        if (raw_tag==1 || (raw_tag>=15 && raw_tag<=20)) {
             address sample=address_of(unsafe_position<NativeAnchorSample>(current).sample);
             let origin=host.ir.project(IrValue(sample,0u64,0u64,ValueKind::Record,52));
             let site=origin.values[0];
             return AnchorLocation(site.kind==ValueKind::Null ? address() : site.data,address(),address(),address(),0u64,0);
         }
-        if (raw_tag==3 || (raw_tag>=4 && raw_tag<=7) || (raw_tag>=12 && raw_tag<=14)) { break; }
+        if (raw_tag>=3 && raw_tag<=14) { break; }
         let fields=host.ir.project(IrValue(current,0u64,0u64,ValueKind::Record,63));
         let tag=anchor_variant(fields.shape);
         let first=anchor_layout(tag).fields[0];

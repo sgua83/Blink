@@ -345,7 +345,7 @@ unsafe extern "C" fn removed_stage(context: *mut c_void, index: usize) {
 }
 unsafe extern "C" fn origin(context: *mut c_void) {
     let state = unsafe { &mut *context.cast::<ProgramState<'_>>() };
-    let retained = state.program.generated_origin.take();
+    let retained = OperationOrigin { source_site: None, generated_origin: state.program.generated_origin.take() };
     state.program.generated_origin = Some(std::sync::Arc::new(GeneratedOrigin {
         reason: GenerationReason::EmptyMapRemoval,
         trigger: Some(GenerationAnchor::EmptyMapRemoval { retained, stages: std::mem::take(&mut state.removed) }),
@@ -424,19 +424,14 @@ unsafe extern "C" fn record(context: *mut c_void, instruction: *const Inst, remo
     context.removed.push(operation);
 }
 unsafe extern "C" fn prune_origin(instruction: *mut Inst, original: u32, retained: u32) {
-    let roles = |mask: u32| {
-        let mut out = OriginList::default();
-        for (index, role) in [IntegerDivisionOp::Quotient, IntegerDivisionOp::Remainder].into_iter().enumerate() {
-            if mask & (1u32 << index) != 0 { out.push(role); }
-        }
-        out
-    };
     let instruction = unsafe { &mut *instruction };
     let origin = OperationOrigin::from_instruction(instruction);
     instruction.generated_origin = Some(std::sync::Arc::new(GeneratedOrigin {
         reason: GenerationReason::IntegerDivisionResultPrune,
         trigger: Some(GenerationAnchor::IntegerDivisionResultPrune {
-            retained: origin, input_results: roles(original), output_results: roles(retained),
+            retained: origin,
+            input_results: OriginList::division_roles(original),
+            output_results: OriginList::division_roles(retained),
         }),
     }));
 }
@@ -649,7 +644,7 @@ mod value_flow {
     unsafe extern "C" {
         #[link_name = "bootstrap.stage_fusion_value::impl_prepare_reduction"]
         fn prepare_reduction(input: ReductionInput, kernel: PrepareHost, consumer: ReductionConsumer,
-            flow_rows: unsafe extern "C" fn(*mut c_void) -> ReductionRows,
+            registers: unsafe extern "C" fn(*mut c_void) -> Span,
             move_part: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
             host: Host, writer: OriginWriter, inputs: *mut c_void) -> ReductionEnds;
         #[link_name = "bootstrap.stage_fusion_value::impl_value_block"]
@@ -675,7 +670,7 @@ mod value_flow {
         let mut inputs = OriginList::default();
         run_code(&mut value.code, &value.registers, &value.inputs, &mut value.outputs, &mut inputs);
         if !inputs.is_empty() {
-            let retained = value.generated_origin.take();
+            let retained = OperationOrigin { source_site: None, generated_origin: value.generated_origin.take() };
             value.generated_origin = Some(std::sync::Arc::new(GeneratedOrigin {
                 reason: GenerationReason::LocalReadForward,
                 trigger: Some(GenerationAnchor::LocalInputForward { retained, inputs }),
@@ -738,27 +733,13 @@ mod value_flow {
         parts: [*mut c_void; 3],
         roots: [*mut c_void; 6],
         clone: unsafe extern "C" fn(*mut c_void, *mut c_void, PrepareNode, usize) -> CloneResult,
-        push_root: unsafe extern "C" fn(*mut c_void, Reg),
         open_part: unsafe extern "C" fn(*mut c_void) -> BlockSpan,
         hoist: unsafe extern "C" fn(*mut c_void, usize, *mut Inst, u32, usize),
         close_part: unsafe extern "C" fn(*mut Vec<Inst>, usize),
     }
-    #[repr(C)]
-    struct ReductionRows {
-        registers: Span,
-        roots: [rewrite::Span; 6],
-    }
 
-    unsafe extern "C" fn reduction_rows(context: *mut c_void) -> ReductionRows {
-        let kernel = unsafe { &mut *context.cast::<ReductionParts>() };
-        ReductionRows {
-            registers: Span::slice(&kernel.stage.registers),
-            roots: [
-                rewrite::Span::slice(&mut kernel.source), rewrite::Span::slice(&mut kernel.projected),
-                rewrite::Span::slice(&mut kernel.initial), rewrite::Span::slice(&mut kernel.left),
-                rewrite::Span::slice(&mut kernel.right), rewrite::Span::slice(&mut kernel.result),
-            ],
-        }
+    unsafe extern "C" fn reduction_registers(context: *mut c_void) -> Span {
+        Span::slice(&unsafe { &*context.cast::<ReductionParts>() }.stage.registers)
     }
 
     pub(crate) fn prepare(
@@ -790,12 +771,12 @@ mod value_flow {
             parts: unsafe { [(&raw mut (*context).parts[0]).cast(), (&raw mut (*context).parts[1]).cast(), (&raw mut (*context).parts[2]).cast()] },
             roots: unsafe { [(&raw mut (*context).source).cast(), (&raw mut (*context).projected).cast(), (&raw mut (*context).initial).cast(),
                 (&raw mut (*context).left).cast(), (&raw mut (*context).right).cast(), (&raw mut (*context).result).cast()] },
-            clone: clone_partition, push_root, open_part, hoist, close_part: set_code_len,
+            clone: clone_partition, open_part, hoist, close_part: set_code_len,
         };
         let mut origins = Origins::default();
         let writer = OriginWriter { sink: ptr::from_mut(&mut origins).cast(), attach: attach_origin };
         let inputs = inputs.map_or(ptr::null_mut(), |output| ptr::from_mut(output).cast());
-        let ends = unsafe { prepare_reduction(input, native, consumer, reduction_rows, move_code, HOST, writer, inputs) };
+        let ends = unsafe { prepare_reduction(input, native, consumer, reduction_registers, move_code, HOST, writer, inputs) };
         (kernel, ends)
     }
 
@@ -813,9 +794,6 @@ mod value_flow {
             locals: stage.locals.last_key_value().map_or(0, |(end, _)| *end),
         }
     }
-    unsafe extern "C" fn push_root(output: *mut c_void, reg: Reg) {
-        unsafe { &mut *output.cast::<Vec<Reg>>() }.push(reg);
-    }
     unsafe extern "C" fn open_part(code: *mut c_void) -> BlockSpan {
         let code = unsafe { &mut *code.cast::<Vec<Inst>>() };
         let span = unsafe { instruction_span(code) };
@@ -828,16 +806,15 @@ mod value_flow {
         operation: u32, uniform_operand_count: usize,
     ) {
         let context = context.cast::<ReductionParts>();
-        use ReductionUniformOperation as Op;
-        const OPERATIONS: [Op; 9] = [Op::Constant, Op::Uniform, Op::BufferStride, Op::Unary,
-            Op::Binary, Op::Cast, Op::Math, Op::Select, Op::ConstantIntegerDivide];
-        const PARTITIONS: [ReductionPartition; 3] = [ReductionPartition::Identity, ReductionPartition::Project, ReductionPartition::Combine];
         let mut inst = unsafe { instruction.read() };
         let retained = OperationOrigin::from_instruction(&inst);
         inst.generated_origin = Some(std::sync::Arc::new(GeneratedOrigin {
             reason: GenerationReason::ReductionUniformExtract,
             trigger: Some(GenerationAnchor::ReductionUniformExtract {
-                retained, partition: PARTITIONS[part - 1], operation: OPERATIONS[operation as usize], uniform_operand_count,
+                retained,
+                partition: unsafe { std::mem::transmute::<u32, ReductionPartition>((part - 1) as u32) },
+                operation: unsafe { std::mem::transmute::<u32, ReductionUniformOperation>(operation) },
+                uniform_operand_count,
             }),
         }));
         // The final entry owns the hoisted instruction. The source part is disjoint.

@@ -14,11 +14,11 @@ extern "C" void impl_value_block(VfBlockInput input, VfHost host, VfOriginWriter
     requires nonzero(writer.attach);
 
 extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input, ReductionHost kernel, ReductionConsumer consumer,
-    cfn<VfReductionRows,address> ensures memory(read) flow_rows, cfn<void,address,address> move_part,
+    cfn<Span,address> ensures memory(read) registers, cfn<void,address,address> move_part,
     VfHost host, VfOriginWriter writer, address inputs) on cpu
     requires nonzero(move_part) requires nonzero(kernel.clone)
-    requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
-    requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
+    requires nonzero(kernel.open_part)
+    requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(registers)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)

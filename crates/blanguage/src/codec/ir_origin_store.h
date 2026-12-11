@@ -16,6 +16,104 @@ struct NativeAnchorRetainedRows { u32 tag; NativeOperationOrigin retained; Origi
 struct NativeAnchorRows { u32 tag; OriginRows rows; };
 struct NativeAnchorDivPrune { u32 tag; NativeOperationOrigin retained; OriginRows input_results; OriginRows output_results; };
 struct NativeAnchorUniformExtract { u32 tag; NativeOperationOrigin retained; u32 partition; u32 operation; usize uniform_operand_count; };
+struct NativeBitRange { u64 lower; u64 upper; };
+struct NativeReductionKernelHead {
+    usize invariant_end;
+    usize initialize_end;
+    usize project_end;
+    OriginRows source;
+    OriginRows projected;
+    OriginRows initial;
+    OriginRows left;
+    OriginRows right;
+    OriginRows result;
+};
+struct NativeAnchorUnaryFold {
+    u32 tag;
+    NativeOperationOrigin origin;
+    u8 operation;
+    u8 scalar;
+    u64 input_bits;
+    u64 result_bits;
+    usize component_index;
+    usize component_count;
+};
+struct NativeAnchorBinaryFold {
+    u32 tag;
+    NativeOperationOrigin origin;
+    OriginRows operation;
+    u8 scalar;
+    u8 result_scalar;
+    u64 left_bits;
+    u64 right_bits;
+    u64 result_bits;
+    usize left_component_index;
+    usize left_component_count;
+    usize right_component_index;
+    usize right_component_count;
+    usize component_index;
+    usize component_count;
+};
+struct NativeAnchorCastFold {
+    u32 tag;
+    NativeOperationOrigin origin;
+    u8 source_scalar;
+    u8 target_scalar;
+    u64 input_bits;
+    u64 result_bits;
+    usize component_index;
+    usize component_count;
+};
+struct NativeAnchorBitcastFold {
+    u32 tag;
+    NativeOperationOrigin origin;
+    u8 source_scalar;
+    u8 target_scalar;
+    u64 bits;
+    usize component_index;
+    usize component_count;
+};
+struct NativeAnchorMinmax {
+    u32 tag;
+    NativeOperationOrigin origin;
+    OriginRows operation;
+    OriginRows left_ranges;
+    OriginRows right_ranges;
+    u8 scalar;
+    u8 left_constant_present;
+    u8 right_constant_present;
+    u8 same_value;
+    u32 basis;
+    u64 result_bits;
+    usize left_component_index;
+    usize left_component_count;
+    usize right_component_index;
+    usize right_component_count;
+    usize component_index;
+    usize component_count;
+};
+struct NativeAnchorComparison {
+    u32 tag;
+    NativeOperationOrigin origin;
+    OriginRows operation;
+    OriginRows left_ranges;
+    OriginRows right_ranges;
+    u8 scalar;
+    u8 left_ranges_present;
+    u8 right_ranges_present;
+    u8 left_constant_present;
+    u8 right_constant_present;
+    u8 same_value;
+    u8 false_possible;
+    u8 true_possible;
+    u64 result_bits;
+    usize left_component_index;
+    usize left_component_count;
+    usize right_component_index;
+    usize right_component_count;
+    usize component_index;
+    usize component_count;
+};
 struct NativeOriginRow {
     u64 result;
     u32 kind;
@@ -50,3 +148,7 @@ extern "C" void origin_collect_reuse(address sink, address row, usize result_ind
 extern "C" void origin_append_input_read(address reads, address row) on cpu;
 extern "C" void origin_finish_value_input(address reads, address inputs, usize input_index) on cpu;
 extern "C" void origin_finish_reduction_input(address reads, address inputs, u32 position, usize component_index) on cpu;
+extern "C" OriginRows origin_rows_from_bytes(address data, usize count, usize stride) on cpu
+    requires nonzero(stride);
+extern "C" OriginRows origin_rows_from_pairs(address data, usize count, usize stride, usize lower_offset, usize upper_offset) on cpu;
+extern "C" OriginRows origin_division_roles(u32 mask) on cpu;

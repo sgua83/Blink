@@ -116,3 +116,35 @@ extern "C" void origin_finish_reduction_input(address reads, address inputs, u32
     unsafe_position<OriginRows>(reads) = OriginRows(address(), 0u64, 0u64);
     origin_rows_push(inputs, address_of(item), size_of<NativeReductionInputReadForward>());
 }
+
+extern "C" OriginRows origin_rows_from_bytes(address data, usize count, usize stride) on cpu
+    requires nonzero(stride) {
+    if (count == 0u64) { return OriginRows(address(), 0u64, 0u64); }
+    usize bytes = count * stride;
+    address copy = alloc_bytes(bytes);
+    copy_bytes(copy, data, bytes);
+    return OriginRows(copy, count, count);
+}
+
+extern "C" OriginRows origin_rows_from_pairs(address data, usize count, usize stride, usize lower_offset, usize upper_offset) on cpu {
+    if (count == 0u64) { return OriginRows(address(), 0u64, 0u64); }
+    address copy = alloc_bytes(count * size_of<NativeBitRange>());
+    usize index = 0u64;
+    while (index < count) {
+        address src = origin_slot(data, index * stride);
+        u64 lower = unsafe_position<u64>(origin_slot(src, lower_offset));
+        u64 upper = unsafe_position<u64>(origin_slot(src, upper_offset));
+        unsafe_position<NativeBitRange>(origin_slot(copy, index * size_of<NativeBitRange>())) = NativeBitRange(lower, upper);
+        index += 1u64;
+    }
+    return OriginRows(copy, count, count);
+}
+
+extern "C" OriginRows origin_division_roles(u32 mask) on cpu {
+    OriginRows out = OriginRows(address(), 0u64, 0u64);
+    u32 q = 0;
+    u32 r = 1;
+    if ((mask & 1) != 0) { origin_rows_push(address_of(out), address_of(q), size_of<u32>()); }
+    if ((mask & 2) != 0) { origin_rows_push(address_of(out), address_of(r), size_of<u32>()); }
+    return out;
+}

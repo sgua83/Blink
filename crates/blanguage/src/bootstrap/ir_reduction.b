@@ -1,5 +1,6 @@
 module bootstrap.ir_reduction;
 import codec.ir_dataflow;
+import codec.ir_origin_store;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_rewrite;
 
@@ -44,10 +45,13 @@ void reduction_extract_part(usize partition,address part,address uniform,Reducti
  }
  host.close_part(part,kept);
 }
-void reduction_copy_roots(Span values,usize offset,address root,ReductionHost host) on cpu
- requires nonzero(host.push_root) {
+void reduction_push_root(address root,usize reg) on cpu {
+ usize value=reg;
+ origin_rows_push(root,address_of(value),size_of<usize>());
+}
+void reduction_copy_roots(Span values,usize offset,address root) on cpu {
  usize index=0u64;
- while(index<values.count){host.push_root(root,word_at(values,index)+offset);index+=1u64;}
+ while(index<values.count){reduction_push_root(root,word_at(values,index)+offset);index+=1u64;}
 }
 extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitions) on cpu
  requires nonzero(ir.inspect) {
@@ -62,7 +66,7 @@ extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitio
  }
 }
 
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir,RewriteHost rewrite) on cpu requires nonzero(ir.inspect) requires nonzero(host.clone) requires nonzero(rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part) {
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir,RewriteHost rewrite) on cpu requires nonzero(ir.inspect) requires nonzero(host.clone) requires nonzero(rewrite.inspect) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part) {
  View source=ir.inspect(input.source);
  usize base_registers=0u64;
  usize base_locals=0u64;
@@ -71,7 +75,7 @@ extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir
   base_registers=cloned.registers;
   base_locals=cloned.locals;
   View identity=ir.inspect(source.left);
-  reduction_copy_roots(ir.inspect(identity.right).first,0u64,host.roots[2],host);
+  reduction_copy_roots(ir.inspect(identity.right).first,0u64,host.roots[2]);
  }
  bool project=input.project!=0&&source.first.count!=0u64;
  if(project){
@@ -79,8 +83,8 @@ extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir
   ReductionClone cloned=host.clone(host.context,host.parts[1],value,base_locals);
   rewrite_offsets(cloned.code,rewrite,RewriteOffsets(base_registers,base_locals));
   View code=ir.inspect(value);
-  reduction_copy_roots(ir.inspect(code.left).first,base_registers,host.roots[0],host);
-  reduction_copy_roots(ir.inspect(code.right).first,base_registers,host.roots[1],host);
+  reduction_copy_roots(ir.inspect(code.left).first,base_registers,host.roots[0]);
+  reduction_copy_roots(ir.inspect(code.right).first,base_registers,host.roots[1]);
   base_registers=cloned.registers;
   base_locals=cloned.locals;
  }
@@ -90,14 +94,14 @@ extern "C" void reduction_kernel(ReductionInput input,ReductionHost host,Host ir
  usize index=0u64;
  while(index<inputs.count){
   usize reg=word_at(inputs,index)+base_registers;
-  if(index<source.a){host.push_root(host.roots[3],reg);}
+  if(index<source.a){reduction_push_root(host.roots[3],reg);}
   else{
-   host.push_root(host.roots[4],reg);
-   if(!project){host.push_root(host.roots[0],reg);host.push_root(host.roots[1],reg);}
+   reduction_push_root(host.roots[4],reg);
+   if(!project){reduction_push_root(host.roots[0],reg);reduction_push_root(host.roots[1],reg);}
   }
   index+=1u64;
  }
- reduction_copy_roots(ir.inspect(combine.right).first,base_registers,host.roots[5],host);
+ reduction_copy_roots(ir.inspect(combine.right).first,base_registers,host.roots[5]);
  ReadStorage uniform=ReadStorage(address(),0u64);
  reserve_reads(uniform,combined.registers,size_of<u8>(),READ_HEAP_ZERO);
  u32 partition=0;

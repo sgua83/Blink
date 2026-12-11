@@ -5,6 +5,7 @@ import bootstrap.ir_reduction;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_rewrite;
 import codec.ir_dataflow;
+import codec.ir_origin_store;
 
 enum ValuePending:u32 { None=0; Scope=1; BranchThen=2; BranchElse=3; LoopTest=4; LoopBody=5; };
 struct ValueJoin { VfFlow flow; VfValues else_values; VfExpressionMark mark; };
@@ -426,12 +427,17 @@ void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,address
     vf_release_registers(merged);
 }
 
+RewriteSpan vf_origin_span(address rows_ptr) on cpu {
+    OriginRows rows=unsafe_position<OriginRows>(rows_ptr);
+    return RewriteSpan(rows.data,rows.count,size_of<u64>());
+}
+
 extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHost kernel,ReductionConsumer consumer,
-    cfn<VfReductionRows,address> ensures memory(read) flow_rows,cfn<void,address,address> move_part,
+    cfn<Span,address> ensures memory(read) registers,cfn<void,address,address> move_part,
     VfHost host,VfOriginWriter writer,address inputs) on cpu
     requires nonzero(move_part) requires nonzero(kernel.clone)
-    requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
-    requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
+    requires nonzero(kernel.open_part)
+    requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(registers)
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
@@ -439,9 +445,12 @@ extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHo
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.attach) {
     reduction_kernel(input,kernel,host.values,host.rewrite);
-    VfReductionRows rows=flow_rows(kernel.context);
+    Span reg_span=registers(kernel.context);
+    array<RewriteSpan,6> roots=array<RewriteSpan,6>(
+        vf_origin_span(kernel.roots[0]), vf_origin_span(kernel.roots[1]), vf_origin_span(kernel.roots[2]),
+        vf_origin_span(kernel.roots[3]), vf_origin_span(kernel.roots[4]), vf_origin_span(kernel.roots[5]));
     array<address,4> parts=array<address,4>(kernel.entry,kernel.parts[0],kernel.parts[1],kernel.parts[2]);
-    value_reduction(VfReduction(address_of(parts),rows.registers,address_of(rows.roots)),host,writer,inputs);
+    value_reduction(VfReduction(address_of(parts),reg_span,address_of(roots)),host,writer,inputs);
     let invariant=host.instruction_span(kernel.entry).count;
     if(consumer==ReductionConsumer::Shader){
         return ReductionEnds(invariant,invariant,invariant);
@@ -450,11 +459,11 @@ extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHo
     let initialized=host.instruction_span(kernel.entry).count;
     if(consumer==ReductionConsumer::CpuRange){
         let combine=host.instruction_span(kernel.parts[2]);
-        let right=rows.roots[4];
-        let projected=rows.roots[1];
-        bind_reduction_arguments(RewriteSpan(combine.data,combine.count,combine.stride),rows.roots[5],
+        let right=roots[4];
+        let projected=roots[1];
+        bind_reduction_arguments(RewriteSpan(combine.data,combine.count,combine.stride),roots[5],
             Span(right.data,right.count,right.stride),Span(projected.data,projected.count,projected.stride),
-            rows.registers.count,host.rewrite);
+            reg_span.count,host.rewrite);
         return ReductionEnds(invariant,initialized,initialized);
     }
     move_part(kernel.entry,kernel.parts[1]);
