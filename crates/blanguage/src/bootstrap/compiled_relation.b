@@ -1269,3 +1269,53 @@ extern "C" void normalize_relation_values(address context, usize nodes, usize fr
         index += 1u64;
     }
 }
+
+bool valid_relation_indices(address graph, WalkLimits limits, u32 invalid_variable, RelationSource source) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
+    requires nonzero(source.write) requires nonzero(source.field)
+{
+    if (limits.nodes == 0u64 || invalid_variable != 0) { return false; }
+    usize node = 0u64;
+    while (node < limits.nodes) {
+        WalkSlice edges = source.edges(graph,node);
+        usize edge_index = 0u64;
+        while (edge_index < edges.count) {
+            WalkEdge edge = source.edge(edges.data,edge_index);
+            if (edge.source >= limits.nodes) { return false; }
+            if (edge.frame != WALK_END && edge.frame >= limits.frames) { return false; }
+            edge_index += 1u64;
+        }
+        node += 1u64;
+    }
+    usize frame_index = 0u64;
+    while (frame_index < limits.frames) {
+        WalkFrame frame = source.frame(graph,frame_index);
+        if (frame.parent != WALK_END && frame.parent >= frame_index) { return false; }
+        usize write_index = 0u64;
+        while (write_index < frame.writes.count) {
+            WalkWrite write = source.write(frame.writes.data,write_index);
+            if (write.target >= limits.nodes) { return false; }
+            usize field_index = 0u64;
+            while (field_index < write.fields.count) {
+                if (source.field(write.fields.data,field_index) >= limits.nodes) { return false; }
+                field_index += 1u64;
+            }
+            write_index += 1u64;
+        }
+        frame_index += 1u64;
+    }
+    return true;
+}
+
+extern "C" u32 validate_relation_graph(address graph, WalkLimits limits, usize stride, u32 invalid_variable,
+    RelationSource source, cfn<u32,address,usize> variable, cfn<void,address> release) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
+    requires nonzero(source.write) requires nonzero(source.field)
+    requires nonzero(variable) requires nonzero(release)
+{
+    if (!valid_relation_indices(graph,limits,invalid_variable,source)) { return 1; }
+    EvaluationPlan plan = prepare_relation_plan(graph,limits,WALK_END,stride,source,variable);
+    u32 status = count_acyclic(plan.graph,plan.work) == plan.ordinary ? 0 : 2;
+    release_relation_plan(plan,release);
+    return status;
+}

@@ -13,6 +13,8 @@ extern "C" PrefixFieldSpot element_proof_slot(PrefixFieldTree tree,u64 binding,u
 extern "C" void drop_element_proofs(PrefixFieldTree fields,cfn<void,address> drop) on cpu requires nonzero(drop);
 extern "C" void visit_element_proofs(PrefixFieldTree fields,address context,cfn<void,address,u64,address> visit) on cpu
     requires nonzero(visit);
+void visit_prefix_values(PrefixFieldTree fields,address context,cfn<void,address,address> visit) on cpu
+    requires nonzero(visit);
 
 extern "C" void write_element_proofs(PrefixFieldTree fields, address output,
     cfn<void,address,address> write_proof, cfn<void,address,address,u64> append) on cpu

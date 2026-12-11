@@ -29,7 +29,6 @@ void impl_join_borrow_components(address left, usize width, address right, usize
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
     requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(equal)
 {
@@ -54,7 +53,7 @@ void impl_join_borrow_components(address left, usize width, address right, usize
         address right_ptr = component < right_count ? borrow_slot(right, component) : address_of(empty);
         if (equal(left_ptr, right_ptr) == 0) {
             let left_shape = borrow_trees_shape(left_ptr, layout);
-            impl_restrict_borrow_output(left_shape, address_of(yes_clause), host.clauses.both);
+            impl_restrict_borrow_output(left_shape, address_of(yes_clause));
             if (component < right_count) {
                 address remaining = address();
                 impl_merge_borrow_output(remaining, ReadWritePaths(no_clause, address()),
@@ -73,7 +72,6 @@ void impl_project_loop_borrow(BorrowOutputShape output, usize scope, BorrowOutpu
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
     requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(source)
 {
@@ -138,8 +136,7 @@ address project_borrow_clauses(BorrowOutputShape input, usize total, address con
 void restore_borrow_group_clauses(BorrowEdgeGroup output, BorrowEdgeGroup input, address projected,
     inout usize cursor, BorrowEdgeMerge host) on cpu
     requires nonzero(output.stride) requires nonzero(input.stride)
-    requires nonzero(host.compare) requires nonzero(host.key)
-    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized)
 {
     FactCursor rows = ordered_tree_cursor(input.tree, input.stride);
@@ -165,8 +162,7 @@ void impl_bind_borrow_output(BorrowOutputShape output, BorrowOutputShape input, 
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
     requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
-    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
-    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key) requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized)
     requires nonzero(project) requires nonzero(rename_source)
 {
@@ -209,14 +205,12 @@ void impl_map_call_borrows(BorrowOutputShape output, BorrowOutputShape input,
     requires nonzero(input.calls.stride) requires nonzero(input.reads.stride)
     requires nonzero(copy.inputs.compare) requires nonzero(copy.inputs.key)
     requires nonzero(copy.calls.compare) requires nonzero(copy.calls.key)
-    requires nonzero(copy.reads.compare) requires nonzero(copy.reads.key)
-    requires nonzero(copy.clauses.either) requires nonzero(copy.clauses.canonical)
+    requires nonzero(copy.reads.compare) requires nonzero(copy.reads.key) requires nonzero(copy.clauses.canonical)
     requires nonzero(copy.clauses.normalized)
     requires nonzero(move_host.sources.compare) requires nonzero(move_host.sources.key)
     requires nonzero(move_host.inputs.compare) requires nonzero(move_host.inputs.key)
     requires nonzero(move_host.calls.compare) requires nonzero(move_host.calls.key)
     requires nonzero(move_host.reads.compare) requires nonzero(move_host.reads.key)
-    requires nonzero(move_host.clauses.both) requires nonzero(move_host.clauses.either)
     requires nonzero(move_host.clauses.canonical) requires nonzero(move_host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)

@@ -76,6 +76,11 @@ extern "C" void release_relation_plan(EvaluationPlan plan,cfn<void,address> rele
     requires nonzero(release);
 
 extern "C" usize count_acyclic(Input input, Workspace work) on cpu;
+extern "C" u32 validate_relation_graph(address graph, WalkLimits limits, usize stride, u32 invalid_variable,
+    RelationSource source, cfn<u32,address,usize> variable, cfn<void,address> release) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
+    requires nonzero(source.write) requires nonzero(source.field)
+    requires nonzero(variable) requires nonzero(release);
 
 extern "C" usize prune_identity_feedback(address graph, address edges, usize count, usize edge_stride,
     usize from_offset, usize op_offset, usize variable, cfn<usize,address,usize> next) on cpu

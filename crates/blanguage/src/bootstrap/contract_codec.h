@@ -42,17 +42,15 @@ extern "C" void describe_contract_length(address owner,address root,address leng
 extern "C" address described_contract_integer(address owner,address identity,address unsigned32) on cpu;
 extern "C" u32 described_contract_boolean(address owner,address identity) on cpu;
 extern "C" address described_contract_length(address owner,address identity) on cpu;
-struct PublicInitializationSpan { address data; usize count; usize stride; };
-struct PublicInitializationFields { address origin; address borrow; address condition; };
+struct PublicInitializationSpan { address data; usize count; usize stride; usize payload; usize when; };
 struct PublicInitializationHost {
-    cfn<PublicInitializationFields,address> project;
     cfn<void,address,address> origin;
     cfn<void,address,address> borrow;
     cfn<void,address,address> condition;
 };
 extern "C" void normalize_public_initialization(PublicInitializationSpan values,address normal,
     PublicInitializationHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.origin)
+    requires nonzero(host.origin)
     requires nonzero(host.borrow) requires nonzero(host.condition);
 extern "C" void write_origin_list(address list,address output,cfn<void,address,address,u64> append) on cpu
     requires nonzero(append);

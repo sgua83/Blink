@@ -52,6 +52,16 @@ extern "C" void visit_element_proofs(PrefixFieldTree fields,address context,cfn<
     }
 }
 
+void visit_prefix_values(PrefixFieldTree fields,address context,cfn<void,address,address> visit) on cpu
+    requires nonzero(visit) {
+    FactCursor cursor = ordered_tree_cursor(fields.owner,fields.stride);
+    address row = ordered_tree_step(fields.owner,fields.stride,address_of(cursor),0);
+    while (row != address()) {
+        visit(context,prefix_field_value(fields,row));
+        row = ordered_tree_step(fields.owner,fields.stride,address_of(cursor),0);
+    }
+}
+
 extern "C" void write_element_proofs(PrefixFieldTree fields, address output,
     cfn<void,address,address> write_proof, cfn<void,address,address,u64> append) on cpu
     requires nonzero(write_proof) requires nonzero(append) {

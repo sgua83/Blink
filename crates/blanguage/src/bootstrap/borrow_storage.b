@@ -63,7 +63,7 @@ bool clause_is_impossible(address clause) on cpu {
 u32 write_borrow_edge(BorrowEdgeGroup group,OrderedPlace place,address key,address incoming,BorrowEdgeMode mode,
     BorrowEdgeMerge host) on cpu requires nonzero(group.stride)
     requires nonzero(host.key)
-    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized) {
     if (mode == BorrowEdgeMode::Union && place.entry != address()) {
         address current = borrow_edge_condition(group,place.entry);
@@ -81,7 +81,7 @@ u32 write_borrow_edge(BorrowEdgeGroup group,OrderedPlace place,address key,addre
     address value = incoming;
     if (place.entry != address()) {
         address current = borrow_edge_condition(group,place.entry);
-        address combined = host.clauses.either(unsafe_position<address>(current),value);
+        address combined = combine_clause_either(unsafe_position<address>(current),value);
         clause_release(value);
         value = combined;
     }
@@ -110,7 +110,7 @@ u32 write_borrow_edge(BorrowEdgeGroup group,OrderedPlace place,address key,addre
 extern "C" u32 merge_borrow_edge(BorrowEdgeGroup group,address key,address when,BorrowEdgeMode mode,BorrowEdgeMerge host) on cpu
     requires nonzero(group.stride)
     requires nonzero(host.compare) requires nonzero(host.key)
-    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized) {
     address incoming = unsafe_position<address>(when);
     clause_retain(incoming);
@@ -118,44 +118,76 @@ extern "C" u32 merge_borrow_edge(BorrowEdgeGroup group,address key,address when,
     return write_borrow_edge(group,place,key,incoming,mode,host);
 }
 
+struct BorrowContractFrame {
+    address tree;
+    u32 started;
+    OrderedTree previous;
+    FactCursor cursor;
+    address pending_edge;
+};
+
+void push_borrow_contract_frame(inout Rows stack, address tree) on cpu {
+    if (!reserve_one(stack, size_of<BorrowContractFrame>())) { abort_memory(); }
+    let slot = unsafe_address(address_bits(stack.data) + stack.count * size_of<BorrowContractFrame>());
+    unsafe_position<BorrowContractFrame>(slot) = BorrowContractFrame(
+        tree, 0, OrderedTree(address(), 0u64, 0u64, 0u64), FactCursor(0u64, 0u64), address());
+    stack.count += 1u64;
+}
+
+void push_borrow_contract_span(inout Rows stack, BorrowContractSpan children) on cpu {
+    usize idx = children.count;
+    while (idx > 0u64) {
+        idx -= 1u64;
+        push_borrow_contract_frame(stack, unsafe_address(address_bits(children.data) + idx * children.stride));
+    }
+}
+
 extern "C" void normalize_borrow_contract(address owner,usize stride,usize condition,
     BorrowContractHost host,BorrowEdgeMerge merge) on cpu
     requires nonzero(stride)
-    requires nonzero(host.sources) requires nonzero(host.project)
+    requires nonzero(host.project)
     requires nonzero(host.origin) requires nonzero(host.relation) requires nonzero(host.release_key)
     requires nonzero(merge.compare) requires nonzero(merge.key)
-    requires nonzero(merge.clauses.either) requires nonzero(merge.clauses.canonical)
+    requires nonzero(merge.clauses.canonical)
     requires nonzero(merge.clauses.normalized) {
-    address tree=host.sources(owner);
-    OrderedTree previous=unsafe_position<OrderedTree>(tree);
-    unsafe_position<OrderedTree>(tree)=OrderedTree(address(),0u64,0u64,0u64);
-    BorrowEdgeGroup group=BorrowEdgeGroup(tree,stride,condition);
-    address original=address_of(previous);
-    FactCursor cursor=ordered_tree_cursor(original,stride);
-    while(true){
-        address edge=ordered_tree_step(original,stride,address_of(cursor),0);
-        if(edge==address()){break;}
-        BorrowContractSource source=host.project(edge);
-        if(source.origin!=address()){host.origin(merge.normal,source.origin);}
-        if(source.relation!=address()){host.relation(merge.normal,source.relation);}
-        if(source.first!=address()){normalize_borrow_contract(source.first,stride,condition,host,merge);}
-        if(source.second!=address()){normalize_borrow_contract(source.second,stride,condition,host,merge);}
-        for(sequence in 0..3){
-            BorrowContractSpan children=source.children[sequence];
-            usize index=0u64;
-            while(index<children.count){
-                address child=unsafe_address(address_bits(children.data)+index*children.stride);
-                normalize_borrow_contract(child,stride,condition,host,merge);
-                index+=1u64;
+    Rows stack = empty_rows();
+    push_borrow_contract_frame(stack, owner);
+    while (stack.count != 0u64) {
+        let top_slot = unsafe_address(address_bits(stack.data) + (stack.count - 1u64) * size_of<BorrowContractFrame>());
+        BorrowContractFrame frame = unsafe_position<BorrowContractFrame>(top_slot);
+        if (frame.started == 0) {
+            frame.started = 1;
+            frame.previous = unsafe_position<OrderedTree>(frame.tree);
+            unsafe_position<OrderedTree>(frame.tree) = OrderedTree(address(), 0u64, 0u64, 0u64);
+            frame.cursor = ordered_tree_cursor(address_of(frame.previous), stride);
+        }
+        if (frame.pending_edge != address()) {
+            let group = BorrowEdgeGroup(frame.tree, stride, condition);
+            OrderedPlace place = ordered_tree_seek(frame.tree, stride, frame.pending_edge, merge.compare);
+            address when = unsafe_position<address>(borrow_edge_condition(group, frame.pending_edge));
+            if (write_borrow_edge(group, place, frame.pending_edge, when, BorrowEdgeMode::Normalized, merge) == 0) {
+                host.release_key(frame.pending_edge);
             }
+            frame.pending_edge = address();
         }
-        OrderedPlace place=ordered_tree_seek(tree,stride,edge,merge.compare);
-        address when=unsafe_position<address>(borrow_edge_condition(group,edge));
-        if(write_borrow_edge(group,place,edge,when,BorrowEdgeMode::Normalized,merge)==0){
-            host.release_key(edge);
+        address edge = ordered_tree_step(address_of(frame.previous), stride, address_of(frame.cursor), 0);
+        if (edge == address()) {
+            fact_tree_clear(address_of(frame.previous));
+            stack.count -= 1u64;
+            continue;
         }
+        frame.pending_edge = edge;
+        unsafe_position<BorrowContractFrame>(top_slot) = frame;
+        BorrowContractSource source = host.project(edge);
+        if (source.origin != address()) { host.origin(merge.normal, source.origin); }
+        if (source.relation != address()) { host.relation(merge.normal, source.relation); }
+        push_borrow_contract_span(stack, source.children[2]);
+        push_borrow_contract_span(stack, source.children[1]);
+        push_borrow_contract_span(stack, source.children[0]);
+        if (source.second != address()) { push_borrow_contract_frame(stack, source.second); }
+        if (source.first != address()) { push_borrow_contract_frame(stack, source.first); }
     }
-    fact_tree_clear(original);
+    free_bytes(stack.data);
 }
 
 struct BorrowEdgeUnionClone {
@@ -163,15 +195,14 @@ struct BorrowEdgeUnionClone {
     usize group_condition;
     address path;
     cfn<void,address,address> key;
-    cfn<address,address,address> both;
 };
 
 extern "C" void clone_union_borrow_edge_payload(address context,address source,address output) on cpu {
     let clone = unsafe_position<BorrowEdgeUnionClone>(context);
     if (clone.key != cfn<void,address,address>()) { clone.key(source,output); }
     address incoming = unsafe_position<address>(unsafe_address(address_bits(source)+clone.source_condition));
-    if (clone.path != address() && clone.both != cfn<address,address,address>() && incoming != clone.path) {
-        incoming = clone.both(incoming,clone.path);
+    if (clone.path != address() && incoming != clone.path) {
+        incoming = combine_clause_both(incoming,clone.path);
     } else {
         clause_retain(incoming);
     }
@@ -180,8 +211,8 @@ extern "C" void clone_union_borrow_edge_payload(address context,address source,a
 
 extern "C" void union_borrow_edges(BorrowEdgeGroup group,BorrowEdgeGroup source,address path,BorrowEdgeMerge host) on cpu
     requires nonzero(group.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
-    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.compare) requires nonzero(host.key)
+    requires nonzero(host.clauses.canonical)
     requires nonzero(host.clauses.normalized) {
     if (unsafe_position<OrderedTree>(source.tree).count == 0u64) { return; }
     address condition = address();
@@ -191,7 +222,7 @@ extern "C" void union_borrow_edges(BorrowEdgeGroup group,BorrowEdgeGroup source,
     }
     if (unsafe_position<OrderedTree>(group.tree).count == 0u64 && group.stride == source.stride) {
         fact_tree_clear(group.tree);
-        let clone = BorrowEdgeUnionClone(source.condition,group.condition,condition,host.key,host.clauses.both);
+        let clone = BorrowEdgeUnionClone(source.condition,group.condition,condition,host.key);
         ordered_tree_clone_owned(source.tree,group.tree,source.stride,address_of(clone),
             c_function(clone_union_borrow_edge_payload));
         return;
@@ -205,7 +236,7 @@ extern "C" void union_borrow_edges(BorrowEdgeGroup group,BorrowEdgeGroup source,
         if (condition == address() || incoming == condition) {
             clause_retain(incoming);
         } else {
-            incoming = host.clauses.both(incoming,condition);
+            incoming = combine_clause_both(incoming,condition);
         }
         OrderedPlace place = ordered_tree_seek_next(group.tree,group.stride,edge,position,host.compare);
         write_borrow_edge(group,place,edge,incoming,BorrowEdgeMode::Union,host);

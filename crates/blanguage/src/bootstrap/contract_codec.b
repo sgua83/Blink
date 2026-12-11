@@ -760,18 +760,18 @@ extern "C" address described_contract_length(address owner,address identity) on 
 }
 extern "C" void normalize_public_initialization(PublicInitializationSpan values,address normal,
     PublicInitializationHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.origin)
+    requires nonzero(host.origin)
     requires nonzero(host.borrow) requires nonzero(host.condition) {
     usize index=0u64;
     while(index<values.count){
         address entry=unsafe_address(address_bits(values.data)+index*values.stride);
-        PublicInitializationFields value=host.project(entry);
-        if(value.origin!=address()){
-            host.origin(normal,value.origin);
+        address payload=unsafe_address(address_bits(entry)+values.payload);
+        if(unsafe_position<u32>(entry)==0){
+            host.origin(normal,payload);
         }else{
-            host.borrow(normal,value.borrow);
+            host.borrow(normal,payload);
         }
-        host.condition(normal,value.condition);
+        host.condition(normal,unsafe_address(address_bits(entry)+values.when));
         index+=1u64;
     }
 }

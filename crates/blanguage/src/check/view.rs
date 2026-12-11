@@ -3,10 +3,9 @@ use super::*;
 use std::ops::ControlFlow;
 use crate::codec::contracts::NormalizeContract;
 use crate::codec::contracts::borrow::{self as borrow_wire, PublishedRelation, Source as CompiledSource, TaskCompletion};
-use borrow_wire::{BorrowEdgeClauses, BorrowEdgeMerge, BorrowEdgeMode, canonical_edge_clause,
+use borrow_wire::{BorrowEdgeClauses, BorrowEdgeMerge, BorrowEdgeMode,
     merge_borrow_edge, union_borrow_edges};
 use borrow_wire::EdgeArgument;
-pub(super) use borrow_wire::{EdgeCombine, intersect_edge_clauses, join_edge_clauses};
 use crate::codec::contracts::borrow::storage::{CompareEdgeKey, DropEdgeKey, EdgeEntries, EdgeKey,
     EdgeTree, IntoEdgeEntries, OrderedEdgeTree, clone_edge_key,
     drop_edge_key, move_edge_key};
@@ -294,7 +293,7 @@ unsafe extern "C" {
         drop: BorrowOutputDrop,
     );
     #[link_name = "bootstrap.call_arguments::restrict_borrow_output"]
-    fn restrict_borrow_output(output: BorrowOutputShape, path: &bounds::Clause, both: EdgeCombine);
+    fn restrict_borrow_output(output: BorrowOutputShape, path: &bounds::Clause);
     #[link_name = "bootstrap.call_arguments::finish_borrow_history"]
     fn finish_borrow_history(
         earlier: &mut Option<bounds::Clause>, output: BorrowOutputShape, input: BorrowOutputShape,
@@ -607,9 +606,7 @@ impl NormalizeContract for Borrow {
     }
 }
 
-impl borrow_wire::CompiledSources<Source> for Borrow {
-    fn compiled_sources(&mut self) -> &mut EdgeTree<Source> { &mut self.sources.0 }
-}
+unsafe impl borrow_wire::CompiledSources<Source> for Borrow {}
 
 pub(super) type TaskInputCompletion = TaskCompletion<Borrow>;
 
@@ -964,7 +961,7 @@ impl Borrow{
     pub fn active(&self) -> bool { self.reach(BorrowInquiry::Active, std::ptr::null(), 0) }
 
     fn restrict_to(&mut self, condition: &bounds::Clause) {
-        unsafe { restrict_borrow_output(BorrowOutputShape::writable(self), condition, intersect_edge_clauses) };
+        unsafe { restrict_borrow_output(BorrowOutputShape::writable(self), condition) };
     }
 
     pub(super) fn finish_history(&mut self, mut writes: Self, mut earlier: Option<bounds::Clause>) {

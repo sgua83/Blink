@@ -890,8 +890,8 @@ pub(crate) mod element_proofs {
     #[repr(C)]
     pub(crate) struct ElementProofTree {
         owner: Address,
-        stride: usize,
-        value: usize,
+        pub(super) stride: usize,
+        pub(super) value: usize,
     }
 
     #[repr(C)]
@@ -1039,7 +1039,7 @@ pub(crate) mod element_proofs {
     }
 
     impl<Value> PrefixFields<Value> {
-        fn tree_for(owner: *const OrderedEdgeTree) -> ElementProofTree {
+        pub(crate) fn tree_for(owner: *const OrderedEdgeTree) -> ElementProofTree {
             ElementProofTree {
                 owner: owner.cast(),
                 stride: size_of::<PrefixFieldCell<Value>>(),
@@ -1167,7 +1167,7 @@ pub(crate) mod borrow {
     use std::sync::Arc;
     use super::NormalizeContract;
     use crate::compiled_facts::{conditions::Clause, contract::Normalizer};
-    use storage::{BorrowEdgeGroup, BorrowEdgeKey, EdgeKey, EdgePayload, EdgeTree, OrderedEdgeTree};
+    use storage::{BorrowEdgeGroup, BorrowEdgeKey, EdgeKey, EdgePayload, EdgeTree};
 
     #[repr(u32)]
     pub(crate) enum BorrowEdgeMode { Union, Canonical }
@@ -1175,18 +1175,14 @@ pub(crate) mod borrow {
     // B owns the retained handles. Typed callbacks borrow them for the duration
     // of the call and return one owned handle under the Clause pointer ABI.
     pub(crate) type EdgeArgument = std::mem::ManuallyDrop<Clause>;
-    pub(crate) type EdgeCombine = extern "C" fn(EdgeArgument, EdgeArgument) -> Clause;
     #[repr(C)]
     pub(crate) struct BorrowEdgeClauses {
-        both: EdgeCombine,
-        either: EdgeCombine,
         canonical: extern "C" fn(EdgeArgument) -> Clause,
         normalized: unsafe extern "C" fn(*mut Normalizer, EdgeArgument) -> Clause,
     }
 
     impl BorrowEdgeClauses {
         pub(crate) const OPERATIONS: Self = Self {
-            both: intersect_edge_clauses, either: join_edge_clauses,
             canonical: canonical_edge_clause, normalized: Normalizer::normalize_borrowed_clause,
         };
     }
@@ -1206,14 +1202,6 @@ pub(crate) mod borrow {
                 compare: K::COMPARE, key, normal,
             }
         }
-    }
-
-    pub(crate) extern "C" fn intersect_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> Clause {
-        Clause::both(&left, &right)
-    }
-
-    pub(crate) extern "C" fn join_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> Clause {
-        Clause::either(&left, &right)
     }
 
     pub(crate) extern "C" fn canonical_edge_clause(clause: EdgeArgument) -> Clause { clause.canonical() }
@@ -1255,7 +1243,6 @@ pub(crate) mod borrow {
 
     #[repr(C)]
     struct BorrowContractHost {
-        sources: unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut OrderedEdgeTree,
         project: unsafe extern "C" fn(*mut std::ffi::c_void) -> BorrowContractSource,
         origin: unsafe extern "C" fn(*mut Normalizer, *mut std::ffi::c_void),
         relation: unsafe extern "C" fn(*mut Normalizer, *mut std::ffi::c_void),
@@ -1273,9 +1260,9 @@ pub(crate) mod borrow {
     type CompiledSource<B, O, R, M, P> =
         Source<B, O, R, super::task_guard::Guard<B, M, P>, TaskCompletion<B>>;
 
-    pub(crate) trait CompiledSources<S: BorrowEdgeKey> {
-        fn compiled_sources(&mut self) -> &mut EdgeTree<S>;
-    }
+    /// # Safety
+    /// Implementors must lay out their `EdgeTree<S>` (`OrderedEdgeTree`) at byte offset 0.
+    pub(crate) unsafe trait CompiledSources<S: BorrowEdgeKey> {}
 
     pub(crate) fn normalize_public_borrow<B, O, R, M, P>(borrow: &mut B, normal: &mut Normalizer)
     where
@@ -1288,7 +1275,6 @@ pub(crate) mod borrow {
             <CompiledSource<B, O, R, M, P> as BorrowEdgeKey>::MOVE, normal,
         );
         let host = BorrowContractHost {
-            sources: contract_sources::<B, CompiledSource<B, O, R, M, P>>,
             project: contract_source::<B, O, R, M, P>,
             origin: normalize_field::<O>,
             relation: normalize_field::<R>,
@@ -1305,11 +1291,6 @@ pub(crate) mod borrow {
 
     unsafe extern "C" fn normalize_field<T: NormalizeContract>(normal: *mut Normalizer, value: Slot) {
         unsafe { &mut *value.cast::<T>() }.normalize_contract(unsafe { &mut *normal });
-    }
-
-    unsafe extern "C" fn contract_sources<B: CompiledSources<S>, S: BorrowEdgeKey>(owner: Slot) -> *mut OrderedEdgeTree {
-        let borrow = unsafe { &mut *owner.cast::<B>() };
-        std::ptr::from_mut(&mut borrow.compiled_sources().tree)
     }
 
     unsafe extern "C" fn contract_source<B, O: Clone, R: Clone, M, P>(row: Slot) -> BorrowContractSource {
@@ -2452,19 +2433,19 @@ pub(crate) mod function {
     #[derive(Default)]
     #[repr(C)]
     struct PublicParameter {
-        ty: Borrowed,
+        components: Borrowed,
         name: *const u8,
         name_len: usize,
-        components: usize,
-        dataset: u32,
+        count: usize,
+        kind: u32,
     }
 
     #[repr(C)]
     struct PublicValueRegisters {
-        ty: Borrowed,
+        components: Borrowed,
         data: *const Reg,
         count: usize,
-        components: usize,
+        component_count: usize,
     }
 
     #[derive(Default)]
@@ -2484,19 +2465,17 @@ pub(crate) mod function {
     #[repr(C)]
     struct PublicProjectionHost {
         descriptions: Slot,
+        component_stride: usize,
+        prefix_stride: usize,
+        prefix_value: usize,
         root: unsafe extern "C" fn(Slot, usize) -> Slot,
         owned_model: unsafe extern "C" fn(Slot) -> PublicModel,
         dataset_model: unsafe extern "C" fn(Slot) -> PublicModel,
-        payload: unsafe extern "C" fn(Slot, usize) -> Slot,
         parameter: unsafe extern "C" fn(Borrowed, usize) -> PublicParameter,
         registers: unsafe extern "C" fn(Borrowed) -> PublicValueRegisters,
-        component: unsafe extern "C" fn(Borrowed, usize) -> Borrowed,
-        scalar: unsafe extern "C" fn(Slot, Reg, Borrowed),
-        input_dataset: unsafe extern "C" fn(Slot, Reg, Reg),
         value: unsafe extern "C" fn(Slot, Slot),
         dataset: unsafe extern "C" fn(Slot, Borrowed, Borrowed),
         residency: unsafe extern "C" fn(Slot, Slot),
-        prefixes: unsafe extern "C" fn(Slot, Slot),
         condition: unsafe extern "C" fn(Slot, Slot),
     }
 
@@ -2514,7 +2493,7 @@ pub(crate) mod function {
         initialization: PublicInitializationHost,
         residency: unsafe extern "C" fn(Slot, Slot),
         accesses: unsafe extern "C" fn(Slot, Slot),
-        element_proof: unsafe extern "C" fn(Slot, usize, Slot),
+        element_proof: unsafe extern "C" fn(Slot, Slot),
     }
 
     unsafe extern "C" {
@@ -2523,15 +2502,9 @@ pub(crate) mod function {
             roots: Slot, parameters: usize, count: usize, normal: Slot,
             fields: PublicContractFields, host: PublicContractHost,
         );
-        #[link_name = "bootstrap.contract_codec::describe_contract_scalar"]
-        fn describe_scalar(descriptions: Slot, register: Reg, scalar: Borrowed);
-        #[link_name = "bootstrap.contract_codec::describe_contract_input"]
-        fn describe_input(descriptions: Slot, root: Reg, length: Reg);
         #[link_name = "bootstrap.contract_codec::describe_contract_length"]
         fn describe_length(descriptions: Slot, root: &ValueIdentity, length: &ValueIdentity);
     }
-
-    type Payloads<M> = Vec<Option<Box<ReturnedFor<M>>>>;
 
     struct PublicRoots<'a, M: Model> {
         parameters: &'a [CallParameter],
@@ -2540,6 +2513,10 @@ pub(crate) mod function {
     }
 
     fn slot<T>(value: &mut T) -> Slot { std::ptr::from_mut(value).cast() }
+
+    fn component_scalars(ty: &Ty) -> Borrowed {
+        ty.components.as_ptr().cast::<u8>().wrapping_add(std::mem::offset_of!((crate::ir::Scalar, u32), 0)).cast()
+    }
 
     unsafe extern "C" fn public_root<M: Model>(roots: Slot, index: usize) -> Slot {
         let roots = unsafe { &mut *roots.cast::<PublicRoots<'_, M>>() };
@@ -2550,7 +2527,7 @@ pub(crate) mod function {
     unsafe extern "C" fn public_owned_model<M: Model>(payload: Slot) -> PublicModel {
         let value = unsafe { &mut *payload.cast::<OwnedValueFor<M>>() };
         PublicModel {
-            value: slot(&mut value.value), payloads: slot(&mut value.payloads),
+            value: slot(&mut value.value), payloads: value.payloads.as_mut_ptr().cast(),
             payload_count: value.payloads.len(), ..Default::default()
         }
     }
@@ -2568,17 +2545,12 @@ pub(crate) mod function {
         }
     }
 
-    unsafe extern "C" fn public_payload<M: Model>(payloads: Slot, index: usize) -> Slot {
-        let payloads = unsafe { &mut *payloads.cast::<Payloads<M>>() };
-        payloads[index].as_deref_mut().map_or(std::ptr::null_mut(), slot)
-    }
-
     unsafe extern "C" fn public_parameter<M: Model>(roots: Borrowed, index: usize) -> PublicParameter {
         let roots = unsafe { &*roots.cast::<PublicRoots<'_, M>>() };
         match &roots.parameters[index].kind {
             CallParameterKind::Value(ty) => PublicParameter {
-                ty: std::ptr::from_ref(ty).cast(), name: ty.name.as_ptr(), name_len: ty.name.len(),
-                components: ty.components.len(), dataset: u32::from(ty.dataset.is_some()),
+                components: component_scalars(ty), name: ty.name.as_ptr(), name_len: ty.name.len(),
+                count: ty.components.len(), kind: if ty.dataset.is_some() { 2 } else { 1 },
             },
             CallParameterKind::Reference { .. } => PublicParameter::default(),
         }
@@ -2587,14 +2559,9 @@ pub(crate) mod function {
     unsafe extern "C" fn public_registers<M: Model>(value: Borrowed) -> PublicValueRegisters {
         let value = unsafe { &*value.cast::<results::Value<ProofFor<M>>>() };
         PublicValueRegisters {
-            ty: std::ptr::from_ref(&value.ty).cast(), data: value.regs.as_ptr(),
-            count: value.regs.len(), components: value.ty.components.len(),
+            components: component_scalars(&value.ty), data: value.regs.as_ptr(),
+            count: value.regs.len(), component_count: value.ty.components.len(),
         }
-    }
-
-    unsafe extern "C" fn public_component(ty: Borrowed, index: usize) -> Borrowed {
-        let ty = unsafe { &*ty.cast::<Ty>() };
-        std::ptr::from_ref(&ty.components[index].0).cast()
     }
 
     unsafe extern "C" fn public_value<M: Model>(context: Slot, value: Slot) {
@@ -2607,13 +2574,6 @@ pub(crate) mod function {
         let root = unsafe { &*root.cast::<results::Value<ProofFor<M>>>() };
         let length = unsafe { &*length.cast::<results::Value<ProofFor<M>>>() };
         unsafe { describe_length(context, &root.identity(), &length.identity()) };
-    }
-
-    unsafe extern "C" fn public_prefixes<M: Model>(context: Slot, prefixes: Slot) {
-        let normal = unsafe { &mut *context.cast::<Normalizer>() };
-        for borrow in unsafe { &mut *prefixes.cast::<PrefixFields<M::Borrow>>() }.values_mut() {
-            borrow.normalize_contract(normal);
-        }
     }
 
     pub(super) unsafe extern "C" fn public_condition(context: Slot, condition: Slot) {
@@ -2631,23 +2591,23 @@ pub(crate) mod function {
         data: Slot,
         count: usize,
         stride: usize,
+        payload: usize,
+        when: usize,
     }
 
     impl PublicInitializationSpan {
-        fn of<Item>(values: &mut [Item]) -> Self {
+        fn of<Origin, Borrow, Cond>(values: &mut [initialization::Fact<Origin, Borrow, Cond>]) -> Self {
             Self {
                 data: values.as_mut_ptr().cast(), count: values.len(),
-                stride: size_of::<Item>(),
+                stride: size_of::<initialization::Fact<Origin, Borrow, Cond>>(),
+                payload: align_of::<initialization::Source<Origin, Borrow>>(),
+                when: std::mem::offset_of!(initialization::Fact<Origin, Borrow, Cond>, when),
             }
         }
     }
 
     #[repr(C)]
-    struct PublicInitializationFields { origin: Slot, borrow: Slot, condition: Slot }
-
-    #[repr(C)]
     struct PublicInitializationHost {
-        project: unsafe extern "C" fn(Slot) -> PublicInitializationFields,
         origin: unsafe extern "C" fn(Slot, Slot),
         borrow: unsafe extern "C" fn(Slot, Slot),
         condition: unsafe extern "C" fn(Slot, Slot),
@@ -2655,18 +2615,8 @@ pub(crate) mod function {
 
     impl PublicInitializationHost {
         fn for_model<M: Model>() -> Self { Self {
-            project: initialization_fields::<M>, origin: normalize_origin::<M>, borrow: normalize_contract::<M::Borrow>,
-            condition: public_condition,
+            origin: normalize_origin::<M>, borrow: normalize_contract::<M::Borrow>, condition: public_condition,
         } }
-    }
-
-    unsafe extern "C" fn initialization_fields<M: Model>(value: Slot) -> PublicInitializationFields {
-        let value = unsafe { &mut *value.cast::<InitializationFor<M>>() };
-        let (origin, borrow) = match &mut value.source {
-            initialization::Source::Position(origin) => (slot(origin), std::ptr::null_mut()),
-            initialization::Source::Task(borrow) => (std::ptr::null_mut(), slot(borrow)),
-        };
-        PublicInitializationFields { origin, borrow, condition: slot(&mut value.when) }
     }
 
     unsafe extern "C" fn normalize_origin<M: Model>(normal: Slot, origin: Slot) {
@@ -2801,10 +2751,6 @@ pub(crate) mod function {
         unsafe { group_public_access_conditions(stride, host) };
     }
 
-    unsafe extern "C" fn public_domain_proof<M: Model>(normal: Slot, _: usize, proof: Slot) {
-        unsafe { normalize_proof::<M>(normal, proof) };
-    }
-
     pub(crate) fn encode_contract<M: Model>(original: &ModelContract<M>, writer: &mut crate::codec::Writer) {
         encode_projection::<M>(original, original.returned.clone(), original.written.clone(),
             original.residency.clone(), original.view_access.clone(), original.initialization.clone(),
@@ -2831,14 +2777,15 @@ pub(crate) mod function {
         let count = written.len() + 1;
         let mut roots = PublicRoots::<M> { parameters: &original.parameters, returned: &mut returned, written: &mut written };
         let normal_slot = slot(&mut normal);
+        let prefix_layout = PrefixFields::<M::Borrow>::tree_for(std::ptr::null());
         let models = PublicProjectionHost {
             descriptions: unsafe { Normalizer::descriptions(normal_slot.cast()) },
+            component_stride: size_of::<(crate::ir::Scalar, u32)>(),
+            prefix_stride: prefix_layout.stride, prefix_value: prefix_layout.value,
             root: public_root::<M>, owned_model: public_owned_model::<M>, dataset_model: public_dataset_model::<M>,
-            payload: public_payload::<M>,
-            parameter: public_parameter::<M>, registers: public_registers::<M>, component: public_component,
-            scalar: describe_scalar, input_dataset: describe_input, value: public_value::<M>,
+            parameter: public_parameter::<M>, registers: public_registers::<M>, value: public_value::<M>,
             dataset: public_dataset::<M>, residency: normalize_contract::<ResidencyFor<M>>,
-            prefixes: public_prefixes::<M>, condition: public_condition,
+            condition: public_condition,
         };
         let fields = PublicContractFields {
             residency: slot(&mut residency),
@@ -2850,7 +2797,7 @@ pub(crate) mod function {
         let host = PublicContractHost {
             models, initialization: PublicInitializationHost::for_model::<M>(),
             residency: normalize_contract::<residency::Contract<ProofFor<M>>>, accesses: public_accesses::<M>,
-            element_proof: public_domain_proof::<M>,
+            element_proof: normalize_proof::<M>,
         };
         unsafe { project_public_contract(slot(&mut roots), original.parameters.len(), count, normal_slot, fields, host) };
         drop(normal);
@@ -3033,6 +2980,7 @@ pub(crate) mod compiled_function {
     use std::sync::Arc;
 
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(transparent)]
     struct Borrow(EdgeTree<Source>);
 
     impl Default for Borrow {
@@ -3084,9 +3032,7 @@ pub(crate) mod compiled_function {
         fn has_compiled_sources(&self) -> bool { !self.0.is_empty() }
     }
 
-    impl CompiledSources<Source> for Borrow {
-        fn compiled_sources(&mut self) -> &mut EdgeTree<Source> { &mut self.0 }
-    }
+    unsafe impl CompiledSources<Source> for Borrow {}
 
     impl Native for Borrow {
         fn empty() -> Self { Self::default() }
@@ -3404,8 +3350,11 @@ pub(crate) mod relation {
         ) -> EvaluationPlan;
         #[link_name = "bootstrap.compiled_relation::release_relation_plan"]
         pub(crate) fn release_relation_plan(plan: EvaluationPlan, release: unsafe extern "C" fn(Slot));
-        #[link_name = "bootstrap.compiled_relation::count_acyclic"]
-        fn count_acyclic(input: PlanInput, work: PlanWorkspace) -> usize;
+        #[link_name = "bootstrap.compiled_relation::validate_relation_graph"]
+        fn validate_relation_graph(
+            graph: Borrowed, limits: WalkLimits, stride: usize, invalid_variable: u32, source: RelationSource,
+            variable: unsafe extern "C" fn(Borrowed, usize) -> u32, release: unsafe extern "C" fn(Slot),
+        ) -> u32;
     }
 
     pub(crate) unsafe extern "C" fn walk_edge<Origin, Epoch>(edges: Borrowed, index: usize) -> WalkEdge {
@@ -3431,23 +3380,6 @@ pub(crate) mod relation {
 
 
     impl<Borrow, Origin, Epoch, Inputs> Graph<Borrow, Origin, Epoch, Inputs> {
-        fn valid_indices(&self) -> bool {
-            let nodes = self.nodes.len();
-            let frames = self.frames.len();
-            nodes != 0
-                && self.variables.iter().all(|id| *id < nodes)
-                && self.nodes.iter().all(|node| node.edges.iter().all(|edge| {
-                    edge.from < nodes
-                        && !matches!(&edge.op, Op::Read { frame: Some(frame), .. }
-                            | Op::Initial { frame: Some(frame), .. } if *frame >= frames)
-                }))
-                && self.frames.iter().enumerate().all(|(index, frame)| {
-                    frame.parent.is_none_or(|parent| parent < index) && frame.writes.iter().all(|write| {
-                        write.target < nodes && write.fields.iter().flatten().all(|(_, value)| *value < nodes)
-                    })
-                })
-        }
-
         unsafe extern "C" fn validation_edges(graph: Borrowed, node: usize) -> WalkSlice {
             let graph = unsafe { &*graph.cast::<Self>() };
             WalkSlice::of(&graph.nodes[node].edges)
@@ -3464,18 +3396,16 @@ pub(crate) mod relation {
             u32::from(graph.variables.contains(&node))
         }
 
-        fn acyclic(&self) -> bool {
+        fn validate(&self) -> u32 {
             let source = RelationSource {
                 edges: Self::validation_edges, edge: walk_edge::<Origin, Epoch>, frame: Self::validation_frame,
                 write: walk_write, field: walk_field,
             };
             let limits = WalkLimits { nodes: self.nodes.len(), frames: self.frames.len() };
+            let invalid_variable = u32::from(self.variables.last().is_some_and(|&id| id >= limits.nodes));
             unsafe {
-                let plan = prepare_relation_plan(ptr::from_ref(self).cast(), limits, usize::MAX,
-                    size_of::<Borrow>(), source, Self::validation_variable);
-                let acyclic = count_acyclic(plan.graph, plan.work) == plan.ordinary;
-                release_relation_plan(plan, release_value::<Borrow>);
-                acyclic
+                validate_relation_graph(ptr::from_ref(self).cast(), limits, size_of::<Borrow>(), invalid_variable,
+                    source, Self::validation_variable, super::release_value::<Borrow>)
             }
         }
     }
@@ -3600,9 +3530,11 @@ pub(crate) mod relation {
                         second: super::read_value::<BTreeSet<usize>>, third: super::read_value::<Vec<Frame>> })
             };
             if status != crate::codec::ReadStatus::Success { return status; }
-            if !output.valid_indices() { return unsafe { super::fail(context, "invalid bound read relation") }; }
-            if !output.acyclic() { return unsafe { super::fail(context, "cyclic read expression without an input binding") }; }
-            crate::codec::ReadStatus::Success
+            match output.validate() {
+                0 => crate::codec::ReadStatus::Success,
+                1 => unsafe { super::fail(context, "invalid bound read relation") },
+                _ => unsafe { super::fail(context, "cyclic read expression without an input binding") },
+            }
         }
     }
 
@@ -3621,6 +3553,7 @@ pub(crate) mod initialization {
 
     /// A normal-return guarantee names actual initialized locations.
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(C)]
     pub(crate) struct Fact<Origin, Borrow, Condition> {
         pub source: Source<Origin, Borrow>,
         pub when: Condition,
@@ -3819,13 +3752,6 @@ pub(crate) mod resources {
             }
         }
 
-        #[derive(Default)]
-        #[repr(C)]
-        struct ResidencyNormalizationModel { arguments: Context, bindings: Context }
-
-        #[repr(C)]
-        struct ResidencyNormalizationOrigin { model: ResidencyNormalizationModel, present: u32 }
-
         #[repr(C)]
         struct ResidencyCallLayout {
             stride: usize,
@@ -3847,6 +3773,8 @@ pub(crate) mod resources {
 
         #[repr(C)]
         struct ResidencyNormalizationHost {
+            origin_arguments: usize,
+            origin_bindings: usize,
             condition: unsafe extern "C" fn(Context, Context),
             origins: unsafe extern "C" fn(Context, Context),
             arguments: unsafe extern "C" fn(Context, Context),
@@ -3861,7 +3789,7 @@ pub(crate) mod resources {
                 next: unsafe extern "C" fn(Context) -> Context, host: ResidencyNormalizationHost);
             #[link_name = "bootstrap.native_model::normalize_residency_origins"]
             fn normalize_residency_origins(normal: Context, cursor: Context,
-                next: unsafe extern "C" fn(Context) -> ResidencyNormalizationOrigin,
+                next: unsafe extern "C" fn(Context) -> Context,
                 publish: unsafe extern "C" fn(Context), host: ResidencyNormalizationHost);
             #[link_name = "bootstrap.native_model::normalize_residency_calls"]
             fn normalize_residency_calls(normal: Context, calls: Context, count: usize, layout: ResidencyCallLayout,
@@ -3869,7 +3797,10 @@ pub(crate) mod resources {
         }
 
         fn residency_normalization<Proof: Clone + Encode + NormalizeContract>() -> ResidencyNormalizationHost {
+            let payload = align_of::<Origin<Output<Proof>>>();
             ResidencyNormalizationHost {
+                origin_arguments: payload + std::mem::offset_of!(Output<Proof>, arguments),
+                origin_bindings: payload + std::mem::offset_of!(Output<Proof>, bindings),
                 condition: super::super::function::public_condition,
                 origins: normalize_residency_origin_set::<Proof>,
                 arguments: normalize_residency_argument_map::<Proof>,
@@ -3884,19 +3815,9 @@ pub(crate) mod resources {
         }
 
         impl<Proof: Encode> OriginNormalization<'_, Proof> {
-            unsafe extern "C" fn next(cursor: Context) -> ResidencyNormalizationOrigin {
+            unsafe extern "C" fn next(cursor: Context) -> Context {
                 let state = unsafe { &mut *cursor.cast::<Self>() };
-                let Some(origin) = state.input.next() else {
-                    return ResidencyNormalizationOrigin { model: Default::default(), present: 0 };
-                };
-                let model = match state.current.insert(origin) {
-                    Origin::Output(output) => ResidencyNormalizationModel {
-                        arguments: ptr::from_mut(&mut output.arguments).cast(),
-                        bindings: ptr::from_mut(&mut output.bindings).cast(),
-                    },
-                    _ => ResidencyNormalizationModel::default(),
-                };
-                ResidencyNormalizationOrigin { model, present: 1 }
+                state.input.next().map_or(ptr::null_mut(), |origin| ptr::from_mut(state.current.insert(origin)).cast())
             }
 
             unsafe extern "C" fn publish(cursor: Context) {

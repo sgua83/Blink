@@ -73,28 +73,26 @@ struct PublicContractModel {
     u64 payload_count;
 };
 struct PublicParameter {
-    address ty;
+    address components;
     address name;
     u64 name_len;
-    u64 components;
-    u32 dataset;
+    u64 count;
+    u32 kind;
 };
-struct PublicValueRegisters { address ty; address data; u64 count; u64 components; };
+struct PublicValueRegisters { address components; address data; u64 count; u64 component_count; };
 struct PublicProjectionHost {
     address descriptions;
+    usize component_stride;
+    usize prefix_stride;
+    usize prefix_value;
     cfn<address,address,u64> root;
     cfn<PublicContractModel,address> owned_model;
     cfn<PublicContractModel,address> dataset_model;
-    cfn<address,address,u64> payload;
     cfn<PublicParameter,address,u64> parameter;
     cfn<PublicValueRegisters,address> registers;
-    cfn<address,address,u64> component;
-    cfn<void,address,u64,address> scalar;
-    cfn<void,address,u64,u64> input_dataset;
     cfn<void,address,address> value;
     cfn<void,address,address,address> dataset;
     cfn<void,address,address> residency;
-    cfn<void,address,address> prefixes;
     cfn<void,address,address> condition;
 };
 struct PublicContractFields {
@@ -109,25 +107,24 @@ struct PublicContractHost {
     PublicInitializationHost initialization;
     cfn<void,address,address> residency;
     cfn<void,address,address> accesses;
-    cfn<void,address,u64,address> element_proof;
+    cfn<void,address,address> element_proof;
 };
 
 extern "C" void project_public_contract(address roots,u64 parameters,u64 count,address normal,
     PublicContractFields fields,PublicContractHost host) on cpu
     requires nonzero(host.models.root) requires nonzero(host.models.owned_model) requires nonzero(host.models.dataset_model)
-    requires nonzero(host.models.payload) requires nonzero(host.models.value) requires nonzero(host.models.dataset)
-    requires nonzero(host.models.parameter) requires nonzero(host.models.input_dataset) requires nonzero(host.models.registers)
-    requires nonzero(host.models.component) requires nonzero(host.models.scalar)
-    requires nonzero(host.models.residency) requires nonzero(host.models.prefixes) requires nonzero(host.models.condition)
-    requires nonzero(host.initialization.project) requires nonzero(host.initialization.origin)
+    requires nonzero(host.models.value) requires nonzero(host.models.dataset)
+    requires nonzero(host.models.parameter) requires nonzero(host.models.registers)
+    requires nonzero(host.models.residency) requires nonzero(host.models.condition)
+    requires nonzero(host.initialization.origin)
     requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
     requires nonzero(host.residency) requires nonzero(host.accesses) requires nonzero(host.element_proof);
 
-struct ResidencyNormalizationModel { address arguments; address bindings; };
-struct ResidencyNormalizationOrigin { ResidencyNormalizationModel model; u32 present; };
 struct ResidencyCallLayout { u64 stride; u64 arguments; u64 bindings; u64 path; };
 
 struct ResidencyNormalizationHost {
+    usize origin_arguments;
+    usize origin_bindings;
     cfn<void,address,address> condition;
     cfn<void,address,address> origins;
     cfn<void,address,address> arguments;
@@ -140,7 +137,7 @@ extern "C" void normalize_residency_arguments(address normal,address cursor,
     cfn<address,address> next,ResidencyNormalizationHost host) on cpu
     requires nonzero(next) requires nonzero(host.condition) requires nonzero(host.origins);
 extern "C" void normalize_residency_origins(address normal,address cursor,
-    cfn<ResidencyNormalizationOrigin,address> next,cfn<void,address> publish,
+    cfn<address,address> next,cfn<void,address> publish,
     ResidencyNormalizationHost host) on cpu
     requires nonzero(next) requires nonzero(publish) requires nonzero(host.arguments) requires nonzero(host.bindings);
 extern "C" void normalize_residency_calls(address normal,address calls,u64 count,ResidencyCallLayout layout,

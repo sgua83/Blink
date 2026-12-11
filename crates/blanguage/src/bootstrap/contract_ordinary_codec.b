@@ -539,7 +539,7 @@ extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,add
 extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHost host) on cpu
     requires nonzero(stride) requires nonzero(host.next) requires nonzero(host.compare)
     requires nonzero(host.project) requires nonzero(host.proof)
-    requires nonzero(host.initialization.project) requires nonzero(host.initialization.origin)
+    requires nonzero(host.initialization.origin)
     requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
     requires nonzero(host.seed) requires nonzero(host.merge) requires nonzero(host.emit) {
     OrderedTree groups=OrderedTree(address(),0u64,0u64,0u64);
