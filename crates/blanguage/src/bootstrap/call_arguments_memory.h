@@ -6,7 +6,6 @@ import bootstrap.call_arguments_types;
 
 struct RegionBytes { u32 word; u32 offset; u32 size; };
 struct KnownSlice { address data; usize count; usize stride; usize access_offset; };
-struct RegionLayout { usize stride; usize word_offset; usize offset_offset; usize size_offset; };
 struct RegionSlice { address data; usize count; };
 enum RegionSeedKind:u32 { Positions=0; Resource=1; External=2; };
 u32 impl_seed_memory_regions(PartSlice parts, usize limit, RegionSeedKind kind, u32 materialize, address out_bytes) on cpu;
@@ -14,9 +13,8 @@ struct RegionProjectInput {
     PartSlice parts;
     address words;
     u32 parent_size;
-    address regions_data;
-    usize parent_count;
-    RegionLayout region_layout;
+    RegionSlice regions;
+    usize region_stride;
 };
 u32 impl_project_memory_regions(RegionProjectInput input, address output,
     cfn<void,address,usize,RegionBytes> emit) on cpu requires nonzero(emit);
@@ -35,12 +33,14 @@ u8 impl_project_address_write_bytes(address position, u32 width, usize position_
     cfn<WritePositionView,address,address> inspect,
     cfn<RegionWriteFacts,address,address,usize> region) on cpu
     requires nonzero(inspect) requires nonzero(region);
-enum EffectSourceKind:u32 { Position=0; External=1; Other=2; };
-struct EffectSourceView { EffectSourceKind kind; u32 writable; };
 u32 impl_collect_memory_effect_sources(BorrowEdgeGroup sources, CallAccess request, address context,
-    cfn<EffectSourceView,address> inspect,
-    cfn<u32,address,address,address,u32,u32,CallAccess,u32> step) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(step);
+    cfn<AddressSourceInfo,address,address> inspect,
+    cfn<address,address> get_path,
+    cfn<u32,address> possible,
+    cfn<u32,address,address> external_at,
+    cfn<void,address,address,address,CallAccess,u32> push_record) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(get_path)
+    requires nonzero(possible) requires nonzero(external_at) requires nonzero(push_record);
 enum MemoryIrRowKind:u32 { Local=0; Data=1; };
 enum MemoryIrOutput:u32 { Call=0; Pointer=1; };
 struct MemoryIrRow { MemoryIrRowKind kind; CallAccess access; usize base; usize length; };
@@ -54,18 +54,16 @@ struct BorrowAliasWalk {
     cfn<MemoryAliasOrigin,address> inspect;
     cfn<u32,address> possible;
 };
-struct IrMemorySourceView { EffectSourceKind kind; u32 writable; MemoryAliasOrigin origin; };
-struct ClosedMemoryOrigin { MemoryAliasOrigin origin; CallAccess access; };
 OptionalMemoryAccess impl_collect_ir_memory_sources(address known, BorrowEdgeGroup sources,
     OptionalMemoryAccess external, CallAccess request, address context,
-    cfn<IrMemorySourceView,address,address,address> inspect, cfn<u32,address> external_check,
-    cfn<u32,address> active, BorrowAliasWalk walk) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(external_check)
-    requires nonzero(active) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible);
-OptionalMemoryAccess impl_collect_closed_ir_memory(address known, address origins, usize count,
+    cfn<AddressSourceInfo,address,address> inspect, cfn<address,address> get_path,
+    cfn<u32,address,address> external_at, BorrowAliasWalk walk) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(get_path)
+    requires nonzero(external_at) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible);
+OptionalMemoryAccess impl_collect_closed_ir_memory(address known, KnownSlice effects,
     OptionalMemoryAccess external, OptionalMemoryAccess incoming,
-    BorrowAliasWalk walk) on cpu
-    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible);
+    cfn<MemoryAliasOrigin,address> inspect_origin, BorrowAliasWalk walk) on cpu
+    requires nonzero(inspect_origin) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible);
 void impl_project_memory_aliases(MemoryAliasOrigin origin, BorrowAliasWalk walk,
     address context, cfn<u32,address,MemoryIrRow> needed, address output_records) on cpu
     requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible)
@@ -88,7 +86,7 @@ u32 impl_same_position_resource(address left, address right, usize sources_strid
     requires nonzero(sources_stride) requires nonzero(inputs_stride)
     requires nonzero(inspect) requires nonzero(equal);
 struct ConflictStep { KnownSlice held; u32 present; };
-u32 impl_memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, RegionLayout region_layout,
+u32 impl_memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, usize region_stride,
     address context, cfn<u32,address> possible,
     cfn<ConflictStep,address,address,address> select, cfn<u32,address,usize> descendant,
     cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
@@ -112,7 +110,7 @@ u8 impl_memory_effect_bytes(MemoryEffectCoverage effect, address context,
     cfn<u8,address,usize,u32> project) on cpu requires nonzero(project);
 struct WrittenValueFacts {
     KnownSlice known;
-    RegionLayout region_layout;
+    usize region_stride;
     u64 mask;
     u64 bias;
     u32 width;

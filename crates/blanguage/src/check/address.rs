@@ -9,8 +9,9 @@ pub(super) type Root = CompiledRoot<view::Borrow>;
 pub(super) type Origin = CompiledOrigin<view::Borrow, ownership::SharedPositions>;
 
 // A queried byte interval in one original scalar position; no stored memory state.
+#[repr(C)]
 #[derive(Clone)]
-pub(super) struct MemoryRegion { pub position:Position, pub word:u32, pub offset:u32, pub size:u32 }
+pub(super) struct MemoryRegion { bytes: RegionBytes, pub position: Position }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RegionBytes { word: u32, offset: u32, size: u32 }
@@ -45,19 +46,6 @@ impl KnownSlice {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct RegionLayout { stride: usize, word_offset: usize, offset_offset: usize, size_offset: usize }
-
-impl RegionLayout {
-    const LAYOUT: Self = Self {
-        stride: std::mem::size_of::<MemoryRegion>(),
-        word_offset: std::mem::offset_of!(MemoryRegion, word),
-        offset_offset: std::mem::offset_of!(MemoryRegion, offset),
-        size_offset: std::mem::offset_of!(MemoryRegion, size),
-    };
-}
-
-#[repr(C)]
 struct RegionSlice { data: *const std::ffi::c_void, count: usize }
 
 #[repr(u32)]
@@ -68,23 +56,36 @@ struct RegionProjectInput {
     parts: PartSlice,
     words: *const u32,
     parent_size: u32,
-    regions_data: *const std::ffi::c_void,
-    parent_count: usize,
-    region_layout: RegionLayout,
+    regions: RegionSlice,
+    region_stride: usize,
 }
 
 #[repr(u32)]
-pub(super) enum AddressSourceKind { Position, Inactive, Other }
+enum AddressSourceTag { Position, Inactive, External, Relation, Symbolic, Trusted, Other }
+
+#[repr(C)]
+struct AddressSourceInfo { tag: AddressSourceTag, writable: u32, same_layout: u32 }
 
 #[repr(u32)]
 enum AddressSourceWalk { Write, DerivedRegion }
 
-unsafe extern "C" fn classify_address_source(source: *const std::ffi::c_void) -> AddressSourceKind {
-    match unsafe { &*source.cast::<view::Source>() } {
-        view::Source::Position(_) => AddressSourceKind::Position,
-        view::Source::Inactive => AddressSourceKind::Inactive,
-        _ => AddressSourceKind::Other,
-    }
+unsafe extern "C" fn inspect_address_source(source: *const std::ffi::c_void, base: *const std::ffi::c_void) -> AddressSourceInfo {
+    use AddressSourceTag as Tag;
+    let (tag, writable, same_layout) = match unsafe { &*source.cast::<view::Source>() } {
+        view::Source::Position(origin) => (
+            Tag::Position,
+            origin.writable,
+            !base.is_null() && origin.layout == *unsafe { &*base.cast::<Layout>() },
+        ),
+        view::Source::Inactive => (Tag::Inactive, false, false),
+        view::Source::External => (Tag::External, false, false),
+        view::Source::Relation(..) => (Tag::Relation, false, false),
+        view::Source::Parameter(ValueIdentity::Register(_) | ValueIdentity::ParameterContent(..)
+            | ValueIdentity::DatasetContent(..), _) | view::Source::Contents { .. } => (Tag::Symbolic, false, false),
+        view::Source::Parameter(..) => (Tag::Trusted, false, false),
+        _ => (Tag::Other, false, false),
+    };
+    AddressSourceInfo { tag, writable: writable.into(), same_layout: same_layout.into() }
 }
 
 fn walk_address_sources<'a, F>(
@@ -115,7 +116,7 @@ where
     let path = path.map_or(std::ptr::null(), |clause| std::ptr::from_ref(clause).cast());
     (unsafe {
         b_walk_address_sources((&borrow.sources).into(), unavailable.into(), walk, path,
-            std::ptr::from_mut(&mut visit).cast(), classify_address_source, clause_possible, projection::<F>)
+            std::ptr::from_mut(&mut visit).cast(), inspect_address_source, clause_possible, projection::<F>)
     } != 0).then_some(())
 }
 
@@ -123,7 +124,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::walk_address_sources"]
     fn b_walk_address_sources(sources: view::BorrowEdgeGroup, unavailable: u32, walk: AddressSourceWalk,
         path: *const std::ffi::c_void, context: *mut std::ffi::c_void,
-        classify: unsafe extern "C" fn(*const std::ffi::c_void) -> AddressSourceKind,
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressSourceInfo,
         possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
         visit: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void) -> u32) -> u32;
     #[link_name = "bootstrap.call_arguments::seed_memory_regions"]
@@ -140,9 +141,7 @@ struct ProjectedRegions<'a> {
 
 unsafe extern "C" fn append_projected_region(output: *mut std::ffi::c_void, at: usize, bytes: RegionBytes) {
     let out = unsafe { &mut *output.cast::<ProjectedRegions<'_>>() };
-    out.projected.push(MemoryRegion {
-        position: out.parent[at].position.clone(), word: bytes.word, offset: bytes.offset, size: bytes.size,
-    });
+    out.projected.push(MemoryRegion { bytes, position: out.parent[at].position.clone() });
 }
 
 // One original loop input and its actual projections name the same logical storage.
@@ -251,7 +250,7 @@ impl WriteProjection<'_, '_> {
             Position::Initialized => empty(WritePositionKind::None),
             Position::Local(_) => ranges(),
             Position::Element(binding, _) => {
-                let aliases = input.origin.aliases_when(
+                let aliases = project_memory_aliases(MemoryAliasOrigin::of(input.origin),
                     &|alias| matches!(alias, MemoryAlias::Data(actual) if actual == binding));
                 empty(if aliases.is_empty() { WritePositionKind::None } else { WritePositionKind::All })
             }
@@ -309,16 +308,13 @@ impl MemoryRegion {
                 (RegionWriteKind::Selected, 0, 0),
             _ => (RegionWriteKind::Unrelated, 0, 0),
         };
-        RegionWriteFacts { kind, word, target, offset: self.offset, size: self.size }
+        RegionWriteFacts { kind, word, target, offset: self.bytes.offset, size: self.bytes.size }
     }
 
     pub(super) fn written_bytes(&self, position: &Position, scalar: Scalar) -> u8 {
         unsafe { region_written_bytes(self.write_facts(position), scalar.size()) }
     }
 }
-#[repr(u32)]
-enum OriginSourceKind { Position, Inactive, External, Other }
-
 #[repr(u32)]
 #[derive(Clone, Copy)]
 enum OriginSourceAction { Direct, Project, Inactive, External, Retain, Pending }
@@ -345,7 +341,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::normalize_address_origin"]
     fn b_normalize_address_origin(sources: *const view::BorrowEdgeGroup, pending: u32,
         base: *const std::ffi::c_void, context: *mut std::ffi::c_void,
-        classify: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> OriginSourceKind,
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressSourceInfo,
         emit: unsafe extern "C" fn(*mut std::ffi::c_void, OriginSourceAction, *const std::ffi::c_void, *const std::ffi::c_void));
     #[link_name = "bootstrap.call_arguments::project_address_origin"]
     fn b_project_address_origin(input: OriginProjectionInput) -> OriginProjectionResult;
@@ -412,25 +408,11 @@ impl PositionAt<'_> {
     }
 }
 
-#[repr(u32)]
-enum AddressLayoutKind { Trusted, Parent, Relation, Unknown }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::address_layout_valid"]
     fn b_address_layout_valid(sources: view::BorrowEdgeGroup, base: *const std::ffi::c_void,
-        classify: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressLayoutKind,
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressSourceInfo,
         validate: unsafe extern "C" fn(*const std::ffi::c_void) -> u32) -> u32;
-}
-
-unsafe extern "C" fn classify_layout_source(source: *const std::ffi::c_void, base: *const std::ffi::c_void) -> AddressLayoutKind {
-    use AddressLayoutKind as Kind;
-    match unsafe { &*source.cast::<view::Source>() } {
-        view::Source::Position(origin) if origin.layout == *unsafe { &*base.cast::<Layout>() } => Kind::Parent,
-        view::Source::Relation(..) => Kind::Relation,
-        view::Source::External | view::Source::Parameter(..) | view::Source::Contents { .. }
-            | view::Source::Inactive => Kind::Trusted,
-        _ => Kind::Unknown,
-    }
 }
 
 unsafe extern "C" fn validate_layout_source(source: *const std::ffi::c_void) -> u32 {
@@ -462,28 +444,14 @@ impl Root {
 enum AddressOriginQuery { Storage, Symbolic }
 
 #[repr(u32)]
-enum AddressOriginSource { Position, Symbolic, Relation, Other }
-
-#[repr(u32)]
 enum AddressOriginResult { False, True, CheckPossible }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::query_address_origin"]
     fn b_query_address_origin(root: AddressOriginRoot, query: AddressOriginQuery,
         sources: *const view::BorrowEdgeGroup, path: *const std::ffi::c_void,
-        classify: unsafe extern "C" fn(*const std::ffi::c_void) -> AddressOriginSource,
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressSourceInfo,
         check: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> u32) -> AddressOriginResult;
-}
-
-unsafe extern "C" fn classify_address_origin(source: *const std::ffi::c_void) -> AddressOriginSource {
-    use AddressOriginSource as Kind;
-    match unsafe { &*source.cast::<view::Source>() } {
-        view::Source::Position(_) => Kind::Position,
-        view::Source::Relation(..) => Kind::Relation,
-        view::Source::Parameter(ValueIdentity::Register(_) | ValueIdentity::ParameterContent(..)
-            | ValueIdentity::DatasetContent(..), _) | view::Source::Contents { .. } => Kind::Symbolic,
-        _ => Kind::Other,
-    }
 }
 
 unsafe extern "C" fn check_address_origin(source: *const std::ffi::c_void, when: *const std::ffi::c_void) -> u32 {
@@ -604,7 +572,7 @@ impl Origin {
         match unsafe {
             b_query_address_origin(self.root.kind(), query,
                 sources.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), path_ptr,
-                classify_address_origin, check_address_origin)
+                inspect_address_source, check_address_origin)
         } {
             AddressOriginResult::False => false,
             AddressOriginResult::True => true,
@@ -622,7 +590,7 @@ impl Origin {
         let (Root::Derived(borrow) | Root::Dataset { borrow, .. }) = &self.root else { return true };
         unsafe {
             b_address_layout_valid((&borrow.sources).into(), std::ptr::from_ref(&self.base).cast(),
-                classify_layout_source, validate_layout_source) != 0
+                inspect_address_source, validate_layout_source) != 0
         }
     }
     pub fn position_at(&self,word:u32)->Option<Position> {
@@ -661,14 +629,6 @@ impl Origin {
     }
 
     pub fn normalize(&self) -> view::Borrow {
-        unsafe extern "C" fn classify(source: *const std::ffi::c_void, base: *const std::ffi::c_void) -> OriginSourceKind {
-            match unsafe { &*source.cast::<view::Source>() } {
-                view::Source::Position(parent) if parent.layout == *unsafe { &*base.cast::<Layout>() } => OriginSourceKind::Position,
-                view::Source::Inactive => OriginSourceKind::Inactive,
-                view::Source::External => OriginSourceKind::External,
-                _ => OriginSourceKind::Other,
-            }
-        }
         unsafe extern "C" fn emit(
             context: *mut std::ffi::c_void, action: OriginSourceAction,
             source: *const std::ffi::c_void, when: *const std::ffi::c_void,
@@ -720,7 +680,7 @@ impl Origin {
         unsafe {
             b_normalize_address_origin(sources.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
                 pending.into(), std::ptr::from_ref(&self.base).cast(),
-                std::ptr::from_mut(&mut state).cast(), classify, emit);
+                std::ptr::from_mut(&mut state).cast(), inspect_address_source, emit);
         }
         state.2
     }
@@ -747,10 +707,7 @@ impl Origin {
         matches!(&self.root, Root::Resource{borrow,..} | Root::Derived(borrow) | Root::Dataset{borrow,..} if borrow.pending())
     }
     pub fn aliases(&self) -> Vec<MemoryAlias> {
-        self.aliases_when(&|_| true)
-    }
-    pub(super) fn aliases_when(&self, needed: &dyn Fn(&MemoryAlias) -> bool) -> Vec<MemoryAlias> {
-        project_memory_aliases(MemoryAliasOrigin::of(self), needed)
+        project_memory_aliases(MemoryAliasOrigin::of(self), &|_| true)
     }
 
     pub fn memory_positions(&self,path:&bounds::Clause)->Option<Vec<Position>> {
@@ -785,7 +742,7 @@ impl Origin {
                 Some(shared) => Position::Borrowed(Arc::clone(shared), self.base.clone(), self.words[slot]),
                 None => self.positions[slot].clone(),
             };
-            output.push(MemoryRegion { position, word: region.word, offset: region.offset, size: region.size });
+            output.push(MemoryRegion { bytes: region, position });
         }
         Some(())
     }
@@ -804,9 +761,8 @@ impl Origin {
                     parts: PartSlice::of(&self.layout.parts[..parts]),
                     words: self.words.as_ptr(),
                     parent_size: parent.layout.size,
-                    regions_data: slice.as_ptr().cast(),
-                    parent_count: slice.len(),
-                    region_layout: RegionLayout::LAYOUT,
+                    regions: RegionSlice { data: slice.as_ptr().cast(), count: slice.len() },
+                    region_stride: std::mem::size_of::<MemoryRegion>(),
                 };
                 if unsafe { project_memory_regions(input, std::ptr::from_mut(&mut out).cast(), append_projected_region) } == 0 {
                     return None;
@@ -1146,7 +1102,7 @@ impl EffectCoverage<'_> {
 #[repr(C)]
 struct WrittenValueFacts {
     known: KnownSlice,
-    region_layout: RegionLayout,
+    region_stride: usize,
     mask: u64,
     bias: u64,
     width: u32,
@@ -1203,7 +1159,7 @@ impl<P: Fn() -> bounds::Proof> WrittenValue<'_, P> {
         if bytes == 0 { return 0; }
         if exact_shape == 0 || bytes != all { return 2; }
         let (origin, _, _, written) = &query.coverage.effect.known[query.source];
-        let Some(component) = origin.layout.parts.iter().position(|part| *part == (query.coverage.scalar, region.word)) else {
+        let Some(component) = origin.layout.parts.iter().position(|part| *part == (query.coverage.scalar, region.bytes.word)) else {
             return 2;
         };
         let proof = written.as_ref().unwrap().project_numeric_at_call(
@@ -1239,7 +1195,7 @@ impl<P: Fn() -> bounds::Proof> WrittenValue<'_, P> {
         let scalar = self.coverage.scalar;
         let facts = WrittenValueFacts {
             known: KnownSlice::of(&self.coverage.effect.known),
-            region_layout: RegionLayout::LAYOUT,
+            region_stride: std::mem::size_of::<MemoryRegion>(),
             mask: scalar.bit_mask(),
             bias: scalar.order_bias(),
             width: scalar.size(),
@@ -1299,26 +1255,23 @@ unsafe extern "C" {
 fn merged_external_access(left: Option<Access>, right: Option<Access>) -> Option<Access> {
     unsafe { b_merge_external_memory_access(left.into(), right.into()) }.option()
 }
-#[repr(u32)]
-enum EffectSourceKind { Position, External, Other }
-
-#[repr(C)]
-struct EffectSourceView { kind: EffectSourceKind, writable: u32 }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::collect_memory_effect_sources"]
     fn b_collect_memory_effect_sources(sources: view::BorrowEdgeGroup, request: Access, context: *mut std::ffi::c_void,
-        inspect: unsafe extern "C" fn(*const std::ffi::c_void) -> EffectSourceView,
-        step: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void, u32, u32, Access, u32) -> u32) -> u32;
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressSourceInfo,
+        get_path: unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_void,
+        possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+        external_at: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> u32,
+        push_record: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void, Access, u32)) -> u32;
 }
 
-unsafe extern "C" fn inspect_effect_source(source: *const std::ffi::c_void) -> EffectSourceView {
-    let (kind, writable) = match unsafe { &*source.cast::<view::Source>() } {
-        view::Source::Position(origin) => (EffectSourceKind::Position, origin.writable),
-        view::Source::External => (EffectSourceKind::External, false),
-        _ => (EffectSourceKind::Other, false),
-    };
-    EffectSourceView { kind, writable: u32::from(writable) }
+unsafe extern "C" fn source_external_at(source: *const std::ffi::c_void, when: *const std::ffi::c_void) -> u32 {
+    let when = unsafe { &*when.cast::<bounds::Clause>() };
+    u32::from(source_has_external_memory(unsafe { &*source.cast::<view::Source>() }, || Some(when)))
+}
+
+unsafe extern "C" fn lazy_clause_path<P: FnOnce() -> bounds::Clause>(context: *mut std::ffi::c_void) -> *const std::ffi::c_void {
+    std::ptr::from_ref::<bounds::Clause>(unsafe { &*context.cast::<std::cell::LazyCell<bounds::Clause, P>>() }).cast()
 }
 
 struct EffectSources<'b, P, W> {
@@ -1328,21 +1281,18 @@ struct EffectSources<'b, P, W> {
 }
 
 impl<'b, P: FnOnce() -> bounds::Clause, W: FnOnce() -> Option<&'b bounds::Proof>> EffectSources<'b, P, W> {
-    unsafe extern "C" fn step(
+    unsafe extern "C" fn path(context: *mut std::ffi::c_void) -> *const std::ffi::c_void {
+        std::ptr::from_ref::<bounds::Clause>(&unsafe { &*context.cast::<Self>() }.path).cast()
+    }
+
+    unsafe extern "C" fn push(
         context: *mut std::ffi::c_void, source: *const std::ffi::c_void, when: *const std::ffi::c_void,
-        check_external: u32, record: u32, access: Access, retain_value: u32,
-    ) -> u32 {
+        access: Access, retain_value: u32,
+    ) {
         let input = unsafe { &mut *context.cast::<Self>() };
-        let source = unsafe { &*source.cast::<view::Source>() };
-        let when = bounds::Clause::both(unsafe { &*when.cast::<bounds::Clause>() }, &input.path);
-        if !when.possible() { return 0; }
-        let ext = u32::from(check_external != 0 && source_has_external_memory(source, || Some(&when)));
-        if record != 0 {
-            let view::Source::Position(origin) = source else { unreachable!() };
-            let written = if retain_value != 0 { input.written.cloned() } else { None };
-            input.records.push((origin.clone(), when, access, written));
-        }
-        ext
+        let view::Source::Position(origin) = (unsafe { &*source.cast::<view::Source>() }) else { unreachable!() };
+        let written = if retain_value != 0 { input.written.cloned() } else { None };
+        input.records.push((origin.clone(), unsafe { &*when.cast::<bounds::Clause>() }.clone(), access, written));
     }
 }
 
@@ -1352,7 +1302,7 @@ struct ConflictStep { held: KnownSlice, present: u32 }
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::memory_access_conflicts"]
     fn b_memory_access_conflicts(accessed: view::BorrowEdgeGroup, path: *const std::ffi::c_void,
-        access: Access, region_layout: RegionLayout, context: *mut std::ffi::c_void,
+        access: Access, region_stride: usize, context: *mut std::ffi::c_void,
         possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
         select: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void) -> ConflictStep,
         descendant: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> u32,
@@ -1439,7 +1389,8 @@ impl MemoryEffect {
         };
         let external = unsafe {
             b_collect_memory_effect_sources(sources.into(), access, std::ptr::from_mut(&mut state).cast(),
-                inspect_effect_source, EffectSources::<'b, P, W>::step)
+                inspect_address_source, EffectSources::<'b, P, W>::path, clause_possible,
+                source_external_at, EffectSources::<'b, P, W>::push)
         };
         MemoryEffect { external: (external != 0).then_some(access), known: state.records }
     }
@@ -1454,10 +1405,7 @@ impl MemoryEffect {
         if origin.base!=*layout||!same_position_resource(source,borrow){return None;}
         bounds::Condition::index_equal(*written,index).truth_in(when)
     }
-    // The loop owner uses this query only for a forward cursor's preceding iterations.
-    pub(super) fn outside_element_bytes(&self,position:&Position,scalar:Scalar,index:Option<bounds::Operand>)->u8 {
-        self.accessed_bytes(position, scalar, index, Access::Read, true)
-    }
+
     fn origin_written_bytes(origin:&Origin,when:&bounds::Clause,position:&Position,scalar:Scalar,index:Option<bounds::Operand>)->u8 {
         let regions = std::cell::LazyCell::new(|| origin.memory_regions(when));
         Self::project_written_bytes(origin, when, position, scalar, index, &|| regions.as_deref())
@@ -1475,7 +1423,7 @@ impl MemoryEffect {
         let mut state = AccessConflict { held, access, current: None, position: None };
         unsafe {
             b_memory_access_conflicts((&accessed.sources).into(), std::ptr::from_ref(path).cast(),
-                access, RegionLayout::LAYOUT, std::ptr::from_mut(&mut state).cast(), clause_possible,
+                access, std::mem::size_of::<MemoryRegion>(), std::ptr::from_mut(&mut state).cast(), clause_possible,
                 AccessConflict::select, AccessConflict::descendant,
                 AccessConflict::regions, AccessConflict::region_bytes) != 0
         }
@@ -1533,11 +1481,7 @@ pub(super) struct MemoryAccesses {
     known: NativeMemoryRecords<MemoryIrRow>,
     external: Option<Access>,
 }
-#[repr(C)]
-struct IrMemorySourceView { kind: EffectSourceKind, writable: u32, origin: MemoryAliasOrigin }
 
-#[repr(C)]
-struct ClosedMemoryOrigin { origin: MemoryAliasOrigin, access: Access }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1568,93 +1512,39 @@ unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::collect_ir_memory_sources"]
     fn b_collect_ir_memory_sources(known: *mut std::ffi::c_void, sources: view::BorrowEdgeGroup,
         external: OptionalMemoryAccess, request: Access, context: *mut std::ffi::c_void,
-        inspect: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void) -> IrMemorySourceView,
-        external_check: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
-        active: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressSourceInfo,
+        get_path: unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_void,
+        external_at: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> u32,
         walk: BorrowAliasWalk) -> OptionalMemoryAccess;
     #[link_name = "bootstrap.call_arguments::collect_closed_ir_memory"]
-    fn b_collect_closed_ir_memory(known: *mut std::ffi::c_void, origins: *const ClosedMemoryOrigin, count: usize,
+    fn b_collect_closed_ir_memory(known: *mut std::ffi::c_void, effects: KnownSlice,
         external: OptionalMemoryAccess, incoming: OptionalMemoryAccess,
+        inspect_origin: unsafe extern "C" fn(*const std::ffi::c_void) -> MemoryAliasOrigin,
         walk: BorrowAliasWalk) -> OptionalMemoryAccess;
 }
 
-struct IrMemorySources<P> {
-    path: std::cell::LazyCell<bounds::Clause, P>,
-    current: Option<(*const view::Source, *const bounds::Clause)>,
-    active: std::cell::OnceCell<Option<bounds::Clause>>,
-}
-
-impl<P: FnOnce() -> bounds::Clause> IrMemorySources<P> {
-    fn active(&self) -> Option<&bounds::Clause> {
-        self.active.get_or_init(|| {
-            let (_, when) = self.current.unwrap();
-            let when = bounds::Clause::both(unsafe { &*when }, &self.path);
-            when.possible().then_some(when)
-        }).as_ref()
-    }
-
-    unsafe extern "C" fn inspect(
-        context: *mut std::ffi::c_void, source: *const std::ffi::c_void, when: *const std::ffi::c_void,
-    ) -> IrMemorySourceView {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.active.take();
-        let source = source.cast::<view::Source>();
-        input.current = Some((source, when.cast()));
-        match unsafe { &*source } {
-            view::Source::Position(origin) => IrMemorySourceView {
-                kind: EffectSourceKind::Position, writable: u32::from(origin.writable), origin: MemoryAliasOrigin::of(origin),
-            },
-            view::Source::External => IrMemorySourceView {
-                kind: EffectSourceKind::External, writable: 0, origin: MemoryAliasOrigin::EMPTY,
-            },
-            _ => IrMemorySourceView { kind: EffectSourceKind::Other, writable: 0, origin: MemoryAliasOrigin::EMPTY },
-        }
-    }
-
-    unsafe extern "C" fn external(context: *const std::ffi::c_void) -> u32 {
-        let input = unsafe { &*context.cast::<Self>() };
-        let (source, _) = input.current.unwrap();
-        u32::from(source_has_external_memory(unsafe { &*source }, || input.active()))
-    }
-
-    unsafe extern "C" fn active_cb(context: *const std::ffi::c_void) -> u32 {
-        unsafe { &*context.cast::<Self>() }.active().is_some().into()
-    }
+unsafe extern "C" fn inspect_known_origin(row: *const std::ffi::c_void) -> MemoryAliasOrigin {
+    MemoryAliasOrigin::of(&unsafe { &*row.cast::<KnownMemoryEffect>() }.0)
 }
 
 impl MemoryAccesses {
     pub(super) fn record(&mut self, effect: &MemoryEffect) {
-        let origins: Vec<_> = effect.known.iter()
-            .map(|(origin, _, access, _)| ClosedMemoryOrigin { origin: MemoryAliasOrigin::of(origin), access: *access })
-            .collect();
         self.external = unsafe {
-            b_collect_closed_ir_memory(std::ptr::from_mut(&mut self.known).cast(), origins.as_ptr(), origins.len(),
-                self.external.into(), effect.external.into(), borrow_alias_walk())
+            b_collect_closed_ir_memory(std::ptr::from_mut(&mut self.known).cast(), KnownSlice::of(&effect.known),
+                self.external.into(), effect.external.into(), inspect_known_origin, borrow_alias_walk())
         }.option();
     }
 
     pub(super) fn extend_sources<P: FnOnce() -> bounds::Clause>(
         &mut self, sources: &view::Edges<view::Source>, path: P, access: Access,
     ) {
-        let mut state = IrMemorySources {
-            path: std::cell::LazyCell::new(path), current: None, active: std::cell::OnceCell::new(),
-        };
+        let mut path = std::cell::LazyCell::new(path);
         self.external = unsafe {
             b_collect_ir_memory_sources(std::ptr::from_mut(&mut self.known).cast(), sources.into(),
-                self.external.into(), access, std::ptr::from_mut(&mut state).cast(),
-                IrMemorySources::<P>::inspect, IrMemorySources::<P>::external, IrMemorySources::<P>::active_cb,
+                self.external.into(), access, std::ptr::from_mut(&mut path).cast(),
+                inspect_address_source, lazy_clause_path::<P>, source_external_at,
                 borrow_alias_walk())
         }.option();
-    }
-
-    fn call_effects(&self, locals: &BTreeMap<usize, Ty>) -> Vec<MemoryAccess> {
-        materialize_ir_memory(self, locals, MemoryIrOutput::Call)
-            .into_iter().map(|row| MemoryAccess { alias: row.alias(), access: row.access }).collect()
-    }
-
-    fn pointer_aliases(&self, locals: &BTreeMap<usize, Ty>) -> Vec<MemoryAlias> {
-        materialize_ir_memory(self, locals, MemoryIrOutput::Pointer)
-            .into_iter().map(|row| row.alias()).collect()
     }
 }
 
@@ -1785,7 +1675,9 @@ impl MemoryPublication<'_> {
         let instruction = unsafe { &mut *owner.cast::<Inst>() };
         let InstKind::Call(call) = &mut instruction.kind else { unreachable!() };
         call.memory = call.memory_use.and_then(|usage| input.memory.get(&MemoryTarget::Call(usage)))
-            .map(|effect| effect.call_effects(input.locals)).unwrap_or_default();
+            .map(|effect| materialize_ir_memory(effect, input.locals, MemoryIrOutput::Call)
+                .into_iter().map(|row| MemoryAccess { alias: row.alias(), access: row.access }).collect())
+            .unwrap_or_default();
         dataflow::Span::mutable(&mut call.arguments)
     }
 
@@ -1816,7 +1708,9 @@ impl MemoryPublication<'_> {
         };
         let IndexedSource::Pointer { aliases, .. } = source else { unreachable!() };
         *aliases = input.memory.get(&MemoryTarget::Value(register))
-            .map(|effect| effect.pointer_aliases(input.locals)).unwrap_or_default();
+            .map(|effect| materialize_ir_memory(effect, input.locals, MemoryIrOutput::Pointer)
+                .into_iter().map(|row| row.alias()).collect())
+            .unwrap_or_default();
     }
 
     unsafe extern "C" fn child(owner: *mut std::ffi::c_void, index: u32) -> dataflow::Span {
@@ -2159,7 +2053,7 @@ pub(super) fn initialized_by_effects(
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::borrowed_address_positions"]
     fn b_borrowed_address_positions(fields: usize, sources: view::BorrowEdgeGroup,
-        classify: unsafe extern "C" fn(*const std::ffi::c_void) -> AddressSourceKind,
+        inspect: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressSourceInfo,
         possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
         context: *mut std::ffi::c_void,
         field: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, usize, u32) -> u32) -> u32;
@@ -2192,7 +2086,7 @@ impl BorrowedPositions<'_> {
 pub(super) fn borrowed_positions(borrow: &view::Borrow, layout: &Layout, words: &[u32]) -> Vec<Position> {
     let mut state = BorrowedPositions { words, known: vec![None; words.len()] };
     let retain = unsafe {
-        b_borrowed_address_positions(words.len(), (&borrow.sources).into(), classify_address_source,
+        b_borrowed_address_positions(words.len(), (&borrow.sources).into(), inspect_address_source,
             clause_possible, std::ptr::from_mut(&mut state).cast(), BorrowedPositions::field)
     };
     state.known.into_iter().zip(words).map(|(known, &word)| {
@@ -2276,7 +2170,6 @@ struct AddressElementOrigin {
     resource: *const view::Borrow,
     operand: *const bounds::Operand,
     kind: AddressElementKind,
-    writable: u32,
     constant: u32,
     index: u32,
 }
@@ -2284,6 +2177,7 @@ struct AddressElementOrigin {
 unsafe extern "C" {
     #[link_name = "bootstrap.call_arguments::collect_address_elements"]
     fn b_collect_address_elements(sources: view::BorrowEdgeGroup, context: *mut std::ffi::c_void,
+        inspect_source: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> AddressSourceInfo,
         inspect: unsafe extern "C" fn(*const std::ffi::c_void) -> AddressElementOrigin,
         possible: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
         emit: unsafe extern "C" fn(*mut std::ffi::c_void, AddressElementKind, *const view::Borrow,
@@ -2292,14 +2186,13 @@ unsafe extern "C" {
 
 fn collect_address_elements(borrow: &view::Borrow) -> Vec<(view::Borrow, Option<(bounds::Operand, (u32, u32))>)> {
     unsafe extern "C" fn inspect(source: *const std::ffi::c_void) -> AddressElementOrigin {
-        let skipped = AddressElementOrigin::default();
-        let view::Source::Position(origin) = (unsafe { &*source.cast::<view::Source>() }) else { return skipped; };
+        let view::Source::Position(origin) = (unsafe { &*source.cast::<view::Source>() }) else { unreachable!() };
         let (kind, resource, operand) = match &origin.root {
             Root::Resource { borrow, index } | Root::Dataset { borrow, index } =>
                 (AddressElementKind::Direct, borrow, index.as_ref()),
             Root::External(Identity::Storage(resource)) =>
                 (AddressElementKind::External, resource, None),
-            _ => return skipped,
+            _ => return AddressElementOrigin::default(),
         };
         let constant = match operand {
             Some(bounds::Operand::Constant(_, value)) => Some(*value as u32),
@@ -2307,7 +2200,7 @@ fn collect_address_elements(borrow: &view::Borrow) -> Vec<(view::Borrow, Option<
         };
         AddressElementOrigin {
             resource, operand: operand.map_or(std::ptr::null(), std::ptr::from_ref), kind,
-            writable: origin.writable.into(), constant: constant.is_some().into(), index: constant.unwrap_or_default(),
+            constant: constant.is_some().into(), index: constant.unwrap_or_default(),
         }
     }
     unsafe extern "C" fn emit(
@@ -2325,7 +2218,7 @@ fn collect_address_elements(borrow: &view::Borrow) -> Vec<(view::Borrow, Option<
     let mut updates = Vec::new();
     unsafe {
         b_collect_address_elements((&borrow.sources).into(), std::ptr::from_mut(&mut updates).cast(),
-            inspect, clause_possible, emit);
+            inspect_address_source, inspect, clause_possible, emit);
     }
     updates
 }
@@ -2406,9 +2299,8 @@ impl Builder<'_> {
             return (0..place.ty().components.len()).collect();
         };
         let (positions, index) = self.value_memory_location(place);
-        let written = if outside_element { MemoryEffect::outside_element_bytes } else { MemoryEffect::written_bytes };
         positions.iter().zip(&place.ty().components).enumerate().filter_map(|(component, (position, (scalar, _)))| {
-            (written(effect, position, *scalar, index) != 0).then_some(component)
+            (effect.accessed_bytes(position, *scalar, index, Access::Read, outside_element) != 0).then_some(component)
         }).collect()
     }
     pub(super) fn address_write_components(&self,positions:&[Position],place:&Place)->Vec<usize> {
@@ -2810,7 +2702,7 @@ unsafe extern "C"{
  #[link_name="bootstrap.call_arguments::take_address_step"]fn take_address_step(cursor:AddressPhase,facts:TakeAddressFacts)->TakeAddressStep;
  #[link_name="bootstrap.call_arguments::address_tail"]fn address_tail(parts:PartSlice,size:u32,first:u32,out_indices:*mut usize,out_offsets:*mut u32)->AddressTailResult;
  #[link_name="bootstrap.call_arguments::external_position_step"]fn external_position_step(cursor:AddressPhase,facts:ExternalPositionFacts)->ExternalPositionStep;
- #[link_name="bootstrap.call_arguments::data_external_sources"]fn b_data_external_sources(pending:u32,sources:view::BorrowEdgeGroup,is_external:unsafe extern "C" fn(*const std::ffi::c_void)->u32)->u32;
+ #[link_name="bootstrap.call_arguments::data_external_sources"]fn b_data_external_sources(pending:u32,sources:view::BorrowEdgeGroup,inspect:unsafe extern "C" fn(*const std::ffi::c_void,*const std::ffi::c_void)->AddressSourceInfo)->u32;
 }
 fn project_address_tail(source:&mut Origin,first:u32,align:u32){
  let n=source.layout.parts.len();
@@ -2823,8 +2715,7 @@ fn project_address_tail(source:&mut Origin,first:u32,align:u32){
  source.layout=Layout{size:res.size,align,parts:parts.into()};source.positions=positions.into();source.initialized=initialized.into();source.words=offsets.into();source.base=source.layout.clone();
 }
 fn data_sources_external(borrow:&view::Borrow)->bool{
- unsafe extern "C" fn is_external(source:*const std::ffi::c_void)->u32 { u32::from(matches!(unsafe{&*source.cast::<view::Source>()},view::Source::External)) }
- unsafe{b_data_external_sources(u32::from(borrow.pending()),(&borrow.sources).into(),is_external)!=0}
+ unsafe{b_data_external_sources(u32::from(borrow.pending()),(&borrow.sources).into(),inspect_address_source)!=0}
 }
 
 impl PublicAddressStorage for view::Borrow {

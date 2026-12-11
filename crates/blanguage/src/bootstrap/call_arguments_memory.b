@@ -8,13 +8,8 @@ import blink.windows.native_rows;
 CallAccess known_access(KnownSlice known, usize at) on cpu {
     return unsafe_position<CallAccess>(unsafe_address(address_bits(known.data) + at * known.stride + known.access_offset));
 }
-RegionBytes region_bytes_at(address data, usize at, RegionLayout layout) on cpu {
-    u64 base = address_bits(data) + at * layout.stride;
-    return RegionBytes(
-        unsafe_position<u32>(unsafe_address(base + layout.word_offset)),
-        unsafe_position<u32>(unsafe_address(base + layout.offset_offset)),
-        unsafe_position<u32>(unsafe_address(base + layout.size_offset))
-    );
+RegionBytes region_bytes_at(address data, usize at, usize stride) on cpu {
+    return unsafe_position<RegionBytes>(unsafe_address(address_bits(data) + at * stride));
 }
 u32 impl_seed_memory_regions(PartSlice parts, usize limit, RegionSeedKind kind, u32 materialize, address out_bytes) on cpu {
     if (kind == RegionSeedKind::External) { return 0; }
@@ -38,8 +33,8 @@ u32 impl_project_memory_regions(RegionProjectInput input, address output,
         u64 limit = u64(part_off) + u64(part_sz);
         if (limit > u64(input.parent_size)) { return 0; }
         usize at = 0u64;
-        while (at < input.parent_count) {
-            RegionBytes region = region_bytes_at(input.regions_data, at, input.region_layout);
+        while (at < input.regions.count) {
+            RegionBytes region = region_bytes_at(input.regions.data, at, input.region_stride);
             u32 first = part_off > region.word ? part_off : region.word;
             u32 region_end = region.word + region.size;
             u32 end = u32(limit) < region_end ? u32(limit) : region_end;
@@ -102,23 +97,33 @@ u8 impl_project_address_write_bytes(address position, u32 width, usize position_
     return bytes;
 }
 u32 impl_collect_memory_effect_sources(BorrowEdgeGroup sources, CallAccess request, address context,
-    cfn<EffectSourceView,address> inspect,
-    cfn<u32,address,address,address,u32,u32,CallAccess,u32> step) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(step) {
+    cfn<AddressSourceInfo,address,address> inspect,
+    cfn<address,address> get_path,
+    cfn<u32,address> possible,
+    cfn<u32,address,address> external_at,
+    cfn<void,address,address,address,CallAccess,u32> push_record) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(get_path)
+    requires nonzero(possible) requires nonzero(external_at) requires nonzero(push_record) {
     u32 external = 0;
+    address path_slot = address();
     FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
     while (true) {
         address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
         if (edge == address()) { return external; }
-        let source = inspect(edge);
-        if (source.kind != EffectSourceKind::Position &&
-            (source.kind != EffectSourceKind::External || external != 0)) { continue; }
-        let record = source.kind == EffectSourceKind::Position ? 1 : 0;
-        let access = source.writable != 0 ? request : CallAccess::Read;
-        let retain = record != 0 && writes(access) ? 1 : 0;
-        if (step(context, edge, borrow_edge_condition(sources, edge), external == 0 ? 1 : 0, record, access, retain) != 0) {
-            external = 1;
+        let info = inspect(edge, address());
+        if (info.tag != AddressSourceTag::Position &&
+            (info.tag != AddressSourceTag::External || external != 0)) { continue; }
+        if (path_slot == address()) { path_slot = get_path(context); }
+        address when_slot = borrow_edge_condition(sources, edge);
+        address combined = combine_clause_both(unsafe_position<address>(when_slot), unsafe_position<address>(path_slot));
+        if (possible(address_of(combined)) != 0) {
+            if (external == 0 && external_at(edge, address_of(combined)) != 0) { external = 1; }
+            if (info.tag == AddressSourceTag::Position) {
+                let access = info.writable != 0 ? request : CallAccess::Read;
+                push_record(context, edge, address_of(combined), access, writes(access) ? 1 : 0);
+            }
         }
+        clause_release(combined);
     }
 }
 OptionalMemoryAccess impl_merge_external_memory_access(OptionalMemoryAccess left, OptionalMemoryAccess right) on cpu {
@@ -134,36 +139,43 @@ struct MemoryAliasCollector {
 };
 OptionalMemoryAccess impl_collect_ir_memory_sources(address known, BorrowEdgeGroup sources,
     OptionalMemoryAccess external, CallAccess request, address context,
-    cfn<IrMemorySourceView,address,address,address> inspect, cfn<u32,address> external_check,
-    cfn<u32,address> active, BorrowAliasWalk walk) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(external_check)
-    requires nonzero(active) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
+    cfn<AddressSourceInfo,address,address> inspect, cfn<address,address> get_path,
+    cfn<u32,address,address> external_at, BorrowAliasWalk walk) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(get_path)
+    requires nonzero(external_at) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
     OptionalMemoryAccess result = external;
     let incoming = OptionalMemoryAccess(request, 1);
+    address path_slot = address();
     FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
     while (true) {
         address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
         if (edge == address()) { return result; }
-        let source = inspect(context, edge, borrow_edge_condition(sources, edge));
+        let info = inspect(edge, address());
         let merged = impl_merge_external_memory_access(result, incoming);
         let needs_external = result.present == 0 || merged.access != result.access;
-        if (source.kind != EffectSourceKind::Position &&
-            (source.kind != EffectSourceKind::External || !needs_external)) { continue; }
-        if (needs_external && external_check(context) != 0) { result = merged; }
-        if (source.kind == EffectSourceKind::Position) {
-            append_ir_memory_origin_inner(known, source.writable != 0 ? request : CallAccess::Read,
-                source.origin, walk, 1, context, active);
+        if (info.tag != AddressSourceTag::Position &&
+            (info.tag != AddressSourceTag::External || !needs_external)) { continue; }
+        if (path_slot == address()) { path_slot = get_path(context); }
+        address when_slot = borrow_edge_condition(sources, edge);
+        address combined = combine_clause_both(unsafe_position<address>(when_slot), unsafe_position<address>(path_slot));
+        if (walk.possible(address_of(combined)) != 0) {
+            if (needs_external && external_at(edge, address_of(combined)) != 0) { result = merged; }
+            if (info.tag == AddressSourceTag::Position) {
+                append_ir_memory_origin_inner(known, info.writable != 0 ? request : CallAccess::Read,
+                    walk.inspect(edge), walk, 0, address(), walk.possible);
+            }
         }
+        clause_release(combined);
     }
 }
-OptionalMemoryAccess impl_collect_closed_ir_memory(address known, address origins, usize count,
+OptionalMemoryAccess impl_collect_closed_ir_memory(address known, KnownSlice effects,
     OptionalMemoryAccess external, OptionalMemoryAccess incoming,
-    BorrowAliasWalk walk) on cpu
-    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
+    cfn<MemoryAliasOrigin,address> inspect_origin, BorrowAliasWalk walk) on cpu
+    requires nonzero(inspect_origin) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
     usize index = 0u64;
-    while (index < count) {
-        let row = unsafe_position<ClosedMemoryOrigin>(unsafe_address(address_bits(origins) + index * size_of<ClosedMemoryOrigin>()));
-        append_ir_memory_origin_inner(known, row.access, row.origin, walk, 0, address(), walk.possible);
+    while (index < effects.count) {
+        address row = unsafe_address(address_bits(effects.data) + index * effects.stride);
+        append_ir_memory_origin_inner(known, known_access(effects, index), inspect_origin(row), walk, 0, address(), walk.possible);
         index += 1u64;
     }
     return impl_merge_external_memory_access(external, incoming);
@@ -461,7 +473,7 @@ u32 impl_same_position_resource(address left, address right, usize sources_strid
         b = y.parent;
     }
 }
-u32 check_memory_conflict_edge(address edge, address active, CallAccess access, RegionLayout region_layout,
+u32 check_memory_conflict_edge(address edge, address active, CallAccess access, usize region_stride,
     address context, cfn<ConflictStep,address,address,address> select, cfn<u32,address,usize> descendant,
     cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
     requires nonzero(select) requires nonzero(descendant)
@@ -479,7 +491,7 @@ u32 check_memory_conflict_edge(address edge, address active, CallAccess access, 
     let reg_slice = regions(context);
     usize at = 0u64;
     while (at < reg_slice.count) {
-        let r = region_bytes_at(reg_slice.data, at, region_layout);
+        let r = region_bytes_at(reg_slice.data, at, region_stride);
         let bytes = u16(region_bytes(context, at)) >> u16(r.offset);
         let mask = (u16(1) << u16(r.size)) - u16(1);
         if ((bytes & mask) != u16(0)) { return 1; }
@@ -487,7 +499,7 @@ u32 check_memory_conflict_edge(address edge, address active, CallAccess access, 
     }
     return 0;
 }
-u32 impl_memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, RegionLayout region_layout,
+u32 impl_memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, usize region_stride,
     address context, cfn<u32,address> possible,
     cfn<ConflictStep,address,address,address> select, cfn<u32,address,usize> descendant,
     cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
@@ -501,7 +513,7 @@ u32 impl_memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAcc
         address combined = combine_clause_both(unsafe_position<address>(path), unsafe_position<address>(when_slot));
         u32 conflict = 0;
         if (possible(address_of(combined)) != 0) {
-            conflict = check_memory_conflict_edge(edge, address_of(combined), access, region_layout,
+            conflict = check_memory_conflict_edge(edge, address_of(combined), access, region_stride,
                 context, select, descendant, regions, region_bytes);
         }
         clause_release(combined);
@@ -553,13 +565,13 @@ u8 impl_memory_effect_bytes(MemoryEffectCoverage effect, address context,
     }
     return bytes;
 }
-u32 exact_written_value(u32 width, u8 all, RegionLayout region_layout, RegionSlice slice, address context,
+u32 exact_written_value(u32 width, u8 all, usize region_stride, RegionSlice slice, address context,
     cfn<u32,address,usize,u8,u32> region_check) on cpu
     requires nonzero(region_check) {
     usize at = 0u64;
     u32 exact = 0;
     while (at < slice.count) {
-        let r = region_bytes_at(slice.data, at, region_layout);
+        let r = region_bytes_at(slice.data, at, region_stride);
         u32 status = region_check(context, at, all, u32(r.offset == 0 && r.size == width));
         if (status == 2) { return 0; }
         if (status == 1) { exact = 1; }
@@ -581,7 +593,7 @@ u32 impl_written_memory_value(WrittenValueFacts facts, address context,
             if (source.bytes != u8(0)) {
                 u32 exact = 0;
                 if (source.proof != 0) {
-                    exact = exact_written_value(facts.width, all, facts.region_layout, source.regions, context, region_check);
+                    exact = exact_written_value(facts.width, all, facts.region_stride, source.regions, context, region_check);
                 }
                 u64 changed = 0u64;
                 u64 kept = 0u64;

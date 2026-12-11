@@ -4,21 +4,21 @@ import bootstrap.ordered_tree;
 import bootstrap.clause_storage;
 
 u32 walk_address_source_edge(address edge, address active, AddressSourceWalk walk, address context,
-    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address> possible,
     cfn<u32,address,address,address> visit) on cpu
-    requires nonzero(classify) requires nonzero(possible) requires nonzero(visit) {
+    requires nonzero(inspect) requires nonzero(possible) requires nonzero(visit) {
     if (possible(active) == 0) { return 1; }
-    let kind = classify(edge);
-    if (kind == AddressSourceKind::Position) {
+    let tag = inspect(edge, address()).tag;
+    if (tag == AddressSourceTag::Position) {
         return visit(context, edge, active);
     }
-    return walk == AddressSourceWalk::Write && kind == AddressSourceKind::Inactive ? 1 : 0;
+    return walk == AddressSourceWalk::Write && tag == AddressSourceTag::Inactive ? 1 : 0;
 }
 u32 impl_walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, AddressSourceWalk walk,
     address path, address context,
-    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address> possible,
     cfn<u32,address,address,address> visit) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify)
+    requires nonzero(sources.stride) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(visit) {
     if (unavailable != 0) { return 0; }
     FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
@@ -28,18 +28,18 @@ u32 impl_walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, AddressS
         address when_slot = borrow_edge_condition(sources, edge);
         if (path != address()) {
             address combined = combine_clause_both(unsafe_position<address>(path), unsafe_position<address>(when_slot));
-            let ok = walk_address_source_edge(edge, address_of(combined), walk, context, classify, possible, visit);
+            let ok = walk_address_source_edge(edge, address_of(combined), walk, context, inspect, possible, visit);
             clause_release(combined);
             if (ok == 0) { return 0; }
-        } else if (walk_address_source_edge(edge, when_slot, walk, context, classify, possible, visit) == 0) {
+        } else if (walk_address_source_edge(edge, when_slot, walk, context, inspect, possible, visit) == 0) {
             return 0;
         }
     }
 }
 void impl_normalize_address_origin(address sources, u32 pending, address base, address context,
-    cfn<OriginSourceKind,address,address> classify,
+    cfn<AddressSourceInfo,address,address> inspect,
     cfn<void,address,OriginSourceAction,address,address> emit) on cpu
-    requires nonzero(classify) requires nonzero(emit) {
+    requires nonzero(inspect) requires nonzero(emit) {
     if (sources == address()) {
         emit(context, OriginSourceAction::Direct, address(), address());
         return;
@@ -49,13 +49,13 @@ void impl_normalize_address_origin(address sources, u32 pending, address base, a
     while (true) {
         address edge = ordered_tree_step(group.tree, group.stride, address_of(cursor), 0);
         if (edge == address()) { break; }
-        let kind = classify(edge, base);
+        let info = inspect(edge, base);
         OriginSourceAction action = OriginSourceAction::Retain;
-        if (kind == OriginSourceKind::Position) {
+        if (info.tag == AddressSourceTag::Position && info.same_layout != 0) {
             action = OriginSourceAction::Project;
-        } else if (kind == OriginSourceKind::Inactive) {
+        } else if (info.tag == AddressSourceTag::Inactive) {
             action = OriginSourceAction::Inactive;
-        } else if (kind == OriginSourceKind::External) {
+        } else if (info.tag == AddressSourceTag::External) {
             action = OriginSourceAction::External;
         }
         emit(context, action, edge, borrow_edge_condition(group, edge));
@@ -131,9 +131,9 @@ ContentWriteCoverage impl_classify_content_write(ContentStorageKind storage, u32
     return probe(context, 3) != 0 ? ContentWriteCoverage::Partial : ContentWriteCoverage::Disjoint;
 }
 u32 impl_borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
-    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address> possible,
     address context, cfn<u32,address,address,usize,u32> field) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify)
+    requires nonzero(sources.stride) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(field) {
     usize remaining = fields;
     u32 retain = 0;
@@ -142,7 +142,7 @@ u32 impl_borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
         address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
         if (edge == address()) { break; }
         if (possible(borrow_edge_condition(sources, edge)) == 0) { continue; }
-        if (classify(edge) != AddressSourceKind::Position) {
+        if (inspect(edge, address()).tag != AddressSourceTag::Position) {
             return 0;
         }
         usize at = 0u64;
@@ -155,23 +155,28 @@ u32 impl_borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
     return retain;
 }
 u32 impl_address_layout_valid(BorrowEdgeGroup sources, address base,
-    cfn<AddressLayoutKind,address,address> classify,
+    cfn<AddressSourceInfo,address,address> inspect,
     cfn<u32,address> validate) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify) requires nonzero(validate) {
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(validate) {
     FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
     while (true) {
         address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
         if (edge == address()) { return 1; }
-        let kind = classify(edge, base);
-        if (kind == AddressLayoutKind::Trusted) { continue; }
-        if (kind == AddressLayoutKind::Unknown) { return 0; }
-        if (validate(edge) == 0) { return 0; }
+        let info = inspect(edge, base);
+        if (info.tag == AddressSourceTag::External || info.tag == AddressSourceTag::Symbolic ||
+            info.tag == AddressSourceTag::Trusted || info.tag == AddressSourceTag::Inactive) { continue; }
+        if ((info.tag == AddressSourceTag::Position && info.same_layout != 0) ||
+            info.tag == AddressSourceTag::Relation) {
+            if (validate(edge) == 0) { return 0; }
+            continue;
+        }
+        return 0;
     }
 }
 AddressOriginResult impl_query_address_origin(AddressOriginRoot root, AddressOriginQuery query,
     address sources, address path,
-    cfn<AddressOriginSource,address> classify, cfn<u32,address,address> check) on cpu
-    requires nonzero(classify) requires nonzero(check) {
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address,address> check) on cpu
+    requires nonzero(inspect) requires nonzero(check) {
     if (query == AddressOriginQuery::Storage) {
         if (root == AddressOriginRoot::External) { return AddressOriginResult::False; }
         if (root != AddressOriginRoot::Derived) { return AddressOriginResult::CheckPossible; }
@@ -184,8 +189,8 @@ AddressOriginResult impl_query_address_origin(AddressOriginRoot root, AddressOri
     while (true) {
         address edge = ordered_tree_step(group.tree, group.stride, address_of(cursor), 0);
         if (edge == address()) { return AddressOriginResult::False; }
-        let kind = classify(edge);
-        if (kind == AddressOriginSource::Position) {
+        let tag = inspect(edge, address()).tag;
+        if (tag == AddressSourceTag::Position) {
             if (path != address()) {
                 address when_slot = borrow_edge_condition(group, edge);
                 address combined = combine_clause_both(unsafe_position<address>(path), unsafe_position<address>(when_slot));
@@ -196,24 +201,27 @@ AddressOriginResult impl_query_address_origin(AddressOriginRoot root, AddressOri
                 return AddressOriginResult::True;
             }
         } else if (query == AddressOriginQuery::Symbolic) {
-            if (kind == AddressOriginSource::Symbolic) { return AddressOriginResult::True; }
-            if (kind == AddressOriginSource::Relation && check(edge, address()) != 0) { return AddressOriginResult::True; }
+            if (tag == AddressSourceTag::Symbolic) { return AddressOriginResult::True; }
+            if (tag == AddressSourceTag::Relation && check(edge, address()) != 0) { return AddressOriginResult::True; }
         }
     }
 }
 void impl_collect_address_elements(BorrowEdgeGroup sources, address context,
+    cfn<AddressSourceInfo,address,address> inspect_source,
     cfn<AddressElementOrigin,address> inspect, cfn<u32,address> possible,
     cfn<void,address,AddressElementKind,address,address,address,u32,u32> emit) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect)
+    requires nonzero(sources.stride) requires nonzero(inspect_source) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(emit) {
     FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
     while (true) {
         address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
         if (edge == address()) { return; }
-        let origin = inspect(edge);
-        if (origin.kind == AddressElementKind::Ignore || origin.writable == 0) { continue; }
+        let info = inspect_source(edge, address());
+        if (info.tag != AddressSourceTag::Position || info.writable == 0) { continue; }
         address when_slot = borrow_edge_condition(sources, edge);
         if (possible(when_slot) == 0) { continue; }
+        let origin = inspect(edge);
+        if (origin.kind == AddressElementKind::Ignore) { continue; }
         u32 low = origin.constant != 0 ? origin.index : 0;
         u32 high = origin.constant != 0 ? origin.index : 0xffffffff;
         emit(context, origin.kind, origin.resource, when_slot, origin.operand, low, high);
@@ -338,15 +346,15 @@ ExternalPositionStep impl_external_position_step(Phase cursor,ExternalPositionFa
  return ExternalPositionStep(c,facts.external!=0?ExternalPositionNeed::ReadyExternal:ExternalPositionNeed::ReadyBorrowed);
 }
 u32 impl_data_external_sources(u32 pending, BorrowEdgeGroup sources,
-    cfn<u32,address> is_external) on cpu
-    requires nonzero(sources.stride) requires nonzero(is_external) {
+    cfn<AddressSourceInfo,address,address> inspect) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) {
     if (pending != 0) { return 0; }
     FactCursor cursor = ordered_tree_cursor(sources.tree, sources.stride);
     u32 seen = 0;
     while (true) {
         address edge = ordered_tree_step(sources.tree, sources.stride, address_of(cursor), 0);
         if (edge == address()) { return seen; }
-        if (is_external(edge) == 0) { return 0; }
+        if (inspect(edge, address()).tag != AddressSourceTag::External) { return 0; }
         seen = 1;
     }
 }

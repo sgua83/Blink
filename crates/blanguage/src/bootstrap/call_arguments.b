@@ -33,17 +33,17 @@ extern "C" FunctionValueStep function_value_step(Phase cursor,FunctionValueFacts
 extern "C" TakeAddressStep take_address_step(Phase cursor,TakeAddressFacts facts) on cpu { return impl_take_address_step(cursor, facts); }
 extern "C" u32 walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, AddressSourceWalk walk,
     address path, address context,
-    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address> possible,
     cfn<u32,address,address,address> visit) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify)
+    requires nonzero(sources.stride) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(visit) {
-    return impl_walk_address_sources(sources, unavailable, walk, path, context, classify, possible, visit);
+    return impl_walk_address_sources(sources, unavailable, walk, path, context, inspect, possible, visit);
 }
 extern "C" void normalize_address_origin(address sources, u32 pending, address base, address context,
-    cfn<OriginSourceKind,address,address> classify,
+    cfn<AddressSourceInfo,address,address> inspect,
     cfn<void,address,OriginSourceAction,address,address> emit) on cpu
-    requires nonzero(classify) requires nonzero(emit) {
-    impl_normalize_address_origin(sources, pending, base, context, classify, emit);
+    requires nonzero(inspect) requires nonzero(emit) {
+    impl_normalize_address_origin(sources, pending, base, context, inspect, emit);
 }
 extern "C" OriginProjectionResult project_address_origin(OriginProjectionInput input) on cpu { return impl_project_address_origin(input); }
 extern "C" AddressPositionResult address_position_at(u32 word, PartSlice parts, address initialized,
@@ -55,30 +55,31 @@ extern "C" AddressPositionResult address_position_at(u32 word, PartSlice parts, 
 extern "C" ContentWriteCoverage classify_content_write(ContentStorageKind storage, u32 has_position,
     address context, cfn<u32,address,u32> probe) on cpu requires nonzero(probe) { return impl_classify_content_write(storage, has_position, context, probe); }
 extern "C" u32 borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
-    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address> possible,
     address context, cfn<u32,address,address,usize,u32> field) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify)
+    requires nonzero(sources.stride) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(field) {
-    return impl_borrowed_address_positions(fields, sources, classify, possible, context, field);
+    return impl_borrowed_address_positions(fields, sources, inspect, possible, context, field);
 }
 extern "C" u32 address_layout_valid(BorrowEdgeGroup sources, address base,
-    cfn<AddressLayoutKind,address,address> classify,
+    cfn<AddressSourceInfo,address,address> inspect,
     cfn<u32,address> validate) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify) requires nonzero(validate) {
-    return impl_address_layout_valid(sources, base, classify, validate);
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(validate) {
+    return impl_address_layout_valid(sources, base, inspect, validate);
 }
 extern "C" AddressOriginResult query_address_origin(AddressOriginRoot root, AddressOriginQuery query,
     address sources, address path,
-    cfn<AddressOriginSource,address> classify, cfn<u32,address,address> check) on cpu
-    requires nonzero(classify) requires nonzero(check) {
-    return impl_query_address_origin(root, query, sources, path, classify, check);
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address,address> check) on cpu
+    requires nonzero(inspect) requires nonzero(check) {
+    return impl_query_address_origin(root, query, sources, path, inspect, check);
 }
 extern "C" void collect_address_elements(BorrowEdgeGroup sources, address context,
+    cfn<AddressSourceInfo,address,address> inspect_source,
     cfn<AddressElementOrigin,address> inspect, cfn<u32,address> possible,
     cfn<void,address,AddressElementKind,address,address,address,u32,u32> emit) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect)
+    requires nonzero(sources.stride) requires nonzero(inspect_source) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(emit) {
-    impl_collect_address_elements(sources, context, inspect, possible, emit);
+    impl_collect_address_elements(sources, context, inspect_source, inspect, possible, emit);
 }
 extern "C" OriginBindPlan bind_address_origin(AddressOriginRoot root, AddressOriginBindingMode mode) on cpu { return impl_bind_address_origin(root, mode); }
 extern "C" address bind_address_identity_values(address original, address output,
@@ -295,25 +296,27 @@ extern "C" u8 project_address_write_bytes(address position, u32 width, usize pos
     cfn<RegionWriteFacts,address,address,usize> region) on cpu
     requires nonzero(inspect) requires nonzero(region) { return impl_project_address_write_bytes(position, width, position_stride, context, inspect, region); }
 extern "C" u32 collect_memory_effect_sources(BorrowEdgeGroup sources, CallAccess request, address context,
-    cfn<EffectSourceView,address> inspect,
-    cfn<u32,address,address,address,u32,u32,CallAccess,u32> step) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(step) {
-    return impl_collect_memory_effect_sources(sources, request, context, inspect, step);
+    cfn<AddressSourceInfo,address,address> inspect, cfn<address,address> get_path,
+    cfn<u32,address> possible, cfn<u32,address,address> external_at,
+    cfn<void,address,address,address,CallAccess,u32> push_record) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(get_path)
+    requires nonzero(possible) requires nonzero(external_at) requires nonzero(push_record) {
+    return impl_collect_memory_effect_sources(sources, request, context, inspect, get_path, possible, external_at, push_record);
 }
 extern "C" OptionalMemoryAccess merge_external_memory_access(OptionalMemoryAccess left, OptionalMemoryAccess right) on cpu { return impl_merge_external_memory_access(left, right); }
 extern "C" OptionalMemoryAccess collect_ir_memory_sources(address known, BorrowEdgeGroup sources,
     OptionalMemoryAccess external, CallAccess request, address context,
-    cfn<IrMemorySourceView,address,address,address> inspect, cfn<u32,address> external_check,
-    cfn<u32,address> active, BorrowAliasWalk walk) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(external_check)
-    requires nonzero(active) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
-    return impl_collect_ir_memory_sources(known, sources, external, request, context, inspect, external_check, active, walk);
+    cfn<AddressSourceInfo,address,address> inspect, cfn<address,address> get_path,
+    cfn<u32,address,address> external_at, BorrowAliasWalk walk) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(get_path)
+    requires nonzero(external_at) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
+    return impl_collect_ir_memory_sources(known, sources, external, request, context, inspect, get_path, external_at, walk);
 }
-extern "C" OptionalMemoryAccess collect_closed_ir_memory(address known, address origins, usize count,
+extern "C" OptionalMemoryAccess collect_closed_ir_memory(address known, KnownSlice effects,
     OptionalMemoryAccess external, OptionalMemoryAccess incoming,
-    BorrowAliasWalk walk) on cpu
-    requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
-    return impl_collect_closed_ir_memory(known, origins, count, external, incoming, walk);
+    cfn<MemoryAliasOrigin,address> inspect_origin, BorrowAliasWalk walk) on cpu
+    requires nonzero(inspect_origin) requires nonzero(walk.stride) requires nonzero(walk.inspect) requires nonzero(walk.possible) {
+    return impl_collect_closed_ir_memory(known, effects, external, incoming, inspect_origin, walk);
 }
 extern "C" void project_memory_aliases(MemoryAliasOrigin origin, BorrowAliasWalk walk,
     address context, cfn<u32,address,MemoryIrRow> needed, address output_records) on cpu
@@ -337,13 +340,13 @@ extern "C" u32 same_position_resource(address left, address right, usize sources
     requires nonzero(inspect) requires nonzero(equal) {
     return impl_same_position_resource(left, right, sources_stride, inputs_stride, inspect, equal);
 }
-extern "C" u32 memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, RegionLayout region_layout,
+extern "C" u32 memory_access_conflicts(BorrowEdgeGroup accessed, address path, CallAccess access, usize region_stride,
     address context, cfn<u32,address> possible,
     cfn<ConflictStep,address,address,address> select, cfn<u32,address,usize> descendant,
     cfn<RegionSlice,address> regions, cfn<u8,address,usize> region_bytes) on cpu
     requires nonzero(accessed.stride) requires nonzero(possible) requires nonzero(select)
     requires nonzero(descendant) requires nonzero(regions) requires nonzero(region_bytes) {
-    return impl_memory_access_conflicts(accessed, path, access, region_layout, context, possible, select, descendant, regions, region_bytes);
+    return impl_memory_access_conflicts(accessed, path, access, region_stride, context, possible, select, descendant, regions, region_bytes);
 }
 extern "C" void push_memory_effect_record(address records, usize width, address record) on cpu
     requires nonzero(width) { impl_push_memory_effect_record(records, width, record); }
@@ -361,9 +364,9 @@ extern "C" u32 written_memory_value(WrittenValueFacts facts, address context,
 extern "C" AddressTailResult address_tail(PartSlice parts, u32 size, u32 first, address out_indices, address out_offsets) on cpu { return impl_address_tail(parts, size, first, out_indices, out_offsets); }
 extern "C" ExternalPositionStep external_position_step(Phase cursor,ExternalPositionFacts facts) on cpu { return impl_external_position_step(cursor, facts); }
 extern "C" u32 data_external_sources(u32 pending, BorrowEdgeGroup sources,
-    cfn<u32,address> is_external) on cpu
-    requires nonzero(sources.stride) requires nonzero(is_external) {
-    return impl_data_external_sources(pending, sources, is_external);
+    cfn<AddressSourceInfo,address,address> inspect) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect) {
+    return impl_data_external_sources(pending, sources, inspect);
 }
 extern "C" void lower_call_dataset_writes(address context, usize arguments, DatasetWriteHost host) on cpu
     requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.field)

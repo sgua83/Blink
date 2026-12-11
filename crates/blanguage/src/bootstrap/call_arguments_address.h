@@ -5,20 +5,18 @@ import codec.ir_dataflow;
 import bootstrap.call_arguments_types;
 
 struct AddressTailResult { u32 size; usize count; };
-enum AddressSourceKind:u32 { Position=0; Inactive=1; Other=2; };
 enum AddressSourceWalk:u32 { Write=0; DerivedRegion=1; };
 u32 impl_walk_address_sources(BorrowEdgeGroup sources, u32 unavailable, AddressSourceWalk walk,
     address path, address context,
-    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address> possible,
     cfn<u32,address,address,address> visit) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify)
+    requires nonzero(sources.stride) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(visit);
-enum OriginSourceKind:u32 { Position=0; Inactive=1; External=2; Other=3; };
 enum OriginSourceAction:u32 { Direct=0; Project=1; Inactive=2; External=3; Retain=4; Pending=5; };
 void impl_normalize_address_origin(address sources, u32 pending, address base, address context,
-    cfn<OriginSourceKind,address,address> classify,
+    cfn<AddressSourceInfo,address,address> inspect,
     cfn<void,address,OriginSourceAction,address,address> emit) on cpu
-    requires nonzero(classify) requires nonzero(emit);
+    requires nonzero(inspect) requires nonzero(emit);
 enum OriginProjectionResult:u32 { Missing=0; ReadOnly=1; Writable=2; };
 struct OriginProjectionInput {
     address selected_words; address selected_init; usize selected_count;
@@ -39,36 +37,34 @@ enum ContentWriteCoverage:u32 { Disjoint=0; Partial=1; Complete=2; };
 ContentWriteCoverage impl_classify_content_write(ContentStorageKind storage, u32 has_position,
     address context, cfn<u32,address,u32> probe) on cpu requires nonzero(probe);
 u32 impl_borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
-    cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address> possible,
     address context, cfn<u32,address,address,usize,u32> field) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify)
+    requires nonzero(sources.stride) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(field);
-enum AddressLayoutKind:u32 { Trusted=0; Parent=1; Relation=2; Unknown=3; };
 u32 impl_address_layout_valid(BorrowEdgeGroup sources, address base,
-    cfn<AddressLayoutKind,address,address> classify,
+    cfn<AddressSourceInfo,address,address> inspect,
     cfn<u32,address> validate) on cpu
-    requires nonzero(sources.stride) requires nonzero(classify) requires nonzero(validate);
+    requires nonzero(sources.stride) requires nonzero(inspect) requires nonzero(validate);
 enum AddressOriginRoot:u32 { External=0; Derived=1; Dataset=2; Stored=3; Parameter=4; Resource=5; };
 enum AddressOriginQuery:u32 { Storage=0; Symbolic=1; };
-enum AddressOriginSource:u32 { Position=0; Symbolic=1; Relation=2; Other=3; };
 enum AddressOriginResult:u32 { False=0; True=1; CheckPossible=2; };
 AddressOriginResult impl_query_address_origin(AddressOriginRoot root, AddressOriginQuery query,
     address sources, address path,
-    cfn<AddressOriginSource,address> classify, cfn<u32,address,address> check) on cpu
-    requires nonzero(classify) requires nonzero(check);
+    cfn<AddressSourceInfo,address,address> inspect, cfn<u32,address,address> check) on cpu
+    requires nonzero(inspect) requires nonzero(check);
 enum AddressElementKind:u32 { Ignore=0; Direct=1; External=2; };
 struct AddressElementOrigin {
     address resource;
     address operand;
     AddressElementKind kind;
-    u32 writable;
     u32 constant;
     u32 index;
 };
 void impl_collect_address_elements(BorrowEdgeGroup sources, address context,
+    cfn<AddressSourceInfo,address,address> inspect_source,
     cfn<AddressElementOrigin,address> inspect, cfn<u32,address> possible,
     cfn<void,address,AddressElementKind,address,address,address,u32,u32> emit) on cpu
-    requires nonzero(sources.stride) requires nonzero(inspect)
+    requires nonzero(sources.stride) requires nonzero(inspect_source) requires nonzero(inspect)
     requires nonzero(possible) requires nonzero(emit);
 enum AddressOriginBindingMode:u32 { Substitute=0; Outputs=1; Call=2; };
 struct OriginBindPlan {
@@ -109,5 +105,5 @@ enum ExternalPositionNeed:u32 {BadTarget=0;BadArguments=1;Type=2;Owned=3;BadLayo
 struct ExternalPositionStep {Phase cursor;ExternalPositionNeed need;};
 ExternalPositionStep impl_external_position_step(Phase cursor,ExternalPositionFacts facts) on cpu;
 u32 impl_data_external_sources(u32 pending, BorrowEdgeGroup sources,
-    cfn<u32,address> is_external) on cpu
-    requires nonzero(sources.stride) requires nonzero(is_external);
+    cfn<AddressSourceInfo,address,address> inspect) on cpu
+    requires nonzero(sources.stride) requires nonzero(inspect);

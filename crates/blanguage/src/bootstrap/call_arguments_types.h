@@ -9,6 +9,8 @@ struct Phase {u32 phase;};
 struct BorrowOutputShape { BorrowEdgeGroup inputs; BorrowEdgeGroup calls; BorrowEdgeGroup reads; BorrowEdgeGroup sources; };
 struct BorrowOutputKey { cfn<i32,address,address> compare; cfn<void,address,address> key; };
 struct PartSlice { address data; usize count; usize stride; usize scalar_offset; usize word_offset; };
+enum AddressSourceTag:u32 { Position=0; Inactive=1; External=2; Relation=3; Symbolic=4; Trusted=5; Other=6; };
+struct AddressSourceInfo { AddressSourceTag tag; u32 writable; u32 same_layout; };
 
 bool reads(CallAccess access) on cpu;
 bool writes(CallAccess access) on cpu;
