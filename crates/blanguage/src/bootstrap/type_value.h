@@ -7,26 +7,14 @@ import bootstrap.clause_storage;
 
 // Descriptors borrow the actual semantic input. Host owns bound temporaries
 // and the final Ty containers.
-struct Text { address bytes; u64 length; };
-struct Type { address value; Text name; u64 arguments; u32 flags; u32 canonical; };
-struct Facts { u32 numeric; u32 integer; u64 components; Text name; };
+struct Type { address value; NameBytes name; u64 arguments; u32 flags; u32 canonical; };
+struct Facts { u32 numeric; u32 integer; u64 components; NameBytes name; };
 struct Count { u32 present; u32 value; };
 struct Extent { u32 size; u32 alignment; };
 struct PhysicalShape { u32 size; u32 alignment_order; };
 struct TypeSource { TypeRef node; Span span; };
 enum Site:u32 { Root=0; Record=1; Field=2; Variant=3; CleanupParameter=4; };
 enum Binding:u32 { Record=0; Cleanup=1; };
-enum Problem:u32 {
-    Contracts=0; Texture=1; Void=2; Never=3; Tile=4; TaskArguments=5; TaskOverflow=6;
-    OwnedArguments=7; ReleaseForm=8; ReleaseShape=9; DatasetView=10; OwnedCycle=11;
-    ReleaseResult=12; ReleasePayload=13; ResultArguments=14; ResultType=15; ResultTile=16;
-    ResultOverflow=17; ArrayArguments=18; ArrayType=19; ArrayTile=20; ArrayLength=21;
-    ArrayOverflow=22; BuiltinArguments=23; RecordArguments=24; RecordType=25; RecordTile=26;
-    Family=27; RecordValue=28; RecordDomain=29; RecordCycle=30; EnumScalar=31;
-    VariantScalar=32; DuplicateVariantName=33; DuplicateTag=34; VariantTile=35;
-    VariantOverflow=36; DuplicateField=37; FieldOverflow=38; AlignedOverflow=39;
-    Stride=40; DatasetViewSpaced=41;
-};
 
 enum Query:u32 {
     Complete=0; Function=1; Child=2; Dataset=3; SpecializeCleanup=4; Bind=5;
@@ -48,6 +36,7 @@ enum Stage:u32 {
 struct Cursor {
     Type value; BuiltinKind kind; Stage stage; u32 wrap; u64 index;
     Type temporary; SignatureNode declaration; u32 scalar; Count count; Extent payload;
+    NameBytes release_name; NameBytes payload_name;
 };
 struct TypeState { Cursor cursor; OrderedTree members; };
 struct FrameShape { u32 bytes; u32 alignment; };
@@ -68,13 +57,13 @@ struct Request {
 enum TypeReply:u32 { Unit()=0; Bound(Type)=1; Scalar(u32)=2; Extent(Count)=3; };
 
 struct Host {
-    cfn<void,address,Site,u64,Problem,u64> failure;
+    cfn<void,address,Site,u64,u32,NameBytes> failure;
     cfn<void,address> builtin;
     cfn<void,address> unit;
     cfn<void,address> view;
     cfn<Type,address,u64> argument;
-    cfn<u32,address,Type,address> cleanup;
-    cfn<void,address> owner;
+    cfn<NameBytes,address,Type,address> cleanup;
+    cfn<NameBytes,address> owner;
     cfn<NameBytes,address> cleanup_identity;
     cfn<bool,address> owner_matches;
     cfn<void,address> use_owner;
@@ -94,10 +83,8 @@ struct Host {
     cfn<void,address> begin_record;
     cfn<Type,address> dataset_field;
     cfn<void,address,Count> reference_dataset;
-    cfn<void,address,NameBytes,u32,Extent> field;
-    cfn<PhysicalShape,address> record_shape;
-    cfn<void,address,Extent> record_extent;
-    cfn<void,address> use_record;
+    cfn<void,address,NameBytes,u32> field;
+    cfn<void,address,Extent> use_record;
     cfn<Facts,address> facts;
     cfn<bool,address> views;
     cfn<bool,address,u32> task;
@@ -119,6 +106,5 @@ extern "C" bool type_advance(inout TraversalStack frames,FrameHost frame_host,Ho
     requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
     requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
     requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
-    requires nonzero(host.record_shape) requires nonzero(host.record_extent)
     requires nonzero(host.use_record) requires nonzero(host.facts)
     requires nonzero(host.task) requires nonzero(host.views);

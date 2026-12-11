@@ -223,9 +223,9 @@ c	s	source_bind	bootstrap/source_bind.b
 c	s	generic_bindings	bootstrap/generic_bindings.b	native_rows	
 c	s	declarations	bootstrap/declarations.b	build_digest	
 c	s	capture_inputs	bootstrap/capture_inputs.b	native_rows;declarations;ordered_tree;module_load	
-c	s	type_reference	bootstrap/type_reference.b	signatures;source_bind;clause_storage	
+c	s	type_reference	bootstrap/type_reference.b	native_rows;signatures;source_bind;clause_storage	
 c	s	c_function	bootstrap/c_function.b	value_format	
-c	s	type_value	bootstrap/type_value.b	active_types;ordered_tree;instance_domain;shared_type_layout;clause_storage	
+c	s	type_value	bootstrap/type_value.b	native_rows;active_types;ordered_tree;instance_domain;shared_type_layout;clause_storage	
 c	s	generic_match	bootstrap/generic_match.b	native_rows	
 c	s	generic_specialize	bootstrap/generic_specialize.b	generic_match	
 c	s	generic_instance	bootstrap/generic_instance.b	generic_match;generic_specialize;native_rows	

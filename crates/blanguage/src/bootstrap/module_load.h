@@ -12,11 +12,6 @@ struct LoadInput {
     u32 compiled;
     address functions;
 };
-enum LoadFailure:u32 {
-    ModuleName=22; ImportName=24; DuplicateRecord=25; InterfaceBody=26;
-    MissingBody=27; Signature=28; ImplementationBody=29; DuplicateValue=30;
-    ReservedRecord=184; DuplicateSet=233; MissingRequirement=270;
-};
 enum ModuleRequest:u32 { Entry=0; Import=1; Export=2; };
 
 struct ModuleFrame { address owner; LoadInput input; NameRows imports; };
@@ -42,7 +37,7 @@ struct ModuleLoadHost {
     cfn<void,address,address> enter;
     cfn<void,address,address,address,u64,NameBytes,u32> insert_type;
     cfn<u32,address,address,address,u64,NameBytes,Optional<FunctionRef>,u32,u32> insert_function;
-    cfn<void,address,address,LoadFailure,address,Span,NameBytes,NameBytes> report;
+    cfn<void,address,address,Span,u32,NameBytes> report;
 };
 
 extern "C" ModuleResult load(ModuleLoadHost host,ModuleRequest request,NameBytes name) on cpu
@@ -61,27 +56,27 @@ enum SourceRoute:u32 { Function=0; CheckDomain=1; ValidateProgram=2; Program=3; 
 extern "C" u32 source_module_entry(SignatureNode source,u32 local,u32 exported) on cpu;
 
 struct SourcePlan { SourceRoute route; u32 schedule; u32 cpu_signature; };
-struct SourceCandidate {
-    NameBytes key;
-    address definition;
+struct SourceFunction {
     SignatureNode source;
     u32 compiled;
     u32 local;
     u32 exported;
     u32 domain;
-    u32 selected;
 };
 enum SourceExpansion:u32 { Closed=0; Open=1; Failed=2; };
 struct SourcePlanningHost {
     address context;
-    cfn<SourceCandidate,address> next;
-    cfn<u32,address,address> is_open;
+    address records;
+    address functions;
+    NameBytes selected_key;
+    cfn<SignatureNode,address,address> record_source;
+    cfn<SourceFunction,address,address> describe;
     cfn<SourceExpansion,address,NameBytes,address,SourceRoute,u32> schedule;
     cfn<void,address,NameBytes> record_open;
     cfn<void,address,SourceRoute> selected;
 };
 extern "C" u32 plan_source_module(SourceMode mode,SourcePlanningHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.is_open) requires nonzero(host.schedule)
+    requires nonzero(host.record_source) requires nonzero(host.describe) requires nonzero(host.schedule)
     requires nonzero(host.record_open) requires nonzero(host.selected);
 
 enum SourceSignature:u32 { Absent=0; Present=1; Failed=2; };

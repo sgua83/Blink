@@ -88,9 +88,81 @@ bool duplicate_declaration(address catalog,NameBytes module,NameBytes local) on 
     return find_qualified(catalog,module,local)!=address();
 }
 
+struct MessageWriter { address data; u64 length; u64 capacity; };
+
+void write_bytes(inout MessageWriter out, address bytes, u64 count) on cpu {
+    if (count == 0u64) { return; }
+    u64 needed = out.length + count;
+    if (needed > out.capacity) {
+        u64 capacity = out.capacity == 0u64 ? 128u64 : out.capacity * 2u64;
+        while (capacity < needed) { capacity *= 2u64; }
+        out.data = realloc_bytes(out.data, capacity);
+        out.capacity = capacity;
+    }
+    copy_bytes(at(out.data, out.length), bytes, count);
+    out.length = needed;
+}
+
+void write_text<const N:u32>(inout MessageWriter out, read array<u8, N> value) on cpu {
+    write_bytes(out, address_of(value[0]), u64(N));
+}
+
+void write_name(inout MessageWriter out, NameBytes value) on cpu {
+    write_bytes(out, value.bytes, value.length);
+}
+
+void report_static<const N:u32>(ModuleLoadHost host, address source, Span span, u32 code, read array<u8, N> message) on cpu
+    requires nonzero(host.report) {
+    host.report(host.context, source, span, code, NameBytes(address_of(message[0]), u64(N)));
+}
+
+void report_buffer(ModuleLoadHost host, address source, Span span, u32 code, inout MessageWriter out) on cpu
+    requires nonzero(host.report) {
+    host.report(host.context, source, span, code, NameBytes(out.data, out.length));
+    free_bytes(out.data);
+}
+
+void report_qualified<const N:u32>(ModuleLoadHost host, address source, Span span, u32 code,
+    read array<u8, N> prefix, NameBytes module_name, NameBytes name) on cpu
+    requires nonzero(host.report) {
+    MessageWriter out = MessageWriter(address(), 0u64, 0u64);
+    write_text(out, prefix);
+    write_name(out, module_name);
+    write_text(out, "::");
+    write_name(out, name);
+    report_buffer(host, source, span, code, out);
+}
+
+void report_wrapped<const A:u32, const B:u32>(ModuleLoadHost host, address source, Span span, u32 code,
+    read array<u8, A> prefix, NameBytes subject, read array<u8, B> suffix) on cpu
+    requires nonzero(host.report) {
+    MessageWriter out = MessageWriter(address(), 0u64, 0u64);
+    write_text(out, prefix);
+    write_name(out, subject);
+    write_text(out, suffix);
+    report_buffer(host, source, span, code, out);
+}
+
+void report_import_name(ModuleLoadHost host, address source, Span span, NameBytes requested, NameBytes actual) on cpu
+    requires nonzero(host.report) {
+    MessageWriter out = MessageWriter(address(), 0u64, 0u64);
+    write_text(out, "导入 ");
+    write_name(out, requested);
+    write_text(out, "，文件却声明 ");
+    write_name(out, actual);
+    report_buffer(host, source, span, 24, out);
+}
+
+void report_signature(ModuleLoadHost host, address source, Span span, NameBytes name) on cpu
+    requires nonzero(host.report) {
+    MessageWriter out = MessageWriter(address(), 0u64, 0u64);
+    write_name(out, name);
+    write_text(out, " 的函数效果、类型参数、访问权限、类型、参数名、执行目标或前缀域约束与 .h 不一致");
+    report_buffer(host, source, span, 28, out);
+}
+
 bool load_records(ModuleView module,NameBytes module_name,address frame,ModuleLoadHost host) on cpu
     requires nonzero(host.insert_type) requires nonzero(host.report) {
-    NameBytes empty=NameBytes(address(),0u64);
     ModuleNode declarations=node<ModuleNode>(module,module.source.offset);
     u64 index=0u64;
     while(index<declarations.records.count){
@@ -98,11 +170,11 @@ bool load_records(ModuleView module,NameBytes module_name,address frame,ModuleLo
         RecordNode record=node<RecordNode>(module,offset);
         NameBytes name=text(module,record.name);
         if(reserved(name)||intrinsic(name)){
-            host.report(host.context,frame,LoadFailure::ReservedRecord,module.owner,record.span,empty,empty);
+            report_static(host,module.owner,record.span,184,"记录名称不能覆盖内置类型");
             return false;
         }
         if(duplicate_declaration(host.catalogs.records,module_name,name)){
-            host.report(host.context,frame,LoadFailure::DuplicateRecord,module.owner,record.span,name,empty);
+            report_qualified(host,module.owner,record.span,25,"重复类型 ",module_name,name);
             return false;
         }
         host.insert_type(host.context,frame,module.owner,offset,name,0);
@@ -113,7 +185,6 @@ bool load_records(ModuleView module,NameBytes module_name,address frame,ModuleLo
 
 bool load_sets(ModuleView module,NameBytes module_name,address frame,ModuleLoadHost host) on cpu
     requires nonzero(host.insert_type) requires nonzero(host.report) {
-    NameBytes empty=NameBytes(address(),0u64);
     ModuleNode declarations=node<ModuleNode>(module,module.source.offset);
     u64 index=0u64;
     while(index<declarations.type_sets.count){
@@ -122,7 +193,7 @@ bool load_sets(ModuleView module,NameBytes module_name,address frame,ModuleLoadH
         NameBytes name=text(module,set.name);
         if(duplicate_declaration(host.catalogs.records,module_name,name)||
            duplicate_declaration(host.catalogs.type_sets,module_name,name)||intrinsic(name)||reserved(name)||family(name)){
-            host.report(host.context,frame,LoadFailure::DuplicateSet,module.owner,set.span,name,empty);
+            report_qualified(host,module.owner,set.span,233,"类型集合名称重复或覆盖已有类型 ",module_name,name);
             return false;
         }
         host.insert_type(host.context,frame,module.owner,offset,name,1);
@@ -134,7 +205,6 @@ bool load_sets(ModuleView module,NameBytes module_name,address frame,ModuleLoadH
 bool load_functions(ModuleView module,ModuleView interface_module,NameBytes module_name,
     u32 implementation,u32 compiled,address pairs,address frame,ModuleLoadHost host) on cpu
     requires nonzero(host.insert_function) requires nonzero(host.report) {
-    NameBytes empty=NameBytes(address(),0u64);
     ModuleNode interface=node<ModuleNode>(interface_module,interface_module.source.offset);
     ModuleNode declarations=node<ModuleNode>(module,module.source.offset);
     u64 index=0u64;
@@ -143,12 +213,12 @@ bool load_functions(ModuleView module,ModuleView interface_module,NameBytes modu
         FunctionNode function=node<FunctionNode>(module,offset);
         if(implementation!=0||function.kind==2||function.external.present!=0||compiled!=0){
             if(function.body.present==0&&function.external.present==0&&compiled==0){
-                host.report(host.context,frame,LoadFailure::ImplementationBody,module.owner,function.span,empty,empty);
+                report_static(host,module.owner,function.span,29,".b 中的函数必须有实现");
                 return false;
             }
             NameBytes name=text(module,function.name);
             if(duplicate_declaration(host.catalogs.functions,module_name,name)){
-                host.report(host.context,frame,LoadFailure::DuplicateValue,module.owner,function.span,name,empty);
+                report_qualified(host,module.owner,function.span,30,"值名称重复 ",module_name,name);
                 return false;
             }
             Optional<FunctionRef> declaration=Optional<FunctionRef>(0,FunctionRef(0u64));
@@ -165,7 +235,7 @@ bool load_functions(ModuleView module,ModuleView interface_module,NameBytes modu
             }
             u32 link_body=u32(function.kind!=2&&function.external.present==0);
             if(host.insert_function(host.context,frame,module.owner,offset,name,declaration,public,link_body)==0){
-                host.report(host.context,frame,LoadFailure::MissingRequirement,module.owner,function.span,name,empty);
+                report_wrapped(host,module.owner,function.span,270,"已编译模块没有接口 ",name," 的参与要求");
                 return false;
             }
         }
@@ -236,17 +306,16 @@ extern "C" void release_function_declarations(address pairs) on cpu {
 }
 
 bool accept_function_declarations(LoadInput input,Slice declarations,Slice definitions,FunctionDeclarations facts,
-    address frame,ModuleLoadHost host) on cpu requires nonzero(host.report) {
+    ModuleLoadHost host) on cpu requires nonzero(host.report) {
     if(facts.issue==FunctionDeclarationIssue::Valid){return true;}
-    NameBytes empty=NameBytes(address(),0u64);
     let function=node<FunctionNode>(input.interface,member(input.interface,declarations,facts.interface_index));
     if(facts.issue==FunctionDeclarationIssue::InterfaceBody){
-        host.report(host.context,frame,LoadFailure::InterfaceBody,input.interface.owner,function.span,empty,empty);
+        report_static(host,input.interface.owner,function.span,26,".h 只声明接口，函数体放在 .b");
     }else if(facts.issue==FunctionDeclarationIssue::MissingBody){
-        host.report(host.context,frame,LoadFailure::MissingBody,input.interface.owner,function.span,text(input.interface,function.name),empty);
+        report_wrapped(host,input.interface.owner,function.span,27,"接口 ",text(input.interface,function.name)," 缺少 .b 实现");
     }else{
         let body=node<FunctionNode>(input.implementation,member(input.implementation,definitions,facts.implementation_index));
-        host.report(host.context,frame,LoadFailure::Signature,input.implementation.owner,body.span,text(input.interface,function.name),empty);
+        report_signature(host,input.implementation.owner,body.span,text(input.interface,function.name));
     }
     return false;
 }
@@ -258,7 +327,7 @@ bool load_declarations(LoadInput input,NameBytes module_name,Slice declarations,
     if(!load_sets(input.interface,module_name,frame,host)){return false;}
     if(input.has_implementation!=0&&!load_sets(input.implementation,module_name,frame,host)){return false;}
     let facts=unsafe_position<FunctionDeclarations>(input.functions);
-    if(!accept_function_declarations(input,declarations,definitions,facts,frame,host)){return false;}
+    if(!accept_function_declarations(input,declarations,definitions,facts,host)){return false;}
     if(!load_functions(input.interface,input.interface,module_name,0,input.compiled,facts.pairs,frame,host)){return false;}
     return input.has_implementation==0
         ||load_functions(input.implementation,input.interface,module_name,1,input.compiled,facts.pairs,frame,host);
@@ -280,7 +349,7 @@ ModuleResult load_opened(ModuleFrame frame,ModuleLoadHost host) on cpu
         ModuleNode body=node<ModuleNode>(input.implementation,input.implementation.source.offset);
         definitions=body.functions;
         if(compare_name(text(input.implementation,body.name),name)!=0){
-            host.report(host.context,frame.owner,LoadFailure::ModuleName,source_owner,Span(0u64,0u64),empty,empty);
+            report_static(host,source_owner,Span(0u64,0u64),22,".h 与 .b 的模块名不一致");
             return failed;
         }
     }
@@ -293,7 +362,7 @@ ModuleResult load_opened(ModuleFrame frame,ModuleLoadHost host) on cpu
         let imported=load(host,ModuleRequest::Import,requested);
         if(imported.success==0){return failed;}
         if(compare_name(imported.name,requested)!=0){
-            host.report(host.context,frame.owner,LoadFailure::ImportName,source_owner,Span(0u64,0u64),requested,imported.name);
+            report_import_name(host,source_owner,Span(0u64,0u64),requested,imported.name);
             return failed;
         }
         index+=1u64;
@@ -365,8 +434,24 @@ extern "C" u32 source_module_entry(SignatureNode source,u32 local,u32 exported) 
     return local != 0 && exported != 0 && definition.kind == 0 ? 1 : 0;
 }
 
-SourcePlan source_plan(SourceCandidate candidate,SourceMode mode,bool public_root) on cpu {
-    if (candidate.compiled != 0 || candidate.selected != 0) {
+bool parameters_open(StorageView storage, Slice types, Slice values) on cpu {
+    u64 index = 0u64;
+    while (index < types.count) {
+        u64 offset = unsafe_position<u64>(at(storage.nodes, types.offset + index * size_of<u64>()));
+        if (unsafe_position<TypeParameterNode>(at(storage.nodes, offset)).family.present == 0) { return true; }
+        index += 1u64;
+    }
+    index = 0u64;
+    while (index < values.count) {
+        u64 offset = unsafe_position<u64>(at(storage.nodes, values.offset + index * size_of<u64>()));
+        if (unsafe_position<ValueParameterNode>(at(storage.nodes, offset)).choices.present == 0) { return true; }
+        index += 1u64;
+    }
+    return false;
+}
+
+SourcePlan source_plan(SourceFunction candidate,bool is_selected,SourceMode mode,bool public_root) on cpu {
+    if (candidate.compiled != 0 || is_selected) {
         return SourcePlan(SourceRoute::Function,0,0);
     }
     FunctionNode definition = unsafe_position<FunctionNode>(at(candidate.source.storage.nodes,candidate.source.offset));
@@ -379,26 +464,43 @@ SourcePlan source_plan(SourceCandidate candidate,SourceMode mode,bool public_roo
 }
 
 extern "C" u32 plan_source_module(SourceMode mode,SourcePlanningHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.is_open) requires nonzero(host.schedule)
+    requires nonzero(host.record_source) requires nonzero(host.describe) requires nonzero(host.schedule)
     requires nonzero(host.record_open) requires nonzero(host.selected) {
+    let records = unsafe_position<Catalog>(host.records);
+    u64 index = 0u64;
+    while (index < records.count) {
+        let item = ordered_entry(records.ordered, index);
+        let source = host.record_source(host.context, item.value);
+        let record = unsafe_position<RecordNode>(at(source.storage.nodes, source.offset));
+        if (parameters_open(source.storage, record.types, record.values)) {
+            host.record_open(host.context, item.name);
+        }
+        index += 1u64;
+    }
+
+    let functions = unsafe_position<Catalog>(host.functions);
     u32 open_public_domain = 0;
-    while (true) {
-        SourceCandidate candidate = host.next(host.context);
-        if (address_bits(candidate.key.bytes) == 0u64) { break; }
+    index = 0u64;
+    while (index < functions.count) {
+        let item = ordered_entry(functions.ordered, index);
+        SourceFunction candidate = host.describe(host.context, item.value);
+        bool is_selected = host.selected_key.length != 0u64 && compare_name(item.name, host.selected_key) == 0;
         bool public_root = candidate.local != 0 && candidate.exported != 0;
-        SourcePlan plan = source_plan(candidate,mode,public_root);
+        SourcePlan plan = source_plan(candidate, is_selected, mode, public_root);
         bool open = false;
         if (plan.schedule != 0) {
-            SourceExpansion expansion = host.schedule(host.context,candidate.key,candidate.definition,plan.route,plan.cpu_signature);
+            SourceExpansion expansion = host.schedule(host.context, item.name, item.value, plan.route, plan.cpu_signature);
             if (expansion == SourceExpansion::Failed) { return open_public_domain; }
             open = expansion == SourceExpansion::Open;
         } else {
-            open = host.is_open(host.context,candidate.definition) != 0;
+            let definition = unsafe_position<FunctionNode>(at(candidate.source.storage.nodes, candidate.source.offset));
+            open = parameters_open(candidate.source.storage, definition.types, definition.values);
         }
         if (open) {
-            host.record_open(host.context,candidate.key);
+            host.record_open(host.context, item.name);
             if (public_root && candidate.domain != 0) { open_public_domain = 1; }
         }
+        index += 1u64;
     }
     if (mode == SourceMode::SelectedProgram) { host.selected(host.context,SourceRoute::Program); }
     else if (mode == SourceMode::Application) { host.selected(host.context,SourceRoute::Application); }

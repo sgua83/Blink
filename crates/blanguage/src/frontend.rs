@@ -7,7 +7,6 @@ use std::ffi::c_void;
 use crate::{file_bytes::FileBytes, *};
 use std::{
     cell::{RefCell, UnsafeCell},
-    fmt::Write,
     future::Future,
     io,
     marker::{PhantomData, PhantomPinned},
@@ -15,7 +14,6 @@ use std::{
     pin::Pin,
     ptr,
     task::{Context, Poll, Waker},
-    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -143,14 +141,6 @@ impl Drop for FunctionDeclarations {
         unsafe { release_function_declarations(self.pairs) };
     }
 }
-#[repr(u32)]
-#[derive(Clone, Copy)]
-enum LoadFailure {
-    ModuleName = 22, ImportName = 24, DuplicateRecord = 25, InterfaceBody = 26,
-    MissingBody = 27, Signature = 28, ImplementationBody = 29, DuplicateValue = 30,
-    ReservedRecord = 184, DuplicateSet = 233, MissingRequirement = 270,
-}
-
 
 #[repr(u32)]
 enum ModuleRequestKind { Entry = 0, Import = 1, Export = 2 }
@@ -189,7 +179,7 @@ struct ModuleLoadHost {
         *mut c_void, *const c_void, *const c_void, u64, Bytes,
         wire::Optional<wire::FunctionRef>, u32, u32,
     ) -> u32,
-    report: unsafe extern "C" fn(*mut c_void, *const c_void, LoadFailure, *const c_void, wire::Span, Bytes, Bytes),
+    report: unsafe extern "C" fn(*mut c_void, *const c_void, wire::Span, u32, Bytes),
 }
 
 unsafe extern "C" {
@@ -398,28 +388,16 @@ unsafe extern "C" fn insert_loaded_function(raw: *mut c_void, owner: *const c_vo
     1
 }
 
-unsafe extern "C" fn report_module_load(raw: *mut c_void, frame: *const c_void, failure: LoadFailure,
-    source: *const c_void, span: wire::Span, subject: Bytes, actual: Bytes) {
+unsafe extern "C" fn report_module_load(raw: *mut c_void, source: *const c_void, span: wire::Span, code: u32, message: Bytes) {
     let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
-    let data = unsafe { &*frame.cast::<OpenModule<'_>>() };
     let module = unsafe { &*source.cast::<syntax::Module>() };
-    let subject = || unsafe { subject.text() };
-    let qualified = || format!("{}::{}", data.source.interface.name(), subject());
-    let (code, message) = match failure {
-        LoadFailure::ModuleName => ("B022", ".h 与 .b 的模块名不一致".to_owned()),
-        LoadFailure::ImportName => ("B024", format!("导入 {}，文件却声明 {}", subject(), unsafe { actual.text() })),
-        LoadFailure::DuplicateRecord => ("B025", format!("重复类型 {}", qualified())),
-        LoadFailure::InterfaceBody => ("B026", ".h 只声明接口，函数体放在 .b".to_owned()),
-        LoadFailure::MissingBody => ("B027", format!("接口 {} 缺少 .b 实现", subject())),
-        LoadFailure::Signature => ("B028", format!("{} 的函数效果、类型参数、访问权限、类型、参数名、执行目标或前缀域约束与 .h 不一致", subject())),
-        LoadFailure::ImplementationBody => ("B029", ".b 中的函数必须有实现".to_owned()),
-        LoadFailure::DuplicateValue => ("B030", format!("值名称重复 {}", qualified())),
-        LoadFailure::ReservedRecord => ("B184", "记录名称不能覆盖内置类型".to_owned()),
-        LoadFailure::DuplicateSet => ("B233", format!("类型集合名称重复或覆盖已有类型 {}", qualified())),
-        LoadFailure::MissingRequirement => ("B270", format!("已编译模块没有接口 {} 的参与要求", subject())),
+    let code = match code {
+        22 => "B022", 24 => "B024", 25 => "B025", 26 => "B026", 27 => "B027", 28 => "B028",
+        29 => "B029", 30 => "B030", 184 => "B184", 233 => "B233", 270 => "B270",
+        _ => unreachable!(),
     };
     state.error = Some(Diagnostic { source: module.source.clone(),
-        span: Span { start: span.start as usize, end: span.end as usize }, code, message });
+        span: Span { start: span.start as usize, end: span.end as usize }, code, message: unsafe { message.text() }.to_owned() });
 }
 
 fn load_source_module(path: &Path, root: &Path, world: &mut DeclarationInput,
@@ -1058,15 +1036,12 @@ enum Output {
 }
 
 #[repr(C)]
-struct SourceCandidate {
-    key: Bytes,
-    definition: *const Arc<Definition>,
+struct SourceFunction {
     source: crate::syntax::wire::SignatureNode,
     compiled: u32,
     local: u32,
     exported: u32,
     domain: u32,
-    selected: u32,
 }
 
 #[allow(dead_code)]
@@ -1077,7 +1052,6 @@ struct SourcePlanner<'a> {
     world: &'a World,
     entry: &'a str,
     selected: Option<&'a SelectedSource>,
-    definitions: declarations::Iter<'a, Arc<Definition>>,
     jobs: Vec<Job<'a>>,
     open_generics: Vec<String>,
 }
@@ -1085,8 +1059,11 @@ struct SourcePlanner<'a> {
 #[repr(C)]
 struct SourcePlanningHost<'a> {
     context: *mut SourcePlanner<'a>,
-    next: unsafe extern "C" fn(*mut SourcePlanner<'a>) -> SourceCandidate,
-    is_open: unsafe extern "C" fn(*mut SourcePlanner<'a>, *const Arc<Definition>) -> u32,
+    records: *const declarations::Catalog,
+    functions: *const declarations::Catalog,
+    selected_key: Bytes,
+    record_source: unsafe extern "C" fn(*mut SourcePlanner<'a>, *const c_void) -> crate::syntax::wire::SignatureNode,
+    describe: unsafe extern "C" fn(*mut SourcePlanner<'a>, *const Arc<Definition>) -> SourceFunction,
     schedule: unsafe extern "C" fn(
         *mut SourcePlanner<'a>, Bytes, *const Arc<Definition>, SourceRoute, u32,
     ) -> SourceExpansion,
@@ -1094,34 +1071,20 @@ struct SourcePlanningHost<'a> {
     selected: unsafe extern "C" fn(*mut SourcePlanner<'a>, SourceRoute),
 }
 
-unsafe extern "C" fn next_source_candidate(context: *mut SourcePlanner<'_>) -> SourceCandidate {
-    let planner = unsafe { &mut *context };
-    let Some((key, definition)) = planner.definitions.next() else {
-        return SourceCandidate {
-            key: Bytes::absent(), definition: std::ptr::null(),
-            source: crate::syntax::wire::SignatureNode {
-                storage: crate::syntax::wire::StorageView {
-                    nodes: std::ptr::null_mut(), node_bytes: 0, text: std::ptr::null_mut(), text_bytes: 0,
-                    source: std::ptr::null_mut(), source_bytes: 0,
-                },
-                offset: 0,
-            },
-            compiled: 0, local: 0, exported: 0, domain: 0, selected: 0,
-        };
-    };
-    SourceCandidate {
-        key: Bytes::new(key), definition, source: definition.function.signature_node(),
+unsafe extern "C" fn source_record_node(_: *mut SourcePlanner<'_>, record: *const c_void) -> crate::syntax::wire::SignatureNode {
+    unsafe { &*record.cast::<RecordDeclaration>() }.0.signature_node()
+}
+
+unsafe extern "C" fn describe_source_function(context: *mut SourcePlanner<'_>, definition: *const Arc<Definition>) -> SourceFunction {
+    let planner = unsafe { &*context };
+    let definition = unsafe { &*definition };
+    SourceFunction {
+        source: definition.function.signature_node(),
         compiled: u32::from(definition.compiled.is_some()),
         local: u32::from(definition.module == planner.entry),
         exported: u32::from(definition.public),
         domain: u32::from(definition.execution == Requirement::Domain),
-        selected: u32::from(planner.selected.is_some_and(|(selected, ..)| selected == key)),
     }
-}
-
-unsafe extern "C" fn source_is_open(_: *mut SourcePlanner<'_>, definition: *const Arc<Definition>) -> u32 {
-    let function = &unsafe { &*definition }.function;
-    u32::from(generics::is_open(&function.types(), &function.values()))
 }
 
 unsafe extern "C" fn schedule_source_instances(
@@ -1369,16 +1332,16 @@ pub(crate) fn compile_world(
         None
     };
     let mut planner = SourcePlanner {
-        world, entry: &entry, selected: selected.as_ref(), definitions: world.functions.iter(), jobs: Vec::new(),
-        open_generics: world.records.iter()
-            .filter(|(_, (record, ..))| generics::is_open(&record.types(), &record.values()))
-            .map(|(name, _)| name.to_owned()).collect(),
+        world, entry: &entry, selected: selected.as_ref(), jobs: Vec::new(), open_generics: Vec::new(),
     };
     let open_public_domain = unsafe {
         plan_source_module(mode, SourcePlanningHost {
             context: &mut planner,
-            next: next_source_candidate,
-            is_open: source_is_open,
+            records: world.records.catalog(),
+            functions: world.functions.catalog(),
+            selected_key: selected.as_ref().map_or(Bytes::absent(), |(key, ..)| Bytes::new(key)),
+            record_source: source_record_node,
+            describe: describe_source_function,
             schedule: schedule_source_instances,
             record_open: record_open_source,
             selected: schedule_selected_source,

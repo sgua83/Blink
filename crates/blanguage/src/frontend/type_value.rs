@@ -19,15 +19,9 @@ use std::{
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Text {
-    bytes: *const u8,
-    length: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 struct TypeInfo {
     value: *mut c_void,
-    name: Text,
+    name: Bytes,
     arguments: u64,
     flags: u32,
     canonical: u32,
@@ -36,10 +30,7 @@ impl TypeInfo {
     fn of(value: &TypeName) -> Self {
         Self {
             value: (value as *const TypeName).cast_mut().cast(),
-            name: Text {
-                bytes: value.name.as_ptr(),
-                length: value.name.len() as u64,
-            },
+            name: Bytes::new(&value.name),
             arguments: value.arguments.len() as u64,
             flags: u32::from(value.dataset)
                 | (u32::from(value.view) << 1)
@@ -52,10 +43,7 @@ impl TypeInfo {
     fn absent() -> Self {
         Self {
             value: ptr::null_mut(),
-            name: Text {
-                bytes: ptr::null(),
-                length: 0,
-            },
+            name: Bytes::absent(),
             arguments: 0,
             flags: 0,
             canonical: 0,
@@ -67,7 +55,7 @@ struct Facts {
     numeric: u32,
     integer: u32,
     components: u64,
-    name: Text,
+    name: Bytes,
 }
 impl Facts {
     fn of(value: &Ty) -> Self {
@@ -80,10 +68,7 @@ impl Facts {
                     .is_some_and(|(s, _)| s.is_integer()),
             ),
             components: value.components.len() as u64,
-            name: Text {
-                bytes: value.name.as_ptr(),
-                length: value.name.len() as u64,
-            },
+            name: Bytes::new(&value.name),
         }
     }
 }
@@ -126,51 +111,6 @@ enum Site {
 enum Binding {
     Record,
     Cleanup,
-}
-#[repr(u32)]
-enum Problem {
-    Contracts,
-    Texture,
-    Void,
-    Never,
-    Tile,
-    TaskArguments,
-    TaskOverflow,
-    OwnedArguments,
-    ReleaseForm,
-    ReleaseShape,
-    DatasetView,
-    OwnedCycle,
-    ReleaseResult,
-    ReleasePayload,
-    ResultArguments,
-    ResultType,
-    ResultTile,
-    ResultOverflow,
-    ArrayArguments,
-    ArrayType,
-    ArrayTile,
-    ArrayLength,
-    ArrayOverflow,
-    BuiltinArguments,
-    RecordArguments,
-    RecordType,
-    RecordTile,
-    Family,
-    RecordValue,
-    RecordDomain,
-    RecordCycle,
-    EnumScalar,
-    VariantScalar,
-    DuplicateVariantName,
-    DuplicateTag,
-    VariantTile,
-    VariantOverflow,
-    DuplicateField,
-    FieldOverflow,
-    AlignedOverflow,
-    Stride,
-    DatasetViewSpaced,
 }
 
 #[derive(Clone, Copy)]
@@ -295,133 +235,20 @@ fn scope<'a>(
         }
     }
 }
-unsafe extern "C" fn failure(
-    raw: *mut c_void,
-    site: Site,
-    index: u64,
-    problem: Problem,
-    detail: u64,
-) {
+unsafe extern "C" fn failure(raw: *mut c_void, site: Site, index: u64, code: u32, message: Bytes) {
     let f = unsafe { frame(raw) };
     let c = scope(f.context, &f.record, &f.release, site, index);
-    let (code, message): (&'static str, String) = match problem {
-        Problem::Contracts => ("B225", "输入／输出合同属于cfn函数签名".into()),
-        Problem::Texture => (
-            "B239",
-            "texture2d／texture3d 只能作为 read 资源参数，不能作为普通值存储或返回".into(),
-        ),
-        Problem::Void => ("B228", "void 只能表示函数无返回值，不能作为数据类型".into()),
-        Problem::Never => (
-            "B228",
-            "never 表示函数没有正常返回路径，不提供可存储的数据值".into(),
-        ),
-        Problem::Tile => (
-            "B207",
-            "tile<T> 只能作为 cooperative 函数的只读借用参数，不能存储或返回".into(),
-        ),
-        Problem::TaskArguments => ("B224", "任务类型需要一个类型实参".into()),
-        Problem::TaskOverflow => ("B224", "任务错误载荷布局过大".into()),
-        Problem::OwnedArguments => ("B224", "owned<T,F>需要载荷类型与静态释放函数".into()),
-        Problem::ReleaseForm => ("B224", "释放函数由载荷推导泛型，声明处使用函数名称".into()),
-        Problem::ReleaseShape => (
-            "B224",
-            "释放函数必须是接收一个按值载荷并返回void的普通on cpu函数".into(),
-        ),
-        Problem::DatasetView => ("B033", "dataset元素不能保存view借用".into()),
-        Problem::DatasetViewSpaced => ("B033", "dataset 元素不能保存view借用".into()),
-        Problem::OwnedCycle => ("B224", "释放函数的载荷合同不能递归要求同一拥有包装".into()),
-        Problem::ReleaseResult => ("B224", "释放函数必须返回void".into()),
-        Problem::ReleasePayload => {
-            let r = f.release.as_ref().unwrap();
-            let owner = r.owner.as_ref().unwrap();
-            (
-                "B124",
-                format!(
-                    "释放函数 {} 需要 {}，实际拥有载荷为 {}",
-                    r.name,
-                    f.current.as_ref().unwrap().name,
-                    owner.arguments[0].name
-                ),
-            )
-        }
-        Problem::ResultArguments => ("B269", "result<T,E> 需要成功及错误两个类型".into()),
-        Problem::ResultType => ("B269", "结果实参需要类型".into()),
-        Problem::ResultTile => ("B269", "tile 是执行域借用，不能作为拥有结果载荷".into()),
-        Problem::ResultOverflow => ("B269", "结果布局超过 u32 字节地址范围".into()),
-        Problem::ArrayArguments => ("B238", "array<T,N> 需要元素类型和固定长度".into()),
-        Problem::ArrayType => ("B238", "array 首参数需要值类型".into()),
-        Problem::ArrayTile => ("B238", "tile 是执行域借用，不能作为拥有数组元素".into()),
-        Problem::ArrayLength => ("B238", "array 长度需要 u32 编译期表达式".into()),
-        Problem::ArrayOverflow => ("B238", "array 布局超过 u32 字节地址范围".into()),
-        Problem::BuiltinArguments => ("B232", "内置数值类型不接受记录类型实参".into()),
-        Problem::RecordArguments => {
-            let r = f.record.as_ref().unwrap();
-            (
-                "B232",
-                format!(
-                    "类型 {} 需要 {} 个类型及 const 实参，实际为 {}",
-                    r.key,
-                    r.source.types().len() + r.source.values().len(),
-                    f.input.arguments.len()
-                ),
-            )
-        }
-        Problem::RecordType => ("B232", "此记录位置需要普通值类型".into()),
-        Problem::RecordTile => ("B232", "tile借用不能作为拥有类型实参".into()),
-        Problem::Family => {
-            let r = f.record.as_ref().unwrap();
-            (
-                "B232",
-                format!(
-                    "类型 {} 不属于 {} 的允许集合",
-                    f.current.as_ref().unwrap().name,
-                    r.source.types().at(index as usize).name()
-                ),
-            )
-        }
-        Problem::RecordValue => ("B235", "记录 const 实参需要 u32 编译期表达式".into()),
-        Problem::RecordDomain => {
-            let r = f.record.as_ref().unwrap();
-            (
-                "B235",
-                format!(
-                    "记录 const 实参 {detail} 不属于 {} 的允许值域",
-                    r.source.values().at(index as usize).name()
-                ),
-            )
-        }
-        Problem::RecordCycle => ("B032", "结构体不能递归包含自身".into()),
-        Problem::EnumScalar => ("B268", "编号枚举的表示类型需要整数标量".into()),
-        Problem::VariantScalar => ("B268", "带载荷变体的表示类型需要 u32 或 i32".into()),
-        Problem::DuplicateVariantName => ("B268", "同一变体名称不能重复".into()),
-        Problem::DuplicateTag => ("B268", "带载荷变体的编号必须唯一，才能确定活动载荷".into()),
-        Problem::VariantTile => ("B269", "tile是执行域借用，不能作为变体载荷".into()),
-        Problem::VariantOverflow => ("B238", "变体布局超过u32字节地址范围".into()),
-        Problem::DuplicateField => {
-            let r = f.record.as_ref().unwrap();
-            (
-                "B034",
-                format!("重复字段 {}", r.source.fields().at(index as usize).name()),
-            )
-        }
-        Problem::FieldOverflow => ("B238", "记录布局超过 u32 字节地址范围".into()),
-        Problem::AlignedOverflow => ("B238", "记录对齐后超过 u32 字节地址范围".into()),
-        Problem::Stride => {
-            let ty = f.record.as_ref().unwrap().ty.as_ref().unwrap();
-            (
-                "B241",
-                format!(
-                    "记录 stride {detail} 必须容纳自然布局 {} 且是对齐 {} 的倍数",
-                    ty.size, ty.align
-                ),
-            )
-        }
+    let code = match code {
+        32 => "B032", 33 => "B033", 34 => "B034", 124 => "B124", 207 => "B207",
+        224 => "B224", 225 => "B225", 228 => "B228", 232 => "B232", 235 => "B235",
+        238 => "B238", 239 => "B239", 241 => "B241", 268 => "B268", 269 => "B269",
+        _ => unreachable!(),
     };
     f.error = Some(Diagnostic {
         source: c.source.clone(),
         span: c.span,
         code,
-        message,
+        message: unsafe { message.text() }.into(),
     });
 }
 async fn function(f:&mut Frame<'_>)->Result<()> {
@@ -477,7 +304,7 @@ async fn dataset(f:&mut Frame<'_>,value:TypeInfo,site:Site,index:u64)->Result<()
     f.current=Some(Ty::owned_dataset(syntax,count));Ok(())
 }
 
-unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo, declaration: *mut syntax::wire::SignatureNode) -> u32 {
+unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo, declaration: *mut syntax::wire::SignatureNode) -> Bytes {
     let f = unsafe { frame(raw) };
     let name = unsafe { input(value) };
     let c = f.context;
@@ -488,7 +315,7 @@ unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo, declaration: *mu
             code: "B158",
             message: format!("未知或未导出的释放函数 {}", name.name),
         });
-        return 0;
+        return Bytes::absent();
     };
     unsafe { declaration.write(definition.function.signature_node()) };
     f.release = Some(ReleaseState {
@@ -497,9 +324,9 @@ unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo, declaration: *mu
         owner: None,
         instance: None,
     });
-    1
+    Bytes::new(key)
 }
-unsafe extern "C" fn owner(raw: *mut c_void) {
+unsafe extern "C" fn owner(raw: *mut c_void) -> Bytes {
     let f = unsafe { frame(raw) };
     let referenced = f.referenced_layout();
     let r = f.release.as_mut().unwrap();
@@ -507,7 +334,7 @@ unsafe extern "C" fn owner(raw: *mut c_void) {
     if referenced {
         ty.components.clear();
     }
-    r.owner = Some(ty);
+    Bytes::new(&r.owner.insert(ty).arguments[0].name)
 }
 unsafe extern "C" fn cleanup_identity(raw: *mut c_void) -> Bytes {
     let f = unsafe { frame(raw) };
@@ -626,13 +453,13 @@ enum TypeReply { Unit, Bound(TypeInfo), Scalar(u32), Extent(Count) }
 
 #[repr(C)]
 struct Host {
-    failure: unsafe extern "C" fn(*mut c_void, Site, u64, Problem, u64) -> (),
+    failure: unsafe extern "C" fn(*mut c_void, Site, u64, u32, Bytes) -> (),
     builtin: unsafe extern "C" fn(*mut c_void) -> (),
     unit: unsafe extern "C" fn(*mut c_void) -> (),
     view: unsafe extern "C" fn(*mut c_void) -> (),
     argument: unsafe extern "C" fn(*mut c_void, u64) -> TypeInfo,
-    cleanup: unsafe extern "C" fn(*mut c_void, TypeInfo, *mut syntax::wire::SignatureNode) -> u32,
-    owner: unsafe extern "C" fn(*mut c_void) -> (),
+    cleanup: unsafe extern "C" fn(*mut c_void, TypeInfo, *mut syntax::wire::SignatureNode) -> Bytes,
+    owner: unsafe extern "C" fn(*mut c_void) -> Bytes,
     cleanup_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
     owner_matches: unsafe extern "C" fn(*mut c_void) -> u32,
     use_owner: unsafe extern "C" fn(*mut c_void) -> (),
@@ -652,10 +479,8 @@ struct Host {
     begin_record: unsafe extern "C" fn(*mut c_void) -> (),
     dataset_field: unsafe extern "C" fn(*mut c_void) -> TypeInfo,
     reference_dataset: unsafe extern "C" fn(*mut c_void, Count) -> (),
-    field: unsafe extern "C" fn(*mut c_void, Bytes, u32, Extent) -> (),
-    record_shape: unsafe extern "C" fn(*mut c_void) -> PhysicalShape,
-    record_extent: unsafe extern "C" fn(*mut c_void, Extent) -> (),
-    use_record: unsafe extern "C" fn(*mut c_void) -> (),
+    field: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> (),
+    use_record: unsafe extern "C" fn(*mut c_void, Extent) -> (),
     facts: unsafe extern "C" fn(*mut c_void) -> Facts,
     views: unsafe extern "C" fn(*mut c_void) -> u32,
     task: unsafe extern "C" fn(*mut c_void, u32) -> u32,
@@ -697,8 +522,6 @@ fn host() -> Host {
         dataset_field,
         reference_dataset,
         field,
-        record_shape,
-        record_extent,
         use_record,
         facts,
         views,
@@ -808,9 +631,10 @@ unsafe extern "C" fn variant(raw: *mut c_void, name: Bytes, tag: u32) -> Extent 
 }
 unsafe extern "C" fn variants_done(raw: *mut c_void, extent: Extent) {
     let f = unsafe { frame(raw) };
+    let referenced = f.referenced_layout();
     let r = f.record.as_mut().unwrap();
     let tag = r.representation.as_ref().unwrap().components[0].0;
-    let ty = Ty::variant_with_extent(
+    let mut ty = Ty::variant_with_extent(
         r.key.clone(),
         mem::take(&mut r.arguments),
         mem::take(&mut r.values),
@@ -819,7 +643,10 @@ unsafe extern "C" fn variants_done(raw: *mut c_void, extent: Extent) {
         extent.size,
         extent.alignment,
     );
-    r.ty = Some(ty);
+    if !referenced {
+        ty.fill_components();
+    }
+    f.current = Some(ty);
 }
 unsafe extern "C" fn begin_record(raw: *mut c_void) {
     let r = unsafe { frame(raw) }.record.as_mut().unwrap();
@@ -867,21 +694,11 @@ unsafe extern "C" fn reference_dataset(raw: *mut c_void, count: Count) {
         (count.present != 0).then_some(count.value),
     ));
 }
-unsafe extern "C" fn field(raw: *mut c_void, name: Bytes, offset: u32, extent: Extent) {
+unsafe extern "C" fn field(raw: *mut c_void, name: Bytes, offset: u32) {
     let f = unsafe { frame(raw) };
     let field = f.current.take().unwrap();
     let ty = f.record.as_mut().unwrap().ty.as_mut().unwrap();
-    ty.size = extent.size;
-    ty.align = extent.alignment;
     ty.fields.push((unsafe { name.text() }.to_owned(), offset, Box::new(field)));
-}
-unsafe extern "C" fn record_shape(raw: *mut c_void) -> PhysicalShape {
-    PhysicalShape::of(unsafe { frame(raw) }.record.as_ref().unwrap().ty.as_ref().unwrap())
-}
-unsafe extern "C" fn record_extent(raw: *mut c_void, extent: Extent) {
-    let ty = unsafe { frame(raw) }.record.as_mut().unwrap().ty.as_mut().unwrap();
-    ty.size = extent.size;
-    ty.align = extent.alignment;
 }
 async fn record_stride(f:&mut Frame<'_>)->Result<u32> {
     let r=f.record.as_ref().unwrap();let c=r.context;
@@ -889,9 +706,11 @@ async fn record_stride(f:&mut Frame<'_>)->Result<u32> {
         c.source,c.span,c.module,c.imports)).await }
 }
 
-unsafe extern "C" fn use_record(raw: *mut c_void) {
+unsafe extern "C" fn use_record(raw: *mut c_void, extent: Extent) {
     let f = unsafe { frame(raw) };
     let mut ty = f.record.as_mut().unwrap().ty.take().unwrap();
+    ty.size = extent.size;
+    ty.align = extent.alignment;
     if !f.referenced_layout() {
         ty.fill_components();
     }
@@ -1023,18 +842,11 @@ pub(super) async fn resolve(
 pub(super) mod reference {
     use crate::*;
     use super::{super::RecordDeclaration, NativeFrames};
-    use crate::{ir::layout::{Builtin,Kind},syntax::wire::Optional};
-    use std::{borrow::Cow,ffi::c_void,mem::MaybeUninit,ptr,slice,str,sync::Arc};
+    use crate::{ir::layout::{Builtin,Kind},names::Bytes,syntax::wire::Optional};
+    use std::{borrow::Cow,ffi::c_void,mem::MaybeUninit,ptr,sync::Arc};
 
     #[repr(C)]
-    #[derive(Clone,Copy)]
-    struct Name { bytes:*const u8,length:u64 }
-    impl Name {
-        fn new(value:&str)->Self {Self{bytes:value.as_ptr(),length:value.len() as u64}}
-        unsafe fn text<'a>(self)->&'a str {unsafe{str::from_utf8_unchecked(slice::from_raw_parts(self.bytes,self.length as usize))}}
-    }
-    #[repr(C)]
-    struct Reference {kind:Kind,wrappers:u32,resource:u32,pending_count:u32,arguments:u64,name:Name,known_count:Optional<u32>}
+    struct Reference {kind:Kind,wrappers:u32,resource:u32,pending_count:u32,arguments:u64,name:Bytes,known_count:Optional<u32>}
     impl Reference {
         fn of(input:&TypeName,builtin:Builtin)->Self {
             let name=builtin.canonical(&input.name).unwrap_or(&input.name);
@@ -1044,23 +856,15 @@ pub(super) mod reference {
                 Some(_) => (Optional::none(),1),
             };
             Self{kind:builtin.kind,wrappers:wrappers(input),resource:u32::from(input.is_texture()||input.is_acceleration()),
-                pending_count,arguments:input.arguments.len() as u64,name:Name::new(name),known_count}
+                pending_count,arguments:input.arguments.len() as u64,name:Bytes::new(name),known_count}
         }
     }
     #[repr(C)]
-    struct SelectedRecord { node:syntax::wire::SignatureNode,name:Name,declaration:*const c_void }
+    struct SelectedRecord { node:syntax::wire::SignatureNode,name:Bytes,declaration:*const c_void }
     #[repr(C,u32)]
     enum RecordSelection {Missing,Selected(SelectedRecord)}
     #[repr(C)]
     struct Argument {reference:*const c_void,wrappers:u32,arguments:u64,literal:Optional<u32>}
-    #[repr(u32)]
-    #[derive(Clone,Copy)]
-    enum Code {Owned=224,Void=228,Ordinary=232,Array=238,Result=269}
-    impl Code {
-        fn text(self)->&'static str {match self {Self::Owned=>"B224",Self::Void=>"B228",Self::Ordinary=>"B232",Self::Array=>"B238",Self::Result=>"B269"}}
-    }
-    #[repr(u32)]
-    enum Problem {Arity,Type,ReleaseType,ReleaseForm}
     #[repr(C)]
     struct Node {input:*const c_void,output:*mut c_void}
     #[repr(C)]
@@ -1079,8 +883,8 @@ pub(super) mod reference {
         append_type:unsafe extern "C" fn(*mut c_void)->*mut c_void,
         append_value:unsafe extern "C" fn(*mut c_void,u32),
         append_release:unsafe extern "C" fn(*mut c_void,*mut c_void,*const c_void)->bool,
-        fail:unsafe extern "C" fn(*mut c_void,Code,Problem,u64,u64,Name),
-        finish:unsafe extern "C" fn(Node,Name),
+        fail:unsafe extern "C" fn(*mut c_void,u32,Bytes),
+        finish:unsafe extern "C" fn(Node,Bytes),
     }
     unsafe extern "C" {
         #[link_name="bootstrap.type_reference::reference_start"]
@@ -1114,7 +918,7 @@ pub(super) mod reference {
             return RecordSelection::Missing;
         };
         RecordSelection::Selected(SelectedRecord {
-            node:declaration.0.signature_node(),name:Name::new(key),declaration:ptr::from_ref(declaration).cast(),
+            node:declaration.0.signature_node(),name:Bytes::new(key),declaration:ptr::from_ref(declaration).cast(),
         })
     }
     unsafe extern "C" fn argument(input:*const c_void,index:u64)->Argument {
@@ -1158,17 +962,16 @@ pub(super) mod reference {
             }
         }
     }
-    unsafe extern "C" fn fail(raw:*mut c_void,code:Code,problem:Problem,expected:u64,actual:u64,name:Name) {
+    unsafe extern "C" fn fail(raw:*mut c_void,code:u32,message:Bytes) {
         let site=unsafe{&mut *raw.cast::<Site<'_, '_>>()};
-        let message=match problem {
-            Problem::Arity=>format!("类型 {} 需要 {expected} 个类型及const实参，实际为 {actual}",unsafe{name.text()}),
-            Problem::Type=>"此位置需要类型实参".into(),
-            Problem::ReleaseType=>"owned<T,F>需要载荷类型与静态释放函数".into(),
-            Problem::ReleaseForm=>"释放函数由载荷推导泛型，声明处使用函数名称".into(),
+        let code=match code {
+            31=>"B031",147=>"B147",148=>"B148",224=>"B224",225=>"B225",
+            228=>"B228",232=>"B232",235=>"B235",238=>"B238",269=>"B269",
+            _=>unreachable!(),
         };
-        site.error=Some(Diagnostic{source:site.source.clone(),span:site.span,code:code.text(),message});
+        site.error=Some(Diagnostic{source:site.source.clone(),span:site.span,code,message:unsafe{message.text()}.into()});
     }
-    unsafe extern "C" fn finish(node:Node,name:Name) {
+    unsafe extern "C" fn finish(node:Node,name:Bytes) {
         let output=unsafe{&mut *node.output.cast::<TypeName>()};
         output.name=unsafe{name.text()}.into();
         output.contracts=unsafe{&*node.input.cast::<TypeName>()}.contracts.clone();
@@ -1218,9 +1021,6 @@ pub(super) mod reference {
         }
     }
 
-    #[repr(u32)]
-    enum PathStart { Bind, FunctionNumeric, FunctionField }
-
     #[repr(C)]
     struct ContractPath {
         index: u64,
@@ -1228,23 +1028,25 @@ pub(super) mod reference {
     }
 
     #[repr(u32)]
-    enum PathAction {
-        Layout, Specialize, Builtin, Length, Variant, LengthTail, VariantTail,
-        MissingType, MissingField, RecordNumeric,
-    }
+    enum PathAction { Layout, Specialize, Builtin, Length, Variant, Failed }
 
     #[repr(C)]
-    struct PathInput { kind: Kind, wrappers: u32, builtin: u32, field: Name }
+    struct PathInput { kind: Kind, wrappers: u32, builtin: u32, type_name: Bytes, field: Bytes }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.type_reference::contract_path_start"]
-        fn contract_path_start(kind: Kind, wrappers: u32, remaining: u64) -> PathStart;
+        fn contract_path_start(kind: Kind, wrappers: u32, remaining: u64,
+            error_context: *mut c_void, fail: unsafe extern "C" fn(*mut c_void, u32, Bytes)) -> bool;
         #[link_name = "bootstrap.type_reference::contract_path_next"]
         fn contract_path_next(path: &mut ContractPath, input: PathInput, context: *mut c_void,
             record: unsafe extern "C" fn(*mut c_void, *mut syntax::wire::SignatureNode) -> u32,
-            selected: *mut syntax::wire::TypeRef) -> PathAction;
+            selected: *mut syntax::wire::TypeRef,
+            error_context: *mut c_void, fail: unsafe extern "C" fn(*mut c_void, u32, Bytes)) -> PathAction;
         #[link_name = "bootstrap.type_reference::contract_path_bindings"]
-        fn contract_path_bindings(types: usize, values: usize, host: BindingHost) -> BindingResult;
+        fn contract_path_bindings(types: usize, values: usize, context: *mut c_void,
+            add_type: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+            add_value: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+            error_context: *mut c_void, fail: unsafe extern "C" fn(*mut c_void, u32, Bytes)) -> bool;
     }
 
     struct PathLookup<'world, 'a> {
@@ -1267,15 +1069,6 @@ pub(super) mod reference {
         1
     }
 
-    #[repr(u32)]
-    enum BindingResult { Complete, Type, Value }
-
-    #[repr(C)]
-    struct BindingHost {
-        context: *mut c_void,
-        add_type: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-        add_value: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-    }
     struct PathBindings<'a> {
         record: &'a crate::syntax::Record,
         arguments: std::vec::IntoIter<GenericArgument>,
@@ -1304,13 +1097,12 @@ pub(super) mod reference {
             let mut scope = (source, module, imports);
             loop {
                 let (source, module, imports) = scope;
+                let mut site = Site { world: self, source, span, module, imports, error: None };
                 let builtin = Builtin::recognize(&input.name);
                 let wrappers = wrappers(&input);
-                match unsafe { contract_path_start(builtin.kind, wrappers, path.count - path.index) } {
-                    PathStart::Bind => {}
-                    use_kind => return source.fail(span,
-                        match use_kind { PathStart::FunctionNumeric => "B148", _ => "B225" },
-                        "函数签名没有数值运算或字段；原生地址通过function_address显式取得"),
+                if !unsafe { contract_path_start(builtin.kind, wrappers, path.count - path.index,
+                    ptr::from_mut(&mut site).cast(), fail) } {
+                    return Err(site.error.unwrap());
                 }
 
                 let BoundReference { name, record } =
@@ -1319,10 +1111,11 @@ pub(super) mod reference {
                 let field = fields.get(field_index).copied().unwrap_or_default();
                 let mut lookup = PathLookup { world: self, name: &name, module, imports, record };
                 let descriptor = PathInput { kind: builtin.kind, wrappers, builtin: u32::from(builtin.is_present()),
-                    field: Name::new(field) };
+                    type_name: Bytes::new(&name.name), field: Bytes::new(field) };
                 let mut selected = MaybeUninit::uninit();
                 let action = unsafe { contract_path_next(&mut path, descriptor,
-                    ptr::from_mut(&mut lookup).cast(), path_declaration, selected.as_mut_ptr()) };
+                    ptr::from_mut(&mut lookup).cast(), path_declaration, selected.as_mut_ptr(),
+                    ptr::from_mut(&mut site).cast(), fail) };
                 let declaration = match action {
                     PathAction::Specialize => lookup.record.unwrap(),
                     PathAction::Layout => return unsafe { self.call(self.ty(&name, source, span, module, imports)).await },
@@ -1335,24 +1128,17 @@ pub(super) mod reference {
                     }
                     PathAction::Length => return Ok(ir::Ty::scalar(ir::Scalar::U32)),
                     PathAction::Variant => return Ok(ir::Ty::scalar(ir::Scalar::Bool)),
-                    PathAction::LengthTail => return source.fail(span, "B225", "长度值没有后续字段"),
-                    PathAction::VariantTail => return source.fail(span, "B225", "变体条件没有后续字段"),
-                    PathAction::MissingType => return source.fail(span, "B031", format!("未知类型 {}", name.name)),
-                    PathAction::MissingField => return source.fail(span, "B225", format!("类型 {} 没有字段 {field}", name.name)),
-                    PathAction::RecordNumeric => return source.fail(span, "B147", "结构体和资源视图不能作为数值进行运算"),
+                    PathAction::Failed => return Err(site.error.unwrap()),
                 };
                 let (record, record_source, record_module, record_imports) = declaration;
                 let field_type = record.child(unsafe { selected.assume_init() }.offset);
                 let mut output = PathBindings {
                     record, arguments: name.arguments.into_iter(), value: crate::generics::Bindings::default(),
                 };
-                let result=unsafe { contract_path_bindings(record.types().len(), record.values().len(), BindingHost {
-                    context: ptr::from_mut(&mut output).cast(), add_type: bind_path_type, add_value: bind_path_value,
-                }) };
-                match result {
-                    BindingResult::Complete => {}
-                    BindingResult::Type => return source.fail(span, "B232", "此记录参数需要类型实参"),
-                    BindingResult::Value => return source.fail(span, "B235", "const实参需要u32编译期表达式"),
+                if !unsafe { contract_path_bindings(record.types().len(), record.values().len(),
+                    ptr::from_mut(&mut output).cast(), bind_path_type, bind_path_value,
+                    ptr::from_mut(&mut site).cast(), fail) } {
+                    return Err(site.error.unwrap());
                 }
                 let bindings = Arc::new(output.value);
                 scope = (record_source, record_module, record_imports);
