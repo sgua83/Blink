@@ -1873,13 +1873,11 @@ impl Scope<'_, '_> {
                 }
                 CallAction::Target => {
                     let callee = view.node(step.value.offset);
-                    let ty = unsafe { world.call(self.expression(&callee)).await }?.ok_or_else(|| Diagnostic {
-                        source: lexical.source().clone(), span: callee.span(), code: "B263",
-                        message: "不能从原声明与词法来源取得间接调用签名".into(),
-                    })?;
+                    let ty = unsafe { world.call(self.expression(&callee)).await }?
+                        .ok_or_else(|| body_error(lexical.source(), callee.span(), 17, 3, "", ""))?;
                     typed = Some(IndirectCallee::new(ty));
                 }
-                CallAction::BadSignature => return lexical.source().fail(expr.span(), "B263", "间接调用目标需要cfn原生C签名值"),
+                CallAction::BadSignature => return Err(body_error(lexical.source(), expr.span(), 17, 4, "", "")),
                 CallAction::Instance => {
                     let context = (lexical.source(), lexical.module(), lexical.imports());
                     let explicit = if step.types.present != 0 {

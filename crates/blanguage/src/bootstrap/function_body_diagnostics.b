@@ -3,6 +3,7 @@ import bootstrap.names;
 import bootstrap.stage_diagnostics;
 import bootstrap.check_surface_diagnostics;
 import bootstrap.flow_view_diagnostics;
+import bootstrap.ownership_diagnostics;
 import blink.windows.native_rows;
 
 void emit_static<const N:u32>(address context, cfn<void,address,u32,NameBytes> emit, u32 code, read array<u8,N> text) on cpu
@@ -192,5 +193,6 @@ extern "C" void format_body_diagnostic(
     if (domain == 2) { format_body_constant(status, name, context, emit); return; }
     if (domain < 7) { format_stage_diagnostic(domain, status, name, extra, context, emit); return; }
     if (domain < 11) { format_surface_diagnostic(domain, status, name, context, emit); return; }
-    format_flow_view_diagnostic(domain, status, name, extra, context, emit);
+    if (domain < 14) { format_flow_view_diagnostic(domain, status, name, extra, context, emit); return; }
+    format_ownership_diagnostic(domain - 14, status, name, context, emit);
 }

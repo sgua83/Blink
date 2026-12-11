@@ -22,13 +22,10 @@ struct ApplicationWriteSlot {
     usize width;
     u32 present;
 };
-struct ApplicationWriteHost {
-    address context;
-    cfn<ApplicationWriteSlot,address> next;
-    cfn<void,address,address,usize,usize> forget;
-};
-void impl_forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
-    ApplicationWriteHost host) on cpu requires nonzero(host.next) requires nonzero(host.forget);
+extern "C" void impl_forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
+    address context, cfn<ApplicationWriteSlot,address> next_slot,
+    cfn<void,address,address,usize,usize> forget_slot) on cpu
+    requires nonzero(next_slot) requires nonzero(forget_slot);
 struct LoopStorageSite { usize root; u32 descendants; u32 declared; };
 struct LoopStoragePart { u32 word; u32 width; };
 void impl_project_loop_storage(inout LoopStorage output, address locations, usize count,

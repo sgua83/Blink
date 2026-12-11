@@ -277,12 +277,14 @@ bool application_word_written(ApplicationWriteSpan changed, u32 word) on cpu {
     }
     return false;
 }
-void impl_forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
-    ApplicationWriteHost host) on cpu requires nonzero(host.next) requires nonzero(host.forget) {
+extern "C" void impl_forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
+    address context, cfn<ApplicationWriteSlot,address> next_slot,
+    cfn<void,address,address,usize,usize> forget_slot) on cpu
+    requires nonzero(next_slot) requires nonzero(forget_slot) {
     if (sources.count == 0u64 || changed.count == 0u64) { return; }
     address components = address();
     usize capacity = 0u64;
-    ApplicationWriteSlot slot = host.next(host.context);
+    ApplicationWriteSlot slot = next_slot(context);
     while (slot.present != 0) {
         if (application_write_aliases(slot.sources, sources)) {
             usize count = 0u64;
@@ -302,9 +304,9 @@ void impl_forget_application_writes(ApplicationWriteSpan sources, ApplicationWri
                 }
                 component += 1u64;
             }
-            if (count != 0u64) { host.forget(host.context, components, count, slot.width); }
+            if (count != 0u64) { forget_slot(context, components, count, slot.width); }
         }
-        slot = host.next(host.context);
+        slot = next_slot(context);
     }
     free_bytes(components);
 }

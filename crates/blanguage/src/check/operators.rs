@@ -842,7 +842,7 @@ unsafe extern "C" fn source_binary_action(context:*mut SourceBinaryValues<'_,'_>
             values.divisors=Some(values.right.as_ref().unwrap().regs.iter().copied().map(IntegerDivisor::Value).collect());
         },
         SourceBinaryAction::MissingDivisors=>{
-            values.result=Some(values.builder.fail(values.span,"B152",bounds::INTEGER_DIVISOR_MESSAGE));return 0;
+            values.result=Some(values.builder.body_fail(values.span,12,1,""));return 0;
         },
         SourceBinaryAction::Numeric=>{
             values.path=None;

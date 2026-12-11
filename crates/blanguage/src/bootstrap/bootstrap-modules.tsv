@@ -150,7 +150,7 @@ c	s	function_body	bootstrap/function_body.b	function_body_types;function_body_lo
 c	s	stage_diagnostics	bootstrap/stage_diagnostics.b	names;native_rows	
 c	s	check_surface_diagnostics	bootstrap/check_surface_diagnostics.b	names;native_rows	
 c	s	flow_view_diagnostics	bootstrap/flow_view_diagnostics.b	names;native_rows	
-c	s	function_body_diagnostics	bootstrap/function_body_diagnostics.b	names;stage_diagnostics;check_surface_diagnostics;flow_view_diagnostics;native_rows	
+c	s	function_body_diagnostics	bootstrap/function_body_diagnostics.b	names;stage_diagnostics;check_surface_diagnostics;flow_view_diagnostics;ownership_diagnostics;native_rows	
 c	s	return_exit	bootstrap/return_exit.b	native_rows	
 c	s	written_output	bootstrap/written_output.b		
 c	s	object_emit	bootstrap/object_emit.b	bindings;unwind;x64_encoding;x64_tail	
@@ -284,6 +284,7 @@ c	s	contract_diagnostics	bootstrap/contract_diagnostics.b	native_rows;names
 c	s	task_parameters	bootstrap/task_parameters.b	native_rows;compiled_task_inputs;type_layout;shared_type_layout;ordered_tree;names;fact_key;output_bindings;integer_ranges	
 c	s	ownership_payload	bootstrap/ownership_payload.b	native_rows;ownership_position;ownership_presence;contract_codec;shared_type_layout	
 c	s	ownership_place	bootstrap/ownership_place.b	ownership_position;fact_key	
+c	s	ownership_diagnostics	bootstrap/ownership_diagnostics.b	native_rows;names	
 c	s	active_types	bootstrap/active_types.b	native_rows;names;ordered_tree	
 c	s	sparse_proof_columns	bootstrap/sparse_proof_columns.b	clause_storage;condition_slot_fields;fact_key;ordered_tree;proof_facts;proof_ranges;scalar_values;proof_range_storage;scalar_fold;proof_columns	
 c	s	prefix_facts_types	bootstrap/prefix_facts_types.b	shared_type_layout;scalar_ranges	

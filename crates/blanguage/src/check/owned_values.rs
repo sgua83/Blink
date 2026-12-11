@@ -298,11 +298,7 @@ impl Builder<'_> {
                 self.require_same(expected, &value.ty, span)
             }
             Returned::Unit if expected.name == "void" => Ok(()),
-            _ => self.fail(
-                span,
-                "B224",
-                "普通值与拥有资源不能互换，结果交接需要相同载荷与所有权类型",
-            ),
+            _ => self.body_fail(span, 14, 0, ""),
         }
     }
     pub(super) async fn require_returned_initialized(&mut self, value: &mut Returned, span: Span) -> Result<()> {
@@ -364,9 +360,9 @@ impl Builder<'_> {
                 ReadNeed::Model=>{model=Some(self.owned_place_model(place.as_ref().unwrap()));facts.kind=model.as_ref().unwrap().kind();},
                 ReadNeed::Projection=>{projection=self.owned_projection(expr);facts.present=u32::from(projection.is_some());},
                 ReadNeed::Projected=>{model=Some(unsafe {self.world.call(self.projected_owned(projection.as_ref().unwrap(),expr.span())).await}?);projection=None;facts.kind=model.as_ref().unwrap().kind();},
-                ReadNeed::BadOwned=>return self.fail(expr.span(),"B224","read聚合需要拥有记录、数组或变体"),
+                ReadNeed::BadOwned=>return self.body_fail(expr.span(),14,1,""),
                 ReadNeed::Available=>{let Returned::OwnedValue(value)=model.as_ref().unwrap()else{unreachable!()};facts.available=u32::from(value.available());},
-                ReadNeed::BadAvailable=>return self.fail(expr.span(),"B227","只读借用需要已初始化且未移动的全部活动资源"),
+                ReadNeed::BadAvailable=>return self.body_fail(expr.span(),14,2,""),
                 ReadNeed::Prepare=>{let Returned::OwnedValue(value)=model.as_ref().unwrap()else{unreachable!()};self.prepare_owned_value(value);},
                 ReadNeed::Variants=>facts.variants=u32::from(model.as_ref().unwrap().view_value().unwrap().ty.has_variants()),
                 ReadNeed::ProjectionPlace=>{let Returned::OwnedValue(value)=model.as_ref().unwrap()else{unreachable!()};place=value.place();facts.place=u32::from(place.is_some());},
@@ -376,7 +372,7 @@ impl Builder<'_> {
                 ReadNeed::Borrow=>{let Returned::OwnedValue(value)=model.as_mut().unwrap()else{unreachable!()};value.borrow();},
                 ReadNeed::HoldData=>{let Returned::Dataset(data)=model.as_mut().unwrap()else{unreachable!()};owner=Some(self.hold_binding(Binding::ApplicationData(data.clone())));data.ownership=Ownership::Borrowed;},
                 ReadNeed::Return=>return Ok(Some((model.take().unwrap(),owner))),
-                ReadNeed::BadRead=>return self.fail(expr.span(),"B224","read需要实际普通值或拥有聚合"),
+                ReadNeed::BadRead=>return self.body_fail(expr.span(),14,3,""),
                 ReadNeed::Complete=>return Ok(None),
                 ReadNeed::Evaluate=>{model=unsafe {self.world.call(self.evaluate_returned(expr,expected)).await}?;facts.present=u32::from(model.is_some());facts.kind=model.as_ref().map_or(0,Returned::kind);},
                 ReadNeed::Member=>{
@@ -386,11 +382,11 @@ impl Builder<'_> {
                     loop {let step=unsafe {read_member_step(cursor,facts)};cursor=step.cursor;match step.need {
                         ReadMemberNeed::Parent=>{if let Some((value,name))=unsafe {self.world.call(self.read_aggregate(base,None)).await}? {parent=Some(value);owner=name;}facts.present=u32::from(parent.is_some());facts.kind=parent.as_ref().map_or(0,Returned::kind);},
                         ReadMemberNeed::Find=>{let Returned::OwnedValue(value)=parent.as_ref().unwrap()else{unreachable!()};index=unsafe {read_field(ReadName::of(field),value.value.ty.fields.len(),&value.value.ty,read_field_name)};facts.found=u32::from(index<value.value.ty.fields.len());},
-                        ReadMemberNeed::MissingField=>return self.fail(expr.span(),"B141","拥有值字段不存在"),
+                        ReadMemberNeed::MissingField=>return self.body_fail(expr.span(),14,4,""),
                         ReadMemberNeed::Unpack=>{let Returned::OwnedValue(value)=parent.take().unwrap()else{unreachable!()};item=Some(self.unpack_record(&value,index));},
                         ReadMemberNeed::Value=>{let Returned::Value(value)=parent.take().unwrap()else{unreachable!()};item=Some(Returned::value(self.member_value(*value,field,expr.span())?));},
                         ReadMemberNeed::Length=>{let Returned::Dataset(data)=parent.take().unwrap()else{unreachable!()};item=Some(Returned::value(data.length));},
-                        ReadMemberNeed::BadField=>return self.fail(expr.span(),"B141","read字段需要实际记录或普通值"),
+                        ReadMemberNeed::BadField=>return self.body_fail(expr.span(),14,5,""),
                         ReadMemberNeed::Item=>facts.kind=item.as_ref().unwrap().kind(),
                         ReadMemberNeed::Retained=>{let value=item.as_ref().unwrap().view_value().unwrap();let borrow=value.proof.typed_view_borrow(&value.ty);facts.empty=u32::from(borrow.empty());facts.owner=u32::from(owner.is_some());retained=Some(borrow);},
                         ReadMemberNeed::Release=>{let binding=self.env.remove(&owner.take().unwrap()).unwrap();unsafe {self.world.call(self.drop_binding(binding,retained.as_ref().unwrap(),expr.span())).await}?;},
@@ -417,15 +413,15 @@ impl Builder<'_> {
                         ReadIndexNeed::Materialize=>item=Some(unsafe {self.world.call(self.materialize_element(data.as_ref().unwrap(),packed.take(),place.as_ref().unwrap())).await}?),
                         ReadIndexNeed::BorrowElement=>{let Returned::OwnedValue(value)=item.as_mut().unwrap()else{unreachable!()};value.borrow();value.place=place.take();},
                         ReadIndexNeed::Return=>return Ok(Some((item.take().unwrap(),owner))),
-                        ReadIndexNeed::BadIndex=>return self.fail(expr.span(),"B224","read下标需要实际数组或存储"),
+                        ReadIndexNeed::BadIndex=>return self.body_fail(expr.span(),14,6,""),
                         ReadIndexNeed::ArrayType=>{let Returned::OwnedValue(value)=parent.as_ref().unwrap()else{unreachable!()};facts.array=u32::from(value.value.ty.array.is_some());if value.value.ty.array.is_some(){facts.count=u64::from(value.value.ty.values[0]);}},
-                        ReadIndexNeed::BadArray=>return self.fail(expr.span(),"B224","聚合只读下标需要固定拥有数组"),
+                        ReadIndexNeed::BadArray=>return self.body_fail(expr.span(),14,7,""),
                         ReadIndexNeed::Owner=>{let Returned::OwnedValue(value)=parent.as_ref().unwrap()else{unreachable!()};facts.owner=u32::from(owner.is_some());facts.place=u32::from(value.place.is_some());},
                         ReadIndexNeed::Hold=>{let Returned::OwnedValue(value)=parent.as_ref().unwrap()else{unreachable!()};owner=Some(self.hold_binding(Binding::OwnedValue(value.clone())));},
                         ReadIndexNeed::Expression=>{index=unsafe {self.world.call(self.expr(expression)).await}?;facts.present=u32::from(index.is_some());},
                         ReadIndexNeed::Type=>self.require_same(&Ty::scalar(Scalar::U32),&index.as_ref().unwrap().ty,expr.span())?,
                         ReadIndexNeed::Bounds=>facts.valid=u32::from(self.index_in(index.as_ref().unwrap(),IndexDomain::Fixed(facts.count as u32),facts.count as u32,None)),
-                        ReadIndexNeed::BadBounds=>return self.fail(expr.span(),"B137","拥有数组下标有效性无法静态证明"),
+                        ReadIndexNeed::BadBounds=>return self.body_fail(expr.span(),14,8,""),
                         ReadIndexNeed::Range=>{facts.minimum=u64::from(index.as_ref().unwrap().minimum());facts.maximum=u64::from(index.as_ref().unwrap().maximum());},
                         ReadIndexNeed::Unpack|ReadIndexNeed::First=>{let Returned::OwnedValue(value)=parent.as_ref().unwrap()else{unreachable!()};item=Some(self.unpack_record(value,step.position as usize));},
                         ReadIndexNeed::Join=>{let Returned::OwnedValue(value)=parent.as_ref().unwrap()else{unreachable!()};let next=self.unpack_record(value,step.position as usize);item.as_mut().unwrap().join(next,false,None);},
@@ -470,10 +466,10 @@ impl Builder<'_> {
             .iter()
             .any(|id| self.application_position_borrowed(*id))
         {
-            return self.fail(span, "B227", "资源字段仍被游标或位置借用，不能移动拥有值");
+            return self.body_fail(span, 14, 9, "");
         }
         if !result.all_available() {
-            return self.fail(span, "B227", "拥有值存在未初始化或已移动的资源字段");
+            return self.body_fail(span, 14, 10, "");
         }
         self.prepare_owned_value(&result);
         if let Some(place)=result.place() {
@@ -507,7 +503,7 @@ impl Builder<'_> {
     }
     pub(super) async fn owned_value_declare(&mut self, name: &str, ty: Ty, span: Span) -> Result<()> {
         if self.program.target != Target::Cpu || self.application.is_none() {
-            return self.fail(span, "B224", "拥有结果属于普通CPU应用资源组织");
+            return self.body_fail(span, 14, 11, "");
         }
         let regs = ty.components.iter().map(|(s, _)| self.reg(*s)).collect();
         let value = Value {
@@ -547,16 +543,16 @@ impl Builder<'_> {
         loop {
             let step=unsafe {variant_build_step(cursor,facts)};cursor=step.cursor;
             match step.need {
-                VariantBuildNeed::InvalidTarget=>return self.fail(span,"B224","拥有变体属于普通CPU应用资源组织"),
+                VariantBuildNeed::InvalidTarget=>return self.body_fail(span,14,12,""),
                 VariantBuildNeed::Payload=>facts.unit=u32::from(ty.variants[index].ty.name=="void"),
-                VariantBuildNeed::VoidArguments=>return self.fail(span,"B269","void分支没有载荷"),
-                VariantBuildNeed::PayloadArguments=>return self.fail(span,"B269","结果分支需要一个载荷"),
+                VariantBuildNeed::VoidArguments=>return self.body_fail(span,14,13,""),
+                VariantBuildNeed::PayloadArguments=>return self.body_fail(span,14,14,""),
                 VariantBuildNeed::Unit=>item=Some(Returned::Unit),
                 VariantBuildNeed::Evaluate=>{
                     item=unsafe {self.world.call(self.evaluate_returned(&args.at(0),Some(&ty.variants[index].ty))).await}?;
                     facts.continuing=u32::from(self.flow.continues());facts.present=u32::from(item.is_some());
                 }
-                VariantBuildNeed::Missing=>return self.fail(span,"B228","结果分支需要载荷"),
+                VariantBuildNeed::Missing=>return self.body_fail(span,14,15,""),
                 VariantBuildNeed::Check=>unsafe {self.world.call(self.check_returned_type(item.as_mut().unwrap(),&ty.variants[index].ty,span)).await}?,
                 VariantBuildNeed::Storage=>payload=Some(self.returned_storage(item.as_ref().unwrap())),
                 VariantBuildNeed::Build=>{
@@ -609,7 +605,7 @@ impl Builder<'_> {
             ReturnExprNeed::Take=>return unsafe{self.world.call(self.take_owned_place(place.take().unwrap(),expr.span())).await}.map(Some),
             ReturnExprNeed::BindType=>{let ExprKind::Construct(raw,_)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};name=Some(unsafe{self.world.call(self.scope.bindings().type_name(self.world,raw,(self.scope.source(),self.scope.module(),self.scope.imports()),expr.span())).await}?);},
             ReturnExprNeed::Storage=>{let value=unsafe{self.world.call(self.expected_storage(name.as_ref().unwrap(),expr.span())).await}?;facts.task=u32::from(value.task_result().is_some());facts.owns=u32::from(value.owns_resources());ty=Some(value);},
-            ReturnExprNeed::BadTask=>return self.fail(expr.span(),"B224","任务只能从start_task取得"),
+            ReturnExprNeed::BadTask=>return self.body_fail(expr.span(),14,16,""),
             ReturnExprNeed::OwnedRecord=>{let ExprKind::Construct(_,args)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};return unsafe{self.world.call(self.make_owned_record(ty.take().unwrap(),args,expr.span())).await};},
             ReturnExprNeed::Record=>{let ExprKind::Construct(_,args)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};return unsafe{self.world.call(self.record_values(ty.take().unwrap(),args.len(),expr.span(),async |builder,index,expected|unsafe{builder.world.call(builder.expr_expected(&args.at(index),expected)).await})).await}.map(|value|value.map(Returned::value));},
             ReturnExprNeed::Binding=>{let ExprKind::Name(name)=&syntax else{unsafe{std::hint::unreachable_unchecked()}};facts.binding=match self.env.get(*name){Some(Binding::ApplicationData(_))=>1,Some(Binding::OwnedValue(_))=>2,_=>0};},
@@ -623,7 +619,7 @@ impl Builder<'_> {
     #[inline(never)]
     pub(super) fn require_returned_projection(&self, expr: &Expr) -> Result<()> {
         if owned_records::requires_extraction(self,expr) {
-            return self.fail(expr.span(),"B224","拥有包装的资源载荷须用into_inner移出，不能部分移动其字段");
+            return self.body_fail(expr.span(),14,17,"");
         }
         Ok(())
     }
@@ -652,12 +648,12 @@ impl Builder<'_> {
             facts.continuing=u32::from(self.flow.continues());facts.present=u32::from(source.is_some());
             let step=unsafe {try_step(cursor,facts)};cursor=step.cursor;
             match step.need {
-                TryNeed::Arity=>return self.fail(span,"B269","try需要一个结果表达式"),
+                TryNeed::Arity=>return self.body_fail(span,14,18,""),
                 TryNeed::Evaluate=>source=unsafe {self.world.call(self.evaluate_returned(&args.at(0),None)).await}?,
                 TryNeed::Inspect=>{let source=source.as_ref().unwrap();facts.kind=source.kind();facts.result=u32::from(source.view_value().is_some_and(|value|value.ty.result));},
-                TryNeed::BadSource=>return self.fail(span,"B269","try需要结果"),
+                TryNeed::BadSource=>return self.body_fail(span,14,19,""),
                 TryNeed::Expected=>facts.expected=u32::from(self.result_return_type().is_some_and(|ty|ty.result)),
-                TryNeed::BadFunction=>return self.fail(span,"B269","try所在函数必须返回结果"),
+                TryNeed::BadFunction=>return self.body_fail(span,14,20,""),
                 TryNeed::ErrorType=>self.require_same(&self.result_return_type().unwrap().arguments[1],&source.as_ref().unwrap().view_value().unwrap().ty.arguments[1],span)?,
                 TryNeed::ValueCondition=>condition=Some(self.result_condition(source.as_ref().unwrap().view_value().unwrap(),span)?),
                 TryNeed::OwnedCondition=>{let Returned::OwnedValue(value)=source.as_ref().unwrap() else{unreachable!()};condition=Some(self.owned_variant_condition(value,0,span,None)?);},
@@ -707,8 +703,8 @@ impl Builder<'_> {
                 MatchNeed::Borrowed=>{facts.borrowed=u32::from(matches!(root.as_ref().unwrap().kind(),ExprKind::Name(name)if matches!(self.env.get(name),Some(Binding::OwnedValue(value))if value.ownership==Ownership::Borrowed)));},
                 MatchNeed::Read=>returned=unsafe {self.world.call(self.read_aggregate(expr,None)).await}?.map(|(value,_)|value),
                 MatchNeed::Evaluate=>returned=unsafe {self.world.call(self.evaluate_returned(expr,None)).await}?,
-                MatchNeed::Missing=>return self.fail(span,"B269","match需要变体值"),
-                MatchNeed::InvalidType=>return self.fail(span,"B269","match需要带载荷变体或result值"),
+                MatchNeed::Missing=>return self.body_fail(span,14,21,""),
+                MatchNeed::InvalidType=>return self.body_fail(span,14,22,""),
                 MatchNeed::Patterns=>{selected=unsafe {self.world.call(self.check_variant_patterns(&returned.as_ref().unwrap().view_value().unwrap().ty,arms,span)).await}?;},
                 MatchNeed::Arms=>unsafe {self.world.call(self.match_variant_arms(returned.as_ref().unwrap(),&selected,0,span)).await}?,
                 MatchNeed::Complete=>return Ok(()),
@@ -798,11 +794,7 @@ impl Builder<'_> {
             return Ok(None);
         }
         let Some(Returned::Dataset(data)) = value else {
-            return self.fail(
-                expr.span(),
-                "B224",
-                "dataset借用需要实际资源或拥有数据的临时值",
-            );
+            return self.body_fail(expr.span(), 14, 23, "");
         };
         let mut reference = data.clone();
         reference.ownership = Ownership::Borrowed;
@@ -850,7 +842,7 @@ impl Builder<'_> {
  pub(super) fn bind_owned_value(&mut self,name:&str,result:OwnedValue,span:Span)->Result<()> {
   let mut cursor=super::flow::LocalCursor {phase:0};let mut facts=OwnedFacts {collision:u32::from(self.env.contains_key(name)),rebound:0,variants:0};let mut result=Some(result);
   loop {let step=unsafe {owned_step(cursor,facts)};cursor=step.cursor;match step.need {
-   OwnedNeed::Collision=>return self.fail(span,"B125",format!("重复局部变量或覆盖参数 {name}")),
+   OwnedNeed::Collision=>return self.body_fail(span,14,24,name),
    OwnedNeed::Rebound=>facts.rebound=u32::from(self.scope.body().is_some_and(|body|application::rebound(&body,name))),
    OwnedNeed::Variants=>facts.variants=u32::from(result.as_ref().unwrap().value.ty.has_variants()),
    OwnedNeed::Bind=>{let mut result=self.owned_value_binding(result.take().unwrap(),step.mutable!=0);result.declaration=span.start;self.env.insert(name.to_string(),Binding::OwnedValue(result));return Ok(());},
@@ -862,9 +854,9 @@ impl Builder<'_> {
   loop {let step=unsafe {returned_step(cursor,facts)};cursor=step.cursor;match step.need {
    ReturnedNeed::Value=>return self.bind_local_value(name,*plain.take().unwrap(),span),
    ReturnedNeed::Owned=>return self.bind_owned_value(name,owned.take().unwrap(),span),
-   ReturnedNeed::Unit=>return self.fail(span,"B228","void分支没有可绑定值"),
+   ReturnedNeed::Unit=>return self.body_fail(span,14,25,""),
    ReturnedNeed::Name=>facts.collision=u32::from(self.env.contains_key(name)),
-   ReturnedNeed::Collision=>return self.fail(span,"B125","重复局部绑定"),
+   ReturnedNeed::Collision=>return self.body_fail(span,14,26,""),
    ReturnedNeed::Rebound=>facts.rebound=u32::from(self.scope.body().is_some_and(|body|application::rebound(&body,name))),
    ReturnedNeed::Dataset=>{let data=self.application_bind(data.take().unwrap(),step.mutable!=0);self.env.insert(name.to_string(),Binding::ApplicationData(data));return Ok(());},
   }}
@@ -1023,9 +1015,9 @@ pub(super) mod storage {
       let mut cursor=unsafe{start()};let mut facts=ConstructFacts{variant:u32::from(ty.has_variants()),cpu:u32::from(self.program.target==Target::Cpu),application:u32::from(self.application.is_some()),array:u32::from(ty.array.is_some()),arguments:args.len()as u64,fields:ty.aggregate_len()as u64,..ConstructFacts::default()};
       let mut fields=Vec::new();let mut pending=Vec::new().into_iter();let mut item:Option<Returned>=None;let mut arg:Option<Expr>=None;let mut held:Option<String>=None;let mut payloads=Vec::new();let mut values=Vec::new();
       loop{let step=unsafe{construct_step(cursor,facts)};cursor=step.cursor;match step.need{
-       ConstructNeed::Variant=>return self.fail(span,"B269","带载荷变体通过声明的分支构造"),
-       ConstructNeed::Target=>return self.fail(span,"B224","拥有资源的记录由普通CPU应用函数组织"),
-       ConstructNeed::Count=>return self.fail(span,"B157","记录构造需要按声明顺序提供每个字段"),
+       ConstructNeed::Variant=>return self.body_fail(span,14,27,""),
+       ConstructNeed::Target=>return self.body_fail(span,14,28,""),
+       ConstructNeed::Count=>return self.body_fail(span,14,29,""),
        ConstructNeed::Evaluate=>{
         arg=Some(args.at(cursor.index as usize));let field=ty.aggregate_part(cursor.index as usize).1;
         item=unsafe{self.world.call(self.evaluate_returned(arg.as_ref().unwrap_unchecked(),Some(field))).await}?;
@@ -1034,10 +1026,10 @@ pub(super) mod storage {
        ConstructNeed::AbandonInspect=>{facts.held=u32::from(matches!(fields[cursor.index as usize],PreparedField::Held(_)));}
        ConstructNeed::AbandonRemove=>{let PreparedField::Held(name)=&fields[cursor.index as usize]else{unsafe{std::hint::unreachable_unchecked()}};self.env.remove(name);}
        ConstructNeed::Empty=>return Ok(None),
-       ConstructNeed::Missing=>return self.fail(unsafe{arg.as_ref().unwrap_unchecked()}.span(),"B228","记录字段需要值或拥有资源"),
+       ConstructNeed::Missing=>return self.body_fail(unsafe{arg.as_ref().unwrap_unchecked()}.span(),14,30,""),
        ConstructNeed::InspectArray=>{facts.same_array=u32::from(matches!(item.as_ref(),Some(Returned::OwnedValue(value))if value.value.ty==ty));}
        ConstructNeed::ReturnItem=>return Ok(item),
-       ConstructNeed::Copy=>return self.fail(span,"B157","拥有数组构造需要逐项交付全部元素，不能复制一个拥有值填充"),
+       ConstructNeed::Copy=>return self.body_fail(span,14,31,""),
        ConstructNeed::Check=>{
         let field=ty.aggregate_part(cursor.index as usize).1;let at=unsafe{arg.as_ref().unwrap_unchecked()}.span();
         unsafe{self.world.call(self.check_returned_type(item.as_mut().unwrap_unchecked(),field,at)).await}?;arg.take();
@@ -1230,7 +1222,7 @@ pub(super) mod places {
                 MutableValueNeed::OwnerPlace=>place=value.as_ref().unwrap().place(),
                 MutableValueNeed::HoldOwner=>owner=Some(self.hold_binding(Binding::OwnedValue(value.take().unwrap()))),
                 MutableValueNeed::Reference=>return unsafe{self.world.call(self.owned_reference_argument(place.take().unwrap(),owner,access,span)).await},
-                MutableValueNeed::Invalid=>return self.fail(span,"B224","独占临时参数需要实际拥有值或dataset"),
+                MutableValueNeed::Invalid=>return self.body_fail(span,14,32,""),
             }}
         }
         async fn owned_reference_argument(&mut self,place:Place,owner:Option<String>,access:Access,span:Span)->Result<Option<cooperative::Argument>> {
@@ -1241,10 +1233,10 @@ pub(super) mod places {
                     let model=match need{OwnedInputNeed::Application=>unsafe{self.world.call(self.application_owned_argument(&place,step.reading!=0,span)).await}?,_=>self.owned_place_model(&place)};
                     let Returned::OwnedValue(item)=model else{unsafe{std::hint::unreachable_unchecked()}};facts.borrowed=u32::from(item.ownership==Ownership::Borrowed);value=Some(item);
                 }
-                OwnedInputNeed::Borrowed=>return self.fail(span,"B227","read聚合不能提升为独占借用"),
+                OwnedInputNeed::Borrowed=>return self.body_fail(span,14,33,""),
                 OwnedInputNeed::Prepare=>self.prepare_owned_value(value.as_ref().unwrap()),
                 OwnedInputNeed::Available=>facts.available=u32::from(value.as_ref().unwrap().all_available()),
-                OwnedInputNeed::Unavailable=>return self.fail(span,"B227","inout聚合需要全部活动拥有资源"),
+                OwnedInputNeed::Unavailable=>return self.body_fail(span,14,34,""),
                 OwnedInputNeed::Load=>unsafe{self.world.call(self.load_owned_value(value.as_mut().unwrap(),span)).await}?,
                 OwnedInputNeed::Reference=>return Ok(Some(cooperative::Argument::OwnedReference{value:value.take().unwrap(),place,owner})),
             }}
@@ -1394,8 +1386,8 @@ pub(super) mod places {
                 unsafe { self.world.call(self.application_owned_argument(&place,true,span)).await }?
             }else{self.owned_place_model(&place)};
             let resources=match &value{Returned::Dataset(data)=>vec![data],Returned::OwnedValue(value)=>value.resources(),_=>Vec::new()};
-            for data in resources{if self.application_position_borrowed(data.root.identity()){return self.fail(span,"B227","dataset的元素仍被游标或位置借用，不能移动拥有值");}}
-            match &value{Returned::Dataset(data)=>{self.application_available(data,span)?;if data.ownership!=Ownership::Owned{return self.fail(span,"B227","借用资源不能从拥有位置移动");}},Returned::OwnedValue(value)=>{if !value.all_available(){return self.fail(span,"B227","拥有位置仍有未初始化或已经移动的资源");}},_=>unreachable!()}
+            for data in resources{if self.application_position_borrowed(data.root.identity()){return self.body_fail(span,14,35,"");}}
+            match &value{Returned::Dataset(data)=>{self.application_available(data,span)?;if data.ownership!=Ownership::Owned{return self.body_fail(span,14,36,"");}},Returned::OwnedValue(value)=>{if !value.all_available(){return self.body_fail(span,14,37,"");}},_=>unreachable!()}
             self.prepare_owned_read(&value);unsafe { self.world.call(self.require_initialized(&place,span)).await }?;
             let packed=if element{self.returned_storage(&value)}else{unsafe { self.world.call(self.read_storage_value(&place,span,None)).await }?};
             unsafe { self.world.call(self.move_owned_place(&place)).await }?;
@@ -1405,14 +1397,14 @@ pub(super) mod places {
         pub(in crate::check) async fn assign_owned_storage(&mut self,place:Place,op:&str,rhs:&Expr,span:Span)->Result<()> {
             self.require_owned_writable(&place,span)?;
             unsafe { self.world.call(self.writable_storage(&place,span,Some(bounds::Proof::default()))).await }?;
-            if op!="="{return self.fail(span,"B224","拥有内容只支持整份移动赋值");}
+            if op!="="{return self.body_fail(span,14,38,"");}
             let held = matches!(place.storage(), Place::ApplicationElement { .. })
                 .then(|| self.hold_binding(Binding::AtomicBorrow(place.clone())));
             let result=unsafe { self.world.call(self.evaluate_returned(rhs,Some(place.ty()))).await };
             if let Some(held)=held{self.env.remove(&held);}
             let result=result?;
             if !self.flow.continues(){return Ok(());}
-            let value=result.ok_or_else(||Diagnostic{source:self.scope.source().clone(),span,code:"B228",message:"拥有赋值需要实际值或资源".into()})?;
+            let value=result.ok_or_else(||body_error(self.scope.source(),span,14,39,"",""))?;
             self.view_uses.after(rhs.span());
             let old=if matches!(place.storage(),Place::ApplicationElement{..}) {
                 unsafe { self.world.call(self.application_owned_argument(&place,false,span)).await }?

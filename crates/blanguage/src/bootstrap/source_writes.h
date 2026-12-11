@@ -59,8 +59,6 @@ extern "C" EvaluatedCondition numeric_write_condition(NumericWriteSelection sele
 extern "C" u32 has_loop_slot(address slots, usize slot) on cpu;
 extern "C" void insert_loop_slot(inout OrderedTree slots, usize slot) on cpu;
 extern "C" void drop_loop_storage(inout LoopStorage storage) on cpu;
-extern "C" void forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
-    ApplicationWriteHost host) on cpu requires nonzero(host.next) requires nonzero(host.forget);
 extern "C" void project_loop_storage(inout LoopStorage output, address locations, usize count,
     cfn<LoopStorageSite,address,usize> ensures memory(read) site,
     cfn<u32,address,usize> ensures memory(read) stride,

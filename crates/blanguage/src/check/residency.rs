@@ -517,7 +517,7 @@ fn canonical(
             for guard in guards {
                 let projected = guard.projected_case(true, &bindings);
                 if !insert(&mut result, &input, target, Cow::Owned(projected)) {
-                    return source.fail(span, "B266", "输入资源在同一接口条件下同时要求CPU和GPU存储");
+                    return Err(body_error(source, span, 16, 0, "", ""));
                 }
             }
         }
@@ -583,8 +583,8 @@ pub(super) fn infer(inputs:&Inputs,parameters:&BTreeMap<ValueIdentity,bounds::Pr
     };
     if let Some(rejected) = rejected {
         return match rejected {
-            Use::At { source, span, .. } => source.fail(*span, "B266", "实际资源来源不满足本次条件CPU／GPU位置要求"),
-            Use::Same(edge) => edge.source.fail(edge.span, "B266", "循环实际相等位置要求与资源存储位置不一致"),
+            Use::At { source, span, .. } => Err(body_error(source, *span, 16, 1, "", "")),
+            Use::Same(edge) => Err(body_error(&edge.source, edge.span, 16, 2, "", "")),
         };
     }
     let required=canonical(&required,parameters,source,span)?;
@@ -889,11 +889,24 @@ impl ResidencyQuery<'_> {
             };
             self.deferred = deferred != 0;
             if let Some(guard) = unsafe { failed.cast::<ResidencyGuard>().as_ref() } {
-                let place = if guard.target == Target::Cpu { "CPU" } else { "GPU" };
-                self.error = self.source.fail::<()>(self.span, "B266", format!(
-                    "函数 {} 的第 {} 个资源参数（资源路径 {:?}）不满足实际生效条件下的{}存储要求",
-                    call.function, input.parameter + 1, input.fields, place,
-                )).err();
+                unsafe extern "C" {
+                    #[link_name = "bootstrap.ownership_diagnostics::format_residency_parameter_diagnostic"]
+                    fn format_residency_parameter_diagnostic(
+                        function_name: crate::names::Bytes, parameter_index: u64, path_text: crate::names::Bytes,
+                        gpu: u32, context: *mut std::ffi::c_void,
+                        emit: unsafe extern "C" fn(*mut std::ffi::c_void, u32, crate::names::Bytes),
+                    );
+                }
+                let path_text = format!("{:?}", input.fields);
+                let mut out = (0u32, String::new());
+                unsafe {
+                    format_residency_parameter_diagnostic(
+                        crate::names::Bytes::new(&call.function), (input.parameter + 1) as u64,
+                        crate::names::Bytes::new(&path_text), u32::from(guard.target != Target::Cpu),
+                        ptr::from_mut(&mut out).cast(), record_body_diagnostic,
+                    );
+                }
+                self.error = Some(Diagnostic { source: self.source.clone(), span: self.span, code: "B266", message: out.1 });
                 return false;
             }
         }
@@ -1162,7 +1175,7 @@ pub(super) fn check_loops(
     };
     check.result?;
     if let Some(edge) = unsafe { failed.cast::<LoopBackedge>().as_ref() } {
-        return edge.source.fail(edge.span, "B266", "循环真实回边没有在该路径归还入口相同的CPU／GPU存储位置");
+        return Err(body_error(&edge.source, edge.span, 16, 3, "", ""));
     }
     Ok(())
 }

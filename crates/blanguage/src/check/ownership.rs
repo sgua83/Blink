@@ -1149,11 +1149,11 @@ impl Builder<'_> {
             let step = unsafe { mutable_place_step(cursor, MutablePlaceFacts { ..facts }) };
             cursor = step.cursor;
             match step.need {
-                MutablePlaceNeed::ViewError => return self.fail(span, "B185", "持久dataset的view载荷不可写或独占借出；数值字段按原权限修改"),
+                MutablePlaceNeed::ViewError => return self.body_fail(span, 15, 0, ""),
                 MutablePlaceNeed::Owned => self.require_owned_writable(&place, span)?,
                 MutablePlaceNeed::Writable => { unsafe { self.world.call(self.writable_storage(&place, span, None)).await }?; }
                 MutablePlaceNeed::Unique => facts.unique = u32::from(seen.insert(components.at(cursor.component as usize))),
-                MutablePlaceNeed::Duplicate => return self.fail(span, "B227", "独占借用位置不能包含重复分量"),
+                MutablePlaceNeed::Duplicate => return self.body_fail(span, 15, 1, ""),
                 MutablePlaceNeed::Initialize => { unsafe { self.world.call(self.require_initialized(&place, span)).await }?; }
                 MutablePlaceNeed::Complete => return Ok(place),
             }
@@ -1161,7 +1161,7 @@ impl Builder<'_> {
     }
     pub(super) fn require_owned_writable(&self,place:&Place,span:Span)->Result<()> {
         if self.env.values().any(|binding|matches!(binding,Binding::OwnedValue(value)if value.ownership==application::Ownership::Borrowed && value.place().is_some_and(|root|place.overlaps(&root)))) {
-            return self.fail(span,"B227","read聚合的元数据与普通字段不能写入或取得独占借用");
+            return self.body_fail(span, 15, 2, "");
         }
         Ok(())
     }
@@ -1178,11 +1178,7 @@ impl Builder<'_> {
             })?;
         }
         if decision.permitted == 0 {
-            return self.fail(
-                span,
-                "B227",
-                "write／inout 需要当前独占元素或可变局部位置，不能借用只读或原子共享位置",
-            );
+            return self.body_fail(span, 15, 3, "");
         }
         Ok(())
     }
@@ -1298,11 +1294,7 @@ impl Builder<'_> {
             if let Some((_,borrow))=unsafe { self.world.call(self.reference_memory(place,span)).await }? {
                 return self.check_view_requirement(view::Requirement::Address {borrow,layout:address::Layout::of(place.ty()),written:None,writable:false,initialized:true,external_atomic:false,span});
             }
-            return self.fail(
-                span,
-                "B142",
-                "读取或 inout 借用了尚未初始化的位置；先完整写入所需分量",
-            );
+            return self.body_fail(span, 15, 4, "");
         }
         Ok(())
     }

@@ -413,7 +413,7 @@ pub(super) fn range_scalar(ty: &Ty, source: &Source, span: Span) -> Result<Scala
     if !ty.is_numeric() || ty.components.is_empty() || ty.components[0].0 == Scalar::Bool
         || ty.components.iter().any(|(scalar, _)| *scalar != ty.components[0].0)
     {
-        return source.fail(span, "B225", "range选择同类型数值标量或向量分量");
+        return Err(body_error(source, span, 17, 0, "", ""));
     }
     Ok(ty.components[0].0)
 }
@@ -421,8 +421,8 @@ pub(super) fn numeric_intervals(scalar: Scalar, intervals: impl IntoIterator<Ite
     let pairs: Vec<BitRange> = intervals.into_iter().map(|(lower, upper)| BitRange { lower, upper }).collect();
     let mut out = RangeStorage::empty();
     match unsafe { b_proof_numeric_intervals(scalar as u32, pairs.as_ptr(), pairs.len(), out.slot()) } {
-        1 => source.fail(span, "B225", "range浮点端点不能是NaN"),
-        2 => source.fail(span, "B225", "range闭区间下端点不能大于上端点"),
+        1 => Err(body_error(source, span, 17, 1, "", "")),
+        2 => Err(body_error(source, span, 17, 2, "", "")),
         _ => Ok(out.to_pairs()),
     }
 }
@@ -1161,7 +1161,6 @@ impl Proof {
         roots.extend_proof_origins(&mut self.origins);
     }
 }
-pub(super) const INTEGER_DIVISOR_MESSAGE:&str="整数除数的每个分量都必须是非零常量或在当前作用域已证明非零的值";
 pub(super) fn integer_divisors(value:&Value,path:&Clause)->Option<Vec<IntegerDivisor>> {
     if let Some(constants)=value.constant.as_ref().and_then(|values|values.iter().copied().map(std::num::NonZeroU64::new).collect::<Option<Vec<_>>>()){
         return Some(constants.into_iter().map(IntegerDivisor::Constant).collect());
@@ -2392,13 +2391,6 @@ impl Builder<'_> {
         #[repr(C)]
         struct WriteSlot { sources: WriteSpan, words: WriteSpan, width: usize, present: u32 }
 
-        #[repr(C)]
-        struct Host {
-            context: *mut c_void,
-            next: unsafe extern "C" fn(*mut c_void) -> WriteSlot,
-            forget: unsafe extern "C" fn(*mut c_void, *const usize, usize, usize),
-        }
-
         struct Scan<'a> {
             slots: std::collections::btree_map::ValuesMut<'a, String, Binding>,
             current: Option<(&'a mut Proof, &'a mut bool)>,
@@ -2426,16 +2418,24 @@ impl Builder<'_> {
         }
 
         unsafe extern "C" {
-            #[link_name = "bootstrap.source_writes::forget_application_writes"]
-            fn forget_application_writes(sources: WriteSpan, changed: WriteSpan, host: Host);
+            #[link_name = "bootstrap.source_writes_loop::impl_forget_application_writes"]
+            fn forget_application_writes(
+                sources: WriteSpan, changed: WriteSpan, context: *mut c_void,
+                next_slot: unsafe extern "C" fn(*mut c_void) -> WriteSlot,
+                forget_slot: unsafe extern "C" fn(*mut c_void, *const usize, usize, usize),
+            );
         }
 
         unsafe { self.world.call(self.update_application_elements(
             &data.sources, &view::resource_borrow(&data.data), changed, update,
         )).await }?;
         let mut scan = Scan { slots: self.env.values_mut(), current: None };
-        let host = Host { context: std::ptr::from_mut(&mut scan).cast(), next, forget };
-        unsafe { forget_application_writes(WriteSpan::from_slice(&data.sources), WriteSpan::from_slice(changed), host) };
+        unsafe {
+            forget_application_writes(
+                WriteSpan::from_slice(&data.sources), WriteSpan::from_slice(changed),
+                std::ptr::from_mut(&mut scan).cast(), next, forget,
+            );
+        }
         Ok(())
     }
     pub(super) async fn assign_owned_proof(&mut self, place: &Place, fresh: Proof, uniform: bool)->Result<()> {
