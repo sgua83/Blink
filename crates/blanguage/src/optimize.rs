@@ -108,47 +108,15 @@ unsafe extern "C" fn next_write(context: *mut c_void) -> WriteEnd {
 }
 
 #[repr(C)]
-struct StageGuarantee {
-    binding: usize,
-    start: u64,
-    end: u64,
-}
-
-impl StageGuarantee {
-    fn new(binding: usize, offset: u32, bytes: u32) -> Self {
-        let start = u64::from(offset);
-        Self { binding, start, end: start + u64::from(bytes) }
-    }
-}
-
-#[allow(dead_code)] // Passed by bootstrap.stage_fusion.
-#[repr(u32)]
-enum GuaranteeKind { Prefix, Element }
-
-#[repr(C)]
 struct GuaranteeCounts { prefix: usize, element: usize }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.stage_fusion::retain_stage_guarantees"]
     fn compact_stage_guarantees(
-        writes: *mut c_void, prefix: BlockSpan, element: BlockSpan,
-        field: unsafe extern "C" fn(*const c_void, GuaranteeKind) -> StageGuarantee,
+        writes: *mut c_void, prefix: BlockSpan, prefix_count_offset: usize, element: BlockSpan,
         seek: unsafe extern "C" fn(*mut c_void, usize, u64) -> WriteEnd,
         next: unsafe extern "C" fn(*mut c_void) -> WriteEnd,
     ) -> GuaranteeCounts;
-}
-
-unsafe extern "C" fn guarantee_field(row: *const c_void, kind: GuaranteeKind) -> StageGuarantee {
-    match kind {
-        GuaranteeKind::Prefix => {
-            let count = unsafe { &*row.cast::<PrefixRelation>() }.count;
-            StageGuarantee::new(count.binding, count.word, 4)
-        }
-        GuaranteeKind::Element => match unsafe { &*row.cast::<ElementFact>() } {
-            ElementFact::Range(range) => StageGuarantee::new(range.binding, range.offset, range.scalar.size()),
-            ElementFact::Index { binding, offset, .. } => StageGuarantee::new(*binding, *offset, 4),
-        },
-    }
 }
 
 fn retain_stage_guarantees(previous: &mut Stage, write_regions: &BTreeMap<usize, BTreeSet<(u32, u32)>>) {
@@ -168,7 +136,8 @@ fn retain_stage_guarantees(previous: &mut Stage, write_regions: &BTreeMap<usize,
         stride: size_of::<ElementFact>(),
     };
     let retained = unsafe {
-        compact_stage_guarantees(ptr::from_mut(&mut writes).cast(), prefix, element, guarantee_field, seek_writes, next_write)
+        compact_stage_guarantees(ptr::from_mut(&mut writes).cast(), prefix,
+            offset_of!(PrefixRelation, count), element, seek_writes, next_write)
     };
     previous.prefix_guarantees.truncate(retained.prefix);
     previous.element_guarantees.truncate(retained.element);

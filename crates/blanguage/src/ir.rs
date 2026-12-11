@@ -531,8 +531,6 @@ pub(crate) mod layout {
     use crate::codec::{ArtifactBuffer, ArtifactSink};
     #[cfg(feature = "compiler")]
     use crate::ast::TypeName;
-    #[cfg(feature = "compiler")]
-    use std::collections::BTreeSet;
     use std::{ffi::c_void, ptr, slice, str};
 
     #[repr(C)]
@@ -616,9 +614,12 @@ pub(crate) mod layout {
     #[cfg(feature = "compiler")]
     #[repr(C)]
     struct LayoutStack {
-        data: *mut c_void,
-        count: usize,
-        capacity: usize,
+        parts_data: *mut c_void,
+        parts_count: usize,
+        parts_capacity: usize,
+        active_data: *mut c_void,
+        active_count: usize,
+        active_capacity: usize,
     }
 
     #[cfg(feature = "compiler")]
@@ -680,7 +681,7 @@ pub(crate) mod layout {
             dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void));
         #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::start_expanded_layout"]
-        fn start_expanded_layout(root: *const c_void) -> LayoutStack;
+        fn start_expanded_layout(root: *const c_void, root_name: Text) -> LayoutStack;
         #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::release_layout_stack"]
         fn release_layout_stack(stack: &mut LayoutStack);
@@ -693,8 +694,8 @@ pub(crate) mod layout {
             dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void)) -> Request;
         #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::resolved_element"]
-        fn resolved_element(sink: ArtifactSink, stack: &mut LayoutStack, value: *const c_void, repeated: u32,
-            node: unsafe extern "C" fn(*const c_void) -> LayoutNode);
+        fn resolved_element(sink: ArtifactSink, stack: &mut LayoutStack, value: *const c_void,
+            node: unsafe extern "C" fn(*const c_void) -> LayoutNode) -> u32;
         #[link_name = "codec.layout::write_interface"]
         fn write_interface(sink: ArtifactSink, program: *const c_void,
             node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
@@ -740,7 +741,6 @@ pub(crate) mod layout {
     pub(crate) struct ExpandedLayout<'a> {
         text: ArtifactBuffer,
         parts: LayoutStack,
-        active: BTreeSet<String>,
         resolved: Vec<Box<Ty>>,
         _root: &'a Ty,
     }
@@ -748,9 +748,8 @@ pub(crate) mod layout {
     #[cfg(feature = "compiler")]
     impl<'a> ExpandedLayout<'a> {
         pub(crate) fn new(root: &'a Ty) -> Self {
-            let parts = unsafe { start_expanded_layout(ptr::from_ref(root).cast()) };
-            Self { text: ArtifactBuffer::default(), parts, active: BTreeSet::from([root.name.clone()]),
-                resolved: Vec::new(), _root: root }
+            let parts = unsafe { start_expanded_layout(ptr::from_ref(root).cast(), root.name.as_str().into()) };
+            Self { text: ArtifactBuffer::default(), parts, resolved: Vec::new(), _root: root }
         }
 
         pub(crate) fn next(&mut self) -> Option<&TypeName> {
@@ -761,25 +760,18 @@ pub(crate) mod layout {
                 match request.need {
                     Need::Done => return None,
                     Need::Resolve => return unsafe { &*request.value.cast::<Ty>() }.dataset.as_deref(),
-                    Need::Release => {
-                        self.active.remove(&unsafe { &*request.value.cast::<Ty>() }.name);
-                        self.resolved.pop();
-                    }
+                    Need::Release => { self.resolved.pop(); }
                 }
             }
         }
 
         pub(crate) fn expand(&mut self, value: Ty) {
-            let repeated = !self.active.insert(value.name.clone());
-            let pointer = if repeated {
-                ptr::from_ref(&value).cast()
-            } else {
-                let value = Box::new(value);
-                let pointer = ptr::from_ref(value.as_ref()).cast();
-                self.resolved.push(value);
-                pointer
-            };
-            unsafe { resolved_element(self.text.sink(), &mut self.parts, pointer, u32::from(repeated), node) };
+            let value = Box::new(value);
+            let pointer = ptr::from_ref(value.as_ref()).cast();
+            self.resolved.push(value);
+            if unsafe { resolved_element(self.text.sink(), &mut self.parts, pointer, node) } == 0 {
+                self.resolved.pop();
+            }
         }
 
         pub(crate) fn finish(self) -> String {
@@ -2265,6 +2257,7 @@ pub(crate) mod execution {
     /// A common field value in the original Scalar's ordered numeric encoding.
     /// Binding and byte offset name the actual logical input, never an SSA value.
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(C)]
     pub struct ElementRange {
         pub binding: usize,
         pub offset: u32,
@@ -2396,6 +2389,7 @@ pub(crate) mod execution {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    #[repr(C, u32)]
     pub enum ElementFact {
         Range(ElementRange),
         Index { binding: usize, offset: u32, target: usize },
@@ -2918,68 +2912,7 @@ pub(crate) mod execution {
         use std::collections::{BTreeMap, BTreeSet};
 
         use crate::codec::contracts::projected_record;
-
-        projected_record!(Reduction,"codec.resource_plan::resource_write_reduction","codec.resource_plan::resource_read_reduction", {
-            source: usize,
-            source_word: u32,
-            target: usize,
-            target_word: u32,
-        });
-
-        projected_record!(ReductionSpec,"codec.resource_plan::resource_write_reduction_spec","codec.resource_plan::resource_read_reduction_spec", {
-            fields: Reduction,
-            ty: Ty,
-            operator: CollectiveOperator,
-        });
-
-        projected_record!(SegmentedReduction,"codec.resource_plan::resource_write_segmented_reduction","codec.resource_plan::resource_read_segmented_reduction", {
-            values: ReductionSpec,
-            head_word: u32,
-            count: PrefixCount,
-        });
-
-        projected_record!(Scan,"codec.resource_plan::resource_write_scan","codec.resource_plan::resource_read_scan", {
-            values: Reduction,
-            ty: Ty,
-            operator: CollectiveOperator,
-            head_word: Option<u32>,
-        });
-
-        projected_record!(Compaction,"codec.resource_plan::resource_write_compaction","codec.resource_plan::resource_read_compaction", {
-            source: usize,
-            flags: usize,
-            flag_word: u32,
-            target: usize,
-            count: usize,
-            count_word: u32,
-        });
-
-        projected_record!(Sorting,"codec.resource_plan::resource_write_sorting","codec.resource_plan::resource_read_sorting", {
-            source: usize,
-            keys: Vec<(u32, Scalar, SortOrder)>,
-            target: usize,
-        });
-
-        projected_record!(ReductionLayout,"codec.resource_plan::resource_write_reduction_layout","codec.resource_plan::resource_read_reduction_layout", {
-            fields: Reduction,
-            ty: Ty,
-        });
-
-        projected_record!(CustomScan<ReductionLayout>,"codec.resource_plan::resource_write_custom_scan","codec.resource_plan::resource_read_custom_scan", {
-            values: ReductionLayout,
-            head_word: Option<u32>,
-        });
-
-        projected_record!(CustomSegmentedReduction<ReductionLayout>,"codec.resource_plan::resource_write_custom_segmented_reduction","codec.resource_plan::resource_read_custom_segmented_reduction", {
-            values: ReductionLayout,
-            head_word: u32,
-            count: PrefixCount,
-        });
-
-        projected_record!(Selection,"codec.resource_plan::resource_write_selection","codec.resource_plan::resource_read_selection", {
-            binding: usize,
-            word: u32,
-        });
+        use std::mem::{align_of, offset_of};
 
         projected_record!(@ [],ExecutionStage,"codec.resource_plan::resource_write_execution_stage","codec.resource_plan::resource_read_execution_stage", {
             domain: usize,
@@ -3005,119 +2938,129 @@ pub(crate) mod execution {
             native_frame: Option<u32>,
         });
 
-
         unsafe extern "C" {
+            #[link_name = "codec.resource_plan::resource_write_selection"]
+            fn write_selection(value: &Selection, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+            #[link_name = "codec.resource_plan::resource_read_selection"]
+            fn read_selection(input: contracts::Bytes, position: *mut usize, output: &mut Selection) -> ReadStatus;
             #[link_name = "codec.resource_plan::resource_write_plan_tag"]
             fn write_plan_tag(output: Slot, tag: u32, append: unsafe extern "C" fn(Slot, *const u8, usize));
+            #[link_name = "codec.resource_plan::resource_read_sort_order"]
+            fn read_sort_order(input: contracts::Bytes, position: *mut usize, output: Slot) -> ReadStatus;
         }
 
-        macro_rules! plan_native_tag {
-            ($ty:ty, $empty:ident, $read:literal) => {
-                const _: () = {
-                    unsafe extern "C" {
-                        #[link_name = $read]
-                        fn read_tag(input: contracts::Bytes, position: *mut usize, output: Slot) -> ReadStatus;
-                    }
-                    impl Native for $ty {
-                        fn empty() -> Self { Self::$empty }
-                        unsafe fn write(&self, output: Slot) {
-                            unsafe { write_plan_tag(output, *self as u32, contracts::append) };
-                        }
-                        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-                            let (bytes, position) = unsafe { contracts::input(context) };
-                            unsafe { read_tag(bytes, position, contracts::slot(output)) }
-                        }
-                    }
-                };
-                contracts::codec!($ty);
-            };
+        impl Native for Selection {
+            fn empty() -> Self { Self { binding: 0, word: 0 } }
+            unsafe fn write(&self, output: Slot) { unsafe { write_selection(self, output, contracts::append) }; }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let (bytes, position) = unsafe { contracts::input(context) };
+                unsafe { read_selection(bytes, position, output) }
+            }
         }
-        plan_native_tag!(SortOrder, Ascending, "codec.resource_plan::resource_read_sort_order");
-        plan_native_tag!(CollectiveOperator, Sum, "codec.resource_plan::resource_read_collective_operator");
+        contracts::codec!(Selection);
+
+        impl Native for SortOrder {
+            fn empty() -> Self { Self::Ascending }
+            unsafe fn write(&self, output: Slot) { unsafe { write_plan_tag(output, *self as u32, contracts::append) }; }
+            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                let (bytes, position) = unsafe { contracts::input(context) };
+                unsafe { read_sort_order(bytes, position, contracts::slot(output)) }
+            }
+        }
+        contracts::codec!(SortOrder);
 
         type PlanOperation = Operation<ReductionLayout>;
-        const PLAN_PAYLOAD: usize = std::mem::align_of::<PlanOperation>();
+        type SortKeys = Vec<(u32, Scalar, SortOrder)>;
 
         #[repr(C)]
-        struct Writer {
-            reduce: Write,
-            custom_reduce: Write,
-            custom_scan: Write,
-            custom_segmented_reduce: Write,
-            segmented_reduce: Write,
-            scan_exclusive: Write,
-            compact: Write,
-            stable_sort: Write,
+        struct PlanOperationOffsets {
+            payload: usize,
+            reduce_ty: usize,
+            reduce_op: usize,
+            segmented_head: usize,
+            segmented_count: usize,
+            scan_ty: usize,
+            scan_op: usize,
+            scan_head: usize,
+            sort_keys: usize,
+            sort_target: usize,
+            layout_ty: usize,
+            custom_scan_head: usize,
+            custom_segmented_head: usize,
+            custom_segmented_count: usize,
         }
 
+        const PLAN_OFFSETS: PlanOperationOffsets = PlanOperationOffsets {
+            payload: align_of::<PlanOperation>(),
+            reduce_ty: offset_of!(ReductionSpec, ty),
+            reduce_op: offset_of!(ReductionSpec, operator),
+            segmented_head: offset_of!(SegmentedReduction, head_word),
+            segmented_count: offset_of!(SegmentedReduction, count),
+            scan_ty: offset_of!(Scan, ty),
+            scan_op: offset_of!(Scan, operator),
+            scan_head: offset_of!(Scan, head_word),
+            sort_keys: offset_of!(Sorting, keys),
+            sort_target: offset_of!(Sorting, target),
+            layout_ty: offset_of!(ReductionLayout, ty),
+            custom_scan_head: offset_of!(CustomScan<ReductionLayout>, head_word),
+            custom_segmented_head: offset_of!(CustomSegmentedReduction<ReductionLayout>, head_word),
+            custom_segmented_count: offset_of!(CustomSegmentedReduction<ReductionLayout>, count),
+        };
+
+        #[repr(C)]
+        struct Writer { ty: Write, sort_keys: Write, optional_word: Write }
         #[repr(C)]
         struct Reader {
-            reduce: Read,
-            custom_reduce: Read,
-            custom_scan: Read,
-            custom_segmented_reduce: Read,
-            segmented_reduce: Read,
-            scan_exclusive: Read,
-            compact: Read,
-            stable_sort: Read,
+            ty: Read, sort_keys: Read, optional_word: Read,
+            drop_ty: unsafe extern "C" fn(Slot), drop_sort_keys: unsafe extern "C" fn(Slot),
         }
 
         const WRITE_OPERATION: Writer = Writer {
-            reduce: contracts::write_value::<ReductionSpec>,
-            custom_reduce: contracts::write_value::<ReductionLayout>,
-            custom_scan: contracts::write_value::<CustomScan<ReductionLayout>>,
-            custom_segmented_reduce: contracts::write_value::<CustomSegmentedReduction<ReductionLayout>>,
-            segmented_reduce: contracts::write_value::<SegmentedReduction>,
-            scan_exclusive: contracts::write_value::<Scan>,
-            compact: contracts::write_value::<Compaction>,
-            stable_sort: contracts::write_value::<Sorting>,
+            ty: contracts::write_value::<Ty>,
+            sort_keys: contracts::write_value::<SortKeys>,
+            optional_word: contracts::write_value::<Option<u32>>,
         };
 
         unsafe extern "C" fn read_payload<T: Native>(context: Slot, output: Slot) -> ReadStatus {
             let mut value = T::empty();
             let status = unsafe { T::read(context, &mut value) };
-            if status == ReadStatus::Success {
-                unsafe { output.cast::<T>().write(value) };
-            }
+            if status == ReadStatus::Success { unsafe { output.cast::<T>().write(value) }; }
             status
         }
 
+        unsafe extern "C" fn drop_slot<T>(slot: Slot) {
+            unsafe { std::ptr::drop_in_place(slot.cast::<T>()) };
+        }
+
         const READ_OPERATION: Reader = Reader {
-            reduce: read_payload::<ReductionSpec>,
-            custom_reduce: read_payload::<ReductionLayout>,
-            custom_scan: read_payload::<CustomScan<ReductionLayout>>,
-            custom_segmented_reduce: read_payload::<CustomSegmentedReduction<ReductionLayout>>,
-            segmented_reduce: read_payload::<SegmentedReduction>,
-            scan_exclusive: read_payload::<Scan>,
-            compact: read_payload::<Compaction>,
-            stable_sort: read_payload::<Sorting>,
+            ty: read_payload::<Ty>,
+            sort_keys: read_payload::<SortKeys>,
+            optional_word: read_payload::<Option<u32>>,
+            drop_ty: drop_slot::<Ty>,
+            drop_sort_keys: drop_slot::<SortKeys>,
         };
 
         unsafe extern "C" {
             #[link_name = "codec.resource_plan::resource_write_operation"]
-            fn write_operation(source: contracts::Address, payload_offset: usize, output: Slot, host: Writer,
-                append: unsafe extern "C" fn(Slot, *const u8, usize));
+            fn write_operation(source: contracts::Address, offsets: &PlanOperationOffsets, output: Slot,
+                host: Writer, append: unsafe extern "C" fn(Slot, *const u8, usize));
             #[link_name = "codec.resource_plan::resource_read_operation"]
             fn read_operation(input: contracts::Bytes, position: *mut usize, context: Slot,
-                output: Slot, payload_offset: usize, host: Reader) -> ReadStatus;
+                output: Slot, offsets: &PlanOperationOffsets, host: Reader) -> ReadStatus;
         }
 
         impl Native for PlanOperation {
             fn empty() -> Self { Self::Map }
-
             unsafe fn write(&self, output: Slot) {
-                unsafe { write_operation(contracts::address(self), PLAN_PAYLOAD, output, WRITE_OPERATION, contracts::append) };
+                unsafe { write_operation(contracts::address(self), &PLAN_OFFSETS, output, WRITE_OPERATION, contracts::append) };
             }
-
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
                 let (bytes, position) = unsafe { contracts::input(context) };
                 let mut operation = std::mem::MaybeUninit::<Self>::uninit();
                 let status = unsafe {
-                    read_operation(bytes, position, context, operation.as_mut_ptr().cast(), PLAN_PAYLOAD, READ_OPERATION)
+                    read_operation(bytes, position, context, operation.as_mut_ptr().cast(), &PLAN_OFFSETS, READ_OPERATION)
                 };
-                if status == ReadStatus::Success {
-                    *output = unsafe { operation.assume_init() };
-                }
+                if status == ReadStatus::Success { *output = unsafe { operation.assume_init() }; }
                 status
             }
         }
@@ -3126,53 +3069,51 @@ pub(crate) mod execution {
         #[cfg(feature = "compiler")]
         mod projection {
             use super::*;
-            use std::mem::{align_of, offset_of, MaybeUninit};
+            use std::mem::MaybeUninit;
 
             type CopyPayload = unsafe extern "C" fn(contracts::Address, Slot);
 
             #[repr(C)]
-            struct Copies {
-                reduce: CopyPayload,
-                segmented_reduce: CopyPayload,
-                scan_exclusive: CopyPayload,
-                compact: CopyPayload,
-                stable_sort: CopyPayload,
-                ty: CopyPayload,
-                optional_word: CopyPayload,
+            struct PlanSourceOffsets {
+                payload: usize,
+                custom_ty: usize,
+                custom_scan_head: usize,
+                custom_segmented_head: usize,
+                custom_segmented_count: usize,
             }
 
-            const OFFSETS: [usize; 8] = [
-                align_of::<Operation>(), PLAN_PAYLOAD,
-                offset_of!(CustomReduction, ty), offset_of!(ReductionLayout, ty),
-                offset_of!(CustomScan<CustomReduction>, head_word), offset_of!(CustomScan<ReductionLayout>, head_word),
-                offset_of!(CustomSegmentedReduction<CustomReduction>, head_word),
-                offset_of!(CustomSegmentedReduction<ReductionLayout>, head_word),
-            ];
+            #[repr(C)]
+            struct Copies { ty: CopyPayload, sort_keys: CopyPayload, optional_word: CopyPayload }
+
+            const SOURCE_OFFSETS: PlanSourceOffsets = PlanSourceOffsets {
+                payload: align_of::<Operation>(),
+                custom_ty: offset_of!(CustomReduction, ty),
+                custom_scan_head: offset_of!(CustomScan<CustomReduction>, head_word),
+                custom_segmented_head: offset_of!(CustomSegmentedReduction<CustomReduction>, head_word),
+                custom_segmented_count: offset_of!(CustomSegmentedReduction<CustomReduction>, count),
+            };
 
             unsafe extern "C" fn clone_payload<T: Clone>(source: contracts::Address, output: Slot) {
-                let value = unsafe { (&*source.cast::<T>()).clone() };
-                unsafe { output.cast::<T>().write(value) };
+                unsafe { output.cast::<T>().write((&*source.cast::<T>()).clone()) };
             }
 
             const COPIES: Copies = Copies {
-                reduce: clone_payload::<ReductionSpec>,
-                segmented_reduce: clone_payload::<SegmentedReduction>,
-                scan_exclusive: clone_payload::<Scan>,
-                compact: clone_payload::<Compaction>,
-                stable_sort: clone_payload::<Sorting>,
                 ty: clone_payload::<Ty>,
+                sort_keys: clone_payload::<SortKeys>,
                 optional_word: clone_payload::<Option<u32>>,
             };
 
             unsafe extern "C" {
                 #[link_name = "codec.resource_plan::project_execution_operation"]
-                fn project_operation(output: Slot, source: contracts::Address, offsets: *const usize, host: Copies);
+                fn project_operation(output: Slot, source: contracts::Address,
+                    source_offsets: &PlanSourceOffsets, target_offsets: &PlanOperationOffsets, host: Copies);
             }
 
             pub(in crate::ir::execution) fn operation(source: &Operation) -> PlanOperation {
                 let mut output = MaybeUninit::<PlanOperation>::uninit();
                 unsafe {
-                    project_operation(output.as_mut_ptr().cast(), contracts::address(source), OFFSETS.as_ptr(), COPIES);
+                    project_operation(output.as_mut_ptr().cast(), contracts::address(source),
+                        &SOURCE_OFFSETS, &PLAN_OFFSETS, COPIES);
                     output.assume_init()
                 }
             }
@@ -4430,6 +4371,7 @@ pub struct PrefixCount {
     pub word: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C)]
 pub struct PrefixRelation {
     pub domain: usize,
     pub domain_region: Option<(u32,u32)>,

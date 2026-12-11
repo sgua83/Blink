@@ -52,192 +52,6 @@ struct ResourceProgramLayoutReader {
  cfn<ReadStatus,address,address> requirements;
 };
 
-struct ResourceReductionFields {
- address source;
- address source_word;
- address target;
- address target_word;
-};
-
-struct ResourceReductionWriter {
- cfn<void,address,address> source;
- cfn<void,address,address> source_word;
- cfn<void,address,address> target;
- cfn<void,address,address> target_word;
-};
-
-struct ResourceReductionReader {
- cfn<ReadStatus,address,address> source;
- cfn<ReadStatus,address,address> source_word;
- cfn<ReadStatus,address,address> target;
- cfn<ReadStatus,address,address> target_word;
-};
-
-struct ResourceReductionSpecFields {
- address fields;
- address ty;
- address operator;
-};
-
-struct ResourceReductionSpecWriter {
- cfn<void,address,address> fields;
- cfn<void,address,address> ty;
- cfn<void,address,address> operator;
-};
-
-struct ResourceReductionSpecReader {
- cfn<ReadStatus,address,address> fields;
- cfn<ReadStatus,address,address> ty;
- cfn<ReadStatus,address,address> operator;
-};
-
-struct ResourceSegmentedReductionFields {
- address values;
- address head_word;
- address count;
-};
-
-struct ResourceSegmentedReductionWriter {
- cfn<void,address,address> values;
- cfn<void,address,address> head_word;
- cfn<void,address,address> count;
-};
-
-struct ResourceSegmentedReductionReader {
- cfn<ReadStatus,address,address> values;
- cfn<ReadStatus,address,address> head_word;
- cfn<ReadStatus,address,address> count;
-};
-
-struct ResourceScanFields {
- address values;
- address ty;
- address operator;
- address head_word;
-};
-
-struct ResourceScanWriter {
- cfn<void,address,address> values;
- cfn<void,address,address> ty;
- cfn<void,address,address> operator;
- cfn<void,address,address> head_word;
-};
-
-struct ResourceScanReader {
- cfn<ReadStatus,address,address> values;
- cfn<ReadStatus,address,address> ty;
- cfn<ReadStatus,address,address> operator;
- cfn<ReadStatus,address,address> head_word;
-};
-
-struct ResourceCompactionFields {
- address source;
- address flags;
- address flag_word;
- address target;
- address count;
- address count_word;
-};
-
-struct ResourceCompactionWriter {
- cfn<void,address,address> source;
- cfn<void,address,address> flags;
- cfn<void,address,address> flag_word;
- cfn<void,address,address> target;
- cfn<void,address,address> count;
- cfn<void,address,address> count_word;
-};
-
-struct ResourceCompactionReader {
- cfn<ReadStatus,address,address> source;
- cfn<ReadStatus,address,address> flags;
- cfn<ReadStatus,address,address> flag_word;
- cfn<ReadStatus,address,address> target;
- cfn<ReadStatus,address,address> count;
- cfn<ReadStatus,address,address> count_word;
-};
-
-struct ResourceSortingFields {
- address source;
- address keys;
- address target;
-};
-
-struct ResourceSortingWriter {
- cfn<void,address,address> source;
- cfn<void,address,address> keys;
- cfn<void,address,address> target;
-};
-
-struct ResourceSortingReader {
- cfn<ReadStatus,address,address> source;
- cfn<ReadStatus,address,address> keys;
- cfn<ReadStatus,address,address> target;
-};
-
-struct ResourceReductionLayoutFields {
- address fields;
- address ty;
-};
-
-struct ResourceReductionLayoutWriter {
- cfn<void,address,address> fields;
- cfn<void,address,address> ty;
-};
-
-struct ResourceReductionLayoutReader {
- cfn<ReadStatus,address,address> fields;
- cfn<ReadStatus,address,address> ty;
-};
-
-struct ResourceCustomScanFields {
- address values;
- address head_word;
-};
-
-struct ResourceCustomScanWriter {
- cfn<void,address,address> values;
- cfn<void,address,address> head_word;
-};
-
-struct ResourceCustomScanReader {
- cfn<ReadStatus,address,address> values;
- cfn<ReadStatus,address,address> head_word;
-};
-
-struct ResourceCustomSegmentedReductionFields {
- address values;
- address head_word;
- address count;
-};
-
-struct ResourceCustomSegmentedReductionWriter {
- cfn<void,address,address> values;
- cfn<void,address,address> head_word;
- cfn<void,address,address> count;
-};
-
-struct ResourceCustomSegmentedReductionReader {
- cfn<ReadStatus,address,address> values;
- cfn<ReadStatus,address,address> head_word;
- cfn<ReadStatus,address,address> count;
-};
-
-struct ResourceSelectionFields {
- address binding;
- address word;
-};
-
-struct ResourceSelectionWriter {
- cfn<void,address,address> binding;
- cfn<void,address,address> word;
-};
-
-struct ResourceSelectionReader {
- cfn<ReadStatus,address,address> binding;
- cfn<ReadStatus,address,address> word;
-};
-
 struct ResourceExecutionStageFields {
  address domain;
  address prefix;
@@ -310,37 +124,55 @@ struct ResourceExecutionPlanReader {
  cfn<ReadStatus,address,address> native_frame;
 };
 
+struct PlanCountField { usize binding; u32 word; };
+
 enum ExecutionOperationTag:u32 {
     Map=0; Reduce=1; CustomReduce=2; CustomScan=3; CustomSegmentedReduce=4;
     SegmentedReduce=5; ScanExclusive=6; Compact=7; StableSort=8;
 };
+
+struct PlanOperationOffsets {
+    usize payload;
+    usize reduce_ty;
+    usize reduce_op;
+    usize segmented_head;
+    usize segmented_count;
+    usize scan_ty;
+    usize scan_op;
+    usize scan_head;
+    usize sort_keys;
+    usize sort_target;
+    usize layout_ty;
+    usize custom_scan_head;
+    usize custom_segmented_head;
+    usize custom_segmented_count;
+};
+
+struct PlanSourceOffsets {
+    usize payload;
+    usize custom_ty;
+    usize custom_scan_head;
+    usize custom_segmented_head;
+    usize custom_segmented_count;
+};
+
 struct ResourceOperationWriter {
-    cfn<void,address,address> reduce;
-    cfn<void,address,address> custom_reduce;
-    cfn<void,address,address> custom_scan;
-    cfn<void,address,address> custom_segmented_reduce;
-    cfn<void,address,address> segmented_reduce;
-    cfn<void,address,address> scan_exclusive;
-    cfn<void,address,address> compact;
-    cfn<void,address,address> stable_sort;
-};
-struct ResourceOperationReader {
-    cfn<ReadStatus,address,address> reduce;
-    cfn<ReadStatus,address,address> custom_reduce;
-    cfn<ReadStatus,address,address> custom_scan;
-    cfn<ReadStatus,address,address> custom_segmented_reduce;
-    cfn<ReadStatus,address,address> segmented_reduce;
-    cfn<ReadStatus,address,address> scan_exclusive;
-    cfn<ReadStatus,address,address> compact;
-    cfn<ReadStatus,address,address> stable_sort;
-};
-struct ExecutionOperationCopies {
-    cfn<void,address,address> reduce;
-    cfn<void,address,address> segmented_reduce;
-    cfn<void,address,address> scan_exclusive;
-    cfn<void,address,address> compact;
-    cfn<void,address,address> stable_sort;
     cfn<void,address,address> ty;
+    cfn<void,address,address> sort_keys;
+    cfn<void,address,address> optional_word;
+};
+
+struct ResourceOperationReader {
+    cfn<ReadStatus,address,address> ty;
+    cfn<ReadStatus,address,address> sort_keys;
+    cfn<ReadStatus,address,address> optional_word;
+    cfn<void,address> drop_ty;
+    cfn<void,address> drop_sort_keys;
+};
+
+struct ExecutionOperationCopies {
+    cfn<void,address,address> ty;
+    cfn<void,address,address> sort_keys;
     cfn<void,address,address> optional_word;
 };
 
@@ -348,45 +180,8 @@ extern "C" void resource_write_program_layout(address output,ResourceProgramLayo
 
 extern "C" ReadStatus resource_read_program_layout(address context,ResourceProgramLayoutFields fields,ResourceProgramLayoutReader host) on cpu requires nonzero(host.write_regions) requires nonzero(host.name) requires nonzero(host.target) requires nonzero(host.buffers) requires nonzero(host.accelerations) requires nonzero(host.textures) requires nonzero(host.uniforms) requires nonzero(host.uniform_bytes) requires nonzero(host.prefix_requirements) requires nonzero(host.prefix_guarantees) requires nonzero(host.element_requirements) requires nonzero(host.element_guarantees) requires nonzero(host.length_requirements) requires nonzero(host.requirements);
 
-extern "C" void resource_write_reduction(address output,ResourceReductionFields fields,ResourceReductionWriter host) on cpu requires nonzero(host.source) requires nonzero(host.source_word) requires nonzero(host.target) requires nonzero(host.target_word);
-
-extern "C" ReadStatus resource_read_reduction(address context,ResourceReductionFields fields,ResourceReductionReader host) on cpu requires nonzero(host.source) requires nonzero(host.source_word) requires nonzero(host.target) requires nonzero(host.target_word);
-
-extern "C" void resource_write_reduction_spec(address output,ResourceReductionSpecFields fields,ResourceReductionSpecWriter host) on cpu requires nonzero(host.fields) requires nonzero(host.ty) requires nonzero(host.operator);
-
-extern "C" ReadStatus resource_read_reduction_spec(address context,ResourceReductionSpecFields fields,ResourceReductionSpecReader host) on cpu requires nonzero(host.fields) requires nonzero(host.ty) requires nonzero(host.operator);
-
-extern "C" void resource_write_segmented_reduction(address output,ResourceSegmentedReductionFields fields,ResourceSegmentedReductionWriter host) on cpu requires nonzero(host.values) requires nonzero(host.head_word) requires nonzero(host.count);
-
-extern "C" ReadStatus resource_read_segmented_reduction(address context,ResourceSegmentedReductionFields fields,ResourceSegmentedReductionReader host) on cpu requires nonzero(host.values) requires nonzero(host.head_word) requires nonzero(host.count);
-
-extern "C" void resource_write_scan(address output,ResourceScanFields fields,ResourceScanWriter host) on cpu requires nonzero(host.values) requires nonzero(host.ty) requires nonzero(host.operator) requires nonzero(host.head_word);
-
-extern "C" ReadStatus resource_read_scan(address context,ResourceScanFields fields,ResourceScanReader host) on cpu requires nonzero(host.values) requires nonzero(host.ty) requires nonzero(host.operator) requires nonzero(host.head_word);
-
-extern "C" void resource_write_compaction(address output,ResourceCompactionFields fields,ResourceCompactionWriter host) on cpu requires nonzero(host.source) requires nonzero(host.flags) requires nonzero(host.flag_word) requires nonzero(host.target) requires nonzero(host.count) requires nonzero(host.count_word);
-
-extern "C" ReadStatus resource_read_compaction(address context,ResourceCompactionFields fields,ResourceCompactionReader host) on cpu requires nonzero(host.source) requires nonzero(host.flags) requires nonzero(host.flag_word) requires nonzero(host.target) requires nonzero(host.count) requires nonzero(host.count_word);
-
-extern "C" void resource_write_sorting(address output,ResourceSortingFields fields,ResourceSortingWriter host) on cpu requires nonzero(host.source) requires nonzero(host.keys) requires nonzero(host.target);
-
-extern "C" ReadStatus resource_read_sorting(address context,ResourceSortingFields fields,ResourceSortingReader host) on cpu requires nonzero(host.source) requires nonzero(host.keys) requires nonzero(host.target);
-
-extern "C" void resource_write_reduction_layout(address output,ResourceReductionLayoutFields fields,ResourceReductionLayoutWriter host) on cpu requires nonzero(host.fields) requires nonzero(host.ty);
-
-extern "C" ReadStatus resource_read_reduction_layout(address context,ResourceReductionLayoutFields fields,ResourceReductionLayoutReader host) on cpu requires nonzero(host.fields) requires nonzero(host.ty);
-
-extern "C" void resource_write_custom_scan(address output,ResourceCustomScanFields fields,ResourceCustomScanWriter host) on cpu requires nonzero(host.values) requires nonzero(host.head_word);
-
-extern "C" ReadStatus resource_read_custom_scan(address context,ResourceCustomScanFields fields,ResourceCustomScanReader host) on cpu requires nonzero(host.values) requires nonzero(host.head_word);
-
-extern "C" void resource_write_custom_segmented_reduction(address output,ResourceCustomSegmentedReductionFields fields,ResourceCustomSegmentedReductionWriter host) on cpu requires nonzero(host.values) requires nonzero(host.head_word) requires nonzero(host.count);
-
-extern "C" ReadStatus resource_read_custom_segmented_reduction(address context,ResourceCustomSegmentedReductionFields fields,ResourceCustomSegmentedReductionReader host) on cpu requires nonzero(host.values) requires nonzero(host.head_word) requires nonzero(host.count);
-
-extern "C" void resource_write_selection(address output,ResourceSelectionFields fields,ResourceSelectionWriter host) on cpu requires nonzero(host.binding) requires nonzero(host.word);
-
-extern "C" ReadStatus resource_read_selection(address context,ResourceSelectionFields fields,ResourceSelectionReader host) on cpu requires nonzero(host.binding) requires nonzero(host.word);
+extern "C" void resource_write_selection(read PlanCountField value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+extern "C" ReadStatus resource_read_selection(Bytes input,inout u64 position,inout PlanCountField output) on cpu;
 
 extern "C" void resource_write_execution_stage(address output,ResourceExecutionStageFields fields,ResourceExecutionStageWriter host) on cpu requires nonzero(host.domain) requires nonzero(host.prefix) requires nonzero(host.selection) requires nonzero(host.operation) requires nonzero(host.reads) requires nonzero(host.writes) requires nonzero(host.write_regions) requires nonzero(host.prefix_guarantees) requires nonzero(host.element_guarantees) requires nonzero(host.inputs) requires nonzero(host.tile_scope) requires nonzero(host.width) requires nonzero(host.shared_bytes);
 
@@ -398,23 +193,17 @@ extern "C" ReadStatus resource_read_execution_plan(address context,ResourceExecu
 
 extern "C" void resource_write_plan_tag(address output,u32 tag,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 extern "C" ReadStatus resource_read_sort_order(Bytes input,inout u64 position,address output) on cpu;
-extern "C" ReadStatus resource_read_collective_operator(Bytes input,inout u64 position,address output) on cpu;
 
-extern "C" void resource_write_operation(address source,usize payload_offset,address output,
+extern "C" void resource_write_operation(address source,read PlanOperationOffsets offsets,address output,
     ResourceOperationWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(append)
-    requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan)
-    requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
-    requires nonzero(host.compact) requires nonzero(host.stable_sort);
+    requires nonzero(host.ty) requires nonzero(host.sort_keys) requires nonzero(host.optional_word);
 extern "C" ReadStatus resource_read_operation(Bytes input,inout u64 position,address context,address output,
-    usize payload_offset,ResourceOperationReader host) on cpu
-    requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan)
-    requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
-    requires nonzero(host.compact) requires nonzero(host.stable_sort);
-extern "C" void project_execution_operation(address output,address source,address offsets,
-    ExecutionOperationCopies host) on cpu
-    requires nonzero(host.reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
-    requires nonzero(host.compact) requires nonzero(host.stable_sort) requires nonzero(host.ty)
-    requires nonzero(host.optional_word);
+    read PlanOperationOffsets offsets,ResourceOperationReader host) on cpu
+    requires nonzero(host.ty) requires nonzero(host.sort_keys) requires nonzero(host.optional_word)
+    requires nonzero(host.drop_ty) requires nonzero(host.drop_sort_keys);
+extern "C" void project_execution_operation(address output,address source,read PlanSourceOffsets source_offsets,
+    read PlanOperationOffsets target_offsets,ExecutionOperationCopies host) on cpu
+    requires nonzero(host.ty) requires nonzero(host.sort_keys) requires nonzero(host.optional_word);
 
 extern "C" usize collective_summary_words(u32 value_bytes,u32 extra) on cpu;
 extern "C" u32 custom_scan_root(u32 count,u32 known) on cpu;

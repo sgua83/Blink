@@ -110,30 +110,67 @@ enum LayoutPartKind : u32 {
 struct LayoutPart { LayoutPartKind kind; address value; usize index; };
 
 void push_part(inout LayoutStack stack, LayoutPart part) on cpu {
-    Rows rows = Rows(stack.data, stack.count, stack.capacity);
+    Rows rows = Rows(stack.parts_data, stack.parts_count, stack.parts_capacity);
     if (!reserve_one(rows, size_of<LayoutPart>())) { abort_memory(); }
     address slot = unsafe_address(address_bits(rows.data) + rows.count * size_of<LayoutPart>());
     unsafe_position<LayoutPart>(slot) = part;
     rows.count += 1u64;
-    stack = LayoutStack(rows.data, rows.count, rows.capacity);
+    stack.parts_data = rows.data;
+    stack.parts_count = rows.count;
+    stack.parts_capacity = rows.capacity;
 }
 
 LayoutPart pop_part(inout LayoutStack stack) on cpu {
-    if (stack.count == 0u64) { return LayoutPart(LayoutPartKind::Done, address(), 0u64); }
-    stack.count -= 1u64;
-    address slot = unsafe_address(address_bits(stack.data) + stack.count * size_of<LayoutPart>());
+    if (stack.parts_count == 0u64) { return LayoutPart(LayoutPartKind::Done, address(), 0u64); }
+    stack.parts_count -= 1u64;
+    address slot = unsafe_address(address_bits(stack.parts_data) + stack.parts_count * size_of<LayoutPart>());
     return unsafe_position<LayoutPart>(slot);
 }
 
-extern "C" LayoutStack start_expanded_layout(address root) on cpu {
-    LayoutStack stack = LayoutStack(address(), 0u64, 0u64);
+bool layout_text_equal(LayoutText left, LayoutText right) on cpu {
+    if (left.length != right.length) { return false; }
+    u64 index = 0u64;
+    while (index < left.length) {
+        u8 a = unsafe_position<u8>(unsafe_address(address_bits(left.bytes) + index));
+        u8 b = unsafe_position<u8>(unsafe_address(address_bits(right.bytes) + index));
+        if (a != b) { return false; }
+        index += 1u64;
+    }
+    return true;
+}
+
+bool layout_name_active(read LayoutStack stack, LayoutText name) on cpu {
+    u64 index = 0u64;
+    while (index < stack.active_count) {
+        address slot = unsafe_address(address_bits(stack.active_data) + index * size_of<LayoutText>());
+        if (layout_text_equal(unsafe_position<LayoutText>(slot), name)) { return true; }
+        index += 1u64;
+    }
+    return false;
+}
+
+void push_active_name(inout LayoutStack stack, LayoutText name) on cpu {
+    Rows rows = Rows(stack.active_data, stack.active_count, stack.active_capacity);
+    if (!reserve_one(rows, size_of<LayoutText>())) { abort_memory(); }
+    address slot = unsafe_address(address_bits(rows.data) + rows.count * size_of<LayoutText>());
+    unsafe_position<LayoutText>(slot) = name;
+    rows.count += 1u64;
+    stack.active_data = rows.data;
+    stack.active_count = rows.count;
+    stack.active_capacity = rows.capacity;
+}
+
+extern "C" LayoutStack start_expanded_layout(address root, LayoutText root_name) on cpu {
+    LayoutStack stack = LayoutStack(address(), 0u64, 0u64, address(), 0u64, 0u64);
+    push_active_name(stack, root_name);
     push_part(stack, LayoutPart(LayoutPartKind::Value, root, 0u64));
     return stack;
 }
 
 extern "C" void release_layout_stack(inout LayoutStack stack) on cpu {
-    free_bytes(stack.data);
-    stack = LayoutStack(address(), 0u64, 0u64);
+    free_bytes(stack.parts_data);
+    free_bytes(stack.active_data);
+    stack = LayoutStack(address(), 0u64, 0u64, address(), 0u64, 0u64);
 }
 
 struct LayoutSource {
@@ -312,6 +349,7 @@ LayoutRequest walk(LayoutOutput output, inout LayoutStack stack, u32 expand, Lay
         } else if (part.kind == LayoutPartKind::Close) {
             put(output, "}");
         } else {
+            if (stack.active_count != 0u64) { stack.active_count -= 1u64; }
             return LayoutRequest(LayoutNeed::Release, value);
         }
     }
@@ -405,21 +443,23 @@ extern "C" LayoutRequest next_reference(LayoutOutput output, inout LayoutStack s
     return walk(output, stack, 1, LayoutSource(node, field, variant, dataset_name));
 }
 
-extern "C" void resolved_element(LayoutOutput output, inout LayoutStack stack, address value, u32 repeated,
+extern "C" u32 resolved_element(LayoutOutput output, inout LayoutStack stack, address value,
     cfn<LayoutNode,address> node_fn) on cpu
     requires nonzero(output.append) requires nonzero(node_fn) {
     LayoutNode node = node_fn(value);
     put(output, ",\"element_stride_bytes\":");
     put_number(output, u64(up(node.size, node.align)));
     put(output, ",\"element\":");
-    if (repeated != 0) {
+    if (layout_name_active(stack, node.name)) {
         put(output, "{\"kind\":\"type_reference\",\"name\":");
         put_string(output, node.name);
         put(output, "}");
-    } else {
-        push_part(stack, LayoutPart(LayoutPartKind::Release, value, 0u64));
-        push_part(stack, LayoutPart(LayoutPartKind::Value, value, 0u64));
+        return 0;
     }
+    push_active_name(stack, node.name);
+    push_part(stack, LayoutPart(LayoutPartKind::Release, value, 0u64));
+    push_part(stack, LayoutPart(LayoutPartKind::Value, value, 0u64));
+    return 1;
 }
 
 extern "C" void write_interface(LayoutOutput output, address owner,

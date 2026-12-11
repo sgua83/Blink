@@ -48,7 +48,10 @@ address layout_argument(LayoutNode node, u64 index) on cpu;
 struct LayoutField { LayoutText name; u32 offset; address value; };
 struct LayoutVariant { LayoutText name; u32 discriminant; u32 offset; address value; };
 
-struct LayoutStack { address data; u64 count; u64 capacity; };
+struct LayoutStack {
+    address parts_data; u64 parts_count; u64 parts_capacity;
+    address active_data; u64 active_count; u64 active_capacity;
+};
 
 enum LayoutNeed : u32 { Done=0; Resolve=1; Release=2; };
 struct LayoutRequest { LayoutNeed need; address value; };
@@ -73,7 +76,7 @@ extern "C" void write_value(LayoutOutput output, address value,
     requires nonzero(output.append)
     requires nonzero(node) requires nonzero(field) requires nonzero(variant) requires nonzero(dataset_name);
 
-extern "C" LayoutStack start_expanded_layout(address root) on cpu;
+extern "C" LayoutStack start_expanded_layout(address root, LayoutText root_name) on cpu;
 extern "C" void release_layout_stack(inout LayoutStack stack) on cpu;
 
 extern "C" LayoutRequest next_reference(LayoutOutput output, inout LayoutStack stack,
@@ -82,7 +85,7 @@ extern "C" LayoutRequest next_reference(LayoutOutput output, inout LayoutStack s
     requires nonzero(output.append)
     requires nonzero(node) requires nonzero(field) requires nonzero(variant) requires nonzero(dataset_name);
 
-extern "C" void resolved_element(LayoutOutput output, inout LayoutStack stack, address value, u32 repeated,
+extern "C" u32 resolved_element(LayoutOutput output, inout LayoutStack stack, address value,
     cfn<LayoutNode,address> node_fn) on cpu
     requires nonzero(output.append) requires nonzero(node_fn);
 
