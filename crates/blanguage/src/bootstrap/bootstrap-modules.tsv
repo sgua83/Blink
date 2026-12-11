@@ -114,7 +114,7 @@ l	s	object_restore	bootstrap/object_restore.b	native_rows;bindings;coff_read;met
 l	s	object_link	bootstrap/object_link.b	native_rows;bindings;coff;combine;stack_report;object_store	
 l	s	msvc_link	bootstrap/msvc_link.b	bindings;coff_write;combine;host_file;host_sdk;metadata;names;native_import;native_resources;native_rows;native_select_types;object_store;path_core;pe;plugin_paths;runtime_report	
 l	s	module_code_link	bootstrap/module_code_link.b	combine;module_code_store	
-c	s	lexer	bootstrap/lexer.b		
+c	s	lexer	bootstrap/lexer.b	native_rows	
 c	s	ast_storage	bootstrap/ast_storage.b		
 c	s	parser	bootstrap/parser.b	unicode_scalar;lexer;ast_storage	
 c	s	source_parse	bootstrap/source_parse.b	parser;lexer;ast_storage	

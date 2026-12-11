@@ -1,8 +1,5 @@
 module bootstrap.lexer;
-
-extern "C" address realloc(address rows, u64 bytes) on cpu from "ucrtbase.dll";
-extern "C" void free(address rows) on cpu from "ucrtbase.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
+import blink.windows.native_rows;
 
 u32 byte_at(address source, u64 at) on cpu {
     return u32(unsafe_position<u8>(unsafe_address(address_bits(source) + at)));
@@ -40,8 +37,7 @@ struct TokenBuffer { TokenSpans tokens; u64 capacity; };
 void token(inout TokenBuffer output, u64 start, u64 end) on cpu {
     if (output.tokens.count == output.capacity) {
         let capacity = output.capacity == 0u64 ? 16u64 : output.capacity * 2u64;
-        let rows = realloc(output.tokens.rows, capacity * size_of<TokenSpan>());
-        if (rows == address()) { abort(); }
+        let rows = realloc_bytes(output.tokens.rows, capacity * size_of<TokenSpan>());
         output.tokens.rows = rows;
         output.capacity = capacity;
     }
@@ -50,7 +46,7 @@ void token(inout TokenBuffer output, u64 start, u64 end) on cpu {
     output.tokens.count += 1u64;
 }
 
-extern "C" void release_tokens(address rows) on cpu { free(rows); }
+extern "C" void release_tokens(address rows) on cpu { free_bytes(rows); }
 
 extern "C" ScanResult scan(address source, u64 length) on cpu {
     TokenBuffer output = TokenBuffer(TokenSpans(address(), 0u64), 0u64);

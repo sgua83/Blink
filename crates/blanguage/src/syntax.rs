@@ -68,11 +68,6 @@ impl<'a> SourceView<'a> {
 }
 pub(crate) struct Builder {owner:Owner}
 impl Builder {
-    pub fn new(source:Option<Source>)->Result<Self> {
-        let (data,length)=source.as_ref().map_or((std::ptr::null_mut(),0),|s|(s.text.as_ptr().cast_mut().cast(),s.text.len()as u64));
-        let created=unsafe{wire::create(data,length)};checked(created.error)?;
-        Ok(unsafe { Self::adopt(created.storage, source) })
-    }
     unsafe fn adopt(raw: *mut c_void, source: Option<Source>) -> Self {
         if let Some(source) = source { let _ = Arc::into_raw(source.text); }
         Self { owner: Owner { raw: unsafe { NonNull::new_unchecked(raw) } } }
@@ -162,13 +157,10 @@ pub(crate) type Shape=Node<wire::ShapeNode>;
 pub(crate) type Argument=Node<wire::ArgumentNode>;
 pub(crate) type Condition=Node<wire::ConditionNode>;
 pub(crate) type Predicate=Node<wire::PredicateNode>;
-pub(crate) type Interval=Node<wire::IntervalNode>;
 pub(crate) type Contract=Node<wire::ContractNode>;
 pub(crate) type TypeFamily=Node<wire::TypeFamilyNode>;
 pub(crate) type TypeParameter=Node<wire::TypeParameterNode>;
 pub(crate) type ValueParameter=Node<wire::ValueParameterNode>;
-pub(crate) type Field=Node<wire::FieldNode>;
-pub(crate) type Variant=Node<wire::VariantNode>;
 pub(crate) type Record=Node<wire::RecordNode>;
 pub(crate) type Param=Node<wire::ParamNode>;
 pub(crate) type External=Node<wire::ExternalNode>;
@@ -183,21 +175,13 @@ pub(crate) type MatchArm=Node<wire::ArmNode>;
 text_field!(TypeNode,name);
 text_field!(TypeParameterNode,name);
 text_field!(ValueParameterNode,name);
-text_field!(FieldNode,name);
 text_field!(VariantNode,name);
-text_field!(RecordNode,name);
 text_field!(ParamNode,name);
 text_field!(ExternalNode,library);
 text_field!(ExternalNode,symbol);
 text_field!(FunctionNode,name);
-text_field!(TypeSetNode,name);
-text_field!(ParallelNode,dataset);
 text_field!(ArmNode,variant);
 child_field!(ContractNode,predicate,PredicateNode);
-child_field!(IntervalNode,lower,ConditionNode);
-child_field!(IntervalNode,upper,ConditionNode);
-child_field!(FieldNode,ty,TypeNode);
-child_field!(VariantNode,payload,TypeNode);
 child_field!(VariantNode,discriminant,ExprNode);
 child_field!(ParamNode,ty,TypeNode);
 child_field!(FunctionNode,result,TypeNode);
@@ -214,7 +198,6 @@ list_field!(TypeSetNode,members,TypeNode);
 list_field!(ArmNode,body,StmtNode);
 optional_child!(TypeNode,count,ShapeNode);
 optional_child!(RecordNode,stride,ShapeNode);
-optional_child!(RecordNode,enumeration,TypeNode);
 
 optional_child!(FunctionNode,external,ExternalNode);
 optional_child!(TypeParameterNode,family,TypeFamilyNode);
@@ -250,43 +233,10 @@ impl Expr {
         unsafe { wire::check_expression(self.use_context(bindings), wire::ExprRef { offset: self.offset }) }
     }
 }
-impl Type {
-    pub(crate) fn mentions(&self, name: &str) -> bool {
-        unsafe { wire::type_mentions(self.signature_node(), name.as_ptr(), name.len() as u64) }
-    }
-    pub(crate) fn infer_const_count(
-        &self, name: &str, value: u32, inferred: &mut wire::Optional<u32>,
-    ) -> bool {
-        unsafe { wire::infer_const_count(self.signature_node(), name.as_ptr(), name.len() as u64, value, inferred) }
-    }
-    pub(crate) fn infer_const_arguments(
-        &self, name: &str, first: usize, values: &[u32], inferred: &mut wire::Optional<u32>,
-    ) -> Option<u32> {
-        let conflict = unsafe {
-            wire::infer_const_arguments(
-                self.signature_node(), name.as_ptr(), name.len() as u64, first as u64,
-                values.as_ptr(), values.len() as u64, inferred,
-            )
-        };
-        (conflict.present != 0).then_some(conflict.value)
-    }
-}
-impl Type {
-    pub(crate) fn cfn_parameter(&self) -> (crate::ast::Access, Option<Type>) {
-        // The sealed owner stays live for the query and the returned child.
-        let parameter = unsafe { wire::cfn_parameter(self.signature_node()) };
-        (parameter.access, (parameter.ty.present != 0).then(|| self.child(parameter.ty.value.offset)))
-    }
-}
 impl ValueParameter {
     pub fn choices(&self) -> Option<&[u32]> {
         let choices = self.row().choices;
         (choices.present != 0).then(|| self.owner.array(choices.value))
-    }
-
-    pub(crate) fn accepts_const(&self, value: u32) -> bool {
-        // B reads only the canonical choices in this live sealed store.
-        unsafe { wire::accepts_const(self.owner.view().nodes, self.row().choices, value) }
     }
 }
 pub(crate) struct InstanceCombinations<'a> {
@@ -350,9 +300,6 @@ impl Contract {pub fn kind(&self)->crate::ast::ContractKind{self.row().kind}}
 impl Function {pub fn signature_end(&self)->usize{self.row().signature_end as usize} pub fn kind(&self)->crate::ast::FunctionKind{self.row().kind} pub fn target(&self)->crate::ast::Target{self.row().target} pub fn c_abi(&self)->bool{self.row().c_abi!=0}}
 impl Module {
     pub fn name(&self)->&str {self.root.owner.text(self.root.row().name)}
-    pub fn records(&self)->List<wire::RecordNode>{self.root.list(self.root.row().records)}
-    pub fn type_sets(&self)->List<wire::TypeSetNode>{self.root.list(self.root.row().type_sets)}
-    pub fn functions(&self)->List<wire::FunctionNode>{self.root.list(self.root.row().functions)}
 }
 #[derive(PartialEq,Eq,PartialOrd,Ord)]
 pub(crate) enum ArgumentKind {Type(Type),Value(Shape)}
@@ -439,32 +386,6 @@ impl Expr {pub fn kind(&self)->ExprKind<'_>{
         W::Unary(v)=>ExprKind::Unary(self.owner.text(v.operation),self.child(v.value.offset)),
         W::Binary(v)=>ExprKind::Binary(self.owner.text(v.operation),self.child(v.left.offset),self.child(v.right.offset)),
         W::Select(v)=>ExprKind::Select(self.child(v.condition.offset),self.child(v.yes.offset),self.child(v.no.offset))
-    }
-}}
-pub(crate) enum ConditionKind<'a>{Name(&'a str),Number(&'a str),Bool(bool),Member(Condition,&'a str),Unary(&'a str,Condition),Binary(&'a str,Condition,Condition),StaticU32(u32)}
-impl Condition {pub fn kind(&self)->ConditionKind<'_>{match self.row(){
-    wire::ConditionNode::Name(v)=>ConditionKind::Name(self.owner.text(v)),wire::ConditionNode::Number(v)=>ConditionKind::Number(self.owner.text(v)),
-    wire::ConditionNode::Bool(v)=>ConditionKind::Bool(v!=0),wire::ConditionNode::StaticU32(v)=>ConditionKind::StaticU32(v),
-    wire::ConditionNode::Member(v)=>ConditionKind::Member(self.child(v.base.offset),self.owner.text(v.field)),
-    wire::ConditionNode::Unary(v)=>ConditionKind::Unary(self.owner.text(v.operation),self.child(v.value.offset)),
-    wire::ConditionNode::Binary(v)=>ConditionKind::Binary(self.owner.text(v.operation),self.child(v.left.offset),self.child(v.right.offset))
-}}}
-pub(crate) enum PredicateKind<'a>{
-    Prefix{data:&'a str,count:&'a str,field:&'a str},Nonzero(&'a str),Nonempty(&'a str),Contiguous(&'a str),
-    Memory(Option<crate::ast::Access>),Index{value:&'a str,resource:&'a str},Range{value:&'a str,intervals:List<wire::IntervalNode>},
-    SameLength{left:&'a str,right:&'a str},Initialized{value:&'a str,condition:Condition},Cleanup{value:&'a str,condition:Condition}
-}
-impl Predicate {pub fn kind(&self)->PredicateKind<'_>{
-    use wire::PredicateNode as W;
-    match self.row(){
-        W::Prefix(v)=>PredicateKind::Prefix{data:self.owner.text(v.data),count:self.owner.text(v.count),field:self.owner.text(v.field)},
-        W::Nonzero(v)=>PredicateKind::Nonzero(self.owner.text(v)),W::Nonempty(v)=>PredicateKind::Nonempty(self.owner.text(v)),
-        W::Contiguous(v)=>PredicateKind::Contiguous(self.owner.text(v)),W::Memory(v)=>PredicateKind::Memory((v.present!=0).then_some(v.value)),
-        W::Index(v)=>PredicateKind::Index{value:self.owner.text(v.value),resource:self.owner.text(v.resource)},
-        W::Range(v)=>PredicateKind::Range{value:self.owner.text(v.value),intervals:self.list(v.intervals)},
-        W::SameLength(v)=>PredicateKind::SameLength{left:self.owner.text(v.left),right:self.owner.text(v.right)},
-        W::Initialized(v)=>PredicateKind::Initialized{value:self.owner.text(v.value),condition:self.child(v.condition.offset)},
-        W::Cleanup(v)=>PredicateKind::Cleanup{value:self.owner.text(v.value),condition:self.child(v.condition.offset)}
     }
 }}
 pub(crate) enum StmtKind<'a>{

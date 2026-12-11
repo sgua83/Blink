@@ -1,7 +1,7 @@
 module bootstrap.ast_storage;
 import blink.windows.memory;
+import blink.windows.error;
 import bootstrap.names;
-extern "C" u32 GetLastError() on cpu ensures memory(read) from "KERNEL32.dll";
 struct Buffer {address data;u64 length;u64 capacity;};
 struct Store {u64 references;handle heap;address source;u64 source_bytes;Buffer nodes;Buffer text;};
 StorageError success() on cpu {return StorageError(0,0);}

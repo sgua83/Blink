@@ -20,34 +20,13 @@ pub struct TypeRef{pub offset:u64,}
 pub struct ShapeRef{pub offset:u64,}
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
-pub struct ArgumentRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
 pub struct ConditionRef{pub offset:u64,}
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
 pub struct PredicateRef{pub offset:u64,}
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
-pub struct ContractRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
-pub struct TypeParameterRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
-pub struct ValueParameterRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
 pub struct TypeFamilyRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
-pub struct FieldRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
-pub struct VariantRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
-pub struct RecordRef{pub offset:u64,}
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
 pub struct ParamRef{pub offset:u64,}
@@ -59,12 +38,6 @@ pub struct ExternalRef{pub offset:u64,}
 pub struct FunctionRef{pub offset:u64,}
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
-pub struct TypeSetRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
-pub struct ModuleRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
 pub struct ExprRef{pub offset:u64,}
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
@@ -72,12 +45,6 @@ pub struct StmtRef{pub offset:u64,}
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
 pub struct ParallelRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
-pub struct ArmRef{pub offset:u64,}
-#[repr(C)]
-#[derive(Clone,Copy,Default)]
-pub struct IntervalRef{pub offset:u64,}
 #[repr(C)]
 #[derive(Clone,Copy)]
 pub struct TypeNode{pub name:Text, pub canonical:u32, pub arguments:Slice, pub dataset:u32, pub view:u32, pub tile:u32, pub count:Optional<ShapeRef>, pub contracts:Optional<Slice>,}
@@ -241,9 +208,6 @@ pub struct ArmNode{pub variant:Text, pub binding:Optional<Text>, pub body:Slice,
 #[derive(Clone,Copy)]
 pub struct StorageError{pub kind:u32, pub native_code:u32,}
 #[repr(C)]
-#[derive(Clone,Copy)]
-pub struct StorageCreate{pub storage:*mut c_void, pub error:StorageError,}
-#[repr(C)]
 pub struct StorageRelease {
     pub source: *mut c_void,
     pub source_bytes: u64,
@@ -315,9 +279,6 @@ unsafe extern "C" {
     pub fn check_expression(context: UseContext, expression: ExprRef) -> UseError;
 }
 #[repr(C)]
-#[derive(Clone,Copy)]
-pub struct StorageCondition{pub value:ConditionRef, pub present:u32, pub error:StorageError,}
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct InstanceDomains {
     pub type_nodes: *const c_void,
@@ -348,11 +309,6 @@ pub enum InstanceStep {
     Open = 3,
     Done = 4,
 }
-#[repr(C)]
-pub struct CfnParameter {
-    pub access: crate::ast::Access,
-    pub ty: Optional<TypeRef>,
-}
 
 unsafe extern "C" {
     #[link_name = "bootstrap.signatures::declared_argument_form"]
@@ -367,33 +323,17 @@ unsafe extern "C" {
     #[link_name = "bootstrap.signatures::record_parameter_error"]
     pub fn record_parameter_error(declaration: SignatureNode) -> ParameterError;
 
-    #[link_name = "bootstrap.signatures::type_mentions"]
-    pub fn type_mentions(ty: SignatureNode, name: *const u8, length: u64) -> bool;
-    #[link_name = "bootstrap.signatures::infer_const_count"]
-    pub fn infer_const_count(
-        ty: SignatureNode, name: *const u8, length: u64, value: u32, inferred: &mut Optional<u32>,
-    ) -> bool;
-    #[link_name = "bootstrap.signatures::infer_const_arguments"]
-    pub fn infer_const_arguments(
-        ty: SignatureNode, name: *const u8, length: u64, first: u64,
-        values: *const u32, count: u64, inferred: &mut Optional<u32>,
-    ) -> Optional<u32>;
-    #[link_name = "bootstrap.signatures::cfn_parameter"]
-    pub fn cfn_parameter(formal: SignatureNode) -> CfnParameter;
     #[link_name = "bootstrap.signatures::compare_condition"]
     pub fn compare_condition(left: SignatureNode, right: SignatureNode) -> i32;
     #[link_name = "bootstrap.signatures::compare_predicate"]
     pub fn compare_predicate(left: SignatureNode, right: SignatureNode) -> i32;
 }
 unsafe extern "C" {
-#[link_name="bootstrap.ast_storage::create"] pub fn create(source:*mut c_void,length:u64)->StorageCreate;
 #[link_name="bootstrap.ast_storage::retain"] pub fn retain(storage:*mut c_void);
 #[link_name="bootstrap.ast_storage::release"] pub fn release(storage:*mut c_void)->StorageRelease;
 #[link_name="bootstrap.ast_storage::view"] pub fn view(storage:*mut c_void)->StorageView;
 #[link_name="bootstrap.instance_domain::step"]
 pub fn instance_step(cursor: &mut InstanceCursor, domains: InstanceDomains, row: InstanceRow) -> InstanceStep;
-#[link_name="bootstrap.instance_domain::accepts_const"]
-pub fn accepts_const(nodes: *const c_void, choices: Optional<Slice>, value: u32) -> bool;
 }
 
 impl<T:Default> Optional<T>{pub fn none()->Self{Self{present:0,value:T::default()}}}
