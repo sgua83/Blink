@@ -64,51 +64,32 @@ struct SourceFunction {
     u32 domain;
 };
 enum SourceExpansion:u32 { Closed=0; Open=1; Failed=2; };
+struct SourcePlanOutcome { u32 open_public_domain; Optional<SourceRoute> selected_route; };
 struct SourcePlanningHost {
     address context;
     address records;
+    address record_sources;
     address functions;
+    address function_inputs;
     NameBytes selected_key;
-    cfn<SignatureNode,address,address> record_source;
-    cfn<SourceFunction,address,address> describe;
     cfn<SourceExpansion,address,NameBytes,address,SourceRoute,u32> schedule;
     cfn<void,address,NameBytes> record_open;
-    cfn<void,address,SourceRoute> selected;
 };
-extern "C" u32 plan_source_module(SourceMode mode,SourcePlanningHost host) on cpu
-    requires nonzero(host.record_source) requires nonzero(host.describe) requires nonzero(host.schedule)
-    requires nonzero(host.record_open) requires nonzero(host.selected);
+extern "C" SourcePlanOutcome plan_source_module(SourceMode mode,SourcePlanningHost host) on cpu
+    requires nonzero(host.schedule) requires nonzero(host.record_open);
 
-enum SourceSignature:u32 { Absent=0; Present=1; Failed=2; };
-struct SourceInstanceHost {
-    address context;
-    cfn<SourceSignature,address> signature;
-    cfn<void,address> function;
-    cfn<void,address> domain;
-    cfn<void,address,u32> build_program;
-    cfn<void,address> application;
-};
-extern "C" void compile_source_instance(SourceRoute route,u32 cpu_signature,SourceInstanceHost host) on cpu
-    requires nonzero(host.signature) requires nonzero(host.function) requires nonzero(host.domain)
-    requires nonzero(host.build_program) requires nonzero(host.application);
+enum SourceStep:u32 { Signature=0; Function=1; Domain=2; ValidateProgram=3; Program=4; Application=5; };
+extern "C" SourceStep source_instance_step(SourceRoute route,u32 cpu_signature,u32 signature_state) on cpu;
 
 enum WorldCheck:u32 { Interface=0; TypeSet=1; Record=2; External=3; };
-struct WorldSignature { SignatureNode source; u32 paired; u32 valid; u32 owns_checks; };
+struct WorldSignature { SignatureNode source; u32 paired; u32 owns_checks; };
 struct WorldJob { u64 index; WorldCheck check; };
-struct WorldPreparation {
-    address context;
-    address functions;
-    address type_sets;
-    address records;
-    cfn<WorldSignature,address,Entry> signature;
-    cfn<u32,address,Entry,WorldCheck> owns_type;
-    cfn<void,address,u32> track;
-    cfn<u32,address,Entry> constant;
-    cfn<void,address,address,u64> ready;
-};
-extern "C" u64 prepare_world(WorldPreparation host) on cpu
-    requires nonzero(host.signature) requires nonzero(host.owns_type) requires nonzero(host.track)
-    requires nonzero(host.constant) requires nonzero(host.ready);
+struct WorldPlanCounts { u64 constants; u64 jobs; };
+extern "C" WorldPlanCounts plan_world_checks(
+    address functions,u64 function_count,
+    address type_sets_owned,u64 type_set_count,
+    address records_owned,u64 record_count,
+    address constants_out,address jobs_out) on cpu;
 
 struct ExportRange { Slice arguments; u64 remaining; };
 struct ExportWalk {

@@ -441,7 +441,6 @@ fn load_captured_exports(
 struct WorldSignature {
     source: wire::SignatureNode,
     paired: u32,
-    valid: u32,
     owns_checks: u32,
 }
 
@@ -458,72 +457,23 @@ pub(crate) struct WorldJob {
 }
 
 #[repr(C)]
-struct WorldPreparation {
-    context: *mut c_void,
-    functions: *const declarations::Catalog,
-    type_sets: *const declarations::Catalog,
-    records: *const declarations::Catalog,
-    signature: unsafe extern "C" fn(*mut c_void, declarations::Entry) -> WorldSignature,
-    owns_type: unsafe extern "C" fn(*const c_void, declarations::Entry, WorldCheck) -> u32,
-    track: unsafe extern "C" fn(*mut c_void, u32),
-    constant: unsafe extern "C" fn(*mut c_void, declarations::Entry) -> u32,
-    ready: unsafe extern "C" fn(*mut c_void, *const WorldJob, usize),
+struct WorldPlanCounts {
+    constants: u64,
+    jobs: u64,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.module_load::prepare_world"]
-    fn prepare_world_b(host: WorldPreparation) -> u64;
-}
-
-struct WorldChecks<'w> {
-    world: &'w mut World,
-    path: &'w Path,
-    track_constants: bool,
-    jobs: Option<&'w mut Vec<WorldJob>>,
-    error: Option<Diagnostic>,
-}
-
-unsafe extern "C" fn check_signature(raw: *mut c_void, item: declarations::Entry) -> WorldSignature {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
-    let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
-    let owns_checks = checks.world.modules[&definition.module].validation_owner.is_none();
-    checks.error = if owns_checks { generics::validate_declaration(definition).err() } else { None };
-    WorldSignature {
-        source: definition.function.signature_node(),
-        paired: u32::from(definition.interface_declaration.is_some()),
-        valid: u32::from(checks.error.is_none()),
-        owns_checks: u32::from(owns_checks),
-    }
-}
-
-unsafe extern "C" fn owns_type_checks(raw: *const c_void, item: declarations::Entry, kind: WorldCheck) -> u32 {
-    let checks = unsafe { &*raw.cast::<WorldChecks<'_>>() };
-    let module = match kind {
-        WorldCheck::TypeSet => &unsafe { &*item.value.cast::<(crate::syntax::TypeSet, Source, String, Imports)>() }.2,
-        WorldCheck::Record => &unsafe { &*item.value.cast::<RecordDeclaration>() }.2,
-        _ => unreachable!(),
-    };
-    u32::from(checks.world.modules[module].validation_owner.is_none())
-}
-
-unsafe extern "C" fn track_constants(raw: *mut c_void, active: u32) {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
-    if active == 0 {
-        checks.world.build_declarations = None;
-    } else if checks.track_constants {
-        checks.world.build_declarations = Some(RefCell::default());
-    }
-}
-
-unsafe extern "C" fn prepare_world_constant(raw: *mut c_void, item: declarations::Entry) -> u32 {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
-    let key = unsafe { item.name.text() };
-    checks.error = unsafe { checks.world.run(checks.world.prepare_constant(key)) }.err();
-    u32::from(checks.error.is_none())
+    #[link_name = "bootstrap.module_load::plan_world_checks"]
+    fn plan_world_checks(
+        functions: *const WorldSignature, function_count: u64,
+        type_sets_owned: *const u32, type_set_count: u64,
+        records_owned: *const u32, record_count: u64,
+        constants_out: *mut u64, jobs_out: *mut WorldJob,
+    ) -> WorldPlanCounts;
 }
 
 fn check_world_job(world: &World, bindings: &Arc<generics::Bindings>, job: WorldJob) -> Result<()> {
-    // The B cursor supplies indices into these same sealed declaration catalogs.
+    // The B planner supplies indices into these same sealed declaration catalogs.
     match job.check {
         WorldCheck::Interface => {
             let (_, definition) = unsafe { world.functions.ordered(job.index) };
@@ -545,25 +495,6 @@ fn check_world_job(world: &World, bindings: &Arc<generics::Bindings>, job: World
     }
 }
 
-unsafe extern "C" fn run_world_ready(raw: *mut c_void, jobs: *const WorldJob, count: usize) {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
-    let jobs = unsafe { std::slice::from_raw_parts(jobs, count) };
-    let declarations = &checks.world.declarations;
-    checks.error = parallel::try_map(
-        &checks.world.worker, jobs.iter().copied(),
-        |worker| (World::new(Arc::clone(declarations), worker.clone()), Arc::new(generics::Bindings::default())),
-        |(world, bindings), job| check_world_job(world, bindings, job),
-    ).err().map(|error| match error {
-        parallel::Error::Work(diagnostic) => diagnostic,
-        parallel::Error::Resource(error) => compiler::diagnostic(checks.path, error),
-    });
-}
-
-unsafe extern "C" fn collect_world_ready(raw: *mut c_void, jobs: *const WorldJob, count: usize) {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
-    checks.jobs.as_mut().unwrap().extend_from_slice(unsafe { std::slice::from_raw_parts(jobs, count) });
-}
-
 pub(crate) fn check_prepared_declaration(
     declarations: &Arc<Declarations>, worker: &compiler::Worker, job: WorldJob,
 ) -> Result<()> {
@@ -575,27 +506,52 @@ fn prepare_world(
     world: &mut World, path: &Path, track_dependencies: bool, jobs: Option<&mut Vec<WorldJob>>,
 ) -> Result<()> {
     let declarations = Arc::clone(&world.declarations);
-    let ready = if jobs.is_some() { collect_world_ready } else { run_world_ready };
-    let mut checks = WorldChecks { world, path, track_constants: track_dependencies, jobs, error: None };
-    let failed_allocation = unsafe {
-        prepare_world_b(WorldPreparation {
-            context: std::ptr::from_mut(&mut checks).cast(),
-            functions: declarations.functions.catalog(),
-            type_sets: declarations.type_sets.catalog(),
-            records: declarations.records.catalog(),
-            signature: check_signature,
-            owns_type: owns_type_checks,
-            track: track_constants,
-            constant: prepare_world_constant,
-            ready,
-        })
-    };
-    if failed_allocation != 0 {
-        std::alloc::handle_alloc_error(
-            std::alloc::Layout::from_size_align(failed_allocation as usize, std::mem::align_of::<declarations::Entry>()).unwrap(),
-        );
+    let mut signatures = Vec::with_capacity(declarations.functions.len());
+    for (_, definition) in &declarations.functions {
+        let owns_checks = declarations.modules[&definition.module].validation_owner.is_none();
+        if owns_checks { generics::validate_declaration(definition)?; }
+        signatures.push(WorldSignature {
+            source: definition.function.signature_node(),
+            paired: u32::from(definition.interface_declaration.is_some()),
+            owns_checks: u32::from(owns_checks),
+        });
     }
-    checks.error.map_or(Ok(()), Err)
+    let type_sets_owned: Vec<u32> = declarations.type_sets.values()
+        .map(|(_, _, module, _)| u32::from(declarations.modules[module].validation_owner.is_none())).collect();
+    let records_owned: Vec<u32> = declarations.records.values()
+        .map(|(_, _, module, _)| u32::from(declarations.modules[module].validation_owner.is_none())).collect();
+    let mut constants = Vec::with_capacity(signatures.len());
+    let mut planned = Vec::with_capacity(2 * signatures.len() + type_sets_owned.len() + records_owned.len());
+    let counts = unsafe {
+        plan_world_checks(
+            signatures.as_ptr(), signatures.len() as u64,
+            type_sets_owned.as_ptr(), type_sets_owned.len() as u64,
+            records_owned.as_ptr(), records_owned.len() as u64,
+            constants.as_mut_ptr(), planned.as_mut_ptr(),
+        )
+    };
+    unsafe {
+        constants.set_len(counts.constants as usize);
+        planned.set_len(counts.jobs as usize);
+    }
+    if track_dependencies { world.build_declarations = Some(RefCell::default()); }
+    for index in constants {
+        let (key, _) = unsafe { declarations.functions.ordered(index) };
+        unsafe { world.run(world.prepare_constant(key)) }?;
+    }
+    world.build_declarations = None;
+    if let Some(jobs) = jobs {
+        jobs.extend_from_slice(&planned);
+        return Ok(());
+    }
+    parallel::try_map(
+        &world.worker, planned,
+        |worker| (World::new(Arc::clone(&declarations), worker.clone()), Arc::new(generics::Bindings::default())),
+        |(world, bindings), job| check_world_job(world, bindings, job),
+    ).map(|_| ()).map_err(|error| match error {
+        parallel::Error::Work(diagnostic) => diagnostic,
+        parallel::Error::Resource(error) => compiler::diagnostic(path, error),
+    })
 }
 
 pub(crate) struct Declarations {
@@ -1021,7 +977,6 @@ enum SourceRoute {
 }
 
 type SourceArguments = Option<crate::syntax::List<crate::syntax::wire::ArgumentNode>>;
-type SelectedSource = (String, SourceArguments, Source);
 
 enum Job<'a> {
     Instance(generics::Instance, SourceRoute, bool),
@@ -1050,41 +1005,28 @@ enum SourceExpansion { Closed, Open, Failed }
 
 struct SourcePlanner<'a> {
     world: &'a World,
-    entry: &'a str,
-    selected: Option<&'a SelectedSource>,
     jobs: Vec<Job<'a>>,
     open_generics: Vec<String>,
+}
+
+#[repr(C)]
+struct SourcePlanOutcome {
+    open_public_domain: u32,
+    selected_route: wire::Optional<SourceRoute>,
 }
 
 #[repr(C)]
 struct SourcePlanningHost<'a> {
     context: *mut SourcePlanner<'a>,
     records: *const declarations::Catalog,
+    record_sources: *const wire::SignatureNode,
     functions: *const declarations::Catalog,
+    function_inputs: *const SourceFunction,
     selected_key: Bytes,
-    record_source: unsafe extern "C" fn(*mut SourcePlanner<'a>, *const c_void) -> crate::syntax::wire::SignatureNode,
-    describe: unsafe extern "C" fn(*mut SourcePlanner<'a>, *const Arc<Definition>) -> SourceFunction,
     schedule: unsafe extern "C" fn(
         *mut SourcePlanner<'a>, Bytes, *const Arc<Definition>, SourceRoute, u32,
     ) -> SourceExpansion,
     record_open: unsafe extern "C" fn(*mut SourcePlanner<'a>, Bytes),
-    selected: unsafe extern "C" fn(*mut SourcePlanner<'a>, SourceRoute),
-}
-
-unsafe extern "C" fn source_record_node(_: *mut SourcePlanner<'_>, record: *const c_void) -> crate::syntax::wire::SignatureNode {
-    unsafe { &*record.cast::<RecordDeclaration>() }.0.signature_node()
-}
-
-unsafe extern "C" fn describe_source_function(context: *mut SourcePlanner<'_>, definition: *const Arc<Definition>) -> SourceFunction {
-    let planner = unsafe { &*context };
-    let definition = unsafe { &*definition };
-    SourceFunction {
-        source: definition.function.signature_node(),
-        compiled: u32::from(definition.compiled.is_some()),
-        local: u32::from(definition.module == planner.entry),
-        exported: u32::from(definition.public),
-        domain: u32::from(definition.execution == Requirement::Domain),
-    }
 }
 
 unsafe extern "C" fn schedule_source_instances(
@@ -1114,87 +1056,18 @@ unsafe extern "C" fn record_open_source(context: *mut SourcePlanner<'_>, key: By
     unsafe { &mut *context }.open_generics.push(unsafe { key.text() }.to_owned());
 }
 
-unsafe extern "C" fn schedule_selected_source<'a>(context: *mut SourcePlanner<'a>, route: SourceRoute) {
-    let planner = unsafe { &mut *context };
-    planner.jobs.extend(planner.selected.map(|(key, arguments, source)| {
-        Job::Selected(key, arguments, route, source)
-    }));
-}
-
+#[allow(dead_code)] // Variants are selected by B.
 #[repr(u32)]
-enum SourceSignature { Absent, Present, Failed }
-
-struct SourceInstance<'a> {
-    world: &'a World,
-    instance: &'a generics::Instance,
-    signature: Option<check::KernelSignature>,
-    output: std::mem::MaybeUninit<Result<Output>>,
-}
-
-#[repr(C)]
-struct SourceInstanceHost<'a> {
-    context: *mut SourceInstance<'a>,
-    signature: unsafe extern "C" fn(*mut SourceInstance<'a>) -> SourceSignature,
-    function: unsafe extern "C" fn(*mut SourceInstance<'a>),
-    domain: unsafe extern "C" fn(*mut SourceInstance<'a>),
-    program: unsafe extern "C" fn(*mut SourceInstance<'a>, u32),
-    application: unsafe extern "C" fn(*mut SourceInstance<'a>),
-}
+#[derive(Clone, Copy)]
+enum SourceStep { Signature, Function, Domain, ValidateProgram, Program, Application }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.module_load::source_module_entry"]
     fn source_module_entry(source: crate::syntax::wire::SignatureNode, local: u32, public: u32) -> u32;
     #[link_name = "bootstrap.module_load::plan_source_module"]
-    fn plan_source_module(mode: SourceMode, host: SourcePlanningHost<'_>) -> u32;
-    #[link_name = "bootstrap.module_load::compile_source_instance"]
-    fn compile_source_instance(route: SourceRoute, cpu_signature: u32, host: SourceInstanceHost<'_>);
-}
-
-unsafe extern "C" fn source_signature(context: *mut SourceInstance<'_>) -> SourceSignature {
-    let work = unsafe { &mut *context };
-    match unsafe { work.world.run(check::kernel_signature(work.world, work.instance)) } {
-        Ok(Some(signature)) => {
-            work.signature = Some(signature);
-            SourceSignature::Present
-        }
-        Ok(None) => SourceSignature::Absent,
-        Err(error) => {
-            work.output.write(Err(error));
-            SourceSignature::Failed
-        }
-    }
-}
-
-unsafe extern "C" fn check_source_function(context: *mut SourceInstance<'_>) {
-    let work = unsafe { &mut *context };
-    let result = unsafe { work.world.run(check::check_function(work.world, work.instance)) };
-    work.output.write(result.map(|_| Output::Checked).map_err(|error| instance_error(error, &work.instance.name)));
-}
-
-unsafe extern "C" fn check_source_domain(context: *mut SourceInstance<'_>) {
-    let work = unsafe { &mut *context };
-    let result = unsafe { work.world.run(check::check_domain(work.world, work.instance, work.signature.as_ref())) };
-    work.output.write(result.map(|_| Output::Checked).map_err(|error| instance_error(error, &work.instance.name)));
-}
-
-unsafe extern "C" fn build_source_program(context: *mut SourceInstance<'_>, publish: u32) {
-    let work = unsafe { &mut *context };
-    let signature = work.signature.take();
-    let result = unsafe { work.world.run(check::compile_program(work.world, work.instance, signature)) }
-        .map_err(|error| instance_error(error, &work.instance.name))
-        .and_then(|mut program| {
-            if publish == 0 { return Ok(Output::Checked); }
-            optimize::optimize(&mut program, &work.world.worker)
-                .map_err(|error| crate::compiler::diagnostic(&work.instance.definition.source.path, error))?;
-            Ok(Output::Program(program))
-        });
-    work.output.write(result);
-}
-
-unsafe extern "C" fn build_source_application(context: *mut SourceInstance<'_>) {
-    let work = unsafe { &mut *context };
-    let result = unsafe { work.world.run(check::compile_application(work.world, work.instance)) };
-    work.output.write(result.map(Output::Application));
+    fn plan_source_module(mode: SourceMode, host: SourcePlanningHost<'_>) -> SourcePlanOutcome;
+    #[link_name = "bootstrap.module_load::source_instance_step"]
+    fn source_instance_step(route: SourceRoute, cpu_signature: u32, signature_state: u32) -> SourceStep;
 }
 
 type EntryCheckOutcome = Result<Arc<build::InputDeclarations>>;
@@ -1331,23 +1204,34 @@ pub(crate) fn compile_world(
     } else {
         None
     };
-    let mut planner = SourcePlanner {
-        world, entry: &entry, selected: selected.as_ref(), jobs: Vec::new(), open_generics: Vec::new(),
-    };
-    let open_public_domain = unsafe {
+    let record_sources: Vec<_> = world.records.values().map(|record| record.0.signature_node()).collect();
+    let function_inputs: Vec<_> = world.functions.values().map(|definition| SourceFunction {
+        source: definition.function.signature_node(),
+        compiled: u32::from(definition.compiled.is_some()),
+        local: u32::from(definition.module == entry),
+        exported: u32::from(definition.public),
+        domain: u32::from(definition.execution == Requirement::Domain),
+    }).collect();
+    let mut planner = SourcePlanner { world, jobs: Vec::new(), open_generics: Vec::new() };
+    let planned = unsafe {
         plan_source_module(mode, SourcePlanningHost {
             context: &mut planner,
             records: world.records.catalog(),
+            record_sources: record_sources.as_ptr(),
             functions: world.functions.catalog(),
+            function_inputs: function_inputs.as_ptr(),
             selected_key: selected.as_ref().map_or(Bytes::absent(), |(key, ..)| Bytes::new(key)),
-            record_source: source_record_node,
-            describe: describe_source_function,
             schedule: schedule_source_instances,
             record_open: record_open_source,
-            selected: schedule_selected_source,
-        }) != 0
+        })
     };
-    let SourcePlanner { jobs, open_generics, .. } = planner;
+    let open_public_domain = planned.open_public_domain != 0;
+    let SourcePlanner { mut jobs, open_generics, .. } = planner;
+    if planned.selected_route.present != 0 {
+        jobs.extend(selected.as_ref().map(|(key, arguments, source)| {
+            Job::Selected(key, arguments, planned.selected_route.value, source)
+        }));
+    }
     let declarations = &world.declarations;
     let collect_declarations = world.build_declarations.is_some();
     let compile = |world: &mut World, job: Job<'_>| -> Result<_> {
@@ -1370,21 +1254,31 @@ pub(crate) fn compile_world(
                 (instance, route, false)
             }
         };
-        let mut work = SourceInstance {
-            world, instance: &instance, signature: None, output: std::mem::MaybeUninit::uninit(),
+        let mut signature = None;
+        let mut signature_state = 0u32;
+        let output = loop {
+            match unsafe { source_instance_step(route, u32::from(cpu_signature), signature_state) } {
+                SourceStep::Signature => {
+                    signature = unsafe { world.run(check::kernel_signature(world, &instance)) }?;
+                    signature_state = if signature.is_some() { 2 } else { 1 };
+                }
+                SourceStep::Function => break unsafe { world.run(check::check_function(world, &instance)) }
+                    .map(|_| Output::Checked).map_err(|error| instance_error(error, &instance.name))?,
+                SourceStep::Domain => break unsafe { world.run(check::check_domain(world, &instance, signature.as_ref())) }
+                    .map(|_| Output::Checked).map_err(|error| instance_error(error, &instance.name))?,
+                step @ (SourceStep::ValidateProgram | SourceStep::Program) => {
+                    let mut program = unsafe { world.run(check::compile_program(world, &instance, signature.take())) }
+                        .map_err(|error| instance_error(error, &instance.name))?;
+                    if matches!(step, SourceStep::ValidateProgram) { break Output::Checked; }
+                    optimize::optimize(&mut program, &world.worker)
+                        .map_err(|error| crate::compiler::diagnostic(&instance.definition.source.path, error))?;
+                    break Output::Program(program);
+                }
+                SourceStep::Application => break Output::Application(
+                    unsafe { world.run(check::compile_application(world, &instance)) }?,
+                ),
+            }
         };
-        let output = unsafe {
-            compile_source_instance(route, u32::from(cpu_signature), SourceInstanceHost {
-                context: &mut work,
-                signature: source_signature,
-                function: check_source_function,
-                domain: check_source_domain,
-                program: build_source_program,
-                application: build_source_application,
-            });
-            // B either receives a signature failure or calls exactly one terminal action.
-            work.output.assume_init()
-        }?;
         let used = world.build_declarations.as_ref()
             .map(|inputs| std::mem::take(&mut *inputs.borrow_mut())).unwrap_or_default();
         Ok((output, used))

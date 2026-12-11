@@ -1,5 +1,4 @@
 module bootstrap.module_load;
-import blink.windows.memory;
 import blink.windows.native_rows;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
@@ -463,14 +462,13 @@ SourcePlan source_plan(SourceFunction candidate,bool is_selected,SourceMode mode
     return SourcePlan(route,1,definition.target == 1 ? 1 : 0);
 }
 
-extern "C" u32 plan_source_module(SourceMode mode,SourcePlanningHost host) on cpu
-    requires nonzero(host.record_source) requires nonzero(host.describe) requires nonzero(host.schedule)
-    requires nonzero(host.record_open) requires nonzero(host.selected) {
+extern "C" SourcePlanOutcome plan_source_module(SourceMode mode,SourcePlanningHost host) on cpu
+    requires nonzero(host.schedule) requires nonzero(host.record_open) {
     let records = unsafe_position<Catalog>(host.records);
     u64 index = 0u64;
     while (index < records.count) {
         let item = ordered_entry(records.ordered, index);
-        let source = host.record_source(host.context, item.value);
+        let source = unsafe_position<SignatureNode>(at(host.record_sources, index * size_of<SignatureNode>()));
         let record = unsafe_position<RecordNode>(at(source.storage.nodes, source.offset));
         if (parameters_open(source.storage, record.types, record.values)) {
             host.record_open(host.context, item.name);
@@ -483,14 +481,16 @@ extern "C" u32 plan_source_module(SourceMode mode,SourcePlanningHost host) on cp
     index = 0u64;
     while (index < functions.count) {
         let item = ordered_entry(functions.ordered, index);
-        SourceFunction candidate = host.describe(host.context, item.value);
+        SourceFunction candidate = unsafe_position<SourceFunction>(at(host.function_inputs, index * size_of<SourceFunction>()));
         bool is_selected = host.selected_key.length != 0u64 && compare_name(item.name, host.selected_key) == 0;
         bool public_root = candidate.local != 0 && candidate.exported != 0;
         SourcePlan plan = source_plan(candidate, is_selected, mode, public_root);
         bool open = false;
         if (plan.schedule != 0) {
             SourceExpansion expansion = host.schedule(host.context, item.name, item.value, plan.route, plan.cpu_signature);
-            if (expansion == SourceExpansion::Failed) { return open_public_domain; }
+            if (expansion == SourceExpansion::Failed) {
+                return SourcePlanOutcome(open_public_domain, Optional<SourceRoute>(0, SourceRoute::Program));
+            }
             open = expansion == SourceExpansion::Open;
         } else {
             let definition = unsafe_position<FunctionNode>(at(candidate.source.storage.nodes, candidate.source.offset));
@@ -502,37 +502,29 @@ extern "C" u32 plan_source_module(SourceMode mode,SourcePlanningHost host) on cp
         }
         index += 1u64;
     }
-    if (mode == SourceMode::SelectedProgram) { host.selected(host.context,SourceRoute::Program); }
-    else if (mode == SourceMode::Application) { host.selected(host.context,SourceRoute::Application); }
-    return open_public_domain;
+    if (mode == SourceMode::SelectedProgram) {
+        return SourcePlanOutcome(open_public_domain, Optional<SourceRoute>(1, SourceRoute::Program));
+    }
+    if (mode == SourceMode::Application) {
+        return SourcePlanOutcome(open_public_domain, Optional<SourceRoute>(1, SourceRoute::Application));
+    }
+    return SourcePlanOutcome(open_public_domain, Optional<SourceRoute>(0, SourceRoute::Program));
 }
 
-extern "C" void compile_source_instance(SourceRoute route,u32 cpu_signature,SourceInstanceHost host) on cpu
-    requires nonzero(host.signature) requires nonzero(host.function) requires nonzero(host.domain)
-    requires nonzero(host.build_program) requires nonzero(host.application) {
+extern "C" SourceStep source_instance_step(SourceRoute route,u32 cpu_signature,u32 signature_state) on cpu {
     if (cpu_signature != 0) {
-        SourceSignature signature = host.signature(host.context);
-        if (signature == SourceSignature::Failed) { return; }
-        if (signature == SourceSignature::Absent) {
-            host.function(host.context);
-            return;
-        }
+        if (signature_state == 0) { return SourceStep::Signature; }
+        if (signature_state == 1) { return SourceStep::Function; }
     }
-    if (route == SourceRoute::Function) { host.function(host.context); }
-    else if (route == SourceRoute::CheckDomain) { host.domain(host.context); }
-    else if (route == SourceRoute::Application) { host.application(host.context); }
-    else { host.build_program(host.context,route == SourceRoute::Program ? 1 : 0); }
+    if (route == SourceRoute::Function) { return SourceStep::Function; }
+    if (route == SourceRoute::CheckDomain) { return SourceStep::Domain; }
+    if (route == SourceRoute::Application) { return SourceStep::Application; }
+    return route == SourceRoute::Program ? SourceStep::Program : SourceStep::ValidateProgram;
 }
 
 const u32 CHECK_CONSTANT=1;
 const u32 CHECK_INTERFACE=2;
 const u32 CHECK_EXTERNAL=4;
-
-struct PendingCheck { u64 declaration; u32 kinds; };
-
-address pending_at(address rows,u64 index) on cpu {
-    return at(rows,index*size_of<PendingCheck>());
-}
 
 u32 required_checks(WorldSignature candidate) on cpu {
     let source=candidate.source;
@@ -546,83 +538,48 @@ u32 required_checks(WorldSignature candidate) on cpu {
     return kinds;
 }
 
-bool prepare_constants(WorldPreparation host,Catalog functions,address rows,u64 count) on cpu
-    requires nonzero(host.constant) requires nonzero(host.track) {
-    host.track(host.context,1);
-    u64 index=0u64;
-    while (index<count) {
-        let item=unsafe_position<PendingCheck>(pending_at(rows,index));
-        index+=1u64;
-        if ((item.kinds&CHECK_CONSTANT)!=0
-            && host.constant(host.context,ordered_entry(functions.ordered,item.declaration))==0) {
-            return false;
-        }
-    }
-    host.track(host.context,0);
-    return true;
-}
-
 void push_world_job(address jobs,inout u64 count,u64 index,WorldCheck kind) on cpu {
     unsafe_position<WorldJob>(at(jobs,count*size_of<WorldJob>()))=WorldJob(index,kind);
     count+=1u64;
 }
 
-void append_signature_checks(address rows,u64 count,u32 mask,WorldCheck kind,address jobs,inout u64 ready) on cpu {
+void append_owned_type_checks(address owned,u64 count,WorldCheck kind,address jobs,inout u64 ready) on cpu {
     u64 index=0u64;
     while (index<count) {
-        let item=unsafe_position<PendingCheck>(pending_at(rows,index));
-        if ((item.kinds&mask)!=0) { push_world_job(jobs,ready,item.declaration,kind); }
+        if (unsafe_position<u32>(at(owned,index*size_of<u32>()))!=0) { push_world_job(jobs,ready,index,kind); }
         index+=1u64;
     }
 }
 
-void append_type_checks(WorldPreparation host,Catalog source,WorldCheck kind,address jobs,inout u64 ready) on cpu
-    requires nonzero(host.owns_type) {
+extern "C" WorldPlanCounts plan_world_checks(
+    address functions,u64 function_count,
+    address type_sets_owned,u64 type_set_count,
+    address records_owned,u64 record_count,
+    address constants_out,address jobs_out) on cpu {
+    u64 constants=0u64;
+    u64 ready=0u64;
     u64 index=0u64;
-    while (index<source.count) {
-        let entry=ordered_entry(source.ordered,index);
-        if (host.owns_type(host.context,entry,kind)!=0) { push_world_job(jobs,ready,index,kind); }
-        index+=1u64;
-    }
-}
-
-extern "C" u64 prepare_world(WorldPreparation host) on cpu
-    requires nonzero(host.signature) requires nonzero(host.owns_type) requires nonzero(host.track)
-    requires nonzero(host.constant) requires nonzero(host.ready) {
-    let functions=unsafe_position<Catalog>(host.functions);
-    let type_sets=unsafe_position<Catalog>(host.type_sets);
-    let records=unsafe_position<Catalog>(host.records);
-    u64 signature_bytes=functions.count*size_of<PendingCheck>();
-    u64 bytes=signature_bytes+(2u64*functions.count+type_sets.count+records.count)*size_of<WorldJob>();
-    if (bytes==0u64) { return 0u64; }
-    let heap=GetProcessHeap();
-    let rows=HeapAlloc(heap,0,bytes);
-    if (rows==address()) { return bytes; }
-
-    u64 count=0u64;
-    u64 index=0u64;
-    bool valid=true;
-    while (index<functions.count) {
-        let signature=host.signature(host.context,ordered_entry(functions.ordered,index));
-        if (signature.valid==0) { valid=false; break; }
+    while (index<function_count) {
+        let signature=unsafe_position<WorldSignature>(at(functions,index*size_of<WorldSignature>()));
         let kinds=required_checks(signature);
-        if (kinds!=0) {
-            unsafe_position<PendingCheck>(pending_at(rows,count))=PendingCheck(index,kinds);
-            count+=1u64;
+        if ((kinds&CHECK_CONSTANT)!=0) {
+            unsafe_position<u64>(at(constants_out,constants*size_of<u64>()))=index;
+            constants+=1u64;
+        }
+        if ((kinds&CHECK_INTERFACE)!=0) { push_world_job(jobs_out,ready,index,WorldCheck::Interface); }
+        index+=1u64;
+    }
+    append_owned_type_checks(type_sets_owned,type_set_count,WorldCheck::TypeSet,jobs_out,ready);
+    append_owned_type_checks(records_owned,record_count,WorldCheck::Record,jobs_out,ready);
+    index=0u64;
+    while (index<function_count) {
+        let signature=unsafe_position<WorldSignature>(at(functions,index*size_of<WorldSignature>()));
+        if ((required_checks(signature)&CHECK_EXTERNAL)!=0) {
+            push_world_job(jobs_out,ready,index,WorldCheck::External);
         }
         index+=1u64;
     }
-    if (valid && prepare_constants(host,functions,rows,count)) {
-        let jobs=at(rows,signature_bytes);
-        u64 ready=0u64;
-        append_signature_checks(rows,count,CHECK_INTERFACE,WorldCheck::Interface,jobs,ready);
-        append_type_checks(host,type_sets,WorldCheck::TypeSet,jobs,ready);
-        append_type_checks(host,records,WorldCheck::Record,jobs,ready);
-        append_signature_checks(rows,count,CHECK_EXTERNAL,WorldCheck::External,jobs,ready);
-        host.ready(host.context,jobs,ready);
-    }
-    free_bytes(rows);
-    return 0u64;
+    return WorldPlanCounts(constants,ready);
 }
 
 void save_export_range(inout ExportWalk walk) on cpu {
