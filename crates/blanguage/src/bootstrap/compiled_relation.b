@@ -321,17 +321,41 @@ RelationSelection select_reachable(address graph, WalkLimits limits, usize root,
     return RelationSelection(nodes, frames, root, WalkSlice(node_indices, limits.nodes), frame_indices);
 }
 
-extern "C" RelationSelection relation_store_reachable(address store, usize root,
+RelationSelection relation_store_reachable(address store, usize root,
     cfn<WalkEdge,address,usize> edge_fn, u32 with_frames) on cpu requires nonzero(edge_fn)
 {
     return select_reachable(store, relation_store_limits(store), root, 0, edge_fn, with_frames);
 }
 
-extern "C" void release_reachable(RelationSelection selection) on cpu {
+void release_reachable(RelationSelection selection) on cpu {
     free_bytes(selection.frame_indices);
     free_bytes(selection.node_indices.data);
     free_bytes(selection.frames.data);
     free_bytes(selection.nodes.data);
+}
+
+u32 visit_marked_nodes(ReachMarks marks, address context, cfn<u32,address,usize> visit) on cpu
+    requires nonzero(visit)
+{
+    usize id = 0u64;
+    while (id < marks.width) {
+        if (unsafe_position<u8>(relation_cell(marks.data, id, 1u64)) != u8(0)) {
+            if (visit(context, id) != 0) { return 1; }
+        }
+        id += 1u64;
+    }
+    return 0;
+}
+
+extern "C" u32 relation_store_visit_reachable(address store, usize root,
+    cfn<WalkEdge,address,usize> edge_fn, address context,
+    cfn<u32,address,usize> visit) on cpu requires nonzero(edge_fn) requires nonzero(visit)
+{
+    ReachWork work = reach_work(relation_store_limits(store));
+    traverse_reachable(store, work, root, 0, 0, edge_fn);
+    u32 hit = visit_marked_nodes(work.nodes, context, visit);
+    free_reach_work(work);
+    return hit;
 }
 
 
@@ -1020,7 +1044,7 @@ usize selected_index(address indices, usize id) on cpu {
     return unsafe_position<usize>(relation_cell(indices,id,size_of<usize>()));
 }
 
-extern "C" usize compact_index(RelationSelection selection, usize id) on cpu {
+usize compact_index(RelationSelection selection, usize id) on cpu {
     if (id >= selection.node_indices.count) { return WALK_END; }
     let index = selected_index(selection.node_indices.data,id);
     return index == 0u64 ? WALK_END : index - 1u64;

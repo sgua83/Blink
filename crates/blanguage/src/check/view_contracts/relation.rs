@@ -143,16 +143,6 @@ struct RelationStoreView {
     residual: *const ResidualStore,
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct RelationSelection {
-    nodes: WalkSlice,
-    frames: WalkSlice,
-    root: usize,
-    node_indices: WalkSlice,
-    frame_indices: Borrowed,
-}
-
 #[repr(C)]
 struct RelationSelectOps {
     edge: WalkEdgeFn,
@@ -180,10 +170,11 @@ struct RelationMinimizeHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.compiled_relation::relation_store_has_read_feedback"]
     fn store_has_read_feedback(store: *const RelationStore, root: usize, edge: WalkEdgeFn) -> u32;
-    #[link_name = "bootstrap.compiled_relation::relation_store_reachable"]
-    fn store_reachable(store: *const RelationStore, root: usize, edge: WalkEdgeFn, with_frames: u32) -> RelationSelection;
-    #[link_name = "bootstrap.compiled_relation::release_reachable"]
-    fn release_reachable(selection: RelationSelection);
+    #[link_name = "bootstrap.compiled_relation::relation_store_visit_reachable"]
+    fn store_visit_reachable(
+        store: *const RelationStore, root: usize, edge: WalkEdgeFn, context: Slot,
+        visit: unsafe extern "C" fn(Slot, usize) -> u32,
+    ) -> u32;
     #[link_name = "bootstrap.compiled_relation::relation_store_prepare_plan"]
     fn store_prepare_plan(store: *const RelationStore, root: usize, seed_stride: usize, edge: WalkEdgeFn) -> EvaluationPlan;
     #[link_name = "bootstrap.compiled_relation::relation_store_select"]
@@ -223,20 +214,6 @@ unsafe extern "C" {
     fn store_bind_frame_writes(
         store: *mut RelationStore, frame: usize, backedge: Borrowed, use_clause: &bounds::Clause, names: Borrowed,
     );
-}
-
-struct Reachable(RelationSelection);
-
-impl Reachable {
-    fn nodes(&self) -> &[usize] {
-        unsafe { std::slice::from_raw_parts(self.0.nodes.data.cast(), self.0.nodes.count) }
-    }
-}
-
-impl Drop for Reachable {
-    fn drop(&mut self) {
-        unsafe { release_reachable(self.0) };
-    }
 }
 
 unsafe extern "C" fn walk_captured_edge(edges: Borrowed, index: usize) -> WalkEdge {
@@ -1609,12 +1586,19 @@ impl Graph {
         unsafe { store_has_read_feedback(&self.store, root, walk_captured_edge) != 0 }
     }
 
-    fn reachable(&self, root: usize) -> Reachable {
-        Reachable(unsafe { store_reachable(&self.store, root, walk_captured_edge, 0) })
+    fn visit_reachable<F: FnMut(usize) -> bool>(&self, root: usize, mut visit: F) -> bool {
+        unsafe extern "C" fn step<F: FnMut(usize) -> bool>(context: Slot, id: usize) -> u32 {
+            u32::from(unsafe { (&mut *context.cast::<F>())(id) })
+        }
+        unsafe {
+            store_visit_reachable(
+                &self.store, root, walk_captured_edge, ptr::from_mut(&mut visit).cast(), step::<F>,
+            ) != 0
+        }
     }
 
     fn any_reachable<'g>(&'g self, root: usize, mut accepts: impl FnMut(&'g Borrow, &'g [Edge]) -> bool) -> bool {
-        self.reachable(root).nodes().iter().any(|&id| accepts(self.node_seeds(id), self.node_edges(id)))
+        self.visit_reachable(root, |id| accepts(self.node_seeds(id), self.node_edges(id)))
     }
 
     fn evaluation_graph(&self, root: Option<usize>) -> EvaluationGraph {
@@ -1677,7 +1661,9 @@ impl Graph {
         self.project(root, Op::Select(indices.to_vec()))
     }
     pub(in crate::check) fn seed_borrows(&self, root: usize) -> Vec<&Borrow> {
-        self.reachable(root).nodes().iter().map(|&id| self.node_seeds(id)).collect()
+        let mut seeds = Vec::new();
+        self.visit_reachable(root, |id| { seeds.push(self.node_seeds(id)); false });
+        seeds
     }
     fn selected(&self, root: usize, values: RelationValues<'_>) -> (Self, usize) {
         let view = RelationStoreView {
@@ -1919,7 +1905,7 @@ struct RelationQueryHost {
     clone_seed: unsafe extern "C" fn(Slot, Borrowed),
     clone_edge: unsafe extern "C" fn(Slot, Borrowed),
     drop_edge: unsafe extern "C" fn(Slot),
-    edge_origin: unsafe extern "C" fn(Borrowed, *mut usize) -> Borrowed,
+    op_origin_offset: usize,
     same_seed: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
     same_edge: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
     source_visibility: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
@@ -1975,14 +1961,6 @@ unsafe extern "C" {
 }
 
 static EXTERNAL_ORIGIN: Origin = Origin::External;
-
-unsafe extern "C" fn query_edge_origin(edge: Borrowed, out_frame: *mut usize) -> Borrowed {
-    match &unsafe { &*edge.cast::<Edge>() }.op {
-        Op::Position(origin) => { unsafe { *out_frame = usize::MAX }; ptr::from_ref(origin).cast() }
-        Op::Initial { origin, frame } => { unsafe { *out_frame = frame.unwrap_or(usize::MAX) }; ptr::from_ref(origin).cast() }
-        _ => ptr::null(),
-    }
-}
 
 unsafe extern "C" fn query_same_seed(left: Borrowed, right: Borrowed) -> u32 {
     u32::from(unsafe { *left.cast::<Borrow>() == *right.cast::<Borrow>() })
@@ -2072,7 +2050,7 @@ impl<'g> Query<'g> {
             clone_seed: relation_wire::clone_value::<Borrow>,
             clone_edge: relation_wire::clone_value::<Edge>,
             drop_edge: relation_wire::release_value::<Edge>,
-            edge_origin: query_edge_origin,
+            op_origin_offset: align_of::<Op>(),
             same_seed: query_same_seed,
             same_edge: query_same_edge,
             source_visibility: query_source_visibility,

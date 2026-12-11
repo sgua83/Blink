@@ -58,8 +58,6 @@ struct BoundLocation {
 
 BoundLocation relation_location(address store, address plan_ptr, usize id, address host_ptr) on cpu {
     RelationQueryHost h = unsafe_position<RelationQueryHost>(host_ptr);
-    cfn<address,address,address> orig_fn = h.edge_origin;
-    if (orig_fn == cfn<address,address,address>()) { return BoundLocation(false, 0u64, address()); }
     usize b = relation_binding(store, plan_ptr, id, host_ptr);
     RelationNode n = unsafe_position<RelationNode>(relation_store_node_slot(store, b));
     if (n.edge_count != 1u64) { return BoundLocation(false, 0u64, address()); }
@@ -67,9 +65,7 @@ BoundLocation relation_location(address store, address plan_ptr, usize id, addre
         return BoundLocation(false, 0u64, address());
     }
     if (read_u32(n.edges, h.layout.edge_op) != OP_POSITION_TAG) { return BoundLocation(false, 0u64, address()); }
-    usize unused_frame = WALK_END;
-    address origin = orig_fn(n.edges, address_of(unused_frame));
-    if (origin == address()) { return BoundLocation(false, 0u64, address()); }
+    address origin = unsafe_address(address_bits(n.edges) + u64(h.layout.edge_op) + u64(h.op_origin_offset));
     usize parent_b = relation_binding(store, plan_ptr, read_usize(n.edges, h.layout.edge_from), host_ptr);
     return BoundLocation(true, parent_b, origin);
 }

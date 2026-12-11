@@ -336,17 +336,17 @@ bool relation_replay_initial_check(address store, address plan_ptr, address edge
     address host_ptr) on cpu
 {
     RelationQueryHost h = unsafe_position<RelationQueryHost>(host_ptr);
-    cfn<address,address,address> orig_fn = h.edge_origin;
+    cfn<WalkEdge,address,usize> walk_fn = h.edge_walk;
     cfn<u32,address> q = h.condition_query;
     cfn<u32,address,u32,address,address,address,usize,address,u32,address> eval_fn = h.eval_target_fields;
-    if (orig_fn == cfn<address,address,address>() || q == cfn<u32,address>()
+    if (walk_fn == cfn<WalkEdge,address,usize>() || q == cfn<u32,address>()
         || eval_fn == cfn<u32,address,u32,address,address,address,usize,address,u32,address>())
     {
         return true;
     }
-    usize frame = WALK_END;
-    address origin = orig_fn(edge_ptr, address_of(frame));
-    if (origin == address()) { return true; }
+    if (read_u32(edge_ptr, h.layout.edge_op) != OP_INITIAL_TAG) { return true; }
+    usize frame = walk_fn(edge_ptr, 0u64).frame;
+    address origin = unsafe_address(address_bits(edge_ptr) + u64(h.layout.edge_op) + u64(h.op_origin_offset));
     address path_clause = relation_path_clause_handle(edge_ptr, h.layout.edge_when);
     usize at = frame;
     while (at != WALK_END) {
@@ -499,18 +499,20 @@ void flush_initial_batches(InitialBatches batches, usize edge_from, address path
 void replay_initial_publish(address store, address plan_ptr, address edge_ptr, u32 mode,
     address out_sources, address out_rn, address out_vals, address host_ptr) on cpu
 {
-    cfn<address,address,address> orig_fn = unsafe_position<RelationQueryHost>(host_ptr).edge_origin;
+    cfn<WalkEdge,address,usize> walk_fn = unsafe_position<RelationQueryHost>(host_ptr).edge_walk;
     cfn<u32,address> q = unsafe_position<RelationQueryHost>(host_ptr).condition_query;
     cfn<u32,address,u32,address,address,address,usize,address,u32,address> eval_fn =
         unsafe_position<RelationQueryHost>(host_ptr).eval_target_fields;
-    if (orig_fn == cfn<address,address,address>() || q == cfn<u32,address>()
+    if (walk_fn == cfn<WalkEdge,address,usize>() || q == cfn<u32,address>()
         || eval_fn == cfn<u32,address,u32,address,address,address,usize,address,u32,address>())
     {
         return;
     }
-    usize frame = WALK_END;
-    address origin = orig_fn(edge_ptr, address_of(frame));
-    if (origin == address()) { return; }
+    usize edge_op = unsafe_position<RelationQueryHost>(host_ptr).layout.edge_op;
+    if (read_u32(edge_ptr, edge_op) != OP_INITIAL_TAG) { return; }
+    usize frame = walk_fn(edge_ptr, 0u64).frame;
+    address origin = unsafe_address(address_bits(edge_ptr) + u64(edge_op)
+        + u64(unsafe_position<RelationQueryHost>(host_ptr).op_origin_offset));
     usize edge_when_off = unsafe_position<RelationQueryHost>(host_ptr).layout.edge_when;
     usize src_stride = unsafe_position<RelationQueryHost>(host_ptr).source_stride;
     usize src_cond = unsafe_position<RelationQueryHost>(host_ptr).source_condition;

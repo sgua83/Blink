@@ -16,7 +16,7 @@ struct RelationQueryHost {
     cfn<void,address,address> clone_seed;
     cfn<void,address,address> clone_edge;
     cfn<void,address> drop_edge;
-    cfn<address,address,address> edge_origin;
+    usize op_origin_offset;
     cfn<u32,address,address> same_seed;
     cfn<u32,address,address> same_edge;
     cfn<u32,address,address> source_visibility;

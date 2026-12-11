@@ -16,16 +16,21 @@ extern "C" void contract_write_relation_op(address source,u64 payload_offset,u64
     cfn<void,address,address> write_indices,cfn<void,address,address,u64> append) on cpu
     requires nonzero(payload_offset) requires nonzero(write_origin) requires nonzero(write_frame)
     requires nonzero(write_fields) requires nonzero(write_index) requires nonzero(write_indices) requires nonzero(append);
-extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,address context,inout u32 tag,inout u32 word_value,
-    address frame,address origin,address fields,address index,address indices,
+extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,address context,address output,
+    u64 payload_offset,u64 origin_size,u64 vec_size,u64 epoch_offset,
     cfn<ReadStatus,address,address> read_frame,cfn<ReadStatus,address,address> read_origin,
     cfn<ReadStatus,address,address> read_fields,cfn<ReadStatus,address,address> read_index,
-    cfn<ReadStatus,address,address> read_indices) on cpu
-    requires nonzero(read_frame) requires nonzero(read_origin) requires nonzero(read_fields)
-    requires nonzero(read_index) requires nonzero(read_indices);
+    cfn<ReadStatus,address,address> read_indices,cfn<void,address> init_epoch,
+    cfn<void,address> drop_origin,cfn<void,address> drop_fields) on cpu
+    requires nonzero(payload_offset) requires nonzero(read_frame) requires nonzero(read_origin)
+    requires nonzero(read_fields) requires nonzero(read_index) requires nonzero(read_indices)
+    requires nonzero(init_epoch) requires nonzero(drop_origin) requires nonzero(drop_fields);
 extern "C" void contract_write_ownership(address source,address output,cfn<void,address,address,u64> append) on cpu
     requires nonzero(append);
-extern "C" void contract_write_address_identity(address output,u32 tag,u64 bits,address payload,cfn<void,address,address> write_payload,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
+extern "C" void contract_write_address_identity(address source,address output,
+    cfn<void,address,address> write_ids,cfn<void,address,address> write_storage,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_ids) requires nonzero(write_storage) requires nonzero(append);
 extern "C" ReadStatus contract_read_address_identity(Bytes input,inout u64 position,address context,address output,
     cfn<ReadStatus,address,address> read_ids,cfn<ReadStatus,address,address> read_borrow) on cpu
     requires nonzero(read_ids) requires nonzero(read_borrow);

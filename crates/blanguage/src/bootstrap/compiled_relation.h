@@ -40,10 +40,9 @@ struct ResidualPlan {
 
 extern "C" u32 relation_store_has_read_feedback(address store, usize root,
     cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn);
-extern "C" RelationSelection relation_store_reachable(address store, usize root,
-    cfn<WalkEdge,address,usize> edge_fn, u32 with_frames) on cpu requires nonzero(edge_fn);
-extern "C" void release_reachable(RelationSelection selection) on cpu;
-extern "C" usize compact_index(RelationSelection selection, usize id) on cpu;
+extern "C" u32 relation_store_visit_reachable(address store, usize root,
+    cfn<WalkEdge,address,usize> edge_fn, address context,
+    cfn<u32,address,usize> visit) on cpu requires nonzero(edge_fn) requires nonzero(visit);
 
 extern "C" EvaluationPlan relation_store_prepare_plan(address store, usize root, usize stride,
     cfn<WalkEdge,address,usize> edge_fn) on cpu requires nonzero(edge_fn);

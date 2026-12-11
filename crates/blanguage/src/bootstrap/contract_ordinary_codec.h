@@ -98,16 +98,31 @@ struct PublicAccessGroupHost {
     PublicInitializationHost initialization;
     usize group_size;
     usize cond_offset;
+    usize borrow_size;
     cfn<u32,address,address> next;
     cfn<PublicAccessFields,address> project;
     cfn<void,address,address> proof;
     cfn<i32,address,address> compare;
+    cfn<void,address,address> merge_borrow;
     cfn<void,address> drop_key;
     cfn<void,address,address> emit;
 };
 extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHost host) on cpu
-    requires nonzero(stride) requires nonzero(host.group_size)
+    requires nonzero(stride) requires nonzero(host.group_size) requires nonzero(host.borrow_size)
     requires nonzero(host.next) requires nonzero(host.compare)
     requires nonzero(host.project) requires nonzero(host.proof)
+    requires nonzero(host.merge_borrow)
     requires nonzero(host.initialization.origin) requires nonzero(host.initialization.borrow)
     requires nonzero(host.drop_key) requires nonzero(host.emit);
+
+extern "C" void contract_write_residency_call(address output,address function,address arguments,
+    address bindings,address path,cfn<void,address,address> write_function,
+    cfn<void,address,address> write_arguments,cfn<void,address,address> write_bindings,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_function) requires nonzero(write_arguments)
+    requires nonzero(write_bindings) requires nonzero(append);
+extern "C" ReadStatus contract_read_residency_call(Bytes input,inout u64 position,address context,
+    address function,address arguments,address bindings,address path,
+    cfn<ReadStatus,address,address> read_function,cfn<ReadStatus,address,address> read_arguments,
+    cfn<ReadStatus,address,address> read_bindings,inout u32 invalid_reference) on cpu
+    requires nonzero(read_function) requires nonzero(read_arguments) requires nonzero(read_bindings);

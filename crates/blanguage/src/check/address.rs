@@ -2725,4 +2725,5 @@ impl PublicAddressStorage for view::Borrow {
             source => view::Borrow::source(source),
         })
     }
+    fn union_borrows(&mut self, other: &Self) { self.union(other); }
 }

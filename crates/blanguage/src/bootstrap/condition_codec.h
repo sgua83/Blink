@@ -16,6 +16,8 @@ extern "C" void encode_borrow_sources(address tree,u64 stride,u64 path,address o
     requires nonzero(stride) requires nonzero(write_source) requires nonzero(append);
 
 extern "C" ReadStatus decode_borrow_sources(Bytes input,inout u64 position,address context,
-    address source,address output,inout u32 invalid_reference,
-    cfn<ReadStatus,address,address> read_source,cfn<void,address,address,address> publish) on cpu
-    requires nonzero(read_source) requires nonzero(publish);
+    address output,usize stride,usize condition_offset,usize key_size,address scratch,
+    inout u32 invalid_reference,cfn<ReadStatus,address,address> read_source,
+    cfn<i32,address,address> compare,cfn<void,address> drop_source) on cpu
+    requires nonzero(stride) requires nonzero(key_size)
+    requires nonzero(read_source) requires nonzero(compare) requires nonzero(drop_source);

@@ -10,6 +10,7 @@ import bootstrap.proof_ranges;
 import bootstrap.clause_storage;
 import bootstrap.condition_codec;
 import bootstrap.condition_evaluation;
+import bootstrap.condition_order;
 
 extern "C" void contract_write_requirement(address input,address target,address guards,address output,
     cfn<address,address> next,cfn<void,address,address> write_input,
@@ -539,10 +540,42 @@ extern "C" ReadStatus contract_read_residency(Bytes input,inout u64 position,add
     unsafe_position<u32>(output) = selected;
     return ReadStatus::Success;
 }
+struct AccessMergeMeta {
+    u32 merged;
+    u32 pad;
+    u64 pad2;
+};
+
+OrderedPlace seek_access_merge(address owner,u64 stride,address key,usize cond_offset,
+    cfn<i32,address,address> compare) on cpu requires nonzero(compare) {
+    OrderedTree tree=unsafe_position<OrderedTree>(owner);
+    u64 current=tree.root;
+    u64 parent=0u64;
+    i32 order=i32(0);
+    address l_no=unsafe_address(address_bits(key)+cond_offset);
+    address l_yes=unsafe_address(address_bits(l_no)+size_of<address>());
+    ConditionOrderRoots left_roots=ConditionOrderRoots(l_no,l_yes);
+    while(current!=0u64){
+        address node_addr=ordered_tree_row(tree.records,stride,current);
+        address entry=unsafe_address(address_bits(node_addr)+size_of<OrderedNode>());
+        address ra=unsafe_address(address_bits(entry)+size_of<AccessMergeMeta>());
+        address r_no=unsafe_address(address_bits(ra)+cond_offset);
+        address r_yes=unsafe_address(address_bits(r_no)+size_of<address>());
+        order=compare_proof_condition(left_roots,ConditionOrderRoots(r_no,r_yes));
+        if(order==i32(0)){order=compare(key,ra);}
+        if(order==i32(0)){return OrderedPlace(entry,current,i32(0));}
+        parent=current;
+        let node=unsafe_position<OrderedNode>(node_addr);
+        current=order<i32(0)?node.left:node.right;
+    }
+    return OrderedPlace(address(),parent,order);
+}
+
 extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHost host) on cpu
-    requires nonzero(stride) requires nonzero(host.group_size)
+    requires nonzero(stride) requires nonzero(host.group_size) requires nonzero(host.borrow_size)
     requires nonzero(host.next) requires nonzero(host.compare)
     requires nonzero(host.project) requires nonzero(host.proof)
+    requires nonzero(host.merge_borrow)
     requires nonzero(host.initialization.origin) requires nonzero(host.initialization.borrow)
     requires nonzero(host.drop_key) requires nonzero(host.emit) {
     OrderedTree groups=OrderedTree(address(),0u64,0u64,0u64);
@@ -575,11 +608,109 @@ extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHos
         }
     }
     free_bytes(scratch);
+    if(groups.count==0u64){
+        fact_tree_clear(address_of(groups));
+        return;
+    }
+    OrderedTree merged=OrderedTree(address(),0u64,0u64,0u64);
+    u64 meta_size=size_of<AccessMergeMeta>();
+    u64 merge_payload=meta_size+u64(host.group_size)+u64(host.borrow_size);
+    usize merge_stride=usize(size_of<OrderedNode>()+merge_payload);
+    if(merge_stride==0u64){
+        fact_tree_clear(address_of(groups));
+        return;
+    }
+    address merge_scratch=alloc_bytes(merge_payload);
     FactCursor cursor=ordered_tree_cursor(address_of(groups),stride);
     while(true){
         let slot=ordered_tree_step(address_of(groups),stride,address_of(cursor),0);
         if(slot==address()){break;}
-        host.emit(host.context,slot);
+        u32 tag=unsafe_position<u32>(slot);
+        if(tag!=1&&tag!=2){
+            host.emit(host.context,slot);
+            continue;
+        }
+        PublicAccessFields src_fields=host.project(slot);
+        unsafe_position<AccessMergeMeta>(merge_scratch)=AccessMergeMeta(0,0,0u64);
+        address dst_group=unsafe_address(address_bits(merge_scratch)+meta_size);
+        address dst_saved=unsafe_address(address_bits(dst_group)+u64(host.group_size));
+        copy_bytes(dst_group,slot,u64(host.group_size));
+        copy_bytes(dst_saved,src_fields.borrow,u64(host.borrow_size));
+        address dst_borrow=host.project(dst_group).borrow;
+        zero_bytes(dst_borrow,u64(host.borrow_size));
+        let place=seek_access_merge(address_of(merged),u64(merge_stride),dst_group,host.cond_offset,host.compare);
+        if(place.entry!=address()){
+            address existing_saved=unsafe_address(address_bits(place.entry)+meta_size+u64(host.group_size));
+            host.merge_borrow(existing_saved,dst_saved);
+            unsafe_position<AccessMergeMeta>(place.entry).merged=1;
+            copy_bytes(dst_borrow,dst_saved,u64(host.borrow_size));
+            host.drop_key(dst_group);
+            let cond=unsafe_position<EvaluatedCondition>(unsafe_address(address_bits(dst_group)+host.cond_offset));
+            clause_release(cond.no);
+            clause_release(cond.yes);
+        }else{
+            let row=ordered_tree_insert_slot(address_of(merged),merge_stride,place.parent,place.order);
+            copy_bytes(row,merge_scratch,merge_payload);
+        }
     }
+    free_bytes(merge_scratch);
     fact_tree_clear(address_of(groups));
+    FactCursor out_cursor=ordered_tree_cursor(address_of(merged),merge_stride);
+    while(true){
+        let row=ordered_tree_step(address_of(merged),merge_stride,address_of(out_cursor),0);
+        if(row==address()){break;}
+        address row_group=unsafe_address(address_bits(row)+meta_size);
+        address row_saved=unsafe_address(address_bits(row_group)+u64(host.group_size));
+        if(unsafe_position<AccessMergeMeta>(row).merged!=0){
+            host.initialization.borrow(host.normal,row_saved);
+        }
+        copy_bytes(host.project(row_group).borrow,row_saved,u64(host.borrow_size));
+        host.emit(host.context,row_group);
+    }
+    fact_tree_clear(address_of(merged));
+}
+
+extern "C" void contract_write_residency_call(address output,address function,address arguments,
+    address bindings,address path,cfn<void,address,address> write_function,
+    cfn<void,address,address> write_arguments,cfn<void,address,address> write_bindings,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_function) requires nonzero(write_arguments)
+    requires nonzero(write_bindings) requires nonzero(append) {
+    write_function(function,output);
+    write_arguments(arguments,output);
+    write_bindings(bindings,output);
+    address no=negate_graph(path);
+    array<address,2> cases=array<address,2>(no,unsafe_position<address>(path));
+    write_proof_condition(address_of(cases),output,append);
+    clause_release(no);
+}
+
+extern "C" ReadStatus contract_read_residency_call(Bytes input,inout u64 position,address context,
+    address function,address arguments,address bindings,address path,
+    cfn<ReadStatus,address,address> read_function,cfn<ReadStatus,address,address> read_arguments,
+    cfn<ReadStatus,address,address> read_bindings,inout u32 invalid_reference) on cpu
+    requires nonzero(read_function) requires nonzero(read_arguments) requires nonzero(read_bindings) {
+    ReadStatus s0=read_function(context,function);
+    if(s0!=ReadStatus::Success){return s0;}
+    ReadStatus s1=read_arguments(context,arguments);
+    if(s1!=ReadStatus::Success){return s1;}
+    ReadStatus s2=read_bindings(context,bindings);
+    if(s2!=ReadStatus::Success){return s2;}
+    array<address,2> cases=array<address,2>(address(),address());
+    let cond=read_proof_condition(input,position,address_of(cases));
+    if(cond.invalid_reference!=0){
+        invalid_reference=1;
+        return ReadStatus::RustError;
+    }
+    if(cond.wire!=ReadStatus::Success){return cond.wire;}
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    address always=clause_facts(address_of(empty));
+    address combined=combine_clause_both(always,cases[1]);
+    clause_release(always);
+    clause_release(cases[0]);
+    clause_release(cases[1]);
+    address old=unsafe_position<address>(path);
+    unsafe_position<address>(path)=combined;
+    clause_release(old);
+    return ReadStatus::Success;
 }

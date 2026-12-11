@@ -1,4 +1,5 @@
 module bootstrap.condition_codec;
+import blink.windows.native_rows;
 import bootstrap.contract_codec;
 import bootstrap.condition_index;
 import bootstrap.clause_storage;
@@ -319,24 +320,40 @@ extern "C" void encode_borrow_sources(address tree,u64 stride,u64 path,address o
 }
 
 extern "C" ReadStatus decode_borrow_sources(Bytes input,inout u64 position,address context,
-    address source,address output,inout u32 invalid_reference,
-    cfn<ReadStatus,address,address> read_source,cfn<void,address,address,address> publish) on cpu
-    requires nonzero(read_source) requires nonzero(publish) {
+    address output,usize stride,usize condition_offset,usize key_size,address scratch,
+    inout u32 invalid_reference,cfn<ReadStatus,address,address> read_source,
+    cfn<i32,address,address> compare,cfn<void,address> drop_source) on cpu
+    requires nonzero(stride) requires nonzero(key_size)
+    requires nonzero(read_source) requires nonzero(compare) requires nonzero(drop_source) {
     let count=fixed_value(input,position,8);
     if(count.status!=ReadStatus::Success){return count.status;}
     u64 index=0u64;
     while(index<count.value){
-        let status=read_source(context,source);
+        let status=read_source(context,scratch);
         if(status!=ReadStatus::Success){return status;}
         array<address,2> cases=array<address,2>(address(),address());
         let path=read_proof_condition(input,position,address_of(cases));
         if(path.invalid_reference!=0){
+            drop_source(scratch);
             invalid_reference=1;
             return ReadStatus::RustError;
         }
-        if(path.wire!=ReadStatus::Success){return path.wire;}
+        if(path.wire!=ReadStatus::Success){
+            drop_source(scratch);
+            return path.wire;
+        }
         clause_release(cases[0]);
-        publish(output,source,cases[1]);
+        let place=ordered_tree_seek(output,stride,scratch,compare);
+        if(place.entry!=address()){
+            drop_source(scratch);
+            address cond_slot=unsafe_address(address_bits(place.entry)+condition_offset);
+            clause_release(unsafe_position<address>(cond_slot));
+            unsafe_position<address>(cond_slot)=cases[1];
+        }else{
+            let slot=ordered_tree_insert_slot(output,stride,place.parent,place.order);
+            copy_bytes(slot,scratch,u64(key_size));
+            unsafe_position<address>(unsafe_address(address_bits(slot)+condition_offset))=cases[1];
+        }
         index+=1u64;
     }
     return ReadStatus::Success;

@@ -95,43 +95,51 @@ extern "C" void contract_write_relation_op(address source,u64 payload_offset,u64
     }
 }
 
-extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,address context,inout u32 tag,inout u32 word_value,
-    address frame,address origin,address fields,address index,address indices,
+extern "C" ReadStatus contract_read_relation_op(Bytes input,inout u64 position,address context,address output,
+    u64 payload_offset,u64 origin_size,u64 vec_size,u64 epoch_offset,
     cfn<ReadStatus,address,address> read_frame,cfn<ReadStatus,address,address> read_origin,
     cfn<ReadStatus,address,address> read_fields,cfn<ReadStatus,address,address> read_index,
-    cfn<ReadStatus,address,address> read_indices) on cpu
-    requires nonzero(read_frame) requires nonzero(read_origin) requires nonzero(read_fields)
-    requires nonzero(read_index) requires nonzero(read_indices) {
+    cfn<ReadStatus,address,address> read_indices,cfn<void,address> init_epoch,
+    cfn<void,address> drop_origin,cfn<void,address> drop_fields) on cpu
+    requires nonzero(payload_offset) requires nonzero(read_frame) requires nonzero(read_origin)
+    requires nonzero(read_fields) requires nonzero(read_index) requires nonzero(read_indices)
+    requires nonzero(init_epoch) requires nonzero(drop_origin) requires nonzero(drop_fields) {
     let raw_tag = fixed_value(input,position,4);
     if (raw_tag.status != ReadStatus::Success) { return raw_tag.status; }
     if (raw_tag.value > 8u64) { return ReadStatus::ContractRelationOp; }
+    let base = address_bits(output);
+    let p = base + payload_offset;
     if (raw_tag.value == 1u64) {
-        let s = read_origin(context,origin);
+        let s = read_origin(context,unsafe_address(p));
         if (s != ReadStatus::Success) { return s; }
     } else if (raw_tag.value == 2u64) {
         let w = fixed_value(input,position,4);
         if (w.status != ReadStatus::Success) { return w.status; }
-        word_value = u32(w.value);
-        let s = read_frame(context,frame);
+        let s = read_frame(context,unsafe_address(p + size_of<ContractBorrowInline>()));
         if (s != ReadStatus::Success) { return s; }
+        unsafe_position<u32>(unsafe_address(p)) = u32(w.value);
+        init_epoch(unsafe_address(base + epoch_offset));
     } else if (raw_tag.value == 3u64) {
-        let s0 = read_fields(context,fields);
+        let fslot = unsafe_address(p);
+        let s0 = read_fields(context,fslot);
         if (s0 != ReadStatus::Success) { return s0; }
-        let s1 = read_index(context,index);
-        if (s1 != ReadStatus::Success) { return s1; }
+        let index_offset = ((payload_offset + vec_size + payload_offset - 1u64) / payload_offset) * payload_offset;
+        let s1 = read_index(context,unsafe_address(base + index_offset));
+        if (s1 != ReadStatus::Success) { drop_fields(fslot); return s1; }
     } else if (raw_tag.value == 4u64) {
-        let s = read_fields(context,fields);
+        let s = read_fields(context,unsafe_address(p));
         if (s != ReadStatus::Success) { return s; }
     } else if (raw_tag.value == 7u64) {
-        let s = read_indices(context,indices);
+        let s = read_indices(context,unsafe_address(p));
         if (s != ReadStatus::Success) { return s; }
     } else if (raw_tag.value == 8u64) {
-        let s0 = read_origin(context,origin);
+        let oslot = unsafe_address(p);
+        let s0 = read_origin(context,oslot);
         if (s0 != ReadStatus::Success) { return s0; }
-        let s1 = read_frame(context,frame);
-        if (s1 != ReadStatus::Success) { return s1; }
+        let s1 = read_frame(context,unsafe_address(p + origin_size));
+        if (s1 != ReadStatus::Success) { drop_origin(oslot); return s1; }
     }
-    tag = u32(raw_tag.value);
+    unsafe_position<u32>(output) = u32(raw_tag.value);
     return ReadStatus::Success;
 }
 extern "C" void contract_write_ownership(address source,address output,cfn<void,address,address,u64> append) on cpu
@@ -142,12 +150,16 @@ extern "C" void contract_write_ownership(address source,address output,cfn<void,
     else if (kind == 2) { tag = 1; }
     word(tag,output,append);
 }
-extern "C" void contract_write_address_identity(address output,u32 tag,u64 bits,address payload,
-    cfn<void,address,address> write_payload,cfn<void,address,address,u64> append) on cpu
-    requires nonzero(append) {
+extern "C" void contract_write_address_identity(address source,address output,
+    cfn<void,address,address> write_ids,cfn<void,address,address> write_storage,
+    cfn<void,address,address,u64> append) on cpu
+    requires nonzero(write_ids) requires nonzero(write_storage) requires nonzero(append) {
+    let tag = unsafe_position<u32>(source);
+    let payload = unsafe_address(address_bits(source) + size_of<ContractBorrowInline>());
     byte(u8(tag),output,append);
-    if (tag == 0) { wide(bits,output,append); }
-    else if (write_payload != cfn<void,address,address>()) { write_payload(payload,output); }
+    if (tag == 0) { wide(unsafe_position<ContractIdentityConstant>(source).bits,output,append); }
+    else if (tag == 1) { write_ids(payload,output); }
+    else { write_storage(payload,output); }
 }
 
 extern "C" ReadStatus contract_read_address_identity(Bytes input,inout u64 position,address context,address output,
