@@ -31,16 +31,11 @@ struct ResourceModuleWriter {cfn<void,address,address> types;cfn<void,address,ad
 
 struct ResourceModuleReader {cfn<ReadStatus,address,address> types;cfn<ReadStatus,address,address> images;};
 
-struct ContinuationLayout {
-    usize payload;
+// The public SDK types supply their parameterized C payload offsets.
+struct CpuStageLayout {
+    usize payload; usize element_continuation; usize element_result;
+    usize sort_initialize; usize sort_entries; usize continuation_payload; usize scan_source;
     usize code_bytes;
-    usize scan_source;
-};
-
-struct StageCodeLayout {
-    usize payload;
-    usize element_continuation;
-    usize element_result;
 };
 
 struct StageCodeWriter {
@@ -103,13 +98,13 @@ extern "C" void resource_write_tagged(u32 tag,address value,address output,cfn<v
 
 extern "C" ReadStatus resource_read_image(Bytes input,inout u64 position,u32 linked,address context,address output,cfn<ReadStatus,address,address> cpu,cfn<ReadStatus,address,address> gpu) on cpu requires nonzero(cpu) requires nonzero(gpu);
 
-extern "C" void resource_write_continuation_code(address value,address output,ContinuationLayout layout,cfn<void,address,address> write_code,cfn<void,address,address,u64> append) on cpu requires nonzero(write_code) requires nonzero(append);
+extern "C" void resource_write_continuation_code(address value,address output,CpuStageLayout layout,cfn<void,address,address> write_code,cfn<void,address,address,u64> append) on cpu requires nonzero(write_code) requires nonzero(append);
 
-extern "C" ReadStatus resource_read_continuation_code(Bytes input,inout u64 position,address context,address output,ContinuationLayout layout,cfn<ReadStatus,address,address> read_code,cfn<void,address> release_code) on cpu requires nonzero(read_code) requires nonzero(release_code);
+extern "C" ReadStatus resource_read_continuation_code(Bytes input,inout u64 position,address context,address output,CpuStageLayout layout,cfn<ReadStatus,address,address> read_code,cfn<void,address> release_code) on cpu requires nonzero(read_code) requires nonzero(release_code);
 
-extern "C" void resource_write_cpu_stage_code(address value,address output,StageCodeLayout layout,StageCodeWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.main) requires nonzero(host.continuation) requires nonzero(host.sort) requires nonzero(append);
+extern "C" void resource_write_cpu_stage_code(address value,address output,CpuStageLayout layout,StageCodeWriter host,cfn<void,address,address,u64> append) on cpu requires nonzero(host.main) requires nonzero(host.continuation) requires nonzero(host.sort) requires nonzero(append);
 
-extern "C" ReadStatus resource_read_cpu_stage_code(Bytes input,inout u64 position,address context,address output,StageCodeLayout layout,StageCodeReader host) on cpu requires nonzero(host.main) requires nonzero(host.continuation) requires nonzero(host.sort) requires nonzero(host.release_main) requires nonzero(host.release_continuation);
+extern "C" ReadStatus resource_read_cpu_stage_code(Bytes input,inout u64 position,address context,address output,CpuStageLayout layout,StageCodeReader host) on cpu requires nonzero(host.main) requires nonzero(host.continuation) requires nonzero(host.sort) requires nonzero(host.release_main) requires nonzero(host.release_continuation);
 
 extern "C" void resource_write_native_image(address output,ResourceNativeImageFields fields,ResourceNativeImageWriter host) on cpu requires nonzero(host.plan) requires nonzero(host.stages) requires nonzero(host.functions) requires nonzero(host.resources) requires nonzero(host.module_code);
 
@@ -119,14 +114,8 @@ extern "C" void resource_write_gpu_image(address output,ResourceGpuImageFields f
 
 extern "C" ReadStatus resource_read_gpu_image(address context,ResourceGpuImageFields fields,ResourceGpuImageReader host) on cpu requires nonzero(host.plan) requires nonzero(host.stages) requires nonzero(host.texture_stages) requires nonzero(host.texture_slots);
 
-// The public SDK types supply their parameterized C payload offsets.
 enum CpuStageKind:u32 {
     Element=0; ReductionTail=1; ScanAdd=2; CompactScatter=3; SegmentedFinish=4; Scan=5; Sort=6;
-};
-struct CpuStageLayout {
-    usize payload; usize element_continuation; usize element_result;
-    usize sort_initialize; usize sort_entries; usize continuation_payload; usize scan_source;
-    usize code_bytes;
 };
 struct CpuCodeSlots { address first; address second; address third; };
 struct CpuCodeParts { CpuCodeSlots entries; address initialize; };

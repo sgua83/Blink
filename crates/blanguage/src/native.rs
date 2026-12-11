@@ -320,7 +320,7 @@ mod image {
     }
 
     #[repr(C)]
-    struct CpuStageLayout {
+    pub(crate) struct CpuStageLayout {
         payload: usize,
         element_continuation: usize,
         element_result: usize,
@@ -334,7 +334,7 @@ mod image {
     impl CpuStageLayout {
         // StageCode and ContinuationCode are C tagged unions. Rust supplies the
         // offsets of the actual monomorphized payloads lent to the B image owner.
-        const fn of<C>() -> Self {
+        pub(crate) const fn of<C>() -> Self {
             use std::mem::{align_of, offset_of, size_of};
             Self {
                 payload: align_of::<StageCode<C>>(),
@@ -721,6 +721,7 @@ mod image {
 }
 
 pub use image::*;
+pub(crate) use image::CpuStageLayout;
 #[cfg(feature = "compiler")]
 pub(crate) use image::{AbiRange, AbiRecord, FunctionAbi};
 

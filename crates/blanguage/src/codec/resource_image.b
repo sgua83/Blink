@@ -111,13 +111,13 @@ extern "C" ReadStatus resource_read_image(
 extern "C" void resource_write_continuation_code(
     address value,
     address output,
-    ContinuationLayout layout,
+    CpuStageLayout layout,
     cfn<void,address,address> write_code,
     cfn<void,address,address,u64> append
 ) on cpu requires nonzero(write_code) requires nonzero(append) {
     u32 tag=unsafe_position<u32>(value);
     word(tag,output,append);
-    address payload=cpu_stage_member(value,layout.payload);
+    address payload=cpu_stage_member(value,layout.continuation_payload);
     write_code(payload,output);
     if(tag==4){
         write_code(cpu_stage_member(payload,layout.code_bytes),output);
@@ -132,14 +132,14 @@ extern "C" ReadStatus resource_read_continuation_code(
     inout u64 position,
     address context,
     address output,
-    ContinuationLayout layout,
+    CpuStageLayout layout,
     cfn<ReadStatus,address,address> read_code,
     cfn<void,address> release_code
 ) on cpu requires nonzero(read_code) requires nonzero(release_code) {
     ReadValue tag=fixed_value(input,position,4);
     if(tag.status!=ReadStatus::Success){return tag.status;}
     if(tag.value>4u64){return ReadStatus::ResourceContinuationCode;}
-    address payload=cpu_stage_member(output,layout.payload);
+    address payload=cpu_stage_member(output,layout.continuation_payload);
     ReadStatus status=read_code(context,payload);
     if(status!=ReadStatus::Success){return status;}
     if(tag.value==4u64){
@@ -171,7 +171,7 @@ extern "C" ReadStatus resource_read_continuation_code(
 extern "C" void resource_write_cpu_stage_code(
     address value,
     address output,
-    StageCodeLayout layout,
+    CpuStageLayout layout,
     StageCodeWriter host,
     cfn<void,address,address,u64> append
 ) on cpu requires nonzero(host.main) requires nonzero(host.continuation) requires nonzero(host.sort) requires nonzero(append) {
@@ -201,7 +201,7 @@ extern "C" ReadStatus resource_read_cpu_stage_code(
     inout u64 position,
     address context,
     address output,
-    StageCodeLayout layout,
+    CpuStageLayout layout,
     StageCodeReader host
 ) on cpu requires nonzero(host.main) requires nonzero(host.continuation) requires nonzero(host.sort)
     requires nonzero(host.release_main) requires nonzero(host.release_continuation) {

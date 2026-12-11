@@ -108,7 +108,7 @@ mod image_codec {
         ReadStatus,
         contracts::{self, Native, Read, Slot, Write, projected_record},
     };
-    use std::mem::{MaybeUninit, align_of, offset_of, size_of};
+    use std::mem::MaybeUninit;
 
     unsafe fn read_variant<T: Native, E>(
         context: Slot,
@@ -159,54 +159,36 @@ mod image_codec {
         let err = std::str::from_utf8(bytes).unwrap_err();
         unsafe { contracts::fail(context, err) }
     }
-    impl Native for native::ModuleCode {
-        fn empty() -> Self { Self::empty() }
-        unsafe fn write(&self, output: Slot) {
-            unsafe extern "C" {
-                #[link_name = "codec.module_code_store::module_code_write"]
-                fn write(handle: Slot, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+    macro_rules! native_handle_codec {
+        ($ty:ty, $write_sym:literal, $read_sym:literal, |$out:ident| $after:expr) => {
+            impl Native for $ty {
+                fn empty() -> Self { Self::empty() }
+                unsafe fn write(&self, output: Slot) {
+                    unsafe extern "C" {
+                        #[link_name = $write_sym]
+                        fn write(handle: Slot, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+                    }
+                    unsafe { write(self.handle(), output, contracts::append) }
+                }
+                unsafe fn read(context: Slot, $out: &mut Self) -> ReadStatus {
+                    unsafe extern "C" {
+                        #[link_name = $read_sym]
+                        fn read(
+                            input: contracts::Bytes, position: *mut usize, handle: *mut Slot,
+                            fail_context: Slot, fail_utf8: unsafe extern "C" fn(Slot, *const u8, usize) -> ReadStatus,
+                        ) -> ReadStatus;
+                    }
+                    let (input, position) = unsafe { contracts::input(context) };
+                    let status = unsafe { read(input, position, $out.handle_slot(), context, fail_utf8) };
+                    if status == ReadStatus::Success { $after; }
+                    status
+                }
             }
-            unsafe { write(self.handle(), output, contracts::append) }
-        }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            unsafe extern "C" {
-                #[link_name = "codec.module_code_store::module_code_read"]
-                fn read(
-                    input: contracts::Bytes, position: *mut usize, handle: *mut Slot,
-                    fail_context: Slot, fail_utf8: unsafe extern "C" fn(Slot, *const u8, usize) -> ReadStatus,
-                ) -> ReadStatus;
-            }
-            let (input, position) = unsafe { contracts::input(context) };
-            unsafe { read(input, position, output.handle_slot(), context, fail_utf8) }
-        }
+            contracts::codec!($ty);
+        };
     }
-    contracts::codec!(native::ModuleCode);
-    impl Native for native::NativeCode {
-        fn empty() -> Self { Self::empty() }
-        unsafe fn write(&self, output: Slot) {
-            unsafe extern "C" {
-                #[link_name = "codec.native_code_store::native_code_write"]
-                fn write(handle: Slot, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
-            }
-            unsafe { write(self.handle(), output, contracts::append) }
-        }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            unsafe extern "C" {
-                #[link_name = "codec.native_code_store::native_code_read"]
-                fn read(
-                    input: contracts::Bytes, position: *mut usize, handle: *mut Slot,
-                    fail_context: Slot, fail_utf8: unsafe extern "C" fn(Slot, *const u8, usize) -> ReadStatus,
-                ) -> ReadStatus;
-            }
-            let (input, position) = unsafe { contracts::input(context) };
-            let status = unsafe { read(input, position, output.handle_slot(), context, fail_utf8) };
-            if status == ReadStatus::Success {
-                output.clear_emitted();
-            }
-            status
-        }
-    }
-    contracts::codec!(native::NativeCode);
+    native_handle_codec!(native::ModuleCode, "codec.module_code_store::module_code_write", "codec.module_code_store::module_code_read", |_out| {});
+    native_handle_codec!(native::NativeCode, "codec.native_code_store::native_code_write", "codec.native_code_store::native_code_read", |out| out.clear_emitted());
     projected_record!(@ [C],native::SortCode<C>,"codec.resource_image::resource_write_sort_code","codec.resource_image::resource_read_sort_code",{
     source:usize,
     target:usize,
@@ -438,97 +420,33 @@ mod image_codec {
 
     const _: () = {
         unsafe extern "C" {
-            #[link_name = "codec.resource_pod_wire::pod_write_range_result"]
-            fn write(value: *const native::RangeResult, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
-            #[link_name = "codec.resource_pod_wire::pod_read_range_result"]
-            fn read(input: contracts::Bytes, position: *mut usize, output: &mut native::RangeResult) -> ReadStatus;
-        }
-        impl Native for native::RangeResult {
-            fn empty() -> Self { Self::None }
-            unsafe fn write(&self, output: Slot) { unsafe { write(self, output, contracts::append) } }
-            unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-                let (bytes, position) = unsafe { contracts::input(context) };
-                unsafe { read(bytes, position, output) }
-            }
-        }
-        contracts::codec!(native::RangeResult);
-    };
-
-    const _: () = {
-        #[repr(C)]
-        struct ScanFields<C> {
-            prefix: C,
-            apply: C,
-            source: usize,
-            target: usize,
-        }
-        #[repr(C)]
-        struct Layout {
-            payload: usize,
-            code_bytes: usize,
-            scan_source: usize,
-        }
-        impl Layout {
-            const fn of<C>() -> Self {
-                Self {
-                    payload: align_of::<native::ContinuationCode<C>>(),
-                    code_bytes: size_of::<C>(),
-                    scan_source: offset_of!(ScanFields<C>, source),
-                }
-            }
-        }
-        unsafe extern "C" {
             #[link_name = "codec.resource_image::resource_write_continuation_code"]
             fn write(
-                value: contracts::Address,
-                output: Slot,
-                layout: Layout,
-                write_code: Write,
-                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                value: contracts::Address, output: Slot, layout: native::CpuStageLayout,
+                write_code: Write, append: unsafe extern "C" fn(Slot, *const u8, usize),
             );
             #[link_name = "codec.resource_image::resource_read_continuation_code"]
             fn read(
-                input: contracts::Bytes,
-                position: *mut usize,
-                context: Slot,
-                output: Slot,
-                layout: Layout,
-                read_code: Read,
-                release_code: unsafe extern "C" fn(Slot),
+                input: contracts::Bytes, position: *mut usize, context: Slot, output: Slot,
+                layout: native::CpuStageLayout, read_code: Read, release_code: unsafe extern "C" fn(Slot),
             ) -> ReadStatus;
         }
         impl<C: Native> Native for native::ContinuationCode<C> {
-            fn empty() -> Self {
-                Self::ReductionTail(<C as Native>::empty())
-            }
+            fn empty() -> Self { Self::ReductionTail(<C as Native>::empty()) }
             unsafe fn write(&self, output: Slot) {
                 unsafe {
-                    write(
-                        contracts::address(self),
-                        output,
-                        Layout::of::<C>(),
-                        contracts::write_value::<C>,
-                        contracts::append,
-                    )
+                    write(contracts::address(self), output, native::CpuStageLayout::of::<C>(),
+                        contracts::write_value::<C>, contracts::append)
                 }
             }
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
                 let (input, position) = unsafe { contracts::input(context) };
                 let mut value = MaybeUninit::<Self>::uninit();
                 let status = unsafe {
-                    read(
-                        input,
-                        position,
-                        context,
-                        value.as_mut_ptr().cast(),
-                        Layout::of::<C>(),
-                        read_into::<C>,
-                        release_slot::<C>,
-                    )
+                    read(input, position, context, value.as_mut_ptr().cast(), native::CpuStageLayout::of::<C>(),
+                        read_into::<C>, release_slot::<C>)
                 };
-                if status == ReadStatus::Success {
-                    unsafe { *output = value.assume_init() };
-                }
+                if status == ReadStatus::Success { unsafe { *output = value.assume_init() }; }
                 status
             }
         }
@@ -537,104 +455,53 @@ mod image_codec {
 
     const _: () = {
         #[repr(C)]
-        struct ElementFields<C> {
-            main: C,
-            continuation: Option<native::ContinuationCode<C>>,
-            result: native::RangeResult,
-        }
-        #[repr(C)]
-        struct Layout {
-            payload: usize,
-            element_continuation: usize,
-            element_result: usize,
-        }
-        impl Layout {
-            const fn of<C>() -> Self {
-                Self {
-                    payload: align_of::<native::StageCode<C>>(),
-                    element_continuation: offset_of!(ElementFields<C>, continuation),
-                    element_result: offset_of!(ElementFields<C>, result),
-                }
-            }
-        }
-        #[repr(C)]
-        struct Writer {
-            main: Write,
-            continuation: Write,
-            sort: Write,
-        }
+        struct Writer { main: Write, continuation: Write, sort: Write }
         #[repr(C)]
         struct Reader {
-            main: Read,
-            continuation: Read,
-            sort: Read,
-            release_main: unsafe extern "C" fn(Slot),
-            release_continuation: unsafe extern "C" fn(Slot),
+            main: Read, continuation: Read, sort: Read,
+            release_main: unsafe extern "C" fn(Slot), release_continuation: unsafe extern "C" fn(Slot),
         }
         unsafe extern "C" {
             #[link_name = "codec.resource_image::resource_write_cpu_stage_code"]
             fn write(
-                value: contracts::Address,
-                output: Slot,
-                layout: Layout,
-                host: Writer,
-                append: unsafe extern "C" fn(Slot, *const u8, usize),
+                value: contracts::Address, output: Slot, layout: native::CpuStageLayout,
+                host: Writer, append: unsafe extern "C" fn(Slot, *const u8, usize),
             );
             #[link_name = "codec.resource_image::resource_read_cpu_stage_code"]
             fn read(
-                input: contracts::Bytes,
-                position: *mut usize,
-                context: Slot,
-                output: Slot,
-                layout: Layout,
-                host: Reader,
+                input: contracts::Bytes, position: *mut usize, context: Slot, output: Slot,
+                layout: native::CpuStageLayout, host: Reader,
             ) -> ReadStatus;
         }
         impl<C: Native> Native for native::StageCode<C> {
             fn empty() -> Self {
-                Self::Element {
-                    main: <C as Native>::empty(),
-                    continuation: None,
-                    result: native::RangeResult::None,
-                }
+                Self::Element { main: <C as Native>::empty(), continuation: None, result: native::RangeResult::None }
             }
             unsafe fn write(&self, output: Slot) {
                 unsafe {
-                    write(
-                        contracts::address(self),
-                        output,
-                        Layout::of::<C>(),
+                    write(contracts::address(self), output, native::CpuStageLayout::of::<C>(),
                         Writer {
                             main: contracts::write_value::<C>,
                             continuation: contracts::write_value::<Option<native::ContinuationCode<C>>>,
                             sort: contracts::write_value::<native::SortCode<C>>,
                         },
-                        contracts::append,
-                    )
+                        contracts::append)
                 }
             }
             unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
                 let (input, position) = unsafe { contracts::input(context) };
                 let mut value = MaybeUninit::<Self>::uninit();
                 let status = unsafe {
-                    read(
-                        input,
-                        position,
-                        context,
-                        value.as_mut_ptr().cast(),
-                        Layout::of::<C>(),
+                    read(input, position, context, value.as_mut_ptr().cast(), native::CpuStageLayout::of::<C>(),
                         Reader {
                             main: read_into::<C>,
                             continuation: read_into::<Option<native::ContinuationCode<C>>>,
                             sort: read_into::<native::SortCode<C>>,
                             release_main: release_slot::<C>,
                             release_continuation: release_slot::<Option<native::ContinuationCode<C>>>,
-                        },
-                    )
+                        })
                 };
-                if status == ReadStatus::Success {
-                    unsafe { *output = value.assume_init() };
-                }
+                if status == ReadStatus::Success { unsafe { *output = value.assume_init() }; }
                 status
             }
         }
@@ -918,54 +785,22 @@ mod compilation {
     }
 
     #[repr(C)]
-    struct EmissionInputs { programs: usize, functions: usize, root: u32 }
+    struct EmissionInputs { programs: *const ResourceProgram, program_count: usize, functions: usize, root: u32 }
 
     #[repr(C)]
-    struct ResourceRange {
+    #[derive(Clone, Copy)]
+    struct ResourceJob {
         slot: usize,
-        stages: usize,
+        stage: usize,
         work: ResourceWork,
     }
 
     #[repr(C)]
     struct ResourceBatch {
-        ranges: *const ResourceRange,
-        count: usize,
-        jobs: usize,
+        jobs: *const ResourceJob,
+        job_count: usize,
         cpu_stages: usize,
         gpu_stages: usize,
-    }
-
-    struct ResourceJobs<I> {
-        jobs: I,
-        remaining: usize,
-    }
-
-    impl<I: Iterator> Iterator for ResourceJobs<I> {
-        type Item = I::Item;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            let job = self.jobs.next()?;
-            self.remaining -= 1;
-            Some(job)
-        }
-
-        fn size_hint(&self) -> (usize, Option<usize>) {
-            (self.remaining, Some(self.remaining))
-        }
-    }
-
-    impl<I: Iterator> ExactSizeIterator for ResourceJobs<I> {}
-
-    impl ResourceBatch {
-        // B holds the ranges until the worker batch has joined.
-        unsafe fn jobs(&self) -> impl ExactSizeIterator<Item = (usize, usize, ResourceWork)> + Send + '_ {
-            let ranges = unsafe { slice::from_raw_parts(self.ranges, self.count) };
-            let jobs = ranges.iter().flat_map(|range| {
-                (0..range.stages).map(move |stage| (range.slot, stage, range.work))
-            });
-            ResourceJobs { jobs, remaining: self.jobs }
-        }
     }
 
     struct GpuProgram {
@@ -982,7 +817,6 @@ mod compilation {
 
     #[repr(C)]
     struct ResourceHost {
-        describe: unsafe extern "C" fn(*const c_void, usize) -> ResourceProgram,
         prepare_gpu: unsafe extern "C" fn(*mut c_void, usize) -> PreparedGpu,
         compile: unsafe extern "C" fn(*mut c_void, ResourceBatch) -> u32,
         emit_cpu: unsafe extern "C" fn(*mut c_void, usize, usize),
@@ -1016,13 +850,6 @@ mod compilation {
 
     impl<F, C> ResourceCompiler<'_, F, C>
     where F: FnMut(native::StageCode) -> native::StageCode<C> {
-        unsafe extern "C" fn program(context: *const c_void, index: usize) -> ResourceProgram {
-            let state = unsafe { &*context.cast::<Self>() };
-            let (target, program) = &state.programs[index];
-            let work = if *target == Target::Cpu { ResourceWork::Cpu } else { ResourceWork::Gpu };
-            ResourceProgram { stages: program.stages().len(), work }
-        }
-
         unsafe extern "C" fn prepare_gpu(context: *mut c_void, index: usize) -> PreparedGpu {
             let state = unsafe { &mut *context.cast::<Self>() };
             let program = &state.programs[index].1;
@@ -1049,24 +876,26 @@ mod compilation {
             let body = state.body;
             let function_count = state.functions.len();
             let mut functions = std::mem::take(&mut state.functions).into_iter();
-            let jobs = unsafe { batch.jobs() }.map(|(slot, stage, work)| {
-                let function = match work {
-                    ResourceWork::Function => functions.next(),
-                    _ => None,
-                };
-                (slot, stage, work, function)
+            let raw_jobs = if batch.job_count == 0 {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(batch.jobs, batch.job_count) }
+            };
+            let jobs = raw_jobs.iter().map(|&job| {
+                let function = matches!(job.work, ResourceWork::Function).then(|| functions.next().unwrap());
+                (job, function)
             });
-            let compiled = crate::parallel::try_map(state.worker, jobs, |_| (), |_, (slot, stage, work, function)| {
-                match work {
+            let compiled = crate::parallel::try_map(state.worker, jobs, |_| (), |_, (job, function)| {
+                match job.work {
                     ResourceWork::Root => native::emit_application(body.unwrap()).map(Emitted::Root),
                     ResourceWork::Function => function.unwrap().emit().map(Emitted::Function),
-                    ResourceWork::Cpu => native::program::compile_stage(&programs[slot].1, stage).map(Emitted::Cpu),
+                    ResourceWork::Cpu => native::program::compile_stage(&programs[job.slot].1, job.stage).map(Emitted::Cpu),
                     ResourceWork::Gpu => {
-                        let actual = &gpu_programs[slot];
-                        spirv::program::compile_stage(&programs[actual.index].1, stage, actual.requirements, actual.buffers)
+                        let actual = &gpu_programs[job.slot];
+                        spirv::program::compile_stage(&programs[actual.index].1, job.stage, actual.requirements, actual.buffers)
                             .map(Emitted::Gpu)
                     }
-                    ResourceWork::GpuPageError => Err(errors[slot]),
+                    ResourceWork::GpuPageError => Err(errors[job.slot]),
                 }
             });
             match compiled {
@@ -1112,7 +941,7 @@ mod compilation {
         }
 
         const HOST: ResourceHost = ResourceHost {
-            describe: Self::program, prepare_gpu: Self::prepare_gpu, compile: Self::compile,
+            prepare_gpu: Self::prepare_gpu, compile: Self::compile,
             emit_cpu: Self::emit_cpu, emit_gpu: Self::emit_gpu,
         };
     }
@@ -1125,7 +954,14 @@ mod compilation {
         cpu_stage: F,
     ) -> codec::Result<Emission<C>>
     where F: FnMut(native::StageCode) -> native::StageCode<C> {
-        let inputs = EmissionInputs { programs: programs.len(), functions: functions.len(), root: u32::from(body.is_some()) };
+        let described: Vec<ResourceProgram> = programs.iter().map(|(target, program)| ResourceProgram {
+            stages: program.stages().len(),
+            work: if *target == Target::Cpu { ResourceWork::Cpu } else { ResourceWork::Gpu },
+        }).collect();
+        let inputs = EmissionInputs {
+            programs: described.as_ptr(), program_count: described.len(),
+            functions: functions.len(), root: u32::from(body.is_some()),
+        };
         let mut state = ResourceCompiler {
             programs, worker, body, functions, cpu_stage,
             gpu_programs: Vec::new(), gpu_errors: Vec::new(), cpu: Vec::new().into_iter(), gpu: Vec::new().into_iter(),
@@ -1415,6 +1251,10 @@ const _: () = {
         fn read_format(input: contracts::Bytes, position: *mut usize, output: &mut crate::ast::TextureFormat) -> ReadStatus;
         #[link_name = "codec.resource_pod_wire::pod_read_texture_binding_kind"]
         fn read_binding_kind(input: contracts::Bytes, position: *mut usize, output: &mut crate::ir::TextureBindingKind) -> ReadStatus;
+        #[link_name = "codec.resource_pod_wire::pod_write_range_result"]
+        fn write_range_result(value: &native::RangeResult, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
+        #[link_name = "codec.resource_pod_wire::pod_read_range_result"]
+        fn read_range_result(input: contracts::Bytes, position: *mut usize, output: &mut native::RangeResult) -> ReadStatus;
         #[link_name = "codec.resource_pod_wire::pod_write_prefix_count"]
         fn write_prefix_count(value: &PrefixCount, output: Slot, append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "codec.resource_pod_wire::pod_read_prefix_count"]
@@ -1442,15 +1282,21 @@ const _: () = {
     contracts::codec!(crate::ast::TextureFormat);
     pod_word_enum!(crate::ir::TextureBindingKind, Self::Sampled2D, read_binding_kind);
 
-    impl Native for PrefixCount {
-        fn empty() -> Self { Self { binding: 0, word: 0 } }
-        unsafe fn write(&self, output: Slot) { unsafe { write_prefix_count(self, output, contracts::append) } }
-        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let (bytes, position) = unsafe { contracts::input(context) };
-            unsafe { read_prefix_count(bytes, position, output) }
-        }
+    macro_rules! pod_value {
+        ($ty:ty, $empty:expr, $write:ident, $read:ident) => {
+            impl Native for $ty {
+                fn empty() -> Self { $empty }
+                unsafe fn write(&self, output: Slot) { unsafe { $write(self, output, contracts::append) } }
+                unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+                    let (bytes, position) = unsafe { contracts::input(context) };
+                    unsafe { $read(bytes, position, output) }
+                }
+            }
+            contracts::codec!($ty);
+        };
     }
-    contracts::codec!(PrefixCount);
+    pod_value!(native::RangeResult, Self::None, write_range_result, read_range_result);
+    pod_value!(PrefixCount, Self { binding: 0, word: 0 }, write_prefix_count, read_prefix_count);
 
     impl Native for ElementFact {
         fn empty() -> Self { Self::Index { binding: 0, offset: 0, target: 0 } }

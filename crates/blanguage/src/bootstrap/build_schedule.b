@@ -563,67 +563,90 @@ extern "C" u32 finish_work(address owner,u64 units,u64 jobs,cfn<void,address> dr
 }
 
 extern "C" void compile_native_emission(EmissionInputs inputs,address context,ResourceHost host) on cpu
- requires nonzero(host.describe) requires nonzero(host.prepare_gpu) requires nonzero(host.compile)
+ requires nonzero(host.prepare_gpu) requires nonzero(host.compile)
  requires nonzero(host.emit_cpu) requires nonzero(host.emit_gpu) {
-    u64 count=inputs.programs;
-    u64 capacity=count+u64(inputs.root)+u64(inputs.functions!=0u64);
-    if(capacity==0u64){return;}
+    u64 count=inputs.program_count;
+    if(count==0u64 && inputs.root==0 && inputs.functions==0u64){return;}
     u64 program_size=size_of<ResourceProgram>();
-    u64 range_size=size_of<ResourceRange>();
-    address programs=alloc_bytes(count*program_size+capacity*range_size);
-    address ranges=offset(programs,count*program_size);
+    u64 prepared_size=size_of<PreparedGpu>();
+    u64 job_size=size_of<ResourceJob>();
 
-    u64 used=0u64;
-    u64 jobs=0u64;
-    // The ordinal chooses the original first error, independently of completion order.
-    if(inputs.root!=0){
-        unsafe_position<ResourceRange>(ranges)=ResourceRange(0u64,1u64,ResourceWork::Root);
-        used+=1u64;
-        jobs+=1u64;
-    }
-    if(inputs.functions!=0u64){
-        unsafe_position<ResourceRange>(offset(ranges,used*range_size))=
-            ResourceRange(0u64,inputs.functions,ResourceWork::Function);
-        used+=1u64;
-        jobs+=inputs.functions;
-    }
-    u64 ordinary=jobs;
+    u64 cpu_stages=0u64;
+    u64 gpu_count=0u64;
     u64 index=0u64;
-    while(index<count) {
-        ResourceProgram current=host.describe(context,index);
-        unsafe_position<ResourceProgram>(offset(programs,index*program_size))=current;
-        if(current.work==ResourceWork::Cpu && current.stages!=0u64){
-            unsafe_position<ResourceRange>(offset(ranges,used*range_size))=
-                ResourceRange(index,current.stages,ResourceWork::Cpu);
-            jobs+=current.stages;
-            used+=1u64;
+    while(index<count){
+        ResourceProgram current=unsafe_position<ResourceProgram>(offset(inputs.programs,index*program_size));
+        if(current.work==ResourceWork::Cpu){cpu_stages+=current.stages;}
+        else{gpu_count+=1u64;}
+        index+=1u64;
+    }
+
+    address prepared_buf=gpu_count==0u64 ? address() : alloc_bytes(gpu_count*prepared_size);
+    u64 gpu_stages=0u64;
+    u64 gpu_idx=0u64;
+    index=0u64;
+    while(index<count){
+        ResourceProgram current=unsafe_position<ResourceProgram>(offset(inputs.programs,index*program_size));
+        if(current.work==ResourceWork::Gpu){
+            PreparedGpu prepared=host.prepare_gpu(context,index);
+            unsafe_position<PreparedGpu>(offset(prepared_buf,gpu_idx*prepared_size))=prepared;
+            // A page error occupies the program's first work position.
+            gpu_stages+=prepared.work==ResourceWork::Gpu ? current.stages : 1u64;
+            gpu_idx+=1u64;
         }
         index+=1u64;
     }
 
-    u64 cpu_jobs=jobs;
+    u64 total_jobs=u64(inputs.root!=0)+inputs.functions+cpu_stages+gpu_stages;
+    address jobs_buf=total_jobs==0u64 ? address() : alloc_bytes(total_jobs*job_size);
+    u64 used=0u64;
+    // The ordinal chooses the original first error, independently of completion order.
+    if(inputs.root!=0){
+        unsafe_position<ResourceJob>(offset(jobs_buf,used*job_size))=ResourceJob(0u64,0u64,ResourceWork::Root);
+        used+=1u64;
+    }
+    u64 stage=0u64;
+    while(stage<inputs.functions){
+        unsafe_position<ResourceJob>(offset(jobs_buf,used*job_size))=ResourceJob(0u64,stage,ResourceWork::Function);
+        used+=1u64;
+        stage+=1u64;
+    }
     index=0u64;
-    while(index<count) {
-        ResourceProgram current=unsafe_position<ResourceProgram>(offset(programs,index*program_size));
-        if(current.work==ResourceWork::Gpu){
-            PreparedGpu prepared=host.prepare_gpu(context,index);
-            // A page error occupies the program's first work position.
-            u64 work=prepared.work==ResourceWork::Gpu ? current.stages : 1u64;
-            if(work!=0u64){
-                unsafe_position<ResourceRange>(offset(ranges,used*range_size))=
-                    ResourceRange(prepared.slot,work,prepared.work);
-                jobs+=work;
+    while(index<count){
+        ResourceProgram current=unsafe_position<ResourceProgram>(offset(inputs.programs,index*program_size));
+        if(current.work==ResourceWork::Cpu){
+            stage=0u64;
+            while(stage<current.stages){
+                unsafe_position<ResourceJob>(offset(jobs_buf,used*job_size))=ResourceJob(index,stage,ResourceWork::Cpu);
                 used+=1u64;
+                stage+=1u64;
             }
         }
         index+=1u64;
     }
+    gpu_idx=0u64;
+    index=0u64;
+    while(index<count){
+        ResourceProgram current=unsafe_position<ResourceProgram>(offset(inputs.programs,index*program_size));
+        if(current.work==ResourceWork::Gpu){
+            PreparedGpu prepared=unsafe_position<PreparedGpu>(offset(prepared_buf,gpu_idx*prepared_size));
+            u64 work=prepared.work==ResourceWork::Gpu ? current.stages : 1u64;
+            stage=0u64;
+            while(stage<work){
+                unsafe_position<ResourceJob>(offset(jobs_buf,used*job_size))=ResourceJob(prepared.slot,stage,prepared.work);
+                used+=1u64;
+                stage+=1u64;
+            }
+            gpu_idx+=1u64;
+        }
+        index+=1u64;
+    }
 
-    if(host.compile(context,ResourceBatch(ranges,used,jobs,cpu_jobs-ordinary,jobs-cpu_jobs))!=0){
+    if(host.compile(context,ResourceBatch(jobs_buf,total_jobs,cpu_stages,gpu_stages))!=0){
         u64 gpu=0u64;
         index=0u64;
         while(index<count){
-            ResourceProgram current=unsafe_position<ResourceProgram>(offset(programs,index*program_size));
+            ResourceProgram current=unsafe_position<ResourceProgram>(offset(inputs.programs,index*program_size));
             if(current.work==ResourceWork::Cpu){host.emit_cpu(context,index,current.stages);}
             else{
                 host.emit_gpu(context,gpu,current.stages);
@@ -632,7 +655,8 @@ extern "C" void compile_native_emission(EmissionInputs inputs,address context,Re
             index+=1u64;
         }
     }
-    free_bytes(programs);
+    if(jobs_buf!=address()){free_bytes(jobs_buf);}
+    if(prepared_buf!=address()){free_bytes(prepared_buf);}
 }
 
 void finish_batch_order(address order) on cpu {
