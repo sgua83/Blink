@@ -14,37 +14,35 @@ extern "C" usize project_residency_input(ResidencyInputPath path, ResidencyInput
 extern "C" void select_residency_input(ResidencyInputPath path, address output,
     cfn<void,address,address,usize> emit) on cpu requires nonzero(emit);
 
-struct ResidencyBranch { address condition; address yes; address no; };
+enum ResidencyTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
 
-extern "C" u32 compare_residency(address context, address left, address right, address path,
+extern "C" u32 residency_known(address value, ResidencyTarget target, address path,
+    cfn<u32,address> possible,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next) on cpu
+    requires nonzero(possible) requires nonzero(visit_origins) requires nonzero(next);
+
+extern "C" u32 residency_known_at(address value, ResidencyTarget target, address path,
+    address uses, usize count, usize stride,
+    usize at_value_offset, usize at_path_offset, usize at_target_offset,
     cfn<u32,address> possible,
     cfn<u32,address,address> equal,
+    cfn<u32,address,address> guard_implied,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next) on cpu
+    requires nonzero(possible) requires nonzero(equal) requires nonzero(guard_implied)
+    requires nonzero(visit_origins) requires nonzero(next);
+
+extern "C" void visit_residency_inputs(address value, address context,
     cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
     cfn<address,address> next_origin,
-    cfn<u32,address,address,address,address> leaf) on cpu
-    requires nonzero(possible) requires nonzero(equal)
-    requires nonzero(visit_origins) requires nonzero(next_origin) requires nonzero(leaf);
+    cfn<void,address,address> emit) on cpu
+    requires nonzero(visit_origins) requires nonzero(next_origin) requires nonzero(emit);
 
-enum ResidencyTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
-enum ResidencyCheckMode:u32 { Known=0; Require=1; Query=2; };
-struct ResidencyVisit {
-    address value;
-    address path;
-    address wanted;
-    ResidencyTarget target;
-    ResidencyCheckMode mode;
-    u32 deferred;
-};
-struct ResidencyVisitResult { u32 accepted; u32 deferred; };
-extern "C" ResidencyVisitResult check_residency(address context, ResidencyVisit visit,
-    cfn<u32,address> possible,
-    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
-    cfn<address,address> next,
-    cfn<u32,address> overlaps,
-    cfn<u32,address,address> same_input,
-    cfn<u32,address,address,ResidencyTarget,address> insert) on cpu
-    requires nonzero(possible) requires nonzero(visit_origins) requires nonzero(next)
-    requires nonzero(overlaps) requires nonzero(same_input) requires nonzero(insert);
+extern "C" address find_model_location(address model, address parts, usize count, usize stride,
+    usize payload_offset, usize elements_offset,
+    cfn<address,address,u64> field) on cpu
+    requires nonzero(field);
 
 struct ArgumentDescendant { u64 fields; u32 bound; };
 extern "C" void bind_argument(address context, u64 prefix,
@@ -81,15 +79,16 @@ extern "C" address infer_residency_uses(address outputs, address required, addre
     requires nonzero(visit_origins) requires nonzero(next_origin)
     requires nonzero(overlaps) requires nonzero(same_input) requires nonzero(insert);
 
-extern "C" u32 resolve_residency_source(address context, address value, address path, address result, u32 check_root,
+extern "C" u32 resolve_residency_source(address context, address value, address path, address result,
+    u32 check_root, usize residency_size,
     cfn<u32,address> possible,
-    cfn<void,address,address,address,ResidencyBranch> both,
+    cfn<void,address,address,address,address> finish_choice,
     cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
     cfn<address,address> next,
     cfn<void,address> unknown,
     cfn<void,address,address> append,
     cfn<u32,address,address,address,address> output) on cpu
-    requires nonzero(possible) requires nonzero(both) requires nonzero(visit_origins)
+    requires nonzero(possible) requires nonzero(finish_choice) requires nonzero(visit_origins)
     requires nonzero(next) requires nonzero(unknown) requires nonzero(append) requires nonzero(output);
 
 enum AvailabilityKind:u32 { Aggregate=0; Variant=1; };
@@ -117,21 +116,21 @@ enum JoinAction:u32 { Keep=0; Copy=1; Clear=2; Extend=3; Select=4; };
 struct ChoicePlan { ChoiceAction action; u64 yes_depth; u64 no_depth; u32 split_yes; u32 split_no; };
 struct JoinPlan { JoinAction action; u32 split_left; address condition; address right_yes; address right_no; };
 extern "C" ChoicePlan choose_residency(address when, address yes, address no,
-    cfn<ResidencyBranch,address> selected, cfn<u32,address,address> equal, cfn<u32,address> possible) on cpu
-    requires nonzero(selected) requires nonzero(equal) requires nonzero(possible);
+    cfn<u32,address,address> equal, cfn<u32,address> possible) on cpu
+    requires nonzero(equal) requires nonzero(possible);
 extern "C" JoinPlan join_residency(address left, address right,
     cfn<u32,address,address> equal, cfn<u32,address> possible, cfn<u32,address> empty) on cpu
     requires nonzero(equal) requires nonzero(possible) requires nonzero(empty);
 
-extern "C" void collect_query_value_key(address context, address value, address path,
-    cfn<void,address,address,address> collect) on cpu
-    requires nonzero(collect);
-
 enum KeyOriginProjection:u32 { Concrete=0; Output=1; Input=2; };
-extern "C" void collect_query_origin_keys(address context, address cursor, address wanted,
-    cfn<address,address> next, cfn<u32,address,address> matches,
-    cfn<void,address,KeyOriginProjection,address> append) on cpu
-    requires nonzero(next) requires nonzero(matches) requires nonzero(append);
+extern "C" void collect_query_value_key(address context, address value, address path, address wanted,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next,
+    cfn<u32,address,address> matches,
+    cfn<void,address,KeyOriginProjection,address> append,
+    cfn<void,address,address> finish_group) on cpu
+    requires nonzero(visit_origins) requires nonzero(next)
+    requires nonzero(matches) requires nonzero(append) requires nonzero(finish_group);
 
 struct ResidencyPrefix { address residency; u64 fields; };
 extern "C" ResidencyPrefix find_residency_prefix(address context, u64 fields,
@@ -158,43 +157,66 @@ extern "C" u32 resolve_output_availability(address source, address value, usize 
     requires nonzero(field) requires nonzero(discard);
 
 struct ResidencyBinding { address arguments; address result; u32 materialize; };
-extern "C" u32 bind_residency(ResidencyBinding visit, address value,
-    cfn<u32,ResidencyBinding,ResidencyBranch> choice,
+extern "C" u32 bind_residency(ResidencyBinding visit, address value, usize residency_size,
+    cfn<void,address,address,address,address> finish_choice,
+    cfn<void,address> drop_residency,
     cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
     cfn<address,address> next,
     cfn<void,address> unknown,
     cfn<u32,ResidencyBinding,address> input,
     cfn<void,ResidencyBinding,address> output,
     cfn<void,address,address> concrete) on cpu
-    requires nonzero(choice) requires nonzero(visit_origins) requires nonzero(next)
+    requires nonzero(finish_choice) requires nonzero(drop_residency) requires nonzero(visit_origins) requires nonzero(next)
     requires nonzero(unknown) requires nonzero(input) requires nonzero(output) requires nonzero(concrete);
 
 enum RequirementAdmission:u32 { Inactive=0; Accept=1; Conflict=2; };
 struct ResidencyGuard { address condition; ResidencyTarget target; };
-extern "C" RequirementAdmission admit_residency_requirement(address path, ResidencyTarget target, address cursor,
+extern "C" RequirementAdmission admit_residency_requirement(address path, ResidencyTarget target,
+    address guards, usize guard_count,
     cfn<u32,address> possible,
-    cfn<ResidencyGuard,address> next_guard,
     cfn<u32,address> overlaps) on cpu
-    requires nonzero(possible) requires nonzero(next_guard) requires nonzero(overlaps);
+    requires nonzero(possible) requires nonzero(overlaps);
 
-extern "C" void check_loop_residency(address context, address uses, usize count, usize stride, usize payload_offset,
+extern "C" address check_residency_query_guards(address query_ctx, address source_ctx, address required,
+    address value, address wanted, address deferred_slot, address guards, usize guard_count, usize residency_size,
+    cfn<address,address,address> project_guard,
+    cfn<u32,address> possible,
+    cfn<void,address,address,address,address> finish_choice,
+    cfn<void,address> drop_residency,
+    cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
+    cfn<address,address> next,
+    cfn<void,address> unknown,
+    cfn<void,address,address> append,
+    cfn<u32,address,address,address,address> output,
+    cfn<u32,address> overlaps,
+    cfn<u32,address,address> same_input,
+    cfn<u32,address,address,ResidencyTarget,address> insert) on cpu
+    requires nonzero(project_guard) requires nonzero(possible) requires nonzero(finish_choice)
+    requires nonzero(drop_residency) requires nonzero(visit_origins) requires nonzero(next)
+    requires nonzero(unknown) requires nonzero(append) requires nonzero(output)
+    requires nonzero(overlaps) requires nonzero(same_input) requires nonzero(insert);
+
+extern "C" address check_loop_residency(address context, address source_ctx, address local_req,
+    address uses, usize count, usize stride, usize payload_offset,
+    usize before_offset, usize after_offset, usize path_offset, usize residency_size,
     cfn<void,address> begin,
     cfn<u32,address,address> collect,
-    cfn<u32,address,address> compare) on cpu
-    requires nonzero(begin) requires nonzero(collect) requires nonzero(compare);
-
-extern "C" u32 check_residency_query_guards(address context, address cursor, ResidencyGuard first,
-    cfn<ResidencyGuard,address> next, cfn<u32,address,ResidencyGuard> check) on cpu
-    requires nonzero(next) requires nonzero(check);
-extern "C" void refine_loop_residency(address required, address value, address result,
-    cfn<void,address,address,ResidencyBranch> branch,
+    cfn<u32,address> possible,
+    cfn<u32,address,address> equal,
+    cfn<void,address,address,address,address> finish_choice,
+    cfn<void,address> drop_residency,
     cfn<u64,address,address,cfn<u64,address,address,usize>> visit_origins,
-    cfn<address,address> next_origin,
+    cfn<address,address> next,
     cfn<void,address> unknown,
+    cfn<void,address,address> append,
+    cfn<u32,address,address,address,address> output,
     cfn<void,address,address,address> apply_input,
-    cfn<void,address,address> concrete) on cpu
-    requires nonzero(branch) requires nonzero(visit_origins) requires nonzero(next_origin)
-    requires nonzero(unknown) requires nonzero(apply_input) requires nonzero(concrete);
-extern "C" void refine_loop_guards(address value, address cursor,
-    cfn<ResidencyGuard,address> next, cfn<void,address,ResidencyGuard> select) on cpu
-    requires nonzero(next) requires nonzero(select);
+    cfn<u32,address> overlaps) on cpu
+    requires nonzero(begin) requires nonzero(collect) requires nonzero(possible)
+    requires nonzero(equal) requires nonzero(finish_choice) requires nonzero(drop_residency)
+    requires nonzero(visit_origins) requires nonzero(next) requires nonzero(unknown)
+    requires nonzero(append) requires nonzero(output) requires nonzero(apply_input) requires nonzero(overlaps);
+
+extern "C" void refine_loop_guards(address value, address guards, usize guard_count,
+    cfn<void,address,ResidencyGuard> select) on cpu
+    requires nonzero(select);
