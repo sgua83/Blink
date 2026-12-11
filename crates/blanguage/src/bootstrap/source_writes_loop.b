@@ -70,11 +70,18 @@ LoopBytes loop_array_elements(u64 length, u32 exact, u32 index) on cpu {
     if (element < length) { return LoopBytes(element, element + 1u64); }
     return LoopBytes(0u64, 0u64);
 }
-LoopLayoutPart layout_part_at(address parts, usize index) on cpu {
-    return unsafe_position<LoopLayoutPart>(unsafe_address(address_bits(parts) + index * size_of<LoopLayoutPart>()));
+u8 component_scalar_at(address parts, usize index, usize stride, usize scalar_offset) on cpu {
+    return unsafe_position<u8>(unsafe_address(address_bits(parts) + index * stride + scalar_offset));
 }
-bool loop_part_matches(LoopLayoutPart source, LoopLayoutPart target, u32 offset) on cpu {
-    return source.scalar == target.scalar && source.word == target.word + offset;
+u32 component_word_at(address parts, usize index, usize stride, usize word_offset) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(parts) + index * stride + word_offset));
+}
+bool loop_part_matches(address source, usize source_index, address target, usize target_index,
+    usize stride, usize scalar_offset, usize word_offset, u32 offset) on cpu {
+    return component_scalar_at(source, source_index, stride, scalar_offset)
+        == component_scalar_at(target, target_index, stride, scalar_offset)
+        && component_word_at(source, source_index, stride, word_offset)
+        == component_word_at(target, target_index, stride, word_offset) + offset;
 }
 void impl_loop_field_rows(address indices, usize count, address context,
     cfn<void,address,usize,usize> append) on cpu requires nonzero(append) {
@@ -98,31 +105,31 @@ void impl_loop_array_rows(u32 length, usize width, u32 exact, u32 index, address
         row += 1u64;
     }
 }
-void impl_loop_layout_rows(address source, address target, usize count, u32 offset, address context,
+extern "C" void loop_layout_rows(address source, address target, usize count, usize stride,
+    usize scalar_offset, usize word_offset, u32 offset, address context,
     cfn<void,address,usize,usize> append) on cpu requires nonzero(append) {
     usize row = 0u64;
     while (row < count) {
-        let wanted = layout_part_at(target, row);
         usize selected = 0u64;
-        while (!loop_part_matches(layout_part_at(source, selected), wanted, offset)) {
+        while (!loop_part_matches(source, selected, target, row, stride, scalar_offset, word_offset, offset)) {
             selected += 1u64;
         }
         append(context, row, selected);
         row += 1u64;
     }
 }
-u32 impl_loop_layout_covers(address source, address target, usize count, u32 offset,
+extern "C" u32 loop_layout_covers(address source, address target, usize count, usize stride,
+    usize scalar_offset, usize word_offset, u32 offset,
     address rows, usize row_count, cfn<LoopRowInput,address,usize> read) on cpu requires nonzero(read) {
     usize row = 0u64;
     let total = min(count, row_count);
     while (row < total) {
-        let wanted = layout_part_at(target, row);
         let candidates = read(rows, row);
         usize candidate = 0u64;
         while (candidate < candidates.count) {
             let selected = unsafe_position<usize>(unsafe_address(
                 address_bits(candidates.values) + candidate * size_of<usize>()));
-            if (loop_part_matches(layout_part_at(source, selected), wanted, offset)) { break; }
+            if (loop_part_matches(source, selected, target, row, stride, scalar_offset, word_offset, offset)) { break; }
             candidate += 1u64;
         }
         if (candidate == candidates.count) { return 0; }
@@ -474,14 +481,11 @@ extern "C" void bind_element_origins(address registers, usize width, address wri
         component += 1u64;
     }
 }
-u32 proof_word_at(address words, usize index) on cpu {
-    return unsafe_position<u32>(unsafe_address(address_bits(words) + index * size_of<u32>()));
-}
-void impl_loop_deferred_components(address words, usize word_count, address ranges, usize range_count,
-    address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) {
+extern "C" void loop_deferred_components(address components, usize word_count, usize stride, usize word_offset,
+    address ranges, usize range_count, address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) {
     usize component = 0u64;
     while (component < word_count) {
-        let word = u64(proof_word_at(words, component));
+        let word = u64(component_word_at(components, component, stride, word_offset));
         usize index = 0u64;
         while (index < range_count) {
             let range = unsafe_position<LoopBytes>(unsafe_address(address_bits(ranges) + index * size_of<LoopBytes>()));
@@ -492,7 +496,7 @@ void impl_loop_deferred_components(address words, usize word_count, address rang
         component += 1u64;
     }
 }
-void impl_loop_external_components(address selected, usize count, address words,
+extern "C" void loop_external_components(address selected, usize count, address components, usize stride, usize word_offset,
     address fields, usize field_count, address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply) {
     usize index = 0u64;
     while (index < field_count) {
@@ -500,7 +504,7 @@ void impl_loop_external_components(address selected, usize count, address words,
         index += 1u64;
         if (field.present == 0) { continue; }
         usize component = 0u64;
-        while (proof_word_at(words, component) != field.word) { component += 1u64; }
+        while (component_word_at(components, component, stride, word_offset) != field.word) { component += 1u64; }
         usize candidate = 0u64;
         while (candidate < count) {
             if (proof_component(selected, candidate) == component) {

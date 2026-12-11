@@ -7,25 +7,22 @@ use super::owned_records::{PlaceRoot, ProjectionBytes, ProjectionSource, place_r
 use crate::syntax::wire::{ExprRef, Optional, SignatureNode, Slice, StmtRef, StorageView, Text, TypeRef};
 use std::ops::ControlFlow;
 mod loop_projection;
-#[repr(u32)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EffectCallKind { Ordinary, Dataset, View, Address, Callback, Position, Layout, Try, Construct, Own, Resize, Function }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct ExpressionBindings {
-    uses: *const BindingUses,
-    mutable_name: unsafe extern "C" fn(*const BindingUses, crate::names::Bytes) -> u32,
+    uses: *const std::ffi::c_void,
+    mutable_name: unsafe extern "C" fn(*const std::ffi::c_void, crate::names::Bytes) -> u32,
 }
 
 impl ExpressionBindings {
     fn new(builder: Option<&Builder<'_>>) -> Self {
-        unsafe extern "C" fn mutable_name(uses: *const BindingUses, name: crate::names::Bytes) -> u32 {
-            u32::from(unsafe { &*uses }.mutable(unsafe { name.text() }))
+        unsafe extern "C" fn mutable_name(uses: *const std::ffi::c_void, name: crate::names::Bytes) -> u32 {
+            u32::from(unsafe { &*uses.cast::<BindingUses>() }.mutable(unsafe { name.text() }))
         }
 
         Self {
-            uses: builder.map_or(std::ptr::null(), |builder| std::ptr::from_ref(&builder.binding_uses)),
+            uses: builder.map_or(std::ptr::null(), |builder| std::ptr::from_ref(&builder.binding_uses).cast()),
             mutable_name,
         }
     }
@@ -860,17 +857,12 @@ enum EffectActuals { Implicit, OneType, Explicit }
 #[repr(u32)]
 enum EffectResolution { Missing, Unique, Ambiguous }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct EffectDeclarationHost {
-    declared_type: unsafe extern "C" fn(*const std::ffi::c_void, Bytes) -> u32,
-    function: unsafe extern "C" fn(*mut std::ffi::c_void, Bytes, *mut SignatureNode) -> EffectResolution,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.source_call::advance_effect_call"]
     fn advance_effect_call(state: &mut EffectValueSource, actuals: EffectActuals, name: Bytes,
-        bindings: crate::generics::BindingView<'_>, context: *mut std::ffi::c_void, host: EffectDeclarationHost);
+        bindings: crate::generics::BindingView<'_>, context: *mut std::ffi::c_void,
+        declared_type: unsafe extern "C" fn(*const std::ffi::c_void, Bytes) -> u32,
+        function: unsafe extern "C" fn(*mut std::ffi::c_void, Bytes, *mut SignatureNode) -> EffectResolution);
 }
 
 struct DeclarationQuery<'a> {
@@ -880,11 +872,6 @@ struct DeclarationQuery<'a> {
 }
 
 impl<'a> DeclarationQuery<'a> {
-    const HOST: EffectDeclarationHost = EffectDeclarationHost {
-        declared_type: Self::declared_type,
-        function: Self::function,
-    };
-
     fn new(world: &'a World, lexical: &'a LexicalScope) -> Self {
         Self { world, lexical, function: crate::frontend::NameResolution::Missing }
     }
@@ -930,18 +917,18 @@ struct EffectTypedName {
 #[repr(C, u32)]
 enum EffectParameterTable {
     Function(SignatureNode),
-    Bound { records: *const Param, count: usize },
+    Bound { records: *const std::ffi::c_void, count: usize },
 }
 
 #[repr(C)]
 struct EffectParameterBorrow {
     name: Bytes,
-    parameter: *const Param,
+    parameter: *const std::ffi::c_void,
 }
 
-unsafe extern "C" fn effect_bound_parameter(parameters: *const Param, index: usize) -> EffectParameterBorrow {
-    let parameter = unsafe { &*parameters.add(index) };
-    EffectParameterBorrow { name: Bytes::new(&parameter.name), parameter }
+unsafe extern "C" fn effect_bound_parameter(parameters: *const std::ffi::c_void, index: usize) -> EffectParameterBorrow {
+    let parameter = unsafe { &*parameters.cast::<Param>().add(index) };
+    EffectParameterBorrow { name: Bytes::new(&parameter.name), parameter: std::ptr::from_ref(parameter).cast() }
 }
 
 impl Scope<'_, '_> {
@@ -993,14 +980,14 @@ enum EffectTypeRoot {
 #[repr(C)]
 struct EffectValueSource {
     need: EffectValueNeed,
-    call: EffectCallKind,
+    call: u32,
     span: crate::syntax::wire::Span,
     text: Text,
     types: Optional<Slice>,
     arguments: Slice,
     declaration: TypeRef,
     named: EffectTypedName,
-    alias: *const TypeName,
+    alias: *const std::ffi::c_void,
     limit: usize,
     lexical: u32,
 }
@@ -1015,7 +1002,7 @@ unsafe extern "C" {
         generics: crate::generics::BindingView<'_>, parameters: &EffectParameterTable,
         context: *const std::ffi::c_void,
         current: unsafe extern "C" fn(*const std::ffi::c_void, Bytes) -> *const std::ffi::c_void,
-        bound_parameter: unsafe extern "C" fn(*const Param, usize) -> EffectParameterBorrow,
+        bound_parameter: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> EffectParameterBorrow,
         constant: unsafe extern "C" fn(*const std::ffi::c_void, Bytes, *mut SignatureNode) -> *const std::ffi::c_void,
         projections: &mut crate::compiled_facts::conditions::TraversalStack) -> EffectValueSource;
     #[link_name = "bootstrap.source_call::effect_next_projection"]
@@ -1149,7 +1136,7 @@ impl<'b, 'w> Scope<'b, 'w> {
         }, self.source, limit).await
     }
 
-    async fn read_name(&self, source: EffectTypedName, span: Span) -> Result<Option<ExpressionType>> {
+    async fn read_name(&self, source: EffectTypedName) -> Result<Option<ExpressionType>> {
         let context = (self.lexical.source(), self.lexical.module(), self.lexical.imports());
         match source.kind {
             EffectNameSource::GenericValue => Ok(Some(ExpressionType::Value(Ty::scalar(Scalar::U32)))),
@@ -1245,7 +1232,7 @@ impl<'b, 'w> Scope<'b, 'w> {
         let parameters = match self.lexical {
             LexicalScope::Function(instance) => EffectParameterTable::Function(instance.definition.function.signature_node()),
             LexicalScope::Parallel { parameters, .. } | LexicalScope::Values { parameters, .. } => {
-                EffectParameterTable::Bound { records: parameters.as_ptr(), count: parameters.len() }
+                EffectParameterTable::Bound { records: parameters.as_ptr().cast(), count: parameters.len() }
             }
         };
         let mut source = unsafe {
@@ -1271,7 +1258,7 @@ impl<'b, 'w> Scope<'b, 'w> {
         let mut query = DeclarationQuery::new(self.world, self.lexical);
         let mut ty = loop {
             let value: Result<Option<Ty>> = match source.need {
-                EffectValueNeed::Name => break self.read_name(source.named, span).await?,
+                EffectValueNeed::Name => break self.read_name(source.named).await?,
                 EffectValueNeed::Number => break Some(ExpressionType::Value(number(self.lexical.source(), span, name)?.0)),
                 EffectValueNeed::U32 => break Some(ExpressionType::Value(Ty::scalar(Scalar::U32))),
                 EffectValueNeed::Bool => break Some(ExpressionType::Value(Ty::scalar(Scalar::Bool))),
@@ -1283,7 +1270,7 @@ impl<'b, 'w> Scope<'b, 'w> {
                 EffectValueNeed::Missing => break None,
                 EffectValueNeed::Call => {
                     unsafe { advance_effect_call(&mut source, actuals, Bytes::new(name), bindings.view(),
-                        (&raw mut query).cast(), DeclarationQuery::HOST) };
+                        (&raw mut query).cast(), DeclarationQuery::declared_type, DeclarationQuery::function) };
                     continue;
                 }
                 EffectValueNeed::Local => {
@@ -1294,12 +1281,12 @@ impl<'b, 'w> Scope<'b, 'w> {
                         }
                     } else {
                         unsafe { advance_effect_call(&mut source, actuals, Bytes::new(name), bindings.view(),
-                            (&raw mut query).cast(), DeclarationQuery::HOST) };
+                            (&raw mut query).cast(), DeclarationQuery::declared_type, DeclarationQuery::function) };
                         continue;
                     }
                 }
                 EffectValueNeed::Alias => {
-                    let ty = match crate::generics::TypeCall::from_bound(unsafe { &*source.alias }) {
+                    let ty = match crate::generics::TypeCall::from_bound(unsafe { &*source.alias.cast::<TypeName>() }) {
                         crate::generics::TypeCall::Builtin(name) => Cow::Owned(TypeName::named(name)),
                         crate::generics::TypeCall::Construct(ty) => Cow::Borrowed(ty),
                     };
@@ -1525,7 +1512,8 @@ impl IndirectCallee {
 #[repr(C)]
 struct EffectCallHost<'a> {
     context: *mut std::ffi::c_void,
-    names: EffectDeclarationHost,
+    declared_type: unsafe extern "C" fn(*const std::ffi::c_void, Bytes) -> u32,
+    function: unsafe extern "C" fn(*mut std::ffi::c_void, Bytes, *mut SignatureNode) -> EffectResolution,
     bindings: crate::generics::BindingView<'a>,
     parameter: unsafe extern "C" fn(*const std::ffi::c_void, u64) -> Access,
     locals: EffectBindingTable,
@@ -1605,7 +1593,7 @@ struct WriteRoute<'a> {
     range: Option<&'a bounds::Condition>,
     name: crate::names::Bytes,
     operand: ExprRef,
-    source: &'a crate::syntax::SourceView<'a>,
+    source: *const std::ffi::c_void,
 }
 
 #[allow(dead_code)]
@@ -1649,7 +1637,8 @@ impl Scope<'_, '_> {
                     }
                     RouteAction::Element => {
                         let route = unsafe { selected.route.unwrap_unchecked() };
-                        *iterator = Some((unsafe { route.name.text() }.to_owned(), route.source.node(route.operand.offset)));
+                        let source = unsafe { &*route.source.cast::<crate::syntax::SourceView<'_>>() };
+                        *iterator = Some((unsafe { route.name.text() }.to_owned(), source.node(route.operand.offset)));
                     }
                 }
             },
@@ -1738,7 +1727,7 @@ impl Scope<'_, '_> {
                 ExpressionAction::Visit => {
                     let child = view.node(step.child.offset);
                     let route = WriteRoute { parent: routes, path: step.path, predicate: cursor.control.as_ref(),
-                        range: None, name: crate::names::Bytes::absent(), source: &view, operand: step.child };
+                        range: None, name: crate::names::Bytes::absent(), source: std::ptr::from_ref(&view).cast(), operand: step.child };
                     let path = if matches!(step.path, WritePath::Direct) { routes } else { Some(&route) };
                     previous = unsafe { world.call(self.writes_expression(&child, writes, element, step.access, path)).await }?;
                 }
@@ -1801,7 +1790,7 @@ impl Scope<'_, '_> {
                     } else {
                         let route = WriteRoute { parent: routes, path: step.path, predicate: cursor.condition.as_ref(),
                             range: cursor.range.as_ref(), name: crate::names::Bytes::new(view.text(step.name)),
-                            source: &view, operand: step.value };
+                            source: std::ptr::from_ref(&view).cast(), operand: step.value };
                         let path = if matches!(step.path, WritePath::Direct) { routes } else { Some(&route) };
                         unsafe { world.call(self.writes_statements(&body, root, writes, path)).await }?;
                     }
@@ -1855,7 +1844,8 @@ impl Scope<'_, '_> {
         loop {
             let host = EffectCallHost {
                 context: (&raw mut names).cast(),
-                names: DeclarationQuery::HOST,
+                declared_type: DeclarationQuery::declared_type,
+                function: DeclarationQuery::function,
                 bindings: lexical.bindings().view(),
                 parameter: indirect_parameter,
                 locals: self.binding_table(self.bindings.len()),
@@ -1966,7 +1956,7 @@ struct NumericCandidate {
     kind: u32,
     index: usize,
     name: crate::names::Bytes,
-    owner: *const OwnedBinding,
+    owner: *const std::ffi::c_void,
     initializer: ExprRef,
     prefix: Slice,
 }
@@ -1974,7 +1964,7 @@ struct NumericCandidate {
 #[repr(C)]
 struct NumericAmbient {
     name: crate::names::Bytes,
-    owner: *const OwnedBinding,
+    owner: *const std::ffi::c_void,
 }
 
 #[derive(Clone, Copy)]
@@ -2039,7 +2029,7 @@ impl Scope<'_, '_> {
             builder.env.iter().filter_map(|(name, binding)| match binding {
                 Binding::Owned(owner) if owner.place.ty() == &Ty::scalar(Scalar::U32)
                     && matches!(owner.place.storage(), Place::Local(..) | Place::Reference { .. }) =>
-                    Some(NumericAmbient { name: crate::names::Bytes::new(name), owner }),
+                    Some(NumericAmbient { name: crate::names::Bytes::new(name), owner: std::ptr::from_ref(owner).cast() }),
                 _ => None,
             }).collect()
         } else {
@@ -2077,7 +2067,7 @@ impl Scope<'_, '_> {
                 NumericPreparationNeed::Entry => {
                     let name = unsafe { candidate.name.text() };
                     let local;
-                    let (prefix, limit, proof) = if let Some(owner) = unsafe { candidate.owner.as_ref() } {
+                    let (prefix, limit, proof) = if let Some(owner) = unsafe { candidate.owner.cast::<OwnedBinding>().as_ref() } {
                         target = LoopPlace::Stored(owner.place.clone(), 0);
                         (root, 0, owner.proof.clone())
                     } else {
@@ -2118,27 +2108,27 @@ impl Scope<'_, '_> {
             let selection=if let Write::Position{place,call:None,..}=&future[at]{
                 unsafe { builder.world.call(builder.loop_write_projection(place,&async |index,dataset|{
                     let operand=builder.loop_index_operand(index,&future)?;
-                    let selected = unsafe { dataset_write_index(index.signature_node(), u32::from(dataset), crate::names::Bytes::absent()) };
+                    let selected = dataset_write_index(index.signature_node(), u32::from(dataset), crate::names::Bytes::absent());
                     if selected.present == 0 { return Ok((operand, None)); }
-                    let name = unsafe { selected.value.text() };
-                    if unsafe { self.world.call(scope.named(name, index.span())).await }? != Some(Ty::scalar(Scalar::U32)) {
+                    let name = selected.value.text();
+                    if self.world.call(scope.named(name, index.span())).await? != Some(Ty::scalar(Scalar::U32)) {
                         return Ok((operand, None));
                     }
-                    let snapshot = unsafe { self.world.call(scope.input_snapshot(
+                    let snapshot = self.world.call(scope.input_snapshot(
                         expr, scope.bindings.len(), Access::Value, None, Some(name),
-                    )).await }?;
+                    )).await?;
                     let guard = snapshot.as_ref().and_then(|(_, proof, _)| proof.component_condition(0));
-                    let selection = unsafe { numeric_write_selection(&retained, crate::names::Bytes::new(name), guard) };
+                    let selection = numeric_write_selection(&retained, crate::names::Bytes::new(name), guard);
                     let mut observed = None;
                     if matches!(selection.kind, NumericWriteSelectionKind::Guard | NumericWriteSelectionKind::Range) {
                         let target = builder.env.get(name).and_then(Binding::stored_place)
                             .map_or(LoopPlace::Local, |place| LoopPlace::Stored(place, 0));
                         let mut numeric_scope = scope.fork_bindings(scope.bindings.len());
-                        let before = unsafe { builder.world.call(builder.numeric_expression_effect(expr, name, &target, future)).await }?;
-                        unsafe { builder.world.call(builder.numeric_loop_paths(body, Some(before), &mut None, name,
-                            &target, future, false, &mut numeric_scope, &bounds::Clause::default(), Some(place), &mut observed)).await }?;
+                        let before = builder.world.call(builder.numeric_expression_effect(expr, name, &target, future)).await?;
+                        builder.world.call(builder.numeric_loop_paths(body, Some(before), &mut None, name,
+                            &target, future, false, &mut numeric_scope, &bounds::Clause::default(), Some(place), &mut observed)).await?;
                     }
-                    let condition = unsafe { numeric_write_condition(selection, guard, transfer_path(observed.as_ref())) };
+                    let condition = numeric_write_condition(selection, guard, transfer_path(observed.as_ref()));
                     Ok((operand, condition.into_condition()))
                 })).await }?.and_then(|(_,_,selection)|selection)
             }else{None};
@@ -2553,9 +2543,6 @@ struct NumericRetention { flags: u32, proof: NumericProofAction }
 #[repr(C)]
 struct NumericBounds { ranges: NumericRanges, retention: NumericRetention }
 
-#[repr(u32)]
-enum NumericLimitUse { Repeat }
-
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 #[repr(u32)]
@@ -2603,7 +2590,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::numeric_nested_order"]
     fn numeric_nested_order(effect: NumericTransfer, guard: NumericRange, assigned: NumericRange) -> NumericTransfer;
     #[link_name = "bootstrap.source_writes::numeric_loop_limit"]
-    fn numeric_loop_limit(limit: NumericIterations, effect: NumericTransfer, input: NumericRange, guard: NumericRange, consumer: NumericLimitUse) -> NumericIterations;
+    fn numeric_loop_limit(limit: NumericIterations, effect: NumericTransfer, input: NumericRange, guard: NumericRange) -> NumericIterations;
     #[link_name = "bootstrap.source_writes::numeric_loop_bounds"]
     fn numeric_loop_bounds(effect: NumericTransfer, input: NumericRange, guard: NumericRange, limit: NumericIterations) -> NumericBounds;
     #[link_name = "bootstrap.source_writes::numeric_contains_expression"]
@@ -2694,8 +2681,8 @@ impl NumericEffect {
 }
 
 impl NumericIterations {
-    fn include(&mut self, effect: Option<&NumericEffect>, input: &bounds::Proof, guard: NumericRange, consumer: NumericLimitUse) {
-        *self = unsafe { numeric_loop_limit(*self, transfer_path(effect), input.into(), guard, consumer) };
+    fn include(&mut self, effect: Option<&NumericEffect>, input: &bounds::Proof, guard: NumericRange) {
+        *self = unsafe { numeric_loop_limit(*self, transfer_path(effect), input.into(), guard) };
     }
 
     fn is_zero(self) -> bool {
@@ -2795,16 +2782,16 @@ impl Builder<'_> {
         if let LoopPlace::Element(target,component)=target {
             fn overlaps(a:&view::Borrow,b:&view::Borrow,path:&bounds::Clause)->bool {
                 a.unresolved()||b.unresolved()
-                    ||a.sources.entries().any(|(source,when)|b.overlaps_source(source,&bounds::Clause::both(path,&when)))
+                    ||a.sources.borrowed_entries().any(|(source,when)|b.overlaps_source(source,&bounds::Clause::both(path,when)))
                     ||a.inputs.iter().any(|input|{
                         let when = bounds::Clause::both(&a.inputs.when(input), &b.inputs.when(input));
                         when == bounds::Clause::default() || when.overlaps(path)
                     })
-                    ||a.calls.entries().any(|(call,when)|bounds::Clause::both(path,&when).overlaps(&b.calls.when(call)))
+                    ||a.calls.borrowed_entries().any(|(call,when)|bounds::Clause::both(path,when).overlaps(&b.calls.when(call)))
             }
             fn ancestors(resource:&view::Borrow,write:&DataProjection<'_>,path:&bounds::Clause)->bool {
-                resource.sources.entries().any(|(source,when)|{
-                    let active=bounds::Clause::both(path,&when);
+                resource.sources.borrowed_entries().any(|(source,when)|{
+                    let active=bounds::Clause::both(path,when);
                     match source {
                         view::Source::Element{parent,fields,index}=>{
                             if overlaps(parent,&write.resource,&active)&&index.zip(write.index).is_none_or(|(a,b)|a.overlaps(bounds::Selector::Direct(b),&active)){
@@ -2822,8 +2809,8 @@ impl Builder<'_> {
             if let Write::Memory{borrow,..}=write {
                 if !borrow.inputs.is_empty()||!borrow.calls.is_empty()||borrow.unresolved()||target.resource.unresolved(){return Ok(true);}
                 let(scalar,word)=target.base.components[*component];
-                for(source,when)in borrow.sources.entries(){
-                    let active=bounds::Clause::both(&self.path,&when);if !active.possible(){continue;}
+                for(source,when)in borrow.sources.borrowed_entries(){
+                    let active=bounds::Clause::both(&self.path,when);if !active.possible(){continue;}
                     let view::Source::Position(origin)=source else{if matches!(source,view::Source::Inactive){continue;}return Ok(true);};
                     if !origin.writable{continue;}
                     match &origin.root {
@@ -3215,7 +3202,7 @@ impl Builder<'_> {
             let mut continues=None;
             let next=if pure{unsafe { self.world.call(self.numeric_loop_paths(body,Some(NumericEffect::preserve()),&mut continues,&name,&target,writes,!has_numeric_loop_control(body,true),&mut scope,&bounds::Clause::default(),None,&mut None)).await }?}else{Some(NumericEffect::unknown())};
             let transfer = join_numeric_paths(next, continues);
-            iterations.include(transfer.as_ref(), &input, guard, NumericLimitUse::Repeat);
+            iterations.include(transfer.as_ref(), &input, guard);
             retained.push((name, input, guard, transfer));
         }
         let mut body_bounds=Vec::new();
@@ -3297,7 +3284,7 @@ impl Builder<'_> {
             let mut continues=None;let next=unsafe { self.world.call(self.numeric_loop_paths(body,Some(NumericEffect::preserve()),&mut continues,&name,&target,&writes,!has_numeric_loop_control(body,true),&mut scope,&bounds::Clause::default(),None,&mut None)).await }?;
             let transfer = join_numeric_paths(next, continues);
             let guard = NumericRange::from(&guard);
-            iterations.include(transfer.as_ref(), &input, guard, NumericLimitUse::Repeat);
+            iterations.include(transfer.as_ref(), &input, guard);
             retained.push((name, target, input, guard, transfer));
         }
         for(name,target,mut proof,guard,effect)in retained {

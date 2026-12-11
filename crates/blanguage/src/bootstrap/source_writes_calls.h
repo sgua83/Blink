@@ -17,7 +17,8 @@ enum CallAction:u32 {
 struct IndirectSignature { address function; u64 parameters; u32 typed; u32 writes_memory; };
 struct EffectCallHost {
     address context;
-    EffectDeclarationHost names;
+    cfn<u32,address,NameBytes> declared_type;
+    cfn<EffectResolution,address,NameBytes,address> function;
     BindingView bindings;
     cfn<Access,address,u64> ensures memory(read) parameter;
     EffectBindingTable locals;
@@ -56,5 +57,5 @@ u32 impl_can_close_factory_effect(SignatureNode declaration) on cpu;
 CallCursor impl_start_call(SignatureNode source) on cpu;
 CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
     IndirectSignature signature, EffectCallHost host) on cpu
-    requires nonzero(host.names.declared_type) requires nonzero(host.names.function)
+    requires nonzero(host.declared_type) requires nonzero(host.function)
     requires nonzero(host.parameter) requires nonzero(host.uses.mutable_name) requires nonzero(host.empty_extent);

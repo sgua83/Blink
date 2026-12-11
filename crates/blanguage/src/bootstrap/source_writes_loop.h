@@ -33,15 +33,16 @@ void impl_project_loop_storage(inout LoopStorage output, address locations, usiz
     cfn<u32,address,usize> ensures memory(read) stride,
     address parts, usize part_count, u32 constant_index, u32 index) on cpu
     requires nonzero(site) requires nonzero(stride);
-struct LoopLayoutPart { u32 scalar; u32 word; };
 struct LoopRowInput { address values; usize count; };
 void impl_loop_field_rows(address indices, usize count, address context,
     cfn<void,address,usize,usize> append) on cpu requires nonzero(append);
 void impl_loop_array_rows(u32 length, usize width, u32 exact, u32 index, address context,
     cfn<void,address,usize,usize> append) on cpu requires nonzero(append);
-void impl_loop_layout_rows(address source, address target, usize count, u32 offset, address context,
+extern "C" void loop_layout_rows(address source, address target, usize count, usize stride,
+    usize scalar_offset, usize word_offset, u32 offset, address context,
     cfn<void,address,usize,usize> append) on cpu requires nonzero(append);
-u32 impl_loop_layout_covers(address source, address target, usize count, u32 offset,
+extern "C" u32 loop_layout_covers(address source, address target, usize count, usize stride,
+    usize scalar_offset, usize word_offset, u32 offset,
     address rows, usize row_count, cfn<LoopRowInput,address,usize> read) on cpu requires nonzero(read);
 enum LoopProjectionAction:u32 { Done=0; Memory=1; Position=2; };
 struct LoopProjectionCursor { usize next; u32 unknown_storage; u32 external; };
@@ -101,9 +102,9 @@ struct LoopProofField { u32 word; u32 present; };
 void impl_apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry, usize count, address context,
     cfn<void,address> on_deferred, cfn<void,address> on_external, cfn<void,address,u32> on_forget) on cpu
     requires nonzero(on_deferred) requires nonzero(on_external) requires nonzero(on_forget);
-void impl_loop_deferred_components(address words, usize word_count, address ranges, usize range_count,
-    address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply);
-void impl_loop_external_components(address selected, usize count, address words,
+extern "C" void loop_deferred_components(address components, usize word_count, usize stride, usize word_offset,
+    address ranges, usize range_count, address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply);
+extern "C" void loop_external_components(address selected, usize count, address components, usize stride, usize word_offset,
     address fields, usize field_count, address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply);
 void impl_loop_local_inputs(address selected, usize count, address slots, read OrderedTree locals,
     address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply);

@@ -80,7 +80,7 @@ CallCursor impl_start_call(SignatureNode source) on cpu {
 }
 CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
     IndirectSignature signature, EffectCallHost host) on cpu
-    requires nonzero(host.names.declared_type) requires nonzero(host.names.function)
+    requires nonzero(host.declared_type) requires nonzero(host.function)
     requires nonzero(host.parameter) requires nonzero(host.uses.mutable_name) requires nonzero(host.empty_extent) {
     let current = u32(host.current != address());
     let call=cursor.syntax;
@@ -111,7 +111,7 @@ CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previou
             ? Access::Value : Access::Read;
         // Record resolution registers the actual source dependency.
         bool record = (cursor.default_access == Access::Read || specialized)
-            && host.names.declared_type(host.context,name) != 0;
+            && host.declared_type(host.context,name) != 0;
         if (record) { cursor.default_access = Access::Value; }
         cursor.phase = bound_type || (specialized && record) ? 18 : 3;
         if (!bound_type && named) { step.action=CallAction::Local; step.name=name; return step; }
@@ -119,7 +119,7 @@ CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previou
     if (cursor.phase == 3) {
         cursor.phase = 4;
         if (signature.typed == 0) {
-            let resolution = host.names.function(host.context, source_text(storage, call.text), address_of(cursor.declaration));
+            let resolution = host.function(host.context, source_text(storage, call.text), address_of(cursor.declaration));
             if (resolution == EffectResolution::Unique) {
                 cursor.phase = 8; cursor.signature = 2;
                 if (current != 0 && !cooperative) {
@@ -227,7 +227,7 @@ CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previou
         if (current == 0 && args.count >= 2u64 && spelling(storage, call.text, "start_task")) {
             let worker=effect_function_reference(storage,ExprRef(member(storage,args,0u64)));
             if (worker.name.bytes!=address() && worker.types.value.count==0u64
-                && host.names.function(host.context,worker.name,address_of(cursor.declaration))==EffectResolution::Unique) {
+                && host.function(host.context,worker.name,address_of(cursor.declaration))==EffectResolution::Unique) {
                 cursor.phase=15;
             }
         }
@@ -293,7 +293,7 @@ CallStep impl_call_step(SignatureNode source,inout CallCursor cursor,u32 previou
             step.value=ExprRef(member(storage,args,1u64));
             let factory=effect_function_reference(storage,step.value);
             if (factory.name.bytes!=address()
-                && host.names.function(host.context,factory.name,address())==EffectResolution::Unique) {
+                && host.function(host.context,factory.name,address())==EffectResolution::Unique) {
                 cursor.phase=20;
                 step.action=CallAction::Factory;
                 step.types=factory.types;

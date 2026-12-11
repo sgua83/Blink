@@ -38,7 +38,7 @@ extern "C" u32 can_close_factory_effect(SignatureNode declaration) on cpu;
 extern "C" CallCursor start_call(SignatureNode source) on cpu;
 extern "C" CallStep call_step(SignatureNode source,inout CallCursor cursor,u32 previous,
     IndirectSignature signature, EffectCallHost host) on cpu
-    requires nonzero(host.names.declared_type) requires nonzero(host.names.function)
+    requires nonzero(host.declared_type) requires nonzero(host.function)
     requires nonzero(host.parameter) requires nonzero(host.uses.mutable_name) requires nonzero(host.empty_extent);
 extern "C" NumericPreparationNeed prepare_numeric_write(inout NumericPreparation cursor,inout NumericWriteSet writes,
     read NumericPreparationResult result,EffectBindingTable locals,address ambient,usize ambient_count) on cpu;
@@ -49,7 +49,7 @@ extern "C" NumericCombination numeric_then(NumericTransfer left, NumericTransfer
 extern "C" NumericCombination numeric_join(NumericTransfer left, NumericTransfer right) on cpu;
 extern "C" NumericTransfer numeric_nested_order(NumericTransfer effect, NumericRange guard, NumericRange assigned) on cpu;
 extern "C" NumericIterations numeric_loop_limit(NumericIterations limit, NumericTransfer effect,
-    NumericRange input, NumericRange guard, NumericLimitUse consumer) on cpu;
+    NumericRange input, NumericRange guard) on cpu;
 extern "C" NumericBounds numeric_loop_bounds(NumericTransfer effect, NumericRange input,
     NumericRange guard, NumericIterations limit) on cpu;
 extern "C" NumericWriteSelection numeric_write_selection(read NumericWriteSet writes,
@@ -68,10 +68,6 @@ extern "C" void loop_field_rows(address indices, usize count, address context,
     cfn<void,address,usize,usize> append) on cpu requires nonzero(append);
 extern "C" void loop_array_rows(u32 length, usize width, u32 exact, u32 index, address context,
     cfn<void,address,usize,usize> append) on cpu requires nonzero(append);
-extern "C" void loop_layout_rows(address source, address target, usize count, u32 offset, address context,
-    cfn<void,address,usize,usize> append) on cpu requires nonzero(append);
-extern "C" u32 loop_layout_covers(address source, address target, usize count, u32 offset,
-    address rows, usize row_count, cfn<LoopRowInput,address,usize> read) on cpu requires nonzero(read);
 extern "C" LoopProjectionRequest advance_loop_projection(inout LoopProjectionCursor cursor,
     inout LoopStorage storage, usize count, address context,
     cfn<LoopWriteInfo,address,usize> write,
@@ -102,10 +98,6 @@ extern "C" LoopComponentRequest advance_loop_components(inout LoopComponentCurso
 extern "C" void apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry, usize count, address context,
     cfn<void,address> on_deferred, cfn<void,address> on_external, cfn<void,address,u32> on_forget) on cpu
     requires nonzero(on_deferred) requires nonzero(on_external) requires nonzero(on_forget);
-extern "C" void loop_deferred_components(address words, usize word_count, address ranges, usize range_count,
-    address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply);
-extern "C" void loop_external_components(address selected, usize count, address words,
-    address fields, usize field_count, address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply);
 extern "C" void loop_local_inputs(address selected, usize count, address slots, read OrderedTree locals,
     address context, cfn<void,address,usize> apply) on cpu requires nonzero(apply);
 extern "C" bool numeric_contains_expression(SignatureNode root, SignatureNode selected) on cpu;

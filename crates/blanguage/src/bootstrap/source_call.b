@@ -594,8 +594,9 @@ bool intrinsic_effect_type(NameBytes name) on cpu {
 }
 
 extern "C" void advance_effect_call(inout EffectValueSource state,EffectActuals actuals,NameBytes name,BindingView bindings,
-    address context,EffectDeclarationHost host) on cpu
-    requires nonzero(host.declared_type) requires nonzero(host.function) {
+    address context,cfn<u32,address,NameBytes> declared_type,
+    cfn<EffectResolution,address,NameBytes,address> function) on cpu
+    requires nonzero(declared_type) requires nonzero(function) {
     let absent=address();
     let kind=state.call;
     if (actuals==EffectActuals::Implicit && state.need==EffectValueNeed::Call) {
@@ -614,12 +615,12 @@ extern "C" void advance_effect_call(inout EffectValueSource state,EffectActuals 
     }
     if (kind==EffectCallKind::Try) { state.need=EffectValueNeed::TryValue; return; }
     if (kind==EffectCallKind::Construct ||
-        (kind!=EffectCallKind::Layout && intrinsic_effect_type(name)) || host.declared_type(context,name)!=0) {
+        (kind!=EffectCallKind::Layout && intrinsic_effect_type(name)) || declared_type(context,name)!=0) {
         state.need=EffectValueNeed::Construct; return;
     }
-    let function=host.function(context,name,absent);
-    if (function==EffectResolution::Unique) { state.need=EffectValueNeed::FunctionResult; return; }
-    if (function==EffectResolution::Missing) {
+    let resolved=function(context,name,absent);
+    if (resolved==EffectResolution::Unique) { state.need=EffectValueNeed::FunctionResult; return; }
+    if (resolved==EffectResolution::Missing) {
         if (kind==EffectCallKind::Layout) { state.need=EffectValueNeed::Layout; return; }
         if (kind==EffectCallKind::Own) { state.need=EffectValueNeed::Own; return; }
         if (kind==EffectCallKind::Resize) { state.need=EffectValueNeed::Resize; return; }

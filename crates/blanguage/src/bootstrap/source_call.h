@@ -87,11 +87,6 @@ extern "C" Optional<EffectLocalSlot> effect_local_write(EffectBindingTable table
 enum EffectActuals:u32 { Implicit=0; OneType=1; Explicit=2; };
 enum EffectResolution:u32 { Missing=0; Unique=1; Ambiguous=2; };
 bool intrinsic_effect_type(NameBytes name) on cpu;
-struct EffectDeclarationHost {
-    cfn<u32,address,NameBytes> declared_type;
-    cfn<EffectResolution,address,NameBytes,address> function;
-};
-
 enum EffectNameSource:u32 { GenericValue=0; Current=1; SourceParameter=2; BoundParameter=3; Constant=4; Missing=5; };
 struct EffectBoundParameters { address records; usize count; };
 struct EffectParameterBorrow { NameBytes name; address parameter; };
@@ -129,5 +124,6 @@ extern "C" EffectValueSource effect_value_source(read EffectTypeRoot source,Effe
     inout TraversalStack projections) on cpu
     requires nonzero(current_name) requires nonzero(bound_parameter) requires nonzero(constant);
 extern "C" void advance_effect_call(inout EffectValueSource state,EffectActuals actuals,NameBytes name,BindingView bindings,
-    address context,EffectDeclarationHost host) on cpu requires nonzero(host.declared_type) requires nonzero(host.function);
+    address context,cfn<u32,address,NameBytes> declared_type,
+    cfn<EffectResolution,address,NameBytes,address> function) on cpu requires nonzero(declared_type) requires nonzero(function);
 extern "C" Optional<EffectProjection> effect_next_projection(inout TraversalStack projections,EffectProjectionBase base) on cpu;
