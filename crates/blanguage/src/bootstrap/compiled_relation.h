@@ -119,34 +119,36 @@ extern "C" void release_reachable(RelationSelection selection) on cpu;
 
 extern "C" usize compact_index(RelationSelection selection, usize id) on cpu;
 
-extern "C" void compact(address graph, address destination, RelationSelection selection, address bindings, RelationSource source, RelationOutput output) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge)
-    requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.node) requires nonzero(output.edge)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field);
-
-extern "C" void project_return(address graph, address context, WalkLimits limits,
-    address schedule_flags, RelationSource source,
-    cfn<void,address,usize,u32,u32> node, cfn<u32,address,usize> keep,
-    cfn<void,address,usize,usize,usize> writes, cfn<void,address,usize> field) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(node) requires nonzero(keep) requires nonzero(writes) requires nonzero(field);
-
 struct RelationOffsets {
     usize nodes;
     usize frames;
     usize prefix;
 };
 
-extern "C" usize import_relation(address graph, address destination, usize root, WalkLimits limits,
-    RelationOffsets offsets, address entry, RelationSource source, RelationOutput output,
-    cfn<void,address,usize> reserve, cfn<void,address,RelationSelection,usize> bind_inputs) on cpu
+extern "C" void compact(address graph, address destination, RelationSelection selection,
+    RelationOffsets offsets, address bindings, u32 frames_first, RelationSource source, RelationOutput output) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge)
     requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
     requires nonzero(output.node) requires nonzero(output.edge)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
-    requires nonzero(reserve) requires nonzero(bind_inputs);
+    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field);
+
+struct ResidualWriteSpan {
+    usize frame;
+    usize first;
+    usize end;
+};
+
+struct ResidualPlan {
+    WalkSlice node_actions;
+    WalkSlice writes;
+    WalkSlice fields;
+};
+
+extern "C" ResidualPlan plan_project_return(address graph, address context, WalkLimits limits,
+    address schedule_flags, RelationSource source, cfn<u32,address,usize> keep) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
+    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(keep);
+extern "C" void drop_residual_plan(ResidualPlan plan) on cpu;
 
 struct RelationValueOps {
     cfn<usize,address,usize> node;

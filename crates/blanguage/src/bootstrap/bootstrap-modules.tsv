@@ -242,7 +242,7 @@ c	s	view_liveness_expression	bootstrap/view_liveness_expression.b	native_rows;vi
 c	s	view_liveness	bootstrap/view_liveness.b	native_rows;view_liveness_store;view_liveness_expression	
 c	s	call_projection	bootstrap/call_projection.b	native_rows;clause_storage;proof_facts;ordered_tree	
 c	s	relation_order	bootstrap/relation_order.b	compiled_relation;clause_storage;ordered_tree;call_projection;native_rows;fact_key;output_bindings;predicate_cases;predicate_cases_types	
-c	s	view_call_topology	bootstrap/view_call_topology.b		
+c	s	view_call_topology	bootstrap/view_call_topology.b	native_rows	
 c	s	return_scope	bootstrap/return_scope.b		
 c	s	source_writes_core	bootstrap/source_writes_core.b	native_rows;ordered_tree;clause_storage;signatures;names	
 c	s	source_writes_loop	bootstrap/source_writes_loop.b	source_writes_core;native_rows;ordered_tree;integer_ranges;ownership_projection;clause_storage;signatures;fact_key;proof_facts;names	

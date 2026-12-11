@@ -41,8 +41,6 @@ type Key = *const std::ffi::c_void;
 type KeySlot = *mut std::ffi::c_void;
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::own_resource_output_path"]
-    fn own_resource_path(tail: *const OutputSegment, depth: usize) -> KeySlot;
     #[link_name = "bootstrap.ownership_path::retain_resource_output_path"]
     fn retain_resource_path(path: KeySlot);
     #[link_name = "bootstrap.ownership_path::release_resource_output_path"]
@@ -418,36 +416,23 @@ pub(super) fn resource_value_mut(value:&mut returns::Returned,index:usize)->Opti
     returns::Returned::Dataset(value)if index==0=>Some(value),
     returns::Returned::OwnedValue(value)=>{let path=view::resource_path(&value.value.ty, index)?;view::owned_data_at_mut(value,&path)},_=>None,
 }}
-#[repr(C)]
-struct OutputSegment {
-    parent: *const OutputSegment,
-    fields: *const usize,
-    count: usize,
-}
-
 pub(super) struct OutputPath<'a> {
-    tail: Option<&'a OutputSegment>,
-    depth: usize,
+    path: KeySlot,
+    _lifetime: std::marker::PhantomData<&'a ()>,
 }
 
 impl OutputPath<'_> {
     pub(super) fn owned(&self, root: usize) -> ResourcePath {
-        let tail = self.tail.map_or(std::ptr::null(), std::ptr::from_ref);
-        ResourcePath { root, path: unsafe { own_resource_path(tail, self.depth) } }
+        unsafe { retain_resource_path(self.path) };
+        ResourcePath { root, path: self.path }
     }
 }
 
 #[repr(C)]
-struct ResourceOutputSource {
-    model: *const std::ffi::c_void,
-    ty: *const Ty,
-}
+struct ResourceOutputSource { model: *const std::ffi::c_void, ty: *const Ty }
 
 #[repr(C)]
-struct ResourceOutputElement {
-    model: *const returns::Returned,
-    ty: *const Ty,
-}
+struct ResourceOutputElement { model: *const returns::Returned, ty: *const Ty }
 
 #[repr(C)]
 struct ResourceOutputHost {
@@ -455,14 +440,25 @@ struct ResourceOutputHost {
     select: unsafe extern "C" fn(*const returns::Returned, *const usize, usize) -> *const application::Data,
     element: unsafe extern "C" fn(*const application::Data) -> ResourceOutputElement,
     nonempty: unsafe extern "C" fn(*const application::Data) -> u32,
-    emit: unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const OutputSegment, usize,
-        *const application::Data, *const application::Data),
 }
 
+#[repr(C)]
+struct ReturnResourceRow {
+    ordinal: usize,
+    path: KeySlot,
+    root: *const application::Data,
+    data: *const application::Data,
+}
+
+#[repr(C)]
+struct ReturnResourceList { rows: *const ReturnResourceRow, count: usize }
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::visit_return_resources"]
-    fn native_visit_return_resources(source: ResourceOutputSource, borrow: u32,
-        context: *mut std::ffi::c_void, host: ResourceOutputHost);
+    #[link_name = "bootstrap.ownership_path::collect_return_resources"]
+    fn native_collect_return_resources(source: ResourceOutputSource, borrow: u32,
+        host: ResourceOutputHost) -> ReturnResourceList;
+    #[link_name = "bootstrap.ownership_path::drop_return_resources"]
+    fn native_drop_return_resources(list: ReturnResourceList);
 }
 
 unsafe extern "C" fn resource_output_nonempty(data: *const application::Data) -> u32 {
@@ -471,57 +467,33 @@ unsafe extern "C" fn resource_output_nonempty(data: *const application::Data) ->
 
 pub(super) fn visit_resource_outputs<'a, const BORROW: bool>(
     value: &'a returns::Returned,
-    visit: impl FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
+    mut visit: impl FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
 ) {
-    unsafe extern "C" fn select(model: *const returns::Returned, fields: *const usize, count: usize)
-        -> *const application::Data
-    {
+    unsafe extern "C" fn select(model: *const returns::Returned, fields: *const usize, count: usize) -> *const application::Data {
         let fields = unsafe { crate::ir::dataset_indices(fields, count) };
-        application::model_data(Some(unsafe { &*model }), fields)
-            .map_or(std::ptr::null(), std::ptr::from_ref)
+        application::model_data(Some(unsafe { &*model }), fields).map_or(std::ptr::null(), std::ptr::from_ref)
     }
     unsafe extern "C" fn element(data: *const application::Data) -> ResourceOutputElement {
         let data = unsafe { &*data };
-        ResourceOutputElement {
-            model: data.elements.known().map_or(std::ptr::null(), std::ptr::from_ref),
-            ty: &data.ty,
+        ResourceOutputElement { model: data.elements.known().map_or(std::ptr::null(), std::ptr::from_ref), ty: &data.ty }
+    }
+    let source = match value {
+        returns::Returned::Dataset(data) => ResourceOutputSource { model: std::ptr::from_ref(data).cast(), ty: std::ptr::null() },
+        returns::Returned::OwnedValue(model) => ResourceOutputSource { model: std::ptr::from_ref(value).cast(), ty: &model.value.ty },
+        _ => return,
+    };
+    let list = unsafe {
+        native_collect_return_resources(source, u32::from(BORROW),
+            ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty: resource_output_nonempty })
+    };
+    if list.count != 0 {
+        for row in unsafe { std::slice::from_raw_parts(list.rows, list.count) } {
+            let path = OutputPath { path: row.path, _lifetime: std::marker::PhantomData };
+            let slot = unsafe { row.data.as_ref() }.map(|data| (unsafe { &*row.root }, data));
+            visit(row.ordinal, path, slot);
         }
     }
-    fn walk<'a, F>(value: &'a returns::Returned, borrow: bool, mut visit: F)
-    where
-        F: FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
-    {
-        unsafe extern "C" fn emit<'a, F>(context: *mut std::ffi::c_void, ordinal: usize,
-            tail: *const OutputSegment, depth: usize, root: *const application::Data,
-            data: *const application::Data)
-        where
-            F: FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
-        {
-            // Both data pointers borrow the caller's model. The path borrows B's active frames.
-            let visit = unsafe { &mut *context.cast::<F>() };
-            let path = OutputPath { tail: unsafe { tail.as_ref() }, depth };
-            let source = unsafe { data.as_ref() }.map(|data| (unsafe { &*root }, data));
-            visit(ordinal, path, source);
-        }
-
-        let source = match value {
-            returns::Returned::Dataset(data) => ResourceOutputSource {
-                model: std::ptr::from_ref(data).cast(),
-                ty: std::ptr::null(),
-            },
-            returns::Returned::OwnedValue(model) => ResourceOutputSource {
-                model: std::ptr::from_ref(value).cast(),
-                ty: &model.value.ty,
-            },
-            _ => return,
-        };
-        unsafe {
-            native_visit_return_resources(source, u32::from(borrow), std::ptr::from_mut(&mut visit).cast(),
-                ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty: resource_output_nonempty, emit: emit::<F> });
-        }
-    }
-
-    walk(value, BORROW, visit);
+    unsafe { native_drop_return_resources(list) };
 }
 
 pub(super) fn root_resource(value:&returns::Returned,index:usize)->Option<&application::Data>{match value{
@@ -591,64 +563,39 @@ pub(super) fn write_model_output(model: &mut returns::Returned, output: &ModelOu
 /// Lends each active slot during the synchronous B traversal.
 /// # Safety
 /// The visitor preserves the slot, its type, and the shape and ownership of its descendants.
-pub(super) unsafe fn visit_resource_outputs_mut<F>(model: &mut returns::Returned, mut visit: F)
-where
-    F: FnMut(usize, OutputPath<'_>, &mut application::Data),
-{
-    unsafe extern "C" fn select(
-        model: *const returns::Returned,
-        fields: *const usize,
-        count: usize,
-    ) -> *const application::Data {
+pub(super) unsafe fn visit_resource_outputs_mut<F: FnMut(usize, OutputPath<'_>, &mut application::Data)>(
+    model: &mut returns::Returned, mut visit: F,
+) {
+    unsafe extern "C" fn select(model: *const returns::Returned, fields: *const usize, count: usize) -> *const application::Data {
         let fields = unsafe { crate::ir::dataset_indices(fields, count) };
-        let model = unsafe { &mut *model.cast_mut() };
-        application::model_data_mut(Some(model), fields)
+        application::model_data_mut(Some(unsafe { &mut *model.cast_mut() }), fields)
             .map_or(std::ptr::null(), |slot| std::ptr::from_mut(slot).cast_const())
     }
-
     unsafe extern "C" fn element(data: *const application::Data) -> ResourceOutputElement {
-        let data = unsafe { &mut **data.cast_mut() };
+        let data = unsafe { &mut *data.cast_mut() };
         ResourceOutputElement {
-            model: data.elements.known_mut()
-                .map_or(std::ptr::null(), |model| std::ptr::from_mut(model).cast_const()),
+            model: data.elements.known_mut().map_or(std::ptr::null(), |model| std::ptr::from_mut(model).cast_const()),
             ty: &data.ty,
         }
     }
-
-    unsafe extern "C" fn emit<F>(
-        context: *mut std::ffi::c_void,
-        ordinal: usize,
-        tail: *const OutputSegment,
-        depth: usize,
-        _root: *const application::Data,
-        data: *const application::Data,
-    ) where
-        F: FnMut(usize, OutputPath<'_>, &mut application::Data),
-    {
-        let Some(data) = (unsafe { data.cast_mut().as_mut() }) else { return; };
-        let visit = unsafe { &mut *context.cast::<F>() };
-        visit(ordinal, OutputPath { tail: unsafe { tail.as_ref() }, depth }, data);
-    }
-
     let original = std::ptr::from_mut(model);
     let source = match unsafe { &mut *original } {
-        returns::Returned::Dataset(data) => ResourceOutputSource {
-            model: std::ptr::from_mut(data).cast(),
-            ty: std::ptr::null(),
-        },
-        returns::Returned::OwnedValue(value) => ResourceOutputSource {
-            model: original.cast(),
-            ty: &value.value.ty,
-        },
+        returns::Returned::Dataset(data) => ResourceOutputSource { model: std::ptr::from_mut(data).cast(), ty: std::ptr::null() },
+        returns::Returned::OwnedValue(value) => ResourceOutputSource { model: original.cast(), ty: &value.value.ty },
         _ => return,
     };
-    // Each selected slot is in its own original box, or is the single dataset root.
-    // The consumer only updates proof metadata. The B traversal still uses the same slots after emit.
-    unsafe {
-        native_visit_return_resources(source, 0, std::ptr::from_mut(&mut visit).cast(),
-            ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element,
-                nonempty: resource_output_nonempty, emit: emit::<F> });
+    let list = unsafe {
+        native_collect_return_resources(source, 0,
+            ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty: resource_output_nonempty })
+    };
+    if list.count != 0 {
+        for row in unsafe { std::slice::from_raw_parts(list.rows, list.count) } {
+            if let Some(data) = unsafe { row.data.cast_mut().as_mut() } {
+                visit(row.ordinal, OutputPath { path: row.path, _lifetime: std::marker::PhantomData }, data);
+            }
+        }
     }
+    unsafe { native_drop_return_resources(list) };
 }
 
 pub(super) fn defer_resource_outputs(
@@ -1101,69 +1048,39 @@ impl<'a> ContentWrite<'a> {
 
     fn overlap(&self, word: u32, active: &bounds::Clause) -> Option<bool> {
         use std::ffi::c_void;
-
         #[repr(u32)]
         enum StorageKind { Separate, Direct, Indexed }
-
         #[repr(u32)]
         enum Coverage { Disjoint, Partial, Complete }
-
-        #[repr(C)]
-        struct Host {
-            context: *const c_void,
-            same_index: extern "C" fn(*const c_void) -> u32,
-            same_word: extern "C" fn(*const c_void) -> u32,
-            same_position: extern "C" fn(*const c_void) -> u32,
-            may_write: extern "C" fn(*const c_void) -> u32,
-        }
-
         unsafe extern "C" {
             #[link_name = "bootstrap.call_arguments::classify_content_write"]
-            fn classify_content_write(storage: StorageKind, has_position: u32, host: Host) -> Coverage;
+            fn classify_content_write(storage: StorageKind, has_position: u32,
+                context: *const c_void, probe: extern "C" fn(*const c_void, u32) -> u32) -> Coverage;
         }
-
-        struct Query<'a> {
-            write: &'a ContentWrite<'a>,
-            word: u32,
-            active: &'a bounds::Clause,
-        }
-
-        extern "C" fn same_index(context: *const c_void) -> u32 {
+        struct Query<'a> { write: &'a ContentWrite<'a>, word: u32, active: &'a bounds::Clause }
+        extern "C" fn probe(context: *const c_void, kind: u32) -> u32 {
             let query = unsafe { &*context.cast::<Query<'_>>() };
-            u32::from(matches!(&query.write.storage,
-                ContentStorage::Indexed(Some(same)) if same.truth_in(query.active) == Some(true)))
+            let matched = match kind {
+                0 => matches!(&query.write.storage,
+                    ContentStorage::Indexed(Some(same)) if same.truth_in(query.active) == Some(true)),
+                1 => query.write.query.is_some_and(|(read, at)| {
+                    read.base == query.write.target.base && content_word(read, at)
+                        .is_some_and(|word| content_word(query.write.target, query.word) == Some(word))
+                }),
+                2 => query.write.position.is_some_and(|read| content_position(query.write.target, query.word).as_ref() == Some(read)),
+                _ => query.write.position.is_some_and(|position| {
+                    address::MemoryEffect::position_may_write(query.write.target, query.active, position)
+                }),
+            };
+            u32::from(matched)
         }
-
-        extern "C" fn same_word(context: *const c_void) -> u32 {
-            let query = unsafe { &*context.cast::<Query<'_>>() };
-            let target = query.write.target;
-            u32::from(query.write.query.is_some_and(|(read, at)| {
-                read.base == target.base && content_word(read, at).is_some_and(|word| {
-                    content_word(target, query.word) == Some(word)
-                })
-            }))
-        }
-
-        extern "C" fn same_position(context: *const c_void) -> u32 {
-            let query = unsafe { &*context.cast::<Query<'_>>() };
-            u32::from(query.write.position.is_some_and(|read| content_position(query.write.target, query.word).as_ref() == Some(read)))
-        }
-
-        extern "C" fn may_write(context: *const c_void) -> u32 {
-            let query = unsafe { &*context.cast::<Query<'_>>() };
-            u32::from(query.write.position.is_some_and(|position| {
-                address::MemoryEffect::position_may_write(query.write.target, query.active, position)
-            }))
-        }
-
         let storage = match self.storage {
             ContentStorage::Separate => StorageKind::Separate,
             ContentStorage::Direct => StorageKind::Direct,
             ContentStorage::Indexed(_) => StorageKind::Indexed,
         };
         let query = Query { write: self, word, active };
-        let host = Host { context: std::ptr::from_ref(&query).cast(), same_index, same_word, same_position, may_write };
-        match unsafe { classify_content_write(storage, u32::from(self.position.is_some()), host) } {
+        match unsafe { classify_content_write(storage, u32::from(self.position.is_some()), std::ptr::from_ref(&query).cast(), probe) } {
             Coverage::Disjoint => None,
             Coverage::Partial => Some(false),
             Coverage::Complete => Some(true),
@@ -2153,17 +2070,6 @@ struct CallRange { first: usize, end: usize }
 struct CallGraph { rows: *const CallRange, callees: *const usize, count: usize }
 
 #[repr(C)]
-#[derive(Clone, Default)]
-struct CallNode { index: usize, low: usize }
-
-#[repr(C)]
-#[derive(Clone, Default)]
-struct CallVisit { node: usize, next: usize, self_call: u64 }
-
-#[repr(C)]
-struct CallWork { states: *mut CallNode, visits: *mut CallVisit, active: *mut usize }
-
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct CallReader { caller: usize, site: usize }
 
@@ -2189,17 +2095,12 @@ impl CallGraph {
     fn components(self, dependencies: &mut [ViewDependency]) -> (Vec<CallComponent>, CallPlan) {
         unsafe extern "C" {
             #[link_name = "bootstrap.view_call_topology::plan_call_components"]
-            fn partition(graph: CallGraph, work: CallWork, components: *mut CallComponent,
+            fn partition(graph: CallGraph, components: *mut CallComponent,
                 dependencies: *mut ViewDependency) -> CallPlan;
         }
-        let mut states = vec![CallNode::default(); self.count];
-        let mut visits = vec![CallVisit::default(); self.count];
-        let mut active = vec![0; self.count];
         let mut components = vec![CallComponent::default(); self.count];
         let edges = if dependencies.is_empty() { std::ptr::null_mut() } else { dependencies.as_mut_ptr() };
-        let plan = unsafe { partition(self, CallWork {
-            states: states.as_mut_ptr(), visits: visits.as_mut_ptr(), active: active.as_mut_ptr(),
-        }, components.as_mut_ptr(), edges) };
+        let plan = unsafe { partition(self, components.as_mut_ptr(), edges) };
         (components, plan)
     }
 }

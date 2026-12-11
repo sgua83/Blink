@@ -122,14 +122,13 @@ AddressPositionResult impl_address_position_at(u32 word, PartSlice parts, addres
         : AddressPositionResult(AddressPositionResultKind::Missing, 0u64);
 }
 ContentWriteCoverage impl_classify_content_write(ContentStorageKind storage, u32 has_position,
-    ContentWriteHost host) on cpu requires nonzero(host.same_index) requires nonzero(host.same_word)
-    requires nonzero(host.same_position) requires nonzero(host.may_write) {
+    address context, cfn<u32,address,u32> probe) on cpu requires nonzero(probe) {
     let indexed = storage == ContentStorageKind::Indexed;
-    let same = indexed ? host.same_index(host.context) != 0 : storage == ContentStorageKind::Direct;
-    if (same && host.same_word(host.context) != 0) { return ContentWriteCoverage::Complete; }
+    let same = indexed ? probe(context, 0) != 0 : storage == ContentStorageKind::Direct;
+    if (same && probe(context, 1) != 0) { return ContentWriteCoverage::Complete; }
     if (has_position == 0) { return ContentWriteCoverage::Disjoint; }
-    if (!indexed && host.same_position(host.context) != 0) { return ContentWriteCoverage::Complete; }
-    return host.may_write(host.context) != 0 ? ContentWriteCoverage::Partial : ContentWriteCoverage::Disjoint;
+    if (!indexed && probe(context, 2) != 0) { return ContentWriteCoverage::Complete; }
+    return probe(context, 3) != 0 ? ContentWriteCoverage::Partial : ContentWriteCoverage::Disjoint;
 }
 u32 impl_borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
     cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,

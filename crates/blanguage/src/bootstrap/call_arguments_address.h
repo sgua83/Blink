@@ -36,16 +36,8 @@ AddressPositionResult impl_address_position_at(u32 word, PartSlice parts, addres
     requires nonzero(possible) requires nonzero(resolve);
 enum ContentStorageKind:u32 { Separate=0; Direct=1; Indexed=2; };
 enum ContentWriteCoverage:u32 { Disjoint=0; Partial=1; Complete=2; };
-struct ContentWriteHost {
-    address context;
-    cfn<u32,address> same_index;
-    cfn<u32,address> same_word;
-    cfn<u32,address> same_position;
-    cfn<u32,address> may_write;
-};
 ContentWriteCoverage impl_classify_content_write(ContentStorageKind storage, u32 has_position,
-    ContentWriteHost host) on cpu requires nonzero(host.same_index) requires nonzero(host.same_word)
-    requires nonzero(host.same_position) requires nonzero(host.may_write);
+    address context, cfn<u32,address,u32> probe) on cpu requires nonzero(probe);
 u32 impl_borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
     cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
     address context, cfn<u32,address,address,usize,u32> field) on cpu

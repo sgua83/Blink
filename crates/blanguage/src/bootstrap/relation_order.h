@@ -151,9 +151,8 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
     cfn<u32,address> query) on cpu
     requires nonzero(emit_frame) requires nonzero(active_scopes) requires nonzero(carried_scope)
     requires nonzero(memory_facts) requires nonzero(apply_frame) requires nonzero(query);
-extern "C" void finish_read_frame(address state, address context, usize target, u32 carried,
-    cfn<void,address,usize,address> expand, cfn<void,address,usize> mark_variable) on cpu
-    requires nonzero(expand) requires nonzero(mark_variable);
+extern "C" void finish_read_frame(address state, address context,
+    cfn<void,address,usize,address> expand) on cpu requires nonzero(expand);
 
 extern "C" void expand_component_ports(address context, cfn<usize,address> count,
     cfn<void,address,usize> visit) on cpu

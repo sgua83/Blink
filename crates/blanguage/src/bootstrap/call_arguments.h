@@ -60,8 +60,7 @@ extern "C" AddressPositionResult address_position_at(u32 word, PartSlice parts, 
     cfn<u32,address> possible, address context, cfn<u32,address,address,usize,u32> resolve) on cpu
     requires nonzero(possible) requires nonzero(resolve);
 extern "C" ContentWriteCoverage classify_content_write(ContentStorageKind storage, u32 has_position,
-    ContentWriteHost host) on cpu requires nonzero(host.same_index) requires nonzero(host.same_word)
-    requires nonzero(host.same_position) requires nonzero(host.may_write);
+    address context, cfn<u32,address,u32> probe) on cpu requires nonzero(probe);
 extern "C" u32 borrowed_address_positions(usize fields, BorrowEdgeGroup sources,
     cfn<AddressSourceKind,address> classify, cfn<u32,address> possible,
     address context, cfn<u32,address,address,usize,u32> field) on cpu

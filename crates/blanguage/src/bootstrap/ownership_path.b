@@ -137,7 +137,11 @@ extern "C" void walk_residency_contracts(address context,ResidencyContractHost h
 }
 
 struct ResourceOutputSegment { address parent; address fields; usize count; };
-struct ResourceOutputWalk { address context; ResourceOutputHost host; u32 borrow; };
+struct ResourceOutputBuffer {
+    address rows;
+    usize count;
+    usize capacity;
+};
 struct ReturnPaths { address words; usize count; usize capacity; };
 
 address return_path_word(address words, usize index) on cpu {
@@ -325,47 +329,61 @@ ReturnPaths return_paths(address ty, TypeHost host) on cpu
     return paths;
 }
 
-void walk_return_children(ResourceOutputWalk walk, address root, usize ordinal, address parent,
-        address path, usize depth, bool parent_available) on cpu
-    requires nonzero(walk.host.types.inspect) requires nonzero(walk.host.types.child)
-    requires nonzero(walk.host.select) requires nonzero(walk.host.element)
-    requires nonzero(walk.host.nonempty) requires nonzero(walk.host.emit) {
-    ResourceOutputElement element = walk.host.element(parent);
+void push_return_resource(inout ResourceOutputBuffer out, usize ordinal,
+        address tail, usize depth, address root, address data) on cpu {
+    if (out.count == out.capacity) {
+        usize next_cap = out.capacity == 0u64 ? 8u64 : out.capacity * 2u64;
+        u64 bytes = u64(next_cap) * size_of<ReturnResourceRow>();
+        out.rows = out.rows == address() ? alloc_bytes(bytes) : realloc_bytes(out.rows, bytes);
+        out.capacity = next_cap;
+    }
+    address owned_path = own_resource_output_path(tail, depth);
+    address slot = unsafe_address(address_bits(out.rows) + out.count * size_of<ReturnResourceRow>());
+    unsafe_position<ReturnResourceRow>(slot) = ReturnResourceRow(ordinal, owned_path, root, data);
+    out.count += 1u64;
+}
+
+void walk_return_children(inout ResourceOutputBuffer out, ResourceOutputHost host, u32 borrow,
+        address root, usize ordinal, address parent, address path, usize depth, bool parent_available) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.select) requires nonzero(host.element)
+    requires nonzero(host.nonempty) {
+    ResourceOutputElement element = host.element(parent);
     if (element.model == address()) { return; }
 
-    ReturnPaths paths = return_paths(element.ty, walk.host.types);
+    ReturnPaths paths = return_paths(element.ty, host.types);
     bool available = parent_available;
-    bool check_parent = available && walk.borrow != 0;
+    bool check_parent = available && borrow != 0;
     usize cursor = 0u64;
     while (cursor < paths.count) {
         usize count = unsafe_position<usize>(return_path_word(paths.words, cursor));
         address fields = return_path_word(paths.words, cursor + 1u64);
         cursor += count + 1u64;
-        address child = walk.host.select(element.model, fields, count);
+        address child = host.select(element.model, fields, count);
         if (child != address()) {
             if (check_parent) {
-                available = walk.host.nonempty(parent) != 0;
+                available = host.nonempty(parent) != 0;
                 check_parent = false;
             }
             ResourceOutputSegment part = ResourceOutputSegment(path, fields, count);
             address data = available ? child : address();
-            walk.host.emit(walk.context, ordinal, address_of(part), depth + 1u64, root, data);
-            walk_return_children(walk, root, ordinal, child, address_of(part), depth + 1u64, available);
+            push_return_resource(out, ordinal, address_of(part), depth + 1u64, root, data);
+            walk_return_children(out, host, borrow, root, ordinal, child, address_of(part), depth + 1u64, available);
         }
     }
     free_bytes(paths.words);
 }
 
-extern "C" void visit_return_resources(ResourceOutputSource source, u32 borrow, address context,
+extern "C" ReturnResourceList collect_return_resources(ResourceOutputSource source, u32 borrow,
         ResourceOutputHost host) on cpu
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.select) requires nonzero(host.element)
-    requires nonzero(host.nonempty) requires nonzero(host.emit) {
-    ResourceOutputWalk walk = ResourceOutputWalk(context, host, borrow);
+    requires nonzero(host.nonempty) {
+    ResourceOutputBuffer out = ResourceOutputBuffer(address(), 0u64, 0u64);
     if (source.ty == address()) {
-        host.emit(context, 0u64, address(), 0u64, source.model, source.model);
-        walk_return_children(walk, source.model, 0u64, source.model, address(), 0u64, true);
-        return;
+        push_return_resource(out, 0u64, address(), 0u64, source.model, source.model);
+        walk_return_children(out, host, borrow, source.model, 0u64, source.model, address(), 0u64, true);
+        return ReturnResourceList(out.rows, out.count);
     }
 
     ReturnPaths paths = return_paths(source.ty, host.types);
@@ -378,16 +396,27 @@ extern "C" void visit_return_resources(ResourceOutputSource source, u32 borrow, 
         cursor += count + 1u64;
         address data = host.select(source.model, fields, count);
         unsafe_position<address>(return_path_word(paths.words, roots)) = data;
-        host.emit(context, roots, address(), 0u64, data, data);
+        push_return_resource(out, roots, address(), 0u64, data, data);
         roots += 1u64;
     }
     usize ordinal = 0u64;
     while (ordinal < roots) {
         address data = unsafe_position<address>(return_path_word(paths.words, ordinal));
         if (data != address()) {
-            walk_return_children(walk, data, ordinal, data, address(), 0u64, true);
+            walk_return_children(out, host, borrow, data, ordinal, data, address(), 0u64, true);
         }
         ordinal += 1u64;
     }
     free_bytes(paths.words);
+    return ReturnResourceList(out.rows, out.count);
+}
+
+extern "C" void drop_return_resources(ReturnResourceList list) on cpu {
+    usize i = 0u64;
+    while (i < list.count) {
+        address slot = unsafe_address(address_bits(list.rows) + i * size_of<ReturnResourceRow>());
+        release_resource_output_path(unsafe_position<ReturnResourceRow>(slot).path);
+        i += 1u64;
+    }
+    if (list.rows != address()) { free_bytes(list.rows); }
 }

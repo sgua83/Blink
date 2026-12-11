@@ -89,13 +89,20 @@ struct ResourceOutputHost {
     cfn<address,address,address,usize> select;
     cfn<ResourceOutputElement,address> element;
     cfn<u32,address> nonempty;
-    cfn<void,address,usize,address,usize,address,address> emit;
 };
-// The last path segment and its parents are borrowed only during emit.
-// With borrow=0, exclusive callers can update metadata in the selected slot in place.
-// Types and slots remain at their original addresses throughout the traversal.
-extern "C" void visit_return_resources(ResourceOutputSource source, u32 borrow, address context,
+struct ReturnResourceRow {
+    usize ordinal;
+    address path;
+    address root;
+    address data;
+};
+struct ReturnResourceList {
+    address rows;
+    usize count;
+};
+extern "C" ReturnResourceList collect_return_resources(ResourceOutputSource source, u32 borrow,
     ResourceOutputHost host) on cpu
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.select) requires nonzero(host.element)
-    requires nonzero(host.nonempty) requires nonzero(host.emit);
+    requires nonzero(host.nonempty);
+extern "C" void drop_return_resources(ReturnResourceList list) on cpu;

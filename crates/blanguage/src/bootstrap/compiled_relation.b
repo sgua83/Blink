@@ -1096,14 +1096,28 @@ void transfer_frame(address graph, address destination, RelationIndices map, usi
     }
 }
 
-extern "C" void compact(address graph, address destination, RelationSelection selection, address bindings, RelationSource source, RelationOutput output) on cpu
+extern "C" void compact(address graph, address destination, RelationSelection selection,
+    RelationOffsets offsets, address bindings, u32 frames_first, RelationSource source, RelationOutput output) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge)
     requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
     requires nonzero(output.node) requires nonzero(output.edge)
     requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
 {
-    RelationIndices map = RelationIndices(selection.node_indices.data,selection.frame_indices,
-        RelationOffsets(0u64,0u64,WALK_END));
+    RelationIndices map = RelationIndices(selection.node_indices.data,selection.frame_indices,offsets);
+    if (frames_first != 0) {
+        usize index = 0u64;
+        while (index < selection.frames.count) {
+            transfer_frame(graph,destination,map,old_id(selection.frames,index),address(),source,output);
+            index += 1u64;
+        }
+        index = 0u64;
+        while (index < selection.nodes.count) {
+            transfer_node(graph,destination,map,old_id(selection.nodes,index),bindings,source,output);
+            index += 1u64;
+        }
+        return;
+    }
+
     usize index = 0u64;
     while (index < selection.nodes.count) {
         transfer_node(graph,destination,map,old_id(selection.nodes,index),bindings,source,output);
@@ -1115,34 +1129,6 @@ extern "C" void compact(address graph, address destination, RelationSelection se
         transfer_frame(graph,destination,map,old_id(selection.frames,index),bindings,source,output);
         index += 1u64;
     }
-}
-
-extern "C" usize import_relation(address graph, address destination, usize root, WalkLimits limits,
-    RelationOffsets offsets, address entry, RelationSource source, RelationOutput output,
-    cfn<void,address,usize> reserve, cfn<void,address,RelationSelection,usize> bind_inputs) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge)
-    requires nonzero(source.frame) requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(output.node) requires nonzero(output.edge)
-    requires nonzero(output.frame) requires nonzero(output.write) requires nonzero(output.field)
-    requires nonzero(reserve) requires nonzero(bind_inputs)
-{
-    let selection = select_reachable(graph,limits,root,source,1);
-    let map = RelationIndices(selection.node_indices.data,selection.frame_indices,offsets);
-    reserve(destination,selection.nodes.count);
-    usize index = 0u64;
-    while (index < selection.frames.count) {
-        transfer_frame(graph,destination,map,old_id(selection.frames,index),address(),source,output);
-        index += 1u64;
-    }
-    if (entry == address()) { bind_inputs(destination,selection,offsets.nodes); }
-    index = 0u64;
-    while (index < selection.nodes.count) {
-        transfer_node(graph,destination,map,old_id(selection.nodes,index),entry,source,output);
-        index += 1u64;
-    }
-    let imported = relation_node_index(map,root);
-    release_reachable(selection);
-    return imported;
 }
 
 void mark_project_frames(address graph, usize id, address marks, RelationSource source) on cpu
@@ -1162,14 +1148,37 @@ void mark_project_frames(address graph, usize id, address marks, RelationSource 
     }
 }
 
-extern "C" void project_return(address graph, address context, WalkLimits limits,
-    address schedule_flags, RelationSource source,
-    cfn<void,address,usize,u32,u32> node, cfn<u32,address,usize> keep,
-    cfn<void,address,usize,usize,usize> writes, cfn<void,address,usize> field) on cpu
-    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
-    requires nonzero(source.write) requires nonzero(source.field)
-    requires nonzero(node) requires nonzero(keep) requires nonzero(writes) requires nonzero(field)
+void push_residual_write(inout address data, inout usize count, inout usize capacity,
+    usize frame_id, usize first, usize end) on cpu
 {
+    if (count == capacity) {
+        usize next_cap = capacity == 0u64 ? 16u64 : capacity * 2u64;
+        u64 bytes = u64(next_cap) * size_of<ResidualWriteSpan>();
+        data = data == address() ? alloc_bytes(bytes) : realloc_bytes(data, bytes);
+        capacity = next_cap;
+    }
+    unsafe_position<ResidualWriteSpan>(relation_cell(data, count, size_of<ResidualWriteSpan>())) =
+        ResidualWriteSpan(frame_id, first, end);
+    count += 1u64;
+}
+
+void push_residual_field(inout address data, inout usize count, inout usize capacity, usize id) on cpu {
+    if (count == capacity) {
+        usize next_cap = capacity == 0u64 ? 16u64 : capacity * 2u64;
+        u64 bytes = u64(next_cap) * size_of<usize>();
+        data = data == address() ? alloc_bytes(bytes) : realloc_bytes(data, bytes);
+        capacity = next_cap;
+    }
+    unsafe_position<usize>(relation_cell(data, count, size_of<usize>())) = id;
+    count += 1u64;
+}
+
+extern "C" ResidualPlan plan_project_return(address graph, address context, WalkLimits limits,
+    address schedule_flags, RelationSource source, cfn<u32,address,usize> keep) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
+    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(keep)
+{
+    address node_actions = limits.nodes == 0u64 ? address() : alloc_bytes(u64(limits.nodes));
     address frame_marks = plan_cells(limits.frames,1u64);
     usize id = 0u64;
     while (id < limits.nodes) {
@@ -1178,9 +1187,17 @@ extern "C" void project_return(address graph, address context, WalkLimits limits
         bool bound = (flags & BOUND_NODE) != u8(0);
         if (resolved || bound) { mark_project_frames(graph,id,frame_marks,source); }
         bool publishes = bound || (resolved && (flags & DIRECT_READ) != u8(0));
-        node(context,id,resolved ? 1 : 0,publishes ? 1 : 0);
+        u8 action = u8(resolved ? 1 : 0) | u8(publishes ? 2 : 0);
+        unsafe_position<u8>(relation_cell(node_actions,id,1u64)) = action;
         id += 1u64;
     }
+
+    address write_data = address();
+    usize write_count = 0u64;
+    usize write_cap = 0u64;
+    address field_data = address();
+    usize field_count = 0u64;
+    usize field_cap = 0u64;
 
     usize index = 0u64;
     while (index < limits.frames) {
@@ -1196,19 +1213,32 @@ extern "C" void project_return(address graph, address context, WalkLimits limits
             if (keep(context,write.target) != 0) {
                 usize field_index = 0u64;
                 while (field_index < write.fields.count) {
-                    field(context,source.field(write.fields.data,field_index));
+                    push_residual_field(field_data, field_count, field_cap,
+                        source.field(write.fields.data,field_index));
                     field_index += 1u64;
                 }
             } else {
-                if (!changed || first < item) { writes(context,frame_id,first,item); }
+                if (!changed || first < item) {
+                    push_residual_write(write_data, write_count, write_cap, frame_id, first, item);
+                }
                 first = item + 1u64;
                 changed = true;
             }
             item += 1u64;
         }
-        if (changed && first < item) { writes(context,frame_id,first,item); }
+        if (changed && first < item) {
+            push_residual_write(write_data, write_count, write_cap, frame_id, first, item);
+        }
     }
     free_bytes(frame_marks);
+    return ResidualPlan(WalkSlice(node_actions, limits.nodes),
+        WalkSlice(write_data, write_count), WalkSlice(field_data, field_count));
+}
+
+extern "C" void drop_residual_plan(ResidualPlan plan) on cpu {
+    if (plan.node_actions.data != address()) { free_bytes(plan.node_actions.data); }
+    if (plan.writes.data != address()) { free_bytes(plan.writes.data); }
+    if (plan.fields.data != address()) { free_bytes(plan.fields.data); }
 }
 
 void normalize_relation_items(address context, usize parent, usize count, cfn<void,address,usize,usize> apply) on cpu

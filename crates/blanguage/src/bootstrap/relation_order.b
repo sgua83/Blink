@@ -1155,13 +1155,9 @@ extern "C" ReadFrameResult build_read_frame(address state, address builder, addr
     return ReadFrameResult(parent, u32(carried), 0, WalkSlice(replayed, replayed_count));
 }
 
-extern "C" void finish_read_frame(address state, address context, usize target, u32 carried,
-    cfn<void,address,usize,address> expand, cfn<void,address,usize> mark_variable) on cpu
-    requires nonzero(expand) requires nonzero(mark_variable)
+extern "C" void finish_read_frame(address state, address context,
+    cfn<void,address,usize,address> expand) on cpu requires nonzero(expand)
 {
-    if (carried != 0 && target != WALK_END) {
-        mark_variable(context, target);
-    }
     unsafe_position<RelationBuild>(state).expanding -= 1;
     drain_relation_keys(state, context, expand);
 }

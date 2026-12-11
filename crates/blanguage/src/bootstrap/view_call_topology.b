@@ -1,4 +1,7 @@
 module bootstrap.view_call_topology;
+import blink.windows.native_rows;
+
+struct CallWork { address states; address visits; address active; };
 
 address cell(address data, usize index, u64 stride) on cpu {
     return unsafe_address(address_bits(data) + u64(index) * stride);
@@ -187,10 +190,18 @@ usize write_component_edges(CallGraph graph, CallWork work, address components,
     return written;
 }
 
-extern "C" CallPlan plan_call_components(CallGraph graph, CallWork work,
+extern "C" CallPlan plan_call_components(CallGraph graph,
     address components, address dependencies) on cpu {
+    if (graph.count == 0u64) { return CallPlan(0u64, 0u64); }
+    let states = alloc_zeroed(u64(graph.count) * size_of<CallNode>());
+    let visits = alloc_bytes(u64(graph.count) * size_of<CallVisit>());
+    let active = alloc_bytes(u64(graph.count) * size_of<usize>());
+    let work = CallWork(states, visits, active);
     let groups = call_components(graph, work, components);
     let edges = dependencies == address() ? 0u64 :
         write_component_edges(graph, work, components, groups, dependencies);
+    free_bytes(active);
+    free_bytes(visits);
+    free_bytes(states);
     return CallPlan(groups, edges);
 }
