@@ -1,4 +1,5 @@
 module codec.layout;
+import blink.windows.native_rows;
 
 u32 up(u32 n, u32 a) on cpu {
     return (n + a - 1) & ~(a - 1);
@@ -103,10 +104,37 @@ void put_string(LayoutOutput output, LayoutText text) on cpu requires nonzero(ou
     output.append(output.context, encoded, 1u64);
 }
 
-struct LayoutSink {
-    cfn<void,address,LayoutPart> push;
-    cfn<LayoutPart,address> pop;
+enum LayoutPartKind : u32 {
+    Done=0; Value=1; Fields=2; Variants=3; Array=4; View=5; Dataset=6; End=7; Close=8; Release=9;
 };
+struct LayoutPart { LayoutPartKind kind; address value; usize index; };
+
+void push_part(inout LayoutStack stack, LayoutPart part) on cpu {
+    Rows rows = Rows(stack.data, stack.count, stack.capacity);
+    if (!reserve_one(rows, size_of<LayoutPart>())) { abort_memory(); }
+    address slot = unsafe_address(address_bits(rows.data) + rows.count * size_of<LayoutPart>());
+    unsafe_position<LayoutPart>(slot) = part;
+    rows.count += 1u64;
+    stack = LayoutStack(rows.data, rows.count, rows.capacity);
+}
+
+LayoutPart pop_part(inout LayoutStack stack) on cpu {
+    if (stack.count == 0u64) { return LayoutPart(LayoutPartKind::Done, address(), 0u64); }
+    stack.count -= 1u64;
+    address slot = unsafe_address(address_bits(stack.data) + stack.count * size_of<LayoutPart>());
+    return unsafe_position<LayoutPart>(slot);
+}
+
+extern "C" LayoutStack start_expanded_layout(address root) on cpu {
+    LayoutStack stack = LayoutStack(address(), 0u64, 0u64);
+    push_part(stack, LayoutPart(LayoutPartKind::Value, root, 0u64));
+    return stack;
+}
+
+extern "C" void release_layout_stack(inout LayoutStack stack) on cpu {
+    free_bytes(stack.data);
+    stack = LayoutStack(address(), 0u64, 0u64);
+}
 
 struct LayoutSource {
     cfn<LayoutNode,address> node;
@@ -187,14 +215,13 @@ void emit_header(LayoutOutput output, address value, LayoutSource source) on cpu
     put(output, ",\"fields\":[");
 }
 
-LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink, LayoutSource source) on cpu
+LayoutRequest walk(LayoutOutput output, inout LayoutStack stack, u32 expand, LayoutSource source) on cpu
     requires nonzero(output.append)
-    requires nonzero(sink.push) requires nonzero(sink.pop)
     requires nonzero(source.node)
     requires nonzero(source.field) requires nonzero(source.variant)
     requires nonzero(source.dataset_name) {
     while (true) {
-        LayoutPart part = sink.pop(out);
+        LayoutPart part = pop_part(stack);
         address value = part.value;
         usize i = part.index;
         if (part.kind == LayoutPartKind::Done) {
@@ -202,7 +229,7 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
         }
         if (part.kind == LayoutPartKind::Value) {
             emit_header(output, value, source);
-            sink.push(out, LayoutPart(LayoutPartKind::Fields, value, 0u64));
+            push_part(stack, LayoutPart(LayoutPartKind::Fields, value, 0u64));
         } else if (part.kind == LayoutPartKind::Fields) {
             LayoutField f = source.field(value, i);
             if (address_bits(f.value) != 0u64) {
@@ -212,12 +239,12 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
                 put(output, ",\"offset_bytes\":");
                 put_number(output, u64(f.offset));
                 put(output, ",\"layout\":");
-                sink.push(out, LayoutPart(LayoutPartKind::Fields, value, i+1u64));
-                sink.push(out, LayoutPart(LayoutPartKind::Close, value, 0u64));
-                sink.push(out, LayoutPart(LayoutPartKind::Value, f.value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Fields, value, i+1u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Close, value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Value, f.value, 0u64));
             } else {
                 put(output, "],\"variants\":[");
-                sink.push(out, LayoutPart(LayoutPartKind::Variants, value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Variants, value, 0u64));
             }
         } else if (part.kind == LayoutPartKind::Variants) {
             LayoutVariant v = source.variant(value, i);
@@ -230,15 +257,15 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
                 put(output, ",\"payload_offset_bytes\":");
                 put_number(output, u64(v.offset));
                 put(output, ",\"layout\":");
-                sink.push(out, LayoutPart(LayoutPartKind::Variants, value, i+1u64));
-                sink.push(out, LayoutPart(LayoutPartKind::Close, value, 0u64));
-                sink.push(out, LayoutPart(LayoutPartKind::Value, v.value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Variants, value, i+1u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Close, value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Value, v.value, 0u64));
             } else {
                 put(output, "],\"array\":");
-                sink.push(out, LayoutPart(LayoutPartKind::Array, value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Array, value, 0u64));
             }
         } else if (part.kind == LayoutPartKind::Array) {
-            sink.push(out, LayoutPart(LayoutPartKind::View, value, 0u64));
+            push_part(stack, LayoutPart(LayoutPartKind::View, value, 0u64));
             LayoutNode node = source.node(value);
             address element = node.array;
             if (address_bits(element) != 0u64) {
@@ -248,11 +275,11 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
                 put(output, ",\"element_stride_bytes\":");
                 put_number(output, u64(up(child.size, child.align)));
                 put(output, ",\"element\":");
-                sink.push(out, LayoutPart(LayoutPartKind::Close, value, 0u64));
-                sink.push(out, LayoutPart(LayoutPartKind::Value, element, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Close, value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Value, element, 0u64));
             } else { put(output, "null"); }
         } else if (part.kind == LayoutPartKind::View) {
-            sink.push(out, LayoutPart(LayoutPartKind::Dataset, value, 0u64));
+            push_part(stack, LayoutPart(LayoutPartKind::Dataset, value, 0u64));
             put(output, ",\"view\":");
             address element = source.node(value).view;
             if (address_bits(element) != 0u64) {
@@ -260,11 +287,11 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
                 put(output, "{\"element_stride_bytes\":");
                 put_number(output, u64(up(child.size, child.align)));
                 put(output, ",\"element\":");
-                sink.push(out, LayoutPart(LayoutPartKind::Close, value, 0u64));
-                sink.push(out, LayoutPart(LayoutPartKind::Value, element, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Close, value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Value, element, 0u64));
             } else { put(output, "null"); }
         } else if (part.kind == LayoutPartKind::Dataset) {
-            sink.push(out, LayoutPart(LayoutPartKind::End, value, 0u64));
+            push_part(stack, LayoutPart(LayoutPartKind::End, value, 0u64));
             put(output, ",\"dataset\":");
             LayoutNode node = source.node(value);
             if ((node.flags & LAYOUT_DATASET) != 0) {
@@ -273,7 +300,7 @@ LayoutRequest walk(LayoutOutput output, address out, u32 expand, LayoutSink sink
                 else { put(output, "null"); }
                 put(output, ",\"element_reference\":");
                 source.dataset_name(address_of(output), value);
-                sink.push(out, LayoutPart(LayoutPartKind::Close, value, 0u64));
+                push_part(stack, LayoutPart(LayoutPartKind::Close, value, 0u64));
                 if (expand != 0) { return LayoutRequest(LayoutNeed::Resolve, value); }
             } else { put(output, "null"); }
         } else if (part.kind == LayoutPartKind::End) {
@@ -370,19 +397,17 @@ extern "C" void write_value(LayoutOutput output, address value,
     write_node(output, value, LayoutSource(node, field, variant, dataset_name));
 }
 
-extern "C" LayoutRequest next_reference(LayoutOutput output, address out,
-    cfn<void,address,LayoutPart> push, cfn<LayoutPart,address> pop,
+extern "C" LayoutRequest next_reference(LayoutOutput output, inout LayoutStack stack,
     cfn<LayoutNode,address> node, cfn<LayoutField,address,u64> field,
     cfn<LayoutVariant,address,u64> variant, cfn<void,address,address> dataset_name) on cpu
     requires nonzero(output.append)
-    requires nonzero(push) requires nonzero(pop)
     requires nonzero(node) requires nonzero(field) requires nonzero(variant) requires nonzero(dataset_name) {
-    return walk(output, out, 1, LayoutSink(push, pop), LayoutSource(node, field, variant, dataset_name));
+    return walk(output, stack, 1, LayoutSource(node, field, variant, dataset_name));
 }
 
-extern "C" void resolved_element(LayoutOutput output, address out, address value, u32 repeated,
-    cfn<void,address,LayoutPart> push, cfn<LayoutNode,address> node_fn) on cpu
-    requires nonzero(output.append) requires nonzero(push) requires nonzero(node_fn) {
+extern "C" void resolved_element(LayoutOutput output, inout LayoutStack stack, address value, u32 repeated,
+    cfn<LayoutNode,address> node_fn) on cpu
+    requires nonzero(output.append) requires nonzero(node_fn) {
     LayoutNode node = node_fn(value);
     put(output, ",\"element_stride_bytes\":");
     put_number(output, u64(up(node.size, node.align)));
@@ -392,8 +417,8 @@ extern "C" void resolved_element(LayoutOutput output, address out, address value
         put_string(output, node.name);
         put(output, "}");
     } else {
-        push(out, LayoutPart(LayoutPartKind::Release, value, 0u64));
-        push(out, LayoutPart(LayoutPartKind::Value, value, 0u64));
+        push_part(stack, LayoutPart(LayoutPartKind::Release, value, 0u64));
+        push_part(stack, LayoutPart(LayoutPartKind::Value, value, 0u64));
     }
 }
 

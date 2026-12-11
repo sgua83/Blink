@@ -162,6 +162,8 @@ unsafe extern "C" {
     fn inspect_c_instruction(kind: *const c_void, float_preserve: u8) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_node"]
     fn inspect_c_node(node: Node) -> View;
+    #[link_name = "codec.ir_dataflow::inspect_c_storage_node"]
+    fn inspect_c_storage_node(node: Node) -> View;
 }
 
 // Each Node points at the original concrete Rust field with the matching
@@ -218,20 +220,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.second = Span::slice(&ty.components);
             view
         }
-        Kind::DatasetBorrow => {
-            let value = unsafe { &*node.data.cast::<DatasetBorrow>() };
-            let mut view = View::tag(0); view.first = Span::slice(&value.frame);
-            view.second = Span::slice(std::slice::from_ref(&value.handle)); view
-        }
         Kind::Reference => {
             let value = unsafe { &*node.data.cast::<CallReference>() };
             let mut view = View::tag(0); view.a = value.word as usize; view.first = Span::slice(value.offset.as_slice());
             view.left = Node::of(&value.storage, Kind::Storage); view
         }
-        Kind::Storage => match unsafe { &*node.data.cast::<CallStorage>() } {
-            CallStorage::Local { base, len } => { let mut view = View::tag(0); view.a = *base; view.b = *len; view }
-            CallStorage::Indexed(source) => { let mut view = View::tag(1); view.left = Node::of(source, Kind::Indexed); view }
-        },
         Kind::Indexed => match unsafe { &*node.data.cast::<IndexedSource>() } {
             IndexedSource::Data { binding, index } => { let mut view = View::tag(0); view.a = *binding; view.b = *index; view }
             IndexedSource::View { address, index, stride } => {
@@ -244,15 +237,12 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             }
             IndexedSource::Tile { tile, index } => { let mut view = View::tag(3); view.a = *tile; view.b = *index; view }
         },
-        Kind::Stride => match unsafe { &*node.data.cast::<ElementStride>() } {
-            ElementStride::Constant(bytes) => { let mut view = View::tag(0); view.a = *bytes as usize; view },
-            ElementStride::Value(values) => { let mut view = View::tag(1); view.first = Span::slice(values); view }
-        },
         Kind::Texture => {
             let value = unsafe { &*node.data.cast::<TextureSource>() };
             let mut view = View::tag(0); view.a = value.binding; view.first = Span::slice(value.parameter.as_slice());
             view.second = Span::slice(value.element.as_slice()); view
         }
+        Kind::DatasetBorrow | Kind::Storage | Kind::Stride => unsafe { inspect_c_storage_node(node) },
         Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Words3
         | Kind::Register | Kind::Comparison | Kind::BinaryOperation | Kind::CollectiveOperator
         | Kind::Scalar | Kind::ScalarAt | Kind::Compaction => unsafe { inspect_c_node(node) },
@@ -501,18 +491,6 @@ fn instruction(value: &Inst) -> View {
             view.tag = 7; view.first = Span::slice(result); view.second = Span::slice(coordinate);
             view.a = *level; view.left = Node::of(texture, Kind::Texture);
         }
-        InstKind::TextureStore { texture, coordinate, value } => {
-            view.tag = 49;
-            view.left = Node::of(texture, Kind::Texture);
-            view.first = Span::slice(coordinate);
-            view.second = Span::slice(value);
-        }
-        InstKind::LoadIndexed { dst, source, offset, word } => {
-            view.tag = 8; view.a = *dst; view.b = *offset; view.c = *word as usize; view.left = Node::of(source, Kind::Indexed);
-        }
-        InstKind::StoreIndexed { source, offset, value, word } => {
-            view.tag = 9; view.a = *offset; view.b = *value; view.c = *word as usize; view.left = Node::of(source, Kind::Indexed);
-        }
         InstKind::Atomic(value) => {
             view.tag = 10; view.a = value.word as usize; view.b = value.scalar.size() as usize;
             view.c = usize::from(value.scalar.is_signed()); view.d = value.order as usize;
@@ -537,9 +515,6 @@ fn instruction(value: &Inst) -> View {
             view.tag = 20; view.first = Span::slice(&call.values); view.second = Span::slice(call.error.as_slice()); view.left = Node::of(call, Kind::Call);
             #[cfg(feature="compiler")]
             {view.a = usize::from(matches!(&call.failure, Some(crate::check::FailureContinuation::Scope(_))));}
-        }
-        InstKind::ViewLoad { dst, address, index, stride, word } => {
-            view.tag = 21; view.a = *dst; view.b = *index; view.c = *word as usize; view.first = Span::slice(address); view.left = Node::of(stride, Kind::Stride);
         }
         InstKind::RayQuery { scene, origin, direction, minimum, maximum, cull_back_faces, result } => {
             view.tag = 22; view.first = Span::slice(match result { RayResult::Any(reg) => std::slice::from_ref(reg), RayResult::Closest(regs) => regs });

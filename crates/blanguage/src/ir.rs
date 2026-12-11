@@ -614,16 +614,16 @@ pub(crate) mod layout {
     }
 
     #[cfg(feature = "compiler")]
-    #[repr(u32)]
-    #[allow(dead_code)] // Blink produces the continuation actions.
-    enum PartKind { Done, Value, Fields, Variants, Array, View, Dataset, End, Close, Release }
+    #[repr(C)]
+    struct LayoutStack {
+        data: *mut c_void,
+        count: usize,
+        capacity: usize,
+    }
 
     #[cfg(feature = "compiler")]
-    #[repr(C)]
-    struct Part {
-        kind: PartKind,
-        value: *const c_void,
-        index: usize,
+    impl Drop for LayoutStack {
+        fn drop(&mut self) { unsafe { release_layout_stack(self) }; }
     }
 
     #[cfg(feature = "compiler")]
@@ -679,17 +679,21 @@ pub(crate) mod layout {
             variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
             dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void));
         #[cfg(feature = "compiler")]
+        #[link_name = "codec.layout::start_expanded_layout"]
+        fn start_expanded_layout(root: *const c_void) -> LayoutStack;
+        #[cfg(feature = "compiler")]
+        #[link_name = "codec.layout::release_layout_stack"]
+        fn release_layout_stack(stack: &mut LayoutStack);
+        #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::next_reference"]
-        fn next_reference(sink: ArtifactSink, out: *mut c_void,
-            push: unsafe extern "C" fn(*mut c_void, Part), pop: unsafe extern "C" fn(*mut c_void) -> Part,
+        fn next_reference(sink: ArtifactSink, stack: &mut LayoutStack,
             node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
             field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
             variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
             dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void)) -> Request;
         #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::resolved_element"]
-        fn resolved_element(sink: ArtifactSink, out: *mut c_void, value: *const c_void, repeated: u32,
-            push: unsafe extern "C" fn(*mut c_void, Part),
+        fn resolved_element(sink: ArtifactSink, stack: &mut LayoutStack, value: *const c_void, repeated: u32,
             node: unsafe extern "C" fn(*const c_void) -> LayoutNode);
         #[link_name = "codec.layout::write_interface"]
         fn write_interface(sink: ArtifactSink, program: *const c_void,
@@ -735,7 +739,7 @@ pub(crate) mod layout {
     #[cfg(feature = "compiler")]
     pub(crate) struct ExpandedLayout<'a> {
         text: ArtifactBuffer,
-        parts: Vec<Part>,
+        parts: LayoutStack,
         active: BTreeSet<String>,
         resolved: Vec<Box<Ty>>,
         _root: &'a Ty,
@@ -744,7 +748,7 @@ pub(crate) mod layout {
     #[cfg(feature = "compiler")]
     impl<'a> ExpandedLayout<'a> {
         pub(crate) fn new(root: &'a Ty) -> Self {
-            let parts = vec![Part { kind: PartKind::Value, value: ptr::from_ref(root).cast(), index: 0 }];
+            let parts = unsafe { start_expanded_layout(ptr::from_ref(root).cast()) };
             Self { text: ArtifactBuffer::default(), parts, active: BTreeSet::from([root.name.clone()]),
                 resolved: Vec::new(), _root: root }
         }
@@ -752,8 +756,7 @@ pub(crate) mod layout {
         pub(crate) fn next(&mut self) -> Option<&TypeName> {
             loop {
                 let request = unsafe {
-                    next_reference(self.text.sink(), ptr::from_mut(&mut self.parts).cast(),
-                        push_part, pop_part, node, field, variant, dataset_name)
+                    next_reference(self.text.sink(), &mut self.parts, node, field, variant, dataset_name)
                 };
                 match request.need {
                     Need::Done => return None,
@@ -776,8 +779,7 @@ pub(crate) mod layout {
                 self.resolved.push(value);
                 pointer
             };
-            unsafe { resolved_element(self.text.sink(), ptr::from_mut(&mut self.parts).cast(),
-                pointer, u32::from(repeated), push_part, node) };
+            unsafe { resolved_element(self.text.sink(), &mut self.parts, pointer, u32::from(repeated), node) };
         }
 
         pub(crate) fn finish(self) -> String {
@@ -802,17 +804,6 @@ pub(crate) mod layout {
         pub(crate) fn for_program<P: ProgramInterface + ?Sized>() -> Self {
             Self { owner: interface_header::<P>, buffer: interface_buffer::<P>, uniform: interface_uniform::<P> }
         }
-    }
-
-    #[cfg(feature = "compiler")]
-    unsafe extern "C" fn push_part(out: *mut c_void, part: Part) {
-        unsafe { &mut *out.cast::<Vec<Part>>() }.push(part);
-    }
-
-    #[cfg(feature = "compiler")]
-    unsafe extern "C" fn pop_part(out: *mut c_void) -> Part {
-        unsafe { &mut *out.cast::<Vec<Part>>() }.pop()
-            .unwrap_or(Part { kind: PartKind::Done, value: ptr::null(), index: 0 })
     }
 
     pub(crate) unsafe extern "C" fn node(value: *const c_void) -> LayoutNode {
@@ -2108,6 +2099,7 @@ mod external {
         pub access: Access,
     }
     #[derive(Clone, Debug)]
+    #[repr(C, u32)]
     pub enum CallStorage {
         Local { base: usize, len: usize },
         Indexed(IndexedSource),
@@ -2119,6 +2111,7 @@ mod external {
         pub word: u32,
     }
     #[derive(Clone, Debug)]
+    #[repr(C)]
     pub struct DatasetBorrow {
         pub frame: [Reg; 2],
         pub handle: Reg,
@@ -3874,6 +3867,7 @@ impl MathOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C, u32)]
 pub enum ElementStride {
     Constant(u64),
     Value([Reg; 2]),
@@ -4012,15 +4006,15 @@ pub enum InstKind {
     },
     LoadIndexed {
         dst: Reg,
-        source: IndexedSource,
         offset: Reg,
         word: u32,
+        source: IndexedSource,
     },
     StoreIndexed {
-        source: IndexedSource,
         offset: Reg,
-        word: u32,
         value: Reg,
+        word: u32,
+        source: IndexedSource,
     },
     Atomic(Atomic),
     Append(Append),
@@ -4050,8 +4044,8 @@ pub enum InstKind {
         dst: Reg,
         address: [Reg; 2],
         index: Reg,
-        stride: ElementStride,
         word: u32,
+        stride: ElementStride,
     },
     RayQuery {
         scene: usize,
@@ -4148,9 +4142,9 @@ pub enum InstKind {
     #[cfg(feature = "compiler")]
     Cleanup { slot:usize, body:Vec<Inst>, failure:Option<Box<crate::check::FailureScope>> },
     TextureStore {
-        texture: TextureSource,
         coordinate: [Reg; 2],
         value: [Reg; 4],
+        texture: TextureSource,
     },
 }
 #[derive(Clone, Debug)]
@@ -5294,18 +5288,10 @@ pub(crate) mod rewrite {
                 }
                 CallArgument::Reference { address, .. } => { let mut v=View::tag(1); v.left=Node::of(address, Kind::Reference); v }
             },
-            Kind::DatasetBorrow => {
-                let b=unsafe { &mut *node.data.cast::<DatasetBorrow>() }; let mut v=View::tag(0);
-                v.first=Span::slice(&mut b.frame); v.a=&mut b.handle; v
-            }
             Kind::Reference => {
                 let r=unsafe { &mut *node.data.cast::<CallReference>() }; let mut v=View::tag(0);
                 v.a=optional(&mut r.offset); v.left=Node::of(&mut r.storage, Kind::Storage); v
             }
-            Kind::Storage => match unsafe { &mut *node.data.cast::<CallStorage>() } {
-                CallStorage::Local { base, len } => { let mut v=View::tag(0); v.a=base; v.len=*len; v }
-                CallStorage::Indexed(source) => { let mut v=View::tag(1); v.left=Node::of(source, Kind::Indexed); v }
-            },
             Kind::Indexed => match unsafe { &mut *node.data.cast::<IndexedSource>() } {
                 IndexedSource::Data { index, .. } => { let mut v=View::tag(0); v.a=index; v }
                 IndexedSource::View { address, index, stride } => {
@@ -5316,15 +5302,12 @@ pub(crate) mod rewrite {
                 }
                 IndexedSource::Tile { index, .. } => { let mut v=View::tag(3); v.a=index; v }
             },
-            Kind::Stride => match unsafe { &mut *node.data.cast::<ElementStride>() } {
-                ElementStride::Constant(_) => View::tag(0),
-                ElementStride::Value(words) => { let mut v=View::tag(1); v.first=Span::slice(words); v }
-            },
             Kind::Texture => {
                 let t=unsafe { &mut *node.data.cast::<TextureSource>() }; let mut v=View::tag(0);
                 v.a=optional(&mut t.element); v.b=optional(&mut t.parameter); v
             }
-            Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Ray => {
+            Kind::DatasetBorrow | Kind::Storage | Kind::Stride
+            | Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Ray => {
                 unsafe extern "C" { #[link_name = "bootstrap.ir_rewrite::inspect_c_mut"] fn c_mut(node: Node) -> View; }
                 unsafe { c_mut(node) }
             }
@@ -5342,13 +5325,6 @@ pub(crate) mod rewrite {
             InstKind::TextureSize { result, texture, level } => { v.first=Span::slice(result); v.a=level; v.left=Node::of(texture,Kind::Texture); }
             InstKind::TextureRead { dst, texture, coordinate, level, .. } => { v.a=dst; v.b=level; v.first=Span::slice(coordinate); v.left=Node::of(texture,Kind::Texture); }
             InstKind::TextureFetch { result, texture, coordinate, level } => { v.first=Span::slice(result); v.second=Span::slice(coordinate); v.a=level; v.left=Node::of(texture,Kind::Texture); }
-            InstKind::TextureStore { texture, coordinate, value } => {
-                v.left = Node::of(texture, Kind::Texture);
-                v.first = Span::slice(coordinate);
-                v.second = Span::slice(value);
-            }
-            InstKind::LoadIndexed { dst, source, offset, .. } => { v.a=dst; v.b=offset; v.left=Node::of(source,Kind::Indexed); }
-            InstKind::StoreIndexed { source, offset, value, .. } => { v.a=offset; v.b=value; v.left=Node::of(source,Kind::Indexed); }
             InstKind::Atomic(a) => { v.a=optional(&mut a.result); v.b=optional(&mut a.offset); v.left=Node::of(&mut a.target,Kind::Indexed); v.right=Node::of(&mut a.op,Kind::AtomicOp); }
             InstKind::Append(a) => { v.a=&mut a.accepted; v.first=Span::pairs(&mut a.values); }
             InstKind::TilePublish(publication) => {
@@ -5357,8 +5333,6 @@ pub(crate) mod rewrite {
             }
             InstKind::TileCollective(c) => { v.first=Span::pairs(&mut c.results); }
             InstKind::Subgroup { dst, value, argument, .. } => { v.a=dst; v.first=Span::slice(value.as_mut_slice()); v.second=Span::slice(argument.as_mut_slice()); }
-            InstKind::Call(call) => { v.left=Node::of(call,Kind::Call); }
-            InstKind::ViewLoad { dst, address, index, stride, .. } => { v.a=dst; v.b=index; v.first=Span::slice(address); v.left=Node::of(stride,Kind::Stride); }
             InstKind::RayQuery { origin, direction, minimum, maximum, cull_back_faces, result, .. } => {
                 v.first=Span::slice(origin); v.second=Span::slice(direction); v.a=minimum; v.b=maximum; v.c=optional(cull_back_faces); v.left=Node::of(result,Kind::Ray);
             }
@@ -5369,6 +5343,8 @@ pub(crate) mod rewrite {
             fixed @ (
                 InstKind::TextureBindingAddress { .. } | InstKind::TextureLevels { .. } |
                 InstKind::TextureAddress { .. } | InstKind::TextureFormat { .. } |
+                InstKind::TextureStore { .. } | InstKind::LoadIndexed { .. } |
+                InstKind::StoreIndexed { .. } | InstKind::Call(..) | InstKind::ViewLoad { .. } |
                 InstKind::TileLength(_) | InstKind::TileLane(_) | InstKind::TileLoad { .. } |
                 InstKind::Print { .. } | InstKind::Constant(..) | InstKind::FunctionAddress(..) |
                 InstKind::PositionAddress { .. } | InstKind::BufferStride(..) |

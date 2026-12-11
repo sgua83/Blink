@@ -1,6 +1,6 @@
 s	s	value_format	codec/value_format.b	value_wire	
 s	l	coff_read	blink/windows/coff.b		
-s	s	layout	codec/layout.b		
+s	s	layout	codec/layout.b	native_rows	
 s	s	builtin_type	codec/builtin_type.b		
 s	s	value_wire	codec/value_wire.b		
 s	s	resource_plan	codec/resource_plan.b	value_wire	

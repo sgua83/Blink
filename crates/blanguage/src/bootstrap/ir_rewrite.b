@@ -174,7 +174,7 @@ void rewrite_words(RewriteSpan words,address context,cfn<usize,address,usize> ma
 }
 void rewrite_stride(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) {
- RewriteView value=host.inspect(source);
+ RewriteView value=inspect_c_mut(source);
  if(value.tag==1){rewrite_words(value.first,mapping.context,mapping.reg);}
 }
 void rewrite_indexed_operands(RewriteView value,RewriteHost host,RewriteInputMap mapping) on cpu
@@ -206,12 +206,12 @@ void rewrite_indexed_locals(RewriteView value,RewriteHost host,RewriteMap mappin
 void rewrite_reference_operands(RewriteView value,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) {
  rewrite_optional(value.a,mapping.context,mapping.reg);
- RewriteView storage=host.inspect(value.left);
+ RewriteView storage=inspect_c_mut(value.left);
  if(storage.tag==1){rewrite_indexed_operands(host.inspect(storage.left),host,mapping);}
 }
 void rewrite_reference_locals(RewriteView value,RewriteHost host,RewriteMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.slot) {
- RewriteView storage=host.inspect(value.left);
+ RewriteView storage=inspect_c_mut(value.left);
  if(storage.tag==0){
   if(storage.length!=0u64){rewrite_word(storage.a,mapping.context,mapping.slot);}
  }else{rewrite_indexed_locals(host.inspect(storage.left),host,mapping);}
@@ -225,7 +225,7 @@ void rewrite_call_inputs(RewriteNode source,RewriteHost host,RewriteInputMap map
   RewriteView argument=host.inspect(rewrite_node_at(value.first,index,N_ARGUMENT));
   if(argument.tag==0){
    if(address_bits(argument.left.data)!=0u64){
-    RewriteView borrow=host.inspect(argument.left);
+    RewriteView borrow=inspect_c_mut(argument.left);
     rewrite_words(borrow.first,mapping.context,mapping.reg);rewrite_word(borrow.a,mapping.context,mapping.reg);
    }
    rewrite_words(argument.first,mapping.context,mapping.reg);
@@ -266,6 +266,16 @@ RewriteView instruction_fields(RewriteView source) on cpu {
  RewriteView value=source;
  let instruction=value.left.data;
  u32 tag=value.tag;
+ if(tag==OP_INVOKE){
+  value.left=RewriteNode(native_field(instruction,8u64),N_CALL);
+  return value;
+ }
+ if(tag==OP_TEXTURE_STORE){
+  value.first=RewriteSpan(native_field(instruction,8u64),2u64,size_of<usize>());
+  value.second=RewriteSpan(native_field(instruction,24u64),4u64,size_of<usize>());
+  value.left=RewriteNode(native_field(instruction,56u64),N_TEXTURE);
+  return value;
+ }
  if(tag==OP_STORE){
   value.b=native_field(instruction,16u64);
   value.d=native_field(instruction,32u64);
@@ -278,7 +288,14 @@ RewriteView instruction_fields(RewriteView source) on cpu {
   return value;
  }
  value.a=native_field(instruction,8u64);
- if(tag==OP_TEXTURE_BINDING_ADDRESS||tag==OP_TEXTURE_LEVELS
+ if(tag==OP_LOAD_INDEXED||tag==OP_STORE_INDEXED){
+  value.b=native_field(instruction,16u64);
+  value.left=RewriteNode(native_field(instruction,32u64),N_INDEXED);
+ }else if(tag==OP_VIEW_LOAD){
+  value.first=RewriteSpan(native_field(instruction,16u64),2u64,size_of<usize>());
+  value.b=native_field(instruction,32u64);
+  value.left=RewriteNode(native_field(instruction,48u64),N_STRIDE);
+ }else if(tag==OP_TEXTURE_BINDING_ADDRESS||tag==OP_TEXTURE_LEVELS
     ||tag==OP_TEXTURE_ADDRESS||tag==OP_TEXTURE_FORMAT){
   value.left=RewriteNode(native_field(instruction,16u64),N_TEXTURE);
  }else if(tag==OP_FUNCTION_ADDRESS||tag==OP_POSITION_ADDRESS){
@@ -444,6 +461,9 @@ extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Spa
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) {rewrite_inputs(instruction_fields(host.inspect(source)),host,mapping);}
 
+struct MutDatasetBorrow { array<usize, 2> frame; usize handle; usize parameter; usize call; };
+struct MutCallStorage { u32 tag; usize base; usize len; };
+struct MutElementStride { u32 tag; array<usize, 2> words; };
 struct MutAtomicOp { u32 tag; usize first; usize second; };
 struct MutMemoryAlias { u32 tag; usize first; usize second; };
 struct MutDivision { u32 tag; usize first; usize second; };
@@ -457,6 +477,31 @@ RewriteView empty_rewrite_view(u32 tag) on cpu {
 }
 
 extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu {
+    if (node.kind == N_DATASET_BORROW) {
+        RewriteView v = empty_rewrite_view(0);
+        v.first = RewriteSpan(address_of(unsafe_position<MutDatasetBorrow>(node.data).frame[0]), 2u64, size_of<usize>());
+        v.a = address_of(unsafe_position<MutDatasetBorrow>(node.data).handle);
+        return v;
+    }
+    if (node.kind == N_STORAGE) {
+        let storage = unsafe_position<MutCallStorage>(node.data);
+        RewriteView v = empty_rewrite_view(storage.tag);
+        if (storage.tag == 0) {
+            v.a = address_of(unsafe_position<MutCallStorage>(node.data).base);
+            v.length = storage.len;
+        } else {
+            v.left = RewriteNode(address_of(unsafe_position<MutCallStorage>(node.data).base), N_INDEXED);
+        }
+        return v;
+    }
+    if (node.kind == N_STRIDE) {
+        let stride = unsafe_position<MutElementStride>(node.data);
+        RewriteView v = empty_rewrite_view(stride.tag);
+        if (stride.tag == 1) {
+            v.first = RewriteSpan(address_of(unsafe_position<MutElementStride>(node.data).words[0]), 2u64, size_of<usize>());
+        }
+        return v;
+    }
     if (node.kind == N_ATOMIC_OP) {
         let op = unsafe_position<MutAtomicOp>(node.data);
         if (op.tag == u32(AtomicOperation::Load)) { return empty_rewrite_view(0); }

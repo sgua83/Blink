@@ -48,10 +48,7 @@ address layout_argument(LayoutNode node, u64 index) on cpu;
 struct LayoutField { LayoutText name; u32 offset; address value; };
 struct LayoutVariant { LayoutText name; u32 discriminant; u32 offset; address value; };
 
-enum LayoutPartKind : u32 {
-    Done=0; Value=1; Fields=2; Variants=3; Array=4; View=5; Dataset=6; End=7; Close=8; Release=9;
-};
-struct LayoutPart { LayoutPartKind kind; address value; usize index; };
+struct LayoutStack { address data; u64 count; u64 capacity; };
 
 enum LayoutNeed : u32 { Done=0; Resolve=1; Release=2; };
 struct LayoutRequest { LayoutNeed need; address value; };
@@ -76,17 +73,18 @@ extern "C" void write_value(LayoutOutput output, address value,
     requires nonzero(output.append)
     requires nonzero(node) requires nonzero(field) requires nonzero(variant) requires nonzero(dataset_name);
 
-extern "C" LayoutRequest next_reference(LayoutOutput output, address out,
-    cfn<void,address,LayoutPart> push, cfn<LayoutPart,address> pop,
+extern "C" LayoutStack start_expanded_layout(address root) on cpu;
+extern "C" void release_layout_stack(inout LayoutStack stack) on cpu;
+
+extern "C" LayoutRequest next_reference(LayoutOutput output, inout LayoutStack stack,
     cfn<LayoutNode,address> node, cfn<LayoutField,address,u64> field,
     cfn<LayoutVariant,address,u64> variant, cfn<void,address,address> dataset_name) on cpu
     requires nonzero(output.append)
-    requires nonzero(push) requires nonzero(pop)
     requires nonzero(node) requires nonzero(field) requires nonzero(variant) requires nonzero(dataset_name);
 
-extern "C" void resolved_element(LayoutOutput output, address out, address value, u32 repeated,
-    cfn<void,address,LayoutPart> push, cfn<LayoutNode,address> node_fn) on cpu
-    requires nonzero(output.append) requires nonzero(push) requires nonzero(node_fn);
+extern "C" void resolved_element(LayoutOutput output, inout LayoutStack stack, address value, u32 repeated,
+    cfn<LayoutNode,address> node_fn) on cpu
+    requires nonzero(output.append) requires nonzero(node_fn);
 
 extern "C" void write_interface(LayoutOutput output, address owner,
     cfn<LayoutNode,address> node, cfn<LayoutField,address,u64> field,

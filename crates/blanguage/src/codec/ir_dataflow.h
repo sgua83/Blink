@@ -149,4 +149,5 @@ extern "C" u32 binary_op_from_source(address bytes, usize length, u8 floating, u
 extern "C" u32 tile_op_operator(u8 op) on cpu;
 extern "C" u32 tile_op_exclusive(u8 op) on cpu;
 extern "C" View inspect_c_node(Node node) on cpu;
+extern "C" View inspect_c_storage_node(Node node) on cpu;
 extern "C" CallInputSpan call_input_span(inout usize offset, usize components, u32 reference) on cpu;
