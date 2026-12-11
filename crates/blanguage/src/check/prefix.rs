@@ -234,7 +234,7 @@ pub(super) fn initialized(program: &Program, outputs: &[crate::check::compiled_c
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::stage_initialized"]
+    #[link_name = "bootstrap.function_body_parallel::impl_stage_initialized"]
     fn stage_initialized(known: u32, count: u32, binding: usize, word: u32, outputs: DomainOutputs<'_>,
         context: *const c_void, length: unsafe extern "C" fn(*const c_void, usize, usize) -> u32) -> u32;
 }
@@ -268,11 +268,7 @@ pub(super) fn prove(
     if scopes.holds(PrefixRelation { domain_region: None, domain, count },program) {
         return Ok(count);
     }
-    source.fail(
-        span,
-        "B191",
-        "prefix 计数缺少当前类型作用域中的生产证明或接口能力，或已被其他阶段改写",
-    )
+    Err(prefix_error(source, span, 2, 0, ""))
 }
 pub(super) fn required_relation(
     program: &Program,
@@ -306,11 +302,8 @@ impl From<&str> for ContractText {
 #[repr(C)]
 struct ContractBuffer { ty: *const Ty, binding: u64, single: u32, readable: u32 }
 
-#[repr(u32)]
-enum BindProblem { None, Domain, Counter, CounterField, CounterType, CounterShape, CounterAccess, UnsupportedContract, Unproved }
-
 #[repr(C)]
-struct BoundPrefix { row: PrefixRow, problem: BindProblem }
+struct BoundPrefix { row: PrefixRow, problem: u32 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts_scopes::impl_bind_prefix"]
@@ -318,6 +311,32 @@ unsafe extern "C" {
         requires_access: u32, context: *const c_void, paths: crate::ir::PathHost,
         buffer: unsafe extern "C" fn(*const c_void, ContractText) -> ContractBuffer,
         counter_type: unsafe extern "C" fn(*const Ty) -> u32) -> BoundPrefix;
+    #[link_name = "bootstrap.prefix_diagnostics::format_prefix_diagnostic"]
+    fn format_prefix_diagnostic(
+        domain: u32, status: u32, extra: crate::names::Bytes, context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, u32, crate::names::Bytes),
+    );
+}
+
+unsafe extern "C" fn record_prefix_diagnostic(raw: *mut c_void, code: u32, message: crate::names::Bytes) {
+    unsafe { *raw.cast::<(u32, String)>() = (code, message.text().into()); }
+}
+
+fn prefix_error(source: &Source, span: Span, domain: u32, status: u32, extra: &str) -> Diagnostic {
+    let mut out = (0u32, String::new());
+    unsafe {
+        format_prefix_diagnostic(
+            domain, status, crate::names::Bytes::new(extra),
+            std::ptr::from_mut(&mut out).cast(), record_prefix_diagnostic,
+        );
+    }
+    let code = match out.0 {
+        172 => "B172", 173 => "B173", 174 => "B174", 175 => "B175", 185 => "B185",
+        190 => "B190", 191 => "B191", 192 => "B192", 193 => "B193", 194 => "B194",
+        220 => "B220", 221 => "B221", 222 => "B222", 225 => "B225", 226 => "B226",
+        _ => unreachable!(),
+    };
+    Diagnostic { source: source.clone(), span, code, message: out.1 }
 }
 
 struct BindContext<'a, F> { program: &'a Program, binding: F }
@@ -356,26 +375,10 @@ where F: Fn(&str) -> Option<(usize, Access)> {
         bind_prefix(data.into(), count.into(), field.into(), u32::from(kind == ContractKind::Requires),
             std::ptr::from_ref(&context).cast(), crate::ir::path_host(), contract_buffer::<F>, counter_type)
     };
-    if let Some((code, message)) = bind_diagnostic(result.problem) {
-        return d.source.fail(span, code, message);
+    if result.problem != 0 {
+        return Err(prefix_error(&d.source, span, 0, result.problem, ""));
     }
     Ok(result.row.into())
-}
-
-fn bind_diagnostic(problem: BindProblem) -> Option<(&'static str, &'static str)> {
-    let (code, message) = match problem {
-        BindProblem::None => return None,
-        BindProblem::Domain => ("B192", "前缀域约束需要命名 dataset 参数"),
-        BindProblem::Counter => ("B173", "未知集合运算数据集"),
-        BindProblem::CounterField => ("B174", "未知集合运算字段"),
-        BindProblem::CounterType => ("B175", "集合运算字段需要 U32"),
-        BindProblem::CounterShape => ("B192", "前缀域约束需要独立形状 1 资源中的 u32 计数字段"),
-        BindProblem::CounterAccess => ("B192", "requires prefix 的计数参数需要 read 或 inout 能力"),
-        BindProblem::UnsupportedContract => ("B225",
-                    "整域接口接受prefix域约束及same_length长度前提；值约束用于普通／cooperative函数"),
-        BindProblem::Unproved => ("B193", "ensures prefix 未由本函数当前生产证明或有效输入能力支持"),
-    };
-    Some((code, message))
 }
 
 #[repr(u32)]
@@ -394,7 +397,7 @@ struct PrefixDeclaration {
 }
 
 #[repr(C)]
-struct PrefixDeclarationProblem { index: u64, problem: BindProblem }
+struct PrefixDeclarationProblem { index: u64, problem: u32 }
 
 unsafe extern "C" fn read_prefix_declaration(rows: *const c_void, index: u64) -> PrefixDeclaration {
     let row = unsafe { &*rows.cast::<FunctionContract>().add(index as usize) };
@@ -467,8 +470,8 @@ fn declare_prefixes(
     let mut output = Vec::new();
     let mut bound = Vec::new();
     let error = select(binding, contracts, mode, scope, &mut output, &mut bound);
-    if let Some((code, message)) = bind_diagnostic(error.problem) {
-        return d.source.fail(contracts[error.index as usize].span, code, message);
+    if error.problem != 0 {
+        return Err(prefix_error(&d.source, contracts[error.index as usize].span, 0, error.problem, ""));
     }
     Ok((output, bound))
 }
@@ -501,21 +504,18 @@ pub(super) fn proved_guarantees(
         prove_bound_prefixes(guarantees.as_ptr().cast(), guarantees.len() as u64, std::ptr::from_ref(program).cast(),
             facts.scopes.0, std::ptr::from_mut(&mut output).cast(), read_bound_prefix, prefix_domain_bytes, emit_prefix_row)
     };
-    if let Some((code, message)) = bind_diagnostic(error.problem) {
-        return d.source.fail(guarantees[error.index as usize].1, code, message);
+    if error.problem != 0 {
+        return Err(prefix_error(&d.source, guarantees[error.index as usize].1, 0, error.problem, ""));
     }
     Ok(output)
 }
-
-#[repr(u32)]
-enum ElementDeclarationState { End, Ready, Output, Path, Resource, Access, Member, IndexType, IndexTarget }
 
 #[repr(C)]
 struct ElementDeclaration {
     index: u64,
     binding: u64,
     target: u64,
-    state: ElementDeclarationState,
+    state: u32,
 }
 
 #[repr(C)]
@@ -620,20 +620,13 @@ pub(super) async fn element_requirements(world: &World, buffers: &[Buffer], env:
         let declaration = unsafe { bind_element_declaration(contracts.as_ptr().cast(), contracts.len() as u64, index,
             std::ptr::from_mut(&mut context).cast(), read_prefix_declaration, element_dataset,
             element_member, element_selected, element_component_u32) };
-        use ElementDeclarationState as State;
-        let error = match declaration.state {
-            State::End => break,
-            State::Ready => None,
-            State::Output => Some("整域字段值条件声明实际输入前提；输出由完整真实写入推导"),
-            State::Path => Some("整域字段值条件需要实际dataset共同元素的[*]字段选择"),
-            State::Resource => Some("整域字段值条件需要实际dataset共同元素源"),
-            State::Access => Some("共同输入字段需要普通read或inout访问"),
-            State::Member => return Err(context.diagnostic.take().unwrap()),
-            State::IndexType => Some("index字段需要u32标量或向量分量"),
-            State::IndexTarget => Some("整域index需要独立dataset目标"),
-        };
+        match declaration.state {
+            0 => break,
+            1 => {}
+            6 => return Err(context.diagnostic.take().unwrap()),
+            state => return Err(prefix_error(&d.source, contracts[declaration.index as usize].span, 1, state, "")),
+        }
         let contract = &contracts[declaration.index as usize];
-        if let Some(error) = error { return d.source.fail(contract.span, "B225", error); }
 
         let (ty, components) = context.projected.take().unwrap();
         let binding = declaration.binding as usize;
@@ -992,7 +985,7 @@ impl Facts {
                 element_contract_fact, element_contract_buffer, element_contract_field, read_element_requirement_range,
                 element_same_length)
         };
-        if accepted == 0 { return source.fail(span, "B226", "整域调用前尚未证明共同字段的数值／目标索引前提"); }
+        if accepted == 0 { return Err(prefix_error(source, span, 2, 1, "")); }
         Ok(())
     }
 }
@@ -1002,11 +995,11 @@ pub(super) fn input(program:&Program,env:&BTreeMap<String,Root>,expr:&Expr,d:&De
  let source=unsafe {collective_prefix_input(expr.signature_node())};
  match source.kind {
   CollectivePrefixKind::Plain=>Ok((expr.clone(),None)),
-  CollectivePrefixKind::Arity=>d.source.fail(expr.span(),"B194","集合前缀域需要 dataset 和计数字段"),
-  CollectivePrefixKind::WrongName=>d.source.fail(expr.child::<crate::syntax::wire::ExprNode>(source.root).span(),"B194","集合前缀域需要命名 dataset"),
+  CollectivePrefixKind::Arity=>Err(prefix_error(&d.source,expr.span(),2,2,"")),
+  CollectivePrefixKind::WrongName=>Err(prefix_error(&d.source,expr.child::<crate::syntax::wire::ExprNode>(source.root).span(),2,3,"")),
   CollectivePrefixKind::Prefix=>{
    let value:Expr=expr.child(source.root);
-   let Some(Root::Data(domain,_))=env.get(expr.source_view().text(source.name))else{return d.source.fail(value.span(),"B194","集合前缀域需要命名 dataset");};
+   let Some(Root::Data(domain,_))=env.get(expr.source_view().text(source.name))else{return Err(prefix_error(&d.source,value.span(),2,3,""));};
    let count=resolve(program,env,*domain,&expr.child(source.count),d,facts)?;
    Ok((value,Some(count)))
   }
@@ -1022,9 +1015,7 @@ pub(super) fn field(
 ) -> Result<(usize, u32, Access, Option<PrefixCount>)> {
     let (binding, word, access, prefix, ty) = typed_field(program, env, expr, d, facts)?;
     if ty != Ty::scalar(scalar) {
-        return d
-            .source
-            .fail(expr.span(), "B175", format!("集合运算字段需要 {scalar:?}"));
+        return Err(prefix_error(&d.source, expr.span(), 2, 4, &format!("{scalar:?}")));
     }
     Ok((binding, word, access, prefix))
 }
@@ -1035,12 +1026,12 @@ unsafe extern "C" fn field_initialized(context:*const std::ffi::c_void,index:u64
 }
 pub(super) fn typed_field(program:&Program,env:&BTreeMap<String,Root>,expr:&Expr,d:&Definition,facts:&Facts)->Result<(usize,u32,Access,Option<PrefixCount>,Ty)> {
  if unsafe {collective_field_syntax(expr.signature_node())}.member==0 {
-  return d.source.fail(expr.span(),"B172","集合输入需要 dataset.field 或 prefix(dataset,count.field).field");
+  return Err(prefix_error(&d.source,expr.span(),2,5,""));
  }
  let (binding,word,access,ty,prefix)=collective_projection(expr,d,expr.span(),|base| {
   let (value,prefix)=input(program,env,base,d,facts)?;
   let source=unsafe {collective_field_syntax(value.signature_node())};
-  if source.named==0 {return d.source.fail(expr.span(),"B172","集合运算参数必须是命名数据集字段");}
+  if source.named==0 {return Err(prefix_error(&d.source,expr.span(),2,6,""));}
   let (binding,access,ty)=collective_root(program,env,value.source_view().text(source.name),d,expr.span())?;
   Ok((binding,0,access,ty,prefix))
  })?;
@@ -1050,7 +1041,7 @@ pub(super) fn typed_field(program:&Program,env:&BTreeMap<String,Root>,expr:&Expr
 }
 
 /// 集合阶段只读取源字段并写目标的真实分量；同一独占记录的不同字不发生别名。
-#[allow(dead_code)] // Produced by bootstrap.function_body.
+#[allow(dead_code)] // Produced by bootstrap.function_body_places.
 #[repr(u32)]
 enum PrefixOutputKind { BadArguments, BadOutput, Name }
 
@@ -1059,10 +1050,6 @@ struct PrefixOutput {
     kind: PrefixOutputKind,
     name: crate::syntax::wire::Text,
 }
-
-#[allow(dead_code)] // Produced by bootstrap.function_body.
-#[repr(u32)]
-enum Admission { Accepted, Views, Domain, Pair }
 
 #[repr(C)]
 struct ClearPlan {
@@ -1073,16 +1060,16 @@ struct ClearPlan {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_body::prefix_output"]
+    #[link_name = "bootstrap.function_body_places::impl_prefix_output"]
     fn prefix_output(source: crate::syntax::wire::StorageView, args: crate::syntax::wire::Slice, count: usize) -> PrefixOutput;
-    #[link_name = "bootstrap.function_body::append_targets"]
+    #[link_name = "bootstrap.function_body_places::impl_append_targets"]
     fn append_targets(output: usize, counter: usize, target: Access, count: Access, initialized: u32, single_u32: u32) -> u32;
-    #[link_name = "bootstrap.function_body::append_admission"]
+    #[link_name = "bootstrap.function_body_places::impl_append_admission"]
     fn append_admission(views: u32, overlaps: u32, target: usize, count: usize, word: u32,
-        context: *mut PositionAppendIter<'_>, next: unsafe extern "C" fn(*mut PositionAppendIter<'_>) -> PositionAppend) -> Admission;
-    #[link_name = "bootstrap.function_body::append_fields"]
+        context: *mut PositionAppendIter<'_>, next: unsafe extern "C" fn(*mut PositionAppendIter<'_>) -> PositionAppend) -> u32;
+    #[link_name = "bootstrap.function_body_places::impl_append_fields"]
     fn append_fields(count: usize, context: *mut c_void, field: unsafe extern "C" fn(*mut c_void, usize));
-    #[link_name = "bootstrap.function_body::clear_prefix_plan"]
+    #[link_name = "bootstrap.function_body_places::impl_clear_prefix_plan"]
     fn clear_prefix_plan(output: usize, counter: usize, target: Access, count: Access, single: u32, word: u32) -> ClearPlan;
     #[link_name = "codec.ir_dataflow::emit_clear_prefix_ir"]
     fn emit_clear_prefix_ir(context: *mut c_void, output: *mut c_void,
@@ -1113,20 +1100,18 @@ pub(super) fn clear_prefix(
     let source = args.source_view();
     let output = unsafe { prefix_output(source.storage(), args.source_slice(), 2) };
     let (target, target_access) = match output.kind {
-        PrefixOutputKind::BadArguments =>
-            return d.source.fail(span, "B220", "clear_prefix(输出, 计数字段) 需要两个参数"),
-        PrefixOutputKind::BadOutput =>
-            return d.source.fail(args.at(0).span(), "B190", "集合输入／输出需要命名 dataset"),
+        PrefixOutputKind::BadArguments => return Err(prefix_error(&d.source, span, 3, 4, "")),
+        PrefixOutputKind::BadOutput => return Err(prefix_error(&d.source, args.at(0).span(), 3, 5, "")),
         PrefixOutputKind::Name => match env.get(source.text(output.name)) {
             Some(Root::Data(binding, access)) => (*binding, *access),
-            _ => return d.source.fail(args.at(0).span(), "B190", "集合输入／输出需要命名 dataset"),
+            _ => return Err(prefix_error(&d.source, args.at(0).span(), 3, 5, "")),
         },
     };
     let (binding, word, count_access) = collective_field(program, env, &args.at(1), d, Scalar::U32)?;
     let plan = unsafe { clear_prefix_plan(target, binding, target_access, count_access,
         u32::from(program.buffers[binding].count == Some(1)), word) };
     if plan.allowed == 0 {
-        return d.source.fail(span, "B221", "clear_prefix 需要独立的普通可写输出和形状 1 的 u32 计数字段");
+        return Err(prefix_error(&d.source, span, 3, 6, ""));
     }
     let relation = PrefixRelation {
         domain_region: None, domain: target, count: PrefixCount { binding, word },
@@ -1173,13 +1158,11 @@ impl Builder<'_> {
         let source = args.source_view();
         let output = unsafe { prefix_output(source.storage(), args.source_slice(), 3) };
         let target = match output.kind {
-            PrefixOutputKind::BadArguments =>
-                return self.fail(span, "B220", "append(输出, 计数字段, 完整记录值) 需要三个参数"),
-            PrefixOutputKind::BadOutput =>
-                return self.fail(args.at(0).span(), "B221", "append 输出需要命名 dataset"),
+            PrefixOutputKind::BadArguments => return Err(prefix_error(self.scope.source(), span, 3, 7, "")),
+            PrefixOutputKind::BadOutput => return Err(prefix_error(self.scope.source(), args.at(0).span(), 3, 8, "")),
             PrefixOutputKind::Name => match self.env.get(source.text(output.name)) {
                 Some(Binding::Data(view)) => view.binding,
-                _ => return self.fail(args.at(0).span(), "B221", "append 输出需要命名 dataset"),
+                _ => return Err(prefix_error(self.scope.source(), args.at(0).span(), 3, 8, "")),
             },
         };
         let (binding, word, ty) = self.dataset_field(&args.at(1))?;
@@ -1188,7 +1171,7 @@ impl Builder<'_> {
             u32::from(self.initialized.contains(&Position::Element(binding, word))),
             u32::from(self.program.buffers[binding].count == Some(1) && ty == Ty::scalar(Scalar::U32))) };
         if allowed == 0 {
-            return self.fail(span, "B221", "append 需要普通独占元素／tile 输入域之外的可写输出及独立 inout 形状 1 资源中的 u32 计数字段；两者不能别名");
+            return Err(prefix_error(self.scope.source(), span, 3, 9, ""));
         }
         let argument = args.at(2);
         let Some(value) = (unsafe { self.world.call(self.expr(&argument)).await })? else { return Ok(None); };
@@ -1196,14 +1179,8 @@ impl Builder<'_> {
         let overlaps = self.element_domains.contains(&target) || self.element_domains.contains(&binding);
         let admission = unsafe { append_admission(u32::from(value.ty.contains_views()), u32::from(overlaps),
             target, binding, word, &mut self.appends.iter(), next_position_append) };
-        match admission {
-            Admission::Accepted => {}
-            Admission::Views =>
-                return self.fail(argument.span(), "B185", "append不能写出持久view载荷；原引用图须保持"),
-            Admission::Domain =>
-                return self.fail(span, "B221", "append 输出／计数不能与本阶段普通独占元素或 tile 输入域重叠"),
-            Admission::Pair =>
-                return self.fail(span, "B222", "同一并行阶段的 append 输出与计数必须一对一配对"),
+        if admission != 0 {
+            return Err(prefix_error(self.scope.source(), if admission == 1 { argument.span() } else { span }, 3, admission, ""));
         }
         self.appends.insert(target, count);
         self.reads.insert(binding);

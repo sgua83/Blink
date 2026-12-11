@@ -90,12 +90,6 @@ extern "C" TextureUseStep texture_use_step(inout u32 phase,TextureUse use_kind,u
     usize count,TextureUseFacts facts) on cpu;
 extern "C" u32 texture_store_row(u32 first,usize binding,address context,
     cfn<u32,address,usize> ensures memory(read) storage) on cpu requires nonzero(storage);
-extern "C" PrefixOutput prefix_output(StorageView source,Slice arguments,usize count) on cpu;
-extern "C" bool append_targets(usize target,usize count,u32 target_access,u32 count_access,bool initialized,bool single_u32) on cpu;
-extern "C" AppendAdmission append_admission(bool views,bool overlaps,usize target,usize count,u32 word,
-    address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next);
-extern "C" void append_fields(usize count,address context,cfn<void,address,usize> field) on cpu requires nonzero(field);
-extern "C" ClearPrefixPlan clear_prefix_plan(usize target,usize count,u32 target_access,u32 count_access,bool single,u32 word) on cpu;
 extern "C" AtomicOrder atomic_argument_order(StorageView source,Slice arguments,usize index) on cpu;
 extern "C" OrdinalStep ordinal_step(LocalCursor cursor,StorageView source,Slice arguments,OrdinalFacts facts) on cpu;
 extern "C" RecordConstructStep record_construct_step(Cursor cursor,RecordConstructFacts facts) on cpu;
@@ -115,9 +109,6 @@ extern "C" ParallelPrepareStep advance_parallel_prepare(u32 resumed, SignatureNo
 extern "C" void initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,u32,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void produce_parallel_output(inout ParallelOutputFacts facts, address context, cfn<void,address,ParallelOutputNeed,u64,inout<ParallelOutputFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void publish_parallel_effects(inout ParallelEffectsFacts facts, address context, cfn<void,address,ParallelEffectsNeed,u64,inout<ParallelEffectsFacts>> apply) on cpu requires nonzero(apply);
-extern "C" u32 stage_initialized(u32 known, u32 count, usize binding, u32 word,
-    DomainOutputs outputs, address context, cfn<u32,address,usize,usize> length) on cpu
-    requires nonzero(outputs.read) requires nonzero(length);
 extern "C" void promote_stage_roots(inout PromoteStageFacts facts, address context, cfn<void,address,PromoteStageNeed,u64,inout<PromoteStageFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts, address context, cfn<void,address,StageWriteInitNeed,u64,inout<StageWriteInitFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void publish_collective_initialization(inout CollectiveInitFacts facts, address context, cfn<void,address,CollectiveInitStep,u64,inout<CollectiveInitFacts>> apply) on cpu requires nonzero(apply);

@@ -76,12 +76,6 @@ extern "C" TextureUseStep texture_use_step(inout u32 phase,TextureUse use_kind,u
     usize count,TextureUseFacts facts) on cpu { return impl_texture_use_step(phase, use_kind, gpu, in_function, count, facts); }
 extern "C" u32 texture_store_row(u32 first,usize binding,address context,
     cfn<u32,address,usize> ensures memory(read) storage) on cpu requires nonzero(storage) { return impl_texture_store_row(first, binding, context, storage); }
-extern "C" PrefixOutput prefix_output(StorageView source,Slice arguments,usize count) on cpu { return impl_prefix_output(source, arguments, count); }
-extern "C" bool append_targets(usize target,usize count,u32 target_access,u32 count_access,bool initialized,bool single_u32) on cpu { return impl_append_targets(target, count, target_access, count_access, initialized, single_u32); }
-extern "C" AppendAdmission append_admission(bool views,bool overlaps,usize target,usize count,u32 word,
-    address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next) { return impl_append_admission(views, overlaps, target, count, word, context, next); }
-extern "C" void append_fields(usize count,address context,cfn<void,address,usize> field) on cpu requires nonzero(field) { impl_append_fields(count, context, field); }
-extern "C" ClearPrefixPlan clear_prefix_plan(usize target,usize count,u32 target_access,u32 count_access,bool single,u32 word) on cpu { return impl_clear_prefix_plan(target, count, target_access, count_access, single, word); }
 extern "C" AtomicOrder atomic_argument_order(StorageView source,Slice arguments,usize index) on cpu { return impl_atomic_argument_order(source, arguments, index); }
 extern "C" OrdinalStep ordinal_step(LocalCursor cursor,StorageView source,Slice arguments,OrdinalFacts facts) on cpu { return impl_ordinal_step(cursor, source, arguments, facts); }
 extern "C" RecordConstructStep record_construct_step(Cursor cursor,RecordConstructFacts facts) on cpu { return impl_record_construct_step(cursor, facts); }
@@ -101,9 +95,6 @@ extern "C" ParallelPrepareStep advance_parallel_prepare(u32 resumed, SignatureNo
 extern "C" void initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,u32,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply) { impl_initialize_parallel_environment(facts, context, apply); }
 extern "C" void produce_parallel_output(inout ParallelOutputFacts facts, address context, cfn<void,address,ParallelOutputNeed,u64,inout<ParallelOutputFacts>> apply) on cpu requires nonzero(apply) { impl_produce_parallel_output(facts, context, apply); }
 extern "C" void publish_parallel_effects(inout ParallelEffectsFacts facts, address context, cfn<void,address,ParallelEffectsNeed,u64,inout<ParallelEffectsFacts>> apply) on cpu requires nonzero(apply) { impl_publish_parallel_effects(facts, context, apply); }
-extern "C" u32 stage_initialized(u32 known, u32 count, usize binding, u32 word,
-    DomainOutputs outputs, address context, cfn<u32,address,usize,usize> length) on cpu
-    requires nonzero(outputs.read) requires nonzero(length) { return impl_stage_initialized(known, count, binding, word, outputs, context, length); }
 extern "C" void promote_stage_roots(inout PromoteStageFacts facts, address context, cfn<void,address,PromoteStageNeed,u64,inout<PromoteStageFacts>> apply) on cpu requires nonzero(apply) { impl_promote_stage_roots(facts, context, apply); }
 extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts, address context, cfn<void,address,StageWriteInitNeed,u64,inout<StageWriteInitFacts>> apply) on cpu requires nonzero(apply) { impl_publish_parallel_initialization(facts, context, apply); }
 extern "C" void publish_collective_initialization(inout CollectiveInitFacts facts, address context, cfn<void,address,CollectiveInitStep,u64,inout<CollectiveInitFacts>> apply) on cpu requires nonzero(apply) { impl_publish_collective_initialization(facts, context, apply); }
