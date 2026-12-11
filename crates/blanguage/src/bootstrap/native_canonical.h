@@ -38,8 +38,8 @@ extern "C" void bind_canonical_source(address context, usize index, SourceAccess
     requires nonzero(storage) requires nonzero(content) requires nonzero(resource);
 
 extern "C" u32 collect_canonical_initializations(address context, usize count,
-    cfn<u32,address,usize> valid, cfn<void,address,usize> keep) on cpu
-    requires nonzero(valid) requires nonzero(keep);
+    cfn<u32,address,usize> keep) on cpu
+    requires nonzero(keep);
 
 extern "C" void bind_canonical_initializations(address context, usize count,
     cfn<u32,address,usize> local, cfn<void,address,usize> bind) on cpu
@@ -52,13 +52,10 @@ extern "C" usize bind_canonical_prefix(address context, usize slot, u32 dataset,
 struct Completion { u64 address; u64 count; };
 
 extern "C" usize bind_return_model(address context, usize base,
-    cfn<usize,address> capture,
-    cfn<void,address,usize,usize> rebind,
-    cfn<u32,address,usize,usize> register_binding,
-    cfn<void,address,usize> identity,
+    cfn<usize,address,usize> prepare,
+    cfn<void,address,usize,usize> register_binding,
     cfn<void,address> resources) on cpu
-    requires nonzero(capture) requires nonzero(rebind)
-    requires nonzero(register_binding) requires nonzero(identity) requires nonzero(resources);
+    requires nonzero(prepare) requires nonzero(register_binding) requires nonzero(resources);
 
 extern "C" void bind_return_resource(address context, usize depth, usize model, u32 borrowed,
     BorrowEdgeGroup nested_sources,

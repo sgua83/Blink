@@ -268,19 +268,22 @@ mod task_callbacks {
         returned_regs: Vec<Reg>,
     }
 
+    fn load_pointer_word(builder: &mut Builder<'_>, address: [Reg; 2], zero: Reg, scalar: Scalar, word: u32) -> Reg {
+        let dst = builder.reg(scalar);
+        builder.emit(InstKind::LoadIndexed {
+            dst,
+            source: IndexedSource::Pointer { address, index: zero, stride: 1, aliases: Vec::new() },
+            offset: zero,
+            word,
+        });
+        dst
+    }
+
     unsafe extern "C" fn selection_load(
         context: *mut c_void, low: Reg, high: Reg, original: Reg, word: u32, scalar: Scalar, returned: u32,
     ) {
         let context = unsafe { &mut *context.cast::<SelectionWriter<'_, '_>>() };
-        let dst = context.builder.reg(scalar);
-        context.builder.emit(InstKind::LoadIndexed {
-            dst,
-            source: IndexedSource::Pointer {
-                address: [low, high], index: context.zero, stride: 1, aliases: Vec::new(),
-            },
-            offset: context.zero,
-            word,
-        });
+        let dst = load_pointer_word(context.builder, [low, high], context.zero, scalar, word);
         if returned != 0 {
             context.returned_regs.push(dst);
         } else {
@@ -575,13 +578,7 @@ mod task_callbacks {
 
     unsafe extern "C" fn load_word(context: *mut c_void, packet: u32, scalar: Scalar, word: u32) -> Reg {
         let code = unsafe { &mut *context.cast::<CompletionCode<'_>>() };
-        let builder = unsafe { &mut *code.builder };
-        let dst = builder.reg(scalar);
-        let source = IndexedSource::Pointer {
-            address: code.packets[packet as usize], index: code.zero, stride: 1, aliases: Vec::new(),
-        };
-        builder.emit(InstKind::LoadIndexed { dst, source, offset: code.zero, word });
-        dst
+        load_pointer_word(unsafe { &mut *code.builder }, code.packets[packet as usize], code.zero, scalar, word)
     }
 
     unsafe extern "C" fn initialize_guards(context: *mut c_void, count: usize) {
@@ -708,7 +705,7 @@ mod model {
         component_word: offset_of!((Scalar, u32), 1),
     };
 
-    unsafe extern "C" fn payloads(list: Read, count: *mut usize) -> *const Option<Box<Returned>> {
+    pub(super) unsafe extern "C" fn payloads(list: Read, count: *mut usize) -> *const Option<Box<Returned>> {
         let list = unsafe { &*list.cast::<Payloads>() };
         unsafe { *count = list.len() };
         list.as_ptr()
@@ -753,7 +750,7 @@ mod model {
         residency: unsafe extern "C" fn(Write, Read, Read),
         element_residency: unsafe extern "C" fn(Write, Read, Read),
         prefixes: unsafe extern "C" fn(Write, Read, Read),
-        elements: unsafe extern "C" fn(Write, Read, Translation, &TranslateHost),
+        elements: unsafe extern "C" fn(Write, Read, Translation),
     }
 
     unsafe extern "C" {
@@ -849,7 +846,7 @@ mod model {
         let next = original.iter().map(|(&word, fact)| (word, fact.at_call(bindings))).collect();
         unsafe { *value.cast::<prefix::Fields>() = next; }
     }
-    unsafe extern "C" fn translate_elements(value: Write, model: Read, context: Translation, host: &TranslateHost) {
+    unsafe extern "C" fn translate_elements(value: Write, model: Read, context: Translation) {
         let value = unsafe { &mut *value.cast::<application::ElementFacts>() };
         let model = unsafe { model.cast::<application::ElementFacts>().as_ref() };
         let bindings = unsafe { &*context.bindings.cast::<Bindings>() };
@@ -858,7 +855,7 @@ mod model {
             &mut |mut element| {
                 let scope = application::element_scope_bindings(bindings, element.register_count(), context.stored != 0);
                 let local = Translation { bindings: ptr::from_ref(&scope).cast(), stored: 1, ..context };
-                unsafe { translate(ptr::from_mut(element.as_mut()).cast(), ptr::null(), local, *host); }
+                unsafe { translate(ptr::from_mut(element.as_mut()).cast(), ptr::null(), local, TRANSLATE); }
                 element
             },
             &mut |condition| condition.at_call(bindings),
@@ -2934,41 +2931,42 @@ impl ViewWork<'_> {
         Some(observation)
     }
 
+    fn owns_input(sources: &BTreeMap<String, ViewSource<'_>>, function: &str, id: ValueIdentity) -> bool {
+        matches!(id, ValueIdentity::ResourceParameter(parameter, _) if sources[function].input_access[parameter] == Access::Value)
+    }
+
     fn solve(self, worker: &crate::compiler::Worker) -> Result<ViewOutputs> {
         let observation = self.observation(worker);
         let Self { functions, sources, closed } = self;
-        let owns_input = |function: &str, id| match id {
-            ValueIdentity::ResourceParameter(parameter, _) => sources[function].input_access[parameter] == Access::Value,
-            _ => false,
-        };
-        let result = view_contracts::solve_views(worker, &functions, closed, owns_input,
+        let result = view_contracts::solve_views(worker, &functions, closed,
+            |function, id| Self::owns_input(&sources, function, id),
             observation.as_ref().map(ViewObservation::storage));
         if let Some(observation) = &observation {
             observation.observe(crate::compiler::BorrowSolvePhase::Finished { succeeded: result.is_ok() });
         }
-        validate_view_outputs(&sources, result?)
+        validate_view_outputs(result?, |name| {
+            let unit = &sources[name];
+            (unit.source, unit.span)
+        })
     }
 
     fn prepare(self, worker: &crate::compiler::Worker) -> (Result<view_contracts::PreparedViews>, Option<Arc<ViewObservation>>) {
         let observation = self.observation(worker);
         let Self { functions, sources, closed } = self;
-        let owns_input = |function: &str, id| match id {
-            ValueIdentity::ResourceParameter(parameter, _) => sources[function].input_access[parameter] == Access::Value,
-            _ => false,
-        };
-        let prepared = view_contracts::PreparedViews::new(worker, &functions, closed, owns_input,
+        let prepared = view_contracts::PreparedViews::new(worker, &functions, closed,
+            |function, id| Self::owns_input(&sources, function, id),
             observation.as_ref().map(ViewObservation::storage));
         (prepared, observation)
     }
 }
 
-fn validate_view_outputs(
-    sources: &BTreeMap<String, ViewSource<'_>>, outputs: ViewOutputs,
+fn validate_view_outputs<'a>(
+    outputs: ViewOutputs, origin: impl Fn(&str) -> (&'a Source, Span),
 ) -> Result<ViewOutputs> {
     for (name, solved) in &outputs {
         if solved.interface.outputs.values().any(view::Borrow::has_local) {
-            let unit = &sources[name];
-            return Err(native_error(unit.source, unit.span, NativeDiagnostic::LocalAddressEscape, ""));
+            let (source, span) = origin(name);
+            return Err(native_error(source, span, NativeDiagnostic::LocalAddressEscape, ""));
         }
     }
     Ok(outputs)
@@ -3053,7 +3051,10 @@ impl ModuleViews {
             if let Some(observation) = observation {
                 observation.observe(crate::compiler::BorrowSolvePhase::Finished { succeeded: result.is_ok() });
             }
-            job.result.get_or_init(|| result.and_then(|()| self.validate_group(outputs)));
+            job.result.get_or_init(|| result.and_then(|()| validate_view_outputs(outputs, |name| {
+                let unit = self.units[name].as_ref().unwrap();
+                (&unit.source, unit.span)
+            })));
             return 0;
         }
         let (prepared, observation) = match self.group(index) {
@@ -3100,16 +3101,6 @@ impl ModuleViews {
         let prepared = job.prepared.lock().unwrap().as_ref().unwrap().0.clone();
         let solved = prepared.finish_prepared(worker, name, &self.units[name].as_ref().unwrap().view_model, effects);
         *job.functions[index].lock().unwrap() = Some(solved);
-    }
-
-    fn validate_group(&self, outputs: ViewOutputs) -> Result<ViewOutputs> {
-        for (name, solved) in &outputs {
-            if solved.interface.outputs.values().any(view::Borrow::has_local) {
-                let unit = self.units[name].as_ref().unwrap();
-                return Err(native_error(&unit.source, unit.span, NativeDiagnostic::LocalAddressEscape, ""));
-            }
-        }
-        Ok(outputs)
     }
 
     fn solve_group(&self, worker: &crate::compiler::Worker, index: usize) -> Result<ViewOutputs> {
@@ -3611,17 +3602,19 @@ struct DatasetWriteRegion {
 }
 
 #[repr(C)]
-struct DatasetWriteHost {
-    select: unsafe extern "C-unwind" fn(*mut c_void, usize) -> usize,
-    next: unsafe extern "C-unwind" fn(*mut c_void) -> DatasetWriteRegion,
-    field: unsafe extern "C-unwind" fn(*mut c_void) -> Reg,
-    offset: unsafe extern "C-unwind" fn(*mut c_void, Reg, u32) -> Reg,
-    emit: unsafe extern "C-unwind" fn(*mut c_void, Reg, u32),
+struct DatasetWriteSlice {
+    regions: *const DatasetWriteRegion,
+    count: usize,
+    source: Reg,
 }
 
 unsafe extern "C-unwind" {
     #[link_name = "bootstrap.call_arguments::lower_call_dataset_writes"]
-    fn lower_call_dataset_writes(context: *mut c_void, count: usize, host: DatasetWriteHost);
+    fn lower_call_dataset_writes(
+        context: *mut c_void, count: usize, code: NativeEmitter,
+        select: unsafe extern "C-unwind" fn(*mut c_void, usize) -> DatasetWriteSlice,
+        emit: unsafe extern "C-unwind" fn(*mut c_void, Reg, Reg),
+    );
 }
 
 struct DatasetWriteOutput<'a, 'b> {
@@ -3630,67 +3623,44 @@ struct DatasetWriteOutput<'a, 'b> {
     arguments: &'a mut [CallArgument],
     model: &'a view_contracts::Function,
     contract: &'a dyn Fn(&str) -> &'b Contract,
-    regions: std::collections::btree_set::IntoIter<(u32, u32)>,
+    regions: Vec<DatasetWriteRegion>,
     borrow: Option<(Box<DatasetBorrow>, usize)>,
 }
 
 impl DatasetWriteOutput<'_, '_> {
-    fn register(&mut self, scalar: Scalar) -> Reg {
-        let reg = self.registers.len();
-        self.registers.push(scalar);
-        reg
-    }
-
-    fn constant(&mut self, scalar: Scalar, bits: Bits) -> Reg {
-        let reg = self.register(scalar);
-        self.code.push(InstKind::Constant(reg, scalar, bits));
-        reg
-    }
-
     fn values(&self, argument: usize) -> &[Reg] {
         let CallArgument::Value { values, .. } = &self.arguments[argument] else { unreachable!() };
         values
     }
 }
 
-unsafe extern "C-unwind" fn select_dataset_write(context: *mut c_void, argument: usize) -> usize {
+unsafe extern "C" fn dataset_write_reg(context: *mut c_void, scalar: Scalar) -> Reg {
+    let registers = unsafe { &mut *(*context.cast::<DatasetWriteOutput<'_, '_>>()).registers };
+    let reg = registers.len();
+    registers.push(scalar);
+    reg
+}
+
+unsafe extern "C" fn dataset_write_push(context: *mut c_void, instruction: *mut InstKind) {
+    unsafe { (*context.cast::<DatasetWriteOutput<'_, '_>>()).code.push(instruction.read()) };
+}
+
+unsafe extern "C-unwind" fn select_dataset_write(context: *mut c_void, argument: usize) -> DatasetWriteSlice {
+    let empty = DatasetWriteSlice { regions: ptr::null(), count: 0, source: 0 };
     let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
-    let CallArgument::Value { dataset_borrow, .. } = &mut output.arguments[argument] else { return 0 };
-    let Some(borrow) = dataset_borrow.take() else { return 0 };
+    let CallArgument::Value { dataset_borrow, .. } = &mut output.arguments[argument] else { return empty };
+    let Some(borrow) = dataset_borrow.take() else { return empty };
     let call = &output.model.calls[borrow.call];
-    output.regions = dataset_write_regions(&borrow, call, (output.contract)(&call.function)).into_iter();
+    output.regions = dataset_write_regions(&borrow, call, (output.contract)(&call.function))
+        .into_iter().map(|(word, bytes)| DatasetWriteRegion { word, bytes }).collect();
     output.borrow = Some((borrow, argument));
-    output.regions.len()
+    DatasetWriteSlice { regions: output.regions.as_ptr(), count: output.regions.len(), source: output.values(argument)[3] }
 }
 
-unsafe extern "C-unwind" fn next_dataset_write(context: *mut c_void) -> DatasetWriteRegion {
+unsafe extern "C-unwind" fn emit_dataset_write(context: *mut c_void, offset: Reg, bytes: Reg) {
     let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
-    let (word, bytes) = output.regions.next().unwrap();
-    DatasetWriteRegion { word, bytes }
-}
-
-unsafe extern "C-unwind" fn dataset_write_field(context: *mut c_void) -> Reg {
-    let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
-    let (_, argument) = output.borrow.as_ref().unwrap();
-    let source = output.values(*argument)[3];
-    let field = output.register(Scalar::U64);
-    output.code.push(InstKind::Cast { dst: field, src: source });
-    field
-}
-
-unsafe extern "C-unwind" fn dataset_write_offset(context: *mut c_void, field: Reg, word: u32) -> Reg {
-    let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
-    let word = output.constant(Scalar::U64, Bits::from(word));
-    let offset = output.register(Scalar::U64);
-    output.code.push(InstKind::Binary { dst: offset, op: BinaryOp::IAdd, a: field, b: word });
-    offset
-}
-
-unsafe extern "C-unwind" fn emit_dataset_write(context: *mut c_void, offset: Reg, bytes: u32) {
-    let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
-    let bytes = output.constant(Scalar::U32, Bits::from(bytes));
     let result = application::pointer_type();
-    let outputs = result.components.iter().map(|(scalar, _)| output.register(*scalar)).collect();
+    let outputs = result.components.iter().map(|&(scalar, _)| unsafe { dataset_write_reg(context, scalar) }).collect();
     let value = |ty, values| CallArgument::Value {
         #[cfg(feature = "compiler")]
         origin: None,
@@ -3715,14 +3685,6 @@ unsafe extern "C-unwind" fn emit_dataset_write(context: *mut c_void, offset: Reg
     output.code.push(address.kind);
 }
 
-const DATASET_WRITE_HOST: DatasetWriteHost = DatasetWriteHost {
-    select: select_dataset_write,
-    next: next_dataset_write,
-    field: dataset_write_field,
-    offset: dataset_write_offset,
-    emit: emit_dataset_write,
-};
-
 fn lower_dataset_borrows<'a>(
     body: &mut ValueCode,
     model: &view_contracts::Function,
@@ -3744,9 +3706,12 @@ fn lower_dataset_borrows<'a>(
         let count = call.arguments.len();
         let mut output = DatasetWriteOutput {
             code: Vec::new(), registers, arguments: &mut call.arguments, model, contract,
-            regions: BTreeSet::new().into_iter(), borrow: None,
+            regions: Vec::new(), borrow: None,
         };
-        unsafe { lower_call_dataset_writes(ptr::from_mut(&mut output).cast(), count, DATASET_WRITE_HOST) };
+        let mut scratch = std::mem::MaybeUninit::uninit();
+        let raw = ptr::from_mut(&mut output).cast();
+        let code = NativeEmitter { context: raw, output: scratch.as_mut_ptr(), reg: dataset_write_reg, emit: dataset_write_push };
+        unsafe { lower_call_dataset_writes(raw, count, code, select_dataset_write, emit_dataset_write) };
         if !output.code.is_empty() {
             let mut before = output.code;
             before.push(std::mem::replace(&mut instruction.kind, InstKind::Scope(Vec::new())));
@@ -3939,7 +3904,6 @@ mod failure_ir {
         capture: unsafe extern "C-unwind" fn(*mut c_void, *const Inst, *mut c_void, u32),
         set_error: unsafe extern "C-unwind" fn(*mut Option<Reg>, Reg),
         original: unsafe extern "C-unwind" fn(*mut c_void, *mut Vec<Inst>),
-        preserve: unsafe extern "C-unwind" fn(*mut c_void, *mut Vec<Inst>, *mut InstKind),
         emit: unsafe extern "C-unwind" fn(*mut c_void, *mut Vec<Inst>, *mut InstKind),
         take: unsafe extern "C" fn(*mut c_void, *mut c_void),
         blocks_bytes: usize,
@@ -4037,7 +4001,7 @@ mod failure_ir {
         let mut state = State { registers: &mut body.registers, locals: &mut body.locals, context, module };
         let lower = LowerHost {
             known, ir: dataflow::HOST, contains: contains_effect,
-            next, reg, capture, set_error, original, preserve, emit,
+            next, reg, capture, set_error, original, emit,
             take: dataflow::take_block, blocks_bytes: size_of::<Vec<Inst>>(),
             runtime: Bytes::new(crate::application::RUNTIME_LIBRARY), registers, replace: replace_read, join,
         };
@@ -4119,12 +4083,6 @@ mod failure_ir {
     }
     unsafe extern "C-unwind" fn emit(context: *mut c_void, output: *mut Vec<Inst>, kind: *mut InstKind) {
         let instruction = generated(context, unsafe { kind.read() });
-        unsafe { (&mut *output).push(instruction) };
-    }
-
-    unsafe extern "C-unwind" fn preserve(context: *mut c_void, output: *mut Vec<Inst>, kind: *mut InstKind) {
-        let mut instruction = unsafe { (*context.cast::<Block<'_, '_, '_>>()).current.take().unwrap() };
-        instruction.kind = unsafe { kind.read() };
         unsafe { (&mut *output).push(instruction) };
     }
 
@@ -5408,10 +5366,8 @@ struct Roots {
 unsafe extern "C" {
     #[link_name = "bootstrap.native_canonical::bind_return_model"]
     fn bind_return_model(context: *mut c_void, base: usize,
-        capture: unsafe extern "C" fn(*mut c_void) -> usize,
-        rebind: unsafe extern "C" fn(*mut c_void, usize, usize),
-        register_binding: unsafe extern "C" fn(*mut c_void, usize, usize) -> u32,
-        identity: unsafe extern "C" fn(*mut c_void, usize),
+        prepare: unsafe extern "C" fn(*mut c_void, usize) -> usize,
+        register_binding: unsafe extern "C" fn(*mut c_void, usize, usize),
         resources: unsafe extern "C" fn(*mut c_void)) -> usize;
     #[link_name = "bootstrap.native_canonical::bind_return_resource"]
     fn bind_return_resource(context: *mut c_void, depth: usize, model: usize, borrowed: u32,
@@ -5432,37 +5388,28 @@ struct ReturnModel<'a, 'world> {
     index: usize,
     proof: Option<bounds::Proof>,
     registers: Vec<Reg>,
-    known: Option<ValueIdentity>,
     bindings: &'a mut Bindings,
 }
 
-unsafe extern "C" fn capture_model(context: *mut c_void) -> usize {
+unsafe extern "C" fn prepare_model(context: *mut c_void, base: usize) -> usize {
     let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
     let storage = model.builder.returned_storage(model.source);
     model.proof = Some(bounds::Proof::capture(&storage));
     model.registers = storage.regs;
-    model.registers.len()
-}
-
-unsafe extern "C" fn rebind_return_model(context: *mut c_void, base: usize, width: usize) {
-    let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
+    let width = model.registers.len();
     let mut value = model.source.clone();
     rebind_model(&mut value, (base..base + width).collect());
     model.value = Some(value);
+    width
 }
 
-unsafe extern "C" fn bind_model_register(context: *mut c_void, component: usize, target: usize) -> u32 {
+unsafe extern "C" fn bind_model_register(context: *mut c_void, component: usize, target: usize) {
     let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
     let source = ValueIdentity::Register(model.registers[component]);
     model.bindings.entry(source).or_insert_with(|| identity(ValueIdentity::Register(target)));
-    model.known = unsafe { model.proof.as_ref().unwrap_unchecked() }.known_identity(component);
-    u32::from(model.known.is_some())
-}
-
-unsafe extern "C" fn bind_model_identity(context: *mut c_void, target: usize) {
-    let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
-    let source = unsafe { model.known.unwrap_unchecked() };
-    model.bindings.entry(source).or_insert_with(|| identity(ValueIdentity::Register(target)));
+    if let Some(known) = unsafe { model.proof.as_ref().unwrap_unchecked() }.known_identity(component) {
+        model.bindings.entry(known).or_insert_with(|| identity(ValueIdentity::Register(target)));
+    }
 }
 
 struct ReturnResource<'a> {
@@ -5554,11 +5501,11 @@ fn canonical_model(builder: &mut Builder<'_>, source: Option<Returned>, index: u
     let Some(source) = source.as_ref() else { return (None, base); };
     let mut model = ReturnModel {
         builder, source, value: None, index, bindings,
-        proof: None, registers: Vec::new(), known: None,
+        proof: None, registers: Vec::new(),
     };
     let next = unsafe {
         bind_return_model(ptr::from_mut(&mut model).cast(), base,
-            capture_model, rebind_return_model, bind_model_register, bind_model_identity, bind_model_resources)
+            prepare_model, bind_model_register, bind_model_resources)
     };
     (model.value, next)
 }
@@ -5609,8 +5556,7 @@ unsafe extern "C" {
         resource: unsafe extern "C" fn(*mut c_void, usize, usize));
     #[link_name = "bootstrap.native_canonical::collect_canonical_initializations"]
     fn collect_canonical_initializations(context: *mut c_void, count: usize,
-        valid: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-        keep: unsafe extern "C" fn(*mut c_void, usize)) -> u32;
+        keep: unsafe extern "C" fn(*mut c_void, usize) -> u32) -> u32;
     #[link_name = "bootstrap.native_canonical::bind_canonical_initializations"]
     fn bind_canonical_initializations(context: *mut c_void, count: usize,
         local: unsafe extern "C" fn(*mut c_void, usize) -> u32,
@@ -5665,45 +5611,35 @@ async fn source_bindings(builder: &Builder<'_>, bindings: &mut Bindings) -> Resu
 
 fn canonical_initialization(builder: &Builder<'_>, names: &bounds::OutputBindings) -> Option<Vec<address::Initialization>> {
     struct Collect<'a> { input: &'a [address::InitializationEffect], output: Vec<address::Initialization> }
-    unsafe extern "C" fn valid(context: *mut c_void, index: usize) -> u32 {
-        let input = unsafe { &*context.cast::<Collect<'_>>() };
+    unsafe extern "C" fn keep(context: *mut c_void, index: usize) -> u32 {
+        let input = unsafe { &mut *context.cast::<Collect<'_>>() };
         match &input.input[index] {
-            address::InitializationEffect::Position(fact) => u32::from(!fact.source.pending()),
+            address::InitializationEffect::Position(fact) if !fact.source.pending() => { input.output.push(fact.clone()); 1 }
             _ => 0,
         }
     }
-    unsafe extern "C" fn keep(context: *mut c_void, index: usize) {
-        let input = unsafe { &mut *context.cast::<Collect<'_>>() };
-        let address::InitializationEffect::Position(fact) = &input.input[index] else { unreachable!() };
-        input.output.push(fact.clone());
-    }
     let mut original = Collect { input: &builder.view_model.initialization, output: Vec::new() };
     let count = original.input.len();
-    let complete = unsafe { collect_canonical_initializations(std::ptr::from_mut(&mut original).cast(), count, valid, keep) };
-    if complete == 0 { return None; }
+    if unsafe { collect_canonical_initializations(ptr::from_mut(&mut original).cast(), count, keep) } == 0 { return None; }
 
     struct Bound<'a, 'world> {
         builder: &'a Builder<'world>,
         names: &'a bounds::OutputBindings,
-        input: std::vec::IntoIter<address::Initialization>,
-        current: Option<address::Initialization>,
+        input: &'a [address::Initialization],
         output: Vec<address::Initialization>,
     }
-    unsafe extern "C" fn local(context: *mut c_void, _: usize) -> u32 {
-        let state = unsafe { &mut *context.cast::<Bound<'_, '_>>() };
-        state.current = state.input.next();
-        state.current.as_ref().unwrap().source.borrow().has_local().into()
+    unsafe extern "C" fn local(context: *mut c_void, index: usize) -> u32 {
+        unsafe { &*context.cast::<Bound<'_, '_>>() }.input[index].source.borrow().has_local().into()
     }
-    unsafe extern "C" fn bind(context: *mut c_void, _: usize) {
+    unsafe extern "C" fn bind(context: *mut c_void, index: usize) {
         let state = unsafe { &mut *context.cast::<Bound<'_, '_>>() };
-        let mut fact = state.current.take().unwrap();
+        let mut fact = state.input[index].clone();
         fact.when = state.builder.view_model.initialization_when(&fact);
         state.output.push(fact.output_bound(state.names));
     }
-    let input = address::merge_initializations(original.output).into_iter();
-    let count = input.len();
-    let mut state = Bound { builder, names, input, current: None, output: Vec::new() };
-    unsafe { bind_canonical_initializations(std::ptr::from_mut(&mut state).cast(), count, local, bind) };
+    let input = address::merge_initializations(original.output);
+    let mut state = Bound { builder, names, input: &input, output: Vec::new() };
+    unsafe { bind_canonical_initializations(ptr::from_mut(&mut state).cast(), input.len(), local, bind) };
     Some(address::merge_initializations(state.output))
 }
 
@@ -5746,12 +5682,6 @@ struct CanonicalOutput<'a, 'world> {
 }
 
 impl CanonicalOutput<'_, '_> {
-    unsafe extern "C" fn payloads(list: *const c_void, count: *mut usize) -> *const Option<Box<Returned>> {
-        let list = unsafe { &*list.cast::<Vec<Option<Box<Returned>>>>() };
-        unsafe { *count = list.len() };
-        list.as_ptr()
-    }
-
     unsafe extern "C" fn sources(context: *mut c_void, model: *const Returned) {
         let output = unsafe { &mut (*context.cast::<Self>()).sources };
         let value = unsafe { &*model }.view_value().unwrap();
@@ -5835,7 +5765,7 @@ pub(in crate::check) async fn canonical(
         bindings, sources: BTreeSet::new(), resources: Bindings::new() };
     unsafe {
         canonical_body(ptr::from_mut(&mut output).cast(), count, use_count, owner_payloads, data_elements,
-            CanonicalOutput::payloads, CanonicalOutput::output, CanonicalOutput::capture, CanonicalOutput::sources,
+            model::payloads, CanonicalOutput::output, CanonicalOutput::capture, CanonicalOutput::sources,
             CanonicalOutput::body_bind_sources, CanonicalOutput::memory_width, CanonicalOutput::bind_memory,
             CanonicalOutput::model);
     }
@@ -5847,7 +5777,7 @@ pub(in crate::check) async fn canonical(
     let translated = output.models.len();
     unsafe {
         translate_canonical_outputs(ptr::from_mut(&mut output).cast(), translated, owner_payloads, data_elements,
-            CanonicalOutput::payloads, CanonicalOutput::output, CanonicalOutput::translate, CanonicalOutput::prefixes);
+            model::payloads, CanonicalOutput::output, CanonicalOutput::translate, CanonicalOutput::prefixes);
     }
     let mut models = output.models.into_iter();
     Ok((models.next().unwrap(), (0..inputs.len()).collect(), models.collect(), initialization))

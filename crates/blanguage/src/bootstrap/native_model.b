@@ -185,7 +185,7 @@ void translate_dataset(address value, address model, Translation context, Transl
         copy_bytes(model_field(value, host.layout.data_count), model_field(source, host.layout.data_count), host.layout.count_bytes);
     }
     host.elements(model_field(value, host.layout.data_elements),
-        has_model ? model_field(source, host.layout.data_elements) : address(), context, address_of(host));
+        has_model ? model_field(source, host.layout.data_elements) : address(), context);
 }
 
 extern "C" void translate_model(address value, address model, Translation context, TranslateHost host) on cpu

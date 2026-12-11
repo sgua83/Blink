@@ -20,7 +20,6 @@ struct LowerHost {
     cfn<void,address,address,address,u32> capture;
     cfn<void,address,usize> set_error;
     cfn<void,address,address> original;
-    cfn<void,address,address,address> preserve;
     cfn<void,address,address,address> emit;
     cfn<void,address,address> take;
     usize blocks_bytes;
@@ -53,7 +52,7 @@ extern "C" FailureAction run_failure_walk(inout address cursor, address input, L
     cfn<FailureBlock,address,address,address> open, cfn<void,address,u32> close) on cpu
     requires nonzero(open) requires nonzero(close) requires nonzero(lower.next)
     requires nonzero(lower.reg) requires nonzero(lower.capture) requires nonzero(lower.set_error)
-    requires nonzero(lower.original) requires nonzero(lower.preserve)
+    requires nonzero(lower.original)
     requires nonzero(lower.emit) requires nonzero(lower.take)
     requires nonzero(lower.registers) requires nonzero(lower.replace)
     requires nonzero(lower.join)

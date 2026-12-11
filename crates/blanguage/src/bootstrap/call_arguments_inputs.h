@@ -141,13 +141,11 @@ struct DatasetWriteRegion {
     u32 word;
     u32 bytes;
 };
-struct DatasetWriteHost {
-    cfn<usize,address,usize> select;
-    cfn<DatasetWriteRegion,address> next;
-    cfn<usize,address> field;
-    cfn<usize,address,usize,u32> offset;
-    cfn<void,address,usize,u32> emit;
+struct DatasetWriteSlice {
+    address regions;
+    usize count;
+    usize source;
 };
-void impl_lower_call_dataset_writes(address context, usize arguments, DatasetWriteHost host) on cpu
-    requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.field)
-    requires nonzero(host.offset) requires nonzero(host.emit);
+void impl_lower_call_dataset_writes(address context, usize arguments, NativeEmitter code,
+    cfn<DatasetWriteSlice,address,usize> select, cfn<void,address,usize,usize> emit) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(select) requires nonzero(emit);

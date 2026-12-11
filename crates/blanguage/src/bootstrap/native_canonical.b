@@ -192,13 +192,12 @@ extern "C" void bind_canonical_source(address context, usize index, SourceAccess
 }
 
 extern "C" u32 collect_canonical_initializations(address context, usize count,
-    cfn<u32,address,usize> valid, cfn<void,address,usize> keep) on cpu
-    requires nonzero(valid) requires nonzero(keep)
+    cfn<u32,address,usize> keep) on cpu
+    requires nonzero(keep)
 {
     usize index = 0u64;
     while (index < count) {
-        if (valid(context, index) == 0) { return 0; }
-        keep(context, index);
+        if (keep(context, index) == 0) { return 0; }
         index += 1u64;
     }
     return 1;
@@ -224,20 +223,15 @@ extern "C" usize bind_canonical_prefix(address context, usize slot, u32 dataset,
 }
 
 extern "C" usize bind_return_model(address context, usize base,
-    cfn<usize,address> capture,
-    cfn<void,address,usize,usize> rebind,
-    cfn<u32,address,usize,usize> register_binding,
-    cfn<void,address,usize> identity,
+    cfn<usize,address,usize> prepare,
+    cfn<void,address,usize,usize> register_binding,
     cfn<void,address> resources) on cpu
-    requires nonzero(capture) requires nonzero(rebind)
-    requires nonzero(register_binding) requires nonzero(identity) requires nonzero(resources)
+    requires nonzero(prepare) requires nonzero(register_binding) requires nonzero(resources)
 {
-    usize width = capture(context);
-    rebind(context, base, width);
+    usize width = prepare(context, base);
     usize component = 0u64;
     while (component < width) {
-        usize target = base + component;
-        if (register_binding(context, component, target) != 0) { identity(context, target); }
+        register_binding(context, component, base + component);
         component += 1u64;
     }
     resources(context);

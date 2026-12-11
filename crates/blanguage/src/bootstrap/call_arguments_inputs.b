@@ -449,38 +449,49 @@ TakeAddressStep impl_take_address_step(Phase cursor,TakeAddressFacts facts) on c
  if(c.phase==11){c.phase=12;return TakeAddressStep(c,TakeAddressNeed::Emit,access);}
  return TakeAddressStep(c,TakeAddressNeed::Complete,access);
 }
-void emit_dataset_window(address context, usize field, DatasetWriteRegion region, DatasetWriteHost host)
-    on cpu requires nonzero(host.offset) requires nonzero(host.emit) {
-    usize start = region.word==0 ? field : host.offset(context,field,region.word);
-    host.emit(context,start,region.bytes);
+void emit_dataset_window(address context, usize field, DatasetWriteRegion region, NativeEmitter code,
+    cfn<void,address,usize,usize> emit) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(emit) {
+    usize start=field;
+    if (region.word!=0) {
+        usize word=emit_constant(code,NATIVE_U64,u64(region.word));
+        start=code.reg(code.context,NATIVE_U64);
+        write_binary(code.output,start,NATIVE_ADD,u8(0),field,word);
+        code.emit(code.context,code.output);
+    }
+    usize bytes=emit_constant(code,NATIVE_U32,u64(region.bytes));
+    emit(context,start,bytes);
 }
-void lower_dataset_windows(address context, usize count, DatasetWriteHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.offset)
-    requires nonzero(host.emit) {
-    usize field=host.field(context);
-    DatasetWriteRegion current=host.next(context);
+void lower_dataset_windows(address context, DatasetWriteSlice slice, NativeEmitter code,
+    cfn<void,address,usize,usize> emit) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(emit) {
+    usize field=code.reg(code.context,NATIVE_U64);
+    write_cast(code.output,field,slice.source);
+    code.emit(code.context,code.output);
+    DatasetWriteRegion current=unsafe_position<DatasetWriteRegion>(slice.regions);
     usize index=1u64;
-    while (index<count) {
-        DatasetWriteRegion part=host.next(context);
+    while (index<slice.count) {
+        DatasetWriteRegion part=unsafe_position<DatasetWriteRegion>(
+            unsafe_address(address_bits(slice.regions)+index*size_of<DatasetWriteRegion>()));
         u64 end=u64(current.word)+u64(current.bytes);
         u64 part_end=u64(part.word)+u64(part.bytes);
         if (u64(part.word)<=end && part_end-u64(current.word)<=4294967295u64) {
             if (part_end>end) { current.bytes=u32(part_end-u64(current.word)); }
         } else {
-            emit_dataset_window(context,field,current,host);
+            emit_dataset_window(context,field,current,code,emit);
             current=part;
         }
         index+=1u64;
     }
-    emit_dataset_window(context,field,current,host);
+    emit_dataset_window(context,field,current,code,emit);
 }
-void impl_lower_call_dataset_writes(address context, usize arguments, DatasetWriteHost host) on cpu
-    requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.field)
-    requires nonzero(host.offset) requires nonzero(host.emit) {
+void impl_lower_call_dataset_writes(address context, usize arguments, NativeEmitter code,
+    cfn<DatasetWriteSlice,address,usize> select, cfn<void,address,usize,usize> emit) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(select) requires nonzero(emit) {
     usize argument=0u64;
     while (argument<arguments) {
-        usize count=host.select(context,argument);
-        if (count!=0u64) { lower_dataset_windows(context,count,host); }
+        DatasetWriteSlice slice=select(context,argument);
+        if (slice.count!=0u64) { lower_dataset_windows(context,slice,code,emit); }
         argument+=1u64;
     }
 }

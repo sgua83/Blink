@@ -194,7 +194,7 @@ PreparedCleanup prepare_cleanup(FailureBlock block, LowerNode node, LowerHost ho
 
 FailureAction lower_failure_site(address frame, FailureBlock block, LowerNode node, u32 operation, LowerHost host) on cpu
     requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error)
-    requires nonzero(host.original) requires nonzero(host.preserve)
+    requires nonzero(host.original)
     requires nonzero(host.emit) requires nonzero(host.take)
     requires nonzero(host.registers) requires nonzero(host.replace)
     requires nonzero(host.join)
@@ -207,8 +207,9 @@ FailureAction lower_failure_site(address frame, FailureBlock block, LowerNode no
     if (operation == OP_CLEANUP) {
         if (!effect_body(node.body, host.known, host.ir, host.contains, 1)) {
             fold_empty_status(block, node, host);
+            host.capture(block.owner, node.source, node.payload, 1);
             write_scope(block.scratch, node.first, host.take);
-            host.preserve(block.owner, block.output, block.scratch);
+            host.emit(block.owner, block.output, block.scratch);
             unsafe_position<FailureFrame>(frame).flags |= 1;
             return FailureAction(address(), address(), 0, 0, 0u64, 0u64);
         }
@@ -257,7 +258,7 @@ extern "C" FailureAction run_failure_walk(inout address cursor, address input, L
     cfn<FailureBlock,address,address,address> open, cfn<void,address,u32> close) on cpu
     requires nonzero(open) requires nonzero(close) requires nonzero(lower.next)
     requires nonzero(lower.reg) requires nonzero(lower.capture) requires nonzero(lower.set_error)
-    requires nonzero(lower.original) requires nonzero(lower.preserve)
+    requires nonzero(lower.original)
     requires nonzero(lower.emit) requires nonzero(lower.take)
     requires nonzero(lower.registers) requires nonzero(lower.replace)
     requires nonzero(lower.join)

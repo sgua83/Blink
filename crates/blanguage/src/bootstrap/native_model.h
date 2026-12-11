@@ -50,7 +50,7 @@ struct TranslateHost {
     cfn<void,address,address,address> residency;
     cfn<void,address,address,address> element_residency;
     cfn<void,address,address,address> prefixes;
-    cfn<void,address,address,Translation,address> elements;
+    cfn<void,address,address,Translation> elements;
 };
 
 extern "C" void translate_model(address value, address model, Translation context, TranslateHost host) on cpu

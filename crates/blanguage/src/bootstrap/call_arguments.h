@@ -338,6 +338,6 @@ extern "C" ExternalPositionStep external_position_step(Phase cursor,ExternalPosi
 extern "C" u32 data_external_sources(u32 pending, BorrowEdgeGroup sources,
     cfn<AddressSourceInfo,address,address> inspect) on cpu
     requires nonzero(sources.stride) requires nonzero(inspect);
-extern "C" void lower_call_dataset_writes(address context, usize arguments, DatasetWriteHost host) on cpu
-    requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.field)
-    requires nonzero(host.offset) requires nonzero(host.emit);
+extern "C" void lower_call_dataset_writes(address context, usize arguments, NativeEmitter code,
+    cfn<DatasetWriteSlice,address,usize> select, cfn<void,address,usize,usize> emit) on cpu
+    requires nonzero(code.reg) requires nonzero(code.emit) requires nonzero(select) requires nonzero(emit);
