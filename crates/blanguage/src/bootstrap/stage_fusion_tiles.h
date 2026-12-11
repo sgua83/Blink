@@ -23,7 +23,7 @@ struct StageTileLayoutResult {
 
 TileUsageResult impl_collect_tile_usage(TileUsageInput input) on cpu
     requires nonzero(input.source.fields.inspect);
-void impl_release_tile_uses(address uses) on cpu;
-StageTileLayoutResult impl_place_stage_tile_layout(Span code, StorageHost source, u32 wide, u32 publish) on cpu
+extern "C" void impl_release_tile_uses(address uses) on cpu;
+extern "C" StageTileLayoutResult impl_place_stage_tile_layout(Span code, StorageHost source, u32 wide, u32 publish) on cpu
     requires nonzero(source.fields.inspect);
-void impl_release_placed_words(address words) on cpu;
+extern "C" void impl_release_placed_words(address words) on cpu;

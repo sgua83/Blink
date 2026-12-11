@@ -2,7 +2,6 @@ module bootstrap.ir_pipeline;
 import codec.ir_dataflow;
 import codec.type_layout;
 import bootstrap.ir_rewrite;
-import bootstrap.stage_fusion;
 import bootstrap.stage_fusion_state;
 
 // Complete Select control borrows one original Stage. Scratch is overwritten

@@ -80,7 +80,7 @@ TileUsageResult impl_collect_tile_usage(TileUsageInput input) on cpu
     return TileUsageResult(storage, uses.data, uses.count);
 }
 
-void impl_release_tile_uses(address uses) on cpu { free_bytes(uses); }
+extern "C" void impl_release_tile_uses(address uses) on cpu { free_bytes(uses); }
 
 void tile_push<T>(inout ReadList rows, T value) on cpu {
     unsafe_position<T>(append_read(rows,size_of<T>())) = value;
@@ -401,7 +401,7 @@ TileLayoutResult impl_place_tile(TileLayoutInput input, Host ir) on cpu
     return result;
 }
 
-StageTileLayoutResult impl_place_stage_tile_layout(Span code, StorageHost source, u32 wide, u32 publish) on cpu
+extern "C" StageTileLayoutResult impl_place_stage_tile_layout(Span code, StorageHost source, u32 wide, u32 publish) on cpu
     requires nonzero(source.fields.inspect) {
     ReadStorage phases = ReadStorage(address(), 0u64);
     reserve_reads(phases, source.tiles.count, size_of<i64>(), 0);
@@ -425,4 +425,4 @@ StageTileLayoutResult impl_place_stage_tile_layout(Span code, StorageHost source
     return StageTileLayoutResult(layout.extents, layout.words, layout.count, inputs, usage.uses, usage.count);
 }
 
-void impl_release_placed_words(address words) on cpu { free_bytes(words); }
+extern "C" void impl_release_placed_words(address words) on cpu { free_bytes(words); }

@@ -55,21 +55,9 @@ pub(crate) unsafe extern "C" fn instruction_storage(instruction: *mut Inst) -> I
     }
     fields
 }
-#[repr(C)]
-struct BindingSpan {
-    data: *const usize,
-    count: usize,
-}
-
-impl From<&[usize]> for BindingSpan {
-    fn from(bindings: &[usize]) -> Self {
-        Self { data: bindings.as_ptr(), count: bindings.len() }
-    }
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.stage_fusion::merge_bindings"]
-    fn merge_bindings(output: *mut usize, left_count: usize, right: BindingSpan) -> usize;
+    fn merge_bindings(output: *mut usize, left_count: usize, right: *const usize, right_count: usize) -> usize;
 }
 
 fn union_bindings(left: &mut Vec<usize>, right: Vec<usize>) {
@@ -85,7 +73,7 @@ fn union_bindings(left: &mut Vec<usize>, right: Vec<usize>) {
     left.reserve(right.len());
     let output = left.as_mut_ptr();
     unsafe {
-        let start = merge_bindings(output, left_count, right.as_slice().into());
+        let start = merge_bindings(output, left_count, right.as_ptr(), right.len());
         let count = total - start;
         left.set_len(count);
     }
@@ -429,8 +417,8 @@ struct EliminateHost {
     ir: crate::ir::dataflow::Host,
     storage: unsafe extern "C" fn(*mut Inst) -> InstructionStorage,
     read_block: unsafe extern "C" fn(*mut Vec<Inst>) -> BlockSpan,
-    discard_prefix: unsafe extern "C" fn(*mut Vec<Inst>, usize),
-    record: unsafe extern "C" fn(*mut EliminateContext<'_>, *const Inst, Removal),
+    discard_prefix: unsafe extern "C" fn(*mut c_void, usize),
+    record: unsafe extern "C" fn(*mut c_void, *const Inst, Removal),
     prune_origin: unsafe extern "C" fn(*mut Inst, u32, u32),
     collective_rows: unsafe extern "C" fn(*mut TileCollective) -> CollectiveRows,
     resize_collective: unsafe extern "C" fn(*mut TileCollective, usize),
@@ -438,11 +426,11 @@ struct EliminateHost {
 struct EliminateContext<'a> { registers: &'a [Scalar], removed: &'a mut Vec<EliminatedOperation> }
 unsafe extern "C" {
     #[link_name = "bootstrap.dead_values::eliminate_values"]
-    fn eliminate_values(code: *mut Vec<Inst>, roots: Span, context: &mut EliminateContext<'_>, host: EliminateHost);
+    fn eliminate_values(code: *mut c_void, roots: Span, context: *mut c_void, host: EliminateHost);
 }
 
-unsafe extern "C" fn record(context: *mut EliminateContext<'_>, instruction: *const Inst, removal: Removal) {
-    let context = unsafe { &mut *context }; let inst = unsafe { &*instruction };
+unsafe extern "C" fn record(context: *mut c_void, instruction: *const Inst, removal: Removal) {
+    let context = unsafe { &mut *context.cast::<EliminateContext<'_>>() }; let inst = unsafe { &*instruction };
     let origin = OperationOrigin::from_instruction(inst);
     let operation = match removal.kind {
         RemovalKind::Values | RemovalKind::Division => {
@@ -495,13 +483,13 @@ const ELIMINATE_HOST: EliminateHost = EliminateHost {
     discard_prefix, record, prune_origin, collective_rows, resize_collective,
 };
 
-unsafe extern "C" fn discard_prefix(code: *mut Vec<Inst>, count: usize) {
-    drop(unsafe { &mut *code }.drain(..count));
+unsafe extern "C" fn discard_prefix(code: *mut c_void, count: usize) {
+    drop(unsafe { &mut *code.cast::<Vec<Inst>>() }.drain(..count));
 }
 fn eliminate(code: &mut Vec<Inst>, outputs: &[Reg], registers: &[Scalar]) -> Vec<EliminatedOperation> {
     let mut removed = Vec::new();
     let mut context = EliminateContext { registers, removed: &mut removed };
-    unsafe { eliminate_values(code, Span::slice(outputs), &mut context, ELIMINATE_HOST); }
+    unsafe { eliminate_values(ptr::from_mut(code).cast(), Span::slice(outputs), ptr::from_mut(&mut context).cast(), ELIMINATE_HOST); }
     removed
 }
 
@@ -677,7 +665,7 @@ mod value_flow {
 
     #[repr(C)]
     struct InputOrigins {
-        reads: *mut Vec<OperationOrigin>,
+        reads: *mut c_void,
         inputs: *mut c_void,
         accept: AcceptOrigin,
         finish_input: FinishReductionInput,
@@ -720,7 +708,7 @@ mod value_flow {
 
     #[repr(C)]
     struct BlockInput {
-        code: *mut Vec<Inst>,
+        code: *mut c_void,
         registers: Span,
         inputs: Span,
         outputs: rewrite::Span,
@@ -732,12 +720,12 @@ mod value_flow {
     struct ReductionEnds { invariant_end: usize, initialize_end: usize, project_end: usize }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.stage_fusion::prepare_reduction"]
+        #[link_name = "bootstrap.stage_fusion_value::impl_prepare_reduction"]
         fn prepare_reduction(input: ReductionInput, kernel: PrepareHost, consumer: ReductionConsumer,
-            flow_rows: unsafe extern "C" fn(*mut ReductionParts) -> ReductionRows,
+            flow_rows: unsafe extern "C" fn(*mut c_void) -> ReductionRows,
             move_part: unsafe extern "C" fn(*mut Vec<Inst>, *mut Vec<Inst>),
             host: Host, writer: OriginWriter, origins: InputOrigins) -> ReductionEnds;
-        #[link_name = "bootstrap.stage_fusion::value_block"]
+        #[link_name = "bootstrap.stage_fusion_value::impl_value_block"]
         fn value_block(input: BlockInput, host: Host, writer: OriginWriter, origins: InputOrigins);
     }
 
@@ -751,14 +739,14 @@ mod value_flow {
     fn run_code(code: &mut Vec<Inst>, registers: &[Scalar], inputs: &[Reg],
         outputs: &mut [Reg], input_origins: &mut Vec<InputReadForward>) {
         let mut origins = Origins::default();
-        let mut reads = Vec::new();
+        let mut reads = Vec::<OperationOrigin>::new();
         let input = BlockInput {
-            code, registers: Span::slice(registers), inputs: Span::slice(inputs),
+            code: ptr::from_mut(code).cast(), registers: Span::slice(registers), inputs: Span::slice(inputs),
             outputs: rewrite::Span::slice(outputs),
         };
         let writer = OriginWriter { sink: ptr::from_mut(&mut origins).cast(), collect: collect_origin, attach: attach_origin };
         let sources = InputOrigins {
-            reads: ptr::from_mut(&mut reads), inputs: ptr::from_mut(input_origins).cast(),
+            reads: ptr::from_mut(&mut reads).cast(), inputs: ptr::from_mut(input_origins).cast(),
             accept: accept_input, finish_input: finish_value_input,
         };
         unsafe { value_block(input, HOST, writer, sources); }
@@ -830,14 +818,14 @@ mod value_flow {
     struct CloneResult { code: rewrite::Span, registers: usize, locals: usize }
     #[repr(C)]
     struct PrepareHost {
-        context: *mut ReductionParts,
-        entry: *mut Vec<Inst>,
-        parts: [*mut Vec<Inst>; 3],
-        roots: [*mut Vec<Reg>; 6],
-        clone: unsafe extern "C" fn(*mut ReductionParts, *mut Vec<Inst>, PrepareNode, usize) -> CloneResult,
-        push_root: unsafe extern "C" fn(*mut Vec<Reg>, Reg),
-        open_part: unsafe extern "C" fn(*mut Vec<Inst>) -> BlockSpan,
-        hoist: unsafe extern "C" fn(*mut ReductionParts, usize, *mut Inst, u32, usize),
+        context: *mut c_void,
+        entry: *mut c_void,
+        parts: [*mut c_void; 3],
+        roots: [*mut c_void; 6],
+        clone: unsafe extern "C" fn(*mut c_void, *mut c_void, PrepareNode, usize) -> CloneResult,
+        push_root: unsafe extern "C" fn(*mut c_void, Reg),
+        open_part: unsafe extern "C" fn(*mut c_void) -> BlockSpan,
+        hoist: unsafe extern "C" fn(*mut c_void, usize, *mut Inst, u32, usize),
         close_part: unsafe extern "C" fn(*mut Vec<Inst>, usize),
     }
     #[repr(C)]
@@ -846,8 +834,8 @@ mod value_flow {
         roots: [rewrite::Span; 6],
     }
 
-    unsafe extern "C" fn reduction_rows(context: *mut ReductionParts) -> ReductionRows {
-        let kernel = unsafe { &mut *context };
+    unsafe extern "C" fn reduction_rows(context: *mut c_void) -> ReductionRows {
+        let kernel = unsafe { &mut *context.cast::<ReductionParts>() };
         ReductionRows {
             registers: Span::slice(&kernel.stage.registers),
             roots: [
@@ -883,24 +871,26 @@ mod value_flow {
         let mut kernel = ReductionParts::default();
         let context = &raw mut kernel;
         let native = PrepareHost {
-            context, entry: unsafe { &raw mut (*context).stage.code },
-            parts: unsafe { [&raw mut (*context).parts[0], &raw mut (*context).parts[1], &raw mut (*context).parts[2]] },
-            roots: unsafe { [&raw mut (*context).source, &raw mut (*context).projected, &raw mut (*context).initial,
-                &raw mut (*context).left, &raw mut (*context).right, &raw mut (*context).result] },
+            context: context.cast(), entry: unsafe { (&raw mut (*context).stage.code).cast() },
+            parts: unsafe { [(&raw mut (*context).parts[0]).cast(), (&raw mut (*context).parts[1]).cast(), (&raw mut (*context).parts[2]).cast()] },
+            roots: unsafe { [(&raw mut (*context).source).cast(), (&raw mut (*context).projected).cast(), (&raw mut (*context).initial).cast(),
+                (&raw mut (*context).left).cast(), (&raw mut (*context).right).cast(), (&raw mut (*context).result).cast()] },
             clone: clone_partition, push_root, open_part, hoist, close_part: set_code_len,
         };
         let mut origins = Origins::default();
-        let mut reads = Vec::new();
+        let mut reads = Vec::<OperationOrigin>::new();
         let writer = OriginWriter { sink: ptr::from_mut(&mut origins).cast(), collect: collect_origin, attach: attach_origin };
         let input_origins = InputOrigins {
-            reads: ptr::from_mut(&mut reads), inputs: inputs.map_or(ptr::null_mut(), |output| ptr::from_mut(output).cast()),
+            reads: ptr::from_mut(&mut reads).cast(), inputs: inputs.map_or(ptr::null_mut(), |output| ptr::from_mut(output).cast()),
             accept: accept_input, finish_input: finish_reduction_input,
         };
         let ends = unsafe { prepare_reduction(input, native, consumer, reduction_rows, move_code, HOST, writer, input_origins) };
         (kernel, ends)
     }
 
-    unsafe extern "C" fn clone_partition(context: *mut ReductionParts, part: *mut Vec<Inst>, source: PrepareNode, local: usize) -> CloneResult {
+    unsafe extern "C" fn clone_partition(context: *mut c_void, part: *mut c_void, source: PrepareNode, local: usize) -> CloneResult {
+        let context = context.cast::<ReductionParts>();
+        let part = part.cast::<Vec<Inst>>();
         let value = unsafe { &*source.data.cast::<ValueCode>() };
         unsafe { *part = value.code.clone(); }
         let stage = unsafe { &mut (*context).stage };
@@ -912,20 +902,21 @@ mod value_flow {
             locals: stage.locals.last_key_value().map_or(0, |(end, _)| *end),
         }
     }
-    unsafe extern "C" fn push_root(output: *mut Vec<Reg>, reg: Reg) {
-        unsafe { &mut *output }.push(reg);
+    unsafe extern "C" fn push_root(output: *mut c_void, reg: Reg) {
+        unsafe { &mut *output.cast::<Vec<Reg>>() }.push(reg);
     }
-    unsafe extern "C" fn open_part(code: *mut Vec<Inst>) -> BlockSpan {
-        let code = unsafe { &mut *code };
+    unsafe extern "C" fn open_part(code: *mut c_void) -> BlockSpan {
+        let code = unsafe { &mut *code.cast::<Vec<Inst>>() };
         let span = unsafe { instruction_span(code) };
         // B holds the live slots until it returns the initialized retained prefix.
         unsafe { code.set_len(0); }
         span
     }
 
-    unsafe extern "C" fn hoist(context: *mut ReductionParts, part: usize, instruction: *mut Inst,
+    unsafe extern "C" fn hoist(context: *mut c_void, part: usize, instruction: *mut Inst,
         operation: u32, uniform_operand_count: usize,
     ) {
+        let context = context.cast::<ReductionParts>();
         use ReductionUniformOperation as Op;
         const OPERATIONS: [Op; 9] = [Op::Constant, Op::Uniform, Op::BufferStride, Op::Unary,
             Op::Binary, Op::Cast, Op::Math, Op::Select, Op::ConstantIntegerDivide];

@@ -328,7 +328,7 @@ void vf_walk_values(address block,address values,address expressions,address con
     vf_release(frames);
 }
 
-void impl_value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
+extern "C" void impl_value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.pair_origin)
@@ -428,7 +428,7 @@ void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfInput
     vf_release_registers(merged);
 }
 
-ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHost kernel,ReductionConsumer consumer,
+extern "C" ReductionEnds impl_prepare_reduction(ReductionInput input,ReductionHost kernel,ReductionConsumer consumer,
     cfn<VfReductionRows,address> ensures memory(read) flow_rows,cfn<void,address,address> move_part,
     VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
     requires nonzero(move_part) requires nonzero(kernel.clone)

@@ -3,7 +3,6 @@ import codec.ir_dataflow;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_rewrite;
 import bootstrap.ir_tiles;
-import bootstrap.stage_fusion;
 import bootstrap.stage_fusion_tiles;
 import bootstrap.stage_fusion_state;
 import codec.builtin_type;
@@ -367,22 +366,22 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
   host.eliminate(host.context);
   StageCode source=host.select_source(host.context);
   u32 changed=0;
-  if(has_tiles!=0){
-   release_tile_uses(words.data);
-   Span code=host.selection.block(source.code);
-   TileUsageInput input=TileUsageInput(code,StorageHost(source.tiles,source.input.registers,host.ir),address(),-i64(1));
-   TileUsageResult usage=collect_tile_usage(input);
-   words=Span(usage.uses,usage.count,size_of<TileUse>());
-   changed=pipeline_prune(source,words,usage.storage.preserve,host);
+   if(has_tiles!=0){
+    impl_release_tile_uses(words.data);
+    Span code=host.selection.block(source.code);
+    TileUsageInput input=TileUsageInput(code,StorageHost(source.tiles,source.input.registers,host.ir),address(),-i64(1));
+    TileUsageResult usage=impl_collect_tile_usage(input);
+    words=Span(usage.uses,usage.count,size_of<TileUse>());
+    changed=pipeline_prune(source,words,usage.storage.preserve,host);
+   }
+   if(selection_run(source.code,source.input,host.ir,host.selection)!=0){changed=1;host.flow(host.context);}
+   if(changed==0){break;}
   }
-  if(selection_run(source.code,source.input,host.ir,host.selection)!=0){changed=1;host.flow(host.context);}
-  if(changed==0){break;}
- }
- if(operation==0){
-  StageCode final_source=host.select_source(host.context);
-  pipeline_commit_bindings(final_source,words,host);
- }
- release_tile_uses(words.data);
+  if(operation==0){
+   StageCode final_source=host.select_source(host.context);
+   pipeline_commit_bindings(final_source,words,host);
+  }
+  impl_release_tile_uses(words.data);
  host.compact(host.context);
 }
 

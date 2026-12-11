@@ -5525,9 +5525,9 @@ mod tile {
 
     #[cfg(feature = "compiler")]
     unsafe extern "C" {
-        #[link_name = "bootstrap.stage_fusion::place_stage_tile_layout"]
+        #[link_name = "bootstrap.stage_fusion_tiles::impl_place_stage_tile_layout"]
         fn place_stage_tile_layout(code: dataflow::Span, source: StorageHost, wide: u32, publish: u32) -> TileLayoutResult;
-        #[link_name = "bootstrap.stage_fusion::release_placed_words"]
+        #[link_name = "bootstrap.stage_fusion_tiles::impl_release_placed_words"]
         fn release_placed_words(words: *mut c_void);
     }
 
@@ -5660,7 +5660,7 @@ mod tile {
         #[link_name = "codec.type_layout::storage_facts"]
         fn b_storage_facts(code: dataflow::Span, host: StorageHost, phase: i64, output: StorageOutput) -> StorageFacts;
         #[cfg(feature = "compiler")]
-        #[link_name = "bootstrap.stage_fusion::release_tile_uses"]
+        #[link_name = "bootstrap.stage_fusion_tiles::impl_release_tile_uses"]
         fn release_tile_uses(uses: *mut c_void);
     }
 
