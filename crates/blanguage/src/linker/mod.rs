@@ -160,24 +160,6 @@ impl<'a> Selection<'a> {
         unsafe { &*self.product.view.objects.add(index) }
     }
 
-    fn object(&self, index: usize) -> &Object {
-        self.sources[self.row(index).source as usize].object()
-    }
-
-    fn keep_archive(&self, index: usize) -> bool {
-        self.row(index).keep_archive != 0
-    }
-
-    fn owned_archive_object_mut(&mut self, index: usize) -> Option<&mut Object> {
-        let row = self.row(index);
-        if row.keep_archive == 0 { return None; }
-        let source = row.source as usize;
-        match &mut self.sources[source] {
-            Source::Owned(object) => Some(object),
-            Source::Borrowed(_) => unreachable!("B retains archives only for owned inputs"),
-        }
-    }
-
     fn project(&self) -> Result<LinkProjection> {
         let projection = unsafe { project_selection(&self.product) };
         if projection.storage.is_null() && self.len() != 0 {
@@ -289,17 +271,16 @@ use windows_output::link_objects;
 mod windows_output {
     use super::*;
     use crate::{
-        file_bytes::{HostWriteResult, InstalledSdk, ProcessOutput, host_path},
+        file_bytes::{HostWriteResult, PluginInputIssue, ProcessOutput, host_path},
         object::NativeArchiveStatus,
         file_bytes::paths::{UnitSpan, absolute},
     };
-    use std::{ffi::c_void, io, ptr};
+    use std::{ffi::c_void, io};
 
     #[repr(C)]
     struct LinkRequest {
         path: UnitSpan,
         parent: UnitSpan,
-        sdk: UnitSpan,
         handles: *const *mut c_void,
         runtime_library: ImportBytes,
     }
@@ -346,6 +327,7 @@ mod windows_output {
         written: HostWriteResult,
         process: ProcessOutput,
         diagnostic: HostWide,
+        plugin_issue: PluginInputIssue,
         combine: CombineIssue,
         pe_error: u64,
         reloc_status: CoffRelocationStatus,
@@ -365,6 +347,10 @@ mod windows_output {
 
     impl LinkResult {
         fn into_result(self, path: &Path) -> Result<()> {
+            if self.plugin_issue.kind != 0 {
+                let plugin_path = self.diagnostic.diagnostic()?;
+                return self.plugin_issue.into_result(Path::new(&plugin_path)).map_err(Into::into);
+            }
             self.combine.result()?;
             match self.pe_error {
                 0 => {}
@@ -440,42 +426,8 @@ mod windows_output {
         fn release_host_wide(data: *const u16) -> i32;
     }
 
-    fn runtime_libraries(sdk: &InstalledSdk) -> Result<Vec<String>> {
-        use std::{slice, str};
-        #[repr(C)]
-        struct ReportPart { data: *const u8, length: usize }
-        unsafe extern "C" {
-            #[link_name = "bootstrap.runtime_report::visit_runtime_libraries"]
-            fn visit_runtime_libraries(root: UnitSpan, context: *mut c_void,
-                library: unsafe extern "C" fn(*mut c_void, ReportPart)) -> crate::file_bytes::PluginInputIssue;
-        }
-        unsafe extern "C" fn library(context: *mut c_void, word: ReportPart) {
-            let names = unsafe { &mut *context.cast::<Vec<String>>() };
-            // B lends each validated UTF-8 link input to this callback.
-            let word = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(word.data, word.length)) };
-            names.push(word.to_owned());
-        }
-
-        let root = UnitSpan::of(sdk.root());
-        let path = unsafe { root.to_path() }.join("Plugins/runtime/BRuntime/BRuntime.blplugin");
-        let mut names = Vec::new();
-        unsafe { visit_runtime_libraries(root, ptr::from_mut(&mut names).cast(), library) }.into_result(&path)?;
-        Ok(names)
-    }
-
     pub(super) fn link_objects(inputs: Inputs<'_>, path: &Path) -> Result<()> {
-        let mut selected = entry(inputs, false, false)?;
-        let mut sdk = None;
-        let mut runtime = None;
-        for index in 0..selected.len() {
-            if selected.keep_archive(index) && selected.object(index).has_runtime_library(crate::object::RUNTIME_LINK_INPUT) {
-                if runtime.is_none() {
-                    runtime = Some(runtime_libraries(sdk.insert(InstalledSdk::open()?))?);
-                }
-                selected.owned_archive_object_mut(index).unwrap()
-                    .expand_runtime_libs(crate::object::RUNTIME_LINK_INPUT, runtime.as_ref().unwrap());
-            }
-        }
+        let selected = entry(inputs, false, false)?;
         let output = absolute(path)?;
         let path = host_path(&output)?;
         let parent = host_path(output.parent().unwrap())?;
@@ -483,7 +435,6 @@ mod windows_output {
         let request = LinkRequest {
             path: UnitSpan::terminated(&path),
             parent: UnitSpan::terminated(&parent),
-            sdk: sdk.as_ref().map_or_else(UnitSpan::absent, |sdk| UnitSpan::of(sdk.root())),
             handles: handles.as_ptr(),
             runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
         };
@@ -602,13 +553,6 @@ impl ImportBytes {
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct ResourceLocal { pub(super) slot: ImportBytes, pub(super) name: ImportBytes }
-
-#[repr(C)]
-pub(super) struct ResourceRuntime { pub(super) name: ImportBytes, pub(super) used: u64 }
-
 #[repr(C)]
 struct ResourceIssue { error: u64, prefix: ImportBytes }
 
@@ -626,24 +570,6 @@ impl ResourceIssue {
     }
 }
 
-#[repr(C)]
-struct ResourceObjectOut {
-    object: *mut c_void,
-    issue: ResourceIssue,
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.object_link::object_store_describe_select"]
-    fn object_store_describe_select(obj: *mut c_void, source_index: u64, is_borrowed: u32, stack_output: u32) -> ObjectView;
-    #[link_name = "bootstrap.object_link::object_store_write_select_rows"]
-    fn object_store_write_select_rows(obj: *mut c_void, index: u64, row: &ObjectView, view: &View, discard_body: u32);
-    #[link_name = "bootstrap.object_link::object_store_bind_active_resources"]
-    fn object_store_bind_active_resources(
-        handles: *const *mut c_void, handle_count: u64, view: &View, request: ResourceRequest,
-        abi: ImportBytes, runtime_library: ImportBytes,
-    ) -> ResourceObjectOut;
-}
-
 #[derive(Clone,Copy)]#[repr(C)]
 struct ObjectView {
     kind:u64,name:ImportBytes,section_start:u64,section_count:u64,symbol_start:u64,symbol_count:u64,
@@ -651,16 +577,6 @@ struct ObjectView {
     frame_start:u64,frame_count:u64,prefix:ImportBytes,archive:u64,has_resources:u64,selected:u64,active_archive:u64,keep_archive:u64,borrowed:u64,stack_bytes:u64,
     relocation_start:u64,relocation_count:u64,source:u64,
 }
-#[derive(Clone,Copy)]#[repr(C)]
-struct SectionView {owner:u64,flags:u64,associated:*const usize,associated_count:u64,relocation_start:u64,relocation_count:u64,live:u64,mapping:u64,name:ImportBytes,body:*const u8,length:u64,zero_fill:u64}
-#[derive(Clone,Copy)]#[repr(C)]
-struct RelocationView {kind:u64,section:u64,name:ImportBytes,dll:ImportBytes,rewrite:u64,offset:u64,coff_kind:u64,value:u64}
-#[derive(Clone,Copy)]#[repr(C)]
-struct SymbolView {name:ImportBytes,contract:ImportBytes,owner:u64,section:u64,keep:u64,value:u64,function:u64}
-#[derive(Clone,Copy)]#[repr(C)]
-struct ImportView {name:ImportBytes,contract:ImportBytes}
-#[derive(Clone,Copy)]#[repr(C)]
-struct FrameView {section:u64,present:u64,keep:u64,mapping:u64,start:u64,original:*const c_void}
 #[repr(C)]
 pub(crate) struct RootBindings<'a> {
     rows: *const c_void,
@@ -745,24 +661,28 @@ fn bind_wire_root_contracts<'a>(names: &[ModuleName<'a>], contracts: &'a [u8]) -
 
 #[repr(C)]
 struct View {
-    objects:*mut ObjectView,object_count:u64,sections:*mut SectionView,section_count:u64,
-    relocations:*mut RelocationView,symbols:*mut SymbolView,symbol_count:u64,imports:*mut ImportView,
-    exports:*mut c_void,code:*mut ImportBytes,frames:*mut FrameView,
-    runtime:*mut ResourceRuntime,runtime_count:u64,library_count:u64,
+    objects:*mut ObjectView,object_count:u64,sections:*mut c_void,section_count:u64,
+    relocations:*mut c_void,symbols:*mut c_void,symbol_count:u64,imports:*mut c_void,
+    exports:*mut c_void,code:*mut ImportBytes,frames:*mut c_void,
+    runtime:*mut c_void,runtime_count:u64,library_count:u64,
 }
 #[derive(Clone,Copy)]#[repr(C)]
 struct Params {native_mode:u64,roots:*const c_void,root_count:u64,types:u64,programs:u64,runtime_library:ImportBytes}
 #[repr(u32)]
 enum AppendStatus { Unchanged, Appended, Failed }
-#[derive(Clone,Copy)]#[repr(C)]
-struct ResourceRequest {runtime:*const ResourceRuntime,runtime_count:u64,locals:*const ResourceLocal,local_count:u64,types:u64,programs:u64}
+#[repr(C)]
+struct SelectSourceEntry { handle: *mut c_void, borrowed: u32, reserved: u32, rust_index: u64 }
+#[repr(C)]
+struct SelectExtracted { handle: *mut c_void, status: AppendStatus, reserved: u32 }
 #[repr(C)]
 #[derive(Clone,Copy)]
-struct LocalSlots {rows:*const ResourceLocal,count:u64}
+struct LocalSlots {rows:*const c_void,count:u64}
 #[repr(C)]
-struct SelectionResult {error:u64,name:ImportBytes,owner:ImportBytes,entry:u64,plan:EntryPlan,slots:LocalSlots}
+struct SelectionResult {
+    error:u64,name:ImportBytes,owner:ImportBytes,entry:u64,plan:EntryPlan,slots:LocalSlots,resource_error:u64,
+}
 #[repr(C)]
-struct SelectionProduct { result: SelectionResult, view: View }
+struct SelectionProduct { result: SelectionResult, view: View, resource_object: *mut c_void, resource_index: u64 }
 impl Drop for SelectionProduct {
     fn drop(&mut self) {
         unsafe { release_selection(self); }
@@ -771,19 +691,20 @@ impl Drop for SelectionProduct {
 
 #[repr(C)]
 struct SelectionInput {
-    objects: u64,
+    sources: *const SelectSourceEntry,
+    source_count: u64,
     libraries: u64,
-    runtime: u64,
+    runtime_symbols: *const ImportBytes,
+    runtime_count: u64,
+    abi: ImportBytes,
+    stack_output: u32,
+    discard_body: u32,
 }
 
 #[repr(C)]
 struct SelectionHost {
-    object: unsafe extern "C" fn(*const c_void, u64) -> ObjectView,
-    rows: unsafe extern "C" fn(*const c_void, u64, &ObjectView, &View),
-    runtime: unsafe extern "C" fn(*const c_void, u64) -> ImportBytes,
-    extract: unsafe extern "C" fn(*mut c_void, u64, ImportBytes) -> AppendStatus,
+    extract: unsafe extern "C" fn(*mut c_void, u64, ImportBytes) -> SelectExtracted,
     archive: unsafe extern "C" fn(*mut c_void, u64) -> u64,
-    resources: unsafe extern "C" fn(*mut c_void, &View, ResourceRequest) -> AppendStatus,
 }
 
 unsafe extern "C" {
@@ -802,54 +723,23 @@ struct Context<'a> {
     sources: Vec<Source<'a>>,
     libraries: Vec<Library>,
     stack_output: bool,
-    discard_body: bool,
     error: Option<Box<dyn std::error::Error>>,
 }
 
-impl Context<'_> {
-    fn append_result(&mut self, result: Result<Option<Object>>) -> AppendStatus {
-        match result {
-            Ok(Some(object)) => {
-                self.sources.push(Source::Owned(object));
-                AppendStatus::Appended
-            }
-            Ok(None) => AppendStatus::Unchanged,
-            Err(error) => {
-                self.error = Some(error);
-                AppendStatus::Failed
-            }
+unsafe extern "C" fn extract(context: *mut c_void, library: u64, name: ImportBytes) -> SelectExtracted {
+    let context = unsafe { &mut *context.cast::<Context<'_>>() };
+    match context.libraries[library as usize].extract(text(&name), context.stack_output) {
+        Ok(Some(object)) => {
+            let handle = object.handle();
+            context.sources.push(Source::Owned(object));
+            SelectExtracted { handle, status: AppendStatus::Appended, reserved: 0 }
+        }
+        Ok(None) => SelectExtracted { handle: std::ptr::null_mut(), status: AppendStatus::Unchanged, reserved: 0 },
+        Err(error) => {
+            context.error = Some(error);
+            SelectExtracted { handle: std::ptr::null_mut(), status: AppendStatus::Failed, reserved: 0 }
         }
     }
-}
-
-unsafe extern "C" fn object_view(context: *const c_void, index: u64) -> ObjectView {
-    let context = unsafe { &*context.cast::<Context<'_>>() };
-    let source = &context.sources[index as usize];
-    unsafe {
-        object_store_describe_select(
-            source.object().handle(), index, u32::from(source.is_borrowed()), u32::from(context.stack_output),
-        )
-    }
-}
-
-unsafe extern "C" fn object_rows(context: *const c_void, index: u64, row: &ObjectView, view: &View) {
-    let context = unsafe { &*context.cast::<Context<'_>>() };
-    let source = &context.sources[index as usize];
-    unsafe {
-        object_store_write_select_rows(
-            source.object().handle(), index, row, view, u32::from(context.discard_body),
-        );
-    }
-}
-
-unsafe extern "C" fn runtime_name(_: *const c_void, index: u64) -> ImportBytes {
-    ImportBytes::new(crate::resource::MODULE_RUNTIME_SYMBOLS[index as usize])
-}
-
-unsafe extern "C" fn extract(context: *mut c_void, library: u64, name: ImportBytes) -> AppendStatus {
-    let context = unsafe { &mut *context.cast::<Context<'_>>() };
-    let result = context.libraries[library as usize].extract(text(&name), context.stack_output);
-    context.append_result(result)
 }
 unsafe extern "C" fn native_archive(context: *mut c_void, index: u64) -> u64 {
     let context = unsafe { &mut *context.cast::<Context<'_>>() };
@@ -865,22 +755,6 @@ unsafe extern "C" fn native_archive(context: *mut c_void, index: u64) -> u64 {
         }
     }
 }
-unsafe extern "C" fn binding(
-    context: *mut c_void, view: &View, request: ResourceRequest,
-) -> AppendStatus {
-    let context = unsafe { &mut *context.cast::<Context<'_>>() };
-    let handles: Vec<*mut c_void> = context.sources.iter().map(|source| source.object().handle()).collect();
-    let out = unsafe {
-        object_store_bind_active_resources(
-            handles.as_ptr(), handles.len() as u64, view, request,
-            ImportBytes::borrow(crate::resource::ABI), ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
-        )
-    };
-    let result = out.issue.result().map(|()| {
-        NonNull::new(out.object).map(|handle| unsafe { Object::from_handle(handle, None) })
-    });
-    context.append_result(result)
-}
 fn entry(inputs: Inputs<'_>, stack_output: bool, discard_body: bool) -> Result<Selection<'_>> {
     select(inputs, Roots::Entry { stack_output }, discard_body)
 }
@@ -889,17 +763,30 @@ fn select<'a>(inputs: Inputs<'a>, roots: Roots<'_>, discard_body: bool) -> Resul
         Roots::Entry { stack_output } => (0, 0, 0, std::ptr::null(), 0, stack_output),
         Roots::Symbols(roots, types, programs) => (1, u64::from(types), u64::from(programs), roots.rows, roots.count, false),
     };
-    let mut context = Context { sources: inputs.sources, libraries: inputs.libraries, stack_output, discard_body, error: None };
+    let mut context = Context { sources: inputs.sources, libraries: inputs.libraries, stack_output, error: None };
+    let initial: Vec<SelectSourceEntry> = context.sources.iter().enumerate().map(|(index, source)| SelectSourceEntry {
+        handle: source.object().handle(),
+        borrowed: u32::from(source.is_borrowed()),
+        reserved: 0,
+        rust_index: index as u64,
+    }).collect();
+    let runtime_symbols: Vec<ImportBytes> = if native_mode != 0 {
+        crate::resource::MODULE_RUNTIME_SYMBOLS.iter().map(|name| ImportBytes::new(name)).collect()
+    } else {
+        Vec::new()
+    };
     let input = SelectionInput {
-        objects: context.sources.len() as u64,
+        sources: initial.as_ptr(),
+        source_count: initial.len() as u64,
         libraries: context.libraries.len() as u64,
-        runtime: if native_mode != 0 { crate::resource::MODULE_RUNTIME_SYMBOLS.len() as u64 } else { 0 },
+        runtime_symbols: runtime_symbols.as_ptr(),
+        runtime_count: runtime_symbols.len() as u64,
+        abi: ImportBytes::borrow(crate::resource::ABI),
+        stack_output: u32::from(stack_output),
+        discard_body: u32::from(discard_body),
     };
     let params = Params { native_mode, types, programs, roots, root_count, runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY) };
-    let host = SelectionHost {
-        object: object_view, rows: object_rows, runtime: runtime_name,
-        extract, archive: native_archive, resources: binding,
-    };
+    let host = SelectionHost { extract, archive: native_archive };
     let mut product = unsafe { choose(input, params, std::ptr::from_mut(&mut context).cast(), host) };
     let result = &product.result;
     match result.error{
@@ -913,7 +800,11 @@ fn select<'a>(inputs: Inputs<'a>, roots: Roots<'_>, discard_body: bool) -> Resul
         7=>return Err(context.error.take().unwrap()),
         8=>return Err(format!("模块 {} 的实际引用缺少导入合同 {}",text(&result.owner),text(&result.name)).into()),
         9=>return Err("无法为链接选择分配内存".into()),
+        10=>return Err(ResourceIssue { error: result.resource_error, prefix: result.name }.result().unwrap_err()),
         code=>return Err(format!("原生链接选择失败 {code}").into()),
+    }
+    if let Some(handle) = NonNull::new(product.resource_object) {
+        context.sources.insert(product.resource_index as usize, Source::Owned(unsafe { Object::from_handle(handle, None) }));
     }
     unsafe { retain_selection(&mut product.view) };
     Ok(Selection { product, sources: context.sources })

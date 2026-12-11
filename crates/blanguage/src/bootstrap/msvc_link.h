@@ -4,13 +4,13 @@ import bootstrap.bindings;
 import bootstrap.combine;
 import bootstrap.host_sdk;
 import bootstrap.host_file;
-import bootstrap.native_select;
+import bootstrap.native_select_types;
 import bootstrap.native_resources;
+import bootstrap.plugin_paths;
 
 struct LinkRequest {
     UnitSpan path;
     UnitSpan parent;
-    UnitSpan sdk;
     address handles;
     BindingBytes runtime_library;
 };
@@ -36,6 +36,7 @@ struct LinkResult {
     HostWriteResult written;
     HostProcessOutput process;
     HostWide diagnostic;
+    PluginInputIssue plugin_issue;
     CombineIssue combine;
     u64 pe_error;
     u32 reloc_status;

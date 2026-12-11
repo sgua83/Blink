@@ -1,5 +1,5 @@
 module bootstrap.combine;
-import bootstrap.native_select;
+import bootstrap.native_select_types;
 import bootstrap.coff_write;
 struct CombineObject {
     u64 section_start;u64 section_count;u64 symbol_start;u64 symbol_count;

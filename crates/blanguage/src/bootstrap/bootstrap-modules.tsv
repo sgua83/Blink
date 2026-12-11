@@ -65,14 +65,16 @@ l	s	metadata	bootstrap/metadata.b	host_file;names
 l	s	bindings	bootstrap/bindings.b	names	
 l	s	metadata_read	bootstrap/metadata_read.b	coff_read	
 l	s	object_read	bootstrap/object_read.b	bindings;coff_read;metadata_read;names;build_digest;text_core;archive;coff;coff_format;coff_write	
-l	s	combine	bootstrap/combine.b	native_select;coff_write;coff_format;coff;bindings;host_file	
+l	s	combine	bootstrap/combine.b	native_select_types;coff_write;coff_format;coff;bindings;host_file	
 l	s	pe	bootstrap/pe.b	coff_read;combine	
 l	s	native_import	bootstrap/native_import.b	archive;bindings;names;coff;coff_format;coff_write;host_file;object_read;unicode_scalar;path_core	
 l	s	native_resources	bootstrap/native_resources.b	bindings;coff;metadata;names;coff_format;coff_write;native_rows	
 l	s	artifact_encoding	bootstrap/artifact_encoding.b	artifact_buffer;bindings;text_core	
-l	s	native_select	bootstrap/native_select.b	build_digest	
+l	s	native_select_types	bootstrap/native_select_types.b	bindings	
+l	s	object_select	bootstrap/object_select.b	bindings;native_resources;native_select_types;object_store	
+l	s	native_select	bootstrap/native_select.b	bindings;build_digest;native_resources;native_select_types;object_select	
 l	s	entry_contracts	bootstrap/entry_contracts.b	bindings;native_select;ordered_tree;value_wire	
-l	s	runtime_report	bootstrap/runtime_report.b	host_file;path_core;plugin_dependencies;plugin_json;plugin_package;plugin_paths	
+l	s	runtime_report	bootstrap/runtime_report.b	bindings;host_file;host_sdk;native_rows;path_core;plugin_dependencies;plugin_json;plugin_package;plugin_paths	
 l	s	export_output	bootstrap/export_output.b	host_file;path_core	
 l	s	command_arguments	bootstrap/command_arguments.b	process_core	is_token<2>;is_token<3>;is_token<4>;is_token<5>;is_token<6>;is_token<7>;is_token<8>;is_token<9>;is_token<10>;is_token<14>;is_token<16>;is_token<21>
 l	s	build_digest	bootstrap/build_digest.b	text_core	
@@ -108,8 +110,8 @@ l	s	element_proofs	bootstrap/element_proofs.b	native_rows;ordered_tree;value_wir
 l	s	object_store	bootstrap/object_store.b	native_rows;bindings;coff_format;metadata;native_resources	
 l	s	object_encode	bootstrap/object_encode.b	native_rows;bindings;coff_format;coff;coff_write;metadata;host_file;object_store	
 l	s	object_restore	bootstrap/object_restore.b	native_rows;bindings;coff_read;metadata_read;object_read;object_store	
-l	s	object_link	bootstrap/object_link.b	native_rows;bindings;coff;native_select;native_resources;combine;stack_report;object_store	
-l	s	msvc_link	bootstrap/msvc_link.b	bindings;coff_write;combine;host_file;host_sdk;metadata;names;native_import;native_resources;native_rows;native_select;object_store;path_core;pe	
+l	s	object_link	bootstrap/object_link.b	native_rows;bindings;coff;combine;stack_report;object_store	
+l	s	msvc_link	bootstrap/msvc_link.b	bindings;coff_write;combine;host_file;host_sdk;metadata;names;native_import;native_resources;native_rows;native_select_types;object_store;path_core;pe;plugin_paths;runtime_report	
 l	s	module_code_link	bootstrap/module_code_link.b	combine;module_code_store	
 c	s	lexer	bootstrap/lexer.b		
 c	s	ast_storage	bootstrap/ast_storage.b		

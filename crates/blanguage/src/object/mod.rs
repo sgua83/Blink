@@ -9,6 +9,7 @@ pub(crate) use coff::ReadBuild as CoffBuildInputs;
 #[cfg(feature = "compiler")]
 pub(crate) use coff::facts::Layout as CodeLayout;
 // This name is stored in compiled objects. The linker resolves it through the installed runtime package.
+#[cfg(feature = "compiler")]
 pub(crate) const RUNTIME_LINK_INPUT: &str = "BRuntime";
 use crate::file_bytes::FileBytes;
 use std::{collections::BTreeMap, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::{self, NonNull}, slice, sync::Arc};
@@ -100,10 +101,6 @@ unsafe extern "C" {
     fn object_store_destroy(obj: *mut c_void);
     #[link_name = "bootstrap.object_store::object_store_header"]
     fn object_store_header(obj: *mut c_void) -> ObjHeaderView;
-    #[link_name = "bootstrap.object_store::object_store_expand_runtime_libs"]
-    fn object_store_expand_runtime_libs(
-        obj: *mut c_void, marker: BindingBytes, runtime_libs: *const BindingBytes, runtime_count: u64,
-    ) -> u32;
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.object_store::object_store_set_archive"]
     fn object_store_set_archive(
@@ -243,15 +240,6 @@ impl Object {
         self.imports().iter().map(|imp| unsafe { imp.name.as_str() })
     }
 
-    pub(crate) fn archive_libraries(&self) -> &[BindingBytes] {
-        let hdr = self.header();
-        if hdr.has_archive == 0 || hdr.library_count == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(hdr.libraries, hdr.library_count as usize) }
-        }
-    }
-
     pub(crate) fn archive_bytes(&self) -> Option<ObjectBytes> {
         let hdr = self.header();
         if hdr.has_archive == 0 { return None; }
@@ -261,19 +249,6 @@ impl Object {
         }
         let start = hdr.archive_bytes.bytes.addr() - backing.as_ptr().addr();
         Some(backing.slice(start..start + hdr.archive_bytes.length))
-    }
-
-    pub(crate) fn has_runtime_library(&self, marker: &str) -> bool {
-        self.archive_libraries().iter().any(|lib| unsafe { lib.as_str() } == marker)
-    }
-
-    pub(crate) fn expand_runtime_libs(&mut self, marker: &str, runtime_libs: &[String]) -> bool {
-        let rows: Vec<BindingBytes> = runtime_libs.iter().map(|s| BindingBytes::from_str(s)).collect();
-        unsafe {
-            object_store_expand_runtime_libs(
-                self.handle.as_ptr(), BindingBytes::from_str(marker), rows.as_ptr(), rows.len() as u64,
-            ) != 0
-        }
     }
 
     #[cfg(feature = "compiler")]

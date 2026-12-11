@@ -1,9 +1,14 @@
 module bootstrap.runtime_report;
+import blink.windows.native_rows;
 import blink.windows.path_core;
 import bootstrap.plugin_paths;
 
-struct ReportPart { address data; usize bytes; };
+struct RuntimeLibraries {
+    Rows rows;
+    address arena;
+    PluginInputIssue issue;
+};
 
-// The callback borrows validated UTF-8 archive paths and toolchain library arguments.
-extern "C" PluginInputIssue visit_runtime_libraries(UnitSpan root,address context,
-    cfn<void,address,ReportPart> library) on cpu requires nonzero(library);
+// Collects validated UTF-8 archive paths and toolchain library arguments into owned arena rows.
+extern "C" RuntimeLibraries collect_runtime_libraries(UnitSpan root) on cpu;
+extern "C" void release_runtime_libraries(RuntimeLibraries list) on cpu;

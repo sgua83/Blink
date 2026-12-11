@@ -1,14 +1,13 @@
 module bootstrap.combine;
-import bootstrap.native_select;
+import blink.windows.memory;
+import bootstrap.native_select_types;
 import bootstrap.coff_write;
 import bootstrap.coff_format;
 import bootstrap.coff;
 import bootstrap.bindings;
 import bootstrap.host_file;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address memory) on cpu from "KERNEL32.dll";
+
 
 struct CombineInput {
     address objects;u64 object_count;address sections;u64 section_count;

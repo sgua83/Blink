@@ -7,10 +7,12 @@ import bootstrap.host_sdk;
 import bootstrap.host_file;
 import bootstrap.metadata;
 import bootstrap.native_import;
-import bootstrap.native_select;
+import bootstrap.native_select_types;
 import bootstrap.native_resources;
 import bootstrap.object_store;
 import bootstrap.pe;
+import bootstrap.plugin_paths;
+import bootstrap.runtime_report;
 import blink.windows.directory;
 import blink.windows.environment;
 import blink.windows.error;
@@ -745,6 +747,7 @@ LinkResult link_result(LinkOutputFailure output) on cpu {
         HostWriteResult(HostWriteKind::Written,0),
         HostProcessOutput(empty,empty,0,0),
         HostWide(address(),0,0,i32(0)),
+        PluginInputIssue(0,0),
         CombineIssue(0u64,CombineName(address(),0u64)),
         0u64,0,0,0,MsvcFailure::None,0,MsvcDiscovery::Found,output,
         ResourceIssue(0u64,BindingBytes(address(),0u64)),
@@ -843,7 +846,7 @@ StagedResult stage_inputs(inout StagedInputs staged,MsvcGroup archives,read Sele
 }
 
 LinkResult link_selected(LinkSources sources,LinkPaths paths,LinkRequest request,read SelectView view,
-    HostFilePart resources) on cpu {
+    HostFilePart resources,inout BSdkInput owned_sdk,inout bool has_owned_sdk) on cpu {
     LinkResult result=link_result(LinkOutputFailure::Native);
     let nodes=allocate(max(sources.libraries.count,sources.exports.count)*size_of<BindingNode>());
     let sdk_prefix=SDK_RUNTIME_PREFIX;
@@ -851,12 +854,8 @@ LinkResult link_selected(LinkSources sources,LinkPaths paths,LinkRequest request
         sources.exports.count,address_of(sdk_prefix[0]),u64(SDK_RUNTIME_PREFIX_BYTES),nodes);
     free_bytes(nodes);
     UnitSpan sdk=empty_span();
-    BSdkInput owned_sdk=BSdkInput(empty_span(),unsafe_handle(0u64));
-    bool has_owned_sdk=false;
     if(names.needs_sdk!=0u64){
-        if(request.sdk.data!=address()){
-            sdk=request.sdk;
-        } else {
+        if(!has_owned_sdk){
             let opened=open_installed_blink_sdk();
             if(opened.missing_root!=0){return link_result(LinkOutputFailure::MissingSdkRoot);}
             if(opened.status!=0){
@@ -866,8 +865,8 @@ LinkResult link_selected(LinkSources sources,LinkPaths paths,LinkRequest request
             }
             owned_sdk=opened.sdk;
             has_owned_sdk=true;
-            sdk=owned_sdk.root;
         }
+        sdk=owned_sdk.root;
     }
     let count=sources.archives.count+usize(view.object_count)+2u64;
     let input_paths=allocate(count*size_of<UnitSpan>());
@@ -909,7 +908,6 @@ LinkResult link_selected(LinkSources sources,LinkPaths paths,LinkRequest request
         at+=1u64;
     }
     free_bytes(input_paths);
-    if(has_owned_sdk){release_installed_blink_sdk(owned_sdk);}
     if(linked && result.cleanup==0){result.output=LinkOutputFailure::None;}
     return result;
 }
@@ -934,7 +932,8 @@ NativePath msvc_program_files() on cpu {
     }
 }
 
-LinkResult link_with_resources(LinkRequest request,read SelectProduct product,bool dll,HostFilePart resources) on cpu {
+LinkResult link_with_resources(LinkRequest request,read SelectProduct product,bool dll,HostFilePart resources,
+    inout BSdkInput owned_sdk,inout bool has_owned_sdk) on cpu {
     LinkResult result=link_result(LinkOutputFailure::Native);
     let program_files=msvc_program_files();
     if(program_files.status==203){return link_result(LinkOutputFailure::MissingProgramFiles);}
@@ -961,7 +960,7 @@ LinkResult link_with_resources(LinkRequest request,read SelectProduct product,bo
                 let paths=LinkPaths(UnitSpan(address_of(directory[0]),u64(units)),tools.paths[0],request.path,
                     MsvcGroup(address_of(tools.paths[1]),3u64),UnitSpan(address_of(identity.units[0]),32u64),
                     dll ? 0u64 : product.result.plan.stack_reserve,u32(dll));
-                result=link_selected(sources,paths,request,product.view,resources);
+                result=link_selected(sources,paths,request,product.view,resources,owned_sdk,has_owned_sdk);
                 free_bytes(sources.archives.spans);
                 free_bytes(sources.libraries.spans);
                 free_bytes(sources.exports.spans);
@@ -978,7 +977,8 @@ LinkResult link_with_resources(LinkRequest request,read SelectProduct product,bo
     return result;
 }
 
-LinkResult link_msvc(LinkRequest request,read SelectProduct product,bool dll) on cpu {
+LinkResult link_msvc(LinkRequest request,read SelectProduct product,bool dll,
+    inout BSdkInput owned_sdk,inout bool has_owned_sdk) on cpu {
     usize objects=usize(product.view.object_count);
     address modules=address();
     u64 module_count=0u64;
@@ -1004,7 +1004,8 @@ LinkResult link_msvc(LinkRequest request,read SelectProduct product,bool dll) on
         result.archive.coff=object.coff;
         return result;
     }
-    let result=link_with_resources(request,product,dll,HostFilePart(object.bytes.bytes,object.bytes.length));
+    let result=link_with_resources(request,product,dll,HostFilePart(object.bytes.bytes,object.bytes.length),
+        owned_sdk,has_owned_sdk);
     release_object(object.bytes.bytes);
     return result;
 }
@@ -1059,7 +1060,8 @@ LinkBindings entry_bindings(SelectView view,address handles) on cpu {
     );
 }
 
-LinkResult link_dll(LinkRequest request,read SelectProduct product) on cpu {
+LinkResult link_dll(LinkRequest request,read SelectProduct product,
+    inout BSdkInput owned_sdk,inout bool has_owned_sdk) on cpu {
     UnitSpan stem=file_stem(request.path);
     if(stem.length==0u64){return link_result(LinkOutputFailure::LibraryName);}
     i32 size=WideCharToMultiByte(UTF8,REJECT_INVALID_UTF16,stem.data,i32(stem.length),
@@ -1076,7 +1078,7 @@ LinkResult link_dll(LinkRequest request,read SelectProduct product) on cpu {
         bytes,size,address(),address());
     LinkResult result=link_result(LinkOutputFailure::LibraryName);
     if(written!=i32(0)){
-        result=link_msvc(request,product,true);
+        result=link_msvc(request,product,true,owned_sdk,has_owned_sdk);
         if(result.output==LinkOutputFailure::None){
             result.written=write_link_bindings(request.path,
                 entry_bindings(product.view,request.handles),MetadataBytes(bytes,usize(written)));
@@ -1084,6 +1086,62 @@ LinkResult link_dll(LinkRequest request,read SelectProduct product) on cpu {
     }
     HeapFree(heap,0,bytes);
     return result;
+}
+
+bool has_runtime_marker(ObjectStore st,BindingBytes marker) on cpu {
+    if(st.has_archive==0){return false;}
+    usize slot=0u64;
+    while(slot<usize(st.libraries.count)){
+        let lib=unsafe_position<BindingBytes>(advance(st.libraries.data,slot*size_of<BindingBytes>()));
+        if(bytes_compare(lib,marker)==i32(0)){return true;}
+        slot+=1u64;
+    }
+    return false;
+}
+
+LinkResult expand_runtime_libraries(read SelectView view,address handles,
+    inout BSdkInput owned_sdk,inout bool has_owned_sdk) on cpu {
+    array<u8,8> marker_bytes="BRuntime";
+    let marker=BindingBytes(address_of(marker_bytes[0]),8u64);
+    RuntimeLibraries list=RuntimeLibraries(empty_rows(),address(),PluginInputIssue(0,0));
+    bool has_list=false;
+    usize objects=usize(view.object_count);
+    usize index=0u64;
+    while(index<objects){
+        let row=select_object_at(view,index);
+        if(row.keep_archive!=0u64){
+            let handle=source_handle_at(handles,row.source);
+            let st=unsafe_position<ObjectStore>(handle);
+            if(has_runtime_marker(st,marker)){
+                if(!has_list){
+                    let opened=open_installed_blink_sdk();
+                    if(opened.missing_root!=0){return link_result(LinkOutputFailure::MissingSdkRoot);}
+                    if(opened.status!=0){
+                        LinkResult result=link_result(LinkOutputFailure::Native);
+                        result.discovery=MsvcDiscovery::System;
+                        result.status=opened.status;
+                        return result;
+                    }
+                    owned_sdk=opened.sdk;
+                    has_owned_sdk=true;
+                    list=collect_runtime_libraries(owned_sdk.root);
+                    if(list.issue.kind!=0){
+                        let path=join_tool_literal(owned_sdk.root,"Plugins/runtime/BRuntime/BRuntime.blplugin");
+                        LinkResult result=link_result(LinkOutputFailure::Native);
+                        result.plugin_issue=list.issue;
+                        result.diagnostic=HostWide(path.data,0,u32(path.length),i32(0));
+                        release_runtime_libraries(list);
+                        return result;
+                    }
+                    has_list=true;
+                }
+                object_store_expand_runtime_libs(handle,marker,list.rows.data,list.rows.count);
+            }
+        }
+        index+=1u64;
+    }
+    if(has_list){release_runtime_libraries(list);}
+    return link_result(LinkOutputFailure::None);
 }
 
 LinkResult link_pe(LinkRequest request,read SelectProduct product) on cpu {
@@ -1112,15 +1170,30 @@ LinkResult link_pe(LinkRequest request,read SelectProduct product) on cpu {
 }
 
 extern "C" LinkResult deliver_link_output(LinkRequest request,read SelectProduct product) on cpu {
+    BSdkInput owned_sdk=BSdkInput(empty_span(),unsafe_handle(0u64));
+    bool has_owned_sdk=false;
+    LinkResult expanded=expand_runtime_libraries(product.view,request.handles,owned_sdk,has_owned_sdk);
+    if(expanded.output!=LinkOutputFailure::None || expanded.plugin_issue.kind!=0){
+        if(has_owned_sdk){release_installed_blink_sdk(owned_sdk);}
+        return expanded;
+    }
     u32 directory=create_output_directories(request.parent.data,request.parent.length);
     if(directory!=0){
+        if(has_owned_sdk){release_installed_blink_sdk(owned_sdk);}
         LinkResult result=link_result(LinkOutputFailure::None);
         result.written=HostWriteResult(HostWriteKind::OpenError,directory);
         return result;
     }
-    if(product.result.plan.product==EntryProduct::Pe){return link_pe(request,product);}
-    if(product.result.plan.product==EntryProduct::HostApplication){return link_msvc(request,product,false);}
-    if(product.result.plan.product==EntryProduct::Dll){return link_dll(request,product);}
-    return link_result(product.result.plan.product==EntryProduct::DllWithoutArchive
-        ? LinkOutputFailure::MissingArchive : LinkOutputFailure::NoProduct);
+    LinkResult result=link_result(LinkOutputFailure::NoProduct);
+    if(product.result.plan.product==EntryProduct::Pe){
+        result=link_pe(request,product);
+    } else if(product.result.plan.product==EntryProduct::HostApplication){
+        result=link_msvc(request,product,false,owned_sdk,has_owned_sdk);
+    } else if(product.result.plan.product==EntryProduct::Dll){
+        result=link_dll(request,product,owned_sdk,has_owned_sdk);
+    } else if(product.result.plan.product==EntryProduct::DllWithoutArchive){
+        result=link_result(LinkOutputFailure::MissingArchive);
+    }
+    if(has_owned_sdk){release_installed_blink_sdk(owned_sdk);}
+    return result;
 }
