@@ -111,6 +111,7 @@ extern "C" u32 merge_borrow_edge(BorrowEdgeGroup group,address key,address when,
     requires nonzero(group.stride)
     requires nonzero(host.compare) requires nonzero(host.key) {
     address incoming = unsafe_position<address>(when);
+    if (mode == BorrowEdgeMode::Union && clause_is_impossible(incoming)) { return 0; }
     clause_retain(incoming);
     let place = ordered_tree_seek(group.tree,group.stride,key,host.compare);
     return write_borrow_edge(group,place,key,incoming,mode,host);
@@ -212,6 +213,7 @@ extern "C" void union_borrow_edges(BorrowEdgeGroup group,BorrowEdgeGroup source,
     address condition = address();
     if (path != address()) {
         address candidate = unsafe_position<address>(path);
+        if (clause_is_impossible(candidate)) { return; }
         if (!clause_is_always(candidate)) { condition = candidate; }
     }
     if (unsafe_position<OrderedTree>(group.tree).count == 0u64 && group.stride == source.stride) {
@@ -227,10 +229,15 @@ extern "C" void union_borrow_edges(BorrowEdgeGroup group,BorrowEdgeGroup source,
         address edge = ordered_tree_step(source.tree,source.stride,address_of(cursor),0);
         if (edge == address()) { return; }
         address incoming = unsafe_position<address>(borrow_edge_condition(source,edge));
+        if (clause_is_impossible(incoming)) { continue; }
         if (condition == address() || incoming == condition) {
             clause_retain(incoming);
         } else {
             incoming = combine_clause_both(incoming,condition);
+            if (clause_is_impossible(incoming)) {
+                clause_release(incoming);
+                continue;
+            }
         }
         OrderedPlace place = ordered_tree_seek_next(group.tree,group.stride,edge,position,host.compare);
         write_borrow_edge(group,place,edge,incoming,BorrowEdgeMode::Union,host);

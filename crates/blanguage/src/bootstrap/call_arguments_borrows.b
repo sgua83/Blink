@@ -120,6 +120,7 @@ void impl_union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeMerge h
         if (accept(context,edge) == 0) { continue; }
         if (target == address()) { target = destination(context); }
         address incoming = unsafe_position<address>(borrow_edge_condition(source,edge));
+        if (borrow_clause_is_impossible(incoming)) { continue; }
         clause_retain(incoming);
         OrderedPlace place = ordered_tree_seek_next(target,source.stride,edge,position,host.compare);
         let output = BorrowEdgeGroup(target,source.stride,source.condition);
@@ -158,20 +159,36 @@ void impl_merge_borrow_output(inout address remaining, ReadWritePaths paths,
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
 {
     address visible = read_write_visibility(remaining,paths);
-    address path = visible == address() ? address() : address_of(visible);
-    union_borrow_edges(output.sources,input.sources,path,
-        BorrowEdgeMerge(host.sources.compare,host.sources.key,address()));
-    union_borrow_edges(output.inputs,input.inputs,path,
-        BorrowEdgeMerge(host.inputs.compare,host.inputs.key,address()));
-    union_borrow_edges(output.calls,input.calls,path,
-        BorrowEdgeMerge(host.calls.compare,host.calls.key,address()));
-    union_borrow_edges(output.reads,input.reads,path,
-        BorrowEdgeMerge(host.reads.compare,host.reads.key,address()));
+    if (visible == address() || !borrow_clause_is_impossible(visible)) {
+        address path = visible == address() ? address() : address_of(visible);
+        union_borrow_edges(output.sources,input.sources,path,
+            BorrowEdgeMerge(host.sources.compare,host.sources.key,address()));
+        union_borrow_edges(output.inputs,input.inputs,path,
+            BorrowEdgeMerge(host.inputs.compare,host.inputs.key,address()));
+        union_borrow_edges(output.calls,input.calls,path,
+            BorrowEdgeMerge(host.calls.compare,host.calls.key,address()));
+        union_borrow_edges(output.reads,input.reads,path,
+            BorrowEdgeMerge(host.reads.compare,host.reads.key,address()));
+    }
     finish_read_write(remaining,paths,visible);
 }
 bool borrow_clause_is_always(address clause) on cpu {
     if (unsafe_position<StoredClause>(clause).kind != StoredClauseKind::Facts) { return false; }
     return unsafe_position<OrderedTree>(query_facts_read(clause)).count == 0u64;
+}
+bool borrow_clause_is_impossible(address clause) on cpu {
+    return unsafe_position<StoredClause>(clause).kind == StoredClauseKind::Impossible;
+}
+void release_borrow_output(BorrowOutputShape layout, BorrowOutputShape target, BorrowOutputDrop drop) on cpu
+    requires nonzero(layout.sources.stride) requires nonzero(layout.inputs.stride)
+    requires nonzero(layout.calls.stride) requires nonzero(layout.reads.stride)
+    requires nonzero(drop.sources) requires nonzero(drop.inputs)
+    requires nonzero(drop.calls) requires nonzero(drop.reads)
+{
+    release_borrow_edge_tree(BorrowEdgeGroup(target.sources.tree,layout.sources.stride,layout.sources.condition),drop.sources);
+    release_borrow_edge_tree(BorrowEdgeGroup(target.inputs.tree,layout.inputs.stride,layout.inputs.condition),drop.inputs);
+    release_borrow_edge_tree(BorrowEdgeGroup(target.calls.tree,layout.calls.stride,layout.calls.condition),drop.calls);
+    release_borrow_edge_tree(BorrowEdgeGroup(target.reads.tree,layout.reads.stride,layout.reads.condition),drop.reads);
 }
 void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
     BorrowEdgeMerge host,cfn<void,address> release_key) on cpu
@@ -185,6 +202,10 @@ void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
     address condition = address();
     if (path != address()) {
         address candidate = unsafe_position<address>(path);
+        if (borrow_clause_is_impossible(candidate)) {
+            release_borrow_edge_tree(BorrowEdgeGroup(owner,output.stride,output.condition),release_key);
+            return;
+        }
         if (!borrow_clause_is_always(candidate)) { condition = candidate; }
     }
     if (unsafe_position<OrderedTree>(output.tree).count == 0u64) {
@@ -204,10 +225,20 @@ void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
         address edge = ordered_tree_step(owner,output.stride,address_of(rows),0);
         if (edge == address()) { break; }
         address incoming = unsafe_position<address>(borrow_edge_condition(output,edge));
+        if (borrow_clause_is_impossible(incoming)) {
+            clause_release(incoming);
+            release_key(edge);
+            continue;
+        }
         if (condition != address() && incoming != condition) {
             address matched = combine_clause_both(incoming,condition);
             clause_release(incoming);
             incoming = matched;
+            if (borrow_clause_is_impossible(incoming)) {
+                clause_release(incoming);
+                release_key(edge);
+                continue;
+            }
         }
         OrderedPlace place = ordered_tree_seek_next(output.tree,output.stride,edge,position,host.compare);
         if (write_borrow_edge(output,place,edge,incoming,BorrowEdgeMode::Union,host) == 0) {
@@ -308,8 +339,12 @@ void impl_move_borrow_write(inout address remaining, ReadWritePaths paths,
     requires nonzero(drop.calls) requires nonzero(drop.reads)
 {
     address visible = read_write_visibility(remaining,paths);
-    address path = visible == address() ? address() : address_of(visible);
-    move_borrow_output(output,input,path,host,drop);
+    if (visible != address() && borrow_clause_is_impossible(visible)) {
+        release_borrow_output(output,input,drop);
+    } else {
+        address path = visible == address() ? address() : address_of(visible);
+        move_borrow_output(output,input,path,host,drop);
+    }
     finish_read_write(remaining,paths,visible);
 }
 void impl_project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source,address context,
@@ -335,6 +370,7 @@ void impl_project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source
         let origin = ordered_tree_step(source.tree,source.stride,address_of(input),0);
         if (origin == address()) { return; }
         let path = borrow_edge_condition(source,origin);
+        if (borrow_clause_is_impossible(unsafe_position<address>(path))) { continue; }
         map(context,origin,path,value);
         move_borrow_output(output,trees,path,host,drop);
     }
@@ -350,6 +386,7 @@ void impl_replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup source,ad
         let origin = ordered_tree_step(source.tree,source.stride,address_of(input),0);
         if (origin == address()) { return; }
         let path = borrow_edge_condition(source,origin);
+        if (borrow_clause_is_impossible(unsafe_position<address>(path))) { continue; }
         read(context,origin,path,value);
         merge_owned_borrow_edges(output,address_of(value),path,host,drop);
     }
@@ -360,8 +397,12 @@ void impl_move_replayed_source_write(inout address remaining,ReadWritePaths path
     requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(drop)
 {
     address visible = read_write_visibility(remaining,paths);
-    address path = visible == address() ? address() : address_of(visible);
-    merge_owned_borrow_edges(output,incoming,path,host,drop);
+    if (visible != address() && borrow_clause_is_impossible(visible)) {
+        release_borrow_edge_tree(BorrowEdgeGroup(incoming,output.stride,output.condition),drop);
+    } else {
+        address path = visible == address() ? address() : address_of(visible);
+        merge_owned_borrow_edges(output,incoming,path,host,drop);
+    }
     finish_read_write(remaining,paths,visible);
 }
 void impl_finish_replayed_source_history(inout address earlier,
@@ -370,7 +411,11 @@ void impl_finish_replayed_source_history(inout address earlier,
     requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(drop)
 {
     if (earlier != address()) {
-        restrict_borrow_edges(initial,earlier);
+        if (borrow_clause_is_impossible(earlier)) {
+            release_borrow_edge_tree(initial,drop);
+        } else {
+            restrict_borrow_edges(initial,earlier);
+        }
         clause_release(earlier);
         earlier = address();
     }
@@ -390,7 +435,11 @@ void impl_finish_borrow_history(inout address earlier,
     requires nonzero(drop.calls) requires nonzero(drop.reads)
 {
     if (earlier != address()) {
-        impl_restrict_borrow_output(output,address_of(earlier));
+        if (borrow_clause_is_impossible(earlier)) {
+            release_borrow_output(output,output,drop);
+        } else {
+            impl_restrict_borrow_output(output,address_of(earlier));
+        }
         clause_release(earlier);
         earlier = address();
     }

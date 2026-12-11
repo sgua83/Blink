@@ -237,6 +237,10 @@ void impl_map_call_borrows(BorrowOutputShape output, BorrowOutputShape input,
         address original = borrow_edge_condition(input.sources, edge);
         address path = unsafe_position<address>(unsafe_address(address_bits(projected) + cursor * 8u64));
         cursor += 1u64;
+        if (unsafe_position<StoredClause>(path).kind == StoredClauseKind::Impossible) {
+            clause_release(path);
+            continue;
+        }
         map_source(map_context, edge, original, mapped);
         address remaining = address();
         impl_move_borrow_write(remaining, ReadWritePaths(path, address()), output, mapped_shape, move_host, drop);

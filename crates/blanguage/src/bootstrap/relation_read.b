@@ -118,6 +118,10 @@ void restrict_source_tree(BorrowEdgeGroup group, address condition) on cpu {
     }
 }
 
+bool read_clause_is_impossible(address clause) on cpu {
+    return unsafe_position<StoredClause>(clause).kind == StoredClauseKind::Impossible;
+}
+
 void merge_owned_sources(BorrowEdgeGroup output, address incoming_tree, address path_ptr,
     BorrowEdgeMerge move_merge, cfn<void,address> drop_source) on cpu
     requires nonzero(output.stride)
@@ -131,6 +135,10 @@ void merge_owned_sources(BorrowEdgeGroup output, address incoming_tree, address 
     address condition = address();
     if (path_ptr != address()) {
         address cand = unsafe_position<address>(path_ptr);
+        if (read_clause_is_impossible(cand)) {
+            release_borrow_edge_tree(BorrowEdgeGroup(incoming_tree, output.stride, output.condition), drop_source);
+            return;
+        }
         if (!clause_is_always(cand)) { condition = cand; }
     }
     if (unsafe_position<OrderedTree>(output.tree).count == 0u64) {
@@ -149,10 +157,20 @@ void merge_owned_sources(BorrowEdgeGroup output, address incoming_tree, address 
         address edge = ordered_tree_step(incoming_tree, output.stride, address_of(rows), 0);
         if (edge == address()) { break; }
         address inc_clause = unsafe_position<address>(borrow_edge_condition(output, edge));
+        if (read_clause_is_impossible(inc_clause)) {
+            clause_release(inc_clause);
+            drop_source(edge);
+            continue;
+        }
         if (condition != address() && inc_clause != condition) {
             address matched = combine_clause_both(inc_clause, condition);
             clause_release(inc_clause);
             inc_clause = matched;
+            if (read_clause_is_impossible(inc_clause)) {
+                clause_release(inc_clause);
+                drop_source(edge);
+                continue;
+            }
         }
         OrderedPlace place = ordered_tree_seek_next(output.tree, output.stride, edge, position, move_merge.compare);
         if (write_borrow_edge(output, place, edge, inc_clause, BorrowEdgeMode::Union, move_merge) == 0) {
@@ -180,9 +198,13 @@ void record_read_write_b(address rem_ptr, address written, address unwritten,
     if (remaining != address()) {
         visible = written == address() ? remaining : combine_clause_both(remaining, written);
     }
-    address path_ptr = visible == address() ? address() : address_of(visible);
-    BorrowEdgeGroup out_grp = BorrowEdgeGroup(out_sources, src_stride, src_cond);
-    merge_owned_sources(out_grp, incoming_tree, path_ptr, merge, drop_src);
+    if (visible != address() && read_clause_is_impossible(visible)) {
+        release_borrow_edge_tree(BorrowEdgeGroup(incoming_tree, src_stride, src_cond), drop_src);
+    } else {
+        address path_ptr = visible == address() ? address() : address_of(visible);
+        BorrowEdgeGroup out_grp = BorrowEdgeGroup(out_sources, src_stride, src_cond);
+        merge_owned_sources(out_grp, incoming_tree, path_ptr, merge, drop_src);
+    }
     if (remaining != address() && written != address()) {
         clause_release(visible);
     }
