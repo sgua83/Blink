@@ -64,102 +64,61 @@ extern "C" InitialLoopStep initial_loop_step(InitialLoopCursor cursor,u32 produc
  }
  return InitialLoopStep(c,InitialLoopNeed::Complete);
 }
-address stored_call_position(Span arguments,u32 word,u32 scalar,address context,
- Host ir,cfn<u32,address,usize> zero_offset,cfn<u32,address,address> matches_position) on cpu
- requires nonzero(ir.inspect) requires nonzero(zero_offset) requires nonzero(matches_position) {
- usize index=0u64;
- while(index<arguments.count){
-  View argument=ir.inspect(node_at(arguments,index,N_ARGUMENT));
-  index+=1u64;
-  if(argument.tag!=ARGUMENT_REFERENCE||!accessed(argument.a,1)){continue;}
-  View reference=ir.inspect(argument.left);
-  if(reference.first.count!=0u64&&zero_offset(context,word_at(reference.first,0u64))==0){continue;}
-  View storage=ir.inspect(reference.left);
-  if(storage.tag!=STORAGE_INDEXED){continue;}
-  usize part=0u64;
-  while(part<argument.second.count){
-   View field=ir.inspect(node_at(argument.second,part,N_COMPONENT));
-   part+=1u64;
-   if(field.c==u64(scalar)&&u32(reference.a)+u32(field.a)==word){
-    if(matches_position(context,storage.left.data)!=0){return storage.left.data;}
-    break;
-   }
-  }
- }
- return unsafe_address(0u64);
-}
-
-extern "C" address stored_position(Span code,Span registers,u32 word,u32 scalar,address context,
- Host ir,cfn<u32,address,usize> zero_offset,cfn<u32,address,address> matches_position) on cpu
- requires nonzero(ir.inspect) requires nonzero(zero_offset) requires nonzero(matches_position) {
- usize index=0u64;
- while(index<code.count){
-  View instruction=ir.inspect(node_at(code,index,N_INSTRUCTION));
-  index+=1u64;
-  u32 kind=instruction.tag;
-  if(kind==OP_STORE_INDEXED){
-   if(instruction.c==u64(word)
-      &&ir.inspect(node_at(registers,instruction.b,N_SCALAR)).tag==scalar
-      &&zero_offset(context,instruction.a)!=0
-      &&matches_position(context,instruction.left.data)!=0){
-    return instruction.left.data;
-   }
-  }else if(kind==OP_INVOKE){
-   View call=ir.inspect(instruction.left);
-   address found=stored_call_position(call.first,word,scalar,context,ir,zero_offset,matches_position);
-   if(found!=unsafe_address(0u64)){return found;}
-  }else if(kind==OP_BRANCH||kind==OP_LOOP_VALUE||kind==OP_SCOPE){
-   address found=stored_position(instruction.first,registers,word,scalar,context,ir,zero_offset,matches_position);
-   if(found!=unsafe_address(0u64)){return found;}
-   if(kind!=OP_SCOPE){
-    found=stored_position(instruction.second,registers,word,scalar,context,ir,zero_offset,matches_position);
-    if(found!=unsafe_address(0u64)){return found;}
-   }
-  }
- }
- return unsafe_address(0u64);
-}
-
 extern "C" void stored_write_paths(Span code,address context,Host ir,
- cfn<void,address,StoredTransfer> transfer,cfn<u32,address,usize,Span,Span> branch,
- cfn<u32,address,Span> scope,cfn<void,address,address> write) on cpu
- requires nonzero(ir.inspect) requires nonzero(transfer)
- requires nonzero(branch) requires nonzero(scope) requires nonzero(write) {
+ cfn<u32,address,u32,usize> control,cfn<void,address,address> write) on cpu
+ requires nonzero(ir.inspect) requires nonzero(control) requires nonzero(write) {
  usize index=0u64;
  while(index<code.count){
   Node current=node_at(code,index,N_INSTRUCTION);
   View instruction=ir.inspect(current);
   u32 kind=instruction.tag;
-  if(kind==OP_CONTINUE_VALUE){transfer(context,StoredTransfer::Continue);return;}
-  if(kind==OP_EXIT_VALUE){transfer(context,StoredTransfer::Exit);return;}
-  if(kind==OP_BREAK_VALUE){transfer(context,StoredTransfer::Break);return;}
-  if(kind==OP_BRANCH){if(branch(context,instruction.a,instruction.first,instruction.second)==0){return;}}
-  else if(kind==OP_SCOPE){if(scope(context,instruction.first)==0){return;}}
-  else{write(context,current.data);}
+  if(kind==OP_CONTINUE_VALUE){control(context,0,0u64);return;}
+  if(kind==OP_EXIT_VALUE){control(context,1,0u64);return;}
+  if(kind==OP_BREAK_VALUE){control(context,2,0u64);return;}
+  if(kind==OP_SCOPE){
+   control(context,3,0u64);
+   stored_write_paths(instruction.first,context,ir,control,write);
+   if(control(context,4,0u64)==0){return;}
+  }else if(kind==OP_BRANCH){
+   u32 truth=control(context,5,instruction.a);
+   if(truth!=2){
+    control(context,6,1u64);
+    stored_write_paths(instruction.first,context,ir,control,write);
+    control(context,7,1u64);
+   }
+   if(truth!=1){
+    control(context,6,0u64);
+    stored_write_paths(instruction.second,context,ir,control,write);
+    control(context,7,0u64);
+   }
+   if(control(context,8,0u64)==0){return;}
+  }else{write(context,current.data);}
   index+=1u64;
  }
 }
 
-extern "C" void stored_arms(address context,StoredTruth truth,Span yes,Span no,
- cfn<void,address,Span,u32,u32> arm) on cpu requires nonzero(arm) {
- if(truth!=StoredTruth::No){arm(context,yes,1,u32(truth==StoredTruth::Both));}
- if(truth!=StoredTruth::Yes){arm(context,no,0,0);}
-}
-
 extern "C" void iteration_interference(Span code,address context,Host ir,
- cfn<void,address,usize,Span,Span> branch,cfn<void,address,address> write) on cpu
+ cfn<u32,address,u32,usize> branch,cfn<void,address,address> write) on cpu
  requires nonzero(ir.inspect) requires nonzero(branch) requires nonzero(write) {
  usize index=0u64;
  while(index<code.count){
   Node current=node_at(code,index,N_INSTRUCTION);
   View instruction=ir.inspect(current);
   u32 kind=instruction.tag;
-  if(kind==OP_BRANCH){branch(context,instruction.a,instruction.first,instruction.second);}
-  else if(kind==OP_SCOPE||kind==OP_LOOP_VALUE){
+  if(kind==OP_BRANCH){
+   u32 truth=branch(context,0,instruction.a);
+   if(truth!=2){
+    iteration_interference(instruction.first,context,ir,branch,write);
+    branch(context,1,0u64);
+   }
+   if(truth!=1){
+    iteration_interference(instruction.second,context,ir,branch,write);
+    branch(context,1,0u64);
+   }
+  }else if(kind==OP_SCOPE||kind==OP_LOOP_VALUE){
    iteration_interference(instruction.first,context,ir,branch,write);
    if(instruction.second.count!=0u64){iteration_interference(instruction.second,context,ir,branch,write);}
-  }
-  else if(kind==OP_STORE||kind==OP_STORE_INDEXED||kind==OP_INVOKE||kind==OP_ATOMIC||kind==OP_APPEND){
+  }else if(kind==OP_STORE||kind==OP_STORE_INDEXED||kind==OP_INVOKE||kind==OP_ATOMIC||kind==OP_APPEND){
    write(context,current.data);
   }
   index+=1u64;
