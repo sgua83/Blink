@@ -289,31 +289,35 @@ struct PlanReductionFields { usize source; u32 source_word; usize target; u32 ta
 struct PlanCountField { usize binding; u32 word; };
 struct PlanSegmentTail { u32 head_word; PlanCountField count; };
 
-void project_reduction_layout(address target,address source,ExecutionProjection layout,ExecutionOperationCopies host) on cpu
-    requires nonzero(host.ty) {
-    unsafe_position<PlanReductionFields>(target)=unsafe_position<PlanReductionFields>(source);
-    host.ty(plan_slot(source,layout.source_ty),plan_slot(target,layout.target_ty));
+usize projection_offset(address offsets,usize index) on cpu {
+    return unsafe_position<usize>(unsafe_address(address_bits(offsets)+index*size_of<usize>()));
 }
 
-extern "C" void project_execution_operation(address output,address source,ExecutionProjection layout,
+void project_reduction_layout(address target,address source,address offsets,ExecutionOperationCopies host) on cpu
+    requires nonzero(host.ty) {
+    unsafe_position<PlanReductionFields>(target)=unsafe_position<PlanReductionFields>(source);
+    host.ty(plan_slot(source,projection_offset(offsets,2u64)),plan_slot(target,projection_offset(offsets,3u64)));
+}
+
+extern "C" void project_execution_operation(address output,address source,address offsets,
     ExecutionOperationCopies host) on cpu
     requires nonzero(host.reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
     requires nonzero(host.compact) requires nonzero(host.stable_sort) requires nonzero(host.ty)
     requires nonzero(host.optional_word) {
     ExecutionOperationTag tag=unsafe_position<ExecutionOperationTag>(source);
-    address input=plan_slot(source,layout.source_payload);
-    address result=plan_slot(output,layout.target_payload);
+    address input=plan_slot(source,projection_offset(offsets,0u64));
+    address result=plan_slot(output,projection_offset(offsets,1u64));
     unsafe_position<ExecutionOperationTag>(output)=tag;
     if(tag==ExecutionOperationTag::Reduce){host.reduce(input,result);}
-    else if(tag==ExecutionOperationTag::CustomReduce){project_reduction_layout(result,input,layout,host);}
+    else if(tag==ExecutionOperationTag::CustomReduce){project_reduction_layout(result,input,offsets,host);}
     else if(tag==ExecutionOperationTag::CustomScan){
-        project_reduction_layout(result,input,layout,host);
-        host.optional_word(plan_slot(input,layout.source_scan_head),plan_slot(result,layout.target_scan_head));
+        project_reduction_layout(result,input,offsets,host);
+        host.optional_word(plan_slot(input,projection_offset(offsets,4u64)),plan_slot(result,projection_offset(offsets,5u64)));
     }
     else if(tag==ExecutionOperationTag::CustomSegmentedReduce){
-        project_reduction_layout(result,input,layout,host);
-        unsafe_position<PlanSegmentTail>(plan_slot(result,layout.target_segment_tail))=
-            unsafe_position<PlanSegmentTail>(plan_slot(input,layout.source_segment_tail));
+        project_reduction_layout(result,input,offsets,host);
+        unsafe_position<PlanSegmentTail>(plan_slot(result,projection_offset(offsets,7u64)))=
+            unsafe_position<PlanSegmentTail>(plan_slot(input,projection_offset(offsets,6u64)));
     }
     else if(tag==ExecutionOperationTag::SegmentedReduce){host.segmented_reduce(input,result);}
     else if(tag==ExecutionOperationTag::ScanExclusive){host.scan_exclusive(input,result);}

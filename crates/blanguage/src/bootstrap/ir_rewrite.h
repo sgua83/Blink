@@ -14,22 +14,15 @@ struct RewriteView {
  RewriteNode left; RewriteNode right; usize length;
 };
 struct RewriteHost { cfn<RewriteView,RewriteNode> ensures memory(read) inspect; };
-struct CompactInput {
- Span code; Span registers; Span inputs; Span outputs;
- usize local_count;
-};
-struct CompactDecl { u32 present; usize end; usize count; };
-struct CompactHost {
- Host ir; address context; address declaration;
- cfn<CompactDecl,address,address> next;
- cfn<void,address,address,usize> whole;
- cfn<void,address,address,usize,usize> scalar;
- cfn<void,address> release;
- RewriteHost rewrite;
-};
-extern "C" usize compact_slots(CompactInput input,CompactHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.next)
- requires nonzero(host.whole) requires nonzero(host.scalar) requires nonzero(host.release) requires nonzero(host.rewrite.inspect);
+extern "C" usize compact_slots(Span code,Span registers,Span inputs,Span outputs,usize local_count,
+ Host ir,address context,address declaration,
+ cfn<u32,address,address,address,address> next,
+ cfn<void,address,address,usize> whole,
+ cfn<void,address,address,usize,usize> scalar,
+ cfn<void,address> release,
+ RewriteHost rewrite) on cpu
+ requires nonzero(ir.inspect) requires nonzero(next)
+ requires nonzero(whole) requires nonzero(scalar) requires nonzero(release) requires nonzero(rewrite.inspect);
 struct RewriteOffsets { usize registers; usize locals; };
 struct RewriteInputMap { address context; cfn<usize,address,usize> reg; };
 extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Span right,Span projected,
@@ -46,15 +39,12 @@ void rewrite_offsets(RewriteSpan code,RewriteHost host,RewriteOffsets offsets) o
 void write_division_result(address output,u32 retained,usize quotient,usize remainder) on cpu;
 extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu;
 
-struct OriginInputRows { address retained; address rows; usize count; };
-struct OriginInputHost {
- cfn<OriginInputRows,address> inspect;
- cfn<address,address,usize> index;
- cfn<void,address,usize,usize> move_row;
- cfn<void,address,usize> truncate;
- cfn<void,address,address> replace;
-};
-extern "C" void trim_origin_inputs(address origin,usize prefix,OriginInputHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.index) requires nonzero(host.move_row)
- requires nonzero(host.truncate) requires nonzero(host.replace);
+extern "C" void trim_origin_inputs(address origin,usize prefix,
+ cfn<address,address,address,address> inspect,
+ cfn<address,address,usize> index,
+ cfn<void,address,usize,usize> move_row,
+ cfn<void,address,usize> truncate,
+ cfn<void,address,address> replace) on cpu
+ requires nonzero(inspect) requires nonzero(index) requires nonzero(move_row)
+ requires nonzero(truncate) requires nonzero(replace);
 

@@ -28,14 +28,10 @@ extern "C" PlanCounts plan_parameters(address output,address arguments,usize cou
     requires nonzero(host.same_type) requires nonzero(host.initialize_type)
     requires nonzero(host.word) requires nonzero(host.result);
 
-struct ComponentHost {
-    FieldHost fields;
-    cfn<u32,address,usize> word;
-    cfn<TaskSlots,address,usize> grow;
-};
-extern "C" usize task_components(address root,address output,ComponentHost host) on cpu
-    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
-    requires nonzero(host.fields.part) requires nonzero(host.word) requires nonzero(host.grow);
+extern "C" usize task_components(address root,address output,FieldHost fields,
+    cfn<u32,address,usize> word,cfn<TaskSlots,address,usize> grow) on cpu
+    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child)
+    requires nonzero(fields.part) requires nonzero(word) requires nonzero(grow);
 
 struct WaitExtent { u32 size; u32 alignment; };
 struct WaitInput { Node type; u32 offset; };

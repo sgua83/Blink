@@ -269,20 +269,20 @@ void walk_fields(address value, u32 base, FieldHost host, FieldSelection selecti
     }
 }
 extern "C" void select_snapshot_columns(address columns, usize count, PackedValueLayout words,
-    MetadataRanges ranges, u32 write) on cpu {
+    address range_data, usize range_count, usize range_stride, usize start_offset, usize end_offset, u32 write) on cpu {
     usize at=0u64;
     while (at<count) {
         address slot=unsafe_address(address_bits(columns)+at);
         u8 kind=unsafe_position<u8>(slot);
         if (kind!=u8(0) || write!=0) {
             u8 selected=kind!=u8(0) ? u8(2) : u8(1);
-            if (ranges.count!=0u64) {
+            if (range_count!=0u64) {
                 u32 word=packed_value_field(words,at).offset;
                 usize i=0u64;
-                while (i<ranges.count) {
-                    u64 base=address_bits(ranges.data)+i*ranges.stride;
-                    u32 start=unsafe_position<u32>(unsafe_address(base+ranges.start_offset));
-                    u32 end=unsafe_position<u32>(unsafe_address(base+ranges.end_offset));
+                while (i<range_count) {
+                    u64 base=address_bits(range_data)+i*range_stride;
+                    u32 start=unsafe_position<u32>(unsafe_address(base+start_offset));
+                    u32 end=unsafe_position<u32>(unsafe_address(base+end_offset));
                     if (start<=word && word<end) {
                         selected=u8(0);
                         break;
@@ -321,35 +321,27 @@ extern "C" u32 zero_valid(address value, TypeHost host,
     return 1;
 }
 
-extern "C" MemberSelection source_member(address value, Text name, MemberHost host) on cpu
+extern "C" u32 source_member(address value, Text name, MemberHost host,
+    address out_part, address out_lanes, address out_count) on cpu
     requires nonzero(host.inspect) requires nonzero(host.entry) {
-    MemberSelection selected;
-    selected.kind=MemberKind::Missing;
-    selected.count=0;
-    selected.part=TypePart(address(),0);
-    selected.lanes=array<u32,4>(0,0,0,0);
     TypeNode node=host.inspect(value);
-    if (node.variants!=0u64) {
-        selected.kind=MemberKind::Variant;
-        return selected;
-    }
+    if (node.variants!=0u64) { return 1; }
     if (node.view!=0) {
         array<u8,6> length_name="length";
-        selected.kind=same_name(name,Text(address_of(length_name[0]),6u64)) ?
-            MemberKind::Length : MemberKind::HiddenView;
-        return selected;
+        return same_name(name,Text(address_of(length_name[0]),6u64)) ? 3 : 2;
     }
     if (node.fields!=0u64) {
         PathEntry field=named_entry(value,name,Child::Field,node.fields,host.entry);
         if (address_bits(field.part.value)!=0u64) {
-            selected.kind=MemberKind::Declared;
-            selected.part=field.part;
+            unsafe_position<TypePart>(out_part)=field.part;
+            return 4;
         }
-        return selected;
+        return 0;
     }
-    if (node.array!=0 || name.length>4u64) { return selected; }
+    if (node.array!=0 || name.length>4u64) { return 0; }
     usize width=usize(node.swizzle_width);
-    if (width<=1u64) { return selected; }
+    if (width<=1u64) { return 0; }
+    array<u32,4> lanes=array<u32,4>(0,0,0,0);
     for (index in 0..4) {
         if (usize(index)==name.length) { break; }
         u8 letter=path_byte(name,usize(index));
@@ -358,19 +350,13 @@ extern "C" MemberSelection source_member(address value, Text name, MemberHost ho
         else if (letter==121 || letter==103) { lane=1; }
         else if (letter==122 || letter==98) { lane=2; }
         else if (letter==119 || letter==97) { lane=3; }
-        else {
-            selected.kind=MemberKind::UnknownComponent;
-            return selected;
-        }
-        if (u64(lane)>=width) {
-            selected.kind=MemberKind::ComponentBounds;
-            return selected;
-        }
-        selected.lanes[index]=lane;
+        else { return 6; }
+        if (u64(lane)>=width) { return 7; }
+        lanes[index]=lane;
     }
-    selected.kind=MemberKind::Swizzle;
-    selected.count=u32(name.length);
-    return selected;
+    unsafe_position<array<u32,4>>(out_lanes)=lanes;
+    unsafe_position<u32>(out_count)=u32(name.length);
+    return 5;
 }
 
 extern "C" PathEntry declared_variant(address value, Text name, usize count,

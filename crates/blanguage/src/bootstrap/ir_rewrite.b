@@ -106,42 +106,49 @@ usize compact_registers(Span values,address marks) on cpu {
  }
  return output;
 }
-extern "C" usize compact_slots(CompactInput input,CompactHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.next)
- requires nonzero(host.whole) requires nonzero(host.scalar) requires nonzero(host.release) requires nonzero(host.rewrite.inspect) {
+extern "C" usize compact_slots(Span code,Span registers,Span inputs,Span outputs,usize local_count,
+ Host ir,address context,address declaration,
+ cfn<u32,address,address,address,address> next,
+ cfn<void,address,address,usize> whole,
+ cfn<void,address,address,usize,usize> scalar,
+ cfn<void,address> release,
+ RewriteHost rewrite) on cpu
+ requires nonzero(ir.inspect) requires nonzero(next)
+ requires nonzero(whole) requires nonzero(scalar) requires nonzero(release) requires nonzero(rewrite.inspect) {
  ReadStorage maps=ReadStorage(address(),0u64);
- reserve_reads(maps,input.registers.count+input.local_count,size_of<usize>(),READ_HEAP_ZERO);
+ reserve_reads(maps,registers.count+local_count,size_of<usize>(),READ_HEAP_ZERO);
  address register_map=maps.data;
- address local_map=read_row(maps,input.registers.count,size_of<usize>());
- compact_roots(input.inputs,register_map,0);compact_roots(input.outputs,register_map,0);
- compact_marks(input.code,register_map,local_map,host.ir);
- number_used_slots(register_map,u64(input.registers.count));
- number_used_slots(local_map,u64(input.local_count));
- usize kept=compact_registers(input.registers,register_map);
+ address local_map=read_row(maps,registers.count,size_of<usize>());
+ compact_roots(inputs,register_map,0);compact_roots(outputs,register_map,0);
+ compact_marks(code,register_map,local_map,ir);
+ number_used_slots(register_map,u64(registers.count));
+ number_used_slots(local_map,u64(local_count));
+ usize kept=compact_registers(registers,register_map);
  while(true){
-  CompactDecl item=host.next(host.context,host.declaration);
-  if(item.present==0){break;}
-  if(item.count!=0u64){
-   usize begin=item.end-item.count;
+  usize item_end=0u64;
+  usize item_count=0u64;
+  if(next(context,declaration,address_of(item_end),address_of(item_count))==0){break;}
+  if(item_count!=0u64){
+   usize begin=item_end-item_count;
    usize first=compact_index(local_map,begin);
-   usize last=compact_index(local_map,item.end-1u64);
-   if(first!=0u64&&last==first+item.count-1u64){
-    host.whole(host.context,host.declaration,last);
+   usize last=compact_index(local_map,item_end-1u64);
+   if(first!=0u64&&last==first+item_count-1u64){
+    whole(context,declaration,last);
     continue;
    }
    usize index=0u64;
-   while(index<item.count){
+   while(index<item_count){
     usize position=compact_index(local_map,begin+index);
-    if(position!=0u64){host.scalar(host.context,host.declaration,index,position);}
+    if(position!=0u64){scalar(context,declaration,index,position);}
     index+=1u64;
    }
   }
-  host.release(host.declaration);
+  release(declaration);
  }
  // No read-only instruction view or original local declaration remains live.
- rewrite_compact(RewriteSpan(input.code.data,input.code.count,input.code.stride),host.rewrite,
+ rewrite_compact(RewriteSpan(code.data,code.count,code.stride),rewrite,
   register_map,local_map);
- compact_roots(input.inputs,register_map,1);compact_roots(input.outputs,register_map,1);
+ compact_roots(inputs,register_map,1);compact_roots(outputs,register_map,1);
  release_reads(maps);
  return kept;
 }
@@ -476,29 +483,36 @@ extern "C" RewriteView inspect_c_mut(RewriteNode node) on cpu {
     return empty_rewrite_view(0);
 }
 
-extern "C" void trim_origin_inputs(address origin,usize prefix,OriginInputHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.index) requires nonzero(host.move_row)
- requires nonzero(host.truncate) requires nonzero(host.replace) {
+extern "C" void trim_origin_inputs(address origin,usize prefix,
+ cfn<address,address,address,address> inspect,
+ cfn<address,address,usize> index,
+ cfn<void,address,usize,usize> move_row,
+ cfn<void,address,usize> truncate,
+ cfn<void,address,address> replace) on cpu
+ requires nonzero(inspect) requires nonzero(index) requires nonzero(move_row)
+ requires nonzero(truncate) requires nonzero(replace) {
  address slot=origin;
  while(slot!=address()){
-  let current=host.inspect(slot);
-  if(current.rows!=address()){
+  address retained=address();
+  usize row_count=0u64;
+  address rows=inspect(slot,address_of(retained),address_of(row_count));
+  if(rows!=address()){
    usize kept=0u64;
    usize read=0u64;
-   while(read<current.count){
-    let ordinal=host.index(current.rows,read);
+   while(read<row_count){
+    let ordinal=index(rows,read);
     let value=unsafe_position<usize>(ordinal);
     if(value>=prefix){
      unsafe_position<usize>(ordinal)=value-prefix;
-     if(kept!=read){host.move_row(current.rows,read,kept);}
+     if(kept!=read){move_row(rows,read,kept);}
      kept+=1u64;
     }
     read+=1u64;
    }
-   host.truncate(current.rows,kept);
-   if(kept==0u64){host.replace(slot,current.retained);continue;}
+   truncate(rows,kept);
+   if(kept==0u64){replace(slot,retained);continue;}
   }
-  slot=current.retained;
+  slot=retained;
  }
 }
 

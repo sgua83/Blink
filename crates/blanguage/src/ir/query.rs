@@ -2458,34 +2458,6 @@ mod program_summary {
     use std::{ffi::c_void, ptr};
 
     #[repr(C)]
-    struct Numbers {
-        data: *const usize,
-        count: usize,
-    }
-
-    impl From<&[usize]> for Numbers {
-        fn from(values: &[usize]) -> Self {
-            Self { data: values.as_ptr(), count: values.len() }
-        }
-    }
-
-    #[repr(C)]
-    struct Header {
-        name: Text,
-        source_stages: usize,
-        stages: usize,
-        buffers: usize,
-        uniforms: usize,
-        accelerations: usize,
-        textures: usize,
-        requirements: usize,
-        guarantees: usize,
-        target: Target,
-        uniform_bytes: u32,
-        subgroup: u32,
-    }
-
-    #[repr(C)]
     struct Buffer {
         name: Text,
         type_name: Text,
@@ -2523,37 +2495,23 @@ mod program_summary {
     }
 
     #[repr(C)]
-    #[derive(Default)]
-    struct Index {
-        binding: usize,
-        word: u32,
-        present: u32,
-    }
-
-    impl Index {
-        fn new(binding: usize, word: u32) -> Self {
-            Self { binding, word, present: 1 }
-        }
-    }
-
-    #[repr(C)]
     struct Stage {
         domain: Text,
-        reads: Numbers,
-        writes: Numbers,
+        reads_data: *const usize,
+        reads_count: usize,
+        writes_data: *const usize,
+        writes_count: usize,
         registers: dataflow::Span,
         locals: usize,
-        prefix: Index,
-        selection: Index,
+        prefix_binding: usize,
+        prefix_word: u32,
+        prefix_present: u32,
+        selection_binding: usize,
+        selection_word: u32,
+        selection_present: u32,
         operation: Value,
         code: dataflow::Span,
         tile_count: usize,
-    }
-
-    #[repr(C)]
-    struct TileBudget {
-        bytes: u64,
-        width: u32,
     }
 
     #[repr(C)]
@@ -2565,23 +2523,24 @@ mod program_summary {
         from_input: u32,
     }
 
-    #[repr(C)]
-    struct Source {
-        context: *const c_void,
-        buffer: unsafe extern "C" fn(*const c_void, usize) -> Buffer,
-        field: unsafe extern "C" fn(*const c_void, usize, usize) -> Field,
-        uniform: unsafe extern "C" fn(*const c_void, usize) -> Field,
-        acceleration: unsafe extern "C" fn(*const c_void, usize) -> Text,
-        texture: unsafe extern "C" fn(*const c_void, usize) -> Texture,
-        relation: unsafe extern "C" fn(*const c_void, u32, usize) -> Relation,
-        stage: unsafe extern "C" fn(*const c_void, usize) -> Stage,
-        tile_budget: unsafe extern "C" fn(*const c_void, usize) -> TileBudget,
-        tile: unsafe extern "C" fn(*const c_void, usize, usize) -> Tile,
-    }
-
     unsafe extern "C" {
         #[link_name = "bootstrap.program_description::describe_program"]
-        fn describe_program(facts: Header, source: Source, sink: ArtifactSink, host: Host);
+        fn describe_program(
+            name: Text, source_stages: usize, stages: usize, buffers: usize, uniforms: usize,
+            accelerations: usize, textures: usize, requirements: usize, guarantees: usize,
+            target: Target, uniform_bytes: u32, subgroup: u32,
+            context: *const c_void,
+            buffer: unsafe extern "C" fn(*const c_void, usize) -> Buffer,
+            field: unsafe extern "C" fn(*const c_void, usize, usize) -> Field,
+            uniform: unsafe extern "C" fn(*const c_void, usize) -> Field,
+            acceleration: unsafe extern "C" fn(*const c_void, usize) -> Text,
+            texture: unsafe extern "C" fn(*const c_void, usize) -> Texture,
+            relation: unsafe extern "C" fn(*const c_void, u32, usize) -> Relation,
+            stage: unsafe extern "C" fn(*const c_void, usize) -> Stage,
+            tile_budget: unsafe extern "C" fn(*const c_void, usize, *mut u32) -> u64,
+            tile: unsafe extern "C" fn(*const c_void, usize, usize) -> Tile,
+            sink: ArtifactSink, host: Host,
+        );
     }
 
     pub(in crate::ir) fn describe(program: &Program) -> String {
@@ -2593,34 +2552,17 @@ mod program_summary {
             | (u32::from(capabilities.shuffle) << 4)
             | (u32::from(capabilities.shuffle_relative) << 5)
             | (u32::from(capabilities.extended_types) << 6);
-        let facts = Header {
-            name: program.name.as_str().into(),
-            source_stages: program.source_stages,
-            stages: program.stages.len(),
-            buffers: program.buffers.len(),
-            uniforms: program.uniforms.len(),
-            accelerations: program.accelerations.len(),
-            textures: program.textures.len(),
-            requirements: program.prefix_requirements.len(),
-            guarantees: program.prefix_guarantees.len(),
-            target: program.target,
-            uniform_bytes: program.uniform_bytes,
-            subgroup,
-        };
-        let source = Source {
-            context: ptr::from_ref(program).cast(),
-            buffer,
-            field,
-            uniform,
-            acceleration,
-            texture,
-            relation,
-            stage,
-            tile_budget,
-            tile,
-        };
         let mut output = ArtifactBuffer::default();
-        unsafe { describe_program(facts, source, output.sink(), host()); }
+        unsafe {
+            describe_program(
+                program.name.as_str().into(), program.source_stages, program.stages.len(),
+                program.buffers.len(), program.uniforms.len(), program.accelerations.len(),
+                program.textures.len(), program.prefix_requirements.len(), program.prefix_guarantees.len(),
+                program.target, program.uniform_bytes, subgroup, ptr::from_ref(program).cast(),
+                buffer, field, uniform, acceleration, texture, relation, stage, tile_budget, tile,
+                output.sink(), host(),
+            );
+        }
         output.into_text()
     }
 
@@ -2681,24 +2623,33 @@ mod program_summary {
     unsafe extern "C" fn stage(program: *const c_void, index: usize) -> Stage {
         let program = unsafe { &*program.cast::<Program>() };
         let value = &program.stages[index];
+        let (prefix_binding, prefix_word, prefix_present) = value.prefix.map_or((0, 0, 0), |p| (p.binding, p.word, 1));
+        let (selection_binding, selection_word, selection_present) = value.selection.map_or((0, 0, 0), |s| (s.binding, s.word, 1));
         Stage {
             domain: program.buffers[value.domain].name.as_str().into(),
-            reads: value.reads.as_slice().into(),
-            writes: value.writes.as_slice().into(),
+            reads_data: value.reads.as_ptr(),
+            reads_count: value.reads.len(),
+            writes_data: value.writes.as_ptr(),
+            writes_count: value.writes.len(),
             registers: dataflow::Span::slice(&value.registers),
             locals: value.locals.len(),
-            prefix: value.prefix.map_or_else(Index::default, |prefix| Index::new(prefix.binding, prefix.word)),
-            selection: value.selection.map_or_else(Index::default, |selection| Index::new(selection.binding, selection.word)),
+            prefix_binding,
+            prefix_word,
+            prefix_present,
+            selection_binding,
+            selection_word,
+            selection_present,
             operation: Value::node(&value.operation),
             code: dataflow::Span::slice(&value.code),
             tile_count: value.tiles.len(),
         }
     }
 
-    unsafe extern "C" fn tile_budget(program: *const c_void, index: usize) -> TileBudget {
+    unsafe extern "C" fn tile_budget(program: *const c_void, index: usize, out_width: *mut u32) -> u64 {
         let stage = &unsafe { &*program.cast::<Program>() }.stages[index];
         let width = stage.tiles[0].width;
-        TileBudget { bytes: stage.tile_data_bytes_for(width), width }
+        unsafe { *out_width = width; }
+        stage.tile_data_bytes_for(width)
     }
 
     unsafe extern "C" fn tile(program: *const c_void, stage: usize, index: usize) -> Tile {

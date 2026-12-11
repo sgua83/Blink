@@ -22,19 +22,11 @@ extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
  requires nonzero(source.inspect);
 extern "C" void release_ray_queries(address rows) on cpu;
 
-struct NumericRequirements { u32 float64; u32 integer8; u32 integer16; };
-enum ProgramQuery : u32 { Requirements=0; Image=1; Shader=2; };
-struct ProgramRequirements {
- SubgroupFlags subgroup; u32 atomic64; u32 float_preserve; u32 maximal_reconvergence;
- NumericRequirements numeric; u32 sorting; ExecutionBuffers buffers;
-};
-struct RequirementHost {
- Host registers;
- cfn<void,address,address,cfn<void,address,u32>> locals;
-};
-extern "C" ProgramRequirements program_requirements(
- Span stages,Span buffers,Span uniforms,u32 requested,ProgramQuery query,RequirementHost host) on cpu
- requires nonzero(host.registers.inspect) requires nonzero(host.locals);
+extern "C" ExecutionBuffers program_requirements(
+ Span stages,Span buffers,Span uniforms,u32 requested,u32 query,
+ Host registers,cfn<void,address,address,cfn<void,address,u32>> locals,
+ address out_requirements) on cpu
+ requires nonzero(registers.inspect) requires nonzero(locals);
 
 
 // The original program's buffers and type storage are borrowed synchronously.

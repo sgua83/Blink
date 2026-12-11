@@ -50,36 +50,19 @@ extern "C" void visit_fields(address value, FieldHost host, FieldSelection selec
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.part) requires nonzero(emit);
 
-struct MetadataRanges {
-    address data;
-    usize count;
-    usize stride;
-    usize start_offset;
-    usize end_offset;
-};
 extern "C" void select_snapshot_columns(address columns, usize count, PackedValueLayout words,
-    MetadataRanges ranges, u32 write) on cpu;
+    address range_data, usize range_count, usize range_stride, usize start_offset, usize end_offset, u32 write) on cpu;
 
 extern "C" u32 zero_valid(address value, TypeHost host,
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu
     requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(entry);
 
-enum MemberKind:u32 {
-    Missing=0;
-    Variant=1;
-    HiddenView=2;
-    Length=3;
-    Declared=4;
-    Swizzle=5;
-    UnknownComponent=6;
-    ComponentBounds=7;
-};
-struct MemberSelection { MemberKind kind; u32 count; TypePart part; array<u32,4> lanes; };
 struct MemberHost {
     cfn<TypeNode,address> ensures memory(read) inspect;
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry;
 };
-extern "C" MemberSelection source_member(address value, Text name, MemberHost host) on cpu
+extern "C" u32 source_member(address value, Text name, MemberHost host,
+    address out_part, address out_lanes, address out_count) on cpu
     requires nonzero(host.inspect) requires nonzero(host.entry);
 
 extern "C" PathEntry declared_variant(address value, Text name, usize count,

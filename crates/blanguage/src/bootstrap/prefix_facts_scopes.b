@@ -59,19 +59,22 @@ extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, addr
             end += 1u64;
         }
         Text name = Text(unsafe_address(address_bits(field.bytes)+start),end-start);
-        MemberSelection member = source_member(value,name,members);
-        if (member.kind == MemberKind::Declared) {
-            offset += member.part.offset;
-            value = member.part.value;
-        } else if (member.kind == MemberKind::Length) {
+        TypePart part = TypePart(address(),0);
+        array<u32,4> lanes = array<u32,4>(0,0,0,0);
+        u32 lane_count = 0;
+        u32 kind = source_member(value,name,members,address_of(part),address_of(lanes),address_of(lane_count));
+        if (kind == 4) {
+            offset += part.offset;
+            value = part.value;
+        } else if (kind == 3) {
             offsets[0] = offset + component_offset(value,2);
             remapped = true;
             value = materialize(context,value,0,1);
-        } else if (member.kind == MemberKind::Swizzle) {
+        } else if (kind == 5) {
             array<u32,4> projected = array<u32,4>(0,0,0,0);
             for (index in 0..4) {
-                if (index >= member.count) { break; }
-                u32 lane = member.lanes[index];
+                if (index >= lane_count) { break; }
+                u32 lane = lanes[index];
                 // The original member selector has already resolved and bounded each lane.
                 projected[index] = remapped
                     ? unsafe_position<u32>(unsafe_address(address_bits(address_of(offsets[0]))+u64(lane)*4u64))
@@ -79,12 +82,12 @@ extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, addr
             }
             offsets = projected;
             remapped = true;
-            value = materialize(context,value,1,member.count);
+            value = materialize(context,value,1,lane_count);
         } else {
             CallPrefix result = call_prefix_status(CallPrefixKind::Member);
             result.member_type = value;
             result.member_name = name;
-            result.issue = CounterMemberIssue(u32(member.kind));
+            result.issue = CounterMemberIssue(kind);
             return result;
         }
         if (end == field.length) { break; }

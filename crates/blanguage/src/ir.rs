@@ -454,30 +454,29 @@ mod origin {
             type Slot = Option<std::sync::Arc<GeneratedOrigin>>;
             type Inputs = Vec<InputReadForward>;
 
-            #[repr(C)]
-            #[derive(Default)]
-            struct Rows { retained: *mut Slot, rows: *mut Inputs, count: usize }
-
-            #[repr(C)]
-            struct Host {
-                inspect: unsafe extern "C" fn(&mut Slot) -> Rows,
-                index: unsafe extern "C" fn(&mut Inputs, usize) -> *mut usize,
-                move_row: unsafe extern "C" fn(&mut Inputs, usize, usize),
-                truncate: unsafe extern "C" fn(&mut Inputs, usize),
-                replace: unsafe extern "C" fn(&mut Slot, *mut Slot),
-            }
-
             unsafe extern "C" {
                 #[link_name = "bootstrap.ir_rewrite::trim_origin_inputs"]
-                fn trim(origin: &mut Slot, prefix: usize, host: Host);
+                fn trim(
+                    origin: &mut Slot, prefix: usize,
+                    inspect: unsafe extern "C" fn(&mut Slot, *mut *mut Slot, *mut usize) -> *mut Inputs,
+                    index: unsafe extern "C" fn(&mut Inputs, usize) -> *mut usize,
+                    move_row: unsafe extern "C" fn(&mut Inputs, usize, usize),
+                    truncate: unsafe extern "C" fn(&mut Inputs, usize),
+                    replace: unsafe extern "C" fn(&mut Slot, *mut Slot),
+                );
             }
 
-            unsafe extern "C" fn inspect(slot: &mut Slot) -> Rows {
+            unsafe extern "C" fn inspect(slot: &mut Slot, out_retained: *mut *mut Slot, out_count: *mut usize) -> *mut Inputs {
                 match slot.as_mut().and_then(|value| std::sync::Arc::make_mut(value).trigger.as_mut()) {
-                    Some(GenerationAnchor::LocalInputForward { retained, inputs }) =>
-                        Rows { retained, count: inputs.len(), rows: inputs },
-                    Some(GenerationAnchor::EliminatedOperations { retained, .. }) => Rows { retained, ..Rows::default() },
-                    _ => Rows::default(),
+                    Some(GenerationAnchor::LocalInputForward { retained, inputs }) => {
+                        unsafe { *out_retained = retained; *out_count = inputs.len(); }
+                        inputs
+                    }
+                    Some(GenerationAnchor::EliminatedOperations { retained, .. }) => {
+                        unsafe { *out_retained = retained; }
+                        std::ptr::null_mut()
+                    }
+                    _ => std::ptr::null_mut(),
                 }
             }
             unsafe extern "C" fn index(rows: &mut Inputs, row: usize) -> *mut usize { &mut rows[row].input_index }
@@ -487,7 +486,7 @@ mod origin {
                 *slot = unsafe { (&mut *retained).take() };
             }
 
-            unsafe { trim(origin, count, Host { inspect, index, move_row, truncate, replace }); }
+            unsafe { trim(origin, count, inspect, index, move_row, truncate, replace); }
         }
 
         pub fn reason(&self) -> GenerationReason { self.reason }
@@ -597,10 +596,12 @@ pub(crate) mod layout {
         value: *const c_void,
     }
 
+    #[cfg(feature = "compiler")]
     #[repr(u32)]
     #[allow(dead_code)] // Blink produces the continuation actions.
     enum PartKind { Done, Value, Fields, Variants, Array, View, Dataset, End, Close, Release }
 
+    #[cfg(feature = "compiler")]
     #[repr(C)]
     struct Part {
         kind: PartKind,
@@ -618,22 +619,6 @@ pub(crate) mod layout {
     struct Request {
         need: Need,
         value: *const c_void,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct LayoutSink {
-        push: unsafe extern "C" fn(*mut c_void, Part),
-        pop: unsafe extern "C" fn(*mut c_void) -> Part,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct LayoutSource {
-        node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
-        field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
-        variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
-        dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void),
     }
 
     #[repr(C)]
@@ -671,24 +656,50 @@ pub(crate) mod layout {
 
     unsafe extern "C" {
         #[link_name = "codec.layout::write_value"]
-        fn write_value(sink: ArtifactSink, out: *mut c_void, value: *const c_void, stack: LayoutSink, source: LayoutSource);
+        fn write_value(sink: ArtifactSink, value: *const c_void,
+            node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
+            field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+            variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
+            dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void));
         #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::next_reference"]
-        fn next_reference(sink: ArtifactSink, out: *mut c_void, stack: LayoutSink, source: LayoutSource) -> Request;
+        fn next_reference(sink: ArtifactSink, out: *mut c_void,
+            push: unsafe extern "C" fn(*mut c_void, Part), pop: unsafe extern "C" fn(*mut c_void) -> Part,
+            node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
+            field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+            variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
+            dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void)) -> Request;
         #[cfg(feature = "compiler")]
         #[link_name = "codec.layout::resolved_element"]
         fn resolved_element(sink: ArtifactSink, out: *mut c_void, value: *const c_void, repeated: u32,
-            stack: LayoutSink, source: LayoutSource);
+            push: unsafe extern "C" fn(*mut c_void, Part),
+            node: unsafe extern "C" fn(*const c_void) -> LayoutNode);
         #[link_name = "codec.layout::write_interface"]
-        fn write_interface(sink: ArtifactSink, out: *mut c_void, program: *const c_void, stack: LayoutSink,
-            source: LayoutSource, interface: LayoutInterface);
+        fn write_interface(sink: ArtifactSink, program: *const c_void,
+            node: unsafe extern "C" fn(*const c_void) -> LayoutNode,
+            field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+            variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
+            dataset_name: unsafe extern "C" fn(*mut c_void, *const c_void),
+            interface: LayoutInterface);
+        #[link_name = "codec.layout::format_execution_argument_error"]
+        fn b_format_execution_argument_error(sink: ArtifactSink, status: u32,
+            program: Text, left_name: Text, right_name: Text,
+            actual_a: u64, actual_b: u64, has_fixed: u32, fixed_count: u32);
     }
 
-    const SINK: LayoutSink = LayoutSink { push: push_part, pop: pop_part };
-    const SOURCE: LayoutSource = LayoutSource {
-        node, field, variant, dataset_name,
-    };
-
+    pub(super) fn format_execution_argument_error(
+        status: u32, program: &str, left_name: &str, right_name: &str,
+        actual_a: u64, actual_b: u64, fixed_count: Option<u32>,
+    ) -> String {
+        let mut output = ArtifactBuffer::default();
+        unsafe {
+            b_format_execution_argument_error(
+                output.sink(), status, program.into(), left_name.into(), right_name.into(),
+                actual_a, actual_b, u32::from(fixed_count.is_some()), fixed_count.unwrap_or(0),
+            );
+        }
+        output.into_text()
+    }
 
     impl Ty {
         /// Describes this actual value layout. Referenced storage is separate from its descriptor.
@@ -699,8 +710,7 @@ pub(crate) mod layout {
         }
 
         pub(crate) fn layout_into(&self, sink: ArtifactSink) {
-            let mut parts = Vec::<Part>::new();
-            unsafe { write_value(sink, ptr::from_mut(&mut parts).cast(), ptr::from_ref(self).cast(), SINK, SOURCE) };
+            unsafe { write_value(sink, ptr::from_ref(self).cast(), node, field, variant, dataset_name) };
         }
     }
 
@@ -725,7 +735,8 @@ pub(crate) mod layout {
         pub(crate) fn next(&mut self) -> Option<&TypeName> {
             loop {
                 let request = unsafe {
-                    next_reference(self.text.sink(), ptr::from_mut(&mut self.parts).cast(), SINK, SOURCE)
+                    next_reference(self.text.sink(), ptr::from_mut(&mut self.parts).cast(),
+                        push_part, pop_part, node, field, variant, dataset_name)
                 };
                 match request.need {
                     Need::Done => return None,
@@ -749,7 +760,7 @@ pub(crate) mod layout {
                 pointer
             };
             unsafe { resolved_element(self.text.sink(), ptr::from_mut(&mut self.parts).cast(),
-                pointer, u32::from(repeated), SINK, SOURCE) };
+                pointer, u32::from(repeated), push_part, node) };
         }
 
         pub(crate) fn finish(self) -> String {
@@ -766,8 +777,7 @@ pub(crate) mod layout {
 
     #[doc(hidden)]
     pub fn interface_layout_into<P: ProgramInterface + ?Sized>(program: &P, sink: ArtifactSink) {
-        let mut parts = Vec::<Part>::new();
-        unsafe { write_interface(sink, ptr::from_mut(&mut parts).cast(), ptr::from_ref(&program).cast(), SINK, SOURCE,
+        unsafe { write_interface(sink, ptr::from_ref(&program).cast(), node, field, variant, dataset_name,
             LayoutInterface::for_program::<P>()) };
     }
 
@@ -777,10 +787,12 @@ pub(crate) mod layout {
         }
     }
 
+    #[cfg(feature = "compiler")]
     unsafe extern "C" fn push_part(out: *mut c_void, part: Part) {
         unsafe { &mut *out.cast::<Vec<Part>>() }.push(part);
     }
 
+    #[cfg(feature = "compiler")]
     unsafe extern "C" fn pop_part(out: *mut c_void) -> Part {
         unsafe { &mut *out.cast::<Vec<Part>>() }.pop()
             .unwrap_or(Part { kind: PartKind::Done, value: ptr::null(), index: 0 })
@@ -877,29 +889,21 @@ pub(crate) mod layout {
     #[repr(C)]
     struct SlotChild { value: *mut c_void, offset: u32 }
 
-    #[repr(C)]
-    struct SlotHost {
-        shape: unsafe extern "C" fn(*const c_void) -> LayoutNode,
-        child: unsafe extern "C" fn(*mut c_void, SlotChildKind, usize) -> SlotChild,
-        prepare: unsafe extern "C" fn(*mut c_void, usize, usize),
-        copy: unsafe extern "C" fn(*mut c_void, *const c_void, u32),
-        payload_word: unsafe extern "C" fn(*mut c_void, u32),
-    }
-
     unsafe extern "C" {
         #[link_name = "codec.layout::fill_value_slots"]
-        fn b_fill_value_slots(value: *mut c_void, complete: u32, host: SlotHost);
+        fn b_fill_value_slots(value: *mut c_void, complete: u32,
+            shape: unsafe extern "C" fn(*const c_void) -> LayoutNode,
+            child: unsafe extern "C" fn(*mut c_void, SlotChildKind, usize) -> SlotChild,
+            prepare: unsafe extern "C" fn(*mut c_void, usize, usize),
+            copy: unsafe extern "C" fn(*mut c_void, *const c_void, u32),
+            payload_word: unsafe extern "C" fn(*mut c_void, u32));
     }
 
     pub(super) fn fill_value_slots(value: &mut Ty, complete: bool) {
-        let host = SlotHost {
-            shape: node,
-            child: slot_child,
-            prepare: prepare_slots,
-            copy: copy_slots,
-            payload_word: append_payload_word,
+        unsafe {
+            b_fill_value_slots(ptr::from_mut(value).cast(), u32::from(complete),
+                node, slot_child, prepare_slots, copy_slots, append_payload_word)
         };
-        unsafe { b_fill_value_slots(ptr::from_mut(value).cast(), u32::from(complete), host) };
     }
 
     unsafe extern "C" fn slot_child(value: *mut c_void, kind: SlotChildKind, index: usize) -> SlotChild {
@@ -931,27 +935,17 @@ pub(crate) mod layout {
         unsafe { &mut (*value.cast::<Ty>()).components }.push((super::Scalar::U32, offset));
     }
 
-    #[repr(C)]
-    struct LayoutMatchSource {
-        shape: unsafe extern "C" fn(*const c_void) -> LayoutNode,
-        field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
-        variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
-        contracts_match: unsafe extern "C" fn(*const c_void, *const c_void) -> u32,
-    }
-
     unsafe extern "C" {
         #[link_name = "codec.layout::same_layout"]
-        fn b_same_layout(left: *const c_void, right: *const c_void, source: LayoutMatchSource) -> u32;
+        fn b_same_layout(left: *const c_void, right: *const c_void,
+            shape: unsafe extern "C" fn(*const c_void) -> LayoutNode,
+            field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+            variant: unsafe extern "C" fn(*const c_void, usize) -> LayoutVariant,
+            contracts_match: unsafe extern "C" fn(*const c_void, *const c_void) -> u32) -> u32;
     }
 
     pub(super) fn same_layout(left: &Ty, right: &Ty) -> bool {
-        let source = LayoutMatchSource {
-            shape: node,
-            field,
-            variant,
-            contracts_match,
-        };
-        unsafe { b_same_layout(ptr::from_ref(left).cast(), ptr::from_ref(right).cast(), source) != 0 }
+        unsafe { b_same_layout(ptr::from_ref(left).cast(), ptr::from_ref(right).cast(), node, field, variant, contracts_match) != 0 }
     }
 
     #[cfg(feature = "compiler")]
@@ -1248,17 +1242,11 @@ pub(crate) mod properties {
     pub(crate) struct TaskSlots { data: *mut c_void, capacity: usize }
 
     #[cfg(feature = "compiler")]
-    #[repr(C)]
-    struct TaskComponentHost {
-        fields: FieldHost,
-        word: unsafe extern "C" fn(*const Ty, usize) -> u32,
-        grow: unsafe extern "C" fn(*mut c_void, usize) -> TaskSlots,
-    }
-
-    #[cfg(feature = "compiler")]
     unsafe extern "C" {
         #[link_name = "bootstrap.task_parameters::task_components"]
-        fn b_task_components(value: *const Ty, output: *mut c_void, host: TaskComponentHost) -> usize;
+        fn b_task_components(value: *const Ty, output: *mut c_void, fields: FieldHost,
+            word: unsafe extern "C" fn(*const Ty, usize) -> u32,
+            grow: unsafe extern "C" fn(*mut c_void, usize) -> TaskSlots) -> usize;
     }
 
     #[cfg(feature = "compiler")]
@@ -1279,8 +1267,10 @@ pub(crate) mod properties {
     #[cfg(feature = "compiler")]
     pub(super) fn task_components(value: &Ty) -> Vec<usize> {
         let mut components = Vec::new();
-        let host = TaskComponentHost { fields: FIELD_HOST, word: task_component_word, grow: grow_task_slots::<usize> };
-        let count = unsafe { b_task_components(value, ptr::from_mut(&mut components).cast(), host) };
+        let count = unsafe {
+            b_task_components(value, ptr::from_mut(&mut components).cast(),
+                FIELD_HOST, task_component_word, grow_task_slots::<usize>)
+        };
         unsafe { components.set_len(count) };
         components
     }
@@ -1438,7 +1428,8 @@ pub(crate) mod properties {
         #[cfg(feature = "compiler")]
         #[link_name = "bootstrap.type_layout::select_snapshot_columns"]
         fn b_select_snapshot_columns(columns: *mut SnapshotColumn, count: usize, words: PackedValueLayout,
-            ranges: MetadataRanges, write: u32);
+            range_data: *const c_void, range_count: usize, range_stride: usize,
+            start_offset: usize, end_offset: usize, write: u32);
         #[link_name = "codec.type_layout::task_output_owners"]
         fn b_task_output_owners(value: *const c_void, base: u32, host: FieldHost, context: *mut c_void,
             emit: unsafe extern "C" fn(*mut c_void, u32, *const c_void));
@@ -1570,16 +1561,6 @@ pub(crate) mod properties {
     }
 
     #[cfg(feature = "compiler")]
-    #[repr(C)]
-    struct MetadataRanges {
-        data: *const c_void,
-        count: usize,
-        stride: usize,
-        start_offset: usize,
-        end_offset: usize,
-    }
-
-    #[cfg(feature = "compiler")]
     impl Ty {
         pub(crate) fn snapshot_columns(
             &self, count: usize, write: bool, ranges: &[std::ops::Range<u32>],
@@ -1595,19 +1576,14 @@ pub(crate) mod properties {
             }
 
             let mut columns = vec![SnapshotColumn::Skip; count];
-            let metadata = MetadataRanges {
-                data: ranges.as_ptr().cast(),
-                count: ranges.len(),
-                stride: std::mem::size_of::<std::ops::Range<u32>>(),
-                start_offset: std::mem::offset_of!(std::ops::Range<u32>, start),
-                end_offset: std::mem::offset_of!(std::ops::Range<u32>, end),
-            };
             unsafe {
                 let mut marks = Marks { ty: self, columns: &mut columns };
                 b_visit_fields(address(self), FieldHost { types: Host { inspect, child }, part },
                     FieldSelection::Address, ptr::from_mut(&mut marks).cast(), mark);
-                b_select_snapshot_columns(columns.as_mut_ptr(), count,
-                    PackedValueLayout::new(&self.components), metadata, u32::from(write));
+                b_select_snapshot_columns(columns.as_mut_ptr(), count, PackedValueLayout::new(&self.components),
+                    ranges.as_ptr().cast(), ranges.len(), std::mem::size_of::<std::ops::Range<u32>>(),
+                    std::mem::offset_of!(std::ops::Range<u32>, start),
+                    std::mem::offset_of!(std::ops::Range<u32>, end), u32::from(write));
             }
             columns
         }
@@ -2050,26 +2026,6 @@ pub(crate) mod properties {
         unsafe { linear_positions(base, scalar.size(), count as u64, ptr::from_mut(&mut slots).cast(), append) };
     }
 
-    #[repr(u32)]
-    #[cfg(feature = "compiler")]
-    enum MemberKind {
-        Missing,
-        Variant,
-        HiddenView,
-        Length,
-        Declared,
-        Swizzle,
-        UnknownComponent,
-        ComponentBounds,
-    }
-    #[repr(C)]
-    #[cfg(feature = "compiler")]
-    struct MemberSelection {
-        kind: MemberKind,
-        count: u32,
-        part: Part,
-        lanes: [u32; 4],
-    }
     #[repr(C)]
     #[cfg(feature = "compiler")]
     pub(crate) struct MemberHost {
@@ -2097,7 +2053,8 @@ pub(crate) mod properties {
     #[cfg(feature = "compiler")]
     unsafe extern "C" {
         #[link_name = "bootstrap.type_layout::source_member"]
-        fn b_source_member(value: *const c_void, name: Text, host: MemberHost) -> MemberSelection;
+        fn b_source_member(value: *const c_void, name: Text, host: MemberHost,
+            out_part: *mut Part, out_lanes: *mut [u32; 4], out_count: *mut u32) -> u32;
     }
     #[cfg(feature = "compiler")]
     pub(crate) fn member_host() -> MemberHost {
@@ -2106,21 +2063,21 @@ pub(crate) mod properties {
 
     #[cfg(feature = "compiler")]
     pub(crate) fn source_member<'a>(value: &'a Ty, name: &str) -> SourceMember<'a> {
-        let selected = unsafe {
+        let mut part = Part { value: ptr::null(), offset: 0 };
+        let mut lanes = [0u32; 4];
+        let mut count = 0u32;
+        match unsafe {
             b_source_member(address(value), Text { bytes: name.as_ptr(), length: name.len() },
-                member_host())
-        };
-        match selected.kind {
-            MemberKind::Missing => SourceMember::Issue(MemberIssue::Missing),
-            MemberKind::Variant => SourceMember::Issue(MemberIssue::Variant),
-            MemberKind::HiddenView => SourceMember::Issue(MemberIssue::HiddenView),
-            MemberKind::Length => SourceMember::Length,
-            MemberKind::Declared => SourceMember::Declared {
-                ty: unsafe { &*selected.part.value.cast::<Ty>() }, offset: selected.part.offset,
-            },
-            MemberKind::Swizzle => SourceMember::Swizzle { lanes: selected.lanes, count: selected.count },
-            MemberKind::UnknownComponent => SourceMember::Issue(MemberIssue::UnknownComponent),
-            MemberKind::ComponentBounds => SourceMember::Issue(MemberIssue::ComponentBounds),
+                member_host(), &mut part, &mut lanes, &mut count)
+        } {
+            1 => SourceMember::Issue(MemberIssue::Variant),
+            2 => SourceMember::Issue(MemberIssue::HiddenView),
+            3 => SourceMember::Length,
+            4 => SourceMember::Declared { ty: unsafe { &*part.value.cast::<Ty>() }, offset: part.offset },
+            5 => SourceMember::Swizzle { lanes, count },
+            6 => SourceMember::Issue(MemberIssue::UnknownComponent),
+            7 => SourceMember::Issue(MemberIssue::ComponentBounds),
+            _ => SourceMember::Issue(MemberIssue::Missing),
         }
     }
 
@@ -2875,15 +2832,8 @@ pub(crate) mod execution {
         range: unsafe extern "C" fn(*const c_void) -> ArgumentRange,
     }
 
-    #[allow(dead_code)]
-    #[repr(u32)]
-    enum ExecutionArgumentStatus {
-        Valid, DatasetCount, Layout, FixedCount, SameLength, Selection, Tile, Compact, Sort, Scan,
-        CustomScan, CustomSegmentedReduce, SegmentedReduce, UniformCount, UniformType, UniformRange,
-    }
-
     #[repr(C)]
-    struct ExecutionArgumentResult { status: ExecutionArgumentStatus, index: usize }
+    struct ExecutionArgumentResult { status: u32, index: usize }
 
     unsafe extern "C" {
         #[link_name = "codec.type_layout::prepare_execution_arguments"]
@@ -2950,8 +2900,6 @@ pub(crate) mod execution {
         where
             I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>,
         {
-            use ExecutionArgumentStatus as Status;
-
             let program = self;
             let count = shapes.len();
             let mut words = vec![0u32; if count == program.buffers().len() { (program.uniform_bytes() / 4) as usize } else { 0 }];
@@ -2967,34 +2915,25 @@ pub(crate) mod execution {
                 b_prepare_arguments(layout, count, Span::slice(values), ptr::from_mut(&mut input).cast(),
                     ExecutionArguments::<I>::host())
             };
+            if result.status == 0 { return Ok(words); }
             let index = result.index;
-            let message = match result.status {
-                Status::Valid => return Ok(words),
-                Status::DatasetCount => "设备调用的数据集数量不匹配".into(),
-                Status::Layout => format!("绑定 {} 的数据布局与程序不一致", program.buffers()[index].name),
-                Status::FixedCount => {
-                    let expected = &program.buffers()[index];
-                    format!("绑定 {} 的元素数不满足程序形状 {:?}", expected.name, expected.count)
+            let (left_name, right_name, actual_a, actual_b, fixed_count) = match result.status {
+                2 | 3 => {
+                    let b = &program.buffers()[index];
+                    (b.name.as_str(), "", 0, 0, b.count)
                 }
-                Status::SameLength => {
+                4 => {
                     let (left, right) = program.length_requirements()[index];
-                    format!("程序 {} 的 same_length({}, {}) 不满足：实际元素数 {} 与 {}",
-                        program.name(), program.buffers()[left].name, program.buffers()[right].name,
-                        words[2 + left], words[2 + right])
+                    (program.buffers()[left].name.as_str(), program.buffers()[right].name.as_str(),
+                        u64::from(words[2 + left]), u64::from(words[2 + right]), None)
                 }
-                Status::Selection => "where 实际谓词容量不能小于原始域容量".into(),
-                Status::Tile => "tile 实际源容量不能小于阶段域容量".into(),
-                Status::Compact => "compact 实际输入／谓词长度或输出容量不满足并行写入要求".into(),
-                Status::Sort => "排序的实际输出容量不足以容纳输入域".into(),
-                Status::Scan => "扫描的实际输出容量不满足输入域".into(),
-                Status::CustomScan => "自定义扫描的实际输出容量不足以容纳输入域".into(),
-                Status::CustomSegmentedReduce => "自定义分段归约的实际输出容量不足以容纳输入段".into(),
-                Status::SegmentedReduce => "分段归约的实际输出容量不足以容纳输入段".into(),
-                Status::UniformCount => format!("需要 {index} 个标量参数，实际 {}", values.len()),
-                Status::UniformType => format!("参数 {} 的分量类型不匹配", program.uniforms()[index].name),
-                Status::UniformRange => format!("参数 {} 的数值不满足统一值入口条件", program.uniforms()[index].name),
+                13 => ("", "", index as u64, values.len() as u64, None),
+                14 | 15 => (program.uniforms()[index].name.as_str(), "", 0, 0, None),
+                _ => ("", "", 0, 0, None),
             };
-            Err(message)
+            Err(super::layout::format_execution_argument_error(
+                result.status, program.name(), left_name, right_name, actual_a, actual_b, fixed_count,
+            ))
         }
     }
 
@@ -3218,18 +3157,6 @@ pub(crate) mod execution {
             use super::*;
             use std::mem::{align_of, offset_of, MaybeUninit};
 
-            #[repr(C)]
-            struct Projection {
-                source_payload: usize,
-                target_payload: usize,
-                source_ty: usize,
-                target_ty: usize,
-                source_scan_head: usize,
-                target_scan_head: usize,
-                source_segment_tail: usize,
-                target_segment_tail: usize,
-            }
-
             type CopyPayload = unsafe extern "C" fn(contracts::Address, Slot);
 
             #[repr(C)]
@@ -3243,16 +3170,13 @@ pub(crate) mod execution {
                 optional_word: CopyPayload,
             }
 
-            const LAYOUT: Projection = Projection {
-                source_payload: align_of::<Operation>(),
-                target_payload: PLAN_PAYLOAD,
-                source_ty: offset_of!(CustomReduction, ty),
-                target_ty: offset_of!(ReductionLayout, ty),
-                source_scan_head: offset_of!(CustomScan<CustomReduction>, head_word),
-                target_scan_head: offset_of!(CustomScan<ReductionLayout>, head_word),
-                source_segment_tail: offset_of!(CustomSegmentedReduction<CustomReduction>, head_word),
-                target_segment_tail: offset_of!(CustomSegmentedReduction<ReductionLayout>, head_word),
-            };
+            const OFFSETS: [usize; 8] = [
+                align_of::<Operation>(), PLAN_PAYLOAD,
+                offset_of!(CustomReduction, ty), offset_of!(ReductionLayout, ty),
+                offset_of!(CustomScan<CustomReduction>, head_word), offset_of!(CustomScan<ReductionLayout>, head_word),
+                offset_of!(CustomSegmentedReduction<CustomReduction>, head_word),
+                offset_of!(CustomSegmentedReduction<ReductionLayout>, head_word),
+            ];
 
             unsafe extern "C" fn clone_payload<T: Clone>(source: contracts::Address, output: Slot) {
                 let value = unsafe { (&*source.cast::<T>()).clone() };
@@ -3271,13 +3195,13 @@ pub(crate) mod execution {
 
             unsafe extern "C" {
                 #[link_name = "codec.resource_plan::project_execution_operation"]
-                fn project_operation(output: Slot, source: contracts::Address, layout: Projection, host: Copies);
+                fn project_operation(output: Slot, source: contracts::Address, offsets: *const usize, host: Copies);
             }
 
             pub(in crate::ir::execution) fn operation(source: &Operation) -> PlanOperation {
                 let mut output = MaybeUninit::<PlanOperation>::uninit();
                 unsafe {
-                    project_operation(output.as_mut_ptr().cast(), contracts::address(source), LAYOUT, COPIES);
+                    project_operation(output.as_mut_ptr().cast(), contracts::address(source), OFFSETS.as_ptr(), COPIES);
                     output.assume_init()
                 }
             }
@@ -5504,30 +5428,6 @@ pub(crate) mod rewrite {
         v
     }
 
-    #[repr(C)]
-    struct CompactInput {
-        code: dataflow::Span,
-        registers: dataflow::Span,
-        inputs: dataflow::Span,
-        outputs: dataflow::Span,
-        local_count: usize,
-    }
-
-    #[repr(C)]
-    struct CompactDeclaration { present: u32, end: usize, count: usize }
-
-    #[repr(C)]
-    struct CompactHost {
-        ir: dataflow::Host,
-        context: *mut CompactLocals,
-        declaration: *mut Ty,
-        next: unsafe extern "C" fn(*mut CompactLocals, *mut Ty) -> CompactDeclaration,
-        whole: unsafe extern "C" fn(*mut CompactLocals, *mut Ty, usize),
-        scalar: unsafe extern "C" fn(*mut CompactLocals, *const Ty, usize, usize),
-        release: unsafe extern "C" fn(*mut Ty),
-        rewrite: Host,
-    }
-
     struct CompactLocals {
         original: btree_map::IntoIter<usize, Ty>,
         output: *mut BTreeMap<usize, Ty>,
@@ -5535,18 +5435,27 @@ pub(crate) mod rewrite {
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ir_rewrite::compact_slots"]
-        fn write_compact_slots(input: CompactInput, host: CompactHost) -> usize;
+        fn write_compact_slots(
+            code: dataflow::Span, registers: dataflow::Span, inputs: dataflow::Span, outputs: dataflow::Span,
+            local_count: usize, ir: dataflow::Host, context: *mut CompactLocals, declaration: *mut Ty,
+            next: unsafe extern "C" fn(*mut CompactLocals, *mut Ty, *mut usize, *mut usize) -> u32,
+            whole: unsafe extern "C" fn(*mut CompactLocals, *mut Ty, usize),
+            scalar: unsafe extern "C" fn(*mut CompactLocals, *const Ty, usize, usize),
+            release: unsafe extern "C" fn(*mut Ty),
+            rewrite: Host,
+        ) -> usize;
     }
 
-    unsafe extern "C" fn take_declaration(context: *mut CompactLocals, declaration: *mut Ty) -> CompactDeclaration {
+    unsafe extern "C" fn take_declaration(
+        context: *mut CompactLocals, declaration: *mut Ty, out_end: *mut usize, out_count: *mut usize,
+    ) -> u32 {
         let locals = unsafe { &mut *context };
         match locals.original.next() {
             Some((end, ty)) => {
-                let count = ty.components.len();
-                unsafe { declaration.write(ty); }
-                CompactDeclaration { present: 1, end, count }
+                unsafe { *out_end = end; *out_count = ty.components.len(); declaration.write(ty); }
+                1
             }
-            None => CompactDeclaration { present: 0, end: 0, count: 0 },
+            None => 0,
         }
     }
 
@@ -5568,19 +5477,17 @@ pub(crate) mod rewrite {
         inputs: &mut [Reg], outputs: &mut [Reg],
     ) {
         let mut declaration = MaybeUninit::uninit();
-        let input = CompactInput {
-            code: dataflow::Span::mutable(code), registers: dataflow::Span::mutable(registers),
-            inputs: dataflow::Span::mutable(inputs), outputs: dataflow::Span::mutable(outputs),
-            local_count: locals.last_key_value().map_or(0, |(&end, _)| end),
-        };
+        let local_count = locals.last_key_value().map_or(0, |(&end, _)| end);
         let mut context = CompactLocals { original: std::mem::take(locals).into_iter(), output: locals };
-        let host = CompactHost {
-            ir: dataflow::HOST, context: &mut context, declaration: declaration.as_mut_ptr(),
-            next: take_declaration, whole: keep_declaration, scalar: keep_component,
-            release: release_declaration, rewrite: HOST,
-        };
         // The original Rust vector contains the initialized prefix written by B.
-        let kept = unsafe { write_compact_slots(input, host) };
+        let kept = unsafe {
+            write_compact_slots(
+                dataflow::Span::mutable(code), dataflow::Span::mutable(registers),
+                dataflow::Span::mutable(inputs), dataflow::Span::mutable(outputs), local_count,
+                dataflow::HOST, &mut context, declaration.as_mut_ptr(),
+                take_declaration, keep_declaration, keep_component, release_declaration, HOST,
+            )
+        };
         unsafe { registers.set_len(kept); }
     }
 }

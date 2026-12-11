@@ -49,22 +49,22 @@ void dimension(ReportSink sink,u32 count,u32 specified) on cpu requires nonzero(
     literal(sink,")");
 }
 
-void section_index(ReportSink sink,ReportIndex value,u32 kind) on cpu requires nonzero(sink.append) {
-    if (value.present == 0) { literal(sink,"None"); return; }
+void section_index(ReportSink sink,u64 binding,u32 word,u32 present,u32 kind) on cpu requires nonzero(sink.append) {
+    if (present == 0) { literal(sink,"None"); return; }
     if (kind == 0) { literal(sink,"Some(PrefixCount { binding: "); }
     else { literal(sink,"Some(Selection { binding: "); }
-    number(sink,value.binding);
+    number(sink,binding);
     literal(sink,", word: ");
-    number(sink,u64(value.word));
+    number(sink,u64(word));
     literal(sink," })");
 }
 
-void numbers(ReportSink sink,ReportNumbers values) on cpu requires nonzero(sink.append) {
+void numbers(ReportSink sink,address data,u64 count) on cpu requires nonzero(sink.append) {
     literal(sink,"[");
     u64 index = 0u64;
-    while (index < values.count) {
+    while (index < count) {
         if (index != 0u64) { literal(sink,", "); }
-        number(sink,unsafe_position<u64>(unsafe_address(address_bits(values.data) + index * 8u64)));
+        number(sink,unsafe_position<u64>(unsafe_address(address_bits(data) + index * 8u64)));
         index += 1u64;
     }
     literal(sink,"]");
@@ -109,17 +109,17 @@ void subgroup(ReportSink sink,u32 flags) on cpu requires nonzero(sink.append) {
     literal(sink," }\n");
 }
 
-void describe_tile_group(ReportSink sink,ReportTileGroup row) on cpu requires nonzero(sink.append) {
+void describe_tile_group(ReportSink sink,u64 shared_values,u64 phases,u64 bytes,u64 scratch,u32 width) on cpu requires nonzero(sink.append) {
     literal(sink,"    tile_width=");
-    number(sink,u64(row.width));
+    number(sink,u64(width));
     literal(sink,", shared_values=");
-    number(sink,row.shared_values);
+    number(sink,shared_values);
     literal(sink,", phases=");
-    number(sink,row.phases);
+    number(sink,phases);
     literal(sink,", tile_word_bytes=");
-    number(sink,row.bytes);
+    number(sink,bytes);
     literal(sink,", collective_scratch_bytes=");
-    number(sink,row.scratch);
+    number(sink,scratch);
     literal(sink,"\n");
 }
 
@@ -168,51 +168,60 @@ u64 report_tile_phases(Span code,Host host) on cpu requires nonzero(host.inspect
     return phases;
 }
 
-void describe_stage_tiles(ReportProgram source,ReportSink sink,Host host,u64 stage,ReportStage row) on cpu
+void describe_stage_tiles(address context,cfn<u64,address,u64,address> tile_budget,
+    cfn<ReportTile,address,u64,u64> tile,ReportSink sink,Host host,u64 stage,ReportStage row) on cpu
     requires nonzero(sink.append) requires nonzero(host.inspect)
-    requires nonzero(source.tile_budget) requires nonzero(source.tile) {
+    requires nonzero(tile_budget) requires nonzero(tile) {
     OrderedTree used = OrderedTree(address(),0u64,0u64,0u64);
     let owner = address_of(used);
     let present = tile_uses(row.code,u32(row.tile_count != 0u64),host,owner,c_function(include_report_tile));
     if (present != 0) {
-        let budget = source.tile_budget(source.context,stage);
-        let scratch = tile_scratch_bytes(budget.width,row.code,row.registers,host);
-        describe_tile_group(sink,ReportTileGroup(used.count,report_tile_phases(row.code,host),
-            budget.bytes + scratch,scratch,budget.width));
+        u32 width = 0;
+        let bytes = tile_budget(context,stage,address_of(width));
+        let scratch = tile_scratch_bytes(width,row.code,row.registers,host);
+        describe_tile_group(sink,used.count,report_tile_phases(row.code,host),bytes + scratch,scratch,width);
         let cursor = ordered_tree_cursor(owner,REPORT_TILE_STRIDE);
         address entry = ordered_tree_step(owner,REPORT_TILE_STRIDE,address_of(cursor),0);
         while (entry != address()) {
-            let tile = unsafe_position<u64>(entry);
-            describe_tile(sink,source.tile(source.context,stage,tile));
+            let item = unsafe_position<u64>(entry);
+            describe_tile(sink,tile(context,stage,item));
             entry = ordered_tree_step(owner,REPORT_TILE_STRIDE,address_of(cursor),0);
         }
     }
     fact_tree_clear(owner);
 }
 
-extern "C" void describe_program(ProgramRow facts,ReportProgram source,ReportSink sink,IrHost host) on cpu
+extern "C" void describe_program(ReportText name,u64 source_stages,u64 stages,u64 buffers,u64 uniforms,
+    u64 accelerations,u64 textures,u64 requirements,u64 guarantees,u32 target,u32 uniform_bytes,u32 subgroup_flags,
+    address context,
+    cfn<ReportBuffer,address,u64> buffer,cfn<ReportField,address,u64,u64> field_fn,
+    cfn<ReportField,address,u64> uniform,cfn<ReportText,address,u64> acceleration,
+    cfn<ReportTexture,address,u64> texture,cfn<ReportRelation,address,u32,u64> relation,
+    cfn<ReportStage,address,u64> stage,cfn<u64,address,u64,address> tile_budget,
+    cfn<ReportTile,address,u64,u64> tile,
+    ReportSink sink,IrHost host) on cpu
     requires nonzero(sink.append)
-    requires nonzero(source.buffer) requires nonzero(source.field)
-    requires nonzero(source.uniform) requires nonzero(source.acceleration) requires nonzero(source.texture)
-    requires nonzero(source.relation) requires nonzero(source.stage)
-    requires nonzero(source.tile_budget) requires nonzero(source.tile)
+    requires nonzero(buffer) requires nonzero(field_fn)
+    requires nonzero(uniform) requires nonzero(acceleration) requires nonzero(texture)
+    requires nonzero(relation) requires nonzero(stage)
+    requires nonzero(tile_budget) requires nonzero(tile)
     requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
     requires nonzero(host.ir.inspect) requires nonzero(host.instruction) {
     literal(sink,"program ");
-    text(sink,facts.name);
+    text(sink,name);
     literal(sink," on ");
-    target_name(sink,facts.target);
+    target_name(sink,target);
     literal(sink,"\npush_constants=");
-    number(sink,u64(facts.uniform_bytes));
+    number(sink,u64(uniform_bytes));
     literal(sink," bytes, source_stages=");
-    number(sink,facts.source_stages);
+    number(sink,source_stages);
     literal(sink,", executable_stages=");
-    number(sink,facts.stages);
+    number(sink,stages);
     literal(sink,"\n");
 
     u64 index = 0u64;
-    while (index < facts.buffers) {
-        ReportBuffer row = source.buffer(source.context,index);
+    while (index < buffers) {
+        ReportBuffer row = buffer(context,index);
         literal(sink,"  binding ");
         number(sink,index);
         literal(sink,": ");
@@ -229,15 +238,15 @@ extern "C" void describe_program(ProgramRow facts,ReportProgram source,ReportSin
         u64 member = 0u64;
         while (member < row.fields) {
             literal(sink,"    ");
-            field(sink,source.field(source.context,index,member));
+            field(sink,field_fn(context,index,member));
             member += 1u64;
         }
         index += 1u64;
     }
 
     index = 0u64;
-    while (index < facts.uniforms) {
-        ReportField row = source.uniform(source.context,index);
+    while (index < uniforms) {
+        ReportField row = uniform(context,index);
         literal(sink,"  uniform ");
         text(sink,row.name);
         literal(sink," : ");
@@ -249,20 +258,20 @@ extern "C" void describe_program(ProgramRow facts,ReportProgram source,ReportSin
     }
 
     index = 0u64;
-    while (index < facts.accelerations) {
+    while (index < accelerations) {
         literal(sink,"  binding ");
-        number(sink,facts.buffers + index);
+        number(sink,buffers + index);
         literal(sink,": read acceleration ");
-        text(sink,source.acceleration(source.context,index));
+        text(sink,acceleration(context,index));
         literal(sink,"\n");
         index += 1u64;
     }
 
     index = 0u64;
-    while (index < facts.textures) {
-        ReportTexture row = source.texture(source.context,index);
+    while (index < textures) {
+        ReportTexture row = texture(context,index);
         literal(sink,"  texture ");
-        number(sink,facts.buffers + facts.accelerations + index);
+        number(sink,buffers + accelerations + index);
         literal(sink,": ");
         access(sink,row.access);
         literal(sink," ");
@@ -284,22 +293,22 @@ extern "C" void describe_program(ProgramRow facts,ReportProgram source,ReportSin
     }
 
     index = 0u64;
-    while (index < facts.requirements) {
+    while (index < requirements) {
         literal(sink,"  requires");
-        prefix_relation(sink,source.relation(source.context,0,index));
+        prefix_relation(sink,relation(context,0,index));
         index += 1u64;
     }
     index = 0u64;
-    while (index < facts.guarantees) {
+    while (index < guarantees) {
         literal(sink,"  ensures");
-        prefix_relation(sink,source.relation(source.context,1,index));
+        prefix_relation(sink,relation(context,1,index));
         index += 1u64;
     }
-    if ((facts.subgroup & 1) != 0) { subgroup(sink,facts.subgroup); }
+    if ((subgroup_flags & 1) != 0) { subgroup(sink,subgroup_flags); }
 
     index = 0u64;
-    while (index < facts.stages) {
-        ReportStage row = source.stage(source.context,index);
+    while (index < stages) {
+        ReportStage row = stage(context,index);
         literal(sink,"  stage ");
         number(sink,index);
         literal(sink,": ");
@@ -307,19 +316,19 @@ extern "C" void describe_program(ProgramRow facts,ReportProgram source,ReportSin
         literal(sink,", domain=");
         text(sink,row.domain);
         literal(sink,", reads=");
-        numbers(sink,row.reads);
+        numbers(sink,row.reads_data,row.reads_count);
         literal(sink,", writes=");
-        numbers(sink,row.writes);
+        numbers(sink,row.writes_data,row.writes_count);
         literal(sink,", scalar_values=");
         number(sink,row.registers.count);
         literal(sink,", locals=");
         number(sink,row.locals);
         literal(sink,", prefix=");
-        section_index(sink,row.prefix,0);
+        section_index(sink,row.prefix_binding,row.prefix_word,row.prefix_present,0);
         literal(sink,", selection=");
-        section_index(sink,row.selection,1);
+        section_index(sink,row.selection_binding,row.selection_word,row.selection_present,1);
         literal(sink,"\n");
-        describe_stage_tiles(source,sink,host.ir,index,row);
+        describe_stage_tiles(context,tile_budget,tile,sink,host.ir,index,row);
         index += 1u64;
     }
 }

@@ -314,16 +314,6 @@ enum ExecutionOperationTag:u32 {
     Map=0; Reduce=1; CustomReduce=2; CustomScan=3; CustomSegmentedReduce=4;
     SegmentedReduce=5; ScanExclusive=6; Compact=7; StableSort=8;
 };
-struct ExecutionProjection {
-    usize source_payload;
-    usize target_payload;
-    usize source_ty;
-    usize target_ty;
-    usize source_scan_head;
-    usize target_scan_head;
-    usize source_segment_tail;
-    usize target_segment_tail;
-};
 struct ResourceOperationWriter {
     cfn<void,address,address> reduce;
     cfn<void,address,address> custom_reduce;
@@ -420,7 +410,7 @@ extern "C" ReadStatus resource_read_operation(Bytes input,inout u64 position,add
     requires nonzero(host.reduce) requires nonzero(host.custom_reduce) requires nonzero(host.custom_scan)
     requires nonzero(host.custom_segmented_reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
     requires nonzero(host.compact) requires nonzero(host.stable_sort);
-extern "C" void project_execution_operation(address output,address source,ExecutionProjection layout,
+extern "C" void project_execution_operation(address output,address source,address offsets,
     ExecutionOperationCopies host) on cpu
     requires nonzero(host.reduce) requires nonzero(host.segmented_reduce) requires nonzero(host.scan_exclusive)
     requires nonzero(host.compact) requires nonzero(host.stable_sort) requires nonzero(host.ty)

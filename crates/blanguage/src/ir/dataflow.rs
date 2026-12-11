@@ -683,13 +683,8 @@ mod compiler {
         unsafe{b_parallel_scope_required(Span::slice(code),HOST)!=0}
     }
 
-    const PRESERVE_F32: u32 = 1 << (crate::ir::layout::ScalarCode::F32 as u32);
-    const PRESERVE_F64: u32 = 1 << (crate::ir::layout::ScalarCode::F64 as u32);
-    const PRESERVE_FLOATS: u32 = PRESERVE_F32 | PRESERVE_F64;
-
-    fn float_modes(bits: u32) -> (bool, bool) {
-        (bits & PRESERVE_F32 != 0, bits & PRESERVE_F64 != 0)
-    }
+    const PRESERVE_FLOATS: u32 = (1 << (crate::ir::layout::ScalarCode::F32 as u32))
+        | (1 << (crate::ir::layout::ScalarCode::F64 as u32));
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -801,13 +796,6 @@ mod compiler {
         unsafe { b_shader_ray_queries(code, HOST) }
     }
 
-    #[repr(C)]
-    struct NumericRequirements { float64: u32, integer8: u32, integer16: u32 }
-    #[repr(C)]
-    struct RequirementHost {
-        registers: Host,
-        locals: unsafe extern "C" fn(*const c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, u32)),
-    }
     unsafe extern "C" fn numeric_locals(source: *const c_void, context: *mut c_void,
         visit: unsafe extern "C" fn(*mut c_void, u32))
     {
@@ -817,67 +805,41 @@ mod compiler {
             }
         }
     }
-    #[repr(u32)]
-    enum ProgramQuery { Requirements, Image, Shader }
-    #[repr(C)]
-    struct ProgramRequirements {
-        subgroup: SubgroupFlags,
-        atomic64: u32,
-        float_preserve: u32,
-        maximal_reconvergence: u32,
-        numeric: NumericRequirements,
-        sorting: u32,
-        buffers: ExecutionBuffers,
-    }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.shader_requirements::program_requirements"]
         fn b_program_requirements(stages: Span, buffers: Span, uniforms: Span,
-            requested: u32, query: ProgramQuery, host: RequirementHost) -> ProgramRequirements;
+            requested: u32, query: u32, registers: Host,
+            locals: unsafe extern "C" fn(*const c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, u32)),
+            out_requirements: *mut DeviceRequirements) -> ExecutionBuffers;
     }
 
-    fn requirement_facts(program: &Program, requested: u32, query: ProgramQuery) -> ProgramRequirements {
-        unsafe {
-            b_program_requirements(Span::slice(program.stages()), Span::slice(&program.buffers),
-                Span::slice(&program.uniforms), requested, query,
-                RequirementHost { registers: HOST, locals: numeric_locals })
+    fn requirement_facts(program: &Program, requested: u32, query: u32) -> (DeviceRequirements, ExecutionBuffers) {
+        let mut req = DeviceRequirements::default();
+        if query != 2 {
+            req.ray_query = !program.accelerations.is_empty();
+            req.texture_indexing = program.requires_texture_indexing();
+            req.position_fetch = program.requires_ray_position_fetch();
         }
+        let buffers = unsafe {
+            b_program_requirements(Span::slice(program.stages()), Span::slice(&program.buffers),
+                Span::slice(&program.uniforms), requested, query, HOST, numeric_locals, &mut req)
+        };
+        (req, buffers)
     }
 
     pub(crate) fn shader_requirements(program: &Program) -> (bool, bool, bool, ExecutionBuffers) {
-        let facts = requirement_facts(program, 0, ProgramQuery::Shader);
-        let flags = facts.numeric;
-        (flags.float64 != 0, flags.integer8 != 0, flags.integer16 != 0, facts.buffers)
+        let (req, buffers) = requirement_facts(program, 0, 2);
+        (req.float64, req.integer8, req.integer16, buffers)
     }
 
     pub(in crate::ir) fn program_requirements(program: &Program) -> DeviceRequirements {
-        let facts = requirement_facts(program, PRESERVE_FLOATS, ProgramQuery::Requirements);
-        device_requirements(program, &facts)
+        requirement_facts(program, PRESERVE_FLOATS, 0).0
     }
 
     pub(crate) fn image_requirements(program: &Program) -> (DeviceRequirements, ExecutionBuffers) {
-        let facts = requirement_facts(program, PRESERVE_FLOATS, ProgramQuery::Image);
-        (device_requirements(program, &facts), facts.buffers)
+        requirement_facts(program, PRESERVE_FLOATS, 1)
     }
-
-    fn device_requirements(program: &Program, facts: &ProgramRequirements) -> DeviceRequirements {
-        let (atomic64, shared_atomic64) = atomic64_flags(facts.atomic64);
-        let (float32_preserve, float64_preserve) = float_modes(facts.float_preserve);
-        DeviceRequirements {
-            float64: facts.numeric.float64 != 0,
-            integer8: facts.numeric.integer8 != 0,
-            integer16: facts.numeric.integer16 != 0,
-            atomic64, shared_atomic64, float32_preserve, float64_preserve,
-            subgroup: facts.subgroup.into(),
-            maximal_reconvergence: facts.maximal_reconvergence != 0,
-            sorting: facts.sorting != 0,
-            ray_query: !program.accelerations.is_empty(),
-            texture_indexing: program.requires_texture_indexing(),
-            position_fetch: program.requires_ray_position_fetch(),
-        }
-    }
-
-    fn atomic64_flags(flags: u32) -> (bool, bool) { (flags & 1 != 0, flags & 2 != 0) }
 
 }
 

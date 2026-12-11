@@ -2,9 +2,7 @@ module bootstrap.shader_requirements;
 import codec.ir_dataflow;
 import codec.type_layout;
 import bootstrap.names;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+import blink.windows.native_rows;
 
 CodeRequirements stage_code_requirements(
  Node operation,ShaderInstructions code,Span registers,Host host,CodeRequirements facts,CodeQuery query) on cpu
@@ -33,7 +31,7 @@ extern "C" ShaderCodeRequirements shader_code_requirements(
 const u32 RAY_QUERY_WORDS=u32(size_of<RayQuery>()/size_of<u64>());
 
 extern "C" void release_ray_queries(address rows) on cpu {
- if(rows!=address()){HeapFree(GetProcessHeap(),0,rows);}
+ free_bytes(rows);
 }
 
 extern "C" bool ray_query_before(address left,address right,address context) on cpu {
@@ -49,6 +47,13 @@ extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
  return ShaderRayQueries(Span(usage.rows.data,usage.rows.count,usage.rows.stride),usage.position_fetch);
 }
 
+struct NumericRequirements { u32 float64; u32 integer8; u32 integer16; };
+struct DeviceReqOut {
+ u8 ray_query; u8 float64; u8 integer8; u8 integer16; u8 atomic64; u8 shared_atomic64;
+ u8 float32_preserve; u8 float64_preserve; u8 sorting; u8 maximal_reconvergence;
+ u8 texture_indexing; u8 position_fetch;
+ u8 basic; u8 vote; u8 arithmetic; u8 ballot; u8 shuffle; u8 shuffle_relative; u8 extended_types;
+};
 const u32 N_BUFFER=20;
 void numeric_scalar(inout NumericRequirements flags,u32 scalar,bool code) on cpu {
  if(code && scalar==6){flags.float64=1;}
@@ -68,64 +73,87 @@ extern "C" void numeric_local_scalar(address context,u32 scalar) on cpu {
  numeric_scalar(flags,scalar,true);
  unsafe_position<NumericRequirements>(context)=flags;
 }
-void numeric_code(inout NumericRequirements flags,View value,RequirementHost host) on cpu
- requires nonzero(host.registers.inspect) requires nonzero(host.locals) {
+void numeric_code(inout NumericRequirements flags,View value,Host registers,
+ cfn<void,address,address,cfn<void,address,u32>> locals) on cpu
+ requires nonzero(registers.inspect) requires nonzero(locals) {
  usize index=0u64;
  while(index<value.second.count) {
-  View scalar=host.registers.inspect(node_at(value.second,index,N_SCALAR));
+  View scalar=registers.inspect(node_at(value.second,index,N_SCALAR));
   numeric_scalar(flags,scalar.tag,true);index+=1u64;
  }
- host.locals(unsafe_address(u64(value.c)),address_of(flags),c_function(numeric_local_scalar));
+ locals(unsafe_address(u64(value.c)),address_of(flags),c_function(numeric_local_scalar));
 }
-extern "C" ProgramRequirements program_requirements(
- Span stages,Span buffers,Span uniforms,u32 requested,ProgramQuery query,RequirementHost host) on cpu
- requires nonzero(host.registers.inspect) requires nonzero(host.locals) {
+extern "C" ExecutionBuffers program_requirements(
+ Span stages,Span buffers,Span uniforms,u32 requested,u32 query,
+ Host registers,cfn<void,address,address,cfn<void,address,u32>> locals,
+ address out_requirements) on cpu
+ requires nonzero(registers.inspect) requires nonzero(locals) {
  NumericRequirements flags=NumericRequirements(0,0,0);
  CodeRequirements code=CodeRequirements(0,0,requested);
  DeviceSlotNeeds slots=DeviceSlotNeeds(false,false,false,false);
- bool collect_slots=query!=ProgramQuery::Requirements;
- bool full=query!=ProgramQuery::Shader;
+ bool collect_slots=query!=0;
+ bool full=query!=2;
  u32 sorting=0;
  usize index=0u64;
  while(index<buffers.count) {
-  View buffer=host.registers.inspect(node_at(buffers,index,N_BUFFER));
-  numeric_components(flags,buffer.first,false,host.registers);
+  View buffer=registers.inspect(node_at(buffers,index,N_BUFFER));
+  numeric_components(flags,buffer.first,false,registers);
   index+=1u64;
  }
  index=0u64;
  while(index<uniforms.count) {
-  View uniform=host.registers.inspect(node_at(uniforms,index,N_UNIFORM));
-  numeric_components(flags,uniform.first,false,host.registers);
+  View uniform=registers.inspect(node_at(uniforms,index,N_UNIFORM));
+  numeric_components(flags,uniform.first,false,registers);
   index+=1u64;
  }
  index=0u64;
  while(index<stages.count) {
-  View stage=host.registers.inspect(node_at(stages,index,N_STAGE));
-  View operation=host.registers.inspect(stage.left);
-  numeric_code(flags,stage,host);
+  View stage=registers.inspect(node_at(stages,index,N_STAGE));
+  View operation=registers.inspect(stage.left);
+  numeric_code(flags,stage,registers,locals);
   if(operation.tag==1 || operation.tag==5 || operation.tag==6) {
-   numeric_components(flags,operation.first,true,host.registers);
+   numeric_components(flags,operation.first,true,registers);
   }else if(operation.tag==2 || operation.tag==3 || operation.tag==4) {
-   View custom=host.registers.inspect(operation.left);
-   numeric_code(flags,host.registers.inspect(custom.left),host);
-   numeric_code(flags,host.registers.inspect(custom.right),host);
+   View custom=registers.inspect(operation.left);
+   numeric_code(flags,registers.inspect(custom.left),registers,locals);
+   numeric_code(flags,registers.inspect(custom.right),registers,locals);
    usize project=0u64;
    while(project<custom.first.count) {
-    numeric_code(flags,host.registers.inspect(node_at(custom.first,project,N_VALUE_CODE)),host);
+    numeric_code(flags,registers.inspect(node_at(custom.first,project,N_VALUE_CODE)),registers,locals);
     project+=1u64;
    }
   }
   if(collect_slots) { record_device_slots(slots,stage,operation); }
   if(full) {
-   code.remaining_floats=float_operation_remaining(operation,code.remaining_floats,host.registers);
-   code=code_requirements(stage.first,stage.second,host.registers,code,CodeQuery::Program);
+   code.remaining_floats=float_operation_remaining(operation,code.remaining_floats,registers);
+   code=code_requirements(stage.first,stage.second,registers,code,CodeQuery::Program);
    sorting|=u32(sorting_operation(operation));
   }
   index+=1u64;
  }
- ExecutionBuffers layout=collect_slots ? finish_device_slots(slots,buffers.count) : ExecutionBuffers(0u64,0u64);
- return ProgramRequirements(subgroup_flags(code.subgroup),code.atomic64,requested^code.remaining_floats,
-  u32((code.subgroup&SUBGROUP_APPEND)!=0),flags,sorting,layout);
+ let out=unsafe_position<DeviceReqOut>(out_requirements);
+ out.float64=u8(flags.float64!=0);
+ out.integer8=u8(flags.integer8!=0);
+ out.integer16=u8(flags.integer16!=0);
+ if(full) {
+  let sg=subgroup_flags(code.subgroup);
+  let fp=requested^code.remaining_floats;
+  out.atomic64=u8((code.atomic64&1)!=0);
+  out.shared_atomic64=u8((code.atomic64&2)!=0);
+  out.float32_preserve=u8((fp&1)!=0);
+  out.float64_preserve=u8((fp&64)!=0);
+  out.sorting=u8(sorting!=0);
+  out.maximal_reconvergence=u8((code.subgroup&SUBGROUP_APPEND)!=0);
+  out.basic=u8(sg.basic!=0);
+  out.vote=u8(sg.vote!=0);
+  out.arithmetic=u8(sg.arithmetic!=0);
+  out.ballot=u8(sg.ballot!=0);
+  out.shuffle=u8(sg.shuffle!=0);
+  out.shuffle_relative=u8(sg.shuffle_relative!=0);
+  out.extended_types=u8(sg.extended_types!=0);
+ }
+ unsafe_position<DeviceReqOut>(out_requirements)=out;
+ return collect_slots ? finish_device_slots(slots,buffers.count) : ExecutionBuffers(0u64,0u64);
 }
 
 const u32 N_PAGE_BUFFER=28;

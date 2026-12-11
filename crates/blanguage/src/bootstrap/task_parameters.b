@@ -106,6 +106,12 @@ address component_slot(address data,usize index) on cpu {
     return unsafe_address(address_bits(data)+index*size_of<usize>());
 }
 
+struct ComponentHost {
+    FieldHost fields;
+    cfn<u32,address,usize> word;
+    cfn<TaskSlots,address,usize> grow;
+};
+
 void collect_components(address value,u32 offset,address root,address output,inout Components components,ComponentHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
     requires nonzero(host.fields.part) requires nonzero(host.word) requires nonzero(host.grow) {
@@ -131,11 +137,12 @@ extern "C" bool earlier_component(address left,address right,address unused) on 
     return unsafe_position<usize>(left)<unsafe_position<usize>(right);
 }
 
-extern "C" usize task_components(address root,address output,ComponentHost host) on cpu
-    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
-    requires nonzero(host.fields.part) requires nonzero(host.word) requires nonzero(host.grow) {
+extern "C" usize task_components(address root,address output,FieldHost fields,
+    cfn<u32,address,usize> word,cfn<TaskSlots,address,usize> grow) on cpu
+    requires nonzero(fields.types.inspect) requires nonzero(fields.types.child)
+    requires nonzero(fields.part) requires nonzero(word) requires nonzero(grow) {
     Components components=Components(TaskSlots(address(),0u64),0u64);
-    collect_components(root,0,root,output,components,host);
+    collect_components(root,0,root,output,components,ComponentHost(fields,word,grow));
     let data=components.slots.data;
     sort_rows<usize>(data,components.count,address(),c_function(earlier_component));
     usize previous=0u64;
