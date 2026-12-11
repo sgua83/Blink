@@ -1,7 +1,7 @@
 //! B owns shared-Clause overlap and equivalence, including its numbered graph
 //! and search graph. Facts remain borrowed from the original Clause until the query returns.
 use super::{
-    Clause, ConditionSlots, Facts, OutputBindings, Proof, Value, ValueIdentity,
+    Clause, Facts, OutputBindings, Proof, Value, ValueIdentity, ValueProofSource,
 };
 use std::{
     cell::RefCell,
@@ -99,11 +99,10 @@ struct OutputClauseSpan {
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_slots::rename_output_clauses"]
     fn rename_output_clauses(output: *mut Clause, roots: OutputClauseSpan, bindings: &OutputBindings);
-    #[link_name = "bootstrap.condition_slots::rename_condition_slots"]
-    fn rename_condition_slots(output: &mut ConditionSlots, original: &ConditionSlots, bindings: &OutputBindings);
-    #[link_name = "bootstrap.condition_slots::rename_captured_conditions"]
-    fn rename_captured_conditions(output: &mut ConditionSlots, width: usize, context: Borrowed,
-        capture: unsafe extern "C" fn(Borrowed, usize) -> Slot, bindings: &OutputBindings);
+    #[link_name = "bootstrap.proof_value_ops::proof_bind_output"]
+    fn b_proof_bind_output(
+        source: &Proof, has_value: u32, value: ValueProofSource, bindings: &OutputBindings, output: *mut Proof,
+    );
 }
 
 pub(super) fn rename_outputs(roots: &[Clause], bindings: &OutputBindings) -> Vec<Clause> {
@@ -130,128 +129,18 @@ impl Clause {
     }
 }
 
-#[repr(C)]
-struct ProofOutputFields<'a> {
-    origins: *const super::OriginRows,
-    mapped_origins: *mut super::OriginRows,
-    domains: *const super::Domains,
-    mapped_domains: *mut super::Domains,
-    domain_count: usize,
-    registers: *const super::Reg,
-    register_count: usize,
-    addresses: usize,
-    views: usize,
-    bindings: &'a OutputBindings,
-}
-
-#[repr(C)]
-struct ProofOutputHost {
-    address: unsafe extern "C" fn(Slot, usize),
-    view: unsafe extern "C" fn(Slot, usize),
-    capture_numeric: unsafe extern "C" fn(Slot, usize),
-    conditions: unsafe extern "C" fn(Slot),
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.output_bindings::bind_output_proof"]
-    fn source_bind_output_proof(slot: Slot, fields: ProofOutputFields<'_>, host: ProofOutputHost);
-}
-
-struct ProofOutput<'a> {
-    source: &'a Proof,
-    capture: Option<&'a Value>,
-    bindings: &'a OutputBindings,
-    addresses: &'a mut super::ProofAddresses,
-    views: &'a mut super::ProofViews,
-    ranges: &'a mut super::ProofRanges,
-    nonzero: &'a mut super::ProofNonzero,
-    conditions: &'a mut ConditionSlots,
-}
-
-unsafe extern "C" fn bind_output_address(slot: Slot, component: usize) {
-    let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    ctx.addresses.push(ctx.source.addresses[component].as_ref().map(|value| value.output_bound(ctx.bindings)));
-}
-
-unsafe extern "C" fn bind_output_view(slot: Slot, component: usize) {
-    let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    ctx.views.push(ctx.source.views[component].output_bound(ctx.bindings));
-}
-
-unsafe extern "C" fn capture_output_numeric(slot: Slot, component: usize) {
-    let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    if let Some(value) = ctx.capture {
-        let (range, nonzero) = value.component_numeric_facts(component);
-        ctx.ranges.push(range);
-        ctx.nonzero.push(nonzero);
-    }
-}
-
-unsafe extern "C" fn capture_output_condition(context: Borrowed, component: usize) -> Slot {
-    let value = unsafe { &*context.cast::<Value>() };
-    Proof::value_condition(value, component).map_or(ptr::null_mut(), super::SharedCondition::into_raw)
-}
-
-unsafe extern "C" fn bind_output_conditions(slot: Slot) {
-    let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    unsafe {
-        if let Some(value) = ctx.capture {
-            rename_captured_conditions(ctx.conditions, value.regs.len(), ptr::from_ref(value).cast(),
-                capture_output_condition, ctx.bindings);
-        } else {
-            rename_condition_slots(ctx.conditions, &ctx.source.conditions, ctx.bindings);
-        }
-    }
-}
-
 pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, bindings: &OutputBindings) -> Proof {
-    let domain_count = source.domains.len();
-    let (registers, register_count) = capture.map_or((ptr::null(), 0), |value| {
-        (value.regs.as_ptr(), value.regs.len())
-    });
-    let (ranges, nonzero) = match capture {
-        Some(_) => (super::ProofRanges::with_capacity(register_count), super::ProofNonzero::with_capacity(register_count)),
-        None => (source.ranges.clone(), source.nonzero.clone()),
+    let (has_value, value) = match capture {
+        Some(value) => (1, ValueProofSource::borrow(value)),
+        None => (0, ValueProofSource::length(source)),
     };
-    let mut result = Proof {
-        ranges,
-        nonzero,
-        addresses: super::ProofAddresses::with_capacity(source.addresses.len()),
-        views: super::ProofViews::with_capacity(source.views.len()),
-        origins: super::OriginRows::new(),
-        domains: super::ProofDomains::default(),
-        conditions: ConditionSlots::new(),
+    let mut result = MaybeUninit::<Proof>::uninit();
+    let mut result = unsafe {
+        b_proof_bind_output(source, has_value, value, bindings, result.as_mut_ptr());
+        result.assume_init()
     };
-    let mut ctx = ProofOutput {
-        source, capture, bindings,
-        addresses: &mut result.addresses,
-        views: &mut result.views,
-        ranges: &mut result.ranges,
-        nonzero: &mut result.nonzero,
-        conditions: &mut result.conditions,
-    };
-    unsafe {
-        result.domains.append_output(domain_count, |mapped_domains| {
-            let fields = ProofOutputFields {
-                origins: &source.origins,
-                mapped_origins: &mut result.origins,
-                domains: source.domains.as_ptr(),
-                mapped_domains,
-                domain_count,
-                registers,
-                register_count,
-                addresses: source.addresses.len(),
-                views: source.views.len(),
-                bindings,
-            };
-            source_bind_output_proof(ptr::from_mut(&mut ctx).cast(), fields, ProofOutputHost {
-                address: bind_output_address,
-                view: bind_output_view,
-                capture_numeric: capture_output_numeric,
-                conditions: bind_output_conditions,
-            });
-        });
-    }
+    result.addresses = source.addresses.iter().map(|a| a.as_ref().map(|v| v.output_bound(bindings))).collect();
+    result.views = source.views.iter().map(|v| v.output_bound(bindings)).collect();
     result
 }
 

@@ -183,3 +183,7 @@ extern "C" void bind_sparse_proof_domain(address proof,usize component,address d
 extern "C" void refine_sparse_proof_fact(address proof,usize component,u32 scalar,FactView fact) on cpu {
     apply_sparse_proof_update(proof,component,proof_fact_update(scalar,fact));
 }
+
+extern "C" void refine_sparse_proof_fact_key(address proof,usize component,u32 scalar,address fact) on cpu {
+    apply_sparse_proof_update(proof,component,proof_fact_update(scalar,inspect_fact(fact)));
+}

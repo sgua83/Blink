@@ -8,8 +8,6 @@ struct OutputClauseSpan { address data; usize count; OutputClauseLayout layout; 
 extern "C" void rename_output_clauses(address output,OutputClauseSpan roots,address bindings) on cpu;
 
 extern "C" void rename_condition_slots(address output,address original,address bindings) on cpu;
-extern "C" void rename_captured_conditions(address output,usize width,address context,
-    cfn<address,address,usize> capture,address bindings) on cpu requires nonzero(capture);
 
 struct ProofConditionType {
     address records;

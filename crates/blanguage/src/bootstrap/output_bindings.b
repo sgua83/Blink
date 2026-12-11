@@ -104,37 +104,33 @@ void bind_origin_row(address output,OrderedTree original,address bindings) on cp
     }
 }
 
-void bind_output_origins(address context,ProofOutputFields fields,cfn<void,address,usize> capture_numeric) on cpu
-    requires nonzero(capture_numeric) {
-    let captured=fields.registers!=address();
-    let available=unsafe_position<OrderedTree>(fields.origins).count;
-    let count=captured ? fields.register_count : available;
-    origin_rows_resize(fields.mapped_origins,count);
+void bind_output_origins_column(address origins,address mapped_origins,address registers,usize register_count,
+    u32 captured,address bindings) on cpu {
+    let available=unsafe_position<OrderedTree>(origins).count;
+    let count=captured!=0 ? register_count : available;
+    origin_rows_resize(mapped_origins,count);
     usize component=0u64;
     while(component<count){
-        let output=origin_row(fields.mapped_origins,component);
+        let output=origin_row(mapped_origins,component);
         if(component<available){
-            bind_origin_row(output,unsafe_position<OrderedTree>(origin_row(fields.origins,component)),fields.bindings);
+            bind_origin_row(output,unsafe_position<OrderedTree>(origin_row(origins,component)),bindings);
         }
-        if(captured){
-            if(unsafe_position<OrderedTree>(output).count==0u64){
-                let slot=unsafe_address(address_bits(fields.registers)+component*size_of<usize>());
-                let key=make_key_identity(NumericIdentity(IdentityKind::Register,unsafe_position<usize>(slot),0u64,0u64));
-                let identity=unsafe_address(address_bits(address_of(key)));
-                append_mapped_origin(output,0u64,identity,fields.bindings);
-            }
-            capture_numeric(context,component);
+        if(captured!=0&&unsafe_position<OrderedTree>(output).count==0u64){
+            let slot=unsafe_address(address_bits(registers)+component*size_of<usize>());
+            let key=make_key_identity(NumericIdentity(IdentityKind::Register,unsafe_position<usize>(slot),0u64,0u64));
+            let identity=unsafe_address(address_bits(address_of(key)));
+            append_mapped_origin(output,0u64,identity,bindings);
         }
         component+=1u64;
     }
 }
 
-void bind_output_domains(ProofOutputFields fields) on cpu {
+void bind_output_domains_column(address domains,address mapped_domains,usize domain_count,address bindings) on cpu {
     usize component=0u64;
-    while(component<fields.domain_count){
+    while(component<domain_count){
         let offset=component*size_of<OrderedTree>();
-        let original=unsafe_address(address_bits(fields.domains)+offset);
-        let output=unsafe_address(address_bits(fields.mapped_domains)+offset);
+        let original=unsafe_address(address_bits(domains)+offset);
+        let output=unsafe_address(address_bits(mapped_domains)+offset);
         unsafe_position<OrderedTree>(output)=OrderedTree(address(),0u64,0u64,0u64);
         FactCursor cursor=domain_tree_cursor(original);
         let position=address_of(cursor);
@@ -142,24 +138,12 @@ void bind_output_domains(ProofOutputFields fields) on cpu {
         while(domain!=address()){
             IndexDomainKey scratch;
             let bytes=unsafe_address(address_bits(address_of(scratch)));
-            let mapped=rename_index_domain(domain,bytes,fields.bindings,c_function(find_output_binding));
+            let mapped=rename_index_domain(domain,bytes,bindings,c_function(find_output_binding));
             domain_tree_insert(output,mapped);
             domain=domain_tree_next(original,position,0);
         }
         component+=1u64;
     }
-}
-
-extern "C" void bind_output_proof(address context,ProofOutputFields fields,ProofOutputHost host) on cpu
-    requires nonzero(host.bind_address) requires nonzero(host.bind_view)
-    requires nonzero(host.capture_numeric) requires nonzero(host.conditions) {
-    usize index=0u64;
-    while(index<fields.addresses){host.bind_address(context,index);index+=1u64;}
-    index=0u64;
-    while(index<fields.views){host.bind_view(context,index);index+=1u64;}
-    bind_output_origins(context,fields,host.capture_numeric);
-    bind_output_domains(fields);
-    host.conditions(context);
 }
 
 extern "C" OutputBindingEntry next_output_binding(address owner,address cursor) on cpu {

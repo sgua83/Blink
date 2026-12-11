@@ -2,9 +2,9 @@
 use super::tree::Facts;
 use crate::codec::{
     ReadStatus,
-    contracts::{self, Address, Bytes, Native, Slot, address, append, slot},
+    contracts::{self, Bytes, Native, Slot, append},
 };
-use std::{ffi::c_void, mem::{ManuallyDrop, MaybeUninit}, ptr::{self, NonNull}};
+use std::{ffi::c_void, mem::{ManuallyDrop, MaybeUninit}, ptr::NonNull};
 
 mod slots {
     use super::{Condition, SharedCondition};
@@ -25,16 +25,12 @@ mod slots {
     unsafe extern "C" {
         #[link_name = "bootstrap.clause_storage::condition_slots_push"]
         fn push(owner: &mut ConditionSlots, payload: *mut c_void);
-        #[link_name = "bootstrap.clause_storage::condition_slots_resize"]
-        fn resize(owner: &mut ConditionSlots, width: usize);
         #[link_name = "bootstrap.clause_storage::condition_slots_clear"]
         fn clear(owner: &mut ConditionSlots);
         #[link_name = "bootstrap.clause_storage::condition_slots_copy"]
         fn copy(original: &ConditionSlots, output: &mut ConditionSlots);
         #[link_name = "bootstrap.clause_storage::condition_slots_set"]
         fn set(owner: &mut ConditionSlots, index: usize, payload: *mut c_void);
-        #[link_name = "bootstrap.condition_slot_fields::condition_slots_conjoin"]
-        fn conjoin(owner: &mut ConditionSlots, index: usize, no: *mut c_void, yes: *mut c_void);
         #[link_name = "bootstrap.condition_slot_fields::condition_slots_rows"]
         fn rows(owner: &ConditionSlots, count: &mut usize) -> *const Option<SharedCondition>;
         #[link_name = "bootstrap.condition_order::equal_condition_slots"]
@@ -46,10 +42,6 @@ mod slots {
             Self { records: std::ptr::null_mut(), root: 0, count: 0, capacity: 0 }
         }
 
-        pub(crate) fn resize(&mut self, width: usize) {
-            unsafe { resize(self, width) }
-        }
-
         pub(crate) fn push(&mut self, condition: Option<SharedCondition>) {
             let payload = condition.map_or(std::ptr::null_mut(), SharedCondition::into_raw);
             unsafe { push(self, payload) }
@@ -59,11 +51,6 @@ mod slots {
             assert!(index < self.count);
             let payload = condition.map_or(std::ptr::null_mut(), SharedCondition::into_raw);
             unsafe { set(self, index, payload) }
-        }
-
-        pub(crate) fn merge(&mut self, index: usize, condition: &Condition) {
-            assert!(index < self.count);
-            unsafe { conjoin(self, index, condition.cases[0].raw(), condition.cases[1].raw()) }
         }
     }
 
@@ -126,35 +113,10 @@ type Borrowed = *const c_void;
 type Append = unsafe extern "C" fn(Slot, *const u8, usize);
 
 #[repr(C)]
-#[derive(Default)]
-struct GraphTree {
-    records: *mut c_void,
-    root: usize,
-    count: usize,
-    capacity: usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct GraphIdentities {
-    entries: *mut c_void,
-    count: usize,
-    capacity: usize,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct ConditionNodes {
     pub(crate) fields: *const c_void,
     pub(crate) count: usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-pub(crate) struct CanonicalGraph<'a> {
-    nodes: GraphTree,
-    identities: GraphIdentities,
-    roots: std::marker::PhantomData<&'a Clause>,
 }
 
 #[repr(C)]
@@ -187,14 +149,6 @@ impl<'a> ConditionOrderRoots<'a> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_index::condition_node_ids"]
-    fn canonical_ids(stack: &mut TraversalStack, graph: Slot, keep_pairs: u32);
-    #[link_name = "bootstrap.condition_index::condition_node_index"]
-    fn canonical_index(graph: Address, key: usize) -> usize;
-    #[link_name = "bootstrap.condition_index::condition_seal"]
-    fn canonical_seal(graph: Slot) -> ConditionNodes;
-    #[link_name = "bootstrap.condition_index::condition_graph_drop"]
-    fn canonical_drop(graph: Slot);
     #[link_name = "bootstrap.condition_codec::write_proof_condition"]
     fn write_proof_condition(cases: &[Clause; 2], output: Slot, append: Append);
     #[link_name = "bootstrap.condition_codec::read_proof_condition"]
@@ -209,36 +163,6 @@ unsafe extern "C" {
     fn same_relation(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> bool;
     #[link_name = "bootstrap.condition_order::compare_relation_path_order"]
     fn compare_relation(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> i32;
-}
-
-impl CanonicalGraph<'_> {
-    pub(crate) fn index(&self, key: usize) -> usize {
-        unsafe { canonical_index(address(self), key) }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.count
-    }
-
-    pub(crate) fn seal(&mut self) -> ConditionNodes {
-        unsafe { canonical_seal(slot(self)) }
-    }
-}
-
-impl Drop for CanonicalGraph<'_> {
-    fn drop(&mut self) {
-        unsafe { canonical_drop(slot(self)) };
-    }
-}
-
-pub(crate) fn node_ids<'a>(
-    roots: impl IntoIterator<Item = &'a Clause>,
-    keep_pairs: bool,
-) -> CanonicalGraph<'a> {
-    let mut pending = ClausePostorder::new(roots);
-    let mut graph = CanonicalGraph::default();
-    unsafe { canonical_ids(&mut pending.stack, slot(&mut graph), u32::from(keep_pairs)) };
-    graph
 }
 
 pub(crate) fn equal_clause(left: &Clause, right: &Clause) -> bool {
@@ -424,8 +348,6 @@ impl Drop for ClauseIdentity {
 unsafe extern "C" {
     #[link_name = "bootstrap.clause_storage::clause_impossible"]
     fn clause_impossible() -> *mut StoredClause;
-    #[link_name = "bootstrap.clause_storage::clause_facts"]
-    fn clause_facts(facts: *mut Facts) -> *mut StoredClause;
     #[link_name = "bootstrap.clause_storage::clause_pair"]
     fn clause_pair(
         kind: StoredClauseKind,
@@ -475,49 +397,9 @@ pub(crate) struct TraversalStack {
     capacity: usize,
 }
 
-pub(crate) struct ClausePostorder<'a> {
-    stack: TraversalStack,
-    roots: std::marker::PhantomData<&'a Clause>,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.clause_storage::clause_postorder_start"]
-    fn postorder_start(stack: &mut TraversalStack, context: *mut std::ffi::c_void,
-                       next: unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_void);
-    #[link_name = "bootstrap.clause_storage::clause_postorder_next"]
-    fn postorder_next(stack: &mut TraversalStack, context: *const std::ffi::c_void,
-                      completed: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> u32)
-                      -> *const std::ffi::c_void;
     #[link_name = "bootstrap.clause_storage::traversal_stack_drop"]
     fn traversal_stack_drop(stack: &mut TraversalStack);
-}
-
-impl<'a> ClausePostorder<'a> {
-    pub(crate) fn new<I: IntoIterator<Item = &'a Clause>>(roots: I) -> Self {
-        unsafe extern "C" fn next_root<'a, I: Iterator<Item = &'a Clause>>(context: *mut std::ffi::c_void) -> *const std::ffi::c_void {
-            unsafe { &mut *context.cast::<I>() }.next().map_or(std::ptr::null(), |clause| std::ptr::from_ref(clause).cast())
-        }
-        let mut stack = Self {
-            stack: TraversalStack::default(), roots: std::marker::PhantomData,
-        };
-        let mut roots = roots.into_iter();
-        unsafe { postorder_start(&mut stack.stack, std::ptr::from_mut(&mut roots).cast(), next_root::<I::IntoIter>) };
-        stack
-    }
-
-    pub(crate) fn next<F: Fn(usize) -> bool>(&mut self, completed: F) -> Option<&'a Clause> {
-        unsafe extern "C" fn is_complete<F: Fn(usize) -> bool>(
-            context: *const std::ffi::c_void,
-            clause: *const std::ffi::c_void,
-        ) -> u32 {
-            let clause = unsafe { &*clause.cast::<Clause>() };
-            let completed = unsafe { &*context.cast::<F>() };
-            u32::from(completed(clause.key()))
-        }
-        // Every stored and returned pointer borrows one of the original roots
-        // or its immutable children for the complete stack lifetime.
-        unsafe { postorder_next(&mut self.stack, std::ptr::from_ref(&completed).cast(), is_complete::<F>).cast::<Clause>().as_ref() }
-    }
 }
 
 impl Drop for TraversalStack {
@@ -602,25 +484,11 @@ unsafe extern "C" {
 }
 
 impl Clause {
-    pub(crate) fn raw_facts(facts: Facts) -> Self {
-        let mut transferred = ManuallyDrop::new(facts);
-        let payload = unsafe { clause_facts(&mut *transferred) };
-        Self(unsafe { std::ptr::NonNull::new_unchecked(payload) })
-    }
-
     fn pair_node(kind: StoredClauseKind, truth: bool,
         first: *mut std::ffi::c_void, second: *mut std::ffi::c_void,
     ) -> std::ptr::NonNull<StoredClause> {
         let payload = unsafe { clause_pair(kind, u32::from(truth), first, second) };
         unsafe { std::ptr::NonNull::new_unchecked(payload) }
-    }
-
-    pub(crate) fn both_node(first: Clause, second: Clause) -> Self {
-        Self(Self::pair_node(StoredClauseKind::Both, false, first.into_raw(), second.into_raw()))
-    }
-
-    pub(crate) fn either_node(first: Clause, second: Clause) -> Self {
-        Self(Self::pair_node(StoredClauseKind::Either, false, first.into_raw(), second.into_raw()))
     }
 
     pub(crate) fn view(&self) -> ClauseNode<'_> {

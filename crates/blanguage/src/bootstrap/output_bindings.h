@@ -6,27 +6,9 @@ extern "C" void write_output_binding(address owner,address source,address target
 extern "C" void collect_output_bindings(address owner,address rows,address registers,usize count,usize entry) on cpu;
 extern "C" address find_output_binding(address owner,address source) on cpu;
 
-struct ProofOutputFields {
-    address origins;
-    address mapped_origins;
-    address domains;
-    address mapped_domains;
-    usize domain_count;
-    address registers;
-    usize register_count;
-    usize addresses;
-    usize views;
-    address bindings;
-};
-struct ProofOutputHost {
-    cfn<void,address,usize> bind_address;
-    cfn<void,address,usize> bind_view;
-    cfn<void,address,usize> capture_numeric;
-    cfn<void,address> conditions;
-};
-extern "C" void bind_output_proof(address context,ProofOutputFields fields,ProofOutputHost host) on cpu
-    requires nonzero(host.bind_address) requires nonzero(host.bind_view)
-    requires nonzero(host.capture_numeric) requires nonzero(host.conditions);
+void bind_output_origins_column(address origins,address mapped_origins,address registers,usize register_count,
+    u32 captured,address bindings) on cpu;
+void bind_output_domains_column(address domains,address mapped_domains,usize domain_count,address bindings) on cpu;
 
 extern "C" OutputBindingEntry next_output_binding(address owner,address cursor) on cpu;
 

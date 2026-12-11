@@ -12,6 +12,7 @@ import bootstrap.proof_range_storage;
 import bootstrap.proof_ranges;
 import bootstrap.clause_storage;
 import bootstrap.condition_slot_fields;
+import bootstrap.condition_slots;
 import bootstrap.value_conditions;
 import bootstrap.value_proof_capture;
 import bootstrap.scalar_fold;
@@ -634,6 +635,45 @@ extern "C" void proof_merge_inherited_slot(address exact, address output, usize 
             proof_column_resize(ec.domains, ProofColumnKind::Domains, 1u64);
         }
         domain_tree_append(domain_row_at(exact, 0u64), out_dom);
+    }
+}
+
+extern "C" void proof_bind_output(address source_proof, u32 has_value, ValueProofSource value,
+    address bindings, address output_proof) on cpu {
+    initialize_proof_record(output_proof);
+    ProofRecordColumns src = proof_record_columns(source_proof);
+    ProofRecordColumns dst = proof_record_columns(output_proof);
+    bind_output_origins_column(src.origins, dst.origins,
+        has_value != 0 ? value.registers : address(),
+        has_value != 0 ? value.registers_count : 0u64,
+        has_value, bindings);
+    ProofColumn src_doms = unsafe_position<ProofColumn>(src.domains);
+    if (src_doms.count != 0u64) {
+        address mapped_doms = proof_column_resize(dst.domains, ProofColumnKind::Domains, src_doms.count);
+        bind_output_domains_column(src_doms.rows, mapped_doms, src_doms.count, bindings);
+    }
+    if (has_value != 0) {
+        proof_range_column_reserve(dst.ranges, value.registers_count);
+        proof_column_reserve(dst.nonzero, value.registers_count, size_of<u8>());
+        OrderedTree captured = OrderedTree(address(), 0u64, 0u64, 0u64);
+        address cap_slots = unsafe_address(address_bits(address_of(captured)));
+        usize component = 0u64;
+        while (component < value.registers_count) {
+            ProofRangeStorage st = empty_range_storage();
+            address st_addr = unsafe_address(address_bits(address_of(st)));
+            bool nz = proof_value_component_ranges(value, component, true, st_addr);
+            proof_range_column_push(dst.ranges, st_addr);
+            u8 nz_byte = nz ? u8(1) : u8(0);
+            proof_column_push(dst.nonzero, unsafe_address(address_bits(address_of(nz_byte))), size_of<u8>());
+            condition_slots_push(cap_slots, capture_value_condition(value, component));
+            component += 1u64;
+        }
+        rename_condition_slots(dst.conditions, cap_slots, bindings);
+        condition_slots_clear(cap_slots);
+    } else {
+        proof_range_column_copy(src.ranges, dst.ranges);
+        proof_column_copy(src.nonzero, dst.nonzero, ProofColumnKind::Nonzero);
+        rename_condition_slots(dst.conditions, src.conditions, bindings);
     }
 }
 

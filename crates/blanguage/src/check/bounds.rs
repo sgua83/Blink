@@ -179,8 +179,8 @@ unsafe extern "C" {
     fn b_extend_numeric_proof_domains(destination: &mut Domains, source: &Domains);
     #[link_name = "bootstrap.sparse_proof_columns::bind_sparse_proof_domain"]
     fn b_bind_sparse_proof_domain(proof: &mut Proof, component: usize, domain: &IndexDomain);
-    #[link_name = "bootstrap.sparse_proof_columns::refine_sparse_proof_fact"]
-    fn b_refine_sparse_proof_fact(proof: &mut Proof, component: usize, scalar: u32, fact: crate::compiled_facts::fact_projections::Fields);
+    #[link_name = "bootstrap.sparse_proof_columns::refine_sparse_proof_fact_key"]
+    fn b_refine_sparse_proof_fact(proof: &mut Proof, component: usize, scalar: u32, fact: &Fact);
     #[link_name = "bootstrap.prefix_facts::apply_scope_proof"]
     fn b_apply_scope_proof(scalars: ProofScalarRows, width: usize, facts: &Facts, proof: &mut Proof);
     #[link_name = "bootstrap.branch_refinement::refine_branch_targets"]
@@ -929,9 +929,6 @@ impl Proof {
     pub(super) fn component_condition(&self, component: usize) -> Option<&Condition> {
         self.conditions.get(component)?.as_deref()
     }
-    fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
-        unsafe { capture_condition(ValueProofSource::borrow(value), component) }.map(SharedCondition)
-    }
     fn capture_record(value: &Value, kind: CaptureKind, indices: &[usize], width: usize, target: u32) -> Self {
         let mut output = MaybeUninit::uninit();
         let input = ValueProofCapture {
@@ -1023,14 +1020,14 @@ impl Proof {
         self.unsigned_bounds(component).0
     }
     fn refine(&mut self, ty: &Ty, component: usize, fact: Fact) {
-        unsafe { b_refine_sparse_proof_fact(self, component, ty.components[component].0 as u32, crate::compiled_facts::fact_projections::Fields::from(&fact)) };
+        unsafe { b_refine_sparse_proof_fact(self, component, ty.components[component].0 as u32, &fact) };
     }
 }
 #[repr(u32)]
 enum CaptureKind { Full, Selected, Append, Returned, Projected, Cast, Bitcast }
 
 #[repr(C)]
-struct ValueProofSource {
+pub(super) struct ValueProofSource {
     proof: *const Proof,
     registers: *const Reg,
     registers_count: usize,
@@ -1040,7 +1037,7 @@ struct ValueProofSource {
 }
 
 impl ValueProofSource {
-    fn borrow(value: &Value) -> Self {
+    pub(super) fn borrow(value: &Value) -> Self {
         let mut source = Self::proof(&value.proof, &value.ty);
         source.registers = value.regs.as_ptr();
         source.registers_count = value.regs.len();
@@ -1064,7 +1061,7 @@ impl ValueProofSource {
     fn scalar(proof: &Proof, scalar: &Scalar) -> Self {
         Self { proof, registers: ptr::null(), registers_count: 0, constants: ptr::null(), scalar_fields: scalar, scalar_stride: 0 }
     }
-    fn length(proof: &Proof) -> Self {
+    pub(super) fn length(proof: &Proof) -> Self {
         Self { proof, registers: ptr::null(), registers_count: 1, constants: ptr::null(), scalar_fields: ptr::null(), scalar_stride: 0 }
     }
 }
@@ -1085,8 +1082,6 @@ unsafe extern "C" {
     fn splat_value_proof(source: &Proof, output: *mut Proof, width: usize, host: ProofFieldHost);
     #[link_name = "bootstrap.value_proof_capture::capture_value_cases"]
     fn capture_cases(source: ValueProofSource, component: usize) -> OwnedValueCases;
-    #[link_name = "bootstrap.value_proof_capture::capture_value_condition"]
-    fn capture_condition(source: ValueProofSource, component: usize) -> Option<NonNull<StoredClause>>;
     #[link_name = "bootstrap.value_proof_capture::declared_range_path"]
     fn declared_range_path(source: ValueProofSource, scalar: &Scalar, ranges: RangeInput) -> NonNull<std::ffi::c_void>;
     #[link_name = "bootstrap.value_proof_capture::observed_range_path"]
@@ -1200,12 +1195,6 @@ impl Value {
         let mut output = RangeStorage::empty();
         unsafe { b_proof_value_component_ranges(ValueProofSource::borrow(self), component, false, output.slot()); }
         ScalarRanges(output)
-    }
-
-    fn component_numeric_facts(&self, component: usize) -> (ScalarRanges, bool) {
-        let mut output = RangeStorage::empty();
-        let nonzero = unsafe { b_proof_value_component_ranges(ValueProofSource::borrow(self), component, true, output.slot()) };
-        (ScalarRanges(output), nonzero)
     }
     pub(super) fn component_origins(&self, index: usize) -> OriginList {
         self.proof

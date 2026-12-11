@@ -364,14 +364,10 @@ pub(crate) mod ranges {
         fn column_span(owner: *const ProofRanges) -> RangeSpan<ScalarRanges>;
         #[link_name = "bootstrap.proof_ranges::proof_range_column_reserve"]
         fn reserve(owner: &mut ProofRanges, width: usize);
-        #[link_name = "bootstrap.proof_ranges::proof_range_column_resize"]
-        fn resize(owner: &mut ProofRanges, width: usize, full: bool) -> *mut ScalarRanges;
         #[link_name = "bootstrap.proof_ranges::proof_range_column_push"]
         fn push(owner: &mut ProofRanges, source: &mut ScalarRanges);
         #[link_name = "bootstrap.proof_ranges::proof_range_column_copy"]
         fn copy(source: &ProofRanges, output: &mut ProofRanges);
-        #[link_name = "bootstrap.proof_ranges::proof_range_column_repeat"]
-        fn repeat(output: &mut ProofRanges, source: &ScalarRanges, width: usize);
         #[link_name = "bootstrap.proof_ranges::proof_range_column_clear"]
         fn clear(owner: &mut ProofRanges);
     }
@@ -381,20 +377,6 @@ pub(crate) mod ranges {
             let mut output = Self::default();
             unsafe { reserve(&mut output, width) };
             output
-        }
-
-        pub(crate) fn repeated(range: &ScalarRanges, width: usize) -> Self {
-            let mut output = Self::default();
-            unsafe { repeat(&mut output, range, width) };
-            output
-        }
-
-        pub(crate) fn resize_full(&mut self, width: usize) {
-            unsafe { resize(self, width, true) };
-        }
-
-        pub(crate) fn resize_empty(&mut self, width: usize) {
-            unsafe { resize(self, width, false) };
         }
 
         pub(crate) fn push(&mut self, value: ScalarRanges) {
@@ -550,26 +532,18 @@ pub(crate) mod columns {
     unsafe extern "C" {
         #[link_name = "bootstrap.proof_columns::proof_column_reserve"]
         fn reserve(owner: Slot, width: usize, stride: usize);
-        #[link_name = "bootstrap.proof_columns::proof_column_commit"]
-        fn commit(owner: Slot, additional: usize);
-        #[link_name = "bootstrap.proof_columns::proof_column_tail"]
-        fn tail(owner: Slot, additional: usize, stride: usize) -> Slot;
         #[link_name = "bootstrap.proof_columns::proof_column_resize"]
         fn resize(owner: Slot, kind: Kind, width: usize) -> Slot;
         #[link_name = "bootstrap.proof_columns::proof_column_push"]
         fn push(owner: Slot, source: *const c_void, stride: usize);
         #[link_name = "bootstrap.proof_columns::proof_column_copy"]
         fn copy(source: *const c_void, output: Slot, kind: Kind);
-        #[link_name = "bootstrap.proof_columns::proof_column_repeat"]
-        fn repeat(output: Slot, kind: Kind, source: *const c_void, width: usize);
         #[link_name = "bootstrap.proof_columns::proof_column_clear"]
         fn clear(owner: Slot, kind: Kind);
         #[link_name = "bootstrap.proof_columns::proof_owned_column_resize"]
         fn resize_owned(owner: Slot, width: usize, rows: OwnedRows);
         #[link_name = "bootstrap.proof_columns::proof_owned_column_copy"]
         fn copy_owned(source: *const c_void, output: Slot, rows: OwnedRows);
-        #[link_name = "bootstrap.proof_columns::proof_owned_column_repeat"]
-        fn repeat_owned(output: Slot, source: *const c_void, width: usize, rows: OwnedRows);
         #[link_name = "bootstrap.proof_columns::proof_owned_column_clear"]
         fn clear_owned(owner: Slot, rows: OwnedRows);
     }
@@ -585,19 +559,6 @@ pub(crate) mod columns {
             unsafe { reserve(contracts::slot(self), width, size_of::<T>()) };
         }
 
-        pub(crate) fn repeated(value: &T, width: usize) -> Self {
-            let mut output = Self::default();
-            let target = contracts::slot(&mut output);
-            let source = contracts::address(value);
-            unsafe {
-                match T::NATIVE_KIND {
-                    Some(kind) => repeat(target, kind, source, width),
-                    None => repeat_owned(target, source, width, OwnedRows::of::<T>()),
-                }
-            };
-            output
-        }
-
         pub(crate) fn resize_empty(&mut self, width: usize) {
             let owner = contracts::slot(self);
             unsafe {
@@ -611,14 +572,6 @@ pub(crate) mod columns {
         pub(crate) fn push(&mut self, value: T) {
             let moving = ManuallyDrop::new(value);
             unsafe { push(contracts::slot(self), contracts::address(&*moving), size_of::<T>()) };
-        }
-
-        /// The writer must initialize all appended rows during the call.
-        pub(crate) unsafe fn append_output(&mut self, width: usize, write: impl FnOnce(*mut T)) {
-            let rows = unsafe { tail(contracts::slot(self), width, size_of::<T>()) };
-            write(rows.cast());
-            // The native output binding initializes all rows during the call.
-            unsafe { commit(contracts::slot(self), width) };
         }
     }
 
@@ -915,98 +868,15 @@ pub(crate) mod columns {
 pub(crate) mod contract;
 
 pub(crate) mod fact_projections {
-    use super::{Fact, IndexDomain, Operand, ScalarPredicate, ValueIdentity};
-    use crate::ir::{Comparison, Scalar};
-    use std::{ffi::c_void, mem::MaybeUninit, ptr};
+    use super::{IndexDomain, ValueIdentity};
+    use std::{ffi::c_void, ptr};
 
     type Borrowed = *const c_void;
-    type Slot = *mut c_void;
-
-    #[derive(Clone, Copy, Default)]
-    #[repr(C)]
-    pub(crate) struct Fields {
-        present: u32,
-        kind: u32,
-        first: Borrowed,
-        second: Borrowed,
-        payload: Borrowed,
-        scalar: Borrowed,
-        value: u64,
-        mask: u64,
-        flag: u32,
-        fixed: u32,
-    }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.fact_key::inspect_fact"]
-        fn project(fact: Borrowed) -> Fields;
-        #[link_name = "bootstrap.fact_key::materialize_fact"]
-        fn materialize(view: Fields, output: Slot);
-        #[link_name = "bootstrap.fact_key::fact_bound"]
-        fn fact_bound(identity: Borrowed, scalar: Borrowed, value: u64, minimum: u32) -> Fields;
-        #[link_name = "bootstrap.fact_key::inspect_fact_scalar"]
-        pub(crate) fn scalar(value: Borrowed) -> ScalarView;
-    }
-
-    impl From<&Fact> for Fields {
-        fn from(fact: &Fact) -> Self {
-            unsafe { project(ptr::from_ref(fact).cast()) }
-        }
-    }
-
-    pub(crate) unsafe fn key(view: Fields) -> Fact {
-        let mut result = std::mem::MaybeUninit::<Fact>::uninit();
-        unsafe {
-            materialize(view, result.as_mut_ptr().cast());
-            result.assume_init()
-        }
-    }
-
-    type Lookup = unsafe extern "C" fn(Slot, &ValueIdentity) -> *const ValueIdentity;
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.fact_key::rename_fact_key"]
-        fn rename_key(source: &Fact, output: *mut Fact, context: Slot, lookup: Lookup);
-        #[link_name = "bootstrap.fact_key::rename_index_domain"]
-        fn rename_domain(source: &IndexDomain, output: *mut IndexDomain, context: Slot, lookup: Lookup) -> *const IndexDomain;
         #[link_name = "bootstrap.fact_key::visit_domain_identities"]
         fn visit_domain_identities(source: &IndexDomain, context: Borrowed,
             accept: unsafe extern "C" fn(Borrowed, &ValueIdentity) -> u32) -> u32;
-    }
-
-    struct IdentityMapping<'a, F> {
-        map: &'a F,
-        mapped: MaybeUninit<ValueIdentity>,
-    }
-
-    unsafe extern "C" fn mapped_identity<F: Fn(ValueIdentity) -> ValueIdentity>(
-        context: Slot, source: &ValueIdentity,
-    ) -> *const ValueIdentity {
-        let mapping = unsafe { &mut *context.cast::<IdentityMapping<'_, F>>() };
-        let result = (mapping.map)(*source);
-        if result == *source {
-            return ptr::null();
-        }
-        // B copies this value before it asks for the next identity.
-        mapping.mapped.write(result)
-    }
-
-    pub(crate) fn map_fact<F: Fn(ValueIdentity) -> ValueIdentity>(source: Fact, map: &F) -> Fact {
-        let mut mapping = IdentityMapping { map, mapped: MaybeUninit::uninit() };
-        let mut output = MaybeUninit::uninit();
-        unsafe {
-            rename_key(&source, output.as_mut_ptr(), ptr::from_mut(&mut mapping).cast(), mapped_identity::<F>);
-            output.assume_init()
-        }
-    }
-
-    pub(crate) fn map_domain<F: Fn(ValueIdentity) -> ValueIdentity>(source: IndexDomain, map: &F) -> IndexDomain {
-        let mut mapping = IdentityMapping { map, mapped: MaybeUninit::uninit() };
-        let mut output = MaybeUninit::uninit();
-        // The result borrows either the original record or this call's output.
-        unsafe {
-            *rename_domain(&source, output.as_mut_ptr(), ptr::from_mut(&mut mapping).cast(), mapped_identity::<F>)
-        }
     }
 
     pub(crate) fn any_domain_identity<F: Fn(&ValueIdentity) -> bool>(domain: &IndexDomain, test: &F) -> bool {
@@ -1015,204 +885,6 @@ pub(crate) mod fact_projections {
             u32::from(test(identity))
         }
         unsafe { visit_domain_identities(domain, ptr::from_ref(test).cast(), matches::<F>) != 0 }
-    }
-
-    pub(crate) use crate::compiled_facts::order_identity as compare;
-
-    #[repr(C)]
-    pub(crate) struct ScalarView {
-        kind: u32,
-        width: u32,
-        mask: u64,
-        bias: u64,
-    }
-    pub(crate) unsafe extern "C" fn same_scalar(a: Borrowed, b: Borrowed) -> u32 {
-        u32::from(unsafe { *a.cast::<Scalar>() == *b.cast::<Scalar>() })
-    }
-
-    pub(crate) fn bound(id: &ValueIdentity, scalar: &Scalar, value: u64, minimum: bool) -> Fields {
-        unsafe { fact_bound(ptr::from_ref(id).cast(), ptr::from_ref(scalar).cast(), value, u32::from(minimum)) }
-    }
-
-    #[derive(Default)]
-    #[repr(C)]
-    pub(crate) struct OperandView {
-        identity: Borrowed,
-        bits: u64,
-        scalar: Borrowed,
-        is_constant: u32,
-    }
-    pub(crate) fn operand(value: &Operand) -> OperandView {
-        match value {
-            Operand::Value(id) => OperandView {
-                identity: ptr::from_ref(id).cast(),
-                bits: 0,
-                scalar: ptr::null(),
-                is_constant: 0,
-            },
-            Operand::Constant(scalar, bits) => OperandView {
-                identity: ptr::null(),
-                bits: *bits,
-                scalar: ptr::from_ref(scalar).cast(),
-                is_constant: 1,
-            },
-        }
-    }
-    // The comparison subset of bootstrap.scalar_fold::BinaryOperation.
-    #[repr(u32)]
-    enum PredicateOperation {
-        Equal = 10,
-        NotEqual = 11,
-        Less = 12,
-        Greater = 13,
-        LessEqual = 14,
-        GreaterEqual = 15,
-    }
-    #[repr(C)]
-    pub(crate) struct PredicateView {
-        scalar: Borrowed,
-        operation: PredicateOperation,
-        left: OperandView,
-        right: OperandView,
-    }
-    impl PredicateView {
-        pub(crate) unsafe fn key(self) -> ScalarPredicate {
-            let operation = match self.operation {
-                PredicateOperation::Equal => Comparison::Equal,
-                PredicateOperation::NotEqual => Comparison::NotEqual,
-                PredicateOperation::Less => Comparison::Less,
-                PredicateOperation::Greater => Comparison::Greater,
-                PredicateOperation::LessEqual => Comparison::LessEqual,
-                PredicateOperation::GreaterEqual => Comparison::GreaterEqual,
-            };
-            let scalar = unsafe { *self.scalar.cast::<Scalar>() };
-            ScalarPredicate::new(operation, scalar, unsafe { operand_key(self.left) }, unsafe { operand_key(self.right) })
-        }
-    }
-    pub(crate) unsafe extern "C" fn predicate(value: Borrowed) -> PredicateView {
-        let value = unsafe { &*value.cast::<ScalarPredicate>() };
-        let operation = match value.op {
-            Comparison::Equal => PredicateOperation::Equal,
-            Comparison::NotEqual => PredicateOperation::NotEqual,
-            Comparison::Less => PredicateOperation::Less,
-            Comparison::Greater => PredicateOperation::Greater,
-            Comparison::LessEqual => PredicateOperation::LessEqual,
-            Comparison::GreaterEqual => PredicateOperation::GreaterEqual,
-        };
-        PredicateView {
-            scalar: ptr::from_ref(&value.scalar).cast(),
-            operation,
-            left: operand(&value.a),
-            right: operand(&value.b),
-        }
-    }
-
-    #[repr(C)]
-    pub(crate) struct DomainView {
-        kind: u32,
-        identity: Borrowed,
-        count: u32,
-        distance: u32,
-    }
-    pub(crate) unsafe extern "C" fn domain(value: Borrowed) -> DomainView {
-        let mut view = DomainView {
-            kind: 0,
-            identity: ptr::null(),
-            count: 0,
-            distance: 0,
-        };
-        match unsafe { &*value.cast::<IndexDomain>() } {
-            IndexDomain::Fixed(count) => {
-                view.kind = 1;
-                view.count = *count;
-            }
-            IndexDomain::Upper(id, distance) => {
-                view.kind = 2;
-                view.identity = ptr::from_ref(id).cast();
-                view.distance = *distance;
-            }
-            IndexDomain::ApplicationData(id) => {
-                view.kind = 3;
-                view.identity = ptr::from_ref(id).cast();
-            }
-            IndexDomain::ApplicationLength(id) => {
-                view.kind = 4;
-                view.identity = ptr::from_ref(id).cast();
-            }
-            _ => {}
-        }
-        view
-    }
-
-    pub(crate) unsafe fn operand_key(view: OperandView) -> Operand {
-        if view.is_constant != 0 {
-            Operand::Constant(unsafe { *view.scalar.cast::<Scalar>() }, view.bits)
-        } else {
-            Operand::Value(unsafe { *view.identity.cast::<ValueIdentity>() })
-        }
-    }
-    #[derive(Default)]
-    #[repr(C)]
-    pub(crate) struct ExpressionView {
-        present: u32,
-        operation: u32,
-        scalar: Borrowed,
-        left: OperandView,
-        right: OperandView,
-        definition: Borrowed,
-    }
-    pub(crate) fn expression(value: &super::IntegerExpression) -> ExpressionView {
-        use super::{IntegerExpression, IntegerOperation};
-        let IntegerExpression::Binary(op, scalar, left, right) = value else {
-            return ExpressionView {
-                present: 1,
-                operation: 10,
-                scalar: ptr::from_ref(&Scalar::U32).cast(),
-                definition: ptr::from_ref(value).cast(),
-                ..Default::default()
-            };
-        };
-        let operation = match op {
-            IntegerOperation::Add => 0,
-            IntegerOperation::Subtract => 1,
-            IntegerOperation::Multiply => 2,
-            IntegerOperation::Divide => 3,
-            IntegerOperation::Remainder => 4,
-            IntegerOperation::And => 5,
-            IntegerOperation::Or => 6,
-            IntegerOperation::Xor => 7,
-            IntegerOperation::ShiftLeft => 8,
-            IntegerOperation::ShiftRight => 9,
-        };
-        ExpressionView {
-            present: 1,
-            operation,
-            scalar: ptr::from_ref(scalar).cast(),
-            left: operand(left),
-            right: operand(right),
-            definition: ptr::from_ref(value).cast(),
-        }
-    }
-    // Both value and comparison conditions borrow this same original domain field.
-    #[derive(Default)]
-    #[repr(C)]
-    pub(crate) struct ConditionDomain {present:u32,common:u32,original:Borrowed}
-    impl From<&IndexDomain> for ConditionDomain {
-        fn from(domain:&IndexDomain)->Self {
-            Self{present:1,common:u32::from(matches!(domain,IndexDomain::CommonRange(..))),original:ptr::from_ref(domain).cast()}
-        }
-    }
-}
-
-impl ScalarPredicate {
-    pub(crate) fn new(mut op: Comparison, scalar: Scalar, mut a: Operand, mut b: Operand) -> Self {
-        match op {
-            Comparison::Greater => { op = Comparison::Less; std::mem::swap(&mut a, &mut b); }
-            Comparison::GreaterEqual => { op = Comparison::LessEqual; std::mem::swap(&mut a, &mut b); }
-            Comparison::Equal | Comparison::NotEqual if b < a => std::mem::swap(&mut a, &mut b),
-            _ => {}
-        }
-        Self { op, scalar, a, b }
     }
 }
 
