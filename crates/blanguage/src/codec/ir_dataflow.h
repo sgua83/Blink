@@ -54,7 +54,6 @@ enum AtomicOperation:u32 {
     Min=6; Max=7; And=8; Or=9; Xor=10;
 };
 
-extern "C" View inspect_c_instruction(address kind,u8 float_preserve,usize inst_stride) on cpu;
 struct InstructionStorage { address first_code; address second_code; };
 extern "C" InstructionStorage instruction_storage(address instruction) on cpu;
 extern "C" Span native_list_span(address list,usize stride) on cpu;
@@ -175,6 +174,12 @@ struct DataflowLayout {
     usize custom_seg_count;
     usize rt_seg_head;
     usize rt_seg_count;
+    usize inst_stride;
+    usize inst_float_preserve;
+    usize call_arg_stride;
+    usize call_failure_offset;
+    usize arg_ref_ty_offset;
+    usize ty_size;
 };
 extern "C" View inspect_c_node(Node node) on cpu;
 extern "C" View inspect_c_layout_node(Node node, address layout_ptr) on cpu;

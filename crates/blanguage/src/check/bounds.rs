@@ -387,8 +387,8 @@ unsafe extern "C" {
 
 unsafe extern "C" fn cleanup_error(call: *const ir::Call) -> CleanupError {
     let call = unsafe { &*call };
-    match (&call.failure, call.error) {
-        (Some(FailureContinuation::Cleanup(slot)), Some(reg)) => CleanupError { present: 1, slot: *slot, reg },
+    match (&call.failure, call.error.as_option()) {
+        (FailureContinuation::Cleanup(slot), Some(reg)) => CleanupError { present: 1, slot: *slot, reg },
         _ => CleanupError { present: 0, slot: 0, reg: 0 },
     }
 }

@@ -1574,12 +1574,12 @@ impl Builder<'_> {
         let status = self.reg(Scalar::U64);
         self.emit(InstKind::LoadLocal(status, slot));
         let error = self.reg(Scalar::U64);
-        let value = |ty, values| CallArgument::Value { ty, values, origin: None, dataset_borrow: None };
+        let value = |ty, values| CallArgument::Value { ty, values: OriginList::from(values), origin: None, dataset_borrow: None };
         self.emit(InstKind::Call(ir::Call {
-            target: CallTarget::Defined(name), failure: None, error: Some(error),
-            arguments: vec![application::argument(frame), value(pointer, vec![low, high]),
-                value(Ty::scalar(Scalar::U64), vec![status])],
-            memory: Vec::new(), memory_use: None, result: None, values: Vec::new(),
+            target: CallTarget::Defined(name), failure: FailureContinuation::None, error: OptionalReg::from(Some(error)),
+            arguments: OriginList::from([application::argument(frame), value(pointer, vec![low, high]),
+                value(Ty::scalar(Scalar::U64), vec![status])]),
+            memory: OriginList::default(), memory_use: None, result: None, values: OriginList::default(),
         }));
         self.emit(InstKind::StoreLocal(slot, error));
         Ok(())
@@ -1640,7 +1640,7 @@ impl Builder<'_> {
             actual = frame.regs.iter()
                 .map(|reg| Some(bounds::Proof::default().with_identity(ValueIdentity::Register(*reg))))
                 .collect();
-            arguments.push(CallArgument::Value { #[cfg(feature = "compiler")] origin: Some(Arc::new(ArgumentOrigin::Frame)), dataset_borrow:None, ty: frame.ty, values: frame.regs });
+            arguments.push(CallArgument::Value { #[cfg(feature = "compiler")] origin: Some(Arc::new(ArgumentOrigin::Frame)), dataset_borrow:None, ty: frame.ty, values: OriginList::from(frame.regs) });
         }
         let mut preparing=Vec::new();
         for (parameter,argument) in bound_parameters.iter().zip(&args) {
@@ -1679,7 +1679,7 @@ impl Builder<'_> {
                 self.emit(InstKind::TextureBindingAddress { dst: address, texture: resource.source });
                 arguments.push(CallArgument::Value {
                     origin: Some(argument_origin.clone()), dataset_borrow: None,
-                    ty: Ty::scalar(Scalar::U64), values: vec![address],
+                    ty: Ty::scalar(Scalar::U64), values: OriginList::from([address]),
                 });
                 actual.push(None);
                 env.insert(p.name.to_owned(), Binding::Texture(resource));
@@ -1740,7 +1740,7 @@ impl Builder<'_> {
                     append_actual(&mut actual, &value);
                     arguments.push(CallArgument::Value { #[cfg(feature = "compiler")] origin: Some(argument_origin.clone()),
                         dataset_borrow:None, ty: value.ty.clone(),
-                        values: value.regs.clone(),
+                        values: OriginList::from(value.regs.clone()),
                     });
                     env.insert(p.name.to_owned(), Binding::Value(value));
                 }
@@ -1851,7 +1851,7 @@ impl Builder<'_> {
                     for value in [&pointer,&length,&stride,&offset]{proof.append(value);}
                     let value=Value{ty:descriptor,regs:vec![pointer.regs[0],length.regs[0],stride.regs[0],offset.regs[0]],proof,literal:false,uniform:true,constant:None};
                     append_actual(&mut actual,&value);
-                    arguments.push(CallArgument::Value{ #[cfg(feature = "compiler")] origin: Some(argument_origin.clone()),dataset_borrow:None, ty:value.ty,values:value.regs});
+                    arguments.push(CallArgument::Value{ #[cfg(feature = "compiler")] origin: Some(argument_origin.clone()),dataset_borrow:None, ty:value.ty,values:OriginList::from(value.regs)});
                     locations.insert(residency::Input::new(index),residency::Residency::cpu());
                     env.insert(p.name.to_owned(),Binding::Data(view));
                 }
@@ -1919,7 +1919,7 @@ impl Builder<'_> {
                         dataset_inputs.insert(index,actual.len());
                     }
                     append_actual(&mut actual,&value);
-                    arguments.push(CallArgument::Value{ #[cfg(feature = "compiler")] origin: Some(argument_origin.clone()),dataset_borrow,ty:value.ty,values:value.regs});
+                    arguments.push(CallArgument::Value{ #[cfg(feature = "compiler")] origin: Some(argument_origin.clone()),dataset_borrow,ty:value.ty,values:OriginList::from(value.regs)});
                     env.insert(p.name.to_owned(),Binding::DataReference(reference));
                 }
                 Argument::ApplicationData(mut data) if p.ty.dataset&&p.access==Access::Value=>{
@@ -1931,7 +1931,7 @@ impl Builder<'_> {
                     let mut value=self.returned_storage(&Returned::Dataset(data.clone()));
                     value.proof.set_view_borrow(0,application::dataset_origin(&data,0,&data.ty,true).normalize());
                     append_actual(&mut actual,&value);
-                    arguments.push(CallArgument::Value{ #[cfg(feature = "compiler")] origin: Some(argument_origin.clone()),dataset_borrow:None, ty:value.ty,values:value.regs});
+                    arguments.push(CallArgument::Value{ #[cfg(feature = "compiler")] origin: Some(argument_origin.clone()),dataset_borrow:None, ty:value.ty,values:OriginList::from(value.regs)});
                     env.insert(p.name.to_owned(),Binding::ApplicationData(data));
                 }
                 Argument::OwnedValue(mut value)
@@ -1956,7 +1956,7 @@ impl Builder<'_> {
                     append_actual(&mut actual, &value.value);
                     arguments.push(CallArgument::Value { #[cfg(feature = "compiler")] origin: Some(argument_origin.clone()),
                         dataset_borrow:None, ty: value.value.ty.clone(),
-                        values: value.value.regs.clone(),
+                        values: OriginList::from(value.value.regs.clone()),
                     });
                     env.insert(p.name.to_owned(), Binding::OwnedValue(value));
                 }
@@ -2274,14 +2274,14 @@ impl Builder<'_> {
                 .map(|(output,_)|(**output).clone()));
         }
         self.code.push(Inst { kind: InstKind::Call(Call {
-            failure,
-            error: None,
+            failure: failure.unwrap_or(FailureContinuation::None),
+            error: OptionalReg::default(),
             target: CallTarget::Defined(name.to_owned()),
-            arguments,
-            memory,
+            arguments: OriginList::from(arguments),
+            memory: OriginList::from(memory),
             memory_use:Some(memory_use),
-            result: result.clone(),
-            values: values.clone(),
+            result: result.clone().map(Box::new),
+            values: OriginList::from(values.clone()),
         }), float_preserve: true, source_site, generated_origin });
         // 已闭合合同按本次实参交接来源；未闭合函数才借原调用图等待结果。
         let prototype = self.functions.units[name]
@@ -3485,7 +3485,7 @@ unsafe extern "C-unwind" {
 
 struct DatasetWriteOutput<'a, 'b> {
     code: Vec<InstKind>,
-    registers: &'a mut Vec<Scalar>,
+    registers: &'a mut OriginList<Scalar>,
     arguments: &'a mut [CallArgument],
     model: &'a view_contracts::Function,
     contract: &'a dyn Fn(&str) -> &'b Contract,
@@ -3539,12 +3539,12 @@ unsafe extern "C-unwind" fn emit_dataset_write(context: *mut c_void, offset: Reg
     let address = application::runtime_call(
         "address",
         vec![
-            value(application::pointer_type(), borrow.frame.to_vec()),
-            value(Ty::scalar(Scalar::U32), vec![borrow.handle]),
-            value(Ty::scalar(Scalar::U64), vec![offset]),
-            value(Ty::scalar(Scalar::U32), vec![bytes]),
-            value(Ty::scalar(Scalar::U64), vec![inputs[2]]),
-            value(Ty::scalar(Scalar::U32), vec![inputs[1]]),
+            value(application::pointer_type(), OriginList::from(borrow.frame)),
+            value(Ty::scalar(Scalar::U32), OriginList::from([borrow.handle])),
+            value(Ty::scalar(Scalar::U64), OriginList::from([offset])),
+            value(Ty::scalar(Scalar::U32), OriginList::from([bytes])),
+            value(Ty::scalar(Scalar::U64), OriginList::from([inputs[2]])),
+            value(Ty::scalar(Scalar::U32), OriginList::from([inputs[1]])),
         ],
         Some(result), outputs, None, None,
     );
@@ -3561,7 +3561,7 @@ fn lower_dataset_borrows<'a>(
     walk_calls(&mut body.code, &mut |instruction, cleanup| {
         let InstKind::Call(call) = &mut instruction.kind else { unreachable!() };
         if sealed {
-            call.failure = None;
+            call.failure = FailureContinuation::None;
             call.memory_use = None;
         }
         // Call fields are also transient in cleanup bodies. Their address
@@ -3667,7 +3667,7 @@ struct FailureContext<'a> {
 }
 
 async fn failure_scope(
-    world:&World,scope:FailureScope,error:Reg,registers:&mut Vec<Scalar>,
+    world:&World,scope:FailureScope,error:Reg,registers:&mut OriginList<Scalar>,
     locals:&mut BTreeMap<usize,Ty>,context:&mut FailureContext<'_>,module:&mut Module,existing:Option<usize>,
 )->Result<InstList> {
     let mut b=Builder::from_checked(world,&scope.scope,context.program,scope.domain,
@@ -3677,7 +3677,7 @@ async fn failure_scope(
     b.env=scope.env;b.path=scope.path;b.initialized=scope.initialized;
     b.control_uniform=scope.control_uniform;b.calls=scope.calls;
     b.source_site=scope.source_site;b.in_function=true;
-    b.registers=std::mem::take(registers);b.locals=std::mem::take(locals);
+    b.registers=std::mem::take(registers).into_vec();b.locals=std::mem::take(locals);
     b.output_scopes=*context.output_scopes;
     b.functions=std::mem::take(module);
     b.view_model=std::mem::take(context.view_model);
@@ -3734,7 +3734,7 @@ async fn failure_scope(
     *context.output_scopes=b.output_scopes;
     *context.view_model=b.view_model;
     *context.residency=b.residency;
-    *registers=b.registers;*locals=b.locals;*module=b.functions;
+    *registers=OriginList::from(b.registers);*locals=b.locals;*module=b.functions;
     Ok(b.code)
 }
 // Physical instruction and World owners for the B failure walk.
@@ -3742,7 +3742,7 @@ mod failure_ir {
     use super::{FailureContext, FailureContinuation, FailureScope, Module, World, Result};
     use crate::names::Bytes;
     use crate::check::application;
-    use crate::ir::{CallArgument, GeneratedOrigin, Inst, InstKind, InstList, Reg, Scalar, SourceSite, Ty, ValueCode};
+    use crate::ir::{CallArgument, GeneratedOrigin, Inst, InstKind, InstList, OptionalReg, OriginList, Reg, Scalar, SourceSite, Ty, ValueCode};
     use crate::ir::dataflow::{self, Host, Span};
     use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, mem::MaybeUninit, ptr, sync::Arc};
 
@@ -3756,7 +3756,7 @@ mod failure_ir {
     struct LowerNode {
         present: u32, source: *mut Inst, operation: *const InstKind,
         first: *mut InstList, second: *mut InstList, body: Span, slot: usize,
-        error_present: u32, error_value: usize, error_slot: *mut Option<Reg>,
+        error_present: u32, error_value: usize, error_slot: *mut OptionalReg,
         continuation: u32, payload: *mut c_void, register_count: usize,
     }
     #[derive(Clone, Copy)]
@@ -3768,7 +3768,7 @@ mod failure_ir {
         next: unsafe extern "C-unwind" fn(*mut c_void) -> LowerNode,
         reg: unsafe extern "C-unwind" fn(*mut c_void, Scalar) -> Reg,
         capture: unsafe extern "C-unwind" fn(*mut c_void, *const Inst, *mut c_void, u32),
-        set_error: unsafe extern "C-unwind" fn(*mut Option<Reg>, Reg),
+        set_error: unsafe extern "C-unwind" fn(*mut OptionalReg, Reg),
         original: unsafe extern "C-unwind" fn(*mut c_void, *mut InstList),
         emit: unsafe extern "C-unwind" fn(*mut c_void, *mut InstList, *mut InstKind),
         runtime: Bytes,
@@ -3814,7 +3814,7 @@ mod failure_ir {
     }
 
     struct State<'b, 'c, 'm> {
-        registers: &'b mut Vec<Scalar>,
+        registers: &'b mut OriginList<Scalar>,
         locals: &'b mut BTreeMap<usize, Ty>,
         context: Option<FailureContext<'c>>,
         module: Option<&'m mut Module>,
@@ -3903,12 +3903,12 @@ mod failure_ir {
                     node.register_count=unsafe { (&*owner.state).registers.len() };
                 }
                 InstKind::Call(call) => {
-                    node.error_present=u32::from(call.error.is_some()); node.error_value=call.error.unwrap_or(0);
+                    node.error_present=u32::from(call.error.is_some()); node.error_value=call.error.as_option().unwrap_or(0);
                     node.error_slot=ptr::from_mut(&mut call.error); node.payload=ptr::from_mut(&mut call.failure).cast();
                     node.continuation=match &call.failure {
-                        None => 0, Some(FailureContinuation::Return) => 1,
-                        Some(FailureContinuation::Scope(_)) => 2,
-                        Some(FailureContinuation::Cleanup(slot)) => { node.slot=*slot; 3 }
+                        FailureContinuation::None => 0, FailureContinuation::Return => 1,
+                        FailureContinuation::Scope(_) => 2,
+                        FailureContinuation::Cleanup(slot) => { node.slot=*slot; 3 }
                     };
                 }
                 InstKind::Scope(body) => { node.first=ptr::from_mut(body); }
@@ -3929,13 +3929,13 @@ mod failure_ir {
         let scope=if cleanup!=0 {
             unsafe { (&mut *payload.cast::<Option<Box<FailureScope>>>()).take() }
         } else {
-            match unsafe { (&mut *payload.cast::<Option<FailureContinuation>>()).take() } {
-                Some(FailureContinuation::Scope(scope)) => Some(scope), _ => None,
+            match unsafe { std::mem::take(&mut *payload.cast::<FailureContinuation>()) } {
+                FailureContinuation::Scope(scope) => Some(scope), _ => None,
             }
         };
         unsafe { (*context.cast::<Block<'_, '_, '_>>()).origin=Some(origin);(*context.cast::<Block<'_, '_, '_>>()).scope=scope; }
     }
-    unsafe extern "C-unwind" fn set_error(slot: *mut Option<Reg>, value: Reg) { unsafe { *slot=Some(value); } }
+    unsafe extern "C-unwind" fn set_error(slot: *mut OptionalReg, value: Reg) { unsafe { *slot=OptionalReg::from(Some(value)); } }
     unsafe extern "C-unwind" fn original(context: *mut c_void, output: *mut InstList) {
         let instruction=unsafe { (*context.cast::<Block<'_, '_, '_>>()).current.take().unwrap() };
         unsafe { (&mut *output).push(instruction); }
@@ -3951,7 +3951,7 @@ mod failure_ir {
 
     unsafe extern "C-unwind" fn join(context: *mut c_void, output: *mut InstList, dst: Reg, previous: Reg, error: Reg) {
         let ty=Ty::scalar(Scalar::U64);
-        let argument=|value|CallArgument::Value { origin: None, dataset_borrow: None, ty: ty.clone(), values: vec![value] };
+        let argument=|value|CallArgument::Value { origin: None, dataset_borrow: None, ty: ty.clone(), values: OriginList::from([value]) };
         let call=application::runtime_call("error_join",vec![argument(previous),argument(error)],Some(ty),vec![dst],None,None);
         let instruction=generated(context,call.kind);unsafe { (&mut *output).push(instruction); }
     }
@@ -3974,7 +3974,7 @@ async fn lower_range_failures(
             registers: std::mem::take(&mut stage.registers),
             locals: std::mem::take(&mut stage.locals),
             code: std::mem::take(&mut stage.code),
-            inputs: Vec::new(), outputs: Vec::new(),
+            inputs: OriginList::default(), outputs: OriginList::default(),
         };
         let owner = FailureContext {
             program,
@@ -4079,14 +4079,16 @@ async fn bind_range_body(
         };
         calls(&mut body.code,&mut |call|{
             if matches!(&call.target,CallTarget::Defined(name)if framed(name)) {
-                call.arguments.insert(0,CallArgument::Value{origin:Some(Arc::new(ArgumentOrigin::Frame)),dataset_borrow:None,ty:application::pointer_type(),values:frame.clone()});
+                let mut updated = OriginList::from([CallArgument::Value{origin:Some(Arc::new(ArgumentOrigin::Frame)),dataset_borrow:None,ty:application::pointer_type(),values:OriginList::from(frame.clone())}]);
+                updated.append(&mut call.arguments);
+                call.arguments = updated;
             }
         });
     }
     if !scoped {
         unsafe { world.call(lower_failure_calls(world, body, None, fallible, None)).await }?;
     }
-    calls(&mut body.code,&mut |call|call.failure=None);
+    calls(&mut body.code,&mut |call|call.failure=FailureContinuation::None);
     Ok(())
 }
 async fn bind_range_program(
@@ -4101,7 +4103,7 @@ async fn bind_range_program(
         let mut body=ValueCode{
             entry_origin:None,generated_origin:None,
             registers:std::mem::take(&mut stage.registers),locals:std::mem::take(&mut stage.locals),
-            code:std::mem::take(&mut stage.code),inputs:Vec::new(),outputs:Vec::new(),
+            code:std::mem::take(&mut stage.code),inputs:OriginList::default(),outputs:OriginList::default(),
         };
         unsafe { world.call(bind_range_body(world, &mut body, framed, fallible, program.native_frame, scoped(index))).await }?;
         stage.registers=body.registers;stage.locals=body.locals;stage.code=body.code;
@@ -4143,7 +4145,7 @@ fn resolve_range_views(
 fn prune_frames(body: &mut ValueCode, unframed: &BTreeSet<String>) {
     calls(&mut body.code, &mut |call| {
         if matches!(&call.target, CallTarget::Defined(name) if unframed.contains(name)) {
-            call.arguments.remove(0);
+            call.arguments.discard_prefix(1);
         }
     });
 }
@@ -4152,7 +4154,7 @@ fn prepare_function(function: &mut FunctionBody, unframed: &BTreeSet<String>) {
     prune_frames(&mut function.body, unframed);
     if unframed.contains(&function.name) {
         function.parameters.remove(0);
-        function.body.inputs.drain(..2);
+        function.body.inputs.discard_prefix(2);
         GeneratedOrigin::remove_input_prefix(&mut function.body.generated_origin, 2);
     }
     crate::optimize::value_code(&mut function.body);
@@ -4761,14 +4763,14 @@ impl Builder<'_> {
         });
         let failure=self.failure_continuation(Vec::new());
         self.code.push(Inst::generated(InstKind::Call(Call {
-            failure,
-            error: None,
+            failure: failure.unwrap_or(FailureContinuation::None),
+            error: OptionalReg::default(),
             target: CallTarget::Defined(crate::module::domain_symbol(name, target)),
-            arguments,
-            memory: Vec::new(),
+            arguments: OriginList::from(arguments),
+            memory: OriginList::default(),
             memory_use,
             result: None,
-            values: Vec::new(),
+            values: OriginList::default(),
         }), origin));
     }
 }
@@ -4838,7 +4840,7 @@ impl DomainEntry {
         ty.name = "__blink_frame".into();
         let parameters = vec![CallParameter::value(ty.clone())];
         let frame = CallArgument::Value {
-            origin: None, dataset_borrow: None, ty, values: vec![0, 1],
+            origin: None, dataset_borrow: None, ty, values: OriginList::from([0, 1]),
         };
         Self { frame, parameters, registers: vec![Scalar::U32, Scalar::U32],
             data: Vec::new(), textures: Vec::new(), uniforms: Vec::new() }
@@ -4857,7 +4859,7 @@ impl DomainEntry {
         let ty = Ty::scalar(Scalar::U64);
         self.parameters.push(CallParameter::value(ty.clone()));
         self.textures.push(CallArgument::Value {
-            origin: None, dataset_borrow: None, ty, values: vec![register],
+            origin: None, dataset_borrow: None, ty, values: OriginList::from([register]),
         });
     }
 
@@ -4964,7 +4966,7 @@ async fn build_domain(
             arguments.push(match root {
                 Root::Data(i, _) => CallArgument::Value { #[cfg(feature = "compiler")] origin: None,
                     dataset_borrow:None, ty: Builder::domain_dataset_parameter_type(),
-                    values: data[*i].to_vec(),
+                    values: OriginList::from(data[*i]),
                 },
                 Root::Texture(i) => texture_values[*i].clone(),
                 Root::Uniform(i) => CallArgument::Value { #[cfg(feature = "compiler")] origin: None,
@@ -4998,14 +5000,14 @@ async fn build_domain(
             });
         }
         code.push(Inst { source_site: call.source, ..Inst::new(InstKind::Call(Call {
-            failure: Some(FailureContinuation::Return),
-            error: None,
+            failure: FailureContinuation::Return,
+            error: OptionalReg::default(),
             target: CallTarget::Defined(crate::module::domain_symbol(&call.instance.name, target)),
-            arguments,
-            memory: Vec::new(),
+            arguments: OriginList::from(arguments),
+            memory: OriginList::default(),
             memory_use: None,
             result: None,
-            values: Vec::new(),
+            values: OriginList::default(),
         })) });
         start = call.stage;
         required = call.prefix_requirements;
@@ -5046,10 +5048,10 @@ async fn build_domain(
                 expansion: OperationOrigin { source_site: None, generated_origin: expansion },
             }),
         })),
-        registers,
+        registers: OriginList::from(registers),
         locals: Default::default(),
-        inputs: inputs.clone(),
-        outputs: Vec::new(),
+        inputs: OriginList::from(inputs.clone()),
+        outputs: OriginList::default(),
         code,
     };
     let function = FunctionBody {
@@ -5148,14 +5150,14 @@ fn emit_domain_part(
     let mut arguments = vec![frame.clone()];
     arguments.extend(data.iter().flat_map(|regs| *regs).map(|reg| CallArgument::Value { #[cfg(feature = "compiler")] origin: None,
         dataset_borrow:None, ty: Ty::scalar(Scalar::U32),
-        values: vec![reg],
+        values: OriginList::from([reg]),
     }));
     arguments.extend(uniform_inputs.iter().cloned().flatten().map(|reg| CallArgument::Value {
         #[cfg(feature = "compiler")]
         origin: None,
         dataset_borrow: None,
         ty: Ty::scalar(registers[reg]),
-        values: vec![reg],
+        values: OriginList::from([reg]),
     }));
     arguments.extend_from_slice(textures);
     let error=registers.len();registers.push(Scalar::U64);

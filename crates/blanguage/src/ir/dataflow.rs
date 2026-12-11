@@ -165,7 +165,18 @@ struct DataflowLayout {
     custom_seg_count: usize,
     rt_seg_head: usize,
     rt_seg_count: usize,
+    inst_stride: usize,
+    inst_float_preserve: usize,
+    call_arg_stride: usize,
+    call_failure_offset: usize,
+    arg_ref_ty_offset: usize,
+    ty_size: usize,
 }
+
+#[cfg(feature = "compiler")]
+const CALL_FAILURE_OFFSET: usize = offset_of!(Call, failure);
+#[cfg(not(feature = "compiler"))]
+const CALL_FAILURE_OFFSET: usize = usize::MAX;
 
 const DATAFLOW_LAYOUT: DataflowLayout = DataflowLayout {
     variant_size: size_of::<Variant>(),
@@ -188,6 +199,12 @@ const DATAFLOW_LAYOUT: DataflowLayout = DataflowLayout {
     custom_seg_count: offset_of!(CustomSegmentedReduction<CustomReduction>, count),
     rt_seg_head: offset_of!(CustomSegmentedReduction<ReductionLayout>, head_word),
     rt_seg_count: offset_of!(CustomSegmentedReduction<ReductionLayout>, count),
+    inst_stride: size_of::<Inst>(),
+    inst_float_preserve: offset_of!(Inst, float_preserve),
+    call_arg_stride: size_of::<CallArgument>(),
+    call_failure_offset: CALL_FAILURE_OFFSET,
+    arg_ref_ty_offset: 16 + size_of::<CallReference>(),
+    ty_size: size_of::<Ty>(),
 };
 
 const _: () = {
@@ -201,12 +218,18 @@ const _: () = {
     assert!(offset_of!(CustomReduction, fields) == 0 && offset_of!(ReductionLayout, fields) == 0);
     assert!(offset_of!(CustomSegmentedReduction<CustomReduction>, values) == 0);
     assert!(offset_of!(CustomSegmentedReduction<ReductionLayout>, values) == 0);
+    assert!(offset_of!(Inst, kind) == 0 && align_of::<InstKind>() == 8);
+    assert!(offset_of!(Call, arguments) == 0 && offset_of!(Call, memory) == 24 && offset_of!(Call, values) == 48);
+    assert!(offset_of!(Call, error) == 72 && offset_of!(Call, result) == 88 && offset_of!(Call, target) == 96);
+    assert!(size_of::<MemoryAccess>() == 32 && size_of::<Access>() == 4 && align_of::<CallReference>() == 8);
+    assert!(align_of::<CallArgument>() == 8 && align_of::<CallTarget>() == 8 && align_of::<Ty>() == 8);
+    assert!(offset_of!(ValueCode, code) == 0 && offset_of!(ValueCode, registers) == 24);
+    assert!(offset_of!(ValueCode, inputs) == 48 && offset_of!(ValueCode, outputs) == 72 && offset_of!(ValueCode, locals) == 96);
     assert!(size_of::<Option<Box<Ty>>>() == size_of::<*const c_void>());
+    assert!(size_of::<Option<Box<DatasetBorrow>>>() == size_of::<*const c_void>());
 };
 
 unsafe extern "C" {
-    #[link_name = "codec.ir_dataflow::inspect_c_instruction"]
-    fn inspect_c_instruction(kind: *const c_void, float_preserve: u8, inst_stride: usize) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_node"]
     fn inspect_c_node(node: Node) -> View;
     #[link_name = "codec.ir_dataflow::inspect_c_layout_node"]
@@ -220,16 +243,6 @@ unsafe extern "C" {
 // lazy iterator. B receives only these views; it does not retain the owner.
 unsafe extern "C" fn inspect(node: Node) -> View {
     match node.kind {
-        Kind::Instruction => instruction(unsafe { &*node.data.cast::<Inst>() }),
-        Kind::Call => {
-            let call = unsafe { &*node.data.cast::<Call>() };
-            let mut view = View::tag(0);
-            view.first = Span::slice(&call.arguments); view.second = Span::slice(&call.memory);
-            view.left = Node::of(&call.target, Kind::Target);
-            view.right = call.result.as_ref().map_or(Node::EMPTY, Node::ty);
-            if let Some(error) = call.error { view.a = error; view.b = 1; }
-            view
-        }
         Kind::Target => match unsafe { &*node.data.cast::<CallTarget>() } {
             CallTarget::External(name) => {
                 let mut view = View::tag(0);
@@ -241,22 +254,8 @@ unsafe extern "C" fn inspect(node: Node) -> View {
                 let mut view = View::tag(1);
                 view.first = Span::slice(name.as_bytes());
                 view
-            },
+            }
             CallTarget::Indirect(reg) => { let mut view = View::tag(2); view.a = *reg; view }
-        },
-        Kind::Argument => match unsafe { &*node.data.cast::<CallArgument>() } {
-            CallArgument::Value { ty, values, dataset_borrow, .. } => {
-                let mut view = View::tag(0); view.first = Span::slice(values);
-                view.left = dataset_borrow.as_deref().map_or(Node::EMPTY, |value| Node::of(value, Kind::DatasetBorrow));
-                view.right = Node::ty(ty);
-                view
-            }
-            CallArgument::Reference { address, access, ty, .. } => {
-                let mut view = View::tag(1); view.a = *access as usize;
-                view.first = Span::slice(std::slice::from_ref(ty));
-                view.second = Span::slice(&ty.components);
-                view.left = Node::of(address, Kind::Reference); view
-            }
         },
         Kind::Type => {
             let ty = unsafe { &*node.data.cast::<Ty>() };
@@ -273,7 +272,8 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         | Kind::Register | Kind::Comparison | Kind::BinaryOperation | Kind::TilePublication
         | Kind::TileCollective | Kind::CollectiveOperator | Kind::Scalar | Kind::ScalarAt
         | Kind::Compaction => unsafe { inspect_c_node(node) },
-        Kind::Component | Kind::FirstComponentScalar | Kind::Buffer | Kind::PageBuffer | Kind::PageType
+        Kind::Instruction | Kind::Call | Kind::Argument | Kind::ValueCode | Kind::Registers
+        | Kind::Component | Kind::FirstComponentScalar | Kind::Buffer | Kind::PageBuffer | Kind::PageType
         | Kind::PageVariant | Kind::PageField | Kind::Tile | Kind::TileAt | Kind::LengthRelation
         | Kind::SortKey | Kind::SegmentedReduction => unsafe { inspect_c_layout_node(node, &DATAFLOW_LAYOUT) },
         Kind::Stage => {
@@ -311,22 +311,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.second = Span::slice(&value.ranges);
             view
         }
-        Kind::ValueCode => {
-            let value = unsafe { &*node.data.cast::<ValueCode>() };
-            let mut view = View::tag(0); view.first = Span::slice(&value.code);
-            view.second = Span::slice(&value.registers);
-            view.c = ptr::from_ref(&value.locals).addr();
-            view.left = Node::of(&value.inputs, Kind::Registers); view.right = Node::of(&value.outputs, Kind::Registers); view
-        }
         Kind::CustomReduction => {
             let value = unsafe { &*node.data.cast::<CustomReduction>() };
             let mut view = View::tag(0); view.left = Node::of(&value.identity, Kind::ValueCode);
             view.right = Node::of(&value.combine, Kind::ValueCode); view.first = Span::slice(value.project.as_slice());
             view.a = value.ty.components.len(); view.b = value.ty.size as usize; view
-        }
-        Kind::Registers => {
-            let values = unsafe { &*node.data.cast::<Vec<Reg>>() };
-            let mut view = View::tag(0); view.first = Span::slice(values); view
         }
         Kind::LengthBuffer => {
             let selected = unsafe { &*node.data.cast::<SpanIndex>() };
@@ -369,19 +358,6 @@ fn sort_range(value: &Sorting) -> View {
 
 #[repr(C)]
 struct SpanIndex { values: Span, index: usize }
-
-fn instruction(value: &Inst) -> View {
-    match &value.kind {
-        InstKind::Call(call) => {
-            let mut view = View::tag(20);
-            view.first = Span::slice(&call.values); view.second = Span::slice(call.error.as_slice()); view.left = Node::of(call, Kind::Call);
-            #[cfg(feature="compiler")]
-            { view.a = usize::from(matches!(&call.failure, Some(crate::check::FailureContinuation::Scope(_)))); }
-            view
-        }
-        _ => unsafe { inspect_c_instruction(ptr::from_ref(&value.kind).cast(), u8::from(value.float_preserve), size_of::<Inst>()) },
-    }
-}
 
 unsafe extern "C" {
     #[link_name = "codec.ir_dataflow::texture_binding_elements"]

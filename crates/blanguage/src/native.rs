@@ -1508,11 +1508,11 @@ mod x64 {
         }
 
         pub(super) fn place_phases(
-            code: &mut InstList, registers: &mut Vec<Scalar>, writes: &[usize], phase_ends: &mut [usize],
+            code: &mut InstList, registers: &mut OriginList<Scalar>, writes: &[usize], phase_ends: &mut [usize],
         ) {
-            let mut scalars = Cow::Owned(std::mem::take(registers));
+            let mut scalars = Cow::Owned(std::mem::take(registers).into_vec());
             *code = place_outer(Cow::Owned(std::mem::take(code).into_vec()), &mut scalars, writes, phase_ends).unwrap_or_default();
-            *registers = scalars.into_owned();
+            *registers = OriginList::from(scalars.into_owned());
         }
 
         fn place_outer<'code>(
@@ -2040,7 +2040,7 @@ mod x64 {
     struct RangeWriter<'a> {
         code: *mut InstList,
         writes: &'a [usize],
-        registers: &'a mut Vec<Scalar>,
+        registers: &'a mut OriginList<Scalar>,
         locals: &'a mut std::collections::BTreeMap<usize, Ty>,
         reduction: &'a CustomReduction,
     }

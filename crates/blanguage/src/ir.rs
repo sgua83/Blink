@@ -17,6 +17,9 @@ unsafe extern "C" {
     #[cfg(feature = "compiler")]
     #[link_name = "codec.ir_origin_store::origin_rows_split_off"]
     fn origin_rows_split_off(rows: *mut c_void, at: usize, stride: usize) -> OriginList<u8>;
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.ir_origin_store::origin_rows_discard_prefix"]
+    fn origin_rows_discard_prefix(rows: *mut c_void, removed: usize, stride: usize, drop_item: unsafe extern "C" fn(*mut c_void));
     #[link_name = "codec.ir_origin_store::origin_rows_truncate"]
     fn origin_rows_truncate(rows: *mut c_void, kept: usize, stride: usize, drop_item: unsafe extern "C" fn(*mut c_void));
     #[cfg(feature = "compiler")]
@@ -55,6 +58,10 @@ impl<T> OriginList<T> {
         let raw = unsafe { origin_rows_split_off(std::ptr::from_mut(self).cast(), at, size_of::<T>()) };
         let raw = std::mem::ManuallyDrop::new(raw);
         Self { data: raw.data.cast(), count: raw.count, capacity: raw.capacity }
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn discard_prefix(&mut self, removed: usize) {
+        unsafe { origin_rows_discard_prefix(std::ptr::from_mut(self).cast(), removed, size_of::<T>(), drop_slot::<T>); }
     }
     #[cfg(feature = "compiler")]
     pub(crate) fn into_vec(mut self) -> Vec<T> {
@@ -2187,22 +2194,23 @@ mod external {
         pub parameter: usize,
         pub call: usize,
     }
+    #[repr(C, u32)]
     #[derive(Clone, Debug)]
     pub enum CallArgument {
         Value {
-            ty: Ty,
-            values: Vec<Reg>,
+            values: OriginList<Reg>,
             dataset_borrow: Option<Box<DatasetBorrow>>,
+            ty: Ty,
             #[cfg(feature = "compiler")]
             origin: Option<std::sync::Arc<ArgumentOrigin>>,
-        },
+        } = 0,
         Reference {
-            ty: Ty,
             access: Access,
             address: CallReference,
+            ty: Ty,
             #[cfg(feature = "compiler")]
             origin: Option<std::sync::Arc<ArgumentOrigin>>,
-        },
+        } = 1,
     }
     #[cfg(feature = "compiler")]
     #[derive(Clone, Debug)]
@@ -2220,11 +2228,12 @@ mod external {
             match self { Self::Value { origin, .. } | Self::Reference { origin, .. } => origin.as_deref() }
         }
     }
+    #[repr(C, u32)]
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub enum CallTarget {
-        External(crate::ast::ExternalName),
-        Defined(String),
-        Indirect(Reg),
+        External(crate::ast::ExternalName) = 0,
+        Defined(String) = 1,
+        Indirect(Reg) = 2,
     }
     #[derive(Clone, Debug)]
     pub enum CallParameterKind {
@@ -2303,18 +2312,19 @@ mod external {
             })
         }
     }
+    #[repr(C)]
     #[derive(Clone, Debug)]
     pub struct Call {
-        #[cfg(feature = "compiler")]
-        pub(crate) failure: Option<crate::check::FailureContinuation>,
+        pub arguments: OriginList<CallArgument>,
+        pub memory: OriginList<MemoryAccess>,
+        pub values: OriginList<Reg>,
         /// 同次实际调用交回的拥有错误；None保持普通调用ABI。
-        pub error: Option<Reg>,
+        pub error: OptionalReg,
+        pub result: Option<Box<Ty>>,
         pub target: CallTarget,
-        pub arguments: Vec<CallArgument>,
-        pub memory: Vec<MemoryAccess>,
+        #[cfg(feature = "compiler")]
+        pub(crate) failure: crate::check::FailureContinuation,
         pub memory_use: Option<usize>,
-        pub result: Option<Ty>,
-        pub values: Vec<Reg>,
     }
 }
 pub(crate) use external::DatasetBorrow;
@@ -3992,6 +4002,10 @@ pub struct OptionalReg {
     pub value: Reg,
     pub present: u32,
 }
+impl OptionalReg {
+    pub const fn is_some(self) -> bool { self.present != 0 }
+    pub const fn as_option(self) -> Option<Reg> { if self.present != 0 { Some(self.value) } else { None } }
+}
 impl From<Option<Reg>> for OptionalReg {
     fn from(value: Option<Reg>) -> Self {
         match value { Some(value) => Self { value, present: 1 }, None => Self::default() }
@@ -4208,17 +4222,18 @@ impl RayResult {
         }
     }
 }
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct ValueCode {
+    pub code: InstList,
+    pub registers: OriginList<Scalar>,
+    pub inputs: OriginList<Reg>,
+    pub outputs: OriginList<Reg>,
+    pub locals: BTreeMap<usize, Ty>,
     #[cfg(feature = "compiler")]
     pub(crate) entry_origin: Option<std::sync::Arc<ValueCodeEntry>>,
     #[cfg(feature = "compiler")]
     pub(crate) generated_origin: Option<std::sync::Arc<GeneratedOrigin>>,
-    pub registers: Vec<Scalar>,
-    pub locals: BTreeMap<usize, Ty>,
-    pub code: InstList,
-    pub inputs: Vec<Reg>,
-    pub outputs: Vec<Reg>,
 }
 #[derive(Clone, Debug)]
 #[repr(C)]
@@ -4301,7 +4316,7 @@ pub(crate) type PreparedReductionKernel = Kernel<ReductionBody>;
 #[cfg(feature = "compiler")]
 #[derive(Default)]
 pub(crate) struct ReductionBody {
-    pub(crate) registers: Vec<Scalar>,
+    pub(crate) registers: OriginList<Scalar>,
     pub(crate) locals: BTreeMap<usize, Ty>,
     pub(crate) code: InstList,
 }
@@ -4367,7 +4382,7 @@ impl CustomReduction {
             registers: body.registers, locals: body.locals, code: body.code,
             reads: stage.reads.clone(), writes: stage.writes.clone(), write_regions: stage.write_regions.clone(),
             prefix_guarantees: stage.prefix_guarantees.clone(), element_guarantees: stage.element_guarantees.clone(),
-            cross_access: stage.cross_access.clone(), tiles: Vec::new(),
+            cross_access: stage.cross_access.clone(), tiles: OriginList::default(),
         };
         ReductionKernel { stage, invariant_end, initialize_end, project_end, source, projected, initial, left, right, result }
     }
@@ -4502,7 +4517,7 @@ pub struct Stage {
     #[cfg(feature = "compiler")]
     pub(crate) generated_origin: Option<std::sync::Arc<GeneratedOrigin>>,
     pub boundary_before: bool,
-    pub registers: Vec<Scalar>,
+    pub registers: OriginList<Scalar>,
     // Key is the first logical component after this declaration; padding has no slot.
     pub locals: BTreeMap<usize, Ty>,
     pub code: InstList,
@@ -4512,7 +4527,7 @@ pub struct Stage {
     pub prefix_guarantees: Vec<PrefixRelation>,
     pub element_guarantees: Vec<ElementFact>,
     pub cross_access: Vec<usize>,
-    pub tiles: Vec<Tile>,
+    pub tiles: OriginList<Tile>,
 }
 #[derive(Clone, Debug)]
 #[repr(C)]
@@ -5238,27 +5253,14 @@ pub(crate) mod rewrite {
     use std::{collections::btree_map, ffi::c_void, mem::{size_of, MaybeUninit}, ptr};
 
     #[derive(Clone, Copy)]
-    #[repr(u32)]
-    enum Kind {
-        Instruction, Call, Target, Argument, DatasetBorrow, Reference, Storage,
-        Indexed, Stride, Texture, AtomicOp, Alias, Effect, Division, Divisor,
-        Ray = 16,
-    }
-    #[derive(Clone, Copy)]
     #[repr(C)]
-    struct Node { data: *mut c_void, kind: Kind }
-    impl Node {
-        fn of<T>(value: &mut T, kind: Kind) -> Self { Self { data: ptr::from_mut(value).cast(), kind } }
-        const EMPTY: Self = Self { data: ptr::null_mut(), kind: Kind::Instruction };
-    }
+    struct Node { data: *mut c_void, kind: u32 }
     #[derive(Clone, Copy)]
     #[repr(C)]
     pub(crate) struct Span { data: *mut c_void, count: usize, stride: usize }
     impl Span {
-        const EMPTY: Self = Self { data: ptr::null_mut(), count: 0, stride: 0 };
         pub(crate) fn slice<T>(values: &mut [T]) -> Self {
-            let count=values.len();
-            Self { data: values.as_mut_ptr().cast(), count, stride: size_of::<T>() }
+            Self { data: values.as_mut_ptr().cast(), count: values.len(), stride: size_of::<T>() }
         }
     }
     #[derive(Clone, Copy)]
@@ -5267,60 +5269,19 @@ pub(crate) mod rewrite {
         tag: u32, a: *mut usize, b: *mut usize, c: *mut usize, d: *mut usize,
         first: Span, second: Span, third: Span, left: Node, right: Node, len: usize,
     }
-    impl View {
-        fn tag(tag: u32) -> Self {
-            Self { tag, a: ptr::null_mut(), b: ptr::null_mut(), c: ptr::null_mut(), d: ptr::null_mut(),
-                first: Span::EMPTY, second: Span::EMPTY, third: Span::EMPTY,
-                left: Node::EMPTY, right: Node::EMPTY, len: 0 }
-        }
-    }
     #[derive(Clone, Copy)]
     #[repr(C)]
     pub(crate) struct Host { inspect: unsafe extern "C" fn(Node) -> View }
     pub(crate) const HOST: Host = Host { inspect };
-    fn optional(value: &mut Option<usize>) -> *mut usize {
-        value.as_mut().map_or(ptr::null_mut(), ptr::from_mut)
-    }
 
-    // Nodes originate in exclusive original owners, never in the read-only query
-    // views. Each projection splits disjoint concrete fields once. The B caller
-    // finishes using those fields before projecting the same node again; it never
-    // resizes/replaces containers, retains a view, or reborrows an enclosing owner
-    // while a projected child is in use. Only genuine structured blocks recurse.
+    // All 16 rewrite node kinds are projected directly by pure-B inspect_c_mut.
     unsafe extern "C" fn inspect(node: Node) -> View {
-        match node.kind {
-            Kind::Instruction => unsafe {
-                c_mut(Node::of(&mut (*node.data.cast::<Inst>()).kind, Kind::Instruction), size_of::<Inst>())
-            },
-            Kind::Call => {
-                let call = unsafe { &mut *node.data.cast::<Call>() };
-                let mut v = View::tag(0);
-                v.first = Span::slice(&mut call.arguments); v.second = Span::slice(&mut call.memory);
-                v.third = Span::slice(&mut call.values); v.a = optional(&mut call.error);
-                v.left = Node::of(&mut call.target, Kind::Target); v
-            }
-            Kind::Target => match unsafe { &mut *node.data.cast::<CallTarget>() } {
-                CallTarget::External(_) => View::tag(0), CallTarget::Defined(_) => View::tag(1),
-                CallTarget::Indirect(reg) => { let mut v=View::tag(2); v.a=reg; v }
-            },
-            Kind::Argument => match unsafe { &mut *node.data.cast::<CallArgument>() } {
-                CallArgument::Value { values, dataset_borrow, .. } => {
-                    let mut v=View::tag(0); v.first=Span::slice(values);
-                    v.left=dataset_borrow.as_deref_mut().map_or(Node::EMPTY, |b| Node::of(b, Kind::DatasetBorrow)); v
-                }
-                CallArgument::Reference { address, .. } => { let mut v=View::tag(1); v.left=Node::of(address, Kind::Reference); v }
-            },
-            Kind::Reference | Kind::Indexed | Kind::Texture
-            | Kind::DatasetBorrow | Kind::Storage | Kind::Stride
-            | Kind::AtomicOp | Kind::Alias | Kind::Effect | Kind::Division | Kind::Divisor | Kind::Ray => {
-                unsafe { c_mut(node, size_of::<Inst>()) }
-            }
-        }
+        unsafe { c_mut(node, size_of::<Inst>(), size_of::<CallArgument>()) }
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ir_rewrite::inspect_c_mut"]
-        fn c_mut(node: Node, inst_stride: usize) -> View;
+        fn c_mut(node: Node, inst_stride: usize, arg_stride: usize) -> View;
     }
 
     struct CompactLocals {
@@ -5368,13 +5329,13 @@ pub(crate) mod rewrite {
     }
 
     pub(crate) fn compact_slots(
-        code: &mut [Inst], registers: &mut Vec<Scalar>, locals: &mut BTreeMap<usize, Ty>,
+        code: &mut [Inst], registers: &mut OriginList<Scalar>, locals: &mut BTreeMap<usize, Ty>,
         inputs: &mut [Reg], outputs: &mut [Reg],
     ) {
         let mut declaration = MaybeUninit::<Ty>::uninit();
         let local_count = locals.last_key_value().map_or(0, |(&end, _)| end);
         let mut context = CompactLocals { original: std::mem::take(locals).into_iter(), output: locals };
-        // The original Rust vector contains the initialized prefix written by B.
+        // The original list contains the initialized prefix written by B.
         let kept = unsafe {
             write_compact_slots(
                 dataflow::Span::mutable(code), dataflow::Span::mutable(registers),
@@ -5383,7 +5344,7 @@ pub(crate) mod rewrite {
                 take_declaration, keep_declaration, keep_component, release_declaration, HOST,
             )
         };
-        unsafe { registers.set_len(kept); }
+        registers.truncate(kept);
     }
 }
 

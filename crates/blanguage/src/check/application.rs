@@ -261,7 +261,7 @@ mod task_packets {
                 CallArgument::Reference { ty: arg_ty, access, address, .. } => {
                     let dst = builder.reg(Scalar::U64);
                     builder.emit(InstKind::PositionAddress { dst, address });
-                    (reference.clone(), vec![dst],
+                    (reference.clone(), crate::ir::OriginList::from([dst]),
                         (placement.cleanup != 0).then_some((TaskCleanupType::Position(arg_ty), access)))
                 }
             };
@@ -272,7 +272,7 @@ mod task_packets {
             let name = unsafe { std::str::from_utf8_unchecked(&field.name[..field.name_len as usize]) }.to_owned();
             ty.components.extend(arg_ty.components.iter().map(|&(kind, word)| (kind, placement.offset + word)));
             ty.fields.push((name, placement.offset, Box::new(arg_ty)));
-            registers.extend(values);
+            registers.extend(values.iter().copied());
         }
         ty.size = packed.extent.size;
         ty.align = packed.extent.alignment;
@@ -713,7 +713,7 @@ mod sdk_resources {
     }
 
     impl Body {
-        fn new(registers: &mut Vec<Scalar>, locals: &mut BTreeMap<usize, Ty>, code: &mut InstList) -> Self {
+        fn new(registers: &mut OriginList<Scalar>, locals: &mut BTreeMap<usize, Ty>, code: &mut InstList) -> Self {
             let local = locals.last_key_value().map_or(0, |(&end, _)| end);
             Self {
                 registers: ptr::from_mut(registers).cast(),
@@ -769,7 +769,7 @@ mod sdk_resources {
     }
 
     unsafe extern "C" fn register(registers: *mut c_void, scalar: Scalar) -> Reg {
-        let registers = unsafe { &mut *registers.cast::<Vec<Scalar>>() };
+        let registers = unsafe { &mut *registers.cast::<OriginList<Scalar>>() };
         let index = registers.len();
         registers.push(scalar);
         index
@@ -830,7 +830,7 @@ mod sdk_resources {
             let value = match arg.kind {
                 0 => source.arguments[arg.value].clone(),
                 1 => CallArgument::Value {
-                    origin: None, dataset_borrow: None, ty: Ty::scalar(arg.scalar), values: vec![arg.value],
+                    origin: None, dataset_borrow: None, ty: Ty::scalar(arg.scalar), values: OriginList::from([arg.value]),
                 },
                 _ => {
                     let element = packet_element(arg.packet.element);
@@ -858,7 +858,7 @@ mod sdk_resources {
         });
         if retain_source != 0 {
             let call = Call {
-                target, arguments: values, failure: source.failure.clone(), error: source.error,
+                target, arguments: OriginList::from(values), failure: source.failure.clone(), error: source.error,
                 memory: source.memory.clone(), memory_use: source.memory_use,
                 result: source.result.clone(), values: source.values.clone(),
             };
@@ -867,7 +867,7 @@ mod sdk_resources {
             let mut original = block.current.take().unwrap();
             let InstKind::Call(source) = &mut original.kind else { unreachable!() };
             source.target = target;
-            source.arguments = values;
+            source.arguments = OriginList::from(values);
             block.code.push(original);
         }
     }
@@ -1105,7 +1105,7 @@ impl<'w> DatasetAccess<'w> {
         let state = unsafe { &mut *context.cast::<Self>() };
         let scalar = |reg, kind| CallArgument::Value {
             #[cfg(feature = "compiler")] origin: None,
-            dataset_borrow: None, ty: Ty::scalar(kind), values: vec![reg],
+            dataset_borrow: None, ty: Ty::scalar(kind), values: OriginList::from([reg]),
         };
         match unsafe { &mut *state.builder }.emit_application_address(state.handle, state.identity,
             scalar(start, Scalar::U64), bytes, scalar(stride, Scalar::U64), scalar(count, Scalar::U32), state.span) {
@@ -2265,7 +2265,7 @@ pub(super) fn pointer_type() -> Ty {
 pub(super) fn argument(value: Value) -> CallArgument {
     CallArgument::Value { #[cfg(feature = "compiler")] origin: None,
         dataset_borrow:None, ty: value.ty,
-        values: value.regs,
+        values: OriginList::from(value.regs),
     }
 }
 pub(super) fn runtime_call(
@@ -2277,17 +2277,17 @@ pub(super) fn runtime_call(
     failure: Option<FailureContinuation>,
 ) -> Inst {
     Inst::new(InstKind::Call(Call {
-        failure,
-        error,
+        failure: failure.unwrap_or(FailureContinuation::None),
+        error: OptionalReg::from(error),
         target: CallTarget::External(ExternalName {
             library: crate::application::RUNTIME_LIBRARY.into(),
             symbol: format!("blink_{name}"),
         }),
-        arguments,
-        memory: Vec::new(),
+        arguments: OriginList::from(arguments),
+        memory: OriginList::default(),
         memory_use: None,
-        result,
-        values,
+        result: result.map(Box::new),
+        values: OriginList::from(values),
     }))
 }
 pub(crate) async fn compile_application(
@@ -2350,11 +2350,11 @@ pub(crate) async fn compile_application(
     let mut body = ValueCode {
         entry_origin: None,
         generated_origin: Some(Arc::new(GeneratedOrigin { reason: GenerationReason::ApplicationEntry, trigger: Some(entry_anchor.clone()) })),
-        registers: builder.registers,
+        registers: OriginList::from(builder.registers),
         locals: builder.locals,
         code: builder.code,
-        inputs: Vec::new(),
-        outputs: result.regs,
+        inputs: OriginList::default(),
+        outputs: OriginList::from(result.regs),
     };
     let finalized = unsafe { world.call(native_function::finish(world, builder.functions, &mut body, &builder.view_model)).await }?;
     let mut functions = finalized.functions;
@@ -2466,8 +2466,8 @@ fn live_resources(
         for inst in code {
             if let InstKind::Raise(error)=&inst.kind {
                 inst.kind=runtime_call("application_failed",vec![
-                    CallArgument::Value{origin:None,dataset_borrow:None,ty:pointer_type(),values:frame.to_vec()},
-                    CallArgument::Value{origin:None,dataset_borrow:None,ty:Ty::scalar(Scalar::U64),values:vec![*error]},
+                    CallArgument::Value{origin:None,dataset_borrow:None,ty:pointer_type(),values:OriginList::from(frame.to_vec())},
+                    CallArgument::Value{origin:None,dataset_borrow:None,ty:Ty::scalar(Scalar::U64),values:OriginList::from([*error])},
                 ],None,Vec::new(),None,None).kind;
             } else {match &mut inst.kind {
                 InstKind::Scope(body)=>root_failure(body,frame),
@@ -2481,7 +2481,7 @@ fn live_resources(
     root_failure(&mut code,&frame);
     code.push(generated(runtime_call(
         "destroy",
-        vec![CallArgument::Value { #[cfg(feature = "compiler")] origin: None, dataset_borrow:None, ty: pointer_type(), values: frame.clone() }],
+        vec![CallArgument::Value { #[cfg(feature = "compiler")] origin: None, dataset_borrow:None, ty: pointer_type(), values: OriginList::from(frame.clone()) }],
         None,
         Vec::new(),
         None,
@@ -2496,8 +2496,8 @@ fn live_resources(
         generated(runtime_call(
             "create",
             vec![
-                CallArgument::Value { #[cfg(feature = "compiler")] origin: None, dataset_borrow:None, ty: Ty::scalar(Scalar::U64), values: vec![receiver] },
-                CallArgument::Value { #[cfg(feature = "compiler")] origin: None, dataset_borrow:None, ty: Ty::scalar(Scalar::U64), values: vec![context] },
+                CallArgument::Value { #[cfg(feature = "compiler")] origin: None, dataset_borrow:None, ty: Ty::scalar(Scalar::U64), values: OriginList::from([receiver]) },
+                CallArgument::Value { #[cfg(feature = "compiler")] origin: None, dataset_borrow:None, ty: Ty::scalar(Scalar::U64), values: OriginList::from([context]) },
             ],
             Some(pointer_type()),
             frame.clone(),
@@ -2960,7 +2960,7 @@ impl Builder<'_> {
         if let Some(selector) = selector {
             let reg = self.reg(Scalar::U64);
             self.emit(InstKind::FunctionAddress(reg, CallTarget::Defined(selector)));
-            start_arguments.push(CallArgument::Value { ty: Ty::scalar(Scalar::U64), values: vec![reg], dataset_borrow: None, origin: None });
+            start_arguments.push(CallArgument::Value { ty: Ty::scalar(Scalar::U64), values: OriginList::from([reg]), dataset_borrow: None, origin: None });
         }
         let mut call=runtime_call("task_start",start_arguments,
             Some(result.clone()),values.clone(),Some(error),self.failure_continuation(Vec::new()));
@@ -3014,7 +3014,7 @@ impl Builder<'_> {
                     builder.constant(Scalar::U64,0).regs[0]
                 };
                 let preparation=CallArgument::Value{
-                    origin:None,ty:Ty::scalar(Scalar::U64),values:vec![status],dataset_borrow:None,
+                    origin:None,ty:Ty::scalar(Scalar::U64),values:OriginList::from([status]),dataset_borrow:None,
                 };
                 let error=builder.reg(Scalar::U64);
                 let failure=builder.failure_continuation(Vec::new());
@@ -3252,10 +3252,10 @@ impl Builder<'_> {
         runtime_call(
             "release",
             vec![
-                CallArgument::Value { #[cfg(feature = "compiler")] origin: None, dataset_borrow:None, ty: pointer_type(), values: frame },
+                CallArgument::Value { #[cfg(feature = "compiler")] origin: None, dataset_borrow:None, ty: pointer_type(), values: OriginList::from(frame) },
                 CallArgument::Value { #[cfg(feature = "compiler")] origin: None,
                     dataset_borrow:None, ty: Ty::scalar(Scalar::U32),
-                    values: vec![handle],
+                    values: OriginList::from([handle]),
                 },
             ],
             None,
@@ -3881,7 +3881,7 @@ impl Builder<'_> {
         if let Some(Binding::ApplicationData(prefix))=self.env.get_mut(&owner){prefix.elements=application::ElementFacts::Known(elements.clone());}
         // 原factory合同形成的模型交给此前捕获的同一前缀事实，不重建代码或调用图。
         native_function::calls(&mut self.code,&mut |call|{
-            if let Some(FailureContinuation::Scope(scope))=&mut call.failure {
+            if let FailureContinuation::Scope(scope)=&mut call.failure {
                 if let Some(Binding::ApplicationData(prefix))=scope.env.get_mut(&owner){prefix.elements=application::ElementFacts::Known(elements.clone());}
             }
         });
@@ -4201,7 +4201,7 @@ impl Builder<'_> {
         self.application_cpu_source(identity,span)?;
         let handle = CallArgument::Value {
             #[cfg(feature = "compiler")] origin: None,
-            dataset_borrow: None, ty: Ty::scalar(Scalar::U32), values: vec![handle],
+            dataset_borrow: None, ty: Ty::scalar(Scalar::U32), values: OriginList::from([handle]),
         };
         let origin = Arc::new(GeneratedOrigin {
             reason: GenerationReason::DatasetAddress,
@@ -4262,7 +4262,7 @@ impl Builder<'_> {
         CallArgument::Value {
             #[cfg(feature = "compiler")] origin: None,
             dataset_borrow: None, ty: Self::domain_dataset_parameter_type(),
-            values: vec![data.root.regs[0], offset.regs[0]],
+            values: OriginList::from([data.root.regs[0], offset.regs[0]]),
         }
     }
 
@@ -4567,7 +4567,7 @@ impl Builder<'_> {
                     let address = self.reg(Scalar::U64);
                     self.emit(InstKind::TextureBindingAddress { dst: address, texture: resource.source });
                     DomainCallArgument::Texture(CallArgument::Value { origin: None, dataset_borrow: None,
-                        ty: Ty::scalar(Scalar::U64), values: vec![address] })
+                        ty: Ty::scalar(Scalar::U64), values: OriginList::from([address]) })
                 }
                 _ => {
                     let Argument::Value(value) = value else {

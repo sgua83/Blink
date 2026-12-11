@@ -320,7 +320,7 @@ fn bind_task_entries(
 }
 
 struct TaskRewrite<'a> {
- registers: &'a mut Vec<Scalar>,
+ registers: &'a mut ir::OriginList<Scalar>,
  functions: &'a [FunctionBody],
  imports: &'a BTreeMap<String, Vec<u8>>,
  types: &'a mut TaskTypes,
@@ -401,7 +401,7 @@ unsafe fn new_binding(
 }
 
 fn argument(scalar: Scalar, reg: usize) -> CallArgument {
- CallArgument::Value { ty: Ty::scalar(scalar), values: vec![reg], dataset_borrow: None, origin: None }
+ CallArgument::Value { ty: Ty::scalar(scalar), values: ir::OriginList::from([reg]), dataset_borrow: None, origin: None }
 }
 
 struct TaskEntry<'a> {

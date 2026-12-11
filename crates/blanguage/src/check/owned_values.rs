@@ -760,7 +760,7 @@ impl Builder<'_> {
         self.emit(InstKind::PositionAddress { dst: pointer, address });
         let extent = self.constant(Scalar::U64, Bits::from(place.ty().size)).regs[0];
         Ok([status, pointer, extent].into_iter().map(|reg| CallArgument::Value {
-            origin: None, ty: Ty::scalar(Scalar::U64), values: vec![reg], dataset_borrow: None,
+            origin: None, ty: Ty::scalar(Scalar::U64), values: OriginList::from([reg]), dataset_borrow: None,
         }).collect())
     }
 

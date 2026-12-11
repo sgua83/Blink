@@ -239,7 +239,7 @@ unsafe extern "C" fn fusion_commit(context: *mut c_void, target: usize, source: 
         }));
     }
     retain_stage_guarantees(previous, &stage.write_regions);
-    previous.registers.extend(std::mem::take(&mut stage.registers));
+    previous.registers.append(&mut stage.registers);
     previous.locals.extend(std::mem::take(&mut stage.locals).into_iter().map(|(end, ty)| (end + local, ty)));
     previous.code.append(&mut stage.code);
     union_bindings(&mut previous.reads, std::mem::take(&mut stage.reads));
@@ -671,7 +671,7 @@ mod value_flow {
         let value = unsafe { &*source.data.cast::<ValueCode>() };
         unsafe { *part = value.code.clone(); }
         let stage = unsafe { &mut (*context).stage };
-        stage.registers.extend(&value.registers);
+        stage.registers.extend(value.registers.iter().copied());
         stage.locals.extend(value.locals.iter().map(|(end, ty)| (end + local, ty.clone())));
         CloneResult {
             code: rewrite::Span::slice(unsafe { &mut *part }),

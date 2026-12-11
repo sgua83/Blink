@@ -568,6 +568,16 @@ struct NativeBufferHead { u32 stride; NativeTyHead ty; };
 struct NativeTileSource { u32 tag; usize binding; u32 word; };
 struct NativeReduction { usize source; u32 source_word; usize target; u32 target_word; };
 struct NativePrefixCount { usize binding; u32 word; };
+struct NativeCallHead {
+    NativeList arguments;
+    NativeList memory;
+    NativeList values;
+    NativeOptionalReg error;
+    address result_ty;
+};
+struct NativeCallArgValueHead { u32 tag; NativeList values; address dataset_borrow; };
+struct NativeCallArgRefHead { u32 tag; u32 pad; u32 access; };
+struct NativeValueCodeHead { NativeList code; NativeList registers; NativeList inputs; NativeList outputs; };
 
 View inspect_compaction(address data) on cpu {
     let value = unsafe_position<NativeCompaction>(data);
@@ -727,6 +737,56 @@ extern "C" View inspect_c_node(Node node) on cpu {
 
 extern "C" View inspect_c_layout_node(Node node, address layout_ptr) on cpu {
     let layout = unsafe_position<DataflowLayout>(layout_ptr);
+    if (node.kind == N_INSTRUCTION) {
+        u8 preserve = unsafe_position<u8>(unsafe_address(address_bits(node.data) + layout.inst_float_preserve));
+        return inspect_c_instruction(node.data, preserve, layout);
+    }
+    if (node.kind == N_CALL) {
+        let call = unsafe_position<NativeCallHead>(node.data);
+        View view = empty_view(0);
+        view.first = Span(call.arguments.data, call.arguments.count, layout.call_arg_stride);
+        view.second = Span(call.memory.data, call.memory.count, size_of<NativeMemoryAccess>());
+        view.left = Node(unsafe_address(address_bits(node.data) + 96u64), N_TARGET);
+        if (call.result_ty != address()) { view.right = Node(call.result_ty, 36); }
+        if (call.error.present != 0) { view.a = call.error.value; view.b = 1u64; }
+        return view;
+    }
+    if (node.kind == N_ARGUMENT) {
+        u32 tag = unsafe_position<u32>(node.data);
+        if (tag == 0) {
+            let arg = unsafe_position<NativeCallArgValueHead>(node.data);
+            View view = empty_view(0);
+            view.first = Span(arg.values.data, arg.values.count, size_of<usize>());
+            if (arg.dataset_borrow != address()) { view.left = Node(arg.dataset_borrow, N_DATASET_BORROW); }
+            view.right = Node(unsafe_address(address_bits(node.data) + 40u64), 36);
+            return view;
+        }
+        let arg = unsafe_position<NativeCallArgRefHead>(node.data);
+        address ty_ptr = unsafe_address(address_bits(node.data) + layout.arg_ref_ty_offset);
+        let ty = unsafe_position<NativeTyHead>(ty_ptr);
+        View view = empty_view(1);
+        view.a = usize(arg.access);
+        view.first = Span(ty_ptr, 1u64, layout.ty_size);
+        view.second = Span(ty.components.data, ty.components.count, layout.component_size);
+        view.left = Node(unsafe_address(address_bits(node.data) + 16u64), N_REFERENCE);
+        return view;
+    }
+    if (node.kind == N_VALUE_CODE) {
+        let vc = unsafe_position<NativeValueCodeHead>(node.data);
+        View view = empty_view(0);
+        view.first = Span(vc.code.data, vc.code.count, layout.inst_stride);
+        view.second = Span(vc.registers.data, vc.registers.count, size_of<u8>());
+        view.c = address_bits(unsafe_address(address_bits(node.data) + 96u64));
+        view.left = Node(unsafe_address(address_bits(node.data) + 48u64), 26);
+        view.right = Node(unsafe_address(address_bits(node.data) + 72u64), 26);
+        return view;
+    }
+    if (node.kind == 26) {
+        let rows = unsafe_position<NativeList>(node.data);
+        View view = empty_view(0);
+        view.first = Span(rows.data, rows.count, size_of<usize>());
+        return view;
+    }
     if (node.kind == N_COMPONENT) {
         u8 scalar = unsafe_position<u8>(unsafe_address(address_bits(node.data) + layout.component_scalar));
         u32 byte = unsafe_position<u32>(unsafe_address(address_bits(node.data) + layout.component_byte));
@@ -860,9 +920,24 @@ address loop_test_slot(address instruction) on cpu {
     return address_of(unsafe_position<NativeLoopInst>(instruction).test);
 }
 
-extern "C" View inspect_c_instruction(address kind, u8 float_preserve, usize inst_stride) on cpu {
+View inspect_c_instruction(address kind, u8 float_preserve, DataflowLayout layout) on cpu {
+    usize inst_stride = layout.inst_stride;
     u32 tag = unsafe_position<u32>(kind);
     View view = empty_view(tag);
+    if (tag == OP_INVOKE) {
+        address call_ptr = unsafe_address(address_bits(kind) + 8u64);
+        let call = unsafe_position<NativeCallHead>(call_ptr);
+        view.first = Span(call.values.data, call.values.count, size_of<usize>());
+        if (call.error.present != 0) {
+            view.second = Span(address_of(unsafe_position<NativeCallHead>(call_ptr).error.value), 1u64, size_of<usize>());
+        }
+        view.left = Node(call_ptr, N_CALL);
+        if (layout.call_failure_offset != 0xffffffffffffffffu64) {
+            u32 cont = unsafe_position<u32>(unsafe_address(address_bits(call_ptr) + layout.call_failure_offset));
+            if (cont == 2) { view.a = 1u64; }
+        }
+        return view;
+    }
     if (tag == OP_TEXTURE_BINDING_ADDRESS || tag == OP_TEXTURE_LEVELS
         || tag == OP_TEXTURE_ADDRESS || tag == OP_TEXTURE_FORMAT) {
         view.a = unsafe_position<NativeRegister>(kind).register;

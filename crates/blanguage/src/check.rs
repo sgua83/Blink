@@ -418,7 +418,7 @@ pub(crate) mod external {
                     call.arguments.push(CallArgument::Value {
                         #[cfg(feature = "compiler")]
                         origin: None,
-                        dataset_borrow: None, ty: ty.clone(), values,
+                        dataset_borrow: None, ty: ty.clone(), values: OriginList::from(values),
                     });
                     return 1;
                 }
@@ -462,11 +462,11 @@ pub(crate) mod external {
         unsafe extern "C" fn take_call(context: *mut c_void, output: *mut c_void) {
             let call = unsafe { Self::state(context) };
             unsafe { output.cast::<Call>().write(Call {
-                failure: None, error: None,
+                failure: FailureContinuation::None, error: OptionalReg::default(),
                 target: call.target.take().unwrap(),
-                arguments: std::mem::take(&mut call.arguments),
-                memory: Vec::new(), memory_use: call.memory_use.take(),
-                result: call.result.clone(), values: call.values.clone(),
+                arguments: OriginList::from(std::mem::take(&mut call.arguments)),
+                memory: OriginList::default(), memory_use: call.memory_use.take(),
+                result: call.result.clone().map(Box::new), values: OriginList::from(call.values.clone()),
             }) };
         }
 
@@ -3258,10 +3258,10 @@ mod collective {
     ) {
         program.stages.push(Stage {
             operation_source, generated_origin: None, domain: source, prefix,
-            selection: None, operation, boundary_before: true, registers: Vec::new(),
+            selection: None, operation, boundary_before: true, registers: OriginList::default(),
             locals: Default::default(), code: InstList::default(), reads: reads.clone(), writes,
             write_regions, prefix_guarantees, element_guarantees, cross_access: reads,
-            tiles: Vec::new(),
+            tiles: OriginList::default(),
         });
     }
 
@@ -3632,7 +3632,7 @@ mod collective {
                 ValueKernelNeed::Invoke=>returned=unsafe {world.call(builder.as_mut().unwrap().invoke_returned(instance.take().unwrap(),std::mem::take(&mut args),reference.span(),None,None)).await}?,
                 ValueKernelNeed::Publish=>{
                     let mut b=builder.take().unwrap();*functions=std::mem::take(&mut b.functions);
-                    return Ok(ValueCode {entry_origin,generated_origin:None,registers:b.registers,locals:b.locals,code:b.code,inputs,outputs:value.take().unwrap().regs});
+                    return Ok(ValueCode {entry_origin,generated_origin:None,registers:OriginList::from(b.registers),locals:b.locals,code:b.code,inputs:OriginList::from(inputs),outputs:OriginList::from(value.take().unwrap().regs)});
                 }
                 _ => unsafe { std::hint::unreachable_unchecked() },
             }
@@ -3819,7 +3819,7 @@ async fn expand_stages(
                 }
                 let memory_regions=std::mem::take(&mut b.memory_regions);let write_regions=parallel_write_regions(&memory_regions);
                 *functions=std::mem::take(&mut b.functions);let(elements,access,appends)=(b.env,b.view_access,b.appends);
-                let mut stage=Stage{domain,prefix,selection,operation:Operation::Map,operation_source,generated_origin:None,tiles,boundary_before:std::mem::take(boundary),registers:b.registers,locals:b.locals,code:b.code,reads:b.reads.into_iter().collect(),writes:b.writes.into_iter().collect(),write_regions,prefix_guarantees:appended,element_guarantees:Vec::new(),cross_access:b.cross_access.into_iter().collect()};
+                let mut stage=Stage{domain,prefix,selection,operation:Operation::Map,operation_source,generated_origin:None,tiles:OriginList::from(tiles),boundary_before:std::mem::take(boundary),registers:OriginList::from(b.registers),locals:b.locals,code:b.code,reads:b.reads.into_iter().collect(),writes:b.writes.into_iter().collect(),write_regions,prefix_guarantees:appended,element_guarantees:Vec::new(),cross_access:b.cross_access.into_iter().collect()};
                 let plan = unsafe { parallel_publish_plan(&control) };
                 if plan.bind_scope != 0 { scopes.insert(program.stages.len(), RangeContext { output_scopes: b.output_scopes, view_model: b.view_model, residency: b.residency }); }
                 if plan.commit_frame != 0 { let offset = range_frame.unwrap(); program.native_frame = Some(offset); program.uniform_bytes = offset + 8; }
@@ -4733,11 +4733,11 @@ async fn finish_checked_function(
         body: ValueCode {
             entry_origin: None,
             generated_origin: None,
-            registers: b.registers,
+            registers: OriginList::from(b.registers),
             locals: b.locals,
             code: b.code,
-            inputs,
-            outputs,
+            inputs: OriginList::from(inputs),
+            outputs: OriginList::from(outputs),
         },
     };
     Ok(Box::new(CheckedFunction {
@@ -4774,11 +4774,14 @@ fn number(source: &Source, span: Span, n: &str) -> Result<(Ty, Bits)> {
     read_literal(source, span, n, false)
 }
 // 原检查事实只保持到该Call的真实失败出口，不进入资源ABI或执行映像。
-#[derive(Clone)]
+#[repr(C, u32)]
+#[derive(Clone, Default)]
 pub(crate) enum FailureContinuation {
-    Return,
-    Scope(Box<FailureScope>),
-    Cleanup(usize),
+    #[default]
+    None = 0,
+    Return = 1,
+    Scope(Box<FailureScope>) = 2,
+    Cleanup(usize) = 3,
 }
 #[derive(Clone)]
 pub struct FailureScope {
@@ -4803,6 +4806,7 @@ impl std::fmt::Debug for FailureScope {
 impl std::fmt::Debug for FailureContinuation {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
         match self {
+            Self::None=>f.write_str("None"),
             Self::Return=>f.write_str("Return"),
             Self::Scope(_)=>f.write_str("Scope"),
             Self::Cleanup(slot)=>f.debug_tuple("Cleanup").field(slot).finish(),
