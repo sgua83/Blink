@@ -262,6 +262,7 @@ c	s	relation_initial	bootstrap/relation_initial.b	native_rows;ordered_tree;claus
 c	s	relation_residual	bootstrap/relation_residual.b	native_rows;ordered_tree;clause_storage;borrow_storage;relation_graph;compiled_relation;relation_initial	
 c	s	relation_read	bootstrap/relation_read.b	native_rows;ordered_tree;clause_storage;borrow_storage;relation_graph;compiled_relation;relation_initial	
 c	s	view_call_topology	bootstrap/view_call_topology.b	native_rows	
+c	s	view_contract_ops	bootstrap/view_contract_ops.b	native_rows;ordered_tree;clause_storage;canonical_terms;condition_evaluation;relation_graph;view_call_topology	
 c	s	return_scope	bootstrap/return_scope.b		
 c	s	source_writes_core	bootstrap/source_writes_core.b	native_rows;ordered_tree;clause_storage;signatures;names	
 c	s	source_writes_loop	bootstrap/source_writes_loop.b	source_writes_core;native_rows;ordered_tree;integer_ranges;ownership_projection;clause_storage;signatures;fact_key;proof_facts;names	

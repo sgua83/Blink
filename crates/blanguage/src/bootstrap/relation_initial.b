@@ -602,7 +602,7 @@ extern "C" usize relation_store_apply_frame(address store, address path_clause,
     return frame;
 }
 
-extern "C" void relation_store_bind_frame_writes(address store, usize frame,
+void bind_frame_writes(address store, usize frame,
     address backedge, address use_clause, address names_ptr) on cpu
 {
     RelationFrame fr = unsafe_position<RelationFrame>(relation_store_frame_slot(store, frame));
@@ -657,4 +657,18 @@ extern "C" void relation_store_bind_frame_writes(address store, usize frame,
     }
     clause_release(exec.no);
     clause_release(exec.yes);
+}
+
+extern "C" usize relation_store_emit_frame(address store, address builder, address names_ptr,
+    usize at, address use_clause, address backedge, usize parent,
+    cfn<void,address,usize,usize,address> emit_writes) on cpu
+    requires nonzero(emit_writes)
+{
+    usize frame = relation_store_push_frame(store, parent, 0u64);
+    emit_writes(builder, frame, at, names_ptr);
+    frame = relation_store_pop_empty_frame(store, frame);
+    if (frame != WALK_END) {
+        bind_frame_writes(store, frame, backedge, use_clause, names_ptr);
+    }
+    return frame;
 }

@@ -1,8 +1,7 @@
 module bootstrap.relation_order;
+import blink.windows.native_rows;
 import bootstrap.relation_graph;
 import bootstrap.compiled_relation;
-
-extern "C" void drop_relation_slice(WalkSlice slice) on cpu;
 
 struct CarriedScope {
     usize first;
@@ -58,7 +57,7 @@ struct StoredLocationSite {
     usize call;
 };
 
-extern "C" WalkSlice prepare_stored_locations(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
+extern "C" Rows prepare_stored_locations(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
     cfn<StoredUse,address,usize> usage) on cpu requires nonzero(usage);
 
 struct ContentWriteSite {
@@ -66,13 +65,13 @@ struct ContentWriteSite {
     usize call;
 };
 
-extern "C" WalkSlice prepare_content_history(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
+extern "C" Rows prepare_content_history(WalkSlice uses, WalkSlice calls, usize call_stride, usize call_memory,
     usize call_deferred, cfn<MemoryUseFacts,address,usize> usage) on cpu
     requires nonzero(usage);
 
 extern "C" usize content_history_prefix(WalkSlice history, usize limit) on cpu;
 
-extern "C" WalkSlice collect_stored_returns(WalkSlice uses,
+extern "C" Rows collect_stored_returns(WalkSlice uses,
     cfn<u32,address,usize> marked) on cpu requires nonzero(marked);
 
 extern "C" usize latest_multiple_stored_return(WalkSlice uses,
@@ -90,7 +89,7 @@ struct ExitWriteRange {
 
 extern "C" ExitWriteRange exit_write_range(WalkSlice events, usize memory) on cpu;
 
-extern "C" WalkSlice collect_address_captures(WalkSlice snapshots, usize snapshot_stride, usize scalar_offset,
+extern "C" Rows collect_address_captures(WalkSlice snapshots, usize snapshot_stride, usize scalar_offset,
     address index, address path, address context, cfn<u32,address,usize,address> candidate,
     cfn<u32,address> query) on cpu
     requires nonzero(candidate) requires nonzero(query);
@@ -107,19 +106,24 @@ extern "C" void drop_relation_build(address state, cfn<void,address,usize,addres
     cfn<void,address> drop_condition, cfn<void,address> drop_borrow) on cpu
     requires nonzero(expand) requires nonzero(drop_condition) requires nonzero(drop_borrow);
 extern "C" address relation_build_write_cache(address state) on cpu;
-extern "C" void push_relation_scope(address list, usize scope) on cpu;
+extern "C" void relation_build_set_param(address state, address id_ptr, usize node) on cpu;
+extern "C" usize relation_build_find_param(address state, address id_ptr) on cpu;
+extern "C" void relation_build_clear_params(address state) on cpu;
 extern "C" void enqueue_relation_key(address state, usize id, address key, address context,
     cfn<void,address,usize,address> expand) on cpu requires nonzero(expand);
-extern "C" ReadFrameResult build_read_frame(address state, address builder, address function,
-    WalkSlice uses, usize use_stride, usize use_path, usize memory,
-    cfn<usize,address,usize,usize,usize,address,usize> emit_frame,
-    cfn<void,address,usize,address> active_scopes,
+extern "C" ReadFrameResult build_read_frame(address state, address store, address builder,
+    address function, WalkSlice uses, usize use_stride, usize use_path, usize use_active_loops,
+    usize memory,
+    cfn<usize,address,address,address,usize,address,address,usize,cfn<void,address,usize,usize,address>> emit_frame,
+    cfn<void,address,usize,usize,address> emit_writes,
+    cfn<usize,address,address,usize,usize,u32> apply_frame,
+    cfn<HistoryRegisters,address,usize> history_registers,
     cfn<CarriedScope,address,usize> carried_scope,
     cfn<u32,address,usize> memory_facts,
-    cfn<usize,address,usize,usize,usize,u32> apply_frame,
     cfn<u32,address> query) on cpu
-    requires nonzero(emit_frame) requires nonzero(active_scopes) requires nonzero(carried_scope)
-    requires nonzero(memory_facts) requires nonzero(apply_frame) requires nonzero(query);
+    requires nonzero(emit_frame) requires nonzero(emit_writes) requires nonzero(apply_frame)
+    requires nonzero(history_registers) requires nonzero(carried_scope)
+    requires nonzero(memory_facts) requires nonzero(query);
 extern "C" void finish_read_frame(address state, address context,
     cfn<void,address,usize,address> expand) on cpu requires nonzero(expand);
 

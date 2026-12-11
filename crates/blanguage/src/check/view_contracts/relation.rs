@@ -208,12 +208,14 @@ unsafe extern "C" {
     ) -> usize;
     #[link_name = "bootstrap.relation_initial::relation_store_apply_frame"]
     fn store_apply_frame(
-        store: *mut RelationStore, path: &bounds::Clause, parent: usize, source_frame: usize, restrict: u32,
+        store: *mut RelationStore, path: Borrowed, parent: usize, source_frame: usize, restrict: u32,
     ) -> usize;
-    #[link_name = "bootstrap.relation_initial::relation_store_bind_frame_writes"]
-    fn store_bind_frame_writes(
-        store: *mut RelationStore, frame: usize, backedge: Borrowed, use_clause: &bounds::Clause, names: Borrowed,
-    );
+    #[link_name = "bootstrap.relation_initial::relation_store_emit_frame"]
+    fn store_emit_frame(
+        store: *mut RelationStore, builder: Slot, names: Borrowed, at: usize,
+        use_clause: Borrowed, backedge: Borrowed, parent: usize,
+        emit_writes: unsafe extern "C" fn(Slot, usize, usize, Borrowed),
+    ) -> usize;
 }
 
 unsafe extern "C" fn walk_captured_edge(edges: Borrowed, index: usize) -> WalkEdge {
@@ -465,6 +467,19 @@ enum Key { Loop(LoopInput), Read(ContentRead), Call(CallResult) }
 
 struct RelationBuild(Slot);
 
+impl RelationBuild {
+    fn set_param(&mut self, id: ValueIdentity, node: usize) {
+        unsafe { relation_build_set_param(self.0, ptr::from_ref(&id).cast(), node) };
+    }
+    fn find_param(&self, id: &ValueIdentity) -> Option<usize> {
+        let node = unsafe { relation_build_find_param(self.0, ptr::from_ref(id).cast()) };
+        (node != usize::MAX).then_some(node)
+    }
+    fn clear_params(&mut self) {
+        unsafe { relation_build_clear_params(self.0) };
+    }
+}
+
 impl Drop for RelationBuild {
     fn drop(&mut self) {
         unsafe { drop_relation_build(self.0, Builder::expand_key, drop_cached::<bounds::Condition>, drop_cached::<Borrow>) };
@@ -491,19 +506,27 @@ unsafe extern "C" {
     );
     #[link_name = "bootstrap.relation_order::relation_build_write_cache"]
     fn relation_build_write_cache(state: Slot) -> Slot;
-    #[link_name = "bootstrap.relation_order::push_relation_scope"]
-    fn push_relation_scope(list: Slot, scope: usize);
+    #[link_name = "bootstrap.relation_order::relation_build_set_param"]
+    fn relation_build_set_param(state: Slot, id: Borrowed, node: usize);
+    #[link_name = "bootstrap.relation_order::relation_build_find_param"]
+    fn relation_build_find_param(state: Slot, id: Borrowed) -> usize;
+    #[link_name = "bootstrap.relation_order::relation_build_clear_params"]
+    fn relation_build_clear_params(state: Slot);
     #[link_name = "bootstrap.relation_order::enqueue_relation_key"]
     fn enqueue_relation_key(state: Slot, id: usize, key: Slot, context: Slot, expand: ExpandKey);
     #[link_name = "bootstrap.relation_order::build_read_frame"]
     fn build_read_frame(
-        state: Slot, builder: Slot, function: Borrowed, uses: WalkSlice, use_stride: usize,
-        use_path: usize, memory: usize,
-        emit_frame: unsafe extern "C" fn(Slot, usize, usize, usize, Borrowed, usize) -> usize,
-        active_scopes: unsafe extern "C" fn(Borrowed, usize, Slot),
+        state: Slot, store: *mut RelationStore, builder: Slot, function: Borrowed, uses: WalkSlice,
+        use_stride: usize, use_path: usize, use_active_loops: usize, memory: usize,
+        emit_frame: unsafe extern "C" fn(
+            *mut RelationStore, Slot, Borrowed, usize, Borrowed, Borrowed, usize,
+            unsafe extern "C" fn(Slot, usize, usize, Borrowed),
+        ) -> usize,
+        emit_writes: unsafe extern "C" fn(Slot, usize, usize, Borrowed),
+        apply_frame: unsafe extern "C" fn(*mut RelationStore, Borrowed, usize, usize, u32) -> usize,
+        history_registers: unsafe extern "C" fn(Borrowed, usize) -> HistoryRegisters,
         carried_scope: unsafe extern "C" fn(Borrowed, usize) -> CarriedScope,
         memory_facts: unsafe extern "C" fn(Borrowed, usize) -> u32,
-        apply_frame: unsafe extern "C" fn(Slot, usize, usize, usize, u32) -> usize,
         query: unsafe extern "C" fn(&bounds::Clause) -> u32,
     ) -> ReadFrameResult;
     #[link_name = "bootstrap.relation_order::finish_read_frame"]
@@ -518,9 +541,6 @@ struct CarriedScope {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::drop_relation_slice"]
-    fn drop_relation_slice(slice: WalkSlice);
-
     #[link_name = "bootstrap.relation_order::has_carried_writes"]
     fn has_carried_writes(
         function: Borrowed, uses: WalkSlice, use_stride: usize, use_path: usize, scopes: WalkSlice,
@@ -554,11 +574,10 @@ unsafe extern "C" {
 
 impl Function {
     pub(super) fn has_carried_writes(&self, memory: usize) -> bool {
-        let scopes: Vec<usize> = self.uses[memory].active_loops.iter().copied().collect();
         unsafe {
             has_carried_writes(
                 ptr::from_ref(self).cast(), WalkSlice::of(&self.uses), size_of::<Use>(),
-                std::mem::offset_of!(Use, path), WalkSlice::of(&scopes),
+                std::mem::offset_of!(Use, path), WalkSlice::of(&self.uses[memory].active_loops),
                 Self::carried_scope, Self::carried_memory_facts, bounds::condition_query,
             ) != 0
         }
@@ -586,13 +605,11 @@ impl Function {
     pub(super) fn history_names(&self, at: usize, memory: usize, prior: Option<usize>)
         -> bounds::OutputBindings
     {
-        let source: Vec<usize> = self.uses[at].active_loops.iter().copied().collect();
-        let active: Vec<usize> = self.uses[memory].active_loops.iter().copied().collect();
         let mut names = bounds::OutputBindings::new();
         unsafe {
             write_history_bindings(
                 ptr::from_ref(self).cast(), ptr::from_mut(&mut names).cast(),
-                WalkSlice::of(&source), WalkSlice::of(&active),
+                WalkSlice::of(&self.uses[at].active_loops), WalkSlice::of(&self.uses[memory].active_loops),
                 prior.unwrap_or(usize::MAX), Self::history_registers,
             );
         }
@@ -707,7 +724,7 @@ unsafe extern "C" {
     fn prepare_stored_locations(
         uses: WalkSlice, calls: WalkSlice, call_stride: usize, call_memory: usize,
         usage: unsafe extern "C" fn(Borrowed, usize) -> StoredUse,
-    ) -> WalkSlice;
+    ) -> crate::ir::OriginList<StoredLocationSite>;
 }
 
 pub(super) enum StoredLocation<'a> {
@@ -717,14 +734,13 @@ pub(super) enum StoredLocation<'a> {
 
 impl Function {
     pub(super) fn visit_stored_locations<F: FnMut(&bounds::Clause, StoredLocation<'_>)>(&self, mut project: F) {
-        let raw = unsafe {
+        let sites = unsafe {
             prepare_stored_locations(
                 WalkSlice::of(&self.uses), WalkSlice::of(&self.calls), size_of::<Call>(),
                 std::mem::offset_of!(Call, memory), stored_use,
             )
         };
-        if raw.count == 0 { return; }
-        for site in unsafe { std::slice::from_raw_parts(raw.data.cast::<StoredLocationSite>(), raw.count) } {
+        for site in &sites {
             let path = unsafe { &*site.event.path.cast::<bounds::Clause>() };
             let location = match self.calls.get(site.call) {
                 Some(call) => StoredLocation::Call(site.call, call),
@@ -735,7 +751,6 @@ impl Function {
             };
             project(path, location);
         }
-        unsafe { drop_relation_slice(raw) };
     }
 }
 
@@ -764,28 +779,24 @@ unsafe extern "C" {
     fn prepare_content_history(
         uses: WalkSlice, calls: WalkSlice, call_stride: usize, call_memory: usize,
         call_deferred: usize, usage: unsafe extern "C" fn(Borrowed, usize) -> MemoryUseFacts,
-    ) -> WalkSlice;
+    ) -> crate::ir::OriginList<ContentWriteSite>;
 
     #[link_name = "bootstrap.relation_order::content_history_prefix"]
     fn content_history_prefix(history: WalkSlice, limit: usize) -> usize;
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct ContentHistory(Vec<ContentWriteSite>);
+pub(super) struct ContentHistory(crate::ir::OriginList<ContentWriteSite>);
 
 impl ContentHistory {
     pub(super) fn new(function: &Function) -> Self {
-        let raw = unsafe {
+        Self(unsafe {
             prepare_content_history(
                 WalkSlice::of(&function.uses), WalkSlice::of(&function.calls), size_of::<Call>(),
                 std::mem::offset_of!(Call, memory), std::mem::offset_of!(Call, deferred),
                 memory_use_facts,
             )
-        };
-        let sites = if raw.count == 0 { Vec::new() }
-            else { unsafe { std::slice::from_raw_parts(raw.data.cast::<ContentWriteSite>(), raw.count) }.to_vec() };
-        unsafe { drop_relation_slice(raw) };
-        Self(sites)
+        })
     }
 
     pub(super) fn visit<F: FnMut(usize, Option<(usize, &Call)>)>(&self, function: &Function, limit: usize, mut project: F) {
@@ -799,7 +810,7 @@ impl ContentHistory {
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::collect_stored_returns"]
     fn collect_stored_returns(uses: WalkSlice,
-        marked: unsafe extern "C" fn(Borrowed, usize) -> u32) -> WalkSlice;
+        marked: unsafe extern "C" fn(Borrowed, usize) -> u32) -> crate::ir::OriginList<usize>;
     #[link_name = "bootstrap.relation_order::latest_multiple_stored_return"]
     fn latest_multiple_stored_return(uses: WalkSlice,
         marked: unsafe extern "C" fn(Borrowed, usize) -> u32) -> usize;
@@ -814,12 +825,8 @@ unsafe extern "C" fn stored_return_marked(uses: Borrowed, at: usize) -> u32 {
 }
 
 impl Function {
-    pub(super) fn stored_return_sites(&self) -> Vec<usize> {
-        let raw = unsafe { collect_stored_returns(WalkSlice::of(&self.uses), stored_return_marked) };
-        let exits = if raw.count == 0 { Vec::new() }
-            else { unsafe { std::slice::from_raw_parts(raw.data.cast::<usize>(), raw.count) }.to_vec() };
-        unsafe { drop_relation_slice(raw) };
-        exits
+    pub(super) fn stored_return_sites(&self) -> crate::ir::OriginList<usize> {
+        unsafe { collect_stored_returns(WalkSlice::of(&self.uses), stored_return_marked) }
     }
 
     pub(super) fn latest_shared_stored_return(&self) -> Option<usize> {
@@ -858,7 +865,7 @@ unsafe extern "C" {
         path: &bounds::Clause, context: Slot,
         candidate: unsafe extern "C" fn(Slot, usize, *mut Borrowed) -> u32,
         query: unsafe extern "C" fn(&bounds::Clause) -> u32,
-    ) -> WalkSlice;
+    ) -> crate::ir::OriginList<usize>;
 }
 
 enum CaptureLookup<'a, 'env> {
@@ -942,9 +949,9 @@ impl<'a,'env> AddressCaptures<'a,'env> {
                 ptr::from_mut(&mut read).cast(), Self::candidate, bounds::condition_query,
             )
         };
-        if matched.count == 0 { return None; }
+        if matched.is_empty() { return None; }
         let mut result: Option<Borrow> = None;
-        for &at in unsafe { std::slice::from_raw_parts(matched.data.cast::<usize>(), matched.count) } {
+        for &at in &matched {
             let snapshot = &snapshots[at];
             let value = match &mut read.lookup {
                 CaptureLookup::Direct(evaluation) => evaluation.evaluate(&snapshot.proof.view_borrow(0)),
@@ -959,7 +966,6 @@ impl<'a,'env> AddressCaptures<'a,'env> {
             };
             if let Some(captured) = &mut result { captured.union(&value); } else { result = Some(value); }
         }
-        unsafe { drop_relation_slice(matched) };
         result
     }
 }
@@ -973,7 +979,7 @@ impl BorrowEvaluation<'_> {
     }
 }
 
-struct Builder<'a> { function:&'a Function,state:LoopScope<'a>,known:&'a States,keys:BTreeMap<Key,usize>,build:RelationBuild,graph:Graph,parameters:BTreeMap<ValueIdentity,usize> }
+struct Builder<'a> { function:&'a Function,state:LoopScope<'a>,known:&'a States,keys:BTreeMap<Key,usize>,build:RelationBuild,graph:Graph }
 impl Builder<'_> {
     fn empty(&mut self) -> usize { self.graph.alloc_node() }
     fn edge(&mut self, to: usize, from: usize, op: Op, when: bounds::Clause) {
@@ -995,7 +1001,7 @@ impl Builder<'_> {
     ) {
         for(source,when)in value.sources.entries(){
             let target=match source {
-                Origin::Parameter(input,indices)if self.parameters.contains_key(input)=>{let from=self.parameters[input];let n=self.empty();self.edge(n,from,Op::Select(indices.clone()),bounds::Clause::default());Some(n)},
+                Origin::Parameter(input,indices)=>self.build.find_param(input).map(|from|{let n=self.empty();self.edge(n,from,Op::Select(indices.clone()),bounds::Clause::default());n}),
                 Origin::Position(origin)=>Some(self.position(origin,epoch)),
                 Origin::Contents{origin,word}=>{let from=self.position(origin,epoch);let n=self.empty();self.read(n,from,*word,epoch.clone(),RelationPath::Guard(bounds::Clause::default()));Some(n)},
                 Origin::Element{parent,fields,index}=>{let from=self.borrow(parent,epoch);let n=self.empty();self.edge(n,from,Op::Element{fields:fields.clone(),index:*index},bounds::Clause::default());Some(n)},
@@ -1014,7 +1020,7 @@ impl Builder<'_> {
         for(call,when)in value.calls.entries(){let from=self.key(Key::Call(call.clone()));self.edge(id,from,Op::Identity,when);}
     }
     fn position(&mut self,value:&address::Origin,epoch:&Epoch)->usize{
-        if let address::Root::Parameter(parameter)=&value.root && let Some(&from)=self.parameters.get(&ValueIdentity::ParameterStorage(*parameter)){
+        if let address::Root::Parameter(parameter)=&value.root && let Some(from)=self.build.find_param(&ValueIdentity::ParameterStorage(*parameter)){
             let id=self.empty();let mut template=value.clone();template.root=address::Root::Derived(Borrow::default());template.positions=Default::default();self.edge(id,from,Op::Position(template),bounds::Clause::default());return id;
         }
         let parent=match &value.root{address::Root::Derived(b)|address::Root::Resource{borrow:b,..}|address::Root::Dataset{borrow:b,..}|address::Root::External(address::Identity::Storage(b))=>Some(b),_=>None};
@@ -1058,43 +1064,8 @@ impl Builder<'_> {
         }
     }
 
-    unsafe extern "C" fn emit_frame(
-        context: Slot, at: usize, memory: usize, scope: usize, backedge: Borrowed, parent: usize,
-    ) -> usize {
-        let builder = unsafe { &mut *context.cast::<Self>() };
-        let function = builder.function;
-        let names = if memory == usize::MAX {
-            bounds::OutputBindings::new()
-        } else {
-            function.history_names(at, memory, (scope != usize::MAX).then_some(scope))
-        };
-        let frame = builder.graph.begin_frame((parent != usize::MAX).then_some(parent));
-        builder.emit_writes(frame, at, &names);
-        let Some(frame) = builder.graph.finish_frame(frame) else { return usize::MAX; };
-        unsafe {
-            store_bind_frame_writes(
-                &mut builder.graph.store, frame, backedge, &function.uses[at].path,
-                ptr::from_ref(&names).cast(),
-            );
-        }
-        frame
-    }
-
-    unsafe extern "C" fn active_scopes(function: Borrowed, at: usize, list: Slot) {
-        for &scope in &unsafe { &*function.cast::<Function>() }.uses[at].active_loops {
-            unsafe { push_relation_scope(list, scope) };
-        }
-    }
-
-    unsafe extern "C" fn apply_frame(
-        context: Slot, memory: usize, parent: usize, source_frame: usize, restrict: u32,
-    ) -> usize {
-        let builder = unsafe { &mut *context.cast::<Self>() };
-        unsafe {
-            store_apply_frame(
-                &mut builder.graph.store, &builder.function.uses[memory].path, parent, source_frame, restrict,
-            )
-        }
+    unsafe extern "C" fn emit_writes_at(context: Slot, frame: usize, at: usize, names: Borrowed) {
+        unsafe { (&mut *context.cast::<Self>()).emit_writes(frame, at, &*names.cast::<bounds::OutputBindings>()) };
     }
 
     fn read_frame(&mut self, target: usize, epoch: &mut Epoch) -> Option<usize> {
@@ -1102,12 +1073,16 @@ impl Builder<'_> {
         let memory = *memory;
         let state = self.build.0;
         let function = self.function;
+        let builder = ptr::from_mut(self);
+        let store = unsafe { ptr::addr_of_mut!((*builder).graph.store) };
         let result = unsafe {
             build_read_frame(
-                state, ptr::from_mut(self).cast(), ptr::from_ref(function).cast(),
+                state, store, builder.cast(), ptr::from_ref(function).cast(),
                 WalkSlice::of(&function.uses), size_of::<Use>(), std::mem::offset_of!(Use, path),
-                memory, Self::emit_frame, Self::active_scopes, Function::carried_scope,
-                Function::carried_memory_facts, Self::apply_frame, bounds::condition_query,
+                std::mem::offset_of!(Use, active_loops), memory,
+                store_emit_frame, Self::emit_writes_at, store_apply_frame,
+                Function::history_registers, Function::carried_scope,
+                Function::carried_memory_facts, bounds::condition_query,
             )
         };
         let replayed_events = if result.replayed.count == 0 {
@@ -1372,7 +1347,10 @@ impl<F> ComponentCallInputs<'_, '_, '_, '_, '_, F> {
             proof.set_view_borrow(0, Borrow::source(Origin::Parameter(input, Vec::new())));
             (input, proof)
         }).collect::<BTreeMap<_,_>>();
-        inputs.builder.parameters.clone_from(&port.roots);
+        inputs.builder.build.clear_params();
+        for (&id, &node) in &port.roots {
+            inputs.builder.build.set_param(id, node);
+        }
         for (target, source, when) in operands {
             let value = local.solve(source, &mut evaluation);
             if let Some(actual) = function.public_borrows(public, value, PublicBorrowKind::Argument) {
@@ -1418,7 +1396,7 @@ impl SelfCallInputs<'_, '_> {
                         *builder.graph.node_seeds_mut(id) = Borrow::source(Origin::Parameter(local, Vec::new()));
                         id
                     });
-                    builder.parameters.insert(local, id);
+                    builder.build.set_param(local, id);
                 }
             }
             let forwarding_calls = function.outputs.iter().any(|(output, definition)| {
@@ -1443,7 +1421,7 @@ impl SelfCallInputs<'_, '_> {
 
 impl Graph {
     fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Self::builder_with_cache(function,state,known,ptr::null_mut())}
-    fn builder_with_cache<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States,write_cache:Slot)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),build:RelationBuild(unsafe{create_relation_build(write_cache)}),graph:Self::default(),parameters:BTreeMap::new()}}
+    fn builder_with_cache<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States,write_cache:Slot)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),build:RelationBuild(unsafe{create_relation_build(write_cache)}),graph:Self::default()}}
     pub(super) fn recursive_inputs(
         name: &str, function: &Function, state: LoopScope<'_>, known: &States,
     ) -> Option<SelfRecursiveInputs> {

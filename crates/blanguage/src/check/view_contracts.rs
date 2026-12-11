@@ -251,7 +251,7 @@ pub(super) struct Call {
     live_task_places:Borrow,
     pub(super) arguments:BTreeMap<ValueIdentity,bounds::Proof>,
     pub(super) snapshots:Option<Arc<[ValueSnapshot]>>,
-    initialization:Vec<address::InitializationEffect>,
+    initialization:crate::ir::OriginList<address::InitializationEffect>,
     outputs:BTreeSet<Output>,
     pub(super) path:bounds::Clause,
     source:crate::Source,
@@ -261,7 +261,7 @@ pub(super) struct Use {
     pub requirement: Requirement,
     pub source: crate::Source,
     pub path: bounds::Clause,
-    pub active_loops: BTreeSet<usize>,
+    pub active_loops: crate::ir::OriginList<usize>,
     pub(super) opaque_write_possible: std::sync::OnceLock<bool>,
 }
 
@@ -389,7 +389,7 @@ pub(super) struct LoopHistory {
 #[derive(Default)]
 pub(super) struct Function {
     next_scope:usize,
-    pub(super) calls:Vec<Call>,
+    pub(super) calls:crate::ir::OriginList<Call>,
     pub loops:BTreeMap<LoopInput,LoopDefinition>,
     pub independent:BTreeSet<LoopInput>,
     pub outputs:Outputs,
@@ -399,7 +399,7 @@ pub(super) struct Function {
     pub parameters:bounds::OutputBindings,
     pub element_inputs:BTreeMap<residency::Input,(usize,usize)>,
     pub input_width:usize,
-    pub uses:Vec<Use>,
+    pub uses:crate::ir::OriginList<Use>,
     pub history: BTreeMap<usize, LoopHistory>,
 }
 pub(super) fn components(ty:&Ty)->BTreeSet<usize> {
@@ -465,13 +465,26 @@ unsafe extern "C" fn resource_output_nonempty(data: *const application::Data) ->
     u32::from(unsafe { &*data }.length.maximum() != 0)
 }
 
+unsafe fn collect_return_resources_raw(
+    source: ResourceOutputSource, borrow: bool, host: ResourceOutputHost,
+    mut visit: impl FnMut(usize, OutputPath<'_>, *const application::Data, *const application::Data),
+) {
+    let list = unsafe { native_collect_return_resources(source, u32::from(borrow), host) };
+    if list.count != 0 {
+        for row in unsafe { std::slice::from_raw_parts(list.rows, list.count) } {
+            visit(row.ordinal, OutputPath { path: row.path, _lifetime: std::marker::PhantomData }, row.root, row.data);
+        }
+    }
+    unsafe { native_drop_return_resources(list) };
+}
+
 pub(super) fn visit_resource_outputs<'a, const BORROW: bool>(
     value: &'a returns::Returned,
     mut visit: impl FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
 ) {
     unsafe extern "C" fn select(model: *const returns::Returned, fields: *const usize, count: usize) -> *const application::Data {
-        let fields = unsafe { crate::ir::dataset_indices(fields, count) };
-        application::model_data(Some(unsafe { &*model }), fields).map_or(std::ptr::null(), std::ptr::from_ref)
+        application::model_data(Some(unsafe { &*model }), unsafe { crate::ir::dataset_indices(fields, count) })
+            .map_or(std::ptr::null(), std::ptr::from_ref)
     }
     unsafe extern "C" fn element(data: *const application::Data) -> ResourceOutputElement {
         let data = unsafe { &*data };
@@ -482,18 +495,10 @@ pub(super) fn visit_resource_outputs<'a, const BORROW: bool>(
         returns::Returned::OwnedValue(model) => ResourceOutputSource { model: std::ptr::from_ref(value).cast(), ty: &model.value.ty },
         _ => return,
     };
-    let list = unsafe {
-        native_collect_return_resources(source, u32::from(BORROW),
-            ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty: resource_output_nonempty })
-    };
-    if list.count != 0 {
-        for row in unsafe { std::slice::from_raw_parts(list.rows, list.count) } {
-            let path = OutputPath { path: row.path, _lifetime: std::marker::PhantomData };
-            let slot = unsafe { row.data.as_ref() }.map(|data| (unsafe { &*row.root }, data));
-            visit(row.ordinal, path, slot);
-        }
-    }
-    unsafe { native_drop_return_resources(list) };
+    let host = ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty: resource_output_nonempty };
+    unsafe { collect_return_resources_raw(source, BORROW, host, |ordinal, path, root, data| {
+        visit(ordinal, path, data.as_ref().map(|data| (&*root, data)));
+    }) };
 }
 
 pub(super) fn root_resource(value:&returns::Returned,index:usize)->Option<&application::Data>{match value{
@@ -567,8 +572,7 @@ pub(super) unsafe fn visit_resource_outputs_mut<F: FnMut(usize, OutputPath<'_>, 
     model: &mut returns::Returned, mut visit: F,
 ) {
     unsafe extern "C" fn select(model: *const returns::Returned, fields: *const usize, count: usize) -> *const application::Data {
-        let fields = unsafe { crate::ir::dataset_indices(fields, count) };
-        application::model_data_mut(Some(unsafe { &mut *model.cast_mut() }), fields)
+        application::model_data_mut(Some(unsafe { &mut *model.cast_mut() }), unsafe { crate::ir::dataset_indices(fields, count) })
             .map_or(std::ptr::null(), |slot| std::ptr::from_mut(slot).cast_const())
     }
     unsafe extern "C" fn element(data: *const application::Data) -> ResourceOutputElement {
@@ -584,18 +588,10 @@ pub(super) unsafe fn visit_resource_outputs_mut<F: FnMut(usize, OutputPath<'_>, 
         returns::Returned::OwnedValue(value) => ResourceOutputSource { model: original.cast(), ty: &value.value.ty },
         _ => return,
     };
-    let list = unsafe {
-        native_collect_return_resources(source, 0,
-            ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty: resource_output_nonempty })
-    };
-    if list.count != 0 {
-        for row in unsafe { std::slice::from_raw_parts(list.rows, list.count) } {
-            if let Some(data) = unsafe { row.data.cast_mut().as_mut() } {
-                visit(row.ordinal, OutputPath { path: row.path, _lifetime: std::marker::PhantomData }, data);
-            }
-        }
-    }
-    unsafe { native_drop_return_resources(list) };
+    let host = ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty: resource_output_nonempty };
+    unsafe { collect_return_resources_raw(source, false, host, |ordinal, path, _, data| {
+        if let Some(data) = data.cast_mut().as_mut() { visit(ordinal, path, data); }
+    }) };
 }
 
 pub(super) fn defer_resource_outputs(
@@ -617,7 +613,7 @@ pub(super) fn defer_resource_outputs(
     }) };
 }
 
-fn disjoint(a:&Borrow,b:&Borrow,independent:&BTreeSet<LoopInput>,active:&BTreeSet<usize>)->bool {
+fn disjoint(a:&Borrow,b:&Borrow,independent:&BTreeSet<LoopInput>,active:&[usize])->bool {
     if !a.calls.is_empty()||!b.calls.is_empty(){return false;}
     if a.sources.is_empty()&&b.sources.is_empty()&&!a.inputs.is_empty()&&!b.inputs.is_empty()
         &&a.inputs.iter().all(|a|b.inputs.iter().all(|b|a.level==b.level&&a.index!=b.index&&independent.contains(a)&&independent.contains(b))){return true;}
@@ -675,7 +671,7 @@ impl Function {
     }
     pub fn scope(&mut self)->usize {let scope=self.next_scope;self.next_scope+=1;scope}
     pub fn call(&mut self,function:&str,memory:usize,arguments:BTreeMap<ValueIdentity,bounds::Proof>,snapshots:Option<Arc<[ValueSnapshot]>>,initialization:Vec<address::InitializationEffect>,path:bounds::Clause,source:crate::Source,span:Span,deferred:bool,live_task_places:Borrow)->usize {
-        let call=self.calls.len();self.calls.push(Call{function:function.into(),memory,deferred,live_task_places,arguments,snapshots,initialization,outputs:BTreeSet::new(),path,source,span});call
+        let call=self.calls.len();self.calls.push(Call{function:function.into(),memory,deferred,live_task_places,arguments,snapshots,initialization:initialization.into(),outputs:BTreeSet::new(),path,source,span});call
     }
     pub fn result(&mut self,call:usize,output:Output)->Borrow {
         self.calls[call].outputs.insert(output.clone());
@@ -878,15 +874,22 @@ fn initialization_roots(effect:&address::InitializationEffect,roots:&mut Vec<Bor
         }
     }
 }
-fn used_loops(functions:&BTreeMap<String,&Function>,closed:&BTreeMap<String,Interface>)->BTreeMap<String,BTreeSet<LoopInput>> {
-    let mut contracts=closed.iter().filter_map(|(name,interface)|(!interface.access.is_empty()||!interface.initialization.is_empty()).then_some(name.clone())).collect::<BTreeSet<_>>();
-    contracts.extend(functions.iter().filter_map(|(name,function)|function.uses.iter().any(|usage|matches!(usage.requirement,Requirement::Unborrowed{..}|Requirement::Address{..}|Requirement::Dataset{..}|Requirement::Initialized{..})).then_some(name.clone())));
-    loop {
-        let needed=functions.iter().filter_map(|(name,function)|function.calls.iter().any(|call|contracts.contains(&call.function)).then_some(name.clone())).collect::<BTreeSet<_>>();
-        let before=contracts.len();contracts.extend(needed);if before==contracts.len(){break;}
-    }
+fn used_loops(
+    functions: &BTreeMap<String, &Function>, closed: &BTreeMap<String, Interface>, calls: &ContractCalls<'_>,
+) -> BTreeMap<String, BTreeSet<LoopInput>> {
+    let closed_contracts = |name: &str| closed.get(name)
+        .is_some_and(|interface| !interface.access.is_empty() || !interface.initialization.is_empty());
+    let mut flags: crate::ir::OriginList<u8> = calls.names.iter().map(|name| {
+        let f = functions[*name];
+        u8::from(f.uses.iter().any(|u| matches!(u.requirement,
+            Requirement::Unborrowed{..}|Requirement::Address{..}|Requirement::Dataset{..}|Requirement::Initialized{..}))
+            || f.calls.iter().any(|c| closed_contracts(&c.function)))
+    }).collect();
+    calls.propagate_contracts(&mut flags);
     functions.iter().map(|(name, function)| {
-        (name.clone(), used_loop_inputs(function, |callee| contracts.contains(callee)))
+        (name.clone(), used_loop_inputs(function, |callee| {
+            calls.index_of(callee).map_or_else(|| closed_contracts(callee), |i| flags[i] != 0)
+        }))
     }).collect()
 }
 
@@ -1940,7 +1943,7 @@ fn output_initialization_read(borrows:&Borrow,initialized:&[address::Initializat
     address::InitializationRead { positions, initialized, dataset_output: None }
 }
 fn normalized_condition(when:bounds::Condition)->bounds::Condition {
-    bounds::Condition::paths(when.assume(&bounds::Clause::default(),true).canonical(),when.assume(&bounds::Clause::default(),false).canonical())
+    unsafe { b_normalize_condition(&when) }
 }
 fn exposed_resources<S: std::borrow::Borrow<Borrow>>(
     function: &Function,
@@ -1966,9 +1969,12 @@ fn exposed_resources<S: std::borrow::Borrow<Borrow>>(
     }
     exposed
 }
+#[repr(C)]
+struct ExitPathEntry { path: bounds::Clause, exit: bounds::Condition }
+
 struct InitializationExitPaths {
     parameters: BTreeMap<ValueIdentity, bounds::Proof>,
-    exits: Vec<(bounds::Clause, bounds::Condition)>,
+    exits: crate::ir::OriginList<ExitPathEntry>,
 }
 
 impl InitializationExitPaths {
@@ -1980,7 +1986,7 @@ impl InitializationExitPaths {
                 address::InitializationEffect::Call { when, .. } | address::InitializationEffect::Iteration { when, .. } => when,
             };
             let path = when.projected_case(true, &parameters);
-            path.possible().then(|| (path.clone(), bounds::Condition::guard(path)))
+            path.possible().then(|| ExitPathEntry { exit: bounds::Condition::guard(path.clone()), path })
         }).collect();
         Self { parameters, exits }
     }
@@ -2045,29 +2051,18 @@ fn initializations(function:&Function,state:&State,known:&States,exit_paths:Opti
         // A normal exit supplies the guarantee when its path excludes failure.
         let failure = function.initialization_when(&fact)
             .projected_case(false, &exit_paths.parameters);
-        // Original normal exits form a finite induction domain; recursive scalar substitutions
-        // cannot manufacture an unbounded chain of successively expanded path formulas.
-        let mut when = bounds::Condition::constant(false);
-        if !failure.possible() {
-            when = bounds::Condition::constant(true);
-        } else {
-            for (path, exit) in &exit_paths.exits {
-                if !bounds::Clause::both(path, &failure).possible() {
-                    when = when.logical(exit.clone(), true);
-                }
-            }
-        }
-        fact.when=normalized_condition(when);
+        fact.when = unsafe {
+            b_collect_exit_guarantee(
+                crate::codec::contracts::relation::WalkSlice::of(&exit_paths.exits),
+                &failure, bounds::condition_query,
+            )
+        };
         fact.when.active().then_some(fact)
     }).collect()
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct CallRange { first: usize, end: usize }
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CallGraph { rows: *const CallRange, callees: *const usize, count: usize }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -2085,50 +2080,67 @@ pub(crate) struct ViewDependency {
 }
 
 #[repr(C)]
-struct CallPlan { groups: usize, edges: usize }
-
-impl CallGraph {
-    fn new(rows: &[CallRange], callees: &[usize]) -> Self {
-        Self { rows: rows.as_ptr(), callees: callees.as_ptr(), count: rows.len() }
-    }
-
-    fn components(self, dependencies: &mut [ViewDependency]) -> (Vec<CallComponent>, CallPlan) {
-        unsafe extern "C" {
-            #[link_name = "bootstrap.view_call_topology::plan_call_components"]
-            fn partition(graph: CallGraph, components: *mut CallComponent,
-                dependencies: *mut ViewDependency) -> CallPlan;
-        }
-        let mut components = vec![CallComponent::default(); self.count];
-        let edges = if dependencies.is_empty() { std::ptr::null_mut() } else { dependencies.as_mut_ptr() };
-        let plan = unsafe { partition(self, components.as_mut_ptr(), edges) };
-        (components, plan)
-    }
+struct CallTopology {
+    count: usize,
+    groups: usize,
+    dep_count: usize,
+    ranges: *const CallRange,
+    readers: *const CallReader,
+    components: *const CallComponent,
+    dependencies: *const ViewDependency,
+    recursive_ranges: *const CallRange,
+    recursive_members: *const usize,
 }
 
-fn call_inputs(
-    functions: &BTreeMap<String, &Function>, names: &[&String], mut record_site: impl FnMut(usize),
-) -> (Vec<CallRange>, Vec<usize>) {
-    let mut callees = Vec::new();
-    let rows = functions.values().map(|function| {
-        let first = callees.len();
-        for (site, call) in function.calls.iter().enumerate() {
-            if let Ok(callee) = names.binary_search(&&call.function) {
-                callees.push(callee);
-                record_site(site);
-            }
+unsafe extern "C" {
+    #[link_name = "bootstrap.view_contract_ops::normalize_condition"]
+    fn b_normalize_condition(cond: &bounds::Condition) -> bounds::Condition;
+    #[link_name = "bootstrap.view_contract_ops::collect_exit_guarantee"]
+    fn b_collect_exit_guarantee(
+        exits: crate::codec::contracts::relation::WalkSlice,
+        failure: &bounds::Clause, query: unsafe extern "C" fn(&bounds::Clause) -> u32,
+    ) -> bounds::Condition;
+    #[link_name = "bootstrap.view_contract_ops::create_call_topology"]
+    fn create_call_topology(
+        count: usize, context: *const std::ffi::c_void,
+        call_count: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> usize,
+        call_callee: unsafe extern "C" fn(*const std::ffi::c_void, usize, usize) -> usize,
+        with_deps: u32,
+    ) -> CallTopology;
+    #[link_name = "bootstrap.view_contract_ops::drop_call_topology"]
+    fn drop_call_topology(topo: *mut CallTopology);
+    #[link_name = "bootstrap.view_contract_ops::propagate_call_contracts"]
+    fn propagate_call_contracts(topo: *const CallTopology, flags: *mut u8);
+}
+
+impl Drop for CallTopology { fn drop(&mut self) { unsafe { drop_call_topology(self) }; } }
+
+impl CallTopology {
+    fn build<'a>(functions: &'a BTreeMap<String, &Function>, names: &[&'a String], with_deps: bool) -> Self {
+        struct Input<'a> { funcs: crate::ir::OriginList<&'a Function>, names: &'a [&'a String] }
+        unsafe extern "C" fn count_fn(ctx: *const std::ffi::c_void, i: usize) -> usize {
+            unsafe { &*ctx.cast::<Input<'_>>() }.funcs[i].calls.len()
         }
-        CallRange { first, end: callees.len() }
-    }).collect();
-    (rows, callees)
+        unsafe extern "C" fn callee_fn(ctx: *const std::ffi::c_void, i: usize, site: usize) -> usize {
+            let input = unsafe { &*ctx.cast::<Input<'_>>() };
+            input.names.binary_search(&&input.funcs[i].calls[site].function).unwrap_or(usize::MAX)
+        }
+        let input = Input { funcs: functions.values().copied().collect(), names };
+        unsafe { create_call_topology(names.len(), std::ptr::from_ref(&input).cast(), count_fn, callee_fn, u32::from(with_deps)) }
+    }
+    fn slice<T>(data: *const T, first: usize, end: usize) -> &'static [T] {
+        if end <= first { &[] } else { unsafe { std::slice::from_raw_parts(data.add(first), end - first) } }
+    }
 }
 
 pub(super) fn view_components(functions: BTreeMap<String, &Function>) -> (Vec<Vec<String>>, Vec<ViewDependency>) {
-    let names: Vec<_> = functions.keys().collect();
-    let (rows, callees) = call_inputs(&functions, &names, |_| {});
-    let mut edges = vec![ViewDependency::default(); callees.len()];
-    let (components, plan) = CallGraph::new(&rows, &callees).components(&mut edges);
-    edges.truncate(plan.edges);
-    let mut groups = vec![Vec::new(); plan.groups];
+    let topo = {
+        let names: crate::ir::OriginList<_> = functions.keys().collect();
+        CallTopology::build(&functions, &names, true)
+    };
+    let edges = CallTopology::slice(topo.dependencies, 0, topo.dep_count).to_vec();
+    let components = CallTopology::slice(topo.components, 0, topo.count);
+    let mut groups = vec![Vec::new(); topo.groups];
     for ((name, _), component) in functions.into_iter().zip(components) {
         groups[component.group].push(name);
     }
@@ -2136,49 +2148,38 @@ pub(super) fn view_components(functions: BTreeMap<String, &Function>) -> (Vec<Ve
 }
 
 struct ContractCalls<'a> {
-    names: Vec<&'a String>,
-    ranges: Vec<CallRange>,
-    readers: Vec<CallReader>,
-    recursive: BTreeMap<&'a str, Arc<[&'a str]>>,
+    names: crate::ir::OriginList<&'a String>,
+    topo: CallTopology,
 }
 
 impl<'a> ContractCalls<'a> {
     fn new(functions: &'a BTreeMap<String, &Function>) -> Self {
-        unsafe extern "C" {
-            #[link_name = "bootstrap.view_call_topology::index_call_readers"]
-            fn index_call_readers(graph: CallGraph, sites: *const usize, ranges: *mut CallRange,
-                readers: *mut CallReader);
-        }
+        let names: crate::ir::OriginList<_> = functions.keys().collect();
+        let topo = CallTopology::build(functions, &names, false);
+        Self { names, topo }
+    }
 
-        let names: Vec<_> = functions.keys().collect();
-        let mut sites = Vec::new();
-        let (rows, callees) = call_inputs(functions, &names, |site| sites.push(site));
-        let graph = CallGraph::new(&rows, &callees);
-        let mut ranges = vec![CallRange::default(); names.len()];
-        let mut readers = vec![CallReader::default(); callees.len()];
-        unsafe { index_call_readers(graph, sites.as_ptr(), ranges.as_mut_ptr(), readers.as_mut_ptr()) };
-        let (groups, _) = graph.components(&mut []);
-
-        let mut members = BTreeMap::<usize, Vec<&str>>::new();
-        for (&name, group) in names.iter().zip(groups) {
-            if group.recursive != 0 {
-                members.entry(group.group).or_default().push(name.as_str());
-            }
-        }
-        let mut recursive = BTreeMap::new();
-        for members in members.into_values() {
-            let members: Arc<[_]> = Arc::from(members);
-            for &name in members.iter() {
-                recursive.insert(name, Arc::clone(&members));
-            }
-        }
-        Self { names, ranges, readers, recursive }
+    fn index_of(&self, name: &str) -> Option<usize> {
+        self.names.binary_search_by_key(&name, |item| item.as_str()).ok()
     }
 
     fn readers(&self, callee: &String) -> impl Iterator<Item = (&'a String, usize)> + '_ {
-        let index = self.names.binary_search(&callee).unwrap();
-        let range = self.ranges[index];
-        self.readers[range.first..range.end].iter().map(|reader| (self.names[reader.caller], reader.site))
+        let range = unsafe { *self.topo.ranges.add(self.names.binary_search(&callee).unwrap()) };
+        CallTopology::slice(self.topo.readers, range.first, range.end).iter().map(|r| (self.names[r.caller], r.site))
+    }
+
+    fn recursive_indices(&self, index: usize) -> &[usize] {
+        let range = unsafe { *self.topo.recursive_ranges.add(index) };
+        CallTopology::slice(self.topo.recursive_members, range.first, range.end)
+    }
+
+    fn recursive_group(&self, name: &str) -> Option<crate::ir::OriginList<&'a str>> {
+        let members = self.recursive_indices(self.index_of(name)?);
+        (!members.is_empty()).then(|| members.iter().map(|&i| self.names[i].as_str()).collect())
+    }
+
+    fn propagate_contracts(&self, flags: &mut [u8]) {
+        unsafe { propagate_call_contracts(&self.topo, flags.as_mut_ptr()) };
     }
 }
 
@@ -2236,7 +2237,6 @@ fn converge_access(
     worker: &crate::compiler::Worker, functions: &BTreeMap<String, &Function>, known: &mut States,
     calls: &ContractCalls<'_>, owns_input: &(impl Fn(&str, ValueIdentity) -> bool + Sync),
 ) -> Result<()> {
-    let groups = &calls.recursive;
     fn insert(accesses: &mut BTreeMap<Access<()>, bounds::Condition>, access: Access) {
         let (access, when) = access.replace_when(());
         accesses.entry(access).and_modify(|old|{if *old!=when {
@@ -2319,25 +2319,25 @@ fn converge_access(
     let components = {
         // A recursive call without content-read feedback transfers access at its
         // entry, just as a call within a mutually recursive group does.
-        let calls = groups.iter().filter(|(name, members)| {
-            members.len() > 1 || known[**name].entries.is_none()
-        }).map(|(&name, members)| {
-            let sites: Vec<_> = functions[name].calls.iter().filter_map(|call| {
-                let callee = members.iter().copied().find(|member| *member == call.function.as_str())?;
+        let member_calls = calls.names.iter().enumerate().filter_map(|(i, name)| {
+            let members = calls.recursive_indices(i);
+            if members.is_empty() || (members.len() == 1 && known[*name].entries.is_some()) { return None; }
+            let sites: Vec<_> = functions[*name].calls.iter().filter_map(|call| {
+                let callee = members.iter().map(|&m| calls.names[m].as_str()).find(|&member| member == call.function.as_str())?;
                 Some((callee, call))
             }).collect();
             let guards = bounds::Clause::project_guard_paths(
-                sites.iter().map(|(_, call)| &call.path), &direct[name].0,
+                sites.iter().map(|(_, call)| &call.path), &direct[name.as_str()].0,
             );
             let projected: Vec<_> = sites.into_iter().zip(guards).map(|((callee, call), public)| {
                 relation::ComponentCall { callee, call, public }
             }).collect();
-            (name, projected)
+            Some((name.as_str(), projected))
         }).collect::<BTreeMap<_, _>>();
-        calls.iter().map(|(&entry, sites)| {
-            let members = &groups[entry];
-            let inputs = relation::Graph::component_inputs(entry, members, functions, known,
-                &calls, |member| &direct[member].0);
+        member_calls.iter().map(|(&entry, sites)| {
+            let members = calls.recursive_group(entry).unwrap();
+            let inputs = relation::Graph::component_inputs(entry, &members, functions, known,
+                &member_calls, |member| &direct[member].0);
             let (parameters, _) = &direct[entry];
             let invoked = sites.iter().map(|site| {
                 bounds::Condition::execution(&site.call.path).guard_at_call(parameters)
@@ -2351,9 +2351,10 @@ fn converge_access(
     }).collect::<BTreeMap<_, _>>();
     let mut ready = call_accesses.keys().copied().collect::<BTreeSet<_>>();
     while !ready.is_empty() {
-        let peers = ready.iter().filter_map(|name| groups.get(name)).filter(|group| {
-            group.iter().any(|name| components.contains_key(name))
-        }).flat_map(|group| group.iter().copied()).collect::<Vec<_>>();
+        let peers = ready.iter().filter_map(|name| calls.index_of(name))
+            .map(|i| calls.recursive_indices(i))
+            .filter(|group| group.iter().any(|&i| components.contains_key(calls.names[i].as_str())))
+            .flat_map(|group| group.iter().map(|&i| calls.names[i].as_str())).collect::<Vec<_>>();
         ready.extend(peers);
         let tasks: Vec<_> = ready.iter().map(|&name| {
             (name, std::mem::take(call_accesses.get_mut(name).unwrap()))
@@ -2483,14 +2484,14 @@ fn converge_access(
                     }
                 }
             }
-            let normalize = groups.get(name.as_str()).is_some_and(|members| {
-                // Finite entries consume local and external requirements directly.
-                // Only internal task projections feed new access back into their group.
-                !components.contains_key(name.as_str()) || members.iter().any(|&member| {
+            let normalize = calls.index_of(name).is_some_and(|idx| {
+                let members = calls.recursive_indices(idx);
+                !members.is_empty() && (!components.contains_key(name.as_str()) || members.iter().any(|&mi| {
+                    let member = calls.names[mi].as_str();
                     call_accesses[member].keys().any(|&index| {
-                        members.contains(&functions[member].calls[index].function.as_str())
+                        members.iter().any(|&mj| calls.names[mj].as_str() == functions[member].calls[index].function.as_str())
                     })
-                })
+                }))
             });
             let next = access.into_iter().map(|(value, when)| {
                 let when = if normalize { normalized_condition(when) } else { when };
@@ -2979,7 +2980,7 @@ fn solve_interfaces(
     owns_input: impl Fn(&str, ValueIdentity) -> bool + Sync, observe: Option<Arc<StorageObserver>>,
 ) -> Result<States> {
     let calls = ContractCalls::new(functions);
-    let loop_inputs = used_loops(functions, &closed);
+    let loop_inputs = used_loops(functions, &closed, &calls);
     let mut known = States {
         functions: closed.into_iter().map(|(name,interface)|(name,State{interface,..State::default()})).collect(),
         observe,
@@ -3032,11 +3033,11 @@ struct ExitEvent {
 struct ExitContents {
     origin: Arc<address::Origin>,
     word: u32,
-    events: Vec<ExitEvent>,
-    writes: Vec<ExitWrite>,
+    events: crate::ir::OriginList<ExitEvent>,
+    writes: crate::ir::OriginList<ExitWrite>,
 }
 
-type ReturnedWrites = Vec<ExitContents>;
+type ReturnedWrites = crate::ir::OriginList<ExitContents>;
 
 fn prepare_returned_writes(
     worker: &crate::compiler::Worker, function: &Function, state: &State, known: &States,
@@ -3054,8 +3055,8 @@ fn prepare_returned_writes(
     let writes = crate::parallel::try_map(worker, locations.iter(), |_| evaluation(),
         |evaluation, (origin, word)| {
             let position = content_position(origin, *word);
-            let mut events = Vec::new();
-            let mut writes = Vec::new();
+            let mut events = crate::ir::OriginList::default();
+            let mut writes = crate::ir::OriginList::default();
             state.content_history.visit(function, latest, |at, call| {
                 let first = writes.len();
                 evaluation.content_event(Some((origin, *word)), position.as_ref(), at, || call,
@@ -3066,11 +3067,8 @@ fn prepare_returned_writes(
                 }
             });
             Ok::<_, crate::ast::Diagnostic>(ExitContents { origin: origin.clone(), word: *word, events, writes })
-        }).map_err(|error| match error {
-            crate::parallel::Error::Work(error) => error,
-            crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(&function.uses[latest].source.path, error),
-        })?;
-    Ok(Some(writes))
+        }).map_err(|error| borrow_worker_error(std::iter::once(function), error))?;
+    Ok(Some(writes.into()))
 }
 
 async fn finish_memory_effects(
@@ -3253,11 +3251,7 @@ fn finish_function_uses(
             usage.requirement.mapped(|borrow| evaluation.evaluate(borrow))
                 .under_path(&path).check(&usage.source, None)
         },
-    ).map_err(|error| match error {
-        crate::parallel::Error::Work(error) => error,
-        crate::parallel::Error::Resource(error) =>
-            crate::compiler::diagnostic(&function.uses[0].source.path, error),
-    })?;
+    ).map_err(|error| borrow_worker_error(std::iter::once(function), error))?;
     let mut evaluation = BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
         values: BTreeMap::new(), stored: None, exit_writes: None,
